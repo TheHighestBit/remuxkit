@@ -1,0 +1,9 @@
+[package]
+name = "remuxkit"
+version = "0.0.0"
+edition = "2024"
+readme = "README.md"
+description = "A GUI toolkit for working with video files"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
