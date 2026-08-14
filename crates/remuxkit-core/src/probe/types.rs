@@ -1,0 +1,385 @@
+use serde::Deserialize;
+
+/// Represents one stream element from the ffprobe output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawStream {
+    pub index: u32,                       // 0
+    pub codec_type: String,               // "video", "audio", "subtitle"
+    pub codec_name: Option<String>,       // "hevc"
+    pub codec_long_name: Option<String>,  // "H.265 / HEVC (High Efficiency Video Coding)"
+    pub profile: Option<String>,          // "Main 10"
+    pub codec_tag_string: Option<String>, // "[0][0][0][0]"
+    pub codec_tag: Option<String>,        // "0x0000"
+    pub id: Option<String>,               // "0x100" (MPEG-TS; absent for MKV)
+
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub r_frame_rate: Option<Rational>, // "24000/1001"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub avg_frame_rate: Option<Rational>, // "24000/1001"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub time_base: Option<Rational>, // "1/1000"
+
+    pub start_pts: Option<i64>, // 0
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub start_time: Option<f64>, // "0.000000"
+    pub duration_ts: Option<i64>, // 8971463
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub duration: Option<f64>, // "8971.463000"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub bit_rate: Option<u64>, // "3947823" (absent for MKV, see "BPS" tag)
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub max_bit_rate: Option<u64>, // "6000000"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub bits_per_raw_sample: Option<u64>, // "24"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub nb_frames: Option<u64>, // "215100" (absent for MKV, see "NUMBER_OF_FRAMES" tag)
+
+    pub extradata_size: Option<u64>, // 131
+
+    #[serde(default)]
+    pub disposition: Disposition, // {"default": 1, "dub": 0, "forced": 0, ...}
+    #[serde(default)]
+    pub tags: std::collections::HashMap<String, String>, // {"language": "eng", "title": "DTS-HD MA 5.1", "BPS": "2738305", ...}
+
+    pub width: Option<u32>,                   // 3840
+    pub height: Option<u32>,                  // 2160
+    pub coded_width: Option<u32>,             // 3840
+    pub coded_height: Option<u32>,            // 2160
+    pub closed_captions: Option<u8>,          // 0
+    pub film_grain: Option<u8>,               // 0
+    pub has_b_frames: Option<u32>,            // 2
+    pub sample_aspect_ratio: Option<String>,  // "1:1"
+    pub display_aspect_ratio: Option<String>, // "16:9"
+    pub pix_fmt: Option<String>,              // "yuv420p10le"
+    pub level: Option<i32>,                   // 153
+    pub color_range: Option<String>,          // "tv"
+    pub color_space: Option<String>,          // "bt2020nc"
+    pub color_transfer: Option<String>,       // "smpte2084"
+    pub color_primaries: Option<String>,      // "bt2020"
+    pub chroma_location: Option<String>,      // "topleft"
+    pub field_order: Option<String>,          // "progressive"
+    pub refs: Option<u32>,                    // 1
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub is_avc: Option<bool>, // "true" (H.264 only)
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub nal_length_size: Option<u64>, // "4" (H.264 only)
+
+    pub sample_fmt: Option<String>, // "s32p"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub sample_rate: Option<u64>, // "48000"
+    pub channels: Option<u32>,      // 6
+    pub channel_layout: Option<String>, // "5.1(side)"
+    pub bits_per_sample: Option<u32>, // 0
+    pub initial_padding: Option<u32>, // 0
+
+    #[serde(default)]
+    pub side_data_list: Vec<SideData>, // [{"side_data_type": "DOVI configuration record", "dv_profile": 8, ...}]
+}
+
+/// Disposition information for this particular stream
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Disposition {
+    pub default: u8,
+    pub dub: u8,
+    pub original: u8,
+    pub comment: u8,
+    pub lyrics: u8,
+    pub karaoke: u8,
+    pub forced: u8,
+    pub hearing_impaired: u8,
+    pub visual_impaired: u8,
+    pub clean_effects: u8,
+    pub attached_pic: u8,
+    pub timed_thumbnails: u8,
+    pub non_diegetic: u8,
+    pub captions: u8,
+    pub descriptions: u8,
+    pub metadata: u8,
+    pub dependent: u8,
+    pub still_image: u8,
+    pub multilayer: u8,
+}
+
+/// Side data for this stream, primarily used for DV information
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(untagged)]
+pub enum SideData {
+    Dovi(RawDoviConfig),
+    Unknown(serde_json::Value),
+}
+
+/// DV configuration for this VideoTrack
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RawDoviConfig {
+    #[serde(rename = "side_data_type", deserialize_with = "de_expect_dovi")]
+    pub(crate) _tag: (),
+    pub dv_profile: u8,
+    pub dv_level: u8,
+    pub rpu_present_flag: u8,
+    pub el_present_flag: u8,
+    pub bl_present_flag: u8,
+    pub dv_bl_signal_compatibility_id: u8,
+}
+
+fn de_expect_dovi<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    let s = String::deserialize(d)?;
+    if s == "DOVI configuration record" {
+        Ok(())
+    } else {
+        Err(serde::de::Error::custom("not dovi"))
+    }
+}
+
+/// Typed stream element
+#[derive(Debug, Clone)]
+pub enum Track {
+    Video(VideoTrack),
+    Audio(AudioTrack),
+    Subtitle(SubtitleTrack),
+    Attachment(AttachmentTrack),
+    Other { index: u32, codec_type: String }, // catch-all: unrecognized AND unnormalizable
+}
+
+/// Shared fields between different track types
+#[derive(Debug, Clone)]
+pub struct TrackCommon {
+    pub index: u32,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub default: bool,
+    pub forced: bool,
+    pub duration_secs: Option<f64>,
+    pub bit_rate: Option<u64>,
+}
+
+/// Stream element classified as a video track
+#[derive(Debug, Clone)]
+pub struct VideoTrack {
+    pub common: TrackCommon,
+    pub width: u32,
+    pub height: u32,
+    pub pix_fmt: Option<String>,
+    pub bit_depth: Option<u8>,        // from bits_per_raw_sample
+    pub frame_rate: Option<Rational>, // r_frame_rate
+    pub color: ColorInfo,
+    pub hdr: HdrFormat,
+    pub dovi: Option<DoviInfo>, // from the DOVI side data record
+    pub attached_pic: bool,     // cover art
+}
+
+/// Color information about a video track
+#[derive(Debug, Clone, Default)]
+pub struct ColorInfo {
+    pub primaries: Option<String>, // "bt2020"
+    pub transfer: Option<String>,  // "smpte2084"
+    pub matrix: Option<String>,    // color_space: "bt2020nc"
+    pub range: Option<String>,     // "tv"
+}
+
+/// HDR information of the video track
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrFormat {
+    Sdr,
+    Hdr10, // PQ transfer, no DV record
+    DolbyVision(DvProfile),
+    Hdr10Plus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DvProfile {
+    P5,
+    P7,
+    P8 { compat_id: u8 },
+    Other(u8),
+}
+
+/// DV info about this video track
+#[derive(Debug, Clone)]
+pub struct DoviInfo {
+    pub profile: u8,
+    pub level: u8,
+    pub rpu_present: bool,
+    pub el_present: bool,
+    pub bl_present: bool,
+    pub compat_id: u8,
+}
+
+/// Stream element classified as an audio track
+#[derive(Debug, Clone)]
+pub struct AudioTrack {
+    pub common: TrackCommon,
+    pub channels: Option<u32>,
+    pub channel_layout: Option<String>, // display string, e.g. "7.1"
+    pub sample_rate: Option<u32>,
+    pub profile: Option<String>, // carries "Dolby TrueHD + Dolby Atmos" etc.
+}
+
+/// Stream element classified as a subtitle track
+#[derive(Debug, Clone)]
+pub struct SubtitleTrack {
+    pub common: TrackCommon,
+    pub kind: SubtitleKind,
+    pub hearing_impaired: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleKind {
+    Text,
+    Bitmap,
+    Unknown,
+}
+
+/// Stream element classified as an attachment track
+#[derive(Debug, Clone)]
+pub struct AttachmentTrack {
+    pub index: u32,
+    pub filename: Option<String>, // tags.filename
+    pub mimetype: Option<String>, // tags.mimetype
+}
+
+/// For fields that can be string or num, depending on ffprobe cadence
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum MaybeStringly {
+    Bool(bool),
+    Num(serde_json::Number),
+    Str(String),
+}
+
+fn de_from_str<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let v: Option<MaybeStringly> = Option::deserialize(d)?;
+    let s = match v {
+        None => return Ok(None),
+        Some(MaybeStringly::Bool(b)) => b.to_string(),
+        Some(MaybeStringly::Num(n)) => n.to_string(),
+        Some(MaybeStringly::Str(s)) => s,
+    };
+
+    match s.as_str() {
+        "N/A" | "" => Ok(None),
+        v => v.parse().map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
+/// Mainly for framerate, eg. "24000/1001"
+#[derive(Debug, Clone, Copy)]
+pub struct Rational {
+    pub num: i64,
+    pub den: i64,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid rational `{input}`")]
+pub struct ParseRationalError {
+    input: String,
+    #[source]
+    source: std::num::ParseIntError,
+}
+
+impl std::str::FromStr for Rational {
+    type Err = ParseRationalError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (n, d) = s.split_once('/').unwrap_or((s, "1"));
+        let mk = |source| ParseRationalError {
+            input: s.to_owned(),
+            source,
+        };
+
+        Ok(Self {
+            num: n.parse().map_err(mk)?,
+            den: d.parse().map_err(mk)?,
+        })
+    }
+}
+
+/// Duration in seconds parsed from Matroska statistics-tag timestamps
+/// like "02:29:31.463000000" (HH:MM:SS.nnnnnnnnn).
+#[derive(Debug, Clone, Copy)]
+pub struct TagDuration(pub f64);
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid duration timestamp `{0}`")]
+pub struct ParseTagDurationError(String);
+
+impl std::str::FromStr for TagDuration {
+    type Err = ParseTagDurationError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let err = || ParseTagDurationError(s.to_owned());
+        let mut parts = s.splitn(3, ':');
+        let (h, m, sec) = (
+            parts.next().ok_or_else(err)?,
+            parts.next().ok_or_else(err)?,
+            parts.next().ok_or_else(err)?,
+        );
+
+        let h: f64 = h.parse().map_err(|_| err())?;
+        let m: f64 = m.parse().map_err(|_| err())?;
+        let sec: f64 = sec.parse().map_err(|_| err())?;
+
+        Ok(TagDuration(h * 3600.0 + m * 60.0 + sec))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rational_parses() {
+        let cases: &[(&str, Option<(i64, i64)>)] = &[
+            ("24000/1001", Some((24000, 1001))),
+            ("1/1000", Some((1, 1000))),
+            ("0/0", Some((0, 0))), // deliberately allowed; filtered at use sites
+            ("24", Some((24, 1))),
+            ("-1/2", Some((-1, 2))),
+            ("", None),
+            ("abc", None),
+            ("1/", None),
+            ("/2", None),
+            ("1/2/3", None),
+            ("1.5/2", None),
+            (" 1/2", None),
+        ];
+
+        for (input, expected) in cases {
+            let got = input.parse::<Rational>().ok().map(|r| (r.num, r.den));
+            assert_eq!(got, *expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn tag_duration_parses() {
+        let cases: &[(&str, Option<f64>)] = &[
+            (
+                "02:29:31.463000000",
+                Some(2.0 * 3600.0 + 29.0 * 60.0 + 31.463),
+            ),
+            ("00:00:00.000000000", Some(0.0)),
+            ("00:00:05", Some(5.0)),
+            ("01:00:00.5", Some(3600.5)),
+            ("100:00:00.000000000", Some(360_000.0)),
+            ("", None),
+            ("5.0", None),
+            ("00:05", None),
+            ("aa:bb:cc", None),
+            ("00:00:00.00.00", None),
+        ];
+
+        for (input, expected) in cases {
+            let got = input.parse::<TagDuration>().ok().map(|d| d.0);
+            match (got, expected) {
+                (Some(g), Some(e)) => {
+                    assert!((g - e).abs() < 1e-6, "input: {input:?}, got {g}, want {e}")
+                }
+                (g, e) => assert_eq!(g.is_some(), e.is_some(), "input: {input:?}, got {g:?}"),
+            }
+        }
+    }
+}
