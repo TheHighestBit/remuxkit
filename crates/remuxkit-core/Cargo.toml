@@ -1,0 +1,9 @@
+[package]
+name = "remuxkit-core"
+version = "0.0.0"
+edition = "2024"
+readme = "README.md"
+description = "The engine behind remuxkit"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
