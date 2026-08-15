@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use clap::Parser;
 use remuxkit_core::probe::{
-    self, DvProfile, HdrFormat, Rational, SubtitleKind, Track, TrackCommon,
+    self, DvProfile, HdrFormat, MediaInfo, Rational, SubtitleKind, Track, TrackCommon,
 };
 
 #[derive(Parser)]
@@ -23,34 +24,65 @@ enum Cli {
 async fn main() -> anyhow::Result<()> {
     match Cli::parse() {
         Cli::Probe { path, ffprobe } => {
-            let tracks = probe::probe_with(&ffprobe, &path).await?;
-            print!("{}", render_tracks(&tracks));
+            let info = probe::probe_with(&ffprobe, &path)
+                .await
+                .with_context(|| format!("failed to probe {}", path.display()))?;
+            print!("{}", render(&info));
         }
     }
 
     Ok(())
 }
 
-fn render_tracks(tracks: &[Track]) -> String {
-    if tracks.is_empty() {
-        return "no streams found\n".to_owned();
-    }
-
+fn render(info: &MediaInfo) -> String {
     let mut out = String::new();
-    let duration = tracks
-        .iter()
-        .filter_map(|t| t.common().and_then(|c| c.duration_secs))
-        .reduce(f64::max);
-    if let Some(d) = duration {
-        out.push_str(&format!("Duration  {}\n\n", format_duration(d)));
+    let c = &info.container;
+
+    if let Some(f) = &c.format {
+        out.push_str(&header_line("Container", f));
     }
 
-    for t in tracks {
+    if let Some(t) = &c.title {
+        out.push_str(&header_line("Title", &format!("{t:?}")));
+    }
+
+    let duration = c.duration_secs.or_else(|| {
+        info.tracks
+            .iter()
+            .filter_map(|t| t.common().and_then(|c| c.duration_secs))
+            .reduce(f64::max)
+    });
+    if let Some(d) = duration {
+        out.push_str(&header_line("Duration", &format_duration(d)));
+    }
+
+    if let Some(s) = c.size_bytes {
+        let mut value = format_size(s);
+        if let Some(b) = c.bit_rate {
+            value.push_str(&format!(" ({} overall)", format_bitrate(b)));
+        }
+        out.push_str(&header_line("Size", &value));
+    }
+
+    if !out.is_empty() {
+        out.push('\n');
+    }
+
+    if info.tracks.is_empty() {
+        out.push_str("no streams found\n");
+        return out;
+    }
+
+    for t in &info.tracks {
         out.push_str(&render_track(t));
         out.push('\n');
     }
 
     out
+}
+
+fn header_line(label: &str, value: &str) -> String {
+    format!("{label:<9}  {value}\n")
 }
 
 fn render_track(track: &Track) -> String {
@@ -74,6 +106,19 @@ fn render_track(track: &Track) -> String {
             }
 
             f.push(hdr_label(v.hdr));
+            if let Some(h) = v.hdr10 {
+                if let Some(cll) = h.max_cll {
+                    f.push(format!("MaxCLL {cll}"));
+                }
+
+                if let Some(fall) = h.max_fall {
+                    f.push(format!("MaxFALL {fall}"));
+                }
+
+                if let Some(peak) = h.max_luminance {
+                    f.push(format!("{peak:.0}-nit master"));
+                }
+            }
             tail(&mut f, &v.common, &[("cover", v.attached_pic)]);
         }
         Track::Audio(a) => {
@@ -190,6 +235,15 @@ fn format_duration(secs: f64) -> String {
     format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
 }
 
+fn format_size(bytes: u64) -> String {
+    let b = bytes as f64;
+    match b {
+        _ if b >= 1024f64.powi(3) => format!("{:.1} GiB", b / 1024f64.powi(3)),
+        _ if b >= 1024f64.powi(2) => format!("{:.1} MiB", b / 1024f64.powi(2)),
+        _ => format!("{:.1} KiB", b / 1024.0),
+    }
+}
+
 fn format_bitrate(bps: u64) -> String {
     if bps >= 1_000_000 {
         format!("{:.1} Mb/s", bps as f64 / 1e6)
@@ -201,7 +255,9 @@ fn format_bitrate(bps: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remuxkit_core::probe::{AudioTrack, ColorInfo, SubtitleTrack, VideoTrack};
+    use remuxkit_core::probe::{
+        AudioTrack, ColorInfo, ContainerInfo, Hdr10Info, SubtitleTrack, VideoTrack,
+    };
 
     fn common(index: u32, codec: &str) -> TrackCommon {
         TrackCommon {
@@ -227,13 +283,19 @@ mod tests {
             frame_rate: Some("24000/1001".parse().unwrap()),
             color: ColorInfo::default(),
             hdr: HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }),
+            hdr10: Some(Hdr10Info {
+                max_cll: Some(1114),
+                max_fall: Some(109),
+                min_luminance: Some(0.005),
+                max_luminance: Some(4000.0),
+            }),
             dovi: None,
             attached_pic: false,
         });
 
         assert_eq!(
             render_track(&t),
-            "#0  video       hevc  3840x2160  23.976 fps  10-bit  yuv420p10le  Dolby Vision P8.1 (HDR10 compatible)  eng  [default]"
+            "#0  video       hevc  3840x2160  23.976 fps  10-bit  yuv420p10le  Dolby Vision P8.1 (HDR10 compatible)  MaxCLL 1114  MaxFALL 109  4000-nit master  eng  [default]"
         );
     }
 
@@ -256,21 +318,55 @@ mod tests {
         );
     }
 
-    #[test]
-    fn renders_duration_header() {
-        let mut c = common(0, "ac3");
-        c.duration_secs = Some(11371.463);
-        let t = Track::Audio(AudioTrack {
+    fn audio(c: TrackCommon) -> Track {
+        Track::Audio(AudioTrack {
             common: c,
             channels: None,
             channel_layout: None,
             sample_rate: None,
             profile: None,
-        });
+        })
+    }
 
-        let out = render_tracks(&[t]);
+    #[test]
+    fn renders_container_header() {
+        let info = MediaInfo {
+            container: ContainerInfo {
+                format: Some("matroska,webm".to_owned()),
+                duration_secs: Some(11315.584),
+                size_bytes: Some(34_215_479_539),
+                bit_rate: Some(24_189_987),
+                title: Some("The Green Mile (1999)".to_owned()),
+            },
+            tracks: vec![audio(common(0, "ac3"))],
+        };
+
+        let out = render(&info);
         assert!(
-            out.starts_with("Duration  3:09:31\n\n#0  audio"),
+            out.starts_with(concat!(
+                "Container  matroska,webm\n",
+                "Title      \"The Green Mile (1999)\"\n",
+                "Duration   3:08:36\n",
+                "Size       31.9 GiB (24.2 Mb/s overall)\n",
+                "\n",
+                "#0  audio",
+            )),
+            "got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn duration_falls_back_to_track_max() {
+        let mut c = common(0, "ac3");
+        c.duration_secs = Some(11371.463);
+        let info = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(c)],
+        };
+
+        let out = render(&info);
+        assert!(
+            out.starts_with("Duration   3:09:31\n\n#0  audio"),
             "got: {out:?}"
         );
     }

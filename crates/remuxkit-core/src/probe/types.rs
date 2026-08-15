@@ -101,11 +101,13 @@ pub struct Disposition {
     pub multilayer: u8,
 }
 
-/// Side data for this stream, primarily used for DV information
+/// Side data for this stream, primarily used for DV and HDR10 information
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(untagged)]
 pub enum SideData {
     Dovi(RawDoviConfig),
+    MasteringDisplay(RawMasteringDisplay),
+    ContentLight(RawContentLight),
     Unknown(serde_json::Value),
 }
 
@@ -122,13 +124,98 @@ pub struct RawDoviConfig {
     pub dv_bl_signal_compatibility_id: u8,
 }
 
-fn de_expect_dovi<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+/// Mastering display color volume (SMPTE 2086) side data record
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMasteringDisplay {
+    #[serde(rename = "side_data_type", deserialize_with = "de_expect_mastering")]
+    pub(crate) _tag: (),
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub red_x: Option<Rational>, // "11408507/16777216"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub red_y: Option<Rational>,
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub green_x: Option<Rational>,
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub green_y: Option<Rational>,
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub blue_x: Option<Rational>,
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub blue_y: Option<Rational>,
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub white_point_x: Option<Rational>,
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub white_point_y: Option<Rational>,
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub min_luminance: Option<Rational>, // "5368709/1073741824" (nits)
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub max_luminance: Option<Rational>, // "4000/1" (nits)
+}
+
+/// Content light level (CTA-861.3) side data record
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawContentLight {
+    #[serde(rename = "side_data_type", deserialize_with = "de_expect_content_light")]
+    pub(crate) _tag: (),
+    pub max_content: Option<u32>, // 1114 (MaxCLL, nits)
+    pub max_average: Option<u32>, // 109 (MaxFALL, nits)
+}
+
+fn expect_tag<'de, D: serde::Deserializer<'de>>(d: D, want: &str) -> Result<(), D::Error> {
     let s = String::deserialize(d)?;
-    if s == "DOVI configuration record" {
+    if s == want {
         Ok(())
     } else {
-        Err(serde::de::Error::custom("not dovi"))
+        Err(serde::de::Error::custom(format!("expected `{want}`")))
     }
+}
+
+fn de_expect_dovi<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    expect_tag(d, "DOVI configuration record")
+}
+
+fn de_expect_mastering<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    expect_tag(d, "Mastering display metadata")
+}
+
+fn de_expect_content_light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    expect_tag(d, "Content light level metadata")
+}
+
+/// Represents the format element from the ffprobe output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawFormat {
+    pub format_name: Option<String>,      // "matroska,webm"
+    pub format_long_name: Option<String>, // "Matroska / WebM"
+    pub nb_streams: Option<u32>,          // 24
+
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub start_time: Option<f64>, // "0.000000"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub duration: Option<f64>, // "11315.584000"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub size: Option<u64>, // "34215479539"
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub bit_rate: Option<u64>, // "24189987"
+
+    #[serde(default)]
+    pub tags: std::collections::HashMap<String, String>, // {"title": "The Green Mile (1999)", "encoder": ...}
+}
+
+/// Everything probed from one media file
+#[derive(Debug, Clone)]
+pub struct MediaInfo {
+    pub container: ContainerInfo,
+    pub tracks: Vec<Track>,
+}
+
+/// Typed container-level info
+#[derive(Debug, Clone, Default)]
+pub struct ContainerInfo {
+    pub format: Option<String>, // demuxer family as ffprobe names it, e.g. "matroska,webm"
+    pub duration_secs: Option<f64>,
+    pub size_bytes: Option<u64>,
+    pub bit_rate: Option<u64>,
+    pub title: Option<String>, // tags.title
 }
 
 /// Typed stream element
@@ -177,7 +264,8 @@ pub struct VideoTrack {
     pub frame_rate: Option<Rational>, // r_frame_rate
     pub color: ColorInfo,
     pub hdr: HdrFormat,
-    pub dovi: Option<DoviInfo>, // from the DOVI side data record
+    pub hdr10: Option<Hdr10Info>, // static HDR10 metadata, from side data records
+    pub dovi: Option<DoviInfo>,   // from the DOVI side data record
     pub attached_pic: bool,     // cover art
 }
 
@@ -197,6 +285,16 @@ pub enum HdrFormat {
     Hdr10, // PQ transfer, no DV record
     DolbyVision(DvProfile),
     Hdr10Plus,
+}
+
+/// Static HDR10 metadata (SMPTE 2086 mastering display + CTA-861.3 content
+/// light level) for this video track
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Hdr10Info {
+    pub max_cll: Option<u32>,       // brightest pixel of the stream, nits
+    pub max_fall: Option<u32>,      // brightest frame average, nits
+    pub min_luminance: Option<f64>, // mastering display floor, nits
+    pub max_luminance: Option<f64>, // mastering display peak, nits
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +391,13 @@ pub struct ParseRationalError {
     input: String,
     #[source]
     source: std::num::ParseIntError,
+}
+
+impl Rational {
+    /// `None` when the denominator is zero
+    pub fn to_f64(self) -> Option<f64> {
+        (self.den != 0).then(|| self.num as f64 / self.den as f64)
+    }
 }
 
 impl std::str::FromStr for Rational {

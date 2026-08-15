@@ -4,10 +4,14 @@ pub enum Error {
     #[error("Failed to execute ffprobe")]
     ProbeSpawn(#[source] std::io::Error),
 
-    #[error("ffprobe exited with {status}: {stderr}")]
+    #[error("ffprobe exited with {status}: {message}")]
     ProbeExit {
         status: std::process::ExitStatus,
-        stderr: String,
+        /// `error.string` from ffprobe's `-show_error` section, falling back
+        /// to raw stderr when no structured error was produced
+        message: String,
+        /// AVERROR code from `-show_error`, when ffprobe reported one
+        code: Option<i32>,
     },
 
     #[error("Failed to parse raw JSON output from ffprobe")]

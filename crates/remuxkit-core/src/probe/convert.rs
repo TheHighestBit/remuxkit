@@ -1,5 +1,17 @@
 use super::types::*;
 
+impl From<RawFormat> for ContainerInfo {
+    fn from(raw: RawFormat) -> Self {
+        ContainerInfo {
+            format: raw.format_name,
+            duration_secs: raw.duration,
+            size_bytes: raw.size,
+            bit_rate: raw.bit_rate,
+            title: raw.tags.get("title").cloned(),
+        }
+    }
+}
+
 impl From<RawStream> for Track {
     fn from(raw: RawStream) -> Self {
         match raw.codec_type.as_str() {
@@ -21,6 +33,7 @@ impl From<RawStream> for Track {
                     },
                     dovi: dovi_info(&raw),
                     hdr: hdr_format(&raw),
+                    hdr10: hdr10_info(&raw),
                     attached_pic: raw.disposition.attached_pic != 0,
                     common: common(&raw),
                 }),
@@ -94,8 +107,31 @@ fn dovi_info(raw: &RawStream) -> Option<DoviInfo> {
             bl_present: c.bl_present_flag != 0,
             compat_id: c.dv_bl_signal_compatibility_id,
         }),
-        SideData::Unknown(_) => None,
+        _ => None,
     })
+}
+
+fn hdr10_info(raw: &RawStream) -> Option<Hdr10Info> {
+    let mut info = Hdr10Info::default();
+    let mut present = false;
+
+    for sd in &raw.side_data_list {
+        match sd {
+            SideData::ContentLight(c) => {
+                present = true;
+                info.max_cll = c.max_content;
+                info.max_fall = c.max_average;
+            }
+            SideData::MasteringDisplay(m) => {
+                present = true;
+                info.min_luminance = m.min_luminance.and_then(Rational::to_f64);
+                info.max_luminance = m.max_luminance.and_then(Rational::to_f64);
+            }
+            _ => {}
+        }
+    }
+
+    present.then_some(info)
 }
 
 fn hdr_format(raw: &RawStream) -> HdrFormat {
@@ -230,6 +266,37 @@ mod tests {
         let mut r2 = raw("video");
         r2.tags.insert("DURATIONX".into(), "junk".into());
         assert_eq!(tag(&r2, "DURATION"), None);
+    }
+
+    #[test]
+    fn hdr10_static_metadata() {
+        let mut r = raw("video");
+        r.width = Some(3840);
+        r.height = Some(2160);
+        r.side_data_list = vec![
+            SideData::ContentLight(RawContentLight {
+                max_content: Some(1114),
+                max_average: Some(109),
+                ..Default::default()
+            }),
+            SideData::MasteringDisplay(RawMasteringDisplay {
+                min_luminance: Some("5368709/1073741824".parse().unwrap()),
+                max_luminance: Some("4000/1".parse().unwrap()),
+                ..Default::default()
+            }),
+        ];
+
+        let Track::Video(v) = Track::from(r) else {
+            panic!("expected video track")
+        };
+        let h = v.hdr10.expect("hdr10 info present");
+        assert_eq!(h.max_cll, Some(1114));
+        assert_eq!(h.max_fall, Some(109));
+        assert_eq!(h.max_luminance, Some(4000.0));
+        assert!((h.min_luminance.unwrap() - 0.005).abs() < 1e-6);
+
+        let plain = raw("audio");
+        assert!(hdr10_info(&plain).is_none(), "no side data, no info");
     }
 
     #[test]
