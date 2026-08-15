@@ -8,7 +8,10 @@ impl From<RawStream> for Track {
                     width: w,
                     height: h,
                     pix_fmt: raw.pix_fmt.clone(),
-                    bit_depth: raw.bits_per_raw_sample.map(|b| b as u8),
+                    bit_depth: raw
+                        .bits_per_raw_sample
+                        .map(|b| b as u8)
+                        .or_else(|| raw.pix_fmt.as_deref().map(pix_fmt_bit_depth)),
                     frame_rate: raw.r_frame_rate.filter(|r| r.den != 0 && r.num != 0),
                     color: ColorInfo {
                         primaries: raw.color_primaries.clone(),
@@ -113,6 +116,22 @@ fn hdr_format(raw: &RawStream) -> HdrFormat {
     }
 }
 
+/// Per-component bit depth derived from the pixel format name, for when
+/// ffprobe omits `bits_per_raw_sample` (common for HEVC). Trailing digits
+/// after a planar `p` marker are the depth ("yuv420p10le" -> 10)
+fn pix_fmt_bit_depth(pix_fmt: &str) -> u8 {
+    let s = pix_fmt
+        .strip_suffix("le")
+        .or_else(|| pix_fmt.strip_suffix("be"))
+        .unwrap_or(pix_fmt);
+    let run = s.len() - s.bytes().rev().take_while(u8::is_ascii_digit).count();
+
+    match (s[..run].ends_with('p'), s[run..].parse()) {
+        (true, Ok(depth)) => depth,
+        _ => 8,
+    }
+}
+
 fn subtitle_kind(codec: Option<&str>) -> SubtitleKind {
     match codec {
         Some("subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text") => SubtitleKind::Text,
@@ -211,6 +230,44 @@ mod tests {
         let mut r2 = raw("video");
         r2.tags.insert("DURATIONX".into(), "junk".into());
         assert_eq!(tag(&r2, "DURATION"), None);
+    }
+
+    #[test]
+    fn pix_fmt_bit_depths() {
+        let cases: &[(&str, u8)] = &[
+            ("yuv420p", 8),
+            ("yuvj420p", 8),
+            ("yuv420p10le", 10),
+            ("yuv444p12be", 12),
+            ("yuv420p16le", 16),
+            ("p010le", 10),
+            ("nv12", 8),
+            ("rgb24", 8),
+            ("gray", 8),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(pix_fmt_bit_depth(input), *expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn bit_depth_prefers_bits_per_raw_sample() {
+        let mut r = raw("video");
+        r.width = Some(3840);
+        r.height = Some(2160);
+        r.pix_fmt = Some("yuv420p10le".into());
+
+        let Track::Video(v) = Track::from(r.clone()) else {
+            panic!("expected video track")
+        };
+        assert_eq!(v.bit_depth, Some(10), "derived from pix_fmt");
+
+        r.bits_per_raw_sample = Some(12);
+        let Track::Video(v) = Track::from(r) else {
+            panic!("expected video track")
+        };
+        assert_eq!(v.bit_depth, Some(12), "explicit field wins");
     }
 
     #[test]

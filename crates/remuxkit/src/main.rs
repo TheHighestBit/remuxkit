@@ -1,3 +1,301 @@
-fn main() {
-    println!("Hello, world!");
+use std::path::PathBuf;
+
+use clap::Parser;
+use remuxkit_core::probe::{
+    self, DvProfile, HdrFormat, Rational, SubtitleKind, Track, TrackCommon,
+};
+
+#[derive(Parser)]
+#[command(version, about = "A toolkit for working with video files")]
+enum Cli {
+    /// Inspect a media file and print its tracks
+    Probe {
+        /// The media file to inspect
+        path: PathBuf,
+
+        /// The ffprobe executable to use
+        #[arg(long, default_value = "ffprobe")]
+        ffprobe: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    match Cli::parse() {
+        Cli::Probe { path, ffprobe } => {
+            let tracks = probe::probe_with(&ffprobe, &path).await?;
+            print!("{}", render_tracks(&tracks));
+        }
+    }
+
+    Ok(())
+}
+
+fn render_tracks(tracks: &[Track]) -> String {
+    if tracks.is_empty() {
+        return "no streams found\n".to_owned();
+    }
+
+    let mut out = String::new();
+    let duration = tracks
+        .iter()
+        .filter_map(|t| t.common().and_then(|c| c.duration_secs))
+        .reduce(f64::max);
+    if let Some(d) = duration {
+        out.push_str(&format!("Duration  {}\n\n", format_duration(d)));
+    }
+
+    for t in tracks {
+        out.push_str(&render_track(t));
+        out.push('\n');
+    }
+
+    out
+}
+
+fn render_track(track: &Track) -> String {
+    let mut f: Vec<String> = Vec::new();
+    match track {
+        Track::Video(v) => {
+            head(&mut f, v.common.index, "video");
+            f.push(v.common.codec.clone());
+            f.push(format!("{}x{}", v.width, v.height));
+
+            if let Some(r) = v.frame_rate {
+                f.push(format!("{} fps", format_fps(r)));
+            }
+
+            if let Some(d) = v.bit_depth {
+                f.push(format!("{d}-bit"));
+            }
+
+            if let Some(p) = &v.pix_fmt {
+                f.push(p.clone());
+            }
+
+            f.push(hdr_label(v.hdr));
+            tail(&mut f, &v.common, &[("cover", v.attached_pic)]);
+        }
+        Track::Audio(a) => {
+            head(&mut f, a.common.index, "audio");
+            f.push(match &a.profile {
+                Some(p) => format!("{} ({p})", a.common.codec),
+                None => a.common.codec.clone(),
+            });
+
+            match (&a.channel_layout, a.channels) {
+                (Some(l), _) => f.push(l.clone()),
+                (None, Some(n)) => f.push(format!("{n}ch")),
+                (None, None) => {}
+            }
+
+            if let Some(hz) = a.sample_rate {
+                f.push(format_khz(hz));
+            }
+            tail(&mut f, &a.common, &[]);
+        }
+        Track::Subtitle(s) => {
+            head(&mut f, s.common.index, "subtitle");
+            f.push(s.common.codec.clone());
+
+            match s.kind {
+                SubtitleKind::Text => f.push("text".to_owned()),
+                SubtitleKind::Bitmap => f.push("bitmap".to_owned()),
+                SubtitleKind::Unknown => {}
+            }
+            tail(&mut f, &s.common, &[("sdh", s.hearing_impaired)]);
+        }
+        Track::Attachment(a) => {
+            head(&mut f, a.index, "attachment");
+            f.push(a.filename.clone().unwrap_or_else(|| "<unnamed>".to_owned()));
+
+            if let Some(m) = &a.mimetype {
+                f.push(format!("({m})"));
+            }
+        }
+        Track::Other { index, codec_type } => {
+            head(&mut f, *index, codec_type);
+            f.push("(unsupported)".to_owned());
+        }
+    }
+
+    f.join("  ")
+}
+
+fn head(f: &mut Vec<String>, index: u32, kind: &str) {
+    f.push(format!("{:<4}{kind:<10}", format!("#{index}")));
+}
+
+fn tail(f: &mut Vec<String>, c: &TrackCommon, extra_flags: &[(&str, bool)]) {
+    if let Some(b) = c.bit_rate {
+        f.push(format_bitrate(b));
+    }
+
+    if let Some(l) = &c.language {
+        f.push(l.clone());
+    }
+
+    if let Some(t) = &c.title {
+        f.push(format!("{t:?}"));
+    }
+
+    let flags: Vec<&str> = [("default", c.default), ("forced", c.forced)]
+        .iter()
+        .chain(extra_flags)
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| *name)
+        .collect();
+    if !flags.is_empty() {
+        f.push(format!("[{}]", flags.join(", ")));
+    }
+}
+
+fn hdr_label(hdr: HdrFormat) -> String {
+    match hdr {
+        HdrFormat::Sdr => "SDR".to_owned(),
+        HdrFormat::Hdr10 => "HDR10".to_owned(),
+        HdrFormat::Hdr10Plus => "HDR10+".to_owned(),
+        HdrFormat::DolbyVision(p) => match p {
+            DvProfile::P5 => "Dolby Vision P5".to_owned(),
+            DvProfile::P7 => "Dolby Vision P7".to_owned(),
+            DvProfile::P8 { compat_id } => {
+                let compat = match compat_id {
+                    1 | 6 => " (HDR10 compatible)",
+                    2 => " (SDR compatible)",
+                    4 => " (HLG compatible)",
+                    _ => "",
+                };
+                format!("Dolby Vision P8.{compat_id}{compat}")
+            }
+            DvProfile::Other(p) => format!("Dolby Vision P{p}"),
+        },
+    }
+}
+
+fn format_fps(r: Rational) -> String {
+    let fps = format!("{:.3}", r.num as f64 / r.den as f64);
+    fps.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn format_khz(hz: u32) -> String {
+    if hz % 1000 == 0 {
+        format!("{} kHz", hz / 1000)
+    } else {
+        format!("{:.1} kHz", hz as f64 / 1000.0)
+    }
+}
+
+fn format_duration(secs: f64) -> String {
+    let total = secs.round() as u64;
+    format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
+}
+
+fn format_bitrate(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        format!("{:.1} Mb/s", bps as f64 / 1e6)
+    } else {
+        format!("{} kb/s", bps / 1000)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remuxkit_core::probe::{AudioTrack, ColorInfo, SubtitleTrack, VideoTrack};
+
+    fn common(index: u32, codec: &str) -> TrackCommon {
+        TrackCommon {
+            index,
+            codec: codec.to_owned(),
+            language: Some("eng".to_owned()),
+            title: None,
+            default: true,
+            forced: false,
+            duration_secs: None,
+            bit_rate: None,
+        }
+    }
+
+    #[test]
+    fn renders_video_line() {
+        let t = Track::Video(VideoTrack {
+            common: common(0, "hevc"),
+            width: 3840,
+            height: 2160,
+            pix_fmt: Some("yuv420p10le".to_owned()),
+            bit_depth: Some(10),
+            frame_rate: Some("24000/1001".parse().unwrap()),
+            color: ColorInfo::default(),
+            hdr: HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }),
+            dovi: None,
+            attached_pic: false,
+        });
+
+        assert_eq!(
+            render_track(&t),
+            "#0  video       hevc  3840x2160  23.976 fps  10-bit  yuv420p10le  Dolby Vision P8.1 (HDR10 compatible)  eng  [default]"
+        );
+    }
+
+    #[test]
+    fn renders_audio_line() {
+        let mut c = common(1, "truehd");
+        c.bit_rate = Some(3_200_000);
+        c.title = Some("TrueHD Atmos 7.1".to_owned());
+        let t = Track::Audio(AudioTrack {
+            common: c,
+            channels: Some(8),
+            channel_layout: Some("7.1".to_owned()),
+            sample_rate: Some(48_000),
+            profile: Some("Dolby TrueHD + Dolby Atmos".to_owned()),
+        });
+
+        assert_eq!(
+            render_track(&t),
+            "#1  audio       truehd (Dolby TrueHD + Dolby Atmos)  7.1  48 kHz  3.2 Mb/s  eng  \"TrueHD Atmos 7.1\"  [default]"
+        );
+    }
+
+    #[test]
+    fn renders_duration_header() {
+        let mut c = common(0, "ac3");
+        c.duration_secs = Some(11371.463);
+        let t = Track::Audio(AudioTrack {
+            common: c,
+            channels: None,
+            channel_layout: None,
+            sample_rate: None,
+            profile: None,
+        });
+
+        let out = render_tracks(&[t]);
+        assert!(
+            out.starts_with("Duration  3:09:31\n\n#0  audio"),
+            "got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(11371.463), "3:09:31");
+        assert_eq!(format_duration(59.6), "0:01:00");
+        assert_eq!(format_duration(0.0), "0:00:00");
+    }
+
+    #[test]
+    fn renders_subtitle_flags() {
+        let mut c = common(3, "subrip");
+        c.default = false;
+        c.forced = true;
+        let t = Track::Subtitle(SubtitleTrack {
+            common: c,
+            kind: SubtitleKind::Text,
+            hearing_impaired: true,
+        });
+
+        assert_eq!(
+            render_track(&t),
+            "#3  subtitle    subrip  text  eng  [forced, sdh]"
+        );
+    }
 }

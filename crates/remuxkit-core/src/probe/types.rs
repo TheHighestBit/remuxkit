@@ -141,6 +141,18 @@ pub enum Track {
     Other { index: u32, codec_type: String }, // catch-all: unrecognized AND unnormalizable
 }
 
+impl Track {
+    /// Shared fields, for the track kinds that carry them
+    pub fn common(&self) -> Option<&TrackCommon> {
+        match self {
+            Track::Video(v) => Some(&v.common),
+            Track::Audio(a) => Some(&a.common),
+            Track::Subtitle(s) => Some(&s.common),
+            Track::Attachment(_) | Track::Other { .. } => None,
+        }
+    }
+}
+
 /// Shared fields between different track types
 #[derive(Debug, Clone)]
 pub struct TrackCommon {
