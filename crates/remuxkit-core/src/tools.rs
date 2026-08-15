@@ -11,6 +11,7 @@ use crate::error::Error;
 pub struct Tools {
     pub ffprobe: PathBuf,
     pub mkvmerge: PathBuf,
+    pub mediainfo: PathBuf,
 }
 
 impl Default for Tools {
@@ -19,15 +20,30 @@ impl Default for Tools {
         Tools {
             ffprobe: "ffprobe".into(),
             mkvmerge: "mkvmerge".into(),
+            mediainfo: "mediainfo".into(),
         }
     }
 }
 
 impl Tools {
+    /// Locate each tool with the standard policy: a `tools` directory next
+    /// to the running executable (the shipped layout), then a `tools`
+    /// directory under the current directory (the dev layout), then `PATH`.
+    ///
+    /// Explicit user-provided paths take precedence over all of thi
+    pub fn discover() -> Tools {
+        Tools {
+            ffprobe: locate("ffprobe"),
+            mkvmerge: locate("mkvmerge"),
+            mediainfo: locate("mediainfo"),
+        }
+    }
+
     /// Check that every tool can actually be launched
     pub async fn verify(&self) -> Result<(), Error> {
         check(&self.ffprobe, "ffprobe", &["-version"]).await?;
         check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
+        check(&self.mediainfo, "mediainfo", &["--Version"]).await?;
         Ok(())
     }
 
@@ -68,6 +84,44 @@ impl Tools {
         // 0 = clean, 1 = identified with warnings
         matches!(output.status.code(), Some(0 | 1)).then_some(output.stdout)
     }
+
+    /// `mediainfo --Output=JSON`, best-effort per file: `None` when
+    /// MediaInfo cannot read this particular input
+    pub(crate) async fn mediainfo_json(&self, input: &Path) -> Option<Vec<u8>> {
+        let output = command(&self.mediainfo)
+            .arg("--Output=JSON")
+            .arg(input)
+            .output()
+            .await
+            .ok()?;
+
+        output.status.success().then_some(output.stdout)
+    }
+}
+
+fn locate(name: &str) -> PathBuf {
+    let dirs = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("tools")))
+        .into_iter()
+        .chain(std::iter::once(PathBuf::from("tools")));
+
+    locate_in(dirs, name)
+}
+
+/// First `dirs` entry containing the tool wins; bare name (resolved via
+/// `PATH` at spawn time) otherwise
+fn locate_in(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> PathBuf {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+
+    for dir in dirs {
+        let path = dir.join(&file);
+        if path.is_file() {
+            return std::path::absolute(&path).unwrap_or(path);
+        }
+    }
+
+    name.into()
 }
 
 fn command(program: &Path) -> tokio::process::Command {
@@ -130,13 +184,31 @@ mod tests {
     async fn verify_fails_for_missing_tool() {
         let tools = Tools {
             ffprobe: "definitely-not-a-real-ffprobe".into(),
-            mkvmerge: "mkvmerge".into(),
+            ..Default::default()
         };
 
         match tools.verify().await {
             Err(Error::ToolUnavailable { tool, .. }) => assert_eq!(tool, "ffprobe"),
             other => panic!("expected ToolUnavailable, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn locate_prefers_tools_dir() {
+        let dir = std::env::temp_dir().join("remuxkit-locate-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format!("fakeprobe{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(dir.join(&file), b"").unwrap();
+
+        let found = locate_in([dir.clone()], "fakeprobe");
+        assert_eq!(found, dir.join(&file));
+        assert!(found.is_absolute());
+
+        assert_eq!(
+            locate_in([dir], "missing-tool"),
+            PathBuf::from("missing-tool"),
+            "falls back to PATH resolution"
+        );
     }
 
     #[test]

@@ -91,6 +91,41 @@ pub(crate) fn attach_mkv_ident(tracks: &mut [Track], ident: RawMkvIdent) {
     }
 }
 
+/// Merges audio format intelligence from MediaInfo into the tracks
+pub(crate) fn attach_mediainfo(tracks: &mut [Track], mi: RawMediaInfo) {
+    for mt in mi.media.tracks {
+        if mt.track_type.as_deref() != Some("Audio") {
+            continue;
+        }
+        let Some(order) = mt.stream_order else {
+            continue;
+        };
+        let Some(Track::Audio(a)) = tracks.get_mut(order as usize) else {
+            continue;
+        };
+
+        a.spatial = spatial_audio(&mt);
+        a.commercial = mt.format_commercial;
+    }
+}
+
+/// DTS:X is signalled by the "X" extension token in the additional
+/// features ("XLL X"); Atmos by the commercial format name
+fn spatial_audio(mt: &RawMediaInfoTrack) -> SpatialAudio {
+    let commercial = mt.format_commercial.as_deref().unwrap_or("");
+    let features = mt.format_additional_features.as_deref().unwrap_or("");
+
+    if commercial.contains("DTS:X") || features.split_whitespace().any(|f| f == "X") {
+        SpatialAudio::DtsX
+    } else if commercial.contains("Atmos") {
+        SpatialAudio::Atmos {
+            objects: mt.extra.dynamic_objects,
+        }
+    } else {
+        SpatialAudio::None
+    }
+}
+
 /// Adds first-frame analysis data to the video track
 pub(crate) fn attach_bitstream(tracks: &mut [Track], frame: RawFrame) {
     let Some(v) = tracks.iter_mut().find_map(|t| match t {
@@ -183,6 +218,8 @@ impl From<RawStream> for Track {
                 channel_layout: raw.channel_layout.clone(),
                 sample_rate: raw.sample_rate.map(|r| r as u32),
                 profile: raw.profile.clone(),
+                commercial: None, // from MediaInfo, attached later
+                spatial: SpatialAudio::default(),
                 common: common(&raw),
             }),
             "subtitle" => Track::Subtitle(SubtitleTrack {
@@ -480,6 +517,85 @@ mod tests {
 
         let c = tracks[1].common().unwrap();
         assert_eq!(c.language_ietf, None, "type mismatch must not merge");
+    }
+
+    #[test]
+    fn mediainfo_enriches_audio() {
+        let mut tracks = vec![Track::from(raw_video()), Track::from(raw("audio"))];
+
+        let mi = RawMediaInfo {
+            media: RawMediaInfoMedia {
+                tracks: vec![
+                    RawMediaInfoTrack {
+                        track_type: Some("General".into()),
+                        ..Default::default()
+                    },
+                    RawMediaInfoTrack {
+                        track_type: Some("Audio".into()),
+                        stream_order: Some(1),
+                        format_commercial: Some("Dolby TrueHD with Dolby Atmos".into()),
+                        format_additional_features: Some("16-ch".into()),
+                        extra: RawMediaInfoExtra {
+                            dynamic_objects: Some(11),
+                        },
+                        ..Default::default()
+                    },
+                    RawMediaInfoTrack {
+                        track_type: Some("Audio".into()),
+                        stream_order: Some(0), // points at a video track: skipped
+                        format_commercial: Some("bogus".into()),
+                        ..Default::default()
+                    },
+                ],
+            },
+        };
+
+        attach_mediainfo(&mut tracks, mi);
+
+        let Track::Audio(a) = &tracks[1] else {
+            panic!("expected audio track")
+        };
+        assert_eq!(a.spatial, SpatialAudio::Atmos { objects: Some(11) });
+        assert_eq!(a.commercial.as_deref(), Some("Dolby TrueHD with Dolby Atmos"));
+
+        let Track::Video(v) = &tracks[0] else {
+            panic!("expected video track")
+        };
+        assert!(v.common.title.is_none(), "video untouched");
+    }
+
+    #[test]
+    fn spatial_audio_classification() {
+        let track = |commercial: Option<&str>, features: Option<&str>| RawMediaInfoTrack {
+            format_commercial: commercial.map(Into::into),
+            format_additional_features: features.map(Into::into),
+            ..Default::default()
+        };
+
+        let cases: &[(Option<&str>, Option<&str>, SpatialAudio)] = &[
+            (None, None, SpatialAudio::None),
+            (Some("DTS-HD Master Audio"), Some("XLL"), SpatialAudio::None),
+            (Some("DTS-HD Master Audio"), Some("XLL X"), SpatialAudio::DtsX),
+            (Some("DTS:X"), None, SpatialAudio::DtsX),
+            (
+                Some("Dolby TrueHD with Dolby Atmos"),
+                Some("16-ch"), // the "ch" token must not read as an X extension
+                SpatialAudio::Atmos { objects: None },
+            ),
+            (
+                Some("Dolby Digital Plus with Dolby Atmos"),
+                None,
+                SpatialAudio::Atmos { objects: None },
+            ),
+        ];
+
+        for (commercial, features, expected) in cases {
+            assert_eq!(
+                spatial_audio(&track(*commercial, *features)),
+                *expected,
+                "commercial: {commercial:?}, features: {features:?}"
+            );
+        }
     }
 
     #[test]

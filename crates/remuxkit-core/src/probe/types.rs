@@ -242,6 +242,46 @@ pub struct RawMkvTrackProperties {
     pub number: Option<u64>,           // 1-based Matroska track number
 }
 
+/// Root of `mediainfo --Output=JSON` output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMediaInfo {
+    #[serde(default)]
+    pub media: RawMediaInfoMedia,
+}
+
+/// The media element of the MediaInfo output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMediaInfoMedia {
+    #[serde(default, rename = "track")]
+    pub tracks: Vec<RawMediaInfoTrack>,
+}
+
+/// One track element from the MediaInfo output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMediaInfoTrack {
+    #[serde(rename = "@type")]
+    pub track_type: Option<String>, // "General", "Video", "Audio", "Text"
+    #[serde(rename = "StreamOrder", default, deserialize_with = "de_from_str")]
+    pub stream_order: Option<u64>, // "1"
+    #[serde(rename = "Format_Commercial_IfAny")]
+    pub format_commercial: Option<String>, // "Dolby TrueHD with Dolby Atmos"
+    #[serde(rename = "Format_AdditionalFeatures")]
+    pub format_additional_features: Option<String>, // "16-ch", "XLL X"
+    #[serde(default)]
+    pub extra: RawMediaInfoExtra,
+}
+
+/// Non-standard fields of a MediaInfo track element
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMediaInfoExtra {
+    #[serde(
+        rename = "NumberOfDynamicObjects",
+        default,
+        deserialize_with = "de_from_str"
+    )]
+    pub dynamic_objects: Option<u32>, // "11"
+}
+
 /// Represents the format element from the ffprobe output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawFormat {
@@ -428,6 +468,19 @@ pub struct AudioTrack {
     pub channel_layout: Option<String>, // display string, e.g. "7.1"
     pub sample_rate: Option<u32>,
     pub profile: Option<String>, // carries "Dolby TrueHD + Dolby Atmos" etc.
+    pub commercial: Option<String>, // "Dolby TrueHD with Dolby Atmos", from MediaInfo
+    pub spatial: SpatialAudio,   // from MediaInfo
+}
+
+/// Object-based audio format of an audio track
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpatialAudio {
+    #[default]
+    None,
+    Atmos {
+        objects: Option<u32>,
+    },
+    DtsX,
 }
 
 /// Stream element classified as a subtitle track

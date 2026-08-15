@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use clap::Parser;
 use remuxkit_core::probe::{
-    self, DvProfile, HdrFormat, MediaInfo, Mismatch, Rational, SubtitleKind, Track, TrackCommon,
+    self, DvProfile, HdrFormat, MediaInfo, Mismatch, Rational, SpatialAudio, SubtitleKind, Track,
+    TrackCommon,
 };
 use remuxkit_core::tools::Tools;
 
@@ -16,12 +17,16 @@ enum Cli {
         path: PathBuf,
 
         /// The ffprobe executable to use
-        #[arg(long, default_value = "ffprobe")]
-        ffprobe: PathBuf,
+        #[arg(long)]
+        ffprobe: Option<PathBuf>,
 
         /// The mkvmerge executable to use
-        #[arg(long, default_value = "mkvmerge")]
-        mkvmerge: PathBuf,
+        #[arg(long)]
+        mkvmerge: Option<PathBuf>,
+
+        /// The mediainfo executable to use
+        #[arg(long)]
+        mediainfo: Option<PathBuf>,
     },
 }
 
@@ -32,8 +37,20 @@ async fn main() -> anyhow::Result<()> {
             path,
             ffprobe,
             mkvmerge,
+            mediainfo,
         } => {
-            let tools = Tools { ffprobe, mkvmerge };
+            let mut tools = Tools::discover();
+
+            // Override discovered tools with user-provided paths
+            if let Some(p) = ffprobe {
+                tools.ffprobe = p;
+            }
+            if let Some(p) = mkvmerge {
+                tools.mkvmerge = p;
+            }
+            if let Some(p) = mediainfo {
+                tools.mediainfo = p;
+            }
             tools.verify().await?;
 
             let info = probe::probe_with(&tools, &path)
@@ -169,6 +186,12 @@ fn render_track(track: &Track) -> String {
                 Some(p) => format!("{} ({p})", a.common.codec),
                 None => a.common.codec.clone(),
             });
+
+            match a.spatial {
+                SpatialAudio::DtsX => f.push("DTS:X".to_owned()),
+                SpatialAudio::Atmos { objects: Some(n) } => f.push(format!("{n} objects")),
+                _ => {} // objectless Atmos is already covered by the profile
+            }
 
             match (&a.channel_layout, a.channels) {
                 (Some(l), _) => f.push(l.clone()),
@@ -363,11 +386,13 @@ mod tests {
             channel_layout: Some("7.1".to_owned()),
             sample_rate: Some(48_000),
             profile: Some("Dolby TrueHD + Dolby Atmos".to_owned()),
+            commercial: Some("Dolby TrueHD with Dolby Atmos".to_owned()),
+            spatial: SpatialAudio::Atmos { objects: Some(11) },
         });
 
         assert_eq!(
             render_track(&t),
-            "#1  audio       truehd (Dolby TrueHD + Dolby Atmos)  7.1  48 kHz  3.2 Mb/s  eng  \"TrueHD Atmos 7.1\"  [default]"
+            "#1  audio       truehd (Dolby TrueHD + Dolby Atmos)  11 objects  7.1  48 kHz  3.2 Mb/s  eng  \"TrueHD Atmos 7.1\"  [default]"
         );
     }
 
@@ -378,6 +403,8 @@ mod tests {
             channel_layout: None,
             sample_rate: None,
             profile: None,
+            commercial: None,
+            spatial: SpatialAudio::None,
         })
     }
 

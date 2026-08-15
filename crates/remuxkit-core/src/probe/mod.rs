@@ -17,11 +17,11 @@ struct RawProbeOutput {
     format: RawFormat,
 }
 
-/// Probe `input` with the tools found on `PATH`.
+/// Probe `input` with tools located via [`Tools::discover`].
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe(input: impl AsRef<Path>) -> Result<MediaInfo, Error> {
-    probe_with(&Tools::default(), input.as_ref()).await
+    probe_with(&Tools::discover(), input.as_ref()).await
 }
 
 /// Probe `input` with specific tool executables.
@@ -55,10 +55,11 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         "-show_error",
     ];
 
-    let (metadata, frames, mkv) = tokio::join!(
+    let (metadata, frames, mkv, mi) = tokio::join!(
         tools.run_ffprobe(METADATA_ARGS, input),
         tools.run_ffprobe(FRAME_ARGS, input),
         tools.mkvmerge_identify(input),
+        tools.mediainfo_json(input),
     );
 
     let mut info = parse(&metadata?)?;
@@ -68,8 +69,15 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     if let Some(ident) = mkv.and_then(|out| parse_mkv_ident(&out)) {
         convert::attach_mkv_ident(&mut info.tracks, ident);
     }
+    if let Some(raw) = mi.and_then(|out| parse_mediainfo(&out)) {
+        convert::attach_mediainfo(&mut info.tracks, raw);
+    }
 
     Ok(info)
+}
+
+fn parse_mediainfo(json: &[u8]) -> Option<RawMediaInfo> {
+    serde_json::from_slice(json).ok()
 }
 
 fn parse_mkv_ident(json: &[u8]) -> Option<RawMkvIdent> {
@@ -202,6 +210,38 @@ mod tests {
         );
 
         assert!(parse_mkv_ident(b"garbage").is_none());
+    }
+
+    #[test]
+    fn parses_mediainfo() {
+        let json = r#"{
+            "creatingLibrary": {"name": "MediaInfoLib", "version": "26.05"},
+            "media": {
+                "@ref": "x.mkv",
+                "track": [
+                    {"@type": "General", "Format": "Matroska"},
+                    {"@type": "Audio", "@typeorder": "1", "StreamOrder": "1",
+                     "Format": "MLP FBA",
+                     "Format_Commercial_IfAny": "Dolby TrueHD with Dolby Atmos",
+                     "Format_AdditionalFeatures": "16-ch",
+                     "extra": {"NumberOfDynamicObjects": "11", "BedChannelCount": "1"}}
+                ]
+            }
+        }"#;
+
+        let mi = parse_mediainfo(json.as_bytes()).expect("parses");
+        assert_eq!(mi.media.tracks.len(), 2);
+
+        let a = &mi.media.tracks[1];
+        assert_eq!(a.track_type.as_deref(), Some("Audio"));
+        assert_eq!(a.stream_order, Some(1));
+        assert_eq!(
+            a.format_commercial.as_deref(),
+            Some("Dolby TrueHD with Dolby Atmos")
+        );
+        assert_eq!(a.extra.dynamic_objects, Some(11));
+
+        assert!(parse_mediainfo(b"garbage").is_none());
     }
 
     #[test]
