@@ -213,6 +213,35 @@ pub struct RawFrameSideData {
     pub max_luminance: Option<Rational>, // "4000/1" (nits)
 }
 
+/// Root of `mkvmerge -J` identification output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMkvIdent {
+    pub identification_format_version: Option<u32>, // 20
+    #[serde(default)]
+    pub tracks: Vec<RawMkvTrack>,
+}
+
+/// One track element from `mkvmerge -J` output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMkvTrack {
+    pub id: Option<u64>, // 0-based, file order (matches the ffprobe stream index)
+    #[serde(rename = "type")]
+    pub track_type: Option<String>, // "video", "audio", "subtitles"
+    pub codec: Option<String>, // "HEVC/H.265/MPEG-H"
+    #[serde(default)]
+    pub properties: RawMkvTrackProperties,
+}
+
+/// Track properties from `mkvmerge -J` output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMkvTrackProperties {
+    pub codec_id: Option<String>,      // "V_MPEGH/ISO/HEVC"
+    pub language: Option<String>,      // "eng" (ISO 639-2)
+    pub language_ietf: Option<String>, // "en" (BCP-47)
+    pub uid: Option<u64>,              // 15640654146314211685
+    pub number: Option<u64>,           // 1-based Matroska track number
+}
+
 /// Represents the format element from the ffprobe output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawFormat {
@@ -270,6 +299,15 @@ impl Track {
             Track::Attachment(_) | Track::Other { .. } => None,
         }
     }
+
+    pub(crate) fn common_mut(&mut self) -> Option<&mut TrackCommon> {
+        match self {
+            Track::Video(v) => Some(&mut v.common),
+            Track::Audio(a) => Some(&mut a.common),
+            Track::Subtitle(s) => Some(&mut s.common),
+            Track::Attachment(_) | Track::Other { .. } => None,
+        }
+    }
 }
 
 /// Shared fields between different track types
@@ -277,12 +315,15 @@ impl Track {
 pub struct TrackCommon {
     pub index: u32,
     pub codec: String,
+    pub codec_id: Option<String>, // container codec ID ("V_MPEGH/ISO/HEVC"), from mkvmerge
     pub language: Option<String>,
+    pub language_ietf: Option<String>, // BCP-47 ("pt-BR"), from mkvmerge
     pub title: Option<String>,
     pub default: bool,
     pub forced: bool,
     pub duration_secs: Option<f64>,
     pub bit_rate: Option<u64>,
+    pub uid: Option<u64>, // Matroska track UID, from mkvmerge
 }
 
 /// Stream element classified as a video track

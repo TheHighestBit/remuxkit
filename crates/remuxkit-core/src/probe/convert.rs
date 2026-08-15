@@ -64,6 +64,33 @@ fn frame_hdr10(f: &RawFrame) -> Option<Hdr10Info> {
     present.then_some(info)
 }
 
+/// Merges container-native track data from `mkvmerge -J` into the tracks.
+pub(crate) fn attach_mkv_ident(tracks: &mut [Track], ident: RawMkvIdent) {
+    for mt in ident.tracks {
+        let Some(id) = mt.id else { continue };
+        let Some(track) = tracks.get_mut(id as usize) else {
+            continue;
+        };
+
+        let type_ok = matches!(
+            (&*track, mt.track_type.as_deref()),
+            (Track::Video(_), Some("video"))
+                | (Track::Audio(_), Some("audio"))
+                | (Track::Subtitle(_), Some("subtitles"))
+        );
+        if !type_ok {
+            continue;
+        }
+
+        let Some(c) = track.common_mut() else {
+            continue;
+        };
+        c.codec_id = mt.properties.codec_id;
+        c.language_ietf = mt.properties.language_ietf;
+        c.uid = mt.properties.uid;
+    }
+}
+
 /// Adds first-frame analysis data to the video track
 pub(crate) fn attach_bitstream(tracks: &mut [Track], frame: RawFrame) {
     let Some(v) = tracks.iter_mut().find_map(|t| match t {
@@ -177,6 +204,9 @@ fn common(raw: &RawStream) -> TrackCommon {
     TrackCommon {
         index: raw.index,
         codec: raw.codec_name.clone().unwrap_or_else(|| "unknown".into()),
+        codec_id: None,      // from mkvmerge, attached later
+        language_ietf: None, // from mkvmerge, attached later
+        uid: None,           // from mkvmerge, attached later
         language: tag(raw, "language").map(|s| s.to_ascii_lowercase()),
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,
@@ -405,6 +435,51 @@ mod tests {
         r.width = Some(3840);
         r.height = Some(2160);
         r
+    }
+
+    #[test]
+    fn mkv_ident_enriches_tracks() {
+        let mut tracks = vec![Track::from(raw_video()), Track::from(raw("audio"))];
+
+        let ident = RawMkvIdent {
+            tracks: vec![
+                RawMkvTrack {
+                    id: Some(0),
+                    track_type: Some("video".into()),
+                    properties: RawMkvTrackProperties {
+                        codec_id: Some("V_MPEGH/ISO/HEVC".into()),
+                        language_ietf: Some("und".into()),
+                        uid: Some(15_640_654_146_314_211_685),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                RawMkvTrack {
+                    id: Some(1),
+                    track_type: Some("subtitles".into()), // type mismatch: skipped
+                    properties: RawMkvTrackProperties {
+                        language_ietf: Some("pt-BR".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                RawMkvTrack {
+                    id: Some(9), // out of range: skipped
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        attach_mkv_ident(&mut tracks, ident);
+
+        let c = tracks[0].common().unwrap();
+        assert_eq!(c.codec_id.as_deref(), Some("V_MPEGH/ISO/HEVC"));
+        assert_eq!(c.language_ietf.as_deref(), Some("und"));
+        assert_eq!(c.uid, Some(15_640_654_146_314_211_685));
+
+        let c = tracks[1].common().unwrap();
+        assert_eq!(c.language_ietf, None, "type mismatch must not merge");
     }
 
     #[test]

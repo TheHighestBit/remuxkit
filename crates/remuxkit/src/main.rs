@@ -5,6 +5,7 @@ use clap::Parser;
 use remuxkit_core::probe::{
     self, DvProfile, HdrFormat, MediaInfo, Mismatch, Rational, SubtitleKind, Track, TrackCommon,
 };
+use remuxkit_core::tools::Tools;
 
 #[derive(Parser)]
 #[command(version, about = "A toolkit for working with video files")]
@@ -17,14 +18,25 @@ enum Cli {
         /// The ffprobe executable to use
         #[arg(long, default_value = "ffprobe")]
         ffprobe: PathBuf,
+
+        /// The mkvmerge executable to use
+        #[arg(long, default_value = "mkvmerge")]
+        mkvmerge: PathBuf,
     },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse() {
-        Cli::Probe { path, ffprobe } => {
-            let info = probe::probe_with(&ffprobe, &path)
+        Cli::Probe {
+            path,
+            ffprobe,
+            mkvmerge,
+        } => {
+            let tools = Tools { ffprobe, mkvmerge };
+            tools.verify().await?;
+
+            let info = probe::probe_with(&tools, &path)
                 .await
                 .with_context(|| format!("failed to probe {}", path.display()))?;
             print!("{}", render(&info));
@@ -206,8 +218,13 @@ fn tail(f: &mut Vec<String>, c: &TrackCommon, extra_flags: &[(&str, bool)]) {
         f.push(format_bitrate(b));
     }
 
-    if let Some(l) = &c.language {
-        f.push(l.clone());
+    let language = c
+        .language_ietf
+        .as_deref()
+        .filter(|l| *l != "und")
+        .or(c.language.as_deref());
+    if let Some(l) = language {
+        f.push(l.to_owned());
     }
 
     if let Some(t) = &c.title {
@@ -295,12 +312,15 @@ mod tests {
         TrackCommon {
             index,
             codec: codec.to_owned(),
+            codec_id: None,
             language: Some("eng".to_owned()),
+            language_ietf: None,
             title: None,
             default: true,
             forced: false,
             duration_secs: None,
             bit_rate: None,
+            uid: None,
         }
     }
 
@@ -432,6 +452,22 @@ mod tests {
         assert!(
             out.starts_with("Duration   3:09:31\n\n#0  audio"),
             "got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn prefers_ietf_language() {
+        let mut c = common(1, "dts");
+        c.language_ietf = Some("pt-BR".to_owned());
+        let out = render_track(&audio(c));
+        assert!(out.contains("  pt-BR  "), "got: {out:?}");
+
+        let mut c = common(1, "dts");
+        c.language_ietf = Some("und".to_owned());
+        let out = render_track(&audio(c));
+        assert!(
+            out.contains("  eng  "),
+            "und falls back to 639-2, got: {out:?}"
         );
     }
 

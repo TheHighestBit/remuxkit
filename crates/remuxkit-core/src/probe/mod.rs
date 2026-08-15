@@ -4,9 +4,9 @@ mod types;
 pub use types::*;
 
 use std::path::Path;
-use std::process::Stdio;
 
 use crate::error::Error;
+use crate::tools::Tools;
 
 /// Top-level document shape of `ffprobe -print_format json` output
 #[derive(Debug, serde::Deserialize)]
@@ -17,20 +17,22 @@ struct RawProbeOutput {
     format: RawFormat,
 }
 
-/// Probe `input` with the `ffprobe` executable found on `PATH`.
+/// Probe `input` with the tools found on `PATH`.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe(input: impl AsRef<Path>) -> Result<MediaInfo, Error> {
-    probe_with("ffprobe".as_ref(), input.as_ref()).await
+    probe_with(&Tools::default(), input.as_ref()).await
 }
 
-/// Probe `input` with a specific `ffprobe` executable.
+/// Probe `input` with specific tool executables.
 ///
-/// Runs two ffprobe invocations in parallel: one for stream/format metadata
-/// and one decoding the first video frame for bitstream analysis.
+/// Runs the tool invocations in parallel: ffprobe for stream/format
+/// metadata (required), ffprobe decoding the first video frame for
+/// bitstream analysis (best-effort), and `mkvmerge -J` for container-native
+/// track data (best-effort).
 ///
 /// Must be called from within a tokio runtime.
-pub async fn probe_with(ffprobe: &Path, input: &Path) -> Result<MediaInfo, Error> {
+pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
     const METADATA_ARGS: &[&str] = &[
         "-v",
         "error",
@@ -53,59 +55,25 @@ pub async fn probe_with(ffprobe: &Path, input: &Path) -> Result<MediaInfo, Error
         "-show_error",
     ];
 
-    let (metadata, frames) = tokio::join!(
-        run_ffprobe(ffprobe, METADATA_ARGS, input),
-        run_ffprobe(ffprobe, FRAME_ARGS, input),
+    let (metadata, frames, mkv) = tokio::join!(
+        tools.run_ffprobe(METADATA_ARGS, input),
+        tools.run_ffprobe(FRAME_ARGS, input),
+        tools.mkvmerge_identify(input),
     );
 
     let mut info = parse(&metadata?)?;
     if let Some(frame) = frames.ok().and_then(|out| parse_first_frame(&out)) {
         convert::attach_bitstream(&mut info.tracks, frame);
     }
+    if let Some(ident) = mkv.and_then(|out| parse_mkv_ident(&out)) {
+        convert::attach_mkv_ident(&mut info.tracks, ident);
+    }
 
     Ok(info)
 }
 
-async fn run_ffprobe(ffprobe: &Path, args: &[&str], input: &Path) -> Result<Vec<u8>, Error> {
-    let mut cmd = tokio::process::Command::new(ffprobe);
-    cmd.args(args).arg(input).stdin(Stdio::null());
-
-    // Keep a console window from flashing when spawned from a GUI process
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-
-    let output = cmd.output().await.map_err(Error::ProbeSpawn)?;
-
-    if !output.status.success() {
-        let err = parse_error(&output.stdout);
-        return Err(Error::ProbeExit {
-            status: output.status,
-            code: err.code,
-            message: err
-                .string
-                .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().to_owned()),
-        });
-    }
-
-    Ok(output.stdout)
-}
-
-/// Error section of the output document, populated by `-show_error` on failure
-#[derive(Debug, Default, serde::Deserialize)]
-struct RawError {
-    code: Option<i32>,
-    string: Option<String>,
-}
-
-fn parse_error(json: &[u8]) -> RawError {
-    #[derive(serde::Deserialize)]
-    struct Doc {
-        error: RawError,
-    }
-
-    serde_json::from_slice::<Doc>(json)
-        .map(|d| d.error)
-        .unwrap_or_default()
+fn parse_mkv_ident(json: &[u8]) -> Option<RawMkvIdent> {
+    serde_json::from_slice(json).ok()
 }
 
 fn parse_first_frame(json: &[u8]) -> Option<RawFrame> {
@@ -213,14 +181,27 @@ mod tests {
     }
 
     #[test]
-    fn parses_error_section() {
-        let err = parse_error(br#"{"error": {"code": -2, "string": "No such file or directory"}}"#);
-        assert_eq!(err.code, Some(-2));
-        assert_eq!(err.string.as_deref(), Some("No such file or directory"));
+    fn parses_mkv_ident() {
+        let json = r#"{
+            "identification_format_version": 20,
+            "container": {"type": "Matroska"},
+            "tracks": [
+                {"codec": "HEVC/H.265/MPEG-H", "id": 0, "type": "video",
+                 "properties": {"codec_id": "V_MPEGH/ISO/HEVC", "language": "und",
+                                "language_ietf": "und", "number": 1, "uid": 15640654146314211685}}
+            ]
+        }"#;
 
-        let empty = parse_error(b"not json at all");
-        assert_eq!(empty.code, None);
-        assert_eq!(empty.string, None);
+        let ident = parse_mkv_ident(json.as_bytes()).expect("parses");
+        assert_eq!(ident.identification_format_version, Some(20));
+        assert_eq!(ident.tracks.len(), 1);
+        assert_eq!(ident.tracks[0].id, Some(0));
+        assert_eq!(
+            ident.tracks[0].properties.uid,
+            Some(15_640_654_146_314_211_685)
+        );
+
+        assert!(parse_mkv_ident(b"garbage").is_none());
     }
 
     #[test]

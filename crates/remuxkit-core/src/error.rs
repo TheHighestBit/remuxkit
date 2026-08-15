@@ -1,6 +1,14 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("`{tool}` at `{}` is not usable", path.display())]
+    ToolUnavailable {
+        tool: &'static str,
+        path: std::path::PathBuf,
+        #[source]
+        source: Option<std::io::Error>,
+    },
+
     #[error("Failed to execute ffprobe")]
     ProbeSpawn(#[source] std::io::Error),
 
