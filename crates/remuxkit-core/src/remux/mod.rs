@@ -133,10 +133,13 @@ pub enum Verification {
     Failed(Error),
 }
 
+/// Appended to the output path while mkvmerge is writing it
+pub(crate) const STAGING_SUFFIX: &str = ".remuxkit-tmp";
+
 /// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
 fn tmp_path(output: &Path) -> PathBuf {
     let mut os = output.as_os_str().to_owned();
-    os.push(".remuxkit-tmp");
+    os.push(STAGING_SUFFIX);
     PathBuf::from(os)
 }
 

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use remuxkit_core::error::Error;
-use remuxkit_core::job::{JobEvent, JobOutcome};
+use remuxkit_core::job::{JobError, JobEvent, JobOutcome};
 use remuxkit_core::probe;
 use remuxkit_core::remux::{self, Edit, RemuxSpec, SpecError, Verification};
 use remuxkit_core::tools::Tools;
@@ -150,6 +150,33 @@ async fn staging_named_input_is_rejected_and_untouched() {
         Ok(_) => panic!("a self-overwriting remux must not start"),
     }
     assert!(tmp_named.is_file(), "the input must be untouched");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn webm_output_enforces_webm_compliance() {
+    let Some((tools, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("webm");
+    let input = synthesize(&ffmpeg, &dir).await;
+
+    // H.264/AC-3 are not WebM codecs: mkvmerge must refuse loudly instead
+    // of a silently mislabeled matroska file landing on a .webm path
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("out.webm"));
+
+    let mut running = remux::remux(&tools, &spec).await.unwrap();
+    while running.events.recv().await.is_some() {}
+    match running.wait().await {
+        Err(Error::Job(JobError::Failed { .. })) => {}
+        other => panic!("expected a compliance failure, got: {other:?}"),
+    }
+    assert!(
+        !dir.join("out.webm").exists() && !dir.join("out.webm.remuxkit-tmp").exists(),
+        "nothing may be left behind"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

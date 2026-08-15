@@ -94,6 +94,8 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
     draw_status("Validating input…");
     let mut running = remux(tools, spec).await?;
 
+    // one long-lived listener for the whole run
+    let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
     let mut cancelling = false;
     loop {
         tokio::select! {
@@ -107,7 +109,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
                 Some(JobEvent::Error(_)) => {}
                 None => break,
             },
-            _ = tokio::signal::ctrl_c(), if !cancelling => {
+            _ = &mut interrupt, if !cancelling => {
                 cancelling = true;
                 running.cancel();
                 clear_status();
@@ -116,13 +118,28 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
         }
     }
 
-    if !cancelling {
+    let report = if cancelling {
+        let result = running.wait().await;
+        clear_status();
+        result.context("remux failed")?
+    } else {
         draw_status("Verifying output…");
-    }
+        tokio::select! {
+            result = running.wait() => {
+                clear_status();
+                result.context("remux failed")?
+            }
+            _ = &mut interrupt => {
+                clear_status();
+                if spec.output.exists() {
+                    anstream::println!("The remux itself is complete; only verification was skipped.");
+                    anyhow::bail!("interrupted while verifying the output");
+                }
 
-    let result = running.wait().await;
-    clear_status();
-    let report = result.context("remux failed")?;
+                anyhow::bail!("interrupted while finalizing the output");
+            }
+        }
+    };
 
     match report.outcome {
         JobOutcome::Success => anstream::println!("Remux complete."),
@@ -161,12 +178,25 @@ fn draw_progress(fraction: f32) {
 /// overwrites a longer one
 const STATUS_WIDTH: usize = 24;
 
+/// The `\r`-rewriting only makes sense on a terminal; piped output would
+/// just collect control-character garbage
+fn status_enabled() -> bool {
+    use std::io::IsTerminal as _;
+    std::io::stdout().is_terminal()
+}
+
 fn draw_status(text: &str) {
+    if !status_enabled() {
+        return;
+    }
     anstream::print!("\r{text:<STATUS_WIDTH$}");
     let _ = std::io::Write::flush(&mut anstream::stdout());
 }
 
 fn clear_status() {
+    if !status_enabled() {
+        return;
+    }
     anstream::print!("\r{:STATUS_WIDTH$}\r", "");
     let _ = std::io::Write::flush(&mut anstream::stdout());
 }

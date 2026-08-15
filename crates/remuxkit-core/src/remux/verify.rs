@@ -92,6 +92,13 @@ pub(crate) fn verify(spec: &RemuxSpec, output: &MediaInfo) -> Vec<Divergence> {
             continue; // the per-field checks would only cascade
         }
 
+        if let (Some(expected), Some(actual)) = (selected.uid, common.uid)
+            && expected != actual
+        {
+            out.push(diverged("uid", expected.to_string(), actual.to_string()));
+            continue;
+        }
+
         if let Some(default) = selected.default
             && common.default != default
         {
@@ -109,10 +116,11 @@ pub(crate) fn verify(spec: &RemuxSpec, output: &MediaInfo) -> Vec<Divergence> {
         }
 
         if let Some(language) = &selected.language {
-            // mkvmerge normalizes languages; either the 639-2 or the
-            // BCP-47 form may carry what the spec asked for
-            let matches = common.language.as_deref() == Some(language)
-                || common.language_ietf.as_deref() == Some(language);
+            // mkvmerge normalizes languages ("en-us" comes back as
+            // "en-US"); either the 639-2 or the BCP-47 form may carry
+            // what the spec asked for, case-insensitively
+            let is = |v: Option<&str>| v.is_some_and(|v| v.eq_ignore_ascii_case(language));
+            let matches = is(common.language.as_deref()) || is(common.language_ietf.as_deref());
 
             if !matches {
                 out.push(diverged(
@@ -308,6 +316,27 @@ mod tests {
     }
 
     #[test]
+    fn swapped_same_class_tracks_diverge_by_uid() {
+        let with_uid = |index: u32, uid: u64| {
+            let mut c = common(index);
+            c.uid = Some(uid);
+            c
+        };
+
+        let source = info(vec![audio(with_uid(0, 111)), audio(with_uid(1, 222))]);
+        let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+
+        // the same tracks in the same order verify clean
+        assert_eq!(verify(&spec, &source), Vec::new());
+
+        // ...but swapped within the class, every per-field check would
+        // pass; only the UID identity betrays the wrong order
+        let swapped = info(vec![audio(with_uid(0, 222)), audio(with_uid(1, 111))]);
+        let fields: Vec<&str> = verify(&spec, &swapped).iter().map(|d| d.field).collect();
+        assert_eq!(fields, ["uid", "uid"]);
+    }
+
+    #[test]
     fn language_matches_either_form() {
         let source = info(vec![audio(common(0))]);
         let mut spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
@@ -318,6 +347,14 @@ mod tests {
         normalized.language = Some("eng".to_owned());
         normalized.language_ietf = Some("en".to_owned());
         assert_eq!(verify(&spec, &info(vec![audio(normalized)])), Vec::new());
+
+        // BCP-47 case normalization ("en-us" comes back as "en-US")
+        let mut cased = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+        cased.tracks[0].language = Some("en-us".to_owned());
+        let mut canonical = common(0);
+        canonical.language = Some("eng".to_owned());
+        canonical.language_ietf = Some("en-US".to_owned());
+        assert_eq!(verify(&cased, &info(vec![audio(canonical)])), Vec::new());
 
         let mut wrong = common(0);
         wrong.language = Some("ger".to_owned());

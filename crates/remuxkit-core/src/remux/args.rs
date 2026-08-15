@@ -6,6 +6,12 @@ use super::spec::{Edit, RemuxSpec, TrackKind, TrackSelection};
 pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--output".into(), safe_path(&spec.output)];
 
+    // mkvmerge normally infers WebM mode from the output extension, which
+    // would break for the staging paths
+    if wants_webm(&spec.output) {
+        args.push("--webm".into());
+    }
+
     match &spec.title {
         Edit::Keep => {}
         Edit::Set(title) => args.extend(["--title".into(), title.into()]),
@@ -50,6 +56,14 @@ pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
     }
 
     args
+}
+
+/// Whether `output` asks for a WebM file, seen through the staging path
+fn wants_webm(output: &std::path::Path) -> bool {
+    let name = output.as_os_str().to_string_lossy().to_ascii_lowercase();
+    let name = name.strip_suffix(super::STAGING_SUFFIX).unwrap_or(&name);
+
+    name.ends_with(".webm")
 }
 
 /// mkvmerge gives file arguments starting with `+`, `=`, `@`, or `-`
@@ -256,6 +270,20 @@ mod tests {
         // selection lists follow vec order too; only --track-order reorders
         let audio = args.iter().position(|a| *a == "--audio-tracks").unwrap();
         assert_eq!(args[audio + 1], "2,1");
+    }
+
+    #[test]
+    fn webm_outputs_request_webm_mode() {
+        let mut s = spec(vec![sel(0, TrackKind::Video)]);
+        s.output = "out.webm".into();
+        assert!(strs(&to_mkvmerge_args(&s)).contains(&"--webm"));
+
+        // the staging suffix must not hide the real extension
+        s.output = "out.WebM.remuxkit-tmp".into();
+        assert!(strs(&to_mkvmerge_args(&s)).contains(&"--webm"));
+
+        s.output = "out.mkv".into();
+        assert!(!strs(&to_mkvmerge_args(&s)).contains(&"--webm"));
     }
 
     #[test]
