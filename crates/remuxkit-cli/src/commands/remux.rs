@@ -73,6 +73,7 @@ fn build_spec(
     };
     spec.keep_chapters = !opts.no_chapters;
     spec.keep_attachments = !opts.no_attachments;
+    spec.overwrite = opts.overwrite;
 
     Ok(spec)
 }
@@ -216,6 +217,7 @@ mod tests {
             title: None,
             no_chapters: false,
             no_attachments: false,
+            overwrite: false,
         }
     }
 

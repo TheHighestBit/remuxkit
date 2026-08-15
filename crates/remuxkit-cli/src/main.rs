@@ -117,6 +117,10 @@ struct RemuxOpts {
     /// Drop all attachments
     #[arg(long)]
     no_attachments: bool,
+
+    /// Replace the output file if it already exists
+    #[arg(long)]
+    overwrite: bool,
 }
 
 /// "3:eng" -> (3, "eng"); the value may be empty ("3:")

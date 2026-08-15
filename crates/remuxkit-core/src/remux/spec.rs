@@ -18,6 +18,8 @@ pub struct RemuxSpec {
     pub keep_chapters: bool,
     #[serde(default = "yes")]
     pub keep_attachments: bool,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 /// One kept track and the edits applied to it.
@@ -107,6 +109,12 @@ pub enum SpecError {
     #[error("the output path is the input path")]
     OutputIsInput,
 
+    #[error("the output path is an existing directory, not a file")]
+    OutputIsDirectory,
+
+    #[error("the output file already exists (set `overwrite` to replace it)")]
+    OutputExists,
+
     #[error(
         "the input is the output's temporary staging path; the remux would overwrite its own input"
     )]
@@ -131,6 +139,7 @@ impl RemuxSpec {
                 .collect(),
             keep_chapters: true,
             keep_attachments: true,
+            overwrite: false,
         }
     }
 
@@ -142,8 +151,17 @@ impl RemuxSpec {
         if self.tracks.is_empty() {
             errors.push(SpecError::NoTracksSelected);
         }
+
         if same_path(&self.input, &self.output) {
             errors.push(SpecError::OutputIsInput);
+        } else if self.output.is_dir() {
+            errors.push(SpecError::OutputIsDirectory);
+        } else if self.output.exists() {
+            if same_file::is_same_file(&self.input, &self.output).unwrap_or(false) {
+                errors.push(SpecError::OutputIsInput);
+            } else if !self.overwrite {
+                errors.push(SpecError::OutputExists);
+            }
         }
 
         if same_path(&self.input, &super::tmp_path(&self.output)) {
@@ -418,6 +436,58 @@ mod tests {
     }
 
     #[test]
+    fn validate_checks_what_exists_at_the_output() {
+        let info = info(vec![audio(0, None)]);
+        let dir = std::env::temp_dir().join("remuxkit-spec-output");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // a directory is never a valid output
+        let spec = RemuxSpec::keeping_all(&info, "in.mkv", &dir);
+        assert_eq!(
+            spec.validate(&info),
+            Err(vec![SpecError::OutputIsDirectory])
+        );
+
+        // a not-yet-existing file is the normal case
+        let fresh = dir.join("fresh.mkv");
+        let _ = std::fs::remove_file(&fresh);
+        let spec = RemuxSpec::keeping_all(&info, "in.mkv", &fresh);
+        assert_eq!(spec.validate(&info), Ok(()));
+
+        // an existing file is refused unless overwrite is set
+        let existing = dir.join("existing.mkv");
+        std::fs::write(&existing, b"precious").unwrap();
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", &existing);
+        assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputExists]));
+        spec.overwrite = true;
+        assert_eq!(spec.validate(&info), Ok(()));
+    }
+
+    #[test]
+    fn validate_sees_through_output_aliases_of_the_input() {
+        let info = info(vec![audio(0, None)]);
+        let dir = std::env::temp_dir().join("remuxkit-spec-alias");
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("input.mkv");
+        std::fs::write(&input, b"source").unwrap();
+
+        // a different spelling of the same file, via a `..` hop, that a
+        // lexical comparison may not normalize away
+        let alias = dir
+            .join("..")
+            .join(dir.file_name().unwrap())
+            .join("input.mkv");
+        assert_ne!(
+            alias, input,
+            "the spellings must differ for this to test anything"
+        );
+
+        let mut spec = RemuxSpec::keeping_all(&info, &input, &alias);
+        spec.overwrite = true; // even an explicit overwrite must not clobber the input
+        assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputIsInput]));
+    }
+
+    #[test]
     fn validate_rejects_input_at_staging_path() {
         let info = info(vec![audio(0, None)]);
 
@@ -496,6 +566,7 @@ mod tests {
 
         assert_eq!(spec.title, Edit::Keep);
         assert!(spec.keep_chapters && spec.keep_attachments);
+        assert!(!spec.overwrite, "overwriting is opt-in");
         let t = &spec.tracks[0];
         assert_eq!((t.uid, t.default, t.forced), (None, None, None));
         assert_eq!((&t.language, &t.name), (&None, &Edit::Keep));

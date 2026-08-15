@@ -134,6 +134,7 @@ mod tests {
             tracks,
             keep_chapters: true,
             keep_attachments: true,
+            overwrite: false,
         }
     }
 
