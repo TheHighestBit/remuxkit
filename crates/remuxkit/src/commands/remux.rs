@@ -1,0 +1,251 @@
+use std::path::PathBuf;
+
+use anyhow::Context as _;
+use remuxkit_core::job::{JobEvent, JobOutcome};
+use remuxkit_core::probe::{self, MediaInfo};
+use remuxkit_core::remux::{Edit, RemuxSpec, TrackSelection, Verification, remux};
+use remuxkit_core::tools::Tools;
+
+use crate::RemuxOpts;
+use crate::theme::{DIM, Theme, WARN};
+
+/// Probe, build the spec from the flags, and run the remux with a
+/// `\r`-updating status line; Ctrl+C cancels
+pub(crate) async fn run(
+    tools: &Tools,
+    path: PathBuf,
+    output: PathBuf,
+    opts: &RemuxOpts,
+) -> anyhow::Result<()> {
+    draw_status("Probing input…");
+    let info = probe::probe_with(tools, &path)
+        .await
+        .with_context(|| format!("failed to probe {}", path.display()))?;
+
+    let spec = build_spec(&info, path, output, opts)?;
+    execute(tools, &spec, &Theme::detect()).await
+}
+
+/// Map the CLI flags onto a spec, starting from the identity remux
+fn build_spec(
+    info: &MediaInfo,
+    input: PathBuf,
+    output: PathBuf,
+    opts: &RemuxOpts,
+) -> anyhow::Result<RemuxSpec> {
+    let mut spec = RemuxSpec::keeping_all(info, input, output);
+
+    if let Some(keep) = &opts.keep {
+        spec.select_tracks(keep)
+            .map_err(|e| anyhow::anyhow!("--keep: {e}"))?;
+    }
+
+    for id in &opts.default {
+        spec.make_default(*id)
+            .map_err(|e| anyhow::anyhow!("--default: {e}"))?;
+    }
+
+    for id in &opts.forced {
+        kept(&mut spec, *id, "--forced")?.forced = Some(true);
+    }
+
+    for (id, language) in &opts.languages {
+        anyhow::ensure!(
+            !language.is_empty(),
+            "--language: empty language for track {id}"
+        );
+
+        kept(&mut spec, *id, "--language")?.language = Some(language.clone());
+    }
+
+    for (id, name) in &opts.names {
+        kept(&mut spec, *id, "--name")?.name = if name.is_empty() {
+            Edit::Clear
+        } else {
+            Edit::Set(name.clone())
+        };
+    }
+
+    spec.title = match &opts.title {
+        None => Edit::Keep,
+        Some(t) if t.is_empty() => Edit::Clear,
+        Some(t) => Edit::Set(t.clone()),
+    };
+    spec.keep_chapters = !opts.no_chapters;
+    spec.keep_attachments = !opts.no_attachments;
+
+    Ok(spec)
+}
+
+/// Helper to get a mutable reference to a kept track, or return an error if the
+/// track is not among the kept ones
+fn kept<'a>(
+    spec: &'a mut RemuxSpec,
+    id: u64,
+    flag: &str,
+) -> anyhow::Result<&'a mut TrackSelection> {
+    spec.track_mut(id)
+        .with_context(|| format!("{flag}: track {id} is not among the kept tracks"))
+}
+
+/// Run the remux and display progress, warnings, and verification results
+async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<()> {
+    // remux() probes the input again for the staleness check
+    draw_status("Validating input…");
+    let mut running = remux(tools, spec).await?;
+
+    let mut cancelling = false;
+    loop {
+        tokio::select! {
+            event = running.events.recv() => match event {
+                Some(JobEvent::Progress(p)) => draw_progress(p),
+                Some(JobEvent::Warning(w)) => {
+                    clear_status();
+                    anstream::println!("{}", th.paint(WARN, format!("! {w}")));
+                }
+                // error messages resurface in the final job error
+                Some(JobEvent::Error(_)) => {}
+                None => break,
+            },
+            _ = tokio::signal::ctrl_c(), if !cancelling => {
+                cancelling = true;
+                running.cancel();
+                clear_status();
+                anstream::println!("cancelling…");
+            }
+        }
+    }
+
+    if !cancelling {
+        draw_status("Verifying output…");
+    }
+
+    let result = running.wait().await;
+    clear_status();
+    let report = result.context("remux failed")?;
+
+    match report.outcome {
+        JobOutcome::Success => anstream::println!("Remux complete."),
+        JobOutcome::SuccessWithWarnings => {
+            anstream::println!("{}", th.paint(WARN, "Remux complete, with warnings."));
+        }
+    }
+
+    match report.verification {
+        Verification::Clean => {
+            anstream::println!("{}", th.paint(DIM, "Output verified against the spec."));
+        }
+        Verification::Diverged(divergences) => {
+            anstream::println!("{}", th.paint(WARN, "! the output diverges from the spec:"));
+            for d in divergences {
+                anstream::println!("{}", th.paint(WARN, format!("  ! {d}")));
+            }
+        }
+        Verification::Failed(e) => {
+            anstream::println!(
+                "{}",
+                th.paint(WARN, format!("! could not verify the output: {e}"))
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn draw_progress(fraction: f32) {
+    let percent = (fraction * 100.0).round() as u32;
+    draw_status(&format!("Remuxing… {percent:>3}%"));
+}
+
+/// Width every transient line is padded to, so a shorter one fully
+/// overwrites a longer one
+const STATUS_WIDTH: usize = 24;
+
+fn draw_status(text: &str) {
+    anstream::print!("\r{text:<STATUS_WIDTH$}");
+    let _ = std::io::Write::flush(&mut anstream::stdout());
+}
+
+fn clear_status() {
+    anstream::print!("\r{:STATUS_WIDTH$}\r", "");
+    let _ = std::io::Write::flush(&mut anstream::stdout());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::fixture;
+
+    fn remux_opts() -> RemuxOpts {
+        RemuxOpts {
+            keep: None,
+            default: Vec::new(),
+            forced: Vec::new(),
+            languages: Vec::new(),
+            names: Vec::new(),
+            title: None,
+            no_chapters: false,
+            no_attachments: false,
+        }
+    }
+
+    #[test]
+    fn builds_spec_from_flags() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.keep = Some(vec![0, 1, 2, 4]);
+        opts.default = vec![1];
+        opts.forced = vec![4];
+        opts.languages = vec![(4, "en".to_owned())];
+        opts.names = vec![(2, String::new())];
+        opts.title = Some(String::new());
+        opts.no_attachments = true;
+
+        let spec = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap();
+
+        let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [0, 1, 2, 4]);
+
+        // --default is exclusive within the class: the other kept audio
+        // track is explicitly demoted, everything else is left alone
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(defaults, [None, Some(true), Some(false), None]);
+
+        assert_eq!(spec.tracks[3].forced, Some(true));
+        assert_eq!(spec.tracks[3].language.as_deref(), Some("en"));
+        assert_eq!(spec.tracks[2].name, Edit::Clear);
+        assert_eq!(spec.title, Edit::Clear);
+        assert!(spec.keep_chapters);
+        assert!(!spec.keep_attachments);
+
+        assert_eq!(spec.validate(&info), Ok(()));
+    }
+
+    #[test]
+    fn keep_order_is_output_order() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.keep = Some(vec![1, 0]);
+
+        let spec = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap();
+        let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [1, 0]);
+    }
+
+    #[test]
+    fn build_spec_rejects_unknown_ids() {
+        let info = fixture("green-mile");
+
+        let mut opts = remux_opts();
+        opts.keep = Some(vec![0, 99]);
+        let err = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap_err();
+        assert!(err.to_string().contains("--keep: track 99"), "got: {err}");
+
+        // edits must address kept tracks, not merely existing ones
+        let mut opts = remux_opts();
+        opts.keep = Some(vec![0, 1]);
+        opts.default = vec![2];
+        let err = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap_err();
+        assert!(err.to_string().contains("--default: track 2"), "got: {err}");
+    }
+}

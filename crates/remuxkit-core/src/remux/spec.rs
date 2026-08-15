@@ -79,6 +79,9 @@ pub enum SpecError {
     #[error("track {id} does not exist in the source")]
     UnknownTrack { id: u64 },
 
+    #[error("track {id} is not part of the selection")]
+    NotSelected { id: u64 },
+
     #[error("track {id} is selected more than once")]
     DuplicateTrack { id: u64 },
 
@@ -178,6 +181,42 @@ impl RemuxSpec {
         } else {
             Err(errors)
         }
+    }
+
+    /// The selection for track `id`, if it is part of this spec
+    pub fn track_mut(&mut self, id: u64) -> Option<&mut TrackSelection> {
+        self.tracks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Reduce and reorder the selection to exactly `ids`, in that order.
+    pub fn select_tracks(&mut self, ids: &[u64]) -> Result<(), SpecError> {
+        let mut selected = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.tracks.iter().find(|t| t.id == *id) {
+                Some(t) => selected.push(t.clone()),
+                None => return Err(SpecError::UnknownTrack { id: *id }),
+            }
+        }
+
+        self.tracks = selected;
+        Ok(())
+    }
+
+    /// Make `id` the default of its class: its flag is set, every other
+    /// selected track of the same class is explicitly demoted.
+    /// [`SpecError::NotSelected`] when `id` is not part of the selection
+    pub fn make_default(&mut self, id: u64) -> Result<(), SpecError> {
+        let Some(kind) = self.track_mut(id).map(|t| t.kind) else {
+            return Err(SpecError::NotSelected { id });
+        };
+
+        for t in &mut self.tracks {
+            if t.kind == kind {
+                t.default = Some(t.id == id);
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -434,5 +473,48 @@ mod tests {
         let t = &spec.tracks[0];
         assert_eq!((t.uid, t.default, t.forced), (None, None, None));
         assert_eq!((&t.language, &t.name), (&None, &Edit::Keep));
+    }
+
+    #[test]
+    fn select_tracks_reduces_and_reorders() {
+        let info = info(vec![video(0, false), audio(1, None), subtitle(2)]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        spec.select_tracks(&[2, 0]).unwrap();
+        let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [2, 0]);
+
+        // an unknown id leaves the selection untouched
+        assert_eq!(
+            spec.select_tracks(&[0, 9]),
+            Err(SpecError::UnknownTrack { id: 9 })
+        );
+        let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [2, 0]);
+    }
+
+    #[test]
+    fn make_default_is_exclusive_within_the_class() {
+        let info = info(vec![
+            video(0, false),
+            audio(1, None),
+            audio(2, None),
+            subtitle(3),
+        ]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        spec.make_default(2).unwrap();
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(
+            defaults,
+            [None, Some(false), Some(true), None],
+            "the sibling audio is demoted; video and subtitle are untouched"
+        );
+
+        assert_eq!(
+            spec.make_default(9),
+            Err(SpecError::NotSelected { id: 9 }),
+            "an unselected id changes nothing"
+        );
     }
 }

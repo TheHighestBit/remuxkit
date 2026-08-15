@@ -1,5 +1,5 @@
 ---
-source: crates/remuxkit/src/main.rs
+source: crates/remuxkit/src/commands/probe.rs
 expression: "render(&info, &Theme::plain())"
 ---
 Container  matroska,webm
