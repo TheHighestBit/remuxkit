@@ -1,9 +1,9 @@
 [package]
-name = "remuxkit"
+name = "remuxkit-cli"
 version = "0.0.0"
 edition = "2024"
 readme = "README.md"
-description = "A GUI toolkit for working with video files"
+description = "The remuxkit command-line interface"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
