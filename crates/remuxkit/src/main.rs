@@ -113,7 +113,7 @@ fn json_report(info: &MediaInfo) -> JsonReport<'_> {
         .filter_map(|t| match t {
             Track::Video(v) => {
                 let m = v.mismatches();
-                (!m.is_empty()).then(|| TrackMismatches {
+                (!m.is_empty()).then_some(TrackMismatches {
                     track: v.common.index,
                     mismatches: m,
                 })
@@ -350,10 +350,10 @@ fn render_track(track: &Track, th: &Theme) -> String {
 }
 
 fn head(f: &mut Vec<String>, th: &Theme, index: u32, kind: &str, style: Style) {
-    // pad before painting: format widths count ANSI codes as characters
+    // pad before painting: format widths count ANSI codes as characters.
     f.push(format!(
         "{}{}",
-        th.paint(DIM, format!("{:<4}", format!("#{index}"))),
+        th.paint(DIM, format!("{:<3} ", format!("#{index}"))),
         th.paint(style, format!("{kind:<10}")),
     ));
 }
@@ -415,7 +415,7 @@ fn format_fps(r: Rational) -> String {
 }
 
 fn format_khz(hz: u32) -> String {
-    if hz % 1000 == 0 {
+    if hz.is_multiple_of(1000) {
         format!("{} kHz", hz / 1000)
     } else {
         format!("{:.1} kHz", hz as f64 / 1000.0)
@@ -440,7 +440,7 @@ fn format_bitrate(bps: u64) -> String {
     if bps >= 1_000_000 {
         format!("{:.1} Mb/s", bps as f64 / 1e6)
     } else if bps >= 1000 {
-        format!("{} kb/s", bps / 1000)
+        format!("{} kb/s", (bps + 500) / 1000)
     } else {
         format!("{bps} b/s")
     }
@@ -471,7 +471,7 @@ mod tests {
 
     #[test]
     fn renders_video_line() {
-        let t = Track::Video(VideoTrack {
+        let t = Track::Video(Box::new(VideoTrack {
             common: common(0, "hevc"),
             width: 3840,
             height: 2160,
@@ -489,7 +489,7 @@ mod tests {
             dovi: None,
             bitstream: None,
             attached_pic: false,
-        });
+        }));
 
         assert_eq!(
             render_track(&t, &Theme::plain()),
@@ -532,7 +532,7 @@ mod tests {
 
     #[test]
     fn renders_mismatch_warning() {
-        let t = Track::Video(VideoTrack {
+        let t = Track::Video(Box::new(VideoTrack {
             common: common(0, "hevc"),
             width: 1920,
             height: 1080,
@@ -548,7 +548,7 @@ mod tests {
                 ..Default::default()
             }),
             attached_pic: false,
-        });
+        }));
         let info = MediaInfo {
             container: ContainerInfo::default(),
             tracks: vec![t],
@@ -642,17 +642,14 @@ mod tests {
     fn fixture_snapshots() {
         for name in ["green-mile", "pianist", "expanse-s02e01", "fireflies"] {
             let info = fixture(name);
-            insta::assert_snapshot!(
-                format!("render-{name}"),
-                render(&info, &Theme::plain())
-            );
+            insta::assert_snapshot!(format!("render-{name}"), render(&info, &Theme::plain()));
             insta::assert_json_snapshot!(format!("json-{name}"), json_report(&info));
         }
     }
 
     #[test]
     fn json_report_serializes() {
-        let t = Track::Video(VideoTrack {
+        let t = Track::Video(Box::new(VideoTrack {
             common: common(0, "hevc"),
             width: 1920,
             height: 1080,
@@ -668,7 +665,7 @@ mod tests {
                 ..Default::default()
             }),
             attached_pic: false,
-        });
+        }));
         let info = MediaInfo {
             container: ContainerInfo {
                 title: Some("Some Movie".to_owned()),
@@ -701,7 +698,17 @@ mod tests {
     fn formats_bitrates() {
         assert_eq!(format_bitrate(24_189_987), "24.2 Mb/s");
         assert_eq!(format_bitrate(448_000), "448 kb/s");
+        assert_eq!(format_bitrate(447_999), "448 kb/s", "rounds, not truncates");
+        assert_eq!(format_bitrate(999_999), "1000 kb/s");
         assert_eq!(format_bitrate(386), "386 b/s");
+    }
+
+    #[test]
+    fn three_digit_index_keeps_separator() {
+        let mut c = common(100, "dts");
+        c.language = None;
+        let out = render_track(&audio(c), &Theme::plain());
+        assert!(out.starts_with("#100 audio"), "got: {out:?}");
     }
 
     #[test]

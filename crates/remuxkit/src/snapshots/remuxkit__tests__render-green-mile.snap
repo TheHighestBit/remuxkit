@@ -11,23 +11,23 @@ Size       31.9 GiB (24.2 Mb/s overall)
 #1  audio       truehd (Dolby TrueHD + Dolby Atmos)  11 objects  7.1  48 kHz  3.2 Mb/s  en  "TrueHD Atmos 7.1"  [default]
 #2  audio       ac3  5.1(side)  48 kHz  448 kb/s  en  "AC-3 5.1-EX"
 #3  audio       ac3  stereo  48 kHz  192 kb/s  en  "Commentary by Director Frank Darabont"
-#4  subtitle    hdmv_pgs_subtitle  bitmap  26 kb/s  en  "English (SDH)"  [sdh]
+#4  subtitle    hdmv_pgs_subtitle  bitmap  27 kb/s  en  "English (SDH)"  [sdh]
 #5  subtitle    hdmv_pgs_subtitle  bitmap  21 kb/s  zh  "Chinese (Mandarin Traditional)"
-#6  subtitle    hdmv_pgs_subtitle  bitmap  19 kb/s  da  "Danish"
+#6  subtitle    hdmv_pgs_subtitle  bitmap  20 kb/s  da  "Danish"
 #7  subtitle    hdmv_pgs_subtitle  bitmap  20 kb/s  nl  "Dutch"
 #8  subtitle    hdmv_pgs_subtitle  bitmap  19 kb/s  fi  "Finnish"
 #9  subtitle    hdmv_pgs_subtitle  bitmap  22 kb/s  fr  "French"
 #10 subtitle    hdmv_pgs_subtitle  bitmap  25 kb/s  de  "German (SDH)"  [sdh]
-#11 subtitle    hdmv_pgs_subtitle  bitmap  22 kb/s  el  "Greek"
-#12 subtitle    hdmv_pgs_subtitle  bitmap  20 kb/s  it  "Italian"
-#13 subtitle    hdmv_pgs_subtitle  bitmap  23 kb/s  it  "Italian (SDH)"  [sdh]
-#14 subtitle    hdmv_pgs_subtitle  bitmap  17 kb/s  ja  "Japanese"
-#15 subtitle    hdmv_pgs_subtitle  bitmap  15 kb/s  ko  "Korean"
-#16 subtitle    hdmv_pgs_subtitle  bitmap  21 kb/s  no  "Norwegian"
+#11 subtitle    hdmv_pgs_subtitle  bitmap  23 kb/s  el  "Greek"
+#12 subtitle    hdmv_pgs_subtitle  bitmap  21 kb/s  it  "Italian"
+#13 subtitle    hdmv_pgs_subtitle  bitmap  24 kb/s  it  "Italian (SDH)"  [sdh]
+#14 subtitle    hdmv_pgs_subtitle  bitmap  18 kb/s  ja  "Japanese"
+#15 subtitle    hdmv_pgs_subtitle  bitmap  16 kb/s  ko  "Korean"
+#16 subtitle    hdmv_pgs_subtitle  bitmap  22 kb/s  no  "Norwegian"
 #17 subtitle    hdmv_pgs_subtitle  bitmap  19 kb/s  pt  "Portuguese (Brazilian)"
-#18 subtitle    hdmv_pgs_subtitle  bitmap  20 kb/s  pt  "Portuguese (Iberian)"
+#18 subtitle    hdmv_pgs_subtitle  bitmap  21 kb/s  pt  "Portuguese (Iberian)"
 #19 subtitle    hdmv_pgs_subtitle  bitmap  22 kb/s  es  "Spanish (Castilian)"
-#20 subtitle    hdmv_pgs_subtitle  bitmap  23 kb/s  es  "Spanish (Latin American)"
-#21 subtitle    hdmv_pgs_subtitle  bitmap  17 kb/s  sv  "Swedish"
+#20 subtitle    hdmv_pgs_subtitle  bitmap  24 kb/s  es  "Spanish (Latin American)"
+#21 subtitle    hdmv_pgs_subtitle  bitmap  18 kb/s  sv  "Swedish"
 #22 subtitle    hdmv_pgs_subtitle  bitmap  18 kb/s  th  "Thai"
-#23 subtitle    hdmv_pgs_subtitle  bitmap  19 kb/s  tr  "Turkish"
+#23 subtitle    hdmv_pgs_subtitle  bitmap  20 kb/s  tr  "Turkish"

@@ -128,14 +128,25 @@ fn spatial_audio(mt: &RawMediaInfoTrack) -> SpatialAudio {
 
 /// Adds first-frame analysis data to the video track
 pub(crate) fn attach_bitstream(tracks: &mut [Track], frame: RawFrame) {
+    // mirror the frame probe's `V:0` selector: the first video track that
+    // is not an attached picture
     let Some(v) = tracks.iter_mut().find_map(|t| match t {
-        Track::Video(v) => Some(v),
+        Track::Video(v) if !v.attached_pic => Some(v),
         _ => None,
     }) else {
         return;
     };
 
     let bs = BitstreamInfo::from(frame);
+    if v.hdr == HdrFormat::Sdr
+        && v.color.transfer.is_none()
+        && matches!(
+            bs.color.transfer.as_deref(),
+            Some("smpte2084" | "arib-std-b67")
+        )
+    {
+        v.hdr = HdrFormat::Hdr10;
+    }
     if bs.hdr10plus && v.hdr == HdrFormat::Hdr10 {
         v.hdr = HdrFormat::Hdr10Plus;
     }
@@ -189,14 +200,14 @@ impl From<RawStream> for Track {
     fn from(raw: RawStream) -> Self {
         match raw.codec_type.as_str() {
             "video" => match (raw.width, raw.height) {
-                (Some(w), Some(h)) => Track::Video(VideoTrack {
+                (Some(w), Some(h)) => Track::Video(Box::new(VideoTrack {
                     width: w,
                     height: h,
                     pix_fmt: raw.pix_fmt.clone(),
                     bit_depth: raw
                         .bits_per_raw_sample
-                        .map(|b| b as u8)
-                        .or_else(|| raw.pix_fmt.as_deref().map(pix_fmt_bit_depth)),
+                        .and_then(|b| u8::try_from(b).ok())
+                        .or_else(|| raw.pix_fmt.as_deref().and_then(pix_fmt_bit_depth)),
                     frame_rate: raw.r_frame_rate.filter(|r| r.den != 0 && r.num != 0),
                     color: ColorInfo {
                         primaries: raw.color_primaries.clone(),
@@ -210,13 +221,13 @@ impl From<RawStream> for Track {
                     bitstream: None, // attached later via frame analysis
                     attached_pic: raw.disposition.attached_pic != 0,
                     common: common(&raw),
-                }),
+                })),
                 _ => other(raw),
             },
             "audio" => Track::Audio(AudioTrack {
                 channels: raw.channels,
                 channel_layout: raw.channel_layout.clone(),
-                sample_rate: raw.sample_rate.map(|r| r as u32),
+                sample_rate: raw.sample_rate.and_then(|r| u32::try_from(r).ok()),
                 profile: raw.profile.clone(),
                 commercial: None, // from MediaInfo, attached later
                 spatial: SpatialAudio::default(),
@@ -333,17 +344,30 @@ fn hdr_format(raw: &RawStream) -> HdrFormat {
 
 /// Per-component bit depth derived from the pixel format name, for when
 /// ffprobe omits `bits_per_raw_sample` (common for HEVC). Trailing digits
-/// after a planar `p` marker are the depth ("yuv420p10le" -> 10)
-fn pix_fmt_bit_depth(pix_fmt: &str) -> u8 {
+/// after a planar `p` marker are the depth ("yuv420p10le" -> 10); `None`
+/// when the name cannot be interpreted confidently
+fn pix_fmt_bit_depth(pix_fmt: &str) -> Option<u8> {
     let s = pix_fmt
         .strip_suffix("le")
         .or_else(|| pix_fmt.strip_suffix("be"))
         .unwrap_or(pix_fmt);
-    let run = s.len() - s.bytes().rev().take_while(u8::is_ascii_digit).count();
 
-    match (s[..run].ends_with('p'), s[run..].parse()) {
-        (true, Ok(depth)) => depth,
-        _ => 8,
+    // semi-planar "pNNN" family (p010, p216, ...): last two digits are the depth
+    if let Some(digits) = s.strip_prefix('p')
+        && digits.len() == 3
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return digits[1..].parse().ok().filter(|d| (8..=16).contains(d));
+    }
+
+    let run = s.len() - s.bytes().rev().take_while(u8::is_ascii_digit).count();
+    if run == s.len() {
+        return (!s.is_empty()).then_some(8);
+    }
+
+    match s[..run].ends_with('p').then(|| s[run..].parse::<u8>()) {
+        Some(Ok(depth)) if (8..=16).contains(&depth) => Some(depth),
+        _ => None,
     }
 }
 
@@ -368,7 +392,6 @@ mod tests {
 
     fn dovi(profile: u8, el: u8, compat: u8) -> SideData {
         SideData::Dovi(RawDoviConfig {
-            _tag: (),
             dv_profile: profile,
             dv_level: 6,
             rpu_present_flag: 1,
@@ -464,7 +487,7 @@ mod tests {
         let Track::Video(v) = Track::from(r) else {
             panic!("expected video track")
         };
-        v
+        *v
     }
 
     fn raw_video() -> RawStream {
@@ -556,7 +579,10 @@ mod tests {
             panic!("expected audio track")
         };
         assert_eq!(a.spatial, SpatialAudio::Atmos { objects: Some(11) });
-        assert_eq!(a.commercial.as_deref(), Some("Dolby TrueHD with Dolby Atmos"));
+        assert_eq!(
+            a.commercial.as_deref(),
+            Some("Dolby TrueHD with Dolby Atmos")
+        );
 
         let Track::Video(v) = &tracks[0] else {
             panic!("expected video track")
@@ -575,7 +601,11 @@ mod tests {
         let cases: &[(Option<&str>, Option<&str>, SpatialAudio)] = &[
             (None, None, SpatialAudio::None),
             (Some("DTS-HD Master Audio"), Some("XLL"), SpatialAudio::None),
-            (Some("DTS-HD Master Audio"), Some("XLL X"), SpatialAudio::DtsX),
+            (
+                Some("DTS-HD Master Audio"),
+                Some("XLL X"),
+                SpatialAudio::DtsX,
+            ),
             (Some("DTS:X"), None, SpatialAudio::DtsX),
             (
                 Some("Dolby TrueHD with Dolby Atmos"),
@@ -652,6 +682,39 @@ mod tests {
         assert_eq!(h.max_luminance, Some(4000.0));
         // and the healthy SEI-only direction raises no mismatch
         assert!(v.mismatches().is_empty());
+    }
+
+    #[test]
+    fn frame_analysis_skips_cover_art() {
+        let mut cover = raw_video();
+        cover.disposition.attached_pic = 1;
+        let mut tracks = vec![Track::from(cover), Track::from(raw_video())];
+
+        attach_bitstream(&mut tracks, frame(&["Dolby Vision RPU Data"]));
+
+        let Track::Video(c) = &tracks[0] else {
+            panic!("expected video track")
+        };
+        assert!(c.bitstream.is_none(), "cover art must be skipped");
+        let Track::Video(v) = &tracks[1] else {
+            panic!("expected video track")
+        };
+        assert!(v.bitstream.is_some(), "real video track gets the analysis");
+    }
+
+    #[test]
+    fn bitstream_transfer_backfills_classification() {
+        // no declared transfer at all -> Sdr before frame analysis
+        let mut tracks = vec![Track::from(raw_video())];
+        let mut f = frame(&[]);
+        f.color_transfer = Some("smpte2084".into());
+
+        attach_bitstream(&mut tracks, f);
+
+        let Track::Video(v) = &tracks[0] else {
+            panic!("expected video track")
+        };
+        assert_eq!(v.hdr, HdrFormat::Hdr10);
     }
 
     #[test]
@@ -755,11 +818,11 @@ mod tests {
                 max_average: Some(109),
                 ..Default::default()
             }),
-            SideData::MasteringDisplay(RawMasteringDisplay {
+            SideData::MasteringDisplay(Box::new(RawMasteringDisplay {
                 min_luminance: Some("5368709/1073741824".parse().unwrap()),
                 max_luminance: Some("4000/1".parse().unwrap()),
                 ..Default::default()
-            }),
+            })),
         ];
 
         let Track::Video(v) = Track::from(r) else {
@@ -777,16 +840,23 @@ mod tests {
 
     #[test]
     fn pix_fmt_bit_depths() {
-        let cases: &[(&str, u8)] = &[
-            ("yuv420p", 8),
-            ("yuvj420p", 8),
-            ("yuv420p10le", 10),
-            ("yuv444p12be", 12),
-            ("yuv420p16le", 16),
-            ("p010le", 10),
-            ("nv12", 8),
-            ("rgb24", 8),
-            ("gray", 8),
+        let cases: &[(&str, Option<u8>)] = &[
+            ("yuv420p", Some(8)),
+            ("yuvj420p", Some(8)),
+            ("yuv420p10le", Some(10)),
+            ("yuv444p12be", Some(12)),
+            ("yuv420p16le", Some(16)),
+            ("p010le", Some(10)),
+            ("p216le", Some(16)),
+            ("gray", Some(8)),
+            // packed/semi-planar names whose digits are not a per-component
+            ("nv12", None),
+            ("rgb24", None),
+            ("rgb48le", None),
+            ("gray16le", None),
+            ("x2rgb10le", None),
+            ("yuyv422", None),
+            ("yuv420p20le", None), // out-of-range depth marker
         ];
 
         for (input, expected) in cases {

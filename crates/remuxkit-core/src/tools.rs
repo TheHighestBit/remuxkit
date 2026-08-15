@@ -52,7 +52,7 @@ impl Tools {
     pub(crate) async fn run_ffprobe(&self, args: &[&str], input: &Path) -> Result<Vec<u8>, Error> {
         let output = command(&self.ffprobe)
             .args(args)
-            .arg(input)
+            .arg(absolute_input(input))
             .output()
             .await
             .map_err(Error::ProbeSpawn)?;
@@ -76,7 +76,7 @@ impl Tools {
     pub(crate) async fn mkvmerge_identify(&self, input: &Path) -> Option<Vec<u8>> {
         let output = command(&self.mkvmerge)
             .arg("-J")
-            .arg(input)
+            .arg(absolute_input(input))
             .output()
             .await
             .ok()?;
@@ -90,7 +90,7 @@ impl Tools {
     pub(crate) async fn mediainfo_json(&self, input: &Path) -> Option<Vec<u8>> {
         let output = command(&self.mediainfo)
             .arg("--Output=JSON")
-            .arg(input)
+            .arg(absolute_input(input))
             .output()
             .await
             .ok()?;
@@ -124,9 +124,16 @@ fn locate_in(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> PathBuf {
     name.into()
 }
 
+/// A path like `-weird.mkv` must reach the tool as a path, not get parsed
+/// as an option
+fn absolute_input(input: &Path) -> PathBuf {
+    std::path::absolute(input).unwrap_or_else(|_| input.to_owned())
+}
+
 fn command(program: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
     cmd.stdin(Stdio::null());
+    cmd.kill_on_drop(true);
 
     // Keep a console window from flashing when spawned from a GUI process
     #[cfg(windows)]

@@ -101,21 +101,52 @@ pub struct Disposition {
     pub multilayer: u8,
 }
 
-/// Side data for this stream, primarily used for DV and HDR10 information
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(untagged)]
+/// Side data for this stream, dispatched on `side_data_type` explicitly.
+#[derive(Debug, Clone)]
 pub enum SideData {
     Dovi(RawDoviConfig),
-    MasteringDisplay(RawMasteringDisplay),
+    MasteringDisplay(Box<RawMasteringDisplay>),
     ContentLight(RawContentLight),
+    Malformed(String),
     Unknown(serde_json::Value),
+}
+
+const DOVI_TAG: &str = "DOVI configuration record";
+const MASTERING_TAG: &str = "Mastering display metadata";
+const CONTENT_LIGHT_TAG: &str = "Content light level metadata";
+
+impl<'de> serde::Deserialize<'de> for SideData {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        fn dispatch<T: serde::de::DeserializeOwned>(
+            v: serde_json::Value,
+            tag: &str,
+            wrap: fn(T) -> SideData,
+        ) -> SideData {
+            serde_json::from_value(v)
+                .map(wrap)
+                .unwrap_or_else(|_| SideData::Malformed(tag.to_owned()))
+        }
+
+        let v = serde_json::Value::deserialize(d)?;
+        let tag = v
+            .get("side_data_type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+
+        Ok(match tag.as_deref() {
+            Some(DOVI_TAG) => dispatch(v, DOVI_TAG, SideData::Dovi),
+            Some(MASTERING_TAG) => dispatch(v, MASTERING_TAG, |m| {
+                SideData::MasteringDisplay(Box::new(m))
+            }),
+            Some(CONTENT_LIGHT_TAG) => dispatch(v, CONTENT_LIGHT_TAG, SideData::ContentLight),
+            _ => SideData::Unknown(v),
+        })
+    }
 }
 
 /// DV configuration for this VideoTrack
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct RawDoviConfig {
-    #[serde(rename = "side_data_type", deserialize_with = "de_expect_dovi")]
-    pub(crate) _tag: (),
     pub dv_profile: u8,
     pub dv_level: u8,
     pub rpu_present_flag: u8,
@@ -127,8 +158,6 @@ pub struct RawDoviConfig {
 /// Mastering display color volume (SMPTE 2086) side data record
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawMasteringDisplay {
-    #[serde(rename = "side_data_type", deserialize_with = "de_expect_mastering")]
-    pub(crate) _tag: (),
     #[serde(default, deserialize_with = "de_from_str")]
     pub red_x: Option<Rational>, // "11408507/16777216"
     #[serde(default, deserialize_with = "de_from_str")]
@@ -154,34 +183,8 @@ pub struct RawMasteringDisplay {
 /// Content light level (CTA-861.3) side data record
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawContentLight {
-    #[serde(
-        rename = "side_data_type",
-        deserialize_with = "de_expect_content_light"
-    )]
-    pub(crate) _tag: (),
     pub max_content: Option<u32>, // 1114 (MaxCLL, nits)
     pub max_average: Option<u32>, // 109 (MaxFALL, nits)
-}
-
-fn expect_tag<'de, D: serde::Deserializer<'de>>(d: D, want: &str) -> Result<(), D::Error> {
-    let s = String::deserialize(d)?;
-    if s == want {
-        Ok(())
-    } else {
-        Err(serde::de::Error::custom(format!("expected `{want}`")))
-    }
-}
-
-fn de_expect_dovi<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-    expect_tag(d, "DOVI configuration record")
-}
-
-fn de_expect_mastering<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-    expect_tag(d, "Mastering display metadata")
-}
-
-fn de_expect_content_light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-    expect_tag(d, "Content light level metadata")
 }
 
 /// One frame element from `-show_frames` output
@@ -261,8 +264,12 @@ pub struct RawMediaInfoMedia {
 pub struct RawMediaInfoTrack {
     #[serde(rename = "@type")]
     pub track_type: Option<String>, // "General", "Video", "Audio", "Text"
-    #[serde(rename = "StreamOrder", default, deserialize_with = "de_from_str")]
-    pub stream_order: Option<u64>, // "1"
+    #[serde(
+        rename = "StreamOrder",
+        default,
+        deserialize_with = "de_from_str_lenient"
+    )]
+    pub stream_order: Option<u64>, // "1" (matches the ffprobe stream index; "0-1" for TS)
     #[serde(rename = "Format_Commercial_IfAny")]
     pub format_commercial: Option<String>, // "Dolby TrueHD with Dolby Atmos"
     #[serde(rename = "Format_AdditionalFeatures")]
@@ -277,7 +284,7 @@ pub struct RawMediaInfoExtra {
     #[serde(
         rename = "NumberOfDynamicObjects",
         default,
-        deserialize_with = "de_from_str"
+        deserialize_with = "de_from_str_lenient"
     )]
     pub dynamic_objects: Option<u32>, // "11"
 }
@@ -322,7 +329,7 @@ pub struct ContainerInfo {
 /// Typed stream element
 #[derive(Debug, Clone, serde::Serialize)]
 pub enum Track {
-    Video(VideoTrack),
+    Video(Box<VideoTrack>),
     Audio(AudioTrack),
     Subtitle(SubtitleTrack),
     Attachment(AttachmentTrack),
@@ -535,6 +542,26 @@ where
     }
 }
 
+/// Like `de_from_str`, but an unparseable value degrades to `None` instead
+/// of failing the surrounding document. MediaInfo emits surprises like
+/// composite `"StreamOrder": "0-1"` for transport streams; one odd field
+/// must not silently discard the whole enrichment document
+fn de_from_str_lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: std::str::FromStr,
+{
+    let v: Option<MaybeStringly> = Option::deserialize(d)?;
+    let s = match v {
+        None => return Ok(None),
+        Some(MaybeStringly::Bool(b)) => b.to_string(),
+        Some(MaybeStringly::Num(n)) => n.to_string(),
+        Some(MaybeStringly::Str(s)) => s,
+    };
+
+    Ok(s.parse().ok())
+}
+
 /// Mainly for framerate, eg. "24000/1001"
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Rational {
@@ -604,6 +631,29 @@ impl std::str::FromStr for TagDuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_data_dispatches_on_tag() {
+        let dovi: SideData = serde_json::from_str(
+            r#"{"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_level": 6,
+                "rpu_present_flag": 1, "el_present_flag": 0, "bl_present_flag": 1,
+                "dv_bl_signal_compatibility_id": 1}"#,
+        )
+        .unwrap();
+        assert!(matches!(dovi, SideData::Dovi(c) if c.dv_profile == 8));
+
+        // a recognized tag with a broken payload must not be misfiled as Unknown
+        let malformed: SideData = serde_json::from_str(
+            r#"{"side_data_type": "DOVI configuration record", "dv_profile": "wat"}"#,
+        )
+        .unwrap();
+        assert!(matches!(malformed, SideData::Malformed(t) if t == "DOVI configuration record"));
+
+        let unknown: SideData =
+            serde_json::from_str(r#"{"side_data_type": "Stereo 3D", "type": "side by side"}"#)
+                .unwrap();
+        assert!(matches!(unknown, SideData::Unknown(_)));
+    }
 
     #[test]
     fn rational_parses() {

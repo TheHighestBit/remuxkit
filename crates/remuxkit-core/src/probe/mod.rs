@@ -48,25 +48,29 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         "-print_format",
         "json",
         "-select_streams",
-        "v:0",
+        "V:0", // uppercase: first video stream that is NOT an attached picture
         "-read_intervals",
         "%+#1",
         "-show_frames",
         "-show_error",
     ];
 
+    // ceiling for the best-effort enrichment probes; a wedged tool must
+    // not hang the whole probe (the hard-required metadata pass is exempt)
+    const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
     let (metadata, frames, mkv, mi) = tokio::join!(
         tools.run_ffprobe(METADATA_ARGS, input),
-        tools.run_ffprobe(FRAME_ARGS, input),
-        tools.mkvmerge_identify(input),
-        tools.mediainfo_json(input),
+        tokio::time::timeout(SOFT_TIMEOUT, tools.run_ffprobe(FRAME_ARGS, input)),
+        tokio::time::timeout(SOFT_TIMEOUT, tools.mkvmerge_identify(input)),
+        tokio::time::timeout(SOFT_TIMEOUT, tools.mediainfo_json(input)),
     );
 
     assemble(
         &metadata?,
-        frames.ok().as_deref(),
-        mkv.as_deref(),
-        mi.as_deref(),
+        frames.ok().and_then(Result::ok).as_deref(),
+        mkv.ok().flatten().as_deref(),
+        mi.ok().flatten().as_deref(),
     )
 }
 
@@ -239,13 +243,20 @@ mod tests {
                      "Format": "MLP FBA",
                      "Format_Commercial_IfAny": "Dolby TrueHD with Dolby Atmos",
                      "Format_AdditionalFeatures": "16-ch",
-                     "extra": {"NumberOfDynamicObjects": "11", "BedChannelCount": "1"}}
+                     "extra": {"NumberOfDynamicObjects": "11", "BedChannelCount": "1"}},
+                    {"@type": "Audio", "StreamOrder": "0-1",
+                     "Format_Commercial_IfAny": "DTS-HD Master Audio"}
                 ]
             }
         }"#;
 
         let mi = parse_mediainfo(json.as_bytes()).expect("parses");
-        assert_eq!(mi.media.tracks.len(), 2);
+        assert_eq!(mi.media.tracks.len(), 3);
+
+        // composite TS-style StreamOrder degrades one field, not the document
+        let ts = &mi.media.tracks[2];
+        assert_eq!(ts.stream_order, None);
+        assert_eq!(ts.format_commercial.as_deref(), Some("DTS-HD Master Audio"));
 
         let a = &mi.media.tracks[1];
         assert_eq!(a.track_type.as_deref(), Some("Audio"));
