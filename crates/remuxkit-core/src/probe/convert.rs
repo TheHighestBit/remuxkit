@@ -1,13 +1,5 @@
 use super::types::*;
 
-#[derive(Debug, thiserror::Error)]
-#[error("invalid RawStream `{input}`")]
-pub struct ExtractTrackError {
-    input: String,
-    #[source]
-    source: std::num::ParseIntError,
-}
-
 impl From<RawStream> for Track {
     fn from(raw: RawStream) -> Self {
         match raw.codec_type.as_str() {
