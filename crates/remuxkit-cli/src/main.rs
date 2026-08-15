@@ -29,6 +29,10 @@ enum Cli {
     },
 
     /// Produce a new MKV from an existing one
+    ///
+    /// Tracks are addressed by the `#N` ids shown by `probe`. Id lists are
+    /// comma-separated (`--keep 0,1,4`); list flags may also be repeated.
+    #[command(after_help = REMUX_EXAMPLES)]
     Remux {
         /// The media file to remux
         path: PathBuf,
@@ -85,24 +89,26 @@ impl ToolArgs {
 /// The remux edits, mapped onto a `RemuxSpec` by the remux command
 #[derive(clap::Args)]
 struct RemuxOpts {
-    /// Track ids to keep, in output order (default: all, source order)
+    /// Comma-separated track ids to keep, in output order (default: all
+    /// tracks, source order); e.g. `--keep 0,1,4`
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     keep: Option<Vec<u64>>,
 
-    /// Make these tracks the default of their class, clearing the flag on
-    /// the other kept tracks of the same class
+    /// Comma-separated ids to make the default of their class; the flag
+    /// is cleared on the other kept tracks of the same class
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     default: Vec<u64>,
 
-    /// Set the forced-display flag on these tracks
+    /// Comma-separated ids to set the forced-display flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     forced: Vec<u64>,
 
-    /// Set a track's language (repeatable)
+    /// Set a track's language, e.g. `--language 1:en` (repeatable)
     #[arg(long = "language", value_parser = parse_id_value, value_name = "ID:LANG")]
     languages: Vec<(u64, String)>,
 
-    /// Rename a track; an empty name removes it (repeatable)
+    /// Rename a track, e.g. `--name "1:Main Audio"`; an empty name
+    /// (`--name 1:`) removes it (repeatable)
     #[arg(long = "name", value_parser = parse_id_value, value_name = "ID:NAME")]
     names: Vec<(u64, String)>,
 
@@ -122,6 +128,17 @@ struct RemuxOpts {
     #[arg(long)]
     overwrite: bool,
 }
+
+const REMUX_EXAMPLES: &str = "Examples:
+  Keep video, the first audio track, and English subtitles; make that
+  audio the default:
+      remuxkit-cli remux in.mkv -o out.mkv --keep 0,1,4 --default 1
+
+  Rename and re-tag a track (ids come from `remuxkit-cli probe in.mkv`):
+      remuxkit-cli remux in.mkv -o out.mkv --language 1:en --name \"1:Main Audio\"
+
+  Retitle the file and drop its attachments:
+      remuxkit-cli remux in.mkv -o out.mkv --title \"The Green Mile (1999)\" --no-attachments";
 
 /// "3:eng" -> (3, "eng"); the value may be empty ("3:")
 fn parse_id_value(s: &str) -> Result<(u64, String), String> {
