@@ -1,7 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+
+use tokio::io::AsyncBufReadExt as _;
+use tokio::process::{Child, ChildStdout};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::error::Error;
+use crate::job::{Job, JobError, JobEvent, JobHandle, JobOutcome};
 
 /// The external binaries remuxkit shells out to.
 ///
@@ -97,6 +103,102 @@ impl Tools {
 
         output.status.success().then_some(output.stdout)
     }
+
+    /// Spawn mkvmerge with `args` as a streaming job.
+    ///
+    /// Must be called from within a tokio runtime.
+    #[allow(dead_code)]
+    pub(crate) fn spawn_mkvmerge_job(&self, args: &[std::ffi::OsString]) -> Result<Job, Error> {
+        let mut cmd = command(&self.mkvmerge);
+        cmd.arg("--gui-mode").args(args);
+        spawn_job(
+            cmd,
+            "mkvmerge",
+            crate::job::mkvmerge_event,
+            crate::job::mkvmerge_outcome,
+        )
+    }
+}
+
+/// Spawn `cmd` as a job: a driver task pumps parsed stdout lines into the
+/// event channel and reports the outcome through the handle. `parse` and
+/// `outcome` define the tool's protocol: how its stdout lines map to
+/// events, and what its exit codes mean
+fn spawn_job(
+    mut cmd: tokio::process::Command,
+    tool: &'static str,
+    parse: fn(&str) -> Option<JobEvent>,
+    outcome: fn(Option<i32>, Vec<String>) -> Result<JobOutcome, JobError>,
+) -> Result<Job, Error> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|source| Error::JobSpawn { tool, source })?;
+    let stdout = child.stdout.take().expect("stdout was piped");
+
+    let (events_tx, events) = mpsc::channel(256);
+    let cancel = Arc::new(Notify::new());
+    let (done_tx, done_rx) = oneshot::channel();
+    tokio::spawn(drive_job(
+        child,
+        stdout,
+        parse,
+        outcome,
+        events_tx,
+        Arc::clone(&cancel),
+        done_tx,
+    ));
+
+    Ok(Job {
+        events,
+        handle: JobHandle::new(cancel, done_rx),
+    })
+}
+
+async fn drive_job(
+    mut child: Child,
+    stdout: ChildStdout,
+    parse: fn(&str) -> Option<JobEvent>,
+    outcome: fn(Option<i32>, Vec<String>) -> Result<JobOutcome, JobError>,
+    events: mpsc::Sender<JobEvent>,
+    cancel: Arc<Notify>,
+    done: oneshot::Sender<Result<JobOutcome, JobError>>,
+) {
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let mut errors: Vec<String> = Vec::new();
+
+    let result = loop {
+        tokio::select! {
+            _ = cancel.notified() => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                break Err(JobError::Cancelled);
+            }
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    let Some(event) = parse(&line) else { continue };
+                    if let JobEvent::Error(message) = &event {
+                        errors.push(message.clone());
+                    }
+
+                    // Even if receiver is dropped, we still want to keep reading stdout
+                    // to avoid blocking the child process
+                    let _ = events.send(event).await;
+                }
+                Ok(None) => match child.wait().await {
+                    Ok(status) => break outcome(status.code(), errors),
+                    Err(e) => break Err(JobError::Io(e)),
+                },
+                Err(e) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    break Err(JobError::Io(e));
+                }
+            }
+        }
+    };
+
+    let _ = done.send(result);
 }
 
 fn locate(name: &str) -> PathBuf {
@@ -216,6 +318,125 @@ mod tests {
             PathBuf::from("missing-tool"),
             "falls back to PATH resolution"
         );
+    }
+
+    /// A stand-in for a real tool: a shell one-liner whose stdout and exit
+    /// code the test controls
+    fn fake_tool(script: &str) -> tokio::process::Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = command(Path::new("cmd"));
+            cmd.args(["/C", script]);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = command(Path::new("sh"));
+            cmd.args(["-c", script]);
+            cmd
+        }
+    }
+
+    /// Run the fake under the mkvmerge protocol
+    fn fake_job(script: &str) -> Job {
+        spawn_job(
+            fake_tool(script),
+            "fake",
+            crate::job::mkvmerge_event,
+            crate::job::mkvmerge_outcome,
+        )
+        .unwrap()
+    }
+
+    async fn drain(job: &mut Job) -> Vec<JobEvent> {
+        let mut events = Vec::new();
+        while let Some(e) = job.events.recv().await {
+            events.push(e);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn job_streams_events_and_reports_warning_outcome() {
+        #[cfg(windows)]
+        let script = "echo #GUI#progress 50% & echo noise & echo #GUI#warning boo & exit 1";
+        #[cfg(not(windows))]
+        let script = "echo '#GUI#progress 50%'; echo noise; echo '#GUI#warning boo'; exit 1";
+
+        let mut job = fake_job(script);
+        assert_eq!(
+            drain(&mut job).await,
+            vec![JobEvent::Progress(0.5), JobEvent::Warning("boo".to_owned())]
+        );
+        assert!(matches!(
+            job.handle.wait().await,
+            Ok(JobOutcome::SuccessWithWarnings)
+        ));
+    }
+
+    #[tokio::test]
+    async fn job_success_and_failure_exit_codes() {
+        #[cfg(windows)]
+        let ok_script = "echo #GUI#progress 100% & exit 0";
+        #[cfg(not(windows))]
+        let ok_script = "echo '#GUI#progress 100%'; exit 0";
+
+        let mut job = fake_job(ok_script);
+        drain(&mut job).await;
+        assert!(matches!(job.handle.wait().await, Ok(JobOutcome::Success)));
+
+        #[cfg(windows)]
+        let fail_script = "echo #GUI#error boom & exit 2";
+        #[cfg(not(windows))]
+        let fail_script = "echo '#GUI#error boom'; exit 2";
+
+        let mut job = fake_job(fail_script);
+        assert_eq!(
+            drain(&mut job).await,
+            vec![JobEvent::Error("boom".to_owned())]
+        );
+        match job.handle.wait().await {
+            Err(JobError::Failed {
+                code: Some(2),
+                errors,
+            }) => assert_eq!(errors, ["boom"]),
+            other => panic!("expected Failed with code 2, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_the_child() {
+        #[cfg(windows)]
+        let script = "echo #GUI#progress 10% & ping -n 30 127.0.0.1 > NUL";
+        #[cfg(not(windows))]
+        let script = "echo '#GUI#progress 10%'; sleep 30";
+
+        let mut job = fake_job(script);
+        assert!(job.events.recv().await.is_some(), "the job is running");
+
+        // cancel through the detached signal, as a GUI would
+        job.handle.canceller().cancel();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), job.handle.wait())
+            .await
+            .expect("cancellation must not hang");
+        assert!(
+            matches!(outcome, Err(JobError::Cancelled)),
+            "got: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn job_spawn_failure_is_reported() {
+        let tools = Tools {
+            mkvmerge: "definitely-not-a-real-mkvmerge".into(),
+            ..Default::default()
+        };
+
+        match tools.spawn_mkvmerge_job(&[]) {
+            Err(Error::JobSpawn { tool, .. }) => assert_eq!(tool, "mkvmerge"),
+            Ok(_) => panic!("expected JobSpawn error, got a running job"),
+            Err(other) => panic!("expected JobSpawn, got: {other:?}"),
+        }
     }
 
     #[test]

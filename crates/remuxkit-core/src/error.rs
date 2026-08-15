@@ -24,4 +24,11 @@ pub enum Error {
 
     #[error("Failed to parse raw JSON output from ffprobe")]
     ProbeParse(#[source] serde_path_to_error::Error<serde_json::Error>),
+
+    #[error("Failed to launch {tool}")]
+    JobSpawn {
+        tool: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
