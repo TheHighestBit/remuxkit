@@ -2,9 +2,11 @@ use std::path::Path;
 
 use anstyle::Style;
 use anyhow::Context as _;
+use remuxkit_core::probe::display::{
+    format_bitrate, format_duration, format_fps, format_khz, format_size,
+};
 use remuxkit_core::probe::{
-    self, DvProfile, HdrFormat, MediaInfo, Mismatch, Rational, SpatialAudio, SubtitleKind, Track,
-    TrackCommon,
+    self, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind, Track, TrackCommon,
 };
 use remuxkit_core::tools::Tools;
 
@@ -104,10 +106,7 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
         out.push('\n');
         if let Track::Video(v) = t {
             for m in v.mismatches() {
-                out.push_str(&format!(
-                    "    {}\n",
-                    th.paint(WARN, format!("! {}", mismatch_label(&m)))
-                ));
+                out.push_str(&format!("    {}\n", th.paint(WARN, format!("! {m}"))));
             }
         }
     }
@@ -117,25 +116,6 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
 
 fn header_line(th: &Theme, label: &str, value: &str) -> String {
     format!("{}  {value}\n", th.paint(DIM, format!("{label:<9}")))
-}
-
-fn mismatch_label(m: &Mismatch) -> String {
-    match m {
-        Mismatch::DvDeclaredButNoRpu => {
-            "DV config record declared, but no RPUs found in the bitstream".to_owned()
-        }
-        Mismatch::RpuWithoutConfigRecord => {
-            "DV RPUs found in the bitstream, but no config record declared".to_owned()
-        }
-        Mismatch::Hdr10MetadataOnlyInContainer => {
-            "HDR10 metadata exists only at container level; may be lost on remux".to_owned()
-        }
-        Mismatch::ColorDisagrees {
-            field,
-            declared,
-            bitstream,
-        } => format!("color {field} declared as {declared}, but bitstream says {bitstream}"),
-    }
 }
 
 fn render_track(track: &Track, th: &Theme) -> String {
@@ -163,7 +143,7 @@ fn render_track(track: &Track, th: &Theme) -> String {
                 HdrFormat::Hdr10 | HdrFormat::Hdr10Plus => HDR,
                 HdrFormat::DolbyVision(_) => DV,
             };
-            f.push(th.paint(hdr_style, hdr_label(v.hdr)));
+            f.push(th.paint(hdr_style, v.hdr.to_string()));
 
             if let Some(h) = v.hdr10 {
                 if let Some(cll) = h.max_cll {
@@ -280,71 +260,13 @@ fn tail(f: &mut Vec<String>, th: &Theme, c: &TrackCommon, extra_flags: &[(&str, 
     }
 }
 
-fn hdr_label(hdr: HdrFormat) -> String {
-    match hdr {
-        HdrFormat::Sdr => "SDR".to_owned(),
-        HdrFormat::Hdr10 => "HDR10".to_owned(),
-        HdrFormat::Hdr10Plus => "HDR10+".to_owned(),
-        HdrFormat::DolbyVision(p) => match p {
-            DvProfile::P5 => "Dolby Vision P5".to_owned(),
-            DvProfile::P7 => "Dolby Vision P7".to_owned(),
-            DvProfile::P8 { compat_id } => {
-                let compat = match compat_id {
-                    1 | 6 => " (HDR10 compatible)",
-                    2 => " (SDR compatible)",
-                    4 => " (HLG compatible)",
-                    _ => "",
-                };
-                format!("Dolby Vision P8.{compat_id}{compat}")
-            }
-            DvProfile::Other(p) => format!("Dolby Vision P{p}"),
-        },
-    }
-}
-
-fn format_fps(r: Rational) -> String {
-    let fps = format!("{:.3}", r.num as f64 / r.den as f64);
-    fps.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
-
-fn format_khz(hz: u32) -> String {
-    if hz.is_multiple_of(1000) {
-        format!("{} kHz", hz / 1000)
-    } else {
-        format!("{:.1} kHz", hz as f64 / 1000.0)
-    }
-}
-
-fn format_duration(secs: f64) -> String {
-    let total = secs.round() as u64;
-    format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
-}
-
-fn format_size(bytes: u64) -> String {
-    let b = bytes as f64;
-    match b {
-        _ if b >= 1024f64.powi(3) => format!("{:.1} GiB", b / 1024f64.powi(3)),
-        _ if b >= 1024f64.powi(2) => format!("{:.1} MiB", b / 1024f64.powi(2)),
-        _ => format!("{:.1} KiB", b / 1024.0),
-    }
-}
-
-fn format_bitrate(bps: u64) -> String {
-    if bps >= 1_000_000 {
-        format!("{:.1} Mb/s", bps as f64 / 1e6)
-    } else if bps >= 1000 {
-        format!("{} kb/s", (bps + 500) / 1000)
-    } else {
-        format!("{bps} b/s")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::fixture;
     use remuxkit_core::probe::{
-        AudioTrack, BitstreamInfo, ColorInfo, ContainerInfo, Hdr10Info, SubtitleTrack, VideoTrack,
+        AudioTrack, BitstreamInfo, ColorInfo, ContainerInfo, DvProfile, Hdr10Info, SubtitleTrack,
+        VideoTrack,
     };
 
     fn common(index: u32, codec: &str) -> TrackCommon {
@@ -571,27 +493,11 @@ mod tests {
     }
 
     #[test]
-    fn formats_bitrates() {
-        assert_eq!(format_bitrate(24_189_987), "24.2 Mb/s");
-        assert_eq!(format_bitrate(448_000), "448 kb/s");
-        assert_eq!(format_bitrate(447_999), "448 kb/s", "rounds, not truncates");
-        assert_eq!(format_bitrate(999_999), "1000 kb/s");
-        assert_eq!(format_bitrate(386), "386 b/s");
-    }
-
-    #[test]
     fn three_digit_index_keeps_separator() {
         let mut c = common(100, "dts");
         c.language = None;
         let out = render_track(&audio(c), &Theme::plain());
         assert!(out.starts_with("#100 audio"), "got: {out:?}");
-    }
-
-    #[test]
-    fn formats_durations() {
-        assert_eq!(format_duration(11371.463), "3:09:31");
-        assert_eq!(format_duration(59.6), "0:01:00");
-        assert_eq!(format_duration(0.0), "0:00:00");
     }
 
     #[test]
