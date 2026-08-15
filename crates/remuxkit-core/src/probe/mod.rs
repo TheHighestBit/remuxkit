@@ -62,14 +62,29 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         tools.mediainfo_json(input),
     );
 
-    let mut info = parse(&metadata?)?;
-    if let Some(frame) = frames.ok().and_then(|out| parse_first_frame(&out)) {
+    assemble(
+        &metadata?,
+        frames.ok().as_deref(),
+        mkv.as_deref(),
+        mi.as_deref(),
+    )
+}
+
+/// Builds a [`MediaInfo`] from raw tool outputs
+pub fn assemble(
+    metadata: &[u8],
+    frames: Option<&[u8]>,
+    mkvmerge: Option<&[u8]>,
+    mediainfo: Option<&[u8]>,
+) -> Result<MediaInfo, Error> {
+    let mut info = parse(metadata)?;
+    if let Some(frame) = frames.and_then(parse_first_frame) {
         convert::attach_bitstream(&mut info.tracks, frame);
     }
-    if let Some(ident) = mkv.and_then(|out| parse_mkv_ident(&out)) {
+    if let Some(ident) = mkvmerge.and_then(parse_mkv_ident) {
         convert::attach_mkv_ident(&mut info.tracks, ident);
     }
-    if let Some(raw) = mi.and_then(|out| parse_mediainfo(&out)) {
+    if let Some(raw) = mediainfo.and_then(parse_mediainfo) {
         convert::attach_mediainfo(&mut info.tracks, raw);
     }
 

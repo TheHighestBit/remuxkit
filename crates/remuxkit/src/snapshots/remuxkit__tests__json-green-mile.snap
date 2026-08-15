@@ -1,0 +1,539 @@
+---
+source: crates/remuxkit/src/main.rs
+expression: json_report(&info)
+---
+{
+  "container": {
+    "format": "matroska,webm",
+    "duration_secs": 11315.584,
+    "size_bytes": 34215479539,
+    "bit_rate": 24189987,
+    "title": "The Green Mile (1999)"
+  },
+  "tracks": [
+    {
+      "Video": {
+        "common": {
+          "index": 0,
+          "codec": "hevc",
+          "codec_id": "V_MPEGH/ISO/HEVC",
+          "language": null,
+          "language_ietf": "und",
+          "title": null,
+          "default": true,
+          "forced": false,
+          "duration_secs": 11315.555,
+          "bit_rate": 20139474,
+          "uid": 13316683971434629284
+        },
+        "width": 3840,
+        "height": 2076,
+        "pix_fmt": "yuv420p10le",
+        "bit_depth": 10,
+        "frame_rate": {
+          "num": 24000,
+          "den": 1001
+        },
+        "color": {
+          "primaries": "bt2020",
+          "transfer": "smpte2084",
+          "matrix": "bt2020nc",
+          "range": "tv"
+        },
+        "hdr": {
+          "DolbyVision": {
+            "P8": {
+              "compat_id": 1
+            }
+          }
+        },
+        "hdr10": {
+          "max_cll": 1114,
+          "max_fall": 109,
+          "min_luminance": 0.004999999888241291,
+          "max_luminance": 4000.0
+        },
+        "dovi": {
+          "profile": 8,
+          "level": 10,
+          "rpu_present": true,
+          "el_present": false,
+          "bl_present": true,
+          "compat_id": 1
+        },
+        "bitstream": {
+          "hdr10plus": false,
+          "dv_rpu": true,
+          "hdr10": {
+            "max_cll": 1114,
+            "max_fall": 109,
+            "min_luminance": 0.005,
+            "max_luminance": 4000.0
+          },
+          "color": {
+            "primaries": "bt2020",
+            "transfer": "smpte2084",
+            "matrix": "bt2020nc",
+            "range": "tv"
+          },
+          "interlaced": false
+        },
+        "attached_pic": false
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 1,
+          "codec": "truehd",
+          "codec_id": "A_TRUEHD",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "TrueHD Atmos 7.1",
+          "default": true,
+          "forced": false,
+          "duration_secs": 11315.556,
+          "bit_rate": 3151392,
+          "uid": 11829293983116057298
+        },
+        "channels": 8,
+        "channel_layout": "7.1",
+        "sample_rate": 48000,
+        "profile": "Dolby TrueHD + Dolby Atmos",
+        "commercial": "Dolby TrueHD with Dolby Atmos",
+        "spatial": {
+          "Atmos": {
+            "objects": 11
+          }
+        }
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 2,
+          "codec": "ac3",
+          "codec_id": "A_AC3",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "AC-3 5.1-EX",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 448000,
+          "uid": 9149428972186307404
+        },
+        "channels": 6,
+        "channel_layout": "5.1(side)",
+        "sample_rate": 48000,
+        "profile": null,
+        "commercial": "Dolby Digital",
+        "spatial": "None"
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 3,
+          "codec": "ac3",
+          "codec_id": "A_AC3",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "Commentary by Director Frank Darabont",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.552,
+          "bit_rate": 192000,
+          "uid": 14804482855037480936
+        },
+        "channels": 2,
+        "channel_layout": "stereo",
+        "sample_rate": 48000,
+        "profile": null,
+        "commercial": "Dolby Digital",
+        "spatial": "None"
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 4,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "English (SDH)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 26658,
+          "uid": 11959228373500470059
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": true
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 5,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "chi",
+          "language_ietf": "zh",
+          "title": "Chinese (Mandarin Traditional)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 21165,
+          "uid": 5012862976453914954
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 6,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "dan",
+          "language_ietf": "da",
+          "title": "Danish",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 19790,
+          "uid": 10706224211093368369
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 7,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "dut",
+          "language_ietf": "nl",
+          "title": "Dutch",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 20373,
+          "uid": 13343148286177807818
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 8,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "fin",
+          "language_ietf": "fi",
+          "title": "Finnish",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 19353,
+          "uid": 12089940370368003297
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 9,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "fre",
+          "language_ietf": "fr",
+          "title": "French",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 22080,
+          "uid": 12002155905244257176
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 10,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "ger",
+          "language_ietf": "de",
+          "title": "German (SDH)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 25438,
+          "uid": 10929271805974512074
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": true
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 11,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "gre",
+          "language_ietf": "el",
+          "title": "Greek",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 22574,
+          "uid": 2498846097124026733
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 12,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "ita",
+          "language_ietf": "it",
+          "title": "Italian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 20925,
+          "uid": 2672624683781528363
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 13,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "ita",
+          "language_ietf": "it",
+          "title": "Italian (SDH)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 23864,
+          "uid": 6491093296751305788
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": true
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 14,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "jpn",
+          "language_ietf": "ja",
+          "title": "Japanese",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 17832,
+          "uid": 17296789968379395963
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 15,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "kor",
+          "language_ietf": "ko",
+          "title": "Korean",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 15549,
+          "uid": 13312048036062104562
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 16,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "nor",
+          "language_ietf": "no",
+          "title": "Norwegian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 21932,
+          "uid": 2982368606476182142
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 17,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "por",
+          "language_ietf": "pt",
+          "title": "Portuguese (Brazilian)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 19440,
+          "uid": 9123250733825541326
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 18,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "por",
+          "language_ietf": "pt",
+          "title": "Portuguese (Iberian)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 20801,
+          "uid": 11812267693291330544
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 19,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "spa",
+          "language_ietf": "es",
+          "title": "Spanish (Castilian)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 22444,
+          "uid": 3419874438179425982
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 20,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "spa",
+          "language_ietf": "es",
+          "title": "Spanish (Latin American)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 23932,
+          "uid": 15807479869053333109
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 21,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "swe",
+          "language_ietf": "sv",
+          "title": "Swedish",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 17542,
+          "uid": 7317189987678164572
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 22,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "tha",
+          "language_ietf": "th",
+          "title": "Thai",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 18167,
+          "uid": 15035407763918977752
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 23,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "tur",
+          "language_ietf": "tr",
+          "title": "Turkish",
+          "default": false,
+          "forced": false,
+          "duration_secs": 11315.584,
+          "bit_rate": 19985,
+          "uid": 8249848232019396770
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    }
+  ],
+  "mismatches": []
+}

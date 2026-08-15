@@ -1,0 +1,326 @@
+---
+source: crates/remuxkit/src/main.rs
+expression: json_report(&info)
+---
+{
+  "container": {
+    "format": "matroska,webm",
+    "duration_secs": 5318.395,
+    "size_bytes": 26206080023,
+    "bit_rate": 39419531,
+    "title": null
+  },
+  "tracks": [
+    {
+      "Video": {
+        "common": {
+          "index": 0,
+          "codec": "h264",
+          "codec_id": "V_MPEG4/ISO/AVC",
+          "language": null,
+          "language_ietf": "und",
+          "title": null,
+          "default": true,
+          "forced": false,
+          "duration_secs": 5311.598,
+          "bit_rate": 35153260,
+          "uid": 1589839706741236611
+        },
+        "width": 1920,
+        "height": 1080,
+        "pix_fmt": "yuv420p",
+        "bit_depth": 8,
+        "frame_rate": {
+          "num": 24000,
+          "den": 1001
+        },
+        "color": {
+          "primaries": null,
+          "transfer": null,
+          "matrix": null,
+          "range": null
+        },
+        "hdr": "Sdr",
+        "hdr10": null,
+        "dovi": null,
+        "bitstream": {
+          "hdr10plus": false,
+          "dv_rpu": false,
+          "hdr10": null,
+          "color": {
+            "primaries": null,
+            "transfer": null,
+            "matrix": null,
+            "range": null
+          },
+          "interlaced": false
+        },
+        "attached_pic": false
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 1,
+          "codec": "flac",
+          "codec_id": "A_FLAC",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "FLAC 2.0",
+          "default": true,
+          "forced": false,
+          "duration_secs": 5314.006,
+          "bit_rate": 1277471,
+          "uid": 7902586842734564486
+        },
+        "channels": 2,
+        "channel_layout": "stereo",
+        "sample_rate": 48000,
+        "profile": null,
+        "commercial": null,
+        "spatial": "None"
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 2,
+          "codec": "flac",
+          "codec_id": "A_FLAC",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "FLAC 2.0",
+          "default": false,
+          "forced": false,
+          "duration_secs": 5314.006,
+          "bit_rate": 1186902,
+          "uid": 15411709405191081892
+        },
+        "channels": 2,
+        "channel_layout": "stereo",
+        "sample_rate": 48000,
+        "profile": null,
+        "commercial": null,
+        "spatial": "None"
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 3,
+          "codec": "flac",
+          "codec_id": "A_FLAC",
+          "language": "jpn",
+          "language_ietf": "ja",
+          "title": null,
+          "default": false,
+          "forced": false,
+          "duration_secs": 5311.601,
+          "bit_rate": 1360995,
+          "uid": 5792379620248921085
+        },
+        "channels": 2,
+        "channel_layout": "stereo",
+        "sample_rate": 48000,
+        "profile": null,
+        "commercial": null,
+        "spatial": "None"
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 4,
+          "codec": "flac",
+          "codec_id": "A_FLAC",
+          "language": "jpn",
+          "language_ietf": "ja",
+          "title": "Commentary by Director Isao Takahata & Staff",
+          "default": false,
+          "forced": false,
+          "duration_secs": 5318.395,
+          "bit_rate": 414502,
+          "uid": 14908959070051498905
+        },
+        "channels": 2,
+        "channel_layout": "stereo",
+        "sample_rate": 48000,
+        "profile": null,
+        "commercial": null,
+        "spatial": "None"
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 5,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": null,
+          "default": true,
+          "forced": false,
+          "duration_secs": 5318.395,
+          "bit_rate": 19780,
+          "uid": 4274426945115989780
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 6,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "English (Foreign)",
+          "default": false,
+          "forced": true,
+          "duration_secs": 5318.395,
+          "bit_rate": 55841,
+          "uid": 1893783093863497653
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 7,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "chi",
+          "language_ietf": "zh-Hans",
+          "title": "Chinese (Simplified)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 5318.395,
+          "bit_rate": 18704,
+          "uid": 13034115261591882125
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 8,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "chi",
+          "language_ietf": "zh-Hant",
+          "title": "Chinese (Traditional)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 5318.395,
+          "bit_rate": 19171,
+          "uid": 17478198805679509740
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 9,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "fre",
+          "language_ietf": "fr-FR",
+          "title": "French (Parisian)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 5318.395,
+          "bit_rate": 12589,
+          "uid": 1994960763116559322
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 10,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "ger",
+          "language_ietf": "de",
+          "title": "German",
+          "default": false,
+          "forced": false,
+          "duration_secs": 5318.395,
+          "bit_rate": 24390,
+          "uid": 13363266545503828149
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 11,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "ita",
+          "language_ietf": "it",
+          "title": "Italian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 5318.395,
+          "bit_rate": 21628,
+          "uid": 16803981912371335019
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 12,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "jpn",
+          "language_ietf": "ja",
+          "title": "Japanese",
+          "default": false,
+          "forced": false,
+          "duration_secs": 5318.395,
+          "bit_rate": 20523,
+          "uid": 17127341330138736835
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 13,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "English (Commentary)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 5318.395,
+          "bit_rate": 37321,
+          "uid": 13637890758392988925
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    }
+  ],
+  "mismatches": []
+}

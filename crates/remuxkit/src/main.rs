@@ -620,6 +620,36 @@ mod tests {
         );
     }
 
+    fn fixture(name: &str) -> MediaInfo {
+        let load = |doc: &str| {
+            let path = format!(
+                "{}/../remuxkit-core/tests/fixtures/{name}/{doc}.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
+        };
+
+        probe::assemble(
+            &load("metadata"),
+            Some(&load("frames")),
+            Some(&load("mkvmerge")),
+            Some(&load("mediainfo")),
+        )
+        .expect("fixture assembles")
+    }
+
+    #[test]
+    fn fixture_snapshots() {
+        for name in ["green-mile", "pianist", "expanse-s02e01", "fireflies"] {
+            let info = fixture(name);
+            insta::assert_snapshot!(
+                format!("render-{name}"),
+                render(&info, &Theme::plain())
+            );
+            insta::assert_json_snapshot!(format!("json-{name}"), json_report(&info));
+        }
+    }
+
     #[test]
     fn json_report_serializes() {
         let t = Track::Video(VideoTrack {

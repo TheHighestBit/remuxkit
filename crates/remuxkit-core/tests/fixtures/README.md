@@ -1,0 +1,21 @@
+# Probe fixtures
+
+Raw tool outputs captured from real files, replayed through
+`probe::assemble` by `tests/fixtures.rs` (and snapshot-rendered by the CLI
+crate's tests).
+
+| fixture          | source                                  | exercises                                                        |
+| ---------------- | --------------------------------------- | ---------------------------------------------------------------- |
+| `green-mile`     | UHD BD x265 encode                      | DV P8.1, stream-level HDR10 metadata, TrueHD Atmos, PGS subs     |
+| `pianist`        | UHD BD HYBRID remux                     | SEI-only HDR10 (backfill path), DV P8.1, pt-BR/pt-PT IETF tags   |
+| `expanse-s02e01` | 2160p WEB-DL                            | HDR10+ detection from frame SEI, DTS-HD MA, SRT subs             |
+| `fireflies`      | 1080p BD AVC remux                      | SDR baseline, FLAC audio, forced PGS subs                        |
+
+Each fixture holds the four documents `probe_with` gathers, produced with
+the same invocations (tool versions: ffprobe 8.1, mkvmerge v100.0,
+MediaInfoLib 26.05):
+
+- `metadata.json` — `ffprobe -v error -print_format json -show_streams -show_format -show_error`
+- `frames.json` — `ffprobe -v error -print_format json -select_streams v:0 -read_intervals %+#1 -show_frames -show_error`
+- `mkvmerge.json` — `mkvmerge -J`
+- `mediainfo.json` — `mediainfo --Output=JSON`

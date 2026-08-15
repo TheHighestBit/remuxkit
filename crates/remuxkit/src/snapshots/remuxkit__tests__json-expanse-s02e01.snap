@@ -1,0 +1,153 @@
+---
+source: crates/remuxkit/src/main.rs
+expression: json_report(&info)
+---
+{
+  "container": {
+    "format": "matroska,webm",
+    "duration_secs": 2728.373,
+    "size_bytes": 5564375618,
+    "bit_rate": 16315586,
+    "title": "The Expanse S02E01 Safe"
+  },
+  "tracks": [
+    {
+      "Video": {
+        "common": {
+          "index": 0,
+          "codec": "hevc",
+          "codec_id": "V_MPEGH/ISO/HEVC",
+          "language": null,
+          "language_ietf": null,
+          "title": null,
+          "default": true,
+          "forced": false,
+          "duration_secs": 2728.308,
+          "bit_rate": 14485610,
+          "uid": 4756928401566052417
+        },
+        "width": 3840,
+        "height": 2160,
+        "pix_fmt": "yuv420p10le",
+        "bit_depth": 10,
+        "frame_rate": {
+          "num": 24000,
+          "den": 1001
+        },
+        "color": {
+          "primaries": "bt2020",
+          "transfer": "smpte2084",
+          "matrix": "bt2020nc",
+          "range": "tv"
+        },
+        "hdr": "Hdr10Plus",
+        "hdr10": {
+          "max_cll": 1000,
+          "max_fall": 437,
+          "min_luminance": 0.0001,
+          "max_luminance": 1000.0
+        },
+        "dovi": null,
+        "bitstream": {
+          "hdr10plus": true,
+          "dv_rpu": false,
+          "hdr10": {
+            "max_cll": 1000,
+            "max_fall": 437,
+            "min_luminance": 0.0001,
+            "max_luminance": 1000.0
+          },
+          "color": {
+            "primaries": "bt2020",
+            "transfer": "smpte2084",
+            "matrix": "bt2020nc",
+            "range": "tv"
+          },
+          "interlaced": false
+        },
+        "attached_pic": false
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 1,
+          "codec": "dts",
+          "codec_id": "A_DTS",
+          "language": "eng",
+          "language_ietf": null,
+          "title": "DTS-HD MA 5.1",
+          "default": true,
+          "forced": false,
+          "duration_secs": 2728.373,
+          "bit_rate": 1822916,
+          "uid": 14121636218149602421
+        },
+        "channels": 6,
+        "channel_layout": "5.1(side)",
+        "sample_rate": 48000,
+        "profile": "DTS-HD MA",
+        "commercial": "DTS-HD Master Audio",
+        "spatial": "None"
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 2,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "eng",
+          "language_ietf": null,
+          "title": "English",
+          "default": true,
+          "forced": false,
+          "duration_secs": 2728.373,
+          "bit_rate": 74,
+          "uid": 3262827012667546164
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 3,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "eng",
+          "language_ietf": null,
+          "title": "English (SDH)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 2728.373,
+          "bit_rate": 77,
+          "uid": 1840202568576881673
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 4,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "fre",
+          "language_ietf": null,
+          "title": "French",
+          "default": false,
+          "forced": false,
+          "duration_secs": 2728.373,
+          "bit_rate": 73,
+          "uid": 789833509232261751
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    }
+  ],
+  "mismatches": []
+}

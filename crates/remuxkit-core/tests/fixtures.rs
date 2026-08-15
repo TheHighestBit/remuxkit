@@ -1,0 +1,148 @@
+//! Replays recorded tool outputs from real files through `probe::assemble`,
+//! covering the full parse -> convert -> merge pipeline against the exact
+//! JSON shapes the tools produce in the wild. See `tests/fixtures/README.md`.
+
+use remuxkit_core::probe::{
+    self, DvProfile, HdrFormat, MediaInfo, SpatialAudio, SubtitleKind, Track, VideoTrack,
+};
+
+fn load(name: &str, doc: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/tests/fixtures/{name}/{doc}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
+}
+
+fn assemble(name: &str) -> MediaInfo {
+    probe::assemble(
+        &load(name, "metadata"),
+        Some(&load(name, "frames")),
+        Some(&load(name, "mkvmerge")),
+        Some(&load(name, "mediainfo")),
+    )
+    .expect("fixture assembles")
+}
+
+fn video(info: &MediaInfo) -> &VideoTrack {
+    let Track::Video(v) = &info.tracks[0] else {
+        panic!("track 0 is not video")
+    };
+    v
+}
+
+#[test]
+fn green_mile_dv_and_atmos() {
+    let info = assemble("green-mile");
+    assert_eq!(
+        info.container.title.as_deref(),
+        Some("The Green Mile (1999)")
+    );
+    assert_eq!(info.tracks.len(), 24);
+
+    let v = video(&info);
+    assert_eq!((v.width, v.height), (3840, 2076));
+    assert_eq!(v.bit_depth, Some(10), "derived from pix_fmt");
+    assert_eq!(v.hdr, HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }));
+
+    let h = v.hdr10.expect("hdr10 metadata");
+    assert_eq!((h.max_cll, h.max_fall), (Some(1114), Some(109)));
+    assert_eq!(h.max_luminance, Some(4000.0));
+
+    let bs = v.bitstream.as_ref().expect("frame analysis");
+    assert!(bs.dv_rpu && !bs.hdr10plus);
+    assert!(v.mismatches().is_empty());
+
+    let Track::Audio(a) = &info.tracks[1] else {
+        panic!("track 1 is not audio")
+    };
+    assert_eq!(a.common.codec, "truehd");
+    assert_eq!(a.spatial, SpatialAudio::Atmos { objects: Some(11) });
+    assert_eq!(a.common.language_ietf.as_deref(), Some("en"));
+    assert_eq!(
+        a.commercial.as_deref(),
+        Some("Dolby TrueHD with Dolby Atmos")
+    );
+}
+
+#[test]
+fn pianist_sei_only_hdr10_is_backfilled() {
+    let info = assemble("pianist");
+    assert_eq!(info.tracks.len(), 38);
+
+    let v = video(&info);
+    assert_eq!(v.hdr, HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }));
+    // stream-level side data carries only the DOVI record on this remux;
+    // these numbers exist only as bitstream SEI and arrive via backfill
+    let h = v.hdr10.expect("backfilled from SEI");
+    assert_eq!((h.max_cll, h.max_fall), (Some(797), Some(114)));
+    assert_eq!(h.max_luminance, Some(1000.0));
+    assert!(v.mismatches().is_empty());
+
+    let ietf: Vec<&str> = info
+        .tracks
+        .iter()
+        .filter_map(|t| t.common()?.language_ietf.as_deref())
+        .collect();
+    assert!(ietf.contains(&"pt-BR") && ietf.contains(&"pt-PT"));
+}
+
+#[test]
+fn expanse_hdr10plus_is_detected_from_frames() {
+    let info = assemble("expanse-s02e01");
+    assert_eq!(
+        info.container.title.as_deref(),
+        Some("The Expanse S02E01 Safe")
+    );
+
+    let v = video(&info);
+    assert_eq!(v.hdr, HdrFormat::Hdr10Plus, "upgraded via frame SEI");
+    let bs = v.bitstream.as_ref().expect("frame analysis");
+    assert!(bs.hdr10plus && !bs.dv_rpu);
+
+    let Track::Audio(a) = &info.tracks[1] else {
+        panic!("track 1 is not audio")
+    };
+    assert_eq!(a.profile.as_deref(), Some("DTS-HD MA"));
+    assert_eq!(a.spatial, SpatialAudio::None);
+}
+
+#[test]
+fn fireflies_sdr_avc_remux() {
+    let info = assemble("fireflies");
+    assert_eq!(info.tracks.len(), 14);
+
+    let v = video(&info);
+    assert_eq!(v.hdr, HdrFormat::Sdr);
+    assert_eq!(v.bit_depth, Some(8));
+    assert!(v.hdr10.is_none());
+    assert!(v.mismatches().is_empty());
+
+    let Track::Audio(a) = &info.tracks[1] else {
+        panic!("track 1 is not audio")
+    };
+    assert_eq!(a.common.codec, "flac");
+    assert_eq!(a.spatial, SpatialAudio::None);
+
+    let Track::Subtitle(s) = &info.tracks[6] else {
+        panic!("track 6 is not subtitle")
+    };
+    assert_eq!(s.kind, SubtitleKind::Bitmap);
+    assert!(s.common.forced);
+}
+
+#[test]
+fn assembles_from_metadata_alone() {
+    let info = probe::assemble(&load("green-mile", "metadata"), None, None, None)
+        .expect("metadata alone suffices");
+
+    let v = video(&info);
+    assert!(v.bitstream.is_none());
+    assert!(v.mismatches().is_empty(), "no frame data, no verdicts");
+    assert!(v.common.language_ietf.is_none(), "no mkvmerge enrichment");
+
+    let Track::Audio(a) = &info.tracks[1] else {
+        panic!("track 1 is not audio")
+    };
+    assert_eq!(a.spatial, SpatialAudio::None, "no mediainfo enrichment");
+}

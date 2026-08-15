@@ -1,0 +1,47 @@
+---
+source: crates/remuxkit/src/main.rs
+expression: "render(&info, &Theme::plain())"
+---
+Container  matroska,webm
+Title      "The Pianist (2002)"
+Duration   2:29:31
+Size       67.5 GiB (64.6 Mb/s overall)
+
+#0  video       hevc  3840x2160  23.976 fps  10-bit  yuv420p10le  Dolby Vision P8.1 (HDR10 compatible)  MaxCLL 797  MaxFALL 114  1000-nit master  61.8 Mb/s  [default]
+#1  audio       dts (DTS-HD MA)  5.1(side)  48 kHz  2.7 Mb/s  en  "DTS-HD MA 5.1"  [default]
+#2  subtitle    hdmv_pgs_subtitle  bitmap  1 kb/s  en  "English (Forced)"  [forced]
+#3  subtitle    hdmv_pgs_subtitle  bitmap  29 kb/s  en  "English (SDH)"
+#4  subtitle    subrip  text  46 b/s  ar  "Arabic"
+#5  subtitle    subrip  text  28 b/s  zh-Hans  "Chinese (Simplified)"
+#6  subtitle    subrip  text  29 b/s  zh-Hant  "Chinese (Traditional)"
+#7  subtitle    subrip  text  29 b/s  hr  "Croatian"
+#8  subtitle    subrip  text  28 b/s  cs  "Czech"
+#9  subtitle    hdmv_pgs_subtitle  bitmap  18 kb/s  da  "Danish"
+#10 subtitle    hdmv_pgs_subtitle  bitmap  19 kb/s  nl  "Dutch"
+#11 subtitle    hdmv_pgs_subtitle  bitmap  19 kb/s  fi  "Finnish"
+#12 subtitle    hdmv_pgs_subtitle  bitmap  15 kb/s  fr  "French"
+#13 subtitle    hdmv_pgs_subtitle  bitmap  22 kb/s  de  "German"
+#14 subtitle    subrip  text  50 b/s  el  "Greek"
+#15 subtitle    subrip  text  44 b/s  he  "Hebrew"
+#16 subtitle    subrip  text  74 b/s  hi  "Hindi"
+#17 subtitle    subrip  text  30 b/s  hu  "Hungarian"
+#18 subtitle    subrip  text  35 b/s  is  "Icelandic"
+#19 subtitle    subrip  text  31 b/s  id  "Indonesian"
+#20 subtitle    hdmv_pgs_subtitle  bitmap  17 kb/s  it  "Italian"
+#21 subtitle    subrip  text  23 b/s  ja  "Japanese"
+#22 subtitle    subrip  text  32 b/s  ko  "Korean"
+#23 subtitle    subrip  text  29 b/s  ms  "Malay"
+#24 subtitle    hdmv_pgs_subtitle  bitmap  17 kb/s  no  "Norwegian"
+#25 subtitle    subrip  text  26 b/s  nb  "Norwegian Bokmal"  [sdh]
+#26 subtitle    hdmv_pgs_subtitle  bitmap  14 kb/s  pl  "Polish"
+#27 subtitle    hdmv_pgs_subtitle  bitmap  16 kb/s  pt-BR  "Portuguese (Brazilian)"
+#28 subtitle    subrip  text  29 b/s  pt-PT  "Portuguese (Iberian)"
+#29 subtitle    subrip  text  27 b/s  ro  "Romanian"
+#30 subtitle    subrip  text  49 b/s  ru  "Russian"
+#31 subtitle    hdmv_pgs_subtitle  bitmap  12 kb/s  es-ES  "Spanish (Castilian)"
+#32 subtitle    subrip  text  29 b/s  es-419  "Spanish (Latin American)"
+#33 subtitle    hdmv_pgs_subtitle  bitmap  17 kb/s  sv  "Swedish"
+#34 subtitle    subrip  text  65 b/s  th  "Thai"
+#35 subtitle    subrip  text  30 b/s  tr  "Turkish"
+#36 subtitle    subrip  text  45 b/s  uk  "Ukrainian"
+#37 subtitle    subrip  text  35 b/s  vi  "Vietnamese"

@@ -1,0 +1,793 @@
+---
+source: crates/remuxkit/src/main.rs
+expression: json_report(&info)
+---
+{
+  "container": {
+    "format": "matroska,webm",
+    "duration_secs": 8971.463,
+    "size_bytes": 72439086544,
+    "bit_rate": 64595115,
+    "title": "The Pianist (2002)"
+  },
+  "tracks": [
+    {
+      "Video": {
+        "common": {
+          "index": 0,
+          "codec": "hevc",
+          "codec_id": "V_MPEGH/ISO/HEVC",
+          "language": null,
+          "language_ietf": "und",
+          "title": null,
+          "default": true,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 61788836,
+          "uid": 15640654146314211685
+        },
+        "width": 3840,
+        "height": 2160,
+        "pix_fmt": "yuv420p10le",
+        "bit_depth": 10,
+        "frame_rate": {
+          "num": 24000,
+          "den": 1001
+        },
+        "color": {
+          "primaries": "bt2020",
+          "transfer": "smpte2084",
+          "matrix": "bt2020nc",
+          "range": "tv"
+        },
+        "hdr": {
+          "DolbyVision": {
+            "P8": {
+              "compat_id": 1
+            }
+          }
+        },
+        "hdr10": {
+          "max_cll": 797,
+          "max_fall": 114,
+          "min_luminance": 0.0001,
+          "max_luminance": 1000.0
+        },
+        "dovi": {
+          "profile": 8,
+          "level": 6,
+          "rpu_present": true,
+          "el_present": false,
+          "bl_present": true,
+          "compat_id": 1
+        },
+        "bitstream": {
+          "hdr10plus": false,
+          "dv_rpu": true,
+          "hdr10": {
+            "max_cll": 797,
+            "max_fall": 114,
+            "min_luminance": 0.0001,
+            "max_luminance": 1000.0
+          },
+          "color": {
+            "primaries": "bt2020",
+            "transfer": "smpte2084",
+            "matrix": "bt2020nc",
+            "range": "tv"
+          },
+          "interlaced": false
+        },
+        "attached_pic": false
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 1,
+          "codec": "dts",
+          "codec_id": "A_DTS",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "DTS-HD MA 5.1",
+          "default": true,
+          "forced": false,
+          "duration_secs": 8953.057,
+          "bit_rate": 2738305,
+          "uid": 9806585595314879802
+        },
+        "channels": 6,
+        "channel_layout": "5.1(side)",
+        "sample_rate": 48000,
+        "profile": "DTS-HD MA",
+        "commercial": "DTS-HD Master Audio",
+        "spatial": "None"
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 2,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "English (Forced)",
+          "default": false,
+          "forced": true,
+          "duration_secs": 8971.463,
+          "bit_rate": 1227,
+          "uid": 2843167325848730306
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 3,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": "English (SDH)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 29023,
+          "uid": 5392630612732812641
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 4,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "ara",
+          "language_ietf": "ar",
+          "title": "Arabic",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 46,
+          "uid": 9751655426871882159
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 5,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "chi",
+          "language_ietf": "zh-Hans",
+          "title": "Chinese (Simplified)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 28,
+          "uid": 4205948048492681720
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 6,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "chi",
+          "language_ietf": "zh-Hant",
+          "title": "Chinese (Traditional)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 29,
+          "uid": 901733448127538773
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 7,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "hrv",
+          "language_ietf": "hr",
+          "title": "Croatian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 29,
+          "uid": 14886219639983246381
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 8,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "cze",
+          "language_ietf": "cs",
+          "title": "Czech",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 28,
+          "uid": 9568186131922455069
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 9,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "dan",
+          "language_ietf": "da",
+          "title": "Danish",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 18791,
+          "uid": 13199474164716424989
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 10,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "dut",
+          "language_ietf": "nl",
+          "title": "Dutch",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 19872,
+          "uid": 11454312530989847334
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 11,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "fin",
+          "language_ietf": "fi",
+          "title": "Finnish",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 19606,
+          "uid": 8933108707766612884
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 12,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "fre",
+          "language_ietf": "fr",
+          "title": "French",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8947.773,
+          "bit_rate": 15342,
+          "uid": 16629314949226976755
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 13,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "ger",
+          "language_ietf": "de",
+          "title": "German",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8580.113,
+          "bit_rate": 22979,
+          "uid": 5339825639706742790
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 14,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "gre",
+          "language_ietf": "el",
+          "title": "Greek",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 50,
+          "uid": 1116888517786872240
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 15,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "heb",
+          "language_ietf": "he",
+          "title": "Hebrew",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 44,
+          "uid": 16200855750852726199
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 16,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "hin",
+          "language_ietf": "hi",
+          "title": "Hindi",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 74,
+          "uid": 5312532704028884391
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 17,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "hun",
+          "language_ietf": "hu",
+          "title": "Hungarian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 30,
+          "uid": 5650686849671586290
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 18,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "ice",
+          "language_ietf": "is",
+          "title": "Icelandic",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 35,
+          "uid": 9160425489608749396
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 19,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "ind",
+          "language_ietf": "id",
+          "title": "Indonesian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 31,
+          "uid": 17998133320372721721
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 20,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "ita",
+          "language_ietf": "it",
+          "title": "Italian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 17530,
+          "uid": 2253273676346798893
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 21,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "jpn",
+          "language_ietf": "ja",
+          "title": "Japanese",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 23,
+          "uid": 1051927271444887156
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 22,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "kor",
+          "language_ietf": "ko",
+          "title": "Korean",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 32,
+          "uid": 5506572261074348438
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 23,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "may",
+          "language_ietf": "ms",
+          "title": "Malay",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 29,
+          "uid": 6698289902820965354
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 24,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "nor",
+          "language_ietf": "no",
+          "title": "Norwegian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 17482,
+          "uid": 12287184110382864368
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 25,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "nob",
+          "language_ietf": "nb",
+          "title": "Norwegian Bokmal",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 26,
+          "uid": 5295790843837895462
+        },
+        "kind": "Text",
+        "hearing_impaired": true
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 26,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "pol",
+          "language_ietf": "pl",
+          "title": "Polish",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 14754,
+          "uid": 7241230589162831940
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 27,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "por",
+          "language_ietf": "pt-BR",
+          "title": "Portuguese (Brazilian)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 16866,
+          "uid": 2020859753454039939
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 28,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "por",
+          "language_ietf": "pt-PT",
+          "title": "Portuguese (Iberian)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 29,
+          "uid": 16146460174813015282
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 29,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "rum",
+          "language_ietf": "ro",
+          "title": "Romanian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 27,
+          "uid": 13687271652918429305
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 30,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "rus",
+          "language_ietf": "ru",
+          "title": "Russian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 49,
+          "uid": 11330698443336103385
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 31,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "spa",
+          "language_ietf": "es-ES",
+          "title": "Spanish (Castilian)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 12485,
+          "uid": 595190836433479895
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 32,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "spa",
+          "language_ietf": "es-419",
+          "title": "Spanish (Latin American)",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 29,
+          "uid": 1501403107315670556
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 33,
+          "codec": "hdmv_pgs_subtitle",
+          "codec_id": "S_HDMV/PGS",
+          "language": "swe",
+          "language_ietf": "sv",
+          "title": "Swedish",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 17946,
+          "uid": 10386387744749941860
+        },
+        "kind": "Bitmap",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 34,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "tha",
+          "language_ietf": "th",
+          "title": "Thai",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 65,
+          "uid": 7271653705288771291
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 35,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "tur",
+          "language_ietf": "tr",
+          "title": "Turkish",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 30,
+          "uid": 13396294187543607533
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 36,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "ukr",
+          "language_ietf": "uk",
+          "title": "Ukrainian",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 45,
+          "uid": 9529974347645536256
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    },
+    {
+      "Subtitle": {
+        "common": {
+          "index": 37,
+          "codec": "subrip",
+          "codec_id": "S_TEXT/UTF8",
+          "language": "vie",
+          "language_ietf": "vi",
+          "title": "Vietnamese",
+          "default": false,
+          "forced": false,
+          "duration_secs": 8971.463,
+          "bit_rate": 35,
+          "uid": 3514727526440781494
+        },
+        "kind": "Text",
+        "hearing_impaired": false
+      }
+    }
+  ],
+  "mismatches": []
+}
