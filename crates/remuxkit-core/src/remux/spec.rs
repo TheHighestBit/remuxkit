@@ -106,6 +106,11 @@ pub enum SpecError {
 
     #[error("the output path is the input path")]
     OutputIsInput,
+
+    #[error(
+        "the input is the output's temporary staging path; the remux would overwrite its own input"
+    )]
+    InputIsStaging,
 }
 
 impl RemuxSpec {
@@ -139,6 +144,10 @@ impl RemuxSpec {
         }
         if same_path(&self.input, &self.output) {
             errors.push(SpecError::OutputIsInput);
+        }
+
+        if same_path(&self.input, &super::tmp_path(&self.output)) {
+            errors.push(SpecError::InputIsStaging);
         }
 
         let known: HashMap<u64, (TrackKind, Option<u64>)> = probe
@@ -406,6 +415,23 @@ mod tests {
             let spec = RemuxSpec::keeping_all(&info, "Movie.MKV", "movie.mkv");
             assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputIsInput]));
         }
+    }
+
+    #[test]
+    fn validate_rejects_input_at_staging_path() {
+        let info = info(vec![audio(0, None)]);
+
+        let spec = RemuxSpec::keeping_all(&info, "out.mkv.remuxkit-tmp", "out.mkv");
+        assert_eq!(spec.validate(&info), Err(vec![SpecError::InputIsStaging]));
+
+        if cfg!(windows) {
+            let spec = RemuxSpec::keeping_all(&info, "OUT.MKV.REMUXKIT-TMP", "out.mkv");
+            assert_eq!(spec.validate(&info), Err(vec![SpecError::InputIsStaging]));
+        }
+
+        // a same-named file elsewhere is fine
+        let spec = RemuxSpec::keeping_all(&info, "elsewhere/out.mkv.remuxkit-tmp", "out.mkv");
+        assert_eq!(spec.validate(&info), Ok(()));
     }
 
     #[test]

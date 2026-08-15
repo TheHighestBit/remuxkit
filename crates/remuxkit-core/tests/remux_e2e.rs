@@ -127,6 +127,34 @@ async fn remux_round_trips_through_verification() {
 }
 
 #[tokio::test]
+async fn staging_named_input_is_rejected_and_untouched() {
+    let Some((tools, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("staging-alias");
+    let input = synthesize(&ffmpeg, &dir).await;
+    let tmp_named = dir.join("out.mkv.remuxkit-tmp");
+    std::fs::rename(&input, &tmp_named).unwrap();
+
+    let info = probe::probe_with(&tools, &tmp_named).await.unwrap();
+    let spec = RemuxSpec::keeping_all(&info, tmp_named.clone(), dir.join("out.mkv"));
+
+    match remux::remux(&tools, &spec).await {
+        Err(Error::InvalidSpec { errors }) => {
+            assert!(
+                errors.contains(&SpecError::InputIsStaging),
+                "got: {errors:?}"
+            );
+        }
+        Err(other) => panic!("expected InvalidSpec, got: {other:?}"),
+        Ok(_) => panic!("a self-overwriting remux must not start"),
+    }
+    assert!(tmp_named.is_file(), "the input must be untouched");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn stale_spec_is_rejected_at_remux_time() {
     let Some((tools, ffmpeg)) = available().await else {
         return;

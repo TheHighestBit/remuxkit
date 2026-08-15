@@ -30,6 +30,7 @@ pub async fn remux(tools: &Tools, spec: &RemuxSpec) -> Result<RunningRemux, Erro
         .map_err(|errors| Error::InvalidSpec { errors })?;
 
     let tmp = tmp_path(&spec.output);
+    let owns_tmp = !tmp.exists();
     let staged = RemuxSpec {
         output: tmp.clone(),
         ..spec.clone()
@@ -42,6 +43,7 @@ pub async fn remux(tools: &Tools, spec: &RemuxSpec) -> Result<RunningRemux, Erro
         tools: tools.clone(),
         spec: spec.clone(),
         tmp,
+        owns_tmp,
     })
 }
 
@@ -53,6 +55,7 @@ pub struct RunningRemux {
     tools: Tools,
     spec: RemuxSpec,
     tmp: PathBuf,
+    owns_tmp: bool,
 }
 
 impl RunningRemux {
@@ -74,7 +77,9 @@ impl RunningRemux {
         let outcome = match self.handle.wait().await {
             Ok(outcome) => outcome,
             Err(e) => {
-                let _ = tokio::fs::remove_file(&self.tmp).await;
+                if self.owns_tmp {
+                    let _ = tokio::fs::remove_file(&self.tmp).await;
+                }
                 return Err(Error::Job(e));
             }
         };
@@ -140,6 +145,7 @@ mod tests {
         tools: Tools,
         output: PathBuf,
         tmp: PathBuf,
+        owns_tmp: bool,
     ) -> RunningRemux {
         let (done_tx, done_rx) = oneshot::channel();
         done_tx.send(result).unwrap();
@@ -158,6 +164,7 @@ mod tests {
                 keep_attachments: true,
             },
             tmp,
+            owns_tmp,
         }
     }
 
@@ -187,6 +194,7 @@ mod tests {
             Tools::default(),
             output.clone(),
             tmp.clone(),
+            true,
         );
         match running.wait().await {
             Err(Error::Job(JobError::Cancelled)) => {}
@@ -195,6 +203,34 @@ mod tests {
 
         assert!(!tmp.exists(), "the half-file must be cleaned up");
         assert!(!output.exists(), "the target must never be touched");
+    }
+
+    #[tokio::test]
+    async fn preexisting_file_at_staging_path_is_never_deleted() {
+        let dir = test_dir("alias");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+        std::fs::write(&tmp, b"not ours").unwrap();
+
+        // the job failed and did not create the staging file itself
+        let running = finished(
+            Err(JobError::Failed {
+                code: Some(2),
+                errors: Vec::new(),
+            }),
+            Tools::default(),
+            output,
+            tmp.clone(),
+            false,
+        );
+        assert!(running.wait().await.is_err());
+
+        assert_eq!(
+            std::fs::read(&tmp).unwrap(),
+            b"not ours",
+            "cleanup must not delete a file the job did not create"
+        );
+        std::fs::remove_file(&tmp).unwrap();
     }
 
     #[tokio::test]
@@ -210,7 +246,13 @@ mod tests {
             ffprobe: "definitely-not-a-real-ffprobe".into(),
             ..Default::default()
         };
-        let running = finished(Ok(JobOutcome::Success), tools, output.clone(), tmp.clone());
+        let running = finished(
+            Ok(JobOutcome::Success),
+            tools,
+            output.clone(),
+            tmp.clone(),
+            true,
+        );
         let report = running.wait().await.unwrap();
 
         assert_eq!(report.outcome, JobOutcome::Success);
