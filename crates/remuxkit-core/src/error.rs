@@ -31,4 +31,24 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("Invalid remux spec: {}", join(errors))]
+    InvalidSpec {
+        errors: Vec<crate::remux::SpecError>,
+    },
+
+    #[error(transparent)]
+    Job(#[from] crate::job::JobError),
+
+    #[error("Failed to move the finished output `{}` into place", tmp.display())]
+    Finalize {
+        tmp: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+fn join(errors: &[crate::remux::SpecError]) -> String {
+    let list: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    list.join("; ")
 }

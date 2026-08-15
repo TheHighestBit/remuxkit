@@ -107,7 +107,6 @@ impl Tools {
     /// Spawn mkvmerge with `args` as a streaming job.
     ///
     /// Must be called from within a tokio runtime.
-    #[allow(dead_code)]
     pub(crate) fn spawn_mkvmerge_job(&self, args: &[std::ffi::OsString]) -> Result<Job, Error> {
         let mut cmd = command(&self.mkvmerge);
         cmd.arg("--gui-mode").args(args);
