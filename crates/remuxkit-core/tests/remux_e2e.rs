@@ -95,7 +95,7 @@ async fn remux_round_trips_through_verification() {
     spec.tracks[1].default = Some(true);
     spec.tracks[1].language = Some("en".to_owned());
     spec.tracks[1].name = Edit::Set("Main Audio".to_owned());
-    spec.title = Edit::Set("Round Trip".to_owned());
+    spec.title = Edit::Set("@Round Trip".to_owned());
 
     let mut running = remux::remux(&tools, &spec).await.unwrap();
     let mut saw_progress = false;

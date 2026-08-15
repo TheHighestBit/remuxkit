@@ -74,25 +74,34 @@ impl RunningRemux {
     /// On success the temp file is moved over the target, then the output
     /// is re-probed and checked against the spec
     pub async fn wait(self) -> Result<RemuxReport, Error> {
-        let outcome = match self.handle.wait().await {
+        let RunningRemux {
+            events,
+            handle,
+            tools,
+            spec,
+            tmp,
+            owns_tmp,
+        } = self;
+        // waiting means no further interest in events: close the channel
+        // so an undrained stream cannot hold up the driver
+        drop(events);
+
+        let outcome = match handle.wait().await {
             Ok(outcome) => outcome,
             Err(e) => {
-                if self.owns_tmp {
-                    let _ = tokio::fs::remove_file(&self.tmp).await;
+                if owns_tmp {
+                    let _ = tokio::fs::remove_file(&tmp).await;
                 }
                 return Err(Error::Job(e));
             }
         };
 
-        tokio::fs::rename(&self.tmp, &self.spec.output)
+        tokio::fs::rename(&tmp, &spec.output)
             .await
-            .map_err(|source| Error::Finalize {
-                tmp: self.tmp.clone(),
-                source,
-            })?;
+            .map_err(|source| Error::Finalize { tmp, source })?;
 
-        let verification = match probe::probe_with(&self.tools, &self.spec.output).await {
-            Ok(output) => match verify::verify(&self.spec, &output) {
+        let verification = match probe::probe_with(&tools, &spec.output).await {
+            Ok(output) => match verify::verify(&spec, &output) {
                 d if d.is_empty() => Verification::Clean,
                 d => Verification::Diverged(d),
             },
@@ -231,6 +240,69 @@ mod tests {
             "cleanup must not delete a file the job did not create"
         );
         std::fs::remove_file(&tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_without_draining_events_completes() {
+        let dir = test_dir("undrained");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+        std::fs::write(&tmp, b"finished output").unwrap();
+
+        // a chatty tool overflowing the event channel, then success
+        #[cfg(windows)]
+        let script = "(for /L %i in (1,1,400) do @echo #GUI#progress 50%) & exit 0";
+        #[cfg(not(windows))]
+        let script = "i=0; while [ $i -lt 400 ]; do echo '#GUI#progress 50%'; i=$((i+1)); done; exit 0";
+
+        #[cfg(windows)]
+        let mut cmd = tokio::process::Command::new("cmd");
+        #[cfg(windows)]
+        cmd.args(["/C", script]);
+        #[cfg(not(windows))]
+        let mut cmd = tokio::process::Command::new("sh");
+        #[cfg(not(windows))]
+        cmd.args(["-c", script]);
+        cmd.kill_on_drop(true);
+
+        let job = crate::tools::spawn_job(
+            cmd,
+            "fake",
+            crate::job::mkvmerge_event,
+            crate::job::mkvmerge_outcome,
+            None,
+        )
+        .unwrap();
+
+        let running = RunningRemux {
+            events: job.events,
+            handle: job.handle,
+            tools: Tools {
+                ffprobe: "definitely-not-a-real-ffprobe".into(),
+                ..Default::default()
+            },
+            spec: RemuxSpec {
+                input: PathBuf::from("in.mkv"),
+                output: output.clone(),
+                title: Edit::Keep,
+                tracks: Vec::new(),
+                keep_chapters: true,
+                keep_attachments: true,
+            },
+            tmp: tmp.clone(),
+            owns_tmp: true,
+        };
+
+        // wait() without ever reading an event: must not deadlock
+        let report =
+            tokio::time::timeout(std::time::Duration::from_secs(10), running.wait())
+                .await
+                .expect("wait() must not deadlock on an undrained event stream")
+                .unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert!(output.exists() && !tmp.exists());
+        std::fs::remove_file(&output).unwrap();
     }
 
     #[tokio::test]

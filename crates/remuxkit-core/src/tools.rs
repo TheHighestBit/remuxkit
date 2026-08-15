@@ -106,28 +106,74 @@ impl Tools {
 
     /// Spawn mkvmerge with `args` as a streaming job.
     ///
+    /// The arguments are passed through a JSON options file;
+    /// mkvmerge pre-expands any raw argv token starting with `@`
+    /// as an options file, so user-controlled values like
+    /// titles must not reach the raw command line.
+    ///
     /// Must be called from within a tokio runtime.
     pub(crate) fn spawn_mkvmerge_job(&self, args: &[std::ffi::OsString]) -> Result<Job, Error> {
         let mut cmd = command(&self.mkvmerge);
-        cmd.arg("--gui-mode").args(args);
+        cmd.arg("--gui-mode");
+
+        let scratch = match options_json(args) {
+            Some(json) => {
+                let file = write_options_file(&json).map_err(|source| Error::JobSpawn {
+                    tool: "mkvmerge",
+                    source,
+                })?;
+
+                let mut at = std::ffi::OsString::from("@");
+                at.push(&*file);
+                cmd.arg(at);
+                Some(file)
+            }
+            None => {
+                cmd.args(args);
+                None
+            }
+        };
+
         spawn_job(
             cmd,
             "mkvmerge",
             crate::job::mkvmerge_event,
             crate::job::mkvmerge_outcome,
+            scratch,
         )
     }
+}
+
+/// The arguments as a JSON options-file document; `None` if any argument
+/// is not valid UTF-8
+fn options_json(args: &[std::ffi::OsString]) -> Option<String> {
+    let args: Vec<&str> = args.iter().map(|a| a.to_str()).collect::<Option<_>>()?;
+    serde_json::to_string(&args).ok()
+}
+
+fn write_options_file(json: &str) -> std::io::Result<tempfile::TempPath> {
+    let mut file = tempfile::Builder::new()
+        .prefix("remuxkit-mkvmerge-")
+        .suffix(".json")
+        .tempfile()?;
+    std::io::Write::write_all(&mut file, json.as_bytes())?;
+
+    // close the handle but keep the path (deleted on drop), so mkvmerge
+    // can open the file without sharing restrictions
+    Ok(file.into_temp_path())
 }
 
 /// Spawn `cmd` as a job: a driver task pumps parsed stdout lines into the
 /// event channel and reports the outcome through the handle. `parse` and
 /// `outcome` define the tool's protocol: how its stdout lines map to
-/// events, and what its exit codes mean
-fn spawn_job(
+/// events, and what its exit codes mean. `scratch` is any temp file the
+/// command references (e.g. an options file); it lives until the job ends
+pub(crate) fn spawn_job(
     mut cmd: tokio::process::Command,
     tool: &'static str,
     parse: fn(&str) -> Option<JobEvent>,
     outcome: fn(Option<i32>, Vec<String>) -> Result<JobOutcome, JobError>,
+    scratch: Option<tempfile::TempPath>,
 ) -> Result<Job, Error> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd
@@ -138,15 +184,20 @@ fn spawn_job(
     let (events_tx, events) = mpsc::channel(256);
     let cancel = Arc::new(Notify::new());
     let (done_tx, done_rx) = oneshot::channel();
-    tokio::spawn(drive_job(
-        child,
-        stdout,
-        parse,
-        outcome,
-        events_tx,
-        Arc::clone(&cancel),
-        done_tx,
-    ));
+    let driver_cancel = Arc::clone(&cancel);
+    tokio::spawn(async move {
+        let _scratch = scratch;
+        drive_job(
+            child,
+            stdout,
+            parse,
+            outcome,
+            events_tx,
+            driver_cancel,
+            done_tx,
+        )
+        .await;
+    });
 
     Ok(Job {
         events,
@@ -161,7 +212,7 @@ async fn drive_job(
     outcome: fn(Option<i32>, Vec<String>) -> Result<JobOutcome, JobError>,
     events: mpsc::Sender<JobEvent>,
     cancel: Arc<Notify>,
-    done: oneshot::Sender<Result<JobOutcome, JobError>>,
+    mut done: oneshot::Sender<Result<JobOutcome, JobError>>,
 ) {
     let mut lines = tokio::io::BufReader::new(stdout).lines();
     let mut errors: Vec<String> = Vec::new();
@@ -169,9 +220,12 @@ async fn drive_job(
     let result = loop {
         tokio::select! {
             _ = cancel.notified() => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+                kill(&mut child).await;
                 break Err(JobError::Cancelled);
+            }
+            _ = done.closed() => {
+                kill(&mut child).await;
+                return;
             }
             line = lines.next_line() => match line {
                 Ok(Some(line)) => {
@@ -180,17 +234,24 @@ async fn drive_job(
                         errors.push(message.clone());
                     }
 
-                    // Even if receiver is dropped, we still want to keep reading stdout
-                    // to avoid blocking the child process
-                    let _ = events.send(event).await;
+                    tokio::select! {
+                        _ = events.send(event) => {}
+                        _ = cancel.notified() => {
+                            kill(&mut child).await;
+                            break Err(JobError::Cancelled);
+                        }
+                        _ = done.closed() => {
+                            kill(&mut child).await;
+                            return;
+                        }
+                    }
                 }
                 Ok(None) => match child.wait().await {
                     Ok(status) => break outcome(status.code(), errors),
                     Err(e) => break Err(JobError::Io(e)),
                 },
                 Err(e) => {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
+                    kill(&mut child).await;
                     break Err(JobError::Io(e));
                 }
             }
@@ -198,6 +259,11 @@ async fn drive_job(
     };
 
     let _ = done.send(result);
+}
+
+async fn kill(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 fn locate(name: &str) -> PathBuf {
@@ -343,6 +409,7 @@ mod tests {
             "fake",
             crate::job::mkvmerge_event,
             crate::job::mkvmerge_outcome,
+            None,
         )
         .unwrap()
     }
@@ -422,6 +489,72 @@ mod tests {
             matches!(outcome, Err(JobError::Cancelled)),
             "got: {outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_works_while_event_channel_is_full() {
+        // far more events than the channel's capacity, then a long sleep
+        #[cfg(windows)]
+        let script =
+            "(for /L %i in (1,1,400) do @echo #GUI#progress 50%) & ping -n 60 127.0.0.1 > NUL";
+        #[cfg(not(windows))]
+        let script =
+            "i=0; while [ $i -lt 400 ]; do echo '#GUI#progress 50%'; i=$((i+1)); done; sleep 60";
+
+        let mut job = fake_job(script);
+        assert!(job.events.recv().await.is_some(), "the job is running");
+
+        // stop draining and let the driver fill the channel to the brim
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        job.handle.cancel();
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), job.handle.wait())
+            .await
+            .expect("cancel must reach a driver blocked on a full event channel");
+        assert!(
+            matches!(outcome, Err(JobError::Cancelled)),
+            "got: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn abandoned_handle_kills_the_child() {
+        #[cfg(windows)]
+        let script = "echo #GUI#progress 10% & ping -n 60 127.0.0.1 > NUL";
+        #[cfg(not(windows))]
+        let script = "echo '#GUI#progress 10%'; sleep 60";
+
+        let mut job = fake_job(script);
+        assert!(job.events.recv().await.is_some(), "the job is running");
+
+        // e.g. a GUI task aborted without waiting for the outcome
+        drop(job.handle);
+
+        // the driver must kill the child and exit, closing the stream
+        let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while job.events.recv().await.is_some() {}
+        })
+        .await;
+        assert!(
+            drained.is_ok(),
+            "the driver must exit once the handle is dropped"
+        );
+    }
+
+    #[test]
+    fn options_json_encodes_args() {
+        let args: Vec<std::ffi::OsString> = vec!["--title".into(), "@we\"ird\\".into()];
+        assert_eq!(options_json(&args).unwrap(), r#"["--title","@we\"ird\\"]"#);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn options_json_rejects_non_utf8() {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        // an unpaired surrogate cannot be encoded as UTF-8
+        let bad = std::ffi::OsString::from_wide(&[0xD800]);
+        assert!(options_json(&[bad]).is_none());
     }
 
     #[tokio::test]

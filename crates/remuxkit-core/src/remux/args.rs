@@ -4,7 +4,7 @@ use super::spec::{Edit, RemuxSpec, TrackKind, TrackSelection};
 
 /// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing it.
 pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["--output".into(), spec.output.clone().into_os_string()];
+    let mut args: Vec<OsString> = vec!["--output".into(), safe_path(&spec.output)];
 
     match &spec.title {
         Edit::Keep => {}
@@ -42,7 +42,7 @@ pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
         track_edit_args(&mut args, track);
     }
 
-    args.push(spec.input.clone().into_os_string());
+    args.push(safe_path(&spec.input));
 
     if !spec.tracks.is_empty() {
         let order: Vec<String> = spec.tracks.iter().map(|t| format!("0:{}", t.id)).collect();
@@ -50,6 +50,23 @@ pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
     }
 
     args
+}
+
+/// mkvmerge gives file arguments starting with `+`, `=`, `@`, or `-`
+/// special meaning (append, no-scan, options file, option)
+fn safe_path(path: &std::path::Path) -> OsString {
+    let dangerous = path
+        .as_os_str()
+        .to_string_lossy()
+        .starts_with(['+', '=', '@', '-']);
+
+    if dangerous {
+        std::path::absolute(path)
+            .unwrap_or_else(|_| path.to_owned())
+            .into_os_string()
+    } else {
+        path.as_os_str().to_owned()
+    }
 }
 
 /// Per-track re-flagging, in mkvmerge's `TID:value` addressing
@@ -239,6 +256,31 @@ mod tests {
         // selection lists follow vec order too; only --track-order reorders
         let audio = args.iter().position(|a| *a == "--audio-tracks").unwrap();
         assert_eq!(args[audio + 1], "2,1");
+    }
+
+    #[test]
+    fn dangerous_path_prefixes_are_absolutized() {
+        let mut s = spec(vec![sel(0, TrackKind::Video)]);
+        s.input = "+append.mkv".into();
+        s.output = "=out.mkv".into();
+
+        let args = to_mkvmerge_args(&s);
+        let output = std::path::Path::new(&args[1]);
+        assert!(
+            output.is_absolute() && output.ends_with("=out.mkv"),
+            "got: {output:?}"
+        );
+
+        let input = args
+            .iter()
+            .map(std::path::Path::new)
+            .find(|p| p.ends_with("+append.mkv"))
+            .expect("input arg present");
+        assert!(input.is_absolute(), "got: {input:?}");
+
+        // plain names stay as given (portable snapshots, no cwd baked in)
+        let plain = spec(vec![sel(0, TrackKind::Video)]);
+        assert_eq!(to_mkvmerge_args(&plain)[1], "out.mkv");
     }
 
     #[test]
