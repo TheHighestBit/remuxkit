@@ -7,6 +7,8 @@ description = "A GUI toolkit for working with video files"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+anstream = "0.6"
+anstyle = "1.0"
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 remuxkit-core = { version = "0.0.0", path = "../remuxkit-core" }

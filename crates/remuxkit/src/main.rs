@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use anstyle::{AnsiColor, Style};
 use anyhow::Context as _;
 use clap::Parser;
 use remuxkit_core::probe::{
@@ -27,7 +28,18 @@ enum Cli {
         /// The mediainfo executable to use
         #[arg(long)]
         mediainfo: Option<PathBuf>,
+
+        /// When to color the output
+        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        color: ColorMode,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ColorMode {
+    Auto,
+    Always,
+    Never,
 }
 
 #[tokio::main]
@@ -38,7 +50,14 @@ async fn main() -> anyhow::Result<()> {
             ffprobe,
             mkvmerge,
             mediainfo,
+            color,
         } => {
+            match color {
+                ColorMode::Auto => {}
+                ColorMode::Always => anstream::ColorChoice::Always.write_global(),
+                ColorMode::Never => anstream::ColorChoice::Never.write_global(),
+            }
+
             let mut tools = Tools::discover();
 
             // Override discovered tools with user-provided paths
@@ -56,23 +75,65 @@ async fn main() -> anyhow::Result<()> {
             let info = probe::probe_with(&tools, &path)
                 .await
                 .with_context(|| format!("failed to probe {}", path.display()))?;
-            print!("{}", render(&info));
+            anstream::print!("{}", render(&info, &Theme::detect()));
         }
     }
 
     Ok(())
 }
 
-fn render(info: &MediaInfo) -> String {
+const DIM: Style = Style::new().dimmed();
+const BOLD: Style = Style::new().bold();
+const KIND_VIDEO: Style = AnsiColor::Cyan.on_default().bold();
+const KIND_AUDIO: Style = AnsiColor::Green.on_default().bold();
+const KIND_SUBTITLE: Style = AnsiColor::Yellow.on_default().bold();
+const KIND_OTHER: Style = AnsiColor::Blue.on_default().bold();
+const DV: Style = AnsiColor::Magenta.on_default();
+const HDR: Style = AnsiColor::Cyan.on_default();
+const FLAGS: Style = AnsiColor::Yellow.on_default();
+const WARN: Style = AnsiColor::Red.on_default().bold();
+
+/// Whether to emit ANSI styling
+#[derive(Clone, Copy)]
+struct Theme {
+    enabled: bool,
+}
+
+impl Theme {
+    fn detect() -> Self {
+        Theme {
+            enabled: !matches!(
+                anstream::AutoStream::choice(&std::io::stdout()),
+                anstream::ColorChoice::Never
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    fn plain() -> Self {
+        Theme { enabled: false }
+    }
+
+    fn paint(&self, style: Style, s: impl Into<String>) -> String {
+        let s = s.into();
+        if self.enabled {
+            format!("{style}{s}{style:#}")
+        } else {
+            s
+        }
+    }
+}
+
+fn render(info: &MediaInfo, th: &Theme) -> String {
     let mut out = String::new();
     let c = &info.container;
 
     if let Some(f) = &c.format {
-        out.push_str(&header_line("Container", f));
+        out.push_str(&header_line(th, "Container", f));
     }
 
     if let Some(t) = &c.title {
-        out.push_str(&header_line("Title", &format!("{t:?}")));
+        out.push_str(&header_line(th, "Title", &th.paint(BOLD, format!("{t:?}"))));
     }
 
     let duration = c.duration_secs.or_else(|| {
@@ -82,7 +143,7 @@ fn render(info: &MediaInfo) -> String {
             .reduce(f64::max)
     });
     if let Some(d) = duration {
-        out.push_str(&header_line("Duration", &format_duration(d)));
+        out.push_str(&header_line(th, "Duration", &format_duration(d)));
     }
 
     if let Some(s) = c.size_bytes {
@@ -90,7 +151,7 @@ fn render(info: &MediaInfo) -> String {
         if let Some(b) = c.bit_rate {
             value.push_str(&format!(" ({} overall)", format_bitrate(b)));
         }
-        out.push_str(&header_line("Size", &value));
+        out.push_str(&header_line(th, "Size", &value));
     }
 
     if !out.is_empty() {
@@ -103,11 +164,14 @@ fn render(info: &MediaInfo) -> String {
     }
 
     for t in &info.tracks {
-        out.push_str(&render_track(t));
+        out.push_str(&render_track(t, th));
         out.push('\n');
         if let Track::Video(v) = t {
             for m in v.mismatches() {
-                out.push_str(&format!("    ! {}\n", mismatch_label(&m)));
+                out.push_str(&format!(
+                    "    {}\n",
+                    th.paint(WARN, format!("! {}", mismatch_label(&m)))
+                ));
             }
         }
     }
@@ -115,8 +179,8 @@ fn render(info: &MediaInfo) -> String {
     out
 }
 
-fn header_line(label: &str, value: &str) -> String {
-    format!("{label:<9}  {value}\n")
+fn header_line(th: &Theme, label: &str, value: &str) -> String {
+    format!("{}  {value}\n", th.paint(DIM, format!("{label:<9}")))
 }
 
 fn mismatch_label(m: &Mismatch) -> String {
@@ -138,12 +202,12 @@ fn mismatch_label(m: &Mismatch) -> String {
     }
 }
 
-fn render_track(track: &Track) -> String {
+fn render_track(track: &Track, th: &Theme) -> String {
     let mut f: Vec<String> = Vec::new();
     match track {
         Track::Video(v) => {
-            head(&mut f, v.common.index, "video");
-            f.push(v.common.codec.clone());
+            head(&mut f, th, v.common.index, "video", KIND_VIDEO);
+            f.push(th.paint(BOLD, &*v.common.codec));
             f.push(format!("{}x{}", v.width, v.height));
 
             if let Some(r) = v.frame_rate {
@@ -158,7 +222,13 @@ fn render_track(track: &Track) -> String {
                 f.push(p.clone());
             }
 
-            f.push(hdr_label(v.hdr));
+            let hdr_style = match v.hdr {
+                HdrFormat::Sdr => DIM,
+                HdrFormat::Hdr10 | HdrFormat::Hdr10Plus => HDR,
+                HdrFormat::DolbyVision(_) => DV,
+            };
+            f.push(th.paint(hdr_style, hdr_label(v.hdr)));
+
             if let Some(h) = v.hdr10 {
                 if let Some(cll) = h.max_cll {
                     f.push(format!("MaxCLL {cll}"));
@@ -176,19 +246,23 @@ fn render_track(track: &Track) -> String {
             let interlaced = v.bitstream.as_ref().is_some_and(|b| b.interlaced);
             tail(
                 &mut f,
+                th,
                 &v.common,
                 &[("interlaced", interlaced), ("cover", v.attached_pic)],
             );
         }
         Track::Audio(a) => {
-            head(&mut f, a.common.index, "audio");
-            f.push(match &a.profile {
-                Some(p) => format!("{} ({p})", a.common.codec),
-                None => a.common.codec.clone(),
-            });
+            head(&mut f, th, a.common.index, "audio", KIND_AUDIO);
+            f.push(th.paint(
+                BOLD,
+                match &a.profile {
+                    Some(p) => format!("{} ({p})", a.common.codec),
+                    None => a.common.codec.clone(),
+                },
+            ));
 
             match a.spatial {
-                SpatialAudio::DtsX => f.push("DTS:X".to_owned()),
+                SpatialAudio::DtsX => f.push(th.paint(BOLD, "DTS:X")),
                 SpatialAudio::Atmos { objects: Some(n) } => f.push(format!("{n} objects")),
                 _ => {} // objectless Atmos is already covered by the profile
             }
@@ -202,21 +276,21 @@ fn render_track(track: &Track) -> String {
             if let Some(hz) = a.sample_rate {
                 f.push(format_khz(hz));
             }
-            tail(&mut f, &a.common, &[]);
+            tail(&mut f, th, &a.common, &[]);
         }
         Track::Subtitle(s) => {
-            head(&mut f, s.common.index, "subtitle");
-            f.push(s.common.codec.clone());
+            head(&mut f, th, s.common.index, "subtitle", KIND_SUBTITLE);
+            f.push(th.paint(BOLD, &*s.common.codec));
 
             match s.kind {
                 SubtitleKind::Text => f.push("text".to_owned()),
                 SubtitleKind::Bitmap => f.push("bitmap".to_owned()),
                 SubtitleKind::Unknown => {}
             }
-            tail(&mut f, &s.common, &[("sdh", s.hearing_impaired)]);
+            tail(&mut f, th, &s.common, &[("sdh", s.hearing_impaired)]);
         }
         Track::Attachment(a) => {
-            head(&mut f, a.index, "attachment");
+            head(&mut f, th, a.index, "attachment", KIND_OTHER);
             f.push(a.filename.clone().unwrap_or_else(|| "<unnamed>".to_owned()));
 
             if let Some(m) = &a.mimetype {
@@ -224,7 +298,7 @@ fn render_track(track: &Track) -> String {
             }
         }
         Track::Other { index, codec_type } => {
-            head(&mut f, *index, codec_type);
+            head(&mut f, th, *index, codec_type, KIND_OTHER);
             f.push("(unsupported)".to_owned());
         }
     }
@@ -232,11 +306,16 @@ fn render_track(track: &Track) -> String {
     f.join("  ")
 }
 
-fn head(f: &mut Vec<String>, index: u32, kind: &str) {
-    f.push(format!("{:<4}{kind:<10}", format!("#{index}")));
+fn head(f: &mut Vec<String>, th: &Theme, index: u32, kind: &str, style: Style) {
+    // pad before painting: format widths count ANSI codes as characters
+    f.push(format!(
+        "{}{}",
+        th.paint(DIM, format!("{:<4}", format!("#{index}"))),
+        th.paint(style, format!("{kind:<10}")),
+    ));
 }
 
-fn tail(f: &mut Vec<String>, c: &TrackCommon, extra_flags: &[(&str, bool)]) {
+fn tail(f: &mut Vec<String>, th: &Theme, c: &TrackCommon, extra_flags: &[(&str, bool)]) {
     if let Some(b) = c.bit_rate {
         f.push(format_bitrate(b));
     }
@@ -251,7 +330,7 @@ fn tail(f: &mut Vec<String>, c: &TrackCommon, extra_flags: &[(&str, bool)]) {
     }
 
     if let Some(t) = &c.title {
-        f.push(format!("{t:?}"));
+        f.push(th.paint(DIM, format!("{t:?}")));
     }
 
     let flags: Vec<&str> = [("default", c.default), ("forced", c.forced)]
@@ -261,7 +340,7 @@ fn tail(f: &mut Vec<String>, c: &TrackCommon, extra_flags: &[(&str, bool)]) {
         .map(|(name, _)| *name)
         .collect();
     if !flags.is_empty() {
-        f.push(format!("[{}]", flags.join(", ")));
+        f.push(th.paint(FLAGS, format!("[{}]", flags.join(", "))));
     }
 }
 
@@ -370,7 +449,7 @@ mod tests {
         });
 
         assert_eq!(
-            render_track(&t),
+            render_track(&t, &Theme::plain()),
             "#0  video       hevc  3840x2160  23.976 fps  10-bit  yuv420p10le  Dolby Vision P8.1 (HDR10 compatible)  MaxCLL 1114  MaxFALL 109  4000-nit master  eng  [default]"
         );
     }
@@ -391,7 +470,7 @@ mod tests {
         });
 
         assert_eq!(
-            render_track(&t),
+            render_track(&t, &Theme::plain()),
             "#1  audio       truehd (Dolby TrueHD + Dolby Atmos)  11 objects  7.1  48 kHz  3.2 Mb/s  eng  \"TrueHD Atmos 7.1\"  [default]"
         );
     }
@@ -432,7 +511,7 @@ mod tests {
             tracks: vec![t],
         };
 
-        let out = render(&info);
+        let out = render(&info, &Theme::plain());
         assert!(
             out.contains("\n    ! DV RPUs found in the bitstream, but no config record declared\n"),
             "got: {out:?}"
@@ -452,7 +531,7 @@ mod tests {
             tracks: vec![audio(common(0, "ac3"))],
         };
 
-        let out = render(&info);
+        let out = render(&info, &Theme::plain());
         assert!(
             out.starts_with(concat!(
                 "Container  matroska,webm\n",
@@ -475,7 +554,7 @@ mod tests {
             tracks: vec![audio(c)],
         };
 
-        let out = render(&info);
+        let out = render(&info, &Theme::plain());
         assert!(
             out.starts_with("Duration   3:09:31\n\n#0  audio"),
             "got: {out:?}"
@@ -486,16 +565,25 @@ mod tests {
     fn prefers_ietf_language() {
         let mut c = common(1, "dts");
         c.language_ietf = Some("pt-BR".to_owned());
-        let out = render_track(&audio(c));
+        let out = render_track(&audio(c), &Theme::plain());
         assert!(out.contains("  pt-BR  "), "got: {out:?}");
 
         let mut c = common(1, "dts");
         c.language_ietf = Some("und".to_owned());
-        let out = render_track(&audio(c));
+        let out = render_track(&audio(c), &Theme::plain());
         assert!(
             out.contains("  eng  "),
             "und falls back to 639-2, got: {out:?}"
         );
+    }
+
+    #[test]
+    fn colored_theme_emits_ansi() {
+        let out = render_track(&audio(common(0, "dts")), &Theme { enabled: true });
+        assert!(out.contains('\u{1b}'), "got: {out:?}");
+
+        let plain = render_track(&audio(common(0, "dts")), &Theme::plain());
+        assert!(!plain.contains('\u{1b}'), "got: {plain:?}");
     }
 
     #[test]
@@ -524,7 +612,7 @@ mod tests {
         });
 
         assert_eq!(
-            render_track(&t),
+            render_track(&t, &Theme::plain()),
             "#3  subtitle    subrip  text  eng  [forced, sdh]"
         );
     }
