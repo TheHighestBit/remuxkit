@@ -14,4 +14,5 @@ thiserror = "2.0.20"
 tokio = { version = "1", features = ["macros", "process", "time"] }
 
 [dev-dependencies]
+insta = "1"
 tokio = { version = "1", features = ["macros", "rt"] }

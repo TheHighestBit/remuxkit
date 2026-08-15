@@ -1,0 +1,438 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::probe::{MediaInfo, Track};
+
+/// A declarative description of the desired remux output.
+/// [`to_mkvmerge_args`](super::to_mkvmerge_args) compiles it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemuxSpec {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    /// Container title
+    #[serde(default)]
+    pub title: Edit<String>,
+    /// The kept tracks; the order here is the output track order
+    pub tracks: Vec<TrackSelection>,
+    #[serde(default = "yes")]
+    pub keep_chapters: bool,
+    #[serde(default = "yes")]
+    pub keep_attachments: bool,
+}
+
+/// One kept track and the edits applied to it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrackSelection {
+    /// mkvmerge track id (file order; equals the ffprobe stream index)
+    pub id: u64,
+    pub kind: TrackKind,
+    /// Matroska track UID, for staleness checks at validation time
+    #[serde(default)]
+    pub uid: Option<u64>,
+    /// `None` = leave the flag as-is
+    #[serde(default)]
+    pub default: Option<bool>,
+    /// `None` = leave the flag as-is
+    #[serde(default)]
+    pub forced: Option<bool>,
+    /// `None` = leave the language as-is
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Track name
+    #[serde(default)]
+    pub name: Edit<String>,
+}
+
+/// The mkvmerge track classes a selection can address
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+impl std::fmt::Display for TrackKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TrackKind::Video => "video",
+            TrackKind::Audio => "audio",
+            TrackKind::Subtitle => "subtitle",
+        })
+    }
+}
+
+/// Tri-state edit for values where mkvmerge distinguishes "don't touch"
+/// from "set" and "remove"
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Edit<T> {
+    /// Keep whatever the source has
+    #[default]
+    Keep,
+    Set(T),
+    /// Remove the value from the output
+    Clear,
+}
+
+/// A problem with a [`RemuxSpec`]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+pub enum SpecError {
+    #[error("track {id} does not exist in the source")]
+    UnknownTrack { id: u64 },
+
+    #[error("track {id} is selected more than once")]
+    DuplicateTrack { id: u64 },
+
+    #[error(
+        "track {id} was selected as {spec}, but the source has {probed}; \
+         the file has changed since it was probed"
+    )]
+    KindMismatch {
+        id: u64,
+        spec: TrackKind,
+        probed: TrackKind,
+    },
+
+    #[error(
+        "track {id} was selected with UID {spec}, but the source has UID {probed}; \
+         the file has changed since it was probed"
+    )]
+    UidMismatch { id: u64, spec: u64, probed: u64 },
+
+    #[error("no tracks selected")]
+    NoTracksSelected,
+
+    #[error("the output path is the input path")]
+    OutputIsInput,
+}
+
+impl RemuxSpec {
+    /// The identity remux
+    pub fn keeping_all(
+        info: &MediaInfo,
+        input: impl Into<PathBuf>,
+        output: impl Into<PathBuf>,
+    ) -> RemuxSpec {
+        RemuxSpec {
+            input: input.into(),
+            output: output.into(),
+            title: Edit::Keep,
+            tracks: info
+                .tracks
+                .iter()
+                .filter_map(TrackSelection::keeping)
+                .collect(),
+            keep_chapters: true,
+            keep_attachments: true,
+        }
+    }
+
+    /// Check the spec against a probe of the input, collecting every
+    /// problem rather than stopping at the first
+    pub fn validate(&self, probe: &MediaInfo) -> Result<(), Vec<SpecError>> {
+        let mut errors = Vec::new();
+
+        if self.tracks.is_empty() {
+            errors.push(SpecError::NoTracksSelected);
+        }
+        if same_path(&self.input, &self.output) {
+            errors.push(SpecError::OutputIsInput);
+        }
+
+        let known: HashMap<u64, (TrackKind, Option<u64>)> = probe
+            .tracks
+            .iter()
+            .filter_map(selectable)
+            .map(|(id, kind, uid)| (id, (kind, uid)))
+            .collect();
+
+        let mut seen = std::collections::HashSet::new();
+        for t in &self.tracks {
+            if !seen.insert(t.id) {
+                errors.push(SpecError::DuplicateTrack { id: t.id });
+                continue;
+            }
+
+            match known.get(&t.id) {
+                None => errors.push(SpecError::UnknownTrack { id: t.id }),
+                Some((kind, _)) if *kind != t.kind => errors.push(SpecError::KindMismatch {
+                    id: t.id,
+                    spec: t.kind,
+                    probed: *kind,
+                }),
+                Some((_, probed_uid)) => {
+                    if let (Some(spec), Some(probed)) = (t.uid, *probed_uid)
+                        && spec != probed
+                    {
+                        errors.push(SpecError::UidMismatch {
+                            id: t.id,
+                            spec,
+                            probed,
+                        });
+                    }
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+impl TrackSelection {
+    /// The identity selection for `track`
+    pub fn keeping(track: &Track) -> Option<TrackSelection> {
+        let (id, kind, uid) = selectable(track)?;
+        Some(TrackSelection {
+            id,
+            kind,
+            uid,
+            default: None,
+            forced: None,
+            language: None,
+            name: Edit::Keep,
+        })
+    }
+}
+
+/// The mkvmerge-selectable identity of a probed track.
+fn selectable(track: &Track) -> Option<(u64, TrackKind, Option<u64>)> {
+    let kind = match track {
+        Track::Video(v) if !v.attached_pic => TrackKind::Video,
+        Track::Audio(_) => TrackKind::Audio,
+        Track::Subtitle(_) => TrackKind::Subtitle,
+        _ => return None,
+    };
+
+    let c = track.common()?;
+    Some((u64::from(c.index), kind, c.uid))
+}
+
+/// Best-effort "same file" check without touching the filesystem
+fn same_path(a: &Path, b: &Path) -> bool {
+    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
+    let (a, b) = (abs(a), abs(b));
+
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+// `serde` doesn't support `#[serde(default = true)]` for bools, so we need a function
+fn yes() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::{
+        AttachmentTrack, AudioTrack, ColorInfo, ContainerInfo, HdrFormat, SpatialAudio,
+        SubtitleKind, SubtitleTrack, TrackCommon, VideoTrack,
+    };
+
+    fn common(index: u32, uid: Option<u64>) -> TrackCommon {
+        TrackCommon {
+            index,
+            codec: "test".to_owned(),
+            codec_id: None,
+            language: None,
+            language_ietf: None,
+            title: None,
+            default: false,
+            forced: false,
+            duration_secs: None,
+            bit_rate: None,
+            uid,
+        }
+    }
+
+    fn video(index: u32, attached_pic: bool) -> Track {
+        Track::Video(Box::new(VideoTrack {
+            common: common(index, None),
+            width: 1920,
+            height: 1080,
+            pix_fmt: None,
+            bit_depth: None,
+            frame_rate: None,
+            color: ColorInfo::default(),
+            hdr: HdrFormat::Sdr,
+            hdr10: None,
+            dovi: None,
+            bitstream: None,
+            attached_pic,
+        }))
+    }
+
+    fn audio(index: u32, uid: Option<u64>) -> Track {
+        Track::Audio(AudioTrack {
+            common: common(index, uid),
+            channels: None,
+            channel_layout: None,
+            sample_rate: None,
+            profile: None,
+            commercial: None,
+            spatial: SpatialAudio::None,
+        })
+    }
+
+    fn subtitle(index: u32) -> Track {
+        Track::Subtitle(SubtitleTrack {
+            common: common(index, None),
+            kind: SubtitleKind::Text,
+            hearing_impaired: false,
+        })
+    }
+
+    fn info(tracks: Vec<Track>) -> MediaInfo {
+        MediaInfo {
+            container: ContainerInfo::default(),
+            tracks,
+        }
+    }
+
+    #[test]
+    fn keeping_all_selects_real_tracks_only() {
+        let info = info(vec![
+            video(0, false),
+            audio(1, Some(7)),
+            subtitle(2),
+            video(3, true), // cover art: an attachment in mkvmerge terms
+            Track::Attachment(AttachmentTrack {
+                index: 4,
+                filename: None,
+                mimetype: None,
+            }),
+            Track::Other {
+                index: 5,
+                codec_type: "data".to_owned(),
+            },
+        ]);
+
+        let spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        let picked: Vec<(u64, TrackKind)> = spec.tracks.iter().map(|t| (t.id, t.kind)).collect();
+        assert_eq!(
+            picked,
+            vec![
+                (0, TrackKind::Video),
+                (1, TrackKind::Audio),
+                (2, TrackKind::Subtitle),
+            ]
+        );
+        assert_eq!(spec.tracks[1].uid, Some(7));
+        assert_eq!(spec.title, Edit::Keep);
+        assert!(spec.keep_chapters && spec.keep_attachments);
+        assert_eq!(spec.validate(&info), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_duplicate_empty() {
+        let info = info(vec![audio(0, None)]);
+
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+        spec.tracks.push(spec.tracks[0].clone());
+        spec.tracks.push(TrackSelection {
+            id: 9,
+            ..spec.tracks[0].clone()
+        });
+        assert_eq!(
+            spec.validate(&info),
+            Err(vec![
+                SpecError::DuplicateTrack { id: 0 },
+                SpecError::UnknownTrack { id: 9 },
+            ])
+        );
+
+        let mut empty = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+        empty.tracks.clear();
+        assert_eq!(
+            empty.validate(&info),
+            Err(vec![SpecError::NoTracksSelected])
+        );
+    }
+
+    #[test]
+    fn validate_rejects_output_equals_input() {
+        let info = info(vec![audio(0, None)]);
+        let spec = RemuxSpec::keeping_all(&info, "movie.mkv", "movie.mkv");
+        assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputIsInput]));
+
+        // case-insensitive on Windows
+        if cfg!(windows) {
+            let spec = RemuxSpec::keeping_all(&info, "Movie.MKV", "movie.mkv");
+            assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputIsInput]));
+        }
+    }
+
+    #[test]
+    fn validate_detects_staleness() {
+        let info = info(vec![video(0, false), audio(1, Some(7))]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        // the file changed: the probed UID no longer matches the spec's
+        spec.tracks[1].uid = Some(8);
+        assert_eq!(
+            spec.validate(&info),
+            Err(vec![SpecError::UidMismatch {
+                id: 1,
+                spec: 8,
+                probed: 7,
+            }])
+        );
+
+        // ...or the track at this id is now a different kind entirely
+        spec.tracks[1].uid = Some(7);
+        spec.tracks[1].kind = TrackKind::Subtitle;
+        assert_eq!(
+            spec.validate(&info),
+            Err(vec![SpecError::KindMismatch {
+                id: 1,
+                spec: TrackKind::Subtitle,
+                probed: TrackKind::Audio,
+            }])
+        );
+
+        // a selection without a UID (non-Matroska source) is not stale
+        spec.tracks[1].kind = TrackKind::Audio;
+        spec.tracks[1].uid = None;
+        assert_eq!(spec.validate(&info), Ok(()));
+    }
+
+    #[test]
+    fn spec_roundtrips_through_serde() {
+        let info = info(vec![video(0, false), audio(1, Some(7))]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+        spec.title = Edit::Set("New Title".to_owned());
+        spec.tracks[1].default = Some(true);
+        spec.tracks[1].name = Edit::Clear;
+        spec.keep_attachments = false;
+
+        let json = serde_json::to_string(&spec).unwrap();
+        let back: RemuxSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, spec);
+    }
+
+    #[test]
+    fn spec_deserializes_with_defaults() {
+        // hand-written presets may omit everything that has a default
+        let spec: RemuxSpec = serde_json::from_str(
+            r#"{
+                "input": "in.mkv",
+                "output": "out.mkv",
+                "tracks": [{"id": 0, "kind": "Video"}]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(spec.title, Edit::Keep);
+        assert!(spec.keep_chapters && spec.keep_attachments);
+        let t = &spec.tracks[0];
+        assert_eq!((t.uid, t.default, t.forced), (None, None, None));
+        assert_eq!((&t.language, &t.name), (&None, &Edit::Keep));
+    }
+}

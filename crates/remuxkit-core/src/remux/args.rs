@@ -1,0 +1,261 @@
+use std::ffi::OsString;
+
+use super::spec::{Edit, RemuxSpec, TrackKind, TrackSelection};
+
+/// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing it.
+pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["--output".into(), spec.output.clone().into_os_string()];
+
+    match &spec.title {
+        Edit::Keep => {}
+        Edit::Set(title) => args.extend(["--title".into(), title.into()]),
+        Edit::Clear => args.extend(["--title".into(), "".into()]),
+    }
+
+    for (kind, keep_flag, none_flag) in [
+        (TrackKind::Video, "--video-tracks", "--no-video"),
+        (TrackKind::Audio, "--audio-tracks", "--no-audio"),
+        (TrackKind::Subtitle, "--subtitle-tracks", "--no-subtitles"),
+    ] {
+        let ids: Vec<String> = spec
+            .tracks
+            .iter()
+            .filter(|t| t.kind == kind)
+            .map(|t| t.id.to_string())
+            .collect();
+
+        if ids.is_empty() {
+            args.push(none_flag.into());
+        } else {
+            args.extend([keep_flag.into(), ids.join(",").into()]);
+        }
+    }
+
+    if !spec.keep_chapters {
+        args.push("--no-chapters".into());
+    }
+    if !spec.keep_attachments {
+        args.push("--no-attachments".into());
+    }
+
+    for track in &spec.tracks {
+        track_edit_args(&mut args, track);
+    }
+
+    args.push(spec.input.clone().into_os_string());
+
+    if !spec.tracks.is_empty() {
+        let order: Vec<String> = spec.tracks.iter().map(|t| format!("0:{}", t.id)).collect();
+        args.extend(["--track-order".into(), order.join(",").into()]);
+    }
+
+    args
+}
+
+/// Per-track re-flagging, in mkvmerge's `TID:value` addressing
+fn track_edit_args(args: &mut Vec<OsString>, t: &TrackSelection) {
+    if let Some(default) = t.default {
+        args.extend([
+            "--default-track-flag".into(),
+            format!("{}:{}", t.id, u8::from(default)).into(),
+        ]);
+    }
+
+    if let Some(forced) = t.forced {
+        args.extend([
+            "--forced-display-flag".into(),
+            format!("{}:{}", t.id, u8::from(forced)).into(),
+        ]);
+    }
+
+    if let Some(language) = &t.language {
+        args.extend(["--language".into(), format!("{}:{language}", t.id).into()]);
+    }
+
+    match &t.name {
+        Edit::Keep => {}
+        Edit::Set(name) => args.extend(["--track-name".into(), format!("{}:{name}", t.id).into()]),
+        Edit::Clear => args.extend(["--track-name".into(), format!("{}:", t.id).into()]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel(id: u64, kind: TrackKind) -> TrackSelection {
+        TrackSelection {
+            id,
+            kind,
+            uid: None,
+            default: None,
+            forced: None,
+            language: None,
+            name: Edit::Keep,
+        }
+    }
+
+    fn spec(tracks: Vec<TrackSelection>) -> RemuxSpec {
+        RemuxSpec {
+            input: "in.mkv".into(),
+            output: "out.mkv".into(),
+            title: Edit::Keep,
+            tracks,
+            keep_chapters: true,
+            keep_attachments: true,
+        }
+    }
+
+    fn strs(args: &[OsString]) -> Vec<&str> {
+        args.iter().map(|a| a.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn identity_args() {
+        let s = spec(vec![
+            sel(0, TrackKind::Video),
+            sel(1, TrackKind::Audio),
+            sel(2, TrackKind::Audio),
+            sel(3, TrackKind::Subtitle),
+        ]);
+
+        assert_eq!(
+            strs(&to_mkvmerge_args(&s)),
+            [
+                "--output",
+                "out.mkv",
+                "--video-tracks",
+                "0",
+                "--audio-tracks",
+                "1,2",
+                "--subtitle-tracks",
+                "3",
+                "in.mkv",
+                "--track-order",
+                "0:0,0:1,0:2,0:3",
+            ]
+        );
+    }
+
+    #[test]
+    fn dropped_classes_are_dropped_explicitly() {
+        let s = spec(vec![sel(1, TrackKind::Audio)]);
+        assert_eq!(
+            strs(&to_mkvmerge_args(&s)),
+            [
+                "--output",
+                "out.mkv",
+                "--no-video",
+                "--audio-tracks",
+                "1",
+                "--no-subtitles",
+                "in.mkv",
+                "--track-order",
+                "0:1",
+            ]
+        );
+    }
+
+    #[test]
+    fn chapters_and_attachments_can_be_dropped() {
+        let mut s = spec(vec![sel(0, TrackKind::Video)]);
+        s.keep_chapters = false;
+        s.keep_attachments = false;
+
+        let args = to_mkvmerge_args(&s);
+        let args = strs(&args);
+        assert!(args.contains(&"--no-chapters"));
+        assert!(args.contains(&"--no-attachments"));
+    }
+
+    #[test]
+    fn title_edits() {
+        let keep = to_mkvmerge_args(&spec(vec![sel(0, TrackKind::Video)]));
+        assert!(!strs(&keep).contains(&"--title"));
+
+        let mut s = spec(vec![sel(0, TrackKind::Video)]);
+        s.title = Edit::Set("New Title".to_owned());
+        let set = to_mkvmerge_args(&s);
+        assert_eq!(strs(&set)[2..4], ["--title", "New Title"]);
+
+        s.title = Edit::Clear;
+        let clear = to_mkvmerge_args(&s);
+        assert_eq!(strs(&clear)[2..4], ["--title", ""]);
+    }
+
+    #[test]
+    fn per_track_edits() {
+        let mut a = sel(1, TrackKind::Audio);
+        a.default = Some(true);
+        a.forced = Some(false);
+        a.language = Some("en".to_owned());
+        a.name = Edit::Set("TrueHD Atmos 7.1".to_owned());
+
+        let mut b = sel(2, TrackKind::Audio);
+        b.default = Some(false);
+        b.name = Edit::Clear;
+
+        let s = spec(vec![a, b]);
+        assert_eq!(
+            strs(&to_mkvmerge_args(&s)),
+            [
+                "--output",
+                "out.mkv",
+                "--no-video",
+                "--audio-tracks",
+                "1,2",
+                "--no-subtitles",
+                "--default-track-flag",
+                "1:1",
+                "--forced-display-flag",
+                "1:0",
+                "--language",
+                "1:en",
+                "--track-name",
+                "1:TrueHD Atmos 7.1",
+                "--default-track-flag",
+                "2:0",
+                "--track-name",
+                "2:",
+                "in.mkv",
+                "--track-order",
+                "0:1,0:2",
+            ]
+        );
+    }
+
+    #[test]
+    fn track_order_follows_vec_order() {
+        let s = spec(vec![
+            sel(2, TrackKind::Audio),
+            sel(0, TrackKind::Video),
+            sel(1, TrackKind::Audio),
+        ]);
+
+        let args = to_mkvmerge_args(&s);
+        let args = strs(&args);
+        let order = args.iter().position(|a| *a == "--track-order").unwrap();
+        assert_eq!(args[order + 1], "0:2,0:0,0:1");
+        // selection lists follow vec order too; only --track-order reorders
+        let audio = args.iter().position(|a| *a == "--audio-tracks").unwrap();
+        assert_eq!(args[audio + 1], "2,1");
+    }
+
+    #[test]
+    fn empty_spec_stays_total() {
+        // validation forbids this; the compiler must still not emit a
+        // dangling --track-order
+        let args = to_mkvmerge_args(&spec(Vec::new()));
+        assert_eq!(
+            strs(&args),
+            [
+                "--output",
+                "out.mkv",
+                "--no-video",
+                "--no-audio",
+                "--no-subtitles",
+                "in.mkv",
+            ]
+        );
+    }
+}

@@ -1,0 +1,14 @@
+---
+source: crates/remuxkit-core/tests/remux_args.rs
+expression: rendered_args(&spec)
+---
+--output
+fireflies.remux.mkv
+--no-video
+--audio-tracks
+4,3,2,1
+--no-subtitles
+--no-chapters
+fireflies.mkv
+--track-order
+0:4,0:3,0:2,0:1
