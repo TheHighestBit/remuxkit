@@ -154,7 +154,10 @@ pub struct RawMasteringDisplay {
 /// Content light level (CTA-861.3) side data record
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawContentLight {
-    #[serde(rename = "side_data_type", deserialize_with = "de_expect_content_light")]
+    #[serde(
+        rename = "side_data_type",
+        deserialize_with = "de_expect_content_light"
+    )]
     pub(crate) _tag: (),
     pub max_content: Option<u32>, // 1114 (MaxCLL, nits)
     pub max_average: Option<u32>, // 109 (MaxFALL, nits)
@@ -179,6 +182,35 @@ fn de_expect_mastering<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::
 
 fn de_expect_content_light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
     expect_tag(d, "Content light level metadata")
+}
+
+/// One frame element from `-show_frames` output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawFrame {
+    pub pict_type: Option<String>,    // "I"
+    pub interlaced_frame: Option<u8>, // 0
+    pub top_field_first: Option<u8>,  // 0
+
+    pub color_range: Option<String>,     // "tv"
+    pub color_space: Option<String>,     // "bt2020nc"
+    pub color_primaries: Option<String>, // "bt2020"
+    pub color_transfer: Option<String>,  // "smpte2084"
+
+    #[serde(default)]
+    pub side_data_list: Vec<RawFrameSideData>,
+}
+
+/// Side data attached to a decoded frame.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawFrameSideData {
+    pub side_data_type: Option<String>, // "Dolby Vision RPU Data"
+
+    pub max_content: Option<u32>, // 1114 (MaxCLL, nits)
+    pub max_average: Option<u32>, // 109 (MaxFALL, nits)
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub min_luminance: Option<Rational>, // "5368709/1073741824" (nits)
+    #[serde(default, deserialize_with = "de_from_str")]
+    pub max_luminance: Option<Rational>, // "4000/1" (nits)
 }
 
 /// Represents the format element from the ffprobe output
@@ -266,11 +298,42 @@ pub struct VideoTrack {
     pub hdr: HdrFormat,
     pub hdr10: Option<Hdr10Info>, // static HDR10 metadata, from side data records
     pub dovi: Option<DoviInfo>,   // from the DOVI side data record
-    pub attached_pic: bool,     // cover art
+    pub bitstream: Option<BitstreamInfo>, // first-frame analysis; None if the decode failed
+    pub attached_pic: bool,       // cover art
+}
+
+/// Ground truth decoded from the first video frame, as opposed to the
+/// declared stream/container metadata
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BitstreamInfo {
+    pub hdr10plus: bool,          // SMPTE 2094-40 dynamic metadata SEI present
+    pub dv_rpu: bool,             // Dolby Vision RPUs actually in the frames
+    pub hdr10: Option<Hdr10Info>, // static HDR10 metadata carried as SEI
+    pub color: ColorInfo,
+    pub interlaced: bool,
+}
+
+/// A disagreement between declared (container/stream) metadata and what the
+/// decoded bitstream actually carries
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mismatch {
+    /// DOVI configuration record declared, but no RPUs in the frames
+    DvDeclaredButNoRpu,
+    /// RPUs present in the frames, but no DOVI configuration record declared
+    RpuWithoutConfigRecord,
+    /// Mastering display / content light metadata exists only at container
+    /// level, not as bitstream SEI; it can be lost on remux
+    Hdr10MetadataOnlyInContainer,
+    /// A color property is declared differently than the bitstream encodes it
+    ColorDisagrees {
+        field: &'static str,
+        declared: String,
+        bitstream: String,
+    },
 }
 
 /// Color information about a video track
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColorInfo {
     pub primaries: Option<String>, // "bt2020"
     pub transfer: Option<String>,  // "smpte2084"

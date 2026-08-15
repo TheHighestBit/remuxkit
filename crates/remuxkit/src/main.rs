@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use clap::Parser;
 use remuxkit_core::probe::{
-    self, DvProfile, HdrFormat, MediaInfo, Rational, SubtitleKind, Track, TrackCommon,
+    self, DvProfile, HdrFormat, MediaInfo, Mismatch, Rational, SubtitleKind, Track, TrackCommon,
 };
 
 #[derive(Parser)]
@@ -76,6 +76,11 @@ fn render(info: &MediaInfo) -> String {
     for t in &info.tracks {
         out.push_str(&render_track(t));
         out.push('\n');
+        if let Track::Video(v) = t {
+            for m in v.mismatches() {
+                out.push_str(&format!("    ! {}\n", mismatch_label(&m)));
+            }
+        }
     }
 
     out
@@ -83,6 +88,25 @@ fn render(info: &MediaInfo) -> String {
 
 fn header_line(label: &str, value: &str) -> String {
     format!("{label:<9}  {value}\n")
+}
+
+fn mismatch_label(m: &Mismatch) -> String {
+    match m {
+        Mismatch::DvDeclaredButNoRpu => {
+            "DV config record declared, but no RPUs found in the bitstream".to_owned()
+        }
+        Mismatch::RpuWithoutConfigRecord => {
+            "DV RPUs found in the bitstream, but no config record declared".to_owned()
+        }
+        Mismatch::Hdr10MetadataOnlyInContainer => {
+            "HDR10 metadata exists only at container level; may be lost on remux".to_owned()
+        }
+        Mismatch::ColorDisagrees {
+            field,
+            declared,
+            bitstream,
+        } => format!("color {field} declared as {declared}, but bitstream says {bitstream}"),
+    }
 }
 
 fn render_track(track: &Track) -> String {
@@ -119,7 +143,13 @@ fn render_track(track: &Track) -> String {
                     f.push(format!("{peak:.0}-nit master"));
                 }
             }
-            tail(&mut f, &v.common, &[("cover", v.attached_pic)]);
+
+            let interlaced = v.bitstream.as_ref().is_some_and(|b| b.interlaced);
+            tail(
+                &mut f,
+                &v.common,
+                &[("interlaced", interlaced), ("cover", v.attached_pic)],
+            );
         }
         Track::Audio(a) => {
             head(&mut f, a.common.index, "audio");
@@ -247,8 +277,10 @@ fn format_size(bytes: u64) -> String {
 fn format_bitrate(bps: u64) -> String {
     if bps >= 1_000_000 {
         format!("{:.1} Mb/s", bps as f64 / 1e6)
-    } else {
+    } else if bps >= 1000 {
         format!("{} kb/s", bps / 1000)
+    } else {
+        format!("{bps} b/s")
     }
 }
 
@@ -256,7 +288,7 @@ fn format_bitrate(bps: u64) -> String {
 mod tests {
     use super::*;
     use remuxkit_core::probe::{
-        AudioTrack, ColorInfo, ContainerInfo, Hdr10Info, SubtitleTrack, VideoTrack,
+        AudioTrack, BitstreamInfo, ColorInfo, ContainerInfo, Hdr10Info, SubtitleTrack, VideoTrack,
     };
 
     fn common(index: u32, codec: &str) -> TrackCommon {
@@ -290,6 +322,7 @@ mod tests {
                 max_luminance: Some(4000.0),
             }),
             dovi: None,
+            bitstream: None,
             attached_pic: false,
         });
 
@@ -326,6 +359,37 @@ mod tests {
             sample_rate: None,
             profile: None,
         })
+    }
+
+    #[test]
+    fn renders_mismatch_warning() {
+        let t = Track::Video(VideoTrack {
+            common: common(0, "hevc"),
+            width: 1920,
+            height: 1080,
+            pix_fmt: None,
+            bit_depth: None,
+            frame_rate: None,
+            color: ColorInfo::default(),
+            hdr: HdrFormat::Sdr,
+            hdr10: None,
+            dovi: None,
+            bitstream: Some(BitstreamInfo {
+                dv_rpu: true,
+                ..Default::default()
+            }),
+            attached_pic: false,
+        });
+        let info = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![t],
+        };
+
+        let out = render(&info);
+        assert!(
+            out.contains("\n    ! DV RPUs found in the bitstream, but no config record declared\n"),
+            "got: {out:?}"
+        );
     }
 
     #[test]
@@ -369,6 +433,13 @@ mod tests {
             out.starts_with("Duration   3:09:31\n\n#0  audio"),
             "got: {out:?}"
         );
+    }
+
+    #[test]
+    fn formats_bitrates() {
+        assert_eq!(format_bitrate(24_189_987), "24.2 Mb/s");
+        assert_eq!(format_bitrate(448_000), "448 kb/s");
+        assert_eq!(format_bitrate(386), "386 b/s");
     }
 
     #[test]

@@ -26,10 +26,12 @@ pub async fn probe(input: impl AsRef<Path>) -> Result<MediaInfo, Error> {
 
 /// Probe `input` with a specific `ffprobe` executable.
 ///
+/// Runs two ffprobe invocations in parallel: one for stream/format metadata
+/// and one decoding the first video frame for bitstream analysis.
+///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(ffprobe: &Path, input: &Path) -> Result<MediaInfo, Error> {
-    let mut cmd = tokio::process::Command::new(ffprobe);
-    cmd.args([
+    const METADATA_ARGS: &[&str] = &[
         "-v",
         "error",
         "-print_format",
@@ -37,9 +39,36 @@ pub async fn probe_with(ffprobe: &Path, input: &Path) -> Result<MediaInfo, Error
         "-show_streams",
         "-show_format",
         "-show_error",
-    ])
-    .arg(input)
-    .stdin(Stdio::null());
+    ];
+    const FRAME_ARGS: &[&str] = &[
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-select_streams",
+        "v:0",
+        "-read_intervals",
+        "%+#1",
+        "-show_frames",
+        "-show_error",
+    ];
+
+    let (metadata, frames) = tokio::join!(
+        run_ffprobe(ffprobe, METADATA_ARGS, input),
+        run_ffprobe(ffprobe, FRAME_ARGS, input),
+    );
+
+    let mut info = parse(&metadata?)?;
+    if let Some(frame) = frames.ok().and_then(|out| parse_first_frame(&out)) {
+        convert::attach_bitstream(&mut info.tracks, frame);
+    }
+
+    Ok(info)
+}
+
+async fn run_ffprobe(ffprobe: &Path, args: &[&str], input: &Path) -> Result<Vec<u8>, Error> {
+    let mut cmd = tokio::process::Command::new(ffprobe);
+    cmd.args(args).arg(input).stdin(Stdio::null());
 
     // Keep a console window from flashing when spawned from a GUI process
     #[cfg(windows)]
@@ -58,7 +87,7 @@ pub async fn probe_with(ffprobe: &Path, input: &Path) -> Result<MediaInfo, Error
         });
     }
 
-    parse(&output.stdout)
+    Ok(output.stdout)
 }
 
 /// Error section of the output document, populated by `-show_error` on failure
@@ -77,6 +106,20 @@ fn parse_error(json: &[u8]) -> RawError {
     serde_json::from_slice::<Doc>(json)
         .map(|d| d.error)
         .unwrap_or_default()
+}
+
+fn parse_first_frame(json: &[u8]) -> Option<RawFrame> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        #[serde(default)]
+        frames: Vec<RawFrame>,
+    }
+
+    serde_json::from_slice::<Doc>(json)
+        .ok()?
+        .frames
+        .into_iter()
+        .next()
 }
 
 fn parse(json: &[u8]) -> Result<MediaInfo, Error> {
@@ -144,6 +187,29 @@ mod tests {
         assert!(info.tracks.is_empty());
         assert_eq!(info.container.format, None);
         assert_eq!(info.container.duration_secs, None);
+    }
+
+    #[test]
+    fn parses_first_frame() {
+        let json = r#"{
+            "frames": [
+                {"pict_type": "I", "interlaced_frame": 0,
+                 "color_primaries": "bt2020", "color_transfer": "smpte2084",
+                 "side_data_list": [
+                    {"side_data_type": "Dolby Vision RPU Data"},
+                    {"side_data_type": "Mastering display metadata", "max_luminance": "4000/1"}
+                 ]},
+                {"pict_type": "P"}
+            ]
+        }"#;
+
+        let f = parse_first_frame(json.as_bytes()).expect("first frame");
+        assert_eq!(f.pict_type.as_deref(), Some("I"));
+        assert_eq!(f.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(f.side_data_list.len(), 2);
+
+        assert!(parse_first_frame(br#"{"frames": []}"#).is_none());
+        assert!(parse_first_frame(b"garbage").is_none());
     }
 
     #[test]

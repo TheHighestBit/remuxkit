@@ -12,6 +12,117 @@ impl From<RawFormat> for ContainerInfo {
     }
 }
 
+impl From<RawFrame> for BitstreamInfo {
+    fn from(f: RawFrame) -> Self {
+        let has = |tag: &str| {
+            f.side_data_list
+                .iter()
+                .any(|sd| sd.side_data_type.as_deref() == Some(tag))
+        };
+
+        BitstreamInfo {
+            // ffprobe's label is "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"
+            hdr10plus: f.side_data_list.iter().any(|sd| {
+                sd.side_data_type
+                    .as_deref()
+                    .is_some_and(|t| t.contains("SMPTE2094-40"))
+            }),
+            dv_rpu: has("Dolby Vision RPU Data") || has("Dolby Vision Metadata"),
+            hdr10: frame_hdr10(&f),
+            interlaced: f.interlaced_frame.unwrap_or(0) != 0,
+            color: ColorInfo {
+                primaries: f.color_primaries,
+                transfer: f.color_transfer,
+                matrix: f.color_space,
+                range: f.color_range,
+            },
+        }
+    }
+}
+
+/// Static HDR10 metadata carried as SEI on this frame
+fn frame_hdr10(f: &RawFrame) -> Option<Hdr10Info> {
+    let mut info = Hdr10Info::default();
+    let mut present = false;
+
+    for sd in &f.side_data_list {
+        match sd.side_data_type.as_deref() {
+            Some("Content light level metadata") => {
+                present = true;
+                info.max_cll = sd.max_content;
+                info.max_fall = sd.max_average;
+            }
+            Some("Mastering display metadata") => {
+                present = true;
+                info.min_luminance = sd.min_luminance.and_then(Rational::to_f64);
+                info.max_luminance = sd.max_luminance.and_then(Rational::to_f64);
+            }
+            _ => {}
+        }
+    }
+
+    present.then_some(info)
+}
+
+/// Adds first-frame analysis data to the video track
+pub(crate) fn attach_bitstream(tracks: &mut [Track], frame: RawFrame) {
+    let Some(v) = tracks.iter_mut().find_map(|t| match t {
+        Track::Video(v) => Some(v),
+        _ => None,
+    }) else {
+        return;
+    };
+
+    let bs = BitstreamInfo::from(frame);
+    if bs.hdr10plus && v.hdr == HdrFormat::Hdr10 {
+        v.hdr = HdrFormat::Hdr10Plus;
+    }
+    // Remuxes often carry HDR10 metadata only as SEI
+    if v.hdr10.is_none() {
+        v.hdr10 = bs.hdr10;
+    }
+    v.bitstream = Some(bs);
+}
+
+impl VideoTrack {
+    /// Disagreements between declared metadata and the decoded bitstream
+    pub fn mismatches(&self) -> Vec<Mismatch> {
+        let Some(bs) = &self.bitstream else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+
+        match (self.dovi.is_some(), bs.dv_rpu) {
+            (true, false) => out.push(Mismatch::DvDeclaredButNoRpu),
+            (false, true) => out.push(Mismatch::RpuWithoutConfigRecord),
+            _ => {}
+        }
+
+        if self.hdr10.is_some() && bs.hdr10.is_none() {
+            out.push(Mismatch::Hdr10MetadataOnlyInContainer);
+        }
+
+        for (field, declared, bitstream) in [
+            ("primaries", &self.color.primaries, &bs.color.primaries),
+            ("transfer", &self.color.transfer, &bs.color.transfer),
+            ("matrix", &self.color.matrix, &bs.color.matrix),
+            ("range", &self.color.range, &bs.color.range),
+        ] {
+            if let (Some(d), Some(b)) = (declared, bitstream)
+                && d != b
+            {
+                out.push(Mismatch::ColorDisagrees {
+                    field,
+                    declared: d.clone(),
+                    bitstream: b.clone(),
+                });
+            }
+        }
+
+        out
+    }
+}
+
 impl From<RawStream> for Track {
     fn from(raw: RawStream) -> Self {
         match raw.codec_type.as_str() {
@@ -34,6 +145,7 @@ impl From<RawStream> for Track {
                     dovi: dovi_info(&raw),
                     hdr: hdr_format(&raw),
                     hdr10: hdr10_info(&raw),
+                    bitstream: None, // attached later via frame analysis
                     attached_pic: raw.disposition.attached_pic != 0,
                     common: common(&raw),
                 }),
@@ -266,6 +378,179 @@ mod tests {
         let mut r2 = raw("video");
         r2.tags.insert("DURATIONX".into(), "junk".into());
         assert_eq!(tag(&r2, "DURATION"), None);
+    }
+
+    fn frame(side_data: &[&str]) -> RawFrame {
+        RawFrame {
+            side_data_list: side_data
+                .iter()
+                .map(|t| RawFrameSideData {
+                    side_data_type: Some((*t).to_owned()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn video(r: RawStream) -> VideoTrack {
+        let Track::Video(v) = Track::from(r) else {
+            panic!("expected video track")
+        };
+        v
+    }
+
+    fn raw_video() -> RawStream {
+        let mut r = raw("video");
+        r.width = Some(3840);
+        r.height = Some(2160);
+        r
+    }
+
+    #[test]
+    fn bitstream_info_from_frame() {
+        let mut f = frame(&[
+            "H.26[45] User Data Unregistered SEI message",
+            "Mastering display metadata",
+            "Content light level metadata",
+            "Dolby Vision RPU Data",
+            "Dolby Vision Metadata",
+        ]);
+        f.color_transfer = Some("smpte2084".into());
+        f.interlaced_frame = Some(0);
+
+        let bs = BitstreamInfo::from(f);
+        assert!(bs.dv_rpu);
+        assert!(bs.hdr10.is_some());
+        assert!(!bs.hdr10plus);
+        assert!(!bs.interlaced);
+        assert_eq!(bs.color.transfer.as_deref(), Some("smpte2084"));
+
+        let plus = BitstreamInfo::from(frame(&["HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"]));
+        assert!(plus.hdr10plus);
+        assert!(!plus.dv_rpu);
+    }
+
+    #[test]
+    fn sei_hdr10_backfills_track() {
+        let mut f = frame(&[]);
+        f.side_data_list = vec![
+            RawFrameSideData {
+                side_data_type: Some("Content light level metadata".into()),
+                max_content: Some(1114),
+                max_average: Some(109),
+                ..Default::default()
+            },
+            RawFrameSideData {
+                side_data_type: Some("Mastering display metadata".into()),
+                max_luminance: Some("4000/1".parse().unwrap()),
+                ..Default::default()
+            },
+        ];
+
+        // no stream-level HDR10 side data at all, as remuxes often ship
+        let mut tracks = vec![Track::from(raw_video())];
+        attach_bitstream(&mut tracks, f);
+
+        let Track::Video(v) = &tracks[0] else {
+            panic!("expected video track")
+        };
+        let h = v.hdr10.expect("backfilled from SEI");
+        assert_eq!(h.max_cll, Some(1114));
+        assert_eq!(h.max_fall, Some(109));
+        assert_eq!(h.max_luminance, Some(4000.0));
+        // and the healthy SEI-only direction raises no mismatch
+        assert!(v.mismatches().is_empty());
+    }
+
+    #[test]
+    fn hdr10plus_upgrades_classification() {
+        let mut r = raw_video();
+        r.color_transfer = Some("smpte2084".into());
+        let mut tracks = vec![Track::from(r)];
+
+        attach_bitstream(
+            &mut tracks,
+            frame(&["HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"]),
+        );
+        let Track::Video(v) = &tracks[0] else {
+            panic!("expected video track")
+        };
+        assert_eq!(v.hdr, HdrFormat::Hdr10Plus);
+        assert!(v.bitstream.as_ref().unwrap().hdr10plus);
+
+        // declared DV is never overwritten by the upgrade
+        let mut r = raw_video();
+        r.color_transfer = Some("smpte2084".into());
+        r.side_data_list = vec![dovi(8, 0, 1)];
+        let mut tracks = vec![Track::from(r)];
+        attach_bitstream(
+            &mut tracks,
+            frame(&["HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"]),
+        );
+        let Track::Video(v) = &tracks[0] else {
+            panic!("expected video track")
+        };
+        assert!(matches!(v.hdr, HdrFormat::DolbyVision(_)));
+    }
+
+    #[test]
+    fn mismatch_detection() {
+        // DV declared, no RPUs in the bitstream
+        let mut r = raw_video();
+        r.side_data_list = vec![dovi(8, 0, 1)];
+        let mut v = video(r);
+        v.bitstream = Some(BitstreamInfo::default());
+        assert_eq!(v.mismatches(), vec![Mismatch::DvDeclaredButNoRpu]);
+
+        // RPUs found, nothing declared
+        let mut v = video(raw_video());
+        v.bitstream = Some(BitstreamInfo {
+            dv_rpu: true,
+            ..Default::default()
+        });
+        assert_eq!(v.mismatches(), vec![Mismatch::RpuWithoutConfigRecord]);
+
+        // HDR10 metadata only at container level
+        let mut r = raw_video();
+        r.side_data_list = vec![SideData::ContentLight(RawContentLight {
+            max_content: Some(1114),
+            ..Default::default()
+        })];
+        let mut v = video(r);
+        v.bitstream = Some(BitstreamInfo::default());
+        assert_eq!(v.mismatches(), vec![Mismatch::Hdr10MetadataOnlyInContainer]);
+
+        // color disagreement, only when both sides are known
+        let mut r = raw_video();
+        r.color_transfer = Some("bt709".into());
+        let mut v = video(r);
+        v.bitstream = Some(BitstreamInfo {
+            color: ColorInfo {
+                transfer: Some("smpte2084".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            v.mismatches(),
+            vec![Mismatch::ColorDisagrees {
+                field: "transfer",
+                declared: "bt709".into(),
+                bitstream: "smpte2084".into(),
+            }]
+        );
+
+        // no bitstream info, no mismatches; healthy file, no mismatches
+        let mut r = raw_video();
+        r.side_data_list = vec![dovi(8, 0, 1)];
+        let mut v = video(r);
+        assert!(v.mismatches().is_empty());
+        v.bitstream = Some(BitstreamInfo {
+            dv_rpu: true,
+            ..Default::default()
+        });
+        assert!(v.mismatches().is_empty());
     }
 
     #[test]
