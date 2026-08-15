@@ -303,14 +303,14 @@ pub struct RawFormat {
 }
 
 /// Everything probed from one media file
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct MediaInfo {
     pub container: ContainerInfo,
     pub tracks: Vec<Track>,
 }
 
 /// Typed container-level info
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ContainerInfo {
     pub format: Option<String>, // demuxer family as ffprobe names it, e.g. "matroska,webm"
     pub duration_secs: Option<f64>,
@@ -320,7 +320,7 @@ pub struct ContainerInfo {
 }
 
 /// Typed stream element
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub enum Track {
     Video(VideoTrack),
     Audio(AudioTrack),
@@ -351,7 +351,7 @@ impl Track {
 }
 
 /// Shared fields between different track types
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TrackCommon {
     pub index: u32,
     pub codec: String,
@@ -367,7 +367,7 @@ pub struct TrackCommon {
 }
 
 /// Stream element classified as a video track
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct VideoTrack {
     pub common: TrackCommon,
     pub width: u32,
@@ -385,7 +385,7 @@ pub struct VideoTrack {
 
 /// Ground truth decoded from the first video frame, as opposed to the
 /// declared stream/container metadata
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct BitstreamInfo {
     pub hdr10plus: bool,          // SMPTE 2094-40 dynamic metadata SEI present
     pub dv_rpu: bool,             // Dolby Vision RPUs actually in the frames
@@ -396,7 +396,7 @@ pub struct BitstreamInfo {
 
 /// A disagreement between declared (container/stream) metadata and what the
 /// decoded bitstream actually carries
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum Mismatch {
     /// DOVI configuration record declared, but no RPUs in the frames
     DvDeclaredButNoRpu,
@@ -414,7 +414,7 @@ pub enum Mismatch {
 }
 
 /// Color information about a video track
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ColorInfo {
     pub primaries: Option<String>, // "bt2020"
     pub transfer: Option<String>,  // "smpte2084"
@@ -423,7 +423,7 @@ pub struct ColorInfo {
 }
 
 /// HDR information of the video track
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum HdrFormat {
     Sdr,
     Hdr10, // PQ transfer, no DV record
@@ -433,7 +433,7 @@ pub enum HdrFormat {
 
 /// Static HDR10 metadata (SMPTE 2086 mastering display + CTA-861.3 content
 /// light level) for this video track
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub struct Hdr10Info {
     pub max_cll: Option<u32>,       // brightest pixel of the stream, nits
     pub max_fall: Option<u32>,      // brightest frame average, nits
@@ -441,7 +441,7 @@ pub struct Hdr10Info {
     pub max_luminance: Option<f64>, // mastering display peak, nits
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum DvProfile {
     P5,
     P7,
@@ -450,7 +450,7 @@ pub enum DvProfile {
 }
 
 /// DV info about this video track
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DoviInfo {
     pub profile: u8,
     pub level: u8,
@@ -461,7 +461,7 @@ pub struct DoviInfo {
 }
 
 /// Stream element classified as an audio track
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct AudioTrack {
     pub common: TrackCommon,
     pub channels: Option<u32>,
@@ -473,7 +473,7 @@ pub struct AudioTrack {
 }
 
 /// Object-based audio format of an audio track
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum SpatialAudio {
     #[default]
     None,
@@ -484,14 +484,14 @@ pub enum SpatialAudio {
 }
 
 /// Stream element classified as a subtitle track
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct SubtitleTrack {
     pub common: TrackCommon,
     pub kind: SubtitleKind,
     pub hearing_impaired: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum SubtitleKind {
     Text,
     Bitmap,
@@ -499,7 +499,7 @@ pub enum SubtitleKind {
 }
 
 /// Stream element classified as an attachment track
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct AttachmentTrack {
     pub index: u32,
     pub filename: Option<String>, // tags.filename
@@ -536,7 +536,7 @@ where
 }
 
 /// Mainly for framerate, eg. "24000/1001"
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Rational {
     pub num: i64,
     pub den: i64,

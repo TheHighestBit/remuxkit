@@ -32,6 +32,10 @@ enum Cli {
         /// When to color the output
         #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
         color: ColorMode,
+
+        /// Print the probe result as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -51,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
             mkvmerge,
             mediainfo,
             color,
+            json,
         } => {
             match color {
                 ColorMode::Auto => {}
@@ -75,11 +80,49 @@ async fn main() -> anyhow::Result<()> {
             let info = probe::probe_with(&tools, &path)
                 .await
                 .with_context(|| format!("failed to probe {}", path.display()))?;
-            anstream::print!("{}", render(&info, &Theme::detect()));
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&json_report(&info))?);
+            } else {
+                anstream::print!("{}", render(&info, &Theme::detect()));
+            }
         }
     }
 
     Ok(())
+}
+
+/// The `--json` document
+#[derive(serde::Serialize)]
+struct JsonReport<'a> {
+    #[serde(flatten)]
+    info: &'a MediaInfo,
+    mismatches: Vec<TrackMismatches>,
+}
+
+#[derive(serde::Serialize)]
+struct TrackMismatches {
+    track: u32,
+    mismatches: Vec<Mismatch>,
+}
+
+fn json_report(info: &MediaInfo) -> JsonReport<'_> {
+    let mismatches = info
+        .tracks
+        .iter()
+        .filter_map(|t| match t {
+            Track::Video(v) => {
+                let m = v.mismatches();
+                (!m.is_empty()).then(|| TrackMismatches {
+                    track: v.common.index,
+                    mismatches: m,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+
+    JsonReport { info, mismatches }
 }
 
 const DIM: Style = Style::new().dimmed();
@@ -574,6 +617,44 @@ mod tests {
         assert!(
             out.contains("  eng  "),
             "und falls back to 639-2, got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn json_report_serializes() {
+        let t = Track::Video(VideoTrack {
+            common: common(0, "hevc"),
+            width: 1920,
+            height: 1080,
+            pix_fmt: None,
+            bit_depth: None,
+            frame_rate: None,
+            color: ColorInfo::default(),
+            hdr: HdrFormat::Sdr,
+            hdr10: None,
+            dovi: None,
+            bitstream: Some(BitstreamInfo {
+                dv_rpu: true,
+                ..Default::default()
+            }),
+            attached_pic: false,
+        });
+        let info = MediaInfo {
+            container: ContainerInfo {
+                title: Some("Some Movie".to_owned()),
+                ..Default::default()
+            },
+            tracks: vec![t, audio(common(1, "dts"))],
+        };
+
+        let v = serde_json::to_value(json_report(&info)).unwrap();
+        assert_eq!(v["container"]["title"], "Some Movie");
+        assert_eq!(v["tracks"][0]["Video"]["width"], 1920);
+        assert_eq!(v["tracks"][1]["Audio"]["common"]["codec"], "dts");
+        assert_eq!(v["mismatches"][0]["track"], 0);
+        assert_eq!(
+            v["mismatches"][0]["mismatches"][0],
+            "RpuWithoutConfigRecord"
         );
     }
 

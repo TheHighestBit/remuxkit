@@ -224,6 +224,8 @@ dependencies = [
  "anyhow",
  "clap",
  "remuxkit-core",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
