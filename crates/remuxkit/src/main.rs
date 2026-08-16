@@ -4,6 +4,9 @@
 mod app;
 mod files;
 mod theme;
+mod workbench;
+
+use std::borrow::Cow;
 
 use iced::{Settings, Size, window};
 
@@ -15,6 +18,11 @@ fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title("remuxkit")
         .settings(Settings {
+            fonts: theme::font::FILES
+                .iter()
+                .map(|f| Cow::Borrowed(*f))
+                .collect(),
+            default_font: theme::font::UI,
             default_text_size: theme::text::BODY.into(),
             ..Settings::default()
         })

@@ -5,17 +5,16 @@ use iced::futures::stream;
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::window::Window;
-use iced::{
-    Center, Color, Event, Fill, FillPortion, Font, Subscription, Task, border, event, window,
-};
+use iced::{Event, Fill, FillPortion, Subscription, Task, event, window};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::tools::Tools;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::files::{self, FileEntry, FileId, Files, Probe};
+use crate::files::{self, FileEntry, FileId, Files, Probe, describe};
 use crate::theme::{self, Element, Theme};
+use crate::workbench;
 
 /// The panes share the width proportionally: 25% / 50% / 25%
 const RAIL_PORTION: u16 = 1;
@@ -208,22 +207,19 @@ impl App {
         )
         .on_press(Message::AddFiles)
         .width(Fill)
-        .padding([16, 12])
+        .padding([13, 10])
         .style(theme::button::drop_zone(self.drag_over));
 
-        let list = scrollable(column(self.files.iter().map(|f| self.file_row(f))).spacing(6))
+        let list = scrollable(column(self.files.iter().map(|f| self.file_row(f))).spacing(4))
             .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width(6)
-                    .scroller_width(6)
-                    .spacing(6),
+                theme::scrollable::thin_scrollbar(),
             ))
             .height(Fill);
 
         container(column![drop_zone, list, self.tools_footer()].spacing(12))
             .width(FillPortion(RAIL_PORTION))
             .height(Fill)
-            .padding([16, 14])
+            .padding([14, 12])
             .style(theme::container::rail)
             .into()
     }
@@ -237,18 +233,20 @@ impl App {
 
         button(
             column![
-                text(file.name()).wrapping(Wrapping::WordOrGlyph),
+                text(file.name())
+                    .font(theme::font::UI_MEDIUM)
+                    .wrapping(Wrapping::WordOrGlyph),
                 text(status)
                     .size(theme::text::SMALL)
-                    .font(Font::MONOSPACE)
+                    .font(theme::font::MONO)
                     .wrapping(Wrapping::WordOrGlyph)
                     .style(style),
             ]
-            .spacing(3),
+            .spacing(4),
         )
         .on_press(Message::Select(file.id))
         .width(Fill)
-        .padding([10, 12])
+        .padding([9, 10])
         .style(theme::button::file_row(self.active == Some(file.id)))
         .into()
     }
@@ -260,30 +258,16 @@ impl App {
             Some(Err(e)) => text(describe(e)).style(theme::text::warning),
         };
         line.size(theme::text::SMALL)
-            .font(Font::MONOSPACE)
+            .font(theme::font::MONO)
             .wrapping(Wrapping::WordOrGlyph)
             .into()
     }
 
     fn workbench(&self) -> Element<'_, Message> {
-        let header = match self.active_file() {
-            Some(file) => column![
-                text(file.name())
-                    .size(theme::text::TITLE)
-                    .wrapping(Wrapping::WordOrGlyph)
-            ],
-            None => column![
-                text("No file open").size(theme::text::TITLE),
-                text("Drop video files anywhere on the window, or click the card on the left")
-                    .style(theme::text::faint),
-            ],
-        }
-        .spacing(6);
-
-        container(column![header, self.palette_preview()].spacing(32))
+        container(workbench::view(self.active_file()))
             .width(FillPortion(WORKBENCH_PORTION))
             .height(Fill)
-            .padding([18, 20])
+            .padding([16, 18])
             .into()
     }
 
@@ -294,35 +278,6 @@ impl App {
             .padding([16, 14])
             .style(theme::container::rail)
             .into()
-    }
-
-    /// Temporary: the palette laid out in the empty workbench while the
-    /// theme settles. Goes away with the first real centre-pane content.
-    fn palette_preview(&self) -> Element<'_, Message> {
-        let t = &self.theme;
-        let swatches = [
-            ("bg", t.bg),
-            ("rail", t.bg_rail),
-            ("surface", t.surface),
-            ("raised", t.surface_raised),
-            ("border", t.border),
-            ("text", t.text),
-            ("dim", t.text_dim),
-            ("faint", t.text_faint),
-            ("accent", t.accent),
-            ("alt", t.accent_alt),
-            ("running", t.running),
-            ("success", t.success),
-            ("warning", t.warning),
-            ("danger", t.danger),
-        ];
-
-        row(swatches
-            .into_iter()
-            .map(|(name, color)| swatch(name, color)))
-        .spacing(10)
-        .wrap()
-        .into()
     }
 }
 
@@ -364,20 +319,6 @@ fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send 
     }
 }
 
-/// The error and its causes on one line
-fn describe(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = error.to_string();
-    let mut source = error.source();
-
-    while let Some(cause) = source {
-        out.push_str(": ");
-        out.push_str(&cause.to_string());
-        source = cause.source();
-    }
-
-    out
-}
-
 /// "8 tracks · 3:08:36 · 31.9 GiB", with whatever the probe knew
 fn summary(info: &MediaInfo) -> String {
     let c = &info.container;
@@ -394,24 +335,4 @@ fn summary(info: &MediaInfo) -> String {
     .flatten()
     .collect::<Vec<_>>()
     .join(" · ")
-}
-
-fn swatch<'a>(name: &'static str, color: Color) -> Element<'a, Message> {
-    column![
-        container(space())
-            .width(40)
-            .height(24)
-            .style(move |t: &Theme| {
-                container::Style::default()
-                    .background(color)
-                    .border(border::rounded(3).color(t.border).width(1))
-            }),
-        text(name)
-            .size(theme::text::SMALL)
-            .font(Font::MONOSPACE)
-            .style(theme::text::dim),
-    ]
-    .spacing(4)
-    .align_x(Center)
-    .into()
 }

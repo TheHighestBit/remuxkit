@@ -1,5 +1,7 @@
 use iced::widget::container;
-use iced::widget::scrollable::{AutoScroll, Catalog, Rail, Scroller, Status, Style, StyleFn};
+use iced::widget::scrollable::{
+    AutoScroll, Catalog, Rail, Scrollbar, Scroller, Status, Style, StyleFn,
+};
 use iced::{Border, Color, Shadow, border};
 
 use super::Theme;
@@ -14,6 +16,10 @@ impl Catalog for Theme {
     fn style(&self, class: &Self::Class<'_>, status: Status) -> Style {
         class(self, status)
     }
+}
+
+pub fn thin_scrollbar() -> Scrollbar {
+    Scrollbar::new().width(6).scroller_width(6).spacing(6)
 }
 
 /// A thin scroller on a bare rail, invisible while nothing overflows

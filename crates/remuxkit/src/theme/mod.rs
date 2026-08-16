@@ -1,5 +1,6 @@
 pub mod button;
 pub mod container;
+pub mod font;
 pub mod rule;
 pub mod scrollable;
 pub mod text;
@@ -47,6 +48,12 @@ pub struct Theme {
     pub success: Color,
     pub warning: Color,
     pub danger: Color,
+
+    pub video: Color,
+    pub audio: Color,
+    pub subtitle: Color,
+    pub dolby_vision: Color,
+    pub neutral: Color,
 }
 
 impl Theme {
@@ -58,7 +65,7 @@ impl Theme {
         surface: color!(0x151b26),
         surface_raised: color!(0x1c2433),
         border: color!(0x1e2636),
-        border_subtle: color!(0x1a2130),
+        border_subtle: color!(0x232c3b),
 
         text: color!(0xdbe4f0),
         text_dim: color!(0x8a9ab0),
@@ -71,6 +78,12 @@ impl Theme {
         success: color!(0x3ef2a1),
         warning: color!(0xffa94d),
         danger: color!(0xff4f79),
+
+        video: color!(0x5ab0ff),
+        audio: color!(0x3ef2a1),
+        subtitle: color!(0xffc857),
+        dolby_vision: color!(0xc084fc),
+        neutral: color!(0x8a9ab0),
     };
 }
 

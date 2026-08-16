@@ -32,12 +32,12 @@ pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let lit = lit || matches!(status, Status::Hovered | Status::Pressed);
         Style {
-            background: Some(if lit { theme.surface } else { theme.bg }.into()),
-            text_color: if lit { theme.text } else { theme.text_dim },
+            background: lit.then(|| theme.accent.scale_alpha(0.08).into()),
+            text_color: if lit { theme.accent } else { theme.text_dim },
             border: border::rounded(6).width(1).color(if lit {
                 theme.accent
             } else {
-                theme.border
+                theme.border_subtle
             }),
             ..Style::default()
         }

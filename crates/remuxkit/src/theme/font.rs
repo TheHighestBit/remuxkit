@@ -1,0 +1,18 @@
+use iced::font::{Font, Weight};
+
+pub const UI: Font = Font::with_name("IBM Plex Sans");
+pub const UI_MEDIUM: Font = Font {
+    weight: Weight::Medium,
+    ..UI
+};
+pub const UI_SEMIBOLD: Font = Font {
+    weight: Weight::Semibold,
+    ..UI
+};
+
+pub const MONO: Font = Font::with_name("IBM Plex Mono");
+
+pub const FILES: &[&[u8]] = &[
+    include_bytes!("../../fonts/IBMPlexSans.ttf"),
+    include_bytes!("../../fonts/IBMPlexMono-Regular.ttf"),
+];

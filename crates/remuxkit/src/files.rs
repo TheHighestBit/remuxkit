@@ -78,6 +78,20 @@ pub enum Probe {
     Failed(Arc<Error>),
 }
 
+/// The error and its causes on one line
+pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = error.to_string();
+    let mut source = error.source();
+
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+
+    out
+}
+
 impl FileEntry {
     pub fn name(&self) -> String {
         self.path

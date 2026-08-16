@@ -1,3 +1,4 @@
+use iced::Color;
 use iced::widget::text::{Catalog, Style, StyleFn};
 
 use super::Theme;
@@ -45,5 +46,12 @@ pub fn warning(theme: &Theme) -> Style {
 pub fn danger(theme: &Theme) -> Style {
     Style {
         color: Some(theme.danger),
+    }
+}
+
+/// Text in one of the theme's colours, e.g. `color(|t| t.video)`
+pub fn color(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
+    move |theme| Style {
+        color: Some(pick(theme)),
     }
 }
