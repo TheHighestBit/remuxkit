@@ -4,6 +4,7 @@ use std::sync::Arc;
 use iced::futures::stream;
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
+use iced::window::Window;
 use iced::{
     Center, Color, Event, Fill, FillPortion, Font, Subscription, Task, border, event, window,
 };
@@ -35,15 +36,18 @@ pub struct App {
     active: Option<FileId>,
     /// Files are being dragged over the window
     drag_over: bool,
+    /// The add-files dialog is showing
+    dialog_open: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     ToolsChecked(Result<(), Arc<Error>>),
     AddFiles,
-    /// Files or directories to open: from the dialog, a directory listing,
-    /// or the command line
-    Open(Vec<PathBuf>),
+    /// The dialog closed with these paths, or none if the user cancelled
+    FilesPicked(Vec<PathBuf>),
+    /// One directory's worth of files from a walk
+    Found(Vec<PathBuf>),
     DragOver(bool),
     FileDropped(PathBuf),
     Probed(FileId, Result<MediaInfo, Arc<Error>>),
@@ -68,6 +72,7 @@ impl App {
             files: Files::default(),
             active: None,
             drag_over: false,
+            dialog_open: false,
         };
 
         // files given on the command line ("Open with…")
@@ -81,8 +86,24 @@ impl App {
                 self.tools_check = Some(result);
                 Task::none()
             }
-            Message::AddFiles => Task::perform(pick_files(), Message::Open),
-            Message::Open(paths) => self.open_all(paths),
+            Message::AddFiles => {
+                if self.dialog_open {
+                    return Task::none();
+                }
+                self.dialog_open = true;
+
+                // parented to the window so it is modal and stays on top
+                window::latest().then(|id| match id {
+                    Some(id) => window::run(id, pick_files)
+                        .then(|picked| Task::perform(picked, Message::FilesPicked)),
+                    None => Task::done(Message::FilesPicked(Vec::new())),
+                })
+            }
+            Message::FilesPicked(paths) => {
+                self.dialog_open = false;
+                self.open_all(paths)
+            }
+            Message::Found(paths) => self.open_files(paths),
             Message::DragOver(over) => {
                 self.drag_over = over;
                 Task::none()
@@ -107,27 +128,35 @@ impl App {
         }
     }
 
-    /// Open files and start probing them; directories are walked in the
-    /// background and stream back as [`Message::Open`] batches.
+    /// Open user-given paths: files are opened, directories are walked in
+    /// the background and stream back as [`Message::Found`] batches
     fn open_all(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
-        let (dirs, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
+        let (dirs, files): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .map(|p| std::path::absolute(&p).unwrap_or(p))
+            .partition(|p| p.is_dir());
 
-        let mut tasks = Vec::new();
-        for path in files {
-            let (id, is_new) = self.files.open(path.clone());
-            if self.active.is_none() {
-                self.active = Some(id);
-            }
-
-            if is_new {
-                tasks.push(self.probe(id, path));
-            }
-        }
-
+        let mut tasks = vec![self.open_files(files)];
         if !dirs.is_empty() {
             tasks.push(walk(dirs));
         }
         Task::batch(tasks)
+    }
+
+    fn open_files(&mut self, files: Vec<PathBuf>) -> Task<Message> {
+        let mut probes = Vec::new();
+        for path in files {
+            let (id, needs_probe) = self.files.open(path.clone());
+            if self.active.is_none() {
+                self.active = Some(id);
+            }
+
+            if needs_probe {
+                probes.push(self.probe(id, path));
+            }
+        }
+
+        Task::batch(probes)
     }
 
     fn probe(&self, id: FileId, path: PathBuf) -> Task<Message> {
@@ -203,7 +232,7 @@ impl App {
         let (status, style): (String, fn(&Theme) -> text::Style) = match &file.probe {
             Probe::Pending => ("probing…".to_owned(), theme::text::faint),
             Probe::Ready(info) => (summary(info), theme::text::dim),
-            Probe::Failed(e) => (e.to_string(), theme::text::danger),
+            Probe::Failed(e) => (describe(e), theme::text::danger),
         };
 
         button(
@@ -212,6 +241,7 @@ impl App {
                 text(status)
                     .size(theme::text::SMALL)
                     .font(Font::MONOSPACE)
+                    .wrapping(Wrapping::WordOrGlyph)
                     .style(style),
             ]
             .spacing(3),
@@ -227,14 +257,21 @@ impl App {
         let line = match &self.tools_check {
             None => text("checking tools…").style(theme::text::faint),
             Some(Ok(())) => text("ffprobe · mkvmerge · mediainfo").style(theme::text::faint),
-            Some(Err(e)) => text(e.to_string()).style(theme::text::warning),
+            Some(Err(e)) => text(describe(e)).style(theme::text::warning),
         };
-        line.size(theme::text::SMALL).font(Font::MONOSPACE).into()
+        line.size(theme::text::SMALL)
+            .font(Font::MONOSPACE)
+            .wrapping(Wrapping::WordOrGlyph)
+            .into()
     }
 
     fn workbench(&self) -> Element<'_, Message> {
         let header = match self.active_file() {
-            Some(file) => column![text(file.name()).size(theme::text::TITLE)],
+            Some(file) => column![
+                text(file.name())
+                    .size(theme::text::TITLE)
+                    .wrapping(Wrapping::WordOrGlyph)
+            ],
             None => column![
                 text("No file open").size(theme::text::TITLE),
                 text("Drop video files anywhere on the window, or click the card on the left")
@@ -290,30 +327,55 @@ impl App {
 }
 
 /// Walk `dirs` on a blocking thread, streaming each directory's videos as
-/// they are found; the walk stops if the stream is dropped
+/// they are found. Dropping the stream (e.g. the app exiting) ends the
+/// walk at the next directory
 fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
     let (tx, rx) = mpsc::channel(8);
     tokio::task::spawn_blocking(move || {
-        files::find_videos(&dirs, |batch| tx.blocking_send(batch).is_ok());
+        files::find_videos(
+            &dirs,
+            |batch| tx.blocking_send(batch).is_ok(),
+            || tx.is_closed(),
+        );
     });
 
     Task::stream(stream::unfold(rx, |mut rx| async {
         rx.recv().await.map(|batch| (batch, rx))
     }))
-    .map(Message::Open)
+    .map(Message::Found)
 }
 
-async fn pick_files() -> Vec<PathBuf> {
-    rfd::AsyncFileDialog::new()
+/// The add-files dialog, owned by `parent`
+fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
+    let picked = rfd::AsyncFileDialog::new()
         .set_title("Add files")
         .add_filter("Video files", files::VIDEO_EXTENSIONS)
         .add_filter("All files", &["*"])
-        .pick_files()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|h| h.path().to_owned())
-        .collect()
+        .set_parent(parent)
+        .pick_files();
+
+    async move {
+        picked
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.path().to_owned())
+            .collect()
+    }
+}
+
+/// The error and its causes on one line
+fn describe(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = error.to_string();
+    let mut source = error.source();
+
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+
+    out
 }
 
 /// "8 tracks · 3:08:36 · 31.9 GiB", with whatever the probe knew

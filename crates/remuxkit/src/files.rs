@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,11 +17,19 @@ pub fn is_video(path: &Path) -> bool {
 
 /// Walk `dirs` depth-first in sorted order, handing each directory's video
 /// files (sorted) to `emit` as they are found
-pub fn find_videos(dirs: &[PathBuf], mut emit: impl FnMut(Vec<PathBuf>) -> bool) {
+pub fn find_videos(
+    dirs: &[PathBuf],
+    mut emit: impl FnMut(Vec<PathBuf>) -> bool,
+    cancelled: impl Fn() -> bool,
+) {
     // a stack: the last pushed is visited next, so push in reverse
     let mut pending: Vec<PathBuf> = dirs.iter().rev().cloned().collect();
 
     while let Some(dir) = pending.pop() {
+        if cancelled() {
+            return;
+        }
+
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -32,6 +41,8 @@ pub fn find_videos(dirs: &[PathBuf], mut emit: impl FnMut(Vec<PathBuf>) -> bool)
             match entry.file_type() {
                 Ok(t) if t.is_dir() => subdirs.push(path),
                 Ok(t) if t.is_file() && is_video(&path) => files.push(path),
+                // a symlink to a file counts; a symlink to a directory does not
+                Ok(t) if t.is_symlink() && is_video(&path) && path.is_file() => files.push(path),
                 _ => {}
             }
         }
@@ -79,18 +90,27 @@ impl FileEntry {
 #[derive(Debug, Default)]
 pub struct Files {
     entries: Vec<FileEntry>,
+    by_path: HashMap<PathBuf, FileId>,
     next_id: u64,
 }
 
 impl Files {
-    /// Open `path`, or find it if it is already open. `true` when new
+    /// Open `path`, or find it if it is already open. `true` when the file
+    /// needs probing: it is new, or its previous probe failed
     pub fn open(&mut self, path: PathBuf) -> (FileId, bool) {
-        if let Some(existing) = self.entries.iter().find(|f| f.path == path) {
-            return (existing.id, false);
+        if let Some(&id) = self.by_path.get(&path) {
+            let file = self.get_mut(id).expect("indexed");
+            let retry = matches!(file.probe, Probe::Failed(_));
+            if retry {
+                file.probe = Probe::Pending;
+            }
+
+            return (id, retry);
         }
 
         let id = FileId(self.next_id);
         self.next_id += 1;
+        self.by_path.insert(path.clone(), id);
         self.entries.push(FileEntry {
             id,
             path,
@@ -109,5 +129,109 @@ impl Files {
 
     pub fn iter(&self) -> impl Iterator<Item = &FileEntry> {
         self.entries.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_extensions_are_case_insensitive_and_exact() {
+        assert!(is_video(Path::new("a.mkv")));
+        assert!(is_video(Path::new("A.MKV")));
+        assert!(is_video(Path::new("dir.d/x.mp4")));
+        assert!(!is_video(Path::new("a.mkv.part")));
+        assert!(!is_video(Path::new("a.srt")));
+        assert!(!is_video(Path::new("mkv")));
+    }
+
+    #[test]
+    fn walk_is_sorted_depth_first_and_filtered() {
+        let root = tempfile::tempdir().unwrap();
+        let mk = |rel: &str| {
+            let p = root.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"").unwrap();
+            p
+        };
+        let s2e1 = mk("Season 2/e01.mkv");
+        let s1e2 = mk("Season 1/e02.MKV");
+        let s1e1 = mk("Season 1/e01.mkv");
+        let deep = mk("Season 1/Extras/featurette.mp4");
+        mk("Season 1/e01.srt");
+        mk("Season 1/e03.mkv.part");
+        std::fs::create_dir_all(root.path().join("Season 3")).unwrap();
+
+        let mut batches = Vec::new();
+        find_videos(
+            &[root.path().to_owned()],
+            |b| {
+                batches.push(b);
+                true
+            },
+            || false,
+        );
+
+        // one batch per directory holding videos, directories depth-first
+        // in sorted order, files sorted within
+        assert_eq!(
+            batches,
+            vec![vec![s1e1, s1e2], vec![deep], vec![s2e1]],
+            "empty and video-less directories emit nothing"
+        );
+    }
+
+    #[test]
+    fn walk_stops_when_told() {
+        let root = tempfile::tempdir().unwrap();
+        for d in ["a", "b", "c"] {
+            let dir = root.path().join(d);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("x.mkv"), b"").unwrap();
+        }
+
+        let mut emitted = 0;
+        find_videos(
+            &[root.path().to_owned()],
+            |_| {
+                emitted += 1;
+                false
+            },
+            || false,
+        );
+        assert_eq!(emitted, 1, "a false from emit ends the walk");
+
+        let mut visited = 0;
+        find_videos(
+            &[root.path().to_owned()],
+            |_| {
+                visited += 1;
+                true
+            },
+            || true,
+        );
+        assert_eq!(visited, 0, "cancellation is checked before any directory");
+    }
+
+    #[test]
+    fn open_dedupes_and_retries_failures() {
+        let mut files = Files::default();
+        let (a, new) = files.open("a.mkv".into());
+        assert!(new);
+        let (again, new) = files.open("a.mkv".into());
+        assert_eq!(again, a);
+        assert!(!new, "an open file is not probed twice");
+
+        files.get_mut(a).unwrap().probe =
+            Probe::Failed(Arc::new(Error::ProbeSpawn(std::io::Error::other("boom"))));
+        let (retry, new) = files.open("a.mkv".into());
+        assert_eq!(retry, a);
+        assert!(new, "re-opening a failed file probes it again");
+        assert!(matches!(files.get(a).unwrap().probe, Probe::Pending));
+
+        let (b, _) = files.open("b.mkv".into());
+        assert_ne!(a, b);
+        assert_eq!(files.iter().count(), 2);
     }
 }
