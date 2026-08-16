@@ -1,5 +1,7 @@
+pub mod button;
 pub mod container;
 pub mod rule;
+pub mod scrollable;
 pub mod text;
 
 use iced::theme::{self, Palette};
