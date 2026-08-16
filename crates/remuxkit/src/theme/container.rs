@@ -47,21 +47,10 @@ pub fn chip(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
     }
 }
 
-/// A flag pill: solid accent when the flag is set on the track,
-/// outlined when it merely describes it (sdh, interlaced)
-pub fn pill(set: bool) -> impl Fn(&Theme) -> Style {
-    move |theme| {
-        if set {
-            Style::default()
-                .color(theme.on_accent)
-                .background(theme.accent)
-                .border(border::rounded(3))
-        } else {
-            Style::default()
-                .color(theme.text_dim)
-                .border(border::rounded(3).width(1).color(theme.border))
-        }
-    }
+pub fn tag(theme: &Theme) -> Style {
+    Style::default()
+        .color(theme.text_dim)
+        .border(border::rounded(3).width(1).color(theme.border))
 }
 
 /// An outlined box hinting at an editable value: language, title

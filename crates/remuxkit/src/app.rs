@@ -69,6 +69,7 @@ pub enum Message {
     Select(FileId),
     PaneResized(pane_grid::ResizeEvent),
     WindowResized(f32),
+    Workbench(workbench::Message),
 }
 
 impl App {
@@ -147,7 +148,7 @@ impl App {
             Message::Probed(id, result) => {
                 if let Some(file) = self.files.get_mut(id) {
                     file.probe = match result {
-                        Ok(info) => Probe::Ready(info),
+                        Ok(info) => Probe::ready(info, &file.path),
                         Err(e) => Probe::Failed(e),
                     };
                 }
@@ -165,6 +166,14 @@ impl App {
             Message::WindowResized(width) => {
                 self.width = width;
                 self.clamp_panes();
+                Task::none()
+            }
+            Message::Workbench(message) => {
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                    && let Probe::Ready { info, spec } = &mut file.probe
+                {
+                    workbench::update(spec, info, message);
+                }
                 Task::none()
             }
         }
@@ -302,7 +311,7 @@ impl App {
     fn file_row<'a>(&'a self, file: &'a FileEntry) -> Element<'a, Message> {
         let (status, style): (String, fn(&Theme) -> text::Style) = match &file.probe {
             Probe::Pending => ("probing…".to_owned(), theme::text::faint),
-            Probe::Ready(info) => (summary(info), theme::text::dim),
+            Probe::Ready { info, .. } => (summary(info), theme::text::dim),
             Probe::Failed(e) => (describe(e), theme::text::danger),
         };
 
@@ -339,7 +348,7 @@ impl App {
     }
 
     fn workbench(&self) -> Element<'_, Message> {
-        container(workbench::view(self.active_file()))
+        container(workbench::view(self.active_file()).map(Message::Workbench))
             .width(Fill)
             .height(Fill)
             .padding([16, 18])

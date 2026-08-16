@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::MediaInfo;
+use remuxkit_core::remux::RemuxSpec;
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
@@ -74,8 +75,31 @@ pub struct FileEntry {
 #[derive(Debug)]
 pub enum Probe {
     Pending,
-    Ready(MediaInfo),
+    Ready {
+        info: Box<MediaInfo>,
+        spec: RemuxSpec,
+    },
     Failed(Arc<Error>),
+}
+
+impl Probe {
+    pub fn ready(info: MediaInfo, input: &Path) -> Probe {
+        let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
+        Probe::Ready {
+            info: Box::new(info),
+            spec,
+        }
+    }
+}
+
+/// `<stem>.remux.mkv` beside the input, until the user chooses otherwise
+pub fn default_output(input: &Path) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    input.with_file_name(format!("{stem}.remux.mkv"))
 }
 
 /// The error and its causes on one line
