@@ -43,7 +43,10 @@ fn green_mile_dv_and_atmos() {
     let v = video(&info);
     assert_eq!((v.width, v.height), (3840, 2076));
     assert_eq!(v.bit_depth, Some(10), "derived from pix_fmt");
-    assert_eq!(v.hdr, HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }));
+    assert_eq!(
+        v.hdr,
+        HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 })
+    );
 
     let h = v.hdr10.expect("hdr10 metadata");
     assert_eq!((h.max_cll, h.max_fall), (Some(1114), Some(109)));
@@ -71,7 +74,10 @@ fn pianist_sei_only_hdr10_is_backfilled() {
     assert_eq!(info.tracks.len(), 38);
 
     let v = video(&info);
-    assert_eq!(v.hdr, HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }));
+    assert_eq!(
+        v.hdr,
+        HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 })
+    );
     // stream-level side data carries only the DOVI record on this remux;
     // these numbers exist only as bitstream SEI and arrive via backfill
     let h = v.hdr10.expect("backfilled from SEI");

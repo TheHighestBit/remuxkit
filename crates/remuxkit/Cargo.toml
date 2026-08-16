@@ -1,0 +1,12 @@
+[package]
+name = "remuxkit"
+version = "0.0.0"
+edition = "2024"
+readme = "README.md"
+description = "A toolkit for working with video files"
+license = "MIT OR Apache-2.0"
+default-run = "remuxkit"
+
+[dependencies]
+iced = { version = "0.14", features = ["tokio"] }
+remuxkit-core = { version = "0.0.0", path = "../remuxkit-core" }

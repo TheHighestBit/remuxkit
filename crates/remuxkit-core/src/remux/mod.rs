@@ -257,7 +257,8 @@ mod tests {
         #[cfg(windows)]
         let script = "(for /L %i in (1,1,400) do @echo #GUI#progress 50%) & exit 0";
         #[cfg(not(windows))]
-        let script = "i=0; while [ $i -lt 400 ]; do echo '#GUI#progress 50%'; i=$((i+1)); done; exit 0";
+        let script =
+            "i=0; while [ $i -lt 400 ]; do echo '#GUI#progress 50%'; i=$((i+1)); done; exit 0";
 
         #[cfg(windows)]
         let mut cmd = tokio::process::Command::new("cmd");
@@ -299,11 +300,10 @@ mod tests {
         };
 
         // wait() without ever reading an event: must not deadlock
-        let report =
-            tokio::time::timeout(std::time::Duration::from_secs(10), running.wait())
-                .await
-                .expect("wait() must not deadlock on an undrained event stream")
-                .unwrap();
+        let report = tokio::time::timeout(std::time::Duration::from_secs(10), running.wait())
+            .await
+            .expect("wait() must not deadlock on an undrained event stream")
+            .unwrap();
 
         assert_eq!(report.outcome, JobOutcome::Success);
         assert!(output.exists() && !tmp.exists());
