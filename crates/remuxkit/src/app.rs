@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use iced::futures::stream;
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{
@@ -10,7 +11,7 @@ use remuxkit_core::error::Error;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::tools::Tools;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::files::{self, FileEntry, FileId, Files, Probe};
 use crate::theme::{self, Element, Theme};
@@ -106,36 +107,27 @@ impl App {
         }
     }
 
-    /// Open files (or select them if already open) and start probing them;
-    /// directories are listed in the background and come back as
-    /// [`Message::Open`]. The first path becomes the active file
+    /// Open files and start probing them; directories are walked in the
+    /// background and stream back as [`Message::Open`] batches.
     fn open_all(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
         let (dirs, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
 
-        let mut first = None;
-        let mut probes = Vec::new();
+        let mut tasks = Vec::new();
         for path in files {
             let (id, is_new) = self.files.open(path.clone());
-            first.get_or_insert(id);
-            if is_new {
-                probes.push(self.probe(id, path));
+            if self.active.is_none() {
+                self.active = Some(id);
             }
-        }
-        if first.is_some() {
-            self.active = first;
+
+            if is_new {
+                tasks.push(self.probe(id, path));
+            }
         }
 
         if !dirs.is_empty() {
-            probes.push(Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || files::find_videos(&dirs))
-                        .await
-                        .unwrap_or_default()
-                },
-                Message::Open,
-            ));
+            tasks.push(walk(dirs));
         }
-        Task::batch(probes)
+        Task::batch(tasks)
     }
 
     fn probe(&self, id: FileId, path: PathBuf) -> Task<Message> {
@@ -295,6 +287,20 @@ impl App {
         .wrap()
         .into()
     }
+}
+
+/// Walk `dirs` on a blocking thread, streaming each directory's videos as
+/// they are found; the walk stops if the stream is dropped
+fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
+    let (tx, rx) = mpsc::channel(8);
+    tokio::task::spawn_blocking(move || {
+        files::find_videos(&dirs, |batch| tx.blocking_send(batch).is_ok());
+    });
+
+    Task::stream(stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|batch| (batch, rx))
+    }))
+    .map(Message::Open)
 }
 
 async fn pick_files() -> Vec<PathBuf> {

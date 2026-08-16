@@ -14,29 +14,39 @@ pub fn is_video(path: &Path) -> bool {
         .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
 }
 
-/// Every video file under `dirs`, recursively, sorted by path. Symlinked
-/// directories are not followed
-pub fn find_videos(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut pending = dirs.to_vec();
+/// Walk `dirs` depth-first in sorted order, handing each directory's video
+/// files (sorted) to `emit` as they are found
+pub fn find_videos(dirs: &[PathBuf], mut emit: impl FnMut(Vec<PathBuf>) -> bool) {
+    // a stack: the last pushed is visited next, so push in reverse
+    let mut pending: Vec<PathBuf> = dirs.iter().rev().cloned().collect();
 
     while let Some(dir) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
 
+        let mut files = Vec::new();
+        let mut subdirs = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             match entry.file_type() {
-                Ok(t) if t.is_dir() => pending.push(path),
-                Ok(t) if t.is_file() && is_video(&path) => found.push(path),
+                Ok(t) if t.is_dir() => subdirs.push(path),
+                Ok(t) if t.is_file() && is_video(&path) => files.push(path),
                 _ => {}
             }
         }
-    }
 
-    found.sort();
-    found
+        subdirs.sort();
+        pending.extend(subdirs.into_iter().rev());
+
+        if !files.is_empty() {
+            files.sort();
+
+            if !emit(files) {
+                return;
+            }
+        }
+    }
 }
 
 /// Stable identity of an open file
