@@ -19,6 +19,16 @@ pub fn rail(theme: &Theme) -> Style {
     Style::default().background(theme.bg_rail)
 }
 
+/// The centre pane
+pub fn workbench(theme: &Theme) -> Style {
+    Style::default().background(theme.bg)
+}
+
+/// Behind the pane grid; seen only in the gaps between panes
+pub fn frame(theme: &Theme) -> Style {
+    Style::default().background(theme.border)
+}
+
 /// A row or panel on the pane background
 pub fn card(theme: &Theme) -> Style {
     Style::default()

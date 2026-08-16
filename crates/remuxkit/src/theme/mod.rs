@@ -1,7 +1,7 @@
 pub mod button;
 pub mod container;
 pub mod font;
-pub mod rule;
+pub mod pane_grid;
 pub mod scrollable;
 pub mod text;
 

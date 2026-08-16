@@ -8,11 +8,9 @@ mod workbench;
 
 use std::borrow::Cow;
 
-use iced::{Settings, Size, window};
+use iced::{Settings, window};
 
 use app::App;
-
-const WINDOW_SIZE: Size = Size::new(1440.0, 900.0);
 
 fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
@@ -27,8 +25,8 @@ fn main() -> iced::Result {
             ..Settings::default()
         })
         .window(window::Settings {
-            size: WINDOW_SIZE,
-            min_size: Some(Size::new(1000.0, 640.0)),
+            size: app::WINDOW_SIZE,
+            min_size: Some(app::MIN_WINDOW_SIZE),
             ..window::Settings::default()
         })
         .theme(App::theme)

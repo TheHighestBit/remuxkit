@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::futures::stream;
+use iced::widget::pane_grid::{self, PaneGrid};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, rule, scrollable, space, text};
+use iced::widget::{button, column, container, scrollable, space, text};
 use iced::window::Window;
-use iced::{Event, Fill, FillPortion, Subscription, Task, event, window};
+use iced::{Event, Fill, Size, Subscription, Task, event, window};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
@@ -16,17 +17,32 @@ use crate::files::{self, FileEntry, FileId, Files, Probe, describe};
 use crate::theme::{self, Element, Theme};
 use crate::workbench;
 
-/// The panes share the width proportionally: 25% / 50% / 25%
-const RAIL_PORTION: u16 = 1;
-const WORKBENCH_PORTION: u16 = 2;
+pub const WINDOW_SIZE: Size = Size::new(1440.0, 900.0);
+pub const MIN_WINDOW_SIZE: Size = Size::new(1000.0, 640.0);
+
+const RAIL_MIN_WIDTH: f32 = 220.0;
+const WORKBENCH_MIN_WIDTH: f32 = 540.0;
+/// The divider between panes
+const PANE_SPACING: f32 = 1.0;
 
 /// Probes running at once; each one is four child processes and a 4K
 /// frame decode, so a dropped season must not start them all together
 const PROBE_CONCURRENCY: usize = 4;
 
+#[derive(Debug, Clone, Copy)]
+enum Pane {
+    Files,
+    Workbench,
+    Jobs,
+}
+
 #[derive(Debug)]
 pub struct App {
     theme: Theme,
+    /// The three panes and their user-dragged split ratios
+    panes: pane_grid::State<Pane>,
+    /// The window's inner width, which turns pane minimums into ratios
+    width: f32,
     tools: Tools,
     /// `None` until the boot-time check returns
     tools_check: Option<Result<(), Arc<Error>>>,
@@ -51,6 +67,8 @@ pub enum Message {
     FileDropped(PathBuf),
     Probed(FileId, Result<MediaInfo, Arc<Error>>),
     Select(FileId),
+    PaneResized(pane_grid::ResizeEvent),
+    WindowResized(f32),
 }
 
 impl App {
@@ -63,8 +81,23 @@ impl App {
             })
         };
 
+        // files | workbench | jobs, at 25 / 50 / 25 until dragged
+        let panes = pane_grid::State::with_configuration(pane_grid::Configuration::Split {
+            axis: pane_grid::Axis::Vertical,
+            ratio: 0.25,
+            a: Box::new(pane_grid::Configuration::Pane(Pane::Files)),
+            b: Box::new(pane_grid::Configuration::Split {
+                axis: pane_grid::Axis::Vertical,
+                ratio: 2.0 / 3.0,
+                a: Box::new(pane_grid::Configuration::Pane(Pane::Workbench)),
+                b: Box::new(pane_grid::Configuration::Pane(Pane::Jobs)),
+            }),
+        });
+
         let mut app = App {
             theme: Theme::default(),
+            panes,
+            width: WINDOW_SIZE.width,
             tools,
             tools_check: None,
             probe_limit: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
@@ -124,7 +157,43 @@ impl App {
                 self.active = Some(id);
                 Task::none()
             }
+            Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
+                self.panes.resize(split, ratio);
+                self.clamp_panes();
+                Task::none()
+            }
+            Message::WindowResized(width) => {
+                self.width = width;
+                self.clamp_panes();
+                Task::none()
+            }
         }
+    }
+
+    /// Hold the workbench at [`WORKBENCH_MIN_WIDTH`]
+    fn clamp_panes(&mut self) {
+        let pane_grid::Node::Split {
+            id: outer,
+            ratio: files,
+            b: rest,
+            ..
+        } = self.panes.layout().clone()
+        else {
+            return;
+        };
+
+        let pane_grid::Node::Split {
+            id: inner,
+            ratio: workbench,
+            ..
+        } = *rest
+        else {
+            return;
+        };
+
+        let (files, workbench) = clamp_ratios(self.width, files, workbench);
+        self.panes.resize(outer, files);
+        self.panes.resize(inner, workbench);
     }
 
     /// Open user-given paths: files are opened, directories are walked in
@@ -175,6 +244,9 @@ impl App {
             Event::Window(window::Event::FileHovered(_)) => Some(Message::DragOver(true)),
             Event::Window(window::Event::FilesHoveredLeft) => Some(Message::DragOver(false)),
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
+                Some(Message::WindowResized(size.width))
+            }
             _ => None,
         })
     }
@@ -188,15 +260,18 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        row![
-            self.files_rail(),
-            rule::vertical(1),
-            self.workbench(),
-            rule::vertical(1),
-            self.job_rail(),
-        ]
-        .height(Fill)
-        .into()
+        let panes = PaneGrid::new(&self.panes, |_, pane, _| {
+            pane_grid::Content::new(match pane {
+                Pane::Files => self.files_rail(),
+                Pane::Workbench => self.workbench(),
+                Pane::Jobs => self.job_rail(),
+            })
+        })
+        .spacing(PANE_SPACING)
+        .min_size(RAIL_MIN_WIDTH)
+        .on_resize(6, Message::PaneResized);
+
+        container(panes).style(theme::container::frame).into()
     }
 
     fn files_rail(&self) -> Element<'_, Message> {
@@ -217,7 +292,7 @@ impl App {
             .height(Fill);
 
         container(column![drop_zone, list, self.tools_footer()].spacing(12))
-            .width(FillPortion(RAIL_PORTION))
+            .width(Fill)
             .height(Fill)
             .padding([14, 12])
             .style(theme::container::rail)
@@ -265,15 +340,16 @@ impl App {
 
     fn workbench(&self) -> Element<'_, Message> {
         container(workbench::view(self.active_file()))
-            .width(FillPortion(WORKBENCH_PORTION))
+            .width(Fill)
             .height(Fill)
             .padding([16, 18])
+            .style(theme::container::workbench)
             .into()
     }
 
     fn job_rail(&self) -> Element<'_, Message> {
         container(space())
-            .width(FillPortion(RAIL_PORTION))
+            .width(Fill)
             .height(Fill)
             .padding([16, 14])
             .style(theme::container::rail)
@@ -298,6 +374,27 @@ fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
         rx.recv().await.map(|batch| (batch, rx))
     }))
     .map(Message::Found)
+}
+
+/// The split ratios that keep every pane at its floor in a window `width`
+/// wide: `files` splits files | rest, `workbench` splits workbench | jobs.
+/// A range is left alone when the window is too narrow to honour it
+fn clamp_ratios(width: f32, files: f32, workbench: f32) -> (f32, f32) {
+    let clamp = |ratio: f32, lo: f32, hi: f32| if lo <= hi { ratio.clamp(lo, hi) } else { ratio };
+
+    let files = clamp(
+        files,
+        RAIL_MIN_WIDTH / width,
+        1.0 - (WORKBENCH_MIN_WIDTH + RAIL_MIN_WIDTH + 2.0 * PANE_SPACING) / width,
+    );
+    let rest = (1.0 - files) * width - PANE_SPACING;
+    let workbench = clamp(
+        workbench,
+        WORKBENCH_MIN_WIDTH / rest,
+        1.0 - RAIL_MIN_WIDTH / rest,
+    );
+
+    (files, workbench)
 }
 
 /// The add-files dialog, owned by `parent`
@@ -335,4 +432,58 @@ fn summary(info: &MediaInfo) -> String {
     .flatten()
     .collect::<Vec<_>>()
     .join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pane widths in pixels for a pair of ratios, as the grid lays them out
+    fn widths(width: f32, files: f32, workbench: f32) -> (f32, f32, f32) {
+        let files_px = files * width;
+        let rest = width - files_px - PANE_SPACING;
+        let workbench_px = workbench * rest;
+        (files_px, workbench_px, rest - workbench_px - PANE_SPACING)
+    }
+
+    #[test]
+    fn default_split_is_left_alone() {
+        assert_eq!(clamp_ratios(1440.0, 0.25, 2.0 / 3.0), (0.25, 2.0 / 3.0));
+    }
+
+    #[test]
+    fn workbench_keeps_its_floor() {
+        // the files rail dragged wide
+        let (f, w) = clamp_ratios(1440.0, 0.6, 2.0 / 3.0);
+        let (files, workbench, jobs) = widths(1440.0, f, w);
+        assert!(
+            workbench >= WORKBENCH_MIN_WIDTH - 0.5,
+            "workbench {workbench}"
+        );
+        assert!(jobs >= RAIL_MIN_WIDTH - 0.5, "jobs {jobs}");
+        assert!(files < 0.6 * 1440.0, "the files rail gave way");
+
+        // the jobs rail dragged wide
+        let (f, w) = clamp_ratios(1440.0, 0.25, 0.2);
+        let (_, workbench, _) = widths(1440.0, f, w);
+        assert!(
+            workbench >= WORKBENCH_MIN_WIDTH - 0.5,
+            "workbench {workbench}"
+        );
+
+        // the window shrunk with wide rails
+        let (f, w) = clamp_ratios(MIN_WINDOW_SIZE.width, 0.4, 0.5);
+        let (files, workbench, jobs) = widths(MIN_WINDOW_SIZE.width, f, w);
+        assert!(
+            workbench >= WORKBENCH_MIN_WIDTH - 0.5,
+            "workbench {workbench}"
+        );
+        assert!(files >= RAIL_MIN_WIDTH - 0.5 && jobs >= RAIL_MIN_WIDTH - 0.5);
+    }
+
+    #[test]
+    fn too_narrow_a_window_is_left_to_the_grid() {
+        // nothing fits: the ratios pass through and the grid's min_size rules
+        assert_eq!(clamp_ratios(600.0, 0.3, 0.5), (0.3, 0.5));
+    }
 }

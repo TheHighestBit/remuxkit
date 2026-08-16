@@ -164,7 +164,7 @@ fn hdr_chip(v: &VideoTrack) -> Option<(String, Pick)> {
     }
 }
 
-//// Collects all tracks into a scrollable list of rows
+/// Collects all tracks into a scrollable list of rows
 fn tracks<'a, M: 'a>(info: &'a MediaInfo) -> Element<'a, M> {
     if info.tracks.is_empty() {
         return text("no streams found").style(theme::text::faint).into();
