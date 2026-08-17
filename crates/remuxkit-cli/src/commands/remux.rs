@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::remux::{Edit, RemuxSpec, TrackSelection, Verification, remux};
+use remuxkit_core::remux::{Edit, RemuxSpec, TrackFlag, TrackSelection, Verification, remux};
 use remuxkit_core::tools::Tools;
 
 use crate::RemuxOpts;
@@ -45,8 +45,29 @@ fn build_spec(
             .map_err(|e| anyhow::anyhow!("--default: {e}"))?;
     }
 
-    for id in &opts.forced {
-        kept(&mut spec, *id, "--forced")?.forced = Some(true);
+    for (ids, flag, option) in [
+        (&opts.forced, TrackFlag::Forced, "--forced"),
+        (
+            &opts.hearing_impaired,
+            TrackFlag::HearingImpaired,
+            "--hearing-impaired",
+        ),
+        (
+            &opts.visual_impaired,
+            TrackFlag::VisualImpaired,
+            "--visual-impaired",
+        ),
+        (&opts.commentary, TrackFlag::Commentary, "--commentary"),
+        (&opts.original, TrackFlag::Original, "--original"),
+        (
+            &opts.text_descriptions,
+            TrackFlag::TextDescriptions,
+            "--text-descriptions",
+        ),
+    ] {
+        for id in ids {
+            *kept(&mut spec, *id, option)?.flag_mut(flag) = Some(true);
+        }
     }
 
     for (id, language) in &opts.languages {
@@ -212,6 +233,11 @@ mod tests {
             keep: None,
             default: Vec::new(),
             forced: Vec::new(),
+            hearing_impaired: Vec::new(),
+            visual_impaired: Vec::new(),
+            commentary: Vec::new(),
+            original: Vec::new(),
+            text_descriptions: Vec::new(),
             languages: Vec::new(),
             names: Vec::new(),
             title: None,

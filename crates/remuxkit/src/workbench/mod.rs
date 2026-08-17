@@ -725,7 +725,7 @@ fn subtitle_row<'a>(s: &'a SubtitleTrack, selection: Option<&'a TrackSelection>)
     tail.extend(s.common.bit_rate.map(format_bitrate));
 
     let mut row = common_row(&s.common, selection, head, tail);
-    if s.hearing_impaired {
+    if s.common.hearing_impaired {
         row.tags.push("sdh");
     }
 
@@ -983,6 +983,11 @@ mod tests {
                 title: None,
                 default,
                 forced: false,
+                hearing_impaired: false,
+                visual_impaired: false,
+                commentary: false,
+                original: false,
+                text_descriptions: false,
                 duration_secs: None,
                 bit_rate: None,
                 uid: None,

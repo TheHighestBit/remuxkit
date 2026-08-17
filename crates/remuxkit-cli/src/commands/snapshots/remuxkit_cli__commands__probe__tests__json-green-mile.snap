@@ -1,5 +1,5 @@
 ---
-source: crates/remuxkit/src/commands/probe.rs
+source: crates/remuxkit-cli/src/commands/probe.rs
 expression: json_report(&info)
 ---
 {
@@ -22,6 +22,11 @@ expression: json_report(&info)
           "title": null,
           "default": true,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.555,
           "bit_rate": 20139474,
           "uid": 13316683971434629284
@@ -92,6 +97,11 @@ expression: json_report(&info)
           "title": "TrueHD Atmos 7.1",
           "default": true,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.556,
           "bit_rate": 3151392,
           "uid": 11829293983116057298
@@ -119,6 +129,11 @@ expression: json_report(&info)
           "title": "AC-3 5.1-EX",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 448000,
           "uid": 9149428972186307404
@@ -142,6 +157,11 @@ expression: json_report(&info)
           "title": "Commentary by Director Frank Darabont",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": true,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.552,
           "bit_rate": 192000,
           "uid": 14804482855037480936
@@ -165,12 +185,16 @@ expression: json_report(&info)
           "title": "English (SDH)",
           "default": false,
           "forced": false,
+          "hearing_impaired": true,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 26658,
           "uid": 11959228373500470059
         },
-        "kind": "Bitmap",
-        "hearing_impaired": true
+        "kind": "Bitmap"
       }
     },
     {
@@ -184,12 +208,16 @@ expression: json_report(&info)
           "title": "Chinese (Mandarin Traditional)",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 21165,
           "uid": 5012862976453914954
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -203,12 +231,16 @@ expression: json_report(&info)
           "title": "Danish",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 19790,
           "uid": 10706224211093368369
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -222,12 +254,16 @@ expression: json_report(&info)
           "title": "Dutch",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 20373,
           "uid": 13343148286177807818
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -241,12 +277,16 @@ expression: json_report(&info)
           "title": "Finnish",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 19353,
           "uid": 12089940370368003297
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -260,12 +300,16 @@ expression: json_report(&info)
           "title": "French",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 22080,
           "uid": 12002155905244257176
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -279,12 +323,16 @@ expression: json_report(&info)
           "title": "German (SDH)",
           "default": false,
           "forced": false,
+          "hearing_impaired": true,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 25438,
           "uid": 10929271805974512074
         },
-        "kind": "Bitmap",
-        "hearing_impaired": true
+        "kind": "Bitmap"
       }
     },
     {
@@ -298,12 +346,16 @@ expression: json_report(&info)
           "title": "Greek",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 22574,
           "uid": 2498846097124026733
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -317,12 +369,16 @@ expression: json_report(&info)
           "title": "Italian",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 20925,
           "uid": 2672624683781528363
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -336,12 +392,16 @@ expression: json_report(&info)
           "title": "Italian (SDH)",
           "default": false,
           "forced": false,
+          "hearing_impaired": true,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 23864,
           "uid": 6491093296751305788
         },
-        "kind": "Bitmap",
-        "hearing_impaired": true
+        "kind": "Bitmap"
       }
     },
     {
@@ -355,12 +415,16 @@ expression: json_report(&info)
           "title": "Japanese",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 17832,
           "uid": 17296789968379395963
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -374,12 +438,16 @@ expression: json_report(&info)
           "title": "Korean",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 15549,
           "uid": 13312048036062104562
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -393,12 +461,16 @@ expression: json_report(&info)
           "title": "Norwegian",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 21932,
           "uid": 2982368606476182142
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -412,12 +484,16 @@ expression: json_report(&info)
           "title": "Portuguese (Brazilian)",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 19440,
           "uid": 9123250733825541326
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -431,12 +507,16 @@ expression: json_report(&info)
           "title": "Portuguese (Iberian)",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 20801,
           "uid": 11812267693291330544
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -450,12 +530,16 @@ expression: json_report(&info)
           "title": "Spanish (Castilian)",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 22444,
           "uid": 3419874438179425982
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -469,12 +553,16 @@ expression: json_report(&info)
           "title": "Spanish (Latin American)",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 23932,
           "uid": 15807479869053333109
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -488,12 +576,16 @@ expression: json_report(&info)
           "title": "Swedish",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 17542,
           "uid": 7317189987678164572
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -507,12 +599,16 @@ expression: json_report(&info)
           "title": "Thai",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 18167,
           "uid": 15035407763918977752
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     },
     {
@@ -526,12 +622,16 @@ expression: json_report(&info)
           "title": "Turkish",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 19985,
           "uid": 8249848232019396770
         },
-        "kind": "Bitmap",
-        "hearing_impaired": false
+        "kind": "Bitmap"
       }
     }
   ],

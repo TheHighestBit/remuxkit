@@ -1,5 +1,5 @@
 ---
-source: crates/remuxkit/src/commands/probe.rs
+source: crates/remuxkit-cli/src/commands/probe.rs
 expression: "render(&info, &Theme::plain())"
 ---
 Container  matroska,webm
@@ -9,8 +9,8 @@ Size       24.4 GiB (39.4 Mb/s overall)
 #0  video       h264  1920x1080  23.976 fps  8-bit  yuv420p  SDR  35.2 Mb/s  [default]
 #1  audio       flac  stereo  48 kHz  1.3 Mb/s  en  "FLAC 2.0"  [default]
 #2  audio       flac  stereo  48 kHz  1.2 Mb/s  en  "FLAC 2.0"
-#3  audio       flac  stereo  48 kHz  1.4 Mb/s  ja
-#4  audio       flac  stereo  48 kHz  415 kb/s  ja  "Commentary by Director Isao Takahata & Staff"
+#3  audio       flac  stereo  48 kHz  1.4 Mb/s  ja  [original]
+#4  audio       flac  stereo  48 kHz  415 kb/s  ja  "Commentary by Director Isao Takahata & Staff"  [commentary, original]
 #5  subtitle    hdmv_pgs_subtitle  bitmap  20 kb/s  en  [default]
 #6  subtitle    hdmv_pgs_subtitle  bitmap  56 kb/s  en  "English (Foreign)"  [forced]
 #7  subtitle    hdmv_pgs_subtitle  bitmap  19 kb/s  zh-Hans  "Chinese (Simplified)"
@@ -18,5 +18,5 @@ Size       24.4 GiB (39.4 Mb/s overall)
 #9  subtitle    hdmv_pgs_subtitle  bitmap  13 kb/s  fr-FR  "French (Parisian)"
 #10 subtitle    hdmv_pgs_subtitle  bitmap  24 kb/s  de  "German"
 #11 subtitle    hdmv_pgs_subtitle  bitmap  22 kb/s  it  "Italian"
-#12 subtitle    hdmv_pgs_subtitle  bitmap  21 kb/s  ja  "Japanese"
-#13 subtitle    hdmv_pgs_subtitle  bitmap  37 kb/s  en  "English (Commentary)"
+#12 subtitle    hdmv_pgs_subtitle  bitmap  21 kb/s  ja  "Japanese"  [original]
+#13 subtitle    hdmv_pgs_subtitle  bitmap  37 kb/s  en  "English (Commentary)"  [commentary]

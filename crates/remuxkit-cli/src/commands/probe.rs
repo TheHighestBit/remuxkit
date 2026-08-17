@@ -8,6 +8,7 @@ use remuxkit_core::probe::display::{
 use remuxkit_core::probe::{
     self, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind, Track, TrackCommon,
 };
+use remuxkit_core::remux::TrackFlag;
 use remuxkit_core::tools::Tools;
 
 use crate::theme::{
@@ -203,7 +204,7 @@ fn render_track(track: &Track, th: &Theme) -> String {
                 SubtitleKind::Bitmap => f.push("bitmap".to_owned()),
                 SubtitleKind::Unknown => {}
             }
-            tail(&mut f, th, &s.common, &[("sdh", s.hearing_impaired)]);
+            tail(&mut f, th, &s.common, &[]);
         }
         Track::Attachment(a) => {
             head(&mut f, th, a.index, "attachment", KIND_OTHER);
@@ -249,11 +250,16 @@ fn tail(f: &mut Vec<String>, th: &Theme, c: &TrackCommon, extra_flags: &[(&str, 
         f.push(th.paint(DIM, format!("{t:?}")));
     }
 
-    let flags: Vec<&str> = [("default", c.default), ("forced", c.forced)]
-        .iter()
-        .chain(extra_flags)
-        .filter(|(_, set)| *set)
-        .map(|(name, _)| *name)
+    let flags: Vec<String> = TrackFlag::ALL
+        .into_iter()
+        .filter(|flag| flag.of(c))
+        .map(|flag| flag.to_string())
+        .chain(
+            extra_flags
+                .iter()
+                .filter(|(_, set)| *set)
+                .map(|(name, _)| (*name).to_owned()),
+        )
         .collect();
     if !flags.is_empty() {
         f.push(th.paint(FLAGS, format!("[{}]", flags.join(", "))));
@@ -279,6 +285,11 @@ mod tests {
             title: None,
             default: true,
             forced: false,
+            hearing_impaired: false,
+            visual_impaired: false,
+            commentary: false,
+            original: false,
+            text_descriptions: false,
             duration_secs: None,
             bit_rate: None,
             uid: None,
@@ -505,15 +516,15 @@ mod tests {
         let mut c = common(3, "subrip");
         c.default = false;
         c.forced = true;
+        c.hearing_impaired = true;
         let t = Track::Subtitle(SubtitleTrack {
             common: c,
             kind: SubtitleKind::Text,
-            hearing_impaired: true,
         });
 
         assert_eq!(
             render_track(&t, &Theme::plain()),
-            "#3  subtitle    subrip  text  eng  [forced, sdh]"
+            "#3  subtitle    subrip  text  eng  [forced, hearing-impaired]"
         );
     }
 }

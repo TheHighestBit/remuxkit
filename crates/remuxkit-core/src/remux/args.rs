@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 
-use super::spec::{Edit, RemuxSpec, TrackKind, TrackSelection};
+use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection};
 
 /// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing it.
 pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
@@ -85,18 +85,13 @@ fn safe_path(path: &std::path::Path) -> OsString {
 
 /// Per-track re-flagging, in mkvmerge's `TID:value` addressing
 fn track_edit_args(args: &mut Vec<OsString>, t: &TrackSelection) {
-    if let Some(default) = t.default {
-        args.extend([
-            "--default-track-flag".into(),
-            format!("{}:{}", t.id, u8::from(default)).into(),
-        ]);
-    }
-
-    if let Some(forced) = t.forced {
-        args.extend([
-            "--forced-display-flag".into(),
-            format!("{}:{}", t.id, u8::from(forced)).into(),
-        ]);
+    for flag in TrackFlag::ALL {
+        if let Some(set) = t.flag(flag) {
+            args.extend([
+                flag.mkvmerge_option().into(),
+                format!("{}:{}", t.id, u8::from(set)).into(),
+            ]);
+        }
     }
 
     if let Some(language) = &t.language {
@@ -121,6 +116,11 @@ mod tests {
             uid: None,
             default: None,
             forced: None,
+            hearing_impaired: None,
+            visual_impaired: None,
+            commentary: None,
+            original: None,
+            text_descriptions: None,
             language: None,
             name: Edit::Keep,
         }
@@ -225,6 +225,7 @@ mod tests {
 
         let mut b = sel(2, TrackKind::Audio);
         b.default = Some(false);
+        b.commentary = Some(true);
         b.name = Edit::Clear;
 
         let s = spec(vec![a, b]);
@@ -247,6 +248,8 @@ mod tests {
                 "1:TrueHD Atmos 7.1",
                 "--default-track-flag",
                 "2:0",
+                "--commentary-flag",
+                "2:1",
                 "--track-name",
                 "2:",
                 "in.mkv",

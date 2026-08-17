@@ -1,4 +1,4 @@
-use super::spec::{Edit, RemuxSpec, TrackKind};
+use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind};
 use crate::probe::{MediaInfo, Track, TrackCommon};
 
 /// One disagreement between the spec and a probe of the produced output.
@@ -99,20 +99,12 @@ pub(crate) fn verify(spec: &RemuxSpec, output: &MediaInfo) -> Vec<Divergence> {
             continue;
         }
 
-        if let Some(default) = selected.default
-            && common.default != default
-        {
-            out.push(diverged(
-                "default flag",
-                flag(default),
-                flag(common.default),
-            ));
-        }
-
-        if let Some(forced) = selected.forced
-            && common.forced != forced
-        {
-            out.push(diverged("forced flag", flag(forced), flag(common.forced)));
+        for f in TrackFlag::ALL {
+            if let Some(expected) = selected.flag(f)
+                && f.of(common) != expected
+            {
+                out.push(diverged(flag_field(f), flag(expected), flag(f.of(common))));
+            }
         }
 
         if let Some(language) = &selected.language {
@@ -182,6 +174,19 @@ fn has_value(value: Option<&str>) -> bool {
     value.is_some_and(|v| !v.is_empty())
 }
 
+/// `Divergence::field` for a flag
+fn flag_field(f: TrackFlag) -> &'static str {
+    match f {
+        TrackFlag::Default => "default flag",
+        TrackFlag::Forced => "forced flag",
+        TrackFlag::HearingImpaired => "hearing-impaired flag",
+        TrackFlag::VisualImpaired => "visual-impaired flag",
+        TrackFlag::Commentary => "commentary flag",
+        TrackFlag::Original => "original flag",
+        TrackFlag::TextDescriptions => "text-descriptions flag",
+    }
+}
+
 fn flag(set: bool) -> String {
     if set { "set" } else { "unset" }.to_owned()
 }
@@ -208,6 +213,11 @@ mod tests {
             title: None,
             default: false,
             forced: false,
+            hearing_impaired: false,
+            visual_impaired: false,
+            commentary: false,
+            original: false,
+            text_descriptions: false,
             duration_secs: None,
             bit_rate: None,
             uid: None,
@@ -247,7 +257,6 @@ mod tests {
         Track::Subtitle(SubtitleTrack {
             common: common(index),
             kind: SubtitleKind::Text,
-            hearing_impaired: false,
         })
     }
 

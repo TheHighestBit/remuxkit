@@ -235,7 +235,6 @@ impl From<RawStream> for Track {
             }),
             "subtitle" => Track::Subtitle(SubtitleTrack {
                 kind: subtitle_kind(raw.codec_name.as_deref()),
-                hearing_impaired: raw.disposition.hearing_impaired != 0,
                 common: common(&raw),
             }),
             "attachment" => Track::Attachment(AttachmentTrack {
@@ -259,6 +258,11 @@ fn common(raw: &RawStream) -> TrackCommon {
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,
         forced: raw.disposition.forced != 0,
+        hearing_impaired: raw.disposition.hearing_impaired != 0,
+        visual_impaired: raw.disposition.visual_impaired != 0,
+        commentary: raw.disposition.comment != 0,
+        original: raw.disposition.original != 0,
+        text_descriptions: raw.disposition.descriptions != 0,
         duration_secs: raw.duration.or_else(|| {
             tag(raw, "DURATION").and_then(|s| s.parse::<TagDuration>().ok().map(|d| d.0))
         }),

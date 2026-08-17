@@ -368,6 +368,11 @@ pub struct TrackCommon {
     pub title: Option<String>,
     pub default: bool,
     pub forced: bool,
+    pub hearing_impaired: bool,
+    pub visual_impaired: bool,
+    pub commentary: bool,
+    pub original: bool,
+    pub text_descriptions: bool,
     pub duration_secs: Option<f64>,
     pub bit_rate: Option<u64>,
     pub uid: Option<u64>, // Matroska track UID, from mkvmerge
@@ -495,7 +500,6 @@ pub enum SpatialAudio {
 pub struct SubtitleTrack {
     pub common: TrackCommon,
     pub kind: SubtitleKind,
-    pub hearing_impaired: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

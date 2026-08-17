@@ -41,8 +41,9 @@ enum Cli {
         #[arg(short, long)]
         output: PathBuf,
 
+        /// Boxed to keep the subcommand enum small
         #[command(flatten)]
-        opts: RemuxOpts,
+        opts: Box<RemuxOpts>,
 
         #[command(flatten)]
         tools: ToolArgs,
@@ -102,6 +103,26 @@ struct RemuxOpts {
     /// Comma-separated ids to set the forced-display flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     forced: Vec<u64>,
+
+    /// Comma-separated ids to set the hearing-impaired (SDH) flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    hearing_impaired: Vec<u64>,
+
+    /// Comma-separated ids to set the visual-impaired flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    visual_impaired: Vec<u64>,
+
+    /// Comma-separated ids to set the commentary flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    commentary: Vec<u64>,
+
+    /// Comma-separated ids to set the original-language flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    original: Vec<u64>,
+
+    /// Comma-separated ids to set the text-descriptions flag on
+    #[arg(long, value_delimiter = ',', value_name = "IDS")]
+    text_descriptions: Vec<u64>,
 
     /// Set a track's language, e.g. `--language 1:en` (repeatable)
     #[arg(long = "language", value_parser = parse_id_value, value_name = "ID:LANG")]

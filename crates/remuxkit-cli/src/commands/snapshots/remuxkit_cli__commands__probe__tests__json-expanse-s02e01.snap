@@ -1,5 +1,5 @@
 ---
-source: crates/remuxkit/src/commands/probe.rs
+source: crates/remuxkit-cli/src/commands/probe.rs
 expression: json_report(&info)
 ---
 {
@@ -22,6 +22,11 @@ expression: json_report(&info)
           "title": null,
           "default": true,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 2728.308,
           "bit_rate": 14485610,
           "uid": 4756928401566052417
@@ -79,6 +84,11 @@ expression: json_report(&info)
           "title": "DTS-HD MA 5.1",
           "default": true,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 2728.373,
           "bit_rate": 1822916,
           "uid": 14121636218149602421
@@ -102,12 +112,16 @@ expression: json_report(&info)
           "title": "English",
           "default": true,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 2728.373,
           "bit_rate": 74,
           "uid": 3262827012667546164
         },
-        "kind": "Text",
-        "hearing_impaired": false
+        "kind": "Text"
       }
     },
     {
@@ -121,12 +135,16 @@ expression: json_report(&info)
           "title": "English (SDH)",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 2728.373,
           "bit_rate": 77,
           "uid": 1840202568576881673
         },
-        "kind": "Text",
-        "hearing_impaired": false
+        "kind": "Text"
       }
     },
     {
@@ -140,12 +158,16 @@ expression: json_report(&info)
           "title": "French",
           "default": false,
           "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
           "duration_secs": 2728.373,
           "bit_rate": 73,
           "uid": 789833509232261751
         },
-        "kind": "Text",
-        "hearing_impaired": false
+        "kind": "Text"
       }
     }
   ],

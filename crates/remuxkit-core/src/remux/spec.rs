@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::probe::{MediaInfo, Track};
+use crate::probe::{MediaInfo, Track, TrackCommon};
 
 /// A declarative description of the desired remux output.
 /// [`to_mkvmerge_args`](super::to_mkvmerge_args) compiles it.
@@ -37,12 +37,117 @@ pub struct TrackSelection {
     /// `None` = leave the flag as-is
     #[serde(default)]
     pub forced: Option<bool>,
+    #[serde(default)]
+    pub hearing_impaired: Option<bool>,
+    #[serde(default)]
+    pub visual_impaired: Option<bool>,
+    #[serde(default)]
+    pub commentary: Option<bool>,
+    #[serde(default)]
+    pub original: Option<bool>,
+    #[serde(default)]
+    pub text_descriptions: Option<bool>,
     /// `None` = leave the language as-is
     #[serde(default)]
     pub language: Option<String>,
     /// Track name
     #[serde(default)]
     pub name: Edit<String>,
+}
+
+/// The per-track flags a selection can set, one mkvmerge option each
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum TrackFlag {
+    Default,
+    Forced,
+    HearingImpaired,
+    VisualImpaired,
+    Commentary,
+    Original,
+    TextDescriptions,
+}
+
+impl TrackFlag {
+    pub const ALL: [TrackFlag; 7] = [
+        TrackFlag::Default,
+        TrackFlag::Forced,
+        TrackFlag::HearingImpaired,
+        TrackFlag::VisualImpaired,
+        TrackFlag::Commentary,
+        TrackFlag::Original,
+        TrackFlag::TextDescriptions,
+    ];
+
+    pub fn mkvmerge_option(self) -> &'static str {
+        match self {
+            TrackFlag::Default => "--default-track-flag",
+            TrackFlag::Forced => "--forced-display-flag",
+            TrackFlag::HearingImpaired => "--hearing-impaired-flag",
+            TrackFlag::VisualImpaired => "--visual-impaired-flag",
+            TrackFlag::Commentary => "--commentary-flag",
+            TrackFlag::Original => "--original-flag",
+            TrackFlag::TextDescriptions => "--text-descriptions-flag",
+        }
+    }
+
+    /// The flag as the probe saw it on a track
+    pub fn of(self, c: &TrackCommon) -> bool {
+        match self {
+            TrackFlag::Default => c.default,
+            TrackFlag::Forced => c.forced,
+            TrackFlag::HearingImpaired => c.hearing_impaired,
+            TrackFlag::VisualImpaired => c.visual_impaired,
+            TrackFlag::Commentary => c.commentary,
+            TrackFlag::Original => c.original,
+            TrackFlag::TextDescriptions => c.text_descriptions,
+        }
+    }
+}
+
+/// Short kebab-case names, as the CLI prints and accepts them
+impl std::fmt::Display for TrackFlag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TrackFlag::Default => "default",
+            TrackFlag::Forced => "forced",
+            TrackFlag::HearingImpaired => "hearing-impaired",
+            TrackFlag::VisualImpaired => "visual-impaired",
+            TrackFlag::Commentary => "commentary",
+            TrackFlag::Original => "original",
+            TrackFlag::TextDescriptions => "text-descriptions",
+        })
+    }
+}
+
+impl TrackSelection {
+    /// The edit for `flag`; `None` = leave as-is
+    pub fn flag(&self, flag: TrackFlag) -> Option<bool> {
+        *self.flag_ref(flag)
+    }
+
+    pub fn flag_mut(&mut self, flag: TrackFlag) -> &mut Option<bool> {
+        match flag {
+            TrackFlag::Default => &mut self.default,
+            TrackFlag::Forced => &mut self.forced,
+            TrackFlag::HearingImpaired => &mut self.hearing_impaired,
+            TrackFlag::VisualImpaired => &mut self.visual_impaired,
+            TrackFlag::Commentary => &mut self.commentary,
+            TrackFlag::Original => &mut self.original,
+            TrackFlag::TextDescriptions => &mut self.text_descriptions,
+        }
+    }
+
+    fn flag_ref(&self, flag: TrackFlag) -> &Option<bool> {
+        match flag {
+            TrackFlag::Default => &self.default,
+            TrackFlag::Forced => &self.forced,
+            TrackFlag::HearingImpaired => &self.hearing_impaired,
+            TrackFlag::VisualImpaired => &self.visual_impaired,
+            TrackFlag::Commentary => &self.commentary,
+            TrackFlag::Original => &self.original,
+            TrackFlag::TextDescriptions => &self.text_descriptions,
+        }
+    }
 }
 
 /// The mkvmerge track classes a selection can address
@@ -257,6 +362,11 @@ impl TrackSelection {
             uid,
             default: None,
             forced: None,
+            hearing_impaired: None,
+            visual_impaired: None,
+            commentary: None,
+            original: None,
+            text_descriptions: None,
             language: None,
             name: Edit::Keep,
         })
@@ -311,6 +421,11 @@ mod tests {
             title: None,
             default: false,
             forced: false,
+            hearing_impaired: false,
+            visual_impaired: false,
+            commentary: false,
+            original: false,
+            text_descriptions: false,
             duration_secs: None,
             bit_rate: None,
             uid,
@@ -350,7 +465,6 @@ mod tests {
         Track::Subtitle(SubtitleTrack {
             common: common(index, None),
             kind: SubtitleKind::Text,
-            hearing_impaired: false,
         })
     }
 

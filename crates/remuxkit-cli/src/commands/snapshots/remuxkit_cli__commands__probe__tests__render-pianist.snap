@@ -1,5 +1,5 @@
 ---
-source: crates/remuxkit/src/commands/probe.rs
+source: crates/remuxkit-cli/src/commands/probe.rs
 expression: "render(&info, &Theme::plain())"
 ---
 Container  matroska,webm
@@ -9,8 +9,8 @@ Size       67.5 GiB (64.6 Mb/s overall)
 
 #0  video       hevc  3840x2160  23.976 fps  10-bit  yuv420p10le  Dolby Vision P8.1 (HDR10 compatible)  MaxCLL 797  MaxFALL 114  1000-nit master  61.8 Mb/s  [default]
 #1  audio       dts (DTS-HD MA)  5.1(side)  48 kHz  2.7 Mb/s  en  "DTS-HD MA 5.1"  [default]
-#2  subtitle    hdmv_pgs_subtitle  bitmap  1 kb/s  en  "English (Forced)"  [forced]
-#3  subtitle    hdmv_pgs_subtitle  bitmap  29 kb/s  en  "English (SDH)"
+#2  subtitle    hdmv_pgs_subtitle  bitmap  1 kb/s  en  "English (Forced)"  [forced, original]
+#3  subtitle    hdmv_pgs_subtitle  bitmap  29 kb/s  en  "English (SDH)"  [original]
 #4  subtitle    subrip  text  46 b/s  ar  "Arabic"
 #5  subtitle    subrip  text  28 b/s  zh-Hans  "Chinese (Simplified)"
 #6  subtitle    subrip  text  29 b/s  zh-Hant  "Chinese (Traditional)"
@@ -32,7 +32,7 @@ Size       67.5 GiB (64.6 Mb/s overall)
 #22 subtitle    subrip  text  32 b/s  ko  "Korean"
 #23 subtitle    subrip  text  29 b/s  ms  "Malay"
 #24 subtitle    hdmv_pgs_subtitle  bitmap  17 kb/s  no  "Norwegian"
-#25 subtitle    subrip  text  26 b/s  nb  "Norwegian Bokmal"  [sdh]
+#25 subtitle    subrip  text  26 b/s  nb  "Norwegian Bokmal"  [hearing-impaired]
 #26 subtitle    hdmv_pgs_subtitle  bitmap  15 kb/s  pl  "Polish"
 #27 subtitle    hdmv_pgs_subtitle  bitmap  17 kb/s  pt-BR  "Portuguese (Brazilian)"
 #28 subtitle    subrip  text  29 b/s  pt-PT  "Portuguese (Iberian)"

@@ -11,7 +11,7 @@ mod spec;
 mod verify;
 
 pub use args::to_mkvmerge_args;
-pub use spec::{Edit, RemuxSpec, SpecError, TrackKind, TrackSelection};
+pub use spec::{Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackSelection};
 pub use verify::Divergence;
 
 use std::path::{Path, PathBuf};
