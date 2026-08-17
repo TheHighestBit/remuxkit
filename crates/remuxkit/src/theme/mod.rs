@@ -4,6 +4,7 @@ pub mod font;
 pub mod menu;
 pub mod pane_grid;
 pub mod scrollable;
+pub mod sortable;
 pub mod text;
 pub mod text_input;
 

@@ -16,6 +16,7 @@ use remuxkit_core::probe::{
 use remuxkit_core::remux::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection};
 
 use crate::files::{self, Edits, FileEntry, FileId, Probe};
+use crate::sortable::sortable;
 use crate::theme::{self, Element, Theme};
 use crate::workbench::languages::Entry;
 
@@ -89,6 +90,8 @@ pub enum Message {
     Toggle(u64),
     KeepAll(TrackKind),
     ExcludeAll(TrackKind),
+    /// A row dragged to a new position among the rows of its class
+    Move(u64, usize),
     /// Flip a flag; setting default demotes the rest of the class
     Flag(u64, TrackFlag),
     /// Open the track's strip of rarer flags, or close it
@@ -116,8 +119,15 @@ const COMPACT_BELOW: f32 = 700.0;
 
 const TEXT_INSET: f32 = 6.0;
 
+/// The gutter the drag grips sit in
+const HANDLE: f32 = 18.0;
+
 pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: Message) {
-    let Edits { spec, parked } = edits;
+    let Edits {
+        spec,
+        parked,
+        order,
+    } = edits;
     match message {
         Message::Toggle(id) => {
             if let Some(at) = spec.tracks.iter().position(|t| t.id == id) {
@@ -126,7 +136,7 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
                     state.flags_open = None;
                 }
             } else if let Some(at) = parked.iter().position(|t| t.id == id) {
-                include(spec, parked.remove(at), info);
+                include(spec, order, parked.remove(at), info);
             }
         }
         Message::KeepAll(kind) => {
@@ -135,8 +145,40 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
                 .partition(|t| t.kind == kind);
             *parked = stay;
             for selection in back {
-                include(spec, selection, info);
+                include(spec, order, selection, info);
             }
+        }
+        Message::Move(id, to) => {
+            let kind_of = |id: u64| {
+                spec.tracks
+                    .iter()
+                    .chain(parked.iter())
+                    .find(|t| t.id == id)
+                    .map(|t| t.kind)
+            };
+            let Some(kind) = kind_of(id) else {
+                return;
+            };
+
+            let mut ids: Vec<u64> = order
+                .iter()
+                .copied()
+                .filter(|id| kind_of(*id) == Some(kind))
+                .collect();
+            let Some(from) = ids.iter().position(|i| *i == id) else {
+                return;
+            };
+
+            let moved = ids.remove(from);
+            ids.insert(to.min(ids.len()), moved);
+            let mut ids = ids.into_iter();
+            for slot in order.iter_mut() {
+                if kind_of(*slot) == Some(kind) {
+                    *slot = ids.next().expect("as many slots as ids");
+                }
+            }
+
+            follow(spec, order);
         }
         Message::ExcludeAll(kind) => {
             let (out, keep) = std::mem::take(&mut spec.tracks)
@@ -209,9 +251,9 @@ fn edit(new: String, source: Option<&str>) -> Edit<String> {
     }
 }
 
-/// Put a parked track back among the kept ones, in source order. If a new
-/// track was made default in the mean time, keep that
-fn include(spec: &mut RemuxSpec, mut selection: TrackSelection, info: &MediaInfo) {
+/// Put a parked track back among the kept ones, where the rows have it. If
+/// a new track was made default in the mean time, keep that
+fn include(spec: &mut RemuxSpec, order: &[u64], mut selection: TrackSelection, info: &MediaInfo) {
     let is_default = |t: &TrackSelection| {
         t.default
             .unwrap_or_else(|| source_track(info, t.id).is_some_and(|c| c.default))
@@ -226,21 +268,25 @@ fn include(spec: &mut RemuxSpec, mut selection: TrackSelection, info: &MediaInfo
         selection.default = Some(false);
     }
 
-    let at = spec
-        .tracks
-        .iter()
-        .position(|t| t.id > selection.id)
-        .unwrap_or(spec.tracks.len());
+    spec.tracks.push(selection);
+    follow(spec, order);
+}
 
-    spec.tracks.insert(at, selection);
+/// The kept tracks in row order
+fn follow(spec: &mut RemuxSpec, order: &[u64]) {
+    spec.tracks
+        .sort_by_key(|t| order.iter().position(|id| *id == t.id));
+}
+
+fn track(info: &MediaInfo, id: u64) -> Option<&Track> {
+    info.tracks
+        .iter()
+        .find(|t| t.common().is_some_and(|c| u64::from(c.index) == id))
 }
 
 /// The probed track behind mkvmerge id `id`
 fn source_track(info: &MediaInfo, id: u64) -> Option<&TrackCommon> {
-    info.tracks
-        .iter()
-        .find(|t| TrackSelection::keeping(t).is_some_and(|s| s.id == id))
-        .and_then(Track::common)
+    track(info, id).and_then(Track::common)
 }
 
 /// The centre pane: the active file's container and tracks
@@ -542,11 +588,11 @@ fn tracks<'a>(
         return text("no streams found").style(theme::text::faint).into();
     }
 
-    let mut video = Vec::new();
-    let mut audio = Vec::new();
-    let mut subtitles = Vec::new();
-    let mut other = Vec::new();
-    for track in &info.tracks {
+    let mut video = Rows::default();
+    let mut audio = Rows::default();
+    let mut subtitles = Rows::default();
+    let mut other = Rows::default();
+    let mut place = |track: &'a Track| {
         // where the track sits in the output, if it is kept
         let id = TrackSelection::keeping(track).map(|s| s.id);
         let kept = id.and_then(|id| edits.spec.tracks.iter().position(|t| t.id == id));
@@ -579,16 +625,32 @@ fn tracks<'a>(
         row.id = id;
         row.out = kept.map(|i| i + 1);
 
-        match track {
-            Track::Video(_) => video.push(row),
-            Track::Audio(_) => audio.push(row),
-            Track::Subtitle(_) => subtitles.push(row),
-            Track::Attachment(_) | Track::Other { .. } => other.push(row),
+        let rows = match track {
+            Track::Video(_) => &mut video,
+            Track::Audio(_) => &mut audio,
+            Track::Subtitle(_) => &mut subtitles,
+            Track::Attachment(_) | Track::Other { .. } => &mut other,
+        };
+        match id {
+            Some(id) => rows.keyed.push((id, row)),
+            None => rows.rest.push(row),
+        }
+    };
+    // the selectable tracks as the user has ordered them, then the rest
+    for id in &edits.order {
+        if let Some(t) = track(info, *id) {
+            place(t);
+        }
+    }
+
+    for t in &info.tracks {
+        if TrackSelection::keeping(t).is_none() {
+            place(t);
         }
     }
 
     // always in this order; a track never moves between sections
-    let sections: [(&str, Vec<TrackRow<'a>>, Pick, Option<TrackKind>); 4] = [
+    let sections: [(&str, Rows<'a>, Pick, Option<TrackKind>); 4] = [
         ("video", video, |t| t.video, Some(TrackKind::Video)),
         ("audio", audio, |t| t.audio, Some(TrackKind::Audio)),
         (
@@ -612,29 +674,46 @@ fn tracks<'a>(
         .into()
 }
 
+/// A section's rows: the selectable tracks, keyed by id and sortable, then
+/// what mkvmerge cannot select (cover art, attachments)
+#[derive(Default)]
+struct Rows<'a> {
+    keyed: Vec<(u64, TrackRow<'a>)>,
+    rest: Vec<TrackRow<'a>>,
+}
+
+impl Rows<'_> {
+    fn is_empty(&self) -> bool {
+        self.keyed.is_empty() && self.rest.is_empty()
+    }
+}
+
 /// A class of tracks under its heading; `kind` brings the keep-all and
 /// exclude-all links for the classes mkvmerge can select
 fn section<'a>(
     name: &str,
-    rows: Vec<TrackRow<'a>>,
+    rows: Rows<'a>,
     color: Pick,
     kind: Option<TrackKind>,
     state: &'a State,
     compact: bool,
 ) -> Element<'a, Message> {
-    let selectable = rows.iter().filter(|r| r.id.is_some()).count();
-    let kept = rows.iter().filter(|r| r.out.is_some()).count();
+    let selectable = rows.keyed.len();
+    let kept = rows.keyed.iter().filter(|(_, r)| r.out.is_some()).count();
     let count = if selectable > 0 && kept < selectable {
         format!("{kept} of {selectable} kept")
     } else {
-        rows.len().to_string()
+        (rows.keyed.len() + rows.rest.len()).to_string()
     };
     let heading = text(format!("{} · {count}", name.to_uppercase()))
         .size(theme::text::SMALL)
         .font(theme::font::UI_SEMIBOLD)
         .style(theme::text::color(color));
 
-    let mut header = row![heading].spacing(12).align_y(Center);
+    let mut header = row![heading]
+        .spacing(12)
+        .align_y(Center)
+        .padding(padding::left(HANDLE));
     if let Some(kind) = kind {
         // whichever would change nothing is disabled
         let action = |label: &'static str, message: Option<Message>| {
@@ -659,8 +738,30 @@ fn section<'a>(
         );
     }
 
-    let rows = column(rows.into_iter().map(|r| track_row(r, state, compact))).spacing(3);
-    column![header, rows].spacing(6).into()
+    let mut body = column![].spacing(3);
+    if !rows.keyed.is_empty() {
+        body = body.push(
+            sortable(
+                rows.keyed
+                    .into_iter()
+                    .map(|(id, r)| (id, track_row(r, state, compact))),
+                Message::Move,
+            )
+            .spacing(3)
+            .handle(HANDLE),
+        );
+    }
+
+    if !rows.rest.is_empty() {
+        body = body.push(
+            container(
+                column(rows.rest.into_iter().map(|r| track_row(r, state, compact))).spacing(3),
+            )
+            .padding(padding::left(HANDLE)),
+        );
+    }
+
+    column![header, body].spacing(6).into()
 }
 
 /// What a row shows, gathered per track kind and laid out by [`track_row`]
@@ -1059,7 +1160,9 @@ fn codec_label(codec: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::probe::{AudioTrack, ColorInfo, ContainerInfo, DoviInfo, Hdr10Info};
+    use remuxkit_core::probe::{
+        AudioTrack, ColorInfo, ContainerInfo, DoviInfo, Hdr10Info, SubtitleKind, SubtitleTrack,
+    };
 
     use super::*;
 
@@ -1098,10 +1201,7 @@ mod tests {
             tracks: vec![audio(1, true), audio(2, false), audio(3, false)],
         };
         let spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
-        let edits = Edits {
-            spec,
-            parked: Vec::new(),
-        };
+        let edits = Edits::new(spec);
         (info, edits)
     }
 
@@ -1342,6 +1442,59 @@ mod tests {
         );
         update(&mut state, &mut edits, &info, Message::Toggle(9));
         assert_eq!(ids(&edits.spec), [1, 2, 3], "unknown ids are ignored");
+    }
+
+    #[test]
+    fn a_moved_row_reorders_the_output_and_stays_put_across_toggles() {
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        update(&mut state, &mut edits, &info, Message::Move(3, 0));
+        assert_eq!(edits.order, [3, 1, 2]);
+        assert_eq!(ids(&edits.spec), [3, 1, 2], "the spec follows the rows");
+
+        update(&mut state, &mut edits, &info, Message::Toggle(1));
+        assert_eq!(ids(&edits.spec), [3, 2]);
+        update(&mut state, &mut edits, &info, Message::Toggle(1));
+        assert_eq!(ids(&edits.spec), [3, 1, 2], "back where the row is");
+
+        // an excluded row moves too, and comes back where it was put
+        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        update(&mut state, &mut edits, &info, Message::Move(2, 0));
+        assert_eq!(edits.order, [2, 3, 1]);
+        assert_eq!(ids(&edits.spec), [3, 1]);
+        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        assert_eq!(ids(&edits.spec), [2, 3, 1]);
+
+        update(&mut state, &mut edits, &info, Message::Move(1, 9));
+        assert_eq!(edits.order, [2, 3, 1], "past the end is the end");
+        update(&mut state, &mut edits, &info, Message::Move(9, 0));
+        assert_eq!(edits.order, [2, 3, 1], "unknown ids are ignored");
+    }
+
+    #[test]
+    fn a_move_stays_within_its_class() {
+        let subtitle = |index| {
+            Track::Subtitle(SubtitleTrack {
+                common: match audio(index, false) {
+                    Track::Audio(a) => a.common,
+                    _ => unreachable!(),
+                },
+                kind: SubtitleKind::Text,
+            })
+        };
+        let info = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(1, true), subtitle(2), audio(3, false), subtitle(4)],
+        };
+        let mut edits = Edits::new(RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv"));
+        let mut state = State::default();
+
+        // the audio rows swap; the subtitle rows keep their slots
+        update(&mut state, &mut edits, &info, Message::Move(3, 0));
+        assert_eq!(edits.order, [3, 2, 1, 4]);
+        assert_eq!(ids(&edits.spec), [3, 2, 1, 4]);
+        update(&mut state, &mut edits, &info, Message::Move(2, 1));
+        assert_eq!(edits.order, [3, 4, 1, 2], "swapped within their slots");
     }
 
     #[test]

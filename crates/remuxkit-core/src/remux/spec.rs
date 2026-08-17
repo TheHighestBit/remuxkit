@@ -110,7 +110,7 @@ impl std::fmt::Display for TrackFlag {
         f.write_str(match self {
             TrackFlag::Default => "default",
             TrackFlag::Forced => "forced",
-            TrackFlag::HearingImpaired => "hearing-impaired",
+            TrackFlag::HearingImpaired => "sdh",
             TrackFlag::VisualImpaired => "visual-impaired",
             TrackFlag::Commentary => "commentary",
             TrackFlag::Original => "original",

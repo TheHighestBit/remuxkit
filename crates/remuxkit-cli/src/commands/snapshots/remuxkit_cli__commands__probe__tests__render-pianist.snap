@@ -32,7 +32,7 @@ Size       67.5 GiB (64.6 Mb/s overall)
 #22 subtitle    subrip  text  32 b/s  ko  "Korean"
 #23 subtitle    subrip  text  29 b/s  ms  "Malay"
 #24 subtitle    hdmv_pgs_subtitle  bitmap  17 kb/s  no  "Norwegian"
-#25 subtitle    subrip  text  26 b/s  nb  "Norwegian Bokmal"  [hearing-impaired]
+#25 subtitle    subrip  text  26 b/s  nb  "Norwegian Bokmal"  [sdh]
 #26 subtitle    hdmv_pgs_subtitle  bitmap  15 kb/s  pl  "Polish"
 #27 subtitle    hdmv_pgs_subtitle  bitmap  17 kb/s  pt-BR  "Portuguese (Brazilian)"
 #28 subtitle    subrip  text  29 b/s  pt-PT  "Portuguese (Iberian)"

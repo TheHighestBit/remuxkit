@@ -104,9 +104,14 @@ struct RemuxOpts {
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
     forced: Vec<u64>,
 
-    /// Comma-separated ids to set the hearing-impaired (SDH) flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    hearing_impaired: Vec<u64>,
+    /// Comma-separated ids to set the SDH (hearing-impaired) flag on
+    #[arg(
+        long,
+        visible_alias = "hearing-impaired",
+        value_delimiter = ',',
+        value_name = "IDS"
+    )]
+    sdh: Vec<u64>,
 
     /// Comma-separated ids to set the visual-impaired flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]

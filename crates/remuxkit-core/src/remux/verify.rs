@@ -179,7 +179,7 @@ fn flag_field(f: TrackFlag) -> &'static str {
     match f {
         TrackFlag::Default => "default flag",
         TrackFlag::Forced => "forced flag",
-        TrackFlag::HearingImpaired => "hearing-impaired flag",
+        TrackFlag::HearingImpaired => "sdh flag",
         TrackFlag::VisualImpaired => "visual-impaired flag",
         TrackFlag::Commentary => "commentary flag",
         TrackFlag::Original => "original flag",

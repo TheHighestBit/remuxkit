@@ -47,11 +47,7 @@ fn build_spec(
 
     for (ids, flag, option) in [
         (&opts.forced, TrackFlag::Forced, "--forced"),
-        (
-            &opts.hearing_impaired,
-            TrackFlag::HearingImpaired,
-            "--hearing-impaired",
-        ),
+        (&opts.sdh, TrackFlag::HearingImpaired, "--sdh"),
         (
             &opts.visual_impaired,
             TrackFlag::VisualImpaired,
@@ -233,7 +229,7 @@ mod tests {
             keep: None,
             default: Vec::new(),
             forced: Vec::new(),
-            hearing_impaired: Vec::new(),
+            sdh: Vec::new(),
             visual_impaired: Vec::new(),
             commentary: Vec::new(),
             original: Vec::new(),

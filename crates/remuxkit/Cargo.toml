@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 default-run = "remuxkit"
 
 [dependencies]
-iced = { version = "0.14", features = ["tokio"] }
+iced = { version = "0.14", features = ["advanced", "tokio"] }
 remuxkit-core = { version = "0.0.0", path = "../remuxkit-core" }
 rfd = "0.17"
 tokio = { version = "1", features = ["rt", "sync"] }

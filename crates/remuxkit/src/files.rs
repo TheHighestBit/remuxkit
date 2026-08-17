@@ -85,10 +85,7 @@ impl Probe {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
         Probe::Ready {
             info: Box::new(info),
-            edits: Edits {
-                spec,
-                parked: Vec::new(),
-            },
+            edits: Edits::new(spec),
         }
     }
 }
@@ -101,6 +98,18 @@ pub struct Edits {
     /// Excluded tracks, parked with their edits so that including one again
     /// brings its name, language and flags back
     pub parked: Vec<TrackSelection>,
+    /// Every selectable track, kept or not, in the order the rows show them;
+    pub order: Vec<u64>,
+}
+
+impl Edits {
+    pub fn new(spec: RemuxSpec) -> Edits {
+        Edits {
+            order: spec.tracks.iter().map(|t| t.id).collect(),
+            spec,
+            parked: Vec::new(),
+        }
+    }
 }
 
 /// `<stem>.remux.mkv` beside the input, until the user chooses otherwise

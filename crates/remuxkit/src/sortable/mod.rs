@@ -1,0 +1,588 @@
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
+use iced::keyboard::{self, key};
+use iced::{
+    Alignment, Border, Color, Event, Length, Pixels, Point, Rectangle, Renderer, Shadow, Size,
+    Vector, border, padding, window,
+};
+
+use crate::theme::{self, Element, Theme};
+
+/// A column whose rows can be dragged into a new order by the grip drawn in
+/// front of each. Rows are keyed so their widget state follows them
+pub fn sortable<'a, Message>(
+    rows: impl IntoIterator<Item = (u64, Element<'a, Message>)>,
+    on_reorder: impl Fn(u64, usize) -> Message + 'a,
+) -> Sortable<'a, Message> {
+    let (keys, children) = rows.into_iter().unzip();
+    Sortable {
+        keys,
+        children,
+        spacing: 0.0,
+        handle: 18.0,
+        on_reorder: Box::new(on_reorder),
+    }
+}
+
+pub struct Sortable<'a, Message> {
+    keys: Vec<u64>,
+    children: Vec<Element<'a, Message>>,
+    spacing: f32,
+    /// The width of the grab zone in front of every row
+    handle: f32,
+    /// A row's key and the index it was dropped at
+    on_reorder: Box<dyn Fn(u64, usize) -> Message + 'a>,
+}
+
+impl<Message> Sortable<'_, Message> {
+    pub fn spacing(mut self, spacing: impl Into<Pixels>) -> Self {
+        self.spacing = spacing.into().0;
+        self
+    }
+
+    pub fn handle(mut self, width: impl Into<Pixels>) -> Self {
+        self.handle = width.into().0;
+        self
+    }
+
+    /// The row whose grab zone is under `position`
+    fn handle_at(&self, layout: Layout<'_>, position: Point) -> Option<usize> {
+        let x = layout.bounds().x;
+        layout.children().position(|row| {
+            let row = row.bounds();
+            Rectangle {
+                x,
+                width: self.handle,
+                ..row
+            }
+            .contains(position)
+        })
+    }
+
+    fn interaction(
+        &self,
+        state: &State,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) -> Option<mouse::Interaction> {
+        if state.drag.is_some() {
+            Some(mouse::Interaction::Grabbing)
+        } else {
+            cursor
+                .position()
+                .and_then(|p| self.handle_at(layout, p))
+                .map(|_| mouse::Interaction::Grab)
+        }
+    }
+
+    fn draw_handle(
+        &self,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        x: f32,
+        row: Rectangle,
+        status: Status,
+    ) {
+        const DOT: f32 = 3.0;
+        const GAP: f32 = 3.0;
+        const COLUMNS: usize = 2;
+        const ROWS: usize = 3;
+
+        let style = theme::sortable::style(theme, status);
+        let width = COLUMNS as f32 * DOT + (COLUMNS - 1) as f32 * GAP;
+        let height = ROWS as f32 * DOT + (ROWS - 1) as f32 * GAP;
+        let left = (x + (self.handle - width) / 2.0).round();
+        let top = (row.center_y() - height / 2.0).round();
+
+        for r in 0..ROWS {
+            for c in 0..COLUMNS {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: left + c as f32 * (DOT + GAP),
+                            y: top + r as f32 * (DOT + GAP),
+                            width: DOT,
+                            height: DOT,
+                        },
+                        border: border::rounded(DOT / 2.0),
+                        ..renderer::Quad::default()
+                    },
+                    style.handle,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Idle,
+    /// The pointer is over the grip
+    Hovered,
+    /// The row is in flight
+    Dragging,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Style {
+    pub handle: Color,
+    /// Around the row in flight
+    pub shadow: Shadow,
+    /// Over the row in flight
+    pub border: Border,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    keys: Vec<u64>,
+    drag: Option<Drag>,
+    last_interaction: Option<mouse::Interaction>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    /// The row being carried, by position in the list
+    index: usize,
+    origin: Point,
+    cursor: Point,
+    /// Where it lands if released now
+    target: usize,
+}
+
+/// The index the carried row lands on: past every other row whose middle it
+/// has crossed
+fn target(rows: &[Rectangle], index: usize, dy: f32) -> usize {
+    let centre = rows[index].center_y() + dy;
+    rows.iter()
+        .enumerate()
+        .filter(|(i, r)| *i != index && r.center_y() < centre)
+        .count()
+}
+
+/// The carried row stays inside the list
+fn clamp_dy(list: Rectangle, row: Rectangle, dy: f32) -> f32 {
+    let min = list.y - row.y;
+    let max = (list.y + list.height) - (row.y + row.height);
+    dy.clamp(min.min(0.0), max.max(0.0))
+}
+
+/// How far row `i` steps aside while row `index` heads for `target`
+fn shift(i: usize, index: usize, target: usize, by: f32) -> f32 {
+    if index < i && i <= target {
+        -by
+    } else if target <= i && i < index {
+        by
+    } else {
+        0.0
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State {
+            keys: self.keys.clone(),
+            ..State::default()
+        })
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let Tree {
+            state, children, ..
+        } = tree;
+        let state = state.downcast_mut::<State>();
+
+        tree::diff_children_custom_with_search(
+            children,
+            &self.children,
+            |tree, child| child.as_widget().diff(tree),
+            |index| {
+                self.keys.get(index).or_else(|| self.keys.last()).copied()
+                    != Some(state.keys[index])
+            },
+            |child| Tree::new(child.as_widget()),
+        );
+
+        // a drag indexes the rows it started with
+        if state.keys != self.keys {
+            state.keys.clone_from(&self.keys);
+            state.drag = None;
+        }
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: Length::Fill,
+            height: Length::Shrink,
+        }
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::flex::resolve(
+            layout::flex::Axis::Vertical,
+            renderer,
+            limits,
+            Length::Fill,
+            Length::Shrink,
+            padding::left(self.handle),
+            self.spacing,
+            Alignment::Start,
+            &mut self.children,
+            &mut tree.children,
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        operation.container(None, layout.bounds());
+        operation.traverse(&mut |operation| {
+            self.children
+                .iter_mut()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+                .for_each(|((child, state), layout)| {
+                    child
+                        .as_widget_mut()
+                        .operate(state, layout, renderer, operation);
+                });
+        });
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let Tree {
+            state, children, ..
+        } = tree;
+        let state = state.downcast_mut::<State>();
+
+        // rows see no pointer while one of them is in flight
+        let child_cursor = if state.drag.is_some() {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
+        for ((child, tree), layout) in self
+            .children
+            .iter_mut()
+            .zip(children.iter_mut())
+            .zip(layout.children())
+        {
+            child.as_widget_mut().update(
+                tree,
+                event,
+                layout,
+                child_cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+
+        if !shell.is_event_captured() {
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                    if state.drag.is_none() =>
+                {
+                    if let Some(position) = cursor.position()
+                        && let Some(index) = self.handle_at(layout, position)
+                    {
+                        state.drag = Some(Drag {
+                            index,
+                            origin: position,
+                            cursor: position,
+                            target: index,
+                        });
+                        shell.capture_event();
+                        shell.request_redraw();
+                    }
+                }
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    if let Some(drag) = &mut state.drag
+                        && let Some(position) = cursor.position()
+                    {
+                        let rows: Vec<Rectangle> = layout.children().map(|l| l.bounds()).collect();
+                        let dy = clamp_dy(
+                            layout.bounds(),
+                            rows[drag.index],
+                            position.y - drag.origin.y,
+                        );
+                        drag.cursor = position;
+                        drag.target = target(&rows, drag.index, dy);
+                        shell.request_redraw();
+                    }
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    if let Some(drag) = state.drag.take() {
+                        if drag.target != drag.index {
+                            shell.publish((self.on_reorder)(self.keys[drag.index], drag.target));
+                        }
+                        shell.capture_event();
+                        shell.request_redraw();
+                    }
+                }
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::Escape),
+                    ..
+                }) if state.drag.is_some() => {
+                    state.drag = None;
+                    shell.capture_event();
+                    shell.request_redraw();
+                }
+                _ => {}
+            }
+        }
+
+        // the pointer shape follows the grip without waiting for a redraw
+        // something else asked for
+        if shell.redraw_request() != window::RedrawRequest::NextFrame {
+            let interaction = self.interaction(state, layout, cursor);
+            if let Event::Window(window::Event::RedrawRequested(_)) = event {
+                state.last_interaction = interaction;
+            } else if state.last_interaction != interaction {
+                shell.request_redraw();
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<State>();
+        if let Some(interaction) = self.interaction(state, layout, cursor) {
+            return interaction;
+        }
+
+        self.children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+            .map(|((child, tree), layout)| {
+                child
+                    .as_widget()
+                    .mouse_interaction(tree, layout, cursor, viewport, renderer)
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_ref::<State>();
+        let list = layout.bounds();
+        let rows: Vec<Rectangle> = layout.children().map(|l| l.bounds()).collect();
+        let drag = state.drag.map(|d| {
+            let dy = clamp_dy(list, rows[d.index], d.cursor.y - d.origin.y);
+            (d, dy)
+        });
+        let child_cursor = if drag.is_some() {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        };
+        let hovered = drag
+            .is_none()
+            .then(|| cursor.position().and_then(|p| self.handle_at(layout, p)))
+            .flatten();
+
+        for (i, ((child, tree), child_layout)) in self
+            .children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+            .enumerate()
+        {
+            if drag.is_some_and(|(d, _)| d.index == i) {
+                continue;
+            }
+            let offset = drag.map_or(0.0, |(d, _)| {
+                shift(i, d.index, d.target, rows[d.index].height + self.spacing)
+            });
+            let status = if hovered == Some(i) {
+                Status::Hovered
+            } else {
+                Status::Idle
+            };
+            let paint = |renderer: &mut Renderer| {
+                child.as_widget().draw(
+                    tree,
+                    renderer,
+                    theme,
+                    style,
+                    child_layout,
+                    child_cursor,
+                    viewport,
+                );
+                self.draw_handle(renderer, theme, list.x, rows[i], status);
+            };
+            if offset != 0.0 {
+                renderer.with_translation(Vector::new(0.0, offset), paint);
+            } else {
+                paint(renderer);
+            }
+        }
+
+        // the carried row last, above the rest, where the pointer took it
+        if let Some((d, dy)) = drag
+            && let Some(((child, tree), child_layout)) = self
+                .children
+                .iter()
+                .zip(&tree.children)
+                .zip(layout.children())
+                .nth(d.index)
+        {
+            let bounds = rows[d.index];
+            renderer.with_layer(*viewport, |renderer| {
+                renderer.with_translation(Vector::new(0.0, dy), |renderer| {
+                    let lifted = theme::sortable::style(theme, Status::Dragging);
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds,
+                            border: border::rounded(5),
+                            shadow: lifted.shadow,
+                            ..renderer::Quad::default()
+                        },
+                        theme.bg,
+                    );
+                    child.as_widget().draw(
+                        tree,
+                        renderer,
+                        theme,
+                        style,
+                        child_layout,
+                        mouse::Cursor::Unavailable,
+                        viewport,
+                    );
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds,
+                            border: lifted.border,
+                            ..renderer::Quad::default()
+                        },
+                        Color::TRANSPARENT,
+                    );
+                    self.draw_handle(renderer, theme, list.x, bounds, Status::Dragging);
+                });
+            });
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        overlay::from_children(
+            &mut self.children,
+            tree,
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<Sortable<'a, Message>> for Element<'a, Message> {
+    fn from(sortable: Sortable<'a, Message>) -> Self {
+        Element::new(sortable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(heights: &[f32]) -> Vec<Rectangle> {
+        let mut y = 0.0;
+        heights
+            .iter()
+            .map(|&h| {
+                let r = Rectangle::new(Point::new(0.0, y), Size::new(100.0, h));
+                y += h + 3.0;
+                r
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_target_is_the_index_the_row_lands_on() {
+        let rows = rows(&[40.0, 40.0, 40.0]);
+        // rows at 0, 43 and 86; middles at 20, 63 and 106
+        assert_eq!(target(&rows, 0, 0.0), 0);
+        assert_eq!(
+            target(&rows, 0, 30.0),
+            0,
+            "short of the second row's middle"
+        );
+        assert_eq!(target(&rows, 0, 45.0), 1, "past it");
+        assert_eq!(target(&rows, 0, 90.0), 2, "past the third's");
+        assert_eq!(target(&rows, 2, -45.0), 1, "and the same upwards");
+        assert_eq!(target(&rows, 2, -95.0), 0);
+        assert_eq!(target(&rows, 1, 5.0), 1, "a nudge changes nothing");
+    }
+
+    #[test]
+    fn rows_between_the_slot_and_the_target_step_aside() {
+        // row 0 heads for index 2: rows 1 and 2 move up, row 3 stays
+        assert_eq!(shift(1, 0, 2, 43.0), -43.0);
+        assert_eq!(shift(2, 0, 2, 43.0), -43.0);
+        assert_eq!(shift(3, 0, 2, 43.0), 0.0);
+        // row 3 heads for index 1: rows 1 and 2 move down, row 0 stays
+        assert_eq!(shift(0, 3, 1, 43.0), 0.0);
+        assert_eq!(shift(1, 3, 1, 43.0), 43.0);
+        assert_eq!(shift(2, 3, 1, 43.0), 43.0);
+    }
+
+    #[test]
+    fn the_carried_row_stays_inside_the_list() {
+        let list = Rectangle::new(Point::ORIGIN, Size::new(100.0, 200.0));
+        let row = Rectangle::new(Point::new(0.0, 50.0), Size::new(100.0, 40.0));
+        assert_eq!(clamp_dy(list, row, -80.0), -50.0);
+        assert_eq!(clamp_dy(list, row, 500.0), 110.0);
+        assert_eq!(clamp_dy(list, row, 12.0), 12.0);
+    }
+}
