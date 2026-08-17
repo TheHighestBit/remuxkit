@@ -1,5 +1,7 @@
+use std::time::Duration;
+
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Center, Color, Fill};
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
@@ -141,23 +143,55 @@ fn heading<'a>(s: String) -> text::Text<'a, Theme> {
 fn header<'a>(file: &'a FileEntry, info: &'a MediaInfo) -> Element<'a, Message> {
     let title = heading(info.container.title.clone().unwrap_or_else(|| file.name()));
 
-    let chips = row(summary_chips(info).into_iter().map(|(label, color)| {
-        container(mono(label))
-            .padding([3, 8])
-            .style(theme::container::chip(color))
-            .into()
-    }))
-    .spacing(5)
-    .wrap();
+    let chips = row(summary_chips(info).into_iter().map(|c| chip(c, [3, 8])))
+        .spacing(5)
+        .wrap();
 
     column![title, chips].spacing(9).into()
 }
 
 type Pick = fn(&Theme) -> Color;
 
+/// A fact in a class colour. `tip` carries the hover tooltip
+struct Chip {
+    label: String,
+    color: Pick,
+    tip: Option<String>,
+}
+
+impl Chip {
+    fn new(label: impl Into<String>, color: Pick) -> Chip {
+        Chip {
+            label: label.into(),
+            color,
+            tip: None,
+        }
+    }
+
+    fn tip(mut self, tip: Option<String>) -> Chip {
+        self.tip = tip;
+        self
+    }
+}
+
+fn chip<'a>(chip: Chip, padding: [u16; 2]) -> Element<'a, Message> {
+    let body = container(mono(chip.label))
+        .padding(padding)
+        .style(theme::container::chip(chip.color));
+    match chip.tip {
+        Some(tip) => tooltip(body, mono(tip), tooltip::Position::Bottom)
+            .gap(4)
+            .padding(8)
+            .delay(Duration::from_millis(200))
+            .style(theme::container::tooltip)
+            .into(),
+        None => body.into(),
+    }
+}
+
 /// `4K HEVC 10-bit` · `DV P8.1` · `Atmos 7.1` · `3:08:36 · 31.9 GiB` · `1 warning`
-fn summary_chips(info: &MediaInfo) -> Vec<(String, Pick)> {
-    let mut chips: Vec<(String, Pick)> = Vec::new();
+fn summary_chips(info: &MediaInfo) -> Vec<Chip> {
+    let mut chips = Vec::new();
 
     let mut warnings = 0;
     if let Some(v) = info.tracks.iter().find_map(|t| match t {
@@ -169,7 +203,7 @@ fn summary_chips(info: &MediaInfo) -> Vec<(String, Pick)> {
             label.push_str(&format!(" {d}-bit"));
         }
 
-        chips.push((label, |t| t.video));
+        chips.push(Chip::new(label, |t| t.video));
         chips.extend(hdr_chip(v));
         warnings = v.mismatches().len();
     }
@@ -195,7 +229,7 @@ fn summary_chips(info: &MediaInfo) -> Vec<(String, Pick)> {
             None => format.to_owned(),
         };
 
-        chips.push((label, |t| t.audio));
+        chips.push(Chip::new(label, |t| t.audio).tip(spatial_tip(a)));
     }
 
     let c = &info.container;
@@ -209,13 +243,13 @@ fn summary_chips(info: &MediaInfo) -> Vec<(String, Pick)> {
     .collect();
 
     if !facts.is_empty() {
-        chips.push((facts.join(" · "), |t| t.neutral));
+        chips.push(Chip::new(facts.join(" · "), |t| t.neutral));
     }
 
     match warnings {
         0 => {}
-        1 => chips.push(("1 warning".to_owned(), |t| t.warning)),
-        n => chips.push((format!("{n} warnings"), |t| t.warning)),
+        1 => chips.push(Chip::new("1 warning", |t| t.warning)),
+        n => chips.push(Chip::new(format!("{n} warnings"), |t| t.warning)),
     }
 
     chips
@@ -230,11 +264,11 @@ fn resolution_class(v: &VideoTrack) -> String {
     }
 }
 
-fn hdr_chip(v: &VideoTrack) -> Option<(String, Pick)> {
-    match v.hdr {
-        HdrFormat::Sdr => None,
-        HdrFormat::Hdr10 => Some(("HDR10".to_owned(), |t| t.video)),
-        HdrFormat::Hdr10Plus => Some(("HDR10+".to_owned(), |t| t.video)),
+fn hdr_chip(v: &VideoTrack) -> Option<Chip> {
+    let chip = match v.hdr {
+        HdrFormat::Sdr => return None,
+        HdrFormat::Hdr10 => Chip::new("HDR10", |t| t.video),
+        HdrFormat::Hdr10Plus => Chip::new("HDR10+", |t| t.video),
         HdrFormat::DolbyVision(p) => {
             let label = match p {
                 DvProfile::P5 => "DV P5".to_owned(),
@@ -242,8 +276,86 @@ fn hdr_chip(v: &VideoTrack) -> Option<(String, Pick)> {
                 DvProfile::P8 { compat_id } => format!("DV P8.{compat_id}"),
                 DvProfile::Other(p) => format!("DV P{p}"),
             };
-            Some((label, |t| t.dolby_vision))
+            Chip::new(label, |t| t.dolby_vision)
         }
+    };
+    Some(chip.tip(hdr_tip(v)))
+}
+
+/// In-depth HDR information
+fn hdr_tip(v: &VideoTrack) -> Option<String> {
+    let mut lines = Vec::new();
+
+    if let Some(d) = &v.dovi {
+        let profile = match d.compat_id {
+            0 => d.profile.to_string(),
+            c => format!("{}.{c}", d.profile),
+        };
+        let layers: Vec<&str> = [
+            (d.bl_present, "BL"),
+            (d.el_present, "EL"),
+            (d.rpu_present, "RPU"),
+        ]
+        .into_iter()
+        .filter(|(present, _)| *present)
+        .map(|(_, layer)| layer)
+        .collect();
+
+        lines.push(format!(
+            "Dolby Vision {profile} · level {} · {}",
+            d.level,
+            layers.join(" + ")
+        ));
+    }
+
+    if let Some(h) = v.hdr10 {
+        let mut facts = Vec::new();
+        facts.extend(h.max_cll.map(|n| format!("MaxCLL {n}")));
+        facts.extend(h.max_fall.map(|n| format!("MaxFALL {n}")));
+        if let Some(max) = h.max_luminance {
+            facts.push(match h.min_luminance {
+                Some(min) => format!("mastered {}–{} nits", nits(min), nits(max)),
+                None => format!("mastered {} nits", nits(max)),
+            });
+        }
+
+        if !facts.is_empty() {
+            lines.push(facts.join(" · "));
+        }
+    }
+
+    let c = &v.color;
+    let color: Vec<String> = [
+        ("primaries", &c.primaries),
+        ("transfer", &c.transfer),
+        ("matrix", &c.matrix),
+    ]
+    .into_iter()
+    .filter_map(|(label, value)| value.as_ref().map(|v| format!("{label} {v}")))
+    .collect();
+
+    if !color.is_empty() {
+        lines.push(color.join(" · "));
+    }
+
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Mastering display luminance
+fn nits(n: f64) -> String {
+    if n >= 1.0 {
+        format!("{n:.0}")
+    } else {
+        let s = format!("{n:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// Behind the Atmos chip
+fn spatial_tip(a: &AudioTrack) -> Option<String> {
+    match a.spatial {
+        SpatialAudio::Atmos { objects: Some(n) } => Some(format!("{n} audio objects")),
+        _ => None,
     }
 }
 
@@ -379,8 +491,8 @@ struct TrackRow<'a> {
     out: Option<usize>,
     /// The track's title, or a stand-in built from its format
     name: String,
-    /// Capability chips like "HDR10", "Atmos", "Dolby Vision P8.1"
-    chips: Vec<(String, Pick)>,
+    /// Capability chips like "HDR10", "Atmos", "DV P8.1"
+    chips: Vec<Chip>,
     /// `None` for tracks that have no language at all (attachments)
     language: Option<&'a str>,
     /// The togglable flags and their effective state
@@ -409,11 +521,6 @@ fn video_row<'a>(v: &'a VideoTrack, selection: Option<&'a TrackSelection>) -> Tr
 
     let mut tail = Vec::new();
     tail.extend(v.frame_rate.map(|r| format!("{} fps", format_fps(r))));
-    if let Some(h) = v.hdr10 {
-        tail.extend(h.max_cll.map(|n| format!("MaxCLL {n}")));
-        tail.extend(h.max_fall.map(|n| format!("MaxFALL {n}")));
-        tail.extend(h.max_luminance.map(|n| format!("{n:.0}-nit master")));
-    }
     tail.extend(v.common.bit_rate.map(format_bitrate));
 
     let mut row = common_row(&v.common, selection, head, tail);
@@ -437,30 +544,32 @@ fn audio_row<'a>(a: &'a AudioTrack, selection: Option<&'a TrackSelection>) -> Tr
     head.extend(layout.as_deref().map(short_layout));
     let mut tail = Vec::new();
     tail.extend(a.sample_rate.map(format_khz));
-
-    if let SpatialAudio::Atmos { objects: Some(n) } = a.spatial {
-        tail.push(format!("{n} objects"));
-    }
     tail.extend(a.common.bit_rate.map(format_bitrate));
 
     let mut row = common_row(&a.common, selection, head, tail);
     match a.spatial {
         SpatialAudio::None => {}
-        SpatialAudio::Atmos { .. } => row.chips.push(("Atmos".to_owned(), |t| t.audio)),
-        SpatialAudio::DtsX => row.chips.push(("DTS:X".to_owned(), |t| t.audio)),
+        SpatialAudio::Atmos { .. } => row
+            .chips
+            .push(Chip::new("Atmos", |t| t.audio).tip(spatial_tip(a))),
+        SpatialAudio::DtsX => row.chips.push(Chip::new("DTS:X", |t| t.audio)),
     }
 
     row
 }
 
 fn subtitle_row<'a>(s: &'a SubtitleTrack, selection: Option<&'a TrackSelection>) -> TrackRow<'a> {
-    let head = vec![codec_label(&s.common.codec).to_owned()];
+    let codec = codec_label(&s.common.codec);
+    let head = vec![codec.to_owned()];
     let mut tail = Vec::new();
-    tail.extend(match s.kind {
-        SubtitleKind::Text => Some("text".to_owned()),
-        SubtitleKind::Bitmap => Some("bitmap".to_owned()),
-        SubtitleKind::Unknown => None,
-    });
+
+    if codec == s.common.codec {
+        tail.extend(match s.kind {
+            SubtitleKind::Text => Some("text".to_owned()),
+            SubtitleKind::Bitmap => Some("bitmap".to_owned()),
+            SubtitleKind::Unknown => None,
+        });
+    }
     tail.extend(s.common.bit_rate.map(format_bitrate));
 
     let mut row = common_row(&s.common, selection, head, tail);
@@ -473,7 +582,7 @@ fn subtitle_row<'a>(s: &'a SubtitleTrack, selection: Option<&'a TrackSelection>)
 
 /// The parts every track kind shares, as the spec's edits leave them.
 /// `head` is what a title would replace ("TrueHD 7.1"); it moves to the
-/// metadata line, as the raw codec name, when the track shows a title
+/// metadata line when the track shows a title
 fn common_row<'a>(
     c: &'a TrackCommon,
     selection: Option<&'a TrackSelection>,
@@ -489,8 +598,7 @@ fn common_row<'a>(
     let mut meta = vec![format!("#{}", c.index)];
     let name = match title {
         Some(title) => {
-            meta.push(c.codec.clone());
-            meta.extend(head.into_iter().skip(1));
+            meta.extend(head);
             title.to_owned()
         }
         None => head.join(" · "),
@@ -540,12 +648,7 @@ fn track_row(r: TrackRow<'_>) -> Element<'_, Message> {
         text(r.name).font(theme::font::UI_MEDIUM)
     }
     .wrapping(Wrapping::WordOrGlyph);
-    let chips = r.chips.into_iter().map(|(label, color)| {
-        container(mono(label))
-            .padding([2, 8])
-            .style(theme::container::chip(color))
-            .into()
-    });
+    let chips = r.chips.into_iter().map(|c| chip(c, [2, 8]));
     let title_line = row([name.into()].into_iter().chain(chips))
         .spacing(6)
         .align_y(Center);
@@ -688,7 +791,7 @@ fn codec_label(codec: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::probe::{AudioTrack, ContainerInfo};
+    use remuxkit_core::probe::{AudioTrack, ColorInfo, ContainerInfo, DoviInfo, Hdr10Info};
 
     use super::*;
 
@@ -727,6 +830,58 @@ mod tests {
 
     fn ids(spec: &RemuxSpec) -> Vec<u64> {
         spec.tracks.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn hdr_tip_says_what_the_row_no_longer_does() {
+        let Track::Audio(a) = audio(0, true) else {
+            unreachable!()
+        };
+        let mut v = VideoTrack {
+            common: a.common,
+            width: 3840,
+            height: 2160,
+            pix_fmt: None,
+            bit_depth: Some(10),
+            frame_rate: None,
+            color: ColorInfo {
+                primaries: Some("bt2020".to_owned()),
+                transfer: Some("smpte2084".to_owned()),
+                matrix: None,
+                range: Some("tv".to_owned()),
+            },
+            hdr: HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }),
+            hdr10: Some(Hdr10Info {
+                max_cll: Some(1114),
+                max_fall: Some(109),
+                min_luminance: Some(0.004_999_999_888),
+                max_luminance: Some(4000.0),
+            }),
+            dovi: Some(DoviInfo {
+                profile: 8,
+                level: 6,
+                rpu_present: true,
+                el_present: false,
+                bl_present: true,
+                compat_id: 1,
+            }),
+            bitstream: None,
+            attached_pic: false,
+        };
+        assert_eq!(
+            hdr_tip(&v).as_deref(),
+            Some(
+                "Dolby Vision 8.1 · level 6 · BL + RPU\n\
+                 MaxCLL 1114 · MaxFALL 109 · mastered 0.005–4000 nits\n\
+                 primaries bt2020 · transfer smpte2084"
+            )
+        );
+
+        v.hdr = HdrFormat::Sdr;
+        v.hdr10 = None;
+        v.dovi = None;
+        v.color = ColorInfo::default();
+        assert_eq!(hdr_tip(&v), None, "nothing to say, no tooltip");
     }
 
     #[test]

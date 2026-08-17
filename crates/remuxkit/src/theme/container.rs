@@ -1,5 +1,5 @@
 use iced::widget::container::{Catalog, Style, StyleFn, transparent};
-use iced::{Color, border};
+use iced::{Color, Shadow, Vector, border};
 
 use super::Theme;
 
@@ -45,6 +45,19 @@ pub fn chip(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
             .background(color.scale_alpha(0.12))
             .border(border::rounded(3))
     }
+}
+
+/// The box a chip floats on hover
+pub fn tooltip(theme: &Theme) -> Style {
+    Style::default()
+        .color(theme.text)
+        .background(theme.surface_raised)
+        .border(border::rounded(4).width(1).color(theme.border))
+        .shadow(Shadow {
+            color: Color::BLACK.scale_alpha(0.45),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 10.0,
+        })
 }
 
 pub fn tag(theme: &Theme) -> Style {
