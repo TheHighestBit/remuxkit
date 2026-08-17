@@ -66,13 +66,6 @@ pub fn tag(theme: &Theme) -> Style {
         .border(border::rounded(3).width(1).color(theme.border))
 }
 
-/// An outlined box hinting at an editable value: language, title
-pub fn outline(theme: &Theme) -> Style {
-    Style::default()
-        .color(theme.text_dim)
-        .border(border::rounded(4).width(1).color(theme.border))
-}
-
 /// A strip under a track for a probe warning
 pub fn warning(theme: &Theme) -> Style {
     Style::default()

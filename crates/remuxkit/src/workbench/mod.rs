@@ -1,8 +1,10 @@
 use std::time::Duration;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input, tooltip};
-use iced::{Center, Color, Fill, padding};
+use iced::widget::{
+    button, column, combo_box, container, row, scrollable, space, text, text_input, tooltip,
+};
+use iced::{Center, Color, Fill, Font, padding};
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
@@ -12,8 +14,63 @@ use remuxkit_core::probe::{
 };
 use remuxkit_core::remux::{Edit, RemuxSpec, TrackKind, TrackSelection};
 
-use crate::files::{self, FileEntry, Probe};
+use crate::files::{self, Edits, FileEntry, Probe};
 use crate::theme::{self, Element, Theme};
+use crate::workbench::languages::Entry;
+
+mod languages;
+
+/// Widget state kept between views
+#[derive(Debug)]
+pub struct State {
+    /// The tags the open file uses; the picker offers them beside the list
+    file_tags: Vec<String>,
+    /// One search state serves every row's language picker: only one can be
+    /// open at a time, and it is rebuilt fresh whenever one closes
+    language_picker: combo_box::State<Entry>,
+}
+
+impl Default for State {
+    fn default() -> State {
+        State {
+            file_tags: Vec::new(),
+            language_picker: combo_box::State::new(languages::entries(&[])),
+        }
+    }
+}
+
+impl State {
+    /// Follows the active file, so its tags join the picker's list
+    pub fn set_file(&mut self, tags: Vec<String>) {
+        if tags != self.file_tags {
+            self.file_tags = tags;
+            self.reset_picker();
+        }
+    }
+
+    fn reset_picker(&mut self) {
+        self.language_picker = combo_box::State::new(languages::entries(&self.file_tags));
+    }
+}
+
+/// The language tags a file's selectable tracks carry, for [`State::set_file`]
+pub fn file_tags(info: &MediaInfo) -> Vec<String> {
+    let mut tags: Vec<String> = info
+        .tracks
+        .iter()
+        .filter(|t| TrackSelection::keeping(t).is_some())
+        .filter_map(Track::common)
+        .filter_map(|c| {
+            c.language_ietf
+                .as_deref()
+                .or(c.language.as_deref().map(languages::tag_for))
+        })
+        .map(str::to_owned)
+        .collect();
+    tags.sort();
+    tags.dedup();
+    tags
+}
 
 /// Edits to the active file's spec; tracks are addressed by mkvmerge id
 #[derive(Debug, Clone)]
@@ -29,32 +86,43 @@ pub enum Message {
     Title(String),
     /// A track's name as typed; empty clears it
     Name(u64, String),
+    Language(u64, Entry),
+    /// A language picker lost focus without a pick
+    LanguagePickerClosed,
 }
+
+/// The picker's list is exactly as wide as its box, so the box is as wide
+/// as the longest entry (`es-419 · Spanish (LatAm)`) plus the chevron
+const LANGUAGE_WIDTH: f32 = 180.0;
 
 const TEXT_INSET: f32 = 6.0;
 
-pub fn update(spec: &mut RemuxSpec, info: &MediaInfo, message: Message) {
+pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: Message) {
+    let Edits { spec, parked } = edits;
     match message {
         Message::Toggle(id) => {
-            if spec.tracks.iter().any(|t| t.id == id) {
-                spec.tracks.retain(|t| t.id != id);
-            } else if let Some(selection) = info
-                .tracks
-                .iter()
-                .filter_map(TrackSelection::keeping)
-                .find(|s| s.id == id)
-            {
-                include(spec, selection);
+            if let Some(at) = spec.tracks.iter().position(|t| t.id == id) {
+                parked.push(spec.tracks.remove(at));
+            } else if let Some(at) = parked.iter().position(|t| t.id == id) {
+                include(spec, parked.remove(at), info);
             }
         }
         Message::KeepAll(kind) => {
-            for selection in info.tracks.iter().filter_map(TrackSelection::keeping) {
-                if selection.kind == kind && !spec.tracks.iter().any(|t| t.id == selection.id) {
-                    include(spec, selection);
-                }
+            let (back, stay) = std::mem::take(parked)
+                .into_iter()
+                .partition(|t| t.kind == kind);
+            *parked = stay;
+            for selection in back {
+                include(spec, selection, info);
             }
         }
-        Message::ExcludeAll(kind) => spec.tracks.retain(|t| t.kind != kind),
+        Message::ExcludeAll(kind) => {
+            let (out, keep) = std::mem::take(&mut spec.tracks)
+                .into_iter()
+                .partition(|t| t.kind == kind);
+            spec.tracks = keep;
+            parked.extend(out);
+        }
         Message::Default(id) => {
             let Some(source) = source_track(info, id) else {
                 return;
@@ -88,6 +156,21 @@ pub fn update(spec: &mut RemuxSpec, info: &MediaInfo, message: Message) {
                 t.name = edit(name, source.title.as_deref());
             }
         }
+        Message::Language(id, language) => {
+            let Some(source) = source_track(info, id) else {
+                return;
+            };
+
+            if let Some(t) = spec.track_mut(id) {
+                let current = source
+                    .language_ietf
+                    .as_deref()
+                    .or(source.language.as_deref().map(languages::tag_for));
+                t.language = (current != Some(language.tag.as_str())).then_some(language.tag);
+            }
+        }
+        // drop whatever was typed so the next picker opens clean
+        Message::LanguagePickerClosed => state.reset_picker(),
     }
 }
 
@@ -102,8 +185,23 @@ fn edit(new: String, source: Option<&str>) -> Edit<String> {
     }
 }
 
-/// Put an excluded track back among the kept ones, in source order
-fn include(spec: &mut RemuxSpec, selection: TrackSelection) {
+/// Put a parked track back among the kept ones, in source order. If a new
+/// track was made default in the mean time, keep that
+fn include(spec: &mut RemuxSpec, mut selection: TrackSelection, info: &MediaInfo) {
+    let is_default = |t: &TrackSelection| {
+        t.default
+            .unwrap_or_else(|| source_track(info, t.id).is_some_and(|c| c.default))
+    };
+
+    if is_default(&selection)
+        && spec
+            .tracks
+            .iter()
+            .any(|t| t.kind == selection.kind && is_default(t))
+    {
+        selection.default = Some(false);
+    }
+
     let at = spec
         .tracks
         .iter()
@@ -122,7 +220,7 @@ fn source_track(info: &MediaInfo, id: u64) -> Option<&TrackCommon> {
 }
 
 /// The centre pane: the active file's container and tracks
-pub fn view(file: Option<&FileEntry>) -> Element<'_, Message> {
+pub fn view<'a>(file: Option<&'a FileEntry>, state: &'a State) -> Element<'a, Message> {
     let Some(file) = file else {
         return container(
             column![
@@ -153,9 +251,10 @@ pub fn view(file: Option<&FileEntry>) -> Element<'_, Message> {
         ]
         .spacing(6)
         .into(),
-        Probe::Ready { info, spec } => column![
-            header(file, info, spec),
-            container(tracks(info, spec)).padding(padding::left(TEXT_INSET))
+        Probe::Ready { info, edits } => column![
+            header(file, info, &edits.spec),
+            container(tracks(info, edits, &state.language_picker))
+                .padding(padding::left(TEXT_INSET))
         ]
         .spacing(16)
         .into(),
@@ -404,7 +503,11 @@ fn spatial_tip(a: &AudioTrack) -> Option<String> {
 }
 
 /// Collects all tracks into a scrollable list of rows
-fn tracks<'a>(info: &'a MediaInfo, spec: &'a RemuxSpec) -> Element<'a, Message> {
+fn tracks<'a>(
+    info: &'a MediaInfo,
+    edits: &'a Edits,
+    picker: &'a combo_box::State<Entry>,
+) -> Element<'a, Message> {
     if info.tracks.is_empty() {
         return text("no streams found").style(theme::text::faint).into();
     }
@@ -416,8 +519,11 @@ fn tracks<'a>(info: &'a MediaInfo, spec: &'a RemuxSpec) -> Element<'a, Message> 
     for track in &info.tracks {
         // where the track sits in the output, if it is kept
         let id = TrackSelection::keeping(track).map(|s| s.id);
-        let kept = id.and_then(|id| spec.tracks.iter().position(|t| t.id == id));
-        let selection = kept.map(|i| &spec.tracks[i]);
+        let kept = id.and_then(|id| edits.spec.tracks.iter().position(|t| t.id == id));
+        let selection = match kept {
+            Some(i) => Some(&edits.spec.tracks[i]),
+            None => id.and_then(|id| edits.parked.iter().find(|t| t.id == id)),
+        };
 
         let mut row = match track {
             Track::Video(v) => video_row(v, selection),
@@ -466,7 +572,7 @@ fn tracks<'a>(info: &'a MediaInfo, spec: &'a RemuxSpec) -> Element<'a, Message> 
     let sections = sections
         .into_iter()
         .filter(|(_, rows, _, _)| !rows.is_empty())
-        .map(|(name, rows, color, kind)| section(name, rows, color, kind));
+        .map(|(name, rows, color, kind)| section(name, rows, color, kind, picker));
 
     scrollable(column(sections).spacing(14).width(Fill))
         .direction(scrollable::Direction::Vertical(
@@ -483,6 +589,7 @@ fn section<'a>(
     rows: Vec<TrackRow<'a>>,
     color: Pick,
     kind: Option<TrackKind>,
+    picker: &'a combo_box::State<Entry>,
 ) -> Element<'a, Message> {
     let selectable = rows.iter().filter(|r| r.id.is_some()).count();
     let kept = rows.iter().filter(|r| r.out.is_some()).count();
@@ -521,9 +628,8 @@ fn section<'a>(
         );
     }
 
-    column![header, column(rows.into_iter().map(track_row)).spacing(3)]
-        .spacing(6)
-        .into()
+    let rows = column(rows.into_iter().map(|r| track_row(r, picker))).spacing(3);
+    column![header, rows].spacing(6).into()
 }
 
 /// What a row shows, gathered per track kind and laid out by [`track_row`]
@@ -650,7 +756,7 @@ fn common_row<'a>(
     let language = selection
         .and_then(|s| s.language.as_deref())
         .or(c.language_ietf.as_deref())
-        .or(c.language.as_deref())
+        .or(c.language.as_deref().map(languages::tag_for))
         .unwrap_or("und");
 
     let default = selection.and_then(|s| s.default).unwrap_or(c.default);
@@ -667,7 +773,7 @@ fn common_row<'a>(
 }
 
 /// One track. Pressing the row flips keep/exclude
-fn track_row(r: TrackRow<'_>) -> Element<'_, Message> {
+fn track_row<'a>(r: TrackRow<'a>, picker: &'a combo_box::State<Entry>) -> Element<'a, Message> {
     let kept = r.out.is_some();
     let excluded = r.id.is_some() && !kept;
 
@@ -712,18 +818,6 @@ fn track_row(r: TrackRow<'_>) -> Element<'_, Message> {
     if !r.chips.is_empty() {
         line = line.push(row(r.chips.into_iter().map(|c| chip(c, [2, 8]))).spacing(5));
     }
-    match r.language {
-        Some(language) if kept => {
-            line = line.push(
-                container(mono(language.to_owned()))
-                    .padding([3, 8])
-                    .style(theme::container::outline),
-            );
-        }
-        Some(language) => line = line.push(mono(language.to_owned()).style(theme::text::faint)),
-        None => {}
-    }
-
     if let Some(id) = r.id.filter(|_| kept) {
         let toggles = r.flags.into_iter().map(|(flag, set)| {
             let (label, message) = match flag {
@@ -745,6 +839,33 @@ fn track_row(r: TrackRow<'_>) -> Element<'_, Message> {
                 .into()
         });
         line = line.push(row(toggles.chain(tags)).spacing(4));
+    }
+
+    match (r.id, r.language) {
+        // the box shows the current tag as its placeholder; typing filters
+        // the list, so no selection is ever displayed
+        (Some(id), Some(language)) if kept => {
+            line = line.push(
+                combo_box(picker, language, None, move |l| Message::Language(id, l))
+                    .on_close(Message::LanguagePickerClosed)
+                    .width(LANGUAGE_WIDTH)
+                    .size(theme::text::SMALL)
+                    .padding([3, 8])
+                    .icon(text_input::Icon {
+                        font: Font::with_name("Iced-Icons"),
+                        code_point: '\u{e800}',
+                        size: Some(9.into()),
+                        spacing: 6.0,
+                        side: text_input::Side::Right,
+                    })
+                    .input_style(theme::text_input::language)
+                    .menu_style(theme::menu::default),
+            );
+        }
+        (_, Some(language)) => {
+            line = line.push(mono(language.to_owned()).style(theme::text::faint));
+        }
+        (_, None) => {}
     }
 
     let card: Element<'_, Message> = match r.id {
@@ -803,7 +924,11 @@ fn layout(a: &AudioTrack) -> Option<String> {
 
 /// "5.1(side)" → "5.1"
 fn short_layout(layout: &str) -> String {
-    layout.split('(').next().unwrap_or(layout).to_owned()
+    match layout.split('(').next().unwrap_or(layout) {
+        "stereo" => "2.0".to_owned(),
+        "mono" => "1.0".to_owned(),
+        short => short.to_owned(),
+    }
 }
 
 /// ffprobe codec names as people write them; unknown ones pass through
@@ -854,7 +979,7 @@ mod tests {
                 codec: "ac3".to_owned(),
                 codec_id: None,
                 language: Some("eng".to_owned()),
-                language_ietf: None,
+                language_ietf: Some("en".to_owned()),
                 title: None,
                 default,
                 forced: false,
@@ -871,13 +996,17 @@ mod tests {
         })
     }
 
-    fn file() -> (MediaInfo, RemuxSpec) {
+    fn file() -> (MediaInfo, Edits) {
         let info = MediaInfo {
             container: ContainerInfo::default(),
             tracks: vec![audio(1, true), audio(2, false), audio(3, false)],
         };
         let spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
-        (info, spec)
+        let edits = Edits {
+            spec,
+            parked: Vec::new(),
+        };
+        (info, edits)
     }
 
     fn ids(spec: &RemuxSpec) -> Vec<u64> {
@@ -885,19 +1014,85 @@ mod tests {
     }
 
     #[test]
+    fn picking_a_language_collapses_to_keep_when_unchanged() {
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        let pick = |tag: &str| {
+            languages::entries(&[])
+                .into_iter()
+                .find(|e| e.tag == tag)
+                .unwrap()
+        };
+
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Language(2, pick("et")),
+        );
+        assert_eq!(edits.spec.tracks[1].language.as_deref(), Some("et"));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Language(2, pick("en")),
+        );
+        assert_eq!(
+            edits.spec.tracks[1].language, None,
+            "the file already says en"
+        );
+
+        update(&mut state, &mut edits, &info, Message::Toggle(3));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Language(3, pick("et")),
+        );
+        assert_eq!(
+            ids(&edits.spec),
+            [1, 2],
+            "an excluded track takes no language"
+        );
+    }
+
+    #[test]
     fn typed_text_becomes_the_smallest_edit() {
-        let (info, mut spec) = file();
+        let (info, mut edits) = file();
+        let mut state = State::default();
         assert_eq!(info.container.title, None);
 
-        update(&mut spec, &info, Message::Title("Mile".to_owned()));
-        assert_eq!(spec.title, Edit::Set("Mile".to_owned()));
-        update(&mut spec, &info, Message::Title(String::new()));
-        assert_eq!(spec.title, Edit::Keep, "nothing over nothing is no edit");
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Title("Mile".to_owned()),
+        );
+        assert_eq!(edits.spec.title, Edit::Set("Mile".to_owned()));
+        update(&mut state, &mut edits, &info, Message::Title(String::new()));
+        assert_eq!(
+            edits.spec.title,
+            Edit::Keep,
+            "nothing over nothing is no edit"
+        );
 
-        update(&mut spec, &info, Message::Name(2, "Commentary".to_owned()));
-        assert_eq!(spec.tracks[1].name, Edit::Set("Commentary".to_owned()));
-        update(&mut spec, &info, Message::Name(2, String::new()));
-        assert_eq!(spec.tracks[1].name, Edit::Keep);
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Name(2, "Commentary".to_owned()),
+        );
+        assert_eq!(
+            edits.spec.tracks[1].name,
+            Edit::Set("Commentary".to_owned())
+        );
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Name(2, String::new()),
+        );
+        assert_eq!(edits.spec.tracks[1].name, Edit::Keep);
 
         // against a source title, the same text is Keep and nothing is Clear
         assert_eq!(edit("Stereo".to_owned(), Some("Stereo")), Edit::Keep);
@@ -907,9 +1102,14 @@ mod tests {
             Edit::Set("Mono".to_owned())
         );
 
-        update(&mut spec, &info, Message::Toggle(3));
-        update(&mut spec, &info, Message::Name(3, "gone".to_owned()));
-        assert_eq!(ids(&spec), [1, 2], "an excluded track takes no name");
+        update(&mut state, &mut edits, &info, Message::Toggle(3));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Name(3, "gone".to_owned()),
+        );
+        assert_eq!(ids(&edits.spec), [1, 2], "an excluded track takes no name");
     }
 
     #[test]
@@ -965,56 +1165,116 @@ mod tests {
     }
 
     #[test]
+    fn excluded_tracks_keep_their_edits_and_do_not_double_a_default() {
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        let named = Edit::Set("Commentary".to_owned());
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Name(2, "Commentary".to_owned()),
+        );
+        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        assert_eq!(ids(&edits.spec), [1, 3]);
+        assert_eq!(edits.parked[0].name, named, "parked with its edits");
+        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        assert_eq!(ids(&edits.spec), [1, 2, 3]);
+        assert_eq!(edits.spec.tracks[1].name, named, "and back with them");
+        assert!(edits.parked.is_empty());
+
+        // 1 is the file's default: exclude it, promote 2, bring 1 back
+        update(&mut state, &mut edits, &info, Message::Toggle(1));
+        update(&mut state, &mut edits, &info, Message::Default(2));
+        update(&mut state, &mut edits, &info, Message::Toggle(1));
+        assert_eq!(
+            edits.spec.tracks[0].default,
+            Some(false),
+            "the promotion stands"
+        );
+        assert_eq!(edits.spec.tracks[1].default, Some(true));
+    }
+
+    #[test]
     fn toggle_excludes_and_restores_in_source_order() {
-        let (info, mut spec) = file();
-        update(&mut spec, &info, Message::Toggle(2));
-        assert_eq!(ids(&spec), [1, 3]);
-        update(&mut spec, &info, Message::Toggle(2));
-        assert_eq!(ids(&spec), [1, 2, 3], "comes back between its neighbours");
-        update(&mut spec, &info, Message::Toggle(9));
-        assert_eq!(ids(&spec), [1, 2, 3], "unknown ids are ignored");
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        assert_eq!(ids(&edits.spec), [1, 3]);
+        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        assert_eq!(
+            ids(&edits.spec),
+            [1, 2, 3],
+            "comes back between its neighbours"
+        );
+        update(&mut state, &mut edits, &info, Message::Toggle(9));
+        assert_eq!(ids(&edits.spec), [1, 2, 3], "unknown ids are ignored");
     }
 
     #[test]
     fn keep_all_and_exclude_all_work_per_class() {
-        let (info, mut spec) = file();
-        update(&mut spec, &info, Message::ExcludeAll(TrackKind::Audio));
-        assert!(spec.tracks.is_empty());
-        update(&mut spec, &info, Message::ExcludeAll(TrackKind::Video));
-        update(&mut spec, &info, Message::KeepAll(TrackKind::Video));
-        assert!(spec.tracks.is_empty(), "other classes are untouched");
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::ExcludeAll(TrackKind::Audio),
+        );
+        assert!(edits.spec.tracks.is_empty());
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::ExcludeAll(TrackKind::Video),
+        );
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::KeepAll(TrackKind::Video),
+        );
+        assert!(edits.spec.tracks.is_empty(), "other classes are untouched");
 
-        update(&mut spec, &info, Message::Toggle(3));
-        update(&mut spec, &info, Message::KeepAll(TrackKind::Audio));
-        assert_eq!(ids(&spec), [1, 2, 3], "restored in source order");
+        update(&mut state, &mut edits, &info, Message::Toggle(3));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::KeepAll(TrackKind::Audio),
+        );
+        assert_eq!(ids(&edits.spec), [1, 2, 3], "restored in source order");
     }
 
     #[test]
     fn default_is_exclusive_and_can_be_cleared() {
-        let (info, mut spec) = file();
-        update(&mut spec, &info, Message::Default(2));
-        let flags: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        update(&mut state, &mut edits, &info, Message::Default(2));
+        let flags: Vec<Option<bool>> = edits.spec.tracks.iter().map(|t| t.default).collect();
         assert_eq!(flags, [Some(false), Some(true), Some(false)], "#1 demoted");
 
-        update(&mut spec, &info, Message::Default(2));
+        update(&mut state, &mut edits, &info, Message::Default(2));
         assert_eq!(
-            spec.tracks[1].default,
+            edits.spec.tracks[1].default,
             Some(false),
             "second press clears it"
         );
 
         // the source's default counts as set: pressing it clears, not sets
-        let (info, mut spec) = file();
-        update(&mut spec, &info, Message::Default(1));
-        assert_eq!(spec.tracks[0].default, Some(false));
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        update(&mut state, &mut edits, &info, Message::Default(1));
+        assert_eq!(edits.spec.tracks[0].default, Some(false));
     }
 
     #[test]
     fn forced_flips_against_the_source() {
-        let (info, mut spec) = file();
-        update(&mut spec, &info, Message::Forced(3));
-        assert_eq!(spec.tracks[2].forced, Some(true));
-        update(&mut spec, &info, Message::Forced(3));
-        assert_eq!(spec.tracks[2].forced, Some(false));
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        update(&mut state, &mut edits, &info, Message::Forced(3));
+        assert_eq!(edits.spec.tracks[2].forced, Some(true));
+        update(&mut state, &mut edits, &info, Message::Forced(3));
+        assert_eq!(edits.spec.tracks[2].forced, Some(false));
     }
 }

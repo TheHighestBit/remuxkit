@@ -34,3 +34,19 @@ pub fn inline(theme: &Theme, status: Status) -> Style {
         selection: theme.accent.scale_alpha(0.3),
     }
 }
+
+/// The language picker: outlined like a dropdown at all times, since it
+/// opens a list rather than taking free text. Its placeholder is the tag
+/// the track has now, so it reads as the value
+pub fn language(theme: &Theme, status: Status) -> Style {
+    let border_color = match status {
+        Status::Active | Status::Disabled => theme.border,
+        Status::Hovered => theme.text_dim,
+        Status::Focused { .. } => theme.accent,
+    };
+
+    Style {
+        border: border::rounded(4).width(1).color(border_color),
+        ..inline(theme, status)
+    }
+}

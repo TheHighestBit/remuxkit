@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::MediaInfo;
-use remuxkit_core::remux::RemuxSpec;
+use remuxkit_core::remux::{RemuxSpec, TrackSelection};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
@@ -75,21 +75,32 @@ pub struct FileEntry {
 #[derive(Debug)]
 pub enum Probe {
     Pending,
-    Ready {
-        info: Box<MediaInfo>,
-        spec: RemuxSpec,
-    },
+    Ready { info: Box<MediaInfo>, edits: Edits },
     Failed(Arc<Error>),
 }
 
 impl Probe {
+    /// Starts as the identity remux: everything kept, nothing changed
     pub fn ready(info: MediaInfo, input: &Path) -> Probe {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
         Probe::Ready {
             info: Box::new(info),
-            spec,
+            edits: Edits {
+                spec,
+                parked: Vec::new(),
+            },
         }
     }
+}
+
+/// What the user has done to a file
+#[derive(Debug)]
+pub struct Edits {
+    /// The remux mkvmerge will run: kept tracks in output order, with their edits
+    pub spec: RemuxSpec,
+    /// Excluded tracks, parked with their edits so that including one again
+    /// brings its name, language and flags back
+    pub parked: Vec<TrackSelection>,
 }
 
 /// `<stem>.remux.mkv` beside the input, until the user chooses otherwise

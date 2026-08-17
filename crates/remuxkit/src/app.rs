@@ -53,6 +53,7 @@ pub struct App {
     drag_over: bool,
     /// The add-files dialog is showing
     dialog_open: bool,
+    workbench: workbench::State,
 }
 
 #[derive(Debug, Clone)]
@@ -82,14 +83,14 @@ impl App {
             })
         };
 
-        // files | workbench | jobs, at 25 / 50 / 25 until dragged
+        // files | workbench | jobs, at 20 / 60 / 20 until dragged
         let panes = pane_grid::State::with_configuration(pane_grid::Configuration::Split {
             axis: pane_grid::Axis::Vertical,
-            ratio: 0.25,
+            ratio: 0.2,
             a: Box::new(pane_grid::Configuration::Pane(Pane::Files)),
             b: Box::new(pane_grid::Configuration::Split {
                 axis: pane_grid::Axis::Vertical,
-                ratio: 2.0 / 3.0,
+                ratio: 0.75,
                 a: Box::new(pane_grid::Configuration::Pane(Pane::Workbench)),
                 b: Box::new(pane_grid::Configuration::Pane(Pane::Jobs)),
             }),
@@ -106,6 +107,7 @@ impl App {
             active: None,
             drag_over: false,
             dialog_open: false,
+            workbench: workbench::State::default(),
         };
 
         // files given on the command line ("Open with…")
@@ -114,6 +116,17 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        // the language picker offers the active file's own tags
+        let tags = match self.active_file().map(|f| &f.probe) {
+            Some(Probe::Ready { info, .. }) => workbench::file_tags(info),
+            _ => Vec::new(),
+        };
+        self.workbench.set_file(tags);
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ToolsChecked(result) => {
                 self.tools_check = Some(result);
@@ -170,9 +183,9 @@ impl App {
             }
             Message::Workbench(message) => {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && let Probe::Ready { info, spec } = &mut file.probe
+                    && let Probe::Ready { info, edits } = &mut file.probe
                 {
-                    workbench::update(spec, info, message);
+                    workbench::update(&mut self.workbench, edits, info, message);
                 }
                 Task::none()
             }
@@ -348,7 +361,7 @@ impl App {
     }
 
     fn workbench(&self) -> Element<'_, Message> {
-        container(workbench::view(self.active_file()).map(Message::Workbench))
+        container(workbench::view(self.active_file(), &self.workbench).map(Message::Workbench))
             .width(Fill)
             .height(Fill)
             .padding([16, 18])
@@ -457,7 +470,7 @@ mod tests {
 
     #[test]
     fn default_split_is_left_alone() {
-        assert_eq!(clamp_ratios(1440.0, 0.25, 2.0 / 3.0), (0.25, 2.0 / 3.0));
+        assert_eq!(clamp_ratios(1440.0, 0.2, 0.75), (0.2, 0.75));
     }
 
     #[test]
