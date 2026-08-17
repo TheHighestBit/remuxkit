@@ -122,7 +122,7 @@ impl App {
             Some(Probe::Ready { info, .. }) => workbench::file_tags(info),
             _ => Vec::new(),
         };
-        self.workbench.set_file(tags);
+        self.workbench.set_file(self.active, tags);
         task
     }
 

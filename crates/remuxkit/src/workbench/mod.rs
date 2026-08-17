@@ -2,9 +2,10 @@ use std::time::Duration;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, combo_box, container, row, scrollable, space, text, text_input, tooltip,
+    button, column, combo_box, container, responsive, row, scrollable, space, text, text_input,
+    tooltip,
 };
-use iced::{Center, Color, Fill, Font, padding};
+use iced::{Center, Color, Fill, Font, Right, padding};
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
@@ -12,9 +13,9 @@ use remuxkit_core::probe::{
     AudioTrack, DvProfile, HdrFormat, MediaInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track,
     TrackCommon, VideoTrack,
 };
-use remuxkit_core::remux::{Edit, RemuxSpec, TrackKind, TrackSelection};
+use remuxkit_core::remux::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection};
 
-use crate::files::{self, Edits, FileEntry, Probe};
+use crate::files::{self, Edits, FileEntry, FileId, Probe};
 use crate::theme::{self, Element, Theme};
 use crate::workbench::languages::Entry;
 
@@ -23,25 +24,34 @@ mod languages;
 /// Widget state kept between views
 #[derive(Debug)]
 pub struct State {
+    file: Option<FileId>,
     /// The tags the open file uses; the picker offers them beside the list
     file_tags: Vec<String>,
     /// One search state serves every row's language picker: only one can be
     /// open at a time, and it is rebuilt fresh whenever one closes
     language_picker: combo_box::State<Entry>,
+    /// The track whose flag strip is open, if any
+    flags_open: Option<u64>,
 }
 
 impl Default for State {
     fn default() -> State {
         State {
+            file: None,
             file_tags: Vec::new(),
             language_picker: combo_box::State::new(languages::entries(&[])),
+            flags_open: None,
         }
     }
 }
 
 impl State {
-    /// Follows the active file, so its tags join the picker's list
-    pub fn set_file(&mut self, tags: Vec<String>) {
+    pub fn set_file(&mut self, file: Option<FileId>, tags: Vec<String>) {
+        if file != self.file {
+            self.file = file;
+            self.flags_open = None;
+        }
+
         if tags != self.file_tags {
             self.file_tags = tags;
             self.reset_picker();
@@ -79,9 +89,10 @@ pub enum Message {
     Toggle(u64),
     KeepAll(TrackKind),
     ExcludeAll(TrackKind),
-    /// Flip the default flag; setting it demotes the rest of the class
-    Default(u64),
-    Forced(u64),
+    /// Flip a flag; setting default demotes the rest of the class
+    Flag(u64, TrackFlag),
+    /// Open the track's strip of rarer flags, or close it
+    Flags(u64),
     /// The container title as typed; empty clears it
     Title(String),
     /// A track's name as typed; empty clears it
@@ -94,6 +105,14 @@ pub enum Message {
 /// The picker's list is exactly as wide as its box, so the box is as wide
 /// as the longest entry (`es-419 · Spanish (LatAm)`) plus the chevron
 const LANGUAGE_WIDTH: f32 = 180.0;
+/// So we don't clobber more important information
+const LANGUAGE_WIDTH_COMPACT: f32 = 120.0;
+
+/// The inline flag pills wrap within this
+const PILLS_MAX_WIDTH: f32 = 300.0;
+
+/// Below this pane width the flag pills fold away behind the row's `…`
+const COMPACT_BELOW: f32 = 700.0;
 
 const TEXT_INSET: f32 = 6.0;
 
@@ -103,6 +122,9 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
         Message::Toggle(id) => {
             if let Some(at) = spec.tracks.iter().position(|t| t.id == id) {
                 parked.push(spec.tracks.remove(at));
+                if state.flags_open == Some(id) {
+                    state.flags_open = None;
+                }
             } else if let Some(at) = parked.iter().position(|t| t.id == id) {
                 include(spec, parked.remove(at), info);
             }
@@ -122,30 +144,32 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
                 .partition(|t| t.kind == kind);
             spec.tracks = keep;
             parked.extend(out);
+            if state
+                .flags_open
+                .is_some_and(|id| parked.iter().any(|t| t.id == id))
+            {
+                state.flags_open = None;
+            }
         }
-        Message::Default(id) => {
+        Message::Flag(id, flag) => {
             let Some(source) = source_track(info, id) else {
                 return;
             };
-            let set = spec
+            let Some(set) = spec
                 .track_mut(id)
-                .is_some_and(|t| t.default.unwrap_or(source.default));
-            if set {
-                if let Some(t) = spec.track_mut(id) {
-                    t.default = Some(false);
-                }
-            } else {
+                .map(|t| t.flag(flag).unwrap_or(flag.of(source)))
+            else {
+                return;
+            };
+            if flag == TrackFlag::Default && !set {
                 // NotSelected can't happen: excluded rows have no toggles
                 let _ = spec.make_default(id);
+            } else if let Some(t) = spec.track_mut(id) {
+                *t.flag_mut(flag) = Some(!set);
             }
         }
-        Message::Forced(id) => {
-            let Some(source) = source_track(info, id) else {
-                return;
-            };
-            if let Some(t) = spec.track_mut(id) {
-                t.forced = Some(!t.forced.unwrap_or(source.forced));
-            }
+        Message::Flags(id) => {
+            state.flags_open = (state.flags_open != Some(id)).then_some(id);
         }
         Message::Title(title) => spec.title = edit(title, info.container.title.as_deref()),
         Message::Name(id, name) => {
@@ -253,8 +277,13 @@ pub fn view<'a>(file: Option<&'a FileEntry>, state: &'a State) -> Element<'a, Me
         .into(),
         Probe::Ready { info, edits } => column![
             header(file, info, &edits.spec),
-            container(tracks(info, edits, &state.language_picker))
-                .padding(padding::left(TEXT_INSET))
+            container(responsive(move |size| tracks(
+                info,
+                edits,
+                state,
+                size.width < COMPACT_BELOW
+            )))
+            .padding(padding::left(TEXT_INSET))
         ]
         .spacing(16)
         .into(),
@@ -506,7 +535,8 @@ fn spatial_tip(a: &AudioTrack) -> Option<String> {
 fn tracks<'a>(
     info: &'a MediaInfo,
     edits: &'a Edits,
-    picker: &'a combo_box::State<Entry>,
+    state: &'a State,
+    compact: bool,
 ) -> Element<'a, Message> {
     if info.tracks.is_empty() {
         return text("no streams found").style(theme::text::faint).into();
@@ -572,7 +602,7 @@ fn tracks<'a>(
     let sections = sections
         .into_iter()
         .filter(|(_, rows, _, _)| !rows.is_empty())
-        .map(|(name, rows, color, kind)| section(name, rows, color, kind, picker));
+        .map(|(name, rows, color, kind)| section(name, rows, color, kind, state, compact));
 
     scrollable(column(sections).spacing(14).width(Fill))
         .direction(scrollable::Direction::Vertical(
@@ -589,7 +619,8 @@ fn section<'a>(
     rows: Vec<TrackRow<'a>>,
     color: Pick,
     kind: Option<TrackKind>,
-    picker: &'a combo_box::State<Entry>,
+    state: &'a State,
+    compact: bool,
 ) -> Element<'a, Message> {
     let selectable = rows.iter().filter(|r| r.id.is_some()).count();
     let kept = rows.iter().filter(|r| r.out.is_some()).count();
@@ -628,7 +659,7 @@ fn section<'a>(
         );
     }
 
-    let rows = column(rows.into_iter().map(|r| track_row(r, picker))).spacing(3);
+    let rows = column(rows.into_iter().map(|r| track_row(r, state, compact))).spacing(3);
     column![header, rows].spacing(6).into()
 }
 
@@ -647,18 +678,13 @@ struct TrackRow<'a> {
     chips: Vec<Chip>,
     /// `None` for tracks that have no language at all (attachments)
     language: Option<&'a str>,
-    /// The togglable flags and their effective state
-    flags: Vec<(Flag, bool)>,
+    /// Every flag's effective state, in [`TrackFlag::ALL`] order
+    flags: Vec<(TrackFlag, bool)>,
+    /// Facts stated as outlined tags: interlaced, cover
     tags: Vec<&'static str>,
     /// `#id` and the facts not already in the name, one mono line
     meta: Vec<String>,
     warnings: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Flag {
-    Default,
-    Forced,
 }
 
 fn video_row<'a>(v: &'a VideoTrack, selection: Option<&'a TrackSelection>) -> TrackRow<'a> {
@@ -724,12 +750,7 @@ fn subtitle_row<'a>(s: &'a SubtitleTrack, selection: Option<&'a TrackSelection>)
     }
     tail.extend(s.common.bit_rate.map(format_bitrate));
 
-    let mut row = common_row(&s.common, selection, head, tail);
-    if s.common.hearing_impaired {
-        row.tags.push("sdh");
-    }
-
-    row
+    common_row(&s.common, selection, head, tail)
 }
 
 /// The parts every track kind shares, as the spec's edits leave them.
@@ -759,21 +780,26 @@ fn common_row<'a>(
         .or(c.language.as_deref().map(languages::tag_for))
         .unwrap_or("und");
 
-    let default = selection.and_then(|s| s.default).unwrap_or(c.default);
-    let forced = selection.and_then(|s| s.forced).unwrap_or(c.forced);
+    let flags = TrackFlag::ALL
+        .into_iter()
+        .map(|flag| {
+            let set = selection.and_then(|s| s.flag(flag)).unwrap_or(flag.of(c));
+            (flag, set)
+        })
+        .collect();
 
     TrackRow {
         title: title.map(str::to_owned),
         stand_in: head.join(" · "),
         language: Some(language),
-        flags: vec![(Flag::Default, default), (Flag::Forced, forced)],
+        flags,
         meta,
         ..TrackRow::default()
     }
 }
 
 /// One track. Pressing the row flips keep/exclude
-fn track_row<'a>(r: TrackRow<'a>, picker: &'a combo_box::State<Entry>) -> Element<'a, Message> {
+fn track_row<'a>(r: TrackRow<'a>, state: &'a State, compact: bool) -> Element<'a, Message> {
     let kept = r.out.is_some();
     let excluded = r.id.is_some() && !kept;
 
@@ -818,27 +844,64 @@ fn track_row<'a>(r: TrackRow<'a>, picker: &'a combo_box::State<Entry>) -> Elemen
     if !r.chips.is_empty() {
         line = line.push(row(r.chips.into_iter().map(|c| chip(c, [2, 8]))).spacing(5));
     }
+    // the flags: default, forced and the set rarer ones show inline; `…`
+    // opens the rest on a second line of the card
+    let mut more = None;
     if let Some(id) = r.id.filter(|_| kept) {
-        let toggles = r.flags.into_iter().map(|(flag, set)| {
-            let (label, message) = match flag {
-                Flag::Default => ("default", Message::Default(id)),
-                Flag::Forced => ("forced", Message::Forced(id)),
-            };
+        let open = state.flags_open == Some(id);
+        let (inline, folded): (Vec<_>, Vec<_>) = if compact {
+            (Vec::new(), r.flags)
+        } else {
+            let (mut inline, folded): (Vec<_>, Vec<_>) = r
+                .flags
+                .into_iter()
+                .partition(|(flag, _)| matches!(flag, TrackFlag::Default | TrackFlag::Forced));
 
-            button(text(label).size(theme::text::SMALL))
-                .on_press(message)
-                .padding([2, 7])
-                .style(theme::button::pill(set))
-                .into()
-        });
+            inline.extend(folded.iter().filter(|(_, set)| *set).copied());
+            (inline, folded)
+        };
 
+        let shown = inline;
+        if open {
+            more = Some(
+                container(
+                    row(folded
+                        .into_iter()
+                        .map(|(flag, set)| flag_pill(id, flag, set)))
+                    .spacing(4)
+                    .wrap(),
+                )
+                .width(Fill)
+                .align_x(Right),
+            );
+        }
+
+        let toggles = shown
+            .into_iter()
+            .map(|(flag, set)| flag_pill(id, flag, set));
+        let ellipsis = button(text("\u{2026}").size(theme::text::SMALL))
+            .on_press(Message::Flags(id))
+            .padding([2, 7])
+            .style(theme::button::secondary)
+            .into();
         let tags = r.tags.into_iter().map(|tag| {
             container(text(tag).size(theme::text::SMALL))
                 .padding([2, 7])
                 .style(theme::container::tag)
                 .into()
         });
-        line = line.push(row(toggles.chain(tags)).spacing(4));
+
+        line = line.push(
+            container(
+                row(toggles.chain([ellipsis]).chain(tags))
+                    .spacing(4)
+                    .align_y(Center)
+                    .wrap()
+                    .vertical_spacing(4)
+                    .align_x(Right),
+            )
+            .max_width(PILLS_MAX_WIDTH),
+        );
     }
 
     match (r.id, r.language) {
@@ -846,20 +909,26 @@ fn track_row<'a>(r: TrackRow<'a>, picker: &'a combo_box::State<Entry>) -> Elemen
         // the list, so no selection is ever displayed
         (Some(id), Some(language)) if kept => {
             line = line.push(
-                combo_box(picker, language, None, move |l| Message::Language(id, l))
-                    .on_close(Message::LanguagePickerClosed)
-                    .width(LANGUAGE_WIDTH)
-                    .size(theme::text::SMALL)
-                    .padding([3, 8])
-                    .icon(text_input::Icon {
-                        font: Font::with_name("Iced-Icons"),
-                        code_point: '\u{e800}',
-                        size: Some(9.into()),
-                        spacing: 6.0,
-                        side: text_input::Side::Right,
-                    })
-                    .input_style(theme::text_input::language)
-                    .menu_style(theme::menu::default),
+                combo_box(&state.language_picker, language, None, move |l| {
+                    Message::Language(id, l)
+                })
+                .on_close(Message::LanguagePickerClosed)
+                .width(if compact {
+                    LANGUAGE_WIDTH_COMPACT
+                } else {
+                    LANGUAGE_WIDTH
+                })
+                .size(theme::text::SMALL)
+                .padding([3, 8])
+                .icon(text_input::Icon {
+                    font: Font::with_name("Iced-Icons"),
+                    code_point: '\u{e800}',
+                    size: Some(9.into()),
+                    spacing: 6.0,
+                    side: text_input::Side::Right,
+                })
+                .input_style(theme::text_input::language)
+                .menu_style(theme::menu::default),
             );
         }
         (_, Some(language)) => {
@@ -868,14 +937,15 @@ fn track_row<'a>(r: TrackRow<'a>, picker: &'a combo_box::State<Entry>) -> Elemen
         (_, None) => {}
     }
 
+    let content = column([line.into()].into_iter().chain(more.map(Into::into))).spacing(8);
     let card: Element<'_, Message> = match r.id {
-        Some(id) => button(line)
+        Some(id) => button(content)
             .on_press(Message::Toggle(id))
             .width(Fill)
             .padding(9)
             .style(theme::button::track_row(kept))
             .into(),
-        None => container(line)
+        None => container(content)
             .width(Fill)
             .padding(9)
             .style(theme::container::card)
@@ -895,6 +965,27 @@ fn track_row<'a>(r: TrackRow<'a>, picker: &'a combo_box::State<Entry>) -> Elemen
     });
 
     column([card].into_iter().chain(warnings)).spacing(3).into()
+}
+
+fn flag_pill<'a>(id: u64, flag: TrackFlag, set: bool) -> Element<'a, Message> {
+    button(text(flag_label(flag)).size(theme::text::SMALL))
+        .on_press(Message::Flag(id, flag))
+        .padding([2, 7])
+        .style(theme::button::pill(set))
+        .into()
+}
+
+/// The flags as the pills say them
+fn flag_label(flag: TrackFlag) -> &'static str {
+    match flag {
+        TrackFlag::Default => "default",
+        TrackFlag::Forced => "forced",
+        TrackFlag::HearingImpaired => "sdh",
+        TrackFlag::VisualImpaired => "visual impaired",
+        TrackFlag::Commentary => "commentary",
+        TrackFlag::Original => "original",
+        TrackFlag::TextDescriptions => "text descriptions",
+    }
 }
 
 /// Small monospace text
@@ -1190,7 +1281,12 @@ mod tests {
 
         // 1 is the file's default: exclude it, promote 2, bring 1 back
         update(&mut state, &mut edits, &info, Message::Toggle(1));
-        update(&mut state, &mut edits, &info, Message::Default(2));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(2, TrackFlag::Default),
+        );
         update(&mut state, &mut edits, &info, Message::Toggle(1));
         assert_eq!(
             edits.spec.tracks[0].default,
@@ -1198,6 +1294,38 @@ mod tests {
             "the promotion stands"
         );
         assert_eq!(edits.spec.tracks[1].default, Some(true));
+    }
+
+    #[test]
+    fn rare_flags_flip_and_the_strip_follows_the_track() {
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        update(&mut state, &mut edits, &info, Message::Flags(2));
+        assert_eq!(state.flags_open, Some(2));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(2, TrackFlag::Commentary),
+        );
+        assert_eq!(edits.spec.tracks[1].commentary, Some(true));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(2, TrackFlag::Commentary),
+        );
+        assert_eq!(
+            edits.spec.tracks[1].commentary,
+            Some(false),
+            "against the source, not Keep"
+        );
+
+        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        assert_eq!(state.flags_open, None, "an excluded track's strip closes");
+        update(&mut state, &mut edits, &info, Message::Flags(3));
+        update(&mut state, &mut edits, &info, Message::Flags(3));
+        assert_eq!(state.flags_open, None, "pressing again closes");
     }
 
     #[test]
@@ -1255,11 +1383,21 @@ mod tests {
     fn default_is_exclusive_and_can_be_cleared() {
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(&mut state, &mut edits, &info, Message::Default(2));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(2, TrackFlag::Default),
+        );
         let flags: Vec<Option<bool>> = edits.spec.tracks.iter().map(|t| t.default).collect();
         assert_eq!(flags, [Some(false), Some(true), Some(false)], "#1 demoted");
 
-        update(&mut state, &mut edits, &info, Message::Default(2));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(2, TrackFlag::Default),
+        );
         assert_eq!(
             edits.spec.tracks[1].default,
             Some(false),
@@ -1269,7 +1407,12 @@ mod tests {
         // the source's default counts as set: pressing it clears, not sets
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(&mut state, &mut edits, &info, Message::Default(1));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(1, TrackFlag::Default),
+        );
         assert_eq!(edits.spec.tracks[0].default, Some(false));
     }
 
@@ -1277,9 +1420,19 @@ mod tests {
     fn forced_flips_against_the_source() {
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(&mut state, &mut edits, &info, Message::Forced(3));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(3, TrackFlag::Forced),
+        );
         assert_eq!(edits.spec.tracks[2].forced, Some(true));
-        update(&mut state, &mut edits, &info, Message::Forced(3));
+        update(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(3, TrackFlag::Forced),
+        );
         assert_eq!(edits.spec.tracks[2].forced, Some(false));
     }
 }
