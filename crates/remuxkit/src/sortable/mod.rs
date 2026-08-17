@@ -2,6 +2,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
 use iced::keyboard::{self, key};
+use iced::time::Instant;
 use iced::{
     Alignment, Border, Color, Event, Length, Pixels, Point, Rectangle, Renderer, Shadow, Size,
     Vector, border, padding, window,
@@ -22,8 +23,14 @@ pub fn sortable<'a, Message>(
         spacing: 0.0,
         handle: 18.0,
         on_reorder: Box::new(on_reorder),
+        on_scroll: None,
     }
 }
+
+/// Within this many pixels of the visible edge a drag scrolls the list
+const EDGE: f32 = 40.0;
+/// Pixels per second right at the edge; it eases in from zero at `EDGE`
+const SCROLL_SPEED: f32 = 900.0;
 
 pub struct Sortable<'a, Message> {
     keys: Vec<u64>,
@@ -33,9 +40,11 @@ pub struct Sortable<'a, Message> {
     handle: f32,
     /// A row's key and the index it was dropped at
     on_reorder: Box<dyn Fn(u64, usize) -> Message + 'a>,
+    /// How far the enclosing scrollable should scroll to follow a drag
+    on_scroll: Option<Box<dyn Fn(f32) -> Message + 'a>>,
 }
 
-impl<Message> Sortable<'_, Message> {
+impl<'a, Message> Sortable<'a, Message> {
     pub fn spacing(mut self, spacing: impl Into<Pixels>) -> Self {
         self.spacing = spacing.into().0;
         self
@@ -43,6 +52,12 @@ impl<Message> Sortable<'_, Message> {
 
     pub fn handle(mut self, width: impl Into<Pixels>) -> Self {
         self.handle = width.into().0;
+        self
+    }
+
+    /// Lets a drag near the top or bottom of the visible area scroll the list
+    pub fn on_scroll(mut self, on_scroll: impl Fn(f32) -> Message + 'a) -> Self {
+        self.on_scroll = Some(Box::new(on_scroll));
         self
     }
 
@@ -148,6 +163,8 @@ struct Drag {
     cursor: Point,
     /// Where it lands if released now
     target: usize,
+    /// The last frame that scrolled the list, while the pointer is at an edge
+    scrolled: Option<Instant>,
 }
 
 /// The index the carried row lands on: past every other row whose middle it
@@ -165,6 +182,23 @@ fn clamp_dy(list: Rectangle, row: Rectangle, dy: f32) -> f32 {
     let min = list.y - row.y;
     let max = (list.y + list.height) - (row.y + row.height);
     dy.clamp(min.min(0.0), max.max(0.0))
+}
+
+/// How fast to scroll for a pointer at `y` while the list spans `list` and
+/// the visible part is `viewport`, in pixels per second; positive is down.
+/// Nothing when the list is already fully in view on that side
+fn scroll_speed(y: f32, list: Rectangle, viewport: Rectangle) -> f32 {
+    let top = viewport.y;
+    let bottom = viewport.y + viewport.height;
+    let ease = |depth: f32| (depth / EDGE).clamp(0.0, 1.0) * SCROLL_SPEED;
+
+    if y < top + EDGE && list.y < top {
+        -ease(top + EDGE - y)
+    } else if y > bottom - EDGE && list.y + list.height > bottom {
+        ease(y - (bottom - EDGE))
+    } else {
+        0.0
+    }
 }
 
 /// How far row `i` steps aside while row `index` heads for `target`
@@ -306,6 +340,22 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
             );
         }
 
+        // the pointer may have moved, or the list scrolled under it
+        if let Some(drag) = &mut state.drag
+            && let Some(position) = cursor.land().position()
+            && position != drag.cursor
+        {
+            let rows: Vec<Rectangle> = layout.children().map(|l| l.bounds()).collect();
+            let dy = clamp_dy(
+                layout.bounds(),
+                rows[drag.index],
+                position.y - drag.origin.y,
+            );
+            drag.cursor = position;
+            drag.target = target(&rows, drag.index, dy);
+            shell.request_redraw();
+        }
+
         if !shell.is_event_captured() {
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
@@ -319,24 +369,29 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
                             origin: position,
                             cursor: position,
                             target: index,
+                            scrolled: None,
                         });
                         shell.capture_event();
                         shell.request_redraw();
                     }
                 }
-                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                Event::Window(window::Event::RedrawRequested(now)) => {
                     if let Some(drag) = &mut state.drag
-                        && let Some(position) = cursor.position()
+                        && let Some(on_scroll) = &self.on_scroll
                     {
-                        let rows: Vec<Rectangle> = layout.children().map(|l| l.bounds()).collect();
-                        let dy = clamp_dy(
-                            layout.bounds(),
-                            rows[drag.index],
-                            position.y - drag.origin.y,
-                        );
-                        drag.cursor = position;
-                        drag.target = target(&rows, drag.index, dy);
-                        shell.request_redraw();
+                        let speed = scroll_speed(drag.cursor.y, layout.bounds(), *viewport);
+                        if speed == 0.0 {
+                            drag.scrolled = None;
+                        } else {
+                            // the first frame at the edge only starts the clock
+                            if let Some(last) = drag.scrolled {
+                                let dt = (*now - last).as_secs_f32().min(0.05);
+                                shell.publish(on_scroll(speed * dt));
+                            }
+
+                            drag.scrolled = Some(*now);
+                            shell.request_redraw();
+                        }
                     }
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
@@ -443,6 +498,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
             } else {
                 Status::Idle
             };
+            // a translated child must see the viewport in its own frame, or
+            // it culls itself as off-screen
+            let seen = Rectangle {
+                y: viewport.y - offset,
+                ..*viewport
+            };
             let paint = |renderer: &mut Renderer| {
                 child.as_widget().draw(
                     tree,
@@ -451,7 +512,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
                     style,
                     child_layout,
                     child_cursor,
-                    viewport,
+                    &seen,
                 );
                 self.draw_handle(renderer, theme, list.x, rows[i], status);
             };
@@ -491,7 +552,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
                         style,
                         child_layout,
                         mouse::Cursor::Unavailable,
-                        viewport,
+                        &Rectangle {
+                            y: viewport.y - dy,
+                            ..*viewport
+                        },
                     );
                     renderer.fill_quad(
                         renderer::Quad {
@@ -575,6 +639,35 @@ mod tests {
         assert_eq!(shift(0, 3, 1, 43.0), 0.0);
         assert_eq!(shift(1, 3, 1, 43.0), 43.0);
         assert_eq!(shift(2, 3, 1, 43.0), 43.0);
+    }
+
+    #[test]
+    fn a_drag_at_the_edge_scrolls_towards_the_hidden_rows() {
+        let list = Rectangle::new(Point::new(0.0, 100.0), Size::new(100.0, 1000.0));
+        let viewport = Rectangle::new(Point::new(0.0, 300.0), Size::new(100.0, 400.0));
+        assert_eq!(scroll_speed(500.0, list, viewport), 0.0, "mid-view");
+        assert!(
+            scroll_speed(310.0, list, viewport) < 0.0,
+            "near the top: up"
+        );
+        assert!(
+            scroll_speed(690.0, list, viewport) > 0.0,
+            "near the bottom: down"
+        );
+        assert_eq!(
+            scroll_speed(300.0, list, viewport),
+            -SCROLL_SPEED,
+            "flat out at the edge"
+        );
+        assert!(
+            scroll_speed(320.0, list, viewport) > scroll_speed(305.0, list, viewport),
+            "eases in"
+        );
+
+        // the list is fully visible on that side: nothing to reveal
+        let short = Rectangle::new(Point::new(0.0, 350.0), Size::new(100.0, 200.0));
+        assert_eq!(scroll_speed(305.0, short, viewport), 0.0);
+        assert_eq!(scroll_speed(695.0, short, viewport), 0.0);
     }
 
     #[test]

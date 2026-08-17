@@ -1,11 +1,12 @@
 use std::time::Duration;
 
+use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, combo_box, container, responsive, row, scrollable, space, text, text_input,
-    tooltip,
+    button, column, combo_box, container, operation, responsive, row, scrollable, space, text,
+    text_input, tooltip,
 };
-use iced::{Center, Color, Fill, Font, Right, padding};
+use iced::{Center, Color, Fill, Font, Right, Task, padding};
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
@@ -92,6 +93,8 @@ pub enum Message {
     ExcludeAll(TrackKind),
     /// A row dragged to a new position among the rows of its class
     Move(u64, usize),
+    /// A drag near the edge of the track list wants it scrolled by this much
+    Scroll(f32),
     /// Flip a flag; setting default demotes the rest of the class
     Flag(u64, TrackFlag),
     /// Open the track's strip of rarer flags, or close it
@@ -122,7 +125,15 @@ const TEXT_INSET: f32 = 6.0;
 /// The gutter the drag grips sit in
 const HANDLE: f32 = 18.0;
 
-pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: Message) {
+/// The track list's scrollable, so a drag can scroll it
+const TRACKS: &str = "workbench.tracks";
+
+pub fn update(
+    state: &mut State,
+    edits: &mut Edits,
+    info: &MediaInfo,
+    message: Message,
+) -> Task<Message> {
     let Edits {
         spec,
         parked,
@@ -157,7 +168,7 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
                     .map(|t| t.kind)
             };
             let Some(kind) = kind_of(id) else {
-                return;
+                return Task::none();
             };
 
             let mut ids: Vec<u64> = order
@@ -166,7 +177,7 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
                 .filter(|id| kind_of(*id) == Some(kind))
                 .collect();
             let Some(from) = ids.iter().position(|i| *i == id) else {
-                return;
+                return Task::none();
             };
 
             let moved = ids.remove(from);
@@ -179,6 +190,9 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
             }
 
             follow(spec, order);
+        }
+        Message::Scroll(dy) => {
+            return operation::scroll_by(TRACKS, AbsoluteOffset { x: 0.0, y: dy });
         }
         Message::ExcludeAll(kind) => {
             let (out, keep) = std::mem::take(&mut spec.tracks)
@@ -195,13 +209,13 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
         }
         Message::Flag(id, flag) => {
             let Some(source) = source_track(info, id) else {
-                return;
+                return Task::none();
             };
             let Some(set) = spec
                 .track_mut(id)
                 .map(|t| t.flag(flag).unwrap_or(flag.of(source)))
             else {
-                return;
+                return Task::none();
             };
             if flag == TrackFlag::Default && !set {
                 // NotSelected can't happen: excluded rows have no toggles
@@ -216,7 +230,7 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
         Message::Title(title) => spec.title = edit(title, info.container.title.as_deref()),
         Message::Name(id, name) => {
             let Some(source) = source_track(info, id) else {
-                return;
+                return Task::none();
             };
             if let Some(t) = spec.track_mut(id) {
                 t.name = edit(name, source.title.as_deref());
@@ -224,7 +238,7 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
         }
         Message::Language(id, language) => {
             let Some(source) = source_track(info, id) else {
-                return;
+                return Task::none();
             };
 
             if let Some(t) = spec.track_mut(id) {
@@ -238,6 +252,7 @@ pub fn update(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: M
         // drop whatever was typed so the next picker opens clean
         Message::LanguagePickerClosed => state.reset_picker(),
     }
+    Task::none()
 }
 
 /// Same text is no edit, nothing is a clear, anything else is set
@@ -667,6 +682,7 @@ fn tracks<'a>(
         .map(|(name, rows, color, kind)| section(name, rows, color, kind, state, compact));
 
     scrollable(column(sections).spacing(14).width(Fill))
+        .id(TRACKS)
         .direction(scrollable::Direction::Vertical(
             theme::scrollable::thin_scrollbar(),
         ))
@@ -747,6 +763,7 @@ fn section<'a>(
                     .map(|(id, r)| (id, track_row(r, state, compact))),
                 Message::Move,
             )
+            .on_scroll(Message::Scroll)
             .spacing(3)
             .handle(HANDLE),
         );
@@ -1205,6 +1222,11 @@ mod tests {
         (info, edits)
     }
 
+    /// `update`, dropping the task as to not trigger `must_use` lints
+    fn send(state: &mut State, edits: &mut Edits, info: &MediaInfo, message: Message) {
+        let _ = update(state, edits, info, message);
+    }
+
     fn ids(spec: &RemuxSpec) -> Vec<u64> {
         spec.tracks.iter().map(|t| t.id).collect()
     }
@@ -1220,14 +1242,14 @@ mod tests {
                 .unwrap()
         };
 
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
             Message::Language(2, pick("et")),
         );
         assert_eq!(edits.spec.tracks[1].language.as_deref(), Some("et"));
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1238,8 +1260,8 @@ mod tests {
             "the file already says en"
         );
 
-        update(&mut state, &mut edits, &info, Message::Toggle(3));
-        update(
+        send(&mut state, &mut edits, &info, Message::Toggle(3));
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1258,21 +1280,21 @@ mod tests {
         let mut state = State::default();
         assert_eq!(info.container.title, None);
 
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
             Message::Title("Mile".to_owned()),
         );
         assert_eq!(edits.spec.title, Edit::Set("Mile".to_owned()));
-        update(&mut state, &mut edits, &info, Message::Title(String::new()));
+        send(&mut state, &mut edits, &info, Message::Title(String::new()));
         assert_eq!(
             edits.spec.title,
             Edit::Keep,
             "nothing over nothing is no edit"
         );
 
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1282,7 +1304,7 @@ mod tests {
             edits.spec.tracks[1].name,
             Edit::Set("Commentary".to_owned())
         );
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1298,8 +1320,8 @@ mod tests {
             Edit::Set("Mono".to_owned())
         );
 
-        update(&mut state, &mut edits, &info, Message::Toggle(3));
-        update(
+        send(&mut state, &mut edits, &info, Message::Toggle(3));
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1365,29 +1387,29 @@ mod tests {
         let (info, mut edits) = file();
         let mut state = State::default();
         let named = Edit::Set("Commentary".to_owned());
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
             Message::Name(2, "Commentary".to_owned()),
         );
-        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
         assert_eq!(ids(&edits.spec), [1, 3]);
         assert_eq!(edits.parked[0].name, named, "parked with its edits");
-        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
         assert_eq!(ids(&edits.spec), [1, 2, 3]);
         assert_eq!(edits.spec.tracks[1].name, named, "and back with them");
         assert!(edits.parked.is_empty());
 
         // 1 is the file's default: exclude it, promote 2, bring 1 back
-        update(&mut state, &mut edits, &info, Message::Toggle(1));
-        update(
+        send(&mut state, &mut edits, &info, Message::Toggle(1));
+        send(
             &mut state,
             &mut edits,
             &info,
             Message::Flag(2, TrackFlag::Default),
         );
-        update(&mut state, &mut edits, &info, Message::Toggle(1));
+        send(&mut state, &mut edits, &info, Message::Toggle(1));
         assert_eq!(
             edits.spec.tracks[0].default,
             Some(false),
@@ -1400,16 +1422,16 @@ mod tests {
     fn rare_flags_flip_and_the_strip_follows_the_track() {
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(&mut state, &mut edits, &info, Message::Flags(2));
+        send(&mut state, &mut edits, &info, Message::Flags(2));
         assert_eq!(state.flags_open, Some(2));
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
             Message::Flag(2, TrackFlag::Commentary),
         );
         assert_eq!(edits.spec.tracks[1].commentary, Some(true));
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1421,10 +1443,10 @@ mod tests {
             "against the source, not Keep"
         );
 
-        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
         assert_eq!(state.flags_open, None, "an excluded track's strip closes");
-        update(&mut state, &mut edits, &info, Message::Flags(3));
-        update(&mut state, &mut edits, &info, Message::Flags(3));
+        send(&mut state, &mut edits, &info, Message::Flags(3));
+        send(&mut state, &mut edits, &info, Message::Flags(3));
         assert_eq!(state.flags_open, None, "pressing again closes");
     }
 
@@ -1432,15 +1454,15 @@ mod tests {
     fn toggle_excludes_and_restores_in_source_order() {
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
         assert_eq!(ids(&edits.spec), [1, 3]);
-        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
         assert_eq!(
             ids(&edits.spec),
             [1, 2, 3],
             "comes back between its neighbours"
         );
-        update(&mut state, &mut edits, &info, Message::Toggle(9));
+        send(&mut state, &mut edits, &info, Message::Toggle(9));
         assert_eq!(ids(&edits.spec), [1, 2, 3], "unknown ids are ignored");
     }
 
@@ -1448,26 +1470,26 @@ mod tests {
     fn a_moved_row_reorders_the_output_and_stays_put_across_toggles() {
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(&mut state, &mut edits, &info, Message::Move(3, 0));
+        send(&mut state, &mut edits, &info, Message::Move(3, 0));
         assert_eq!(edits.order, [3, 1, 2]);
         assert_eq!(ids(&edits.spec), [3, 1, 2], "the spec follows the rows");
 
-        update(&mut state, &mut edits, &info, Message::Toggle(1));
+        send(&mut state, &mut edits, &info, Message::Toggle(1));
         assert_eq!(ids(&edits.spec), [3, 2]);
-        update(&mut state, &mut edits, &info, Message::Toggle(1));
+        send(&mut state, &mut edits, &info, Message::Toggle(1));
         assert_eq!(ids(&edits.spec), [3, 1, 2], "back where the row is");
 
         // an excluded row moves too, and comes back where it was put
-        update(&mut state, &mut edits, &info, Message::Toggle(2));
-        update(&mut state, &mut edits, &info, Message::Move(2, 0));
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
+        send(&mut state, &mut edits, &info, Message::Move(2, 0));
         assert_eq!(edits.order, [2, 3, 1]);
         assert_eq!(ids(&edits.spec), [3, 1]);
-        update(&mut state, &mut edits, &info, Message::Toggle(2));
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
         assert_eq!(ids(&edits.spec), [2, 3, 1]);
 
-        update(&mut state, &mut edits, &info, Message::Move(1, 9));
+        send(&mut state, &mut edits, &info, Message::Move(1, 9));
         assert_eq!(edits.order, [2, 3, 1], "past the end is the end");
-        update(&mut state, &mut edits, &info, Message::Move(9, 0));
+        send(&mut state, &mut edits, &info, Message::Move(9, 0));
         assert_eq!(edits.order, [2, 3, 1], "unknown ids are ignored");
     }
 
@@ -1490,10 +1512,10 @@ mod tests {
         let mut state = State::default();
 
         // the audio rows swap; the subtitle rows keep their slots
-        update(&mut state, &mut edits, &info, Message::Move(3, 0));
+        send(&mut state, &mut edits, &info, Message::Move(3, 0));
         assert_eq!(edits.order, [3, 2, 1, 4]);
         assert_eq!(ids(&edits.spec), [3, 2, 1, 4]);
-        update(&mut state, &mut edits, &info, Message::Move(2, 1));
+        send(&mut state, &mut edits, &info, Message::Move(2, 1));
         assert_eq!(edits.order, [3, 4, 1, 2], "swapped within their slots");
     }
 
@@ -1501,20 +1523,20 @@ mod tests {
     fn keep_all_and_exclude_all_work_per_class() {
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
             Message::ExcludeAll(TrackKind::Audio),
         );
         assert!(edits.spec.tracks.is_empty());
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
             Message::ExcludeAll(TrackKind::Video),
         );
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1522,8 +1544,8 @@ mod tests {
         );
         assert!(edits.spec.tracks.is_empty(), "other classes are untouched");
 
-        update(&mut state, &mut edits, &info, Message::Toggle(3));
-        update(
+        send(&mut state, &mut edits, &info, Message::Toggle(3));
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1536,7 +1558,7 @@ mod tests {
     fn default_is_exclusive_and_can_be_cleared() {
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1545,7 +1567,7 @@ mod tests {
         let flags: Vec<Option<bool>> = edits.spec.tracks.iter().map(|t| t.default).collect();
         assert_eq!(flags, [Some(false), Some(true), Some(false)], "#1 demoted");
 
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1560,7 +1582,7 @@ mod tests {
         // the source's default counts as set: pressing it clears, not sets
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
@@ -1573,14 +1595,14 @@ mod tests {
     fn forced_flips_against_the_source() {
         let (info, mut edits) = file();
         let mut state = State::default();
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,
             Message::Flag(3, TrackFlag::Forced),
         );
         assert_eq!(edits.spec.tracks[2].forced, Some(true));
-        update(
+        send(
             &mut state,
             &mut edits,
             &info,

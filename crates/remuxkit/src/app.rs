@@ -185,9 +185,11 @@ impl App {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
                     && let Probe::Ready { info, edits } = &mut file.probe
                 {
-                    workbench::update(&mut self.workbench, edits, info, message);
+                    workbench::update(&mut self.workbench, edits, info, message)
+                        .map(Message::Workbench)
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
         }
     }
