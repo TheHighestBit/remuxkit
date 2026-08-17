@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
-use iced::{Center, Color, Fill};
+use iced::widget::{button, column, container, row, scrollable, space, text, text_input, tooltip};
+use iced::{Center, Color, Fill, padding};
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
@@ -25,7 +25,13 @@ pub enum Message {
     /// Flip the default flag; setting it demotes the rest of the class
     Default(u64),
     Forced(u64),
+    /// The container title as typed; empty clears it
+    Title(String),
+    /// A track's name as typed; empty clears it
+    Name(u64, String),
 }
+
+const TEXT_INSET: f32 = 6.0;
 
 pub fn update(spec: &mut RemuxSpec, info: &MediaInfo, message: Message) {
     match message {
@@ -73,6 +79,26 @@ pub fn update(spec: &mut RemuxSpec, info: &MediaInfo, message: Message) {
                 t.forced = Some(!t.forced.unwrap_or(source.forced));
             }
         }
+        Message::Title(title) => spec.title = edit(title, info.container.title.as_deref()),
+        Message::Name(id, name) => {
+            let Some(source) = source_track(info, id) else {
+                return;
+            };
+            if let Some(t) = spec.track_mut(id) {
+                t.name = edit(name, source.title.as_deref());
+            }
+        }
+    }
+}
+
+/// Same text is no edit, nothing is a clear, anything else is set
+fn edit(new: String, source: Option<&str>) -> Edit<String> {
+    if new == source.unwrap_or("") {
+        Edit::Keep
+    } else if new.is_empty() {
+        Edit::Clear
+    } else {
+        Edit::Set(new)
     }
 }
 
@@ -127,9 +153,12 @@ pub fn view(file: Option<&FileEntry>) -> Element<'_, Message> {
         ]
         .spacing(6)
         .into(),
-        Probe::Ready { info, spec } => column![header(file, info), tracks(info, spec)]
-            .spacing(16)
-            .into(),
+        Probe::Ready { info, spec } => column![
+            header(file, info, spec),
+            container(tracks(info, spec)).padding(padding::left(TEXT_INSET))
+        ]
+        .spacing(16)
+        .into(),
     }
 }
 
@@ -140,14 +169,29 @@ fn heading<'a>(s: String) -> text::Text<'a, Theme> {
         .wrapping(Wrapping::WordOrGlyph)
 }
 
-fn header<'a>(file: &'a FileEntry, info: &'a MediaInfo) -> Element<'a, Message> {
-    let title = heading(info.container.title.clone().unwrap_or_else(|| file.name()));
+fn header<'a>(
+    file: &'a FileEntry,
+    info: &'a MediaInfo,
+    spec: &'a RemuxSpec,
+) -> Element<'a, Message> {
+    let title = match &spec.title {
+        Edit::Set(title) => title.as_str(),
+        Edit::Clear => "",
+        Edit::Keep => info.container.title.as_deref().unwrap_or(""),
+    };
+    let title = text_input(&file.name(), title)
+        .on_input(Message::Title)
+        .size(theme::text::TITLE)
+        .font(theme::font::UI_SEMIBOLD)
+        .padding([3.0, TEXT_INSET]);
 
     let chips = row(summary_chips(info).into_iter().map(|c| chip(c, [3, 8])))
         .spacing(5)
         .wrap();
 
-    column![title, chips].spacing(9).into()
+    column![title, container(chips).padding(padding::left(TEXT_INSET))]
+        .spacing(9)
+        .into()
 }
 
 type Pick = fn(&Theme) -> Color;
@@ -380,7 +424,7 @@ fn tracks<'a>(info: &'a MediaInfo, spec: &'a RemuxSpec) -> Element<'a, Message> 
             Track::Audio(a) => audio_row(a, selection),
             Track::Subtitle(s) => subtitle_row(s, selection),
             Track::Attachment(a) => TrackRow {
-                name: a
+                stand_in: a
                     .filename
                     .clone()
                     .unwrap_or_else(|| "attachment".to_owned()),
@@ -391,7 +435,7 @@ fn tracks<'a>(info: &'a MediaInfo, spec: &'a RemuxSpec) -> Element<'a, Message> 
                 ..TrackRow::default()
             },
             Track::Other { index, codec_type } => TrackRow {
-                name: codec_type.clone(),
+                stand_in: codec_type.clone(),
                 meta: vec![format!("#{index}"), "unsupported".to_owned()],
                 ..TrackRow::default()
             },
@@ -489,8 +533,10 @@ struct TrackRow<'a> {
     id: Option<u64>,
     /// 1-based position in the output while kept
     out: Option<usize>,
-    /// The track's title, or a stand-in built from its format
-    name: String,
+    /// The track's title as the spec leaves it
+    title: Option<String>,
+    /// What the row says instead while there is no title
+    stand_in: String,
     /// Capability chips like "HDR10", "Atmos", "DV P8.1"
     chips: Vec<Chip>,
     /// `None` for tracks that have no language at all (attachments)
@@ -596,13 +642,9 @@ fn common_row<'a>(
     };
 
     let mut meta = vec![format!("#{}", c.index)];
-    let name = match title {
-        Some(title) => {
-            meta.extend(head);
-            title.to_owned()
-        }
-        None => head.join(" · "),
-    };
+    if title.is_some() {
+        meta.extend(head.iter().cloned());
+    }
     meta.extend(tail);
 
     let language = selection
@@ -615,7 +657,8 @@ fn common_row<'a>(
     let forced = selection.and_then(|s| s.forced).unwrap_or(c.forced);
 
     TrackRow {
-        name,
+        title: title.map(str::to_owned),
+        stand_in: head.join(" · "),
         language: Some(language),
         flags: vec![(Flag::Default, default), (Flag::Forced, forced)],
         meta,
@@ -642,24 +685,33 @@ fn track_row(r: TrackRow<'_>) -> Element<'_, Message> {
     .width(30)
     .center();
 
-    let name = if excluded {
-        text(r.name).style(theme::text::dim)
-    } else {
-        text(r.name).font(theme::font::UI_MEDIUM)
-    }
-    .wrapping(Wrapping::WordOrGlyph);
-    let chips = r.chips.into_iter().map(|c| chip(c, [2, 8]));
-    let title_line = row([name.into()].into_iter().chain(chips))
-        .spacing(6)
-        .align_y(Center);
-    let meta = mono(r.meta.join(" · ")).style(if excluded {
+    // kept tracks are named in place; the rest just state theirs
+    let name: Element<'_, Message> = match r.id.filter(|_| kept) {
+        Some(id) => text_input(&r.stand_in, r.title.as_deref().unwrap_or(""))
+            .on_input(move |name| Message::Name(id, name))
+            .font(theme::font::UI_MEDIUM)
+            .padding([3.0, TEXT_INSET])
+            .into(),
+        None => container(if excluded {
+            text(r.title.unwrap_or(r.stand_in)).style(theme::text::dim)
+        } else {
+            text(r.title.unwrap_or(r.stand_in)).font(theme::font::UI_MEDIUM)
+        })
+        .padding([3.0, TEXT_INSET])
+        .into(),
+    };
+    let meta = container(mono(r.meta.join(" · ")).style(if excluded {
         theme::text::faint
     } else {
         theme::text::dim
-    });
-    let details = column![title_line, meta].spacing(2).width(Fill);
+    }))
+    .padding(padding::left(TEXT_INSET));
+    let details = column![name, meta].spacing(2).width(Fill);
 
     let mut line = row![out, details].spacing(10).align_y(Center);
+    if !r.chips.is_empty() {
+        line = line.push(row(r.chips.into_iter().map(|c| chip(c, [2, 8]))).spacing(5));
+    }
     match r.language {
         Some(language) if kept => {
             line = line.push(
@@ -830,6 +882,34 @@ mod tests {
 
     fn ids(spec: &RemuxSpec) -> Vec<u64> {
         spec.tracks.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn typed_text_becomes_the_smallest_edit() {
+        let (info, mut spec) = file();
+        assert_eq!(info.container.title, None);
+
+        update(&mut spec, &info, Message::Title("Mile".to_owned()));
+        assert_eq!(spec.title, Edit::Set("Mile".to_owned()));
+        update(&mut spec, &info, Message::Title(String::new()));
+        assert_eq!(spec.title, Edit::Keep, "nothing over nothing is no edit");
+
+        update(&mut spec, &info, Message::Name(2, "Commentary".to_owned()));
+        assert_eq!(spec.tracks[1].name, Edit::Set("Commentary".to_owned()));
+        update(&mut spec, &info, Message::Name(2, String::new()));
+        assert_eq!(spec.tracks[1].name, Edit::Keep);
+
+        // against a source title, the same text is Keep and nothing is Clear
+        assert_eq!(edit("Stereo".to_owned(), Some("Stereo")), Edit::Keep);
+        assert_eq!(edit(String::new(), Some("Stereo")), Edit::Clear);
+        assert_eq!(
+            edit("Mono".to_owned(), Some("Stereo")),
+            Edit::Set("Mono".to_owned())
+        );
+
+        update(&mut spec, &info, Message::Toggle(3));
+        update(&mut spec, &info, Message::Name(3, "gone".to_owned()));
+        assert_eq!(ids(&spec), [1, 2], "an excluded track takes no name");
     }
 
     #[test]

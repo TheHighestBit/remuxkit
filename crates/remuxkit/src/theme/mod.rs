@@ -4,6 +4,7 @@ pub mod font;
 pub mod pane_grid;
 pub mod scrollable;
 pub mod text;
+pub mod text_input;
 
 use iced::theme::{self, Palette};
 use iced::{Color, color};
