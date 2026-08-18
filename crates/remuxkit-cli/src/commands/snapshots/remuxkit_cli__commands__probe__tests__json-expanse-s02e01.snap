@@ -1,5 +1,6 @@
 ---
 source: crates/remuxkit-cli/src/commands/probe.rs
+assertion_line: 456
 expression: json_report(&info)
 ---
 {
@@ -29,6 +30,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 2728.308,
           "bit_rate": 14485610,
+          "size_bytes": 4940152763,
           "uid": 4756928401566052417
         },
         "width": 3840,
@@ -91,6 +93,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 2728.373,
           "bit_rate": 1822916,
+          "size_bytes": 621699704,
           "uid": 14121636218149602421
         },
         "channels": 6,
@@ -119,6 +122,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 2728.373,
           "bit_rate": 74,
+          "size_bytes": 24426,
           "uid": 3262827012667546164
         },
         "kind": "Text"
@@ -142,6 +146,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 2728.373,
           "bit_rate": 77,
+          "size_bytes": 25893,
           "uid": 1840202568576881673
         },
         "kind": "Text"
@@ -165,6 +170,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 2728.373,
           "bit_rate": 73,
+          "size_bytes": 24294,
           "uid": 789833509232261751
         },
         "kind": "Text"

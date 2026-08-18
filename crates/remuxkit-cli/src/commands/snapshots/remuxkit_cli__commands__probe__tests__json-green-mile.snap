@@ -1,5 +1,6 @@
 ---
 source: crates/remuxkit-cli/src/commands/probe.rs
+assertion_line: 456
 expression: json_report(&info)
 ---
 {
@@ -29,6 +30,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.555,
           "bit_rate": 20139474,
+          "size_bytes": 28486166847,
           "uid": 13316683971434629284
         },
         "width": 3840,
@@ -104,6 +106,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.556,
           "bit_rate": 3151392,
+          "size_bytes": 4457470172,
           "uid": 11829293983116057298
         },
         "channels": 8,
@@ -136,6 +139,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 448000,
+          "size_bytes": 633672704,
           "uid": 9149428972186307404
         },
         "channels": 6,
@@ -164,6 +168,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.552,
           "bit_rate": 192000,
+          "size_bytes": 271573248,
           "uid": 14804482855037480936
         },
         "channels": 2,
@@ -192,6 +197,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 26658,
+          "size_bytes": 35953461,
           "uid": 11959228373500470059
         },
         "kind": "Bitmap"
@@ -215,6 +221,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 21165,
+          "size_bytes": 28734220,
           "uid": 5012862976453914954
         },
         "kind": "Bitmap"
@@ -238,6 +245,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 19790,
+          "size_bytes": 27711848,
           "uid": 10706224211093368369
         },
         "kind": "Bitmap"
@@ -261,6 +269,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 20373,
+          "size_bytes": 27270146,
           "uid": 13343148286177807818
         },
         "kind": "Bitmap"
@@ -284,6 +293,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 19353,
+          "size_bytes": 27098542,
           "uid": 12089940370368003297
         },
         "kind": "Bitmap"
@@ -307,6 +317,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 22080,
+          "size_bytes": 30918010,
           "uid": 12002155905244257176
         },
         "kind": "Bitmap"
@@ -330,6 +341,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 25438,
+          "size_bytes": 34309615,
           "uid": 10929271805974512074
         },
         "kind": "Bitmap"
@@ -353,6 +365,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 22574,
+          "size_bytes": 30227123,
           "uid": 2498846097124026733
         },
         "kind": "Bitmap"
@@ -376,6 +389,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 20925,
+          "size_bytes": 29295496,
           "uid": 2672624683781528363
         },
         "kind": "Bitmap"
@@ -399,6 +413,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 23864,
+          "size_bytes": 33524804,
           "uid": 6491093296751305788
         },
         "kind": "Bitmap"
@@ -422,6 +437,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 17832,
+          "size_bytes": 23877392,
           "uid": 17296789968379395963
         },
         "kind": "Bitmap"
@@ -445,6 +461,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 15549,
+          "size_bytes": 20828267,
           "uid": 13312048036062104562
         },
         "kind": "Bitmap"
@@ -468,6 +485,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 21932,
+          "size_bytes": 30710937,
           "uid": 2982368606476182142
         },
         "kind": "Bitmap"
@@ -491,6 +509,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 19440,
+          "size_bytes": 27216691,
           "uid": 9123250733825541326
         },
         "kind": "Bitmap"
@@ -514,6 +533,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 20801,
+          "size_bytes": 29121708,
           "uid": 11812267693291330544
         },
         "kind": "Bitmap"
@@ -537,6 +557,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 22444,
+          "size_bytes": 30063050,
           "uid": 3419874438179425982
         },
         "kind": "Bitmap"
@@ -560,6 +581,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 23932,
+          "size_bytes": 32057326,
           "uid": 15807479869053333109
         },
         "kind": "Bitmap"
@@ -583,6 +605,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 17542,
+          "size_bytes": 24563190,
           "uid": 7317189987678164572
         },
         "kind": "Bitmap"
@@ -606,6 +629,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 18167,
+          "size_bytes": 25434505,
           "uid": 15035407763918977752
         },
         "kind": "Bitmap"
@@ -629,6 +653,7 @@ expression: json_report(&info)
           "text_descriptions": false,
           "duration_secs": 11315.584,
           "bit_rate": 19985,
+          "size_bytes": 27979313,
           "uid": 8249848232019396770
         },
         "kind": "Bitmap"

@@ -269,6 +269,7 @@ fn common(raw: &RawStream) -> TrackCommon {
         bit_rate: raw
             .bit_rate
             .or_else(|| tag(raw, "BPS").and_then(|s| s.parse().ok())),
+        size_bytes: tag(raw, "NUMBER_OF_BYTES").and_then(|s| s.parse().ok()),
     }
 }
 
@@ -472,6 +473,34 @@ mod tests {
         let mut r2 = raw("video");
         r2.tags.insert("DURATIONX".into(), "junk".into());
         assert_eq!(tag(&r2, "DURATION"), None);
+    }
+
+    #[test]
+    fn track_size_comes_from_the_statistics_tag() {
+        let mut r = raw("audio");
+        r.tags
+            .insert("NUMBER_OF_BYTES-eng".into(), "4457470172".into());
+        r.tags.insert("BPS".into(), "3151000".into());
+        r.tags
+            .insert("DURATION".into(), "03:08:35.584000000".into());
+        let c = common(&r);
+        assert_eq!(c.size_bytes, Some(4_457_470_172));
+        assert_eq!(c.size_estimate(), Some(4_457_470_172), "the tag wins");
+
+        // no statistics tags: fall back to bit rate × duration
+        let mut r = raw("audio");
+        r.bit_rate = Some(640_000);
+        r.duration = Some(10.0);
+        let c = common(&r);
+        assert_eq!(c.size_bytes, None);
+        assert_eq!(c.size_estimate(), Some(800_000));
+
+        r.duration = None;
+        assert_eq!(common(&r).size_estimate(), None, "no duration, no estimate");
+
+        let mut r = raw("audio");
+        r.tags.insert("NUMBER_OF_BYTES".into(), "lots".into());
+        assert_eq!(common(&r).size_bytes, None, "junk is ignored");
     }
 
     fn frame(side_data: &[&str]) -> RawFrame {

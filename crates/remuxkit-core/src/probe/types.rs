@@ -375,7 +375,19 @@ pub struct TrackCommon {
     pub text_descriptions: bool,
     pub duration_secs: Option<f64>,
     pub bit_rate: Option<u64>,
-    pub uid: Option<u64>, // Matroska track UID, from mkvmerge
+    pub size_bytes: Option<u64>, // "NUMBER_OF_BYTES" statistics tag
+    pub uid: Option<u64>,        // Matroska track UID, from mkvmerge
+}
+
+impl TrackCommon {
+    /// The track's size on disk: the statistics tag when the file carries
+    /// one, else `bit_rate × duration`, else unknown
+    pub fn size_estimate(&self) -> Option<u64> {
+        self.size_bytes.or_else(|| {
+            let secs = self.duration_secs.filter(|d| d.is_finite() && *d >= 0.0)?;
+            Some((self.bit_rate? as f64 * secs / 8.0).round() as u64)
+        })
+    }
 }
 
 /// Stream element classified as a video track

@@ -1201,6 +1201,7 @@ mod tests {
                 text_descriptions: false,
                 duration_secs: None,
                 bit_rate: None,
+                size_bytes: None,
                 uid: None,
             },
             channels: Some(6),
