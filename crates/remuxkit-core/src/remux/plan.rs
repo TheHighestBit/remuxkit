@@ -1,0 +1,63 @@
+use std::ffi::OsString;
+
+use super::args::to_mkvmerge_args;
+use super::changes::{Change, changes};
+use super::estimate::{Estimate, estimate};
+use super::spec::{RemuxSpec, SpecError};
+use crate::probe::MediaInfo;
+
+/// What a spec will do and how, for a frontend to show before it runs
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    /// Output vs source: what will differ
+    pub changes: Vec<Change>,
+    pub steps: Vec<StepInfo>,
+    pub estimate: Estimate,
+    /// Why this cannot run yet; empty = runnable
+    pub errors: Vec<SpecError>,
+}
+
+/// One unit of work. Each step is implemented by that steps backend
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepInfo {
+    pub title: String,
+    /// The tool or library doing the work
+    pub engine: &'static str,
+}
+
+/// Always produces a plan: an invalid spec still has changes worth showing
+/// beside its errors.
+pub fn plan(spec: &RemuxSpec, probe: &MediaInfo) -> Plan {
+    Plan {
+        changes: changes(spec, probe),
+        steps: compile(spec).iter().map(Step::info).collect(),
+        estimate: estimate(spec, probe),
+        errors: spec.validate(probe).err().unwrap_or_default(), // Note that this will stat the output path
+    }
+}
+
+/// An executable step; the frontends only ever see its [`StepInfo`]
+pub(super) enum Step {
+    Mkvmerge {
+        #[expect(dead_code, reason = "read once run() drives steps")]
+        args: Vec<OsString>,
+    },
+}
+
+/// The steps that realize `spec`, in order
+pub(super) fn compile(spec: &RemuxSpec) -> Vec<Step> {
+    vec![Step::Mkvmerge {
+        args: to_mkvmerge_args(spec),
+    }]
+}
+
+impl Step {
+    pub(super) fn info(&self) -> StepInfo {
+        match self {
+            Step::Mkvmerge { .. } => StepInfo {
+                title: "remux".to_owned(),
+                engine: "mkvmerge",
+            },
+        }
+    }
+}

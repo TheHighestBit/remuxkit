@@ -1,0 +1,17 @@
+---
+source: crates/remuxkit-core/tests/remux_plan.rs
+assertion_line: 108
+expression: lines(&plan.changes)
+---
+Drop { id: 0, kind: Video, saves: Some(23339998338) }
+Drop { id: 5, kind: Subtitle, saves: Some(13074351) }
+Drop { id: 6, kind: Subtitle, saves: Some(215444) }
+Drop { id: 7, kind: Subtitle, saves: Some(11927517) }
+Drop { id: 8, kind: Subtitle, saves: Some(12225128) }
+Drop { id: 9, kind: Subtitle, saves: Some(8125650) }
+Drop { id: 10, kind: Subtitle, saves: Some(15582291) }
+Drop { id: 11, kind: Subtitle, saves: Some(13883314) }
+Drop { id: 12, kind: Subtitle, saves: Some(13087550) }
+Drop { id: 13, kind: Subtitle, saves: Some(23898091) }
+Reorder
+DropChapters
