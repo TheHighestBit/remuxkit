@@ -7,6 +7,7 @@ use iced::widget::{
     text_input, tooltip,
 };
 use iced::{Center, Color, Fill, Font, Right, Task, padding};
+use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
@@ -75,7 +76,7 @@ pub fn file_tags(info: &MediaInfo) -> Vec<String> {
         .filter_map(|c| {
             c.language_ietf
                 .as_deref()
-                .or(c.language.as_deref().map(languages::tag_for))
+                .or(c.language.as_deref().map(tag_for))
         })
         .map(str::to_owned)
         .collect();
@@ -245,7 +246,7 @@ pub fn update(
                 let current = source
                     .language_ietf
                     .as_deref()
-                    .or(source.language.as_deref().map(languages::tag_for));
+                    .or(source.language.as_deref().map(tag_for));
                 t.language = (current != Some(language.tag.as_str())).then_some(language.tag);
             }
         }
@@ -895,7 +896,7 @@ fn common_row<'a>(
     let language = selection
         .and_then(|s| s.language.as_deref())
         .or(c.language_ietf.as_deref())
-        .or(c.language.as_deref().map(languages::tag_for))
+        .or(c.language.as_deref().map(tag_for))
         .unwrap_or("und");
 
     let flags = TrackFlag::ALL

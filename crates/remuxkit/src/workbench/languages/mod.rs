@@ -1,32 +1,6 @@
 use std::fmt;
 
-mod table;
-
-/// A language a track can be tagged with: the BCP 47 tag mkvmerge writes
-/// to LanguageIETF (ISO 639-1 where one exists), the name people search
-/// by, and the ISO 639-2/3 codes older files carry in their Language
-/// element (`ger` and `deu` both mean `de`)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Language {
-    pub tag: &'static str,
-    pub name: &'static str,
-    iso2: &'static str,
-    iso3: &'static str,
-}
-
-/// The language behind an ISO 639 code of any length, or a BCP 47 tag's
-/// primary subtag
-fn find(code: &str) -> Option<&'static Language> {
-    table::ALL
-        .iter()
-        .find(|l| l.tag == code || l.iso2 == code || l.iso3 == code)
-}
-
-/// The tag for an ISO 639 code of any length, so tracks tagged `eng`
-/// (no LanguageIETF element) read the same as ones tagged `en`.
-pub fn tag_for(code: &str) -> &str {
-    find(code).map_or(code, |l| l.tag)
-}
+use remuxkit_core::languages::{ALL, find};
 
 /// Region and script variants worth offering
 const VARIANTS: &[(&str, &str)] = &[
@@ -63,7 +37,7 @@ impl fmt::Display for Entry {
 /// other tags the open file uses, so any tag a row shows can be picked
 /// for another. `und` first, then by name, so variants follow their base
 pub fn entries(file_tags: &[String]) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = table::ALL
+    let mut entries: Vec<Entry> = ALL
         .iter()
         .map(|l| Entry {
             tag: l.tag.to_owned(),
@@ -105,15 +79,6 @@ fn describe(tag: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn iso_codes_normalise_to_the_tag() {
-        assert_eq!(tag_for("eng"), "en");
-        assert_eq!(tag_for("ger"), "de");
-        assert_eq!(tag_for("deu"), "de", "terminology code too");
-        assert_eq!(tag_for("und"), "und");
-        assert_eq!(tag_for("xyz"), "xyz", "unknown passes through");
-    }
 
     #[test]
     fn the_list_offers_what_the_file_uses() {

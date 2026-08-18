@@ -3,7 +3,7 @@ use super::Language;
 /// Every ISO 639-1 language plus `und`, `mul`, `zxx` and `fil`, `und` first
 /// and the rest by name. Generated from `mkvmerge --list-languages`
 #[rustfmt::skip]
-pub(super) const ALL: &[Language] = &[
+pub const ALL: &[Language] = &[
     Language { tag: "und", name: "Undetermined", iso2: "und", iso3: "und" },
     Language { tag: "ab", name: "Abkhazian", iso2: "abk", iso3: "abk" },
     Language { tag: "aa", name: "Afar", iso2: "aar", iso3: "aar" },

@@ -1,4 +1,5 @@
 use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind};
+use crate::languages;
 use crate::probe::{MediaInfo, Track, TrackCommon};
 
 /// One disagreement between the spec and a probe of the produced output.
@@ -108,10 +109,9 @@ pub(crate) fn verify(spec: &RemuxSpec, output: &MediaInfo) -> Vec<Divergence> {
         }
 
         if let Some(language) = &selected.language {
-            // mkvmerge normalizes languages ("en-us" comes back as
-            // "en-US"); either the 639-2 or the BCP-47 form may carry
-            // what the spec asked for, case-insensitively
-            let is = |v: Option<&str>| v.is_some_and(|v| v.eq_ignore_ascii_case(language));
+            // either the 639-2 or the BCP-47 form may carry what the
+            // spec asked for
+            let is = |v: Option<&str>| v.is_some_and(|v| languages::is_same(v, language));
             let matches = is(common.language.as_deref()) || is(common.language_ietf.as_deref());
 
             if !matches {
@@ -365,6 +365,13 @@ mod tests {
         canonical.language = Some("eng".to_owned());
         canonical.language_ietf = Some("en-US".to_owned());
         assert_eq!(verify(&cased, &info(vec![audio(canonical)])), Vec::new());
+
+        // an output carrying only the 639-2 form of the same language
+        let mut german = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+        german.tracks[0].language = Some("de".to_owned());
+        let mut legacy = common(0);
+        legacy.language = Some("ger".to_owned());
+        assert_eq!(verify(&german, &info(vec![audio(legacy)])), Vec::new());
 
         let mut wrong = common(0);
         wrong.language = Some("ger".to_owned());
