@@ -8,6 +8,7 @@
 
 mod args;
 mod changes;
+mod estimate;
 mod spec;
 #[cfg(test)]
 mod testutil;
@@ -15,6 +16,7 @@ mod verify;
 
 pub use args::to_mkvmerge_args;
 pub use changes::{Change, changes};
+pub use estimate::{Estimate, estimate};
 pub use spec::{Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackSelection};
 pub use verify::Divergence;
 
