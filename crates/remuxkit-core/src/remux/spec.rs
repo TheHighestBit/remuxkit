@@ -374,7 +374,7 @@ impl TrackSelection {
 }
 
 /// The mkvmerge-selectable identity of a probed track.
-fn selectable(track: &Track) -> Option<(u64, TrackKind, Option<u64>)> {
+pub(super) fn selectable(track: &Track) -> Option<(u64, TrackKind, Option<u64>)> {
     let kind = match track {
         Track::Video(v) if !v.attached_pic => TrackKind::Video,
         Track::Audio(_) => TrackKind::Audio,
