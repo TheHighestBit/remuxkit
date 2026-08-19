@@ -153,6 +153,10 @@ struct RemuxOpts {
     /// Replace the output file if it already exists
     #[arg(long)]
     overwrite: bool,
+
+    /// Print the plan without running it
+    #[arg(long)]
+    dry_run: bool,
 }
 
 const REMUX_EXAMPLES: &str = "Examples:

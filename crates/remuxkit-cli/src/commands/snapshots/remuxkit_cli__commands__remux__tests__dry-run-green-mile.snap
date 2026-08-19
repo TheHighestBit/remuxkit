@@ -1,0 +1,32 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+assertion_line: 397
+expression: rendered
+---
+Changes:
+  drop audio #3 (saves 259.0 MiB)
+  drop subtitle #5 (saves 27.4 MiB)
+  drop subtitle #6 (saves 26.4 MiB)
+  drop subtitle #7 (saves 26.0 MiB)
+  drop subtitle #8 (saves 25.8 MiB)
+  drop subtitle #9 (saves 29.5 MiB)
+  drop subtitle #10 (saves 32.7 MiB)
+  drop subtitle #11 (saves 28.8 MiB)
+  drop subtitle #12 (saves 27.9 MiB)
+  drop subtitle #13 (saves 32.0 MiB)
+  drop subtitle #14 (saves 22.8 MiB)
+  drop subtitle #15 (saves 19.9 MiB)
+  drop subtitle #16 (saves 29.3 MiB)
+  drop subtitle #17 (saves 26.0 MiB)
+  drop subtitle #18 (saves 27.8 MiB)
+  drop subtitle #19 (saves 28.7 MiB)
+  drop subtitle #20 (saves 30.6 MiB)
+  drop subtitle #21 (saves 23.4 MiB)
+  drop subtitle #22 (saves 24.3 MiB)
+  drop subtitle #23 (saves 26.7 MiB)
+  default subtitle: none → #4
+
+Steps:
+  1. remux (mkvmerge)
+
+Estimate: 31.9 GiB → 31.1 GiB (saves 774.9 MiB)

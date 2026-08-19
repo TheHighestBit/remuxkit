@@ -2,8 +2,11 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use remuxkit_core::job::{JobEvent, JobOutcome};
+use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::remux::{Edit, RemuxSpec, TrackFlag, TrackSelection, Verification, remux};
+use remuxkit_core::remux::{
+    Change, Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan, remux,
+};
 use remuxkit_core::tools::Tools;
 
 use crate::RemuxOpts;
@@ -23,7 +26,100 @@ pub(crate) async fn run(
         .with_context(|| format!("failed to probe {}", path.display()))?;
 
     let spec = build_spec(&info, path, output, opts)?;
+    if opts.dry_run {
+        clear_status();
+        anstream::print!("{}", render_plan(&plan(&spec, &info), &Theme::detect()));
+        return Ok(());
+    }
     execute(tools, &spec, &Theme::detect()).await
+}
+
+fn render_plan(plan: &Plan, th: &Theme) -> String {
+    let mut out = String::new();
+
+    if plan.changes.is_empty() {
+        out.push_str("No changes: the output would match the source.\n");
+    } else {
+        out.push_str("Changes:\n");
+        for c in &plan.changes {
+            out.push_str(&format!("  {}\n", describe(c)));
+        }
+    }
+
+    out.push_str("\nSteps:\n");
+    for (i, step) in plan.steps.iter().enumerate() {
+        let engine = th.paint(DIM, format!("({})", step.engine));
+        out.push_str(&format!("  {}. {} {engine}\n", i + 1, step.title));
+    }
+
+    if let Some(input) = plan.estimate.input_bytes {
+        let output = match plan.estimate.output_bytes {
+            Some(b) => format_size(b),
+            None => "?".to_owned(),
+        };
+        out.push_str(&format!("\nEstimate: {} → {output}", format_size(input)));
+        if let Some(saves) = plan.estimate.saves().filter(|s| *s > 0) {
+            out.push_str(&format!(" (saves {})", format_size(saves)));
+        }
+        out.push('\n');
+    }
+
+    if !plan.errors.is_empty() {
+        out.push_str("\nCannot run:\n");
+        for e in &plan.errors {
+            out.push_str(&format!("{}\n", th.paint(WARN, format!("  ! {e}"))));
+        }
+    }
+
+    out
+}
+
+fn describe(c: &Change) -> String {
+    match c {
+        Change::Title { from, to } => format!("title: {} → {}", quoted(from), quoted(to)),
+        Change::Drop {
+            id,
+            kind,
+            saves: Some(bytes),
+        } => format!("drop {kind} #{id} (saves {})", format_size(*bytes)),
+        Change::Drop {
+            id,
+            kind,
+            saves: None,
+        } => format!("drop {kind} #{id}"),
+        Change::Reorder => "reorder tracks".to_owned(),
+        Change::Default { kind, from, to } => {
+            format!("default {kind}: {} → {}", ids(from), ids(to))
+        }
+        Change::Flag { id, flag, set } => {
+            format!("#{id}: {} {flag}", if *set { "set" } else { "clear" })
+        }
+        Change::Language { id, from, to } => format!(
+            "#{id} language: {} → {to}",
+            from.as_deref().unwrap_or("none")
+        ),
+        Change::Name { id, from, to } => format!("#{id} name: {} → {}", quoted(from), quoted(to)),
+        Change::DropChapters => "drop chapters".to_owned(),
+        Change::DropAttachments => "drop attachments".to_owned(),
+    }
+}
+
+/// `"The Title"`
+fn quoted(s: &Option<String>) -> String {
+    match s {
+        Some(s) => format!("\"{s}\""),
+        None => "none".to_owned(),
+    }
+}
+
+/// `#1, #2`, or `none` when the class has no default
+fn ids(ids: &[u64]) -> String {
+    if ids.is_empty() {
+        return "none".to_owned();
+    }
+
+    let ids: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    ids.join(", ")
 }
 
 /// Map the CLI flags onto a spec, starting from the identity remux
@@ -240,6 +336,7 @@ mod tests {
             no_chapters: false,
             no_attachments: false,
             overwrite: false,
+            dry_run: false,
         }
     }
 
@@ -284,6 +381,63 @@ mod tests {
         let spec = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap();
         let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [1, 0]);
+    }
+
+    #[test]
+    fn dry_run_renders_the_curated_plan() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.keep = Some(vec![0, 1, 2, 4]);
+        opts.default = vec![1, 4];
+        opts.languages = vec![(4, "en".to_owned())];
+        opts.title = Some("The Green Mile (1999)".to_owned());
+        opts.no_attachments = true;
+
+        let spec = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap();
+        let rendered = render_plan(&plan(&spec, &info), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile", rendered);
+    }
+
+    #[test]
+    fn dry_run_reports_blockers() {
+        let info = fixture("green-mile");
+        let spec = build_spec(&info, "in.mkv".into(), "in.mkv".into(), &remux_opts()).unwrap();
+
+        let out = render_plan(&plan(&spec, &info), &Theme::plain());
+        assert!(out.starts_with("No changes"), "got: {out}");
+        assert!(out.contains("Cannot run:\n  ! "), "got: {out}");
+    }
+
+    #[test]
+    fn describes_the_change_forms_the_snapshot_misses() {
+        let title = Change::Title {
+            from: None,
+            to: Some("New".to_owned()),
+        };
+        assert_eq!(describe(&title), "title: none → \"New\"");
+
+        let forced = Change::Flag {
+            id: 4,
+            flag: TrackFlag::Forced,
+            set: true,
+        };
+        assert_eq!(describe(&forced), "#4: set forced");
+
+        let language = Change::Language {
+            id: 4,
+            from: Some("eng".to_owned()),
+            to: "ja".to_owned(),
+        };
+        assert_eq!(describe(&language), "#4 language: eng → ja");
+
+        let name = Change::Name {
+            id: 2,
+            from: Some("Surround".to_owned()),
+            to: None,
+        };
+        assert_eq!(describe(&name), "#2 name: \"Surround\" → none");
+
+        assert_eq!(describe(&Change::Reorder), "reorder tracks");
     }
 
     #[test]
