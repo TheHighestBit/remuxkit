@@ -10,6 +10,7 @@ mod args;
 mod changes;
 mod estimate;
 mod plan;
+mod run;
 mod spec;
 #[cfg(test)]
 mod testutil;

@@ -39,8 +39,12 @@ pub fn plan(spec: &RemuxSpec, probe: &MediaInfo) -> Plan {
 /// An executable step; the frontends only ever see its [`StepInfo`]
 pub(super) enum Step {
     Mkvmerge {
-        #[expect(dead_code, reason = "read once run() drives steps")]
         args: Vec<OsString>,
+    },
+    /// Purely to construct test scenarios easily
+    #[cfg(test)]
+    Script {
+        script: &'static str,
     },
 }
 
@@ -57,6 +61,11 @@ impl Step {
             Step::Mkvmerge { .. } => StepInfo {
                 title: "remux".to_owned(),
                 engine: "mkvmerge",
+            },
+            #[cfg(test)]
+            Step::Script { .. } => StepInfo {
+                title: "script".to_owned(),
+                engine: "script",
             },
         }
     }

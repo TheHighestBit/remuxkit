@@ -205,6 +205,28 @@ pub(crate) fn spawn_job(
     })
 }
 
+/// Spawn a shell one-liner as a job
+#[cfg(test)]
+pub(crate) fn spawn_script_job(script: &str) -> Result<Job, Error> {
+    #[cfg(windows)]
+    let mut cmd = command(Path::new("cmd"));
+    #[cfg(windows)]
+    cmd.args(["/C", script]);
+
+    #[cfg(not(windows))]
+    let mut cmd = command(Path::new("sh"));
+    #[cfg(not(windows))]
+    cmd.args(["-c", script]);
+
+    spawn_job(
+        cmd,
+        "script",
+        crate::job::mkvmerge_event,
+        crate::job::mkvmerge_outcome,
+        None,
+    )
+}
+
 async fn drive_job(
     mut child: Child,
     stdout: ChildStdout,
@@ -385,33 +407,8 @@ mod tests {
         );
     }
 
-    /// A stand-in for a real tool: a shell one-liner whose stdout and exit
-    /// code the test controls
-    fn fake_tool(script: &str) -> tokio::process::Command {
-        #[cfg(windows)]
-        {
-            let mut cmd = command(Path::new("cmd"));
-            cmd.args(["/C", script]);
-            cmd
-        }
-        #[cfg(not(windows))]
-        {
-            let mut cmd = command(Path::new("sh"));
-            cmd.args(["-c", script]);
-            cmd
-        }
-    }
-
-    /// Run the fake under the mkvmerge protocol
     fn fake_job(script: &str) -> Job {
-        spawn_job(
-            fake_tool(script),
-            "fake",
-            crate::job::mkvmerge_event,
-            crate::job::mkvmerge_outcome,
-            None,
-        )
-        .unwrap()
+        spawn_script_job(script).unwrap()
     }
 
     async fn drain(job: &mut Job) -> Vec<JobEvent> {
