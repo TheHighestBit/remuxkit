@@ -83,6 +83,10 @@ impl JobHandle {
 pub struct JobCanceller(Arc<Notify>);
 
 impl JobCanceller {
+    pub(crate) fn new(cancel: Arc<Notify>) -> JobCanceller {
+        JobCanceller(cancel)
+    }
+
     pub fn cancel(&self) {
         self.0.notify_one();
     }

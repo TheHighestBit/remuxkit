@@ -1,9 +1,205 @@
-use tokio::sync::{Notify, mpsc};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use super::plan::Step;
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use super::plan::{Step, compile};
+use super::spec::RemuxSpec;
+use super::verify::{self, Divergence};
 use crate::error::Error;
-use crate::job::{Job, JobEvent, JobOutcome};
+use crate::job::{Job, JobCanceller, JobError, JobEvent, JobOutcome};
+use crate::probe::{self, MediaInfo};
 use crate::tools::Tools;
+
+/// Start the job that realizes `spec`.
+///
+/// Returns at once; the work happens on a driver task whose first phase
+/// re-probes the input. Must be called from within a tokio runtime.
+///
+/// Only needed so internal start can also take steps for testing.
+pub fn run(tools: &Tools, spec: &RemuxSpec) -> RunningJob {
+    start(tools.clone(), spec.clone(), None)
+}
+
+/// A driver over injected steps, skipping probe + validate + compile
+#[cfg(test)]
+fn scripted(tools: &Tools, spec: &RemuxSpec, steps: Vec<Step>) -> RunningJob {
+    start(tools.clone(), spec.clone(), Some(steps))
+}
+
+fn start(tools: Tools, spec: RemuxSpec, steps: Option<Vec<Step>>) -> RunningJob {
+    let (events_tx, events) = mpsc::channel(256);
+    let cancel = Arc::new(Notify::new());
+    let (done_tx, done) = oneshot::channel();
+
+    let driver_cancel = Arc::clone(&cancel);
+    tokio::spawn(async move {
+        let result = drive(&tools, &spec, steps, &events_tx, &driver_cancel).await;
+        let _ = done_tx.send(result);
+    });
+
+    RunningJob {
+        events,
+        cancel: JobCanceller::new(cancel),
+        done,
+    }
+}
+
+/// A job in flight
+pub struct RunningJob {
+    /// Progress and warnings, live
+    pub events: mpsc::Receiver<JobEvent>,
+    cancel: JobCanceller,
+    done: oneshot::Receiver<Result<JobReport, Error>>,
+}
+
+impl RunningJob {
+    /// Ask the driver to stop; it cleans up what the job created.
+    /// Idempotent
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// A cloneable cancel signal that outlives this value
+    pub fn canceller(&self) -> JobCanceller {
+        self.cancel.clone()
+    }
+
+    /// Wait for the driver to finish, returning the final report or an error.
+    pub async fn wait(self) -> Result<JobReport, Error> {
+        let RunningJob { events, done, .. } = self;
+        // waiting means no further interest in events: close the channel
+        // so an undrained stream cannot hold up the steps
+        drop(events);
+
+        done.await.unwrap_or_else(|_| {
+            Err(Error::Job(JobError::Io(std::io::Error::other(
+                "the job driver vanished",
+            ))))
+        })
+    }
+}
+
+/// The final report on a finished job
+#[derive(Debug)]
+pub struct JobReport {
+    pub outcome: JobOutcome,
+    pub verification: Verification,
+    /// The output as probed for verification; frontends read its size
+    pub output: Option<MediaInfo>,
+}
+
+/// Post-job verification
+#[derive(Debug)]
+pub enum Verification {
+    /// The output matches the spec
+    Clean,
+    /// The output exists and may still be usable
+    Diverged(Vec<Divergence>),
+    /// The output could not be probed at all
+    Failed(Error),
+}
+
+/// The driver's five phases: probe + validate, compile, the steps,
+/// finalise, verify.
+async fn drive(
+    tools: &Tools,
+    spec: &RemuxSpec,
+    steps: Option<Vec<Step>>,
+    events: &mpsc::Sender<JobEvent>,
+    cancel: &Notify,
+) -> Result<JobReport, Error> {
+    let tmp = tmp_path(&spec.output);
+
+    let steps = match steps {
+        Some(steps) => steps,
+        None => {
+            // 1. the staleness check: the source must still match the
+            // spec. A cancel during the probe takes effect once it returns
+            let current = probe::probe_with(tools, &spec.input).await?;
+            spec.validate(&current)
+                .map_err(|errors| Error::InvalidSpec { errors })?;
+
+            // 2. compile, against the staging path
+            let staged = RemuxSpec {
+                output: tmp.clone(),
+                ..spec.clone()
+            };
+            compile(&staged)
+        }
+    };
+    if cancel_requested(cancel).await {
+        return Err(Error::Job(JobError::Cancelled));
+    }
+
+    // 3. the steps, in order
+    let owns_tmp = !tmp.exists();
+    let ctx = StepContext {
+        tools,
+        events,
+        cancel,
+    };
+
+    let mut outcome = JobOutcome::Success;
+    for step in &steps {
+        let result = match step.run(&ctx).await {
+            // a cancel that raced the step's completion still cancels
+            Ok(_) if cancel_requested(cancel).await => Err(Error::Job(JobError::Cancelled)),
+            result => result,
+        };
+
+        match result {
+            Ok(JobOutcome::Success) => {}
+            Ok(JobOutcome::SuccessWithWarnings) => outcome = JobOutcome::SuccessWithWarnings,
+            Err(e) => {
+                if owns_tmp {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                }
+
+                return Err(e);
+            }
+        }
+    }
+
+    // 4. finalise: rename the staging file into place
+    tokio::fs::rename(&tmp, &spec.output)
+        .await
+        .map_err(|source| Error::Finalize { tmp, source })?;
+
+    // 5. verify: probe the output and check it against the spec
+    let (verification, output) = match probe::probe_with(tools, &spec.output).await {
+        Ok(output) => match verify::verify(spec, &output) {
+            d if d.is_empty() => (Verification::Clean, Some(output)),
+            d => (Verification::Diverged(d), Some(output)),
+        },
+        Err(e) => (Verification::Failed(e), None),
+    };
+
+    Ok(JobReport {
+        outcome,
+        verification,
+        output,
+    })
+}
+
+/// Whether cancel has been requested, without awaiting it
+async fn cancel_requested(cancel: &Notify) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.notified() => true,
+        _ = std::future::ready(()) => false,
+    }
+}
+
+/// Appended to the output path while a job is writing it
+pub(super) const STAGING_SUFFIX: &str = ".remuxkit-tmp";
+
+/// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
+pub(super) fn tmp_path(output: &Path) -> PathBuf {
+    let mut os = output.as_os_str().to_owned();
+    os.push(STAGING_SUFFIX);
+    PathBuf::from(os)
+}
 
 /// What the driver lends a step
 pub(super) struct StepContext<'a> {
@@ -12,7 +208,6 @@ pub(super) struct StepContext<'a> {
     pub(super) cancel: &'a Notify,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the driver arrives with run()"))]
 impl Step {
     pub(super) async fn run(&self, ctx: &StepContext<'_>) -> Result<JobOutcome, Error> {
         let mut job = self.spawn(ctx.tools)?;
@@ -50,7 +245,7 @@ impl Step {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::job::JobError;
+    use crate::remux::Edit;
 
     struct TestCtx {
         tools: Tools,
@@ -86,7 +281,10 @@ mod tests {
         let script = "echo '#GUI#progress 50%'; echo '#GUI#warning boo'; exit 1";
 
         let (ctx, mut rx) = TestCtx::new();
-        let outcome = Step::Script { script }.run(&ctx.borrow()).await.unwrap();
+        let step = Step::Script {
+            script: script.to_owned(),
+        };
+        let outcome = step.run(&ctx.borrow()).await.unwrap();
         assert_eq!(outcome, JobOutcome::SuccessWithWarnings);
 
         drop(ctx);
@@ -108,7 +306,9 @@ mod tests {
         let script = "echo '#GUI#progress 10%'; sleep 30";
 
         let (ctx, mut rx) = TestCtx::new();
-        let step = Step::Script { script };
+        let step = Step::Script {
+            script: script.to_owned(),
+        };
 
         // cancel once the first event proves the child is running
         let step_ctx = ctx.borrow();
@@ -138,5 +338,151 @@ mod tests {
             Err(Error::JobSpawn { tool, .. }) => assert_eq!(tool, "mkvmerge"),
             other => panic!("expected JobSpawn, got: {other:?}"),
         }
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("remuxkit-driver-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn job_spec(output: PathBuf) -> RemuxSpec {
+        RemuxSpec {
+            input: PathBuf::from("in.mkv"),
+            output,
+            title: Edit::Keep,
+            tracks: Vec::new(),
+            keep_chapters: true,
+            keep_attachments: true,
+            overwrite: false,
+        }
+    }
+
+    /// The verification probe must fail rather than hit a real tool
+    fn bogus_tools() -> Tools {
+        Tools {
+            ffprobe: "definitely-not-a-real-ffprobe".into(),
+            ..Default::default()
+        }
+    }
+
+    /// Plays a tool writing its staging file, then exiting with `code`.
+    /// cmd gets the path unquoted: std's `\"` escaping is not cmd syntax,
+    /// and the test dirs contain no spaces
+    fn writing_script(path: &Path, code: i32) -> String {
+        #[cfg(windows)]
+        return format!("echo out > {} & exit {code}", path.display());
+        #[cfg(not(windows))]
+        return format!("echo out > '{}'; exit {code}", path.display());
+    }
+
+    #[test]
+    fn tmp_path_is_a_sibling() {
+        assert_eq!(
+            tmp_path(Path::new("a/out.mkv")),
+            Path::new("a/out.mkv.remuxkit-tmp")
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_failure_arrives_through_wait() {
+        let running = run(&bogus_tools(), &job_spec(PathBuf::from("out.mkv")));
+        match running.wait().await {
+            Err(Error::ProbeSpawn(_)) => {}
+            other => panic!("expected the probe failure, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_step_removes_the_temp_file() {
+        let dir = test_dir("failed");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+
+        let steps = vec![Step::Script {
+            script: writing_script(&tmp, 2),
+        }];
+        let running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
+
+        match running.wait().await {
+            Err(Error::Job(JobError::Failed { code: Some(2), .. })) => {}
+            other => panic!("expected the failure, got: {other:?}"),
+        }
+        assert!(!tmp.exists(), "the half-file must be cleaned up");
+        assert!(!output.exists(), "the target must never be touched");
+    }
+
+    #[tokio::test]
+    async fn preexisting_file_at_staging_path_is_never_deleted() {
+        let dir = test_dir("alias");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+        std::fs::write(&tmp, b"not ours").unwrap();
+
+        // the step fails without having created the staging file itself
+        let steps = vec![Step::Script {
+            script: "exit 2".to_owned(),
+        }];
+        let running = scripted(&bogus_tools(), &job_spec(output), steps);
+        assert!(running.wait().await.is_err());
+
+        assert_eq!(
+            std::fs::read(&tmp).unwrap(),
+            b"not ours",
+            "cleanup must not delete a file the job did not create"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_without_draining_events_completes() {
+        let dir = test_dir("undrained");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+
+        // a chatty step overflowing the event channel, then success
+        #[cfg(windows)]
+        let script = format!(
+            "(for /L %i in (1,1,400) do @echo #GUI#progress 50%) & echo out > {} & exit 0",
+            tmp.display()
+        );
+        #[cfg(not(windows))]
+        let script = format!(
+            "i=0; while [ $i -lt 400 ]; do echo '#GUI#progress 50%'; i=$((i+1)); done; echo out > '{}'; exit 0",
+            tmp.display()
+        );
+
+        let steps = vec![Step::Script { script }];
+        let running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
+
+        // wait() without ever reading an event: must not deadlock
+        let report = tokio::time::timeout(std::time::Duration::from_secs(10), running.wait())
+            .await
+            .expect("wait() must not deadlock on an undrained event stream")
+            .unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert!(output.exists() && !tmp.exists());
+    }
+
+    #[tokio::test]
+    async fn successful_job_moves_the_temp_into_place() {
+        let dir = test_dir("success");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+
+        // bogus tools: the rename must happen even when the verification
+        // probe cannot run
+        let steps = vec![Step::Script {
+            script: writing_script(&tmp, 0),
+        }];
+        let running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
+        let report = running.wait().await.unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert!(matches!(report.verification, Verification::Failed(_)));
+        assert!(report.output.is_none(), "no probe, no output info");
+        assert!(!tmp.exists());
+        assert!(output.exists());
     }
 }

@@ -44,7 +44,7 @@ pub(super) enum Step {
     /// Purely to construct test scenarios easily
     #[cfg(test)]
     Script {
-        script: &'static str,
+        script: String,
     },
 }
 

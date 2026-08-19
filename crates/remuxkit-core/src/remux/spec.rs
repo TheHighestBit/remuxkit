@@ -269,7 +269,7 @@ impl RemuxSpec {
             }
         }
 
-        if same_path(&self.input, &super::tmp_path(&self.output)) {
+        if same_path(&self.input, &super::run::tmp_path(&self.output)) {
             errors.push(SpecError::InputIsStaging);
         }
 

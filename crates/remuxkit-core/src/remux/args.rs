@@ -61,7 +61,7 @@ pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
 /// Whether `output` asks for a WebM file, seen through the staging path
 fn wants_webm(output: &std::path::Path) -> bool {
     let name = output.as_os_str().to_string_lossy().to_ascii_lowercase();
-    let name = name.strip_suffix(super::STAGING_SUFFIX).unwrap_or(&name);
+    let name = name.strip_suffix(super::run::STAGING_SUFFIX).unwrap_or(&name);
 
     name.ends_with(".webm")
 }

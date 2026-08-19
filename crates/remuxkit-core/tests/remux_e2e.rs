@@ -97,7 +97,7 @@ async fn remux_round_trips_through_verification() {
     spec.tracks[1].name = Edit::Set("Main Audio".to_owned());
     spec.title = Edit::Set("@Round Trip".to_owned());
 
-    let mut running = remux::remux(&tools, &spec).await.unwrap();
+    let mut running = remux::run(&tools, &spec);
     let mut saw_progress = false;
     while let Some(event) = running.events.recv().await {
         if matches!(event, JobEvent::Progress(_)) {
@@ -139,7 +139,7 @@ async fn staging_named_input_is_rejected_and_untouched() {
     let info = probe::probe_with(&tools, &tmp_named).await.unwrap();
     let spec = RemuxSpec::keeping_all(&info, tmp_named.clone(), dir.join("out.mkv"));
 
-    match remux::remux(&tools, &spec).await {
+    match remux::run(&tools, &spec).wait().await {
         Err(Error::InvalidSpec { errors }) => {
             assert!(
                 errors.contains(&SpecError::InputIsStaging),
@@ -147,7 +147,7 @@ async fn staging_named_input_is_rejected_and_untouched() {
             );
         }
         Err(other) => panic!("expected InvalidSpec, got: {other:?}"),
-        Ok(_) => panic!("a self-overwriting remux must not start"),
+        Ok(_) => panic!("a self-overwriting remux must not run"),
     }
     assert!(tmp_named.is_file(), "the input must be untouched");
 
@@ -167,7 +167,7 @@ async fn webm_output_enforces_webm_compliance() {
     let info = probe::probe_with(&tools, &input).await.unwrap();
     let spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("out.webm"));
 
-    let mut running = remux::remux(&tools, &spec).await.unwrap();
+    let mut running = remux::run(&tools, &spec);
     while running.events.recv().await.is_some() {}
     match running.wait().await {
         Err(Error::Job(JobError::Failed { .. })) => {}
@@ -194,7 +194,7 @@ async fn stale_spec_is_rejected_at_remux_time() {
     let uid = spec.tracks[1].uid.expect("matroska tracks carry UIDs");
     spec.tracks[1].uid = Some(uid ^ 1); // "the file changed since probing"
 
-    match remux::remux(&tools, &spec).await {
+    match remux::run(&tools, &spec).wait().await {
         Err(Error::InvalidSpec { errors }) => {
             assert!(
                 matches!(errors[..], [SpecError::UidMismatch { id: 1, .. }]),
@@ -202,7 +202,7 @@ async fn stale_spec_is_rejected_at_remux_time() {
             );
         }
         Err(other) => panic!("expected InvalidSpec, got: {other:?}"),
-        Ok(_) => panic!("a stale spec must not start a remux"),
+        Ok(_) => panic!("a stale spec must not run a remux"),
     }
     assert!(
         !dir.join("out.mkv").exists() && !dir.join("out.mkv.remuxkit-tmp").exists(),

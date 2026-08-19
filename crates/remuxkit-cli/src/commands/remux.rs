@@ -5,7 +5,7 @@ use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
-    Change, Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan, remux,
+    Change, Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan,
 };
 use remuxkit_core::tools::Tools;
 
@@ -204,9 +204,9 @@ fn kept<'a>(
 
 /// Run the remux and display progress, warnings, and verification results
 async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<()> {
-    // remux() probes the input again for the staleness check
+    // the driver's first phase re-probes the input for the staleness check
     draw_status("Validating input…");
-    let mut running = remux(tools, spec).await?;
+    let mut running = remuxkit_core::remux::run(tools, spec);
 
     // one long-lived listener for the whole run
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
