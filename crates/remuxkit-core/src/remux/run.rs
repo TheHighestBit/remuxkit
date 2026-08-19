@@ -30,11 +30,24 @@ fn scripted(tools: &Tools, spec: &RemuxSpec, steps: Vec<Step>) -> RunningJob {
 fn start(tools: Tools, spec: RemuxSpec, steps: Option<Vec<Step>>) -> RunningJob {
     let (events_tx, events) = mpsc::channel(256);
     let cancel = Arc::new(Notify::new());
-    let (done_tx, done) = oneshot::channel();
+    let (mut done_tx, done) = oneshot::channel();
 
     let driver_cancel = Arc::clone(&cancel);
     tokio::spawn(async move {
-        let result = drive(&tools, &spec, steps, &events_tx, &driver_cancel).await;
+        let drive = drive(&tools, &spec, steps, &events_tx, &driver_cancel);
+        // an abandoned job (the RunningJob dropped without wait()) turns
+        // into a cancel, so the driver stops the current step and cleans
+        // up through the ordinary path
+        let abandoned = async {
+            done_tx.closed().await;
+            driver_cancel.notify_one();
+            std::future::pending::<()>().await
+        };
+
+        let result = tokio::select! {
+            result = drive => result,
+            _ = abandoned => unreachable!("the watch stays pending"),
+        };
         let _ = done_tx.send(result);
     });
 
@@ -45,7 +58,8 @@ fn start(tools: Tools, spec: RemuxSpec, steps: Option<Vec<Step>>) -> RunningJob 
     }
 }
 
-/// A job in flight
+/// A job in flight. Dropping it without [`Self::wait`] cancels the run
+/// and cleans up what it created
 pub struct RunningJob {
     /// Progress and warnings, live
     pub events: mpsc::Receiver<JobEvent>,
@@ -484,5 +498,148 @@ mod tests {
         assert!(report.output.is_none(), "no probe, no output info");
         assert!(!tmp.exists());
         assert!(output.exists());
+    }
+
+    /// Writes the staging file, reports progress, then hangs
+    fn hanging_script(tmp: &Path) -> String {
+        #[cfg(windows)]
+        return format!(
+            "echo out > {} & echo #GUI#progress 10% & ping -n 30 127.0.0.1 > NUL",
+            tmp.display()
+        );
+        #[cfg(not(windows))]
+        return format!(
+            "echo out > '{}'; echo '#GUI#progress 10%'; sleep 30",
+            tmp.display()
+        );
+    }
+
+    /// The driver cleans up with nothing left to await; poll for it
+    async fn removed(path: &Path) -> bool {
+        for _ in 0..100 {
+            if !path.exists() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn dropped_job_cancels_and_cleans_up() {
+        let dir = test_dir("dropped");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+
+        let steps = vec![Step::Script {
+            script: hanging_script(&tmp),
+        }];
+        let mut running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
+        assert!(running.events.recv().await.is_some(), "the step is running");
+        assert!(tmp.exists(), "the step wrote its staging file");
+
+        // e.g. a GUI task aborted without waiting for the report
+        drop(running);
+
+        assert!(
+            removed(&tmp).await,
+            "dropping the job must cancel it and remove the staging file"
+        );
+        assert!(!output.exists());
+    }
+
+    #[tokio::test]
+    async fn failure_at_step_k_stops_the_pipeline_and_cleans_up() {
+        let dir = test_dir("step-k");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+        let marker = dir.join("step3-ran");
+
+        let steps = vec![
+            Step::Script {
+                script: writing_script(&tmp, 0),
+            },
+            Step::Script {
+                script: "exit 2".to_owned(),
+            },
+            Step::Script {
+                script: writing_script(&marker, 0),
+            },
+        ];
+        let running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
+
+        match running.wait().await {
+            Err(Error::Job(JobError::Failed { code: Some(2), .. })) => {}
+            other => panic!("expected step 2's failure, got: {other:?}"),
+        }
+        assert!(!tmp.exists(), "step 1's staging file must be cleaned up");
+        assert!(!marker.exists(), "step 3 must never run");
+        assert!(!output.exists());
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_the_remaining_steps() {
+        let dir = test_dir("cancel-multi");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+        let marker = dir.join("step2-ran");
+
+        let steps = vec![
+            Step::Script {
+                script: hanging_script(&tmp),
+            },
+            Step::Script {
+                script: writing_script(&marker, 0),
+            },
+        ];
+        let mut running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
+        assert!(running.events.recv().await.is_some(), "step 1 is running");
+        running.cancel();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), running.wait())
+            .await
+            .expect("cancel must not hang");
+        assert!(
+            matches!(result, Err(Error::Job(JobError::Cancelled))),
+            "got: {result:?}"
+        );
+        assert!(!tmp.exists(), "cancel must remove the staging file");
+        assert!(!marker.exists(), "step 2 must never run");
+    }
+
+    #[tokio::test]
+    async fn undrained_consumer_cannot_block_cancellation() {
+        let dir = test_dir("undrained-cancel");
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+
+        // far more events than the channels hold, then a hang
+        #[cfg(windows)]
+        let script = format!(
+            "echo out > {} & (for /L %i in (1,1,800) do @echo #GUI#progress 50%) & ping -n 60 127.0.0.1 > NUL",
+            tmp.display()
+        );
+        #[cfg(not(windows))]
+        let script = format!(
+            "echo out > '{}'; i=0; while [ $i -lt 800 ]; do echo '#GUI#progress 50%'; i=$((i+1)); done; sleep 60",
+            tmp.display()
+        );
+
+        let steps = vec![Step::Script { script }];
+        let mut running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
+        assert!(running.events.recv().await.is_some(), "the step is running");
+
+        // stop draining and let every channel in the chain fill up
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        running.cancel();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), running.wait())
+            .await
+            .expect("cancel must reach a driver blocked on a full event channel");
+        assert!(
+            matches!(result, Err(Error::Job(JobError::Cancelled))),
+            "got: {result:?}"
+        );
+        assert!(!tmp.exists(), "cancel must remove the staging file");
     }
 }
