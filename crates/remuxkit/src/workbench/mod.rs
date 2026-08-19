@@ -337,7 +337,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, state: &'a State) -> Element<'a, Me
         ]
         .spacing(6)
         .into(),
-        Probe::Ready { info, edits } => column![
+        Probe::Ready { info, edits, .. } => column![
             header(file, info, &edits.spec),
             container(responsive(move |size| tracks(
                 info,

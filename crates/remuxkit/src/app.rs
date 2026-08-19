@@ -1,19 +1,21 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iced::futures::stream;
 use iced::widget::pane_grid::{self, PaneGrid};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, scrollable, space, text};
+use iced::widget::{button, column, container, scrollable, text};
 use iced::window::Window;
 use iced::{Event, Fill, Size, Subscription, Task, event, window};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
+use remuxkit_core::remux;
 use remuxkit_core::tools::Tools;
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::files::{self, FileEntry, FileId, Files, Probe, describe};
+use crate::jobs;
 use crate::theme::{self, Element, Theme};
 use crate::workbench;
 
@@ -71,6 +73,7 @@ pub enum Message {
     PaneResized(pane_grid::ResizeEvent),
     WindowResized(f32),
     Workbench(workbench::Message),
+    Jobs(jobs::Message),
 }
 
 impl App {
@@ -183,13 +186,51 @@ impl App {
             }
             Message::Workbench(message) => {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && let Probe::Ready { info, edits } = &mut file.probe
+                    && let Probe::Ready { info, edits, plan } = &mut file.probe
                 {
-                    workbench::update(&mut self.workbench, edits, info, message)
-                        .map(Message::Workbench)
+                    let task = workbench::update(&mut self.workbench, edits, info, message)
+                        .map(Message::Workbench);
+                    **plan = remux::plan(&edits.spec, info);
+                    task
                 } else {
                     Task::none()
                 }
+            }
+            Message::Jobs(jobs::Message::ChooseOutput) => {
+                if self.dialog_open {
+                    return Task::none();
+                }
+
+                let Some((target, current)) = self.active_file().and_then(|f| match &f.probe {
+                    Probe::Ready { edits, .. } => Some((f.id, edits.spec.output.clone())),
+                    _ => None,
+                }) else {
+                    return Task::none();
+                };
+
+                self.dialog_open = true;
+                window::latest().then(move |id| {
+                    let current = current.clone();
+                    let chosen =
+                        move |path| Message::Jobs(jobs::Message::OutputChosen(target, path));
+
+                    match id {
+                        Some(id) => window::run(id, move |parent| pick_output(parent, &current))
+                            .then(move |picked| Task::perform(picked, chosen)),
+                        None => Task::done(chosen(None)),
+                    }
+                })
+            }
+            Message::Jobs(jobs::Message::OutputChosen(id, path)) => {
+                self.dialog_open = false;
+                if let Some(path) = path
+                    && let Some(file) = self.files.get_mut(id)
+                    && let Probe::Ready { info, edits, plan } = &mut file.probe
+                {
+                    edits.spec.output = path;
+                    **plan = remux::plan(&edits.spec, info);
+                }
+                Task::none()
             }
         }
     }
@@ -372,7 +413,7 @@ impl App {
     }
 
     fn job_rail(&self) -> Element<'_, Message> {
-        container(space())
+        container(jobs::view(self.active_file()).map(Message::Jobs))
             .width(Fill)
             .height(Fill)
             .padding([16, 14])
@@ -438,6 +479,30 @@ fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send 
             .map(|h| h.path().to_owned())
             .collect()
     }
+}
+
+/// The save dialog for a job's output path, owned by `parent` and
+/// starting from `current`
+fn pick_output(
+    parent: &dyn Window,
+    current: &Path,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Save remux as")
+        .add_filter("Matroska / WebM", &["mkv", "mka", "mks", "webm"])
+        .add_filter("All files", &["*"])
+        .set_parent(parent);
+
+    if let Some(dir) = current.parent() {
+        dialog = dialog.set_directory(dir);
+    }
+
+    if let Some(name) = current.file_name() {
+        dialog = dialog.set_file_name(name.to_string_lossy());
+    }
+
+    let picked = dialog.save_file();
+    async move { picked.await.map(|h| h.path().to_owned()) }
 }
 
 /// "8 tracks · 3:08:36 · 31.9 GiB", with whatever the probe knew

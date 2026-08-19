@@ -3,6 +3,7 @@
 
 mod app;
 mod files;
+mod jobs;
 mod sortable;
 mod theme;
 mod workbench;

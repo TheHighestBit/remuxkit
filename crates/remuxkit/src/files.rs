@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::MediaInfo;
-use remuxkit_core::remux::{RemuxSpec, TrackSelection};
+use remuxkit_core::remux::{Plan, RemuxSpec, TrackSelection, plan};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
@@ -75,7 +75,12 @@ pub struct FileEntry {
 #[derive(Debug)]
 pub enum Probe {
     Pending,
-    Ready { info: Box<MediaInfo>, edits: Edits },
+    Ready {
+        info: Box<MediaInfo>,
+        edits: Edits,
+        /// What the spec will do, recomputed whenever the edits change
+        plan: Box<Plan>,
+    },
     Failed(Arc<Error>),
 }
 
@@ -84,6 +89,7 @@ impl Probe {
     pub fn ready(info: MediaInfo, input: &Path) -> Probe {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
         Probe::Ready {
+            plan: Box::new(plan(&spec, &info)),
             info: Box::new(info),
             edits: Edits::new(spec),
         }
