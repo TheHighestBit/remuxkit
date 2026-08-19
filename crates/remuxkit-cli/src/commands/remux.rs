@@ -5,7 +5,7 @@ use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
-    Change, Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan,
+    Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan,
 };
 use remuxkit_core::tools::Tools;
 
@@ -42,7 +42,7 @@ fn render_plan(plan: &Plan, th: &Theme) -> String {
     } else {
         out.push_str("Changes:\n");
         for c in &plan.changes {
-            out.push_str(&format!("  {}\n", describe(c)));
+            out.push_str(&format!("  {c}\n"));
         }
     }
 
@@ -72,54 +72,6 @@ fn render_plan(plan: &Plan, th: &Theme) -> String {
     }
 
     out
-}
-
-fn describe(c: &Change) -> String {
-    match c {
-        Change::Title { from, to } => format!("title: {} → {}", quoted(from), quoted(to)),
-        Change::Drop {
-            id,
-            kind,
-            saves: Some(bytes),
-        } => format!("drop {kind} #{id} (saves {})", format_size(*bytes)),
-        Change::Drop {
-            id,
-            kind,
-            saves: None,
-        } => format!("drop {kind} #{id}"),
-        Change::Reorder => "reorder tracks".to_owned(),
-        Change::Default { kind, from, to } => {
-            format!("default {kind}: {} → {}", ids(from), ids(to))
-        }
-        Change::Flag { id, flag, set } => {
-            format!("#{id}: {} {flag}", if *set { "set" } else { "clear" })
-        }
-        Change::Language { id, from, to } => format!(
-            "#{id} language: {} → {to}",
-            from.as_deref().unwrap_or("none")
-        ),
-        Change::Name { id, from, to } => format!("#{id} name: {} → {}", quoted(from), quoted(to)),
-        Change::DropChapters => "drop chapters".to_owned(),
-        Change::DropAttachments => "drop attachments".to_owned(),
-    }
-}
-
-/// `"The Title"`
-fn quoted(s: &Option<String>) -> String {
-    match s {
-        Some(s) => format!("\"{s}\""),
-        None => "none".to_owned(),
-    }
-}
-
-/// `#1, #2`, or `none` when the class has no default
-fn ids(ids: &[u64]) -> String {
-    if ids.is_empty() {
-        return "none".to_owned();
-    }
-
-    let ids: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
-    ids.join(", ")
 }
 
 /// Map the CLI flags onto a spec, starting from the identity remux
@@ -406,38 +358,6 @@ mod tests {
         let out = render_plan(&plan(&spec, &info), &Theme::plain());
         assert!(out.starts_with("No changes"), "got: {out}");
         assert!(out.contains("Cannot run:\n  ! "), "got: {out}");
-    }
-
-    #[test]
-    fn describes_the_change_forms_the_snapshot_misses() {
-        let title = Change::Title {
-            from: None,
-            to: Some("New".to_owned()),
-        };
-        assert_eq!(describe(&title), "title: none → \"New\"");
-
-        let forced = Change::Flag {
-            id: 4,
-            flag: TrackFlag::Forced,
-            set: true,
-        };
-        assert_eq!(describe(&forced), "#4: set forced");
-
-        let language = Change::Language {
-            id: 4,
-            from: Some("eng".to_owned()),
-            to: "ja".to_owned(),
-        };
-        assert_eq!(describe(&language), "#4 language: eng → ja");
-
-        let name = Change::Name {
-            id: 2,
-            from: Some("Surround".to_owned()),
-            to: None,
-        };
-        assert_eq!(describe(&name), "#2 name: \"Surround\" → none");
-
-        assert_eq!(describe(&Change::Reorder), "reorder tracks");
     }
 
     #[test]

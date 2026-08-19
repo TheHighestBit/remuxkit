@@ -99,7 +99,7 @@ fn changes_section<'a>(changes: &'a [Change]) -> iced::widget::Column<'a, Messag
     } else {
         scrollable(
             column(changes.iter().map(|c| {
-                text(format_change(c))
+                text(c.to_string())
                     .wrapping(Wrapping::WordOrGlyph)
                     .into()
             }))
@@ -112,55 +112,6 @@ fn changes_section<'a>(changes: &'a [Change]) -> iced::widget::Column<'a, Messag
     };
 
     column![header, body].spacing(8)
-}
-
-/// One line per change
-fn format_change(c: &Change) -> String {
-    match c {
-        Change::Title { from, to } => format!("title: {} → {}", quoted(from), quoted(to)),
-        Change::Drop {
-            id,
-            kind,
-            saves: Some(bytes),
-        } => format!("drop {kind} #{id} (saves {})", format_size(*bytes)),
-        Change::Drop {
-            id,
-            kind,
-            saves: None,
-        } => format!("drop {kind} #{id}"),
-        Change::Reorder => "reorder tracks".to_owned(),
-        Change::Default { kind, from, to } => {
-            format!("default {kind}: {} → {}", ids(from), ids(to))
-        }
-        Change::Flag { id, flag, set } => {
-            format!("#{id}: {} {flag}", if *set { "set" } else { "clear" })
-        }
-        Change::Language { id, from, to } => format!(
-            "#{id} language: {} → {to}",
-            from.as_deref().unwrap_or("none")
-        ),
-        Change::Name { id, from, to } => format!("#{id} name: {} → {}", quoted(from), quoted(to)),
-        Change::DropChapters => "drop chapters".to_owned(),
-        Change::DropAttachments => "drop attachments".to_owned(),
-    }
-}
-
-/// `"The Title"`, or `none` when absent
-fn quoted(s: &Option<String>) -> String {
-    match s {
-        Some(s) => format!("\"{s}\""),
-        None => "none".to_owned(),
-    }
-}
-
-/// `#1, #2`, or `none` when the class has no default
-fn ids(ids: &[u64]) -> String {
-    if ids.is_empty() {
-        return "none".to_owned();
-    }
-
-    let ids: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
-    ids.join(", ")
 }
 
 fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {

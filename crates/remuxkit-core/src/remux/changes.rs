@@ -27,21 +27,90 @@ pub enum Change {
     /// Every flag but default
     Flag {
         id: u64,
+        kind: TrackKind,
         flag: TrackFlag,
         set: bool,
     },
     Language {
         id: u64,
+        kind: TrackKind,
         from: Option<String>,
         to: String,
     },
     Name {
         id: u64,
+        kind: TrackKind,
         from: Option<String>,
         to: Option<String>,
     },
     DropChapters,
     DropAttachments,
+}
+
+/// The dry-run wording
+impl std::fmt::Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Change::Title { from, to } => {
+                write!(f, "title: {} → {}", quoted(from), quoted(to))
+            }
+            Change::Drop {
+                id,
+                kind,
+                saves: Some(bytes),
+            } => write!(
+                f,
+                "drop {kind} #{id} (saves {})",
+                crate::probe::display::format_size(*bytes)
+            ),
+            Change::Drop {
+                id,
+                kind,
+                saves: None,
+            } => write!(f, "drop {kind} #{id}"),
+            Change::Reorder => f.write_str("reorder tracks"),
+            Change::Default { kind, from, to } => {
+                write!(f, "default {kind}: {} → {}", ids(from), ids(to))
+            }
+            Change::Flag {
+                id,
+                kind,
+                flag,
+                set,
+            } => {
+                let action = if *set { "set" } else { "clear" };
+                write!(f, "{kind} #{id}: {action} {flag}")
+            }
+            Change::Language { id, kind, from, to } => write!(
+                f,
+                "{kind} #{id} language: {} → {to}",
+                from.as_deref().unwrap_or("none")
+            ),
+            Change::Name { id, kind, from, to } => {
+                write!(f, "{kind} #{id} name: {} → {}", quoted(from), quoted(to))
+            }
+            Change::DropChapters => f.write_str("drop chapters"),
+            Change::DropAttachments => f.write_str("drop attachments"),
+        }
+    }
+}
+
+/// `"The Title"`, or `none` when absent
+fn quoted(s: &Option<String>) -> String {
+    match s {
+        Some(s) => format!("\"{s}\""),
+        None => "none".to_owned(),
+    }
+}
+
+/// `#1, #2`, or `none` when the class has no default
+fn ids(ids: &[u64]) -> String {
+    if ids.is_empty() {
+        return "none".to_owned();
+    }
+
+    let ids: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    ids.join(", ")
 }
 
 /// Calculates the differences between the source and the resulting file
@@ -82,7 +151,7 @@ pub fn changes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Change> {
                 kind,
                 saves: common.size_estimate(),
             }),
-            Some(selected) => track_changes(&mut out, selected, common),
+            Some(selected) => track_changes(&mut out, selected, kind, common),
         }
     }
 
@@ -131,7 +200,12 @@ pub fn changes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Change> {
 }
 
 /// The kept track's edits that take effect, in flag, language, name order
-fn track_changes(out: &mut Vec<Change>, selected: &TrackSelection, common: &TrackCommon) {
+fn track_changes(
+    out: &mut Vec<Change>,
+    selected: &TrackSelection,
+    kind: TrackKind,
+    common: &TrackCommon,
+) {
     let id = selected.id;
 
     for flag in TrackFlag::ALL {
@@ -142,7 +216,12 @@ fn track_changes(out: &mut Vec<Change>, selected: &TrackSelection, common: &Trac
         if let Some(set) = selected.flag(flag)
             && flag.of(common) != set
         {
-            out.push(Change::Flag { id, flag, set });
+            out.push(Change::Flag {
+                id,
+                kind,
+                flag,
+                set,
+            });
         }
     }
 
@@ -157,6 +236,7 @@ fn track_changes(out: &mut Vec<Change>, selected: &TrackSelection, common: &Trac
         if !from.is_some_and(|from| languages::is_same(from, to)) {
             out.push(Change::Language {
                 id,
+                kind,
                 from: from.map(str::to_owned),
                 to: to.clone(),
             });
@@ -169,6 +249,7 @@ fn track_changes(out: &mut Vec<Change>, selected: &TrackSelection, common: &Trac
         Edit::Set(name) if source_name == Some(name.as_str()) => {}
         Edit::Set(name) => out.push(Change::Name {
             id,
+            kind,
             from: source_name.map(str::to_owned),
             to: Some(name.clone()),
         }),
@@ -176,6 +257,7 @@ fn track_changes(out: &mut Vec<Change>, selected: &TrackSelection, common: &Trac
             if let Some(from) = source_name {
                 out.push(Change::Name {
                     id,
+                    kind,
                     from: Some(from.to_owned()),
                     to: None,
                 });
@@ -259,21 +341,25 @@ mod tests {
                 },
                 Change::Language {
                     id: 1,
+                    kind: TrackKind::Audio,
                     from: Some("en-US".to_owned()),
                     to: "en".to_owned()
                 },
                 Change::Name {
                     id: 1,
+                    kind: TrackKind::Audio,
                     from: Some("Surround".to_owned()),
                     to: None
                 },
                 Change::Flag {
                     id: 2,
+                    kind: TrackKind::Audio,
                     flag: TrackFlag::Forced,
                     set: true
                 },
                 Change::Name {
                     id: 2,
+                    kind: TrackKind::Audio,
                     from: None,
                     to: Some("German".to_owned())
                 },
@@ -350,5 +436,66 @@ mod tests {
         s.keep_chapters = false;
         s.keep_attachments = false;
         assert_eq!(changes(&s, &probe), vec![Change::DropChapters]);
+    }
+
+    #[test]
+    fn display_wording() {
+        let cases: Vec<(Change, &str)> = vec![
+            (
+                Change::Title {
+                    from: None,
+                    to: Some("New".to_owned()),
+                },
+                "title: none → \"New\"",
+            ),
+            (
+                Change::Drop {
+                    id: 3,
+                    kind: TrackKind::Audio,
+                    saves: Some(271_573_248),
+                },
+                "drop audio #3 (saves 259.0 MiB)",
+            ),
+            (
+                Change::Default {
+                    kind: TrackKind::Subtitle,
+                    from: Vec::new(),
+                    to: vec![4],
+                },
+                "default subtitle: none → #4",
+            ),
+            (
+                Change::Flag {
+                    id: 4,
+                    kind: TrackKind::Subtitle,
+                    flag: TrackFlag::Forced,
+                    set: true,
+                },
+                "subtitle #4: set forced",
+            ),
+            (
+                Change::Language {
+                    id: 2,
+                    kind: TrackKind::Audio,
+                    from: Some("eng".to_owned()),
+                    to: "ja".to_owned(),
+                },
+                "audio #2 language: eng → ja",
+            ),
+            (
+                Change::Name {
+                    id: 2,
+                    kind: TrackKind::Audio,
+                    from: Some("Surround".to_owned()),
+                    to: None,
+                },
+                "audio #2 name: \"Surround\" → none",
+            ),
+            (Change::Reorder, "reorder tracks"),
+        ];
+
+        for (change, expected) in cases {
+            assert_eq!(change.to_string(), expected);
+        }
     }
 }
