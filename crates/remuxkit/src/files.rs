@@ -78,6 +78,8 @@ pub struct FileEntry {
 
 #[derive(Debug)]
 pub enum JobState {
+    /// Waiting for the job slot
+    Queued,
     Running {
         /// `None` until the first progress event
         progress: Option<f32>,

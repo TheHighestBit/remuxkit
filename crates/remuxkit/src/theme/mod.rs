@@ -13,6 +13,8 @@ use iced::theme::{self, Palette};
 use iced::{Color, color};
 use remuxkit_core::remux::TrackKind;
 
+use crate::files::JobState;
+
 /// An element drawn with the app theme
 pub type Element<'a, Message> = iced::Element<'a, Message, Theme>;
 
@@ -97,6 +99,16 @@ impl Theme {
             TrackKind::Video => self.video,
             TrackKind::Audio => self.audio,
             TrackKind::Subtitle => self.subtitle,
+        }
+    }
+
+    /// The colour a job state is signalled in wherever it appears
+    pub fn job_color(&self, job: &JobState) -> Color {
+        match job {
+            JobState::Queued => self.text_dim,
+            JobState::Running { .. } => self.running,
+            JobState::Done(_) => self.success,
+            JobState::Failed(_) => self.danger,
         }
     }
 }

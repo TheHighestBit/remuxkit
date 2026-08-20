@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -5,11 +6,11 @@ use std::time::{Duration, Instant};
 use iced::futures::{SinkExt, stream};
 use iced::widget::pane_grid::{self, PaneGrid};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, scrollable, text};
+use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
 use iced::window::Window;
 use iced::{Event, Fill, Size, Subscription, Task, event, window};
 use remuxkit_core::error::Error;
-use remuxkit_core::job::{JobCanceller, JobEvent};
+use remuxkit_core::job::{JobCanceller, JobError, JobEvent, JobOutcome};
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux;
@@ -52,6 +53,8 @@ pub struct App {
     tools_check: Option<Result<(), Arc<Error>>>,
     probe_limit: Arc<Semaphore>,
     files: Files,
+    /// Files whose jobs wait for the single job slot, in start order
+    queue: VecDeque<FileId>,
     active: Option<FileId>,
     /// Files are being dragged over the window
     drag_over: bool,
@@ -122,6 +125,7 @@ impl App {
             tools_check: None,
             probe_limit: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
             files: Files::default(),
+            queue: VecDeque::new(),
             active: None,
             drag_over: false,
             dialog_open: false,
@@ -284,22 +288,30 @@ impl App {
                 let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) else {
                     return Task::none();
                 };
-                let Probe::Ready { edits, plan, .. } = &file.probe else {
+                let Probe::Ready { plan, .. } = &file.probe else {
                     return Task::none();
                 };
-                if !plan.errors.is_empty() || matches!(file.job, Some(JobState::Running { .. })) {
+                if !plan.errors.is_empty()
+                    || matches!(file.job, Some(JobState::Queued | JobState::Running { .. }))
+                {
                     return Task::none();
                 }
 
-                file.job = Some(JobState::Running {
-                    progress: None,
-                    started: Instant::now(),
-                    warnings: Vec::new(),
-                    canceller: None,
-                    cancelling: false,
-                });
+                file.job = Some(JobState::Queued);
+                let id = file.id;
+                self.queue.push_back(id);
+                self.pump()
+            }
+            Message::Jobs(jobs::Message::Dequeue) => {
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                    && matches!(file.job, Some(JobState::Queued))
+                {
+                    file.job = None;
+                    let id = file.id;
+                    self.queue.retain(|q| *q != id);
+                }
 
-                run_job(self.tools.clone(), edits.spec.clone(), file.id)
+                Task::none()
             }
             Message::Jobs(jobs::Message::Cancel) => {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
@@ -335,13 +347,19 @@ impl App {
                         }
                         // error lines reappear in the final failure report
                         JobUpdate::Event(JobEvent::Error(_)) => {}
+                        // the slot is free: the queue's head can start
                         JobUpdate::Finished(report) => {
                             file.job = Some(JobState::Done(report));
                             refresh_plan(file);
+                            return self.pump();
                         }
                         JobUpdate::Failed(e) => {
-                            file.job = Some(JobState::Failed(e));
+                            file.job = match e.as_ref() {
+                                Error::Job(JobError::Cancelled) => None,
+                                _ => Some(JobState::Failed(e)),
+                            };
                             refresh_plan(file);
+                            return self.pump();
                         }
                     }
                 }
@@ -350,6 +368,37 @@ impl App {
             }
             Message::Tick => Task::none(),
         }
+    }
+
+    /// Start the queue's head once the single job slot is free
+    fn pump(&mut self) -> Task<Message> {
+        let busy = self
+            .files
+            .iter()
+            .any(|f| matches!(f.job, Some(JobState::Running { .. })));
+        if busy {
+            return Task::none();
+        }
+
+        while let Some(id) = self.queue.pop_front() {
+            if let Some(file) = self.files.get_mut(id)
+                && matches!(file.job, Some(JobState::Queued))
+                && let Probe::Ready { edits, .. } = &file.probe
+            {
+                let spec = edits.spec.clone();
+                file.job = Some(JobState::Running {
+                    progress: None,
+                    started: Instant::now(),
+                    warnings: Vec::new(),
+                    canceller: None,
+                    cancelling: false,
+                });
+
+                return run_job(self.tools.clone(), spec, id);
+            }
+        }
+
+        Task::none()
     }
 
     /// Hold the workbench at [`WORKBENCH_MIN_WIDTH`]
@@ -495,30 +544,58 @@ impl App {
     }
 
     fn file_row<'a>(&'a self, file: &'a FileEntry) -> Element<'a, Message> {
-        let (status, style): (String, fn(&Theme) -> text::Style) = match &file.probe {
-            Probe::Pending => ("probing…".to_owned(), theme::text::faint),
-            Probe::Ready { info, .. } => (summary(info), theme::text::dim),
-            Probe::Failed(e) => (describe(e), theme::text::danger),
+        // the job's state or the probe's in case no job is running
+        let (status, style): (String, fn(&Theme) -> text::Style) = match (&file.probe, &file.job) {
+            (Probe::Pending, _) => ("probing…".to_owned(), theme::text::faint),
+            (Probe::Failed(e), _) => (describe(e.as_ref()), theme::text::danger),
+            (Probe::Ready { info, .. }, None) => (summary(info), theme::text::dim),
+            (_, Some(job)) => job_status(job, self.place_in_queue(file.id)),
         };
 
-        button(
-            column![
-                text(file.name())
-                    .font(theme::font::UI_MEDIUM)
-                    .wrapping(Wrapping::WordOrGlyph),
-                text(status)
-                    .size(theme::text::SMALL)
-                    .font(theme::font::MONO)
-                    .wrapping(Wrapping::WordOrGlyph)
-                    .style(style),
-            ]
-            .spacing(4),
-        )
-        .on_press(Message::Select(file.id))
-        .width(Fill)
-        .padding([9, 10])
-        .style(theme::button::file_row(self.active == Some(file.id)))
-        .into()
+        let mut name = row![].spacing(6).align_y(iced::Center);
+        if let Some(color) = file.job.as_ref().map(|j| self.theme.job_color(j)) {
+            name = name.push(
+                container(space())
+                    .width(7)
+                    .height(7)
+                    .style(theme::container::dot(color)),
+            );
+        }
+        name = name.push(
+            text(file.name())
+                .font(theme::font::UI_MEDIUM)
+                .wrapping(Wrapping::WordOrGlyph),
+        );
+
+        let mut body = column![
+            name,
+            text(status)
+                .size(theme::text::SMALL)
+                .font(theme::font::MONO)
+                .wrapping(Wrapping::WordOrGlyph)
+                .style(style),
+        ]
+        .spacing(4);
+
+        if let Some(JobState::Running { progress, .. }) = &file.job {
+            body = body.push(
+                progress_bar(0.0..=1.0, progress.unwrap_or(0.0))
+                    .girth(3)
+                    .length(Fill),
+            );
+        }
+
+        button(body)
+            .on_press(Message::Select(file.id))
+            .width(Fill)
+            .padding([9, 10])
+            .style(theme::button::file_row(self.active == Some(file.id)))
+            .into()
+    }
+
+    /// Queued jobs before this one
+    fn place_in_queue(&self, id: FileId) -> usize {
+        self.queue.iter().position(|q| *q == id).unwrap_or(0)
     }
 
     fn tools_footer(&self) -> Element<'_, Message> {
@@ -543,12 +620,52 @@ impl App {
     }
 
     fn job_rail(&self) -> Element<'_, Message> {
-        container(jobs::view(self.active_file(), &self.theme).map(Message::Jobs))
+        let ahead = self
+            .active
+            .and_then(|id| self.queue.iter().position(|q| *q == id));
+
+        container(jobs::view(self.active_file(), ahead, &self.theme).map(Message::Jobs))
             .width(Fill)
             .height(Fill)
             .padding([16, 14])
             .style(theme::container::rail)
             .into()
+    }
+}
+
+/// The rail row's one-word job status, `remuxing · 62%`, `done · 5.9 GiB`
+fn job_status(job: &JobState, ahead: usize) -> (String, fn(&Theme) -> text::Style) {
+    match job {
+        JobState::Queued => {
+            let line = match ahead {
+                0 => "queued · next".to_owned(),
+                n => format!("queued · {n} ahead"),
+            };
+            (line, theme::text::dim)
+        }
+        JobState::Running {
+            cancelling: true, ..
+        } => ("cancelling…".to_owned(), theme::text::dim),
+        JobState::Running { progress, .. } => {
+            let line = match progress {
+                None => "starting…".to_owned(),
+                Some(p) => format!("remuxing · {:.0}%", p * 100.0),
+            };
+            (line, theme::text::dim)
+        }
+        JobState::Done(report) => {
+            let mut line = match report.outcome {
+                JobOutcome::Success => "done".to_owned(),
+                JobOutcome::SuccessWithWarnings => "done · with warnings".to_owned(),
+            };
+            if let Some(size) = report.output.as_ref().and_then(|o| o.container.size_bytes) {
+                line.push_str(&format!(" · {}", format_size(size)));
+            }
+            (line, |t: &Theme| text::Style {
+                color: Some(t.success),
+            })
+        }
+        JobState::Failed(_) => ("failed".to_owned(), theme::text::danger),
     }
 }
 

@@ -29,13 +29,20 @@ pub enum Message {
     ResetAll,
     /// Allow replacing an existing output file
     Overwrite(bool),
-    /// Start the job
+    /// Queue the job
     Remux,
     /// Stop the running job; the driver removes what it created
     Cancel,
+    /// Take the queued job back out
+    Dequeue,
 }
 
-pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
+/// `ahead`: queued jobs before this file's, when its job is queued
+pub fn view<'a>(
+    file: Option<&'a FileEntry>,
+    ahead: Option<usize>,
+    palette: &Theme,
+) -> Element<'a, Message> {
     let Some(file) = file else {
         return empty("No file chosen".to_owned());
     };
@@ -60,6 +67,9 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
             canceller.is_some() && !cancelling,
             *cancelling,
         ),
+        (Probe::Ready { edits, plan, .. }, Some(JobState::Queued)) => {
+            queued(&edits.spec, plan, ahead.unwrap_or(0), palette)
+        }
         (Probe::Ready { edits, plan, .. }, job) => {
             preview(&edits.spec, plan, job.as_ref(), palette)
         }
@@ -85,7 +95,7 @@ fn preview<'a>(
 ) -> Element<'a, Message> {
     let mut pane = column![
         output_section(&spec.output, Some(spec.overwrite)),
-        changes_section(&plan.changes, palette).height(Fill),
+        changes_section(&plan.changes, true, palette).height(Fill),
         footer(plan),
     ]
     .spacing(18);
@@ -107,10 +117,41 @@ fn preview<'a>(
     pane.push(remux).into()
 }
 
+/// The job as it waits its turn: the preview, read-only, and Remove
+fn queued<'a>(
+    spec: &'a RemuxSpec,
+    plan: &'a Plan,
+    ahead: usize,
+    palette: &Theme,
+) -> Element<'a, Message> {
+    let place = match ahead {
+        0 => "queued · next".to_owned(),
+        1 => "queued · 1 job ahead".to_owned(),
+        n => format!("queued · {n} jobs ahead"),
+    };
+
+    column![
+        output_section(&spec.output, None),
+        changes_section(&plan.changes, false, palette).height(Fill),
+        footer(plan),
+        column![
+            mono(place).style(theme::text::dim),
+            button(text("Remove from queue").width(Fill).center())
+                .on_press(Message::Dequeue)
+                .width(Fill)
+                .padding([9, 12])
+                .style(theme::button::secondary),
+        ]
+        .spacing(6),
+    ]
+    .spacing(18)
+    .into()
+}
+
 /// The last run's one-line result
 fn outcome<'a>(job: &'a JobState) -> Option<Element<'a, Message>> {
     let (line, style): (String, fn(&Theme) -> iced::widget::container::Style) = match job {
-        JobState::Running { .. } => return None,
+        JobState::Queued | JobState::Running { .. } => return None,
         JobState::Failed(e) => (describe(e.as_ref()), theme::container::danger),
         JobState::Done(report) => {
             let mut line = match report.outcome {
@@ -279,8 +320,10 @@ fn output_section<'a>(output: &'a Path, overwrite: Option<bool>) -> Element<'a, 
     .into()
 }
 
+/// `editable` allows resetting changes; a queued job's list is display only
 fn changes_section<'a>(
     changes: &'a [Change],
+    editable: bool,
     palette: &Theme,
 ) -> iced::widget::Column<'a, Message, Theme> {
     let mut header = row![title(match changes.len() {
@@ -288,7 +331,7 @@ fn changes_section<'a>(
         n => format!("CHANGES · {n}"),
     })]
     .align_y(Center);
-    if !changes.is_empty() {
+    if editable && !changes.is_empty() {
         header = header.push(space().width(Fill)).push(
             button(text("reset all").size(theme::text::SMALL))
                 .on_press(Message::ResetAll)
@@ -304,7 +347,7 @@ fn changes_section<'a>(
             .wrapping(Wrapping::WordOrGlyph)
             .into()
     } else {
-        scrollable(column(changes.iter().map(|c| change_line(c, palette))).spacing(6))
+        scrollable(column(changes.iter().map(|c| change_line(c, editable, palette))).spacing(6))
             .direction(scrollable::Direction::Vertical(
                 theme::scrollable::thin_scrollbar(),
             ))
@@ -315,20 +358,21 @@ fn changes_section<'a>(
 }
 
 /// One change and its `↺`, which undoes the edit behind it
-fn change_line<'a>(c: &'a Change, palette: &Theme) -> Element<'a, Message> {
+fn change_line<'a>(c: &'a Change, editable: bool, palette: &Theme) -> Element<'a, Message> {
+    let line = rich_text(spans(c, palette))
+        .wrapping(Wrapping::WordOrGlyph)
+        .width(Fill);
+
+    if !editable {
+        return line.into();
+    }
+
     let reset = button(text("\u{21ba}").size(theme::text::SMALL))
         .on_press_with(|| Message::Reset(c.clone()))
         .padding([2, 7])
         .style(theme::button::secondary);
 
-    row![
-        rich_text(spans(c, palette))
-            .wrapping(Wrapping::WordOrGlyph)
-            .width(Fill),
-        reset,
-    ]
-    .spacing(8)
-    .into()
+    row![line, reset].spacing(8).into()
 }
 
 /// Adds additional styling to the `Change`'s `Display` implementation

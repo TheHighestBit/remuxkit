@@ -78,6 +78,15 @@ pub fn warning(theme: &Theme) -> Style {
         )
 }
 
+/// A file row's job status dot, in [`Theme::job_color`]
+pub fn dot(color: Color) -> impl Fn(&Theme) -> Style {
+    move |_theme| {
+        Style::default()
+            .background(color)
+            .border(border::rounded(4))
+    }
+}
+
 /// Success text
 pub fn success(theme: &Theme) -> Style {
     Style::default()
