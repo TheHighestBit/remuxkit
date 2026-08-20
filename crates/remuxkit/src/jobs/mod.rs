@@ -4,7 +4,9 @@ use iced::widget::text::{Span, Wrapping};
 use iced::widget::{button, column, container, rich_text, row, scrollable, space, span, text};
 use iced::{Center, Fill};
 use remuxkit_core::probe::display::format_size;
-use remuxkit_core::remux::{Change, Estimate, Plan, StepInfo, TrackKind, id_list, quoted};
+use remuxkit_core::remux::{
+    Change, Estimate, Plan, RemuxSpec, SpecError, StepInfo, TrackKind, id_list, quoted,
+};
 
 use crate::files::{FileEntry, FileId, Probe};
 use crate::theme::{self, Element, Theme};
@@ -20,6 +22,8 @@ pub enum Message {
     Reset(Change),
     /// Undo every edit, back to the identity remux
     ResetAll,
+    /// Allow replacing an existing output file
+    Overwrite(bool),
 }
 
 pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
@@ -30,7 +34,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
     match &file.probe {
         Probe::Pending => empty("probing…".to_owned()),
         Probe::Failed(_) => empty("nothing to run: the probe failed".to_owned()),
-        Probe::Ready { edits, plan, .. } => preview(&edits.spec.output, plan, palette),
+        Probe::Ready { edits, plan, .. } => preview(&edits.spec, plan, palette),
     }
 }
 
@@ -45,25 +49,34 @@ fn empty<'a>(status: String) -> Element<'a, Message> {
     .into()
 }
 
-fn preview<'a>(output: &'a Path, plan: &'a Plan, palette: &Theme) -> Element<'a, Message> {
-    column![
-        output_section(output),
+fn preview<'a>(spec: &'a RemuxSpec, plan: &'a Plan, palette: &Theme) -> Element<'a, Message> {
+    let mut pane = column![
+        output_section(&spec.output, spec.overwrite),
         changes_section(&plan.changes, palette).height(Fill),
-        footer(plan),
     ]
-    .spacing(18)
-    .into()
+    .spacing(18);
+
+    if !plan.errors.is_empty() {
+        pane = pane.push(blockers(&plan.errors));
+    }
+
+    pane.push(footer(plan)).into()
 }
 
-fn output_section<'a>(output: &'a Path) -> Element<'a, Message> {
+fn output_section<'a>(output: &'a Path, overwrite: bool) -> Element<'a, Message> {
     let header = row![
         title("OUTPUT".to_owned()),
         space().width(Fill),
+        button(text("overwrite").size(theme::text::SMALL))
+            .on_press(Message::Overwrite(!overwrite))
+            .padding([2, 7])
+            .style(theme::button::pill(overwrite)),
         button(text("Choose…").size(theme::text::SMALL))
             .on_press(Message::ChooseOutput)
             .padding([2, 9])
             .style(theme::button::secondary),
     ]
+    .spacing(6)
     .align_y(Center);
 
     let name = output
@@ -187,6 +200,23 @@ fn spans(c: &Change, palette: &Theme) -> Vec<Span<'static>> {
             vec![span(c.to_string())]
         }
     }
+}
+
+/// Why the job cannot run yet
+fn blockers<'a>(errors: &'a [SpecError]) -> Element<'a, Message> {
+    column(errors.iter().map(|e| {
+        container(
+            text(e.to_string())
+                .size(theme::text::SMALL)
+                .wrapping(Wrapping::WordOrGlyph),
+        )
+        .width(Fill)
+        .padding([7, 10])
+        .style(theme::container::danger)
+        .into()
+    }))
+    .spacing(3)
+    .into()
 }
 
 fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {

@@ -77,3 +77,15 @@ pub fn warning(theme: &Theme) -> Style {
                 .color(theme.warning.scale_alpha(0.35)),
         )
 }
+
+/// A strip for a blocker: the job cannot run while one shows
+pub fn danger(theme: &Theme) -> Style {
+    Style::default()
+        .color(theme.danger)
+        .background(theme.danger.scale_alpha(0.08))
+        .border(
+            border::rounded(5)
+                .width(1)
+                .color(theme.danger.scale_alpha(0.35)),
+        )
+}

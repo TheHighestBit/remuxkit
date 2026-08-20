@@ -227,6 +227,9 @@ impl App {
                     && let Some(file) = self.files.get_mut(id)
                     && let Probe::Ready { info, edits, plan } = &mut file.probe
                 {
+                    // the save dialog already asked the user about replacing an
+                    // existing file
+                    edits.spec.overwrite = path.exists();
                     edits.spec.output = path;
                     **plan = remux::plan(&edits.spec, info);
                 }
@@ -247,6 +250,16 @@ impl App {
                     && let Probe::Ready { info, edits, plan } = &mut file.probe
                 {
                     workbench::reset_all(edits, info);
+                    **plan = remux::plan(&edits.spec, info);
+                }
+
+                Task::none()
+            }
+            Message::Jobs(jobs::Message::Overwrite(set)) => {
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                    && let Probe::Ready { info, edits, plan } = &mut file.probe
+                {
+                    edits.spec.overwrite = set;
                     **plan = remux::plan(&edits.spec, info);
                 }
 
