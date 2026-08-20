@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod bouncer;
 mod files;
 mod jobs;
 mod sortable;

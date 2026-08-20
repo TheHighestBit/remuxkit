@@ -180,18 +180,24 @@ fn running<'a>(
         }
     };
 
-    let warnings = scrollable(
-        column(
-            warnings
-                .iter()
-                .map(|w| strip(w.clone(), theme::container::warning)),
+    // the empty middle belongs to the screen saver until a warning needs it
+    let middle: Element<'a, Message> = if warnings.is_empty() {
+        crate::bouncer::bouncer()
+    } else {
+        scrollable(
+            column(
+                warnings
+                    .iter()
+                    .map(|w| strip(w.clone(), theme::container::warning)),
+            )
+            .spacing(3),
         )
-        .spacing(3),
-    )
-    .direction(scrollable::Direction::Vertical(
-        theme::scrollable::thin_scrollbar(),
-    ))
-    .height(Fill);
+        .direction(scrollable::Direction::Vertical(
+            theme::scrollable::thin_scrollbar(),
+        ))
+        .height(Fill)
+        .into()
+    };
 
     let cancel = button(
         text(if cancelling {
@@ -215,7 +221,7 @@ fn running<'a>(
             mono(status).style(theme::text::dim)
         ]
         .spacing(8),
-        warnings,
+        middle,
         column![
             cancel,
             text("stops the job and removes the partial output")
