@@ -17,7 +17,7 @@ mod testutil;
 mod verify;
 
 pub use args::to_mkvmerge_args;
-pub use changes::{Change, changes};
+pub use changes::{Change, changes, id_list, quoted};
 pub use estimate::{Estimate, estimate};
 pub use plan::{Plan, StepInfo, plan};
 pub use run::{JobReport, RunningJob, Verification, run};

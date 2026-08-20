@@ -594,7 +594,6 @@ mod tests {
                         extra: RawMediaInfoExtra {
                             dynamic_objects: Some(11),
                         },
-                        ..Default::default()
                     },
                     RawMediaInfoTrack {
                         track_type: Some("Audio".into()),
@@ -849,7 +848,6 @@ mod tests {
             SideData::ContentLight(RawContentLight {
                 max_content: Some(1114),
                 max_average: Some(109),
-                ..Default::default()
             }),
             SideData::MasteringDisplay(Box::new(RawMasteringDisplay {
                 min_luminance: Some("5368709/1073741824".parse().unwrap()),

@@ -15,7 +15,7 @@ use remuxkit_core::probe::{
     AudioTrack, DvProfile, HdrFormat, MediaInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track,
     TrackCommon, VideoTrack,
 };
-use remuxkit_core::remux::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection};
+use remuxkit_core::remux::{Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection};
 
 use crate::files::{self, Edits, FileEntry, FileId, Probe};
 use crate::sortable::sortable;
@@ -254,6 +254,69 @@ pub fn update(
         Message::LanguagePickerClosed => state.reset_picker(),
     }
     Task::none()
+}
+
+/// Undo the edit behind one planned change, the jobs pane's `↺`
+pub fn reset(edits: &mut Edits, info: &MediaInfo, change: &Change) {
+    let Edits {
+        spec,
+        parked,
+        order,
+    } = edits;
+
+    match change {
+        Change::Title { .. } => spec.title = Edit::Keep,
+        Change::Drop { id, .. } => {
+            if let Some(at) = parked.iter().position(|t| t.id == *id) {
+                include(spec, order, parked.remove(at), info);
+            }
+        }
+        Change::Reorder => {
+            // kept tracks back to source order; excluded rows hold their slots
+            let mut ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
+            ids.sort_unstable();
+            let mut ids = ids.into_iter();
+            for slot in order.iter_mut() {
+                if spec.tracks.iter().any(|t| t.id == *slot) {
+                    *slot = ids.next().expect("as many kept slots as kept ids");
+                }
+            }
+
+            follow(spec, order);
+        }
+        // the change is one line per class, so its reset reaches the class
+        Change::Default { kind, .. } => {
+            for track in spec.tracks.iter_mut().filter(|t| t.kind == *kind) {
+                track.default = None;
+            }
+        }
+        Change::Flag { id, flag, .. } => {
+            if let Some(t) = spec.track_mut(*id) {
+                *t.flag_mut(*flag) = None;
+            }
+        }
+        Change::Language { id, .. } => {
+            if let Some(t) = spec.track_mut(*id) {
+                t.language = None;
+            }
+        }
+        Change::Name { id, .. } => {
+            if let Some(t) = spec.track_mut(*id) {
+                t.name = Edit::Keep;
+            }
+        }
+        Change::DropChapters => spec.keep_chapters = true,
+        Change::DropAttachments => spec.keep_attachments = true,
+    }
+}
+
+/// Back to the identity remux; only the chosen output path survives
+pub fn reset_all(edits: &mut Edits, info: &MediaInfo) {
+    *edits = Edits::new(RemuxSpec::keeping_all(
+        info,
+        edits.spec.input.clone(),
+        edits.spec.output.clone(),
+    ));
 }
 
 /// Same text is no edit, nothing is a clear, anything else is set
@@ -666,21 +729,16 @@ fn tracks<'a>(
     }
 
     // always in this order; a track never moves between sections
-    let sections: [(&str, Rows<'a>, Pick, Option<TrackKind>); 4] = [
-        ("video", video, |t| t.video, Some(TrackKind::Video)),
-        ("audio", audio, |t| t.audio, Some(TrackKind::Audio)),
-        (
-            "subtitles",
-            subtitles,
-            |t| t.subtitle,
-            Some(TrackKind::Subtitle),
-        ),
-        ("other", other, |t| t.text_dim, None),
+    let sections: [(&str, Rows<'a>, Option<TrackKind>); 4] = [
+        ("video", video, Some(TrackKind::Video)),
+        ("audio", audio, Some(TrackKind::Audio)),
+        ("subtitles", subtitles, Some(TrackKind::Subtitle)),
+        ("other", other, None),
     ];
     let sections = sections
         .into_iter()
-        .filter(|(_, rows, _, _)| !rows.is_empty())
-        .map(|(name, rows, color, kind)| section(name, rows, color, kind, state, compact));
+        .filter(|(_, rows, _)| !rows.is_empty())
+        .map(|(name, rows, kind)| section(name, rows, kind, state, compact));
 
     scrollable(column(sections).spacing(14).width(Fill))
         .id(TRACKS)
@@ -710,7 +768,6 @@ impl Rows<'_> {
 fn section<'a>(
     name: &str,
     rows: Rows<'a>,
-    color: Pick,
     kind: Option<TrackKind>,
     state: &'a State,
     compact: bool,
@@ -725,7 +782,7 @@ fn section<'a>(
     let heading = text(format!("{} · {count}", name.to_uppercase()))
         .size(theme::text::SMALL)
         .font(theme::font::UI_SEMIBOLD)
-        .style(theme::text::color(color));
+        .style(theme::text::class(kind));
 
     let mut header = row![heading]
         .spacing(12)
@@ -1591,6 +1648,143 @@ mod tests {
             Message::Flag(1, TrackFlag::Default),
         );
         assert_eq!(edits.spec.tracks[0].default, Some(false));
+    }
+
+    #[test]
+    fn reset_undoes_the_edit_behind_each_change() {
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        // reset reads only the addressing fields, so the rest can be blank
+        let name = Change::Name {
+            id: 2,
+            kind: TrackKind::Audio,
+            from: None,
+            to: None,
+        };
+        let language = Change::Language {
+            id: 2,
+            kind: TrackKind::Audio,
+            from: None,
+            to: String::new(),
+        };
+        let forced = Change::Flag {
+            id: 3,
+            kind: TrackKind::Audio,
+            flag: TrackFlag::Forced,
+            set: true,
+        };
+
+        send(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Title("Mile".to_owned()),
+        );
+        edits.spec.keep_chapters = false;
+        edits.spec.keep_attachments = false;
+        reset(
+            &mut edits,
+            &info,
+            &Change::Title {
+                from: None,
+                to: None,
+            },
+        );
+        reset(&mut edits, &info, &Change::DropChapters);
+        reset(&mut edits, &info, &Change::DropAttachments);
+        assert_eq!(edits.spec.title, Edit::Keep);
+        assert!(edits.spec.keep_chapters && edits.spec.keep_attachments);
+
+        send(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Name(2, "X".to_owned()),
+        );
+        edits.spec.tracks[1].language = Some("et".to_owned());
+        send(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(3, TrackFlag::Forced),
+        );
+        reset(&mut edits, &info, &name);
+        reset(&mut edits, &info, &language);
+        reset(&mut edits, &info, &forced);
+        assert_eq!(edits.spec.tracks[1].name, Edit::Keep);
+        assert_eq!(edits.spec.tracks[1].language, None);
+        assert_eq!(edits.spec.tracks[2].forced, None);
+
+        // the promote-and-demote is one change, so one reset clears the class
+        send(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Flag(2, TrackFlag::Default),
+        );
+        reset(
+            &mut edits,
+            &info,
+            &Change::Default {
+                kind: TrackKind::Audio,
+                from: vec![1],
+                to: vec![2],
+            },
+        );
+        let defaults: Vec<Option<bool>> = edits.spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(defaults, [None, None, None]);
+
+        // a drop's reset brings the parked track back between its neighbours
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
+        reset(
+            &mut edits,
+            &info,
+            &Change::Drop {
+                id: 2,
+                kind: TrackKind::Audio,
+                saves: None,
+            },
+        );
+        assert_eq!(ids(&edits.spec), [1, 2, 3]);
+        assert!(edits.parked.is_empty());
+
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
+        send(&mut state, &mut edits, &info, Message::Move(3, 0));
+        assert_eq!(edits.order, [3, 1, 2]);
+        reset(&mut edits, &info, &Change::Reorder);
+        assert_eq!(edits.order, [1, 3, 2], "the excluded row holds its slot");
+        assert_eq!(ids(&edits.spec), [1, 3]);
+    }
+
+    #[test]
+    fn reset_all_returns_to_the_identity() {
+        let (info, mut edits) = file();
+        let mut state = State::default();
+        edits.spec.output = "picked.mkv".into();
+        send(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Title("Mile".to_owned()),
+        );
+        send(
+            &mut state,
+            &mut edits,
+            &info,
+            Message::Name(2, "X".to_owned()),
+        );
+        send(&mut state, &mut edits, &info, Message::Toggle(2));
+        send(&mut state, &mut edits, &info, Message::Move(3, 0));
+        edits.spec.keep_chapters = false;
+
+        reset_all(&mut edits, &info);
+        assert_eq!(
+            edits.spec,
+            RemuxSpec::keeping_all(&info, "in.mkv", "picked.mkv"),
+            "identity again, with the chosen output"
+        );
+        assert!(edits.parked.is_empty(), "parked edits do not survive");
+        assert_eq!(edits.order, [1, 2, 3]);
     }
 
     #[test]

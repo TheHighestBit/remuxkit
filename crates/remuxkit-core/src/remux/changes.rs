@@ -70,7 +70,7 @@ impl std::fmt::Display for Change {
             } => write!(f, "drop {kind} #{id}"),
             Change::Reorder => f.write_str("reorder tracks"),
             Change::Default { kind, from, to } => {
-                write!(f, "default {kind}: {} → {}", ids(from), ids(to))
+                write!(f, "default {kind}: {} → {}", id_list(from), id_list(to))
             }
             Change::Flag {
                 id,
@@ -96,7 +96,7 @@ impl std::fmt::Display for Change {
 }
 
 /// `"The Title"`, or `none` when absent
-fn quoted(s: &Option<String>) -> String {
+pub fn quoted(s: &Option<String>) -> String {
     match s {
         Some(s) => format!("\"{s}\""),
         None => "none".to_owned(),
@@ -104,7 +104,7 @@ fn quoted(s: &Option<String>) -> String {
 }
 
 /// `#1, #2`, or `none` when the class has no default
-fn ids(ids: &[u64]) -> String {
+pub fn id_list(ids: &[u64]) -> String {
     if ids.is_empty() {
         return "none".to_owned();
     }

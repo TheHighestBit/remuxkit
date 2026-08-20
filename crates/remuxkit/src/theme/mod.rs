@@ -10,6 +10,7 @@ pub mod text_input;
 
 use iced::theme::{self, Palette};
 use iced::{Color, color};
+use remuxkit_core::remux::TrackKind;
 
 /// An element drawn with the app theme
 pub type Element<'a, Message> = iced::Element<'a, Message, Theme>;
@@ -88,6 +89,15 @@ impl Theme {
         dolby_vision: color!(0xc084fc),
         neutral: color!(0x8a9ab0),
     };
+
+    /// The colour a track class is drawn in wherever it appears
+    pub fn class_color(&self, kind: TrackKind) -> Color {
+        match kind {
+            TrackKind::Video => self.video,
+            TrackKind::Audio => self.audio,
+            TrackKind::Subtitle => self.subtitle,
+        }
+    }
 }
 
 impl Default for Theme {

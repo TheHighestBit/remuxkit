@@ -1,5 +1,6 @@
 use iced::Color;
 use iced::widget::text::{Catalog, Style, StyleFn};
+use remuxkit_core::remux::TrackKind;
 
 use super::Theme;
 
@@ -53,5 +54,15 @@ pub fn danger(theme: &Theme) -> Style {
 pub fn color(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
     move |theme| Style {
         color: Some(pick(theme)),
+    }
+}
+
+/// Text in a track class's colour; `text_dim` for the class-less
+pub fn class(kind: Option<TrackKind>) -> impl Fn(&Theme) -> Style {
+    move |theme| Style {
+        color: Some(match kind {
+            Some(kind) => theme.class_color(kind),
+            None => theme.text_dim,
+        }),
     }
 }

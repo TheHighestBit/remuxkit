@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::text::{Span, Wrapping};
+use iced::widget::{button, column, container, rich_text, row, scrollable, space, span, text};
 use iced::{Center, Fill};
 use remuxkit_core::probe::display::format_size;
-use remuxkit_core::remux::{Change, Estimate, Plan, StepInfo};
+use remuxkit_core::remux::{Change, Estimate, Plan, StepInfo, TrackKind, id_list, quoted};
 
 use crate::files::{FileEntry, FileId, Probe};
 use crate::theme::{self, Element, Theme};
@@ -16,9 +16,13 @@ pub enum Message {
     ChooseOutput,
     /// The dialog closed; `None` when cancelled
     OutputChosen(FileId, Option<PathBuf>),
+    /// Undo the edit behind this change
+    Reset(Change),
+    /// Undo every edit, back to the identity remux
+    ResetAll,
 }
 
-pub fn view<'a>(file: Option<&'a FileEntry>) -> Element<'a, Message> {
+pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
     let Some(file) = file else {
         return empty("No file chosen".to_owned());
     };
@@ -26,7 +30,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>) -> Element<'a, Message> {
     match &file.probe {
         Probe::Pending => empty("probing…".to_owned()),
         Probe::Failed(_) => empty("nothing to run: the probe failed".to_owned()),
-        Probe::Ready { edits, plan, .. } => preview(&edits.spec.output, plan),
+        Probe::Ready { edits, plan, .. } => preview(&edits.spec.output, plan, palette),
     }
 }
 
@@ -41,10 +45,10 @@ fn empty<'a>(status: String) -> Element<'a, Message> {
     .into()
 }
 
-fn preview<'a>(output: &'a Path, plan: &'a Plan) -> Element<'a, Message> {
+fn preview<'a>(output: &'a Path, plan: &'a Plan, palette: &Theme) -> Element<'a, Message> {
     column![
         output_section(output),
-        changes_section(&plan.changes).height(Fill),
+        changes_section(&plan.changes, palette).height(Fill),
         footer(plan),
     ]
     .spacing(18)
@@ -84,11 +88,23 @@ fn output_section<'a>(output: &'a Path) -> Element<'a, Message> {
     .into()
 }
 
-fn changes_section<'a>(changes: &'a [Change]) -> iced::widget::Column<'a, Message, Theme> {
-    let header = title(match changes.len() {
+fn changes_section<'a>(
+    changes: &'a [Change],
+    palette: &Theme,
+) -> iced::widget::Column<'a, Message, Theme> {
+    let mut header = row![title(match changes.len() {
         0 => "CHANGES".to_owned(),
         n => format!("CHANGES · {n}"),
-    });
+    })]
+    .align_y(Center);
+    if !changes.is_empty() {
+        header = header.push(space().width(Fill)).push(
+            button(text("reset all").size(theme::text::SMALL))
+                .on_press(Message::ResetAll)
+                .padding([2, 9])
+                .style(theme::button::secondary),
+        );
+    }
 
     let body: Element<'a, Message> = if changes.is_empty() {
         text("none — the output matches the source")
@@ -97,21 +113,80 @@ fn changes_section<'a>(changes: &'a [Change]) -> iced::widget::Column<'a, Messag
             .wrapping(Wrapping::WordOrGlyph)
             .into()
     } else {
-        scrollable(
-            column(changes.iter().map(|c| {
-                text(c.to_string())
-                    .wrapping(Wrapping::WordOrGlyph)
-                    .into()
-            }))
-            .spacing(6),
-        )
-        .direction(scrollable::Direction::Vertical(
-            theme::scrollable::thin_scrollbar(),
-        ))
-        .into()
+        scrollable(column(changes.iter().map(|c| change_line(c, palette))).spacing(6))
+            .direction(scrollable::Direction::Vertical(
+                theme::scrollable::thin_scrollbar(),
+            ))
+            .into()
     };
 
     column![header, body].spacing(8)
+}
+
+/// One change and its `↺`, which undoes the edit behind it
+fn change_line<'a>(c: &'a Change, palette: &Theme) -> Element<'a, Message> {
+    let reset = button(text("\u{21ba}").size(theme::text::SMALL))
+        .on_press_with(|| Message::Reset(c.clone()))
+        .padding([2, 7])
+        .style(theme::button::secondary);
+
+    row![
+        rich_text(spans(c, palette))
+            .wrapping(Wrapping::WordOrGlyph)
+            .width(Fill),
+        reset,
+    ]
+    .spacing(8)
+    .into()
+}
+
+/// Adds additional styling to the `Change`'s `Display` implementation
+fn spans(c: &Change, palette: &Theme) -> Vec<Span<'static>> {
+    let dim = |s: String| span(s).color(palette.text_dim);
+    let track = |kind: &TrackKind, id: &u64| {
+        span(format!("{kind} #{id}")).color(palette.class_color(*kind))
+    };
+
+    match c {
+        Change::Drop { id, kind, saves } => {
+            let mut out = vec![dim("drop ".to_owned()), track(kind, id)];
+            if let Some(bytes) = saves {
+                out.push(
+                    span(format!(" · saves {}", format_size(*bytes))).color(palette.text_faint),
+                );
+            }
+            out
+        }
+        Change::Default { kind, from, to } => vec![
+            dim("default ".to_owned()),
+            span(kind.to_string()).color(palette.class_color(*kind)),
+            dim(" · ".to_owned()),
+            span(format!("{} → {}", id_list(from), id_list(to))),
+        ],
+        Change::Flag {
+            id,
+            kind,
+            flag,
+            set,
+        } => vec![
+            track(kind, id),
+            dim(format!(" · {} ", if *set { "set" } else { "clear" })),
+            span(flag.to_string()),
+        ],
+        Change::Language { id, kind, from, to } => vec![
+            track(kind, id),
+            dim(" · language ".to_owned()),
+            span(format!("{} → {to}", from.as_deref().unwrap_or("none"))),
+        ],
+        Change::Name { id, kind, from, to } => vec![
+            track(kind, id),
+            dim(" · name ".to_owned()),
+            span(format!("{} → {}", quoted(from), quoted(to))),
+        ],
+        Change::Title { .. } | Change::Reorder | Change::DropChapters | Change::DropAttachments => {
+            vec![span(c.to_string())]
+        }
+    }
 }
 
 fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {

@@ -19,7 +19,7 @@ use crate::jobs;
 use crate::theme::{self, Element, Theme};
 use crate::workbench;
 
-pub const WINDOW_SIZE: Size = Size::new(1440.0, 900.0);
+pub const WINDOW_SIZE: Size = Size::new(1680.0, 1050.0);
 pub const MIN_WINDOW_SIZE: Size = Size::new(1000.0, 640.0);
 
 const RAIL_MIN_WIDTH: f32 = 220.0;
@@ -232,6 +232,26 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Jobs(jobs::Message::Reset(change)) => {
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                    && let Probe::Ready { info, edits, plan } = &mut file.probe
+                {
+                    workbench::reset(edits, info, &change);
+                    **plan = remux::plan(&edits.spec, info);
+                }
+
+                Task::none()
+            }
+            Message::Jobs(jobs::Message::ResetAll) => {
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                    && let Probe::Ready { info, edits, plan } = &mut file.probe
+                {
+                    workbench::reset_all(edits, info);
+                    **plan = remux::plan(&edits.spec, info);
+                }
+
+                Task::none()
+            }
         }
     }
 
@@ -413,7 +433,7 @@ impl App {
     }
 
     fn job_rail(&self) -> Element<'_, Message> {
-        container(jobs::view(self.active_file()).map(Message::Jobs))
+        container(jobs::view(self.active_file(), &self.theme).map(Message::Jobs))
             .width(Fill)
             .height(Fill)
             .padding([16, 14])
