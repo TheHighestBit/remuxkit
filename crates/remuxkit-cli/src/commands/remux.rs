@@ -4,9 +4,7 @@ use anyhow::Context as _;
 use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::remux::{
-    Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan,
-};
+use remuxkit_core::remux::{Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan};
 use remuxkit_core::tools::Tools;
 
 use crate::RemuxOpts;

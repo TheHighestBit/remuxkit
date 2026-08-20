@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use remuxkit_core::error::Error;
+use remuxkit_core::job::JobCanceller;
 use remuxkit_core::probe::MediaInfo;
-use remuxkit_core::remux::{Plan, RemuxSpec, TrackSelection, plan};
+use remuxkit_core::remux::{JobReport, Plan, RemuxSpec, TrackSelection, plan};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
@@ -70,6 +72,25 @@ pub struct FileEntry {
     pub id: FileId,
     pub path: PathBuf,
     pub probe: Probe,
+    /// The latest job for this file; a new run replaces it
+    pub job: Option<JobState>,
+}
+
+#[derive(Debug)]
+pub enum JobState {
+    Running {
+        /// `None` until the first progress event
+        progress: Option<f32>,
+        started: Instant,
+        /// Warnings the run has emitted so far
+        warnings: Vec<String>,
+        /// `None` until the driver hands one back
+        canceller: Option<JobCanceller>,
+        /// Cancel was pressed; the driver is stopping
+        cancelling: bool,
+    },
+    Done(Arc<JobReport>),
+    Failed(Arc<Error>),
 }
 
 #[derive(Debug)]
@@ -179,6 +200,7 @@ impl Files {
             id,
             path,
             probe: Probe::Pending,
+            job: None,
         });
         (id, true)
     }

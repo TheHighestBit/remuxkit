@@ -1,20 +1,22 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use iced::futures::stream;
+use iced::futures::{SinkExt, stream};
 use iced::widget::pane_grid::{self, PaneGrid};
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, scrollable, text};
 use iced::window::Window;
 use iced::{Event, Fill, Size, Subscription, Task, event, window};
 use remuxkit_core::error::Error;
+use remuxkit_core::job::{JobCanceller, JobEvent};
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux;
 use remuxkit_core::tools::Tools;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::files::{self, FileEntry, FileId, Files, Probe, describe};
+use crate::files::{self, FileEntry, FileId, Files, JobState, Probe, describe};
 use crate::jobs;
 use crate::theme::{self, Element, Theme};
 use crate::workbench;
@@ -74,6 +76,19 @@ pub enum Message {
     WindowResized(f32),
     Workbench(workbench::Message),
     Jobs(jobs::Message),
+    /// From a running job's stream
+    Job(FileId, JobUpdate),
+    /// A repaint pulse so elapsed time moves between progress events
+    Tick,
+}
+
+#[derive(Debug, Clone)]
+pub enum JobUpdate {
+    /// The driver is up; cancelling becomes possible
+    Started(JobCanceller),
+    Event(JobEvent),
+    Finished(Arc<remux::JobReport>),
+    Failed(Arc<Error>),
 }
 
 impl App {
@@ -265,6 +280,75 @@ impl App {
 
                 Task::none()
             }
+            Message::Jobs(jobs::Message::Remux) => {
+                let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) else {
+                    return Task::none();
+                };
+                let Probe::Ready { edits, plan, .. } = &file.probe else {
+                    return Task::none();
+                };
+                if !plan.errors.is_empty() || matches!(file.job, Some(JobState::Running { .. })) {
+                    return Task::none();
+                }
+
+                file.job = Some(JobState::Running {
+                    progress: None,
+                    started: Instant::now(),
+                    warnings: Vec::new(),
+                    canceller: None,
+                    cancelling: false,
+                });
+
+                run_job(self.tools.clone(), edits.spec.clone(), file.id)
+            }
+            Message::Jobs(jobs::Message::Cancel) => {
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                    && let Some(JobState::Running {
+                        canceller: Some(canceller),
+                        cancelling,
+                        ..
+                    }) = &mut file.job
+                {
+                    canceller.cancel();
+                    *cancelling = true;
+                }
+
+                Task::none()
+            }
+            Message::Job(id, update) => {
+                if let Some(file) = self.files.get_mut(id) {
+                    match update {
+                        JobUpdate::Started(c) => {
+                            if let Some(JobState::Running { canceller, .. }) = &mut file.job {
+                                *canceller = Some(c);
+                            }
+                        }
+                        JobUpdate::Event(JobEvent::Progress(p)) => {
+                            if let Some(JobState::Running { progress, .. }) = &mut file.job {
+                                *progress = Some(p);
+                            }
+                        }
+                        JobUpdate::Event(JobEvent::Warning(w)) => {
+                            if let Some(JobState::Running { warnings, .. }) = &mut file.job {
+                                warnings.push(w);
+                            }
+                        }
+                        // error lines reappear in the final failure report
+                        JobUpdate::Event(JobEvent::Error(_)) => {}
+                        JobUpdate::Finished(report) => {
+                            file.job = Some(JobState::Done(report));
+                            refresh_plan(file);
+                        }
+                        JobUpdate::Failed(e) => {
+                            file.job = Some(JobState::Failed(e));
+                            refresh_plan(file);
+                        }
+                    }
+                }
+
+                Task::none()
+            }
+            Message::Tick => Task::none(),
         }
     }
 
@@ -338,7 +422,7 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        event::listen_with(|event, _status, _window| match event {
+        let events = event::listen_with(|event, _status, _window| match event {
             Event::Window(window::Event::FileHovered(_)) => Some(Message::DragOver(true)),
             Event::Window(window::Event::FilesHoveredLeft) => Some(Message::DragOver(false)),
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
@@ -346,7 +430,20 @@ impl App {
                 Some(Message::WindowResized(size.width))
             }
             _ => None,
-        })
+        });
+
+        let running = self
+            .files
+            .iter()
+            .any(|f| matches!(f.job, Some(JobState::Running { .. })));
+        if running {
+            return Subscription::batch([
+                events,
+                iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick),
+            ]);
+        }
+
+        events
     }
 
     pub fn theme(&self) -> Theme {
@@ -453,6 +550,33 @@ impl App {
             .style(theme::container::rail)
             .into()
     }
+}
+
+/// Once the job finishes the output now exists so the plan's validation is stale
+fn refresh_plan(file: &mut FileEntry) {
+    if let Probe::Ready { info, edits, plan } = &mut file.probe {
+        **plan = remux::plan(&edits.spec, info);
+    }
+}
+
+/// Drive one job as a stream of messages: the canceller first, events as
+/// they come, then the report
+fn run_job(tools: Tools, spec: remux::RemuxSpec, id: FileId) -> Task<Message> {
+    Task::stream(iced::stream::channel(16, async move |mut out| {
+        let mut job = remux::run(&tools, &spec);
+        let started = Message::Job(id, JobUpdate::Started(job.canceller()));
+        let _ = out.send(started).await;
+
+        while let Some(event) = job.events.recv().await {
+            let _ = out.send(Message::Job(id, JobUpdate::Event(event))).await;
+        }
+
+        let update = match job.wait().await {
+            Ok(report) => JobUpdate::Finished(Arc::new(report)),
+            Err(e) => JobUpdate::Failed(Arc::new(e)),
+        };
+        let _ = out.send(Message::Job(id, update)).await;
+    }))
 }
 
 /// Walk `dirs` on a blocking thread, streaming each directory's videos as

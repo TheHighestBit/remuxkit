@@ -1,14 +1,19 @@
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use iced::widget::text::{Span, Wrapping};
-use iced::widget::{button, column, container, rich_text, row, scrollable, space, span, text};
+use iced::widget::{
+    button, column, container, progress_bar, rich_text, row, scrollable, space, span, text,
+};
 use iced::{Center, Fill};
-use remuxkit_core::probe::display::format_size;
+use remuxkit_core::job::JobOutcome;
+use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::remux::{
-    Change, Estimate, Plan, RemuxSpec, SpecError, StepInfo, TrackKind, id_list, quoted,
+    Change, Estimate, Plan, RemuxSpec, SpecError, StepInfo, TrackKind, Verification, id_list,
+    quoted,
 };
 
-use crate::files::{FileEntry, FileId, Probe};
+use crate::files::{FileEntry, FileId, JobState, Probe, describe};
 use crate::theme::{self, Element, Theme};
 
 /// The job pane: what the active file's spec will do, before it runs
@@ -24,6 +29,10 @@ pub enum Message {
     ResetAll,
     /// Allow replacing an existing output file
     Overwrite(bool),
+    /// Start the job
+    Remux,
+    /// Stop the running job; the driver removes what it created
+    Cancel,
 }
 
 pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
@@ -31,10 +40,29 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         return empty("No file chosen".to_owned());
     };
 
-    match &file.probe {
-        Probe::Pending => empty("probing…".to_owned()),
-        Probe::Failed(_) => empty("nothing to run: the probe failed".to_owned()),
-        Probe::Ready { edits, plan, .. } => preview(&edits.spec, plan, palette),
+    match (&file.probe, &file.job) {
+        (Probe::Pending, _) => empty("probing…".to_owned()),
+        (Probe::Failed(_), _) => empty("nothing to run: the probe failed".to_owned()),
+        (
+            Probe::Ready { edits, .. },
+            Some(JobState::Running {
+                progress,
+                started,
+                warnings,
+                canceller,
+                cancelling,
+            }),
+        ) => running(
+            &edits.spec.output,
+            *progress,
+            *started,
+            warnings,
+            canceller.is_some() && !cancelling,
+            *cancelling,
+        ),
+        (Probe::Ready { edits, plan, .. }, job) => {
+            preview(&edits.spec, plan, job.as_ref(), palette)
+        }
     }
 }
 
@@ -49,35 +77,179 @@ fn empty<'a>(status: String) -> Element<'a, Message> {
     .into()
 }
 
-fn preview<'a>(spec: &'a RemuxSpec, plan: &'a Plan, palette: &Theme) -> Element<'a, Message> {
+fn preview<'a>(
+    spec: &'a RemuxSpec,
+    plan: &'a Plan,
+    job: Option<&'a JobState>,
+    palette: &Theme,
+) -> Element<'a, Message> {
     let mut pane = column![
-        output_section(&spec.output, spec.overwrite),
+        output_section(&spec.output, Some(spec.overwrite)),
         changes_section(&plan.changes, palette).height(Fill),
+        footer(plan),
     ]
     .spacing(18);
+
+    if let Some(outcome) = job.and_then(outcome) {
+        pane = pane.push(outcome);
+    }
 
     if !plan.errors.is_empty() {
         pane = pane.push(blockers(&plan.errors));
     }
 
-    pane.push(footer(plan)).into()
+    let remux = button(text("Remux").width(Fill).center())
+        .on_press_maybe(plan.errors.is_empty().then_some(Message::Remux))
+        .width(Fill)
+        .padding([9, 12])
+        .style(theme::button::primary);
+
+    pane.push(remux).into()
 }
 
-fn output_section<'a>(output: &'a Path, overwrite: bool) -> Element<'a, Message> {
-    let header = row![
-        title("OUTPUT".to_owned()),
-        space().width(Fill),
-        button(text("overwrite").size(theme::text::SMALL))
-            .on_press(Message::Overwrite(!overwrite))
-            .padding([2, 7])
-            .style(theme::button::pill(overwrite)),
-        button(text("Choose…").size(theme::text::SMALL))
-            .on_press(Message::ChooseOutput)
-            .padding([2, 9])
-            .style(theme::button::secondary),
+/// The last run's one-line result
+fn outcome<'a>(job: &'a JobState) -> Option<Element<'a, Message>> {
+    let (line, style): (String, fn(&Theme) -> iced::widget::container::Style) = match job {
+        JobState::Running { .. } => return None,
+        JobState::Failed(e) => (describe(e.as_ref()), theme::container::danger),
+        JobState::Done(report) => {
+            let mut line = match report.outcome {
+                JobOutcome::Success => "done".to_owned(),
+                JobOutcome::SuccessWithWarnings => "done · with warnings".to_owned(),
+            };
+            let style = match &report.verification {
+                Verification::Clean => {
+                    line.push_str(" · verified");
+                    theme::container::success
+                }
+                Verification::Diverged(d) => {
+                    line.push_str(&format!(" · {} divergences", d.len()));
+                    theme::container::warning
+                }
+                Verification::Failed(_) => {
+                    line.push_str(" · verification failed");
+                    theme::container::warning
+                }
+            };
+            if let Some(size) = report.output.as_ref().and_then(|o| o.container.size_bytes) {
+                line.push_str(&format!(" · {}", format_size(size)));
+            }
+            (line, style)
+        }
+    };
+
+    Some(strip(line, style))
+}
+
+fn strip<'a>(
+    line: String,
+    style: fn(&Theme) -> iced::widget::container::Style,
+) -> Element<'a, Message> {
+    container(
+        text(line)
+            .size(theme::text::SMALL)
+            .wrapping(Wrapping::WordOrGlyph),
+    )
+    .width(Fill)
+    .padding([7, 10])
+    .style(style)
+    .into()
+}
+
+/// The job while it runs: the bar, progress facts, warnings, Cancel
+fn running<'a>(
+    output: &'a Path,
+    progress: Option<f32>,
+    started: Instant,
+    warnings: &'a [String],
+    can_cancel: bool,
+    cancelling: bool,
+) -> Element<'a, Message> {
+    let bar = progress_bar(0.0..=1.0, progress.unwrap_or(0.0)).girth(6);
+
+    let status = match progress {
+        None => "starting…".to_owned(),
+        Some(p) => {
+            let elapsed = started.elapsed().as_secs_f64();
+            let mut s = format!("{:.0}% · {} elapsed", p * 100.0, format_duration(elapsed));
+            if p > 0.01 {
+                let left = elapsed * (1.0 - f64::from(p)) / f64::from(p);
+                s.push_str(&format!(" · about {} left", format_duration(left)));
+            }
+            s
+        }
+    };
+
+    let warnings = scrollable(
+        column(
+            warnings
+                .iter()
+                .map(|w| strip(w.clone(), theme::container::warning)),
+        )
+        .spacing(3),
+    )
+    .direction(scrollable::Direction::Vertical(
+        theme::scrollable::thin_scrollbar(),
+    ))
+    .height(Fill);
+
+    let cancel = button(
+        text(if cancelling {
+            "cancelling…"
+        } else {
+            "Cancel"
+        })
+        .width(Fill)
+        .center(),
+    )
+    .on_press_maybe(can_cancel.then_some(Message::Cancel))
+    .width(Fill)
+    .padding([9, 12])
+    .style(theme::button::secondary);
+
+    column![
+        output_section(output, None),
+        column![
+            title("REMUXING".to_owned()),
+            bar,
+            mono(status).style(theme::text::dim)
+        ]
+        .spacing(8),
+        warnings,
+        column![
+            cancel,
+            text("stops the job and removes the partial output")
+                .size(theme::text::SMALL)
+                .style(theme::text::faint)
+                .width(Fill)
+                .center(),
+        ]
+        .spacing(6),
     ]
-    .spacing(6)
-    .align_y(Center);
+    .spacing(18)
+    .into()
+}
+
+/// `overwrite`: the option while editing, `None` while the job runs and
+/// the path is settled
+fn output_section<'a>(output: &'a Path, overwrite: Option<bool>) -> Element<'a, Message> {
+    let mut header = row![title("OUTPUT".to_owned())].spacing(6).align_y(Center);
+    if let Some(overwrite) = overwrite {
+        header = header
+            .push(space().width(Fill))
+            .push(
+                button(text("overwrite").size(theme::text::SMALL))
+                    .on_press(Message::Overwrite(!overwrite))
+                    .padding([2, 7])
+                    .style(theme::button::pill(overwrite)),
+            )
+            .push(
+                button(text("Choose…").size(theme::text::SMALL))
+                    .on_press(Message::ChooseOutput)
+                    .padding([2, 9])
+                    .style(theme::button::secondary),
+            );
+    }
 
     let name = output
         .file_name()

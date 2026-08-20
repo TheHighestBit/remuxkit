@@ -27,6 +27,22 @@ pub fn link(theme: &Theme, status: Status) -> Style {
     }
 }
 
+/// The pane's main action, eg. Remux
+pub fn primary(theme: &Theme, status: Status) -> Style {
+    let (background, text_color) = match status {
+        Status::Active => (theme.accent, theme.on_accent),
+        Status::Hovered | Status::Pressed => (theme.accent.scale_alpha(0.85), theme.on_accent),
+        Status::Disabled => (theme.surface, theme.text_faint),
+    };
+
+    Style {
+        background: Some(background.into()),
+        text_color,
+        border: border::rounded(5),
+        ..Style::default()
+    }
+}
+
 /// A small outlined action, eg. keep all, exclude all
 pub fn secondary(theme: &Theme, status: Status) -> Style {
     let (background, text_color, border_color) = match status {

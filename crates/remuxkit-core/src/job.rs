@@ -79,7 +79,7 @@ impl JobHandle {
 }
 
 /// Detached cancel signal for a running job, from [`JobHandle::canceller`]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct JobCanceller(Arc<Notify>);
 
 impl JobCanceller {

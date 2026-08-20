@@ -78,6 +78,18 @@ pub fn warning(theme: &Theme) -> Style {
         )
 }
 
+/// Success text
+pub fn success(theme: &Theme) -> Style {
+    Style::default()
+        .color(theme.success)
+        .background(theme.success.scale_alpha(0.08))
+        .border(
+            border::rounded(5)
+                .width(1)
+                .color(theme.success.scale_alpha(0.35)),
+        )
+}
+
 /// A strip for a blocker: the job cannot run while one shows
 pub fn danger(theme: &Theme) -> Style {
     Style::default()
