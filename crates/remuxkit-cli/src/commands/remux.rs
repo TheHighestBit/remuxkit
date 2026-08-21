@@ -26,17 +26,13 @@ pub(crate) async fn run(
     let spec = build_spec(&info, path, output, opts)?;
     if opts.dry_run {
         clear_status();
-        anstream::print!(
-            "{}",
-            render_plan(&plan(&spec, &info), spec.in_place, &Theme::detect())
-        );
+        anstream::print!("{}", render_plan(&plan(&spec, &info), &Theme::detect()));
         return Ok(());
     }
     execute(tools, &spec, &Theme::detect()).await
 }
 
-/// `in_place` drops the size estimate: no new file is written
-fn render_plan(plan: &Plan, in_place: bool, th: &Theme) -> String {
+fn render_plan(plan: &Plan, th: &Theme) -> String {
     let mut out = String::new();
 
     if plan.changes.is_empty() {
@@ -54,7 +50,7 @@ fn render_plan(plan: &Plan, in_place: bool, th: &Theme) -> String {
         out.push_str(&format!("  {}. {} {engine}\n", i + 1, step.title));
     }
 
-    if let Some(input) = plan.estimate.input_bytes.filter(|_| !in_place) {
+    if let Some(input) = plan.estimate.input_bytes {
         let output = match plan.estimate.output_bytes {
             Some(b) => format_size(b),
             None => "?".to_owned(),
@@ -369,7 +365,7 @@ mod tests {
         opts.no_attachments = true;
 
         let spec = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
-        let rendered = render_plan(&plan(&spec, &info), spec.in_place, &Theme::plain());
+        let rendered = render_plan(&plan(&spec, &info), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile", rendered);
     }
 
@@ -379,7 +375,7 @@ mod tests {
         let spec =
             build_spec(&info, "in.mkv".into(), Some("in.mkv".into()), &remux_opts()).unwrap();
 
-        let out = render_plan(&plan(&spec, &info), spec.in_place, &Theme::plain());
+        let out = render_plan(&plan(&spec, &info), &Theme::plain());
         assert!(out.starts_with("No changes"), "got: {out}");
         assert!(out.contains("Cannot run:\n  ! "), "got: {out}");
     }
@@ -407,7 +403,7 @@ mod tests {
         opts.names = vec![(2, "Kommentar".to_owned())];
 
         let spec = build_spec(&info, "in.mkv".into(), None, &opts).unwrap();
-        let rendered = render_plan(&plan(&spec, &info), spec.in_place, &Theme::plain());
+        let rendered = render_plan(&plan(&spec, &info), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-in-place", rendered);
     }
 
@@ -419,7 +415,7 @@ mod tests {
         opts.keep = Some(vec![0, 1]);
 
         let spec = build_spec(&info, "in.mkv".into(), None, &opts).unwrap();
-        let out = render_plan(&plan(&spec, &info), spec.in_place, &Theme::plain());
+        let out = render_plan(&plan(&spec, &info), &Theme::plain());
         assert!(out.contains("needs a full remux"), "got: {out}");
         assert!(
             !out.contains("Estimate"),

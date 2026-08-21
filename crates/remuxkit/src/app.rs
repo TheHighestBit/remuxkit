@@ -379,10 +379,28 @@ impl App {
                             return self.pump();
                         }
                         JobUpdate::Failed(e) => {
+                            let ran = matches!(
+                                e.as_ref(),
+                                Error::Job(JobError::Failed { .. } | JobError::Io(_))
+                            );
+                            let in_place = matches!(
+                                &file.probe,
+                                Probe::Ready { edits, .. } if edits.spec.in_place
+                            );
                             file.job = match e.as_ref() {
                                 Error::Job(JobError::Cancelled) => None,
                                 _ => Some(JobState::Failed(e)),
                             };
+
+                            // a failed mkvpropedit may have half-written the
+                            // source: re-probe rather than trust stale metadata
+                            if in_place && ran {
+                                file.probe = Probe::Pending;
+                                let path = file.path.clone();
+                                let probe = self.probe(id, path);
+                                return Task::batch([probe, self.pump()]);
+                            }
+
                             refresh_plan(file);
                             return self.pump();
                         }

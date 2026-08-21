@@ -16,8 +16,18 @@ impl Estimate {
 }
 
 /// Container size minus every dropped track. Attachments have no size in
-/// the probe, so dropping them does not count
+/// the probe, so dropping them does not count.
+///
+/// An in-place edit writes no new file, so its estimate is empty and the
+/// frontends have nothing to show
 pub fn estimate(spec: &RemuxSpec, probe: &MediaInfo) -> Estimate {
+    if spec.in_place {
+        return Estimate {
+            input_bytes: None,
+            output_bytes: None,
+        };
+    }
+
     let input_bytes = probe.container.size_bytes;
 
     let dropped = probe.tracks.iter().filter_map(|t| {
@@ -50,6 +60,20 @@ mod tests {
         let mut probe = info(vec![v, a1, audio(2), attachment(3)]);
         probe.container.size_bytes = Some(2_150_000_000);
         probe
+    }
+
+    #[test]
+    fn in_place_estimates_nothing() {
+        let probe = probe();
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.in_place = true;
+        assert_eq!(
+            estimate(&spec, &probe),
+            Estimate {
+                input_bytes: None,
+                output_bytes: None
+            }
+        );
     }
 
     #[test]

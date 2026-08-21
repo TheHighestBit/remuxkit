@@ -103,7 +103,7 @@ fn preview<'a>(
     let mut pane = column![
         output_section(spec, true, can_in_place),
         changes_section(&plan.changes, true, palette).height(Fill),
-        footer(plan, !spec.in_place),
+        footer(plan),
     ]
     .spacing(18);
 
@@ -141,7 +141,7 @@ fn queued<'a>(
     column![
         output_section(spec, false, false),
         changes_section(&plan.changes, false, palette).height(Fill),
-        footer(plan, !spec.in_place),
+        footer(plan),
         column![
             mono(place).style(theme::text::dim),
             button(text("Remove from queue").width(Fill).center())
@@ -497,10 +497,9 @@ fn blockers<'a>(errors: &'a [SpecError]) -> Element<'a, Message> {
     .into()
 }
 
-/// `show_estimate` is off for in-place jobs: no new file, no size to guess
-fn footer<'a>(plan: &'a Plan, show_estimate: bool) -> Element<'a, Message> {
+fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {
     let mut footer = column![steps(&plan.steps)].spacing(4);
-    if show_estimate && let Some(estimate) = estimate(&plan.estimate) {
+    if let Some(estimate) = estimate(&plan.estimate) {
         footer = footer.push(estimate);
     }
 

@@ -1,4 +1,4 @@
-use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection, selectable};
+use super::spec::{Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackSelection, selectable};
 use crate::languages;
 use crate::probe::{MediaInfo, Track, TrackCommon};
 
@@ -134,16 +134,34 @@ pub fn id_list(ids: &[u64]) -> String {
     ids.join(", ")
 }
 
+/// Why this spec cannot run in place; empty = mkvpropedit can realize it
+/// against this source.
+pub(super) fn in_place_blockers(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<SpecError> {
+    let mut errors = Vec::new();
+
+    if !probe.container.is_matroska() {
+        errors.push(SpecError::InPlaceNotMatroska);
+    }
+
+    let changes = changes(spec, probe);
+    if changes.is_empty() {
+        errors.push(SpecError::InPlaceNothingToDo);
+    }
+
+    for change in changes.iter().filter(|c| c.needs_remux()) {
+        errors.push(SpecError::InPlaceNeedsRemux {
+            change: change.to_string(),
+        });
+    }
+
+    errors
+}
+
 /// Whether mkvpropedit can realize this spec against this source in
 /// place: a Matroska file, at least one change, and no change that needs
 /// a full remux.
 pub fn in_place_possible(spec: &RemuxSpec, probe: &MediaInfo) -> bool {
-    if !probe.container.is_matroska() {
-        return false;
-    }
-
-    let changes = changes(spec, probe);
-    !changes.is_empty() && changes.iter().all(|c| !c.needs_remux())
+    in_place_blockers(spec, probe).is_empty()
 }
 
 /// Calculates the differences between the source and the resulting file

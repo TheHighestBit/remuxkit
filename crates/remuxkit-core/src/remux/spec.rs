@@ -288,20 +288,7 @@ impl RemuxSpec {
         if self.in_place {
             // no output file is written; instead the edits must be ones
             // mkvpropedit can apply to the source
-            if !probe.container.is_matroska() {
-                errors.push(SpecError::InPlaceNotMatroska);
-            }
-
-            let changes = super::changes::changes(self, probe);
-            if changes.is_empty() {
-                errors.push(SpecError::InPlaceNothingToDo);
-            }
-
-            for change in changes.iter().filter(|c| c.needs_remux()) {
-                errors.push(SpecError::InPlaceNeedsRemux {
-                    change: change.to_string(),
-                });
-            }
+            errors.extend(super::changes::in_place_blockers(self, probe));
         } else {
             if same_path(&self.input, &self.output) {
                 errors.push(SpecError::OutputIsInput);
