@@ -1,0 +1,12 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+assertion_line: 411
+expression: rendered
+---
+Changes:
+  title: "The Green Mile (1999)" → "A Different Title"
+  audio #2 name: "AC-3 5.1-EX" → "Kommentar"
+  default audio: #1 → #2
+
+Steps:
+  1. edit in place (mkvpropedit)

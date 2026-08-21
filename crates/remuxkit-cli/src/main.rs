@@ -38,8 +38,13 @@ enum Cli {
         path: PathBuf,
 
         /// Where to write the new file
-        #[arg(short, long)]
-        output: PathBuf,
+        #[arg(
+            short,
+            long,
+            required_unless_present = "in_place",
+            conflicts_with = "in_place"
+        )]
+        output: Option<PathBuf>,
 
         /// Boxed to keep the subcommand enum small
         #[command(flatten)]
@@ -65,6 +70,10 @@ struct ToolArgs {
     #[arg(long)]
     mkvmerge: Option<PathBuf>,
 
+    /// The mkvpropedit executable to use
+    #[arg(long)]
+    mkvpropedit: Option<PathBuf>,
+
     /// The mediainfo executable to use
     #[arg(long)]
     mediainfo: Option<PathBuf>,
@@ -78,6 +87,9 @@ impl ToolArgs {
         }
         if let Some(p) = self.mkvmerge {
             tools.mkvmerge = p;
+        }
+        if let Some(p) = self.mkvpropedit {
+            tools.mkvpropedit = p;
         }
         if let Some(p) = self.mediainfo {
             tools.mediainfo = p;
@@ -154,6 +166,11 @@ struct RemuxOpts {
     #[arg(long)]
     overwrite: bool,
 
+    /// Apply the edits to the source file itself with mkvpropedit instead
+    /// of writing a new file; metadata edits only (no drops or reorders)
+    #[arg(long)]
+    in_place: bool,
+
     /// Print the plan without running it
     #[arg(long)]
     dry_run: bool,
@@ -168,7 +185,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --language 1:en --name \"1:Main Audio\"
 
   Retitle the file and drop its attachments:
-      remuxkit-cli remux in.mkv -o out.mkv --title \"The Green Mile (1999)\" --no-attachments";
+      remuxkit-cli remux in.mkv -o out.mkv --title \"The Green Mile (1999)\" --no-attachments
+
+  Fix metadata on the file itself, instantly and without writing a copy:
+      remuxkit-cli remux in.mkv --in-place --title \"Better Title\" --default 2";
 
 /// "3:eng" -> (3, "eng"); the value may be empty ("3:")
 fn parse_id_value(s: &str) -> Result<(u64, String), String> {
@@ -234,6 +254,22 @@ mod tests {
     fn cli_definition_is_consistent() {
         use clap::CommandFactory as _;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn remux_takes_output_or_in_place_but_not_both() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+
+        assert!(parse(&["remux", "in.mkv", "-o", "out.mkv"]).is_ok());
+        assert!(parse(&["remux", "in.mkv", "--in-place"]).is_ok());
+        assert!(
+            parse(&["remux", "in.mkv"]).is_err(),
+            "one of the two is required"
+        );
+        assert!(
+            parse(&["remux", "in.mkv", "--in-place", "-o", "out.mkv"]).is_err(),
+            "in place writes no output file"
+        );
     }
 
     #[test]

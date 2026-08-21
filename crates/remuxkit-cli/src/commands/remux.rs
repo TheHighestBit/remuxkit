@@ -15,7 +15,7 @@ use crate::theme::{DIM, Theme, WARN};
 pub(crate) async fn run(
     tools: &Tools,
     path: PathBuf,
-    output: PathBuf,
+    output: Option<PathBuf>,
     opts: &RemuxOpts,
 ) -> anyhow::Result<()> {
     draw_status("Probing input…");
@@ -26,13 +26,17 @@ pub(crate) async fn run(
     let spec = build_spec(&info, path, output, opts)?;
     if opts.dry_run {
         clear_status();
-        anstream::print!("{}", render_plan(&plan(&spec, &info), &Theme::detect()));
+        anstream::print!(
+            "{}",
+            render_plan(&plan(&spec, &info), spec.in_place, &Theme::detect())
+        );
         return Ok(());
     }
     execute(tools, &spec, &Theme::detect()).await
 }
 
-fn render_plan(plan: &Plan, th: &Theme) -> String {
+/// `in_place` drops the size estimate: no new file is written
+fn render_plan(plan: &Plan, in_place: bool, th: &Theme) -> String {
     let mut out = String::new();
 
     if plan.changes.is_empty() {
@@ -50,7 +54,7 @@ fn render_plan(plan: &Plan, th: &Theme) -> String {
         out.push_str(&format!("  {}. {} {engine}\n", i + 1, step.title));
     }
 
-    if let Some(input) = plan.estimate.input_bytes {
+    if let Some(input) = plan.estimate.input_bytes.filter(|_| !in_place) {
         let output = match plan.estimate.output_bytes {
             Some(b) => format_size(b),
             None => "?".to_owned(),
@@ -76,9 +80,11 @@ fn render_plan(plan: &Plan, th: &Theme) -> String {
 fn build_spec(
     info: &MediaInfo,
     input: PathBuf,
-    output: PathBuf,
+    output: Option<PathBuf>,
     opts: &RemuxOpts,
 ) -> anyhow::Result<RemuxSpec> {
+    // an in-place edit has no output file; the field points at the input
+    let output = output.unwrap_or_else(|| input.clone());
     let mut spec = RemuxSpec::keeping_all(info, input, output);
 
     if let Some(keep) = &opts.keep {
@@ -137,6 +143,7 @@ fn build_spec(
     spec.keep_chapters = !opts.no_chapters;
     spec.keep_attachments = !opts.no_attachments;
     spec.overwrite = opts.overwrite;
+    spec.in_place = opts.in_place;
 
     Ok(spec)
 }
@@ -177,21 +184,33 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
                 cancelling = true;
                 running.cancel();
                 clear_status();
-                anstream::println!("cancelling…");
+                if spec.in_place {
+                    // the driver never kills mkvpropedit; a cancel only
+                    // takes effect if the edit has not started yet
+                    anstream::println!("cancelling; a started edit still finishes…");
+                } else {
+                    anstream::println!("cancelling…");
+                }
             }
         }
     }
 
+    let failed = if spec.in_place {
+        "in-place edit failed"
+    } else {
+        "remux failed"
+    };
+
     let report = if cancelling {
         let result = running.wait().await;
         clear_status();
-        result.context("remux failed")?
+        result.context(failed)?
     } else {
         draw_status("Verifying output…");
         tokio::select! {
             result = running.wait() => {
                 clear_status();
-                result.context("remux failed")?
+                result.context(failed)?
             }
             _ = &mut interrupt => {
                 clear_status();
@@ -205,10 +224,15 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
         }
     };
 
+    let done = if spec.in_place {
+        "Edited in place"
+    } else {
+        "Remux complete"
+    };
     match report.outcome {
-        JobOutcome::Success => anstream::println!("Remux complete."),
+        JobOutcome::Success => anstream::println!("{done}."),
         JobOutcome::SuccessWithWarnings => {
-            anstream::println!("{}", th.paint(WARN, "Remux complete, with warnings."));
+            anstream::println!("{}", th.paint(WARN, format!("{done}, with warnings.")));
         }
     }
 
@@ -286,6 +310,7 @@ mod tests {
             no_chapters: false,
             no_attachments: false,
             overwrite: false,
+            in_place: false,
             dry_run: false,
         }
     }
@@ -302,7 +327,7 @@ mod tests {
         opts.title = Some(String::new());
         opts.no_attachments = true;
 
-        let spec = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap();
+        let spec = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
 
         let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [0, 1, 2, 4]);
@@ -328,7 +353,7 @@ mod tests {
         let mut opts = remux_opts();
         opts.keep = Some(vec![1, 0]);
 
-        let spec = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap();
+        let spec = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
         let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [1, 0]);
     }
@@ -343,19 +368,63 @@ mod tests {
         opts.title = Some("The Green Mile (1999)".to_owned());
         opts.no_attachments = true;
 
-        let spec = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap();
-        let rendered = render_plan(&plan(&spec, &info), &Theme::plain());
+        let spec = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
+        let rendered = render_plan(&plan(&spec, &info), spec.in_place, &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile", rendered);
     }
 
     #[test]
     fn dry_run_reports_blockers() {
         let info = fixture("green-mile");
-        let spec = build_spec(&info, "in.mkv".into(), "in.mkv".into(), &remux_opts()).unwrap();
+        let spec =
+            build_spec(&info, "in.mkv".into(), Some("in.mkv".into()), &remux_opts()).unwrap();
 
-        let out = render_plan(&plan(&spec, &info), &Theme::plain());
+        let out = render_plan(&plan(&spec, &info), spec.in_place, &Theme::plain());
         assert!(out.starts_with("No changes"), "got: {out}");
         assert!(out.contains("Cannot run:\n  ! "), "got: {out}");
+    }
+
+    #[test]
+    fn in_place_spec_targets_the_input() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.in_place = true;
+        opts.title = Some("A Different Title".to_owned());
+
+        let spec = build_spec(&info, "in.mkv".into(), None, &opts).unwrap();
+        assert!(spec.in_place);
+        assert_eq!(spec.output, PathBuf::from("in.mkv"));
+        assert_eq!(spec.validate(&info), Ok(()));
+    }
+
+    #[test]
+    fn dry_run_renders_the_in_place_plan() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.in_place = true;
+        opts.title = Some("A Different Title".to_owned());
+        opts.default = vec![2];
+        opts.names = vec![(2, "Kommentar".to_owned())];
+
+        let spec = build_spec(&info, "in.mkv".into(), None, &opts).unwrap();
+        let rendered = render_plan(&plan(&spec, &info), spec.in_place, &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-in-place", rendered);
+    }
+
+    #[test]
+    fn dry_run_reports_in_place_blockers() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.in_place = true;
+        opts.keep = Some(vec![0, 1]);
+
+        let spec = build_spec(&info, "in.mkv".into(), None, &opts).unwrap();
+        let out = render_plan(&plan(&spec, &info), spec.in_place, &Theme::plain());
+        assert!(out.contains("needs a full remux"), "got: {out}");
+        assert!(
+            !out.contains("Estimate"),
+            "no size estimate without a new file, got: {out}"
+        );
     }
 
     #[test]
@@ -364,14 +433,14 @@ mod tests {
 
         let mut opts = remux_opts();
         opts.keep = Some(vec![0, 99]);
-        let err = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap_err();
+        let err = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap_err();
         assert!(err.to_string().contains("--keep: track 99"), "got: {err}");
 
         // edits must address kept tracks, not merely existing ones
         let mut opts = remux_opts();
         opts.keep = Some(vec![0, 1]);
         opts.default = vec![2];
-        let err = build_spec(&info, "in.mkv".into(), "out.mkv".into(), &opts).unwrap_err();
+        let err = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap_err();
         assert!(err.to_string().contains("--default: track 2"), "got: {err}");
     }
 }
