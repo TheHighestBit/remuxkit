@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use iced::widget::text::{Span, Wrapping};
@@ -10,7 +10,7 @@ use remuxkit_core::job::JobOutcome;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::remux::{
     Change, Estimate, Plan, RemuxSpec, SpecError, StepInfo, TrackKind, Verification, id_list,
-    quoted,
+    in_place_possible, quoted,
 };
 
 use crate::files::{FileEntry, FileId, JobState, Probe, describe};
@@ -29,6 +29,8 @@ pub enum Message {
     ResetAll,
     /// Allow replacing an existing output file
     Overwrite(bool),
+    /// Edit the source file itself instead of writing a new one
+    InPlace(bool),
     /// Queue the job
     Remux,
     /// Stop the running job; the driver removes what it created
@@ -60,7 +62,7 @@ pub fn view<'a>(
                 cancelling,
             }),
         ) => running(
-            &edits.spec.output,
+            &edits.spec,
             *progress,
             *started,
             warnings,
@@ -70,9 +72,13 @@ pub fn view<'a>(
         (Probe::Ready { edits, plan, .. }, Some(JobState::Queued)) => {
             queued(&edits.spec, plan, ahead.unwrap_or(0), palette)
         }
-        (Probe::Ready { edits, plan, .. }, job) => {
-            preview(&edits.spec, plan, job.as_ref(), palette)
-        }
+        (Probe::Ready { info, edits, plan }, job) => preview(
+            &edits.spec,
+            plan,
+            job.as_ref(),
+            in_place_possible(&edits.spec, info),
+            palette,
+        ),
     }
 }
 
@@ -91,12 +97,13 @@ fn preview<'a>(
     spec: &'a RemuxSpec,
     plan: &'a Plan,
     job: Option<&'a JobState>,
+    can_in_place: bool,
     palette: &Theme,
 ) -> Element<'a, Message> {
     let mut pane = column![
-        output_section(&spec.output, Some(spec.overwrite)),
+        output_section(spec, true, can_in_place),
         changes_section(&plan.changes, true, palette).height(Fill),
-        footer(plan),
+        footer(plan, !spec.in_place),
     ]
     .spacing(18);
 
@@ -108,7 +115,8 @@ fn preview<'a>(
         pane = pane.push(blockers(&plan.errors));
     }
 
-    let remux = button(text("Remux").width(Fill).center())
+    let action = if spec.in_place { "Apply" } else { "Remux" };
+    let remux = button(text(action).width(Fill).center())
         .on_press_maybe(plan.errors.is_empty().then_some(Message::Remux))
         .width(Fill)
         .padding([9, 12])
@@ -131,9 +139,9 @@ fn queued<'a>(
     };
 
     column![
-        output_section(&spec.output, None),
+        output_section(spec, false, false),
         changes_section(&plan.changes, false, palette).height(Fill),
-        footer(plan),
+        footer(plan, !spec.in_place),
         column![
             mono(place).style(theme::text::dim),
             button(text("Remove from queue").width(Fill).center())
@@ -199,7 +207,7 @@ fn strip<'a>(
 
 /// The job while it runs: the bar, progress facts, warnings, Cancel
 fn running<'a>(
-    output: &'a Path,
+    spec: &'a RemuxSpec,
     progress: Option<f32>,
     started: Instant,
     warnings: &'a [String],
@@ -209,6 +217,8 @@ fn running<'a>(
     let bar = progress_bar(0.0..=1.0, progress.unwrap_or(0.0)).girth(6);
 
     let status = match progress {
+        // mkvpropedit reports no progress since it is instant
+        None if spec.in_place => "applying…".to_owned(),
         None => "starting…".to_owned(),
         Some(p) => {
             let elapsed = started.elapsed().as_secs_f64();
@@ -240,29 +250,28 @@ fn running<'a>(
         .into()
     };
 
-    let cancel = button(
-        text(if cancelling {
-            "cancelling…"
-        } else {
-            "Cancel"
-        })
+    let bottom: Element<'a, Message> = if spec.in_place {
+        text("edits the source directly and cannot be cancelled")
+            .size(theme::text::SMALL)
+            .style(theme::text::faint)
+            .width(Fill)
+            .center()
+            .into()
+    } else {
+        let cancel = button(
+            text(if cancelling {
+                "cancelling…"
+            } else {
+                "Cancel"
+            })
+            .width(Fill)
+            .center(),
+        )
+        .on_press_maybe(can_cancel.then_some(Message::Cancel))
         .width(Fill)
-        .center(),
-    )
-    .on_press_maybe(can_cancel.then_some(Message::Cancel))
-    .width(Fill)
-    .padding([9, 12])
-    .style(theme::button::secondary);
+        .padding([9, 12])
+        .style(theme::button::secondary);
 
-    column![
-        output_section(output, None),
-        column![
-            title("REMUXING".to_owned()),
-            bar,
-            mono(status).style(theme::text::dim)
-        ]
-        .spacing(8),
-        middle,
         column![
             cancel,
             text("stops the job and removes the partial output")
@@ -271,24 +280,55 @@ fn running<'a>(
                 .width(Fill)
                 .center(),
         ]
-        .spacing(6),
+        .spacing(6)
+        .into()
+    };
+
+    let heading = if spec.in_place {
+        "EDITING IN PLACE"
+    } else {
+        "REMUXING"
+    };
+
+    column![
+        output_section(spec, false, false),
+        column![
+            title(heading.to_owned()),
+            bar,
+            mono(status).style(theme::text::dim)
+        ]
+        .spacing(8),
+        middle,
+        bottom,
     ]
     .spacing(18)
     .into()
 }
 
-/// `overwrite`: the option while editing, `None` while the job runs and
-/// the path is settled
-fn output_section<'a>(output: &'a Path, overwrite: Option<bool>) -> Element<'a, Message> {
-    let mut header = row![title("OUTPUT".to_owned())].spacing(6).align_y(Center);
-    if let Some(overwrite) = overwrite {
+/// Output specific options
+fn output_section<'a>(
+    spec: &'a RemuxSpec,
+    controls: bool,
+    can_in_place: bool,
+) -> Element<'a, Message> {
+    let mut header = row![title("OUTPUT".to_owned()), space().width(Fill)]
+        .spacing(6)
+        .align_y(Center);
+    if controls && (can_in_place || spec.in_place) {
+        header = header.push(
+            button(text("in place").size(theme::text::SMALL))
+                .on_press(Message::InPlace(!spec.in_place))
+                .padding([2, 7])
+                .style(theme::button::pill(spec.in_place)),
+        );
+    }
+    if controls && !spec.in_place {
         header = header
-            .push(space().width(Fill))
             .push(
                 button(text("overwrite").size(theme::text::SMALL))
-                    .on_press(Message::Overwrite(!overwrite))
+                    .on_press(Message::Overwrite(!spec.overwrite))
                     .padding([2, 7])
-                    .style(theme::button::pill(overwrite)),
+                    .style(theme::button::pill(spec.overwrite)),
             )
             .push(
                 button(text("Choose…").size(theme::text::SMALL))
@@ -298,16 +338,22 @@ fn output_section<'a>(output: &'a Path, overwrite: Option<bool>) -> Element<'a, 
             );
     }
 
-    let name = output
+    // in place, the source is the target
+    let target = if spec.in_place {
+        &spec.input
+    } else {
+        &spec.output
+    };
+    let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| output.display().to_string());
-    let directory = output
+        .unwrap_or_else(|| target.display().to_string());
+    let directory = target
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
 
-    column![
+    let mut section = column![
         header,
         text(name)
             .font(theme::font::UI_MEDIUM)
@@ -316,8 +362,18 @@ fn output_section<'a>(output: &'a Path, overwrite: Option<bool>) -> Element<'a, 
             .style(theme::text::faint)
             .wrapping(Wrapping::WordOrGlyph),
     ]
-    .spacing(4)
-    .into()
+    .spacing(4);
+
+    if spec.in_place {
+        section = section.push(
+            text("edits the source file directly — no copy is written")
+                .size(theme::text::SMALL)
+                .style(theme::text::warning)
+                .wrapping(Wrapping::WordOrGlyph),
+        );
+    }
+
+    section.into()
 }
 
 /// `editable` allows resetting changes; a queued job's list is display only
@@ -441,9 +497,10 @@ fn blockers<'a>(errors: &'a [SpecError]) -> Element<'a, Message> {
     .into()
 }
 
-fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {
+/// `show_estimate` is off for in-place jobs: no new file, no size to guess
+fn footer<'a>(plan: &'a Plan, show_estimate: bool) -> Element<'a, Message> {
     let mut footer = column![steps(&plan.steps)].spacing(4);
-    if let Some(estimate) = estimate(&plan.estimate) {
+    if show_estimate && let Some(estimate) = estimate(&plan.estimate) {
         footer = footer.push(estimate);
     }
 

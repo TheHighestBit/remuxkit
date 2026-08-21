@@ -134,6 +134,18 @@ pub fn id_list(ids: &[u64]) -> String {
     ids.join(", ")
 }
 
+/// Whether mkvpropedit can realize this spec against this source in
+/// place: a Matroska file, at least one change, and no change that needs
+/// a full remux.
+pub fn in_place_possible(spec: &RemuxSpec, probe: &MediaInfo) -> bool {
+    if !probe.container.is_matroska() {
+        return false;
+    }
+
+    let changes = changes(spec, probe);
+    !changes.is_empty() && changes.iter().all(|c| !c.needs_remux())
+}
+
 /// Calculates the differences between the source and the resulting file
 pub fn changes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Change> {
     let mut out = Vec::new();
@@ -457,6 +469,31 @@ mod tests {
         s.keep_chapters = false;
         s.keep_attachments = false;
         assert_eq!(changes(&s, &probe), vec![Change::DropChapters]);
+    }
+
+    #[test]
+    fn in_place_possible_needs_matroska_and_quick_changes() {
+        let mut probe = sample();
+        probe.container.format = Some("matroska,webm".to_owned());
+
+        // no changes: nothing to apply
+        assert!(!in_place_possible(&spec(&probe), &probe));
+
+        // a metadata edit qualifies
+        let mut s = spec(&probe);
+        s.tracks[1].forced = Some(true);
+        assert!(in_place_possible(&s, &probe));
+
+        // a drop alongside poisons the whole set
+        s.select_tracks(&[0, 1, 3]).unwrap();
+        assert!(!in_place_possible(&s, &probe));
+
+        // never for a non-Matroska source
+        let mut mp4 = sample();
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let mut s = spec(&mp4);
+        s.tracks[1].forced = Some(true);
+        assert!(!in_place_possible(&s, &mp4));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use remuxkit_core::remux;
 use remuxkit_core::tools::Tools;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::files::{self, FileEntry, FileId, Files, JobState, Probe, describe};
+use crate::files::{self, Edits, FileEntry, FileId, Files, JobState, Probe, describe};
 use crate::jobs;
 use crate::theme::{self, Element, Theme};
 use crate::workbench;
@@ -209,7 +209,7 @@ impl App {
                 {
                     let task = workbench::update(&mut self.workbench, edits, info, message)
                         .map(Message::Workbench);
-                    **plan = remux::plan(&edits.spec, info);
+                    replan(info, edits, plan);
                     task
                 } else {
                     Task::none()
@@ -250,7 +250,7 @@ impl App {
                     // existing file
                     edits.spec.overwrite = path.exists();
                     edits.spec.output = path;
-                    **plan = remux::plan(&edits.spec, info);
+                    replan(info, edits, plan);
                 }
                 Task::none()
             }
@@ -259,7 +259,7 @@ impl App {
                     && let Probe::Ready { info, edits, plan } = &mut file.probe
                 {
                     workbench::reset(edits, info, &change);
-                    **plan = remux::plan(&edits.spec, info);
+                    replan(info, edits, plan);
                 }
 
                 Task::none()
@@ -269,7 +269,7 @@ impl App {
                     && let Probe::Ready { info, edits, plan } = &mut file.probe
                 {
                     workbench::reset_all(edits, info);
-                    **plan = remux::plan(&edits.spec, info);
+                    replan(info, edits, plan);
                 }
 
                 Task::none()
@@ -279,7 +279,17 @@ impl App {
                     && let Probe::Ready { info, edits, plan } = &mut file.probe
                 {
                     edits.spec.overwrite = set;
-                    **plan = remux::plan(&edits.spec, info);
+                    replan(info, edits, plan);
+                }
+
+                Task::none()
+            }
+            Message::Jobs(jobs::Message::InPlace(set)) => {
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                    && let Probe::Ready { info, edits, plan } = &mut file.probe
+                {
+                    edits.spec.in_place = set;
+                    replan(info, edits, plan);
                 }
 
                 Task::none()
@@ -349,7 +359,22 @@ impl App {
                         JobUpdate::Event(JobEvent::Error(_)) => {}
                         // the slot is free: the queue's head can start
                         JobUpdate::Finished(report) => {
+                            let in_place = matches!(
+                                &file.probe,
+                                Probe::Ready { edits, .. } if edits.spec.in_place
+                            );
                             file.job = Some(JobState::Done(report));
+
+                            // an in-place job rewrote the source: what the
+                            // workbench shows is stale, so probe it afresh
+                            if in_place {
+                                file.probe = Probe::Pending;
+                                let path = file.path.clone();
+                                let probe = self.probe(id, path);
+
+                                return Task::batch([probe, self.pump()]);
+                            }
+
                             refresh_plan(file);
                             return self.pump();
                         }
@@ -672,8 +697,20 @@ fn job_status(job: &JobState, ahead: usize) -> (String, fn(&Theme) -> text::Styl
 /// Once the job finishes the output now exists so the plan's validation is stale
 fn refresh_plan(file: &mut FileEntry) {
     if let Probe::Ready { info, edits, plan } = &mut file.probe {
-        **plan = remux::plan(&edits.spec, info);
+        replan(info, edits, plan);
     }
+}
+
+/// Recompute a file's plan after anything changed. In-place consent is
+/// dropped the moment the edits stop qualifying for it, so the spec never
+/// carries an impossible in-place request and the jobs pane only offers
+/// the toggle while it can actually run
+fn replan(info: &MediaInfo, edits: &mut Edits, plan: &mut remux::Plan) {
+    if edits.spec.in_place && !remux::in_place_possible(&edits.spec, info) {
+        edits.spec.in_place = false;
+    }
+
+    *plan = remux::plan(&edits.spec, info);
 }
 
 /// Drive one job as a stream of messages: the canceller first, events as
@@ -848,5 +885,71 @@ mod tests {
     fn too_narrow_a_window_is_left_to_the_grid() {
         // nothing fits: the ratios pass through and the grid's min_size rules
         assert_eq!(clamp_ratios(600.0, 0.3, 0.5), (0.3, 0.5));
+    }
+
+    fn audio(index: u32) -> remuxkit_core::probe::Track {
+        use remuxkit_core::probe::{AudioTrack, SpatialAudio, Track, TrackCommon};
+
+        Track::Audio(AudioTrack {
+            common: TrackCommon {
+                index,
+                codec: "test".to_owned(),
+                codec_id: None,
+                language: None,
+                language_ietf: None,
+                title: None,
+                default: false,
+                forced: false,
+                hearing_impaired: false,
+                visual_impaired: false,
+                commentary: false,
+                original: false,
+                text_descriptions: false,
+                duration_secs: None,
+                bit_rate: None,
+                size_bytes: None,
+                uid: None,
+            },
+            channels: None,
+            channel_layout: None,
+            sample_rate: None,
+            profile: None,
+            commercial: None,
+            spatial: SpatialAudio::None,
+        })
+    }
+
+    #[test]
+    fn replan_drops_impossible_in_place_consent() {
+        let info = MediaInfo {
+            container: remuxkit_core::probe::ContainerInfo {
+                format: Some("matroska,webm".to_owned()),
+                ..Default::default()
+            },
+            tracks: vec![audio(0), audio(1)],
+        };
+        let mut edits = Edits::new(remux::RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv"));
+        let mut plan = remux::plan(&edits.spec, &info);
+
+        // consent with a qualifying edit stands
+        edits.spec.track_mut(1).unwrap().forced = Some(true);
+        edits.spec.in_place = true;
+        replan(&info, &mut edits, &mut plan);
+        assert!(edits.spec.in_place);
+        assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
+
+        // dropping a track disqualifies: consent is withdrawn and the
+        // plan falls back to an ordinary staged remux, cleanly runnable
+        edits.spec.select_tracks(&[0]).unwrap();
+        replan(&info, &mut edits, &mut plan);
+        assert!(!edits.spec.in_place);
+        assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
+
+        // qualifying again does not silently re-enable consent
+        edits.spec.tracks = remux::RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv").tracks;
+        edits.spec.track_mut(1).unwrap().forced = Some(true);
+        replan(&info, &mut edits, &mut plan);
+        assert!(remux::in_place_possible(&edits.spec, &info));
+        assert!(!edits.spec.in_place);
     }
 }
