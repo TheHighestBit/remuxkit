@@ -47,6 +47,27 @@ pub enum Change {
     DropAttachments,
 }
 
+impl Change {
+    /// Whether realizing this change takes a full mkvmerge remux, or
+    /// whether mkvpropedit can apply it to the file in place.
+    ///
+    /// TODO: mkvpropedit can also drop attachments and chapters but
+    /// first remuxkit needs to actually support editing those.
+    pub fn needs_remux(&self) -> bool {
+        match self {
+            Change::Drop { .. }
+            | Change::Reorder
+            | Change::DropChapters
+            | Change::DropAttachments => true,
+            Change::Title { .. }
+            | Change::Default { .. }
+            | Change::Flag { .. }
+            | Change::Language { .. }
+            | Change::Name { .. } => false,
+        }
+    }
+}
+
 /// The dry-run wording
 impl std::fmt::Display for Change {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -436,6 +457,56 @@ mod tests {
         s.keep_chapters = false;
         s.keep_attachments = false;
         assert_eq!(changes(&s, &probe), vec![Change::DropChapters]);
+    }
+
+    #[test]
+    fn structural_changes_need_a_remux() {
+        let need: &[Change] = &[
+            Change::Drop {
+                id: 1,
+                kind: TrackKind::Audio,
+                saves: None,
+            },
+            Change::Reorder,
+            Change::DropChapters,
+            Change::DropAttachments,
+        ];
+        let metadata: &[Change] = &[
+            Change::Title {
+                from: None,
+                to: Some("New".to_owned()),
+            },
+            Change::Default {
+                kind: TrackKind::Audio,
+                from: vec![1],
+                to: vec![2],
+            },
+            Change::Flag {
+                id: 1,
+                kind: TrackKind::Audio,
+                flag: TrackFlag::Forced,
+                set: true,
+            },
+            Change::Language {
+                id: 1,
+                kind: TrackKind::Audio,
+                from: None,
+                to: "en".to_owned(),
+            },
+            Change::Name {
+                id: 1,
+                kind: TrackKind::Audio,
+                from: None,
+                to: None,
+            },
+        ];
+
+        for c in need {
+            assert!(c.needs_remux(), "{c}");
+        }
+        for c in metadata {
+            assert!(!c.needs_remux(), "{c}");
+        }
     }
 
     #[test]

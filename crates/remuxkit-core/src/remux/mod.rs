@@ -10,6 +10,7 @@ mod args;
 mod changes;
 mod estimate;
 mod plan;
+mod propedit;
 mod run;
 mod spec;
 #[cfg(test)]
@@ -20,6 +21,7 @@ pub use args::to_mkvmerge_args;
 pub use changes::{Change, changes, id_list, quoted};
 pub use estimate::{Estimate, estimate};
 pub use plan::{Plan, StepInfo, plan};
+pub use propedit::to_mkvpropedit_args;
 pub use run::{JobReport, RunningJob, Verification, run};
 pub use spec::{Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackSelection};
 pub use verify::Divergence;

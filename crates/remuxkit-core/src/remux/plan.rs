@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use super::args::to_mkvmerge_args;
 use super::changes::{Change, changes};
 use super::estimate::{Estimate, estimate};
+use super::propedit::to_mkvpropedit_args;
 use super::spec::{RemuxSpec, SpecError};
 use crate::probe::MediaInfo;
 
@@ -30,7 +31,7 @@ pub struct StepInfo {
 pub fn plan(spec: &RemuxSpec, probe: &MediaInfo) -> Plan {
     Plan {
         changes: changes(spec, probe),
-        steps: compile(spec).iter().map(Step::info).collect(),
+        steps: compile(spec, probe).iter().map(Step::info).collect(),
         estimate: estimate(spec, probe),
         errors: spec.validate(probe).err().unwrap_or_default(), // Note that this will stat the output path
     }
@@ -41,6 +42,10 @@ pub(super) enum Step {
     Mkvmerge {
         args: Vec<OsString>,
     },
+    /// Edits the source file itself in-place
+    Mkvpropedit {
+        args: Vec<OsString>,
+    },
     /// Purely to construct test scenarios easily
     #[cfg(test)]
     Script {
@@ -49,10 +54,16 @@ pub(super) enum Step {
 }
 
 /// The steps that realize `spec`, in order
-pub(super) fn compile(spec: &RemuxSpec) -> Vec<Step> {
-    vec![Step::Mkvmerge {
-        args: to_mkvmerge_args(spec),
-    }]
+pub(super) fn compile(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Step> {
+    if spec.in_place {
+        vec![Step::Mkvpropedit {
+            args: to_mkvpropedit_args(spec, probe),
+        }]
+    } else {
+        vec![Step::Mkvmerge {
+            args: to_mkvmerge_args(spec),
+        }]
+    }
 }
 
 impl Step {
@@ -61,6 +72,10 @@ impl Step {
             Step::Mkvmerge { .. } => StepInfo {
                 title: "remux".to_owned(),
                 engine: "mkvmerge",
+            },
+            Step::Mkvpropedit { .. } => StepInfo {
+                title: "edit in place".to_owned(),
+                engine: "mkvpropedit",
             },
             #[cfg(test)]
             Step::Script { .. } => StepInfo {

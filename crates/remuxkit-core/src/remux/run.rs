@@ -116,6 +116,10 @@ pub enum Verification {
 
 /// The driver's five phases: probe + validate, compile, the steps,
 /// finalise, verify.
+///
+/// A staged job writes the staging file and renames it into place; an
+/// in-place job edits the source itself and cannot be interrupted, because
+/// it could corrupt the source.
 async fn drive(
     tools: &Tools,
     spec: &RemuxSpec,
@@ -123,6 +127,7 @@ async fn drive(
     events: &mpsc::Sender<JobEvent>,
     cancel: &Notify,
 ) -> Result<JobReport, Error> {
+    let in_place = spec.in_place;
     let tmp = tmp_path(&spec.output);
 
     let steps = match steps {
@@ -134,12 +139,16 @@ async fn drive(
             spec.validate(&current)
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
-            // 2. compile, against the staging path
-            let staged = RemuxSpec {
-                output: tmp.clone(),
-                ..spec.clone()
-            };
-            compile(&staged)
+            // 2. compile
+            if in_place {
+                compile(spec, &current)
+            } else {
+                let staged = RemuxSpec {
+                    output: tmp.clone(),
+                    ..spec.clone()
+                };
+                compile(&staged, &current)
+            }
         }
     };
     if cancel_requested(cancel).await {
@@ -147,7 +156,7 @@ async fn drive(
     }
 
     // 3. the steps, in order
-    let owns_tmp = !tmp.exists();
+    let owns_tmp = !in_place && !tmp.exists();
     let ctx = StepContext {
         tools,
         events,
@@ -157,8 +166,12 @@ async fn drive(
     let mut outcome = JobOutcome::Success;
     for step in &steps {
         let result = match step.run(&ctx).await {
-            // a cancel that raced the step's completion still cancels
-            Ok(_) if cancel_requested(cancel).await => Err(Error::Job(JobError::Cancelled)),
+            // a cancel that raced the step's completion still cancels a
+            // staged job; an in-place job has already changed the source,
+            // so reporting it cancelled would misrepresent what happened
+            Ok(_) if !in_place && cancel_requested(cancel).await => {
+                Err(Error::Job(JobError::Cancelled))
+            }
             result => result,
         };
 
@@ -175,13 +188,19 @@ async fn drive(
         }
     }
 
-    // 4. finalise: rename the staging file into place
-    tokio::fs::rename(&tmp, &spec.output)
-        .await
-        .map_err(|source| Error::Finalize { tmp, source })?;
+    // 4. finalise: rename the staging file into place; an in-place job
+    // already wrote its target, the source
+    let target = if in_place {
+        &spec.input
+    } else {
+        tokio::fs::rename(&tmp, &spec.output)
+            .await
+            .map_err(|source| Error::Finalize { tmp, source })?;
+        &spec.output
+    };
 
-    // 5. verify: probe the output and check it against the spec
-    let (verification, output) = match probe::probe_with(tools, &spec.output).await {
+    // 5. verify: probe the result and check it against the spec
+    let (verification, output) = match probe::probe_with(tools, target).await {
         Ok(output) => match verify::verify(spec, &output) {
             d if d.is_empty() => (Verification::Clean, Some(output)),
             d => (Verification::Diverged(d), Some(output)),
@@ -223,8 +242,22 @@ pub(super) struct StepContext<'a> {
 }
 
 impl Step {
+    /// Whether cancel may kill the tool mid-run. mkvpropedit rewrites the
+    /// source file, so once started it must always run to completion
+    fn interruptible(&self) -> bool {
+        !matches!(self, Step::Mkvpropedit { .. })
+    }
+
     pub(super) async fn run(&self, ctx: &StepContext<'_>) -> Result<JobOutcome, Error> {
         let mut job = self.spawn(ctx.tools)?;
+
+        if !self.interruptible() {
+            while let Some(event) = job.events.recv().await {
+                let _ = ctx.events.send(event).await;
+            }
+
+            return job.handle.wait().await.map_err(Error::Job);
+        }
 
         loop {
             tokio::select! {
@@ -250,6 +283,7 @@ impl Step {
     fn spawn(&self, tools: &Tools) -> Result<Job, Error> {
         match self {
             Step::Mkvmerge { args } => tools.spawn_mkvmerge_job(args),
+            Step::Mkvpropedit { args } => tools.spawn_mkvpropedit_job(args),
             #[cfg(test)]
             Step::Script { script } => crate::tools::spawn_script_job(script),
         }
@@ -370,6 +404,7 @@ mod tests {
             keep_chapters: true,
             keep_attachments: true,
             overwrite: false,
+            in_place: false,
         }
     }
 
@@ -498,6 +533,60 @@ mod tests {
         assert!(report.output.is_none(), "no probe, no output info");
         assert!(!tmp.exists());
         assert!(output.exists());
+    }
+
+    #[tokio::test]
+    async fn in_place_job_stages_and_renames_nothing() {
+        let dir = test_dir("in-place");
+        let source = dir.join("source.mkv");
+        std::fs::write(&source, b"the source").unwrap();
+        let output = dir.join("out.mkv");
+        let tmp = tmp_path(&output);
+
+        let mut spec = job_spec(output.clone());
+        spec.input = source.clone();
+        spec.in_place = true;
+
+        // the step "edits" the source; nothing else may appear on disk
+        let steps = vec![Step::Script {
+            script: writing_script(&source, 0),
+        }];
+        let running = scripted(&bogus_tools(), &spec, steps);
+        let report = running.wait().await.unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert!(source.exists());
+        assert!(!tmp.exists(), "an in-place job must not stage");
+        assert!(
+            !output.exists(),
+            "an in-place job must not write the output"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_in_place_job_leaves_the_source_alone() {
+        let dir = test_dir("in-place-failed");
+        let source = dir.join("source.mkv");
+        std::fs::write(&source, b"precious").unwrap();
+
+        let mut spec = job_spec(dir.join("out.mkv"));
+        spec.input = source.clone();
+        spec.in_place = true;
+
+        let steps = vec![Step::Script {
+            script: "exit 2".to_owned(),
+        }];
+        let running = scripted(&bogus_tools(), &spec, steps);
+
+        match running.wait().await {
+            Err(Error::Job(JobError::Failed { code: Some(2), .. })) => {}
+            other => panic!("expected the failure, got: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&source).unwrap(),
+            b"precious",
+            "failure cleanup must never touch the source"
+        );
     }
 
     /// Writes the staging file, reports progress, then hangs

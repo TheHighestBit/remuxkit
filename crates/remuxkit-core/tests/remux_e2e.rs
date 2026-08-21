@@ -19,6 +19,7 @@ async fn available() -> Option<(Tools, PathBuf)> {
     let tools = Tools {
         ffprobe: tool_path("ffprobe"),
         mkvmerge: tool_path("mkvmerge"),
+        mkvpropedit: tool_path("mkvpropedit"),
         mediainfo: tool_path("mediainfo"),
     };
 
@@ -121,6 +122,48 @@ async fn remux_round_trips_through_verification() {
     assert!(
         !dir.join("out.mkv.remuxkit-tmp").exists(),
         "no temp file left behind"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn in_place_edit_round_trips_through_verification() {
+    let Some((tools, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("in-place");
+    let input = synthesize(&ffmpeg, &dir).await;
+
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("unused.mkv"));
+    spec.in_place = true;
+
+    // retitle, promote the German audio, and re-tag the English one
+    spec.title = Edit::Set("Edited In Place".to_owned());
+    spec.make_default(2).unwrap();
+    spec.tracks[1].language = Some("de".to_owned());
+    spec.tracks[1].name = Edit::Set("Was English".to_owned());
+
+    let mut running = remux::run(&tools, &spec);
+    while running.events.recv().await.is_some() {}
+    let report = running.wait().await.unwrap();
+
+    assert!(matches!(
+        report.outcome,
+        JobOutcome::Success | JobOutcome::SuccessWithWarnings
+    ));
+    match &report.verification {
+        Verification::Clean => {}
+        other => panic!("expected clean verification, got: {other:?}"),
+    }
+
+    // the source itself carries the edits now; no other file appeared
+    let edited = probe::probe_with(&tools, &input).await.unwrap();
+    assert_eq!(edited.container.title.as_deref(), Some("Edited In Place"));
+    assert!(
+        !dir.join("unused.mkv").exists() && !dir.join("unused.mkv.remuxkit-tmp").exists(),
+        "an in-place job writes no new files"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

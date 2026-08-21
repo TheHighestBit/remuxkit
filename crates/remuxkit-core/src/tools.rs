@@ -17,6 +17,7 @@ use crate::job::{Job, JobError, JobEvent, JobHandle, JobOutcome};
 pub struct Tools {
     pub ffprobe: PathBuf,
     pub mkvmerge: PathBuf,
+    pub mkvpropedit: PathBuf,
     pub mediainfo: PathBuf,
 }
 
@@ -26,6 +27,7 @@ impl Default for Tools {
         Tools {
             ffprobe: "ffprobe".into(),
             mkvmerge: "mkvmerge".into(),
+            mkvpropedit: "mkvpropedit".into(),
             mediainfo: "mediainfo".into(),
         }
     }
@@ -41,6 +43,7 @@ impl Tools {
         Tools {
             ffprobe: locate("ffprobe"),
             mkvmerge: locate("mkvmerge"),
+            mkvpropedit: locate("mkvpropedit"),
             mediainfo: locate("mediainfo"),
         }
     }
@@ -49,6 +52,7 @@ impl Tools {
     pub async fn verify(&self) -> Result<(), Error> {
         check(&self.ffprobe, "ffprobe", &["-version"]).await?;
         check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
+        check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         check(&self.mediainfo, "mediainfo", &["--Version"]).await?;
         Ok(())
     }
@@ -116,24 +120,7 @@ impl Tools {
         let mut cmd = command(&self.mkvmerge);
         cmd.arg("--gui-mode");
 
-        let scratch = match options_json(args) {
-            Some(json) => {
-                let file = write_options_file(&json).map_err(|source| Error::JobSpawn {
-                    tool: "mkvmerge",
-                    source,
-                })?;
-
-                let mut at = std::ffi::OsString::from("@");
-                at.push(&*file);
-                cmd.arg(at);
-                Some(file)
-            }
-            None => {
-                cmd.args(args);
-                None
-            }
-        };
-
+        let scratch = args_via_options_file(&mut cmd, args, "mkvmerge")?;
         spawn_job(
             cmd,
             "mkvmerge",
@@ -141,6 +128,63 @@ impl Tools {
             crate::job::mkvmerge_outcome,
             scratch,
         )
+    }
+
+    /// Spawn mkvpropedit with `args` as a streaming job.
+    ///
+    /// Must be called from within a tokio runtime.
+    pub(crate) fn spawn_mkvpropedit_job(&self, args: &[std::ffi::OsString]) -> Result<Job, Error> {
+        let mut cmd = command(&self.mkvpropedit);
+
+        // leave the process orphaned on drop, otherwise the source
+        // might get corrupted.
+        cmd.kill_on_drop(false);
+        cmd.arg("--gui-mode");
+
+        let scratch = args_via_options_file(&mut cmd, args, "mkvpropedit")?;
+        spawn_job(
+            cmd,
+            "mkvpropedit",
+            crate::job::mkvmerge_event,
+            crate::job::mkvmerge_outcome,
+            scratch,
+        )
+    }
+}
+
+/// Pass `args` through a JSON options file, whose tokens MKVToolNix takes
+/// literally; a raw argv token starting with `@` would instead be
+/// pre-expanded as an options file. Only non-UTF-8 arguments fall back to
+/// the raw command line, since JSON cannot carry them.
+fn args_via_options_file(
+    cmd: &mut tokio::process::Command,
+    args: &[std::ffi::OsString],
+    tool: &'static str,
+) -> Result<Option<tempfile::TempPath>, Error> {
+    match options_json(args) {
+        Some(json) => {
+            let file =
+                write_options_file(&json).map_err(|source| Error::JobSpawn { tool, source })?;
+
+            let mut at = std::ffi::OsString::from("@");
+            at.push(&*file);
+            cmd.arg(at);
+            Ok(Some(file))
+        }
+        None => {
+            if let Some(bad) = args.iter().find(|a| a.to_string_lossy().starts_with('@')) {
+                return Err(Error::JobSpawn {
+                    tool,
+                    source: std::io::Error::other(format!(
+                        "refusing to pass {bad:?} on the raw command line: \
+                         a leading `@` would be expanded as an options file"
+                    )),
+                });
+            }
+
+            cmd.args(args);
+            Ok(None)
+        }
     }
 }
 
@@ -542,6 +586,42 @@ mod tests {
     fn options_json_encodes_args() {
         let args: Vec<std::ffi::OsString> = vec!["--title".into(), "@we\"ird\\".into()];
         assert_eq!(options_json(&args).unwrap(), r#"["--title","@we\"ird\\"]"#);
+    }
+
+    /// An OsString no options file can carry, forcing the argv fallback
+    fn non_utf8_arg() -> std::ffi::OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            std::ffi::OsString::from_vec(vec![b'/', b'x', 0xff])
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt as _;
+            std::ffi::OsString::from_wide(&[0xD800])
+        }
+    }
+
+    #[test]
+    fn argv_fallback_refuses_expandable_values() {
+        // UTF-8 arguments take the options file, where `@` is literal
+        let mut cmd = command(Path::new("mkvmerge"));
+        let args: Vec<std::ffi::OsString> = vec!["--title".into(), "@literal".into()];
+        let safe = args_via_options_file(&mut cmd, &args, "mkvmerge");
+        assert!(matches!(safe, Ok(Some(_))), "expected an options file");
+
+        // a non-UTF-8 path alone still runs, on the raw command line
+        let mut cmd = command(Path::new("mkvmerge"));
+        let plain = args_via_options_file(&mut cmd, &[non_utf8_arg()], "mkvmerge");
+        assert!(matches!(plain, Ok(None)), "the plain fallback must work");
+
+        // ...but not alongside a value the tool would expand
+        let mut cmd = command(Path::new("mkvmerge"));
+        let args: Vec<std::ffi::OsString> = vec!["--title".into(), "@evil".into(), non_utf8_arg()];
+        match args_via_options_file(&mut cmd, &args, "mkvmerge") {
+            Err(Error::JobSpawn { tool, .. }) => assert_eq!(tool, "mkvmerge"),
+            other => panic!("expected JobSpawn, got: {other:?}"),
+        }
     }
 
     #[cfg(windows)]

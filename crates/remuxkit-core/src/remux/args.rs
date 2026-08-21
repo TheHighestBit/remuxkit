@@ -70,7 +70,7 @@ fn wants_webm(output: &std::path::Path) -> bool {
 
 /// mkvmerge gives file arguments starting with `+`, `=`, `@`, or `-`
 /// special meaning (append, no-scan, options file, option)
-fn safe_path(path: &std::path::Path) -> OsString {
+pub(super) fn safe_path(path: &std::path::Path) -> OsString {
     let dangerous = path
         .as_os_str()
         .to_string_lossy()
@@ -137,6 +137,7 @@ mod tests {
             keep_chapters: true,
             keep_attachments: true,
             overwrite: false,
+            in_place: false,
         }
     }
 

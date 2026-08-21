@@ -20,6 +20,11 @@ pub struct RemuxSpec {
     pub keep_attachments: bool,
     #[serde(default)]
     pub overwrite: bool,
+    /// Apply the edits to the source file itself with mkvpropedit instead
+    /// of writing a new file; only metadata edits qualify, and `output` is
+    /// ignored
+    #[serde(default)]
+    pub in_place: bool,
 }
 
 /// One kept track and the edits applied to it.
@@ -87,6 +92,19 @@ impl TrackFlag {
             TrackFlag::Commentary => "--commentary-flag",
             TrackFlag::Original => "--original-flag",
             TrackFlag::TextDescriptions => "--text-descriptions-flag",
+        }
+    }
+
+    /// The flag as mkvpropedit's `--set` names it
+    pub fn mkvpropedit_property(self) -> &'static str {
+        match self {
+            TrackFlag::Default => "flag-default",
+            TrackFlag::Forced => "flag-forced",
+            TrackFlag::HearingImpaired => "flag-hearing-impaired",
+            TrackFlag::VisualImpaired => "flag-visual-impaired",
+            TrackFlag::Commentary => "flag-commentary",
+            TrackFlag::Original => "flag-original",
+            TrackFlag::TextDescriptions => "flag-text-descriptions",
         }
     }
 
@@ -224,6 +242,15 @@ pub enum SpecError {
         "the input is the output's temporary staging path; the remux would overwrite its own input"
     )]
     InputIsStaging,
+
+    #[error("in-place editing only works on Matroska files")]
+    InPlaceNotMatroska,
+
+    #[error("cannot edit in place: \"{change}\" needs a full remux")]
+    InPlaceNeedsRemux { change: String },
+
+    #[error("no changes to apply in place")]
+    InPlaceNothingToDo,
 }
 
 impl RemuxSpec {
@@ -245,6 +272,7 @@ impl RemuxSpec {
             keep_chapters: true,
             keep_attachments: true,
             overwrite: false,
+            in_place: false,
         }
     }
 
@@ -257,20 +285,39 @@ impl RemuxSpec {
             errors.push(SpecError::NoTracksSelected);
         }
 
-        if same_path(&self.input, &self.output) {
-            errors.push(SpecError::OutputIsInput);
-        } else if self.output.is_dir() {
-            errors.push(SpecError::OutputIsDirectory);
-        } else if self.output.exists() {
-            if same_file::is_same_file(&self.input, &self.output).unwrap_or(false) {
-                errors.push(SpecError::OutputIsInput);
-            } else if !self.overwrite {
-                errors.push(SpecError::OutputExists);
+        if self.in_place {
+            // no output file is written; instead the edits must be ones
+            // mkvpropedit can apply to the source
+            if !probe.container.is_matroska() {
+                errors.push(SpecError::InPlaceNotMatroska);
             }
-        }
 
-        if same_path(&self.input, &super::run::tmp_path(&self.output)) {
-            errors.push(SpecError::InputIsStaging);
+            let changes = super::changes::changes(self, probe);
+            if changes.is_empty() {
+                errors.push(SpecError::InPlaceNothingToDo);
+            }
+
+            for change in changes.iter().filter(|c| c.needs_remux()) {
+                errors.push(SpecError::InPlaceNeedsRemux {
+                    change: change.to_string(),
+                });
+            }
+        } else {
+            if same_path(&self.input, &self.output) {
+                errors.push(SpecError::OutputIsInput);
+            } else if self.output.is_dir() {
+                errors.push(SpecError::OutputIsDirectory);
+            } else if self.output.exists() {
+                if same_file::is_same_file(&self.input, &self.output).unwrap_or(false) {
+                    errors.push(SpecError::OutputIsInput);
+                } else if !self.overwrite {
+                    errors.push(SpecError::OutputExists);
+                }
+            }
+
+            if same_path(&self.input, &super::run::tmp_path(&self.output)) {
+                errors.push(SpecError::InputIsStaging);
+            }
         }
 
         let known: HashMap<u64, (TrackKind, Option<u64>)> = probe
@@ -617,6 +664,70 @@ mod tests {
         // a same-named file elsewhere is fine
         let spec = RemuxSpec::keeping_all(&info, "elsewhere/out.mkv.remuxkit-tmp", "out.mkv");
         assert_eq!(spec.validate(&info), Ok(()));
+    }
+
+    #[test]
+    fn validate_in_place_skips_output_checks() {
+        let mut probe = info(vec![video(0, false), audio(1, Some(7))]);
+        probe.container.format = Some("matroska,webm".to_owned());
+
+        // output == input would be rejected for a staged job; in place it
+        // is meaningless and ignored
+        let mut spec = RemuxSpec::keeping_all(&probe, "movie.mkv", "movie.mkv");
+        spec.in_place = true;
+        spec.tracks[1].forced = Some(true);
+        assert_eq!(spec.validate(&probe), Ok(()));
+    }
+
+    #[test]
+    fn validate_in_place_needs_changes_mkvpropedit_can_apply() {
+        let mut probe = info(vec![video(0, false), audio(1, Some(7))]);
+        probe.container.format = Some("matroska,webm".to_owned());
+
+        // nothing to change: an in-place no-op is refused
+        let mut idle = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
+        idle.in_place = true;
+        assert_eq!(
+            idle.validate(&probe),
+            Err(vec![SpecError::InPlaceNothingToDo])
+        );
+
+        // dropping a track takes a full remux
+        let mut dropping = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
+        dropping.in_place = true;
+        dropping.select_tracks(&[0]).unwrap();
+        assert_eq!(
+            dropping.validate(&probe),
+            Err(vec![SpecError::InPlaceNeedsRemux {
+                change: "drop audio #1".to_owned()
+            }])
+        );
+
+        // a metadata edit alongside keeps the remux-only blocker
+        let mut mixed = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
+        mixed.in_place = true;
+        mixed.select_tracks(&[1, 0]).unwrap();
+        mixed.tracks[0].forced = Some(true);
+        assert_eq!(
+            mixed.validate(&probe),
+            Err(vec![SpecError::InPlaceNeedsRemux {
+                change: "reorder tracks".to_owned()
+            }])
+        );
+    }
+
+    #[test]
+    fn validate_in_place_requires_matroska() {
+        let mut mp4 = info(vec![video(0, false), audio(1, None)]);
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+
+        let mut spec = RemuxSpec::keeping_all(&mp4, "movie.mp4", "out.mkv");
+        spec.in_place = true;
+        spec.tracks[1].forced = Some(true);
+        assert_eq!(
+            spec.validate(&mp4),
+            Err(vec![SpecError::InPlaceNotMatroska])
+        );
     }
 
     #[test]

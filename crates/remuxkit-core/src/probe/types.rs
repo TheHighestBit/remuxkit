@@ -326,6 +326,15 @@ pub struct ContainerInfo {
     pub title: Option<String>, // tags.title
 }
 
+impl ContainerInfo {
+    /// Whether the file is a Matroska container
+    pub fn is_matroska(&self) -> bool {
+        self.format
+            .as_deref()
+            .is_some_and(|f| f.split(',').any(|name| matches!(name, "matroska" | "webm")))
+    }
+}
+
 /// Typed stream element
 #[derive(Debug, Clone, serde::Serialize)]
 pub enum Track {
