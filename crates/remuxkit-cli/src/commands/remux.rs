@@ -4,7 +4,9 @@ use anyhow::Context as _;
 use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::remux::{Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan};
+use remuxkit_core::remux::{
+    Destination, Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan,
+};
 use remuxkit_core::tools::Tools;
 
 use crate::RemuxOpts;
@@ -79,9 +81,15 @@ fn build_spec(
     output: Option<PathBuf>,
     opts: &RemuxOpts,
 ) -> anyhow::Result<RemuxSpec> {
-    // an in-place edit has no output file; the field points at the input
-    let output = output.unwrap_or_else(|| input.clone());
-    let mut spec = RemuxSpec::keeping_all(info, input, output);
+    let destination = if opts.in_place {
+        Destination::InPlace
+    } else {
+        Destination::NewFile {
+            path: output.context("an output path is required unless --in-place")?,
+            overwrite: opts.overwrite,
+        }
+    };
+    let mut spec = RemuxSpec::keeping_all_to(info, input, destination);
 
     if let Some(keep) = &opts.keep {
         spec.select_tracks(keep)
@@ -138,8 +146,6 @@ fn build_spec(
     };
     spec.keep_chapters = !opts.no_chapters;
     spec.keep_attachments = !opts.no_attachments;
-    spec.overwrite = opts.overwrite;
-    spec.in_place = opts.in_place;
 
     Ok(spec)
 }
@@ -180,7 +186,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
                 cancelling = true;
                 running.cancel();
                 clear_status();
-                if spec.in_place {
+                if spec.in_place() {
                     // the driver never kills mkvpropedit; a cancel only
                     // takes effect if the edit has not started yet
                     anstream::println!("cancelling; a started edit still finishes…");
@@ -191,7 +197,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
         }
     }
 
-    let failed = if spec.in_place {
+    let failed = if spec.in_place() {
         "in-place edit failed"
     } else {
         "remux failed"
@@ -210,7 +216,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
             }
             _ = &mut interrupt => {
                 clear_status();
-                if spec.output.exists() {
+                if spec.target().exists() {
                     anstream::println!("The remux itself is complete; only verification was skipped.");
                     anyhow::bail!("interrupted while verifying the output");
                 }
@@ -220,7 +226,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
         }
     };
 
-    let done = if spec.in_place {
+    let done = if spec.in_place() {
         "Edited in place"
     } else {
         "Remux complete"
@@ -388,8 +394,9 @@ mod tests {
         opts.title = Some("A Different Title".to_owned());
 
         let spec = build_spec(&info, "in.mkv".into(), None, &opts).unwrap();
-        assert!(spec.in_place);
-        assert_eq!(spec.output, PathBuf::from("in.mkv"));
+        assert!(spec.in_place());
+        assert_eq!(spec.destination, Destination::InPlace);
+        assert_eq!(spec.target(), std::path::Path::new("in.mkv"));
         assert_eq!(spec.validate(&info), Ok(()));
     }
 

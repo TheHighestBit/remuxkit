@@ -136,8 +136,7 @@ async fn in_place_edit_round_trips_through_verification() {
     let input = synthesize(&ffmpeg, &dir).await;
 
     let info = probe::probe_with(&tools, &input).await.unwrap();
-    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("unused.mkv"));
-    spec.in_place = true;
+    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), remux::Destination::InPlace);
 
     // retitle, promote the German audio, and re-tag the English one
     spec.title = Edit::Set("Edited In Place".to_owned());
@@ -161,8 +160,9 @@ async fn in_place_edit_round_trips_through_verification() {
     // the source itself carries the edits now; no other file appeared
     let edited = probe::probe_with(&tools, &input).await.unwrap();
     assert_eq!(edited.container.title.as_deref(), Some("Edited In Place"));
-    assert!(
-        !dir.join("unused.mkv").exists() && !dir.join("unused.mkv.remuxkit-tmp").exists(),
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
         "an in-place job writes no new files"
     );
 

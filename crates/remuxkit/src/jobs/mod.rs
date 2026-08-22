@@ -115,7 +115,7 @@ fn preview<'a>(
         pane = pane.push(blockers(&plan.errors));
     }
 
-    let action = if spec.in_place { "Apply" } else { "Remux" };
+    let action = if spec.in_place() { "Apply" } else { "Remux" };
     let remux = button(text(action).width(Fill).center())
         .on_press_maybe(plan.errors.is_empty().then_some(Message::Remux))
         .width(Fill)
@@ -218,7 +218,7 @@ fn running<'a>(
 
     let status = match progress {
         // mkvpropedit reports no progress since it is instant
-        None if spec.in_place => "applying…".to_owned(),
+        None if spec.in_place() => "applying…".to_owned(),
         None => "starting…".to_owned(),
         Some(p) => {
             let elapsed = started.elapsed().as_secs_f64();
@@ -250,7 +250,7 @@ fn running<'a>(
         .into()
     };
 
-    let bottom: Element<'a, Message> = if spec.in_place {
+    let bottom: Element<'a, Message> = if spec.in_place() {
         text("edits the source directly and cannot be cancelled")
             .size(theme::text::SMALL)
             .style(theme::text::faint)
@@ -284,7 +284,7 @@ fn running<'a>(
         .into()
     };
 
-    let heading = if spec.in_place {
+    let heading = if spec.in_place() {
         "EDITING IN PLACE"
     } else {
         "REMUXING"
@@ -314,21 +314,21 @@ fn output_section<'a>(
     let mut header = row![title("OUTPUT".to_owned()), space().width(Fill)]
         .spacing(6)
         .align_y(Center);
-    if controls && (can_in_place || spec.in_place) {
+    if controls && (can_in_place || spec.in_place()) {
         header = header.push(
             button(text("in place").size(theme::text::SMALL))
-                .on_press(Message::InPlace(!spec.in_place))
+                .on_press(Message::InPlace(!spec.in_place()))
                 .padding([2, 7])
-                .style(theme::button::pill(spec.in_place)),
+                .style(theme::button::pill(spec.in_place())),
         );
     }
-    if controls && !spec.in_place {
+    if controls && !spec.in_place() {
         header = header
             .push(
                 button(text("overwrite").size(theme::text::SMALL))
-                    .on_press(Message::Overwrite(!spec.overwrite))
+                    .on_press(Message::Overwrite(!spec.overwrite()))
                     .padding([2, 7])
-                    .style(theme::button::pill(spec.overwrite)),
+                    .style(theme::button::pill(spec.overwrite())),
             )
             .push(
                 button(text("Choose…").size(theme::text::SMALL))
@@ -339,11 +339,7 @@ fn output_section<'a>(
     }
 
     // in place, the source is the target
-    let target = if spec.in_place {
-        &spec.input
-    } else {
-        &spec.output
-    };
+    let target = spec.target();
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -364,7 +360,7 @@ fn output_section<'a>(
     ]
     .spacing(4);
 
-    if spec.in_place {
+    if spec.in_place() {
         section = section.push(
             text("edits the source file directly — no copy is written")
                 .size(theme::text::SMALL)

@@ -8,7 +8,8 @@ use crate::probe::{MediaInfo, Track, TrackCommon};
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemuxSpec {
     pub input: PathBuf,
-    pub output: PathBuf,
+    /// output destination
+    pub destination: Destination,
     /// Container title
     #[serde(default)]
     pub title: Edit<String>,
@@ -18,13 +19,37 @@ pub struct RemuxSpec {
     pub keep_chapters: bool,
     #[serde(default = "yes")]
     pub keep_attachments: bool,
-    #[serde(default)]
-    pub overwrite: bool,
-    /// Apply the edits to the source file itself with mkvpropedit instead
-    /// of writing a new file; only metadata edits qualify, and `output` is
-    /// ignored
-    #[serde(default)]
-    pub in_place: bool,
+}
+
+/// Where a realized spec lands: a new file written by mkvmerge, or the
+/// source itself edited by mkvpropedit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Destination {
+    /// Remux into a new file
+    NewFile {
+        path: PathBuf,
+        /// Replace an existing file at `path`
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Apply the edits to the source file itself with mkvpropedit; only
+    /// metadata edits qualify
+    InPlace,
+}
+
+impl Destination {
+    /// A new file at `path`, not overwriting
+    pub fn new_file(path: impl Into<PathBuf>) -> Destination {
+        Destination::NewFile {
+            path: path.into(),
+            overwrite: false,
+        }
+    }
+
+    pub fn in_place(&self) -> bool {
+        matches!(self, Destination::InPlace)
+    }
 }
 
 /// One kept track and the edits applied to it.
@@ -254,15 +279,24 @@ pub enum SpecError {
 }
 
 impl RemuxSpec {
-    /// The identity remux
+    /// The identity remux, into a new file
     pub fn keeping_all(
         info: &MediaInfo,
         input: impl Into<PathBuf>,
         output: impl Into<PathBuf>,
     ) -> RemuxSpec {
+        RemuxSpec::keeping_all_to(info, input, Destination::new_file(output))
+    }
+
+    /// The identity spec towards `destination`
+    pub fn keeping_all_to(
+        info: &MediaInfo,
+        input: impl Into<PathBuf>,
+        destination: Destination,
+    ) -> RemuxSpec {
         RemuxSpec {
             input: input.into(),
-            output: output.into(),
+            destination,
             title: Edit::Keep,
             tracks: info
                 .tracks
@@ -271,8 +305,37 @@ impl RemuxSpec {
                 .collect(),
             keep_chapters: true,
             keep_attachments: true,
-            overwrite: false,
-            in_place: false,
+        }
+    }
+
+    /// The file the job writes: the new file's path, or the source itself
+    /// in place
+    pub fn target(&self) -> &Path {
+        match &self.destination {
+            Destination::NewFile { path, .. } => path,
+            Destination::InPlace => &self.input,
+        }
+    }
+
+    pub fn in_place(&self) -> bool {
+        self.destination.in_place()
+    }
+
+    /// Whether an existing file at the destination may be replaced
+    pub fn overwrite(&self) -> bool {
+        matches!(
+            self.destination,
+            Destination::NewFile {
+                overwrite: true,
+                ..
+            }
+        )
+    }
+
+    /// Set overwrite on a new-file destination; a no-op in place
+    pub fn set_overwrite(&mut self, replace: bool) {
+        if let Destination::NewFile { overwrite, .. } = &mut self.destination {
+            *overwrite = replace;
         }
     }
 
@@ -285,25 +348,26 @@ impl RemuxSpec {
             errors.push(SpecError::NoTracksSelected);
         }
 
-        if self.in_place {
-            // no output file is written; instead the edits must be ones
-            // mkvpropedit can apply to the source
-            errors.extend(super::changes::in_place_blockers(self, probe));
-        } else {
-            if same_path(&self.input, &self.output) {
-                errors.push(SpecError::OutputIsInput);
-            } else if self.output.is_dir() {
-                errors.push(SpecError::OutputIsDirectory);
-            } else if self.output.exists() {
-                if same_file::is_same_file(&self.input, &self.output).unwrap_or(false) {
-                    errors.push(SpecError::OutputIsInput);
-                } else if !self.overwrite {
-                    errors.push(SpecError::OutputExists);
-                }
+        match &self.destination {
+            Destination::InPlace => {
+                errors.extend(super::changes::in_place_blockers(self, probe));
             }
+            Destination::NewFile { path, overwrite } => {
+                if same_path(&self.input, path) {
+                    errors.push(SpecError::OutputIsInput);
+                } else if path.is_dir() {
+                    errors.push(SpecError::OutputIsDirectory);
+                } else if path.exists() {
+                    if same_file::is_same_file(&self.input, path).unwrap_or(false) {
+                        errors.push(SpecError::OutputIsInput);
+                    } else if !overwrite {
+                        errors.push(SpecError::OutputExists);
+                    }
+                }
 
-            if same_path(&self.input, &super::run::tmp_path(&self.output)) {
-                errors.push(SpecError::InputIsStaging);
+                if same_path(&self.input, &super::run::tmp_path(path)) {
+                    errors.push(SpecError::InputIsStaging);
+                }
             }
         }
 
@@ -608,7 +672,7 @@ mod tests {
         std::fs::write(&existing, b"precious").unwrap();
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", &existing);
         assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputExists]));
-        spec.overwrite = true;
+        spec.set_overwrite(true);
         assert_eq!(spec.validate(&info), Ok(()));
     }
 
@@ -632,7 +696,7 @@ mod tests {
         );
 
         let mut spec = RemuxSpec::keeping_all(&info, &input, &alias);
-        spec.overwrite = true; // even an explicit overwrite must not clobber the input
+        spec.set_overwrite(true); // even an explicit overwrite must not clobber the input
         assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputIsInput]));
     }
 
@@ -661,7 +725,7 @@ mod tests {
         // output == input would be rejected for a staged job; in place it
         // is meaningless and ignored
         let mut spec = RemuxSpec::keeping_all(&probe, "movie.mkv", "movie.mkv");
-        spec.in_place = true;
+        spec.destination = Destination::InPlace;
         spec.tracks[1].forced = Some(true);
         assert_eq!(spec.validate(&probe), Ok(()));
     }
@@ -673,7 +737,7 @@ mod tests {
 
         // nothing to change: an in-place no-op is refused
         let mut idle = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
-        idle.in_place = true;
+        idle.destination = Destination::InPlace;
         assert_eq!(
             idle.validate(&probe),
             Err(vec![SpecError::InPlaceNothingToDo])
@@ -681,7 +745,7 @@ mod tests {
 
         // dropping a track takes a full remux
         let mut dropping = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
-        dropping.in_place = true;
+        dropping.destination = Destination::InPlace;
         dropping.select_tracks(&[0]).unwrap();
         assert_eq!(
             dropping.validate(&probe),
@@ -692,7 +756,7 @@ mod tests {
 
         // a metadata edit alongside keeps the remux-only blocker
         let mut mixed = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
-        mixed.in_place = true;
+        mixed.destination = Destination::InPlace;
         mixed.select_tracks(&[1, 0]).unwrap();
         mixed.tracks[0].forced = Some(true);
         assert_eq!(
@@ -709,7 +773,7 @@ mod tests {
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
 
         let mut spec = RemuxSpec::keeping_all(&mp4, "movie.mp4", "out.mkv");
-        spec.in_place = true;
+        spec.destination = Destination::InPlace;
         spec.tracks[1].forced = Some(true);
         assert_eq!(
             spec.validate(&mp4),
@@ -763,6 +827,11 @@ mod tests {
         let json = serde_json::to_string(&spec).unwrap();
         let back: RemuxSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(back, spec);
+
+        spec.destination = Destination::InPlace;
+        let json = serde_json::to_string(&spec).unwrap();
+        let back: RemuxSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, spec);
     }
 
     #[test]
@@ -771,7 +840,7 @@ mod tests {
         let spec: RemuxSpec = serde_json::from_str(
             r#"{
                 "input": "in.mkv",
-                "output": "out.mkv",
+                "destination": {"new_file": {"path": "out.mkv"}},
                 "tracks": [{"id": 0, "kind": "Video"}]
             }"#,
         )
@@ -779,10 +848,23 @@ mod tests {
 
         assert_eq!(spec.title, Edit::Keep);
         assert!(spec.keep_chapters && spec.keep_attachments);
-        assert!(!spec.overwrite, "overwriting is opt-in");
+        assert!(!spec.overwrite(), "overwriting is opt-in");
+        assert_eq!(spec.target(), Path::new("out.mkv"));
         let t = &spec.tracks[0];
         assert_eq!((t.uid, t.default, t.forced), (None, None, None));
         assert_eq!((&t.language, &t.name), (&None, &Edit::Keep));
+
+        // in place is a bare tag: no path to fabricate or ignore
+        let spec: RemuxSpec = serde_json::from_str(
+            r#"{
+                "input": "in.mkv",
+                "destination": "in_place",
+                "tracks": [{"id": 0, "kind": "Video"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(spec.in_place());
+        assert_eq!(spec.target(), Path::new("in.mkv"));
     }
 
     #[test]

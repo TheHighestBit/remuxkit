@@ -21,7 +21,7 @@ impl Estimate {
 /// An in-place edit writes no new file, so its estimate is empty and the
 /// frontends have nothing to show
 pub fn estimate(spec: &RemuxSpec, probe: &MediaInfo) -> Estimate {
-    if spec.in_place {
+    if spec.in_place() {
         return Estimate {
             input_bytes: None,
             output_bytes: None,
@@ -49,6 +49,7 @@ pub fn estimate(spec: &RemuxSpec, probe: &MediaInfo) -> Estimate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remux::spec::Destination;
     use crate::remux::testutil::{attachment, audio, info, video};
 
     /// Video 0 (2 GB), audio 1 (100 MB), audio 2 (unknown), attachment 3
@@ -66,7 +67,7 @@ mod tests {
     fn in_place_estimates_nothing() {
         let probe = probe();
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        spec.in_place = true;
+        spec.destination = Destination::InPlace;
         assert_eq!(
             estimate(&spec, &probe),
             Estimate {

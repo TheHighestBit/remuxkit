@@ -55,7 +55,7 @@ pub(super) enum Step {
 
 /// The steps that realize `spec`, in order
 pub(super) fn compile(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Step> {
-    if spec.in_place {
+    if spec.in_place() {
         vec![Step::Mkvpropedit {
             args: to_mkvpropedit_args(spec, probe),
         }]

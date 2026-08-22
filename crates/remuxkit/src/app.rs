@@ -221,7 +221,7 @@ impl App {
                 }
 
                 let Some((target, current)) = self.active_file().and_then(|f| match &f.probe {
-                    Probe::Ready { edits, .. } => Some((f.id, edits.spec.output.clone())),
+                    Probe::Ready { edits, .. } => Some((f.id, edits.spec.target().to_path_buf())),
                     _ => None,
                 }) else {
                     return Task::none();
@@ -248,8 +248,10 @@ impl App {
                 {
                     // the save dialog already asked the user about replacing an
                     // existing file
-                    edits.spec.overwrite = path.exists();
-                    edits.spec.output = path;
+                    edits.spec.destination = remux::Destination::NewFile {
+                        overwrite: path.exists(),
+                        path,
+                    };
                     replan(info, edits, plan);
                 }
                 Task::none()
@@ -278,7 +280,7 @@ impl App {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
                     && let Probe::Ready { info, edits, plan } = &mut file.probe
                 {
-                    edits.spec.overwrite = set;
+                    edits.spec.set_overwrite(set);
                     replan(info, edits, plan);
                 }
 
@@ -288,7 +290,7 @@ impl App {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
                     && let Probe::Ready { info, edits, plan } = &mut file.probe
                 {
-                    edits.spec.in_place = set;
+                    edits.set_in_place(set);
                     replan(info, edits, plan);
                 }
 
@@ -361,7 +363,7 @@ impl App {
                         JobUpdate::Finished(report) => {
                             let in_place = matches!(
                                 &file.probe,
-                                Probe::Ready { edits, .. } if edits.spec.in_place
+                                Probe::Ready { edits, .. } if edits.spec.in_place()
                             );
                             file.job = Some(JobState::Done(report));
 
@@ -385,7 +387,7 @@ impl App {
                             );
                             let in_place = matches!(
                                 &file.probe,
-                                Probe::Ready { edits, .. } if edits.spec.in_place
+                                Probe::Ready { edits, .. } if edits.spec.in_place()
                             );
                             file.job = match e.as_ref() {
                                 Error::Job(JobError::Cancelled) => None,
@@ -724,8 +726,8 @@ fn refresh_plan(file: &mut FileEntry) {
 /// carries an impossible in-place request and the jobs pane only offers
 /// the toggle while it can actually run
 fn replan(info: &MediaInfo, edits: &mut Edits, plan: &mut remux::Plan) {
-    if edits.spec.in_place && !remux::in_place_possible(&edits.spec, info) {
-        edits.spec.in_place = false;
+    if edits.spec.in_place() && !remux::in_place_possible(&edits.spec, info) {
+        edits.set_in_place(false);
     }
 
     *plan = remux::plan(&edits.spec, info);
@@ -951,16 +953,17 @@ mod tests {
 
         // consent with a qualifying edit stands
         edits.spec.track_mut(1).unwrap().forced = Some(true);
-        edits.spec.in_place = true;
+        edits.set_in_place(true);
         replan(&info, &mut edits, &mut plan);
-        assert!(edits.spec.in_place);
+        assert!(edits.spec.in_place());
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
 
         // dropping a track disqualifies: consent is withdrawn and the
-        // plan falls back to an ordinary staged remux, cleanly runnable
+        // plan falls back to a staged remux
         edits.spec.select_tracks(&[0]).unwrap();
         replan(&info, &mut edits, &mut plan);
-        assert!(!edits.spec.in_place);
+        assert!(!edits.spec.in_place());
+        assert_eq!(edits.spec.target(), Path::new("out.mkv"));
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
 
         // qualifying again does not silently re-enable consent
@@ -968,6 +971,6 @@ mod tests {
         edits.spec.track_mut(1).unwrap().forced = Some(true);
         replan(&info, &mut edits, &mut plan);
         assert!(remux::in_place_possible(&edits.spec, &info));
-        assert!(!edits.spec.in_place);
+        assert!(!edits.spec.in_place());
     }
 }

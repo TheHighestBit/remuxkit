@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::plan::{Step, compile};
-use super::spec::RemuxSpec;
+use super::spec::{Destination, RemuxSpec};
 use super::verify::{self, Divergence};
 use crate::error::Error;
 use crate::job::{Job, JobCanceller, JobError, JobEvent, JobOutcome};
@@ -127,8 +127,11 @@ async fn drive(
     events: &mpsc::Sender<JobEvent>,
     cancel: &Notify,
 ) -> Result<JobReport, Error> {
-    let in_place = spec.in_place;
-    let tmp = tmp_path(&spec.output);
+    let in_place = spec.in_place();
+    let tmp = match &spec.destination {
+        Destination::NewFile { path, .. } => Some(tmp_path(path)),
+        Destination::InPlace => None,
+    };
 
     let steps = match steps {
         Some(steps) => steps,
@@ -140,14 +143,14 @@ async fn drive(
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
             // 2. compile
-            if in_place {
-                compile(spec, &current)
-            } else {
+            if let Some(tmp) = &tmp {
                 let staged = RemuxSpec {
-                    output: tmp.clone(),
+                    destination: Destination::new_file(tmp.clone()),
                     ..spec.clone()
                 };
                 compile(&staged, &current)
+            } else {
+                compile(spec, &current)
             }
         }
     };
@@ -156,7 +159,7 @@ async fn drive(
     }
 
     // 3. the steps, in order
-    let owns_tmp = !in_place && !tmp.exists();
+    let owns_tmp = tmp.as_ref().is_some_and(|tmp| !tmp.exists());
     let ctx = StepContext {
         tools,
         events,
@@ -179,8 +182,8 @@ async fn drive(
             Ok(JobOutcome::Success) => {}
             Ok(JobOutcome::SuccessWithWarnings) => outcome = JobOutcome::SuccessWithWarnings,
             Err(e) => {
-                if owns_tmp {
-                    let _ = tokio::fs::remove_file(&tmp).await;
+                if let (true, Some(tmp)) = (owns_tmp, &tmp) {
+                    let _ = tokio::fs::remove_file(tmp).await;
                 }
 
                 return Err(e);
@@ -190,17 +193,14 @@ async fn drive(
 
     // 4. finalise: rename the staging file into place; an in-place job
     // already wrote its target, the source
-    let target = if in_place {
-        &spec.input
-    } else {
-        tokio::fs::rename(&tmp, &spec.output)
+    if let Some(tmp) = tmp {
+        tokio::fs::rename(&tmp, spec.target())
             .await
             .map_err(|source| Error::Finalize { tmp, source })?;
-        &spec.output
-    };
+    }
 
     // 5. verify: probe the result and check it against the spec
-    let (verification, output) = match probe::probe_with(tools, target).await {
+    let (verification, output) = match probe::probe_with(tools, spec.target()).await {
         Ok(output) => match verify::verify(spec, &output) {
             d if d.is_empty() => (Verification::Clean, Some(output)),
             d => (Verification::Diverged(d), Some(output)),
@@ -398,13 +398,11 @@ mod tests {
     fn job_spec(output: PathBuf) -> RemuxSpec {
         RemuxSpec {
             input: PathBuf::from("in.mkv"),
-            output,
+            destination: Destination::new_file(output),
             title: Edit::Keep,
             tracks: Vec::new(),
             keep_chapters: true,
             keep_attachments: true,
-            overwrite: false,
-            in_place: false,
         }
     }
 
@@ -545,7 +543,7 @@ mod tests {
 
         let mut spec = job_spec(output.clone());
         spec.input = source.clone();
-        spec.in_place = true;
+        spec.destination = Destination::InPlace;
 
         // the step "edits" the source; nothing else may appear on disk
         let steps = vec![Step::Script {
@@ -571,7 +569,7 @@ mod tests {
 
         let mut spec = job_spec(dir.join("out.mkv"));
         spec.input = source.clone();
-        spec.in_place = true;
+        spec.destination = Destination::InPlace;
 
         let steps = vec![Step::Script {
             script: "exit 2".to_owned(),

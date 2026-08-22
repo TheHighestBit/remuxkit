@@ -1,115 +1,109 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use super::args::safe_path;
-use super::spec::{Edit, RemuxSpec, TrackFlag, TrackSelection};
-use crate::languages;
-use crate::probe::{MediaInfo, TrackCommon};
+use super::changes::{Change, changes};
+use super::spec::RemuxSpec;
+use crate::probe::MediaInfo;
 
 /// Compile the metadata edits of an in-place [`RemuxSpec`] into the
 /// mkvpropedit argument vector applying them to the source file.
 pub fn to_mkvpropedit_args(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<OsString> {
     let mut args = vec![safe_path(&spec.input)];
+    // each track's `--set`/`--delete` ops, keyed and emitted in id order
+    let mut tracks: BTreeMap<u64, Vec<OsString>> = BTreeMap::new();
 
-    let source_title = present(probe.container.title.as_deref());
-    match &spec.title {
-        Edit::Keep => {}
-        Edit::Set(title) if source_title == Some(title.as_str()) => {}
-        Edit::Set(title) => args.extend([
-            "--edit".into(),
-            "info".into(),
-            "--set".into(),
-            format!("title={title}").into(),
-        ]),
-        Edit::Clear => {
-            if source_title.is_some() {
-                args.extend([
-                    "--edit".into(),
-                    "info".into(),
-                    "--delete".into(),
-                    "title".into(),
-                ]);
+    for change in changes(spec, probe) {
+        match change {
+            Change::Title {
+                to: Some(title), ..
+            } => args.extend([
+                "--edit".into(),
+                "info".into(),
+                "--set".into(),
+                format!("title={title}").into(),
+            ]),
+            Change::Title { to: None, .. } => args.extend([
+                "--edit".into(),
+                "info".into(),
+                "--delete".into(),
+                "title".into(),
+            ]),
+            Change::Flag { id, flag, set, .. } => tracks.entry(id).or_default().extend([
+                "--set".into(),
+                format!("{}={}", flag.mkvpropedit_property(), u8::from(set)).into(),
+            ]),
+            Change::Default { from, to, .. } => {
+                for id in from.iter().filter(|id| !to.contains(id)) {
+                    tracks
+                        .entry(*id)
+                        .or_default()
+                        .extend(["--set".into(), "flag-default=0".into()]);
+                }
+                for id in to.iter().filter(|id| !from.contains(id)) {
+                    tracks
+                        .entry(*id)
+                        .or_default()
+                        .extend(["--set".into(), "flag-default=1".into()]);
+                }
             }
+            // mkvpropedit derives the legacy Language element and the
+            // BCP-47 LanguageIETF element from this one property
+            Change::Language { id, to, .. } => tracks
+                .entry(id)
+                .or_default()
+                .extend(["--set".into(), format!("language={to}").into()]),
+            Change::Name {
+                id, to: Some(name), ..
+            } => tracks
+                .entry(id)
+                .or_default()
+                .extend(["--set".into(), format!("name={name}").into()]),
+            Change::Name { id, to: None, .. } => tracks
+                .entry(id)
+                .or_default()
+                .extend(["--delete".into(), "name".into()]),
+            // structural changes have no mkvpropedit form
+            Change::Drop { .. }
+            | Change::Reorder
+            | Change::DropChapters
+            | Change::DropAttachments => {}
         }
     }
 
-    for selected in &spec.tracks {
-        let Some(common) = probe.tracks.iter().find_map(|t| {
-            let c = t.common()?;
-            (u64::from(c.index) == selected.id).then_some(c)
-        }) else {
-            continue;
-        };
-
-        let ops = track_ops(selected, common);
-        if !ops.is_empty() {
-            args.extend(["--edit".into(), selector(selected, common).into()]);
-            args.extend(ops);
-        }
+    for (id, ops) in tracks {
+        args.extend(["--edit".into(), selector(spec, probe, id).into()]);
+        args.extend(ops);
     }
 
     args
 }
 
-/// The kept track's edits that take effect, as `--set`/`--delete` pairs
-fn track_ops(selected: &TrackSelection, common: &TrackCommon) -> Vec<OsString> {
-    let mut ops: Vec<OsString> = Vec::new();
-
-    for flag in TrackFlag::ALL {
-        if let Some(set) = selected.flag(flag)
-            && flag.of(common) != set
-        {
-            ops.extend([
-                "--set".into(),
-                format!("{}={}", flag.mkvpropedit_property(), u8::from(set)).into(),
-            ]);
-        }
-    }
-
-    if let Some(to) = &selected.language {
-        let from = common
-            .language_ietf
-            .as_deref()
-            .or(common.language.as_deref());
-
-        if !from.is_some_and(|from| languages::is_same(from, to)) {
-            // mkvpropedit derives the legacy Language element and the
-            // BCP-47 LanguageIETF element from this one property
-            ops.extend(["--set".into(), format!("language={to}").into()]);
-        }
-    }
-
-    let source_name = present(common.title.as_deref());
-    match &selected.name {
-        Edit::Keep => {}
-        Edit::Set(name) if source_name == Some(name.as_str()) => {}
-        Edit::Set(name) => ops.extend(["--set".into(), format!("name={name}").into()]),
-        Edit::Clear => {
-            if source_name.is_some() {
-                ops.extend(["--delete".into(), "name".into()]);
-            }
-        }
-    }
-
-    ops
-}
-
 /// `track:=UID` pins the exact track; positional `track:N` (1-based file
 /// order) when the source carries no UIDs
-fn selector(selected: &TrackSelection, common: &TrackCommon) -> String {
-    match selected.uid.or(common.uid) {
-        Some(uid) => format!("track:={uid}"),
-        None => format!("track:{}", selected.id + 1),
-    }
-}
+fn selector(spec: &RemuxSpec, probe: &MediaInfo, id: u64) -> String {
+    let uid = spec
+        .tracks
+        .iter()
+        .find(|t| t.id == id)
+        .and_then(|t| t.uid)
+        .or_else(|| {
+            probe.tracks.iter().find_map(|t| {
+                let c = t.common()?;
+                (u64::from(c.index) == id).then_some(c.uid)?
+            })
+        });
 
-/// An empty string is as good as no value
-fn present(value: Option<&str>) -> Option<&str> {
-    value.filter(|v| !v.is_empty())
+    match uid {
+        Some(uid) => format!("track:={uid}"),
+        None => format!("track:{}", id + 1),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remux::spec::Edit;
     use crate::remux::testutil::{audio, info, subtitle, video};
 
     /// Video 0, audio 1 (default, `eng`/`en-US`, "Surround", UID 71),
@@ -132,9 +126,7 @@ mod tests {
     }
 
     fn spec(probe: &MediaInfo) -> RemuxSpec {
-        let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
-        spec.in_place = true;
-        spec
+        RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv")
     }
 
     fn strs(args: &[OsString]) -> Vec<&str> {
@@ -152,6 +144,7 @@ mod tests {
 
     #[test]
     fn edits_that_match_the_source_are_invisible() {
+        // the diff is changes()'s: equivalence handling comes along
         let probe = sample();
         let mut s = spec(&probe);
         s.title = Edit::Set("Film".to_owned());
@@ -184,20 +177,20 @@ mod tests {
                 "title",
                 "--edit",
                 "track:=71",
-                "--set",
-                "flag-default=0",
                 "--delete",
                 "name",
+                "--set",
+                "flag-default=0",
                 "--edit",
                 "track:3",
-                "--set",
-                "flag-default=1",
                 "--set",
                 "flag-forced=1",
                 "--set",
                 "language=de-AT",
                 "--set",
                 "name=German",
+                "--set",
+                "flag-default=1",
             ]
         );
     }
@@ -235,6 +228,18 @@ mod tests {
                 "flag-text-descriptions=1",
             ]
         );
+    }
+
+    #[test]
+    fn structural_changes_compile_to_nothing() {
+        // validation blocks these from running; the compiler must still
+        // not emit args for them
+        let probe = sample();
+        let mut s = spec(&probe);
+        s.select_tracks(&[3, 0]).unwrap(); // drops both audios, reorders
+        s.keep_chapters = false;
+        s.keep_attachments = false;
+        assert_eq!(strs(&to_mkvpropedit_args(&s, &probe)), ["in.mkv"]);
     }
 
     #[test]

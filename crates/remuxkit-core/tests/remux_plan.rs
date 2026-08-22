@@ -109,7 +109,7 @@ fn fireflies_audio_reversed_plan() {
 #[test]
 fn an_invalid_spec_still_gets_a_plan() {
     let (info, mut spec) = identity("green-mile");
-    spec.output = spec.input.clone();
+    spec.destination = remuxkit_core::remux::Destination::new_file(spec.input.clone());
     spec.tracks.retain(|t| t.id != 3);
 
     let plan = plan(&spec, &info);

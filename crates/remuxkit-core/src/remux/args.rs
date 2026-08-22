@@ -4,11 +4,11 @@ use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection};
 
 /// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing it.
 pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec!["--output".into(), safe_path(&spec.output)];
+    let mut args: Vec<OsString> = vec!["--output".into(), safe_path(spec.target())];
 
     // mkvmerge normally infers WebM mode from the output extension, which
     // would break for the staging paths
-    if wants_webm(&spec.output) {
+    if wants_webm(spec.target()) {
         args.push("--webm".into());
     }
 
@@ -110,6 +110,7 @@ fn track_edit_args(args: &mut Vec<OsString>, t: &TrackSelection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remux::spec::Destination;
 
     fn sel(id: u64, kind: TrackKind) -> TrackSelection {
         TrackSelection {
@@ -131,13 +132,11 @@ mod tests {
     fn spec(tracks: Vec<TrackSelection>) -> RemuxSpec {
         RemuxSpec {
             input: "in.mkv".into(),
-            output: "out.mkv".into(),
+            destination: Destination::new_file("out.mkv"),
             title: Edit::Keep,
             tracks,
             keep_chapters: true,
             keep_attachments: true,
-            overwrite: false,
-            in_place: false,
         }
     }
 
@@ -282,14 +281,14 @@ mod tests {
     #[test]
     fn webm_outputs_request_webm_mode() {
         let mut s = spec(vec![sel(0, TrackKind::Video)]);
-        s.output = "out.webm".into();
+        s.destination = Destination::new_file("out.webm");
         assert!(strs(&to_mkvmerge_args(&s)).contains(&"--webm"));
 
         // the staging suffix must not hide the real extension
-        s.output = "out.WebM.remuxkit-tmp".into();
+        s.destination = Destination::new_file("out.WebM.remuxkit-tmp");
         assert!(strs(&to_mkvmerge_args(&s)).contains(&"--webm"));
 
-        s.output = "out.mkv".into();
+        s.destination = Destination::new_file("out.mkv");
         assert!(!strs(&to_mkvmerge_args(&s)).contains(&"--webm"));
     }
 
@@ -297,7 +296,7 @@ mod tests {
     fn dangerous_path_prefixes_are_absolutized() {
         let mut s = spec(vec![sel(0, TrackKind::Video)]);
         s.input = "+append.mkv".into();
-        s.output = "=out.mkv".into();
+        s.destination = Destination::new_file("=out.mkv");
 
         let args = to_mkvmerge_args(&s);
         let output = std::path::Path::new(&args[1]);

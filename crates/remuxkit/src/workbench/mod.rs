@@ -139,6 +139,7 @@ pub fn update(
         spec,
         parked,
         order,
+        ..
     } = edits;
     match message {
         Message::Toggle(id) => {
@@ -262,6 +263,7 @@ pub fn reset(edits: &mut Edits, info: &MediaInfo, change: &Change) {
         spec,
         parked,
         order,
+        ..
     } = edits;
 
     match change {
@@ -310,12 +312,14 @@ pub fn reset(edits: &mut Edits, info: &MediaInfo, change: &Change) {
     }
 }
 
-/// Back to the identity remux; only the chosen output path survives
+/// Back to the identity remux; only the destination survives, with
+/// in-place consent ended
 pub fn reset_all(edits: &mut Edits, info: &MediaInfo) {
-    *edits = Edits::new(RemuxSpec::keeping_all(
+    edits.set_in_place(false);
+    *edits = Edits::new(RemuxSpec::keeping_all_to(
         info,
         edits.spec.input.clone(),
-        edits.spec.output.clone(),
+        edits.spec.destination.clone(),
     ));
 }
 
@@ -1760,7 +1764,7 @@ mod tests {
     fn reset_all_returns_to_the_identity() {
         let (info, mut edits) = file();
         let mut state = State::default();
-        edits.spec.output = "picked.mkv".into();
+        edits.spec.destination = remuxkit_core::remux::Destination::new_file("picked.mkv");
         send(
             &mut state,
             &mut edits,

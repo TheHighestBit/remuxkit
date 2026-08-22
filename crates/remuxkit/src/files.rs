@@ -6,7 +6,7 @@ use std::time::Instant;
 use remuxkit_core::error::Error;
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::probe::MediaInfo;
-use remuxkit_core::remux::{JobReport, Plan, RemuxSpec, TrackSelection, plan};
+use remuxkit_core::remux::{Destination, JobReport, Plan, RemuxSpec, TrackSelection, plan};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
@@ -129,6 +129,9 @@ pub struct Edits {
     pub parked: Vec<TrackSelection>,
     /// Every selectable track, kept or not, in the order the rows show them;
     pub order: Vec<u64>,
+    /// The new-file destination parked while in-place consent is on, so
+    /// ending consent restores the chosen path and overwrite
+    parked_destination: Option<Destination>,
 }
 
 impl Edits {
@@ -137,6 +140,25 @@ impl Edits {
             order: spec.tracks.iter().map(|t| t.id).collect(),
             spec,
             parked: Vec::new(),
+            parked_destination: None,
+        }
+    }
+
+    /// Grant or end in-place consent. Granting parks the new-file
+    /// destination; ending restores it (or the default output)
+    pub fn set_in_place(&mut self, set: bool) {
+        match (set, self.spec.in_place()) {
+            (true, false) => {
+                let parked = std::mem::replace(&mut self.spec.destination, Destination::InPlace);
+                self.parked_destination = Some(parked);
+            }
+            (false, true) => {
+                self.spec.destination = self
+                    .parked_destination
+                    .take()
+                    .unwrap_or_else(|| Destination::new_file(default_output(&self.spec.input)));
+            }
+            _ => {}
         }
     }
 }
