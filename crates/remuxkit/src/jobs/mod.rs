@@ -1,20 +1,22 @@
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
     button, column, container, progress_bar, rich_text, row, scrollable, space, span, text,
 };
 use iced::{Center, Fill};
-use remuxkit_core::job::JobOutcome;
+use remuxkit_core::error::Error;
+use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::remux::{
-    Change, Estimate, Plan, RemuxSpec, SpecError, StepInfo, TrackKind, Verification, id_list,
-    in_place_possible, quoted,
+    Change, Estimate, JobReport, Plan, RemuxSpec, SpecError, StepInfo, TrackKind, Verification,
+    id_list, in_place_possible, quoted,
 };
 
-use crate::files::{FileEntry, FileId, JobState, Probe, describe};
+use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe};
 use crate::theme::{self, Element, Theme};
+use crate::widgets;
 
 /// The job pane: what the active file's spec will do, before it runs
 #[derive(Debug, Clone)]
@@ -37,6 +39,10 @@ pub enum Message {
     Cancel,
     /// Take the queued job back out
     Dequeue,
+    /// Show the last run's target in the file manager
+    OpenFolder,
+    /// Back to editing, with the spec as it is
+    EditAsNew,
 }
 
 /// `ahead`: queued jobs before this file's, when its job is queued
@@ -53,29 +59,34 @@ pub fn view<'a>(
         (Probe::Pending, _) => empty("probing…".to_owned()),
         (Probe::Failed(_), _) => empty("nothing to run: the probe failed".to_owned()),
         (
-            Probe::Ready { edits, .. },
+            Probe::Ready { .. },
             Some(JobState::Running {
+                run,
                 progress,
                 started,
-                warnings,
                 canceller,
                 cancelling,
             }),
         ) => running(
-            &edits.spec,
+            &run.spec,
             *progress,
             *started,
-            warnings,
+            &run.warnings,
             canceller.is_some() && !cancelling,
             *cancelling,
         ),
         (Probe::Ready { edits, plan, .. }, Some(JobState::Queued)) => {
             queued(&edits.spec, plan, ahead.unwrap_or(0), palette)
         }
-        (Probe::Ready { info, edits, plan }, job) => preview(
+        (Probe::Ready { info, edits, plan }, Some(JobState::Done { run, report, took })) => {
+            finished(info, edits, run, Ok(report.as_ref()), *took, plan, palette)
+        }
+        (Probe::Ready { info, edits, plan }, Some(JobState::Failed { run, error, took })) => {
+            finished(info, edits, run, Err(error.as_ref()), *took, plan, palette)
+        }
+        (Probe::Ready { info, edits, plan }, None) => preview(
             &edits.spec,
             plan,
-            job.as_ref(),
             in_place_possible(&edits.spec, info),
             palette,
         ),
@@ -96,7 +107,6 @@ fn empty<'a>(status: String) -> Element<'a, Message> {
 fn preview<'a>(
     spec: &'a RemuxSpec,
     plan: &'a Plan,
-    job: Option<&'a JobState>,
     can_in_place: bool,
     palette: &Theme,
 ) -> Element<'a, Message> {
@@ -107,19 +117,13 @@ fn preview<'a>(
     ]
     .spacing(18);
 
-    if let Some(outcome) = job.and_then(outcome) {
-        pane = pane.push(outcome);
-    }
-
     if !plan.errors.is_empty() {
         pane = pane.push(blockers(&plan.errors));
     }
 
-    let action = if spec.in_place() { "Apply" } else { "Remux" };
-    let remux = button(text(action).width(Fill).center())
+    let label = if spec.in_place() { "Apply" } else { "Remux" };
+    let remux = widgets::action(label)
         .on_press_maybe(plan.errors.is_empty().then_some(Message::Remux))
-        .width(Fill)
-        .padding([9, 12])
         .style(theme::button::primary);
 
     pane.push(remux).into()
@@ -144,10 +148,8 @@ fn queued<'a>(
         footer(plan),
         column![
             mono(place).style(theme::text::dim),
-            button(text("Remove from queue").width(Fill).center())
+            widgets::action("Remove from queue")
                 .on_press(Message::Dequeue)
-                .width(Fill)
-                .padding([9, 12])
                 .style(theme::button::secondary),
         ]
         .spacing(6),
@@ -156,38 +158,172 @@ fn queued<'a>(
     .into()
 }
 
-/// The last run's one-line result
-fn outcome<'a>(job: &'a JobState) -> Option<Element<'a, Message>> {
-    let (line, style): (String, fn(&Theme) -> iced::widget::container::Style) = match job {
-        JobState::Queued | JobState::Running { .. } => return None,
-        JobState::Failed(e) => (describe(e.as_ref()), theme::container::danger),
-        JobState::Done(report) => {
-            let mut line = match report.outcome {
-                JobOutcome::Success => "done".to_owned(),
-                JobOutcome::SuccessWithWarnings => "done · with warnings".to_owned(),
-            };
-            let style = match &report.verification {
-                Verification::Clean => {
-                    line.push_str(" · verified");
-                    theme::container::success
-                }
-                Verification::Diverged(d) => {
-                    line.push_str(&format!(" · {} divergences", d.len()));
-                    theme::container::warning
-                }
-                Verification::Failed(_) => {
-                    line.push_str(" · verification failed");
-                    theme::container::warning
-                }
-            };
-            if let Some(size) = report.output.as_ref().and_then(|o| o.container.size_bytes) {
-                line.push_str(&format!(" · {}", format_size(size)));
-            }
-            (line, style)
-        }
+/// The last run's report
+fn finished<'a>(
+    info: &'a MediaInfo,
+    edits: &'a Edits,
+    run: &'a Run,
+    result: Result<&'a JobReport, &'a Error>,
+    took: Duration,
+    plan: &'a Plan,
+    palette: &Theme,
+) -> Element<'a, Message> {
+    let in_place = run.spec.in_place();
+    let (word, color) = match result {
+        Ok(_) => ("Success", palette.success),
+        Err(_) => ("Failed", palette.danger),
     };
 
-    Some(strip(line, style))
+    let headline = row![
+        container(space())
+            .width(9)
+            .height(9)
+            .style(theme::container::dot(color)),
+        text(word)
+            .size(theme::text::HEADING)
+            .font(theme::font::UI_SEMIBOLD)
+            .color(color),
+    ]
+    .spacing(8)
+    .align_y(Center);
+
+    let mut notes = Vec::new();
+    if let Ok(report) = result {
+        match &report.verification {
+            Verification::Clean => {}
+            Verification::Diverged(d) => notes.push(plural(d.len(), "divergence")),
+            Verification::Failed(_) => notes.push("verification failed".to_owned()),
+        }
+    }
+    if !run.warnings.is_empty() {
+        notes.push(plural(run.warnings.len(), "warning"));
+    }
+
+    let mut facts: Vec<(&str, String)> = Vec::new();
+    if let Ok(report) = result {
+        let output = report.output.as_ref().and_then(|o| o.container.size_bytes);
+        if in_place {
+            if let Some(size) = output {
+                facts.push(("size", format_size(size)));
+            }
+        } else {
+            let input = info.container.size_bytes;
+            if let Some(input) = input {
+                facts.push(("in", format_size(input)));
+            }
+            if let Some(output) = output {
+                facts.push(("out", format_size(output)));
+            }
+            if let (Some(input), Some(output)) = (input, output)
+                && input > output
+            {
+                facts.push(("saved", format_size(input - output)));
+            }
+        }
+    }
+
+    // a run that never got going has no useful time
+    if took.as_secs() > 0 {
+        facts.push(("took", format_duration(took.as_secs_f64())));
+    }
+    let facts = column(facts.into_iter().map(|(label, value)| {
+        row![
+            mono(label.to_owned()).style(theme::text::faint).width(52),
+            mono(value)
+        ]
+        .spacing(8)
+        .into()
+    }))
+    .spacing(3);
+
+    let mut result_section = column![title("RESULT".to_owned()), headline].spacing(8);
+    if !notes.is_empty() {
+        result_section = result_section.push(mono(notes.join(" · ")).style(theme::text::dim));
+    }
+    result_section = result_section.push(facts);
+
+    let mut details: Vec<Element<'a, Message>> = Vec::new();
+    match result {
+        Err(e) => {
+            details.push(title("ERROR".to_owned()).into());
+            details.push(strip(describe(e), theme::container::danger));
+        }
+        Ok(report) => match &report.verification {
+            Verification::Diverged(divergences) => {
+                details.push(title(format!("DIVERGENCES · {}", divergences.len())).into());
+                details.extend(
+                    divergences
+                        .iter()
+                        .map(|d| strip(d.to_string(), theme::container::warning)),
+                );
+            }
+            Verification::Failed(e) => {
+                details.push(title("VERIFICATION".to_owned()).into());
+                details.push(strip(describe(e), theme::container::danger));
+            }
+            Verification::Clean => {}
+        },
+    }
+    if !run.warnings.is_empty() {
+        details.push(title(format!("WARNINGS · {}", run.warnings.len())).into());
+        details.extend(
+            run.warnings
+                .iter()
+                .map(|w| strip(w.clone(), theme::container::warning)),
+        );
+    }
+    let middle: Element<'a, Message> = if details.is_empty() {
+        space().height(Fill).into()
+    } else {
+        scrollable(column(details).spacing(6))
+            .direction(scrollable::Direction::Vertical(
+                theme::scrollable::thin_scrollbar(),
+            ))
+            .height(Fill)
+            .into()
+    };
+
+    let retry = result.is_err() && edits.spec == run.spec;
+    let mut secondary = row![
+        widgets::action("Open folder")
+            .on_press(Message::OpenFolder)
+            .style(theme::button::secondary)
+    ]
+    .spacing(6);
+    if retry {
+        secondary = secondary.push(
+            widgets::action("Retry")
+                .on_press_maybe(plan.errors.is_empty().then_some(Message::Remux))
+                .style(theme::button::secondary),
+        );
+    }
+    let actions = column![
+        secondary,
+        widgets::action("Edit as new job")
+            .on_press(Message::EditAsNew)
+            .style(theme::button::primary),
+    ]
+    .spacing(6);
+
+    let mut pane = column![
+        output_section(&run.spec, false, false),
+        result_section,
+        middle
+    ]
+    .spacing(18);
+    if retry && !plan.errors.is_empty() {
+        pane = pane.push(blockers(&plan.errors));
+    }
+
+    pane.push(actions).into()
+}
+
+/// `1 warning`, `3 warnings`
+fn plural(n: usize, noun: &str) -> String {
+    match n {
+        1 => format!("1 {noun}"),
+        n => format!("{n} {noun}s"),
+    }
 }
 
 fn strip<'a>(
@@ -258,18 +394,12 @@ fn running<'a>(
             .center()
             .into()
     } else {
-        let cancel = button(
-            text(if cancelling {
-                "cancelling…"
-            } else {
-                "Cancel"
-            })
-            .width(Fill)
-            .center(),
-        )
+        let cancel = widgets::action(if cancelling {
+            "cancelling…"
+        } else {
+            "Cancel"
+        })
         .on_press_maybe(can_cancel.then_some(Message::Cancel))
-        .width(Fill)
-        .padding([9, 12])
         .style(theme::button::secondary);
 
         column![

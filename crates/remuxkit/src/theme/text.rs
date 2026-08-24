@@ -6,6 +6,8 @@ use super::Theme;
 
 // The type scale
 pub const TITLE: f32 = 24.0;
+/// A pane's headline, like the job result
+pub const HEADING: f32 = 19.0;
 /// The default
 pub const BODY: f32 = 15.0;
 /// Metadata lines, footers

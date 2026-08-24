@@ -107,8 +107,8 @@ impl Theme {
         match job {
             JobState::Queued => self.text_dim,
             JobState::Running { .. } => self.running,
-            JobState::Done(_) => self.success,
-            JobState::Failed(_) => self.danger,
+            JobState::Done { .. } => self.success,
+            JobState::Failed { .. } => self.danger,
         }
     }
 }

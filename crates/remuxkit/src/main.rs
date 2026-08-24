@@ -7,6 +7,7 @@ mod files;
 mod jobs;
 mod sortable;
 mod theme;
+mod widgets;
 mod workbench;
 
 use std::borrow::Cow;

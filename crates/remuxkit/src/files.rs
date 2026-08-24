@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use remuxkit_core::error::Error;
 use remuxkit_core::job::JobCanceller;
@@ -76,23 +76,39 @@ pub struct FileEntry {
     pub job: Option<JobState>,
 }
 
+/// A single run of a job. Used for the final report.
+#[derive(Debug)]
+pub struct Run {
+    /// The spec as it was when the run started
+    pub spec: RemuxSpec,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug)]
 pub enum JobState {
     /// Waiting for the job slot
     Queued,
     Running {
+        run: Run,
         /// `None` until the first progress event
         progress: Option<f32>,
         started: Instant,
-        /// Warnings the run has emitted so far
-        warnings: Vec<String>,
         /// `None` until the driver hands one back
         canceller: Option<JobCanceller>,
         /// Cancel was pressed; the driver is stopping
         cancelling: bool,
     },
-    Done(Arc<JobReport>),
-    Failed(Arc<Error>),
+    Done {
+        run: Run,
+        report: Arc<JobReport>,
+        /// Start to report
+        took: Duration,
+    },
+    Failed {
+        run: Run,
+        error: Arc<Error>,
+        took: Duration,
+    },
 }
 
 #[derive(Debug)]

@@ -17,7 +17,7 @@ use remuxkit_core::remux;
 use remuxkit_core::tools::Tools;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::files::{self, Edits, FileEntry, FileId, Files, JobState, Probe, describe};
+use crate::files::{self, Edits, FileEntry, FileId, Files, JobState, Probe, Run, describe};
 use crate::jobs;
 use crate::theme::{self, Element, Theme};
 use crate::workbench;
@@ -340,6 +340,29 @@ impl App {
 
                 Task::none()
             }
+            Message::Jobs(jobs::Message::OpenFolder) => {
+                if let Some(file) = self.active_file()
+                    && let Some(JobState::Done { run, .. } | JobState::Failed { run, .. }) =
+                        &file.job
+                {
+                    reveal(run.spec.target());
+                }
+
+                Task::none()
+            }
+            Message::Jobs(jobs::Message::EditAsNew) => {
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                    && matches!(
+                        file.job,
+                        Some(JobState::Done { .. } | JobState::Failed { .. })
+                    )
+                {
+                    file.job = None;
+                    refresh_plan(file);
+                }
+
+                Task::none()
+            }
             Message::Job(id, update) => {
                 if let Some(file) = self.files.get_mut(id) {
                     match update {
@@ -358,19 +381,19 @@ impl App {
                             }
                         }
                         JobUpdate::Event(JobEvent::Warning(w)) => {
-                            if let Some(JobState::Running { warnings, .. }) = &mut file.job {
-                                warnings.push(w);
+                            if let Some(JobState::Running { run, .. }) = &mut file.job {
+                                run.warnings.push(w);
                             }
                         }
                         // error lines reappear in the final failure report
                         JobUpdate::Event(JobEvent::Error(_)) => {}
                         // the slot is free: the queue's head can start
                         JobUpdate::Finished(report) => {
-                            let in_place = matches!(
-                                &file.probe,
-                                Probe::Ready { edits, .. } if edits.spec.in_place()
-                            );
-                            file.job = Some(JobState::Done(report));
+                            let Some((run, took)) = end_run(file) else {
+                                return Task::none();
+                            };
+                            let in_place = run.spec.in_place();
+                            file.job = Some(JobState::Done { run, report, took });
 
                             // an in-place job rewrote the source: what the
                             // workbench shows is stale, so probe it afresh
@@ -386,17 +409,21 @@ impl App {
                             return self.pump();
                         }
                         JobUpdate::Failed(e) => {
+                            let Some((run, took)) = end_run(file) else {
+                                return Task::none();
+                            };
                             let ran = matches!(
                                 e.as_ref(),
                                 Error::Job(JobError::Failed { .. } | JobError::Io(_))
                             );
-                            let in_place = matches!(
-                                &file.probe,
-                                Probe::Ready { edits, .. } if edits.spec.in_place()
-                            );
+                            let in_place = run.spec.in_place();
                             file.job = match e.as_ref() {
                                 Error::Job(JobError::Cancelled) => None,
-                                _ => Some(JobState::Failed(e)),
+                                _ => Some(JobState::Failed {
+                                    run,
+                                    error: e,
+                                    took,
+                                }),
                             };
 
                             // a failed mkvpropedit may have half-written the
@@ -455,9 +482,12 @@ impl App {
             {
                 let spec = edits.spec.clone();
                 file.job = Some(JobState::Running {
+                    run: Run {
+                        spec: spec.clone(),
+                        warnings: Vec::new(),
+                    },
                     progress: None,
                     started: Instant::now(),
-                    warnings: Vec::new(),
                     canceller: None,
                     cancelling: false,
                 });
@@ -613,13 +643,12 @@ impl App {
     }
 
     fn file_row<'a>(&'a self, file: &'a FileEntry) -> Element<'a, Message> {
-        let in_place = matches!(&file.probe, Probe::Ready { edits, .. } if edits.spec.in_place());
         // the job's state or the probe's in case no job is running
         let (status, style): (String, fn(&Theme) -> text::Style) = match (&file.probe, &file.job) {
             (Probe::Pending, _) => ("probing…".to_owned(), theme::text::faint),
             (Probe::Failed(e), _) => (describe(e.as_ref()), theme::text::danger),
             (Probe::Ready { info, .. }, None) => (summary(info), theme::text::dim),
-            (_, Some(job)) => job_status(job, self.place_in_queue(file.id), in_place),
+            (_, Some(job)) => job_status(job, self.place_in_queue(file.id)),
         };
 
         let mut name = row![].spacing(6).align_y(iced::Center);
@@ -704,7 +733,7 @@ impl App {
 }
 
 /// The rail row's one-word job status, `remuxing · 62%`, `done · 5.9 GiB`
-fn job_status(job: &JobState, ahead: usize, in_place: bool) -> (String, fn(&Theme) -> text::Style) {
+fn job_status(job: &JobState, ahead: usize) -> (String, fn(&Theme) -> text::Style) {
     match job {
         JobState::Queued => {
             let line = match ahead {
@@ -716,7 +745,8 @@ fn job_status(job: &JobState, ahead: usize, in_place: bool) -> (String, fn(&Them
         JobState::Running {
             cancelling: true, ..
         } => ("cancelling…".to_owned(), theme::text::dim),
-        JobState::Running { progress, .. } => {
+        JobState::Running { run, progress, .. } => {
+            let in_place = run.spec.in_place();
             let verb = if in_place { "applying" } else { "remuxing" };
             let line = match progress {
                 // mkvpropedit reports no progress
@@ -726,7 +756,7 @@ fn job_status(job: &JobState, ahead: usize, in_place: bool) -> (String, fn(&Them
             };
             (line, theme::text::dim)
         }
-        JobState::Done(report) => {
+        JobState::Done { report, .. } => {
             let mut line = match report.outcome {
                 JobOutcome::Success => "done".to_owned(),
                 JobOutcome::SuccessWithWarnings => "done · with warnings".to_owned(),
@@ -738,8 +768,58 @@ fn job_status(job: &JobState, ahead: usize, in_place: bool) -> (String, fn(&Them
                 color: Some(t.success),
             })
         }
-        JobState::Failed(_) => ("failed".to_owned(), theme::text::danger),
+        JobState::Failed { .. } => ("failed".to_owned(), theme::text::danger),
     }
+}
+
+/// Take a running job's `Run` out of the file for its report, with how
+/// long it ran
+fn end_run(file: &mut FileEntry) -> Option<(Run, Duration)> {
+    match file.job.take() {
+        Some(JobState::Running { run, started, .. }) => Some((run, started.elapsed())),
+        other => {
+            file.job = other;
+            None
+        }
+    }
+}
+
+/// Show `target` in the file manager
+fn reveal(target: &Path) {
+    let folder = target.parent().unwrap_or(target);
+    let mut cmd;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd = std::process::Command::new("explorer");
+        if target.is_file() {
+            // one token: explorer splits `/select,` from the path itself
+            cmd.raw_arg(format!("/select,\"{}\"", target.display()));
+        } else {
+            cmd.arg(folder);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        cmd = std::process::Command::new("open");
+        if target.is_file() {
+            cmd.arg("-R").arg(target);
+        } else {
+            cmd.arg(folder);
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        cmd = std::process::Command::new("xdg-open");
+        cmd.arg(folder);
+    }
+
+    // waited for on a thread so the child is reaped
+    std::thread::spawn(move || {
+        let _ = cmd.status();
+    });
 }
 
 /// Ask a running job to stop and clean up
@@ -1022,12 +1102,20 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(bogus.clone());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: Vec::new(),
+        };
+        let spec = remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv");
         let (running, _) = app.files.open("a.mkv".into());
         let (queued, _) = app.files.open("b.mkv".into());
         app.files.get_mut(running).unwrap().job = Some(JobState::Running {
+            run: Run {
+                spec: spec.clone(),
+                warnings: Vec::new(),
+            },
             progress: None,
             started: Instant::now(),
-            warnings: Vec::new(),
             canceller: None,
             cancelling: false,
         });
@@ -1043,11 +1131,6 @@ mod tests {
         );
 
         // the driver came up after the close: it is told to stop at once
-        let info = MediaInfo {
-            container: Default::default(),
-            tracks: Vec::new(),
-        };
-        let spec = remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv");
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -1063,5 +1146,59 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn an_in_place_finish_keeps_its_run_while_the_source_is_reprobed() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: Vec::new(),
+        };
+        let mut spec = remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv");
+        spec.destination = remux::Destination::InPlace;
+        let file = app.files.get_mut(id).unwrap();
+        file.probe = Probe::ready(info, Path::new("a.mkv"));
+        file.job = Some(JobState::Running {
+            run: Run {
+                spec,
+                warnings: vec!["boo".to_owned()],
+            },
+            progress: None,
+            started: Instant::now(),
+            canceller: None,
+            cancelling: false,
+        });
+
+        let report = Arc::new(remux::JobReport {
+            outcome: JobOutcome::Success,
+            verification: remux::Verification::Clean,
+            output: None,
+        });
+        let _ = app.handle(Message::Job(id, JobUpdate::Finished(report)));
+
+        let file = app.files.get(id).unwrap();
+        assert!(
+            matches!(file.probe, Probe::Pending),
+            "the edited source is probed afresh"
+        );
+        assert!(
+            matches!(
+                &file.job,
+                Some(JobState::Done { run, .. }) if run.spec.in_place() && run.warnings == ["boo"]
+            ),
+            "the report still describes what ran: {:?}",
+            file.job
+        );
+
+        let _ = app.handle(Message::Jobs(jobs::Message::EditAsNew));
+        assert!(
+            app.files.get(id).unwrap().job.is_some(),
+            "only the active file leaves its report"
+        );
+        app.active = Some(id);
+        let _ = app.handle(Message::Jobs(jobs::Message::EditAsNew));
+        assert!(app.files.get(id).unwrap().job.is_none());
     }
 }
