@@ -30,6 +30,8 @@ fn main() -> iced::Result {
         .window(window::Settings {
             size: app::WINDOW_SIZE,
             min_size: Some(app::MIN_WINDOW_SIZE),
+            // need to clean up any running jobs before we exit
+            exit_on_close_request: false,
             ..window::Settings::default()
         })
         .theme(App::theme)

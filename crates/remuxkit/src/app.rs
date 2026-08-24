@@ -60,6 +60,8 @@ pub struct App {
     drag_over: bool,
     /// The add-files dialog is showing
     dialog_open: bool,
+    /// The window was closed; the app exits once no job is running
+    closing: bool,
     workbench: workbench::State,
 }
 
@@ -83,6 +85,8 @@ pub enum Message {
     Job(FileId, JobUpdate),
     /// A repaint pulse so elapsed time moves between progress events
     Tick,
+    /// The window's close button
+    CloseRequested,
 }
 
 #[derive(Debug, Clone)]
@@ -96,14 +100,21 @@ pub enum JobUpdate {
 
 impl App {
     pub fn boot() -> (App, Task<Message>) {
-        let tools = Tools::discover();
+        let mut app = App::new(Tools::discover());
         let check = {
-            let tools = tools.clone();
+            let tools = app.tools.clone();
             Task::perform(async move { tools.verify().await }, |r| {
                 Message::ToolsChecked(r.map_err(Arc::new))
             })
         };
 
+        // files given on the command line ("Open with…")
+        // does not work on mac when launced via finder
+        let open = app.open_all(std::env::args_os().skip(1).map(PathBuf::from).collect());
+        (app, Task::batch([check, open]))
+    }
+
+    fn new(tools: Tools) -> App {
         // files | workbench | jobs, at 20 / 60 / 20 until dragged
         let panes = pane_grid::State::with_configuration(pane_grid::Configuration::Split {
             axis: pane_grid::Axis::Vertical,
@@ -117,7 +128,7 @@ impl App {
             }),
         });
 
-        let mut app = App {
+        App {
             theme: Theme::default(),
             panes,
             width: WINDOW_SIZE.width,
@@ -129,12 +140,9 @@ impl App {
             active: None,
             drag_over: false,
             dialog_open: false,
+            closing: false,
             workbench: workbench::State::default(),
-        };
-
-        // files given on the command line ("Open with…")
-        let open = app.open_all(std::env::args_os().skip(1).map(PathBuf::from).collect());
-        (app, Task::batch([check, open]))
+        }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -326,15 +334,8 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::Cancel) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && let Some(JobState::Running {
-                        canceller: Some(canceller),
-                        cancelling,
-                        ..
-                    }) = &mut file.job
-                {
-                    canceller.cancel();
-                    *cancelling = true;
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
+                    cancel(file);
                 }
 
                 Task::none()
@@ -345,6 +346,10 @@ impl App {
                         JobUpdate::Started(c) => {
                             if let Some(JobState::Running { canceller, .. }) = &mut file.job {
                                 *canceller = Some(c);
+                            }
+                            // the close came before the driver was up
+                            if self.closing {
+                                cancel(file);
                             }
                         }
                         JobUpdate::Event(JobEvent::Progress(p)) => {
@@ -412,10 +417,24 @@ impl App {
                 Task::none()
             }
             Message::Tick => Task::none(),
+            Message::CloseRequested => {
+                self.closing = true;
+                self.queue.clear();
+                for file in self.files.iter_mut() {
+                    match file.job {
+                        Some(JobState::Queued) => file.job = None,
+                        Some(JobState::Running { .. }) => cancel(file),
+                        _ => {}
+                    }
+                }
+
+                self.pump()
+            }
         }
     }
 
-    /// Start the queue's head once the single job slot is free
+    /// Start the queue's head once the single job slot is free; with the
+    /// window closed, a free slot means there is nothing left to wait for
     fn pump(&mut self) -> Task<Message> {
         let busy = self
             .files
@@ -423,6 +442,10 @@ impl App {
             .any(|f| matches!(f.job, Some(JobState::Running { .. })));
         if busy {
             return Task::none();
+        }
+
+        if self.closing {
+            return iced::exit();
         }
 
         while let Some(id) = self.queue.pop_front() {
@@ -523,6 +546,7 @@ impl App {
             Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
                 Some(Message::WindowResized(size.width))
             }
+            Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
             _ => None,
         });
 
@@ -589,12 +613,13 @@ impl App {
     }
 
     fn file_row<'a>(&'a self, file: &'a FileEntry) -> Element<'a, Message> {
+        let in_place = matches!(&file.probe, Probe::Ready { edits, .. } if edits.spec.in_place());
         // the job's state or the probe's in case no job is running
         let (status, style): (String, fn(&Theme) -> text::Style) = match (&file.probe, &file.job) {
             (Probe::Pending, _) => ("probing…".to_owned(), theme::text::faint),
             (Probe::Failed(e), _) => (describe(e.as_ref()), theme::text::danger),
             (Probe::Ready { info, .. }, None) => (summary(info), theme::text::dim),
-            (_, Some(job)) => job_status(job, self.place_in_queue(file.id)),
+            (_, Some(job)) => job_status(job, self.place_in_queue(file.id), in_place),
         };
 
         let mut name = row![].spacing(6).align_y(iced::Center);
@@ -679,7 +704,7 @@ impl App {
 }
 
 /// The rail row's one-word job status, `remuxing · 62%`, `done · 5.9 GiB`
-fn job_status(job: &JobState, ahead: usize) -> (String, fn(&Theme) -> text::Style) {
+fn job_status(job: &JobState, ahead: usize, in_place: bool) -> (String, fn(&Theme) -> text::Style) {
     match job {
         JobState::Queued => {
             let line = match ahead {
@@ -692,9 +717,12 @@ fn job_status(job: &JobState, ahead: usize) -> (String, fn(&Theme) -> text::Styl
             cancelling: true, ..
         } => ("cancelling…".to_owned(), theme::text::dim),
         JobState::Running { progress, .. } => {
+            let verb = if in_place { "applying" } else { "remuxing" };
             let line = match progress {
+                // mkvpropedit reports no progress
+                None if in_place => "applying…".to_owned(),
                 None => "starting…".to_owned(),
-                Some(p) => format!("remuxing · {:.0}%", p * 100.0),
+                Some(p) => format!("{verb} · {:.0}%", p * 100.0),
             };
             (line, theme::text::dim)
         }
@@ -711,6 +739,19 @@ fn job_status(job: &JobState, ahead: usize) -> (String, fn(&Theme) -> text::Styl
             })
         }
         JobState::Failed(_) => ("failed".to_owned(), theme::text::danger),
+    }
+}
+
+/// Ask a running job to stop and clean up
+fn cancel(file: &mut FileEntry) {
+    if let Some(JobState::Running {
+        canceller: Some(canceller),
+        cancelling,
+        ..
+    }) = &mut file.job
+    {
+        canceller.cancel();
+        *cancelling = true;
     }
 }
 
@@ -972,5 +1013,55 @@ mod tests {
         replan(&info, &mut edits, &mut plan);
         assert!(remux::in_place_possible(&edits.spec, &info));
         assert!(!edits.spec.in_place());
+    }
+
+    #[test]
+    fn closing_stops_the_running_job_and_drops_the_queue() {
+        let bogus = Tools {
+            ffprobe: "definitely-not-a-real-ffprobe".into(),
+            ..Default::default()
+        };
+        let mut app = App::new(bogus.clone());
+        let (running, _) = app.files.open("a.mkv".into());
+        let (queued, _) = app.files.open("b.mkv".into());
+        app.files.get_mut(running).unwrap().job = Some(JobState::Running {
+            progress: None,
+            started: Instant::now(),
+            warnings: Vec::new(),
+            canceller: None,
+            cancelling: false,
+        });
+        app.files.get_mut(queued).unwrap().job = Some(JobState::Queued);
+        app.queue.push_back(queued);
+
+        let _ = app.handle(Message::CloseRequested);
+        assert!(app.closing);
+        assert!(app.queue.is_empty());
+        assert!(
+            app.files.get(queued).unwrap().job.is_none(),
+            "a queued job never touched the disk: nothing to wait for"
+        );
+
+        // the driver came up after the close: it is told to stop at once
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: Vec::new(),
+        };
+        let spec = remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let job = {
+            let _rt = rt.enter();
+            remux::run(&bogus, &spec)
+        };
+        let _ = app.handle(Message::Job(running, JobUpdate::Started(job.canceller())));
+        assert!(matches!(
+            app.files.get(running).unwrap().job,
+            Some(JobState::Running {
+                cancelling: true,
+                ..
+            })
+        ));
     }
 }

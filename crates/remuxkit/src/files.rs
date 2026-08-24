@@ -240,6 +240,10 @@ impl Files {
     pub fn iter(&self) -> impl Iterator<Item = &FileEntry> {
         self.entries.iter()
     }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut FileEntry> {
+        self.entries.iter_mut()
+    }
 }
 
 #[cfg(test)]
