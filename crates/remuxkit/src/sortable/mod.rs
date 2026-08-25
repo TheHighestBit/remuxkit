@@ -1,6 +1,8 @@
 use iced::advanced::layout::{self, Layout};
+use iced::advanced::text::{self, LineHeight, Renderer as _, Shaping, Text, Wrapping};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
+use iced::alignment;
 use iced::keyboard::{self, key};
 use iced::time::Instant;
 use iced::{
@@ -31,6 +33,8 @@ pub fn sortable<'a, Message>(
 const EDGE: f32 = 40.0;
 /// Pixels per second right at the edge; it eases in from zero at `EDGE`
 const SCROLL_SPEED: f32 = 900.0;
+/// The grip glyph's em; its ink is about half that wide
+const GRIP_SIZE: f32 = 24.0;
 
 pub struct Sortable<'a, Message> {
     keys: Vec<u64>,
@@ -99,34 +103,29 @@ impl<'a, Message> Sortable<'a, Message> {
         row: Rectangle,
         status: Status,
     ) {
-        const DOT: f32 = 3.0;
-        const GAP: f32 = 3.0;
-        const COLUMNS: usize = 2;
-        const ROWS: usize = 3;
-
         let style = theme::sortable::style(theme, status);
-        let width = COLUMNS as f32 * DOT + (COLUMNS - 1) as f32 * GAP;
-        let height = ROWS as f32 * DOT + (ROWS - 1) as f32 * GAP;
-        let left = (x + (self.handle - width) / 2.0).round();
-        let top = (row.center_y() - height / 2.0).round();
-
-        for r in 0..ROWS {
-            for c in 0..COLUMNS {
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: Rectangle {
-                            x: left + c as f32 * (DOT + GAP),
-                            y: top + r as f32 * (DOT + GAP),
-                            width: DOT,
-                            height: DOT,
-                        },
-                        border: border::rounded(DOT / 2.0),
-                        ..renderer::Quad::default()
-                    },
-                    style.handle,
-                );
-            }
-        }
+        let zone = Rectangle {
+            x,
+            y: row.y,
+            width: self.handle,
+            height: row.height,
+        };
+        renderer.fill_text(
+            Text {
+                content: theme::icon::GRIP.to_string(),
+                bounds: zone.size(),
+                size: GRIP_SIZE.into(),
+                line_height: LineHeight::default(),
+                font: theme::font::ICON,
+                align_x: text::Alignment::Center,
+                align_y: alignment::Vertical::Center,
+                shaping: Shaping::Basic,
+                wrapping: Wrapping::None,
+            },
+            zone.center(),
+            style.handle,
+            zone,
+        );
     }
 }
 

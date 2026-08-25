@@ -11,8 +11,11 @@ pub const UI_SEMIBOLD: Font = Font {
 };
 
 pub const MONO: Font = Font::with_name("IBM Plex Mono");
+/// The glyphs in [`super::icon`]
+pub const ICON: Font = Font::with_name("lucide");
 
 pub const FILES: &[&[u8]] = &[
     include_bytes!("../../fonts/IBMPlexSans.ttf"),
     include_bytes!("../../fonts/IBMPlexMono-Regular.ttf"),
+    include_bytes!("../../fonts/lucide.ttf"),
 ];

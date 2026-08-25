@@ -6,8 +6,8 @@ use crate::sortable::{Status, Style};
 pub fn style(theme: &Theme, status: Status) -> Style {
     Style {
         handle: match status {
-            Status::Idle => theme.text_faint,
-            Status::Hovered | Status::Dragging => theme.text_dim,
+            Status::Idle => theme.text_dim,
+            Status::Hovered | Status::Dragging => theme.text,
         },
         shadow: Shadow {
             color: theme.accent.scale_alpha(0.22),

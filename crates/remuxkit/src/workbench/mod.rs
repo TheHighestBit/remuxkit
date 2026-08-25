@@ -6,7 +6,7 @@ use iced::widget::{
     button, column, combo_box, container, operation, responsive, row, scrollable, space, stack,
     text, text_input, tooltip,
 };
-use iced::{Center, Color, Fill, Font, Right, Task, padding};
+use iced::{Center, Color, Fill, Right, Task, padding};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
@@ -1071,7 +1071,7 @@ fn track_row<'a>(r: TrackRow<'a>, state: &'a State, compact: bool) -> Element<'a
         let toggles = shown
             .into_iter()
             .map(|(flag, set)| flag_pill(id, flag, set));
-        let ellipsis = button(text("\u{2026}").size(theme::text::SMALL))
+        let ellipsis = button(theme::icon::glyph(theme::icon::MORE).size(theme::text::SMALL))
             .on_press(Message::Flags(id))
             .padding([2, 7])
             .style(theme::button::secondary)
@@ -1113,8 +1113,8 @@ fn track_row<'a>(r: TrackRow<'a>, state: &'a State, compact: bool) -> Element<'a
                 .size(theme::text::SMALL)
                 .padding([3, 8])
                 .icon(text_input::Icon {
-                    font: Font::with_name("Iced-Icons"),
-                    code_point: '\u{e800}',
+                    font: theme::font::ICON,
+                    code_point: theme::icon::CHEVRON,
                     size: Some(9.into()),
                     spacing: 6.0,
                     side: text_input::Side::Right,

@@ -1,6 +1,7 @@
 pub mod button;
 pub mod container;
 pub mod font;
+pub mod icon;
 pub mod menu;
 pub mod pane_grid;
 pub mod progress_bar;

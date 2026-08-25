@@ -650,7 +650,7 @@ fn change_line<'a>(c: &'a Change, editable: bool, palette: &Theme) -> Element<'a
         return line.into();
     }
 
-    let reset = button(text("\u{21ba}").size(theme::text::SMALL))
+    let reset = button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
         .on_press_with(|| Message::Reset(c.clone()))
         .padding([2, 7])
         .style(theme::button::secondary);
