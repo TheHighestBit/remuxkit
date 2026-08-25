@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
-    button, column, container, progress_bar, rich_text, row, scrollable, space, span, text,
+    button, column, container, operation, progress_bar, rich_text, row, scrollable, space, span,
+    text,
 };
-use iced::{Center, Fill};
+use iced::{Center, Fill, Task, padding};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
@@ -15,8 +17,13 @@ use remuxkit_core::remux::{
 };
 
 use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe};
+use crate::sortable::sortable;
 use crate::theme::{self, Element, Theme};
 use crate::widgets;
+
+/// The grip zone in front of a queued row; the running row is inset to line up
+const HANDLE: f32 = 18.0;
+const QUEUE: &str = "jobs.queue";
 
 /// The job pane: what the active file's spec will do, before it runs
 #[derive(Debug, Clone)]
@@ -47,6 +54,14 @@ pub enum Message {
     Select(FileId),
     /// Pause the job queue, running job continues
     Pause(bool),
+    /// A queued row dragged to this place in the queue
+    Move(FileId, usize),
+    /// A drag near the QUEUE list's edge asks it to scroll by this much
+    Scroll(f32),
+}
+
+pub fn scroll(dy: f32) -> Task<Message> {
+    operation::scroll_by(QUEUE, AbsoluteOffset { x: 0.0, y: dy })
 }
 
 pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
@@ -100,28 +115,45 @@ pub fn queue<'a>(
     paused: bool,
     palette: &Theme,
 ) -> Element<'a, Message> {
-    let running = queue
+    let (running, queued): (Vec<&'a FileEntry>, Vec<&'a FileEntry>) = queue
         .iter()
-        .filter(|f| matches!(f.job, Some(JobState::Running { .. })))
-        .count();
-    let summary = match (running, queue.len() - running) {
+        .copied()
+        .partition(|f| matches!(f.job, Some(JobState::Running { .. })));
+    let summary = match (running.len(), queued.len()) {
         (r, 0) => format!("{r} running"),
         (0, q) => format!("{q} queued"),
         (r, q) => format!("{r} running · {q} queued"),
     };
 
-    let rows = column(
-        queue
-            .iter()
-            .map(|file| queue_row(file, active == Some(file.id), palette)),
-    )
+    // the running job keeps its place; the queued ones can be dragged
+    let mut rows = column(running.iter().map(|file| {
+        container(queue_row(file, active == Some(file.id), palette))
+            .padding(padding::left(HANDLE))
+            .into()
+    }))
     .spacing(3);
+
+    if !queued.is_empty() {
+        rows = rows.push(
+            sortable(
+                queued.iter().map(|file| {
+                    (
+                        file.id.key(),
+                        queue_row(file, active == Some(file.id), palette),
+                    )
+                }),
+                |key, to| Message::Move(FileId::from_key(key), to),
+            )
+            .on_scroll(Message::Scroll)
+            .spacing(3)
+            .handle(HANDLE),
+        );
+    }
 
     column![
         row![
-            title("QUEUE".to_owned()),
-            space::horizontal(),
             mono(summary).style(theme::text::faint),
+            space::horizontal(),
             button(text("paused").size(theme::text::SMALL))
                 .on_press(Message::Pause(!paused))
                 .padding([2, 7])
@@ -130,6 +162,7 @@ pub fn queue<'a>(
         .spacing(6)
         .align_y(Center),
         scrollable(rows)
+            .id(QUEUE)
             .direction(scrollable::Direction::Vertical(
                 theme::scrollable::thin_scrollbar(),
             ))

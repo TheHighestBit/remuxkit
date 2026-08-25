@@ -67,6 +67,17 @@ pub fn find_videos(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId(u64);
 
+impl FileId {
+    /// For widgets that key rows by `u64`, like `sortable`
+    pub fn key(self) -> u64 {
+        self.0
+    }
+
+    pub fn from_key(key: u64) -> FileId {
+        FileId(key)
+    }
+}
+
 #[derive(Debug)]
 pub struct FileEntry {
     pub id: FileId,

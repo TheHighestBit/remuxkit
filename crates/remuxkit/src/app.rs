@@ -350,6 +350,15 @@ impl App {
                 self.paused = paused;
                 self.pump()
             }
+            Message::Jobs(jobs::Message::Move(id, to)) => {
+                if let Some(from) = self.queue.iter().position(|q| *q == id) {
+                    self.queue.remove(from);
+                    self.queue.insert(to.min(self.queue.len()), id);
+                }
+
+                Task::none()
+            }
+            Message::Jobs(jobs::Message::Scroll(dy)) => jobs::scroll(dy).map(Message::Jobs),
             Message::Jobs(jobs::Message::Cancel) => {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
                     cancel(file);
@@ -1196,6 +1205,24 @@ mod tests {
 
         let lineup: Vec<FileId> = app.lineup().iter().map(|f| f.id).collect();
         assert_eq!(lineup, [running, first, second]);
+    }
+
+    #[test]
+    fn a_dragged_queue_row_takes_its_new_place() {
+        let mut app = App::new(Tools::default());
+        let ids: Vec<FileId> = ["a.mkv", "b.mkv", "c.mkv"]
+            .map(|name| app.files.open(name.into()).0)
+            .to_vec();
+        for id in &ids {
+            app.files.get_mut(*id).unwrap().job = Some(JobState::Queued);
+            app.queue.push_back(*id);
+        }
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+
+        let _ = app.handle(Message::Jobs(jobs::Message::Move(c, 0)));
+        assert_eq!(app.queue, [c, a, b]);
+        let _ = app.handle(Message::Jobs(jobs::Message::Move(a, 9)));
+        assert_eq!(app.queue, [c, b, a], "past the end lands last");
     }
 
     #[test]
