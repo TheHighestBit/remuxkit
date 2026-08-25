@@ -1,5 +1,9 @@
+mod veil;
+
 use iced::Fill;
 use iced::widget::{Button, button, text};
+
+pub use veil::veil;
 
 use crate::theme::Theme;
 

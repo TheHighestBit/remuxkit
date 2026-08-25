@@ -211,18 +211,18 @@ impl App {
                 self.clamp_panes();
                 Task::none()
             }
-            Message::Workbench(message) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && let Probe::Ready { info, edits, plan } = &mut file.probe
-                {
+            Message::Workbench(message) => match editing(&mut self.files, self.active) {
+                Some((info, edits, plan)) => {
                     let task = workbench::update(&mut self.workbench, edits, info, message)
                         .map(Message::Workbench);
                     replan(info, edits, plan);
                     task
-                } else {
-                    Task::none()
                 }
-            }
+                None => match message {
+                    workbench::Message::Scroll(dy) => workbench::scroll(dy).map(Message::Workbench),
+                    _ => Task::none(),
+                },
+            },
             Message::Jobs(jobs::Message::ChooseOutput) => {
                 if self.dialog_open {
                     return Task::none();
@@ -252,6 +252,7 @@ impl App {
                 self.dialog_open = false;
                 if let Some(path) = path
                     && let Some(file) = self.files.get_mut(id)
+                    && file.job.is_none()
                     && let Probe::Ready { info, edits, plan } = &mut file.probe
                 {
                     // the save dialog already asked the user about replacing an
@@ -265,9 +266,7 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::Reset(change)) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && let Probe::Ready { info, edits, plan } = &mut file.probe
-                {
+                if let Some((info, edits, plan)) = editing(&mut self.files, self.active) {
                     workbench::reset(edits, info, &change);
                     replan(info, edits, plan);
                 }
@@ -275,9 +274,7 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::ResetAll) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && let Probe::Ready { info, edits, plan } = &mut file.probe
-                {
+                if let Some((info, edits, plan)) = editing(&mut self.files, self.active) {
                     workbench::reset_all(edits, info);
                     replan(info, edits, plan);
                 }
@@ -285,9 +282,7 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::Overwrite(set)) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && let Probe::Ready { info, edits, plan } = &mut file.probe
-                {
+                if let Some((info, edits, plan)) = editing(&mut self.files, self.active) {
                     edits.spec.set_overwrite(set);
                     replan(info, edits, plan);
                 }
@@ -295,9 +290,7 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::InPlace(set)) => {
-                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && let Probe::Ready { info, edits, plan } = &mut file.probe
-                {
+                if let Some((info, edits, plan)) = editing(&mut self.files, self.active) {
                     edits.set_in_place(set);
                     replan(info, edits, plan);
                 }
@@ -835,6 +828,22 @@ fn cancel(file: &mut FileEntry) {
     }
 }
 
+/// The active file's edits, while no job holds them
+fn editing(
+    files: &mut Files,
+    active: Option<FileId>,
+) -> Option<(&MediaInfo, &mut Edits, &mut remux::Plan)> {
+    let file = files.get_mut(active?)?;
+    if file.job.is_some() {
+        return None;
+    }
+
+    match &mut file.probe {
+        Probe::Ready { info, edits, plan } => Some((info, edits, plan)),
+        _ => None,
+    }
+}
+
 /// Once the job finishes the output now exists so the plan's validation is stale
 fn refresh_plan(file: &mut FileEntry) {
     if let Probe::Ready { info, edits, plan } = &mut file.probe {
@@ -1200,5 +1209,31 @@ mod tests {
         app.active = Some(id);
         let _ = app.handle(Message::Jobs(jobs::Message::EditAsNew));
         assert!(app.files.get(id).unwrap().job.is_none());
+    }
+
+    #[test]
+    fn a_file_with_a_job_takes_no_edits() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        app.active = Some(id);
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: vec![audio(0), audio(1)],
+        };
+        let file = app.files.get_mut(id).unwrap();
+        file.probe = Probe::ready(info, Path::new("a.mkv"));
+        file.job = Some(JobState::Queued);
+
+        let kept = |app: &App| match &app.files.get(id).unwrap().probe {
+            Probe::Ready { edits, .. } => edits.spec.tracks.len(),
+            _ => unreachable!(),
+        };
+        let exclude = Message::Workbench(workbench::Message::ExcludeAll(remux::TrackKind::Audio));
+        let _ = app.handle(exclude.clone());
+        assert_eq!(kept(&app), 2, "queued: the spec is what will run");
+
+        app.files.get_mut(id).unwrap().job = None;
+        let _ = app.handle(exclude);
+        assert_eq!(kept(&app), 0, "editing again once nothing holds the file");
     }
 }

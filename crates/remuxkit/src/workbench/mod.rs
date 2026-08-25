@@ -3,8 +3,8 @@ use std::time::Duration;
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, combo_box, container, operation, responsive, row, scrollable, space, text,
-    text_input, tooltip,
+    button, column, combo_box, container, operation, responsive, row, scrollable, space, stack,
+    text, text_input, tooltip,
 };
 use iced::{Center, Color, Fill, Font, Right, Task, padding};
 use remuxkit_core::languages::tag_for;
@@ -20,6 +20,7 @@ use remuxkit_core::remux::{Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackS
 use crate::files::{self, Edits, FileEntry, FileId, Probe};
 use crate::sortable::sortable;
 use crate::theme::{self, Element, Theme};
+use crate::widgets;
 use crate::workbench::languages::Entry;
 
 mod languages;
@@ -129,6 +130,12 @@ const HANDLE: f32 = 18.0;
 /// The track list's scrollable, so a drag can scroll it
 const TRACKS: &str = "workbench.tracks";
 
+/// Outside `update` because a locked pane's scroll events still need
+/// to be passed through.
+pub fn scroll(dy: f32) -> Task<Message> {
+    operation::scroll_by(TRACKS, AbsoluteOffset { x: 0.0, y: dy })
+}
+
 pub fn update(
     state: &mut State,
     edits: &mut Edits,
@@ -193,9 +200,7 @@ pub fn update(
 
             follow(spec, order);
         }
-        Message::Scroll(dy) => {
-            return operation::scroll_by(TRACKS, AbsoluteOffset { x: 0.0, y: dy });
-        }
+        Message::Scroll(dy) => return scroll(dy),
         Message::ExcludeAll(kind) => {
             let (out, keep) = std::mem::take(&mut spec.tracks)
                 .into_iter()
@@ -404,18 +409,25 @@ pub fn view<'a>(file: Option<&'a FileEntry>, state: &'a State) -> Element<'a, Me
         ]
         .spacing(6)
         .into(),
-        Probe::Ready { info, edits, .. } => column![
-            header(file, info, &edits.spec),
-            container(responsive(move |size| tracks(
-                info,
-                edits,
-                state,
-                size.width < COMPACT_BELOW
-            )))
-            .padding(padding::left(TEXT_INSET))
-        ]
-        .spacing(16)
-        .into(),
+        Probe::Ready { info, edits, .. } => {
+            let content = column![
+                header(file, info, &edits.spec),
+                container(responsive(move |size| tracks(
+                    info,
+                    edits,
+                    state,
+                    size.width < COMPACT_BELOW
+                )))
+                .padding(padding::left(TEXT_INSET))
+            ]
+            .spacing(16);
+
+            if file.job.is_some() {
+                stack![content, widgets::veil(Message::Scroll)].into()
+            } else {
+                content.into()
+            }
+        }
     }
 }
 
