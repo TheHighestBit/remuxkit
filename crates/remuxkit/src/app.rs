@@ -29,16 +29,22 @@ const RAIL_MIN_WIDTH: f32 = 220.0;
 const WORKBENCH_MIN_WIDTH: f32 = 540.0;
 /// The divider between panes
 const PANE_SPACING: f32 = 1.0;
+/// The drag backstop; the rails' widths are held by `clamp_panes`
+const PANE_MIN_SIZE: f32 = 120.0;
+/// The jobs pane's share of the right rail when QUEUE first opens under it
+const QUEUE_RATIO: f32 = 0.8;
 
 /// Probes running at once; each one is four child processes and a 4K
 /// frame decode, so a dropped season must not start them all together
 const PROBE_CONCURRENCY: usize = 4;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Pane {
     Files,
     Workbench,
     Jobs,
+    /// Under Jobs while jobs run or wait
+    Queue,
 }
 
 #[derive(Debug)]
@@ -55,6 +61,10 @@ pub struct App {
     files: Files,
     /// Files whose jobs wait for the single job slot, in start order
     queue: VecDeque<FileId>,
+    /// The Jobs · Queue split while the QUEUE pane is open
+    queue_split: Option<pane_grid::Split>,
+    /// Where the user last dragged that split
+    queue_ratio: f32,
     active: Option<FileId>,
     /// Files are being dragged over the window
     drag_over: bool,
@@ -137,6 +147,8 @@ impl App {
             probe_limit: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
             files: Files::default(),
             queue: VecDeque::new(),
+            queue_split: None,
+            queue_ratio: QUEUE_RATIO,
             active: None,
             drag_over: false,
             dialog_open: false,
@@ -147,6 +159,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
+        self.sync_queue_pane();
         // the language picker offers the active file's own tags
         let tags = match self.active_file().map(|f| &f.probe) {
             Some(Probe::Ready { info, .. }) => workbench::file_tags(info),
@@ -203,6 +216,9 @@ impl App {
             }
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
                 self.panes.resize(split, ratio);
+                if Some(split) == self.queue_split {
+                    self.queue_ratio = ratio;
+                }
                 self.clamp_panes();
                 Task::none()
             }
@@ -326,6 +342,7 @@ impl App {
 
                 Task::none()
             }
+            Message::Jobs(jobs::Message::Select(id)) => self.handle(Message::Select(id)),
             Message::Jobs(jobs::Message::Cancel) => {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
                     cancel(file);
@@ -492,6 +509,37 @@ impl App {
         Task::none()
     }
 
+    /// Open the QUEUE pane while jobs run or wait, at the height it last had
+    fn sync_queue_pane(&mut self) {
+        let wanted = !self.lineup().is_empty();
+        match self.queue_split {
+            None if wanted => {
+                if let Some(jobs) = self.pane_of(Pane::Jobs)
+                    && let Some((_, split)) =
+                        self.panes
+                            .split(pane_grid::Axis::Horizontal, jobs, Pane::Queue)
+                {
+                    self.panes.resize(split, self.queue_ratio);
+                    self.queue_split = Some(split);
+                }
+            }
+            Some(_) if !wanted => {
+                if let Some(queue) = self.pane_of(Pane::Queue) {
+                    self.panes.close(queue);
+                }
+                self.queue_split = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn pane_of(&self, which: Pane) -> Option<pane_grid::Pane> {
+        self.panes
+            .iter()
+            .find(|(_, pane)| **pane == which)
+            .map(|(id, _)| *id)
+    }
+
     /// Hold the workbench at [`WORKBENCH_MIN_WIDTH`]
     fn clamp_panes(&mut self) {
         let pane_grid::Node::Split {
@@ -601,10 +649,11 @@ impl App {
                 Pane::Files => self.files_rail(),
                 Pane::Workbench => self.workbench(),
                 Pane::Jobs => self.job_rail(),
+                Pane::Queue => self.queue_pane(),
             })
         })
         .spacing(PANE_SPACING)
-        .min_size(RAIL_MIN_WIDTH)
+        .min_size(PANE_MIN_SIZE)
         .on_resize(6, Message::PaneResized);
 
         container(panes).style(theme::container::frame).into()
@@ -641,7 +690,7 @@ impl App {
             (Probe::Pending, _) => ("probing…".to_owned(), theme::text::faint),
             (Probe::Failed(e), _) => (describe(e.as_ref()), theme::text::danger),
             (Probe::Ready { info, .. }, None) => (summary(info), theme::text::dim),
-            (_, Some(job)) => job_status(job, self.place_in_queue(file.id)),
+            (_, Some(job)) => job_status(job),
         };
 
         let mut name = row![].spacing(6).align_y(iced::Center);
@@ -685,9 +734,13 @@ impl App {
             .into()
     }
 
-    /// Queued jobs before this one
-    fn place_in_queue(&self, id: FileId) -> usize {
-        self.queue.iter().position(|q| *q == id).unwrap_or(0)
+    /// The running job on top, then the queued jobs in order, then the rest
+    fn lineup(&self) -> Vec<&FileEntry> {
+        self.files
+            .iter()
+            .filter(|f| matches!(f.job, Some(JobState::Running { .. })))
+            .chain(self.queue.iter().filter_map(|id| self.files.get(*id)))
+            .collect()
     }
 
     fn tools_footer(&self) -> Element<'_, Message> {
@@ -712,29 +765,28 @@ impl App {
     }
 
     fn job_rail(&self) -> Element<'_, Message> {
-        let ahead = self
-            .active
-            .and_then(|id| self.queue.iter().position(|q| *q == id));
-
-        container(jobs::view(self.active_file(), ahead, &self.theme).map(Message::Jobs))
+        container(jobs::view(self.active_file(), &self.theme).map(Message::Jobs))
             .width(Fill)
             .height(Fill)
             .padding([16, 14])
             .style(theme::container::rail)
             .into()
     }
+
+    fn queue_pane(&self) -> Element<'_, Message> {
+        container(jobs::queue(&self.lineup(), self.active, &self.theme).map(Message::Jobs))
+            .width(Fill)
+            .height(Fill)
+            .padding([12, 14])
+            .style(theme::container::rail)
+            .into()
+    }
 }
 
 /// The rail row's one-word job status, `remuxing · 62%`, `done · 5.9 GiB`
-fn job_status(job: &JobState, ahead: usize) -> (String, fn(&Theme) -> text::Style) {
+fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) {
     match job {
-        JobState::Queued => {
-            let line = match ahead {
-                0 => "queued · next".to_owned(),
-                n => format!("queued · {n} ahead"),
-            };
-            (line, theme::text::dim)
-        }
+        JobState::Queued => ("queued".to_owned(), theme::text::dim),
         JobState::Running {
             cancelling: true, ..
         } => ("cancelling…".to_owned(), theme::text::dim),
@@ -1102,6 +1154,52 @@ mod tests {
         replan(&info, &mut edits, &mut plan);
         assert!(remux::in_place_possible(&edits.spec, &info));
         assert!(!edits.spec.in_place());
+    }
+
+    #[test]
+    fn the_lineup_leads_with_the_running_job() {
+        let mut app = App::new(Tools::default());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: Vec::new(),
+        };
+        let (second, _) = app.files.open("b.mkv".into());
+        let (running, _) = app.files.open("a.mkv".into());
+        let (first, _) = app.files.open("c.mkv".into());
+        app.files.get_mut(running).unwrap().job = Some(JobState::Running {
+            run: Run {
+                spec: remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv"),
+                warnings: Vec::new(),
+            },
+            progress: None,
+            started: Instant::now(),
+            canceller: None,
+            cancelling: false,
+        });
+        for id in [first, second] {
+            app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+            app.queue.push_back(id);
+        }
+
+        let lineup: Vec<FileId> = app.lineup().iter().map(|f| f.id).collect();
+        assert_eq!(lineup, [running, first, second]);
+    }
+
+    #[test]
+    fn the_queue_pane_opens_with_the_lineup_and_closes_after() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        app.active = Some(id);
+        assert!(app.pane_of(Pane::Queue).is_none());
+
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        app.queue.push_back(id);
+        let _ = app.update(Message::Tick);
+        assert!(app.pane_of(Pane::Queue).is_some());
+
+        let _ = app.update(Message::Jobs(jobs::Message::Dequeue));
+        assert!(app.pane_of(Pane::Queue).is_none());
+        assert!(app.pane_of(Pane::Jobs).is_some());
     }
 
     #[test]

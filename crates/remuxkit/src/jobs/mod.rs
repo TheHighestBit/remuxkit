@@ -43,14 +43,11 @@ pub enum Message {
     OpenFolder,
     /// Back to editing, with the spec as it is
     EditAsNew,
+    /// A QUEUE row: show that file
+    Select(FileId),
 }
 
-/// `ahead`: queued jobs before this file's, when its job is queued
-pub fn view<'a>(
-    file: Option<&'a FileEntry>,
-    ahead: Option<usize>,
-    palette: &Theme,
-) -> Element<'a, Message> {
+pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
     let Some(file) = file else {
         return empty("No file chosen".to_owned());
     };
@@ -76,7 +73,7 @@ pub fn view<'a>(
             *cancelling,
         ),
         (Probe::Ready { edits, plan, .. }, Some(JobState::Queued)) => {
-            queued(&edits.spec, plan, ahead.unwrap_or(0), palette)
+            queued(&edits.spec, plan, palette)
         }
         (Probe::Ready { info, edits, plan }, Some(JobState::Done { run, report, took })) => {
             finished(info, edits, run, Ok(report.as_ref()), *took, plan, palette)
@@ -91,6 +88,84 @@ pub fn view<'a>(
             palette,
         ),
     }
+}
+
+/// The QUEUE pane: `queue` is the running job, then the queued ones in
+/// start order; a row selects its file
+pub fn queue<'a>(
+    queue: &[&'a FileEntry],
+    active: Option<FileId>,
+    palette: &Theme,
+) -> Element<'a, Message> {
+    let running = queue
+        .iter()
+        .filter(|f| matches!(f.job, Some(JobState::Running { .. })))
+        .count();
+    let summary = match (running, queue.len() - running) {
+        (r, 0) => format!("{r} running"),
+        (0, q) => format!("{q} queued"),
+        (r, q) => format!("{r} running · {q} queued"),
+    };
+
+    let rows = column(
+        queue
+            .iter()
+            .map(|file| queue_row(file, active == Some(file.id), palette)),
+    )
+    .spacing(3);
+
+    column![
+        row![
+            title("QUEUE".to_owned()),
+            space::horizontal(),
+            mono(summary).style(theme::text::faint),
+        ]
+        .align_y(Center),
+        scrollable(rows)
+            .direction(scrollable::Direction::Vertical(
+                theme::scrollable::thin_scrollbar(),
+            ))
+            .height(Fill),
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn queue_row<'a>(file: &'a FileEntry, active: bool, palette: &Theme) -> Element<'a, Message> {
+    let dot = file.job.as_ref().map(|job| {
+        container(space())
+            .width(7)
+            .height(7)
+            .style(theme::container::dot(palette.job_color(job)))
+    });
+    let progress = match &file.job {
+        Some(JobState::Running {
+            cancelling: true, ..
+        }) => Some("cancelling…".to_owned()),
+        Some(JobState::Running {
+            progress: Some(p), ..
+        }) => Some(format!("{:.0}%", p * 100.0)),
+        _ => None,
+    };
+
+    let line = row![]
+        .extend(dot.map(Element::from))
+        .push(
+            text(file.name())
+                .size(theme::text::SMALL)
+                .wrapping(Wrapping::WordOrGlyph)
+                .width(Fill),
+        )
+        .extend(progress.map(|p| mono(p).style(theme::text::dim).into()))
+        .spacing(6)
+        .align_y(Center);
+
+    button(line)
+        .on_press(Message::Select(file.id))
+        .width(Fill)
+        .padding([6, 8])
+        .style(theme::button::file_row(active))
+        .into()
 }
 
 fn empty<'a>(status: String) -> Element<'a, Message> {
@@ -130,29 +205,14 @@ fn preview<'a>(
 }
 
 /// The job as it waits its turn: the preview, read-only, and Remove
-fn queued<'a>(
-    spec: &'a RemuxSpec,
-    plan: &'a Plan,
-    ahead: usize,
-    palette: &Theme,
-) -> Element<'a, Message> {
-    let place = match ahead {
-        0 => "queued · next".to_owned(),
-        1 => "queued · 1 job ahead".to_owned(),
-        n => format!("queued · {n} jobs ahead"),
-    };
-
+fn queued<'a>(spec: &'a RemuxSpec, plan: &'a Plan, palette: &Theme) -> Element<'a, Message> {
     column![
         output_section(spec, false, false),
         changes_section(&plan.changes, false, palette).height(Fill),
         footer(plan),
-        column![
-            mono(place).style(theme::text::dim),
-            widgets::action("Remove from queue")
-                .on_press(Message::Dequeue)
-                .style(theme::button::secondary),
-        ]
-        .spacing(6),
+        widgets::action("Remove from queue")
+            .on_press(Message::Dequeue)
+            .style(theme::button::secondary),
     ]
     .spacing(18)
     .into()
