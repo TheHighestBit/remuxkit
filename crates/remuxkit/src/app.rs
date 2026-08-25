@@ -89,6 +89,8 @@ pub enum Message {
     FileDropped(PathBuf),
     Probed(FileId, Result<MediaInfo, Arc<Error>>),
     Select(FileId),
+    /// Take the file off the rail; refused while its job runs
+    Remove(FileId),
     PaneResized(pane_grid::ResizeEvent),
     WindowResized(f32),
     Workbench(workbench::Message),
@@ -215,6 +217,30 @@ impl App {
             }
             Message::Select(id) => {
                 self.active = Some(id);
+                Task::none()
+            }
+            Message::Remove(id) => {
+                let running = self
+                    .files
+                    .get(id)
+                    .is_some_and(|f| matches!(f.job, Some(JobState::Running { .. })));
+                if running {
+                    return Task::none();
+                }
+
+                if self.active == Some(id) {
+                    // the next file takes over, or the previous one at the end
+                    let ids: Vec<FileId> = self.files.iter().map(|f| f.id).collect();
+                    let at = ids.iter().position(|i| *i == id);
+                    self.active = at
+                        .and_then(|at| {
+                            ids.get(at + 1)
+                                .or_else(|| at.checked_sub(1).and_then(|p| ids.get(p)))
+                        })
+                        .copied();
+                }
+                self.queue.retain(|q| *q != id);
+                self.files.remove(id);
                 Task::none()
             }
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
@@ -722,11 +748,20 @@ impl App {
                     .style(theme::container::dot(color)),
             );
         }
-        name = name.push(
-            text(file.name())
-                .font(theme::font::UI_MEDIUM)
-                .wrapping(Wrapping::WordOrGlyph),
-        );
+        let removable = !matches!(file.job, Some(JobState::Running { .. }));
+        name = name
+            .push(
+                text(file.name())
+                    .font(theme::font::UI_MEDIUM)
+                    .wrapping(Wrapping::WordOrGlyph)
+                    .width(Fill),
+            )
+            .push(
+                button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
+                    .on_press_maybe(removable.then_some(Message::Remove(file.id)))
+                    .padding([1, 3])
+                    .style(theme::button::ghost),
+            );
 
         let mut body = column![
             name,
@@ -1205,6 +1240,49 @@ mod tests {
 
         let lineup: Vec<FileId> = app.lineup().iter().map(|f| f.id).collect();
         assert_eq!(lineup, [running, first, second]);
+    }
+
+    #[test]
+    fn removing_a_file_leaves_the_queue_and_moves_the_selection() {
+        let mut app = App::new(Tools::default());
+        let (a, _) = app.files.open("a.mkv".into());
+        let (b, _) = app.files.open("b.mkv".into());
+        let (c, _) = app.files.open("c.mkv".into());
+        app.files.get_mut(b).unwrap().job = Some(JobState::Queued);
+        app.queue.push_back(b);
+        app.active = Some(b);
+
+        let _ = app.handle(Message::Remove(b));
+        assert!(app.files.get(b).is_none());
+        assert!(app.queue.is_empty());
+        assert_eq!(app.active, Some(c), "the next file takes over");
+
+        let _ = app.handle(Message::Remove(c));
+        assert_eq!(app.active, Some(a), "at the end, the previous one");
+        assert!(app.files.open("b.mkv".into()).1, "the path is free again");
+    }
+
+    #[test]
+    fn a_running_file_stays_on_the_rail() {
+        let mut app = App::new(Tools::default());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: Vec::new(),
+        };
+        let (id, _) = app.files.open("a.mkv".into());
+        app.files.get_mut(id).unwrap().job = Some(JobState::Running {
+            run: Run {
+                spec: remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv"),
+                warnings: Vec::new(),
+            },
+            progress: None,
+            started: Instant::now(),
+            canceller: None,
+            cancelling: false,
+        });
+
+        let _ = app.handle(Message::Remove(id));
+        assert!(app.files.get(id).is_some());
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub const GRIP: char = '\u{e0eb}';
 pub const MORE: char = '\u{e0b6}';
 pub const RESET: char = '\u{e148}';
 pub const CHEVRON: char = '\u{e06d}';
+pub const CLOSE: char = '\u{e1b2}';
 
 pub fn glyph<'a>(c: char) -> Text<'a, Theme> {
     text(c.to_string()).font(font::ICON)

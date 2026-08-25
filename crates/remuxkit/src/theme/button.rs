@@ -15,6 +15,18 @@ impl Catalog for Theme {
     }
 }
 
+/// An action that keeps out of the way until hovered, like a row's ×
+pub fn ghost(theme: &Theme, status: Status) -> Style {
+    Style {
+        text_color: match status {
+            Status::Hovered | Status::Pressed => theme.text,
+            Status::Active => theme.text_faint,
+            Status::Disabled => theme.text_faint.scale_alpha(0.4),
+        },
+        ..Style::default()
+    }
+}
+
 /// An inline text action
 pub fn link(theme: &Theme, status: Status) -> Style {
     Style {

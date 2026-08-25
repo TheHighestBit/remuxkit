@@ -256,6 +256,14 @@ impl Files {
         (id, true)
     }
 
+    pub fn remove(&mut self, id: FileId) -> Option<FileEntry> {
+        let at = self.entries.iter().position(|f| f.id == id)?;
+        let entry = self.entries.remove(at);
+        self.by_path.remove(&entry.path);
+
+        Some(entry)
+    }
+
     pub fn get(&self, id: FileId) -> Option<&FileEntry> {
         self.entries.iter().find(|f| f.id == id)
     }
