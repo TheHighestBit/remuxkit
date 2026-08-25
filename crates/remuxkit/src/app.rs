@@ -65,6 +65,8 @@ pub struct App {
     queue_split: Option<pane_grid::Split>,
     /// Where the user last dragged that split
     queue_ratio: f32,
+    /// The current job keep running but the next one starts waiting
+    paused: bool,
     active: Option<FileId>,
     /// Files are being dragged over the window
     drag_over: bool,
@@ -149,6 +151,7 @@ impl App {
             queue: VecDeque::new(),
             queue_split: None,
             queue_ratio: QUEUE_RATIO,
+            paused: false,
             active: None,
             drag_over: false,
             dialog_open: false,
@@ -343,6 +346,10 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::Select(id)) => self.handle(Message::Select(id)),
+            Message::Jobs(jobs::Message::Pause(paused)) => {
+                self.paused = paused;
+                self.pump()
+            }
             Message::Jobs(jobs::Message::Cancel) => {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
                     cancel(file);
@@ -483,6 +490,10 @@ impl App {
 
         if self.closing {
             return iced::exit();
+        }
+
+        if self.paused {
+            return Task::none();
         }
 
         while let Some(id) = self.queue.pop_front() {
@@ -774,7 +785,9 @@ impl App {
     }
 
     fn queue_pane(&self) -> Element<'_, Message> {
-        container(jobs::queue(&self.lineup(), self.active, &self.theme).map(Message::Jobs))
+        let queue = jobs::queue(&self.lineup(), self.active, self.paused, &self.theme);
+
+        container(queue.map(Message::Jobs))
             .width(Fill)
             .height(Fill)
             .padding([12, 14])
@@ -1183,6 +1196,35 @@ mod tests {
 
         let lineup: Vec<FileId> = app.lineup().iter().map(|f| f.id).collect();
         assert_eq!(lineup, [running, first, second]);
+    }
+
+    #[test]
+    fn a_paused_queue_holds_its_head() {
+        let mut app = App::new(Tools::default());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: Vec::new(),
+        };
+        let (id, _) = app.files.open("a.mkv".into());
+        let file = app.files.get_mut(id).unwrap();
+        file.probe = Probe::ready(info, Path::new("a.mkv"));
+        file.job = Some(JobState::Queued);
+        app.queue.push_back(id);
+
+        app.paused = true;
+        let _ = app.pump();
+        assert!(matches!(
+            app.files.get(id).unwrap().job,
+            Some(JobState::Queued)
+        ));
+        assert_eq!(app.queue.len(), 1);
+
+        let _ = app.handle(Message::Jobs(jobs::Message::Pause(false)));
+        assert!(matches!(
+            app.files.get(id).unwrap().job,
+            Some(JobState::Running { .. })
+        ));
+        assert!(app.queue.is_empty());
     }
 
     #[test]

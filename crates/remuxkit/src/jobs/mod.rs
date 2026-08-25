@@ -45,6 +45,8 @@ pub enum Message {
     EditAsNew,
     /// A QUEUE row: show that file
     Select(FileId),
+    /// Pause the job queue, running job continues
+    Pause(bool),
 }
 
 pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
@@ -95,6 +97,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
 pub fn queue<'a>(
     queue: &[&'a FileEntry],
     active: Option<FileId>,
+    paused: bool,
     palette: &Theme,
 ) -> Element<'a, Message> {
     let running = queue
@@ -119,7 +122,12 @@ pub fn queue<'a>(
             title("QUEUE".to_owned()),
             space::horizontal(),
             mono(summary).style(theme::text::faint),
+            button(text("paused").size(theme::text::SMALL))
+                .on_press(Message::Pause(!paused))
+                .padding([2, 7])
+                .style(theme::button::pill(paused)),
         ]
+        .spacing(6)
         .align_y(Center),
         scrollable(rows)
             .direction(scrollable::Direction::Vertical(
