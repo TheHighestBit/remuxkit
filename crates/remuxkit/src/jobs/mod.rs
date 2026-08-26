@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::slice::from_ref;
 use std::time::{Duration, Instant};
 
 use iced::widget::scrollable::AbsoluteOffset;
@@ -101,7 +102,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         (Probe::Ready { info, edits, plan }, None) => preview(
             &edits.spec,
             plan,
-            in_place_possible(&edits.spec, info),
+            in_place_possible(&edits.spec, from_ref(info)),
             palette,
         ),
     }

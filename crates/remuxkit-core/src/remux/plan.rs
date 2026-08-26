@@ -27,13 +27,14 @@ pub struct StepInfo {
 }
 
 /// Always produces a plan: an invalid spec still has changes worth showing
-/// beside its errors.
-pub fn plan(spec: &RemuxSpec, probe: &MediaInfo) -> Plan {
+/// beside its errors. `probes` holds one probe per source, the input's
+/// first
+pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo]) -> Plan {
     Plan {
-        changes: changes(spec, probe),
-        steps: compile(spec, probe).iter().map(Step::info).collect(),
-        estimate: estimate(spec, probe),
-        errors: spec.validate(probe).err().unwrap_or_default(), // Note that this will stat the output path
+        changes: changes(spec, probes),
+        steps: compile(spec, probes).iter().map(Step::info).collect(),
+        estimate: estimate(spec, probes),
+        errors: spec.validate(probes).err().unwrap_or_default(), // Note that this will stat the output path
     }
 }
 
@@ -54,10 +55,10 @@ pub(super) enum Step {
 }
 
 /// The steps that realize `spec`, in order
-pub(super) fn compile(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Step> {
+pub(super) fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Step> {
     if spec.in_place() {
         vec![Step::Mkvpropedit {
-            args: to_mkvpropedit_args(spec, probe),
+            args: to_mkvpropedit_args(spec, probes),
         }]
     } else {
         vec![Step::Mkvmerge {

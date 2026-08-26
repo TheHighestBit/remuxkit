@@ -339,9 +339,10 @@ impl RemuxSpec {
         }
     }
 
-    /// Check the spec against a probe of the input, collecting every
-    /// problem rather than stopping at the first
-    pub fn validate(&self, probe: &MediaInfo) -> Result<(), Vec<SpecError>> {
+    /// Check the spec against the probes of its sources (one per source,
+    /// the input's first), collecting every problem rather than stopping
+    /// at the first
+    pub fn validate(&self, probes: &[MediaInfo]) -> Result<(), Vec<SpecError>> {
         let mut errors = Vec::new();
 
         if self.tracks.is_empty() {
@@ -350,7 +351,7 @@ impl RemuxSpec {
 
         match &self.destination {
             Destination::InPlace => {
-                errors.extend(super::changes::in_place_blockers(self, probe));
+                errors.extend(super::changes::in_place_blockers(self, probes));
             }
             Destination::NewFile { path, overwrite } => {
                 if same_path(&self.input, path) {
@@ -371,7 +372,7 @@ impl RemuxSpec {
             }
         }
 
-        let known: HashMap<u64, (TrackKind, Option<u64>)> = probe
+        let known: HashMap<u64, (TrackKind, Option<u64>)> = probes[0]
             .tracks
             .iter()
             .filter_map(selectable)
@@ -508,6 +509,7 @@ mod tests {
         AttachmentTrack, AudioTrack, ColorInfo, ContainerInfo, HdrFormat, SpatialAudio,
         SubtitleKind, SubtitleTrack, TrackCommon, VideoTrack,
     };
+    use std::slice::from_ref;
 
     fn common(index: u32, uid: Option<u64>) -> TrackCommon {
         TrackCommon {
@@ -606,7 +608,7 @@ mod tests {
         assert_eq!(spec.tracks[1].uid, Some(7));
         assert_eq!(spec.title, Edit::Keep);
         assert!(spec.keep_chapters && spec.keep_attachments);
-        assert_eq!(spec.validate(&info), Ok(()));
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     }
 
     #[test]
@@ -620,7 +622,7 @@ mod tests {
             ..spec.tracks[0].clone()
         });
         assert_eq!(
-            spec.validate(&info),
+            spec.validate(from_ref(&info)),
             Err(vec![
                 SpecError::DuplicateTrack { id: 0 },
                 SpecError::UnknownTrack { id: 9 },
@@ -630,7 +632,7 @@ mod tests {
         let mut empty = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
         empty.tracks.clear();
         assert_eq!(
-            empty.validate(&info),
+            empty.validate(from_ref(&info)),
             Err(vec![SpecError::NoTracksSelected])
         );
     }
@@ -639,12 +641,18 @@ mod tests {
     fn validate_rejects_output_equals_input() {
         let info = info(vec![audio(0, None)]);
         let spec = RemuxSpec::keeping_all(&info, "movie.mkv", "movie.mkv");
-        assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputIsInput]));
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::OutputIsInput])
+        );
 
         // case-insensitive on Windows
         if cfg!(windows) {
             let spec = RemuxSpec::keeping_all(&info, "Movie.MKV", "movie.mkv");
-            assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputIsInput]));
+            assert_eq!(
+                spec.validate(from_ref(&info)),
+                Err(vec![SpecError::OutputIsInput])
+            );
         }
     }
 
@@ -657,7 +665,7 @@ mod tests {
         // a directory is never a valid output
         let spec = RemuxSpec::keeping_all(&info, "in.mkv", &dir);
         assert_eq!(
-            spec.validate(&info),
+            spec.validate(from_ref(&info)),
             Err(vec![SpecError::OutputIsDirectory])
         );
 
@@ -665,15 +673,18 @@ mod tests {
         let fresh = dir.join("fresh.mkv");
         let _ = std::fs::remove_file(&fresh);
         let spec = RemuxSpec::keeping_all(&info, "in.mkv", &fresh);
-        assert_eq!(spec.validate(&info), Ok(()));
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
 
         // an existing file is refused unless overwrite is set
         let existing = dir.join("existing.mkv");
         std::fs::write(&existing, b"precious").unwrap();
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", &existing);
-        assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputExists]));
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::OutputExists])
+        );
         spec.set_overwrite(true);
-        assert_eq!(spec.validate(&info), Ok(()));
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     }
 
     #[test]
@@ -697,7 +708,10 @@ mod tests {
 
         let mut spec = RemuxSpec::keeping_all(&info, &input, &alias);
         spec.set_overwrite(true); // even an explicit overwrite must not clobber the input
-        assert_eq!(spec.validate(&info), Err(vec![SpecError::OutputIsInput]));
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::OutputIsInput])
+        );
     }
 
     #[test]
@@ -705,16 +719,22 @@ mod tests {
         let info = info(vec![audio(0, None)]);
 
         let spec = RemuxSpec::keeping_all(&info, "out.mkv.remuxkit-tmp", "out.mkv");
-        assert_eq!(spec.validate(&info), Err(vec![SpecError::InputIsStaging]));
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::InputIsStaging])
+        );
 
         if cfg!(windows) {
             let spec = RemuxSpec::keeping_all(&info, "OUT.MKV.REMUXKIT-TMP", "out.mkv");
-            assert_eq!(spec.validate(&info), Err(vec![SpecError::InputIsStaging]));
+            assert_eq!(
+                spec.validate(from_ref(&info)),
+                Err(vec![SpecError::InputIsStaging])
+            );
         }
 
         // a same-named file elsewhere is fine
         let spec = RemuxSpec::keeping_all(&info, "elsewhere/out.mkv.remuxkit-tmp", "out.mkv");
-        assert_eq!(spec.validate(&info), Ok(()));
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     }
 
     #[test]
@@ -727,7 +747,7 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&probe, "movie.mkv", "movie.mkv");
         spec.destination = Destination::InPlace;
         spec.tracks[1].forced = Some(true);
-        assert_eq!(spec.validate(&probe), Ok(()));
+        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
     }
 
     #[test]
@@ -739,7 +759,7 @@ mod tests {
         let mut idle = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
         idle.destination = Destination::InPlace;
         assert_eq!(
-            idle.validate(&probe),
+            idle.validate(from_ref(&probe)),
             Err(vec![SpecError::InPlaceNothingToDo])
         );
 
@@ -748,7 +768,7 @@ mod tests {
         dropping.destination = Destination::InPlace;
         dropping.select_tracks(&[0]).unwrap();
         assert_eq!(
-            dropping.validate(&probe),
+            dropping.validate(from_ref(&probe)),
             Err(vec![SpecError::InPlaceNeedsRemux {
                 change: "drop audio #1".to_owned()
             }])
@@ -760,7 +780,7 @@ mod tests {
         mixed.select_tracks(&[1, 0]).unwrap();
         mixed.tracks[0].forced = Some(true);
         assert_eq!(
-            mixed.validate(&probe),
+            mixed.validate(from_ref(&probe)),
             Err(vec![SpecError::InPlaceNeedsRemux {
                 change: "reorder tracks".to_owned()
             }])
@@ -776,7 +796,7 @@ mod tests {
         spec.destination = Destination::InPlace;
         spec.tracks[1].forced = Some(true);
         assert_eq!(
-            spec.validate(&mp4),
+            spec.validate(from_ref(&mp4)),
             Err(vec![SpecError::InPlaceNotMatroska])
         );
     }
@@ -789,7 +809,7 @@ mod tests {
         // the file changed: the probed UID no longer matches the spec's
         spec.tracks[1].uid = Some(8);
         assert_eq!(
-            spec.validate(&info),
+            spec.validate(from_ref(&info)),
             Err(vec![SpecError::UidMismatch {
                 id: 1,
                 spec: 8,
@@ -801,7 +821,7 @@ mod tests {
         spec.tracks[1].uid = Some(7);
         spec.tracks[1].kind = TrackKind::Subtitle;
         assert_eq!(
-            spec.validate(&info),
+            spec.validate(from_ref(&info)),
             Err(vec![SpecError::KindMismatch {
                 id: 1,
                 spec: TrackKind::Subtitle,
@@ -812,7 +832,7 @@ mod tests {
         // a selection without a UID (non-Matroska source) is not stale
         spec.tracks[1].kind = TrackKind::Audio;
         spec.tracks[1].uid = None;
-        assert_eq!(spec.validate(&info), Ok(()));
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     }
 
     #[test]

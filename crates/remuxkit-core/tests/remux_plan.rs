@@ -2,6 +2,8 @@
 //! against the recorded probes. The change lists are the reviewable
 //! artifact here, as the argument vectors are in `remux_args.rs`
 
+use std::slice::from_ref;
+
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{Change, Edit, RemuxSpec, SpecError, TrackKind, plan};
 
@@ -45,7 +47,7 @@ fn lines(changes: &[Change]) -> String {
 fn identity_plans_change_nothing() {
     for name in ["green-mile", "pianist", "expanse-s02e01", "fireflies"] {
         let (info, spec) = identity(name);
-        let plan = plan(&spec, &info);
+        let plan = plan(&spec, from_ref(&info));
 
         assert_eq!(plan.changes, Vec::new(), "fixture: {name}");
         assert_eq!(plan.errors, Vec::new(), "fixture: {name}");
@@ -83,7 +85,7 @@ fn green_mile_curated_plan() {
     spec.title = Edit::Set("The Green Mile (1999)".to_owned());
     spec.keep_attachments = false;
 
-    let plan = plan(&spec, &info);
+    let plan = plan(&spec, from_ref(&info));
     assert_eq!(plan.errors, Vec::new());
     insta::assert_snapshot!("green-mile-curated-changes", lines(&plan.changes));
 
@@ -100,7 +102,7 @@ fn fireflies_audio_reversed_plan() {
     spec.tracks.reverse();
     spec.keep_chapters = false;
 
-    let plan = plan(&spec, &info);
+    let plan = plan(&spec, from_ref(&info));
     assert_eq!(plan.errors, Vec::new());
     insta::assert_snapshot!("fireflies-audio-reversed-changes", lines(&plan.changes));
     assert_eq!(plan.estimate.output_bytes, Some(2_754_062_349));
@@ -112,7 +114,7 @@ fn an_invalid_spec_still_gets_a_plan() {
     spec.destination = remuxkit_core::remux::Destination::new_file(spec.input.clone());
     spec.tracks.retain(|t| t.id != 3);
 
-    let plan = plan(&spec, &info);
+    let plan = plan(&spec, from_ref(&info));
     assert!(
         matches!(plan.errors[..], [SpecError::OutputIsInput]),
         "got: {:?}",

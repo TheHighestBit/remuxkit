@@ -8,12 +8,12 @@ use crate::probe::MediaInfo;
 
 /// Compile the metadata edits of an in-place [`RemuxSpec`] into the
 /// mkvpropedit argument vector applying them to the source file.
-pub fn to_mkvpropedit_args(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<OsString> {
+pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
     let mut args = vec![safe_path(&spec.input)];
     // each track's `--set`/`--delete` ops, keyed and emitted in id order
     let mut tracks: BTreeMap<u64, Vec<OsString>> = BTreeMap::new();
 
-    for change in changes(spec, probe) {
+    for change in changes(spec, probes) {
         match change {
             Change::Title {
                 to: Some(title), ..
@@ -72,7 +72,7 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<OsString>
     }
 
     for (id, ops) in tracks {
-        args.extend(["--edit".into(), selector(spec, probe, id).into()]);
+        args.extend(["--edit".into(), selector(spec, &probes[0], id).into()]);
         args.extend(ops);
     }
 
@@ -105,6 +105,7 @@ mod tests {
     use super::*;
     use crate::remux::spec::Edit;
     use crate::remux::testutil::{audio, info, subtitle, video};
+    use std::slice::from_ref;
 
     /// Video 0, audio 1 (default, `eng`/`en-US`, "Surround", UID 71),
     /// audio 2 (`ger`), subtitle 3; titled "Film"
@@ -137,7 +138,7 @@ mod tests {
     fn identity_emits_only_the_input() {
         let probe = sample();
         assert_eq!(
-            strs(&to_mkvpropedit_args(&spec(&probe), &probe)),
+            strs(&to_mkvpropedit_args(&spec(&probe), from_ref(&probe))),
             ["in.mkv"]
         );
     }
@@ -153,7 +154,7 @@ mod tests {
         s.tracks[1].forced = Some(false); // was not forced
         s.tracks[2].language = Some("de".to_owned()); // `ger` already
         s.tracks[2].name = Edit::Clear; // had no name
-        assert_eq!(strs(&to_mkvpropedit_args(&s, &probe)), ["in.mkv"]);
+        assert_eq!(strs(&to_mkvpropedit_args(&s, from_ref(&probe))), ["in.mkv"]);
     }
 
     #[test]
@@ -168,7 +169,7 @@ mod tests {
         s.tracks[2].name = Edit::Set("German".to_owned());
 
         assert_eq!(
-            strs(&to_mkvpropedit_args(&s, &probe)),
+            strs(&to_mkvpropedit_args(&s, from_ref(&probe))),
             [
                 "in.mkv",
                 "--edit",
@@ -207,7 +208,7 @@ mod tests {
         s.tracks[3].text_descriptions = Some(true);
 
         assert_eq!(
-            strs(&to_mkvpropedit_args(&s, &probe)),
+            strs(&to_mkvpropedit_args(&s, from_ref(&probe))),
             [
                 "in.mkv",
                 "--edit",
@@ -239,7 +240,7 @@ mod tests {
         s.select_tracks(&[3, 0]).unwrap(); // drops both audios, reorders
         s.keep_chapters = false;
         s.keep_attachments = false;
-        assert_eq!(strs(&to_mkvpropedit_args(&s, &probe)), ["in.mkv"]);
+        assert_eq!(strs(&to_mkvpropedit_args(&s, from_ref(&probe))), ["in.mkv"]);
     }
 
     #[test]
@@ -248,7 +249,7 @@ mod tests {
         let mut s = spec(&probe);
         s.input = "-weird.mkv".into();
 
-        let args = to_mkvpropedit_args(&s, &probe);
+        let args = to_mkvpropedit_args(&s, from_ref(&probe));
         let input = std::path::Path::new(&args[0]);
         assert!(
             input.is_absolute() && input.ends_with("-weird.mkv"),

@@ -2,6 +2,8 @@
 //! fixtures, argument vectors pinned as insta snapshots. The entire
 //! command line for a remux is a reviewable artifact.
 
+use std::slice::from_ref;
+
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{Edit, RemuxSpec, SpecError, TrackKind, to_mkvmerge_args};
 
@@ -41,7 +43,7 @@ fn rendered_args(spec: &RemuxSpec) -> String {
 fn identity_specs_validate() {
     for name in ["green-mile", "pianist", "expanse-s02e01", "fireflies"] {
         let (info, spec) = identity(name);
-        assert_eq!(spec.validate(&info), Ok(()), "fixture: {name}");
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()), "fixture: {name}");
         assert_eq!(
             spec.tracks.len(),
             info.tracks.len(),
@@ -53,7 +55,7 @@ fn identity_specs_validate() {
 #[test]
 fn green_mile_identity_args() {
     let (info, spec) = identity("green-mile");
-    assert_eq!(spec.validate(&info), Ok(()));
+    assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     insta::assert_snapshot!("green-mile-identity", rendered_args(&spec));
 }
 
@@ -77,7 +79,7 @@ fn green_mile_drop_commentary_truehd_default() {
     spec.title = Edit::Set("The Green Mile (1999)".to_owned());
     spec.keep_attachments = false;
 
-    assert_eq!(spec.validate(&info), Ok(()));
+    assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     insta::assert_snapshot!("green-mile-curated", rendered_args(&spec));
 }
 
@@ -91,7 +93,7 @@ fn fireflies_audio_only_reorder_args() {
     spec.tracks.reverse();
     spec.keep_chapters = false;
 
-    assert_eq!(spec.validate(&info), Ok(()));
+    assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     insta::assert_snapshot!("fireflies-audio-reversed", rendered_args(&spec));
 }
 
@@ -103,7 +105,7 @@ fn stale_or_broken_specs_are_rejected() {
     let mut stale = fresh.clone();
     let real_uid = stale.tracks[1].uid.expect("fixture carries UIDs");
     stale.tracks[1].uid = Some(real_uid.wrapping_add(1));
-    let errors = stale.validate(&info).unwrap_err();
+    let errors = stale.validate(from_ref(&info)).unwrap_err();
     assert!(
         matches!(errors[..], [SpecError::UidMismatch { id: 1, .. }]),
         "got: {errors:?}"
@@ -112,7 +114,7 @@ fn stale_or_broken_specs_are_rejected() {
     // an id beyond the source's tracks
     let mut unknown = fresh.clone();
     unknown.tracks[0].id = 99;
-    let errors = unknown.validate(&info).unwrap_err();
+    let errors = unknown.validate(from_ref(&info)).unwrap_err();
     assert!(
         matches!(errors[..], [SpecError::UnknownTrack { id: 99 }]),
         "got: {errors:?}"

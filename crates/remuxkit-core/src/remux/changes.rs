@@ -136,14 +136,14 @@ pub fn id_list(ids: &[u64]) -> String {
 
 /// Why this spec cannot run in place; empty = mkvpropedit can realize it
 /// against this source.
-pub(super) fn in_place_blockers(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<SpecError> {
+pub(super) fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
     let mut errors = Vec::new();
 
-    if !probe.container.is_matroska() {
+    if !probes[0].container.is_matroska() {
         errors.push(SpecError::InPlaceNotMatroska);
     }
 
-    let changes = changes(spec, probe);
+    let changes = changes(spec, probes);
     if changes.is_empty() {
         errors.push(SpecError::InPlaceNothingToDo);
     }
@@ -160,13 +160,15 @@ pub(super) fn in_place_blockers(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Spec
 /// Whether mkvpropedit can realize this spec against this source in
 /// place: a Matroska file, at least one change, and no change that needs
 /// a full remux.
-pub fn in_place_possible(spec: &RemuxSpec, probe: &MediaInfo) -> bool {
-    in_place_blockers(spec, probe).is_empty()
+pub fn in_place_possible(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
+    in_place_blockers(spec, probes).is_empty()
 }
 
-/// Calculates the differences between the source and the resulting file
-pub fn changes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<Change> {
+/// Calculates the differences between the source and the resulting file.
+/// `probes` holds one probe per source, the input's first
+pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
     let mut out = Vec::new();
+    let probe = &probes[0];
 
     let source_title = present(probe.container.title.as_deref());
     match &spec.title {
@@ -330,6 +332,7 @@ fn is_attachment(track: &Track) -> bool {
 mod tests {
     use super::*;
     use crate::remux::testutil::{attachment, audio, info, subtitle, video};
+    use std::slice::from_ref;
 
     fn spec(probe: &MediaInfo) -> RemuxSpec {
         RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv")
@@ -358,7 +361,7 @@ mod tests {
     #[test]
     fn identity_changes_nothing() {
         let probe = sample();
-        assert_eq!(changes(&spec(&probe), &probe), Vec::new());
+        assert_eq!(changes(&spec(&probe), from_ref(&probe)), Vec::new());
     }
 
     #[test]
@@ -371,7 +374,7 @@ mod tests {
         s.tracks[1].forced = Some(false); // was not forced
         s.tracks[2].language = Some("de".to_owned()); // `ger` already
         s.tracks[2].name = Edit::Clear; // had no name
-        assert_eq!(changes(&s, &probe), Vec::new());
+        assert_eq!(changes(&s, from_ref(&probe)), Vec::new());
     }
 
     #[test]
@@ -384,7 +387,7 @@ mod tests {
         s.tracks[2].forced = Some(true);
         s.tracks[2].name = Edit::Set("German".to_owned());
         assert_eq!(
-            changes(&s, &probe),
+            changes(&s, from_ref(&probe)),
             vec![
                 Change::Title {
                     from: Some("Film".to_owned()),
@@ -424,7 +427,7 @@ mod tests {
         let mut s = spec(&probe);
         s.make_default(2).unwrap(); // promotes 2, demotes 1
         assert_eq!(
-            changes(&s, &probe),
+            changes(&s, from_ref(&probe)),
             vec![Change::Default {
                 kind: TrackKind::Audio,
                 from: vec![1],
@@ -438,7 +441,7 @@ mod tests {
         let mut s = spec(&both);
         s.tracks[1].default = Some(false);
         assert_eq!(
-            changes(&s, &both),
+            changes(&s, from_ref(&both)),
             vec![Change::Default {
                 kind: TrackKind::Audio,
                 from: vec![1, 2],
@@ -450,7 +453,7 @@ mod tests {
         let mut s = spec(&probe);
         s.select_tracks(&[0, 2, 3]).unwrap();
         assert_eq!(
-            changes(&s, &probe),
+            changes(&s, from_ref(&probe)),
             vec![Change::Drop {
                 id: 1,
                 kind: TrackKind::Audio,
@@ -468,7 +471,7 @@ mod tests {
         s.keep_chapters = false;
         s.keep_attachments = false;
         assert_eq!(
-            changes(&s, &probe),
+            changes(&s, from_ref(&probe)),
             vec![
                 Change::Drop {
                     id: 2,
@@ -486,7 +489,7 @@ mod tests {
         let mut s = spec(&probe);
         s.keep_chapters = false;
         s.keep_attachments = false;
-        assert_eq!(changes(&s, &probe), vec![Change::DropChapters]);
+        assert_eq!(changes(&s, from_ref(&probe)), vec![Change::DropChapters]);
     }
 
     #[test]
@@ -495,23 +498,23 @@ mod tests {
         probe.container.format = Some("matroska,webm".to_owned());
 
         // no changes: nothing to apply
-        assert!(!in_place_possible(&spec(&probe), &probe));
+        assert!(!in_place_possible(&spec(&probe), from_ref(&probe)));
 
         // a metadata edit qualifies
         let mut s = spec(&probe);
         s.tracks[1].forced = Some(true);
-        assert!(in_place_possible(&s, &probe));
+        assert!(in_place_possible(&s, from_ref(&probe)));
 
         // a drop alongside poisons the whole set
         s.select_tracks(&[0, 1, 3]).unwrap();
-        assert!(!in_place_possible(&s, &probe));
+        assert!(!in_place_possible(&s, from_ref(&probe)));
 
         // never for a non-Matroska source
         let mut mp4 = sample();
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         let mut s = spec(&mp4);
         s.tracks[1].forced = Some(true);
-        assert!(!in_place_possible(&s, &mp4));
+        assert!(!in_place_possible(&s, from_ref(&mp4)));
     }
 
     #[test]

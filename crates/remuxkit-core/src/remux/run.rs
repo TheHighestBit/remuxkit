@@ -138,8 +138,8 @@ async fn drive(
         None => {
             // 1. the staleness check: the source must still match the
             // spec. A cancel during the probe takes effect once it returns
-            let current = probe::probe_with(tools, &spec.input).await?;
-            spec.validate(&current)
+            let probes = vec![probe::probe_with(tools, &spec.input).await?];
+            spec.validate(&probes)
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
             // 2. compile
@@ -148,9 +148,9 @@ async fn drive(
                     destination: Destination::new_file(tmp.clone()),
                     ..spec.clone()
                 };
-                compile(&staged, &current)
+                compile(&staged, &probes)
             } else {
-                compile(spec, &current)
+                compile(spec, &probes)
             }
         }
     };

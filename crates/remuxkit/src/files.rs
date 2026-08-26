@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -139,7 +140,7 @@ impl Probe {
     pub fn ready(info: MediaInfo, input: &Path) -> Probe {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
         Probe::Ready {
-            plan: Box::new(plan(&spec, &info)),
+            plan: Box::new(plan(&spec, from_ref(&info))),
             info: Box::new(info),
             edits: Edits::new(spec),
         }

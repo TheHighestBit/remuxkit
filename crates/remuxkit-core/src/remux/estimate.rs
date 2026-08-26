@@ -20,7 +20,7 @@ impl Estimate {
 ///
 /// An in-place edit writes no new file, so its estimate is empty and the
 /// frontends have nothing to show
-pub fn estimate(spec: &RemuxSpec, probe: &MediaInfo) -> Estimate {
+pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
     if spec.in_place() {
         return Estimate {
             input_bytes: None,
@@ -28,6 +28,7 @@ pub fn estimate(spec: &RemuxSpec, probe: &MediaInfo) -> Estimate {
         };
     }
 
+    let probe = &probes[0];
     let input_bytes = probe.container.size_bytes;
 
     let dropped = probe.tracks.iter().filter_map(|t| {
@@ -51,6 +52,7 @@ mod tests {
     use super::*;
     use crate::remux::spec::Destination;
     use crate::remux::testutil::{attachment, audio, info, video};
+    use std::slice::from_ref;
 
     /// Video 0 (2 GB), audio 1 (100 MB), audio 2 (unknown), attachment 3
     fn probe() -> MediaInfo {
@@ -69,7 +71,7 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.destination = Destination::InPlace;
         assert_eq!(
-            estimate(&spec, &probe),
+            estimate(&spec, from_ref(&probe)),
             Estimate {
                 input_bytes: None,
                 output_bytes: None
@@ -81,7 +83,7 @@ mod tests {
     fn keeping_everything_costs_the_input() {
         let probe = probe();
         let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        let e = estimate(&spec, &probe);
+        let e = estimate(&spec, from_ref(&probe));
         assert_eq!(e.input_bytes, Some(2_150_000_000));
         assert_eq!(e.output_bytes, Some(2_150_000_000));
         assert_eq!(e.saves(), Some(0));
@@ -93,7 +95,7 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.select_tracks(&[0, 2]).unwrap();
         spec.keep_attachments = false; // no size, does not count
-        let e = estimate(&spec, &probe);
+        let e = estimate(&spec, from_ref(&probe));
         assert_eq!(e.output_bytes, Some(2_050_000_000));
         assert_eq!(e.saves(), Some(100_000_000));
     }
@@ -103,7 +105,7 @@ mod tests {
         let probe = probe();
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.select_tracks(&[0, 1]).unwrap();
-        let e = estimate(&spec, &probe);
+        let e = estimate(&spec, from_ref(&probe));
         assert_eq!(e.input_bytes, Some(2_150_000_000));
         assert_eq!(e.output_bytes, None);
         assert_eq!(e.saves(), None);
@@ -112,7 +114,7 @@ mod tests {
         blind.container.size_bytes = None;
         let spec = RemuxSpec::keeping_all(&blind, "in.mkv", "out.mkv");
         assert_eq!(
-            estimate(&spec, &blind),
+            estimate(&spec, from_ref(&blind)),
             Estimate {
                 input_bytes: None,
                 output_bytes: None

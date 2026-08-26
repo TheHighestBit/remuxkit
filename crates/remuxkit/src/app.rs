@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -965,11 +966,11 @@ fn refresh_plan(file: &mut FileEntry) {
 /// carries an impossible in-place request and the jobs pane only offers
 /// the toggle while it can actually run
 fn replan(info: &MediaInfo, edits: &mut Edits, plan: &mut remux::Plan) {
-    if edits.spec.in_place() && !remux::in_place_possible(&edits.spec, info) {
+    if edits.spec.in_place() && !remux::in_place_possible(&edits.spec, from_ref(info)) {
         edits.set_in_place(false);
     }
 
-    *plan = remux::plan(&edits.spec, info);
+    *plan = remux::plan(&edits.spec, from_ref(info));
 }
 
 /// Drive one job as a stream of messages: the canceller first, events as
@@ -1188,7 +1189,7 @@ mod tests {
             tracks: vec![audio(0), audio(1)],
         };
         let mut edits = Edits::new(remux::RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv"));
-        let mut plan = remux::plan(&edits.spec, &info);
+        let mut plan = remux::plan(&edits.spec, from_ref(&info));
 
         // consent with a qualifying edit stands
         edits.spec.track_mut(1).unwrap().forced = Some(true);
@@ -1209,7 +1210,7 @@ mod tests {
         edits.spec.tracks = remux::RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv").tracks;
         edits.spec.track_mut(1).unwrap().forced = Some(true);
         replan(&info, &mut edits, &mut plan);
-        assert!(remux::in_place_possible(&edits.spec, &info));
+        assert!(remux::in_place_possible(&edits.spec, from_ref(&info)));
         assert!(!edits.spec.in_place());
     }
 
