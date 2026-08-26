@@ -6,7 +6,7 @@ use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
-    Destination, Edit, Plan, RemuxSpec, TrackFlag, TrackSelection, Verification, plan,
+    Destination, Edit, Plan, RemuxSpec, TrackFlag, TrackRef, TrackSelection, Verification, plan,
 };
 use remuxkit_core::tools::Tools;
 
@@ -96,12 +96,18 @@ fn build_spec(
     let mut spec = RemuxSpec::keeping_all_to(info, input, destination);
 
     if let Some(keep) = &opts.keep {
-        spec.select_tracks(keep)
-            .map_err(|e| anyhow::anyhow!("--keep: {e}"))?;
+        spec.select_tracks(
+            &keep
+                .iter()
+                .copied()
+                .map(TrackRef::input)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| anyhow::anyhow!("--keep: {e}"))?;
     }
 
     for id in &opts.default {
-        spec.make_default(*id)
+        spec.make_default(TrackRef::input(*id))
             .map_err(|e| anyhow::anyhow!("--default: {e}"))?;
     }
 
@@ -161,7 +167,7 @@ fn kept<'a>(
     id: u64,
     flag: &str,
 ) -> anyhow::Result<&'a mut TrackSelection> {
-    spec.track_mut(id)
+    spec.track_mut(TrackRef::input(id))
         .with_context(|| format!("{flag}: track {id} is not among the kept tracks"))
 }
 

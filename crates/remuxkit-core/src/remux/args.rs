@@ -114,6 +114,7 @@ mod tests {
 
     fn sel(id: u64, kind: TrackKind) -> TrackSelection {
         TrackSelection {
+            source: 0,
             id,
             kind,
             uid: None,
@@ -132,6 +133,7 @@ mod tests {
     fn spec(tracks: Vec<TrackSelection>) -> RemuxSpec {
         RemuxSpec {
             input: "in.mkv".into(),
+            extras: Vec::new(),
             destination: Destination::new_file("out.mkv"),
             title: Edit::Keep,
             tracks,

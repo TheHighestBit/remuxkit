@@ -331,6 +331,7 @@ fn is_attachment(track: &Track) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remux::TrackRef;
     use crate::remux::testutil::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -425,7 +426,7 @@ mod tests {
     fn default_is_one_change_per_class() {
         let probe = sample();
         let mut s = spec(&probe);
-        s.make_default(2).unwrap(); // promotes 2, demotes 1
+        s.make_default(TrackRef::input(2)).unwrap(); // promotes 2, demotes 1
         assert_eq!(
             changes(&s, from_ref(&probe)),
             vec![Change::Default {
@@ -451,7 +452,7 @@ mod tests {
 
         // dropping the default track is a drop, not a cleared default
         let mut s = spec(&probe);
-        s.select_tracks(&[0, 2, 3]).unwrap();
+        s.select_tracks(&[0, 2, 3].map(TrackRef::input)).unwrap();
         assert_eq!(
             changes(&s, from_ref(&probe)),
             vec![Change::Drop {
@@ -467,7 +468,7 @@ mod tests {
         let mut probe = sample();
         probe.tracks.push(attachment(4));
         let mut s = spec(&probe);
-        s.select_tracks(&[0, 3, 1]).unwrap(); // drops 2, subtitle before audio
+        s.select_tracks(&[0, 3, 1].map(TrackRef::input)).unwrap(); // drops 2, subtitle before audio
         s.keep_chapters = false;
         s.keep_attachments = false;
         assert_eq!(
@@ -506,7 +507,7 @@ mod tests {
         assert!(in_place_possible(&s, from_ref(&probe)));
 
         // a drop alongside poisons the whole set
-        s.select_tracks(&[0, 1, 3]).unwrap();
+        s.select_tracks(&[0, 1, 3].map(TrackRef::input)).unwrap();
         assert!(!in_place_possible(&s, from_ref(&probe)));
 
         // never for a non-Matroska source

@@ -50,6 +50,7 @@ pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remux::TrackRef;
     use crate::remux::spec::Destination;
     use crate::remux::testutil::{attachment, audio, info, video};
     use std::slice::from_ref;
@@ -93,7 +94,7 @@ mod tests {
     fn dropped_tracks_come_off_the_input() {
         let probe = probe();
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        spec.select_tracks(&[0, 2]).unwrap();
+        spec.select_tracks(&[0, 2].map(TrackRef::input)).unwrap();
         spec.keep_attachments = false; // no size, does not count
         let e = estimate(&spec, from_ref(&probe));
         assert_eq!(e.output_bytes, Some(2_050_000_000));
@@ -104,7 +105,7 @@ mod tests {
     fn an_unknown_dropped_track_makes_the_output_unknown() {
         let probe = probe();
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        spec.select_tracks(&[0, 1]).unwrap();
+        spec.select_tracks(&[0, 1].map(TrackRef::input)).unwrap();
         let e = estimate(&spec, from_ref(&probe));
         assert_eq!(e.input_bytes, Some(2_150_000_000));
         assert_eq!(e.output_bytes, None);

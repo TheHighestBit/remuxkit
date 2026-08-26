@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobError, JobEvent, JobOutcome};
 use remuxkit_core::probe;
-use remuxkit_core::remux::{self, Edit, RemuxSpec, SpecError, Verification};
+use remuxkit_core::remux::{self, Edit, RemuxSpec, SpecError, TrackRef, Verification};
 use remuxkit_core::tools::Tools;
 
 fn tool_path(name: &str) -> PathBuf {
@@ -140,7 +140,7 @@ async fn in_place_edit_round_trips_through_verification() {
 
     // retitle, promote the German audio, and re-tag the English one
     spec.title = Edit::Set("Edited In Place".to_owned());
-    spec.make_default(2).unwrap();
+    spec.make_default(TrackRef::input(2)).unwrap();
     spec.tracks[1].language = Some("de".to_owned());
     spec.tracks[1].name = Edit::Set("Was English".to_owned());
 
@@ -240,7 +240,13 @@ async fn stale_spec_is_rejected_at_remux_time() {
     match remux::run(&tools, &spec).wait().await {
         Err(Error::InvalidSpec { errors }) => {
             assert!(
-                matches!(errors[..], [SpecError::UidMismatch { id: 1, .. }]),
+                matches!(
+                    errors[..],
+                    [SpecError::UidMismatch {
+                        track: TrackRef { id: 1, .. },
+                        ..
+                    }]
+                ),
                 "got: {errors:?}"
             );
         }

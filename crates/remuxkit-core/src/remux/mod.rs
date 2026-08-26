@@ -23,5 +23,7 @@ pub use estimate::{Estimate, estimate};
 pub use plan::{Plan, StepInfo, plan};
 pub use propedit::to_mkvpropedit_args;
 pub use run::{JobReport, RunningJob, Verification, run};
-pub use spec::{Destination, Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackSelection};
+pub use spec::{
+    Destination, Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackRef, TrackSelection,
+};
 pub use verify::Divergence;

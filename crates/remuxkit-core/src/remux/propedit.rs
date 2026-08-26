@@ -103,6 +103,7 @@ fn selector(spec: &RemuxSpec, probe: &MediaInfo, id: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remux::TrackRef;
     use crate::remux::spec::Edit;
     use crate::remux::testutil::{audio, info, subtitle, video};
     use std::slice::from_ref;
@@ -162,7 +163,7 @@ mod tests {
         let probe = sample();
         let mut s = spec(&probe);
         s.title = Edit::Clear;
-        s.make_default(2).unwrap(); // demotes 1 (UID), promotes 2 (positional)
+        s.make_default(TrackRef::input(2)).unwrap(); // demotes 1 (UID), promotes 2 (positional)
         s.tracks[1].name = Edit::Clear;
         s.tracks[2].forced = Some(true);
         s.tracks[2].language = Some("de-AT".to_owned());
@@ -237,7 +238,7 @@ mod tests {
         // not emit args for them
         let probe = sample();
         let mut s = spec(&probe);
-        s.select_tracks(&[3, 0]).unwrap(); // drops both audios, reorders
+        s.select_tracks(&[3, 0].map(TrackRef::input)).unwrap(); // drops both audios, reorders
         s.keep_chapters = false;
         s.keep_attachments = false;
         assert_eq!(strs(&to_mkvpropedit_args(&s, from_ref(&probe))), ["in.mkv"]);

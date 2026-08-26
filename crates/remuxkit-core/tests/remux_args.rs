@@ -5,7 +5,7 @@
 use std::slice::from_ref;
 
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::remux::{Edit, RemuxSpec, SpecError, TrackKind, to_mkvmerge_args};
+use remuxkit_core::remux::{Edit, RemuxSpec, SpecError, TrackKind, TrackRef, to_mkvmerge_args};
 
 fn load(name: &str, doc: &str) -> Vec<u8> {
     let path = format!(
@@ -107,7 +107,13 @@ fn stale_or_broken_specs_are_rejected() {
     stale.tracks[1].uid = Some(real_uid.wrapping_add(1));
     let errors = stale.validate(from_ref(&info)).unwrap_err();
     assert!(
-        matches!(errors[..], [SpecError::UidMismatch { id: 1, .. }]),
+        matches!(
+            errors[..],
+            [SpecError::UidMismatch {
+                track: TrackRef { id: 1, .. },
+                ..
+            }]
+        ),
         "got: {errors:?}"
     );
 
@@ -116,7 +122,12 @@ fn stale_or_broken_specs_are_rejected() {
     unknown.tracks[0].id = 99;
     let errors = unknown.validate(from_ref(&info)).unwrap_err();
     assert!(
-        matches!(errors[..], [SpecError::UnknownTrack { id: 99 }]),
+        matches!(
+            errors[..],
+            [SpecError::UnknownTrack {
+                track: TrackRef { id: 99, .. }
+            }]
+        ),
         "got: {errors:?}"
     );
 }

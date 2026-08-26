@@ -15,7 +15,9 @@ use remuxkit_core::probe::{
     AudioTrack, DvProfile, HdrFormat, MediaInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track,
     TrackCommon, VideoTrack,
 };
-use remuxkit_core::remux::{Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection};
+use remuxkit_core::remux::{
+    Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection,
+};
 
 use crate::files::{self, Edits, FileEntry, FileId, Probe};
 use crate::sortable::sortable;
@@ -219,15 +221,15 @@ pub fn update(
                 return Task::none();
             };
             let Some(set) = spec
-                .track_mut(id)
+                .track_mut(TrackRef::input(id))
                 .map(|t| t.flag(flag).unwrap_or(flag.of(source)))
             else {
                 return Task::none();
             };
             if flag == TrackFlag::Default && !set {
                 // NotSelected can't happen: excluded rows have no toggles
-                let _ = spec.make_default(id);
-            } else if let Some(t) = spec.track_mut(id) {
+                let _ = spec.make_default(TrackRef::input(id));
+            } else if let Some(t) = spec.track_mut(TrackRef::input(id)) {
                 *t.flag_mut(flag) = Some(!set);
             }
         }
@@ -239,7 +241,7 @@ pub fn update(
             let Some(source) = source_track(info, id) else {
                 return Task::none();
             };
-            if let Some(t) = spec.track_mut(id) {
+            if let Some(t) = spec.track_mut(TrackRef::input(id)) {
                 t.name = edit(name, source.title.as_deref());
             }
         }
@@ -248,7 +250,7 @@ pub fn update(
                 return Task::none();
             };
 
-            if let Some(t) = spec.track_mut(id) {
+            if let Some(t) = spec.track_mut(TrackRef::input(id)) {
                 let current = source
                     .language_ietf
                     .as_deref()
@@ -298,17 +300,17 @@ pub fn reset(edits: &mut Edits, info: &MediaInfo, change: &Change) {
             }
         }
         Change::Flag { id, flag, .. } => {
-            if let Some(t) = spec.track_mut(*id) {
+            if let Some(t) = spec.track_mut(TrackRef::input(*id)) {
                 *t.flag_mut(*flag) = None;
             }
         }
         Change::Language { id, .. } => {
-            if let Some(t) = spec.track_mut(*id) {
+            if let Some(t) = spec.track_mut(TrackRef::input(*id)) {
                 t.language = None;
             }
         }
         Change::Name { id, .. } => {
-            if let Some(t) = spec.track_mut(*id) {
+            if let Some(t) = spec.track_mut(TrackRef::input(*id)) {
                 t.name = Edit::Keep;
             }
         }

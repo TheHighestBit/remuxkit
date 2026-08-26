@@ -8,6 +8,9 @@ use crate::probe::{MediaInfo, Track, TrackCommon};
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemuxSpec {
     pub input: PathBuf,
+    /// Files inserted tracks come from
+    #[serde(default)]
+    pub extras: Vec<PathBuf>,
     /// output destination
     pub destination: Destination,
     /// Container title
@@ -55,6 +58,9 @@ impl Destination {
 /// One kept track and the edits applied to it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrackSelection {
+    /// mkvmerge file id: 0 = the input, n = `extras[n-1]`
+    #[serde(default)]
+    pub source: usize,
     /// mkvmerge track id (file order; equals the ffprobe stream index)
     pub id: u64,
     pub kind: TrackKind,
@@ -83,6 +89,34 @@ pub struct TrackSelection {
     /// Track name
     #[serde(default)]
     pub name: Edit<String>,
+}
+
+/// How everything outside the spec names a track
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub struct TrackRef {
+    /// 0 = the input, n = `extras[n-1]`
+    pub source: usize,
+    pub id: u64,
+}
+
+impl TrackRef {
+    /// Track `id` of the input
+    pub const fn input(id: u64) -> TrackRef {
+        TrackRef { source: 0, id }
+    }
+}
+
+/// `1` for the input's tracks, `2:1` for an extra's
+impl std::fmt::Display for TrackRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.source == 0 {
+            write!(f, "{}", self.id)
+        } else {
+            write!(f, "{}:{}", self.source, self.id)
+        }
+    }
 }
 
 /// The per-track flags a selection can set, one mkvmerge option each
@@ -226,30 +260,37 @@ pub enum Edit<T> {
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 pub enum SpecError {
-    #[error("track {id} does not exist in the source")]
-    UnknownTrack { id: u64 },
+    #[error("track {track} does not exist in its source")]
+    UnknownTrack { track: TrackRef },
 
-    #[error("track {id} is not part of the selection")]
-    NotSelected { id: u64 },
+    #[error("track {track} names a source the spec does not have")]
+    UnknownSource { track: TrackRef },
 
-    #[error("track {id} is selected more than once")]
-    DuplicateTrack { id: u64 },
+    #[error("track {track} is not part of the selection")]
+    NotSelected { track: TrackRef },
+
+    #[error("track {track} is selected more than once")]
+    DuplicateTrack { track: TrackRef },
 
     #[error(
-        "track {id} was selected as {spec}, but the source has {probed}; \
+        "track {track} was selected as {spec}, but the source has {probed}; \
          the file has changed since it was probed"
     )]
     KindMismatch {
-        id: u64,
+        track: TrackRef,
         spec: TrackKind,
         probed: TrackKind,
     },
 
     #[error(
-        "track {id} was selected with UID {spec}, but the source has UID {probed}; \
+        "track {track} was selected with UID {spec}, but the source has UID {probed}; \
          the file has changed since it was probed"
     )]
-    UidMismatch { id: u64, spec: u64, probed: u64 },
+    UidMismatch {
+        track: TrackRef,
+        spec: u64,
+        probed: u64,
+    },
 
     #[error("no tracks selected")]
     NoTracksSelected,
@@ -296,6 +337,7 @@ impl RemuxSpec {
     ) -> RemuxSpec {
         RemuxSpec {
             input: input.into(),
+            extras: Vec::new(),
             destination,
             title: Edit::Keep,
             tracks: info
@@ -339,6 +381,19 @@ impl RemuxSpec {
         }
     }
 
+    /// The file behind mkvmerge file id `source`
+    pub fn source_path(&self, source: usize) -> Option<&Path> {
+        match source {
+            0 => Some(&self.input),
+            n => self.extras.get(n - 1).map(PathBuf::as_path),
+        }
+    }
+
+    /// Every file mkvmerge reads, in file id order
+    pub fn sources(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.input.as_path()).chain(self.extras.iter().map(PathBuf::as_path))
+    }
+
     /// Check the spec against the probes of its sources (one per source,
     /// the input's first), collecting every problem rather than stopping
     /// at the first
@@ -354,42 +409,56 @@ impl RemuxSpec {
                 errors.extend(super::changes::in_place_blockers(self, probes));
             }
             Destination::NewFile { path, overwrite } => {
-                if same_path(&self.input, path) {
+                if self.sources().any(|source| same_path(source, path)) {
                     errors.push(SpecError::OutputIsInput);
                 } else if path.is_dir() {
                     errors.push(SpecError::OutputIsDirectory);
                 } else if path.exists() {
-                    if same_file::is_same_file(&self.input, path).unwrap_or(false) {
+                    let aliased = self
+                        .sources()
+                        .any(|source| same_file::is_same_file(source, path).unwrap_or(false));
+                    if aliased {
                         errors.push(SpecError::OutputIsInput);
                     } else if !overwrite {
                         errors.push(SpecError::OutputExists);
                     }
                 }
 
-                if same_path(&self.input, &super::run::tmp_path(path)) {
+                let staging = super::run::tmp_path(path);
+                if self.sources().any(|source| same_path(source, &staging)) {
                     errors.push(SpecError::InputIsStaging);
                 }
             }
         }
 
-        let known: HashMap<u64, (TrackKind, Option<u64>)> = probes[0]
-            .tracks
+        let known: HashMap<TrackRef, (TrackKind, Option<u64>)> = probes
             .iter()
-            .filter_map(selectable)
-            .map(|(id, kind, uid)| (id, (kind, uid)))
+            .enumerate()
+            .flat_map(|(source, probe)| {
+                probe
+                    .tracks
+                    .iter()
+                    .filter_map(selectable)
+                    .map(move |(id, kind, uid)| (TrackRef { source, id }, (kind, uid)))
+            })
             .collect();
 
         let mut seen = std::collections::HashSet::new();
         for t in &self.tracks {
-            if !seen.insert(t.id) {
-                errors.push(SpecError::DuplicateTrack { id: t.id });
+            let track = t.track_ref();
+            if !seen.insert(track) {
+                errors.push(SpecError::DuplicateTrack { track });
+                continue;
+            }
+            if self.source_path(t.source).is_none() {
+                errors.push(SpecError::UnknownSource { track });
                 continue;
             }
 
-            match known.get(&t.id) {
-                None => errors.push(SpecError::UnknownTrack { id: t.id }),
+            match known.get(&track) {
+                None => errors.push(SpecError::UnknownTrack { track }),
                 Some((kind, _)) if *kind != t.kind => errors.push(SpecError::KindMismatch {
-                    id: t.id,
+                    track,
                     spec: t.kind,
                     probed: *kind,
                 }),
@@ -398,7 +467,7 @@ impl RemuxSpec {
                         && spec != probed
                     {
                         errors.push(SpecError::UidMismatch {
-                            id: t.id,
+                            track,
                             spec,
                             probed,
                         });
@@ -414,18 +483,18 @@ impl RemuxSpec {
         }
     }
 
-    /// The selection for track `id`, if it is part of this spec
-    pub fn track_mut(&mut self, id: u64) -> Option<&mut TrackSelection> {
-        self.tracks.iter_mut().find(|t| t.id == id)
+    /// The selection for `track`, if it is part of this spec
+    pub fn track_mut(&mut self, track: TrackRef) -> Option<&mut TrackSelection> {
+        self.tracks.iter_mut().find(|t| t.track_ref() == track)
     }
 
-    /// Reduce and reorder the selection to exactly `ids`, in that order.
-    pub fn select_tracks(&mut self, ids: &[u64]) -> Result<(), SpecError> {
-        let mut selected = Vec::with_capacity(ids.len());
-        for id in ids {
-            match self.tracks.iter().find(|t| t.id == *id) {
+    /// Reduce and reorder the selection to exactly `tracks`, in that order.
+    pub fn select_tracks(&mut self, tracks: &[TrackRef]) -> Result<(), SpecError> {
+        let mut selected = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            match self.tracks.iter().find(|t| t.track_ref() == *track) {
                 Some(t) => selected.push(t.clone()),
-                None => return Err(SpecError::UnknownTrack { id: *id }),
+                None => return Err(SpecError::UnknownTrack { track: *track }),
             }
         }
 
@@ -433,17 +502,17 @@ impl RemuxSpec {
         Ok(())
     }
 
-    /// Make `id` the default of its class: its flag is set, every other
+    /// Make `track` the default of its class: its flag is set, every other
     /// selected track of the same class is explicitly demoted.
-    /// [`SpecError::NotSelected`] when `id` is not part of the selection
-    pub fn make_default(&mut self, id: u64) -> Result<(), SpecError> {
-        let Some(kind) = self.track_mut(id).map(|t| t.kind) else {
-            return Err(SpecError::NotSelected { id });
+    /// [`SpecError::NotSelected`] when `track` is not part of the selection
+    pub fn make_default(&mut self, track: TrackRef) -> Result<(), SpecError> {
+        let Some(kind) = self.track_mut(track).map(|t| t.kind) else {
+            return Err(SpecError::NotSelected { track });
         };
 
         for t in &mut self.tracks {
             if t.kind == kind {
-                t.default = Some(t.id == id);
+                t.default = Some(t.track_ref() == track);
             }
         }
 
@@ -452,10 +521,16 @@ impl RemuxSpec {
 }
 
 impl TrackSelection {
-    /// The identity selection for `track`
+    /// The identity selection for `track` of the input
     pub fn keeping(track: &Track) -> Option<TrackSelection> {
+        TrackSelection::keeping_from(0, track)
+    }
+
+    /// The identity selection for `track` of mkvmerge file `source`
+    pub fn keeping_from(source: usize, track: &Track) -> Option<TrackSelection> {
         let (id, kind, uid) = selectable(track)?;
         Some(TrackSelection {
+            source,
             id,
             kind,
             uid,
@@ -469,6 +544,13 @@ impl TrackSelection {
             language: None,
             name: Edit::Keep,
         })
+    }
+
+    pub fn track_ref(&self) -> TrackRef {
+        TrackRef {
+            source: self.source,
+            id: self.id,
+        }
     }
 }
 
@@ -624,8 +706,12 @@ mod tests {
         assert_eq!(
             spec.validate(from_ref(&info)),
             Err(vec![
-                SpecError::DuplicateTrack { id: 0 },
-                SpecError::UnknownTrack { id: 9 },
+                SpecError::DuplicateTrack {
+                    track: TrackRef::input(0)
+                },
+                SpecError::UnknownTrack {
+                    track: TrackRef::input(9)
+                },
             ])
         );
 
@@ -766,7 +852,7 @@ mod tests {
         // dropping a track takes a full remux
         let mut dropping = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
         dropping.destination = Destination::InPlace;
-        dropping.select_tracks(&[0]).unwrap();
+        dropping.select_tracks(&[0].map(TrackRef::input)).unwrap();
         assert_eq!(
             dropping.validate(from_ref(&probe)),
             Err(vec![SpecError::InPlaceNeedsRemux {
@@ -777,7 +863,7 @@ mod tests {
         // a metadata edit alongside keeps the remux-only blocker
         let mut mixed = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
         mixed.destination = Destination::InPlace;
-        mixed.select_tracks(&[1, 0]).unwrap();
+        mixed.select_tracks(&[1, 0].map(TrackRef::input)).unwrap();
         mixed.tracks[0].forced = Some(true);
         assert_eq!(
             mixed.validate(from_ref(&probe)),
@@ -811,7 +897,7 @@ mod tests {
         assert_eq!(
             spec.validate(from_ref(&info)),
             Err(vec![SpecError::UidMismatch {
-                id: 1,
+                track: TrackRef::input(1),
                 spec: 8,
                 probed: 7,
             }])
@@ -823,7 +909,7 @@ mod tests {
         assert_eq!(
             spec.validate(from_ref(&info)),
             Err(vec![SpecError::KindMismatch {
-                id: 1,
+                track: TrackRef::input(1),
                 spec: TrackKind::Subtitle,
                 probed: TrackKind::Audio,
             }])
@@ -843,6 +929,8 @@ mod tests {
         spec.tracks[1].default = Some(true);
         spec.tracks[1].name = Edit::Clear;
         spec.keep_attachments = false;
+        spec.extras.push("extra.mkv".into());
+        spec.tracks[1].source = 1;
 
         let json = serde_json::to_string(&spec).unwrap();
         let back: RemuxSpec = serde_json::from_str(&json).unwrap();
@@ -870,7 +958,9 @@ mod tests {
         assert!(spec.keep_chapters && spec.keep_attachments);
         assert!(!spec.overwrite(), "overwriting is opt-in");
         assert_eq!(spec.target(), Path::new("out.mkv"));
+        assert!(spec.extras.is_empty());
         let t = &spec.tracks[0];
+        assert_eq!(t.source, 0, "a bare track is the input's");
         assert_eq!((t.uid, t.default, t.forced), (None, None, None));
         assert_eq!((&t.language, &t.name), (&None, &Edit::Keep));
 
@@ -892,14 +982,16 @@ mod tests {
         let info = info(vec![video(0, false), audio(1, None), subtitle(2)]);
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
 
-        spec.select_tracks(&[2, 0]).unwrap();
+        spec.select_tracks(&[2, 0].map(TrackRef::input)).unwrap();
         let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [2, 0]);
 
         // an unknown id leaves the selection untouched
         assert_eq!(
-            spec.select_tracks(&[0, 9]),
-            Err(SpecError::UnknownTrack { id: 9 })
+            spec.select_tracks(&[0, 9].map(TrackRef::input)),
+            Err(SpecError::UnknownTrack {
+                track: TrackRef::input(9)
+            })
         );
         let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [2, 0]);
@@ -915,7 +1007,7 @@ mod tests {
         ]);
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
 
-        spec.make_default(2).unwrap();
+        spec.make_default(TrackRef::input(2)).unwrap();
         let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
         assert_eq!(
             defaults,
@@ -924,9 +1016,111 @@ mod tests {
         );
 
         assert_eq!(
-            spec.make_default(9),
-            Err(SpecError::NotSelected { id: 9 }),
+            spec.make_default(TrackRef::input(9)),
+            Err(SpecError::NotSelected {
+                track: TrackRef::input(9)
+            }),
             "an unselected id changes nothing"
         );
+    }
+
+    #[test]
+    fn track_ref_reads_as_mkvmerge_addresses_it() {
+        assert_eq!(TrackRef::input(3), TrackRef { source: 0, id: 3 });
+        assert_eq!(TrackRef::input(3).to_string(), "3");
+        assert_eq!(TrackRef { source: 2, id: 1 }.to_string(), "2:1");
+        // source order: every input track before any extra's
+        assert!(TrackRef::input(5) < TrackRef { source: 1, id: 0 });
+    }
+
+    /// The input (video 0, audio 1) with `extra.mkv` (audio 0 with UID 9,
+    /// subtitle 1) borrowed whole
+    fn with_extra() -> (Vec<MediaInfo>, RemuxSpec) {
+        let input = info(vec![video(0, false), audio(1, None)]);
+        let extra = info(vec![audio(0, Some(9)), subtitle(1)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        spec.extras.push("extra.mkv".into());
+        spec.tracks.extend(
+            extra
+                .tracks
+                .iter()
+                .filter_map(|t| TrackSelection::keeping_from(1, t)),
+        );
+        (vec![input, extra], spec)
+    }
+
+    #[test]
+    fn tracks_are_addressed_per_source() {
+        let (probes, spec) = with_extra();
+        assert_eq!(spec.validate(&probes), Ok(()), "1 and 1:1 differ");
+        assert_eq!(
+            spec.sources().collect::<Vec<_>>(),
+            [Path::new("in.mkv"), Path::new("extra.mkv")]
+        );
+        assert_eq!(spec.source_path(1), Some(Path::new("extra.mkv")));
+        assert_eq!(spec.source_path(2), None);
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(
+            refs,
+            [
+                TrackRef::input(0),
+                TrackRef::input(1),
+                TrackRef { source: 1, id: 0 },
+                TrackRef { source: 1, id: 1 },
+            ]
+        );
+
+        // the extra changed since probing, a track it does not have, and
+        // a file the spec does not list
+        let mut broken = spec.clone();
+        broken.tracks[2].uid = Some(8);
+        broken.tracks[3].id = 5;
+        broken.tracks.push(TrackSelection {
+            source: 2,
+            ..spec.tracks[3].clone()
+        });
+        assert_eq!(
+            broken.validate(&probes),
+            Err(vec![
+                SpecError::UidMismatch {
+                    track: TrackRef { source: 1, id: 0 },
+                    spec: 8,
+                    probed: 9,
+                },
+                SpecError::UnknownTrack {
+                    track: TrackRef { source: 1, id: 5 }
+                },
+                SpecError::UnknownSource {
+                    track: TrackRef { source: 2, id: 1 }
+                },
+            ])
+        );
+
+        // the output may not be any of the sources
+        let mut clobbering = spec.clone();
+        clobbering.destination = Destination::new_file("extra.mkv");
+        assert_eq!(
+            clobbering.validate(&probes),
+            Err(vec![SpecError::OutputIsInput])
+        );
+    }
+
+    #[test]
+    fn selection_edits_reach_across_sources() {
+        let (_, mut spec) = with_extra();
+        let borrowed = TrackRef { source: 1, id: 0 };
+
+        // the extra's audio becomes the default: the input's is demoted
+        spec.make_default(borrowed).unwrap();
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(defaults, [None, Some(false), Some(true), None]);
+
+        spec.track_mut(borrowed).unwrap().forced = Some(true);
+        assert_eq!(spec.tracks[2].forced, Some(true));
+        assert_eq!(spec.tracks[1].forced, None, "1 is another track");
+
+        spec.select_tracks(&[borrowed, TrackRef::input(0)]).unwrap();
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(refs, [borrowed, TrackRef::input(0)]);
     }
 }

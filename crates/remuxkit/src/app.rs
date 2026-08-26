@@ -1192,7 +1192,11 @@ mod tests {
         let mut plan = remux::plan(&edits.spec, from_ref(&info));
 
         // consent with a qualifying edit stands
-        edits.spec.track_mut(1).unwrap().forced = Some(true);
+        edits
+            .spec
+            .track_mut(remux::TrackRef::input(1))
+            .unwrap()
+            .forced = Some(true);
         edits.set_in_place(true);
         replan(&info, &mut edits, &mut plan);
         assert!(edits.spec.in_place());
@@ -1200,7 +1204,10 @@ mod tests {
 
         // dropping a track disqualifies: consent is withdrawn and the
         // plan falls back to a staged remux
-        edits.spec.select_tracks(&[0]).unwrap();
+        edits
+            .spec
+            .select_tracks(&[remux::TrackRef::input(0)])
+            .unwrap();
         replan(&info, &mut edits, &mut plan);
         assert!(!edits.spec.in_place());
         assert_eq!(edits.spec.target(), Path::new("out.mkv"));
@@ -1208,7 +1215,11 @@ mod tests {
 
         // qualifying again does not silently re-enable consent
         edits.spec.tracks = remux::RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv").tracks;
-        edits.spec.track_mut(1).unwrap().forced = Some(true);
+        edits
+            .spec
+            .track_mut(remux::TrackRef::input(1))
+            .unwrap()
+            .forced = Some(true);
         replan(&info, &mut edits, &mut plan);
         assert!(remux::in_place_possible(&edits.spec, from_ref(&info)));
         assert!(!edits.spec.in_place());

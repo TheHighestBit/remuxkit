@@ -398,6 +398,7 @@ mod tests {
     fn job_spec(output: PathBuf) -> RemuxSpec {
         RemuxSpec {
             input: PathBuf::from("in.mkv"),
+            extras: Vec::new(),
             destination: Destination::new_file(output),
             title: Edit::Keep,
             tracks: Vec::new(),
