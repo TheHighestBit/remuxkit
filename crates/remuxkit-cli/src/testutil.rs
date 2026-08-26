@@ -12,7 +12,7 @@ pub(crate) fn fixture(name: &str) -> MediaInfo {
 
     probe::assemble(
         &load("metadata"),
-        Some(&load("frames")),
+        &[Some(&load("frames"))],
         Some(&load("mkvmerge")),
         Some(&load("mediainfo")),
     )

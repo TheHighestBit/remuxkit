@@ -17,7 +17,7 @@ fn load(name: &str, doc: &str) -> Vec<u8> {
 fn assemble(name: &str) -> MediaInfo {
     probe::assemble(
         &load(name, "metadata"),
-        Some(&load(name, "frames")),
+        &[Some(&load(name, "frames"))],
         Some(&load(name, "mkvmerge")),
         Some(&load(name, "mediainfo")),
     )
@@ -139,7 +139,7 @@ fn fireflies_sdr_avc_remux() {
 
 #[test]
 fn assembles_from_metadata_alone() {
-    let info = probe::assemble(&load("green-mile", "metadata"), None, None, None)
+    let info = probe::assemble(&load("green-mile", "metadata"), &[], None, None)
         .expect("metadata alone suffices");
 
     let v = video(&info);

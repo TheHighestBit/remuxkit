@@ -16,7 +16,7 @@ fn load(name: &str, doc: &str) -> Vec<u8> {
 fn assemble(name: &str) -> MediaInfo {
     probe::assemble(
         &load(name, "metadata"),
-        Some(&load(name, "frames")),
+        &[Some(&load(name, "frames"))],
         Some(&load(name, "mkvmerge")),
         Some(&load(name, "mediainfo")),
     )

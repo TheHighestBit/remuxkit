@@ -25,12 +25,16 @@ pub async fn probe(input: impl AsRef<Path>) -> Result<MediaInfo, Error> {
     probe_with(&Tools::discover(), input.as_ref()).await
 }
 
+/// Ceiling for the best-effort enrichment probes
+const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Probe `input` with specific tool executables.
 ///
 /// Runs the tool invocations in parallel: ffprobe for stream/format
-/// metadata (required), ffprobe decoding the first video frame for
-/// bitstream analysis (best-effort), and `mkvmerge -J` for container-native
-/// track data (best-effort).
+/// metadata (required), ffprobe decoding the first frame of the first
+/// video track for bitstream analysis (best-effort), and `mkvmerge -J` for
+/// container-native track data (best-effort). Any further video tracks
+/// get their frame decoded in a second round.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
@@ -43,48 +47,86 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         "-show_format",
         "-show_error",
     ];
-    const FRAME_ARGS: &[&str] = &[
+
+    let (metadata, frame, mkv, mi) = tokio::join!(
+        tools.run_ffprobe(METADATA_ARGS, input),
+        frame_probe(tools, input, 0),
+        tokio::time::timeout(SOFT_TIMEOUT, tools.mkvmerge_identify(input)),
+        tokio::time::timeout(SOFT_TIMEOUT, tools.mediainfo_json(input)),
+    );
+
+    let mut info = parse(&metadata?)?;
+    let mut frames = vec![frame];
+    for nth in 1..video_tracks(&info.tracks) {
+        frames.push(frame_probe(tools, input, nth).await);
+    }
+    let frames: Vec<Option<&[u8]>> = frames.iter().map(Option::as_deref).collect();
+
+    enrich(
+        &mut info,
+        &frames,
+        mkv.ok().flatten().as_deref(),
+        mi.ok().flatten().as_deref(),
+    );
+
+    Ok(info)
+}
+
+/// The first frame of the `nth` video track, for bitstream analysis
+async fn frame_probe(tools: &Tools, input: &Path, nth: usize) -> Option<Vec<u8>> {
+    // uppercase: first video stream that is not an attached picture
+    let selector = format!("V:{nth}");
+    let args = [
         "-v",
         "error",
         "-print_format",
         "json",
         "-select_streams",
-        "V:0", // uppercase: first video stream that is NOT an attached picture
+        &selector,
         "-read_intervals",
         "%+#1",
         "-show_frames",
         "-show_error",
     ];
 
-    // ceiling for the best-effort enrichment probes; a wedged tool must
-    // not hang the whole probe (the hard-required metadata pass is exempt)
-    const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-    let (metadata, frames, mkv, mi) = tokio::join!(
-        tools.run_ffprobe(METADATA_ARGS, input),
-        tokio::time::timeout(SOFT_TIMEOUT, tools.run_ffprobe(FRAME_ARGS, input)),
-        tokio::time::timeout(SOFT_TIMEOUT, tools.mkvmerge_identify(input)),
-        tokio::time::timeout(SOFT_TIMEOUT, tools.mediainfo_json(input)),
-    );
-
-    assemble(
-        &metadata?,
-        frames.ok().and_then(Result::ok).as_deref(),
-        mkv.ok().flatten().as_deref(),
-        mi.ok().flatten().as_deref(),
-    )
+    tokio::time::timeout(SOFT_TIMEOUT, tools.run_ffprobe(&args, input))
+        .await
+        .ok()?
+        .ok()
 }
 
-/// Builds a [`MediaInfo`] from raw tool outputs
+/// How many video tracks the frame probes address: those that are not
+/// attached pictures
+fn video_tracks(tracks: &[Track]) -> usize {
+    tracks
+        .iter()
+        .filter(|t| matches!(t, Track::Video(v) if !v.attached_pic))
+        .count()
+}
+
+/// Builds a [`MediaInfo`] from raw tool outputs. `frames[n]` is the
+/// first-frame document of the `n`th video track
 pub fn assemble(
     metadata: &[u8],
-    frames: Option<&[u8]>,
+    frames: &[Option<&[u8]>],
     mkvmerge: Option<&[u8]>,
     mediainfo: Option<&[u8]>,
 ) -> Result<MediaInfo, Error> {
     let mut info = parse(metadata)?;
-    if let Some(frame) = frames.and_then(parse_first_frame) {
-        convert::attach_bitstream(&mut info.tracks, frame);
+    enrich(&mut info, frames, mkvmerge, mediainfo);
+    Ok(info)
+}
+
+fn enrich(
+    info: &mut MediaInfo,
+    frames: &[Option<&[u8]>],
+    mkvmerge: Option<&[u8]>,
+    mediainfo: Option<&[u8]>,
+) {
+    for (nth, doc) in frames.iter().enumerate() {
+        if let Some(frame) = doc.and_then(parse_first_frame) {
+            convert::attach_bitstream(&mut info.tracks, nth, frame);
+        }
     }
     if let Some(ident) = mkvmerge.and_then(parse_mkv_ident) {
         convert::attach_mkv_ident(&mut info.tracks, ident);
@@ -92,8 +134,6 @@ pub fn assemble(
     if let Some(raw) = mediainfo.and_then(parse_mediainfo) {
         convert::attach_mediainfo(&mut info.tracks, raw);
     }
-
-    Ok(info)
 }
 
 fn parse_mediainfo(json: &[u8]) -> Option<RawMediaInfo> {
@@ -206,6 +246,38 @@ mod tests {
 
         assert!(parse_first_frame(br#"{"frames": []}"#).is_none());
         assert!(parse_first_frame(b"garbage").is_none());
+    }
+
+    #[test]
+    fn each_video_track_gets_its_own_frame() {
+        let metadata = br#"{"streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "mjpeg", "width": 600, "height": 900,
+             "disposition": {"attached_pic": 1}},
+            {"index": 1, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080},
+            {"index": 2, "codec_type": "audio", "codec_name": "ac3"},
+            {"index": 3, "codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720}
+        ]}"#;
+        let rpu =
+            br#"{"frames": [{"side_data_list": [{"side_data_type": "Dolby Vision RPU Data"}]}]}"#;
+        let plain = br#"{"frames": [{"interlaced_frame": 1}]}"#;
+
+        let info = assemble(metadata, &[Some(rpu), Some(plain)], None, None).unwrap();
+        assert_eq!(video_tracks(&info.tracks), 2, "the cover is not counted");
+
+        let bitstream = |i: usize| match &info.tracks[i] {
+            Track::Video(v) => v.bitstream.as_ref(),
+            _ => panic!("expected video track"),
+        };
+        assert!(bitstream(0).is_none(), "the cover gets no frame");
+        assert!(bitstream(1).is_some_and(|b| b.dv_rpu));
+        assert!(bitstream(3).is_some_and(|b| b.interlaced && !b.dv_rpu));
+
+        // a failed first probe does not shift the second
+        let info = assemble(metadata, &[None, Some(plain)], None, None).unwrap();
+        let Track::Video(v) = &info.tracks[3] else {
+            panic!("expected video track")
+        };
+        assert!(v.bitstream.as_ref().is_some_and(|b| b.interlaced));
     }
 
     #[test]

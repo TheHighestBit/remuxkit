@@ -126,14 +126,16 @@ fn spatial_audio(mt: &RawMediaInfoTrack) -> SpatialAudio {
     }
 }
 
-/// Adds first-frame analysis data to the video track
-pub(crate) fn attach_bitstream(tracks: &mut [Track], frame: RawFrame) {
-    // mirror the frame probe's `V:0` selector: the first video track that
-    // is not an attached picture
-    let Some(v) = tracks.iter_mut().find_map(|t| match t {
-        Track::Video(v) if !v.attached_pic => Some(v),
-        _ => None,
-    }) else {
+/// Adds first-frame analysis data to the `nth` video track
+pub(crate) fn attach_bitstream(tracks: &mut [Track], nth: usize, frame: RawFrame) {
+    let Some(v) = tracks
+        .iter_mut()
+        .filter_map(|t| match t {
+            Track::Video(v) if !v.attached_pic => Some(v),
+            _ => None,
+        })
+        .nth(nth)
+    else {
         return;
     };
 
@@ -703,7 +705,7 @@ mod tests {
 
         // no stream-level HDR10 side data at all, as remuxes often ship
         let mut tracks = vec![Track::from(raw_video())];
-        attach_bitstream(&mut tracks, f);
+        attach_bitstream(&mut tracks, 0, f);
 
         let Track::Video(v) = &tracks[0] else {
             panic!("expected video track")
@@ -720,9 +722,13 @@ mod tests {
     fn frame_analysis_skips_cover_art() {
         let mut cover = raw_video();
         cover.disposition.attached_pic = 1;
-        let mut tracks = vec![Track::from(cover), Track::from(raw_video())];
+        let mut tracks = vec![
+            Track::from(cover),
+            Track::from(raw_video()),
+            Track::from(raw_video()),
+        ];
 
-        attach_bitstream(&mut tracks, frame(&["Dolby Vision RPU Data"]));
+        attach_bitstream(&mut tracks, 0, frame(&["Dolby Vision RPU Data"]));
 
         let Track::Video(c) = &tracks[0] else {
             panic!("expected video track")
@@ -732,6 +738,17 @@ mod tests {
             panic!("expected video track")
         };
         assert!(v.bitstream.is_some(), "real video track gets the analysis");
+
+        // the second frame probe lands on the second real video track
+        attach_bitstream(&mut tracks, 1, frame(&[]));
+        let Track::Video(w) = &tracks[2] else {
+            panic!("expected video track")
+        };
+        assert!(w.bitstream.is_some());
+        assert!(!w.bitstream.as_ref().unwrap().dv_rpu, "its own frame");
+
+        // beyond the last video track, nothing happens
+        attach_bitstream(&mut tracks, 2, frame(&[]));
     }
 
     #[test]
@@ -741,7 +758,7 @@ mod tests {
         let mut f = frame(&[]);
         f.color_transfer = Some("smpte2084".into());
 
-        attach_bitstream(&mut tracks, f);
+        attach_bitstream(&mut tracks, 0, f);
 
         let Track::Video(v) = &tracks[0] else {
             panic!("expected video track")
@@ -757,6 +774,7 @@ mod tests {
 
         attach_bitstream(
             &mut tracks,
+            0,
             frame(&["HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"]),
         );
         let Track::Video(v) = &tracks[0] else {
@@ -772,6 +790,7 @@ mod tests {
         let mut tracks = vec![Track::from(r)];
         attach_bitstream(
             &mut tracks,
+            0,
             frame(&["HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"]),
         );
         let Track::Video(v) = &tracks[0] else {
