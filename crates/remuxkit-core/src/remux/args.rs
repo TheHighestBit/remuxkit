@@ -18,13 +18,50 @@ pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
         Edit::Clear => args.extend(["--title".into(), "".into()]),
     }
 
+    let mut emitted: Vec<usize> = Vec::new();
+    for (source_id, path) in spec.sources().enumerate() {
+        let tracks: Vec<&TrackSelection> = spec
+            .tracks
+            .iter()
+            .filter(|t| t.source == source_id)
+            .collect();
+        if source_id != 0 && tracks.is_empty() {
+            continue;
+        }
+
+        file_args(&mut args, spec, source_id, &tracks, path);
+        emitted.push(source_id);
+    }
+
+    let order: Vec<String> = spec
+        .tracks
+        .iter()
+        .filter_map(|t| {
+            let file = emitted.iter().position(|s| *s == t.source)?;
+            Some(format!("{file}:{}", t.id))
+        })
+        .collect();
+    if !order.is_empty() {
+        args.extend(["--track-order".into(), order.join(",").into()]);
+    }
+
+    args
+}
+
+/// One file's block: its selected tracks by class
+fn file_args(
+    args: &mut Vec<OsString>,
+    spec: &RemuxSpec,
+    source: usize,
+    tracks: &[&TrackSelection],
+    path: &std::path::Path,
+) {
     for (kind, keep_flag, none_flag) in [
         (TrackKind::Video, "--video-tracks", "--no-video"),
         (TrackKind::Audio, "--audio-tracks", "--no-audio"),
         (TrackKind::Subtitle, "--subtitle-tracks", "--no-subtitles"),
     ] {
-        let ids: Vec<String> = spec
-            .tracks
+        let ids: Vec<String> = tracks
             .iter()
             .filter(|t| t.kind == kind)
             .map(|t| t.id.to_string())
@@ -37,25 +74,27 @@ pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
         }
     }
 
-    if !spec.keep_chapters {
-        args.push("--no-chapters".into());
-    }
-    if !spec.keep_attachments {
-        args.push("--no-attachments".into());
-    }
-
-    for track in &spec.tracks {
-        track_edit_args(&mut args, track);
-    }
-
-    args.push(safe_path(&spec.input));
-
-    if !spec.tracks.is_empty() {
-        let order: Vec<String> = spec.tracks.iter().map(|t| format!("0:{}", t.id)).collect();
-        args.extend(["--track-order".into(), order.join(",").into()]);
+    if source == 0 {
+        if !spec.keep_chapters {
+            args.push("--no-chapters".into());
+        }
+        if !spec.keep_attachments {
+            args.push("--no-attachments".into());
+        }
+    } else {
+        // we only care about extra's tracks and nothing else
+        args.extend([
+            "--no-chapters".into(),
+            "--no-attachments".into(),
+            "--no-global-tags".into(),
+        ]);
     }
 
-    args
+    for track in tracks {
+        track_edit_args(args, track);
+    }
+
+    args.push(safe_path(path));
 }
 
 /// Whether `output` asks for a WebM file, seen through the staging path
@@ -113,8 +152,13 @@ mod tests {
     use crate::remux::spec::Destination;
 
     fn sel(id: u64, kind: TrackKind) -> TrackSelection {
+        sel_from(0, id, kind)
+    }
+
+    /// Track `id` of extra `source`
+    fn sel_from(source: usize, id: u64, kind: TrackKind) -> TrackSelection {
         TrackSelection {
-            source: 0,
+            source,
             id,
             kind,
             uid: None,
@@ -281,6 +325,102 @@ mod tests {
     }
 
     #[test]
+    fn an_extra_is_its_own_block() {
+        let mut s = spec(vec![
+            sel(0, TrackKind::Video),
+            sel(1, TrackKind::Audio),
+            sel_from(1, 0, TrackKind::Subtitle),
+        ]);
+        s.extras = vec!["subs.srt".into()];
+
+        assert_eq!(
+            strs(&to_mkvmerge_args(&s)),
+            [
+                "--output",
+                "out.mkv",
+                "--video-tracks",
+                "0",
+                "--audio-tracks",
+                "1",
+                "--no-subtitles",
+                "in.mkv",
+                "--no-video",
+                "--no-audio",
+                "--subtitle-tracks",
+                "0",
+                "--no-chapters",
+                "--no-attachments",
+                "--no-global-tags",
+                "subs.srt",
+                "--track-order",
+                "0:0,0:1,1:0",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_extra_lends_only_its_selected_tracks() {
+        // extra.mkv's audio 1, edited; its audio 0 stays. The input's
+        // chapter and attachment choices are the input's alone
+        let mut borrowed = sel_from(1, 1, TrackKind::Audio);
+        borrowed.forced = Some(true);
+        borrowed.language = Some("en".to_owned());
+        let mut s = spec(vec![sel(0, TrackKind::Video), borrowed]);
+        s.extras = vec!["extra.mkv".into()];
+        s.keep_chapters = false;
+
+        assert_eq!(
+            strs(&to_mkvmerge_args(&s)),
+            [
+                "--output",
+                "out.mkv",
+                "--video-tracks",
+                "0",
+                "--no-audio",
+                "--no-subtitles",
+                "--no-chapters",
+                "in.mkv",
+                "--no-video",
+                "--audio-tracks",
+                "1",
+                "--no-subtitles",
+                "--no-chapters",
+                "--no-attachments",
+                "--no-global-tags",
+                "--forced-display-flag",
+                "1:1",
+                "--language",
+                "1:en",
+                "extra.mkv",
+                "--track-order",
+                "0:0,1:1",
+            ]
+        );
+    }
+
+    #[test]
+    fn unreferenced_extras_are_left_out() {
+        // only b.srt is used, so it is mkvmerge's file 1; ahead of the
+        // input in the vec, its track still follows on the command line
+        let mut s = spec(vec![
+            sel_from(2, 0, TrackKind::Subtitle),
+            sel(0, TrackKind::Video),
+        ]);
+        s.extras = vec!["a.srt".into(), "b.srt".into()];
+
+        let args = to_mkvmerge_args(&s);
+        let args = strs(&args);
+        let files: Vec<&str> = args
+            .iter()
+            .copied()
+            .filter(|a| a.ends_with(".mkv") || a.ends_with(".srt"))
+            .collect();
+        assert_eq!(files, ["out.mkv", "in.mkv", "b.srt"]);
+        let order = args.iter().position(|a| *a == "--track-order").unwrap();
+        assert_eq!(args[order + 1], "1:0,0:0");
+    }
+
+    #[test]
     fn webm_outputs_request_webm_mode() {
         let mut s = spec(vec![sel(0, TrackKind::Video)]);
         s.destination = Destination::new_file("out.webm");
@@ -333,6 +473,28 @@ mod tests {
                 "--no-audio",
                 "--no-subtitles",
                 "in.mkv",
+            ]
+        );
+
+        // a source without a path is validation's catch too; its tracks
+        // have no file to ride on
+        let s = spec(vec![
+            sel(0, TrackKind::Video),
+            sel_from(3, 0, TrackKind::Audio),
+        ]);
+        let args = to_mkvmerge_args(&s);
+        assert_eq!(
+            strs(&args),
+            [
+                "--output",
+                "out.mkv",
+                "--video-tracks",
+                "0",
+                "--no-audio",
+                "--no-subtitles",
+                "in.mkv",
+                "--track-order",
+                "0:0",
             ]
         );
     }
