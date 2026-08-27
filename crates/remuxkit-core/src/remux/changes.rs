@@ -1,4 +1,6 @@
-use super::spec::{Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackSelection, selectable};
+use super::spec::{
+    Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackRef, TrackSelection, selectable,
+};
 use crate::languages;
 use crate::probe::{MediaInfo, Track, TrackCommon};
 
@@ -10,10 +12,17 @@ pub enum Change {
         to: Option<String>,
     },
     Drop {
-        id: u64,
+        track: TrackRef,
         kind: TrackKind,
         /// The track's size, when the probe knows it
         saves: Option<u64>,
+    },
+    /// A track borrowed from an extra
+    Add {
+        track: TrackRef,
+        kind: TrackKind,
+        /// The track's size, when its probe knows it
+        size: Option<u64>,
     },
     /// Kept tracks leave source order
     Reorder,
@@ -21,24 +30,24 @@ pub enum Change {
     /// output order, since files often flag several
     Default {
         kind: TrackKind,
-        from: Vec<u64>,
-        to: Vec<u64>,
+        from: Vec<TrackRef>,
+        to: Vec<TrackRef>,
     },
     /// Every flag but default
     Flag {
-        id: u64,
+        track: TrackRef,
         kind: TrackKind,
         flag: TrackFlag,
         set: bool,
     },
     Language {
-        id: u64,
+        track: TrackRef,
         kind: TrackKind,
         from: Option<String>,
         to: String,
     },
     Name {
-        id: u64,
+        track: TrackRef,
         kind: TrackKind,
         from: Option<String>,
         to: Option<String>,
@@ -56,6 +65,7 @@ impl Change {
     pub fn needs_remux(&self) -> bool {
         match self {
             Change::Drop { .. }
+            | Change::Add { .. }
             | Change::Reorder
             | Change::DropChapters
             | Change::DropAttachments => true,
@@ -76,40 +86,62 @@ impl std::fmt::Display for Change {
                 write!(f, "title: {} → {}", quoted(from), quoted(to))
             }
             Change::Drop {
-                id,
+                track,
                 kind,
                 saves: Some(bytes),
             } => write!(
                 f,
-                "drop {kind} #{id} (saves {})",
+                "drop {kind} #{track} (saves {})",
                 crate::probe::display::format_size(*bytes)
             ),
             Change::Drop {
-                id,
+                track,
                 kind,
                 saves: None,
-            } => write!(f, "drop {kind} #{id}"),
+            } => write!(f, "drop {kind} #{track}"),
+            Change::Add {
+                track,
+                kind,
+                size: Some(bytes),
+            } => write!(
+                f,
+                "add {kind} #{track} ({})",
+                crate::probe::display::format_size(*bytes)
+            ),
+            Change::Add {
+                track,
+                kind,
+                size: None,
+            } => write!(f, "add {kind} #{track}"),
             Change::Reorder => f.write_str("reorder tracks"),
             Change::Default { kind, from, to } => {
                 write!(f, "default {kind}: {} → {}", id_list(from), id_list(to))
             }
             Change::Flag {
-                id,
+                track,
                 kind,
                 flag,
                 set,
             } => {
                 let action = if *set { "set" } else { "clear" };
-                write!(f, "{kind} #{id}: {action} {flag}")
+                write!(f, "{kind} #{track}: {action} {flag}")
             }
-            Change::Language { id, kind, from, to } => write!(
+            Change::Language {
+                track,
+                kind,
+                from,
+                to,
+            } => write!(
                 f,
-                "{kind} #{id} language: {} → {to}",
+                "{kind} #{track} language: {} → {to}",
                 from.as_deref().unwrap_or("none")
             ),
-            Change::Name { id, kind, from, to } => {
-                write!(f, "{kind} #{id} name: {} → {}", quoted(from), quoted(to))
-            }
+            Change::Name {
+                track,
+                kind,
+                from,
+                to,
+            } => write!(f, "{kind} #{track} name: {} → {}", quoted(from), quoted(to)),
             Change::DropChapters => f.write_str("drop chapters"),
             Change::DropAttachments => f.write_str("drop attachments"),
         }
@@ -124,14 +156,14 @@ pub fn quoted(s: &Option<String>) -> String {
     }
 }
 
-/// `#1, #2`, or `none` when the class has no default
-pub fn id_list(ids: &[u64]) -> String {
-    if ids.is_empty() {
+/// `#1, #2:0`, or `none` when the class has no default
+pub fn id_list(tracks: &[TrackRef]) -> String {
+    if tracks.is_empty() {
         return "none".to_owned();
     }
 
-    let ids: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
-    ids.join(", ")
+    let tracks: Vec<String> = tracks.iter().map(|t| format!("#{t}")).collect();
+    tracks.join(", ")
 }
 
 /// Why this spec cannot run in place; empty = mkvpropedit can realize it
@@ -164,13 +196,13 @@ pub fn in_place_possible(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
     in_place_blockers(spec, probes).is_empty()
 }
 
-/// Calculates the differences between the source and the resulting file.
-/// `probes` holds one probe per source, the input's first
+/// Calculates the differences between the sources and the resulting
+/// file. `probes` holds one probe per source, the input's first
 pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
     let mut out = Vec::new();
-    let probe = &probes[0];
+    let input = &probes[0];
 
-    let source_title = present(probe.container.title.as_deref());
+    let source_title = present(input.container.title.as_deref());
     match &spec.title {
         Edit::Keep => {}
         Edit::Set(title) if source_title == Some(title.as_str()) => {}
@@ -188,23 +220,36 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
         }
     }
 
-    let source: Vec<(u64, TrackKind, &TrackCommon)> = probe
-        .tracks
+    // every selectable track of every source, in source order
+    let source: Vec<(TrackRef, TrackKind, &TrackCommon)> = probes
         .iter()
-        .filter_map(|t| {
-            let (id, kind, _) = selectable(t)?;
-            Some((id, kind, t.common()?))
+        .enumerate()
+        .flat_map(|(source, probe)| {
+            probe.tracks.iter().filter_map(move |t| {
+                let (id, kind, _) = selectable(t)?;
+                Some((TrackRef { source, id }, kind, t.common()?))
+            })
         })
         .collect();
 
-    for &(id, kind, common) in &source {
-        match spec.tracks.iter().find(|t| t.id == id) {
-            None => out.push(Change::Drop {
-                id,
+    for &(track, kind, common) in &source {
+        let selected = spec.tracks.iter().find(|t| t.track_ref() == track);
+        match (selected, track.source) {
+            (None, 0) => out.push(Change::Drop {
+                track,
                 kind,
                 saves: common.size_estimate(),
             }),
-            Some(selected) => track_changes(&mut out, selected, kind, common),
+            (None, _) => {}
+            (Some(selected), 0) => track_changes(&mut out, selected, kind, common),
+            (Some(selected), _) => {
+                out.push(Change::Add {
+                    track,
+                    kind,
+                    size: common.size_estimate(),
+                });
+                track_changes(&mut out, selected, kind, common);
+            }
         }
     }
 
@@ -215,17 +260,17 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
             .iter()
             .filter(|t| t.kind == kind)
             .filter_map(|t| {
-                let (_, _, common) = source.iter().find(|(id, ..)| *id == t.id)?;
+                let (_, _, common) = source.iter().find(|(track, ..)| *track == t.track_ref())?;
                 Some((t, *common))
             });
 
         let (mut from, mut to) = (Vec::new(), Vec::new());
         for (selected, common) in kept {
             if common.default {
-                from.push(selected.id);
+                from.push(selected.track_ref());
             }
             if selected.default.unwrap_or(common.default) {
-                to.push(selected.id);
+                to.push(selected.track_ref());
             }
         }
 
@@ -234,8 +279,8 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
         }
     }
 
-    // ids are source positions, so sorted ids are source order
-    let kept: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
+    // refs order by (source, id): source order, with the extras appended
+    let kept: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
     if !kept.is_sorted() {
         out.push(Change::Reorder);
     }
@@ -245,7 +290,7 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
     if !spec.keep_chapters {
         out.push(Change::DropChapters);
     }
-    if !spec.keep_attachments && probe.tracks.iter().any(is_attachment) {
+    if !spec.keep_attachments && input.tracks.iter().any(is_attachment) {
         out.push(Change::DropAttachments);
     }
 
@@ -259,7 +304,7 @@ fn track_changes(
     kind: TrackKind,
     common: &TrackCommon,
 ) {
-    let id = selected.id;
+    let track = selected.track_ref();
 
     for flag in TrackFlag::ALL {
         if flag == TrackFlag::Default {
@@ -270,7 +315,7 @@ fn track_changes(
             && flag.of(common) != set
         {
             out.push(Change::Flag {
-                id,
+                track,
                 kind,
                 flag,
                 set,
@@ -288,7 +333,7 @@ fn track_changes(
 
         if !from.is_some_and(|from| languages::is_same(from, to)) {
             out.push(Change::Language {
-                id,
+                track,
                 kind,
                 from: from.map(str::to_owned),
                 to: to.clone(),
@@ -301,7 +346,7 @@ fn track_changes(
         Edit::Keep => {}
         Edit::Set(name) if source_name == Some(name.as_str()) => {}
         Edit::Set(name) => out.push(Change::Name {
-            id,
+            track,
             kind,
             from: source_name.map(str::to_owned),
             to: Some(name.clone()),
@@ -309,7 +354,7 @@ fn track_changes(
         Edit::Clear => {
             if let Some(from) = source_name {
                 out.push(Change::Name {
-                    id,
+                    track,
                     kind,
                     from: Some(from.to_owned()),
                     to: None,
@@ -331,7 +376,6 @@ fn is_attachment(track: &Track) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::TrackRef;
     use crate::remux::testutil::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -395,25 +439,25 @@ mod tests {
                     to: None
                 },
                 Change::Language {
-                    id: 1,
+                    track: TrackRef::input(1),
                     kind: TrackKind::Audio,
                     from: Some("en-US".to_owned()),
                     to: "en".to_owned()
                 },
                 Change::Name {
-                    id: 1,
+                    track: TrackRef::input(1),
                     kind: TrackKind::Audio,
                     from: Some("Surround".to_owned()),
                     to: None
                 },
                 Change::Flag {
-                    id: 2,
+                    track: TrackRef::input(2),
                     kind: TrackKind::Audio,
                     flag: TrackFlag::Forced,
                     set: true
                 },
                 Change::Name {
-                    id: 2,
+                    track: TrackRef::input(2),
                     kind: TrackKind::Audio,
                     from: None,
                     to: Some("German".to_owned())
@@ -431,8 +475,8 @@ mod tests {
             changes(&s, from_ref(&probe)),
             vec![Change::Default {
                 kind: TrackKind::Audio,
-                from: vec![1],
-                to: vec![2]
+                from: vec![TrackRef::input(1)],
+                to: vec![TrackRef::input(2)]
             }]
         );
 
@@ -445,8 +489,8 @@ mod tests {
             changes(&s, from_ref(&both)),
             vec![Change::Default {
                 kind: TrackKind::Audio,
-                from: vec![1, 2],
-                to: vec![2]
+                from: vec![TrackRef::input(1), TrackRef::input(2)],
+                to: vec![TrackRef::input(2)]
             }]
         );
 
@@ -456,7 +500,7 @@ mod tests {
         assert_eq!(
             changes(&s, from_ref(&probe)),
             vec![Change::Drop {
-                id: 1,
+                track: TrackRef::input(1),
                 kind: TrackKind::Audio,
                 saves: None
             }]
@@ -475,7 +519,7 @@ mod tests {
             changes(&s, from_ref(&probe)),
             vec![
                 Change::Drop {
-                    id: 2,
+                    track: TrackRef::input(2),
                     kind: TrackKind::Audio,
                     saves: Some(1_500_000)
                 },
@@ -522,9 +566,14 @@ mod tests {
     fn structural_changes_need_a_remux() {
         let need: &[Change] = &[
             Change::Drop {
-                id: 1,
+                track: TrackRef::input(1),
                 kind: TrackKind::Audio,
                 saves: None,
+            },
+            Change::Add {
+                track: TrackRef { source: 1, id: 0 },
+                kind: TrackKind::Audio,
+                size: None,
             },
             Change::Reorder,
             Change::DropChapters,
@@ -537,23 +586,23 @@ mod tests {
             },
             Change::Default {
                 kind: TrackKind::Audio,
-                from: vec![1],
-                to: vec![2],
+                from: vec![TrackRef::input(1)],
+                to: vec![TrackRef::input(2)],
             },
             Change::Flag {
-                id: 1,
+                track: TrackRef::input(1),
                 kind: TrackKind::Audio,
                 flag: TrackFlag::Forced,
                 set: true,
             },
             Change::Language {
-                id: 1,
+                track: TrackRef::input(1),
                 kind: TrackKind::Audio,
                 from: None,
                 to: "en".to_owned(),
             },
             Change::Name {
-                id: 1,
+                track: TrackRef::input(1),
                 kind: TrackKind::Audio,
                 from: None,
                 to: None,
@@ -568,6 +617,75 @@ mod tests {
         }
     }
 
+    /// `sample()` with `extra.mkv`: audio 0 (default, 2 MB, "Commentary")
+    /// and subtitle 1, its audio borrowed
+    fn with_extra() -> (Vec<MediaInfo>, RemuxSpec) {
+        let mut a0 = audio(0);
+        {
+            let c = a0.common_mut().unwrap();
+            c.default = true;
+            c.size_bytes = Some(2_000_000);
+            c.title = Some("Commentary".to_owned());
+        }
+        let probes = vec![sample(), info(vec![a0, subtitle(1)])];
+        let mut s = spec(&probes[0]);
+        s.extras.push("extra.mkv".into());
+        s.tracks
+            .push(TrackSelection::keeping_from(1, &probes[1].tracks[0]).unwrap());
+        (probes, s)
+    }
+
+    #[test]
+    fn a_borrowed_track_is_an_add() {
+        let (mut probes, s) = with_extra();
+        let borrowed = TrackRef { source: 1, id: 0 };
+        // the extra's subtitle stays home unmentioned; appended is source
+        // order, not a reorder
+        assert_eq!(
+            changes(&s, &probes),
+            vec![Change::Add {
+                track: borrowed,
+                kind: TrackKind::Audio,
+                size: Some(2_000_000)
+            }]
+        );
+
+        probes[0].container.format = Some("matroska,webm".to_owned());
+        assert!(!in_place_possible(&s, &probes));
+
+        // its edits diff against its own file; the class default reaches it
+        let (probes, mut s) = with_extra();
+        let extra = s.track_mut(borrowed).unwrap();
+        extra.name = Edit::Set("Commentary".to_owned());
+        extra.forced = Some(true);
+        s.make_default(borrowed).unwrap();
+        assert_eq!(
+            changes(&s, &probes),
+            vec![
+                Change::Add {
+                    track: borrowed,
+                    kind: TrackKind::Audio,
+                    size: Some(2_000_000)
+                },
+                Change::Flag {
+                    track: borrowed,
+                    kind: TrackKind::Audio,
+                    flag: TrackFlag::Forced,
+                    set: true
+                },
+                Change::Default {
+                    kind: TrackKind::Audio,
+                    from: vec![TrackRef::input(1), borrowed],
+                    to: vec![borrowed]
+                },
+            ]
+        );
+
+        // ahead of an input track, it leaves source order
+        s.tracks.swap(3, 4);
+        assert!(changes(&s, &probes).contains(&Change::Reorder));
+    }
+
     #[test]
     fn display_wording() {
         let cases: Vec<(Change, &str)> = vec![
@@ -580,23 +698,31 @@ mod tests {
             ),
             (
                 Change::Drop {
-                    id: 3,
+                    track: TrackRef::input(3),
                     kind: TrackKind::Audio,
                     saves: Some(271_573_248),
                 },
                 "drop audio #3 (saves 259.0 MiB)",
             ),
             (
+                Change::Add {
+                    track: TrackRef { source: 1, id: 0 },
+                    kind: TrackKind::Subtitle,
+                    size: Some(215_444),
+                },
+                "add subtitle #1:0 (210.4 KiB)",
+            ),
+            (
                 Change::Default {
                     kind: TrackKind::Subtitle,
                     from: Vec::new(),
-                    to: vec![4],
+                    to: vec![TrackRef::input(4)],
                 },
                 "default subtitle: none → #4",
             ),
             (
                 Change::Flag {
-                    id: 4,
+                    track: TrackRef::input(4),
                     kind: TrackKind::Subtitle,
                     flag: TrackFlag::Forced,
                     set: true,
@@ -605,7 +731,7 @@ mod tests {
             ),
             (
                 Change::Language {
-                    id: 2,
+                    track: TrackRef::input(2),
                     kind: TrackKind::Audio,
                     from: Some("eng".to_owned()),
                     to: "ja".to_owned(),
@@ -614,7 +740,7 @@ mod tests {
             ),
             (
                 Change::Name {
-                    id: 2,
+                    track: TrackRef::input(2),
                     kind: TrackKind::Audio,
                     from: Some("Surround".to_owned()),
                     to: None,

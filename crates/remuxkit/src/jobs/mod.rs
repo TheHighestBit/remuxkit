@@ -13,8 +13,8 @@ use remuxkit_core::error::Error;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::remux::{
-    Change, Estimate, JobReport, Plan, RemuxSpec, SpecError, StepInfo, TrackKind, Verification,
-    id_list, in_place_possible, quoted,
+    Change, Estimate, JobReport, Plan, RemuxSpec, SpecError, StepInfo, TrackKind, TrackRef,
+    Verification, id_list, in_place_possible, quoted,
 };
 
 use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe};
@@ -662,17 +662,24 @@ fn change_line<'a>(c: &'a Change, editable: bool, palette: &Theme) -> Element<'a
 /// Adds additional styling to the `Change`'s `Display` implementation
 fn spans(c: &Change, palette: &Theme) -> Vec<Span<'static>> {
     let dim = |s: String| span(s).color(palette.text_dim);
-    let track = |kind: &TrackKind, id: &u64| {
-        span(format!("{kind} #{id}")).color(palette.class_color(*kind))
+    let subject = |kind: &TrackKind, track: &TrackRef| {
+        span(format!("{kind} #{track}")).color(palette.class_color(*kind))
     };
 
     match c {
-        Change::Drop { id, kind, saves } => {
-            let mut out = vec![dim("drop ".to_owned()), track(kind, id)];
+        Change::Drop { track, kind, saves } => {
+            let mut out = vec![dim("drop ".to_owned()), subject(kind, track)];
             if let Some(bytes) = saves {
                 out.push(
                     span(format!(" · saves {}", format_size(*bytes))).color(palette.text_faint),
                 );
+            }
+            out
+        }
+        Change::Add { track, kind, size } => {
+            let mut out = vec![dim("add ".to_owned()), subject(kind, track)];
+            if let Some(bytes) = size {
+                out.push(span(format!(" · {}", format_size(*bytes))).color(palette.text_faint));
             }
             out
         }
@@ -683,22 +690,32 @@ fn spans(c: &Change, palette: &Theme) -> Vec<Span<'static>> {
             span(format!("{} → {}", id_list(from), id_list(to))),
         ],
         Change::Flag {
-            id,
+            track,
             kind,
             flag,
             set,
         } => vec![
-            track(kind, id),
+            subject(kind, track),
             dim(format!(" · {} ", if *set { "set" } else { "clear" })),
             span(flag.to_string()),
         ],
-        Change::Language { id, kind, from, to } => vec![
-            track(kind, id),
+        Change::Language {
+            track,
+            kind,
+            from,
+            to,
+        } => vec![
+            subject(kind, track),
             dim(" · language ".to_owned()),
             span(format!("{} → {to}", from.as_deref().unwrap_or("none"))),
         ],
-        Change::Name { id, kind, from, to } => vec![
-            track(kind, id),
+        Change::Name {
+            track,
+            kind,
+            from,
+            to,
+        } => vec![
+            subject(kind, track),
             dim(" · name ".to_owned()),
             span(format!("{} → {}", quoted(from), quoted(to))),
         ],

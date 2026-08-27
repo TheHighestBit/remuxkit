@@ -275,11 +275,13 @@ pub fn reset(edits: &mut Edits, info: &MediaInfo, change: &Change) {
 
     match change {
         Change::Title { .. } => spec.title = Edit::Keep,
-        Change::Drop { id, .. } => {
-            if let Some(at) = parked.iter().position(|t| t.id == *id) {
+        Change::Drop { track, .. } => {
+            if let Some(at) = parked.iter().position(|t| t.track_ref() == *track) {
                 include(spec, order, parked.remove(at), info);
             }
         }
+        // TODO its row too, once rows carry sources
+        Change::Add { track, .. } => spec.tracks.retain(|t| t.track_ref() != *track),
         Change::Reorder => {
             // kept tracks back to source order; excluded rows hold their slots
             let mut ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
@@ -299,18 +301,18 @@ pub fn reset(edits: &mut Edits, info: &MediaInfo, change: &Change) {
                 track.default = None;
             }
         }
-        Change::Flag { id, flag, .. } => {
-            if let Some(t) = spec.track_mut(TrackRef::input(*id)) {
+        Change::Flag { track, flag, .. } => {
+            if let Some(t) = spec.track_mut(*track) {
                 *t.flag_mut(*flag) = None;
             }
         }
-        Change::Language { id, .. } => {
-            if let Some(t) = spec.track_mut(TrackRef::input(*id)) {
+        Change::Language { track, .. } => {
+            if let Some(t) = spec.track_mut(*track) {
                 t.language = None;
             }
         }
-        Change::Name { id, .. } => {
-            if let Some(t) = spec.track_mut(TrackRef::input(*id)) {
+        Change::Name { track, .. } => {
+            if let Some(t) = spec.track_mut(*track) {
                 t.name = Edit::Keep;
             }
         }
@@ -1674,19 +1676,19 @@ mod tests {
         let mut state = State::default();
         // reset reads only the addressing fields, so the rest can be blank
         let name = Change::Name {
-            id: 2,
+            track: TrackRef::input(2),
             kind: TrackKind::Audio,
             from: None,
             to: None,
         };
         let language = Change::Language {
-            id: 2,
+            track: TrackRef::input(2),
             kind: TrackKind::Audio,
             from: None,
             to: String::new(),
         };
         let forced = Change::Flag {
-            id: 3,
+            track: TrackRef::input(3),
             kind: TrackKind::Audio,
             flag: TrackFlag::Forced,
             set: true,
@@ -1745,8 +1747,8 @@ mod tests {
             &info,
             &Change::Default {
                 kind: TrackKind::Audio,
-                from: vec![1],
-                to: vec![2],
+                from: vec![TrackRef::input(1)],
+                to: vec![TrackRef::input(2)],
             },
         );
         let defaults: Vec<Option<bool>> = edits.spec.tracks.iter().map(|t| t.default).collect();
@@ -1758,7 +1760,7 @@ mod tests {
             &mut edits,
             &info,
             &Change::Drop {
-                id: 2,
+                track: TrackRef::input(2),
                 kind: TrackKind::Audio,
                 saves: None,
             },

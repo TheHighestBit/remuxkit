@@ -1,26 +1,25 @@
 ---
 source: crates/remuxkit-core/tests/remux_plan.rs
-assertion_line: 91
 expression: lines(&plan.changes)
 ---
-Drop { id: 3, kind: Audio, saves: Some(271573248) }
-Drop { id: 5, kind: Subtitle, saves: Some(28734220) }
-Drop { id: 6, kind: Subtitle, saves: Some(27711848) }
-Drop { id: 7, kind: Subtitle, saves: Some(27270146) }
-Drop { id: 8, kind: Subtitle, saves: Some(27098542) }
-Drop { id: 9, kind: Subtitle, saves: Some(30918010) }
-Drop { id: 10, kind: Subtitle, saves: Some(34309615) }
-Drop { id: 11, kind: Subtitle, saves: Some(30227123) }
-Drop { id: 12, kind: Subtitle, saves: Some(29295496) }
-Drop { id: 13, kind: Subtitle, saves: Some(33524804) }
-Drop { id: 14, kind: Subtitle, saves: Some(23877392) }
-Drop { id: 15, kind: Subtitle, saves: Some(20828267) }
-Drop { id: 16, kind: Subtitle, saves: Some(30710937) }
-Drop { id: 17, kind: Subtitle, saves: Some(27216691) }
-Drop { id: 18, kind: Subtitle, saves: Some(29121708) }
-Drop { id: 19, kind: Subtitle, saves: Some(30063050) }
-Drop { id: 20, kind: Subtitle, saves: Some(32057326) }
-Drop { id: 21, kind: Subtitle, saves: Some(24563190) }
-Drop { id: 22, kind: Subtitle, saves: Some(25434505) }
-Drop { id: 23, kind: Subtitle, saves: Some(27979313) }
+Drop { track: 3, kind: Audio, saves: Some(271573248) }
+Drop { track: 5, kind: Subtitle, saves: Some(28734220) }
+Drop { track: 6, kind: Subtitle, saves: Some(27711848) }
+Drop { track: 7, kind: Subtitle, saves: Some(27270146) }
+Drop { track: 8, kind: Subtitle, saves: Some(27098542) }
+Drop { track: 9, kind: Subtitle, saves: Some(30918010) }
+Drop { track: 10, kind: Subtitle, saves: Some(34309615) }
+Drop { track: 11, kind: Subtitle, saves: Some(30227123) }
+Drop { track: 12, kind: Subtitle, saves: Some(29295496) }
+Drop { track: 13, kind: Subtitle, saves: Some(33524804) }
+Drop { track: 14, kind: Subtitle, saves: Some(23877392) }
+Drop { track: 15, kind: Subtitle, saves: Some(20828267) }
+Drop { track: 16, kind: Subtitle, saves: Some(30710937) }
+Drop { track: 17, kind: Subtitle, saves: Some(27216691) }
+Drop { track: 18, kind: Subtitle, saves: Some(29121708) }
+Drop { track: 19, kind: Subtitle, saves: Some(30063050) }
+Drop { track: 20, kind: Subtitle, saves: Some(32057326) }
+Drop { track: 21, kind: Subtitle, saves: Some(24563190) }
+Drop { track: 22, kind: Subtitle, saves: Some(25434505) }
+Drop { track: 23, kind: Subtitle, saves: Some(27979313) }
 Default { kind: Subtitle, from: [], to: [4] }

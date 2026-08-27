@@ -93,7 +93,7 @@ pub struct TrackSelection {
 
 /// How everything outside the spec names a track
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 pub struct TrackRef {
     /// 0 = the input, n = `extras[n-1]`
@@ -116,6 +116,13 @@ impl std::fmt::Display for TrackRef {
         } else {
             write!(f, "{}:{}", self.source, self.id)
         }
+    }
+}
+
+/// Debug reads as Display: one token per track in snapshots and assertions
+impl std::fmt::Debug for TrackRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 

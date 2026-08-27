@@ -5,7 +5,7 @@
 use std::slice::from_ref;
 
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::remux::{Change, Edit, RemuxSpec, SpecError, TrackKind, plan};
+use remuxkit_core::remux::{Change, Edit, RemuxSpec, SpecError, TrackKind, TrackRef, plan};
 
 fn load(name: &str, doc: &str) -> Vec<u8> {
     let path = format!(
@@ -121,7 +121,13 @@ fn an_invalid_spec_still_gets_a_plan() {
         plan.errors
     );
     assert!(
-        matches!(plan.changes[..], [Change::Drop { id: 3, .. }]),
+        matches!(
+            plan.changes[..],
+            [Change::Drop {
+                track: TrackRef { source: 0, id: 3 },
+                ..
+            }]
+        ),
         "the changes are still worth showing: {:?}",
         plan.changes
     );

@@ -1,4 +1,4 @@
-use super::spec::{RemuxSpec, selectable};
+use super::spec::{RemuxSpec, TrackRef, selectable};
 use crate::probe::MediaInfo;
 
 /// Estimate of the output size
@@ -15,8 +15,8 @@ impl Estimate {
     }
 }
 
-/// Container size minus every dropped track. Attachments have no size in
-/// the probe, so dropping them does not count.
+/// Container size minus every dropped track, plus every borrowed one.
+/// Attachments have no size in the probe, so dropping them does not count.
 ///
 /// An in-place edit writes no new file, so its estimate is empty and the
 /// frontends have nothing to show
@@ -28,31 +28,48 @@ pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
         };
     }
 
-    let probe = &probes[0];
-    let input_bytes = probe.container.size_bytes;
+    let input_bytes = probes[0].container.size_bytes;
 
-    let dropped = probe.tracks.iter().filter_map(|t| {
-        let (id, ..) = selectable(t)?;
-        let kept = spec.tracks.iter().any(|s| s.id == id);
-        (!kept).then(|| t.common()?.size_estimate())
-    });
     // summing Options: None as soon as one is None
-    let shed: Option<u64> = dropped.sum();
+    let shed: Option<u64> = sizes(spec, 0, &probes[0], false).sum();
+    let added: Option<u64> = probes
+        .iter()
+        .enumerate()
+        .skip(1)
+        .flat_map(|(source, probe)| sizes(spec, source, probe, true))
+        .sum();
 
     Estimate {
         input_bytes,
         output_bytes: input_bytes
             .zip(shed)
-            .map(|(input, shed)| input.saturating_sub(shed)),
+            .zip(added)
+            .map(|((input, shed), added)| input.saturating_sub(shed) + added),
     }
+}
+
+/// The sizes of `probe`'s selectable tracks the spec does (`kept`) or
+/// does not keep
+fn sizes<'a>(
+    spec: &'a RemuxSpec,
+    source: usize,
+    probe: &'a MediaInfo,
+    kept: bool,
+) -> impl Iterator<Item = Option<u64>> + 'a {
+    probe.tracks.iter().filter_map(move |t| {
+        let (id, ..) = selectable(t)?;
+        let track = TrackRef { source, id };
+        let selected = spec.tracks.iter().any(|s| s.track_ref() == track);
+
+        (selected == kept).then(|| t.common()?.size_estimate())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::TrackRef;
-    use crate::remux::spec::Destination;
-    use crate::remux::testutil::{attachment, audio, info, video};
+    use crate::remux::spec::{Destination, TrackSelection};
+    use crate::remux::testutil::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
     /// Video 0 (2 GB), audio 1 (100 MB), audio 2 (unknown), attachment 3
@@ -121,5 +138,32 @@ mod tests {
                 output_bytes: None
             }
         );
+    }
+
+    #[test]
+    fn borrowed_tracks_go_on_top() {
+        // extra.mkv: audio 0 (300 MB), subtitle 1 (unknown)
+        let mut a0 = audio(0);
+        a0.common_mut().unwrap().size_bytes = Some(300_000_000);
+        let probes = vec![probe(), info(vec![a0, subtitle(1)])];
+        let mut spec = RemuxSpec::keeping_all(&probes[0], "in.mkv", "out.mkv");
+        spec.extras.push("extra.mkv".into());
+        spec.tracks
+            .push(TrackSelection::keeping_from(1, &probes[1].tracks[0]).unwrap());
+        spec.select_tracks(&[
+            TrackRef::input(0),
+            TrackRef::input(2),
+            TrackRef { source: 1, id: 0 },
+        ])
+        .unwrap();
+        let e = estimate(&spec, &probes);
+        assert_eq!(e.input_bytes, Some(2_150_000_000));
+        assert_eq!(e.output_bytes, Some(2_350_000_000));
+        assert_eq!(e.saves(), Some(0));
+
+        // borrowing a track of unknown size makes the output unknown
+        spec.tracks
+            .push(TrackSelection::keeping_from(1, &probes[1].tracks[1]).unwrap());
+        assert_eq!(estimate(&spec, &probes).output_bytes, None);
     }
 }

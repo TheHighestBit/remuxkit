@@ -3,15 +3,15 @@ use std::ffi::OsString;
 
 use super::args::safe_path;
 use super::changes::{Change, changes};
-use super::spec::RemuxSpec;
+use super::spec::{RemuxSpec, TrackRef};
 use crate::probe::MediaInfo;
 
 /// Compile the metadata edits of an in-place [`RemuxSpec`] into the
 /// mkvpropedit argument vector applying them to the source file.
 pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
     let mut args = vec![safe_path(&spec.input)];
-    // each track's `--set`/`--delete` ops, keyed and emitted in id order
-    let mut tracks: BTreeMap<u64, Vec<OsString>> = BTreeMap::new();
+    // each track's `--set`/`--delete` ops, keyed and emitted in source order
+    let mut tracks: BTreeMap<TrackRef, Vec<OsString>> = BTreeMap::new();
 
     for change in changes(spec, probes) {
         match change {
@@ -29,50 +29,58 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsStri
                 "--delete".into(),
                 "title".into(),
             ]),
-            Change::Flag { id, flag, set, .. } => tracks.entry(id).or_default().extend([
+            Change::Flag {
+                track, flag, set, ..
+            } => tracks.entry(track).or_default().extend([
                 "--set".into(),
                 format!("{}={}", flag.mkvpropedit_property(), u8::from(set)).into(),
             ]),
             Change::Default { from, to, .. } => {
-                for id in from.iter().filter(|id| !to.contains(id)) {
+                for track in from.iter().filter(|t| !to.contains(t)) {
                     tracks
-                        .entry(*id)
+                        .entry(*track)
                         .or_default()
                         .extend(["--set".into(), "flag-default=0".into()]);
                 }
-                for id in to.iter().filter(|id| !from.contains(id)) {
+                for track in to.iter().filter(|t| !from.contains(t)) {
                     tracks
-                        .entry(*id)
+                        .entry(*track)
                         .or_default()
                         .extend(["--set".into(), "flag-default=1".into()]);
                 }
             }
             // mkvpropedit derives the legacy Language element and the
             // BCP-47 LanguageIETF element from this one property
-            Change::Language { id, to, .. } => tracks
-                .entry(id)
+            Change::Language { track, to, .. } => tracks
+                .entry(track)
                 .or_default()
                 .extend(["--set".into(), format!("language={to}").into()]),
             Change::Name {
-                id, to: Some(name), ..
+                track,
+                to: Some(name),
+                ..
             } => tracks
-                .entry(id)
+                .entry(track)
                 .or_default()
                 .extend(["--set".into(), format!("name={name}").into()]),
-            Change::Name { id, to: None, .. } => tracks
-                .entry(id)
+            Change::Name {
+                track, to: None, ..
+            } => tracks
+                .entry(track)
                 .or_default()
                 .extend(["--delete".into(), "name".into()]),
             // structural changes have no mkvpropedit form
             Change::Drop { .. }
+            | Change::Add { .. }
             | Change::Reorder
             | Change::DropChapters
             | Change::DropAttachments => {}
         }
     }
 
-    for (id, ops) in tracks {
-        args.extend(["--edit".into(), selector(spec, &probes[0], id).into()]);
+    // an extra's edits ride on its add, which has no in-place form either
+    for (track, ops) in tracks.into_iter().filter(|(t, _)| t.source == 0) {
+        args.extend(["--edit".into(), selector(spec, &probes[0], track).into()]);
         args.extend(ops);
     }
 
@@ -81,30 +89,29 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsStri
 
 /// `track:=UID` pins the exact track; positional `track:N` (1-based file
 /// order) when the source carries no UIDs
-fn selector(spec: &RemuxSpec, probe: &MediaInfo, id: u64) -> String {
+fn selector(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> String {
     let uid = spec
         .tracks
         .iter()
-        .find(|t| t.id == id)
+        .find(|t| t.track_ref() == track)
         .and_then(|t| t.uid)
         .or_else(|| {
             probe.tracks.iter().find_map(|t| {
                 let c = t.common()?;
-                (u64::from(c.index) == id).then_some(c.uid)?
+                (u64::from(c.index) == track.id).then_some(c.uid)?
             })
         });
 
     match uid {
         Some(uid) => format!("track:={uid}"),
-        None => format!("track:{}", id + 1),
+        None => format!("track:{}", track.id + 1),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::TrackRef;
-    use crate::remux::spec::Edit;
+    use crate::remux::spec::{Edit, TrackSelection};
     use crate::remux::testutil::{audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -242,6 +249,15 @@ mod tests {
         s.keep_chapters = false;
         s.keep_attachments = false;
         assert_eq!(strs(&to_mkvpropedit_args(&s, from_ref(&probe))), ["in.mkv"]);
+
+        // a borrowed track's edits have no in-place form either
+        let probes = vec![sample(), info(vec![audio(0)])];
+        let mut s = spec(&probes[0]);
+        s.extras.push("extra.mkv".into());
+        let mut borrowed = TrackSelection::keeping_from(1, &probes[1].tracks[0]).unwrap();
+        borrowed.forced = Some(true);
+        s.tracks.push(borrowed);
+        assert_eq!(strs(&to_mkvpropedit_args(&s, &probes)), ["in.mkv"]);
     }
 
     #[test]
