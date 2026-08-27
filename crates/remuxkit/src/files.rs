@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::probe::MediaInfo;
-use remuxkit_core::remux::{Destination, JobReport, Plan, RemuxSpec, TrackSelection, plan};
+use remuxkit_core::remux::{
+    Destination, JobReport, Plan, RemuxSpec, TrackRef, TrackSelection, plan,
+};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
@@ -68,17 +70,6 @@ pub fn find_videos(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId(u64);
 
-impl FileId {
-    /// For widgets that key rows by `u64`, like `sortable`
-    pub fn key(self) -> u64 {
-        self.0
-    }
-
-    pub fn from_key(key: u64) -> FileId {
-        FileId(key)
-    }
-}
-
 #[derive(Debug)]
 pub struct FileEntry {
     pub id: FileId,
@@ -127,7 +118,8 @@ pub enum JobState {
 pub enum Probe {
     Pending,
     Ready {
-        info: Box<MediaInfo>,
+        /// The input's probe, then one per extra source
+        sources: Vec<MediaInfo>,
         edits: Edits,
         /// What the spec will do, recomputed whenever the edits change
         plan: Box<Plan>,
@@ -141,7 +133,7 @@ impl Probe {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
         Probe::Ready {
             plan: Box::new(plan(&spec, from_ref(&info))),
-            info: Box::new(info),
+            sources: vec![info],
             edits: Edits::new(spec),
         }
     }
@@ -156,7 +148,7 @@ pub struct Edits {
     /// brings its name, language and flags back
     pub parked: Vec<TrackSelection>,
     /// Every selectable track, kept or not, in the order the rows show them;
-    pub order: Vec<u64>,
+    pub order: Vec<TrackRef>,
     /// The new-file destination parked while in-place consent is on, so
     /// ending consent restores the chosen path and overwrite
     parked_destination: Option<Destination>,
@@ -165,7 +157,7 @@ pub struct Edits {
 impl Edits {
     pub fn new(spec: RemuxSpec) -> Edits {
         Edits {
-            order: spec.tracks.iter().map(|t| t.id).collect(),
+            order: spec.tracks.iter().map(TrackSelection::track_ref).collect(),
             spec,
             parked: Vec::new(),
             parked_destination: None,

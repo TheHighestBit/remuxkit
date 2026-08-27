@@ -14,10 +14,10 @@ use crate::theme::{self, Element, Theme};
 
 /// A column whose rows can be dragged into a new order by the grip drawn in
 /// front of each. Rows are keyed so their widget state follows them
-pub fn sortable<'a, Message>(
-    rows: impl IntoIterator<Item = (u64, Element<'a, Message>)>,
-    on_reorder: impl Fn(u64, usize) -> Message + 'a,
-) -> Sortable<'a, Message> {
+pub fn sortable<'a, K, Message>(
+    rows: impl IntoIterator<Item = (K, Element<'a, Message>)>,
+    on_reorder: impl Fn(K, usize) -> Message + 'a,
+) -> Sortable<'a, K, Message> {
     let (keys, children) = rows.into_iter().unzip();
     Sortable {
         keys,
@@ -36,19 +36,19 @@ const SCROLL_SPEED: f32 = 900.0;
 /// The grip glyph's em; its ink is about half that wide
 const GRIP_SIZE: f32 = 24.0;
 
-pub struct Sortable<'a, Message> {
-    keys: Vec<u64>,
+pub struct Sortable<'a, K, Message> {
+    keys: Vec<K>,
     children: Vec<Element<'a, Message>>,
     spacing: f32,
     /// The width of the grab zone in front of every row
     handle: f32,
     /// A row's key and the index it was dropped at
-    on_reorder: Box<dyn Fn(u64, usize) -> Message + 'a>,
+    on_reorder: Box<dyn Fn(K, usize) -> Message + 'a>,
     /// How far the enclosing scrollable should scroll to follow a drag
     on_scroll: Option<Box<dyn Fn(f32) -> Message + 'a>>,
 }
 
-impl<'a, Message> Sortable<'a, Message> {
+impl<'a, K, Message> Sortable<'a, K, Message> {
     pub fn spacing(mut self, spacing: impl Into<Pixels>) -> Self {
         self.spacing = spacing.into().0;
         self
@@ -81,7 +81,7 @@ impl<'a, Message> Sortable<'a, Message> {
 
     fn interaction(
         &self,
-        state: &State,
+        state: &State<K>,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
     ) -> Option<mouse::Interaction> {
@@ -147,9 +147,9 @@ pub struct Style {
     pub border: Border,
 }
 
-#[derive(Debug, Default)]
-struct State {
-    keys: Vec<u64>,
+#[derive(Debug)]
+struct State<K> {
+    keys: Vec<K>,
     drag: Option<Drag>,
     last_interaction: Option<mouse::Interaction>,
 }
@@ -211,15 +211,19 @@ fn shift(i: usize, index: usize, target: usize, by: f32) -> f32 {
     }
 }
 
-impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
+impl<K, Message> Widget<Message, Theme, Renderer> for Sortable<'_, K, Message>
+where
+    K: Copy + PartialEq + 'static,
+{
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<State>()
+        tree::Tag::of::<State<K>>()
     }
 
     fn state(&self) -> tree::State {
         tree::State::new(State {
             keys: self.keys.clone(),
-            ..State::default()
+            drag: None,
+            last_interaction: None,
         })
     }
 
@@ -231,7 +235,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
         let Tree {
             state, children, ..
         } = tree;
-        let state = state.downcast_mut::<State>();
+        let state = state.downcast_mut::<State<K>>();
 
         tree::diff_children_custom_with_search(
             children,
@@ -313,7 +317,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
         let Tree {
             state, children, ..
         } = tree;
-        let state = state.downcast_mut::<State>();
+        let state = state.downcast_mut::<State<K>>();
 
         // rows see no pointer while one of them is in flight
         let child_cursor = if state.drag.is_some() {
@@ -434,7 +438,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        let state = tree.state.downcast_ref::<State>();
+        let state = tree.state.downcast_ref::<State<K>>();
         if let Some(interaction) = self.interaction(state, layout, cursor) {
             return interaction;
         }
@@ -462,7 +466,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let state = tree.state.downcast_ref::<State>();
+        let state = tree.state.downcast_ref::<State<K>>();
         let list = layout.bounds();
         let rows: Vec<Rectangle> = layout.children().map(|l| l.bounds()).collect();
         let drag = state.drag.map(|d| {
@@ -589,8 +593,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Sortable<'_, Message> {
     }
 }
 
-impl<'a, Message: 'a> From<Sortable<'a, Message>> for Element<'a, Message> {
-    fn from(sortable: Sortable<'a, Message>) -> Self {
+impl<'a, K, Message> From<Sortable<'a, K, Message>> for Element<'a, Message>
+where
+    K: Copy + PartialEq + 'static,
+    Message: 'a,
+{
+    fn from(sortable: Sortable<'a, K, Message>) -> Self {
         Element::new(sortable)
     }
 }

@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::slice::from_ref;
 use std::time::{Duration, Instant};
 
 use iced::widget::scrollable::AbsoluteOffset;
@@ -93,16 +92,49 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         (Probe::Ready { edits, plan, .. }, Some(JobState::Queued)) => {
             queued(&edits.spec, plan, palette)
         }
-        (Probe::Ready { info, edits, plan }, Some(JobState::Done { run, report, took })) => {
-            finished(info, edits, run, Ok(report.as_ref()), *took, plan, palette)
-        }
-        (Probe::Ready { info, edits, plan }, Some(JobState::Failed { run, error, took })) => {
-            finished(info, edits, run, Err(error.as_ref()), *took, plan, palette)
-        }
-        (Probe::Ready { info, edits, plan }, None) => preview(
+        (
+            Probe::Ready {
+                sources,
+                edits,
+                plan,
+            },
+            Some(JobState::Done { run, report, took }),
+        ) => finished(
+            &sources[0],
+            edits,
+            run,
+            Ok(report.as_ref()),
+            *took,
+            plan,
+            palette,
+        ),
+        (
+            Probe::Ready {
+                sources,
+                edits,
+                plan,
+            },
+            Some(JobState::Failed { run, error, took }),
+        ) => finished(
+            &sources[0],
+            edits,
+            run,
+            Err(error.as_ref()),
+            *took,
+            plan,
+            palette,
+        ),
+        (
+            Probe::Ready {
+                sources,
+                edits,
+                plan,
+            },
+            None,
+        ) => preview(
             &edits.spec,
             plan,
-            in_place_possible(&edits.spec, from_ref(info)),
+            in_place_possible(&edits.spec, sources),
             palette,
         ),
     }
@@ -137,13 +169,10 @@ pub fn queue<'a>(
     if !queued.is_empty() {
         rows = rows.push(
             sortable(
-                queued.iter().map(|file| {
-                    (
-                        file.id.key(),
-                        queue_row(file, active == Some(file.id), palette),
-                    )
-                }),
-                |key, to| Message::Move(FileId::from_key(key), to),
+                queued
+                    .iter()
+                    .map(|file| (file.id, queue_row(file, active == Some(file.id), palette))),
+                Message::Move,
             )
             .on_scroll(Message::Scroll)
             .spacing(3)

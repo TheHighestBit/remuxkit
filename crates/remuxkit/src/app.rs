@@ -1,6 +1,5 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -168,7 +167,7 @@ impl App {
         self.sync_queue_pane();
         // the language picker offers the active file's own tags
         let tags = match self.active_file().map(|f| &f.probe) {
-            Some(Probe::Ready { info, .. }) => workbench::file_tags(info),
+            Some(Probe::Ready { sources, .. }) => workbench::file_tags(sources),
             _ => Vec::new(),
         };
         self.workbench.set_file(self.active, tags);
@@ -258,10 +257,10 @@ impl App {
                 Task::none()
             }
             Message::Workbench(message) => match editing(&mut self.files, self.active) {
-                Some((info, edits, plan)) => {
-                    let task = workbench::update(&mut self.workbench, edits, info, message)
+                Some((sources, edits, plan)) => {
+                    let task = workbench::update(&mut self.workbench, edits, sources, message)
                         .map(Message::Workbench);
-                    replan(info, edits, plan);
+                    replan(sources, edits, plan);
                     task
                 }
                 None => match message {
@@ -299,7 +298,11 @@ impl App {
                 if let Some(path) = path
                     && let Some(file) = self.files.get_mut(id)
                     && file.job.is_none()
-                    && let Probe::Ready { info, edits, plan } = &mut file.probe
+                    && let Probe::Ready {
+                        sources,
+                        edits,
+                        plan,
+                    } = &mut file.probe
                 {
                     // the save dialog already asked the user about replacing an
                     // existing file
@@ -307,38 +310,38 @@ impl App {
                         overwrite: path.exists(),
                         path,
                     };
-                    replan(info, edits, plan);
+                    replan(sources, edits, plan);
                 }
                 Task::none()
             }
             Message::Jobs(jobs::Message::Reset(change)) => {
-                if let Some((info, edits, plan)) = editing(&mut self.files, self.active) {
-                    workbench::reset(edits, info, &change);
-                    replan(info, edits, plan);
+                if let Some((sources, edits, plan)) = editing(&mut self.files, self.active) {
+                    workbench::reset(edits, sources, &change);
+                    replan(sources, edits, plan);
                 }
 
                 Task::none()
             }
             Message::Jobs(jobs::Message::ResetAll) => {
-                if let Some((info, edits, plan)) = editing(&mut self.files, self.active) {
-                    workbench::reset_all(edits, info);
-                    replan(info, edits, plan);
+                if let Some((sources, edits, plan)) = editing(&mut self.files, self.active) {
+                    workbench::reset_all(edits, sources);
+                    replan(sources, edits, plan);
                 }
 
                 Task::none()
             }
             Message::Jobs(jobs::Message::Overwrite(set)) => {
-                if let Some((info, edits, plan)) = editing(&mut self.files, self.active) {
+                if let Some((sources, edits, plan)) = editing(&mut self.files, self.active) {
                     edits.spec.set_overwrite(set);
-                    replan(info, edits, plan);
+                    replan(sources, edits, plan);
                 }
 
                 Task::none()
             }
             Message::Jobs(jobs::Message::InPlace(set)) => {
-                if let Some((info, edits, plan)) = editing(&mut self.files, self.active) {
+                if let Some((sources, edits, plan)) = editing(&mut self.files, self.active) {
                     edits.set_in_place(set);
-                    replan(info, edits, plan);
+                    replan(sources, edits, plan);
                 }
 
                 Task::none()
@@ -736,7 +739,7 @@ impl App {
         let (status, style): (String, fn(&Theme) -> text::Style) = match (&file.probe, &file.job) {
             (Probe::Pending, _) => ("probing…".to_owned(), theme::text::faint),
             (Probe::Failed(e), _) => (describe(e.as_ref()), theme::text::danger),
-            (Probe::Ready { info, .. }, None) => (summary(info), theme::text::dim),
+            (Probe::Ready { sources, .. }, None) => (summary(&sources[0]), theme::text::dim),
             (_, Some(job)) => job_status(job),
         };
 
@@ -942,22 +945,31 @@ fn cancel(file: &mut FileEntry) {
 fn editing(
     files: &mut Files,
     active: Option<FileId>,
-) -> Option<(&MediaInfo, &mut Edits, &mut remux::Plan)> {
+) -> Option<(&[MediaInfo], &mut Edits, &mut remux::Plan)> {
     let file = files.get_mut(active?)?;
     if file.job.is_some() {
         return None;
     }
 
     match &mut file.probe {
-        Probe::Ready { info, edits, plan } => Some((info, edits, plan)),
+        Probe::Ready {
+            sources,
+            edits,
+            plan,
+        } => Some((sources, edits, plan)),
         _ => None,
     }
 }
 
 /// Once the job finishes the output now exists so the plan's validation is stale
 fn refresh_plan(file: &mut FileEntry) {
-    if let Probe::Ready { info, edits, plan } = &mut file.probe {
-        replan(info, edits, plan);
+    if let Probe::Ready {
+        sources,
+        edits,
+        plan,
+    } = &mut file.probe
+    {
+        replan(sources, edits, plan);
     }
 }
 
@@ -965,12 +977,12 @@ fn refresh_plan(file: &mut FileEntry) {
 /// dropped the moment the edits stop qualifying for it, so the spec never
 /// carries an impossible in-place request and the jobs pane only offers
 /// the toggle while it can actually run
-fn replan(info: &MediaInfo, edits: &mut Edits, plan: &mut remux::Plan) {
-    if edits.spec.in_place() && !remux::in_place_possible(&edits.spec, from_ref(info)) {
+fn replan(sources: &[MediaInfo], edits: &mut Edits, plan: &mut remux::Plan) {
+    if edits.spec.in_place() && !remux::in_place_possible(&edits.spec, sources) {
         edits.set_in_place(false);
     }
 
-    *plan = remux::plan(&edits.spec, from_ref(info));
+    *plan = remux::plan(&edits.spec, sources);
 }
 
 /// Drive one job as a stream of messages: the canceller first, events as
@@ -1096,6 +1108,8 @@ fn summary(info: &MediaInfo) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
 
     /// Pane widths in pixels for a pair of ratios, as the grid lays them out
@@ -1198,7 +1212,7 @@ mod tests {
             .unwrap()
             .forced = Some(true);
         edits.set_in_place(true);
-        replan(&info, &mut edits, &mut plan);
+        replan(from_ref(&info), &mut edits, &mut plan);
         assert!(edits.spec.in_place());
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
 
@@ -1208,7 +1222,7 @@ mod tests {
             .spec
             .select_tracks(&[remux::TrackRef::input(0)])
             .unwrap();
-        replan(&info, &mut edits, &mut plan);
+        replan(from_ref(&info), &mut edits, &mut plan);
         assert!(!edits.spec.in_place());
         assert_eq!(edits.spec.target(), Path::new("out.mkv"));
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
@@ -1220,7 +1234,7 @@ mod tests {
             .track_mut(remux::TrackRef::input(1))
             .unwrap()
             .forced = Some(true);
-        replan(&info, &mut edits, &mut plan);
+        replan(from_ref(&info), &mut edits, &mut plan);
         assert!(remux::in_place_possible(&edits.spec, from_ref(&info)));
         assert!(!edits.spec.in_place());
     }
