@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use anstyle::Style;
-use anyhow::Context as _;
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
@@ -17,9 +16,7 @@ use crate::theme::{
 
 /// Probe `path` and print its track table (or the `--json` document)
 pub(crate) async fn run(tools: &Tools, path: &Path, json: bool) -> anyhow::Result<()> {
-    let info = probe::probe_with(tools, path)
-        .await
-        .with_context(|| format!("failed to probe {}", path.display()))?;
+    let info = probe::probe_with(tools, path).await?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&json_report(&info))?);

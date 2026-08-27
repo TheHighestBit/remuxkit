@@ -373,8 +373,10 @@ mod tests {
         assert_eq!(again, a);
         assert!(!new, "an open file is not probed twice");
 
-        files.get_mut(a).unwrap().probe =
-            Probe::Failed(Arc::new(Error::ProbeSpawn(std::io::Error::other("boom"))));
+        files.get_mut(a).unwrap().probe = Probe::Failed(Arc::new(Error::Probe {
+            path: "a.mkv".into(),
+            source: remuxkit_core::error::ProbeError::Spawn(std::io::Error::other("boom")),
+        }));
         let (retry, new) = files.open("a.mkv".into());
         assert_eq!(retry, a);
         assert!(new, "re-opening a failed file probes it again");

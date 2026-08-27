@@ -22,9 +22,7 @@ pub(crate) async fn run(
     opts: &RemuxOpts,
 ) -> anyhow::Result<()> {
     draw_status("Probing input…");
-    let info = probe::probe_with(tools, &path)
-        .await
-        .with_context(|| format!("failed to probe {}", path.display()))?;
+    let info = probe::probe_with(tools, &path).await?;
 
     let spec = build_spec(&info, path, output, opts)?;
     if opts.dry_run {

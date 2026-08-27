@@ -14,7 +14,7 @@ use crate::tools::Tools;
 /// Start the job that realizes `spec`.
 ///
 /// Returns at once; the work happens on a driver task whose first phase
-/// re-probes the input. Must be called from within a tokio runtime.
+/// re-probes every source. Must be called from within a tokio runtime.
 ///
 /// Only needed so internal start can also take steps for testing.
 pub fn run(tools: &Tools, spec: &RemuxSpec) -> RunningJob {
@@ -136,9 +136,12 @@ async fn drive(
     let steps = match steps {
         Some(steps) => steps,
         None => {
-            // 1. the staleness check: the source must still match the
-            // spec. A cancel during the probe takes effect once it returns
-            let probes = vec![probe::probe_with(tools, &spec.input).await?];
+            // 1. the staleness check: every source must still match the
+            // spec. A cancel during the probes takes effect once they return
+            let mut probes = Vec::new();
+            for source in spec.sources() {
+                probes.push(probe::probe_with(tools, source).await?);
+            }
             spec.validate(&probes)
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
@@ -435,9 +438,9 @@ mod tests {
 
     #[tokio::test]
     async fn probe_failure_arrives_through_wait() {
-        let running = run(&bogus_tools(), &job_spec(PathBuf::from("out.mkv")));
-        match running.wait().await {
-            Err(Error::ProbeSpawn(_)) => {}
+        let spec = job_spec(PathBuf::from("out.mkv"));
+        match run(&bogus_tools(), &spec).wait().await {
+            Err(Error::Probe { path, .. }) => assert_eq!(path, spec.input),
             other => panic!("expected the probe failure, got: {other:?}"),
         }
     }

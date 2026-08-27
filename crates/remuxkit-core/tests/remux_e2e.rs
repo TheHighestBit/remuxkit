@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobError, JobEvent, JobOutcome};
 use remuxkit_core::probe;
-use remuxkit_core::remux::{self, Edit, RemuxSpec, SpecError, TrackRef, Verification};
+use remuxkit_core::remux::{
+    self, Edit, RemuxSpec, SpecError, TrackRef, TrackSelection, Verification,
+};
 use remuxkit_core::tools::Tools;
 
 fn tool_path(name: &str) -> PathBuf {
@@ -77,6 +79,47 @@ async fn synthesize(ffmpeg: &Path, dir: &Path) -> PathBuf {
 
     assert!(status.success(), "ffmpeg generates the synthetic input");
     input
+}
+
+/// What a user borrows from: a bare audio stream and a subtitle file
+async fn synthesize_extras(ffmpeg: &Path, dir: &Path) -> (PathBuf, PathBuf) {
+    let audio = dir.join("commentary.ac3");
+    let status = tokio::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=660:duration=2"])
+        .args(["-c:a", "ac3"])
+        .arg(&audio)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+    assert!(status.success(), "ffmpeg generates the extra audio");
+
+    let subs = dir.join("subs.srt");
+    std::fs::write(&subs, "1\n00:00:00,500 --> 00:00:01,500\nHello\n").unwrap();
+    (audio, subs)
+}
+
+/// Every selectable track of mkvmerge file `source`, kept
+fn borrow_all(spec: &mut RemuxSpec, source: usize, info: &probe::MediaInfo) {
+    let tracks = info.tracks.iter();
+    spec.tracks
+        .extend(tracks.filter_map(|t| TrackSelection::keeping_from(source, t)));
+}
+
+/// The selectable tracks as (kind, language), output order
+fn tracks_of(info: &probe::MediaInfo) -> Vec<(&'static str, Option<&str>)> {
+    info.tracks
+        .iter()
+        .filter_map(|t| {
+            let kind = match t {
+                probe::Track::Video(_) => "video",
+                probe::Track::Audio(_) => "audio",
+                probe::Track::Subtitle(_) => "subtitle",
+                _ => return None,
+            };
+            Some((kind, t.common()?.language.as_deref()))
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -257,6 +300,117 @@ async fn stale_spec_is_rejected_at_remux_time() {
         !dir.join("out.mkv").exists() && !dir.join("out.mkv.remuxkit-tmp").exists(),
         "nothing may be written for a rejected spec"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn borrowed_tracks_round_trip_through_verification() {
+    let Some((tools, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("extras");
+    let input = synthesize(&ffmpeg, &dir).await;
+    let (audio, subs) = synthesize_extras(&ffmpeg, &dir).await;
+    let output = dir.join("out.mkv");
+
+    let probes = [
+        probe::probe_with(&tools, &input).await.unwrap(),
+        probe::probe_with(&tools, &audio).await.unwrap(),
+        probe::probe_with(&tools, &subs).await.unwrap(),
+    ];
+    let mut spec = RemuxSpec::keeping_all(&probes[0], input.clone(), output.clone());
+    spec.extras = vec![audio, subs];
+    borrow_all(&mut spec, 1, &probes[1]);
+    borrow_all(&mut spec, 2, &probes[2]);
+
+    // the borrowed audio between the input's two, as the new default; the
+    // subtitle tagged and named
+    let commentary = TrackRef { source: 1, id: 0 };
+    let subtitle = TrackRef { source: 2, id: 0 };
+    spec.select_tracks(&[
+        TrackRef::input(0),
+        TrackRef::input(1),
+        commentary,
+        TrackRef::input(2),
+        subtitle,
+    ])
+    .unwrap();
+    spec.make_default(commentary).unwrap();
+    let t = spec.track_mut(subtitle).unwrap();
+    t.language = Some("en".to_owned());
+    t.name = Edit::Set("English".to_owned());
+
+    let mut running = remux::run(&tools, &spec);
+    while running.events.recv().await.is_some() {}
+    let report = running.wait().await.unwrap();
+
+    assert!(matches!(
+        report.outcome,
+        JobOutcome::Success | JobOutcome::SuccessWithWarnings
+    ));
+    match &report.verification {
+        Verification::Clean => {}
+        other => panic!("expected clean verification, got: {other:?}"),
+    }
+
+    let tracks = tracks_of(report.output.as_ref().expect("the output was probed"));
+    let kinds: Vec<&str> = tracks.iter().map(|t| t.0).collect();
+    assert_eq!(kinds, ["video", "audio", "audio", "audio", "subtitle"]);
+    assert_eq!(tracks[1].1, Some("eng"));
+    assert_eq!(tracks[3].1, Some("ger"));
+    assert_eq!(tracks[4].1, Some("eng"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_container_builds_from_bare_streams() {
+    let Some((tools, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("from-scratch");
+    let source = synthesize(&ffmpeg, &dir).await;
+    let (audio, subs) = synthesize_extras(&ffmpeg, &dir).await;
+
+    // the video as a bare stream is the container-to-be
+    let video = dir.join("video.h264");
+    let status = tokio::process::Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&source)
+        .args(["-map", "0:v", "-c", "copy"])
+        .arg(&video)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+    assert!(status.success(), "ffmpeg extracts the bare video");
+
+    let probes = [
+        probe::probe_with(&tools, &video).await.unwrap(),
+        probe::probe_with(&tools, &audio).await.unwrap(),
+        probe::probe_with(&tools, &subs).await.unwrap(),
+    ];
+    let mut spec = RemuxSpec::keeping_all(&probes[0], video.clone(), dir.join("built.mkv"));
+    spec.extras = vec![audio, subs];
+    borrow_all(&mut spec, 1, &probes[1]);
+    borrow_all(&mut spec, 2, &probes[2]);
+    spec.title = Edit::Set("Built".to_owned());
+
+    let mut running = remux::run(&tools, &spec);
+    while running.events.recv().await.is_some() {}
+    let report = running.wait().await.unwrap();
+
+    assert!(matches!(
+        report.outcome,
+        JobOutcome::Success | JobOutcome::SuccessWithWarnings
+    ));
+    match &report.verification {
+        Verification::Clean => {}
+        other => panic!("expected clean verification, got: {other:?}"),
+    }
+    let tracks = tracks_of(report.output.as_ref().expect("the output was probed"));
+    let kinds: Vec<&str> = tracks.iter().map(|t| t.0).collect();
+    assert_eq!(kinds, ["video", "audio", "subtitle"]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

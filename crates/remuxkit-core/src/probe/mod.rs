@@ -6,7 +6,7 @@ pub use types::*;
 
 use std::path::Path;
 
-use crate::error::Error;
+use crate::error::{Error, ProbeError};
 use crate::tools::Tools;
 
 /// Top-level document shape of `ffprobe -print_format json` output
@@ -55,7 +55,8 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         tokio::time::timeout(SOFT_TIMEOUT, tools.mediainfo_json(input)),
     );
 
-    let mut info = parse(&metadata?)?;
+    let metadata = metadata.map_err(|e| e.at(input))?;
+    let mut info = parse(&metadata).map_err(|e| e.at(input))?;
     let mut frames = vec![frame];
     for nth in 1..video_tracks(&info.tracks) {
         frames.push(frame_probe(tools, input, nth).await);
@@ -111,7 +112,7 @@ pub fn assemble(
     frames: &[Option<&[u8]>],
     mkvmerge: Option<&[u8]>,
     mediainfo: Option<&[u8]>,
-) -> Result<MediaInfo, Error> {
+) -> Result<MediaInfo, ProbeError> {
     let mut info = parse(metadata)?;
     enrich(&mut info, frames, mkvmerge, mediainfo);
     Ok(info)
@@ -158,10 +159,10 @@ fn parse_first_frame(json: &[u8]) -> Option<RawFrame> {
         .next()
 }
 
-fn parse(json: &[u8]) -> Result<MediaInfo, Error> {
+fn parse(json: &[u8]) -> Result<MediaInfo, ProbeError> {
     let mut de = serde_json::Deserializer::from_slice(json);
     let raw: RawProbeOutput =
-        serde_path_to_error::deserialize(&mut de).map_err(Error::ProbeParse)?;
+        serde_path_to_error::deserialize(&mut de).map_err(ProbeError::Parse)?;
 
     Ok(MediaInfo {
         container: raw.format.into(),
@@ -348,10 +349,10 @@ mod tests {
         let json = r#"{"streams": [{"index": 0, "codec_type": "video", "width": "huge"}]}"#;
 
         match parse(json.as_bytes()) {
-            Err(Error::ProbeParse(e)) => {
+            Err(ProbeError::Parse(e)) => {
                 assert_eq!(e.path().to_string(), "streams[0].width")
             }
-            other => panic!("expected ProbeParse, got: {other:?}"),
+            other => panic!("expected a parse error, got: {other:?}"),
         }
     }
 }

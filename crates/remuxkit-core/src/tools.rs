@@ -6,7 +6,7 @@ use tokio::io::AsyncBufReadExt as _;
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::error::Error;
+use crate::error::{Error, ProbeError};
 use crate::job::{Job, JobError, JobEvent, JobHandle, JobOutcome};
 
 /// The external binaries remuxkit shells out to.
@@ -58,18 +58,22 @@ impl Tools {
     }
 
     /// Run ffprobe with `args` on `input`, returning its stdout. Non-zero
-    /// exits become [`Error::ProbeExit`] via the `-show_error` section.
-    pub(crate) async fn run_ffprobe(&self, args: &[&str], input: &Path) -> Result<Vec<u8>, Error> {
+    /// exits become [`ProbeError::Exit`] via the `-show_error` section.
+    pub(crate) async fn run_ffprobe(
+        &self,
+        args: &[&str],
+        input: &Path,
+    ) -> Result<Vec<u8>, ProbeError> {
         let output = command(&self.ffprobe)
             .args(args)
             .arg(absolute_input(input))
             .output()
             .await
-            .map_err(Error::ProbeSpawn)?;
+            .map_err(ProbeError::Spawn)?;
 
         if !output.status.success() {
             let err = parse_error(&output.stdout);
-            return Err(Error::ProbeExit {
+            return Err(ProbeError::Exit {
                 status: output.status,
                 code: err.code,
                 message: err
