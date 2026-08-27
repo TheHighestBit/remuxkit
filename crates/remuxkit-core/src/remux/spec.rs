@@ -106,16 +106,54 @@ impl TrackRef {
     pub const fn input(id: u64) -> TrackRef {
         TrackRef { source: 0, id }
     }
+
+    /// The letter an extra's tracks carry: `A` for the first, `Z` the
+    /// 26th, `AA` the 27th; the input's carry none
+    pub fn source_label(source: usize) -> String {
+        let mut label = Vec::new();
+        let mut n = source;
+        while n > 0 {
+            n -= 1;
+            label.push(b'A' + (n % 26) as u8);
+            n /= 26;
+        }
+        label.reverse();
+
+        String::from_utf8(label).expect("ASCII letters")
+    }
 }
 
-/// `1` for the input's tracks, `2:1` for an extra's
+/// `1` for the input's track 1, `B1` for the second extra's
 impl std::fmt::Display for TrackRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.source == 0 {
-            write!(f, "{}", self.id)
-        } else {
-            write!(f, "{}:{}", self.source, self.id)
-        }
+        write!(f, "{}{}", TrackRef::source_label(self.source), self.id)
+    }
+}
+
+/// Not `3` or `A0`
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not a track. Eg. id: `3` is the input's track 3, `A0` the first extra's track 0")]
+pub struct InvalidTrackRef(pub String);
+
+/// Parses what `Display` writes; `a0` reads as `A0`
+impl std::str::FromStr for TrackRef {
+    type Err = InvalidTrackRef;
+
+    fn from_str(s: &str) -> Result<TrackRef, InvalidTrackRef> {
+        let invalid = || InvalidTrackRef(s.to_owned());
+        let digits = s.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        let letters = &s[..s.len() - digits.len()];
+
+        let id = digits.parse().map_err(|_| invalid())?;
+        let source = letters.bytes().try_fold(0usize, |n, b| {
+            let letter = usize::from(b.to_ascii_uppercase() - b'A') + 1;
+            n.checked_mul(26)?.checked_add(letter)
+        });
+
+        Ok(TrackRef {
+            source: source.ok_or_else(invalid)?,
+            id,
+        })
     }
 }
 
@@ -355,6 +393,32 @@ impl RemuxSpec {
             keep_chapters: true,
             keep_attachments: true,
         }
+    }
+
+    /// Borrow every selectable track of the file at `path`, described by
+    /// `info`, after the tracks already kept. A path already among the
+    /// extras is reused, and a track already kept is not doubled. Returns
+    /// the file's source id
+    pub fn add_extra(&mut self, path: PathBuf, info: &MediaInfo) -> usize {
+        let source = match self.extras.iter().position(|p| *p == path) {
+            Some(at) => at + 1,
+            None => {
+                self.extras.push(path);
+                self.extras.len()
+            }
+        };
+
+        for selection in info
+            .tracks
+            .iter()
+            .filter_map(|t| TrackSelection::keeping_from(source, t))
+        {
+            if self.track_mut(selection.track_ref()).is_none() {
+                self.tracks.push(selection);
+            }
+        }
+
+        source
     }
 
     /// The file the job writes: the new file's path, or the source itself
@@ -1032,10 +1096,22 @@ mod tests {
     }
 
     #[test]
-    fn track_ref_reads_as_mkvmerge_addresses_it() {
+    fn track_ref_reads_as_the_cli_writes_it() {
         assert_eq!(TrackRef::input(3), TrackRef { source: 0, id: 3 });
         assert_eq!(TrackRef::input(3).to_string(), "3");
-        assert_eq!(TrackRef { source: 2, id: 1 }.to_string(), "2:1");
+        assert_eq!(TrackRef { source: 2, id: 1 }.to_string(), "B1");
+        assert_eq!(TrackRef { source: 27, id: 0 }.to_string(), "AA0");
+        for text in ["3", "B1", "Z4", "AA0"] {
+            assert_eq!(text.parse::<TrackRef>().unwrap().to_string(), text);
+        }
+        assert_eq!(
+            "a0".parse(),
+            Ok(TrackRef { source: 1, id: 0 }),
+            "either case"
+        );
+        for bad in ["", "A", "0A", "1:0", "x"] {
+            assert!(bad.parse::<TrackRef>().is_err(), "{bad}");
+        }
         // source order: every input track before any extra's
         assert!(TrackRef::input(5) < TrackRef { source: 1, id: 0 });
     }
@@ -1129,5 +1205,29 @@ mod tests {
         spec.select_tracks(&[borrowed, TrackRef::input(0)]).unwrap();
         let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
         assert_eq!(refs, [borrowed, TrackRef::input(0)]);
+    }
+
+    #[test]
+    fn add_extra_borrows_a_file_once() {
+        let input = info(vec![video(0, false)]);
+        let extra = info(vec![audio(0, None), subtitle(1)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+
+        assert_eq!(spec.add_extra("extra.mkv".into(), &extra), 1);
+        assert_eq!(spec.add_extra("extra.mkv".into(), &extra), 1, "reused");
+        assert_eq!(spec.extras, [PathBuf::from("extra.mkv")]);
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(
+            refs,
+            [
+                TrackRef::input(0),
+                TrackRef { source: 1, id: 0 },
+                TrackRef { source: 1, id: 1 }
+            ]
+        );
+
+        let subs = info(vec![subtitle(0)]);
+        assert_eq!(spec.add_extra("subs.srt".into(), &subs), 2);
+        assert_eq!(spec.validate(&[input, extra, subs]), Ok(()));
     }
 }

@@ -6,6 +6,7 @@ mod theme;
 use std::path::PathBuf;
 
 use clap::Parser;
+use remuxkit_core::remux::TrackRef;
 use remuxkit_core::tools::Tools;
 
 #[derive(Parser)]
@@ -28,10 +29,12 @@ enum Cli {
         json: bool,
     },
 
-    /// Produce a new MKV from an existing one
+    /// Produce a new MKV from an existing one, or from bare streams
     ///
-    /// Tracks are addressed by the `#N` ids shown by `probe`. Id lists are
-    /// comma-separated (`--keep 0,1,4`); list flags may also be repeated.
+    /// Tracks are addressed by the `#N` ids shown by `probe`; an added
+    /// file's tracks carry its letter, `A0` being the first `--add`'s
+    /// track 0 and `B0` the second's. Id lists are comma-separated
+    /// (`--keep 0,1,A0`); list flags may also be repeated.
     #[command(after_help = REMUX_EXAMPLES)]
     Remux {
         /// The media file to remux
@@ -102,19 +105,24 @@ impl ToolArgs {
 /// The remux edits, mapped onto a `RemuxSpec` by the remux command
 #[derive(clap::Args)]
 struct RemuxOpts {
+    /// Borrow every track of another file, after the input's (repeatable);
+    /// its tracks are `A0`, `A1`… for the first `--add`, `B0`… for the second
+    #[arg(long, value_name = "FILE", conflicts_with = "in_place")]
+    add: Vec<PathBuf>,
+
     /// Comma-separated track ids to keep, in output order (default: all
-    /// tracks, source order); e.g. `--keep 0,1,4`
+    /// tracks, source order, added files last); e.g. `--keep 0,1,4,A0`
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    keep: Option<Vec<u64>>,
+    keep: Option<Vec<TrackRef>>,
 
     /// Comma-separated ids to make the default of their class; the flag
     /// is cleared on the other kept tracks of the same class
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    default: Vec<u64>,
+    default: Vec<TrackRef>,
 
     /// Comma-separated ids to set the forced-display flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    forced: Vec<u64>,
+    forced: Vec<TrackRef>,
 
     /// Comma-separated ids to set the SDH (hearing-impaired) flag on
     #[arg(
@@ -123,32 +131,33 @@ struct RemuxOpts {
         value_delimiter = ',',
         value_name = "IDS"
     )]
-    sdh: Vec<u64>,
+    sdh: Vec<TrackRef>,
 
     /// Comma-separated ids to set the visual-impaired flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    visual_impaired: Vec<u64>,
+    visual_impaired: Vec<TrackRef>,
 
     /// Comma-separated ids to set the commentary flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    commentary: Vec<u64>,
+    commentary: Vec<TrackRef>,
 
     /// Comma-separated ids to set the original-language flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    original: Vec<u64>,
+    original: Vec<TrackRef>,
 
     /// Comma-separated ids to set the text-descriptions flag on
     #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    text_descriptions: Vec<u64>,
+    text_descriptions: Vec<TrackRef>,
 
-    /// Set a track's language, e.g. `--language 1:en` (repeatable)
-    #[arg(long = "language", value_parser = parse_id_value, value_name = "ID:LANG")]
-    languages: Vec<(u64, String)>,
+    /// Set a track's language, e.g. `--language 1:en`, or `A0:en` for an
+    /// added file's track (repeatable)
+    #[arg(long = "language", value_parser = parse_ref_value, value_name = "ID:LANG")]
+    languages: Vec<(TrackRef, String)>,
 
-    /// Rename a track, e.g. `--name "1:Main Audio"`; an empty name
-    /// (`--name 1:`) removes it (repeatable)
-    #[arg(long = "name", value_parser = parse_id_value, value_name = "ID:NAME")]
-    names: Vec<(u64, String)>,
+    /// Rename a track, e.g. `--name "1:Main Audio"` or `--name A0:English`;
+    /// an empty name (`--name 1:`) removes it (repeatable)
+    #[arg(long = "name", value_parser = parse_ref_value, value_name = "ID:NAME")]
+    names: Vec<(TrackRef, String)>,
 
     /// Set the container title; an empty string removes it
     #[arg(long)]
@@ -187,16 +196,23 @@ const REMUX_EXAMPLES: &str = "Examples:
   Retitle the file and drop its attachments:
       remuxkit-cli remux in.mkv -o out.mkv --title \"The Green Mile (1999)\" --no-attachments
 
+  Add a subtitle file, tagged English and made the default of its class:
+      remuxkit-cli remux in.mkv -o out.mkv --add subs.srt --language A0:en --default A0
+
+  Build a container from bare streams:
+      remuxkit-cli remux video.hevc -o out.mkv --add audio.ac3 --add subs.srt
+
   Fix metadata on the file itself, instantly and without writing a copy:
       remuxkit-cli remux in.mkv --in-place --title \"Better Title\" --default 2";
 
-/// "3:eng" -> (3, "eng"); the value may be empty ("3:")
-fn parse_id_value(s: &str) -> Result<(u64, String), String> {
+/// "3:eng" -> (3, "eng"), "A0:en" -> (A0, "en"); the value may be empty
+/// ("3:") and may itself contain colons
+fn parse_ref_value(s: &str) -> Result<(TrackRef, String), String> {
     let (id, value) = s
         .split_once(':')
         .ok_or_else(|| format!("expected ID:VALUE, got `{s}`"))?;
 
-    let id = id.parse().map_err(|_| format!("invalid track id `{id}`"))?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
     Ok((id, value.to_owned()))
 }
 
@@ -270,18 +286,30 @@ mod tests {
             parse(&["remux", "in.mkv", "--in-place", "-o", "out.mkv"]).is_err(),
             "in place writes no output file"
         );
+
+        let added = ["remux", "in.mkv", "--add", "a.srt", "--keep", "0,A0"];
+        assert!(parse(&[&added[..], &["-o", "out.mkv"]].concat()).is_ok());
+        assert!(
+            parse(&[&added[..], &["--in-place"]].concat()).is_err(),
+            "an added file needs a remux"
+        );
     }
 
     #[test]
-    fn parses_id_values() {
-        assert_eq!(parse_id_value("3:eng"), Ok((3, "eng".to_owned())));
-        assert_eq!(parse_id_value("0:"), Ok((0, String::new())));
+    fn parses_ref_values() {
+        let input = |id| TrackRef::input(id);
+        assert_eq!(parse_ref_value("3:eng"), Ok((input(3), "eng".to_owned())));
+        assert_eq!(parse_ref_value("0:"), Ok((input(0), String::new())));
         assert_eq!(
-            parse_id_value("2:Director's Commentary: Take 1"),
-            Ok((2, "Director's Commentary: Take 1".to_owned())),
+            parse_ref_value("A0:en"),
+            Ok((TrackRef { source: 1, id: 0 }, "en".to_owned()))
+        );
+        assert_eq!(
+            parse_ref_value("2:Director's Commentary: Take 1"),
+            Ok((input(2), "Director's Commentary: Take 1".to_owned())),
             "only the first colon splits"
         );
-        assert!(parse_id_value("eng").is_err());
-        assert!(parse_id_value("x:eng").is_err());
+        assert!(parse_ref_value("eng").is_err());
+        assert!(parse_ref_value("x:eng").is_err());
     }
 }

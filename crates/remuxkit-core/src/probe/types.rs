@@ -388,6 +388,20 @@ pub struct TrackCommon {
     pub uid: Option<u64>,        // Matroska track UID, from mkvmerge
 }
 
+impl MediaInfo {
+    /// A track's size on disk: its own estimate, else the file's size when
+    /// the track is a bare stream
+    pub fn track_size(&self, track: &TrackCommon) -> Option<u64> {
+        track.size_estimate().or_else(|| {
+            let selectable = self.tracks.iter().filter(|t| {
+                matches!(t, Track::Audio(_) | Track::Subtitle(_))
+                    || matches!(t, Track::Video(v) if !v.attached_pic)
+            });
+            (selectable.count() == 1).then_some(self.container.size_bytes?)
+        })
+    }
+}
+
 impl TrackCommon {
     /// The track's size on disk: the statistics tag when the file carries
     /// one, else `bit_rate × duration`, else unknown

@@ -61,7 +61,7 @@ fn sizes<'a>(
         let track = TrackRef { source, id };
         let selected = spec.tracks.iter().any(|s| s.track_ref() == track);
 
-        (selected == kept).then(|| t.common()?.size_estimate())
+        (selected == kept).then(|| probe.track_size(t.common()?))
     })
 }
 
@@ -165,5 +165,15 @@ mod tests {
         spec.tracks
             .push(TrackSelection::keeping_from(1, &probes[1].tracks[1]).unwrap());
         assert_eq!(estimate(&spec, &probes).output_bytes, None);
+    }
+
+    #[test]
+    fn a_bare_stream_is_as_big_as_its_file() {
+        let mut srt = info(vec![subtitle(0)]);
+        srt.container.size_bytes = Some(40_000);
+        let probes = vec![probe(), srt];
+        let mut spec = RemuxSpec::keeping_all(&probes[0], "in.mkv", "out.mkv");
+        spec.add_extra("subs.srt".into(), &probes[1]);
+        assert_eq!(estimate(&spec, &probes).output_bytes, Some(2_150_040_000));
     }
 }

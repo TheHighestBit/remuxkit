@@ -156,7 +156,7 @@ pub fn quoted(s: &Option<String>) -> String {
     }
 }
 
-/// `#1, #2:0`, or `none` when the class has no default
+/// `#1, #B0`, or `none` when the class has no default
 pub fn id_list(tracks: &[TrackRef]) -> String {
     if tracks.is_empty() {
         return "none".to_owned();
@@ -220,34 +220,36 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
         }
     }
 
-    // every selectable track of every source, in source order
-    let source: Vec<(TrackRef, TrackKind, &TrackCommon)> = probes
+    // every selectable track of every source, in source order, with its size
+    let source: Vec<(TrackRef, TrackKind, &TrackCommon, Option<u64>)> = probes
         .iter()
         .enumerate()
         .flat_map(|(source, probe)| {
             probe.tracks.iter().filter_map(move |t| {
                 let (id, kind, _) = selectable(t)?;
-                Some((TrackRef { source, id }, kind, t.common()?))
+                let common = t.common()?;
+                Some((
+                    TrackRef { source, id },
+                    kind,
+                    common,
+                    probe.track_size(common),
+                ))
             })
         })
         .collect();
 
-    for &(track, kind, common) in &source {
+    for &(track, kind, common, size) in &source {
         let selected = spec.tracks.iter().find(|t| t.track_ref() == track);
         match (selected, track.source) {
             (None, 0) => out.push(Change::Drop {
                 track,
                 kind,
-                saves: common.size_estimate(),
+                saves: size,
             }),
             (None, _) => {}
             (Some(selected), 0) => track_changes(&mut out, selected, kind, common),
             (Some(selected), _) => {
-                out.push(Change::Add {
-                    track,
-                    kind,
-                    size: common.size_estimate(),
-                });
+                out.push(Change::Add { track, kind, size });
                 track_changes(&mut out, selected, kind, common);
             }
         }
@@ -260,7 +262,8 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
             .iter()
             .filter(|t| t.kind == kind)
             .filter_map(|t| {
-                let (_, _, common) = source.iter().find(|(track, ..)| *track == t.track_ref())?;
+                let (_, _, common, _) =
+                    source.iter().find(|(track, ..)| *track == t.track_ref())?;
                 Some((t, *common))
             });
 
@@ -710,7 +713,7 @@ mod tests {
                     kind: TrackKind::Subtitle,
                     size: Some(215_444),
                 },
-                "add subtitle #1:0 (210.4 KiB)",
+                "add subtitle #A0 (210.4 KiB)",
             ),
             (
                 Change::Default {

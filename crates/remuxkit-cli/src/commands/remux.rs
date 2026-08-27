@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::slice::from_ref;
 
 use anyhow::Context as _;
 use remuxkit_core::job::{JobEvent, JobOutcome};
@@ -22,22 +21,41 @@ pub(crate) async fn run(
     opts: &RemuxOpts,
 ) -> anyhow::Result<()> {
     draw_status("Probing input…");
-    let info = probe::probe_with(tools, &path).await?;
+    let mut probes = vec![probe::probe_with(tools, &path).await?];
+    if !opts.add.is_empty() {
+        draw_status("Probing added files…");
+    }
+    for extra in &opts.add {
+        probes.push(probe::probe_with(tools, extra).await?);
+    }
 
-    let spec = build_spec(&info, path, output, opts)?;
+    let spec = build_spec(&probes, path, output, opts)?;
     if opts.dry_run {
         clear_status();
         anstream::print!(
             "{}",
-            render_plan(&plan(&spec, from_ref(&info)), &Theme::detect())
+            render_plan(&spec, &plan(&spec, &probes), &Theme::detect())
         );
         return Ok(());
     }
     execute(tools, &spec, &Theme::detect()).await
 }
 
-fn render_plan(plan: &Plan, th: &Theme) -> String {
+fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
     let mut out = String::new();
+
+    // the letters the change lines address an added file's tracks by
+    if !spec.extras.is_empty() {
+        out.push_str("Sources:\n");
+        for (source, path) in spec.sources().enumerate() {
+            let label = match source {
+                0 => String::new(),
+                n => format!("{}. ", TrackRef::source_label(n)),
+            };
+            out.push_str(&format!("  {label}{}\n", path.display()));
+        }
+        out.push('\n');
+    }
 
     if plan.changes.is_empty() {
         out.push_str("No changes: the output would match the source.\n");
@@ -76,9 +94,11 @@ fn render_plan(plan: &Plan, th: &Theme) -> String {
     out
 }
 
-/// Map the CLI flags onto a spec, starting from the identity remux
+/// Map the CLI flags onto a spec, starting from the identity remux of
+/// the input and every added file. `probes` holds one probe per file,
+/// the input's first
 fn build_spec(
-    info: &MediaInfo,
+    probes: &[MediaInfo],
     input: PathBuf,
     output: Option<PathBuf>,
     opts: &RemuxOpts,
@@ -91,21 +111,18 @@ fn build_spec(
             overwrite: opts.overwrite,
         }
     };
-    let mut spec = RemuxSpec::keeping_all_to(info, input, destination);
-
-    if let Some(keep) = &opts.keep {
-        spec.select_tracks(
-            &keep
-                .iter()
-                .copied()
-                .map(TrackRef::input)
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|e| anyhow::anyhow!("--keep: {e}"))?;
+    let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, destination);
+    for (path, info) in opts.add.iter().zip(&probes[1..]) {
+        spec.add_extra(path.clone(), info);
     }
 
-    for id in &opts.default {
-        spec.make_default(TrackRef::input(*id))
+    if let Some(keep) = &opts.keep {
+        spec.select_tracks(keep)
+            .map_err(|e| anyhow::anyhow!("--keep: {e}"))?;
+    }
+
+    for track in &opts.default {
+        spec.make_default(*track)
             .map_err(|e| anyhow::anyhow!("--default: {e}"))?;
     }
 
@@ -125,22 +142,22 @@ fn build_spec(
             "--text-descriptions",
         ),
     ] {
-        for id in ids {
-            *kept(&mut spec, *id, option)?.flag_mut(flag) = Some(true);
+        for track in ids {
+            *kept(&mut spec, *track, option)?.flag_mut(flag) = Some(true);
         }
     }
 
-    for (id, language) in &opts.languages {
+    for (track, language) in &opts.languages {
         anyhow::ensure!(
             !language.is_empty(),
-            "--language: empty language for track {id}"
+            "--language: empty language for track {track}"
         );
 
-        kept(&mut spec, *id, "--language")?.language = Some(language.clone());
+        kept(&mut spec, *track, "--language")?.language = Some(language.clone());
     }
 
-    for (id, name) in &opts.names {
-        kept(&mut spec, *id, "--name")?.name = if name.is_empty() {
+    for (track, name) in &opts.names {
+        kept(&mut spec, *track, "--name")?.name = if name.is_empty() {
             Edit::Clear
         } else {
             Edit::Set(name.clone())
@@ -162,11 +179,11 @@ fn build_spec(
 /// track is not among the kept ones
 fn kept<'a>(
     spec: &'a mut RemuxSpec,
-    id: u64,
+    track: TrackRef,
     flag: &str,
 ) -> anyhow::Result<&'a mut TrackSelection> {
-    spec.track_mut(TrackRef::input(id))
-        .with_context(|| format!("{flag}: track {id} is not among the kept tracks"))
+    spec.track_mut(track)
+        .with_context(|| format!("{flag}: track {track} is not among the kept tracks"))
 }
 
 /// Run the remux and display progress, warnings, and verification results
@@ -301,11 +318,14 @@ fn clear_status() {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::testutil::fixture;
 
     fn remux_opts() -> RemuxOpts {
         RemuxOpts {
+            add: Vec::new(),
             keep: None,
             default: Vec::new(),
             forced: Vec::new(),
@@ -329,15 +349,21 @@ mod tests {
     fn builds_spec_from_flags() {
         let info = fixture("green-mile");
         let mut opts = remux_opts();
-        opts.keep = Some(vec![0, 1, 2, 4]);
-        opts.default = vec![1];
-        opts.forced = vec![4];
-        opts.languages = vec![(4, "en".to_owned())];
-        opts.names = vec![(2, String::new())];
+        opts.keep = Some([0, 1, 2, 4].map(TrackRef::input).to_vec());
+        opts.default = [1].map(TrackRef::input).to_vec();
+        opts.forced = [4].map(TrackRef::input).to_vec();
+        opts.languages = vec![(TrackRef::input(4), "en".to_owned())];
+        opts.names = vec![(TrackRef::input(2), String::new())];
         opts.title = Some(String::new());
         opts.no_attachments = true;
 
-        let spec = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
 
         let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [0, 1, 2, 4]);
@@ -361,9 +387,15 @@ mod tests {
     fn keep_order_is_output_order() {
         let info = fixture("green-mile");
         let mut opts = remux_opts();
-        opts.keep = Some(vec![1, 0]);
+        opts.keep = Some([1, 0].map(TrackRef::input).to_vec());
 
-        let spec = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
         let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
         assert_eq!(ids, [1, 0]);
     }
@@ -372,24 +404,35 @@ mod tests {
     fn dry_run_renders_the_curated_plan() {
         let info = fixture("green-mile");
         let mut opts = remux_opts();
-        opts.keep = Some(vec![0, 1, 2, 4]);
-        opts.default = vec![1, 4];
-        opts.languages = vec![(4, "en".to_owned())];
+        opts.keep = Some([0, 1, 2, 4].map(TrackRef::input).to_vec());
+        opts.default = [1, 4].map(TrackRef::input).to_vec();
+        opts.languages = vec![(TrackRef::input(4), "en".to_owned())];
         opts.title = Some("The Green Mile (1999)".to_owned());
         opts.no_attachments = true;
 
-        let spec = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
-        let rendered = render_plan(&plan(&spec, from_ref(&info)), &Theme::plain());
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        let rendered = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile", rendered);
     }
 
     #[test]
     fn dry_run_reports_blockers() {
         let info = fixture("green-mile");
-        let spec =
-            build_spec(&info, "in.mkv".into(), Some("in.mkv".into()), &remux_opts()).unwrap();
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("in.mkv".into()),
+            &remux_opts(),
+        )
+        .unwrap();
 
-        let out = render_plan(&plan(&spec, from_ref(&info)), &Theme::plain());
+        let out = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
         assert!(out.starts_with("No changes"), "got: {out}");
         assert!(out.contains("Cannot run:\n  ! "), "got: {out}");
     }
@@ -401,7 +444,7 @@ mod tests {
         opts.in_place = true;
         opts.title = Some("A Different Title".to_owned());
 
-        let spec = build_spec(&info, "in.mkv".into(), None, &opts).unwrap();
+        let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
         assert!(spec.in_place());
         assert_eq!(spec.destination, Destination::InPlace);
         assert_eq!(spec.target(), std::path::Path::new("in.mkv"));
@@ -414,11 +457,11 @@ mod tests {
         let mut opts = remux_opts();
         opts.in_place = true;
         opts.title = Some("A Different Title".to_owned());
-        opts.default = vec![2];
-        opts.names = vec![(2, "Kommentar".to_owned())];
+        opts.default = [2].map(TrackRef::input).to_vec();
+        opts.names = vec![(TrackRef::input(2), "Kommentar".to_owned())];
 
-        let spec = build_spec(&info, "in.mkv".into(), None, &opts).unwrap();
-        let rendered = render_plan(&plan(&spec, from_ref(&info)), &Theme::plain());
+        let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
+        let rendered = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-in-place", rendered);
     }
 
@@ -427,10 +470,10 @@ mod tests {
         let info = fixture("green-mile");
         let mut opts = remux_opts();
         opts.in_place = true;
-        opts.keep = Some(vec![0, 1]);
+        opts.keep = Some([0, 1].map(TrackRef::input).to_vec());
 
-        let spec = build_spec(&info, "in.mkv".into(), None, &opts).unwrap();
-        let out = render_plan(&plan(&spec, from_ref(&info)), &Theme::plain());
+        let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
+        let out = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
         assert!(out.contains("needs a full remux"), "got: {out}");
         assert!(
             !out.contains("Estimate"),
@@ -443,15 +486,89 @@ mod tests {
         let info = fixture("green-mile");
 
         let mut opts = remux_opts();
-        opts.keep = Some(vec![0, 99]);
-        let err = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap_err();
+        opts.keep = Some([0, 99].map(TrackRef::input).to_vec());
+        let err = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("--keep: track 99"), "got: {err}");
 
         // edits must address kept tracks, not merely existing ones
         let mut opts = remux_opts();
-        opts.keep = Some(vec![0, 1]);
-        opts.default = vec![2];
-        let err = build_spec(&info, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap_err();
+        opts.keep = Some([0, 1].map(TrackRef::input).to_vec());
+        opts.default = [2].map(TrackRef::input).to_vec();
+        let err = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("--default: track 2"), "got: {err}");
+    }
+
+    /// green-mile with pianist borrowed whole, narrowed to its audio
+    fn with_extra() -> (Vec<MediaInfo>, RemuxOpts) {
+        let probes = vec![fixture("green-mile"), fixture("pianist")];
+        let mut opts = remux_opts();
+        opts.add = vec!["pianist.mkv".into()];
+        opts.keep = Some(vec![
+            TrackRef::input(0),
+            TrackRef::input(1),
+            TrackRef { source: 1, id: 1 },
+            TrackRef::input(4),
+        ]);
+        (probes, opts)
+    }
+
+    #[test]
+    fn builds_spec_with_an_added_file() {
+        let (probes, mut opts) = with_extra();
+        let borrowed = TrackRef { source: 1, id: 1 };
+        opts.default = vec![borrowed];
+        opts.commentary = vec![borrowed];
+        opts.languages = vec![(borrowed, "en".to_owned())];
+        opts.names = vec![(borrowed, "Pianist".to_owned())];
+
+        let spec = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
+        assert_eq!(spec.extras, [PathBuf::from("pianist.mkv")]);
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(
+            refs,
+            [
+                TrackRef::input(0),
+                TrackRef::input(1),
+                borrowed,
+                TrackRef::input(4)
+            ]
+        );
+
+        // the class default reaches across files
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(defaults, [None, Some(false), Some(true), None]);
+        let t = &spec.tracks[2];
+        assert_eq!(t.commentary, Some(true));
+        assert_eq!(t.language.as_deref(), Some("en"));
+        assert_eq!(t.name, Edit::Set("Pianist".to_owned()));
+        assert_eq!(spec.validate(&probes), Ok(()));
+
+        // an added file's track that is not kept is refused like any other
+        let (probes, mut opts) = with_extra();
+        opts.forced = vec![TrackRef { source: 1, id: 2 }];
+        let err = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap_err();
+        assert!(err.to_string().contains("--forced: track A2"), "got: {err}");
+    }
+
+    #[test]
+    fn dry_run_lists_the_sources() {
+        let (probes, mut opts) = with_extra();
+        opts.default = vec![TrackRef { source: 1, id: 1 }];
+
+        let spec = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
+        let rendered = render_plan(&spec, &plan(&spec, &probes), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-with-extra", rendered);
     }
 }
