@@ -8,7 +8,7 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::remux::{
-    Destination, JobReport, Plan, RemuxSpec, TrackRef, TrackSelection, plan,
+    Destination, JobReport, Plan, RemuxSpec, TrackKind, TrackRef, TrackSelection, plan,
 };
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -19,6 +19,22 @@ pub fn is_video(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
+}
+
+/// What the `+` dialog offers for extra selection
+pub fn extensions(kind: TrackKind) -> Vec<&'static str> {
+    let streams: &[&str] = match kind {
+        TrackKind::Video => &[
+            "h264", "264", "avc", "h265", "265", "hevc", "av1", "obu", "ivf", "vc1", "m2v", "mpg",
+            "mpeg",
+        ],
+        TrackKind::Audio => &[
+            "ac3", "eac3", "ec3", "dts", "dtshd", "thd", "truehd", "mlp", "aac", "flac", "opus",
+            "ogg", "mp3", "mp2", "wav", "m4a", "mka",
+        ],
+        TrackKind::Subtitle => &["srt", "ass", "ssa", "vtt", "sup", "idx", "usf", "mks"],
+    };
+    streams.iter().chain(VIDEO_EXTENSIONS).copied().collect()
 }
 
 /// Walk `dirs` depth-first in sorted order, handing each directory's video
@@ -207,12 +223,16 @@ pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
+/// The last path component, or the whole path when there is none
+pub fn file_name_from_path(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 impl FileEntry {
     pub fn name(&self) -> String {
-        self.path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.path.display().to_string())
+        file_name_from_path(&self.path)
     }
 }
 

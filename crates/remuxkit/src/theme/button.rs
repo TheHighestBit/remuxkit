@@ -1,5 +1,6 @@
 use iced::border;
 use iced::widget::button::{Catalog, Status, Style, StyleFn};
+use remuxkit_core::remux::TrackKind;
 
 use super::Theme;
 
@@ -111,24 +112,46 @@ pub fn file_row(active: bool) -> impl Fn(&Theme, Status) -> Style {
     }
 }
 
-pub fn track_row(kept: bool) -> impl Fn(&Theme, Status) -> Style {
+/// A track's card; a borrowed track's is tinted `accent_alt`, the colour
+/// of what differs from the source
+pub fn track_row(kept: bool, borrowed: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
-        let background = match (kept, hovered) {
-            (true, false) => theme.surface,
-            (true, true) => theme.surface_raised,
-            (false, false) => theme.bg_rail,
-            (false, true) => theme.surface,
+        let background = match (kept, borrowed, hovered) {
+            (true, false, false) => theme.surface,
+            (true, false, true) => theme.surface_raised,
+            (true, true, false) => theme.surface_borrowed,
+            (true, true, true) => theme.surface_borrowed_raised,
+            (false, _, false) => theme.bg_rail,
+            (false, _, true) => theme.surface,
+        };
+        let border_color = match (borrowed, hovered) {
+            (true, true) => theme.accent_alt.scale_alpha(0.7),
+            (true, false) => theme.accent_alt.scale_alpha(0.4),
+            (false, true) => theme.border,
+            (false, false) => theme.border_subtle,
         };
 
         Style {
             background: Some(background.into()),
             text_color: theme.text,
-            border: border::rounded(5).width(1).color(if hovered {
-                theme.border
-            } else {
-                theme.border_subtle
-            }),
+            border: border::rounded(5).width(1).color(border_color),
+            ..Style::default()
+        }
+    }
+}
+
+/// A section's `+`, in its class colour
+pub fn add(kind: TrackKind) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let color = theme.class_color(kind);
+        let hovered = matches!(status, Status::Hovered | Status::Pressed);
+        Style {
+            background: hovered.then(|| color.scale_alpha(0.15).into()),
+            text_color: color,
+            border: border::rounded(4)
+                .width(1)
+                .color(color.scale_alpha(if hovered { 0.7 } else { 0.35 })),
             ..Style::default()
         }
     }

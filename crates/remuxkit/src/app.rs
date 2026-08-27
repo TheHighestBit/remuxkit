@@ -88,6 +88,14 @@ pub enum Message {
     DragOver(bool),
     FileDropped(PathBuf),
     Probed(FileId, Result<MediaInfo, Arc<Error>>),
+    /// A section's `+` dialog closed with these files, or none
+    ExtraPicked(FileId, remux::TrackKind, Vec<PathBuf>),
+    ExtraProbed(
+        FileId,
+        remux::TrackKind,
+        PathBuf,
+        Result<MediaInfo, Arc<Error>>,
+    ),
     Select(FileId),
     /// Take the file off the rail; refused while its job runs
     Remove(FileId),
@@ -254,6 +262,57 @@ impl App {
             Message::WindowResized(width) => {
                 self.width = width;
                 self.clamp_panes();
+                Task::none()
+            }
+            Message::Workbench(workbench::Message::Add(kind)) => {
+                if self.dialog_open || editing(&mut self.files, self.active).is_none() {
+                    return Task::none();
+                }
+                let Some(id) = self.active else {
+                    return Task::none();
+                };
+
+                self.dialog_open = true;
+                window::latest().then(move |window| {
+                    let picked = move |paths| Message::ExtraPicked(id, kind, paths);
+                    match window {
+                        Some(window) => window::run(window, move |parent| pick_extra(parent, kind))
+                            .then(move |path| Task::perform(path, picked)),
+                        None => Task::done(picked(Vec::new())),
+                    }
+                })
+            }
+            Message::ExtraPicked(id, kind, paths) => {
+                self.dialog_open = false;
+                let Some((sources, edits, plan)) = editing(&mut self.files, Some(id)) else {
+                    return Task::none();
+                };
+
+                // a file already among the sources reuses the probe
+                let mut unknown = Vec::new();
+                for path in paths {
+                    let known = edits.spec.sources().position(|p| p == path);
+                    match known {
+                        Some(source) => workbench::borrow(edits, sources, kind, source),
+                        None => unknown.push(path),
+                    }
+                }
+                replan(sources, edits, plan);
+
+                Task::batch(unknown.into_iter().map(|path| {
+                    self.probe(path.clone(), move |r| {
+                        Message::ExtraProbed(id, kind, path.clone(), r)
+                    })
+                }))
+            }
+            Message::ExtraProbed(id, kind, path, result) => {
+                // TODO: a failed probe shows under the section header
+                if let Ok(info) = result
+                    && let Some((sources, edits, plan)) = editing(&mut self.files, Some(id))
+                {
+                    workbench::add(edits, sources, kind, path, info);
+                    replan(sources, edits, plan);
+                }
                 Task::none()
             }
             Message::Workbench(message) => match editing(&mut self.files, self.active) {
@@ -456,7 +515,7 @@ impl App {
                             if in_place {
                                 file.probe = Probe::Pending;
                                 let path = file.path.clone();
-                                let probe = self.probe(id, path);
+                                let probe = self.probe(path, move |r| Message::Probed(id, r));
 
                                 return Task::batch([probe, self.pump()]);
                             }
@@ -487,7 +546,7 @@ impl App {
                             if in_place && ran {
                                 file.probe = Probe::Pending;
                                 let path = file.path.clone();
-                                let probe = self.probe(id, path);
+                                let probe = self.probe(path, move |r| Message::Probed(id, r));
                                 return Task::batch([probe, self.pump()]);
                             }
 
@@ -640,14 +699,18 @@ impl App {
             }
 
             if needs_probe {
-                probes.push(self.probe(id, path));
+                probes.push(self.probe(path, move |r| Message::Probed(id, r)));
             }
         }
 
         Task::batch(probes)
     }
 
-    fn probe(&self, id: FileId, path: PathBuf) -> Task<Message> {
+    fn probe(
+        &self,
+        path: PathBuf,
+        done: impl Fn(Result<MediaInfo, Arc<Error>>) -> Message + Send + 'static,
+    ) -> Task<Message> {
         let tools = self.tools.clone();
         let limit = Arc::clone(&self.probe_limit);
         Task::perform(
@@ -655,7 +718,7 @@ impl App {
                 let _permit = limit.acquire_owned().await.expect("never closed");
                 probe::probe_with(&tools, &path).await
             },
-            move |r| Message::Probed(id, r.map_err(Arc::new)),
+            move |r| done(r.map_err(Arc::new)),
         )
     }
 
@@ -945,7 +1008,7 @@ fn cancel(file: &mut FileEntry) {
 fn editing(
     files: &mut Files,
     active: Option<FileId>,
-) -> Option<(&[MediaInfo], &mut Edits, &mut remux::Plan)> {
+) -> Option<(&mut Vec<MediaInfo>, &mut Edits, &mut remux::Plan)> {
     let file = files.get_mut(active?)?;
     if file.job.is_some() {
         return None;
@@ -1050,6 +1113,30 @@ fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send 
     let picked = rfd::AsyncFileDialog::new()
         .set_title("Add files")
         .add_filter("Video files", files::VIDEO_EXTENSIONS)
+        .add_filter("All files", &["*"])
+        .set_parent(parent)
+        .pick_files();
+
+    async move {
+        picked
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.path().to_owned())
+            .collect()
+    }
+}
+
+/// A section's `+` dialog, owned by `parent`
+fn pick_extra(
+    parent: &dyn Window,
+    kind: remux::TrackKind,
+) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
+    let mut label = kind.to_string();
+    label[..1].make_ascii_uppercase();
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title(format!("Add {kind} tracks"))
+        .add_filter(format!("{label} files"), &files::extensions(kind))
         .add_filter("All files", &["*"])
         .set_parent(parent)
         .pick_files();
@@ -1506,5 +1593,47 @@ mod tests {
         app.files.get_mut(id).unwrap().job = None;
         let _ = app.handle(exclude);
         assert_eq!(kept(&app), 0, "editing again once nothing holds the file");
+    }
+
+    #[test]
+    fn a_probed_extra_joins_the_active_file() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: vec![audio(0), audio(1)],
+        };
+        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
+        let extra = MediaInfo {
+            container: Default::default(),
+            tracks: vec![audio(0)],
+        };
+        let probed = |r| Message::ExtraProbed(id, remux::TrackKind::Audio, "x.ac3".into(), r);
+        let borrowed = |app: &App| match &app.files.get(id).unwrap().probe {
+            Probe::Ready {
+                sources,
+                edits,
+                plan,
+            } => (
+                sources.len(),
+                edits.spec.extras.len(),
+                plan.changes
+                    .iter()
+                    .filter(|c| matches!(c, remux::Change::Add { .. }))
+                    .count(),
+            ),
+            _ => unreachable!(),
+        };
+
+        let _ = app.handle(probed(Ok(extra.clone())));
+        assert_eq!(borrowed(&app), (2, 1, 1));
+
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        let _ = app.handle(probed(Ok(extra)));
+        assert_eq!(
+            borrowed(&app),
+            (2, 1, 1),
+            "a file with a job takes no extras"
+        );
     }
 }

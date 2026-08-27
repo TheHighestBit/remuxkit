@@ -33,6 +33,9 @@ pub struct Theme {
     pub surface: Color,
     /// A hovered or active surface
     pub surface_raised: Color,
+    /// A borrowed track's row: `surface` tinted towards `accent_alt`
+    pub surface_borrowed: Color,
+    pub surface_borrowed_raised: Color,
     /// Pane dividers
     pub border: Color,
     /// Card and row borders
@@ -72,6 +75,8 @@ impl Theme {
         bg_rail: color!(0x10141c),
         surface: color!(0x151b26),
         surface_raised: color!(0x1c2433),
+        surface_borrowed: color!(0x281e30),
+        surface_borrowed_raised: color!(0x2e263c),
         border: color!(0x1e2636),
         border_subtle: color!(0x232c3b),
 

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use iced::widget::scrollable::AbsoluteOffset;
@@ -96,6 +97,10 @@ pub enum Message {
     Toggle(TrackRef),
     KeepAll(TrackKind),
     ExcludeAll(TrackKind),
+    /// Borrow this class's tracks from another file; the app runs the dialog
+    Add(TrackKind),
+    /// Take a borrowed track's row away, with its edits
+    Remove(TrackRef),
     /// A row dragged to a new position among the rows of its class
     Move(TrackRef, usize),
     /// A drag near the edge of the track list wants it scrolled by this much
@@ -212,8 +217,15 @@ pub fn update(
             parked.extend(out);
             if state
                 .flags_open
-                .is_some_and(|r| parked.iter().any(|t| t.track_ref() == r))
+                .is_some_and(|r| !spec.tracks.iter().any(|t| t.track_ref() == r))
             {
+                state.flags_open = None;
+            }
+        }
+        Message::Add(_) => {}
+        Message::Remove(track) => {
+            remove(spec, parked, order, track);
+            if state.flags_open == Some(track) {
                 state.flags_open = None;
             }
         }
@@ -281,10 +293,7 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
                 include(spec, order, parked.remove(at), sources);
             }
         }
-        Change::Add { track, .. } => {
-            spec.tracks.retain(|t| t.track_ref() != *track);
-            order.retain(|r| r != track);
-        }
+        Change::Add { track, .. } => remove(spec, parked, order, *track),
         Change::Reorder => {
             // kept tracks back to source order; excluded rows hold their slots
             let mut refs: Vec<TrackRef> =
@@ -327,13 +336,55 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
 
 /// Back to the identity remux; only the destination survives, with
 /// in-place consent ended
-pub fn reset_all(edits: &mut Edits, sources: &[MediaInfo]) {
+pub fn reset_all(edits: &mut Edits, sources: &mut Vec<MediaInfo>) {
     edits.set_in_place(false);
+    sources.truncate(1);
     *edits = Edits::new(RemuxSpec::keeping_all_to(
         &sources[0],
         edits.spec.input.clone(),
         edits.spec.destination.clone(),
     ));
+}
+
+/// Borrow every `kind` track of `path`, probed as `info`, as kept rows at
+/// the end of the section
+pub fn add(
+    edits: &mut Edits,
+    sources: &mut Vec<MediaInfo>,
+    kind: TrackKind,
+    path: PathBuf,
+    info: MediaInfo,
+) {
+    let source = match edits.spec.extras.iter().position(|p| *p == path) {
+        Some(at) => at + 1,
+        None => {
+            edits.spec.extras.push(path);
+            sources.push(info);
+            edits.spec.extras.len()
+        }
+    };
+    borrow(edits, sources, kind, source);
+}
+
+/// The `kind` tracks of `source` without a row yet become kept rows at the
+/// end of the section
+pub fn borrow(edits: &mut Edits, sources: &[MediaInfo], kind: TrackKind, source: usize) {
+    let Edits { spec, order, .. } = edits;
+    let Some(probe) = sources.get(source) else {
+        return;
+    };
+
+    for selection in probe
+        .tracks
+        .iter()
+        .filter_map(|t| TrackSelection::keeping_from(source, t))
+        .filter(|s| s.kind == kind)
+    {
+        if !order.contains(&selection.track_ref()) {
+            order.push(selection.track_ref());
+            include(spec, order, selection, sources);
+        }
+    }
 }
 
 /// Same text is no edit, nothing is a clear, anything else is set
@@ -345,6 +396,22 @@ fn edit(new: String, source: Option<&str>) -> Edit<String> {
     } else {
         Edit::Set(new)
     }
+}
+
+/// Completely removes a track from the spec, given it is from an extra
+fn remove(
+    spec: &mut RemuxSpec,
+    parked: &mut Vec<TrackSelection>,
+    order: &mut Vec<TrackRef>,
+    track: TrackRef,
+) {
+    if track.source == 0 {
+        return;
+    }
+
+    spec.tracks.retain(|t| t.track_ref() != track);
+    parked.retain(|t| t.track_ref() != track);
+    order.retain(|r| *r != track);
 }
 
 /// Put a parked track back among the kept ones, where the rows have it. If
@@ -734,6 +801,17 @@ fn tracks<'a>(
         };
         row.id = r;
         row.out = kept.map(|i| i + 1);
+        if let Some(path) = r
+            .filter(|r| r.source != 0)
+            .and_then(|r| edits.spec.source_path(r.source))
+        {
+            row.source = Some(
+                Chip::new(elide(&files::file_name_from_path(path), 40), |t| {
+                    t.accent_alt
+                })
+                .tip(Some(path.display().to_string())),
+            );
+        }
 
         let rows = match track {
             Track::Video(_) => &mut video,
@@ -816,10 +894,26 @@ fn section<'a>(
         .style(theme::text::class(kind));
 
     let mut header = row![heading]
-        .spacing(12)
+        .spacing(8)
         .align_y(Center)
         .padding(padding::left(HANDLE));
     if let Some(kind) = kind {
+        let add = button(theme::icon::glyph(theme::icon::PLUS).size(theme::text::SMALL))
+            .on_press(Message::Add(kind))
+            .padding([1, 5])
+            .style(theme::button::add(kind));
+        header = header.push(
+            tooltip(
+                add,
+                text("add from another file").size(theme::text::SMALL),
+                tooltip::Position::Bottom,
+            )
+            .gap(4)
+            .padding(8)
+            .delay(Duration::from_millis(200))
+            .style(theme::container::tooltip),
+        );
+
         // whichever would change nothing is disabled
         let action = |label: &'static str, message: Option<Message>| {
             button(text(label).size(theme::text::SMALL))
@@ -883,6 +977,8 @@ struct TrackRow<'a> {
     stand_in: String,
     /// Capability chips like "HDR10", "Atmos", "DV P8.1"
     chips: Vec<Chip>,
+    /// The file a borrowed track comes from
+    source: Option<Chip>,
     /// `None` for tracks that have no language at all (attachments)
     language: Option<&'a str>,
     /// Every flag's effective state, in [`TrackFlag::ALL`] order
@@ -1009,6 +1105,7 @@ fn common_row<'a>(
 fn track_row<'a>(r: TrackRow<'a>, state: &'a State, compact: bool) -> Element<'a, Message> {
     let kept = r.out.is_some();
     let excluded = r.id.is_some() && !kept;
+    let borrowed = r.id.is_some_and(|r| r.source != 0);
 
     // the output position, or a dash while excluded
     let out = mono(match (r.id, r.out) {
@@ -1039,12 +1136,20 @@ fn track_row<'a>(r: TrackRow<'a>, state: &'a State, compact: bool) -> Element<'a
         .padding([3.0, TEXT_INSET])
         .into(),
     };
-    let meta = container(mono(r.meta.join(" · ")).style(if excluded {
+    let meta = mono(r.meta.join(" · ")).style(if excluded {
         theme::text::faint
     } else {
         theme::text::dim
-    }))
-    .padding(padding::left(TEXT_INSET));
+    });
+    let meta: Element<'_, Message> = match r.source {
+        Some(source) => row![chip(source, [1, 6]), meta]
+            .spacing(6)
+            .align_y(Center)
+            .wrap()
+            .into(),
+        None => meta.into(),
+    };
+    let meta = container(meta).padding(padding::left(TEXT_INSET));
     let details = column![name, meta].spacing(2).width(Fill);
 
     let mut line = row![out, details].spacing(10).align_y(Center);
@@ -1144,13 +1249,22 @@ fn track_row<'a>(r: TrackRow<'a>, state: &'a State, compact: bool) -> Element<'a
         (_, None) => {}
     }
 
+    if let Some(id) = r.id.filter(|_| borrowed) {
+        line = line.push(
+            button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
+                .on_press(Message::Remove(id))
+                .padding([2, 4])
+                .style(theme::button::ghost),
+        );
+    }
+
     let content = column([line.into()].into_iter().chain(more.map(Into::into))).spacing(8);
     let card: Element<'_, Message> = match r.id {
         Some(id) => button(content)
             .on_press(Message::Toggle(id))
             .width(Fill)
             .padding(9)
-            .style(theme::button::track_row(kept))
+            .style(theme::button::track_row(kept, borrowed))
             .into(),
         None => container(content)
             .width(Fill)
@@ -1193,6 +1307,22 @@ fn flag_label(flag: TrackFlag) -> &'static str {
         TrackFlag::Original => "original",
         TrackFlag::TextDescriptions => "text descriptions",
     }
+}
+
+/// Collapse the middle of a long name, keeping the start and the extension.
+fn elide(name: &str, max: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max {
+        return name.to_owned();
+    }
+
+    let tail = max * 2 / 5;
+    let head = max - tail - 1;
+    chars[..head]
+        .iter()
+        .chain(['…'].iter())
+        .chain(&chars[chars.len() - tail..])
+        .collect()
 }
 
 /// Small monospace text
@@ -1302,6 +1432,16 @@ mod tests {
         })
     }
 
+    fn subtitle(index: u32) -> Track {
+        Track::Subtitle(SubtitleTrack {
+            common: match audio(index, false) {
+                Track::Audio(a) => a.common,
+                _ => unreachable!(),
+            },
+            kind: SubtitleKind::Text,
+        })
+    }
+
     fn file() -> (Vec<MediaInfo>, Edits) {
         let input = MediaInfo {
             container: ContainerInfo::default(),
@@ -1314,6 +1454,14 @@ mod tests {
 
     fn input(id: u64) -> TrackRef {
         TrackRef::input(id)
+    }
+
+    fn borrowed(id: u64) -> TrackRef {
+        TrackRef { source: 1, id }
+    }
+
+    fn refs(spec: &RemuxSpec) -> Vec<TrackRef> {
+        spec.tracks.iter().map(TrackSelection::track_ref).collect()
     }
 
     /// `update`, dropping the task as to not trigger `must_use` lints
@@ -1427,6 +1575,13 @@ mod tests {
             Message::Name(input(3), "gone".to_owned()),
         );
         assert_eq!(ids(&edits.spec), [1, 2], "an excluded track takes no name");
+    }
+
+    #[test]
+    fn elided_names_keep_their_ends() {
+        assert_eq!(elide("subs.srt", 8), "subs.srt", "fits exactly");
+        assert_eq!(elide("abcdefghij", 7), "abcd…ij", "3:2 around the ellipsis");
+        assert_eq!(elide("ääääääää", 5), "ää…ää", "characters, not bytes");
     }
 
     #[test]
@@ -1594,15 +1749,6 @@ mod tests {
 
     #[test]
     fn a_move_stays_within_its_class() {
-        let subtitle = |index| {
-            Track::Subtitle(SubtitleTrack {
-                common: match audio(index, false) {
-                    Track::Audio(a) => a.common,
-                    _ => unreachable!(),
-                },
-                kind: SubtitleKind::Text,
-            })
-        };
         let sources = vec![MediaInfo {
             container: ContainerInfo::default(),
             tracks: vec![audio(1, true), subtitle(2), audio(3, false), subtitle(4)],
@@ -1806,7 +1952,7 @@ mod tests {
 
     #[test]
     fn reset_all_returns_to_the_identity() {
-        let (sources, mut edits) = file();
+        let (mut sources, mut edits) = file();
         let mut state = State::default();
         edits.spec.destination = remuxkit_core::remux::Destination::new_file("picked.mkv");
         send(
@@ -1825,7 +1971,7 @@ mod tests {
         send(&mut state, &mut edits, &sources, Message::Move(input(3), 0));
         edits.spec.keep_chapters = false;
 
-        reset_all(&mut edits, &sources);
+        reset_all(&mut edits, &mut sources);
         assert_eq!(
             edits.spec,
             RemuxSpec::keeping_all(&sources[0], "in.mkv", "picked.mkv"),
@@ -1906,5 +2052,138 @@ mod tests {
         reset(&mut edits, &sources, &add);
         assert!(edits.spec.track_mut(borrowed).is_none());
         assert_eq!(edits.order, [1, 2, 3].map(input), "its row goes with it");
+    }
+
+    #[test]
+    fn add_borrows_one_class_and_reuses_the_probe() {
+        let (mut sources, mut edits) = file();
+        let extra = || MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(0, true), subtitle(1)],
+        };
+
+        add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Subtitle,
+            "x.mkv".into(),
+            extra(),
+        );
+        assert_eq!(edits.spec.extras, [PathBuf::from("x.mkv")]);
+        assert_eq!(sources.len(), 2);
+        assert_eq!(edits.order, [input(1), input(2), input(3), borrowed(1)]);
+        assert_eq!(refs(&edits.spec), edits.order, "kept, at the end");
+
+        // the same file for another class: no new probe, its audio joins
+        add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Audio,
+            "x.mkv".into(),
+            extra(),
+        );
+        assert_eq!(sources.len(), 2);
+        assert_eq!(
+            edits.order,
+            [input(1), input(2), input(3), borrowed(1), borrowed(0)]
+        );
+        assert_eq!(
+            edits.spec.tracks[4].default,
+            Some(false),
+            "the input keeps its default"
+        );
+
+        add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Audio,
+            "x.mkv".into(),
+            extra(),
+        );
+        assert_eq!(edits.order.len(), 5, "nothing left to borrow");
+    }
+
+    #[test]
+    fn a_borrowed_row_toggles_like_any_and_only_its_cross_removes_it() {
+        let (mut sources, mut edits) = file();
+        let mut state = State::default();
+        let extra = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(0, false), audio(1, false)],
+        };
+        add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Audio,
+            "x.ac3".into(),
+            extra,
+        );
+        assert_eq!(edits.order.len(), 5);
+
+        // a press excludes, edits parked, as for the input's rows
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::Flag(borrowed(0), TrackFlag::Commentary),
+        );
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::Toggle(borrowed(0)),
+        );
+        assert_eq!(edits.parked.len(), 1);
+        assert_eq!(edits.order.len(), 5, "the row stays");
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::Toggle(borrowed(0)),
+        );
+        assert_eq!(
+            edits.spec.tracks[3].commentary,
+            Some(true),
+            "back with its edits"
+        );
+
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::Flags(borrowed(0)),
+        );
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::Remove(borrowed(0)),
+        );
+        assert!(edits.spec.track_mut(borrowed(0)).is_none());
+        assert_eq!(edits.order, [input(1), input(2), input(3), borrowed(1)]);
+        assert_eq!(state.flags_open, None);
+        send(&mut state, &mut edits, &sources, Message::Remove(input(1)));
+        assert_eq!(edits.order.len(), 4, "the input's rows cannot be removed");
+
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::ExcludeAll(TrackKind::Audio),
+        );
+        assert_eq!(edits.parked.len(), 4, "excluded like the rest");
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::Remove(borrowed(1)),
+        );
+        assert_eq!(edits.parked.len(), 3, "removed from the parked too");
+        assert_eq!(edits.order, [1, 2, 3].map(input));
+        assert_eq!(edits.spec.extras.len(), 1, "an unreferenced extra is inert");
+
+        reset_all(&mut edits, &mut sources);
+        assert_eq!(sources.len(), 1);
+        assert!(edits.spec.extras.is_empty());
     }
 }
