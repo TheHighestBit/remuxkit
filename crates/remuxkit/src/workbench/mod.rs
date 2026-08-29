@@ -310,11 +310,15 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
 
             follow(spec, order);
         }
-        // the change is one line per class, so its reset reaches the class
+        // the change is one line per class, so its reset reaches the class;
         Change::Default { kind, .. } => {
             for track in spec.tracks.iter_mut().filter(|t| t.kind == *kind) {
                 track.default = None;
             }
+
+            // If a track was default in another file, the reset cannot restore it
+            // since it is an extra in this one
+            spec.yield_borrowed_defaults(sources);
         }
         Change::Flag { track, flag, .. } => {
             if let Some(t) = spec.track_mut(*track) {
@@ -437,16 +441,11 @@ fn include(
     mut selection: TrackSelection,
     sources: &[MediaInfo],
 ) {
-    let is_default = |t: &TrackSelection| {
-        t.default
-            .unwrap_or_else(|| source_track(sources, t.track_ref()).is_some_and(|c| c.default))
-    };
-
-    if is_default(&selection)
+    if selection.is_default(sources)
         && spec
             .tracks
             .iter()
-            .any(|t| t.kind == selection.kind && is_default(t))
+            .any(|t| t.kind == selection.kind && t.is_default(sources))
     {
         selection.default = Some(false);
     }
@@ -2116,6 +2115,57 @@ mod tests {
         ));
         assert_eq!(sources.len(), 1);
         assert!(edits.spec.extras.is_empty());
+    }
+
+    #[test]
+    fn reset_on_the_default_line_makes_a_borrowed_track_yield_again() {
+        let (mut sources, mut edits) = file();
+        let extra = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(0, true)],
+        };
+        add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Audio,
+            "x.mkv".into(),
+            extra,
+        );
+        let at = edits
+            .spec
+            .tracks
+            .iter()
+            .position(|t| t.track_ref() == borrowed(0))
+            .unwrap();
+        assert_eq!(
+            edits.spec.tracks[at].default,
+            Some(false),
+            "yielded on arrival"
+        );
+
+        edits.spec.make_default(borrowed(0)).unwrap();
+        assert_eq!(edits.spec.tracks[at].default, Some(true));
+
+        let line = Change::Default {
+            kind: TrackKind::Audio,
+            from: Vec::new(),
+            to: Vec::new(),
+        };
+        reset(&mut edits, &sources, &line);
+        assert_eq!(
+            edits.spec.tracks[at].default,
+            Some(false),
+            "back to yielding, not to its file's flag"
+        );
+        assert!(
+            edits
+                .spec
+                .tracks
+                .iter()
+                .filter(|t| t.source == 0 && t.kind == TrackKind::Audio)
+                .all(|t| t.default.is_none()),
+            "the input's tracks are back to their own flags"
+        );
     }
 
     #[test]

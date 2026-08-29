@@ -29,7 +29,7 @@ Changes:
   drop subtitle #22 (saves 24.3 MiB)
   drop subtitle #23 (saves 26.7 MiB)
   add audio #A1 (2.9 GiB)
-  default audio: #1, #A1 → #A1
+  default audio: #1 → #A1
   reorder tracks
 
 Warnings:

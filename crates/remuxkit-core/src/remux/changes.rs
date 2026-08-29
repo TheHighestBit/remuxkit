@@ -27,7 +27,7 @@ pub enum Change {
     /// Kept tracks leave source order
     Reorder,
     /// The class's default tracks change; both sides list kept tracks in
-    /// output order, since files often flag several
+    /// output order, since files often flag several.
     Default {
         kind: TrackKind,
         from: Vec<TrackRef>,
@@ -269,7 +269,7 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
 
         let (mut from, mut to) = (Vec::new(), Vec::new());
         for (selected, common) in kept {
-            if common.default {
+            if common.default && selected.source == 0 {
                 from.push(selected.track_ref());
             }
             if selected.default.unwrap_or(common.default) {
@@ -643,14 +643,22 @@ mod tests {
         let (mut probes, s) = with_extra();
         let borrowed = TrackRef { source: 1, id: 0 };
         // the extra's subtitle stays home unmentioned; appended is source
-        // order, not a reorder
+        // order, not a reorder; its file's default flag comes along, so the
+        // output would carry two unless it is demoted
         assert_eq!(
             changes(&s, &probes),
-            vec![Change::Add {
-                track: borrowed,
-                kind: TrackKind::Audio,
-                size: Some(2_000_000)
-            }]
+            vec![
+                Change::Add {
+                    track: borrowed,
+                    kind: TrackKind::Audio,
+                    size: Some(2_000_000)
+                },
+                Change::Default {
+                    kind: TrackKind::Audio,
+                    from: vec![TrackRef::input(1)],
+                    to: vec![TrackRef::input(1), borrowed]
+                },
+            ]
         );
 
         probes[0].container.format = Some("matroska,webm".to_owned());
@@ -678,10 +686,21 @@ mod tests {
                 },
                 Change::Default {
                     kind: TrackKind::Audio,
-                    from: vec![TrackRef::input(1), borrowed],
+                    from: vec![TrackRef::input(1)],
                     to: vec![borrowed]
                 },
             ]
+        );
+
+        // demoted on the way in: the output's default is
+        // still the input's, so there is nothing to report
+        let (probes, mut s) = with_extra();
+        s.track_mut(borrowed).unwrap().default = Some(false);
+        assert!(
+            !changes(&s, &probes)
+                .iter()
+                .any(|c| matches!(c, Change::Default { .. })),
+            "a borrowed track's own flag is not a before"
         );
 
         // ahead of an input track, it leaves source order

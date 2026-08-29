@@ -598,9 +598,43 @@ impl RemuxSpec {
 
         Ok(())
     }
+
+    /// A borrowed track flagged default in its file yields to the input's
+    /// default of the class
+    pub fn yield_borrowed_defaults(&mut self, probes: &[MediaInfo]) {
+        for i in 0..self.tracks.len() {
+            let t = &self.tracks[i];
+            if t.source == 0 || !t.is_default(probes) {
+                continue;
+            }
+
+            let taken =
+                self.tracks.iter().enumerate().any(|(j, o)| {
+                    o.kind == t.kind && (o.source == 0 || j < i) && o.is_default(probes)
+                });
+            if taken {
+                self.tracks[i].default = Some(false);
+            }
+        }
+    }
 }
 
 impl TrackSelection {
+    /// The flag as the spec has it: either applied edit or the probed value
+    pub fn is_default(&self, probes: &[MediaInfo]) -> bool {
+        self.default.unwrap_or_else(|| {
+            probes
+                .get(self.source)
+                .and_then(|p| {
+                    p.tracks
+                        .iter()
+                        .find(|t| selectable(t).is_some_and(|(id, ..)| id == self.id))
+                })
+                .and_then(Track::common)
+                .is_some_and(|c| c.default)
+        })
+    }
+
     /// The identity selection for `track` of the input
     pub fn keeping(track: &Track) -> Option<TrackSelection> {
         TrackSelection::keeping_from(0, track)
@@ -1214,6 +1248,33 @@ mod tests {
         spec.select_tracks(&[borrowed, TrackRef::input(0)]).unwrap();
         let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
         assert_eq!(refs, [borrowed, TrackRef::input(0)]);
+    }
+
+    #[test]
+    fn borrowed_defaults_yield_to_the_inputs() {
+        let flagged = |mut track: Track| {
+            track.common_mut().unwrap().default = true;
+            track
+        };
+        let input = info(vec![video(0, false), flagged(audio(1, None))]);
+        let extra = info(vec![flagged(audio(0, None)), flagged(audio(1, None))]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        spec.add_extra("extra.mkv".into(), &extra);
+        spec.yield_borrowed_defaults(&[input.clone(), extra.clone()]);
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(
+            defaults,
+            [None, None, Some(false), Some(false)],
+            "the input keeps its default"
+        );
+
+        // an input without one: the first borrowed default stands
+        let quiet = info(vec![video(0, false), audio(1, None)]);
+        let mut spec = RemuxSpec::keeping_all(&quiet, "in.mkv", "out.mkv");
+        spec.add_extra("extra.mkv".into(), &extra);
+        spec.yield_borrowed_defaults(&[quiet, extra]);
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(defaults, [None, None, None, Some(false)]);
     }
 
     #[test]

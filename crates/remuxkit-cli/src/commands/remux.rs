@@ -127,6 +127,8 @@ fn build_spec(
             );
         }
     }
+    // a borrowed default yields to the input's; --default still decides
+    spec.yield_borrowed_defaults(probes);
 
     if let Some(keep) = &opts.keep {
         spec.select_tracks(keep)
