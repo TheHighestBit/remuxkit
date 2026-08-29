@@ -66,6 +66,13 @@ fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
         }
     }
 
+    if !plan.warnings.is_empty() {
+        out.push_str("\nWarnings:\n");
+        for w in &plan.warnings {
+            out.push_str(&format!("{}\n", th.paint(WARN, format!("  ! {w}"))));
+        }
+    }
+
     out.push_str("\nSteps:\n");
     for (i, step) in plan.steps.iter().enumerate() {
         let engine = th.paint(DIM, format!("({})", step.engine));

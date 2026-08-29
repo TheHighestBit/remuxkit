@@ -17,7 +17,7 @@ use remuxkit_core::probe::{
     TrackCommon, VideoTrack,
 };
 use remuxkit_core::remux::{
-    Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection,
+    Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection, Warning,
 };
 
 use crate::files::{self, Edits, FileEntry, FileId, Probe};
@@ -506,13 +506,18 @@ pub fn view<'a>(file: Option<&'a FileEntry>, state: &'a State) -> Element<'a, Me
         ]
         .spacing(6)
         .into(),
-        Probe::Ready { sources, edits, .. } => {
+        Probe::Ready {
+            sources,
+            edits,
+            plan,
+        } => {
             let content = column![
                 header(file, &sources[0], &edits.spec),
                 container(responsive(move |size| tracks(
                     sources,
                     edits,
                     &file.picks,
+                    &plan.warnings,
                     state,
                     size.width < COMPACT_BELOW
                 )))
@@ -775,6 +780,7 @@ fn tracks<'a>(
     sources: &'a [MediaInfo],
     edits: &'a Edits,
     picks: &'a [files::Pick],
+    warnings: &'a [Warning],
     state: &'a State,
     compact: bool,
 ) -> Element<'a, Message> {
@@ -818,6 +824,14 @@ fn tracks<'a>(
         };
         row.id = r;
         row.out = kept.map(|i| i + 1);
+        if let Some(r) = r {
+            row.warnings.extend(
+                warnings
+                    .iter()
+                    .filter(|w| w.track() == r)
+                    .map(Warning::detail),
+            );
+        }
         if let Some(path) = r
             .filter(|r| r.source != 0)
             .and_then(|r| edits.spec.source_path(r.source))

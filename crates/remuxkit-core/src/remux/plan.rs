@@ -5,6 +5,7 @@ use super::changes::{Change, changes};
 use super::estimate::{Estimate, estimate};
 use super::propedit::to_mkvpropedit_args;
 use super::spec::{RemuxSpec, SpecError};
+use super::warnings::{Warning, warnings};
 use crate::probe::MediaInfo;
 
 /// What a spec will do and how, for a frontend to show before it runs
@@ -16,6 +17,8 @@ pub struct Plan {
     pub estimate: Estimate,
     /// Why this cannot run yet; empty = runnable
     pub errors: Vec<SpecError>,
+    /// Potential issues that won't stop the remux but may be worth addressing
+    pub warnings: Vec<Warning>,
 }
 
 /// One unit of work. Each step is implemented by that steps backend
@@ -35,6 +38,7 @@ pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo]) -> Plan {
         steps: compile(spec, probes).iter().map(Step::info).collect(),
         estimate: estimate(spec, probes),
         errors: spec.validate(probes).err().unwrap_or_default(), // Note that this will stat the output path
+        warnings: warnings(spec, probes),
     }
 }
 

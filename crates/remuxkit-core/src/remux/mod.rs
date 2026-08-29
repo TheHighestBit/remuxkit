@@ -16,6 +16,7 @@ mod spec;
 #[cfg(test)]
 mod testutil;
 mod verify;
+mod warnings;
 
 pub use args::to_mkvmerge_args;
 pub use changes::{Change, changes, id_list, in_place_possible, quoted};
@@ -28,3 +29,4 @@ pub use spec::{
     TrackSelection,
 };
 pub use verify::Divergence;
+pub use warnings::{DURATION_TOLERANCE_SECS, Warning, warnings};
