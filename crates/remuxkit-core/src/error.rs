@@ -45,21 +45,74 @@ pub enum ProbeError {
     #[error("Failed to execute ffprobe")]
     Spawn(#[source] std::io::Error),
 
-    #[error("ffprobe exited with {status}: {message}")]
+    #[error("{}", exit_message(.code, .message))]
     Exit {
         status: std::process::ExitStatus,
         /// `error.string` from ffprobe's `-show_error` section, falling back
         /// to raw stderr when no structured error was produced
         message: String,
-        /// AVERROR code from `-show_error`, when ffprobe reported one
-        code: Option<i32>,
+        /// From `-show_error`, when ffprobe reported one
+        code: Option<AvError>,
     },
 
     #[error("Failed to parse raw JSON output from ffprobe")]
     Parse(#[source] serde_path_to_error::Error<serde_json::Error>),
 }
 
+/// An error code from ffprobe's `-show_error`. ffmpeg's own are
+/// `FFERRTAG`s, four characters packed little-endian and negated; the rest
+/// are negated `errno` values
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvError {
+    /// `INDA`: no demuxer took the file — a foreign format, or a damaged one
+    InvalidData,
+    Other(i32),
+}
+
+const fn fferrtag(chars: &[u8; 4]) -> i32 {
+    -i32::from_le_bytes(*chars)
+}
+
+impl AvError {
+    /// Custom wording for the error code
+    pub fn explain(self) -> Option<&'static str> {
+        match self {
+            AvError::InvalidData => {
+                Some("ffprobe recognised no format: not a media file, or a damaged one")
+            }
+            AvError::Other(_) => None,
+        }
+    }
+}
+
+const INVALIDDATA: i32 = fferrtag(b"INDA");
+
+impl From<i32> for AvError {
+    fn from(code: i32) -> AvError {
+        match code {
+            INVALIDDATA => AvError::InvalidData,
+            _ => AvError::Other(code),
+        }
+    }
+}
+
+/// The explanation when there is one, else ffprobe's words
+fn exit_message(code: &Option<AvError>, message: &str) -> String {
+    match code.and_then(AvError::explain) {
+        Some(explanation) => explanation.to_owned(),
+        None => format!("ffprobe: {message}"),
+    }
+}
+
 impl ProbeError {
+    /// The code ffprobe reported, when it ran and reported one
+    pub fn code(&self) -> Option<AvError> {
+        match self {
+            ProbeError::Exit { code, .. } => *code,
+            _ => None,
+        }
+    }
+
     pub(crate) fn at(self, path: &std::path::Path) -> Error {
         Error::Probe {
             path: path.to_owned(),
@@ -71,4 +124,20 @@ impl ProbeError {
 fn join(errors: &[crate::remux::SpecError]) -> String {
     let list: Vec<String> = errors.iter().map(ToString::to_string).collect();
     list.join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_fferrtags() {
+        // what `ffprobe -show_error` prints for a file no demuxer takes
+        assert_eq!(AvError::from(-1094995529), AvError::InvalidData);
+        assert_eq!(
+            AvError::from(-2),
+            AvError::Other(-2),
+            "errno values pass through"
+        );
+    }
 }

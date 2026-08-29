@@ -113,7 +113,12 @@ fn build_spec(
     };
     let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, destination);
     for (path, info) in opts.add.iter().zip(&probes[1..]) {
-        spec.add_extra(path.clone(), info);
+        if spec.add_extra(path.clone(), info).is_none() {
+            anyhow::bail!(
+                "`{}` has no video, audio or subtitle track to add",
+                path.display()
+            );
+        }
     }
 
     if let Some(keep) = &opts.keep {

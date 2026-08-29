@@ -398,8 +398,17 @@ impl RemuxSpec {
     /// Borrow every selectable track of the file at `path`, described by
     /// `info`, after the tracks already kept. A path already among the
     /// extras is reused, and a track already kept is not doubled. Returns
-    /// the file's source id
-    pub fn add_extra(&mut self, path: PathBuf, info: &MediaInfo) -> usize {
+    /// the file's source id, or `None` for a file with nothing to borrow,
+    /// which is left out
+    pub fn add_extra(&mut self, path: PathBuf, info: &MediaInfo) -> Option<usize> {
+        if !info
+            .tracks
+            .iter()
+            .any(|t| TrackSelection::keeping(t).is_some())
+        {
+            return None;
+        }
+
         let source = match self.extras.iter().position(|p| *p == path) {
             Some(at) => at + 1,
             None => {
@@ -418,7 +427,7 @@ impl RemuxSpec {
             }
         }
 
-        source
+        Some(source)
     }
 
     /// The file the job writes: the new file's path, or the source itself
@@ -1213,8 +1222,12 @@ mod tests {
         let extra = info(vec![audio(0, None), subtitle(1)]);
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
 
-        assert_eq!(spec.add_extra("extra.mkv".into(), &extra), 1);
-        assert_eq!(spec.add_extra("extra.mkv".into(), &extra), 1, "reused");
+        assert_eq!(spec.add_extra("extra.mkv".into(), &extra), Some(1));
+        assert_eq!(
+            spec.add_extra("extra.mkv".into(), &extra),
+            Some(1),
+            "reused"
+        );
         assert_eq!(spec.extras, [PathBuf::from("extra.mkv")]);
         let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
         assert_eq!(
@@ -1227,7 +1240,13 @@ mod tests {
         );
 
         let subs = info(vec![subtitle(0)]);
-        assert_eq!(spec.add_extra("subs.srt".into(), &subs), 2);
+        assert_eq!(spec.add_extra("subs.srt".into(), &subs), Some(2));
+        assert_eq!(
+            spec.add_extra("empty.mkv".into(), &info(vec![])),
+            None,
+            "nothing to borrow"
+        );
+        assert_eq!(spec.extras.len(), 2, "and not registered");
         assert_eq!(spec.validate(&[input, extra, subs]), Ok(()));
     }
 }

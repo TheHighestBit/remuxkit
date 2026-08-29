@@ -75,7 +75,7 @@ impl Tools {
             let err = parse_error(&output.stdout);
             return Err(ProbeError::Exit {
                 status: output.status,
-                code: err.code,
+                code: err.code.map(crate::error::AvError::from),
                 message: err
                     .string
                     .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().to_owned()),

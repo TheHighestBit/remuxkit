@@ -4,7 +4,7 @@ use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use remuxkit_core::error::Error;
+use remuxkit_core::error::{AvError, Error};
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::remux::{
@@ -16,9 +16,13 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 ];
 
 pub fn is_video(path: &Path) -> bool {
+    has_extension(path, VIDEO_EXTENSIONS)
+}
+
+fn has_extension(path: &Path, any_of: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(e)))
+        .is_some_and(|e| any_of.iter().any(|v| v.eq_ignore_ascii_case(e)))
 }
 
 /// What the `+` dialog offers for extra selection
@@ -93,6 +97,51 @@ pub struct FileEntry {
     pub probe: Probe,
     /// The latest job for this file; a new run replaces it
     pub job: Option<JobState>,
+    /// Files picked for a section that are not among the sources: probing,
+    /// or failed and waiting to be dismissed. Just a temporary type until
+    /// the probe succeeds and the file becomes a source.
+    pub picks: Vec<Pick>,
+}
+
+/// A file picked for a section, until its probe makes it a source
+#[derive(Debug)]
+pub struct Pick {
+    pub kind: TrackKind,
+    pub path: PathBuf,
+    /// Why it is not a source; picking the file again retries it
+    pub failure: Option<PickFailure>,
+}
+
+#[derive(Debug)]
+pub enum PickFailure {
+    Probe(Arc<Error>),
+    /// Probed fine, but has no track of the section's class
+    NoTracks,
+}
+
+impl PickFailure {
+    /// What the strip says after the file name
+    pub fn reason(&self, kind: TrackKind, path: &Path) -> String {
+        match self {
+            PickFailure::NoTracks => format!("no {kind} tracks"),
+            PickFailure::Probe(error) => match error.as_ref() {
+                // ffprobe cannot tell a foreign format from a damaged file;
+                // an extension the dialog does not offer can
+                Error::Probe { source, .. }
+                    if source.code() == Some(AvError::InvalidData)
+                        && !has_extension(path, &extensions(kind)) =>
+                {
+                    match kind {
+                        TrackKind::Video => "not a video file".to_owned(),
+                        TrackKind::Audio => "not an audio or video file".to_owned(),
+                        TrackKind::Subtitle => "not a subtitle or video file".to_owned(),
+                    }
+                }
+                Error::Probe { source, .. } => describe(source),
+                other => describe(other),
+            },
+        }
+    }
 }
 
 /// A single run of a job. Used for the final report.
@@ -230,6 +279,27 @@ pub fn file_name_from_path(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// The file name as a chip or a change line shows it
+pub fn short_name(path: &Path) -> String {
+    elide(&file_name_from_path(path), 40)
+}
+
+/// Collapse the middle of a long name, keeping the start and the extension.
+fn elide(name: &str, max: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max {
+        return name.to_owned();
+    }
+
+    let tail = max * 2 / 5;
+    let head = max - tail - 1;
+    chars[..head]
+        .iter()
+        .chain(['…'].iter())
+        .chain(&chars[chars.len() - tail..])
+        .collect()
+}
+
 impl FileEntry {
     pub fn name(&self) -> String {
         file_name_from_path(&self.path)
@@ -265,6 +335,7 @@ impl Files {
             path,
             probe: Probe::Pending,
             job: None,
+            picks: Vec::new(),
         });
         (id, true)
     }
@@ -296,6 +367,8 @@ impl Files {
 
 #[cfg(test)]
 mod tests {
+    use remuxkit_core::error::ProbeError;
+
     use super::*;
 
     #[test]
@@ -374,6 +447,66 @@ mod tests {
             || true,
         );
         assert_eq!(visited, 0, "cancellation is checked before any directory");
+    }
+
+    #[test]
+    fn elided_names_keep_their_ends() {
+        assert_eq!(elide("subs.srt", 8), "subs.srt", "fits exactly");
+        assert_eq!(elide("abcdefghij", 7), "abcd…ij", "3:2 around the ellipsis");
+        assert_eq!(elide("ääääääää", 5), "ää…ää", "characters, not bytes");
+    }
+
+    fn exit_status() -> std::process::ExitStatus {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        std::process::ExitStatus::from_raw(1)
+    }
+
+    #[test]
+    fn a_failed_pick_says_what_is_known() {
+        let exit = |code| {
+            PickFailure::Probe(Arc::new(Error::Probe {
+                path: "x".into(),
+                source: ProbeError::Exit {
+                    status: exit_status(),
+                    message: "Invalid data found when processing input".to_owned(),
+                    code,
+                },
+            }))
+        };
+        let kind = TrackKind::Subtitle;
+
+        assert_eq!(
+            exit(Some(AvError::InvalidData)).reason(kind, Path::new("page.html")),
+            "not a subtitle or video file",
+            "an extension the dialog does not offer"
+        );
+        assert_eq!(
+            exit(Some(AvError::InvalidData)).reason(kind, Path::new("subs.srt")),
+            "ffprobe recognised no format: not a media file, or a damaged one",
+            "the right kind of file: core's words"
+        );
+        assert_eq!(
+            exit(None).reason(kind, Path::new("page.html")),
+            "ffprobe: Invalid data found when processing input",
+            "without ffprobe's code the extension proves nothing"
+        );
+
+        let spawn = PickFailure::Probe(Arc::new(Error::Probe {
+            path: "x".into(),
+            source: ProbeError::Spawn(std::io::Error::other("boom")),
+        }));
+        assert_eq!(
+            spawn.reason(kind, Path::new("page.html")),
+            "Failed to execute ffprobe: boom"
+        );
+        assert_eq!(
+            PickFailure::NoTracks.reason(TrackKind::Audio, Path::new("x.mkv")),
+            "no audio tracks"
+        );
     }
 
     #[test]

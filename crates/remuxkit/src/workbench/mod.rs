@@ -101,6 +101,8 @@ pub enum Message {
     Add(TrackKind),
     /// Take a borrowed track's row away, with its edits
     Remove(TrackRef),
+    /// Take a failed pick's strip away
+    Dismiss(TrackKind, PathBuf),
     /// A row dragged to a new position among the rows of its class
     Move(TrackRef, usize),
     /// A drag near the edge of the track list wants it scrolled by this much
@@ -222,7 +224,7 @@ pub fn update(
                 state.flags_open = None;
             }
         }
-        Message::Add(_) => {}
+        Message::Add(_) | Message::Dismiss(..) => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
             if state.flags_open == Some(track) {
@@ -354,7 +356,11 @@ pub fn add(
     kind: TrackKind,
     path: PathBuf,
     info: MediaInfo,
-) {
+) -> bool {
+    if !offers(&info, kind) {
+        return false;
+    }
+
     let source = match edits.spec.extras.iter().position(|p| *p == path) {
         Some(at) => at + 1,
         None => {
@@ -364,6 +370,7 @@ pub fn add(
         }
     };
     borrow(edits, sources, kind, source);
+    true
 }
 
 /// The `kind` tracks of `source` without a row yet become kept rows at the
@@ -385,6 +392,14 @@ pub fn borrow(edits: &mut Edits, sources: &[MediaInfo], kind: TrackKind, source:
             include(spec, order, selection, sources);
         }
     }
+}
+
+/// Whether the file has a track of the class to borrow
+pub fn offers(info: &MediaInfo, kind: TrackKind) -> bool {
+    info.tracks
+        .iter()
+        .filter_map(TrackSelection::keeping)
+        .any(|s| s.kind == kind)
 }
 
 /// Same text is no edit, nothing is a clear, anything else is set
@@ -497,6 +512,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, state: &'a State) -> Element<'a, Me
                 container(responsive(move |size| tracks(
                     sources,
                     edits,
+                    &file.picks,
                     state,
                     size.width < COMPACT_BELOW
                 )))
@@ -758,6 +774,7 @@ fn spatial_tip(a: &AudioTrack) -> Option<String> {
 fn tracks<'a>(
     sources: &'a [MediaInfo],
     edits: &'a Edits,
+    picks: &'a [files::Pick],
     state: &'a State,
     compact: bool,
 ) -> Element<'a, Message> {
@@ -806,10 +823,8 @@ fn tracks<'a>(
             .and_then(|r| edits.spec.source_path(r.source))
         {
             row.source = Some(
-                Chip::new(elide(&files::file_name_from_path(path), 40), |t| {
-                    t.accent_alt
-                })
-                .tip(Some(path.display().to_string())),
+                Chip::new(files::short_name(path), |t| t.accent_alt)
+                    .tip(Some(path.display().to_string())),
             );
         }
 
@@ -837,7 +852,8 @@ fn tracks<'a>(
         }
     }
 
-    // always in this order; a track never moves between sections
+    // always in this order, the selectable classes even when empty so their
+    // `+` is there; a track never moves between sections
     let sections: [(&str, Rows<'a>, Option<TrackKind>); 4] = [
         ("video", video, Some(TrackKind::Video)),
         ("audio", audio, Some(TrackKind::Audio)),
@@ -846,8 +862,8 @@ fn tracks<'a>(
     ];
     let sections = sections
         .into_iter()
-        .filter(|(_, rows, _)| !rows.is_empty())
-        .map(|(name, rows, kind)| section(name, rows, kind, state, compact));
+        .filter(|(_, rows, kind)| kind.is_some() || !rows.is_empty())
+        .map(|(name, rows, kind)| section(name, rows, kind, picks, state, compact));
 
     scrollable(column(sections).spacing(14).width(Fill))
         .id(TRACKS)
@@ -872,12 +888,13 @@ impl Rows<'_> {
     }
 }
 
-/// A class of tracks under its heading; `kind` brings the keep-all and
-/// exclude-all links for the classes mkvmerge can select
+/// A class of tracks under its heading; `kind` brings the `+`, the keep-all
+/// and exclude-all links and the picks for the classes mkvmerge can select
 fn section<'a>(
     name: &str,
     rows: Rows<'a>,
     kind: Option<TrackKind>,
+    picks: &'a [files::Pick],
     state: &'a State,
     compact: bool,
 ) -> Element<'a, Message> {
@@ -913,31 +930,47 @@ fn section<'a>(
             .delay(Duration::from_millis(200))
             .style(theme::container::tooltip),
         );
+        if picks.iter().any(|p| p.kind == kind && p.failure.is_none()) {
+            header = header.push(
+                text("probing…")
+                    .size(theme::text::SMALL)
+                    .style(theme::text::faint),
+            );
+        }
 
-        // whichever would change nothing is disabled
+        // whichever would change nothing is disabled; an empty section has
+        // neither
         let action = |label: &'static str, message: Option<Message>| {
             button(text(label).size(theme::text::SMALL))
                 .on_press_maybe(message)
                 .padding([2, 9])
                 .style(theme::button::secondary)
         };
-
-        header = header.push(space().width(Fill)).push(
-            row![
-                action(
-                    "keep all",
-                    (kept < selectable).then_some(Message::KeepAll(kind)),
-                ),
-                action(
-                    "exclude all",
-                    (kept > 0).then_some(Message::ExcludeAll(kind)),
-                ),
-            ]
-            .spacing(6),
-        );
+        if selectable > 0 {
+            header = header.push(space().width(Fill)).push(
+                row![
+                    action(
+                        "keep all",
+                        (kept < selectable).then_some(Message::KeepAll(kind)),
+                    ),
+                    action(
+                        "exclude all",
+                        (kept > 0).then_some(Message::ExcludeAll(kind)),
+                    ),
+                ]
+                .spacing(6),
+            );
+        }
     }
 
     let mut body = column![].spacing(3);
+    let failed = picks
+        .iter()
+        .filter(|p| Some(p.kind) == kind)
+        .filter_map(|p| p.failure.as_ref().map(|f| failed_pick(p, f)));
+    for strip in failed {
+        body = body.push(container(strip).padding(padding::left(HANDLE)));
+    }
     if !rows.keyed.is_empty() {
         body = body.push(
             sortable(
@@ -962,6 +995,28 @@ fn section<'a>(
     }
 
     column![header, body].spacing(6).into()
+}
+
+/// A strip under the section header for a pick that is not a source
+fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> Element<'a, Message> {
+    let line = text(format!(
+        "{} · {}",
+        files::short_name(&pick.path),
+        failure.reason(pick.kind, &pick.path)
+    ))
+    .size(theme::text::SMALL)
+    .wrapping(Wrapping::WordOrGlyph)
+    .width(Fill);
+    let dismiss = button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
+        .on_press_with(|| Message::Dismiss(pick.kind, pick.path.clone()))
+        .padding([2, 4])
+        .style(theme::button::ghost);
+
+    container(row![line, dismiss].spacing(8).align_y(Center))
+        .width(Fill)
+        .padding([7, 10])
+        .style(theme::container::warning)
+        .into()
 }
 
 /// What a row shows, gathered per track kind and laid out by [`track_row`]
@@ -1309,22 +1364,6 @@ fn flag_label(flag: TrackFlag) -> &'static str {
     }
 }
 
-/// Collapse the middle of a long name, keeping the start and the extension.
-fn elide(name: &str, max: usize) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= max {
-        return name.to_owned();
-    }
-
-    let tail = max * 2 / 5;
-    let head = max - tail - 1;
-    chars[..head]
-        .iter()
-        .chain(['…'].iter())
-        .chain(&chars[chars.len() - tail..])
-        .collect()
-}
-
 /// Small monospace text
 fn mono<'a>(s: String) -> text::Text<'a, Theme> {
     text(s)
@@ -1575,13 +1614,6 @@ mod tests {
             Message::Name(input(3), "gone".to_owned()),
         );
         assert_eq!(ids(&edits.spec), [1, 2], "an excluded track takes no name");
-    }
-
-    #[test]
-    fn elided_names_keep_their_ends() {
-        assert_eq!(elide("subs.srt", 8), "subs.srt", "fits exactly");
-        assert_eq!(elide("abcdefghij", 7), "abcd…ij", "3:2 around the ellipsis");
-        assert_eq!(elide("ääääääää", 5), "ää…ää", "characters, not bytes");
     }
 
     #[test]
@@ -2052,6 +2084,24 @@ mod tests {
         reset(&mut edits, &sources, &add);
         assert!(edits.spec.track_mut(borrowed).is_none());
         assert_eq!(edits.order, [1, 2, 3].map(input), "its row goes with it");
+    }
+
+    #[test]
+    fn a_file_without_the_class_is_not_added() {
+        let (mut sources, mut edits) = file();
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: vec![subtitle(0)],
+        };
+        assert!(!add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Audio,
+            "x.mks".into(),
+            info
+        ));
+        assert_eq!(sources.len(), 1);
+        assert!(edits.spec.extras.is_empty());
     }
 
     #[test]

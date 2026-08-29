@@ -17,7 +17,9 @@ use remuxkit_core::remux;
 use remuxkit_core::tools::Tools;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::files::{self, Edits, FileEntry, FileId, Files, JobState, Probe, Run, describe};
+use crate::files::{
+    self, Edits, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run, describe,
+};
 use crate::jobs;
 use crate::theme::{self, Element, Theme};
 use crate::workbench;
@@ -290,14 +292,34 @@ impl App {
 
                 // a file already among the sources reuses the probe
                 let mut unknown = Vec::new();
+                let mut refused = Vec::new();
                 for path in paths {
                     let known = edits.spec.sources().position(|p| p == path);
                     match known {
-                        Some(source) => workbench::borrow(edits, sources, kind, source),
+                        Some(source) if workbench::offers(&sources[source], kind) => {
+                            workbench::borrow(edits, sources, kind, source);
+                        }
+                        Some(_) => refused.push(path),
                         None => unknown.push(path),
                     }
                 }
                 replan(sources, edits, plan);
+
+                // picking a failed one again retries it
+                let file = self.files.get_mut(id).expect("editing found it");
+                file.picks.retain(|p| {
+                    p.kind != kind || !(unknown.contains(&p.path) || refused.contains(&p.path))
+                });
+                file.picks.extend(refused.into_iter().map(|path| Pick {
+                    kind,
+                    path,
+                    failure: Some(PickFailure::NoTracks),
+                }));
+                file.picks.extend(unknown.iter().map(|path| Pick {
+                    kind,
+                    path: path.clone(),
+                    failure: None,
+                }));
 
                 Task::batch(unknown.into_iter().map(|path| {
                     self.probe(path.clone(), move |r| {
@@ -306,13 +328,45 @@ impl App {
                 }))
             }
             Message::ExtraProbed(id, kind, path, result) => {
-                // TODO: a failed probe shows under the section header
-                if let Ok(info) = result
-                    && let Some((sources, edits, plan)) = editing(&mut self.files, Some(id))
-                {
-                    workbench::add(edits, sources, kind, path, info);
+                let Some(file) = self.files.get_mut(id) else {
+                    return Task::none();
+                };
+
+                file.picks.retain(|p| !(p.kind == kind && p.path == path));
+                let info = match result {
+                    Ok(info) => info,
+                    Err(error) => {
+                        file.picks.push(Pick {
+                            kind,
+                            path,
+                            failure: Some(PickFailure::Probe(error)),
+                        });
+                        return Task::none();
+                    }
+                };
+
+                let Some((sources, edits, plan)) = editing(&mut self.files, Some(id)) else {
+                    return Task::none();
+                };
+                if workbench::add(edits, sources, kind, path.clone(), info) {
                     replan(sources, edits, plan);
+                    return Task::none();
                 }
+
+                let file = self.files.get_mut(id).expect("editing found it");
+                file.picks.push(Pick {
+                    kind,
+                    path,
+                    failure: Some(PickFailure::NoTracks),
+                });
+
+                Task::none()
+            }
+            Message::Workbench(workbench::Message::Dismiss(kind, path)) => {
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
+                    file.picks.retain(|p| !(p.kind == kind && p.path == path));
+                }
+
                 Task::none()
             }
             Message::Workbench(message) => match editing(&mut self.files, self.active) {
@@ -385,6 +439,9 @@ impl App {
                 if let Some((sources, edits, plan)) = editing(&mut self.files, self.active) {
                     workbench::reset_all(edits, sources);
                     replan(sources, edits, plan);
+                }
+                if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
+                    file.picks.retain(|p| p.failure.is_none());
                 }
 
                 Task::none()
@@ -1634,6 +1691,104 @@ mod tests {
             borrowed(&app),
             (2, 1, 1),
             "a file with a job takes no extras"
+        );
+    }
+
+    #[test]
+    fn a_failed_pick_stays_until_dismissed_or_picked_again() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: vec![audio(0)],
+        };
+        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
+        app.active = Some(id);
+        let kind = remux::TrackKind::Subtitle;
+        let picked = |paths: &[&str]| {
+            Message::ExtraPicked(id, kind, paths.iter().map(PathBuf::from).collect())
+        };
+        let failed = |path: &str| {
+            let error = Error::Probe {
+                path: path.into(),
+                source: remuxkit_core::error::ProbeError::Spawn(std::io::Error::other("boom")),
+            };
+            Message::ExtraProbed(id, kind, path.into(), Err(Arc::new(error)))
+        };
+        let picks = |app: &App| -> Vec<(String, bool)> {
+            let file = app.files.get(id).unwrap();
+            file.picks
+                .iter()
+                .map(|p| (p.path.display().to_string(), p.failure.is_some()))
+                .collect()
+        };
+
+        let _ = app.handle(picked(&["x.srt", "y.srt"]));
+        assert_eq!(
+            picks(&app),
+            [("x.srt".to_owned(), false), ("y.srt".to_owned(), false)],
+            "both probing"
+        );
+
+        let _ = app.handle(failed("x.srt"));
+        let _ = app.handle(failed("y.srt"));
+        assert_eq!(
+            picks(&app),
+            [("x.srt".to_owned(), true), ("y.srt".to_owned(), true)]
+        );
+
+        let _ = app.handle(picked(&["y.srt"]));
+        assert_eq!(
+            picks(&app),
+            [("x.srt".to_owned(), true), ("y.srt".to_owned(), false)],
+            "picked again: probing, its failure gone"
+        );
+
+        let _ = app.handle(Message::Workbench(workbench::Message::Dismiss(
+            kind,
+            "x.srt".into(),
+        )));
+        assert_eq!(picks(&app), [("y.srt".to_owned(), false)], "dismissed");
+    }
+
+    #[test]
+    fn a_file_without_the_class_is_refused_with_a_reason() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: vec![audio(0)],
+        };
+        app.files.get_mut(id).unwrap().probe = Probe::ready(info.clone(), Path::new("a.mkv"));
+        let kind = remux::TrackKind::Subtitle;
+        let strips = |app: &App| -> Vec<String> {
+            let file = app.files.get(id).unwrap();
+            file.picks
+                .iter()
+                .map(|p| {
+                    let reason = p.failure.as_ref().map(|f| f.reason(p.kind, &p.path));
+                    format!("{} · {}", p.path.display(), reason.unwrap_or_default())
+                })
+                .collect()
+        };
+
+        // the input itself, for a class it has none of
+        let _ = app.handle(Message::ExtraPicked(id, kind, vec!["a.mkv".into()]));
+        assert_eq!(strips(&app), ["a.mkv · no subtitle tracks"]);
+
+        // a probed extra with none of the class
+        let _ = app.handle(Message::ExtraProbed(id, kind, "x.mkv".into(), Ok(info)));
+        assert_eq!(
+            strips(&app),
+            ["a.mkv · no subtitle tracks", "x.mkv · no subtitle tracks"]
+        );
+        let Probe::Ready { sources, edits, .. } = &app.files.get(id).unwrap().probe else {
+            unreachable!()
+        };
+        assert_eq!(
+            (sources.len(), edits.spec.extras.len()),
+            (1, 0),
+            "never became a source"
         );
     }
 }
