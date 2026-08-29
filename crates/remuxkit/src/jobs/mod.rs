@@ -2,10 +2,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::widget::scrollable::AbsoluteOffset;
-use iced::widget::text::{Span, Wrapping};
+use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, container, operation, progress_bar, rich_text, row, scrollable, space, span,
-    text,
+    button, column, container, operation, progress_bar, row, scrollable, space, text,
 };
 use iced::{Center, Fill, Task, padding};
 use remuxkit_core::error::Error;
@@ -19,7 +18,7 @@ use remuxkit_core::remux::{
 use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe, short_name};
 use crate::sortable::sortable;
 use crate::theme::{self, Element, Theme};
-use crate::widgets;
+use crate::widgets::{self, Chip, chip};
 
 /// The grip zone in front of a queued row; the running row is inset to line up
 const HANDLE: f32 = 18.0;
@@ -89,9 +88,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
             canceller.is_some() && !cancelling,
             *cancelling,
         ),
-        (Probe::Ready { edits, plan, .. }, Some(JobState::Queued)) => {
-            queued(&edits.spec, plan, palette)
-        }
+        (Probe::Ready { edits, plan, .. }, Some(JobState::Queued)) => queued(&edits.spec, plan),
         (
             Probe::Ready {
                 sources,
@@ -131,12 +128,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
                 plan,
             },
             None,
-        ) => preview(
-            &edits.spec,
-            plan,
-            in_place_possible(&edits.spec, sources),
-            palette,
-        ),
+        ) => preview(&edits.spec, plan, in_place_possible(&edits.spec, sources)),
     }
 }
 
@@ -250,15 +242,10 @@ fn empty<'a>(status: String) -> Element<'a, Message> {
     .into()
 }
 
-fn preview<'a>(
-    spec: &'a RemuxSpec,
-    plan: &'a Plan,
-    can_in_place: bool,
-    palette: &Theme,
-) -> Element<'a, Message> {
+fn preview<'a>(spec: &'a RemuxSpec, plan: &'a Plan, can_in_place: bool) -> Element<'a, Message> {
     let mut pane = column![
         output_section(spec, true, can_in_place),
-        changes_section(&plan.changes, spec, true, palette).height(Fill),
+        changes_section(&plan.changes, spec, true).height(Fill),
         footer(plan),
     ]
     .spacing(18);
@@ -276,10 +263,10 @@ fn preview<'a>(
 }
 
 /// The job as it waits its turn: the preview, read-only, and Remove
-fn queued<'a>(spec: &'a RemuxSpec, plan: &'a Plan, palette: &Theme) -> Element<'a, Message> {
+fn queued<'a>(spec: &'a RemuxSpec, plan: &'a Plan) -> Element<'a, Message> {
     column![
         output_section(spec, false, false),
-        changes_section(&plan.changes, spec, false, palette).height(Fill),
+        changes_section(&plan.changes, spec, false).height(Fill),
         footer(plan),
         widgets::action("Remove from queue")
             .on_press(Message::Dequeue)
@@ -633,12 +620,13 @@ fn output_section<'a>(
     section.into()
 }
 
-/// `editable` allows resetting changes; a queued job's list is display only
+/// The verb column, behind a nested line's `↳`
+const VERB_COLUMN: f32 = 82.0;
+
 fn changes_section<'a>(
     changes: &'a [Change],
     spec: &'a RemuxSpec,
     editable: bool,
-    palette: &Theme,
 ) -> iced::widget::Column<'a, Message, Theme> {
     let mut header = row![title(match changes.len() {
         0 => "CHANGES".to_owned(),
@@ -661,146 +649,183 @@ fn changes_section<'a>(
             .wrapping(Wrapping::WordOrGlyph)
             .into()
     } else {
-        scrollable(
-            column(
-                changes
-                    .iter()
-                    .map(|c| change_line(c, spec, editable, palette)),
-            )
-            .spacing(6),
-        )
-        .direction(scrollable::Direction::Vertical(
-            theme::scrollable::thin_scrollbar(),
-        ))
-        .into()
+        // consecutive changes on one track share its subject
+        let mut previous = None;
+        let lines = changes.iter().map(move |c| {
+            let track = c.track();
+            let nested = track.is_some() && track == previous;
+            previous = track;
+            change_line(c, spec, nested, editable)
+        });
+
+        scrollable(column(lines).spacing(6))
+            .direction(scrollable::Direction::Vertical(
+                theme::scrollable::thin_scrollbar(),
+            ))
+            .into()
     };
 
     column![header, body].spacing(8)
 }
 
-/// One change and its `↺`, which undoes the edit behind it
+/// One change as verb · subject · detail, and its `↺`, which undoes the
+/// edit behind it. A nested line leaves the subject to the line above it.
 fn change_line<'a>(
     c: &'a Change,
     spec: &RemuxSpec,
+    nested: bool,
     editable: bool,
-    palette: &Theme,
 ) -> Element<'a, Message> {
-    let line = rich_text(spans(c, spec, palette))
-        .wrapping(Wrapping::WordOrGlyph)
-        .width(Fill);
+    let (verb, subject, detail) = parts(c, spec, nested);
+    let verb = mono(verb.to_owned()).style(theme::text::dim);
+    // a change on the same track as the line above hangs off it
+    let verb: Element<'_, Message> = if nested {
+        let corner = theme::icon::glyph(theme::icon::CORNER)
+            .size(theme::text::SMALL)
+            .style(theme::text::faint);
+        row![corner, verb].spacing(4).align_y(Center).into()
+    } else {
+        verb.into()
+    };
+    let verb = container(verb).width(VERB_COLUMN);
+    let content = row(subject.into_iter().chain(detail))
+        .spacing(6)
+        .align_y(Center)
+        .wrap();
 
-    if !editable {
-        return line.into();
+    let mut line = row![verb, container(content).width(Fill)]
+        .spacing(6)
+        .align_y(Center);
+    if editable {
+        line = line.push(
+            button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
+                .on_press_with(|| Message::Reset(c.clone()))
+                .padding([2, 7])
+                .style(theme::button::secondary),
+        );
     }
 
-    let reset = button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
-        .on_press_with(|| Message::Reset(c.clone()))
-        .padding([2, 7])
-        .style(theme::button::secondary);
-
-    row![line, reset].spacing(8).into()
+    line.into()
 }
 
-/// Adds additional styling to the `Change`'s `Display` implementation. A
-/// borrowed track's id is followed by its file name
-fn spans(c: &Change, spec: &RemuxSpec, palette: &Theme) -> Vec<Span<'static>> {
-    let dim = |s: String| span(s).color(palette.text_dim);
-    let source = |track: &TrackRef| {
-        spec.source_path(track.source)
-            .filter(|_| track.source != 0)
-            .map(|path| span(format!(" {}", short_name(path))).color(palette.accent_alt))
+type Parts<'a> = (
+    &'static str,
+    Vec<Element<'a, Message>>,
+    Vec<Element<'a, Message>>,
+);
+
+/// A change as its verb, the track it is about in its class colour (left
+/// out when nested) and the rest
+fn parts<'a>(c: &'a Change, spec: &RemuxSpec, nested: bool) -> Parts<'a> {
+    let class = |kind: TrackKind| -> Element<'a, Message> {
+        text(kind.to_string())
+            .style(theme::text::class(Some(kind)))
+            .into()
     };
-    let subject = |kind: &TrackKind, track: &TrackRef| {
-        let id = span(format!("{kind} #{}", track.id)).color(palette.class_color(*kind));
-        [id].into_iter().chain(source(track))
-    };
-    let refs = |tracks: &[TrackRef]| -> Vec<Span<'static>> {
-        if tracks.is_empty() {
-            return vec![span("none")];
+    let subject = |kind: TrackKind, track: TrackRef| -> Vec<Element<'a, Message>> {
+        if nested {
+            return Vec::new();
         }
 
-        let mut out = Vec::new();
-        for (i, track) in tracks.iter().enumerate() {
-            if i > 0 {
-                out.push(span(", "));
-            }
-            out.push(span(format!("#{}", track.id)));
-            out.extend(source(track));
-        }
+        let mut out = vec![class(kind)];
+        out.extend(source_chip(spec, track));
+        out.push(text(format!("#{track}")).into());
         out
     };
+    let plain = |s: String| -> Element<'a, Message> { text(s).into() };
+    let faint = |s: String| -> Element<'a, Message> { text(s).style(theme::text::faint).into() };
 
     match c {
-        Change::Drop { track, kind, saves } => {
-            let mut out = vec![dim("drop ".to_owned())];
-            out.extend(subject(kind, track));
-            if let Some(bytes) = saves {
-                out.push(
-                    span(format!(" · saves {}", format_size(*bytes))).color(palette.text_faint),
-                );
-            }
-            out
-        }
-        Change::Add { track, kind, size } => {
-            let mut out = vec![dim("add ".to_owned())];
-            out.extend(subject(kind, track));
-            if let Some(bytes) = size {
-                out.push(span(format!(" · {}", format_size(*bytes))).color(palette.text_faint));
-            }
-
-            out
-        }
+        Change::Drop { track, kind, saves } => (
+            "drop",
+            subject(*kind, *track),
+            saves
+                .map(|b| faint(format!("saves {}", format_size(b))))
+                .into_iter()
+                .collect(),
+        ),
+        Change::Add { track, kind, size } => (
+            "add",
+            subject(*kind, *track),
+            size.map(|b| faint(format_size(b))).into_iter().collect(),
+        ),
         Change::Default { kind, from, to } => {
-            let mut out = vec![
-                dim("default ".to_owned()),
-                span(kind.to_string()).color(palette.class_color(*kind)),
-                dim(" · ".to_owned()),
-            ];
-            out.extend(refs(from));
-            out.push(span(" → "));
-            out.extend(refs(to));
-            out
+            let mut detail = refs(spec, from);
+            detail.push(plain("→".to_owned()));
+            detail.extend(refs(spec, to));
+            ("default", vec![class(*kind)], detail)
         }
         Change::Flag {
             track,
             kind,
             flag,
             set,
-        } => {
-            let mut out: Vec<Span<'static>> = subject(kind, track).collect();
-            out.push(dim(format!(" · {} ", if *set { "set" } else { "clear" })));
-            out.push(span(flag.to_string()));
-            out
-        }
+        } => (
+            if *set { "set" } else { "clear" },
+            subject(*kind, *track),
+            vec![plain(flag.to_string())],
+        ),
         Change::Language {
             track,
             kind,
             from,
             to,
-        } => {
-            let mut out: Vec<Span<'static>> = subject(kind, track).collect();
-            out.push(dim(" · language ".to_owned()));
-            out.push(span(format!(
+        } => (
+            "language",
+            subject(*kind, *track),
+            vec![plain(format!(
                 "{} → {to}",
                 from.as_deref().unwrap_or("none")
-            )));
-            out
-        }
+            ))],
+        ),
         Change::Name {
             track,
             kind,
             from,
             to,
-        } => {
-            let mut out: Vec<Span<'static>> = subject(kind, track).collect();
-            out.push(dim(" · name ".to_owned()));
-            out.push(span(format!("{} → {}", quoted(from), quoted(to))));
-            out
-        }
-        Change::Title { .. } | Change::Reorder | Change::DropChapters | Change::DropAttachments => {
-            vec![span(c.to_string())]
-        }
+        } => (
+            "name",
+            subject(*kind, *track),
+            vec![plain(format!("{} → {}", quoted(from), quoted(to)))],
+        ),
+        Change::Title { from, to } => (
+            "title",
+            Vec::new(),
+            vec![plain(format!("{} → {}", quoted(from), quoted(to)))],
+        ),
+        Change::Reorder => ("reorder", Vec::new(), vec![plain("tracks".to_owned())]),
+        Change::DropChapters => ("drop", Vec::new(), vec![plain("chapters".to_owned())]),
+        Change::DropAttachments => ("drop", Vec::new(), vec![plain("attachments".to_owned())]),
     }
+}
+
+/// The change row's source chip
+fn source_chip<'a>(spec: &RemuxSpec, track: TrackRef) -> Option<Element<'a, Message>> {
+    let path = spec
+        .source_path(track.source)
+        .filter(|_| track.source != 0)?;
+    let chip =
+        Chip::new(short_name(path, 16), |t| t.accent_alt).tip(Some(path.display().to_string()));
+    Some(chip_element(chip))
+}
+
+fn chip_element<'a>(c: Chip) -> Element<'a, Message> {
+    chip(c, [1, 6])
+}
+
+/// `#1, ▮other.mkv #A1`: tracks with their chips, or `none`
+fn refs<'a>(spec: &RemuxSpec, tracks: &[TrackRef]) -> Vec<Element<'a, Message>> {
+    if tracks.is_empty() {
+        return vec![text("none").into()];
+    }
+
+    let mut out = Vec::new();
+    for (i, track) in tracks.iter().enumerate() {
+        out.extend(source_chip(spec, *track));
+        let comma = if i + 1 < tracks.len() { "," } else { "" };
+        out.push(text(format!("#{track}{comma}")).into());
+    }
+    out
 }
 
 /// Why the job cannot run yet

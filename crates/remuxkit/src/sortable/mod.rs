@@ -95,20 +95,22 @@ impl<'a, K, Message> Sortable<'a, K, Message> {
         }
     }
 
+    /// The grip, centred on the row's head
     fn draw_handle(
         &self,
         renderer: &mut Renderer,
         theme: &Theme,
         x: f32,
-        row: Rectangle,
+        row: Layout<'_>,
         status: Status,
     ) {
         let style = theme::sortable::style(theme, status);
+        let head = head(row);
         let zone = Rectangle {
             x,
-            y: row.y,
+            y: head.y,
             width: self.handle,
-            height: row.height,
+            height: head.height,
         };
         renderer.fill_text(
             Text {
@@ -127,6 +129,11 @@ impl<'a, K, Message> Sortable<'a, K, Message> {
             zone,
         );
     }
+}
+
+/// A row's first block
+fn head(row: Layout<'_>) -> Rectangle {
+    row.children().next().map_or(row.bounds(), |l| l.bounds())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,7 +524,7 @@ where
                     child_cursor,
                     &seen,
                 );
-                self.draw_handle(renderer, theme, list.x, rows[i], status);
+                self.draw_handle(renderer, theme, list.x, child_layout, status);
             };
             if offset != 0.0 {
                 renderer.with_translation(Vector::new(0.0, offset), paint);
@@ -568,7 +575,7 @@ where
                         },
                         Color::TRANSPARENT,
                     );
-                    self.draw_handle(renderer, theme, list.x, bounds, Status::Dragging);
+                    self.draw_handle(renderer, theme, list.x, child_layout, Status::Dragging);
                 });
             });
         }
@@ -684,5 +691,20 @@ mod tests {
         assert_eq!(clamp_dy(list, row, -80.0), -50.0);
         assert_eq!(clamp_dy(list, row, 500.0), 110.0);
         assert_eq!(clamp_dy(list, row, 12.0), 12.0);
+    }
+
+    #[test]
+    fn the_grip_sits_by_the_first_block() {
+        let card = layout::Node::new(Size::new(200.0, 60.0));
+        let strip = layout::Node::new(Size::new(200.0, 30.0)).move_to(Point::new(0.0, 70.0));
+        let row = layout::Node::with_children(Size::new(200.0, 100.0), vec![card, strip]);
+        assert_eq!(
+            head(Layout::new(&row)),
+            Rectangle::new(Point::ORIGIN, Size::new(200.0, 60.0)),
+            "the strip under the card does not pull the grip down"
+        );
+
+        let bare = layout::Node::new(Size::new(200.0, 40.0));
+        assert_eq!(head(Layout::new(&bare)).height, 40.0);
     }
 }

@@ -7,7 +7,7 @@ use iced::widget::{
     button, column, combo_box, container, operation, responsive, row, scrollable, space, stack,
     text, text_input, tooltip,
 };
-use iced::{Center, Color, Fill, Right, Task, padding};
+use iced::{Center, Fill, Right, Task, padding};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
@@ -23,7 +23,7 @@ use remuxkit_core::remux::{
 use crate::files::{self, Edits, FileEntry, FileId, Probe};
 use crate::sortable::sortable;
 use crate::theme::{self, Element, Theme};
-use crate::widgets;
+use crate::widgets::{self, Chip, chip, mono};
 use crate::workbench::languages::Entry;
 
 mod languages;
@@ -565,45 +565,6 @@ fn header<'a>(
         .into()
 }
 
-type Pick = fn(&Theme) -> Color;
-
-/// A fact in a class colour. `tip` carries the hover tooltip
-struct Chip {
-    label: String,
-    color: Pick,
-    tip: Option<String>,
-}
-
-impl Chip {
-    fn new(label: impl Into<String>, color: Pick) -> Chip {
-        Chip {
-            label: label.into(),
-            color,
-            tip: None,
-        }
-    }
-
-    fn tip(mut self, tip: Option<String>) -> Chip {
-        self.tip = tip;
-        self
-    }
-}
-
-fn chip<'a>(chip: Chip, padding: [u16; 2]) -> Element<'a, Message> {
-    let body = container(mono(chip.label))
-        .padding(padding)
-        .style(theme::container::chip(chip.color));
-    match chip.tip {
-        Some(tip) => tooltip(body, mono(tip), tooltip::Position::Bottom)
-            .gap(4)
-            .padding(8)
-            .delay(Duration::from_millis(200))
-            .style(theme::container::tooltip)
-            .into(),
-        None => body.into(),
-    }
-}
-
 /// `4K HEVC 10-bit` · `DV P8.1` · `Atmos 7.1` · `3:08:36 · 31.9 GiB` · `1 warning`
 fn summary_chips(info: &MediaInfo) -> Vec<Chip> {
     let mut chips = Vec::new();
@@ -836,7 +797,7 @@ fn tracks<'a>(
             .and_then(|r| edits.spec.source_path(r.source))
         {
             row.source = Some(
-                Chip::new(files::short_name(path), |t| t.accent_alt)
+                Chip::new(files::short_name(path, 40), |t| t.accent_alt)
                     .tip(Some(path.display().to_string())),
             );
         }
@@ -1014,7 +975,7 @@ fn section<'a>(
 fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> Element<'a, Message> {
     let line = text(format!(
         "{} · {}",
-        files::short_name(&pick.path),
+        files::short_name(&pick.path, 40),
         failure.reason(pick.kind, &pick.path)
     ))
     .size(theme::text::SMALL)
@@ -1028,7 +989,7 @@ fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> El
     container(row![line, dismiss].spacing(8).align_y(Center))
         .width(Fill)
         .padding([7, 10])
-        .style(theme::container::warning)
+        .style(theme::container::danger)
         .into()
 }
 
@@ -1053,7 +1014,7 @@ struct TrackRow<'a> {
     flags: Vec<(TrackFlag, bool)>,
     /// Facts stated as outlined tags: interlaced, cover
     tags: Vec<&'static str>,
-    /// `#id` and the facts not already in the name, one mono line
+    /// The facts not already in the name, one mono line
     meta: Vec<String>,
     warnings: Vec<String>,
 }
@@ -1139,7 +1100,7 @@ fn common_row<'a>(
         Some(Edit::Keep) | None => c.title.as_deref(),
     };
 
-    let mut meta = vec![format!("#{}", c.index)];
+    let mut meta = Vec::new();
     if title.is_some() {
         meta.extend(head.iter().cloned());
     }
@@ -1175,18 +1136,17 @@ fn track_row<'a>(r: TrackRow<'a>, state: &'a State, compact: bool) -> Element<'a
     let excluded = r.id.is_some() && !kept;
     let borrowed = r.id.is_some_and(|r| r.source != 0);
 
-    // the output position, or a dash while excluded
-    let out = mono(match (r.id, r.out) {
-        (Some(_), Some(n)) => n.to_string(),
-        (Some(_), None) => "—".to_owned(),
-        (None, _) => String::new(),
+    // the track as the change list: `#1`, `#A0`
+    let out = mono(match r.id {
+        Some(id) => format!("#{id}"),
+        None => String::new(),
     })
     .style(if kept {
         theme::text::color(|t| t.accent)
     } else {
         theme::text::color(|t| t.text_faint)
     })
-    .width(30)
+    .width(40)
     .center();
 
     // kept tracks are named in place; the rest just state theirs
@@ -1204,21 +1164,26 @@ fn track_row<'a>(r: TrackRow<'a>, state: &'a State, compact: bool) -> Element<'a
         .padding([3.0, TEXT_INSET])
         .into(),
     };
-    let meta = mono(r.meta.join(" · ")).style(if excluded {
+    let facts = mono(r.meta.join(" · ")).style(if excluded {
         theme::text::faint
     } else {
         theme::text::dim
     });
-    let meta: Element<'_, Message> = match r.source {
-        Some(source) => row![chip(source, [1, 6]), meta]
-            .spacing(6)
-            .align_y(Center)
-            .wrap()
-            .into(),
-        None => meta.into(),
+    let meta: Option<Element<'_, Message>> = match (r.source, r.meta.is_empty()) {
+        (Some(source), _) => Some(
+            row![chip(source, [1, 6]), facts]
+                .spacing(6)
+                .align_y(Center)
+                .wrap()
+                .into(),
+        ),
+        (None, false) => Some(facts.into()),
+        (None, true) => None,
     };
-    let meta = container(meta).padding(padding::left(TEXT_INSET));
-    let details = column![name, meta].spacing(2).width(Fill);
+    let meta = meta.map(|m| container(m).padding(padding::left(TEXT_INSET)).into());
+    let details = column([name].into_iter().chain(meta))
+        .spacing(2)
+        .width(Fill);
 
     let mut line = row![out, details].spacing(10).align_y(Center);
     if !r.chips.is_empty() {
@@ -1375,14 +1340,6 @@ fn flag_label(flag: TrackFlag) -> &'static str {
         TrackFlag::Original => "original",
         TrackFlag::TextDescriptions => "text descriptions",
     }
-}
-
-/// Small monospace text
-fn mono<'a>(s: String) -> text::Text<'a, Theme> {
-    text(s)
-        .size(theme::text::SMALL)
-        .font(theme::font::MONO)
-        .wrapping(Wrapping::WordOrGlyph)
 }
 
 /// "DTS-HD MA", "TrueHD"

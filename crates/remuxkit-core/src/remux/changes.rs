@@ -76,6 +76,22 @@ impl Change {
             | Change::Name { .. } => false,
         }
     }
+
+    /// The track the change is about
+    pub fn track(&self) -> Option<TrackRef> {
+        match self {
+            Change::Drop { track, .. }
+            | Change::Add { track, .. }
+            | Change::Flag { track, .. }
+            | Change::Language { track, .. }
+            | Change::Name { track, .. } => Some(*track),
+            Change::Title { .. }
+            | Change::Reorder
+            | Change::Default { .. }
+            | Change::DropChapters
+            | Change::DropAttachments => None,
+        }
+    }
 }
 
 /// The dry-run wording

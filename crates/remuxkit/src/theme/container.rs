@@ -87,7 +87,7 @@ pub fn dot(color: Color) -> impl Fn(&Theme) -> Style {
     }
 }
 
-/// A strip for a blocker: the job cannot run while one shows
+/// A strip for what did not happen: a blocker, a file that was not added
 pub fn danger(theme: &Theme) -> Style {
     Style::default()
         .color(theme.danger)

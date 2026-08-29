@@ -279,9 +279,9 @@ pub fn file_name_from_path(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// The file name as a chip or a change line shows it
-pub fn short_name(path: &Path) -> String {
-    elide(&file_name_from_path(path), 40)
+/// The file name as a chip shows it, eliding the middle if it is too long
+pub fn short_name(path: &Path, max: usize) -> String {
+    elide(&file_name_from_path(path), max)
 }
 
 /// Collapse the middle of a long name, keeping the start and the extension.
