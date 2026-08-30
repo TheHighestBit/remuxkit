@@ -27,7 +27,9 @@ fn scripted(tools: &Tools, spec: &RemuxSpec, steps: Vec<Step>) -> RunningJob {
     start(tools.clone(), spec.clone(), Some(steps))
 }
 
-fn start(tools: Tools, spec: RemuxSpec, steps: Option<Vec<Step>>) -> RunningJob {
+fn start(tools: Tools, mut spec: RemuxSpec, steps: Option<Vec<Step>>) -> RunningJob {
+    spec.prune_extras();
+
     let (events_tx, events) = mpsc::channel(256);
     let cancel = Arc::new(Notify::new());
     let (mut done_tx, done) = oneshot::channel();

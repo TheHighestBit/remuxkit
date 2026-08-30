@@ -430,6 +430,26 @@ impl RemuxSpec {
         Some(source)
     }
 
+    /// Drop the extras no kept track borrows from, renumbering the rest.
+    pub fn prune_extras(&mut self) {
+        let referenced: Vec<usize> = (1..=self.extras.len())
+            .filter(|source| self.tracks.iter().any(|t| t.source == *source))
+            .collect();
+        if referenced.len() == self.extras.len() {
+            return;
+        }
+
+        self.extras = referenced
+            .iter()
+            .map(|&source| self.extras[source - 1].clone())
+            .collect();
+        for t in &mut self.tracks {
+            if let Some(at) = referenced.iter().position(|&source| source == t.source) {
+                t.source = at + 1;
+            }
+        }
+    }
+
     /// The file the job writes: the new file's path, or the source itself
     /// in place
     pub fn target(&self) -> &Path {
@@ -1275,6 +1295,33 @@ mod tests {
         spec.yield_borrowed_defaults(&[quiet, extra]);
         let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
         assert_eq!(defaults, [None, None, None, Some(false)]);
+    }
+
+    #[test]
+    fn pruning_drops_the_extras_nothing_borrows_from() {
+        let input = info(vec![video(0, false)]);
+        let first = info(vec![audio(0, None)]);
+        let second = info(vec![subtitle(0)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        assert_eq!(spec.add_extra("a.ac3".into(), &first), Some(1));
+        assert_eq!(spec.add_extra("b.srt".into(), &second), Some(2));
+
+        spec.prune_extras();
+        assert_eq!(spec.extras.len(), 2, "everything borrowed: no change");
+
+        spec.tracks.retain(|t| t.source != 1);
+        spec.prune_extras();
+        assert_eq!(spec.extras, [PathBuf::from("b.srt")]);
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(
+            refs,
+            [TrackRef::input(0), TrackRef { source: 1, id: 0 }],
+            "the survivor is renumbered"
+        );
+
+        spec.tracks.retain(|t| t.source == 0);
+        spec.prune_extras();
+        assert_eq!(spec.extras, [] as [PathBuf; 0]);
     }
 
     #[test]
