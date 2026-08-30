@@ -1169,6 +1169,7 @@ fn clamp_ratios(width: f32, files: f32, workbench: f32) -> (f32, f32) {
 fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
     let picked = rfd::AsyncFileDialog::new()
         .set_title("Add files")
+        .add_filter("Media files", &files::media_extensions())
         .add_filter("Video files", files::VIDEO_EXTENSIONS)
         .add_filter("All files", &["*"])
         .set_parent(parent)

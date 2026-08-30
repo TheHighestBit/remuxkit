@@ -25,9 +25,9 @@ fn has_extension(path: &Path, any_of: &[&str]) -> bool {
         .is_some_and(|e| any_of.iter().any(|v| v.eq_ignore_ascii_case(e)))
 }
 
-/// What the `+` dialog offers for extra selection
-pub fn extensions(kind: TrackKind) -> Vec<&'static str> {
-    let streams: &[&str] = match kind {
+/// Bare streams of the class
+fn streams(kind: TrackKind) -> &'static [&'static str] {
+    match kind {
         TrackKind::Video => &[
             "h264", "264", "avc", "h265", "265", "hevc", "av1", "obu", "ivf", "vc1", "m2v", "mpg",
             "mpeg",
@@ -37,12 +37,32 @@ pub fn extensions(kind: TrackKind) -> Vec<&'static str> {
             "ogg", "mp3", "mp2", "wav", "m4a", "mka",
         ],
         TrackKind::Subtitle => &["srt", "ass", "ssa", "vtt", "sup", "idx", "usf", "mks"],
-    };
-    streams.iter().chain(VIDEO_EXTENSIONS).copied().collect()
+    }
+}
+
+/// What the `+` dialog offers for extra selection
+pub fn extensions(kind: TrackKind) -> Vec<&'static str> {
+    streams(kind)
+        .iter()
+        .chain(VIDEO_EXTENSIONS)
+        .copied()
+        .collect()
+}
+
+/// What the add-files dialog offers: any of it opens as a job, a bare
+/// stream being the container-to-be
+pub fn media_extensions() -> Vec<&'static str> {
+    VIDEO_EXTENSIONS
+        .iter()
+        .chain(streams(TrackKind::Video))
+        .chain(streams(TrackKind::Audio))
+        .chain(streams(TrackKind::Subtitle))
+        .copied()
+        .collect()
 }
 
 /// Walk `dirs` depth-first in sorted order, handing each directory's video
-/// files (sorted) to `emit` as they are found
+/// files (sorted) to `emit` as they are found. Containers only.
 pub fn find_videos(
     dirs: &[PathBuf],
     mut emit: impl FnMut(Vec<PathBuf>) -> bool,
@@ -379,6 +399,22 @@ mod tests {
         assert!(!is_video(Path::new("a.mkv.part")));
         assert!(!is_video(Path::new("a.srt")));
         assert!(!is_video(Path::new("mkv")));
+    }
+
+    #[test]
+    fn the_dialogs_offer_each_extension_once() {
+        let media = media_extensions();
+        for ext in ["mkv", "h264", "ac3", "srt"] {
+            assert!(media.contains(&ext), "{ext}");
+        }
+        let mut unique = media.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), media.len(), "a container is listed once");
+
+        let audio = extensions(TrackKind::Audio);
+        assert!(audio.contains(&"ac3") && audio.contains(&"mkv"));
+        assert!(!audio.contains(&"srt"), "a class dialog stays on its class");
     }
 
     #[test]
