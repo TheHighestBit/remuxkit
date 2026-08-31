@@ -9,6 +9,17 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::error::{Error, ProbeError};
 use crate::job::{Job, JobError, JobEvent, JobHandle, JobOutcome};
 
+/// Timeout for tools that would wedge the GUI if they never return
+pub const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `cmd.output()` within `limit`
+async fn run_with_timeout(
+    limit: std::time::Duration,
+    cmd: &mut tokio::process::Command,
+) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(limit, cmd.output()).await
+}
+
 /// The external binaries remuxkit shells out to.
 ///
 /// All subprocess invocations live in this module. Construct one at startup
@@ -64,11 +75,14 @@ impl Tools {
         args: &[&str],
         input: &Path,
     ) -> Result<Vec<u8>, ProbeError> {
-        let output = command(&self.ffprobe)
-            .args(args)
-            .arg(absolute_input(input))
-            .output()
+        let mut cmd = command(&self.ffprobe);
+        cmd.args(args).arg(absolute_input(input));
+        let output = run_with_timeout(TOOL_TIMEOUT, &mut cmd)
             .await
+            .map_err(|_| ProbeError::Timeout {
+                tool: "ffprobe",
+                secs: TOOL_TIMEOUT.as_secs(),
+            })?
             .map_err(ProbeError::Spawn)?;
 
         if !output.status.success() {
@@ -88,12 +102,9 @@ impl Tools {
     /// `mkvmerge -J` identification, best-effort per file: `None` when
     /// mkvmerge cannot read this particular input
     pub(crate) async fn mkvmerge_identify(&self, input: &Path) -> Option<Vec<u8>> {
-        let output = command(&self.mkvmerge)
-            .arg("-J")
-            .arg(absolute_input(input))
-            .output()
-            .await
-            .ok()?;
+        let mut cmd = command(&self.mkvmerge);
+        cmd.arg("-J").arg(absolute_input(input));
+        let output = run_with_timeout(TOOL_TIMEOUT, &mut cmd).await.ok()?.ok()?;
 
         // 0 = clean, 1 = identified with warnings
         matches!(output.status.code(), Some(0 | 1)).then_some(output.stdout)
@@ -102,12 +113,9 @@ impl Tools {
     /// `mediainfo --Output=JSON`, best-effort per file: `None` when
     /// MediaInfo cannot read this particular input
     pub(crate) async fn mediainfo_json(&self, input: &Path) -> Option<Vec<u8>> {
-        let output = command(&self.mediainfo)
-            .arg("--Output=JSON")
-            .arg(absolute_input(input))
-            .output()
-            .await
-            .ok()?;
+        let mut cmd = command(&self.mediainfo);
+        cmd.arg("--Output=JSON").arg(absolute_input(input));
+        let output = run_with_timeout(TOOL_TIMEOUT, &mut cmd).await.ok()?.ok()?;
 
         output.status.success().then_some(output.stdout)
     }
@@ -380,24 +388,23 @@ fn command(program: &Path) -> tokio::process::Command {
 }
 
 async fn check(path: &Path, tool: &'static str, args: &[&str]) -> Result<(), Error> {
-    let output = command(path)
-        .args(args)
-        .output()
+    let unavailable = |source| Error::ToolUnavailable {
+        tool,
+        path: path.to_owned(),
+        source,
+    };
+
+    let mut cmd = command(path);
+    cmd.args(args);
+    let output = run_with_timeout(TOOL_TIMEOUT, &mut cmd)
         .await
-        .map_err(|e| Error::ToolUnavailable {
-            tool,
-            path: path.to_owned(),
-            source: Some(e),
-        })?;
+        .map_err(|_| unavailable(Some(std::io::ErrorKind::TimedOut.into())))?
+        .map_err(|e| unavailable(Some(e)))?;
 
     if output.status.success() {
         Ok(())
     } else {
-        Err(Error::ToolUnavailable {
-            tool,
-            path: path.to_owned(),
-            source: None,
-        })
+        Err(unavailable(None))
     }
 }
 
@@ -584,6 +591,21 @@ mod tests {
             drained.is_ok(),
             "the driver must exit once the handle is dropped"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_tool_times_out() {
+        // the stalled program itself, not a shell wrapper: killing the
+        // shell would orphan the child, which lingers holding the pipes
+        #[cfg(windows)]
+        let (prog, args) = ("ping", ["-n", "30", "127.0.0.1"]);
+        #[cfg(not(windows))]
+        let (prog, args) = ("sleep", ["30"]);
+
+        let mut cmd = command(Path::new(prog));
+        cmd.args(args);
+        let out = run_with_timeout(std::time::Duration::from_millis(200), &mut cmd).await;
+        assert!(out.is_err(), "a stalled child must not be awaited forever");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use remuxkit_core::job::{JobEvent, JobOutcome};
@@ -6,6 +6,7 @@ use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
     Destination, Edit, Plan, RemuxSpec, TrackFlag, TrackRef, TrackSelection, Verification, plan,
+    same_path,
 };
 use remuxkit_core::tools::Tools;
 
@@ -20,12 +21,13 @@ pub(crate) async fn run(
     output: Option<PathBuf>,
     opts: &RemuxOpts,
 ) -> anyhow::Result<()> {
+    let adds = added_files(&path, &opts.add)?;
     draw_status("Probing input…");
     let mut probes = vec![probe::probe_with(tools, &path).await?];
-    if !opts.add.is_empty() {
+    if !adds.is_empty() {
         draw_status("Probing added files…");
     }
-    for extra in &opts.add {
+    for extra in &adds {
         probes.push(probe::probe_with(tools, extra).await?);
     }
 
@@ -119,7 +121,10 @@ fn build_spec(
         }
     };
     let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, destination);
-    for (path, info) in opts.add.iter().zip(&probes[1..]) {
+    for (path, info) in added_files(&spec.input, &opts.add)?
+        .into_iter()
+        .zip(&probes[1..])
+    {
         if spec.add_extra(path.clone(), info).is_none() {
             anyhow::bail!(
                 "`{}` has no video, audio or subtitle track to add",
@@ -127,13 +132,13 @@ fn build_spec(
             );
         }
     }
-    // a borrowed default yields to the input's; --default still decides
-    spec.yield_borrowed_defaults(probes);
-
     if let Some(keep) = &opts.keep {
         spec.select_tracks(keep)
             .map_err(|e| anyhow::anyhow!("--keep: {e}"))?;
     }
+    // a borrowed default yields to what --keep left of the input's
+    // can still be overriden by --default
+    spec.yield_borrowed_defaults(probes);
 
     for track in &opts.default {
         spec.make_default(*track)
@@ -187,6 +192,25 @@ fn build_spec(
     spec.keep_attachments = !opts.no_attachments;
 
     Ok(spec)
+}
+
+/// The `--add` list as mkvmerge will read it: the same file twice is one
+/// source, and the input cannot borrow from itself
+fn added_files(input: &Path, add: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for path in add {
+        anyhow::ensure!(
+            !same_path(input, path),
+            "--add: `{}` is the input; its tracks are already kept",
+            path.display()
+        );
+
+        if !files.iter().any(|p| same_path(p, path)) {
+            files.push(path.clone());
+        }
+    }
+
+    Ok(files)
 }
 
 /// Helper to get a mutable reference to a kept track, or return an error if the
@@ -574,6 +598,49 @@ mod tests {
         opts.forced = vec![TrackRef { source: 1, id: 2 }];
         let err = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap_err();
         assert!(err.to_string().contains("--forced: track A2"), "got: {err}");
+    }
+
+    #[test]
+    fn add_rejects_the_input_and_folds_duplicates() {
+        let err = added_files(Path::new("in.mkv"), &["in.mkv".into()]).unwrap_err();
+        assert!(err.to_string().contains("is the input"), "got: {err}");
+        if cfg!(any(windows, target_os = "macos")) {
+            let err = added_files(Path::new("in.mkv"), &["IN.MKV".into()]).unwrap_err();
+            assert!(err.to_string().contains("is the input"), "got: {err}");
+        }
+
+        let adds = added_files(
+            Path::new("in.mkv"),
+            &["a.ac3".into(), "b.srt".into(), "a.ac3".into()],
+        )
+        .unwrap();
+        assert_eq!(adds, [PathBuf::from("a.ac3"), "b.srt".into()]);
+    }
+
+    #[test]
+    fn a_duplicate_add_is_one_source() {
+        // `run` probes the deduplicated list, so the spec must fold the
+        // duplicate too or every later source reads the wrong probe
+        let (probes, mut opts) = with_extra();
+        opts.add = vec!["pianist.mkv".into(), "pianist.mkv".into()];
+
+        let spec = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
+        assert_eq!(spec.extras, [PathBuf::from("pianist.mkv")]);
+        assert_eq!(spec.validate(&probes), Ok(()));
+    }
+
+    #[test]
+    fn keep_can_hand_default_to_a_borrowed_track() {
+        // dropping the input's default audio leaves the borrowed track's
+        // own flag standing: --keep decides before defaults yield
+        let (probes, mut opts) = with_extra();
+        let a1 = TrackRef { source: 1, id: 1 };
+        opts.keep = Some(vec![TrackRef::input(0), a1, TrackRef::input(4)]);
+
+        let spec = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
+        let borrowed = spec.tracks.iter().find(|t| t.track_ref() == a1).unwrap();
+        assert_eq!(borrowed.default, None, "the only audio is not demoted");
+        assert!(borrowed.is_default(&probes));
     }
 
     #[test]

@@ -293,11 +293,16 @@ impl App {
                 // a file already among the sources reuses the probe
                 let mut unknown = Vec::new();
                 let mut refused = Vec::new();
+                let mut borrowed = Vec::new();
                 for path in paths {
-                    let known = edits.spec.sources().position(|p| p == path);
+                    let known = edits
+                        .spec
+                        .sources()
+                        .position(|p| remux::same_path(p, &path));
                     match known {
                         Some(source) if workbench::offers(&sources[source], kind) => {
                             workbench::borrow(edits, sources, kind, source);
+                            borrowed.push(path);
                         }
                         Some(_) => refused.push(path),
                         None => unknown.push(path),
@@ -305,10 +310,14 @@ impl App {
                 }
                 replan(sources, edits, plan);
 
-                // picking a failed one again retries it
+                // picking a failed one again retries it; a borrow that
+                // landed clears its old error strip
                 let file = self.files.get_mut(id).expect("editing found it");
                 file.picks.retain(|p| {
-                    p.kind != kind || !(unknown.contains(&p.path) || refused.contains(&p.path))
+                    p.kind != kind
+                        || !(unknown.contains(&p.path)
+                            || refused.contains(&p.path)
+                            || borrowed.contains(&p.path))
                 });
                 file.picks.extend(refused.into_iter().map(|path| Pick {
                     kind,
@@ -346,6 +355,8 @@ impl App {
                 };
 
                 let Some((sources, edits, plan)) = editing(&mut self.files, Some(id)) else {
+                    // unreachable through the UI: Remux waits for
+                    // pending picks, and `+` is refused under a job
                     return Task::none();
                 };
                 if workbench::add(edits, sources, kind, path.clone(), info) {
@@ -471,6 +482,7 @@ impl App {
                 };
                 if !plan.errors.is_empty()
                     || matches!(file.job, Some(JobState::Queued | JobState::Running { .. }))
+                    || file.picks.iter().any(|p| p.failure.is_none())
                 {
                     return Task::none();
                 }
@@ -1651,6 +1663,97 @@ mod tests {
         app.files.get_mut(id).unwrap().job = None;
         let _ = app.handle(exclude);
         assert_eq!(kept(&app), 0, "editing again once nothing holds the file");
+    }
+
+    #[test]
+    fn remux_waits_for_a_probing_pick() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: vec![audio(0)],
+        };
+        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
+        app.active = Some(id);
+        let kind = remux::TrackKind::Audio;
+
+        // a pick still probing holds the job back
+        app.files.get_mut(id).unwrap().picks.push(Pick {
+            kind,
+            path: "x.ac3".into(),
+            failure: None,
+        });
+        let _ = app.handle(Message::Jobs(jobs::Message::Remux));
+        assert!(app.files.get(id).unwrap().job.is_none());
+        assert!(app.queue.is_empty());
+
+        // a failed one is resolved: it only strips, never blocks
+        app.files.get_mut(id).unwrap().picks[0].failure = Some(PickFailure::NoTracks);
+        let _ = app.handle(Message::Jobs(jobs::Message::Remux));
+        assert!(matches!(
+            app.files.get(id).unwrap().job,
+            Some(JobState::Queued | JobState::Running { .. })
+        ));
+    }
+
+    #[test]
+    fn a_probe_landing_after_the_job_starts_changes_nothing() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: vec![audio(0)],
+        };
+        app.files.get_mut(id).unwrap().probe = Probe::ready(info.clone(), Path::new("a.mkv"));
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+
+        let _ = app.handle(Message::ExtraProbed(
+            id,
+            remux::TrackKind::Audio,
+            "x.ac3".into(),
+            Ok(info),
+        ));
+        let file = app.files.get(id).unwrap();
+        assert!(file.picks.is_empty());
+        let Probe::Ready { sources, edits, .. } = &file.probe else {
+            unreachable!()
+        };
+        assert_eq!(
+            (sources.len(), edits.spec.extras.len()),
+            (1, 0),
+            "nothing changed under the job"
+        );
+    }
+
+    #[test]
+    fn a_successful_repick_clears_the_old_strip() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let info = MediaInfo {
+            container: Default::default(),
+            tracks: vec![audio(0)],
+        };
+        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
+        let kind = remux::TrackKind::Audio;
+
+        // x.ac3 became a source through an earlier probe…
+        let extra = MediaInfo {
+            container: Default::default(),
+            tracks: vec![audio(0)],
+        };
+        let _ = app.handle(Message::ExtraProbed(id, kind, "x.ac3".into(), Ok(extra)));
+        // …but an old failed pick of it still shows a strip
+        app.files.get_mut(id).unwrap().picks.push(Pick {
+            kind,
+            path: "x.ac3".into(),
+            failure: Some(PickFailure::NoTracks),
+        });
+
+        let _ = app.handle(Message::ExtraPicked(id, kind, vec!["x.ac3".into()]));
+        assert!(
+            app.files.get(id).unwrap().picks.is_empty(),
+            "the borrow clears the stale strip"
+        );
     }
 
     #[test]

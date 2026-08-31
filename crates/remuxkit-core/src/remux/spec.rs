@@ -409,7 +409,7 @@ impl RemuxSpec {
             return None;
         }
 
-        let source = match self.extras.iter().position(|p| *p == path) {
+        let source = match self.extras.iter().position(|p| same_path(p, &path)) {
             Some(at) => at + 1,
             None => {
                 self.extras.push(path);
@@ -494,6 +494,14 @@ impl RemuxSpec {
         std::iter::once(self.input.as_path()).chain(self.extras.iter().map(PathBuf::as_path))
     }
 
+    /// Sources that will actually be read during the processing
+    pub fn read_sources(&self) -> impl Iterator<Item = &Path> {
+        self.sources()
+            .enumerate()
+            .filter(|(source, _)| *source == 0 || self.tracks.iter().any(|t| t.source == *source))
+            .map(|(_, path)| path)
+    }
+
     /// Check the spec against the probes of its sources (one per source,
     /// the input's first), collecting every problem rather than stopping
     /// at the first
@@ -509,13 +517,13 @@ impl RemuxSpec {
                 errors.extend(super::changes::in_place_blockers(self, probes));
             }
             Destination::NewFile { path, overwrite } => {
-                if self.sources().any(|source| same_path(source, path)) {
+                if self.read_sources().any(|source| same_path(source, path)) {
                     errors.push(SpecError::OutputIsInput);
                 } else if path.is_dir() {
                     errors.push(SpecError::OutputIsDirectory);
                 } else if path.exists() {
                     let aliased = self
-                        .sources()
+                        .read_sources()
                         .any(|source| same_file::is_same_file(source, path).unwrap_or(false));
                     if aliased {
                         errors.push(SpecError::OutputIsInput);
@@ -525,7 +533,10 @@ impl RemuxSpec {
                 }
 
                 let staging = super::run::tmp_path(path);
-                if self.sources().any(|source| same_path(source, &staging)) {
+                if self
+                    .read_sources()
+                    .any(|source| same_path(source, &staging))
+                {
                     errors.push(SpecError::InputIsStaging);
                 }
             }
@@ -702,11 +713,11 @@ pub(super) fn selectable(track: &Track) -> Option<(u64, TrackKind, Option<u64>)>
 }
 
 /// Best-effort "same file" check without touching the filesystem
-fn same_path(a: &Path, b: &Path) -> bool {
+pub fn same_path(a: &Path, b: &Path) -> bool {
     let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
     let (a, b) = (abs(a), abs(b));
 
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
     } else {
         a == b
@@ -866,8 +877,8 @@ mod tests {
             Err(vec![SpecError::OutputIsInput])
         );
 
-        // case-insensitive on Windows
-        if cfg!(windows) {
+        // case-insensitive where the platform's filesystems are
+        if cfg!(any(windows, target_os = "macos")) {
             let spec = RemuxSpec::keeping_all(&info, "Movie.MKV", "movie.mkv");
             assert_eq!(
                 spec.validate(from_ref(&info)),
@@ -944,7 +955,7 @@ mod tests {
             Err(vec![SpecError::InputIsStaging])
         );
 
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             let spec = RemuxSpec::keeping_all(&info, "OUT.MKV.REMUXKIT-TMP", "out.mkv");
             assert_eq!(
                 spec.validate(from_ref(&info)),
@@ -1196,6 +1207,18 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn an_extra_is_the_same_source_in_any_case_spelling() {
+        let input = info(vec![video(0, false)]);
+        let extra = info(vec![audio(0, None)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+
+        assert_eq!(spec.add_extra("extra.mkv".into(), &extra), Some(1));
+        assert_eq!(spec.add_extra("EXTRA.mkv".into(), &extra), Some(1));
+        assert_eq!(spec.extras, [PathBuf::from("extra.mkv")]);
+    }
+
+    #[test]
     fn tracks_are_addressed_per_source() {
         let (probes, spec) = with_extra();
         assert_eq!(spec.validate(&probes), Ok(()), "1 and 1:1 differ");
@@ -1249,6 +1272,21 @@ mod tests {
             clobbering.validate(&probes),
             Err(vec![SpecError::OutputIsInput])
         );
+    }
+
+    #[test]
+    fn an_unreferenced_extra_does_not_block_its_own_path() {
+        // nothing borrows from the extra any more: `prune_extras` would
+        // shed it at run, so its path is a fine output
+        let (probes, mut spec) = with_extra();
+        spec.tracks.retain(|t| t.source == 0);
+        spec.destination = Destination::new_file("extra.mkv");
+        assert_eq!(spec.validate(&probes), Ok(()));
+
+        // still borrowed, still blocked
+        let (probes, mut spec) = with_extra();
+        spec.destination = Destination::new_file("extra.mkv");
+        assert_eq!(spec.validate(&probes), Err(vec![SpecError::OutputIsInput]));
     }
 
     #[test]

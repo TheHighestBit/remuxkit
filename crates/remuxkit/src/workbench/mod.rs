@@ -17,7 +17,7 @@ use remuxkit_core::probe::{
     TrackCommon, VideoTrack,
 };
 use remuxkit_core::remux::{
-    Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection, Warning,
+    Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection, Warning, same_path,
 };
 
 use crate::files::{self, Edits, FileEntry, FileId, Probe};
@@ -297,28 +297,19 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
         }
         Change::Add { track, .. } => remove(spec, parked, order, *track),
         Change::Reorder => {
-            // kept tracks back to source order; excluded rows hold their slots
-            let mut refs: Vec<TrackRef> =
-                spec.tracks.iter().map(TrackSelection::track_ref).collect();
-            refs.sort_unstable();
-            let mut refs = refs.into_iter();
-            for slot in order.iter_mut() {
-                if spec.tracks.iter().any(|t| t.track_ref() == *slot) {
-                    *slot = refs.next().expect("as many kept slots as kept refs");
-                }
-            }
-
+            // every row back to source order
+            order.sort_unstable();
             follow(spec, order);
         }
         // the change is one line per class, so its reset reaches the class;
         Change::Default { kind, .. } => {
+            // the default of an extra is always demoted
             for track in spec.tracks.iter_mut().filter(|t| t.kind == *kind) {
                 track.default = None;
+                if track.source != 0 && track.is_default(sources) {
+                    track.default = Some(false);
+                }
             }
-
-            // If a track was default in another file, the reset cannot restore it
-            // since it is an extra in this one
-            spec.yield_borrowed_defaults(sources);
         }
         Change::Flag { track, flag, .. } => {
             if let Some(t) = spec.track_mut(*track) {
@@ -365,7 +356,7 @@ pub fn add(
         return false;
     }
 
-    let source = match edits.spec.extras.iter().position(|p| *p == path) {
+    let source = match edits.spec.extras.iter().position(|p| same_path(p, &path)) {
         Some(at) => at + 1,
         None => {
             edits.spec.extras.push(path);
@@ -391,8 +382,16 @@ pub fn borrow(edits: &mut Edits, sources: &[MediaInfo], kind: TrackKind, source:
         .filter_map(|t| TrackSelection::keeping_from(source, t))
         .filter(|s| s.kind == kind)
     {
-        if !order.contains(&selection.track_ref()) {
-            order.push(selection.track_ref());
+        let track = selection.track_ref();
+        if !order.contains(&track) {
+            // among its own file's rows in id order: two sections
+            // borrowed in any order must not fabricate a Reorder
+            let at = order
+                .iter()
+                .position(|o| o.source == track.source && o.id > track.id)
+                .unwrap_or(order.len());
+
+            order.insert(at, track);
             include(spec, order, selection, sources);
         }
     }
@@ -441,17 +440,19 @@ fn include(
     mut selection: TrackSelection,
     sources: &[MediaInfo],
 ) {
-    if selection.is_default(sources)
+    if selection.default.is_none()
+        && selection.is_default(sources)
         && spec
             .tracks
             .iter()
-            .any(|t| t.kind == selection.kind && t.is_default(sources))
+            .any(|t| t.kind == selection.kind && t.default == Some(true))
     {
         selection.default = Some(false);
     }
 
     spec.tracks.push(selection);
     follow(spec, order);
+    spec.yield_borrowed_defaults(sources);
 }
 
 /// The kept tracks in row order
@@ -1946,8 +1947,8 @@ mod tests {
         reset(&mut edits, &sources, &Change::Reorder);
         assert_eq!(
             edits.order,
-            [1, 3, 2].map(input),
-            "the excluded row holds its slot"
+            [1, 2, 3].map(input),
+            "every row returns to source order"
         );
         assert_eq!(ids(&edits.spec), [1, 3]);
     }
@@ -2126,6 +2127,164 @@ mod tests {
     }
 
     #[test]
+    fn reorder_reset_clears_even_around_an_excluded_row() {
+        // audio dragged past a subtitle, the other audio excluded: the
+        // slot pattern (A, S, A) cannot hold the kept rows in source
+        // order, so only a full restore clears the change
+        let input_info = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(0, true), subtitle(1), audio(2, false)],
+        };
+        let sources = vec![input_info.clone()];
+        let mut edits = Edits::new(RemuxSpec::keeping_all(&input_info, "in.mkv", "out.mkv"));
+        let mut state = State::default();
+
+        edits.order.swap(0, 2);
+        follow(&mut edits.spec, &edits.order);
+        send(&mut state, &mut edits, &sources, Message::Toggle(input(0)));
+        assert!(remuxkit_core::remux::changes(&edits.spec, &sources).contains(&Change::Reorder));
+
+        reset(&mut edits, &sources, &Change::Reorder);
+        assert_eq!(edits.order, [0, 1, 2].map(input));
+        assert!(
+            !remuxkit_core::remux::changes(&edits.spec, &sources).contains(&Change::Reorder),
+            "the line resets away"
+        );
+    }
+
+    #[test]
+    fn a_default_line_from_a_borrowed_flag_resets_away() {
+        // the input has no default of the class, so the borrowed track's
+        // own flag stands and the line reads `default audio: → #A0`
+        let input_info = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(0, false)],
+        };
+        let mut sources = vec![input_info.clone()];
+        let mut edits = Edits::new(RemuxSpec::keeping_all(&input_info, "in.mkv", "out.mkv"));
+        let extra = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(0, true)],
+        };
+        add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Audio,
+            "x.ac3".into(),
+            extra,
+        );
+
+        let line = remuxkit_core::remux::changes(&edits.spec, &sources)
+            .into_iter()
+            .find(|c| matches!(c, Change::Default { .. }))
+            .expect("the borrowed flag makes a default line");
+        reset(&mut edits, &sources, &line);
+        assert!(
+            remuxkit_core::remux::changes(&edits.spec, &sources)
+                .iter()
+                .all(|c| !matches!(c, Change::Default { .. })),
+            "the line resets away"
+        );
+    }
+
+    #[test]
+    fn a_reincluded_input_default_wins_back_a_borrowed_flag() {
+        let (mut sources, mut edits) = file();
+        let mut state = State::default();
+
+        // the input's default parks, then a borrowed flag-default joins
+        send(
+            &mut state,
+            &mut edits,
+            &sources.clone(),
+            Message::Toggle(input(1)),
+        );
+        let extra = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(0, true)],
+        };
+        add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Audio,
+            "x.ac3".into(),
+            extra,
+        );
+        assert_eq!(edits.spec.track_mut(borrowed(0)).unwrap().default, None);
+
+        // back in, the input's flag outranks the borrowed one's again
+        send(&mut state, &mut edits, &sources, Message::Toggle(input(1)));
+        assert_eq!(edits.spec.track_mut(input(1)).unwrap().default, None);
+        assert_eq!(
+            edits.spec.track_mut(borrowed(0)).unwrap().default,
+            Some(false),
+            "the borrowed flag yields"
+        );
+    }
+
+    #[test]
+    fn two_input_flag_defaults_reinclude_without_edits() {
+        let input_info = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(0, true), audio(1, true)],
+        };
+        let sources = vec![input_info.clone()];
+        let mut edits = Edits::new(RemuxSpec::keeping_all(&input_info, "in.mkv", "out.mkv"));
+        let mut state = State::default();
+
+        send(&mut state, &mut edits, &sources, Message::Toggle(input(1)));
+        send(&mut state, &mut edits, &sources, Message::Toggle(input(1)));
+        let defaults: Vec<Option<bool>> = edits.spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(
+            defaults,
+            [None, None],
+            "the file flags both, so does the spec"
+        );
+    }
+
+    #[test]
+    fn a_chosen_default_still_demotes_a_reincluded_flag() {
+        let (sources, mut edits) = file();
+        let mut state = State::default();
+
+        send(&mut state, &mut edits, &sources, Message::Toggle(input(1)));
+        edits.spec.track_mut(input(2)).unwrap().default = Some(true);
+        send(&mut state, &mut edits, &sources, Message::Toggle(input(1)));
+        assert_eq!(
+            edits.spec.track_mut(input(1)).unwrap().default,
+            Some(false),
+            "the user's pick holds"
+        );
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn a_case_respelled_path_is_the_same_source() {
+        let (mut sources, mut edits) = file();
+        let extra = || MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![audio(0, true), subtitle(1)],
+        };
+
+        add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Subtitle,
+            "x.mkv".into(),
+            extra(),
+        );
+        add(
+            &mut edits,
+            &mut sources,
+            TrackKind::Audio,
+            "X.MKV".into(),
+            extra(),
+        );
+        assert_eq!(edits.spec.extras, [PathBuf::from("x.mkv")]);
+        assert_eq!(sources.len(), 2, "one probe for one file");
+    }
+
+    #[test]
     fn add_borrows_one_class_and_reuses_the_probe() {
         let (mut sources, mut edits) = file();
         let extra = || MediaInfo {
@@ -2156,10 +2315,15 @@ mod tests {
         assert_eq!(sources.len(), 2);
         assert_eq!(
             edits.order,
-            [input(1), input(2), input(3), borrowed(1), borrowed(0)]
+            [input(1), input(2), input(3), borrowed(0), borrowed(1)],
+            "the file's rows sit in its own order"
+        );
+        assert!(
+            !remuxkit_core::remux::changes(&edits.spec, &sources).contains(&Change::Reorder),
+            "two sections of one file are not a reorder"
         );
         assert_eq!(
-            edits.spec.tracks[4].default,
+            edits.spec.tracks[3].default,
             Some(false),
             "the input keeps its default"
         );

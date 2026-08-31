@@ -57,6 +57,9 @@ pub enum ProbeError {
 
     #[error("Failed to parse raw JSON output from ffprobe")]
     Parse(#[source] serde_path_to_error::Error<serde_json::Error>),
+
+    #[error("{tool} gave no answer within {secs} seconds")]
+    Timeout { tool: &'static str, secs: u64 },
 }
 
 /// An error code from ffprobe's `-show_error`. ffmpeg's own are

@@ -128,7 +128,12 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
                 plan,
             },
             None,
-        ) => preview(&edits.spec, plan, in_place_possible(&edits.spec, sources)),
+        ) => preview(
+            &edits.spec,
+            plan,
+            in_place_possible(&edits.spec, sources),
+            file.picks.iter().any(|p| p.failure.is_none()),
+        ),
     }
 }
 
@@ -242,7 +247,12 @@ fn empty<'a>(status: String) -> Element<'a, Message> {
     .into()
 }
 
-fn preview<'a>(spec: &'a RemuxSpec, plan: &'a Plan, can_in_place: bool) -> Element<'a, Message> {
+fn preview<'a>(
+    spec: &'a RemuxSpec,
+    plan: &'a Plan,
+    can_in_place: bool,
+    probing: bool,
+) -> Element<'a, Message> {
     let mut pane = column![
         output_section(spec, true, can_in_place),
         changes_section(&plan.changes, spec, true).height(Fill),
@@ -254,9 +264,10 @@ fn preview<'a>(spec: &'a RemuxSpec, plan: &'a Plan, can_in_place: bool) -> Eleme
         pane = pane.push(blockers(&plan.errors));
     }
 
+    let ready = plan.errors.is_empty() && !probing;
     let label = if spec.in_place() { "Apply" } else { "Remux" };
     let remux = widgets::action(label)
-        .on_press_maybe(plan.errors.is_empty().then_some(Message::Remux))
+        .on_press_maybe(ready.then_some(Message::Remux))
         .style(theme::button::primary);
 
     pane.push(remux).into()

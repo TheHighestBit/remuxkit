@@ -272,8 +272,8 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
     }
 
     for kind in [TrackKind::Video, TrackKind::Audio, TrackKind::Subtitle] {
-        // kept tracks of the class in output order, with their source
-        let kept = spec
+        // kept tracks of the class in output order, with their probed state
+        let kept: Vec<(&TrackSelection, &TrackCommon)> = spec
             .tracks
             .iter()
             .filter(|t| t.kind == kind)
@@ -281,19 +281,29 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
                 let (_, _, common, _) =
                     source.iter().find(|(track, ..)| *track == t.track_ref())?;
                 Some((t, *common))
-            });
+            })
+            .collect();
 
-        let (mut from, mut to) = (Vec::new(), Vec::new());
-        for (selected, common) in kept {
-            if common.default && selected.source == 0 {
-                from.push(selected.track_ref());
-            }
-            if selected.default.unwrap_or(common.default) {
-                to.push(selected.track_ref());
-            }
-        }
+        // the input's own set, and the set the spec produces
+        let from: Vec<TrackRef> = kept
+            .iter()
+            .filter(|(t, c)| t.source == 0 && c.default)
+            .map(|(t, _)| t.track_ref())
+            .collect();
+        let to: Vec<TrackRef> = kept
+            .iter()
+            .filter(|(t, c)| t.default.unwrap_or(c.default))
+            .map(|(t, _)| t.track_ref())
+            .collect();
 
-        if from != to {
+        // a class the input keeps no track of has no set to diverge from:
+        // a borrowed track's own flag rides along with its `add`, unless
+        // the user chose a default outright
+        let baseline = kept
+            .iter()
+            .any(|(t, _)| t.source == 0 || t.default == Some(true));
+
+        if from != to && baseline {
             out.push(Change::Default { kind, from, to });
         }
     }
@@ -722,6 +732,44 @@ mod tests {
         // ahead of an input track, it leaves source order
         s.tracks.swap(3, 4);
         assert!(changes(&s, &probes).contains(&Change::Reorder));
+    }
+
+    #[test]
+    fn a_lone_borrowed_class_flag_rides_with_its_add() {
+        // the input has no subtitles: the borrowed one's own default flag
+        // is the add's consequence, not a change of the input's set
+        let input = info(vec![video(0), audio(1)]);
+        let mut flagged = subtitle(0);
+        flagged.common_mut().unwrap().default = true;
+        let extra = info(vec![flagged]);
+
+        let mut s = spec(&input);
+        s.extras.push("subs.mkv".into());
+        s.tracks.extend(
+            extra
+                .tracks
+                .iter()
+                .filter_map(|t| TrackSelection::keeping_from(1, t)),
+        );
+        let probes = [input, extra];
+        assert!(
+            !changes(&s, &probes)
+                .iter()
+                .any(|c| matches!(c, Change::Default { .. })),
+            "got: {:?}",
+            changes(&s, &probes)
+        );
+
+        // chosen outright, the line is back
+        let borrowed = TrackRef { source: 1, id: 0 };
+        s.track_mut(borrowed).unwrap().default = Some(true);
+        assert!(changes(&s, &probes).iter().any(|c| matches!(
+            c,
+            Change::Default {
+                kind: TrackKind::Subtitle,
+                ..
+            }
+        )));
     }
 
     #[test]
