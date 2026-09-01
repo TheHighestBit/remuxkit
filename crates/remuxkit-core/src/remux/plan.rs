@@ -66,7 +66,7 @@ pub(super) fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Step> {
         }]
     } else {
         vec![Step::Mkvmerge {
-            args: to_mkvmerge_args(spec),
+            args: to_mkvmerge_args(spec, probes),
         }]
     }
 }

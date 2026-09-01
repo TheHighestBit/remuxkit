@@ -1,9 +1,12 @@
 use std::ffi::OsString;
 
 use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection};
+use crate::probe::MediaInfo;
 
-/// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing it.
-pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
+/// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing
+/// it. `probes` holds one probe per source, the input's first; only the
+/// input's attachment set is consulted
+pub fn to_mkvmerge_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--output".into(), safe_path(spec.target())];
 
     // mkvmerge normally infers WebM mode from the output extension, which
@@ -18,6 +21,14 @@ pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
         Edit::Clear => args.extend(["--title".into(), "".into()]),
     }
 
+    for (path, name) in spec.attached_files() {
+        if let Some(name) = name {
+            args.extend(["--attachment-name".into(), name.into()]);
+        }
+
+        args.extend(["--attach-file".into(), safe_path(path)]);
+    }
+
     let mut emitted: Vec<usize> = Vec::new();
     for (source_id, path) in spec.sources().enumerate() {
         let tracks: Vec<&TrackSelection> = spec
@@ -29,7 +40,7 @@ pub fn to_mkvmerge_args(spec: &RemuxSpec) -> Vec<OsString> {
             continue;
         }
 
-        file_args(&mut args, spec, source_id, &tracks, path);
+        file_args(&mut args, spec, source_id, &tracks, path, &probes[0]);
         emitted.push(source_id);
     }
 
@@ -55,6 +66,7 @@ fn file_args(
     source: usize,
     tracks: &[&TrackSelection],
     path: &std::path::Path,
+    input: &MediaInfo,
 ) {
     for (kind, keep_flag, none_flag) in [
         (TrackKind::Video, "--video-tracks", "--no-video"),
@@ -78,10 +90,7 @@ fn file_args(
         if !spec.keep_chapters {
             args.push("--no-chapters".into());
         }
-        // TODO this needs to support per ID selection
-        if spec.kept_attachments().next().is_none() {
-            args.push("--no-attachments".into());
-        }
+        attachment_args(args, spec, input);
     } else {
         // we only care about extra's tracks and nothing else
         args.extend([
@@ -96,6 +105,25 @@ fn file_args(
     }
 
     args.push(safe_path(path));
+}
+
+/// The input's attachment selection: the probe's whole set is mkvmerge's
+/// own default, none kept drops them all, a subset selects by id
+fn attachment_args(args: &mut Vec<OsString>, spec: &RemuxSpec, input: &MediaInfo) {
+    let kept: Vec<u64> = spec.kept_attachments().collect();
+    let whole_set = kept.len() == input.attachments.len()
+        && input.attachments.iter().all(|a| kept.contains(&a.id));
+
+    if whole_set {
+        return;
+    }
+
+    if kept.is_empty() {
+        args.push("--no-attachments".into());
+    } else {
+        let ids: Vec<String> = kept.iter().map(u64::to_string).collect();
+        args.extend(["--attachments".into(), ids.join(",").into()]);
+    }
 }
 
 /// Whether `output` asks for a WebM file, seen through the staging path
@@ -151,6 +179,16 @@ fn track_edit_args(args: &mut Vec<OsString>, t: &TrackSelection) {
 mod tests {
     use super::*;
     use crate::remux::spec::{AttachmentSelection, Destination};
+    use crate::remux::testutil::{attachment, info};
+    use std::slice::from_ref;
+
+    /// The input's probe: no tracks to consult, one attachment (id 1),
+    /// matching the spec helper's `Keep(1)`
+    fn probe() -> MediaInfo {
+        let mut p = info(Vec::new());
+        p.attachments.push(attachment(1));
+        p
+    }
 
     fn sel(id: u64, kind: TrackKind) -> TrackSelection {
         sel_from(0, id, kind)
@@ -183,8 +221,7 @@ mod tests {
             title: Edit::Keep,
             tracks,
             keep_chapters: true,
-            // one kept attachment: the args stay flagless (an empty set
-            // reads as drop-all)
+            // the probe's whole set: the args stay flagless
             attachments: vec![AttachmentSelection::Keep(1)],
         }
     }
@@ -203,7 +240,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            strs(&to_mkvmerge_args(&s)),
+            strs(&to_mkvmerge_args(&s, from_ref(&probe()))),
             [
                 "--output",
                 "out.mkv",
@@ -224,7 +261,7 @@ mod tests {
     fn dropped_classes_are_dropped_explicitly() {
         let s = spec(vec![sel(1, TrackKind::Audio)]);
         assert_eq!(
-            strs(&to_mkvmerge_args(&s)),
+            strs(&to_mkvmerge_args(&s, from_ref(&probe()))),
             [
                 "--output",
                 "out.mkv",
@@ -245,30 +282,88 @@ mod tests {
         s.keep_chapters = false;
         s.attachments.clear();
 
-        let args = to_mkvmerge_args(&s);
+        let args = to_mkvmerge_args(&s, from_ref(&probe()));
         let args = strs(&args);
         assert!(args.contains(&"--no-chapters"));
         assert!(args.contains(&"--no-attachments"));
 
         let s = spec(vec![sel(0, TrackKind::Video)]);
         assert!(
-            !strs(&to_mkvmerge_args(&s)).contains(&"--no-attachments"),
+            !strs(&to_mkvmerge_args(&s, from_ref(&probe()))).contains(&"--no-attachments"),
             "a kept attachment holds the set"
         );
     }
 
     #[test]
+    fn attachment_subsets_select_by_id() {
+        // the probe carries 1, 2, 3; the spec keeps 1 and 3
+        let mut p = probe();
+        p.attachments.extend([attachment(2), attachment(3)]);
+        let mut s = spec(vec![sel(0, TrackKind::Video)]);
+        s.attachments = [1, 3].map(AttachmentSelection::Keep).to_vec();
+
+        let args = to_mkvmerge_args(&s, from_ref(&p));
+        let args = strs(&args);
+        let at = args.iter().position(|a| *a == "--attachments").unwrap();
+        assert_eq!(args[at + 1], "1,3");
+
+        // the whole set is mkvmerge's own default: no flag at all
+        let mut s = spec(vec![sel(0, TrackKind::Video)]);
+        s.attachments = [1, 2, 3].map(AttachmentSelection::Keep).to_vec();
+        let args = to_mkvmerge_args(&s, from_ref(&p));
+        let args = strs(&args);
+        assert!(!args.contains(&"--attachments"));
+        assert!(!args.contains(&"--no-attachments"));
+    }
+
+    #[test]
+    fn attached_files_ride_the_output_section() {
+        let mut s = spec(vec![sel(0, TrackKind::Video)]);
+        s.attachments.extend([
+            AttachmentSelection::Attach {
+                path: "new-cover.png".into(),
+                name: Some("cover.png".to_owned()),
+            },
+            AttachmentSelection::Attach {
+                path: "extra/font.ttf".into(),
+                name: None,
+            },
+        ]);
+
+        assert_eq!(
+            strs(&to_mkvmerge_args(&s, from_ref(&probe()))),
+            [
+                "--output",
+                "out.mkv",
+                "--attachment-name",
+                "cover.png",
+                "--attach-file",
+                "new-cover.png",
+                "--attach-file",
+                "extra/font.ttf",
+                "--video-tracks",
+                "0",
+                "--no-audio",
+                "--no-subtitles",
+                "in.mkv",
+                "--track-order",
+                "0:0",
+            ]
+        );
+    }
+
+    #[test]
     fn title_edits() {
-        let keep = to_mkvmerge_args(&spec(vec![sel(0, TrackKind::Video)]));
+        let keep = to_mkvmerge_args(&spec(vec![sel(0, TrackKind::Video)]), from_ref(&probe()));
         assert!(!strs(&keep).contains(&"--title"));
 
         let mut s = spec(vec![sel(0, TrackKind::Video)]);
         s.title = Edit::Set("New Title".to_owned());
-        let set = to_mkvmerge_args(&s);
+        let set = to_mkvmerge_args(&s, from_ref(&probe()));
         assert_eq!(strs(&set)[2..4], ["--title", "New Title"]);
 
         s.title = Edit::Clear;
-        let clear = to_mkvmerge_args(&s);
+        let clear = to_mkvmerge_args(&s, from_ref(&probe()));
         assert_eq!(strs(&clear)[2..4], ["--title", ""]);
     }
 
@@ -287,7 +382,7 @@ mod tests {
 
         let s = spec(vec![a, b]);
         assert_eq!(
-            strs(&to_mkvmerge_args(&s)),
+            strs(&to_mkvmerge_args(&s, from_ref(&probe()))),
             [
                 "--output",
                 "out.mkv",
@@ -324,7 +419,7 @@ mod tests {
             sel(1, TrackKind::Audio),
         ]);
 
-        let args = to_mkvmerge_args(&s);
+        let args = to_mkvmerge_args(&s, from_ref(&probe()));
         let args = strs(&args);
         let order = args.iter().position(|a| *a == "--track-order").unwrap();
         assert_eq!(args[order + 1], "0:2,0:0,0:1");
@@ -343,7 +438,7 @@ mod tests {
         s.extras = vec!["subs.srt".into()];
 
         assert_eq!(
-            strs(&to_mkvmerge_args(&s)),
+            strs(&to_mkvmerge_args(&s, from_ref(&probe()))),
             [
                 "--output",
                 "out.mkv",
@@ -379,7 +474,7 @@ mod tests {
         s.keep_chapters = false;
 
         assert_eq!(
-            strs(&to_mkvmerge_args(&s)),
+            strs(&to_mkvmerge_args(&s, from_ref(&probe()))),
             [
                 "--output",
                 "out.mkv",
@@ -417,7 +512,7 @@ mod tests {
         ]);
         s.extras = vec!["a.srt".into(), "b.srt".into()];
 
-        let args = to_mkvmerge_args(&s);
+        let args = to_mkvmerge_args(&s, from_ref(&probe()));
         let args = strs(&args);
         let files: Vec<&str> = args
             .iter()
@@ -433,14 +528,14 @@ mod tests {
     fn webm_outputs_request_webm_mode() {
         let mut s = spec(vec![sel(0, TrackKind::Video)]);
         s.destination = Destination::new_file("out.webm");
-        assert!(strs(&to_mkvmerge_args(&s)).contains(&"--webm"));
+        assert!(strs(&to_mkvmerge_args(&s, from_ref(&probe()))).contains(&"--webm"));
 
         // the staging suffix must not hide the real extension
         s.destination = Destination::new_file("out.WebM.remuxkit-tmp");
-        assert!(strs(&to_mkvmerge_args(&s)).contains(&"--webm"));
+        assert!(strs(&to_mkvmerge_args(&s, from_ref(&probe()))).contains(&"--webm"));
 
         s.destination = Destination::new_file("out.mkv");
-        assert!(!strs(&to_mkvmerge_args(&s)).contains(&"--webm"));
+        assert!(!strs(&to_mkvmerge_args(&s, from_ref(&probe()))).contains(&"--webm"));
     }
 
     #[test]
@@ -449,7 +544,7 @@ mod tests {
         s.input = "+append.mkv".into();
         s.destination = Destination::new_file("=out.mkv");
 
-        let args = to_mkvmerge_args(&s);
+        let args = to_mkvmerge_args(&s, from_ref(&probe()));
         let output = std::path::Path::new(&args[1]);
         assert!(
             output.is_absolute() && output.ends_with("=out.mkv"),
@@ -465,14 +560,14 @@ mod tests {
 
         // plain names stay as given (portable snapshots, no cwd baked in)
         let plain = spec(vec![sel(0, TrackKind::Video)]);
-        assert_eq!(to_mkvmerge_args(&plain)[1], "out.mkv");
+        assert_eq!(to_mkvmerge_args(&plain, from_ref(&probe()))[1], "out.mkv");
     }
 
     #[test]
     fn empty_spec_stays_total() {
         // validation forbids this; the compiler must still not emit a
         // dangling --track-order
-        let args = to_mkvmerge_args(&spec(Vec::new()));
+        let args = to_mkvmerge_args(&spec(Vec::new()), from_ref(&probe()));
         assert_eq!(
             strs(&args),
             [
@@ -491,7 +586,7 @@ mod tests {
             sel(0, TrackKind::Video),
             sel_from(3, 0, TrackKind::Audio),
         ]);
-        let args = to_mkvmerge_args(&s);
+        let args = to_mkvmerge_args(&s, from_ref(&probe()));
         assert_eq!(
             strs(&args),
             [

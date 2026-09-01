@@ -5,7 +5,9 @@
 use std::slice::from_ref;
 
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::remux::{Edit, RemuxSpec, SpecError, TrackKind, TrackRef, to_mkvmerge_args};
+use remuxkit_core::remux::{
+    AttachmentSelection, Edit, RemuxSpec, SpecError, TrackKind, TrackRef, to_mkvmerge_args,
+};
 
 fn load(name: &str, doc: &str) -> Vec<u8> {
     let path = format!(
@@ -31,8 +33,8 @@ fn identity(name: &str) -> (MediaInfo, RemuxSpec) {
     (info, spec)
 }
 
-fn rendered_args(spec: &RemuxSpec) -> String {
-    to_mkvmerge_args(spec)
+fn rendered_args(spec: &RemuxSpec, info: &MediaInfo) -> String {
+    to_mkvmerge_args(spec, from_ref(info))
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
@@ -62,7 +64,7 @@ fn identity_specs_validate() {
 fn green_mile_identity_args() {
     let (info, spec) = identity("green-mile");
     assert_eq!(spec.validate(from_ref(&info)), Ok(()));
-    insta::assert_snapshot!("green-mile-identity", rendered_args(&spec));
+    insta::assert_snapshot!("green-mile-identity", rendered_args(&spec, &info));
 }
 
 #[test]
@@ -86,7 +88,7 @@ fn green_mile_drop_commentary_truehd_default() {
     spec.attachments.clear();
 
     assert_eq!(spec.validate(from_ref(&info)), Ok(()));
-    insta::assert_snapshot!("green-mile-curated", rendered_args(&spec));
+    insta::assert_snapshot!("green-mile-curated", rendered_args(&spec, &info));
 }
 
 #[test]
@@ -100,7 +102,25 @@ fn fireflies_audio_only_reorder_args() {
     spec.keep_chapters = false;
 
     assert_eq!(spec.validate(from_ref(&info)), Ok(()));
-    insta::assert_snapshot!("fireflies-audio-reversed", rendered_args(&spec));
+    insta::assert_snapshot!("fireflies-audio-reversed", rendered_args(&spec, &info));
+}
+
+#[test]
+fn lantern_cover_swap_args() {
+    let (info, mut spec) = identity("lantern");
+
+    // swap the cover: drop attachment 1, keep the font, attach the new
+    // art under its reserved name
+    spec.attachments = vec![
+        AttachmentSelection::Keep(2),
+        AttachmentSelection::Attach {
+            path: "new-cover.png".into(),
+            name: Some("cover.png".to_owned()),
+        },
+    ];
+
+    assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+    insta::assert_snapshot!("lantern-cover-swap", rendered_args(&spec, &info));
 }
 
 #[test]

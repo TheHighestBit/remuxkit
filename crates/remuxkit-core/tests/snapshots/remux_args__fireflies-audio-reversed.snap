@@ -1,6 +1,6 @@
 ---
 source: crates/remuxkit-core/tests/remux_args.rs
-expression: rendered_args(&spec)
+expression: "rendered_args(&spec, &info)"
 ---
 --output
 fireflies.remux.mkv
@@ -9,7 +9,6 @@ fireflies.remux.mkv
 4,3,2,1
 --no-subtitles
 --no-chapters
---no-attachments
 fireflies.mkv
 --track-order
 0:4,0:3,0:2,0:1
