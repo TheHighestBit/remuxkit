@@ -78,7 +78,8 @@ fn file_args(
         if !spec.keep_chapters {
             args.push("--no-chapters".into());
         }
-        if !spec.keep_attachments {
+        // TODO this needs to support per ID selection
+        if spec.kept_attachments().next().is_none() {
             args.push("--no-attachments".into());
         }
     } else {
@@ -149,7 +150,7 @@ fn track_edit_args(args: &mut Vec<OsString>, t: &TrackSelection) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::spec::Destination;
+    use crate::remux::spec::{AttachmentSelection, Destination};
 
     fn sel(id: u64, kind: TrackKind) -> TrackSelection {
         sel_from(0, id, kind)
@@ -182,7 +183,9 @@ mod tests {
             title: Edit::Keep,
             tracks,
             keep_chapters: true,
-            keep_attachments: true,
+            // one kept attachment: the args stay flagless (an empty set
+            // reads as drop-all)
+            attachments: vec![AttachmentSelection::Keep(1)],
         }
     }
 
@@ -240,12 +243,18 @@ mod tests {
     fn chapters_and_attachments_can_be_dropped() {
         let mut s = spec(vec![sel(0, TrackKind::Video)]);
         s.keep_chapters = false;
-        s.keep_attachments = false;
+        s.attachments.clear();
 
         let args = to_mkvmerge_args(&s);
         let args = strs(&args);
         assert!(args.contains(&"--no-chapters"));
         assert!(args.contains(&"--no-attachments"));
+
+        let s = spec(vec![sel(0, TrackKind::Video)]);
+        assert!(
+            !strs(&to_mkvmerge_args(&s)).contains(&"--no-attachments"),
+            "a kept attachment holds the set"
+        );
     }
 
     #[test]

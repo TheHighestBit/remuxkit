@@ -53,22 +53,37 @@ pub enum Change {
         to: Option<String>,
     },
     DropChapters,
-    DropAttachments,
+    /// An input attachment left out of the output's set
+    DropAttachment {
+        id: u64,
+        filename: Option<String>,
+        /// The attachment's size, when the probe knows it
+        size: Option<u64>,
+    },
+    /// A file attached to the output
+    Attach {
+        path: std::path::PathBuf,
+        /// The name stored in the output
+        name: String,
+        /// The file's size on disk, when it exists
+        size: Option<u64>,
+    },
 }
 
 impl Change {
     /// Whether realizing this change takes a full mkvmerge remux, or
     /// whether mkvpropedit can apply it to the file in place.
     ///
-    /// TODO: mkvpropedit can also drop attachments and chapters but
-    /// first remuxkit needs to actually support editing those.
+    /// TODO: mkvpropedit can also drop chapters, and delete or add
+    /// attachments; those in-place forms are not wired up yet.
     pub fn needs_remux(&self) -> bool {
         match self {
             Change::Drop { .. }
             | Change::Add { .. }
             | Change::Reorder
             | Change::DropChapters
-            | Change::DropAttachments => true,
+            | Change::DropAttachment { .. }
+            | Change::Attach { .. } => true,
             Change::Title { .. }
             | Change::Default { .. }
             | Change::Flag { .. }
@@ -89,7 +104,8 @@ impl Change {
             | Change::Reorder
             | Change::Default { .. }
             | Change::DropChapters
-            | Change::DropAttachments => None,
+            | Change::DropAttachment { .. }
+            | Change::Attach { .. } => None,
         }
     }
 }
@@ -159,7 +175,23 @@ impl std::fmt::Display for Change {
                 to,
             } => write!(f, "{kind} #{track} name: {} → {}", quoted(from), quoted(to)),
             Change::DropChapters => f.write_str("drop chapters"),
-            Change::DropAttachments => f.write_str("drop attachments"),
+            Change::DropAttachment { id, filename, size } => {
+                write!(f, "drop attachment #{id}")?;
+                if let Some(name) = filename {
+                    write!(f, " · {name}")?;
+                }
+                if let Some(bytes) = size {
+                    write!(f, " · {}", crate::probe::display::format_size(*bytes))?;
+                }
+                Ok(())
+            }
+            Change::Attach { name, size, .. } => {
+                write!(f, "attach {name}")?;
+                if let Some(bytes) = size {
+                    write!(f, " · {}", crate::probe::display::format_size(*bytes))?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -319,11 +351,38 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
     if !spec.keep_chapters {
         out.push(Change::DropChapters);
     }
-    if !spec.keep_attachments && !input.attachments.is_empty() {
-        out.push(Change::DropAttachments);
+
+    for a in &input.attachments {
+        if !spec.kept_attachments().any(|id| id == a.id) {
+            out.push(Change::DropAttachment {
+                id: a.id,
+                filename: a.filename.clone(),
+                size: a.size,
+            });
+        }
+    }
+
+    for (path, name) in spec.attached_files() {
+        out.push(Change::Attach {
+            path: path.to_owned(),
+            name: attachment_name(path, name),
+            size: std::fs::metadata(path).ok().map(|m| m.len()),
+        });
     }
 
     out
+}
+
+/// The name an attached file is stored under. Either the user supplied name
+/// or the name from the file path.
+fn attachment_name(path: &std::path::Path, name: Option<&str>) -> String {
+    match name {
+        Some(name) => name.to_owned(),
+        None => path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+    }
 }
 
 /// The kept track's edits that take effect, in flag, language, name order
@@ -401,6 +460,7 @@ fn present(value: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remux::spec::AttachmentSelection;
     use crate::remux::testutil::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -535,11 +595,14 @@ mod tests {
     #[test]
     fn drops_reorders_chapters_attachments_in_order() {
         let mut probe = sample();
-        probe.attachments.push(attachment(1));
+        let mut att = attachment(1);
+        att.filename = Some("cover.jpg".to_owned());
+        att.size = Some(86_513);
+        probe.attachments.push(att);
         let mut s = spec(&probe);
         s.select_tracks(&[0, 3, 1].map(TrackRef::input)).unwrap(); // drops 2, subtitle before audio
         s.keep_chapters = false;
-        s.keep_attachments = false;
+        s.attachments.clear();
         assert_eq!(
             changes(&s, from_ref(&probe)),
             vec![
@@ -550,7 +613,11 @@ mod tests {
                 },
                 Change::Reorder,
                 Change::DropChapters,
-                Change::DropAttachments,
+                Change::DropAttachment {
+                    id: 1,
+                    filename: Some("cover.jpg".to_owned()),
+                    size: Some(86_513)
+                },
             ]
         );
 
@@ -558,8 +625,41 @@ mod tests {
         let probe = sample();
         let mut s = spec(&probe);
         s.keep_chapters = false;
-        s.keep_attachments = false;
+        s.attachments.clear();
         assert_eq!(changes(&s, from_ref(&probe)), vec![Change::DropChapters]);
+    }
+
+    #[test]
+    fn attaches_carry_their_stored_name() {
+        let probe = sample();
+        let mut s = spec(&probe);
+        s.attachments.extend([
+            AttachmentSelection::Attach {
+                path: "art/front.png".into(),
+                name: None,
+            },
+            AttachmentSelection::Attach {
+                path: "art/x.png".into(),
+                name: Some("cover.png".to_owned()),
+            },
+        ]);
+
+        // no files behind these paths: the sizes stay unknown
+        assert_eq!(
+            changes(&s, from_ref(&probe)),
+            vec![
+                Change::Attach {
+                    path: "art/front.png".into(),
+                    name: "front.png".to_owned(),
+                    size: None
+                },
+                Change::Attach {
+                    path: "art/x.png".into(),
+                    name: "cover.png".to_owned(),
+                    size: None
+                },
+            ]
+        );
     }
 
     #[test]
@@ -602,7 +702,16 @@ mod tests {
             },
             Change::Reorder,
             Change::DropChapters,
-            Change::DropAttachments,
+            Change::DropAttachment {
+                id: 1,
+                filename: None,
+                size: None,
+            },
+            Change::Attach {
+                path: "cover.png".into(),
+                name: "cover.png".to_owned(),
+                size: None,
+            },
         ];
         let metadata: &[Change] = &[
             Change::Title {

@@ -1,5 +1,6 @@
 use super::spec::{RemuxSpec, TrackRef, selectable};
 use crate::probe::MediaInfo;
+use std::path::Path;
 
 /// Estimate of the output size
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -15,8 +16,8 @@ impl Estimate {
     }
 }
 
-/// Container size minus every dropped track, plus every borrowed one.
-/// Dropped attachments are not counted.
+/// Container size minus every dropped track and attachment, plus every
+/// borrowed track and attached file.
 ///
 /// An in-place edit writes no new file, so its estimate is empty and the
 /// frontends have nothing to show
@@ -31,12 +32,21 @@ pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
     let input_bytes = probes[0].container.size_bytes;
 
     // summing Options: None as soon as one is None
-    let shed: Option<u64> = sizes(spec, 0, &probes[0], false).sum();
+    let shed: Option<u64> = sizes(spec, 0, &probes[0], false)
+        .chain(
+            probes[0]
+                .attachments
+                .iter()
+                .filter(|a| !spec.kept_attachments().any(|id| id == a.id))
+                .map(|a| a.size),
+        )
+        .sum();
     let added: Option<u64> = probes
         .iter()
         .enumerate()
         .skip(1)
         .flat_map(|(source, probe)| sizes(spec, source, probe, true))
+        .chain(spec.attached_files().map(|(path, _)| file_size(path)))
         .sum();
 
     Estimate {
@@ -46,6 +56,11 @@ pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
             .zip(added)
             .map(|((input, shed), added)| input.saturating_sub(shed) + added),
     }
+}
+
+/// An attached file's size on disk, when it exists
+fn file_size(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|m| m.len())
 }
 
 /// The sizes of `probe`'s selectable tracks the spec does (`kept`) or
@@ -68,7 +83,7 @@ fn sizes<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::spec::{Destination, TrackSelection};
+    use crate::remux::spec::{AttachmentSelection, Destination, TrackSelection};
     use crate::remux::testutil::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -115,10 +130,47 @@ mod tests {
         let probe = probe();
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.select_tracks(&[0, 2].map(TrackRef::input)).unwrap();
-        spec.keep_attachments = false; // known size, still not counted
         let e = estimate(&spec, from_ref(&probe));
         assert_eq!(e.output_bytes, Some(2_050_000_000));
         assert_eq!(e.saves(), Some(100_000_000));
+    }
+
+    #[test]
+    fn attachments_count_both_ways() {
+        let probe = probe();
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.attachments.clear();
+        let e = estimate(&spec, from_ref(&probe));
+        assert_eq!(e.output_bytes, Some(2_100_000_000));
+        assert_eq!(e.saves(), Some(50_000_000));
+
+        // an attached file adds its size on disk
+        let dir = std::env::temp_dir().join("remuxkit-estimate-attach");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cover = dir.join("cover.png");
+        std::fs::write(&cover, [0u8; 4_000]).unwrap();
+        spec.attachments.push(AttachmentSelection::Attach {
+            path: cover,
+            name: None,
+        });
+        assert_eq!(
+            estimate(&spec, from_ref(&probe)).output_bytes,
+            Some(2_100_004_000)
+        );
+
+        // a file that is not there makes the output unknown
+        spec.attachments.push(AttachmentSelection::Attach {
+            path: dir.join("missing.png"),
+            name: None,
+        });
+        assert_eq!(estimate(&spec, from_ref(&probe)).output_bytes, None);
+
+        // so does dropping an attachment of unknown size
+        let mut blind = probe;
+        blind.attachments.push(attachment(2));
+        let mut spec = RemuxSpec::keeping_all(&blind, "in.mkv", "out.mkv");
+        spec.attachments.clear();
+        assert_eq!(estimate(&spec, from_ref(&blind)).output_bytes, None);
     }
 
     #[test]

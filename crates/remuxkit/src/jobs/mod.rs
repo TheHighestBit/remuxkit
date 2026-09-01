@@ -806,7 +806,20 @@ fn parts<'a>(c: &'a Change, spec: &RemuxSpec, nested: bool) -> Parts<'a> {
         ),
         Change::Reorder => ("reorder", Vec::new(), vec![plain("tracks".to_owned())]),
         Change::DropChapters => ("drop", Vec::new(), vec![plain("chapters".to_owned())]),
-        Change::DropAttachments => ("drop", Vec::new(), vec![plain("attachments".to_owned())]),
+        Change::DropAttachment { id, filename, size } => {
+            let mut detail = vec![plain(match filename {
+                Some(name) => format!("attachment #{id} · {name}"),
+                None => format!("attachment #{id}"),
+            })];
+
+            detail.extend(size.map(|b| faint(format_size(b))));
+            ("drop", Vec::new(), detail)
+        }
+        Change::Attach { name, size, .. } => {
+            let mut detail = vec![plain(name.clone())];
+            detail.extend(size.map(|b| faint(format_size(b))));
+            ("attach", Vec::new(), detail)
+        }
     }
 }
 

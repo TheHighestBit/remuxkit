@@ -25,8 +25,8 @@ pub use plan::{Plan, StepInfo, plan};
 pub use propedit::to_mkvpropedit_args;
 pub use run::{JobReport, RunningJob, Verification, run};
 pub use spec::{
-    Destination, Edit, InvalidTrackRef, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackRef,
-    TrackSelection, same_path,
+    AttachmentSelection, Destination, Edit, InvalidTrackRef, RemuxSpec, SpecError, TrackFlag,
+    TrackKind, TrackRef, TrackSelection, same_path,
 };
 pub use verify::Divergence;
 pub use warnings::{DURATION_TOLERANCE_SECS, Warning, warnings};

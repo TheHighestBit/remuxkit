@@ -189,7 +189,9 @@ fn build_spec(
         Some(t) => Edit::Set(t.clone()),
     };
     spec.keep_chapters = !opts.no_chapters;
-    spec.keep_attachments = !opts.no_attachments;
+    if opts.no_attachments {
+        spec.attachments.clear();
+    }
 
     Ok(spec)
 }
@@ -416,9 +418,20 @@ mod tests {
         assert_eq!(spec.tracks[2].name, Edit::Clear);
         assert_eq!(spec.title, Edit::Clear);
         assert!(spec.keep_chapters);
-        assert!(!spec.keep_attachments);
+        assert!(spec.attachments.is_empty());
 
         assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+
+        // a file with attachments keeps them until --no-attachments
+        let lantern = fixture("lantern");
+        let kept = build_spec(
+            from_ref(&lantern),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &remux_opts(),
+        )
+        .unwrap();
+        assert_eq!(kept.kept_attachments().collect::<Vec<u64>>(), [1, 2]);
     }
 
     #[test]

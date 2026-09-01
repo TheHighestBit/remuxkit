@@ -17,7 +17,8 @@ use remuxkit_core::probe::{
     TrackCommon, VideoTrack,
 };
 use remuxkit_core::remux::{
-    Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection, Warning, same_path,
+    AttachmentSelection, Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection,
+    Warning, same_path,
 };
 
 use crate::files::{self, Edits, FileEntry, FileId, Probe};
@@ -327,7 +328,21 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
             }
         }
         Change::DropChapters => spec.keep_chapters = true,
-        Change::DropAttachments => spec.keep_attachments = true,
+        Change::DropAttachment { id, .. } => {
+            let keep = AttachmentSelection::Keep(*id);
+            if !spec.attachments.contains(&keep) {
+                // among the keeps in id order, like the probe lists them
+                let at = spec
+                    .attachments
+                    .iter()
+                    .position(|a| !matches!(a, AttachmentSelection::Keep(k) if *k < *id))
+                    .unwrap_or(spec.attachments.len());
+                spec.attachments.insert(at, keep);
+            }
+        }
+        Change::Attach { path, .. } => spec.attachments.retain(
+            |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
+        ),
     }
 }
 
@@ -1859,7 +1874,6 @@ mod tests {
             Message::Title("Mile".to_owned()),
         );
         edits.spec.keep_chapters = false;
-        edits.spec.keep_attachments = false;
         reset(
             &mut edits,
             &sources,
@@ -1869,9 +1883,46 @@ mod tests {
             },
         );
         reset(&mut edits, &sources, &Change::DropChapters);
-        reset(&mut edits, &sources, &Change::DropAttachments);
         assert_eq!(edits.spec.title, Edit::Keep);
-        assert!(edits.spec.keep_chapters && edits.spec.keep_attachments);
+        assert!(edits.spec.keep_chapters);
+
+        // a dropped attachment's ↺ restores its Keep among the others
+        edits.spec.attachments = vec![
+            AttachmentSelection::Keep(1),
+            AttachmentSelection::Keep(3),
+            AttachmentSelection::Attach {
+                path: "cover.png".into(),
+                name: None,
+            },
+        ];
+        reset(
+            &mut edits,
+            &sources,
+            &Change::DropAttachment {
+                id: 2,
+                filename: None,
+                size: None,
+            },
+        );
+        assert_eq!(
+            edits.spec.attachments[..2],
+            [AttachmentSelection::Keep(1), AttachmentSelection::Keep(2)]
+        );
+
+        // an attach's ↺ removes its entry
+        reset(
+            &mut edits,
+            &sources,
+            &Change::Attach {
+                path: "cover.png".into(),
+                name: "cover.png".to_owned(),
+                size: None,
+            },
+        );
+        assert_eq!(
+            edits.spec.attachments,
+            [1, 2, 3].map(AttachmentSelection::Keep)
+        );
 
         send(
             &mut state,

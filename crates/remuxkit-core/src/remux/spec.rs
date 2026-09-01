@@ -20,8 +20,8 @@ pub struct RemuxSpec {
     pub tracks: Vec<TrackSelection>,
     #[serde(default = "yes")]
     pub keep_chapters: bool,
-    #[serde(default = "yes")]
-    pub keep_attachments: bool,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentSelection>,
 }
 
 /// Where a realized spec lands: a new file written by mkvmerge, or the
@@ -302,6 +302,22 @@ pub enum Edit<T> {
     Clear,
 }
 
+/// One entry of the output's attachment set
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentSelection {
+    /// An input attachment, by mkvmerge id
+    Keep(u64),
+    /// A file attached to the output
+    Attach {
+        path: PathBuf,
+        /// Stored name; the file's own when `None`. Cover art gets a
+        /// reserved name here (`cover.jpg`, `cover_land.png`)
+        #[serde(default)]
+        name: Option<String>,
+    },
+}
+
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 pub enum SpecError {
@@ -339,6 +355,15 @@ pub enum SpecError {
 
     #[error("no tracks selected")]
     NoTracksSelected,
+
+    #[error("attachment {id} does not exist in the input")]
+    UnknownAttachment { id: u64 },
+
+    #[error("attachment {id} is listed more than once")]
+    DuplicateAttachment { id: u64 },
+
+    #[error("`{}` is attached more than once", path.display())]
+    DuplicateAttach { path: PathBuf },
 
     #[error("the output path is the input path")]
     OutputIsInput,
@@ -391,8 +416,28 @@ impl RemuxSpec {
                 .filter_map(TrackSelection::keeping)
                 .collect(),
             keep_chapters: true,
-            keep_attachments: true,
+            attachments: info
+                .attachments
+                .iter()
+                .map(|a| AttachmentSelection::Keep(a.id))
+                .collect(),
         }
+    }
+
+    /// The input attachment ids the output keeps
+    pub fn kept_attachments(&self) -> impl Iterator<Item = u64> {
+        self.attachments.iter().filter_map(|a| match a {
+            AttachmentSelection::Keep(id) => Some(*id),
+            AttachmentSelection::Attach { .. } => None,
+        })
+    }
+
+    /// The files attached to the output, with their stored-name overrides
+    pub fn attached_files(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
+        self.attachments.iter().filter_map(|a| match a {
+            AttachmentSelection::Attach { path, name } => Some((path.as_path(), name.as_deref())),
+            AttachmentSelection::Keep(_) => None,
+        })
     }
 
     /// Borrow every selectable track of the file at `path`, described by
@@ -587,6 +632,27 @@ impl RemuxSpec {
             }
         }
 
+        let mut kept = std::collections::HashSet::new();
+        let mut attached: Vec<&PathBuf> = Vec::new();
+        for a in &self.attachments {
+            match a {
+                AttachmentSelection::Keep(id) => {
+                    if !kept.insert(*id) {
+                        errors.push(SpecError::DuplicateAttachment { id: *id });
+                    } else if !probes[0].attachments.iter().any(|p| p.id == *id) {
+                        errors.push(SpecError::UnknownAttachment { id: *id });
+                    }
+                }
+                AttachmentSelection::Attach { path, .. } => {
+                    if attached.iter().any(|p| same_path(p, path)) {
+                        errors.push(SpecError::DuplicateAttach { path: path.clone() });
+                    } else {
+                        attached.push(path);
+                    }
+                }
+            }
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -736,6 +802,7 @@ mod tests {
         AudioTrack, ColorInfo, ContainerInfo, HdrFormat, SpatialAudio, SubtitleKind, SubtitleTrack,
         TrackCommon, VideoTrack,
     };
+    use crate::remux::testutil::attachment;
     use std::slice::from_ref;
 
     fn common(index: u32, uid: Option<u64>) -> TrackCommon {
@@ -805,7 +872,7 @@ mod tests {
 
     #[test]
     fn keeping_all_selects_real_tracks_only() {
-        let info = info(vec![
+        let mut info = info(vec![
             video(0),
             audio(1, Some(7)),
             subtitle(2),
@@ -814,6 +881,7 @@ mod tests {
                 codec_type: "data".to_owned(),
             },
         ]);
+        info.attachments.push(attachment(1));
 
         let spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
 
@@ -828,8 +896,40 @@ mod tests {
         );
         assert_eq!(spec.tracks[1].uid, Some(7));
         assert_eq!(spec.title, Edit::Keep);
-        assert!(spec.keep_chapters && spec.keep_attachments);
+        assert!(spec.keep_chapters);
+        assert_eq!(spec.attachments, vec![AttachmentSelection::Keep(1)]);
         assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+    }
+
+    #[test]
+    fn attachment_selections_validate() {
+        let mut info = info(vec![video(0)]);
+        info.attachments.push(attachment(1));
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        spec.attachments.push(AttachmentSelection::Keep(1));
+        spec.attachments.push(AttachmentSelection::Keep(9));
+        spec.attachments.extend([
+            AttachmentSelection::Attach {
+                path: "cover.png".into(),
+                name: None,
+            },
+            AttachmentSelection::Attach {
+                path: "cover.png".into(),
+                name: Some("cover_land.png".into()),
+            },
+        ]);
+
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![
+                SpecError::DuplicateAttachment { id: 1 },
+                SpecError::UnknownAttachment { id: 9 },
+                SpecError::DuplicateAttach {
+                    path: "cover.png".into()
+                },
+            ])
+        );
     }
 
     #[test]
@@ -1067,7 +1167,13 @@ mod tests {
         spec.title = Edit::Set("New Title".to_owned());
         spec.tracks[1].default = Some(true);
         spec.tracks[1].name = Edit::Clear;
-        spec.keep_attachments = false;
+        spec.attachments = vec![
+            AttachmentSelection::Keep(2),
+            AttachmentSelection::Attach {
+                path: "cover.png".into(),
+                name: Some("cover.png".into()),
+            },
+        ];
         spec.extras.push("extra.mkv".into());
         spec.tracks[1].source = 1;
 
@@ -1094,7 +1200,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(spec.title, Edit::Keep);
-        assert!(spec.keep_chapters && spec.keep_attachments);
+        assert!(spec.keep_chapters);
+        assert!(spec.attachments.is_empty());
         assert!(!spec.overwrite(), "overwriting is opt-in");
         assert_eq!(spec.target(), Path::new("out.mkv"));
         assert!(spec.extras.is_empty());

@@ -151,7 +151,8 @@ pub(crate) fn verify(spec: &RemuxSpec, output: &MediaInfo) -> Vec<Divergence> {
         }
     }
 
-    if !spec.keep_attachments && !output.attachments.is_empty() {
+    // TODO: divergences should be per item
+    if spec.attachments.is_empty() && !output.attachments.is_empty() {
         out.push(Divergence {
             track: None,
             field: "attachments",
@@ -402,7 +403,7 @@ mod tests {
     fn dropped_attachments_must_be_gone() {
         let source = info(vec![video(0), audio(common(1))]);
         let mut spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
-        spec.keep_attachments = false;
+        spec.attachments.clear();
 
         let mut with_font = info(vec![video(0), audio(common(1))]);
         with_font.attachments.push(Attachment {

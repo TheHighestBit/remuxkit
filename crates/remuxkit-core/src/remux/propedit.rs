@@ -69,12 +69,14 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsStri
                 .entry(track)
                 .or_default()
                 .extend(["--delete".into(), "name".into()]),
-            // structural changes have no mkvpropedit form
+            // structural changes have no mkvpropedit form (attachment
+            // edits will get one)
             Change::Drop { .. }
             | Change::Add { .. }
             | Change::Reorder
             | Change::DropChapters
-            | Change::DropAttachments => {}
+            | Change::DropAttachment { .. }
+            | Change::Attach { .. } => {}
         }
     }
 
@@ -111,8 +113,8 @@ fn selector(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::spec::{Edit, TrackSelection};
-    use crate::remux::testutil::{audio, info, subtitle, video};
+    use crate::remux::spec::{AttachmentSelection, Edit, TrackSelection};
+    use crate::remux::testutil::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
     /// Video 0, audio 1 (default, `eng`/`en-US`, "Surround", UID 71),
@@ -243,11 +245,15 @@ mod tests {
     fn structural_changes_compile_to_nothing() {
         // validation blocks these from running; the compiler must still
         // not emit args for them
-        let probe = sample();
+        let mut probe = sample();
+        probe.attachments.push(attachment(1));
         let mut s = spec(&probe);
         s.select_tracks(&[3, 0].map(TrackRef::input)).unwrap(); // drops both audios, reorders
         s.keep_chapters = false;
-        s.keep_attachments = false;
+        s.attachments = vec![AttachmentSelection::Attach {
+            path: "cover.png".into(),
+            name: None,
+        }]; // drops the kept attachment, adds a file
         assert_eq!(strs(&to_mkvpropedit_args(&s, from_ref(&probe))), ["in.mkv"]);
 
         // a borrowed track's edits have no in-place form either

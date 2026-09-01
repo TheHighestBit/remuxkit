@@ -83,7 +83,7 @@ fn green_mile_drop_commentary_truehd_default() {
         }
     }
     spec.title = Edit::Set("The Green Mile (1999)".to_owned());
-    spec.keep_attachments = false;
+    spec.attachments.clear();
 
     assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     insta::assert_snapshot!("green-mile-curated", rendered_args(&spec));

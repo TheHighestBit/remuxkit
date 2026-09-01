@@ -89,7 +89,7 @@ fn green_mile_curated_plan() {
         }
     }
     spec.title = Edit::Set("The Green Mile (1999)".to_owned());
-    spec.keep_attachments = false;
+    spec.attachments.clear();
 
     let plan = plan(&spec, from_ref(&info));
     assert_eq!(plan.errors, Vec::new());

@@ -408,7 +408,7 @@ mod tests {
             title: Edit::Keep,
             tracks: Vec::new(),
             keep_chapters: true,
-            keep_attachments: true,
+            attachments: Vec::new(),
         }
     }
 
