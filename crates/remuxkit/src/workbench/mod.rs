@@ -572,7 +572,7 @@ fn summary_chips(info: &MediaInfo) -> Vec<Chip> {
 
     let mut warnings = 0;
     if let Some(v) = info.tracks.iter().find_map(|t| match t {
-        Track::Video(v) if !v.attached_pic => Some(v),
+        Track::Video(v) => Some(v),
         _ => None,
     }) {
         let mut label = format!("{} {}", resolution_class(v), codec_label(&v.common.codec));
@@ -766,17 +766,6 @@ fn tracks<'a>(
             Track::Video(v) => video_row(v, selection),
             Track::Audio(a) => audio_row(a, selection),
             Track::Subtitle(s) => subtitle_row(s, selection),
-            Track::Attachment(a) => TrackRow {
-                stand_in: a
-                    .filename
-                    .clone()
-                    .unwrap_or_else(|| "attachment".to_owned()),
-                meta: [Some(format!("#{}", a.index)), a.mimetype.clone()]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
-                ..TrackRow::default()
-            },
             Track::Other { index, codec_type } => TrackRow {
                 stand_in: codec_type.clone(),
                 meta: vec![format!("#{index}"), "unsupported".to_owned()],
@@ -807,7 +796,7 @@ fn tracks<'a>(
             Track::Video(_) => &mut video,
             Track::Audio(_) => &mut audio,
             Track::Subtitle(_) => &mut subtitles,
-            Track::Attachment(_) | Track::Other { .. } => &mut other,
+            Track::Other { .. } => &mut other,
         };
         match r {
             Some(r) => rows.keyed.push((r, row)),
@@ -849,8 +838,7 @@ fn tracks<'a>(
         .into()
 }
 
-/// A section's rows: the selectable tracks, keyed by id and sortable, then
-/// what mkvmerge cannot select (cover art, attachments)
+/// A section's rows: the selectable tracks, keyed by id and sortable
 #[derive(Default)]
 struct Rows<'a> {
     keyed: Vec<(TrackRef, TrackRow<'a>)>,
@@ -997,7 +985,7 @@ fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> El
 /// What a row shows, gathered per track kind and laid out by [`track_row`]
 #[derive(Default)]
 struct TrackRow<'a> {
-    /// `None` for what mkvmerge cannot select (attachments)
+    /// `None` for what mkvmerge cannot select (unsupported streams)
     id: Option<TrackRef>,
     /// 1-based position in the output while kept
     out: Option<usize>,
@@ -1009,11 +997,11 @@ struct TrackRow<'a> {
     chips: Vec<Chip>,
     /// The file a borrowed track comes from
     source: Option<Chip>,
-    /// `None` for tracks that have no language at all (attachments)
+    /// `None` for tracks that have no language at all
     language: Option<&'a str>,
     /// Every flag's effective state, in [`TrackFlag::ALL`] order
     flags: Vec<(TrackFlag, bool)>,
-    /// Facts stated as outlined tags: interlaced, cover
+    /// Facts stated as outlined tags: interlaced for example
     tags: Vec<&'static str>,
     /// The facts not already in the name, one mono line
     meta: Vec<String>,
@@ -1039,10 +1027,6 @@ fn video_row<'a>(v: &'a VideoTrack, selection: Option<&'a TrackSelection>) -> Tr
 
     if v.bitstream.as_ref().is_some_and(|b| b.interlaced) {
         row.tags.push("interlaced");
-    }
-
-    if v.attached_pic {
-        row.tags.push("cover");
     }
 
     row.warnings = v.mismatches().iter().map(ToString::to_string).collect();
@@ -1454,6 +1438,7 @@ mod tests {
 
     fn file() -> (Vec<MediaInfo>, Edits) {
         let input = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(1, true), audio(2, false), audio(3, false)],
         };
@@ -1621,7 +1606,6 @@ mod tests {
                 compat_id: 1,
             }),
             bitstream: None,
-            attached_pic: false,
         };
         assert_eq!(
             hdr_tip(&v).as_deref(),
@@ -1753,6 +1737,7 @@ mod tests {
     #[test]
     fn a_move_stays_within_its_class() {
         let sources = vec![MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(1, true), subtitle(2), audio(3, false), subtitle(4)],
         }];
@@ -2012,6 +1997,7 @@ mod tests {
             a.common.language_ietf = Some("et".to_owned());
         }
         sources.push(MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![extra],
         });
@@ -2061,6 +2047,7 @@ mod tests {
     fn a_file_without_the_class_is_not_added() {
         let (mut sources, mut edits) = file();
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![subtitle(0)],
         };
@@ -2079,6 +2066,7 @@ mod tests {
     fn reset_on_the_default_line_makes_a_borrowed_track_yield_again() {
         let (mut sources, mut edits) = file();
         let extra = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(0, true)],
         };
@@ -2132,6 +2120,7 @@ mod tests {
         // slot pattern (A, S, A) cannot hold the kept rows in source
         // order, so only a full restore clears the change
         let input_info = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(0, true), subtitle(1), audio(2, false)],
         };
@@ -2157,12 +2146,14 @@ mod tests {
         // the input has no default of the class, so the borrowed track's
         // own flag stands and the line reads `default audio: → #A0`
         let input_info = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(0, false)],
         };
         let mut sources = vec![input_info.clone()];
         let mut edits = Edits::new(RemuxSpec::keeping_all(&input_info, "in.mkv", "out.mkv"));
         let extra = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(0, true)],
         };
@@ -2200,6 +2191,7 @@ mod tests {
             Message::Toggle(input(1)),
         );
         let extra = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(0, true)],
         };
@@ -2225,6 +2217,7 @@ mod tests {
     #[test]
     fn two_input_flag_defaults_reinclude_without_edits() {
         let input_info = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(0, true), audio(1, true)],
         };
@@ -2262,6 +2255,7 @@ mod tests {
     fn a_case_respelled_path_is_the_same_source() {
         let (mut sources, mut edits) = file();
         let extra = || MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(0, true), subtitle(1)],
         };
@@ -2288,6 +2282,7 @@ mod tests {
     fn add_borrows_one_class_and_reuses_the_probe() {
         let (mut sources, mut edits) = file();
         let extra = || MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(0, true), subtitle(1)],
         };
@@ -2343,6 +2338,7 @@ mod tests {
         let (mut sources, mut edits) = file();
         let mut state = State::default();
         let extra = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(0, false), audio(1, false)],
         };

@@ -1,0 +1,115 @@
+---
+source: crates/remuxkit-cli/src/commands/probe.rs
+expression: json_report(&info)
+---
+{
+  "container": {
+    "format": "matroska,webm",
+    "duration_secs": 300.0,
+    "size_bytes": 50094557,
+    "bit_rate": 1335855,
+    "title": "Lantern"
+  },
+  "tracks": [
+    {
+      "Video": {
+        "common": {
+          "index": 0,
+          "codec": "h264",
+          "codec_id": "V_MPEG4/ISO/AVC",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": null,
+          "default": true,
+          "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
+          "duration_secs": 300.0,
+          "bit_rate": 1200000,
+          "size_bytes": 45000000,
+          "uid": 3271145387
+        },
+        "width": 1920,
+        "height": 1080,
+        "pix_fmt": "yuv420p",
+        "bit_depth": 8,
+        "frame_rate": {
+          "num": 24000,
+          "den": 1001
+        },
+        "color": {
+          "primaries": "bt709",
+          "transfer": "bt709",
+          "matrix": "bt709",
+          "range": "tv"
+        },
+        "hdr": "Sdr",
+        "hdr10": null,
+        "dovi": null,
+        "bitstream": {
+          "hdr10plus": false,
+          "dv_rpu": false,
+          "hdr10": null,
+          "color": {
+            "primaries": "bt709",
+            "transfer": "bt709",
+            "matrix": "bt709",
+            "range": "tv"
+          },
+          "interlaced": false
+        }
+      }
+    },
+    {
+      "Audio": {
+        "common": {
+          "index": 1,
+          "codec": "aac",
+          "codec_id": "A_AAC",
+          "language": "eng",
+          "language_ietf": "en",
+          "title": null,
+          "default": true,
+          "forced": false,
+          "hearing_impaired": false,
+          "visual_impaired": false,
+          "commentary": false,
+          "original": false,
+          "text_descriptions": false,
+          "duration_secs": 300.0,
+          "bit_rate": 128000,
+          "size_bytes": 4800000,
+          "uid": 924506518
+        },
+        "channels": 2,
+        "channel_layout": "stereo",
+        "sample_rate": 48000,
+        "profile": "LC",
+        "commercial": null,
+        "spatial": "None"
+      }
+    }
+  ],
+  "attachments": [
+    {
+      "id": 1,
+      "filename": "cover.jpg",
+      "mimetype": "image/jpeg",
+      "size": 86513,
+      "description": null,
+      "uid": 16220997372097956196
+    },
+    {
+      "id": 2,
+      "filename": "lantern.ttf",
+      "mimetype": "font/ttf",
+      "size": 61044,
+      "description": null,
+      "uid": 7204631266273900187
+    }
+  ],
+  "mismatches": []
+}

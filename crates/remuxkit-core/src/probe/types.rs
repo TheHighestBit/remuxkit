@@ -222,6 +222,8 @@ pub struct RawMkvIdent {
     pub identification_format_version: Option<u32>, // 20
     #[serde(default)]
     pub tracks: Vec<RawMkvTrack>,
+    #[serde(default)]
+    pub attachments: Vec<RawMkvAttachment>,
 }
 
 /// One track element from `mkvmerge -J` output
@@ -243,6 +245,24 @@ pub struct RawMkvTrackProperties {
     pub language_ietf: Option<String>, // "en" (BCP-47)
     pub uid: Option<u64>,              // 15640654146314211685
     pub number: Option<u64>,           // 1-based Matroska track number
+}
+
+/// One attachment element from `mkvmerge -J` output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMkvAttachment {
+    pub id: Option<u64>,              // what `--attachments` selects
+    pub file_name: Option<String>,    // "cover.jpg"
+    pub content_type: Option<String>, // "image/jpeg"
+    pub size: Option<u64>,            // 86513
+    pub description: Option<String>,  // "" when unset
+    #[serde(default)]
+    pub properties: RawMkvAttachmentProperties,
+}
+
+/// Attachment properties from `mkvmerge -J` output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMkvAttachmentProperties {
+    pub uid: Option<u64>,
 }
 
 /// Root of `mediainfo --Output=JSON` output
@@ -314,6 +334,7 @@ pub struct RawFormat {
 pub struct MediaInfo {
     pub container: ContainerInfo,
     pub tracks: Vec<Track>,
+    pub attachments: Vec<Attachment>,
 }
 
 /// Typed container-level info
@@ -341,7 +362,6 @@ pub enum Track {
     Video(Box<VideoTrack>),
     Audio(AudioTrack),
     Subtitle(SubtitleTrack),
-    Attachment(AttachmentTrack),
     Other { index: u32, codec_type: String }, // catch-all: unrecognized AND unnormalizable
 }
 
@@ -352,7 +372,7 @@ impl Track {
             Track::Video(v) => Some(&v.common),
             Track::Audio(a) => Some(&a.common),
             Track::Subtitle(s) => Some(&s.common),
-            Track::Attachment(_) | Track::Other { .. } => None,
+            Track::Other { .. } => None,
         }
     }
 
@@ -361,7 +381,7 @@ impl Track {
             Track::Video(v) => Some(&mut v.common),
             Track::Audio(a) => Some(&mut a.common),
             Track::Subtitle(s) => Some(&mut s.common),
-            Track::Attachment(_) | Track::Other { .. } => None,
+            Track::Other { .. } => None,
         }
     }
 }
@@ -393,10 +413,10 @@ impl MediaInfo {
     /// the track is a bare stream
     pub fn track_size(&self, track: &TrackCommon) -> Option<u64> {
         track.size_estimate().or_else(|| {
-            let selectable = self.tracks.iter().filter(|t| {
-                matches!(t, Track::Audio(_) | Track::Subtitle(_))
-                    || matches!(t, Track::Video(v) if !v.attached_pic)
-            });
+            let selectable = self
+                .tracks
+                .iter()
+                .filter(|t| matches!(t, Track::Video(_) | Track::Audio(_) | Track::Subtitle(_)));
             (selectable.count() == 1).then_some(self.container.size_bytes?)
         })
     }
@@ -427,7 +447,6 @@ pub struct VideoTrack {
     pub hdr10: Option<Hdr10Info>, // static HDR10 metadata, from side data records
     pub dovi: Option<DoviInfo>,   // from the DOVI side data record
     pub bitstream: Option<BitstreamInfo>, // first-frame analysis; None if the decode failed
-    pub attached_pic: bool,       // cover art
 }
 
 /// Ground truth decoded from the first video frame, as opposed to the
@@ -544,12 +563,15 @@ pub enum SubtitleKind {
     Unknown,
 }
 
-/// Stream element classified as an attachment track
+/// One Matroska attachment, keyed by the id `--attachments` selects
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct AttachmentTrack {
-    pub index: u32,
-    pub filename: Option<String>, // tags.filename
-    pub mimetype: Option<String>, // tags.mimetype
+pub struct Attachment {
+    pub id: u64,
+    pub filename: Option<String>,
+    pub mimetype: Option<String>,
+    pub size: Option<u64>,
+    pub description: Option<String>,
+    pub uid: Option<u64>,
 }
 
 /// For fields that can be string or num, depending on ffprobe cadence

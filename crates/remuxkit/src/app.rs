@@ -1353,6 +1353,7 @@ mod tests {
     #[test]
     fn replan_drops_impossible_in_place_consent() {
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: remuxkit_core::probe::ContainerInfo {
                 format: Some("matroska,webm".to_owned()),
                 ..Default::default()
@@ -1400,6 +1401,7 @@ mod tests {
     fn the_lineup_leads_with_the_running_job() {
         let mut app = App::new(Tools::default());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: Vec::new(),
         };
@@ -1449,6 +1451,7 @@ mod tests {
     fn a_running_file_stays_on_the_rail() {
         let mut app = App::new(Tools::default());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: Vec::new(),
         };
@@ -1490,6 +1493,7 @@ mod tests {
     fn a_paused_queue_holds_its_head() {
         let mut app = App::new(Tools::default());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: Vec::new(),
         };
@@ -1540,6 +1544,7 @@ mod tests {
         };
         let mut app = App::new(bogus.clone());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: Vec::new(),
         };
@@ -1590,6 +1595,7 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: Vec::new(),
         };
@@ -1645,6 +1651,7 @@ mod tests {
         let (id, _) = app.files.open("a.mkv".into());
         app.active = Some(id);
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![audio(0), audio(1)],
         };
@@ -1670,6 +1677,7 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![audio(0)],
         };
@@ -1701,6 +1709,7 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![audio(0)],
         };
@@ -1730,6 +1739,7 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![audio(0)],
         };
@@ -1738,6 +1748,7 @@ mod tests {
 
         // x.ac3 became a source through an earlier probe…
         let extra = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![audio(0)],
         };
@@ -1761,11 +1772,13 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![audio(0), audio(1)],
         };
         app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
         let extra = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![audio(0)],
         };
@@ -1803,6 +1816,7 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![audio(0)],
         };
@@ -1860,6 +1874,7 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: Default::default(),
             tracks: vec![audio(0)],
         };

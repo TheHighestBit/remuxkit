@@ -2,7 +2,7 @@ use super::spec::{
     Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackRef, TrackSelection, selectable,
 };
 use crate::languages;
-use crate::probe::{MediaInfo, Track, TrackCommon};
+use crate::probe::{MediaInfo, TrackCommon};
 
 /// How the output differs from the source
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -319,7 +319,7 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
     if !spec.keep_chapters {
         out.push(Change::DropChapters);
     }
-    if !spec.keep_attachments && input.tracks.iter().any(is_attachment) {
+    if !spec.keep_attachments && !input.attachments.is_empty() {
         out.push(Change::DropAttachments);
     }
 
@@ -396,10 +396,6 @@ fn track_changes(
 /// An empty string is as good as no value
 fn present(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.is_empty())
-}
-
-fn is_attachment(track: &Track) -> bool {
-    matches!(track, Track::Attachment(_)) || matches!(track, Track::Video(v) if v.attached_pic)
 }
 
 #[cfg(test)]
@@ -539,7 +535,7 @@ mod tests {
     #[test]
     fn drops_reorders_chapters_attachments_in_order() {
         let mut probe = sample();
-        probe.tracks.push(attachment(4));
+        probe.attachments.push(attachment(1));
         let mut s = spec(&probe);
         s.select_tracks(&[0, 3, 1].map(TrackRef::input)).unwrap(); // drops 2, subtitle before audio
         s.keep_chapters = false;

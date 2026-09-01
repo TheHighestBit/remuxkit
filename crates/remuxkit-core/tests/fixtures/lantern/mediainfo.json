@@ -1,0 +1,60 @@
+{
+    "creatingLibrary": {
+        "name": "MediaInfoLib",
+        "version": "26.05",
+        "url": "https://mediaarea.net/MediaInfo"
+    },
+    "media": {
+        "@ref": "lantern.mkv",
+        "track": [
+            {
+                "@type": "General",
+                "UniqueID": "190240585849943385797541818130215841813",
+                "VideoCount": "1",
+                "AudioCount": "1",
+                "Format": "Matroska",
+                "Format_Version": "4",
+                "FileSize": "50094557",
+                "Duration": "300.000",
+                "OverallBitRate": "1335855",
+                "Title": "Lantern",
+                "Attachments": "cover.jpg / lantern.ttf"
+            },
+            {
+                "@type": "Video",
+                "StreamOrder": "0",
+                "ID": "1",
+                "UniqueID": "3271145387",
+                "Format": "AVC",
+                "Format_Profile": "High",
+                "Duration": "300.000",
+                "Width": "1920",
+                "Height": "1080",
+                "Language": "en",
+                "Default": "Yes",
+                "Forced": "No"
+            },
+            {
+                "@type": "Audio",
+                "StreamOrder": "1",
+                "ID": "2",
+                "UniqueID": "924506518",
+                "Format": "AAC",
+                "Format_AdditionalFeatures": "LC",
+                "Duration": "300.000",
+                "Channels": "2",
+                "SamplingRate": "48000",
+                "Language": "en",
+                "Default": "Yes",
+                "Forced": "No"
+            },
+            {
+                "@type": "Image",
+                "Format": "JPEG",
+                "Width": "600",
+                "Height": "900",
+                "Type": "Cover"
+            }
+        ]
+    }
+}

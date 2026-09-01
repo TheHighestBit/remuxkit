@@ -64,11 +64,28 @@ fn frame_hdr10(f: &RawFrame) -> Option<Hdr10Info> {
     present.then_some(info)
 }
 
-/// Merges container-native track data from `mkvmerge -J` into the tracks.
-pub(crate) fn attach_mkv_ident(tracks: &mut [Track], ident: RawMkvIdent) {
+/// Merges container-native data from `mkvmerge -J`: track enrichment and
+/// the attachment collection. An entry without an id cannot be addressed
+/// and is dropped
+pub(crate) fn attach_mkv_ident(info: &mut MediaInfo, ident: RawMkvIdent) {
+    info.attachments = ident
+        .attachments
+        .into_iter()
+        .filter_map(|a| {
+            Some(Attachment {
+                id: a.id?,
+                filename: a.file_name,
+                mimetype: a.content_type,
+                size: a.size,
+                description: a.description.filter(|d| !d.is_empty()),
+                uid: a.properties.uid,
+            })
+        })
+        .collect();
+
     for mt in ident.tracks {
         let Some(id) = mt.id else { continue };
-        let Some(track) = tracks.get_mut(id as usize) else {
+        let Some(track) = info.tracks.get_mut(id as usize) else {
             continue;
         };
 
@@ -131,7 +148,7 @@ pub(crate) fn attach_bitstream(tracks: &mut [Track], nth: usize, frame: RawFrame
     let Some(v) = tracks
         .iter_mut()
         .filter_map(|t| match t {
-            Track::Video(v) if !v.attached_pic => Some(v),
+            Track::Video(v) => Some(v),
             _ => None,
         })
         .nth(nth)
@@ -221,7 +238,6 @@ impl From<RawStream> for Track {
                     hdr: hdr_format(&raw),
                     hdr10: hdr10_info(&raw),
                     bitstream: None, // attached later via frame analysis
-                    attached_pic: raw.disposition.attached_pic != 0,
                     common: common(&raw),
                 })),
                 _ => other(raw),
@@ -238,11 +254,6 @@ impl From<RawStream> for Track {
             "subtitle" => Track::Subtitle(SubtitleTrack {
                 kind: subtitle_kind(raw.codec_name.as_deref()),
                 common: common(&raw),
-            }),
-            "attachment" => Track::Attachment(AttachmentTrack {
-                index: raw.index,
-                filename: raw.tags.get("filename").cloned(),
-                mimetype: raw.tags.get("mimetype").cloned(),
             }),
             _ => other(raw),
         }
@@ -534,7 +545,11 @@ mod tests {
 
     #[test]
     fn mkv_ident_enriches_tracks() {
-        let mut tracks = vec![Track::from(raw_video()), Track::from(raw("audio"))];
+        let mut info = MediaInfo {
+            container: ContainerInfo::default(),
+            tracks: vec![Track::from(raw_video()), Track::from(raw("audio"))],
+            attachments: Vec::new(),
+        };
 
         let ident = RawMkvIdent {
             tracks: vec![
@@ -563,18 +578,46 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            attachments: vec![
+                RawMkvAttachment {
+                    id: Some(1),
+                    file_name: Some("cover.jpg".into()),
+                    content_type: Some("image/jpeg".into()),
+                    size: Some(86_513),
+                    description: Some(String::new()),
+                    properties: RawMkvAttachmentProperties { uid: Some(77) },
+                },
+                RawMkvAttachment {
+                    id: None, // unaddressable: dropped
+                    file_name: Some("stray.ttf".into()),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
 
-        attach_mkv_ident(&mut tracks, ident);
+        attach_mkv_ident(&mut info, ident);
 
-        let c = tracks[0].common().unwrap();
+        let c = info.tracks[0].common().unwrap();
         assert_eq!(c.codec_id.as_deref(), Some("V_MPEGH/ISO/HEVC"));
         assert_eq!(c.language_ietf.as_deref(), Some("und"));
         assert_eq!(c.uid, Some(15_640_654_146_314_211_685));
 
-        let c = tracks[1].common().unwrap();
+        let c = info.tracks[1].common().unwrap();
         assert_eq!(c.language_ietf, None, "type mismatch must not merge");
+
+        let [a] = &info.attachments[..] else {
+            panic!("expected one attachment, got {:?}", info.attachments)
+        };
+        assert_eq!(a.id, 1);
+        assert_eq!(a.filename.as_deref(), Some("cover.jpg"));
+        assert_eq!(a.mimetype.as_deref(), Some("image/jpeg"));
+        assert_eq!(a.size, Some(86_513));
+        assert_eq!(
+            a.description, None,
+            "an empty description is no description"
+        );
+        assert_eq!(a.uid, Some(77));
     }
 
     #[test]
@@ -719,33 +762,23 @@ mod tests {
     }
 
     #[test]
-    fn frame_analysis_skips_cover_art() {
-        let mut cover = raw_video();
-        cover.disposition.attached_pic = 1;
+    fn frame_analysis_lands_on_the_nth_video() {
         let mut tracks = vec![
-            Track::from(cover),
             Track::from(raw_video()),
+            Track::from(raw("audio")),
             Track::from(raw_video()),
         ];
 
-        attach_bitstream(&mut tracks, 0, frame(&["Dolby Vision RPU Data"]));
+        attach_bitstream(&mut tracks, 1, frame(&["Dolby Vision RPU Data"]));
 
-        let Track::Video(c) = &tracks[0] else {
+        let Track::Video(v) = &tracks[0] else {
             panic!("expected video track")
         };
-        assert!(c.bitstream.is_none(), "cover art must be skipped");
-        let Track::Video(v) = &tracks[1] else {
-            panic!("expected video track")
-        };
-        assert!(v.bitstream.is_some(), "real video track gets the analysis");
-
-        // the second frame probe lands on the second real video track
-        attach_bitstream(&mut tracks, 1, frame(&[]));
+        assert!(v.bitstream.is_none(), "not the target");
         let Track::Video(w) = &tracks[2] else {
             panic!("expected video track")
         };
-        assert!(w.bitstream.is_some());
-        assert!(!w.bitstream.as_ref().unwrap().dv_rpu, "its own frame");
+        assert!(w.bitstream.as_ref().is_some_and(|b| b.dv_rpu));
 
         // beyond the last video track, nothing happens
         attach_bitstream(&mut tracks, 2, frame(&[]));

@@ -138,6 +138,39 @@ fn fireflies_sdr_avc_remux() {
 }
 
 #[test]
+fn lantern_attachments_sit_beside_the_tracks() {
+    let info = assemble("lantern");
+    assert_eq!(
+        info.tracks.len(),
+        2,
+        "the cover and the font are not tracks"
+    );
+    assert!(matches!(&info.tracks[0], Track::Video(_)));
+    assert!(matches!(&info.tracks[1], Track::Audio(_)));
+    // enrichment still lands right with the attachment streams filtered out
+    assert_eq!(
+        info.tracks[1].common().unwrap().language_ietf.as_deref(),
+        Some("en")
+    );
+
+    let [cover, font] = &info.attachments[..] else {
+        panic!("expected two attachments, got {:?}", info.attachments)
+    };
+    assert_eq!(cover.id, 1);
+    assert_eq!(cover.filename.as_deref(), Some("cover.jpg"));
+    assert_eq!(cover.mimetype.as_deref(), Some("image/jpeg"));
+    assert_eq!(cover.size, Some(86_513));
+    assert_eq!(cover.uid, Some(16_220_997_372_097_956_196));
+    assert_eq!(
+        cover.description, None,
+        "an empty description is no description"
+    );
+    assert_eq!(font.id, 2);
+    assert_eq!(font.filename.as_deref(), Some("lantern.ttf"));
+    assert_eq!(font.mimetype.as_deref(), Some("font/ttf"));
+}
+
+#[test]
 fn assembles_from_metadata_alone() {
     let info = probe::assemble(&load("green-mile", "metadata"), &[], None, None)
         .expect("metadata alone suffices");

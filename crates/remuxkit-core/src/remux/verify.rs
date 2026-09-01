@@ -59,7 +59,7 @@ pub(crate) fn verify(spec: &RemuxSpec, output: &MediaInfo) -> Vec<Divergence> {
         .tracks
         .iter()
         .filter_map(|t| match t {
-            Track::Video(v) if !v.attached_pic => Some((TrackKind::Video, &v.common)),
+            Track::Video(v) => Some((TrackKind::Video, &v.common)),
             Track::Audio(a) => Some((TrackKind::Audio, &a.common)),
             Track::Subtitle(s) => Some((TrackKind::Subtitle, &s.common)),
             _ => None,
@@ -151,19 +151,13 @@ pub(crate) fn verify(spec: &RemuxSpec, output: &MediaInfo) -> Vec<Divergence> {
         }
     }
 
-    if !spec.keep_attachments {
-        let leftovers = output.tracks.iter().any(|t| {
-            matches!(t, Track::Attachment(_)) || matches!(t, Track::Video(v) if v.attached_pic)
+    if !spec.keep_attachments && !output.attachments.is_empty() {
+        out.push(Divergence {
+            track: None,
+            field: "attachments",
+            expected: "(none)".to_owned(),
+            actual: "still present".to_owned(),
         });
-
-        if leftovers {
-            out.push(Divergence {
-                track: None,
-                field: "attachments",
-                expected: "(none)".to_owned(),
-                actual: "still present".to_owned(),
-            });
-        }
     }
 
     out
@@ -199,8 +193,8 @@ fn show(value: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::probe::{
-        AttachmentTrack, AudioTrack, ColorInfo, ContainerInfo, HdrFormat, SpatialAudio,
-        SubtitleKind, SubtitleTrack, VideoTrack,
+        Attachment, AudioTrack, ColorInfo, ContainerInfo, HdrFormat, SpatialAudio, SubtitleKind,
+        SubtitleTrack, VideoTrack,
     };
 
     fn common(index: u32) -> TrackCommon {
@@ -238,7 +232,6 @@ mod tests {
             hdr10: None,
             dovi: None,
             bitstream: None,
-            attached_pic: false,
         }))
     }
 
@@ -265,6 +258,7 @@ mod tests {
         MediaInfo {
             container: ContainerInfo::default(),
             tracks,
+            attachments: Vec::new(),
         }
     }
 
@@ -410,15 +404,15 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
         spec.keep_attachments = false;
 
-        let with_font = info(vec![
-            video(0),
-            audio(common(1)),
-            Track::Attachment(AttachmentTrack {
-                index: 2,
-                filename: Some("font.ttf".to_owned()),
-                mimetype: None,
-            }),
-        ]);
+        let mut with_font = info(vec![video(0), audio(common(1))]);
+        with_font.attachments.push(Attachment {
+            id: 1,
+            filename: Some("font.ttf".to_owned()),
+            mimetype: None,
+            size: None,
+            description: None,
+            uid: None,
+        });
         let divergences = verify(&spec, &with_font);
         assert_eq!(divergences.len(), 1);
         assert_eq!(divergences[0].field, "attachments");

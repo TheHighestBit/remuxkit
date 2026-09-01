@@ -1,6 +1,5 @@
 ---
 source: crates/remuxkit-cli/src/commands/probe.rs
-assertion_line: 456
 expression: json_report(&info)
 ---
 {
@@ -71,8 +70,7 @@ expression: json_report(&info)
             "range": "tv"
           },
           "interlaced": false
-        },
-        "attached_pic": false
+        }
       }
     },
     {
@@ -177,5 +175,6 @@ expression: json_report(&info)
       }
     }
   ],
+  "attachments": [],
   "mismatches": []
 }

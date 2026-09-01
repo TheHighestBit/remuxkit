@@ -158,12 +158,7 @@ fn render_track(track: &Track, th: &Theme) -> String {
             }
 
             let interlaced = v.bitstream.as_ref().is_some_and(|b| b.interlaced);
-            tail(
-                &mut f,
-                th,
-                &v.common,
-                &[("interlaced", interlaced), ("cover", v.attached_pic)],
-            );
+            tail(&mut f, th, &v.common, &[("interlaced", interlaced)]);
         }
         Track::Audio(a) => {
             head(&mut f, th, a.common.index, "audio", KIND_AUDIO);
@@ -202,14 +197,6 @@ fn render_track(track: &Track, th: &Theme) -> String {
                 SubtitleKind::Unknown => {}
             }
             tail(&mut f, th, &s.common, &[]);
-        }
-        Track::Attachment(a) => {
-            head(&mut f, th, a.index, "attachment", KIND_OTHER);
-            f.push(a.filename.clone().unwrap_or_else(|| "<unnamed>".to_owned()));
-
-            if let Some(m) = &a.mimetype {
-                f.push(format!("({m})"));
-            }
         }
         Track::Other { index, codec_type } => {
             head(&mut f, th, *index, codec_type, KIND_OTHER);
@@ -313,7 +300,6 @@ mod tests {
             }),
             dovi: None,
             bitstream: None,
-            attached_pic: false,
         }));
 
         assert_eq!(
@@ -372,9 +358,9 @@ mod tests {
                 dv_rpu: true,
                 ..Default::default()
             }),
-            attached_pic: false,
         }));
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![t],
         };
@@ -389,6 +375,7 @@ mod tests {
     #[test]
     fn renders_container_header() {
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo {
                 format: Some("matroska,webm".to_owned()),
                 duration_secs: Some(11315.584),
@@ -418,6 +405,7 @@ mod tests {
         let mut c = common(0, "ac3");
         c.duration_secs = Some(11371.463);
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo::default(),
             tracks: vec![audio(c)],
         };
@@ -447,7 +435,13 @@ mod tests {
 
     #[test]
     fn fixture_snapshots() {
-        for name in ["green-mile", "pianist", "expanse-s02e01", "fireflies"] {
+        for name in [
+            "green-mile",
+            "pianist",
+            "expanse-s02e01",
+            "fireflies",
+            "lantern",
+        ] {
             let info = fixture(name);
             insta::assert_snapshot!(format!("render-{name}"), render(&info, &Theme::plain()));
             insta::assert_json_snapshot!(format!("json-{name}"), json_report(&info));
@@ -471,9 +465,9 @@ mod tests {
                 dv_rpu: true,
                 ..Default::default()
             }),
-            attached_pic: false,
         }));
         let info = MediaInfo {
+            attachments: Vec::new(),
             container: ContainerInfo {
                 title: Some("Some Movie".to_owned()),
                 ..Default::default()

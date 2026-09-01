@@ -41,13 +41,19 @@ fn rendered_args(spec: &RemuxSpec) -> String {
 
 #[test]
 fn identity_specs_validate() {
-    for name in ["green-mile", "pianist", "expanse-s02e01", "fireflies"] {
+    for name in [
+        "green-mile",
+        "pianist",
+        "expanse-s02e01",
+        "fireflies",
+        "lantern",
+    ] {
         let (info, spec) = identity(name);
         assert_eq!(spec.validate(from_ref(&info)), Ok(()), "fixture: {name}");
         assert_eq!(
             spec.tracks.len(),
             info.tracks.len(),
-            "these fixtures carry no attachment/cover streams; all tracks select"
+            "every probed track selects; attachments sit beside the list"
         );
     }
 }

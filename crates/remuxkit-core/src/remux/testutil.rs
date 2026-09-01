@@ -1,7 +1,7 @@
 //! Minimal probe results for spec-level tests
 
 use crate::probe::{
-    AttachmentTrack, AudioTrack, ColorInfo, ContainerInfo, HdrFormat, MediaInfo, SpatialAudio,
+    Attachment, AudioTrack, ColorInfo, ContainerInfo, HdrFormat, MediaInfo, SpatialAudio,
     SubtitleKind, SubtitleTrack, Track, TrackCommon, VideoTrack,
 };
 
@@ -40,7 +40,6 @@ pub(super) fn video(index: u32) -> Track {
         hdr10: None,
         dovi: None,
         bitstream: None,
-        attached_pic: false,
     }))
 }
 
@@ -63,17 +62,21 @@ pub(super) fn subtitle(index: u32) -> Track {
     })
 }
 
-pub(super) fn attachment(index: u32) -> Track {
-    Track::Attachment(AttachmentTrack {
-        index,
+pub(super) fn attachment(id: u64) -> Attachment {
+    Attachment {
+        id,
         filename: None,
         mimetype: None,
-    })
+        size: None,
+        description: None,
+        uid: None,
+    }
 }
 
 pub(super) fn info(tracks: Vec<Track>) -> MediaInfo {
     MediaInfo {
         container: ContainerInfo::default(),
         tracks,
+        attachments: Vec::new(),
     }
 }

@@ -16,7 +16,7 @@ impl Estimate {
 }
 
 /// Container size minus every dropped track, plus every borrowed one.
-/// Attachments have no size in the probe, so dropping them does not count.
+/// Dropped attachments are not counted.
 ///
 /// An in-place edit writes no new file, so its estimate is empty and the
 /// frontends have nothing to show
@@ -72,13 +72,16 @@ mod tests {
     use crate::remux::testutil::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
-    /// Video 0 (2 GB), audio 1 (100 MB), audio 2 (unknown), attachment 3
+    /// Video 0 (2 GB), audio 1 (100 MB), audio 2 (unknown), an attachment
     fn probe() -> MediaInfo {
         let mut v = video(0);
         v.common_mut().unwrap().size_bytes = Some(2_000_000_000);
         let mut a1 = audio(1);
         a1.common_mut().unwrap().size_bytes = Some(100_000_000);
-        let mut probe = info(vec![v, a1, audio(2), attachment(3)]);
+        let mut probe = info(vec![v, a1, audio(2)]);
+        let mut att = attachment(1);
+        att.size = Some(50_000_000);
+        probe.attachments.push(att);
         probe.container.size_bytes = Some(2_150_000_000);
         probe
     }
@@ -112,7 +115,7 @@ mod tests {
         let probe = probe();
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.select_tracks(&[0, 2].map(TrackRef::input)).unwrap();
-        spec.keep_attachments = false; // no size, does not count
+        spec.keep_attachments = false; // known size, still not counted
         let e = estimate(&spec, from_ref(&probe));
         assert_eq!(e.output_bytes, Some(2_050_000_000));
         assert_eq!(e.saves(), Some(100_000_000));

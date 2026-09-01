@@ -45,7 +45,13 @@ fn lines(changes: &[Change]) -> String {
 
 #[test]
 fn identity_plans_change_nothing() {
-    for name in ["green-mile", "pianist", "expanse-s02e01", "fireflies"] {
+    for name in [
+        "green-mile",
+        "pianist",
+        "expanse-s02e01",
+        "fireflies",
+        "lantern",
+    ] {
         let (info, spec) = identity(name);
         let plan = plan(&spec, from_ref(&info));
 

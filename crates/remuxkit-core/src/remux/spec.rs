@@ -702,10 +702,10 @@ impl TrackSelection {
 /// The mkvmerge-selectable identity of a probed track.
 pub(super) fn selectable(track: &Track) -> Option<(u64, TrackKind, Option<u64>)> {
     let kind = match track {
-        Track::Video(v) if !v.attached_pic => TrackKind::Video,
+        Track::Video(_) => TrackKind::Video,
         Track::Audio(_) => TrackKind::Audio,
         Track::Subtitle(_) => TrackKind::Subtitle,
-        _ => return None,
+        Track::Other { .. } => return None,
     };
 
     let c = track.common()?;
@@ -733,8 +733,8 @@ fn yes() -> bool {
 mod tests {
     use super::*;
     use crate::probe::{
-        AttachmentTrack, AudioTrack, ColorInfo, ContainerInfo, HdrFormat, SpatialAudio,
-        SubtitleKind, SubtitleTrack, TrackCommon, VideoTrack,
+        AudioTrack, ColorInfo, ContainerInfo, HdrFormat, SpatialAudio, SubtitleKind, SubtitleTrack,
+        TrackCommon, VideoTrack,
     };
     use std::slice::from_ref;
 
@@ -760,7 +760,7 @@ mod tests {
         }
     }
 
-    fn video(index: u32, attached_pic: bool) -> Track {
+    fn video(index: u32) -> Track {
         Track::Video(Box::new(VideoTrack {
             common: common(index, None),
             width: 1920,
@@ -773,7 +773,6 @@ mod tests {
             hdr10: None,
             dovi: None,
             bitstream: None,
-            attached_pic,
         }))
     }
 
@@ -800,23 +799,18 @@ mod tests {
         MediaInfo {
             container: ContainerInfo::default(),
             tracks,
+            attachments: Vec::new(),
         }
     }
 
     #[test]
     fn keeping_all_selects_real_tracks_only() {
         let info = info(vec![
-            video(0, false),
+            video(0),
             audio(1, Some(7)),
             subtitle(2),
-            video(3, true), // cover art: an attachment in mkvmerge terms
-            Track::Attachment(AttachmentTrack {
-                index: 4,
-                filename: None,
-                mimetype: None,
-            }),
             Track::Other {
-                index: 5,
+                index: 3,
                 codec_type: "data".to_owned(),
             },
         ]);
@@ -970,7 +964,7 @@ mod tests {
 
     #[test]
     fn validate_in_place_skips_output_checks() {
-        let mut probe = info(vec![video(0, false), audio(1, Some(7))]);
+        let mut probe = info(vec![video(0), audio(1, Some(7))]);
         probe.container.format = Some("matroska,webm".to_owned());
 
         // output == input would be rejected for a staged job; in place it
@@ -983,7 +977,7 @@ mod tests {
 
     #[test]
     fn validate_in_place_needs_changes_mkvpropedit_can_apply() {
-        let mut probe = info(vec![video(0, false), audio(1, Some(7))]);
+        let mut probe = info(vec![video(0), audio(1, Some(7))]);
         probe.container.format = Some("matroska,webm".to_owned());
 
         // nothing to change: an in-place no-op is refused
@@ -1020,7 +1014,7 @@ mod tests {
 
     #[test]
     fn validate_in_place_requires_matroska() {
-        let mut mp4 = info(vec![video(0, false), audio(1, None)]);
+        let mut mp4 = info(vec![video(0), audio(1, None)]);
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
 
         let mut spec = RemuxSpec::keeping_all(&mp4, "movie.mp4", "out.mkv");
@@ -1034,7 +1028,7 @@ mod tests {
 
     #[test]
     fn validate_detects_staleness() {
-        let info = info(vec![video(0, false), audio(1, Some(7))]);
+        let info = info(vec![video(0), audio(1, Some(7))]);
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
 
         // the file changed: the probed UID no longer matches the spec's
@@ -1068,7 +1062,7 @@ mod tests {
 
     #[test]
     fn spec_roundtrips_through_serde() {
-        let info = info(vec![video(0, false), audio(1, Some(7))]);
+        let info = info(vec![video(0), audio(1, Some(7))]);
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
         spec.title = Edit::Set("New Title".to_owned());
         spec.tracks[1].default = Some(true);
@@ -1124,7 +1118,7 @@ mod tests {
 
     #[test]
     fn select_tracks_reduces_and_reorders() {
-        let info = info(vec![video(0, false), audio(1, None), subtitle(2)]);
+        let info = info(vec![video(0), audio(1, None), subtitle(2)]);
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
 
         spec.select_tracks(&[2, 0].map(TrackRef::input)).unwrap();
@@ -1144,12 +1138,7 @@ mod tests {
 
     #[test]
     fn make_default_is_exclusive_within_the_class() {
-        let info = info(vec![
-            video(0, false),
-            audio(1, None),
-            audio(2, None),
-            subtitle(3),
-        ]);
+        let info = info(vec![video(0), audio(1, None), audio(2, None), subtitle(3)]);
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
 
         spec.make_default(TrackRef::input(2)).unwrap();
@@ -1193,7 +1182,7 @@ mod tests {
     /// The input (video 0, audio 1) with `extra.mkv` (audio 0 with UID 9,
     /// subtitle 1) borrowed whole
     fn with_extra() -> (Vec<MediaInfo>, RemuxSpec) {
-        let input = info(vec![video(0, false), audio(1, None)]);
+        let input = info(vec![video(0), audio(1, None)]);
         let extra = info(vec![audio(0, Some(9)), subtitle(1)]);
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         spec.extras.push("extra.mkv".into());
@@ -1209,7 +1198,7 @@ mod tests {
     #[test]
     #[cfg(any(windows, target_os = "macos"))]
     fn an_extra_is_the_same_source_in_any_case_spelling() {
-        let input = info(vec![video(0, false)]);
+        let input = info(vec![video(0)]);
         let extra = info(vec![audio(0, None)]);
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
 
@@ -1314,7 +1303,7 @@ mod tests {
             track.common_mut().unwrap().default = true;
             track
         };
-        let input = info(vec![video(0, false), flagged(audio(1, None))]);
+        let input = info(vec![video(0), flagged(audio(1, None))]);
         let extra = info(vec![flagged(audio(0, None)), flagged(audio(1, None))]);
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         spec.add_extra("extra.mkv".into(), &extra);
@@ -1327,7 +1316,7 @@ mod tests {
         );
 
         // an input without one: the first borrowed default stands
-        let quiet = info(vec![video(0, false), audio(1, None)]);
+        let quiet = info(vec![video(0), audio(1, None)]);
         let mut spec = RemuxSpec::keeping_all(&quiet, "in.mkv", "out.mkv");
         spec.add_extra("extra.mkv".into(), &extra);
         spec.yield_borrowed_defaults(&[quiet, extra]);
@@ -1337,7 +1326,7 @@ mod tests {
 
     #[test]
     fn pruning_drops_the_extras_nothing_borrows_from() {
-        let input = info(vec![video(0, false)]);
+        let input = info(vec![video(0)]);
         let first = info(vec![audio(0, None)]);
         let second = info(vec![subtitle(0)]);
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
@@ -1364,7 +1353,7 @@ mod tests {
 
     #[test]
     fn add_extra_borrows_a_file_once() {
-        let input = info(vec![video(0, false)]);
+        let input = info(vec![video(0)]);
         let extra = info(vec![audio(0, None), subtitle(1)]);
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
 

@@ -205,7 +205,8 @@ pub enum Probe {
     Ready {
         /// The input's probe, then one per extra source
         sources: Vec<MediaInfo>,
-        edits: Edits,
+        // boxed with `plan` to keep the probe-less variants small
+        edits: Box<Edits>,
         /// What the spec will do, recomputed whenever the edits change
         plan: Box<Plan>,
     },
@@ -219,7 +220,7 @@ impl Probe {
         Probe::Ready {
             plan: Box::new(plan(&spec, from_ref(&info))),
             sources: vec![info],
-            edits: Edits::new(spec),
+            edits: Box::new(Edits::new(spec)),
         }
     }
 }

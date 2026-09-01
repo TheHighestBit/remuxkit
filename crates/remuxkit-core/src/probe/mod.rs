@@ -96,12 +96,11 @@ async fn frame_probe(tools: &Tools, input: &Path, nth: usize) -> Option<Vec<u8>>
         .ok()
 }
 
-/// How many video tracks the frame probes address: those that are not
-/// attached pictures
+/// How many video tracks the frame probes address
 fn video_tracks(tracks: &[Track]) -> usize {
     tracks
         .iter()
-        .filter(|t| matches!(t, Track::Video(v) if !v.attached_pic))
+        .filter(|t| matches!(t, Track::Video(_)))
         .count()
 }
 
@@ -130,7 +129,7 @@ fn enrich(
         }
     }
     if let Some(ident) = mkvmerge.and_then(parse_mkv_ident) {
-        convert::attach_mkv_ident(&mut info.tracks, ident);
+        convert::attach_mkv_ident(info, ident);
     }
     if let Some(raw) = mediainfo.and_then(parse_mediainfo) {
         convert::attach_mediainfo(&mut info.tracks, raw);
@@ -166,7 +165,15 @@ fn parse(json: &[u8]) -> Result<MediaInfo, ProbeError> {
 
     Ok(MediaInfo {
         container: raw.format.into(),
-        tracks: raw.streams.into_iter().map(Track::from).collect(),
+        // ffprobe presents attachments as streams, so we throw those away.
+        // `mkvmerge -J` will pick attachments up later.
+        tracks: raw
+            .streams
+            .into_iter()
+            .filter(|s| s.codec_type != "attachment" && s.disposition.attached_pic == 0)
+            .map(Track::from)
+            .collect(),
+        attachments: Vec::new(),
     })
 }
 
@@ -251,6 +258,8 @@ mod tests {
 
     #[test]
     fn each_video_track_gets_its_own_frame() {
+        // the cover at stream 0 is not a track; `V:` and the vec agree on
+        // which video is the nth
         let metadata = br#"{"streams": [
             {"index": 0, "codec_type": "video", "codec_name": "mjpeg", "width": 600, "height": 900,
              "disposition": {"attached_pic": 1}},
@@ -263,22 +272,40 @@ mod tests {
         let plain = br#"{"frames": [{"interlaced_frame": 1}]}"#;
 
         let info = assemble(metadata, &[Some(rpu), Some(plain)], None, None).unwrap();
-        assert_eq!(video_tracks(&info.tracks), 2, "the cover is not counted");
+        assert_eq!(info.tracks.len(), 3, "the cover is not a track");
+        assert_eq!(video_tracks(&info.tracks), 2);
 
         let bitstream = |i: usize| match &info.tracks[i] {
             Track::Video(v) => v.bitstream.as_ref(),
             _ => panic!("expected video track"),
         };
-        assert!(bitstream(0).is_none(), "the cover gets no frame");
-        assert!(bitstream(1).is_some_and(|b| b.dv_rpu));
-        assert!(bitstream(3).is_some_and(|b| b.interlaced && !b.dv_rpu));
+        assert!(bitstream(0).is_some_and(|b| b.dv_rpu));
+        assert!(bitstream(2).is_some_and(|b| b.interlaced && !b.dv_rpu));
 
         // a failed first probe does not shift the second
         let info = assemble(metadata, &[None, Some(plain)], None, None).unwrap();
-        let Track::Video(v) = &info.tracks[3] else {
+        let Track::Video(v) = &info.tracks[2] else {
             panic!("expected video track")
         };
         assert!(v.bitstream.as_ref().is_some_and(|b| b.interlaced));
+    }
+
+    #[test]
+    fn attachment_shaped_streams_are_not_tracks() {
+        let json = br#"{"streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+            {"index": 1, "codec_type": "attachment", "codec_name": "ttf"},
+            {"index": 2, "codec_type": "video", "codec_name": "mjpeg", "width": 600, "height": 900,
+             "disposition": {"attached_pic": 1}}
+        ]}"#;
+
+        let info = parse(json).unwrap();
+        assert_eq!(info.tracks.len(), 1);
+        assert!(matches!(&info.tracks[0], Track::Video(_)));
+        assert!(
+            info.attachments.is_empty(),
+            "the collection comes from mkvmerge, not ffprobe"
+        );
     }
 
     #[test]
@@ -290,6 +317,10 @@ mod tests {
                 {"codec": "HEVC/H.265/MPEG-H", "id": 0, "type": "video",
                  "properties": {"codec_id": "V_MPEGH/ISO/HEVC", "language": "und",
                                 "language_ietf": "und", "number": 1, "uid": 15640654146314211685}}
+            ],
+            "attachments": [
+                {"content_type": "image/jpeg", "description": "", "file_name": "cover.jpg",
+                 "id": 1, "properties": {"uid": 16220997372097956196}, "size": 86513}
             ]
         }"#;
 
@@ -301,6 +332,13 @@ mod tests {
             ident.tracks[0].properties.uid,
             Some(15_640_654_146_314_211_685)
         );
+
+        let a = &ident.attachments[0];
+        assert_eq!(a.id, Some(1));
+        assert_eq!(a.file_name.as_deref(), Some("cover.jpg"));
+        assert_eq!(a.content_type.as_deref(), Some("image/jpeg"));
+        assert_eq!(a.size, Some(86_513));
+        assert_eq!(a.properties.uid, Some(16_220_997_372_097_956_196));
 
         assert!(parse_mkv_ident(b"garbage").is_none());
     }
