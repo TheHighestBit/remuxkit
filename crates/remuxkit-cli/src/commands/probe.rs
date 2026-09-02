@@ -5,7 +5,8 @@ use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
 use remuxkit_core::probe::{
-    self, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind, Track, TrackCommon,
+    self, Attachment, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind, Track,
+    TrackCommon,
 };
 use remuxkit_core::remux::TrackFlag;
 use remuxkit_core::tools::Tools;
@@ -109,7 +110,34 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
         }
     }
 
+    if !info.attachments.is_empty() {
+        out.push('\n');
+        for a in &info.attachments {
+            out.push_str(&render_attachment(a, th));
+            out.push('\n');
+        }
+    }
+
     out
+}
+
+fn render_attachment(a: &Attachment, th: &Theme) -> String {
+    let mut f: Vec<String> = Vec::new();
+    head(&mut f, th, a.id, "attachment", KIND_OTHER);
+    if let Some(name) = &a.filename {
+        f.push(th.paint(BOLD, name.clone()));
+    }
+    if let Some(mime) = &a.mimetype {
+        f.push(mime.clone());
+    }
+    if let Some(size) = a.size {
+        f.push(format_size(size));
+    }
+    if let Some(d) = &a.description {
+        f.push(th.paint(DIM, format!("{d:?}")));
+    }
+
+    f.join("  ")
 }
 
 fn header_line(th: &Theme, label: &str, value: &str) -> String {
@@ -207,7 +235,7 @@ fn render_track(track: &Track, th: &Theme) -> String {
     f.join("  ")
 }
 
-fn head(f: &mut Vec<String>, th: &Theme, index: u32, kind: &str, style: Style) {
+fn head(f: &mut Vec<String>, th: &Theme, index: impl std::fmt::Display, kind: &str, style: Style) {
     // pad before painting: format widths count ANSI codes as characters.
     f.push(format!(
         "{}{}",
@@ -395,6 +423,43 @@ mod tests {
                 "Size       31.9 GiB (24.2 Mb/s overall)\n",
                 "\n",
                 "#0  audio",
+            )),
+            "got: {out:?}"
+        );
+    }
+
+    #[test]
+    fn renders_attachments_after_the_tracks() {
+        let info = MediaInfo {
+            attachments: vec![
+                Attachment {
+                    id: 1,
+                    filename: Some("cover.jpg".to_owned()),
+                    mimetype: Some("image/jpeg".to_owned()),
+                    size: Some(86_513),
+                    description: Some("front".to_owned()),
+                    uid: None,
+                },
+                Attachment {
+                    id: 2,
+                    filename: None,
+                    mimetype: None,
+                    size: None,
+                    description: None,
+                    uid: None,
+                },
+            ],
+            container: ContainerInfo::default(),
+            tracks: vec![audio(common(0, "ac3"))],
+        };
+
+        let out = render(&info, &Theme::plain());
+        assert!(
+            out.ends_with(concat!(
+                "#0  audio       ac3  eng  [default]\n",
+                "\n",
+                "#1  attachment  cover.jpg  image/jpeg  84.5 KiB  \"front\"\n",
+                "#2  attachment\n",
             )),
             "got: {out:?}"
         );

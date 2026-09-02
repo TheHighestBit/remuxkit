@@ -5,8 +5,8 @@ use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
-    Destination, Edit, Plan, RemuxSpec, TrackFlag, TrackRef, TrackSelection, Verification, plan,
-    same_path,
+    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
+    Verification, cover_name, plan, same_path,
 };
 use remuxkit_core::tools::Tools;
 
@@ -189,8 +189,35 @@ fn build_spec(
         Some(t) => Edit::Set(t.clone()),
     };
     spec.keep_chapters = !opts.no_chapters;
+    for id in &opts.drop_attachments {
+        anyhow::ensure!(
+            probes[0].attachments.iter().any(|a| a.id == *id),
+            "--drop-attachment: attachment {id} does not exist in the input"
+        );
+
+        spec.attachments
+            .retain(|a| !matches!(a, AttachmentSelection::Keep(k) if k == id));
+    }
     if opts.no_attachments {
         spec.attachments.clear();
+    }
+
+    for path in unique_files(&opts.attach) {
+        spec.attachments
+            .push(AttachmentSelection::Attach { path, name: None });
+    }
+    for path in unique_files(&opts.cover) {
+        let name = cover_name(&path).context("--cover")?;
+        anyhow::ensure!(
+            !spec.attached_files().any(|(_, n)| n == Some(name.as_str())),
+            "--cover: `{}` would be a second {name}; one cover per orientation",
+            path.display()
+        );
+
+        spec.attachments.push(AttachmentSelection::Attach {
+            path,
+            name: Some(name),
+        });
     }
 
     Ok(spec)
@@ -199,20 +226,27 @@ fn build_spec(
 /// The `--add` list as mkvmerge will read it: the same file twice is one
 /// source, and the input cannot borrow from itself
 fn added_files(input: &Path, add: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
-    let mut files: Vec<PathBuf> = Vec::new();
     for path in add {
         anyhow::ensure!(
             !same_path(input, path),
             "--add: `{}` is the input; its tracks are already kept",
             path.display()
         );
+    }
 
+    Ok(unique_files(add))
+}
+
+/// A file list with the same file named twice folded to one
+fn unique_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for path in paths {
         if !files.iter().any(|p| same_path(p, path)) {
             files.push(path.clone());
         }
     }
 
-    Ok(files)
+    files
 }
 
 /// Helper to get a mutable reference to a kept track, or return an error if the
@@ -379,6 +413,9 @@ mod tests {
             title: None,
             no_chapters: false,
             no_attachments: false,
+            drop_attachments: Vec::new(),
+            attach: Vec::new(),
+            cover: Vec::new(),
             overwrite: false,
             in_place: false,
             dry_run: false,
@@ -432,6 +469,122 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept.kept_attachments().collect::<Vec<u64>>(), [1, 2]);
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("remuxkit-cli-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A PNG signature and IHDR chunk at `dir/name`: all `cover_name`
+    /// reads
+    fn png_file(dir: &Path, name: &str, width: u32, height: u32) -> PathBuf {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn lantern_spec(opts: &RemuxOpts) -> anyhow::Result<RemuxSpec> {
+        build_spec(
+            from_ref(&fixture("lantern")),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            opts,
+        )
+    }
+
+    #[test]
+    fn attachment_flags_shape_the_list() {
+        let dir = test_dir("attachment-flags");
+        let tall = png_file(&dir, "tall.png", 600, 900);
+        let mut opts = remux_opts();
+        opts.drop_attachments = vec![1];
+        opts.attach = vec!["a.ttf".into(), "b.ttf".into(), "a.ttf".into()];
+        opts.cover = vec![tall.clone()];
+
+        let spec = lantern_spec(&opts).unwrap();
+        assert_eq!(spec.kept_attachments().collect::<Vec<u64>>(), [2]);
+        assert_eq!(
+            spec.attached_files().collect::<Vec<_>>(),
+            [
+                (Path::new("a.ttf"), None),
+                (Path::new("b.ttf"), None),
+                (tall.as_path(), Some("cover.png")),
+            ],
+            "a repeated --attach is one file; the cover is named by its shape"
+        );
+        assert_eq!(spec.validate(from_ref(&fixture("lantern"))), Ok(()));
+
+        // --no-attachments alongside: the input's all go, the adds stay
+        opts.no_attachments = true;
+        let spec = lantern_spec(&opts).unwrap();
+        assert_eq!(spec.kept_attachments().count(), 0);
+        assert_eq!(spec.attached_files().count(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attachment_flags_are_checked() {
+        let dir = test_dir("attachment-checks");
+
+        let mut opts = remux_opts();
+        opts.drop_attachments = vec![9];
+        let err = lantern_spec(&opts).unwrap_err();
+        assert!(
+            err.to_string().contains("--drop-attachment: attachment 9"),
+            "got: {err}"
+        );
+
+        let text = dir.join("notes.txt");
+        std::fs::write(&text, "not an image").unwrap();
+        let mut opts = remux_opts();
+        opts.cover = vec![text];
+        let err = format!("{:#}", lantern_spec(&opts).unwrap_err());
+        assert!(
+            err.starts_with("--cover: `") && err.ends_with("is not a JPEG or PNG"),
+            "got: {err}"
+        );
+
+        // two covers of one orientation would collide on the stored name
+        let mut opts = remux_opts();
+        opts.cover = vec![
+            png_file(&dir, "a.png", 600, 900),
+            png_file(&dir, "b.png", 500, 800),
+        ];
+        let err = lantern_spec(&opts).unwrap_err();
+        assert!(err.to_string().contains("second cover.png"), "got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dry_run_renders_a_cover_swap() {
+        let dir = test_dir("cover-swap");
+        let info = fixture("lantern");
+        let mut opts = remux_opts();
+        opts.drop_attachments = vec![1];
+        opts.cover = vec![png_file(&dir, "art.png", 600, 900)];
+
+        let spec = lantern_spec(&opts).unwrap();
+        let rendered = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-lantern-cover-swap", rendered);
+
+        // the same swap applies in place
+        opts.in_place = true;
+        let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
+        let p = plan(&spec, from_ref(&info));
+        assert_eq!(p.errors, Vec::new());
+        assert_eq!(p.steps[0].engine, "mkvpropedit");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -33,7 +33,8 @@ enum Cli {
     ///
     /// Tracks are addressed by the `#N` ids shown by `probe`; an added
     /// file's tracks carry its letter, `A0` being the first `--add`'s
-    /// track 0 and `B0` the second's. Id lists are comma-separated
+    /// track 0 and `B0` the second's. Attachments have ids of their own,
+    /// listed by `probe` after the tracks. Id lists are comma-separated
     /// (`--keep 0,1,A0`); list flags may also be repeated.
     #[command(after_help = REMUX_EXAMPLES)]
     Remux {
@@ -171,6 +172,20 @@ struct RemuxOpts {
     #[arg(long)]
     no_attachments: bool,
 
+    /// Comma-separated attachment ids to drop, as `probe` lists them
+    /// after the tracks; e.g. `--drop-attachment 1`
+    #[arg(long = "drop-attachment", value_delimiter = ',', value_name = "IDS")]
+    drop_attachments: Vec<u64>,
+
+    /// Attach a file under its own name, fonts mostly (repeatable)
+    #[arg(long, value_name = "FILE")]
+    attach: Vec<PathBuf>,
+
+    /// Attach a JPEG or PNG as cover art, stored as `cover.*` or
+    /// `cover_land.*` by its orientation so players show it (repeatable)
+    #[arg(long, value_name = "FILE")]
+    cover: Vec<PathBuf>,
+
     /// Replace the output file if it already exists
     #[arg(long)]
     overwrite: bool,
@@ -203,7 +218,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux video.hevc -o out.mkv --add audio.ac3 --add subs.srt
 
   Fix metadata on the file itself, instantly and without writing a copy:
-      remuxkit-cli remux in.mkv --in-place --title \"Better Title\" --default 2";
+      remuxkit-cli remux in.mkv --in-place --title \"Better Title\" --default 2
+
+  Swap the cover art the same way (attachment ids come from `probe` too):
+      remuxkit-cli remux in.mkv --in-place --drop-attachment 1 --cover art.png";
 
 /// "3:eng" -> (3, "eng"), "A0:en" -> (A0, "en"); the value may be empty
 /// ("3:") and may itself contain colons
@@ -292,6 +310,45 @@ mod tests {
         assert!(
             parse(&[&added[..], &["--in-place"]].concat()).is_err(),
             "an added file needs a remux"
+        );
+    }
+
+    #[test]
+    fn attachment_flags_parse_and_apply_in_place() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+
+        let Ok(Cli::Remux { opts, .. }) = parse(&[
+            "remux",
+            "in.mkv",
+            "-o",
+            "out.mkv",
+            "--drop-attachment",
+            "1,2",
+            "--attach",
+            "a.ttf",
+            "--attach",
+            "b.ttf",
+            "--cover",
+            "c.png",
+        ]) else {
+            panic!("the attachment flags parse");
+        };
+        assert_eq!(opts.drop_attachments, [1, 2]);
+        assert_eq!(opts.attach, [PathBuf::from("a.ttf"), "b.ttf".into()]);
+        assert_eq!(opts.cover, [PathBuf::from("c.png")]);
+
+        assert!(
+            parse(&[
+                "remux",
+                "in.mkv",
+                "--in-place",
+                "--drop-attachment",
+                "1",
+                "--cover",
+                "c.png"
+            ])
+            .is_ok(),
+            "attachment edits apply in place"
         );
     }
 

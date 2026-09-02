@@ -75,13 +75,14 @@ pub fn format_duration(secs: f64) -> String {
     format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
 }
 
-/// "31.9 GiB", "4.2 MiB"
+/// "31.9 GiB", "4.2 MiB", "29 B"
 pub fn format_size(bytes: u64) -> String {
     let b = bytes as f64;
     match b {
         _ if b >= 1024f64.powi(3) => format!("{:.1} GiB", b / 1024f64.powi(3)),
         _ if b >= 1024f64.powi(2) => format!("{:.1} MiB", b / 1024f64.powi(2)),
-        _ => format!("{:.1} KiB", b / 1024.0),
+        _ if b >= 1024.0 => format!("{:.1} KiB", b / 1024.0),
+        _ => format!("{bytes} B"),
     }
 }
 
@@ -177,6 +178,7 @@ mod tests {
         assert_eq!(format_size(34_215_479_539), "31.9 GiB");
         assert_eq!(format_size(4_400_000), "4.2 MiB");
         assert_eq!(format_size(2_048), "2.0 KiB");
+        assert_eq!(format_size(29), "29 B");
     }
 
     #[test]

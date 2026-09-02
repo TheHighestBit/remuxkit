@@ -32,8 +32,11 @@ impl CoverError {
     fn from_imagesize(path: &Path, e: ImageError) -> CoverError {
         let path = path.to_owned();
         match e {
-            ImageError::IoError(source) => CoverError::Read { path, source },
-            ImageError::NotSupported | ImageError::CorruptedImage => {
+            // a file shorter than the header probe is no image either
+            ImageError::IoError(source) if source.kind() != io::ErrorKind::UnexpectedEof => {
+                CoverError::Read { path, source }
+            }
+            ImageError::IoError(_) | ImageError::NotSupported | ImageError::CorruptedImage => {
                 CoverError::NotAnImage { path }
             }
         }
@@ -100,10 +103,11 @@ mod tests {
         let tall = write("tall.png", &png_bytes(200, 300));
         let gif = write("anim.gif", b"GIF89a\x01\x00\x01\x00\x00\x00\x00");
         let text = write("notes.txt", b"not an image");
+        let short = write("tiny.txt", b"hi");
 
         assert_eq!(cover_name(&wide).unwrap(), "cover_land.png");
         assert_eq!(cover_name(&tall).unwrap(), "cover.png");
-        for other in [&gif, &text] {
+        for other in [&gif, &text, &short] {
             assert!(
                 matches!(cover_name(other), Err(CoverError::NotAnImage { path }) if &path == other),
                 "{other:?}"

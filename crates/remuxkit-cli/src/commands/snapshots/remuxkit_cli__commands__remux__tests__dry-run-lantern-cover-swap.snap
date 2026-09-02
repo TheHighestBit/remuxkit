@@ -1,0 +1,12 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  drop attachment #1 · cover.jpg · 84.5 KiB
+  attach cover.png · 29 B
+
+Steps:
+  1. remux (mkvmerge)
+
+Estimate: 47.8 MiB → 47.7 MiB (saves 84.5 KiB)
