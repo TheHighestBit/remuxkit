@@ -1,5 +1,6 @@
 use std::fmt;
 
+use super::cover::is_cover_name;
 use super::spec::{RemuxSpec, TrackKind, TrackRef, selectable};
 use crate::probe::MediaInfo;
 use crate::probe::display::format_duration;
@@ -8,7 +9,7 @@ use crate::probe::display::format_duration;
 /// looks like another cut, or the wrong file
 pub const DURATION_TOLERANCE_SECS: f64 = 5.0;
 
-/// Something about a kept track worth a look; never blocks the job
+/// Something about the output worth a look; never blocks the job
 #[derive(Debug, Clone, PartialEq)]
 pub enum Warning {
     /// A borrowed video or audio track's length disagrees with the input's
@@ -18,12 +19,17 @@ pub enum Warning {
         secs: f64,
         input_secs: f64,
     },
+    /// A kept image attachment without one of the reserved cover names.
+    /// Almost certainly not what the user intended.
+    CoverNaming { id: u64, filename: String },
 }
 
 impl Warning {
-    pub fn track(&self) -> TrackRef {
+    /// The track the warning is about
+    pub fn track(&self) -> Option<TrackRef> {
         match self {
-            Warning::DurationGap { track, .. } => *track,
+            Warning::DurationGap { track, .. } => Some(*track),
+            Warning::CoverNaming { .. } => None,
         }
     }
 
@@ -37,6 +43,10 @@ impl Warning {
                 format_duration(*secs),
                 format_duration(*input_secs)
             ),
+            Warning::CoverNaming { .. } => {
+                "not named cover.* or cover_land.*: players will not show it as cover art"
+                    .to_owned()
+            }
         }
     }
 }
@@ -47,12 +57,23 @@ impl fmt::Display for Warning {
             Warning::DurationGap { track, kind, .. } => {
                 write!(f, "{kind} #{track} {}", self.detail())
             }
+            Warning::CoverNaming { id, filename } => {
+                write!(f, "attachment #{id} · {filename} {}", self.detail())
+            }
         }
     }
 }
 
 /// All the warnings a spec produces, given the probes of its sources.
 pub fn warnings(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let mut out = duration_gaps(spec, probes);
+    out.extend(cover_naming(spec, probes));
+
+    out
+}
+
+/// A borrowed video or audio track's length disagrees with the input's length.
+fn duration_gaps(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let Some(input_secs) = probes.first().and_then(|p| p.container.duration_secs) else {
         return Vec::new();
     };
@@ -82,11 +103,34 @@ pub fn warnings(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
         .collect()
 }
 
+/// Kept image attachments players will not find
+fn cover_naming(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let Some(input) = probes.first() else {
+        return Vec::new();
+    };
+
+    input
+        .attachments
+        .iter()
+        .filter(|a| spec.kept_attachments().any(|id| id == a.id))
+        .filter(|a| {
+            a.mimetype
+                .as_deref()
+                .is_some_and(|m| m.starts_with("image/"))
+        })
+        .filter_map(|a| {
+            let filename = a.filename.clone()?;
+            (!is_cover_name(&filename)).then_some(Warning::CoverNaming { id: a.id, filename })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::Track;
-    use crate::remux::testutil::{audio, info, subtitle, video};
+    use crate::probe::{Attachment, Track};
+    use crate::remux::spec::AttachmentSelection;
+    use crate::remux::testutil::{attachment, audio, info, subtitle, video};
 
     fn lasting(track: Track, secs: f64) -> Track {
         match track {
@@ -143,5 +187,43 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         assert_eq!(spec.add_extra("x.ac3".into(), &bare), Some(1));
         assert_eq!(warnings(&spec, &[input, bare]).len(), 1);
+    }
+
+    fn named(id: u64, filename: &str, mimetype: &str) -> Attachment {
+        let mut a = attachment(id);
+        a.filename = Some(filename.to_owned());
+        a.mimetype = Some(mimetype.to_owned());
+        a
+    }
+
+    #[test]
+    fn a_kept_image_off_the_cover_names_is_flagged() {
+        let mut input = info(vec![video(0)]);
+        input.attachments = vec![
+            named(1, "poster.jpg", "image/jpeg"),
+            named(2, "cover.png", "image/png"),
+            named(3, "a.ttf", "font/ttf"),
+        ];
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+
+        let found = warnings(&spec, std::slice::from_ref(&input));
+        assert_eq!(
+            found,
+            [Warning::CoverNaming {
+                id: 1,
+                filename: "poster.jpg".to_owned()
+            }],
+            "reserved names and non-images pass; no duration needed"
+        );
+        assert_eq!(found[0].track(), None);
+        assert_eq!(
+            found[0].to_string(),
+            "attachment #1 · poster.jpg not named cover.* or cover_land.*: players will not show it as cover art"
+        );
+
+        // dropping it settles the matter
+        spec.attachments
+            .retain(|a| !matches!(a, AttachmentSelection::Keep(1)));
+        assert!(warnings(&spec, std::slice::from_ref(&input)).is_empty());
     }
 }

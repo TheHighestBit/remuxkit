@@ -793,7 +793,7 @@ fn tracks<'a>(
             row.warnings.extend(
                 warnings
                     .iter()
-                    .filter(|w| w.track() == r)
+                    .filter(|w| w.track() == Some(r))
                     .map(Warning::detail),
             );
         }

@@ -219,7 +219,7 @@ async fn in_place_attachment_swap_round_trips() {
     };
     let dir = test_dir("in-place-attach");
     let input = synthesize(&ffmpeg, &dir).await;
-    let cover = synthesize_cover(&ffmpeg, &dir).await;
+    let cover = synthesize_image(&ffmpeg, &dir, "art.png", "64x96").await;
     let cover_bytes = std::fs::metadata(&cover).unwrap().len();
 
     // attach the cover under its reserved name
@@ -257,20 +257,38 @@ async fn in_place_attachment_swap_round_trips() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A small real PNG: ffprobe reads an image attachment's header, so
-/// junk bytes would not do
-async fn synthesize_cover(ffmpeg: &Path, dir: &Path) -> PathBuf {
-    let cover = dir.join("art.png");
+/// A small real image in the format `name`'s extension asks for:
+/// ffprobe reads an image attachment's header, so junk bytes would not do
+async fn synthesize_image(ffmpeg: &Path, dir: &Path, name: &str, size: &str) -> PathBuf {
+    let image = dir.join(name);
     let status = tokio::process::Command::new(ffmpeg)
         .args(["-v", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "color=c=orange:size=64x96"])
+        .args(["-f", "lavfi", "-i", &format!("color=c=orange:size={size}")])
         .args(["-frames:v", "1"])
-        .arg(&cover)
+        .arg(&image)
         .status()
         .await
         .expect("ffmpeg launches");
-    assert!(status.success(), "ffmpeg generates the cover");
-    cover
+
+    assert!(status.success(), "ffmpeg generates the image");
+    image
+}
+
+#[tokio::test]
+async fn cover_names_follow_real_encoders_headers() {
+    let Some((_, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("cover-names");
+
+    let portrait = synthesize_image(&ffmpeg, &dir, "p.png", "64x96").await;
+    let landscape = synthesize_image(&ffmpeg, &dir, "l.jpg", "96x64").await;
+    let square = synthesize_image(&ffmpeg, &dir, "s.jpg", "64x64").await;
+    assert_eq!(remux::cover_name(&portrait).unwrap(), "cover.png");
+    assert_eq!(remux::cover_name(&landscape).unwrap(), "cover_land.jpg");
+    assert_eq!(remux::cover_name(&square).unwrap(), "cover.jpg");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Run an in-place spec to a clean, successful finish
