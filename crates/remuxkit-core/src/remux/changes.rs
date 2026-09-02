@@ -74,21 +74,20 @@ impl Change {
     /// Whether realizing this change takes a full mkvmerge remux, or
     /// whether mkvpropedit can apply it to the file in place.
     ///
-    /// TODO: mkvpropedit can also drop chapters, and delete or add
-    /// attachments; those in-place forms are not wired up yet.
+    /// TODO: mkvpropedit can also drop chapters; that in-place form is
+    /// not wired up yet.
     pub fn needs_remux(&self) -> bool {
         match self {
-            Change::Drop { .. }
-            | Change::Add { .. }
-            | Change::Reorder
-            | Change::DropChapters
-            | Change::DropAttachment { .. }
-            | Change::Attach { .. } => true,
+            Change::Drop { .. } | Change::Add { .. } | Change::Reorder | Change::DropChapters => {
+                true
+            }
             Change::Title { .. }
             | Change::Default { .. }
             | Change::Flag { .. }
             | Change::Language { .. }
-            | Change::Name { .. } => false,
+            | Change::Name { .. }
+            | Change::DropAttachment { .. }
+            | Change::Attach { .. } => false,
         }
     }
 
@@ -666,6 +665,7 @@ mod tests {
     fn in_place_possible_needs_matroska_and_quick_changes() {
         let mut probe = sample();
         probe.container.format = Some("matroska,webm".to_owned());
+        probe.attachments.push(attachment(1));
 
         // no changes: nothing to apply
         assert!(!in_place_possible(&spec(&probe), from_ref(&probe)));
@@ -673,6 +673,14 @@ mod tests {
         // a metadata edit qualifies
         let mut s = spec(&probe);
         s.tracks[1].forced = Some(true);
+        assert!(in_place_possible(&s, from_ref(&probe)));
+
+        // so does an attachment swap
+        let mut s = spec(&probe);
+        s.attachments = vec![AttachmentSelection::Attach {
+            path: "cover.png".into(),
+            name: None,
+        }];
         assert!(in_place_possible(&s, from_ref(&probe)));
 
         // a drop alongside poisons the whole set
@@ -702,16 +710,6 @@ mod tests {
             },
             Change::Reorder,
             Change::DropChapters,
-            Change::DropAttachment {
-                id: 1,
-                filename: None,
-                size: None,
-            },
-            Change::Attach {
-                path: "cover.png".into(),
-                name: "cover.png".to_owned(),
-                size: None,
-            },
         ];
         let metadata: &[Change] = &[
             Change::Title {
@@ -740,6 +738,16 @@ mod tests {
                 kind: TrackKind::Audio,
                 from: None,
                 to: None,
+            },
+            Change::DropAttachment {
+                id: 1,
+                filename: None,
+                size: None,
+            },
+            Change::Attach {
+                path: "cover.png".into(),
+                name: "cover.png".to_owned(),
+                size: None,
             },
         ];
 

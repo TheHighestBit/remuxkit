@@ -6,12 +6,14 @@ use super::changes::{Change, changes};
 use super::spec::{RemuxSpec, TrackRef};
 use crate::probe::MediaInfo;
 
-/// Compile the metadata edits of an in-place [`RemuxSpec`] into the
-/// mkvpropedit argument vector applying them to the source file.
+/// Compile the metadata and attachment edits of an in-place [`RemuxSpec`]
+/// into the mkvpropedit argument vector applying them to the source file.
 pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
     let mut args = vec![safe_path(&spec.input)];
     // each track's `--set`/`--delete` ops, keyed and emitted in source order
     let mut tracks: BTreeMap<TrackRef, Vec<OsString>> = BTreeMap::new();
+    // attachment actions stand on their own, after the `--edit` sections
+    let mut attachments: Vec<OsString> = Vec::new();
 
     for change in changes(spec, probes) {
         match change {
@@ -69,14 +71,19 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsStri
                 .entry(track)
                 .or_default()
                 .extend(["--delete".into(), "name".into()]),
-            // structural changes have no mkvpropedit form (attachment
-            // edits will get one)
-            Change::Drop { .. }
-            | Change::Add { .. }
-            | Change::Reorder
-            | Change::DropChapters
-            | Change::DropAttachment { .. }
-            | Change::Attach { .. } => {}
+            Change::DropAttachment { id, .. } => attachments.extend([
+                "--delete-attachment".into(),
+                attachment_selector(&probes[0], id).into(),
+            ]),
+            Change::Attach { path, name, .. } => attachments.extend([
+                "--attachment-name".into(),
+                name.into(),
+                "--add-attachment".into(),
+                safe_path(&path),
+            ]),
+
+            // structural changes have no mkvpropedit form
+            Change::Drop { .. } | Change::Add { .. } | Change::Reorder | Change::DropChapters => {}
         }
     }
 
@@ -85,6 +92,7 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsStri
         args.extend(["--edit".into(), selector(spec, &probes[0], track).into()]);
         args.extend(ops);
     }
+    args.extend(attachments);
 
     args
 }
@@ -107,6 +115,21 @@ fn selector(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> String {
     match uid {
         Some(uid) => format!("track:={uid}"),
         None => format!("track:{}", track.id + 1),
+    }
+}
+
+/// `=UID` pins the exact attachment; the mkvmerge id when the probe
+/// carries no UID in case of malformed MKV files
+fn attachment_selector(probe: &MediaInfo, id: u64) -> String {
+    let uid = probe
+        .attachments
+        .iter()
+        .find(|a| a.id == id)
+        .and_then(|a| a.uid);
+
+    match uid {
+        Some(uid) => format!("={uid}"),
+        None => id.to_string(),
     }
 }
 
@@ -245,15 +268,10 @@ mod tests {
     fn structural_changes_compile_to_nothing() {
         // validation blocks these from running; the compiler must still
         // not emit args for them
-        let mut probe = sample();
-        probe.attachments.push(attachment(1));
+        let probe = sample();
         let mut s = spec(&probe);
         s.select_tracks(&[3, 0].map(TrackRef::input)).unwrap(); // drops both audios, reorders
         s.keep_chapters = false;
-        s.attachments = vec![AttachmentSelection::Attach {
-            path: "cover.png".into(),
-            name: None,
-        }]; // drops the kept attachment, adds a file
         assert_eq!(strs(&to_mkvpropedit_args(&s, from_ref(&probe))), ["in.mkv"]);
 
         // a borrowed track's edits have no in-place form either
@@ -267,16 +285,62 @@ mod tests {
     }
 
     #[test]
-    fn dangerous_input_prefixes_are_absolutized() {
+    fn attachments_delete_by_uid_and_add_by_name() {
+        let mut probe = sample();
+        let mut cover = attachment(1);
+        cover.uid = Some(9001);
+        probe.attachments.extend([cover, attachment(2)]);
+        let mut s = spec(&probe);
+        s.tracks[2].forced = Some(true);
+        s.attachments = vec![
+            AttachmentSelection::Attach {
+                path: "art/new.png".into(),
+                name: Some("cover.png".to_owned()),
+            },
+            AttachmentSelection::Attach {
+                path: "font.ttf".into(),
+                name: None,
+            },
+        ]; // drops 1 (pinned by UID) and 2 (by id: the probe knows no UID)
+
+        assert_eq!(
+            strs(&to_mkvpropedit_args(&s, from_ref(&probe))),
+            [
+                "in.mkv",
+                "--edit",
+                "track:3",
+                "--set",
+                "flag-forced=1",
+                "--delete-attachment",
+                "=9001",
+                "--delete-attachment",
+                "2",
+                "--attachment-name",
+                "cover.png",
+                "--add-attachment",
+                "art/new.png",
+                "--attachment-name",
+                "font.ttf",
+                "--add-attachment",
+                "font.ttf",
+            ]
+        );
+    }
+
+    #[test]
+    fn dangerous_path_prefixes_are_absolutized() {
         let probe = sample();
         let mut s = spec(&probe);
         s.input = "-weird.mkv".into();
+        s.attachments.push(AttachmentSelection::Attach {
+            path: "=cover.png".into(),
+            name: None,
+        });
 
         let args = to_mkvpropedit_args(&s, from_ref(&probe));
-        let input = std::path::Path::new(&args[0]);
-        assert!(
-            input.is_absolute() && input.ends_with("-weird.mkv"),
-            "got: {input:?}"
-        );
+        for (arg, name) in [(&args[0], "-weird.mkv"), (&args[4], "=cover.png")] {
+            let path = std::path::Path::new(arg);
+            assert!(path.is_absolute() && path.ends_with(name), "got: {path:?}");
+        }
     }
 }

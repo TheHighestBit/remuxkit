@@ -4,7 +4,7 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobError, JobEvent, JobOutcome};
 use remuxkit_core::probe;
 use remuxkit_core::remux::{
-    self, Edit, RemuxSpec, SpecError, TrackRef, TrackSelection, Verification,
+    self, AttachmentSelection, Edit, RemuxSpec, SpecError, TrackRef, TrackSelection, Verification,
 };
 use remuxkit_core::tools::Tools;
 
@@ -210,6 +210,83 @@ async fn in_place_edit_round_trips_through_verification() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn in_place_attachment_swap_round_trips() {
+    let Some((tools, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("in-place-attach");
+    let input = synthesize(&ffmpeg, &dir).await;
+    let cover = synthesize_cover(&ffmpeg, &dir).await;
+    let cover_bytes = std::fs::metadata(&cover).unwrap().len();
+
+    // attach the cover under its reserved name
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    assert!(info.attachments.is_empty());
+    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), remux::Destination::InPlace);
+    spec.attachments.push(AttachmentSelection::Attach {
+        path: cover.clone(),
+        name: Some("cover.png".to_owned()),
+    });
+    apply(&tools, &spec).await;
+
+    let with_cover = probe::probe_with(&tools, &input).await.unwrap();
+    let stored: Vec<(Option<&str>, Option<u64>)> = with_cover
+        .attachments
+        .iter()
+        .map(|a| (a.filename.as_deref(), a.size))
+        .collect();
+    assert_eq!(stored, [(Some("cover.png"), Some(cover_bytes))]);
+
+    // then take it out again
+    let mut spec =
+        RemuxSpec::keeping_all_to(&with_cover, input.clone(), remux::Destination::InPlace);
+    spec.attachments.clear();
+    apply(&tools, &spec).await;
+
+    let bare = probe::probe_with(&tools, &input).await.unwrap();
+    assert!(bare.attachments.is_empty(), "got: {:?}", bare.attachments);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        2,
+        "the input and the cover: an in-place job writes no new files"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A small real PNG: ffprobe reads an image attachment's header, so
+/// junk bytes would not do
+async fn synthesize_cover(ffmpeg: &Path, dir: &Path) -> PathBuf {
+    let cover = dir.join("art.png");
+    let status = tokio::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=c=orange:size=64x96"])
+        .args(["-frames:v", "1"])
+        .arg(&cover)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+    assert!(status.success(), "ffmpeg generates the cover");
+    cover
+}
+
+/// Run an in-place spec to a clean, successful finish
+async fn apply(tools: &Tools, spec: &RemuxSpec) {
+    let mut running = remux::run(tools, spec);
+    while running.events.recv().await.is_some() {}
+    let report = running.wait().await.unwrap();
+
+    assert!(matches!(
+        report.outcome,
+        JobOutcome::Success | JobOutcome::SuccessWithWarnings
+    ));
+    match &report.verification {
+        Verification::Clean => {}
+        other => panic!("expected clean verification, got: {other:?}"),
+    }
 }
 
 #[tokio::test]
