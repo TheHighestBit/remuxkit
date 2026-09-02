@@ -374,7 +374,7 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
 
 /// The name an attached file is stored under. Either the user supplied name
 /// or the name from the file path.
-fn attachment_name(path: &std::path::Path, name: Option<&str>) -> String {
+pub(super) fn attachment_name(path: &std::path::Path, name: Option<&str>) -> String {
     match name {
         Some(name) => name.to_owned(),
         None => path

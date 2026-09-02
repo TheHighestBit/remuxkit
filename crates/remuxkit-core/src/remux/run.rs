@@ -21,13 +21,19 @@ pub fn run(tools: &Tools, spec: &RemuxSpec) -> RunningJob {
     start(tools.clone(), spec.clone(), None)
 }
 
-/// A driver over injected steps, skipping probe + validate + compile
+/// A driver over injected steps, skipping probe + validate + compile; an
+/// empty probe stands in for the input's
 #[cfg(test)]
 fn scripted(tools: &Tools, spec: &RemuxSpec, steps: Vec<Step>) -> RunningJob {
-    start(tools.clone(), spec.clone(), Some(steps))
+    let input = super::testutil::info(Vec::new());
+    start(tools.clone(), spec.clone(), Some((steps, input)))
 }
 
-fn start(tools: Tools, mut spec: RemuxSpec, steps: Option<Vec<Step>>) -> RunningJob {
+fn start(
+    tools: Tools,
+    mut spec: RemuxSpec,
+    injected: Option<(Vec<Step>, MediaInfo)>,
+) -> RunningJob {
     spec.prune_extras();
 
     let (events_tx, events) = mpsc::channel(256);
@@ -36,7 +42,7 @@ fn start(tools: Tools, mut spec: RemuxSpec, steps: Option<Vec<Step>>) -> Running
 
     let driver_cancel = Arc::clone(&cancel);
     tokio::spawn(async move {
-        let drive = drive(&tools, &spec, steps, &events_tx, &driver_cancel);
+        let drive = drive(&tools, &spec, injected, &events_tx, &driver_cancel);
         // an abandoned job (the RunningJob dropped without wait()) turns
         // into a cancel, so the driver stops the current step and cleans
         // up through the ordinary path
@@ -125,7 +131,7 @@ pub enum Verification {
 async fn drive(
     tools: &Tools,
     spec: &RemuxSpec,
-    steps: Option<Vec<Step>>,
+    injected: Option<(Vec<Step>, MediaInfo)>,
     events: &mpsc::Sender<JobEvent>,
     cancel: &Notify,
 ) -> Result<JobReport, Error> {
@@ -135,8 +141,9 @@ async fn drive(
         Destination::InPlace => None,
     };
 
-    let steps = match steps {
-        Some(steps) => steps,
+    // 0. injected steps for testing, skipping probe + validate + compile
+    let (steps, input) = match injected {
+        Some(injected) => injected,
         None => {
             // 1. the staleness check: every source must still match the
             // spec. A cancel during the probes takes effect once they return
@@ -148,7 +155,7 @@ async fn drive(
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
             // 2. compile
-            if let Some(tmp) = &tmp {
+            let steps = if let Some(tmp) = &tmp {
                 let staged = RemuxSpec {
                     destination: Destination::new_file(tmp.clone()),
                     ..spec.clone()
@@ -156,7 +163,10 @@ async fn drive(
                 compile(&staged, &probes)
             } else {
                 compile(spec, &probes)
-            }
+            };
+
+            // input's probe still needed for verification
+            (steps, probes.swap_remove(0))
         }
     };
     if cancel_requested(cancel).await {
@@ -206,7 +216,7 @@ async fn drive(
 
     // 5. verify: probe the result and check it against the spec
     let (verification, output) = match probe::probe_with(tools, spec.target()).await {
-        Ok(output) => match verify::verify(spec, &output) {
+        Ok(output) => match verify::verify(spec, &input, &output) {
             d if d.is_empty() => (Verification::Clean, Some(output)),
             d => (Verification::Diverged(d), Some(output)),
         },
