@@ -8,11 +8,26 @@ use imagesize::{ImageError, ImageType};
 /// square image, `cover_land` for a landscape one
 const RESERVED_STEMS: [&str; 4] = ["cover", "cover_land", "small_cover", "small_cover_land"];
 
+/// The slot a reserved cover name fills: `cover` for `cover.jpg` and
+/// `cover.png` alike, `cover_land` for the landscape pair
+pub fn cover_slot(filename: &str) -> Option<&str> {
+    let (stem, ext) = filename.rsplit_once('.')?;
+    (RESERVED_STEMS.contains(&stem) && matches!(ext, "jpg" | "png")).then_some(stem)
+}
+
 /// Whether an attachment named `filename` shows as cover art
 pub fn is_cover_name(filename: &str) -> bool {
-    filename
-        .rsplit_once('.')
-        .is_some_and(|(stem, ext)| RESERVED_STEMS.contains(&stem) && matches!(ext, "jpg" | "png"))
+    cover_slot(filename).is_some()
+}
+
+/// The MIME type a reserved cover name stands for.
+pub fn cover_mime(filename: &str) -> Option<&'static str> {
+    cover_slot(filename)?;
+    match filename.rsplit_once('.')?.1 {
+        "jpg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -141,6 +156,18 @@ mod tests {
             "front_cover.jpg",
         ] {
             assert!(!is_cover_name(name), "{name}");
+            assert_eq!(cover_slot(name), None);
+            assert_eq!(cover_mime(name), None);
         }
+
+        assert_eq!(cover_slot("cover.jpg"), Some("cover"));
+        assert_eq!(
+            cover_slot("cover.png"),
+            Some("cover"),
+            "one slot, two formats"
+        );
+        assert_eq!(cover_slot("cover_land.png"), Some("cover_land"));
+        assert_eq!(cover_mime("cover.jpg"), Some("image/jpeg"));
+        assert_eq!(cover_mime("cover_land.png"), Some("image/png"));
     }
 }

@@ -6,6 +6,8 @@ expression: "rendered_args(&spec, &info)"
 lantern.remux.mkv
 --attachment-name
 cover.png
+--attachment-mime-type
+image/png
 --attach-file
 new-cover.png
 --video-tracks

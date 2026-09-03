@@ -5,7 +5,7 @@ use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
 use remuxkit_core::remux::{
     AttachmentSelection, Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection,
-    cover_name, is_cover_name, same_path,
+    cover_name, cover_slot, same_path,
 };
 
 use super::{Message, State, scroll};
@@ -298,15 +298,15 @@ pub fn offers(info: &MediaInfo, kind: TrackKind) -> bool {
 pub fn attach(edits: &mut Edits, sources: &[MediaInfo], path: PathBuf) {
     let spec = &mut edits.spec;
     let name = cover_name(&path).ok();
-    if let Some(name) = &name {
-        // check if the input has a cover with the same stem
-        let same_slot = |filename: &str| is_cover_name(filename) && stem(filename) == stem(name);
+    if let Some(slot) = name.as_deref().and_then(cover_slot) {
+        // new cover overrides any existing attachment with the same slot
+        let fills = |filename: Option<&str>| filename.and_then(cover_slot) == Some(slot);
         let input = &sources[0].attachments;
         spec.attachments.retain(|a| match a {
             AttachmentSelection::Keep(id) => !input
                 .iter()
-                .any(|x| x.id == *id && x.filename.as_deref().is_some_and(same_slot)),
-            AttachmentSelection::Attach { name: n, .. } => n.as_deref() != Some(name.as_str()),
+                .any(|x| x.id == *id && fills(x.filename.as_deref())),
+            AttachmentSelection::Attach { name: n, .. } => !fills(n.as_deref()),
         });
     }
     // the same file twice is one row
@@ -315,11 +315,6 @@ pub fn attach(edits: &mut Edits, sources: &[MediaInfo], path: PathBuf) {
     );
     spec.attachments
         .push(AttachmentSelection::Attach { path, name });
-}
-
-/// `cover` for `cover.jpg`
-fn stem(filename: &str) -> &str {
-    filename.rsplit_once('.').map_or(filename, |(stem, _)| stem)
 }
 
 /// Same text is no edit, nothing is a clear, anything else is set
@@ -884,6 +879,18 @@ mod tests {
         path
     }
 
+    /// A JPEG start-of-image and frame header, all `cover_name` reads
+    fn jpeg_file(dir: &Path, name: &str, width: u16, height: u16) -> PathBuf {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        bytes.extend(height.to_be_bytes());
+        bytes.extend(width.to_be_bytes());
+        // the format sniff reads a header longer than the frame header
+        bytes.resize(32, 0);
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
     #[test]
     fn an_attached_image_takes_its_cover_slot_and_a_font_keeps_its_name() {
         let dir = std::env::temp_dir().join("remuxkit-workbench-attach");
@@ -921,6 +928,17 @@ mod tests {
             [
                 (again.as_path(), Some("cover.png")),
                 (wide.as_path(), Some("cover_land.png")),
+            ]
+        );
+
+        // the slot, not the name: a portrait JPEG takes it from the PNG
+        let jpeg = jpeg_file(&dir, "r.jpg", 64, 96);
+        attach(&mut edits, &sources, jpeg.clone());
+        assert_eq!(
+            edits.spec.attached_files().collect::<Vec<_>>(),
+            [
+                (wide.as_path(), Some("cover_land.png")),
+                (jpeg.as_path(), Some("cover.jpg")),
             ]
         );
 

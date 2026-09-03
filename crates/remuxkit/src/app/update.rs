@@ -534,7 +534,7 @@ impl App {
         let dir = self.covers.dir().map(Path::to_owned);
         let mut tasks = Vec::new();
         for a in &sources[0].attachments {
-            let (Some(key), Some(dir)) = (covers::key_for(a), &dir) else {
+            let (Some(key), Some(dir)) = (covers::key_for(&sources[0], a), &dir) else {
                 continue;
             };
             if !self.covers.claim(key.clone()) {
@@ -1341,7 +1341,10 @@ mod tests {
         };
         let info = |uid| MediaInfo {
             attachments: vec![cover(uid)],
-            container: Default::default(),
+            container: remuxkit_core::probe::ContainerInfo {
+                format: Some("matroska,webm".to_owned()),
+                ..Default::default()
+            },
             tracks: vec![audio(0)],
         };
 

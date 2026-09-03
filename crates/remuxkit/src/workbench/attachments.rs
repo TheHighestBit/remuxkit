@@ -51,7 +51,11 @@ pub(super) fn attachments_section<'a>(
     let rows = info
         .attachments
         .iter()
-        .map(|a| attachment_row(a, is_kept(a), warnings, covers))
+        .map(|a| {
+            let cover =
+                covers::key_for(info, a).map(|key| cover_slot(covers.get(&key), is_kept(a)));
+            attachment_row(a, is_kept(a), warnings, cover)
+        })
         .chain(
             spec.attached_files()
                 .map(|(path, name)| attached_row(path, name, covers)),
@@ -96,7 +100,7 @@ fn attachment_row<'a>(
     a: &'a Attachment,
     kept: bool,
     warnings: &'a [Warning],
-    covers: &'a Covers,
+    cover: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let out = mono(format!("#{}", a.id))
         .style(if kept {
@@ -131,9 +135,8 @@ fn attachment_row<'a>(
     }
 
     let mut cells = row![out, details].spacing(10).align_y(Center);
-    if a.is_image() {
-        let cover = covers::key_for(a).and_then(|key| covers.get(&key));
-        cells = cells.push(cover_slot(cover, kept));
+    if let Some(cover) = cover {
+        cells = cells.push(cover);
     }
 
     let card = button(cells)

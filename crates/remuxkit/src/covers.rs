@@ -3,7 +3,7 @@ use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 
 use iced::widget::image::Handle;
-use remuxkit_core::probe::Attachment;
+use remuxkit_core::probe::{Attachment, MediaInfo};
 use tempfile::TempDir;
 
 /// The thumbnail's height at the end of a row, in logical pixels.
@@ -13,11 +13,8 @@ pub const THUMB: f32 = 56.0;
 /// The longest side of the tooltip preview, in logical pixels
 pub const PREVIEW: f32 = 320.0;
 
-/// Cap on the compressed size of an input cover before decoding
-pub const SIZE_CAP: u64 = 10 << 20;
-
-/// Decoding limits
-const MAX_SIDE: u32 = 8192;
+/// The decoder's budget for the pixels; an image needing more is refused
+/// on its header, before anything is allocated
 const MAX_ALLOC: u64 = 128 << 20;
 
 /// Where a cover's bytes come from, and so what its rasters are cached by
@@ -80,13 +77,12 @@ impl Covers {
     }
 }
 
-/// The key of an input attachment that shows as a cover
-pub fn key_for(a: &Attachment) -> Option<CoverKey> {
-    if !a.is_image() || a.size.is_some_and(|size| size > SIZE_CAP) {
-        return None;
-    }
-
-    a.uid.map(CoverKey::Uid)
+/// The key of an input attachment that shows as a cover: an image with a
+/// UID in a Matroska file
+pub fn key_for(info: &MediaInfo, a: &Attachment) -> Option<CoverKey> {
+    (info.container.is_matroska() && a.is_image())
+        .then_some(a.uid?)
+        .map(CoverKey::Uid)
 }
 
 /// The key of an attached file that shows as a cover
@@ -104,8 +100,6 @@ pub async fn load(path: PathBuf) -> Option<Cover> {
 
 fn decode(path: &Path) -> Option<Cover> {
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(MAX_ALLOC);
 
     let mut reader = image::ImageReader::open(path)
@@ -157,18 +151,33 @@ mod tests {
         }
     }
 
+    fn container(format: &str) -> MediaInfo {
+        MediaInfo {
+            attachments: Vec::new(),
+            container: remuxkit_core::probe::ContainerInfo {
+                format: Some(format.to_owned()),
+                ..Default::default()
+            },
+            tracks: Vec::new(),
+        }
+    }
+
     #[test]
-    fn only_images_under_the_cap_with_a_uid_get_a_key() {
+    fn only_images_with_a_uid_in_a_matroska_file_get_a_key() {
+        let mkv = container("matroska,webm");
         assert_eq!(
-            key_for(&attachment("image/png", 861, Some(7))),
+            key_for(&mkv, &attachment("image/png", 861, Some(7))),
             Some(CoverKey::Uid(7))
         );
-        assert_eq!(key_for(&attachment("font/ttf", 15, Some(8))), None);
+        assert_eq!(key_for(&mkv, &attachment("font/ttf", 15, Some(8))), None);
+        assert_eq!(key_for(&mkv, &attachment("image/jpeg", 861, None)), None);
+
+        let mp4 = container("mov,mp4,m4a,3gp,3g2,mj2");
         assert_eq!(
-            key_for(&attachment("image/jpeg", SIZE_CAP + 1, Some(9))),
-            None
+            key_for(&mp4, &attachment("image/png", 861, Some(7))),
+            None,
+            "mkvextract cannot pull it"
         );
-        assert_eq!(key_for(&attachment("image/jpeg", 861, None)), None);
 
         let path = Path::new("art.png");
         assert_eq!(
@@ -221,6 +230,18 @@ mod tests {
         assert_eq!(size(&wide.preview), (640, 320));
         assert_eq!(wide.preview_size, (320.0, 160.0));
         assert_eq!(size(&wide.thumb), (112, 56));
+
+        // a header promising more pixels than the budget is refused: the
+        // PNG signature and IHDR chunk are all the decoder reads first
+        let mut bomb = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bomb.extend(13u32.to_be_bytes());
+        bomb.extend(b"IHDR");
+        bomb.extend(16000u32.to_be_bytes());
+        bomb.extend(16000u32.to_be_bytes());
+        bomb.extend([8, 6, 0, 0, 0]);
+        let huge = dir.path().join("huge.png");
+        std::fs::write(&huge, bomb).unwrap();
+        assert!(decode(&huge).is_none());
 
         let text = dir.path().join("notes.txt");
         std::fs::write(&text, b"not a picture").unwrap();

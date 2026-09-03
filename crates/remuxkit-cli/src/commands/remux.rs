@@ -6,7 +6,7 @@ use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
     AttachmentSelection, Destination, Edit, Plan, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
-    Verification, cover_name, plan, same_path,
+    Verification, cover_name, cover_slot, plan, same_path,
 };
 use remuxkit_core::tools::Tools;
 
@@ -208,8 +208,11 @@ fn build_spec(
     }
     for path in unique_files(&opts.cover) {
         let name = cover_name(&path).context("--cover")?;
+        let slot = cover_slot(&name);
         anyhow::ensure!(
-            !spec.attached_files().any(|(_, n)| n == Some(name.as_str())),
+            !spec
+                .attached_files()
+                .any(|(_, n)| n.and_then(cover_slot) == slot),
             "--cover: `{}` would be a second {name}; one cover per orientation",
             path.display()
         );
@@ -491,6 +494,18 @@ mod tests {
         path
     }
 
+    /// A JPEG start-of-image and frame header at `dir/name`
+    fn jpeg_file(dir: &Path, name: &str, width: u16, height: u16) -> PathBuf {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        bytes.extend(height.to_be_bytes());
+        bytes.extend(width.to_be_bytes());
+        // the format sniff reads a header longer than the frame header
+        bytes.resize(32, 0);
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
     fn lantern_spec(opts: &RemuxOpts) -> anyhow::Result<RemuxSpec> {
         build_spec(
             from_ref(&fixture("lantern")),
@@ -553,14 +568,15 @@ mod tests {
             "got: {err}"
         );
 
-        // two covers of one orientation would collide on the stored name
+        // two covers of one orientation would fill the same slot, whatever
+        // their formats
         let mut opts = remux_opts();
         opts.cover = vec![
             png_file(&dir, "a.png", 600, 900),
-            png_file(&dir, "b.png", 500, 800),
+            jpeg_file(&dir, "b.jpg", 500, 800),
         ];
         let err = lantern_spec(&opts).unwrap_err();
-        assert!(err.to_string().contains("second cover.png"), "got: {err}");
+        assert!(err.to_string().contains("second cover.jpg"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

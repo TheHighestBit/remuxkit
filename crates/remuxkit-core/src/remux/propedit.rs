@@ -3,6 +3,7 @@ use std::ffi::OsString;
 
 use super::args::safe_path;
 use super::changes::{Change, changes};
+use super::cover::cover_mime;
 use super::spec::{RemuxSpec, TrackRef};
 use crate::probe::MediaInfo;
 
@@ -75,12 +76,14 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsStri
                 "--delete-attachment".into(),
                 attachment_selector(&probes[0], id).into(),
             ]),
-            Change::Attach { path, name, .. } => attachments.extend([
-                "--attachment-name".into(),
-                name.into(),
-                "--add-attachment".into(),
-                safe_path(&path),
-            ]),
+            Change::Attach { path, name, .. } => {
+                attachments.extend(["--attachment-name".into(), name.clone().into()]);
+                if let Some(mime) = cover_mime(&name) {
+                    attachments.extend(["--attachment-mime-type".into(), mime.into()]);
+                }
+
+                attachments.extend(["--add-attachment".into(), safe_path(&path)]);
+            }
 
             // structural changes have no mkvpropedit form
             Change::Drop { .. } | Change::Add { .. } | Change::Reorder | Change::DropChapters => {}
@@ -317,6 +320,8 @@ mod tests {
                 "2",
                 "--attachment-name",
                 "cover.png",
+                "--attachment-mime-type",
+                "image/png",
                 "--add-attachment",
                 "art/new.png",
                 "--attachment-name",

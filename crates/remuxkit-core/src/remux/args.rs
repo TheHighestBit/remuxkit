@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 
+use super::cover::cover_mime;
 use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackSelection};
 use crate::probe::MediaInfo;
 
@@ -24,6 +25,9 @@ pub fn to_mkvmerge_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString>
     for (path, name) in spec.attached_files() {
         if let Some(name) = name {
             args.extend(["--attachment-name".into(), name.into()]);
+            if let Some(mime) = cover_mime(name) {
+                args.extend(["--attachment-mime-type".into(), mime.into()]);
+            }
         }
 
         args.extend(["--attach-file".into(), safe_path(path)]);
@@ -337,6 +341,8 @@ mod tests {
                 "out.mkv",
                 "--attachment-name",
                 "cover.png",
+                "--attachment-mime-type",
+                "image/png",
                 "--attach-file",
                 "new-cover.png",
                 "--attach-file",

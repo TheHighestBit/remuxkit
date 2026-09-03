@@ -1,5 +1,6 @@
 use std::fmt;
 
+use super::changes::attachment_name;
 use super::cover::is_cover_name;
 use super::spec::{RemuxSpec, TrackKind, TrackRef, selectable};
 use crate::probe::MediaInfo;
@@ -22,6 +23,9 @@ pub enum Warning {
     /// A kept image attachment without one of the reserved cover names.
     /// Almost certainly not what the user intended.
     CoverNaming { id: u64, filename: String },
+    /// Input has an attachment that is also being attached to the output
+    /// under the same name
+    NameClash { id: u64, filename: String },
 }
 
 impl Warning {
@@ -29,7 +33,7 @@ impl Warning {
     pub fn track(&self) -> Option<TrackRef> {
         match self {
             Warning::DurationGap { track, .. } => Some(*track),
-            Warning::CoverNaming { .. } => None,
+            Warning::CoverNaming { .. } | Warning::NameClash { .. } => None,
         }
     }
 
@@ -37,7 +41,7 @@ impl Warning {
     pub fn attachment(&self) -> Option<u64> {
         match self {
             Warning::DurationGap { .. } => None,
-            Warning::CoverNaming { id, .. } => Some(*id),
+            Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
     }
 
@@ -55,6 +59,9 @@ impl Warning {
                 "not named cover.* or cover_land.*: players will not show it as cover art"
                     .to_owned()
             }
+            Warning::NameClash { .. } => {
+                "attached again under this name: the output will carry both".to_owned()
+            }
         }
     }
 }
@@ -65,7 +72,7 @@ impl fmt::Display for Warning {
             Warning::DurationGap { track, kind, .. } => {
                 write!(f, "{kind} #{track} {}", self.detail())
             }
-            Warning::CoverNaming { id, filename } => {
+            Warning::CoverNaming { id, filename } | Warning::NameClash { id, filename } => {
                 write!(f, "attachment #{id} · {filename} {}", self.detail())
             }
         }
@@ -76,6 +83,7 @@ impl fmt::Display for Warning {
 pub fn warnings(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = duration_gaps(spec, probes);
     out.extend(cover_naming(spec, probes));
+    out.extend(name_clashes(spec, probes));
 
     out
 }
@@ -125,6 +133,30 @@ fn cover_naming(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
         .filter_map(|a| {
             let filename = a.filename.clone()?;
             (!is_cover_name(&filename)).then_some(Warning::CoverNaming { id: a.id, filename })
+        })
+        .collect()
+}
+
+/// Kept attachments an attached file will be stored beside under the
+/// same name
+fn name_clashes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let Some(input) = probes.first() else {
+        return Vec::new();
+    };
+    let attached: Vec<String> = spec
+        .attached_files()
+        .map(|(path, name)| attachment_name(path, name))
+        .collect();
+
+    input
+        .attachments
+        .iter()
+        .filter(|a| spec.kept_attachments().any(|id| id == a.id))
+        .filter_map(|a| {
+            let filename = a.filename.clone()?;
+            attached
+                .contains(&filename)
+                .then_some(Warning::NameClash { id: a.id, filename })
         })
         .collect()
 }
@@ -230,6 +262,52 @@ mod tests {
         // dropping it settles the matter
         spec.attachments
             .retain(|a| !matches!(a, AttachmentSelection::Keep(1)));
+        assert!(warnings(&spec, std::slice::from_ref(&input)).is_empty());
+    }
+
+    #[test]
+    fn an_attached_name_a_kept_attachment_carries_is_flagged() {
+        let mut input = info(vec![video(0)]);
+        input.attachments = vec![
+            named(1, "cover.png", "image/png"),
+            named(2, "a.ttf", "font/ttf"),
+        ];
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        spec.attachments.extend([
+            AttachmentSelection::Attach {
+                path: "art.png".into(),
+                name: Some("cover.png".to_owned()),
+            },
+            AttachmentSelection::Attach {
+                path: "fonts/a.ttf".into(),
+                name: None,
+            },
+        ]);
+
+        let found = warnings(&spec, std::slice::from_ref(&input));
+        assert_eq!(
+            found,
+            [
+                Warning::NameClash {
+                    id: 1,
+                    filename: "cover.png".to_owned()
+                },
+                Warning::NameClash {
+                    id: 2,
+                    filename: "a.ttf".to_owned()
+                },
+            ],
+            "the stored name counts, whether given or the file's own"
+        );
+        assert_eq!(found[0].attachment(), Some(1));
+        assert_eq!(
+            found[0].to_string(),
+            "attachment #1 · cover.png attached again under this name: the output will carry both"
+        );
+
+        // excluding the input's copy settles it
+        spec.attachments
+            .retain(|a| !matches!(a, AttachmentSelection::Keep(_)));
         assert!(warnings(&spec, std::slice::from_ref(&input)).is_empty());
     }
 }

@@ -21,7 +21,7 @@ mod warnings;
 
 pub use args::to_mkvmerge_args;
 pub use changes::{Change, attachment_name, changes, id_list, in_place_possible, quoted};
-pub use cover::{CoverError, cover_name, is_cover_name};
+pub use cover::{CoverError, cover_mime, cover_name, cover_slot, is_cover_name};
 pub use estimate::{Estimate, estimate};
 pub use plan::{Plan, StepInfo, plan};
 pub use propedit::to_mkvpropedit_args;
