@@ -13,6 +13,9 @@ pub struct RemuxSpec {
     pub extras: Vec<PathBuf>,
     /// output destination
     pub destination: Destination,
+    /// Replace what exists at any path the job writes
+    #[serde(default)]
+    pub overwrite: bool,
     /// Container title
     #[serde(default)]
     pub title: Edit<String>,
@@ -30,24 +33,15 @@ pub struct RemuxSpec {
 #[serde(rename_all = "snake_case")]
 pub enum Destination {
     /// Remux into a new file
-    NewFile {
-        path: PathBuf,
-        /// Replace an existing file at `path`
-        #[serde(default)]
-        overwrite: bool,
-    },
+    NewFile { path: PathBuf },
     /// Apply the edits to the source file itself with mkvpropedit; only
     /// metadata edits qualify
     InPlace,
 }
 
 impl Destination {
-    /// A new file at `path`, not overwriting
     pub fn new_file(path: impl Into<PathBuf>) -> Destination {
-        Destination::NewFile {
-            path: path.into(),
-            overwrite: false,
-        }
+        Destination::NewFile { path: path.into() }
     }
 
     pub fn in_place(&self) -> bool {
@@ -419,6 +413,7 @@ impl RemuxSpec {
             input: input.into(),
             extras: Vec::new(),
             destination,
+            overwrite: false,
             title: Edit::Keep,
             tracks: info
                 .tracks
@@ -518,24 +513,6 @@ impl RemuxSpec {
         self.destination.in_place()
     }
 
-    /// Whether an existing file at the destination may be replaced
-    pub fn overwrite(&self) -> bool {
-        matches!(
-            self.destination,
-            Destination::NewFile {
-                overwrite: true,
-                ..
-            }
-        )
-    }
-
-    /// Set overwrite on a new-file destination; a no-op in place
-    pub fn set_overwrite(&mut self, replace: bool) {
-        if let Destination::NewFile { overwrite, .. } = &mut self.destination {
-            *overwrite = replace;
-        }
-    }
-
     /// The file behind mkvmerge file id `source`
     pub fn source_path(&self, source: usize) -> Option<&Path> {
         match source {
@@ -571,7 +548,7 @@ impl RemuxSpec {
             Destination::InPlace => {
                 errors.extend(super::changes::in_place_blockers(self, probes));
             }
-            Destination::NewFile { path, overwrite } => {
+            Destination::NewFile { path } => {
                 if self.read_sources().any(|source| same_path(source, path)) {
                     errors.push(SpecError::OutputIsInput);
                 } else if path.is_dir() {
@@ -582,7 +559,7 @@ impl RemuxSpec {
                         .any(|source| same_file::is_same_file(source, path).unwrap_or(false));
                     if aliased {
                         errors.push(SpecError::OutputIsInput);
-                    } else if !overwrite {
+                    } else if !self.overwrite {
                         errors.push(SpecError::OutputExists);
                     }
                 }
@@ -963,7 +940,7 @@ mod tests {
             spec.validate(from_ref(&info)),
             Err(vec![SpecError::OutputExists])
         );
-        spec.set_overwrite(true);
+        spec.overwrite = true;
         assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     }
 
@@ -987,7 +964,7 @@ mod tests {
         );
 
         let mut spec = RemuxSpec::keeping_all(&info, &input, &alias);
-        spec.set_overwrite(true); // even an explicit overwrite must not clobber the input
+        spec.overwrite = true; // even an explicit overwrite must not clobber the input
         assert_eq!(
             spec.validate(from_ref(&info)),
             Err(vec![SpecError::OutputIsInput])
@@ -1157,7 +1134,7 @@ mod tests {
         assert_eq!(spec.title, Edit::Keep);
         assert!(spec.keep_chapters);
         assert!(spec.attachments.is_empty());
-        assert!(!spec.overwrite(), "overwriting is opt-in");
+        assert!(!spec.overwrite, "overwriting is opt-in");
         assert_eq!(spec.target(), Path::new("out.mkv"));
         assert!(spec.extras.is_empty());
         let t = &spec.tracks[0];

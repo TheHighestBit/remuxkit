@@ -282,9 +282,9 @@ pub struct Edits {
     pub parked: Vec<TrackSelection>,
     /// Every selectable track, kept or not, in the order the rows show them;
     pub order: Vec<TrackRef>,
-    /// The new-file destination parked while in-place consent is on, so
-    /// ending consent restores the chosen path and overwrite
-    parked_destination: Option<Destination>,
+    /// The output path parked while in-place consent is on, so ending
+    /// consent restores it
+    parked_output: Option<PathBuf>,
 }
 
 impl Edits {
@@ -293,23 +293,26 @@ impl Edits {
             order: spec.tracks.iter().map(TrackSelection::track_ref).collect(),
             spec,
             parked: Vec::new(),
-            parked_destination: None,
+            parked_output: None,
         }
     }
 
-    /// Grant or end in-place consent. Granting parks the new-file
-    /// destination; ending restores it (or the default output)
+    /// Grant or end in-place consent. Granting parks the output path;
+    /// ending restores it (or the default output)
     pub fn set_in_place(&mut self, set: bool) {
         match (set, self.spec.in_place()) {
             (true, false) => {
                 let parked = std::mem::replace(&mut self.spec.destination, Destination::InPlace);
-                self.parked_destination = Some(parked);
+                if let Destination::NewFile { path } = parked {
+                    self.parked_output = Some(path);
+                }
             }
             (false, true) => {
-                self.spec.destination = self
-                    .parked_destination
+                let path = self
+                    .parked_output
                     .take()
-                    .unwrap_or_else(|| Destination::new_file(default_output(&self.spec.input)));
+                    .unwrap_or_else(|| default_output(&self.spec.input));
+                self.spec.destination = Destination::new_file(path);
             }
             _ => {}
         }

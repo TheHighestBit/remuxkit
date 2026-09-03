@@ -117,10 +117,10 @@ fn build_spec(
     } else {
         Destination::NewFile {
             path: output.context("an output path is required unless --in-place")?,
-            overwrite: opts.overwrite,
         }
     };
     let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, destination);
+    spec.overwrite = opts.overwrite;
     for (path, info) in added_files(&spec.input, &opts.add)?
         .into_iter()
         .zip(&probes[1..])

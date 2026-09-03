@@ -222,6 +222,7 @@ mod tests {
             input: "in.mkv".into(),
             extras: Vec::new(),
             destination: Destination::new_file("out.mkv"),
+            overwrite: false,
             title: Edit::Keep,
             tracks,
             keep_chapters: true,

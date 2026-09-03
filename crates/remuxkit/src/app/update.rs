@@ -252,10 +252,8 @@ impl App {
                     // the save dialog already asked the user about replacing an
                     // existing file
                     session.edit(|_, edits| {
-                        edits.spec.destination = remux::Destination::NewFile {
-                            overwrite: path.exists(),
-                            path,
-                        };
+                        edits.spec.overwrite = path.exists();
+                        edits.spec.destination = remux::Destination::new_file(path);
                     });
                 }
                 Task::none()
@@ -279,7 +277,7 @@ impl App {
             }
             Message::Jobs(jobs::Message::Overwrite(set)) => {
                 if let Some(session) = editing(&mut self.files, self.active) {
-                    session.edit(|_, edits| edits.spec.set_overwrite(set));
+                    session.edit(|_, edits| edits.spec.overwrite = set);
                 }
 
                 Task::none()

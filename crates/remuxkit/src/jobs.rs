@@ -566,9 +566,9 @@ fn output_section<'a>(
         header = header
             .push(
                 button(text("overwrite").size(theme::text::SMALL))
-                    .on_press(Message::Overwrite(!spec.overwrite()))
+                    .on_press(Message::Overwrite(!spec.overwrite))
                     .padding([2, 7])
-                    .style(theme::button::pill(spec.overwrite())),
+                    .style(theme::button::pill(spec.overwrite)),
             )
             .push(
                 button(text("Choose…").size(theme::text::SMALL))

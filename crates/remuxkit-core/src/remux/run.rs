@@ -406,6 +406,7 @@ mod tests {
             input: PathBuf::from("in.mkv"),
             extras: Vec::new(),
             destination: Destination::new_file(output),
+            overwrite: false,
             title: Edit::Keep,
             tracks: Vec::new(),
             keep_chapters: true,
