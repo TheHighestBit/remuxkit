@@ -81,6 +81,8 @@ pub enum Message {
         PathBuf,
         Result<MediaInfo, Arc<Error>>,
     ),
+    /// The attachments `+` dialog closed with these files, or none
+    AttachmentsPicked(FileId, Vec<PathBuf>),
     Select(FileId),
     /// Take the file off the rail; refused while its job runs
     Remove(FileId),

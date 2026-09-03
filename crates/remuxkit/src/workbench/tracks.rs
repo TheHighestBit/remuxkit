@@ -12,8 +12,8 @@ use super::update::track;
 use super::{HANDLE, Message, State, TRACKS};
 use crate::files::{self, Edits};
 use crate::theme::{self, Element, Theme};
-use crate::widgets::Chip;
 use crate::widgets::sortable::sortable;
+use crate::widgets::{self, Chip};
 
 /// Collects all tracks into a scrollable list of rows
 pub(super) fn tracks<'a>(
@@ -107,7 +107,7 @@ pub(super) fn tracks<'a>(
         .into_iter()
         .filter(|(_, rows, kind)| kind.is_some() || !rows.is_empty())
         .map(|(name, rows, kind)| section(name, rows, kind, picks, state, compact))
-        .chain(attachments_section(&sources[0], &edits.spec, warnings));
+        .chain([attachments_section(&sources[0], &edits.spec, warnings)]);
 
     scrollable(column(sections).spacing(14).width(Fill))
         .id(TRACKS)
@@ -154,21 +154,11 @@ fn section<'a>(
         .align_y(Center)
         .padding(padding::left(HANDLE));
     if let Some(kind) = kind {
-        let add = button(theme::icon::glyph(theme::icon::PLUS).size(theme::text::SMALL))
-            .on_press(Message::Add(kind))
-            .padding([1, 5])
-            .style(theme::button::add(kind));
-        header = header.push(
-            tooltip(
-                add,
-                text("add from another file").size(theme::text::SMALL),
-                tooltip::Position::Bottom,
-            )
-            .gap(4)
-            .padding(8)
-            .delay(Duration::from_millis(200))
-            .style(theme::container::tooltip),
-        );
+        header = header.push(add_button(
+            Some(kind),
+            Message::Add(kind),
+            "add from another file",
+        ));
         if picks.iter().any(|p| p.kind == kind && p.failure.is_none()) {
             header = header.push(
                 text("probing…")
@@ -220,6 +210,28 @@ fn section<'a>(
     column![header, body].spacing(6).into()
 }
 
+/// A section header's `+`
+pub(super) fn add_button<'a>(
+    kind: Option<TrackKind>,
+    message: Message,
+    tip: &'static str,
+) -> Element<'a, Message> {
+    let add = button(theme::icon::glyph(theme::icon::PLUS).size(theme::text::SMALL))
+        .on_press(message)
+        .padding([1, 5])
+        .style(theme::button::add(kind));
+    tooltip(
+        add,
+        text(tip).size(theme::text::SMALL),
+        tooltip::Position::Bottom,
+    )
+    .gap(4)
+    .padding(8)
+    .delay(Duration::from_millis(200))
+    .style(theme::container::tooltip)
+    .into()
+}
+
 /// `n`, or `k of n kept` once a selectable row is excluded
 pub(super) fn kept_count(kept: usize, selectable: usize, total: usize) -> String {
     if selectable > 0 && kept < selectable {
@@ -269,10 +281,7 @@ fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> El
     .size(theme::text::SMALL)
     .wrapping(Wrapping::WordOrGlyph)
     .width(Fill);
-    let dismiss = button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
-        .on_press_with(|| Message::Dismiss(pick.kind, pick.path.clone()))
-        .padding([2, 4])
-        .style(theme::button::ghost);
+    let dismiss = widgets::close().on_press_with(|| Message::Dismiss(pick.kind, pick.path.clone()));
 
     container(row![line, dismiss].spacing(8).align_y(Center))
         .width(Fill)

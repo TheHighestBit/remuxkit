@@ -8,6 +8,7 @@ use remuxkit_core::probe::display::{format_duration, format_size};
 use super::{App, Message};
 use crate::files::{FileEntry, JobState, Probe, describe};
 use crate::theme::{self, Element, Theme};
+use crate::widgets;
 
 impl App {
     pub(super) fn files_rail(&self) -> Element<'_, Message> {
@@ -62,10 +63,9 @@ impl App {
                     .width(Fill),
             )
             .push(
-                button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
+                widgets::close()
                     .on_press_maybe(removable.then_some(Message::Remove(file.id)))
-                    .padding([1, 3])
-                    .style(theme::button::ghost),
+                    .padding([1, 3]),
             );
 
         let mut body = column![

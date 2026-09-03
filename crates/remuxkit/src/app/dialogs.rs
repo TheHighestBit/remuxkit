@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use iced::window::Window;
 use remuxkit_core::remux;
+use rfd::FileHandle;
 
 use crate::files;
 
@@ -15,14 +16,7 @@ pub(super) fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBu
         .set_parent(parent)
         .pick_files();
 
-    async move {
-        picked
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|h| h.path().to_owned())
-            .collect()
-    }
+    paths(picked)
 }
 
 /// A section's `+` dialog, owned by `parent`
@@ -39,14 +33,31 @@ pub(super) fn pick_extra(
         .set_parent(parent)
         .pick_files();
 
-    async move {
-        picked
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|h| h.path().to_owned())
-            .collect()
-    }
+    paths(picked)
+}
+
+/// The attachments `+` dialog, owned by `parent`
+pub(super) fn pick_attachments(
+    parent: &dyn Window,
+) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Attach files")
+        .add_filter("Cover art & fonts", files::ATTACHMENT_EXTENSIONS)
+        .add_filter("All files", &["*"])
+        .set_parent(parent)
+        .pick_files();
+
+    paths(picked)
+}
+
+/// The picked files' paths; none when the dialog was cancelled
+async fn paths(picked: impl Future<Output = Option<Vec<FileHandle>>>) -> Vec<PathBuf> {
+    picked
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| h.path().to_owned())
+        .collect()
 }
 
 /// The save dialog for a job's output path, owned by `parent` and

@@ -142,9 +142,12 @@ pub fn track_row(kept: bool, borrowed: bool) -> impl Fn(&Theme, Status) -> Style
 }
 
 /// A section's `+`, in its class colour
-pub fn add(kind: TrackKind) -> impl Fn(&Theme, Status) -> Style {
+pub fn add(kind: Option<TrackKind>) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
-        let color = theme.class_color(kind);
+        let color = match kind {
+            Some(kind) => theme.class_color(kind),
+            None => theme.text_dim, // attachments
+        };
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
         Style {
             background: hovered.then(|| color.scale_alpha(0.15).into()),

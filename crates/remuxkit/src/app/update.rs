@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use iced::futures::{SinkExt, stream};
 use iced::widget::pane_grid;
+use iced::window::Window;
 use iced::{Task, window};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobError, JobEvent};
@@ -12,7 +13,7 @@ use remuxkit_core::remux;
 use remuxkit_core::tools::Tools;
 use tokio::sync::mpsc;
 
-use super::dialogs::{pick_extra, pick_files, pick_output};
+use super::dialogs::{pick_attachments, pick_extra, pick_files, pick_output};
 use super::{App, JobUpdate, Message};
 use crate::files::{
     self, Edits, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run,
@@ -103,23 +104,23 @@ impl App {
                 self.clamp_panes();
                 Task::none()
             }
-            Message::Workbench(workbench::Message::Add(kind)) => {
-                if self.dialog_open || editing(&mut self.files, self.active).is_none() {
-                    return Task::none();
-                }
-                let Some(id) = self.active else {
-                    return Task::none();
-                };
-
-                self.dialog_open = true;
-                window::latest().then(move |window| {
-                    let picked = move |paths| Message::ExtraPicked(id, kind, paths);
-                    match window {
-                        Some(window) => window::run(window, move |parent| pick_extra(parent, kind))
-                            .then(move |path| Task::perform(path, picked)),
-                        None => Task::done(picked(Vec::new())),
+            Message::Workbench(workbench::Message::Add(kind)) => self.pick_for_active(
+                move |parent| pick_extra(parent, kind),
+                move |id, paths| Message::ExtraPicked(id, kind, paths),
+            ),
+            Message::Workbench(workbench::Message::AddAttachment) => {
+                self.pick_for_active(pick_attachments, Message::AttachmentsPicked)
+            }
+            Message::AttachmentsPicked(id, paths) => {
+                self.dialog_open = false;
+                if let Some((sources, edits, plan)) = editing(&mut self.files, Some(id)) {
+                    for path in paths {
+                        workbench::attach(edits, sources, path);
                     }
-                })
+                    replan(sources, edits, plan);
+                }
+
+                Task::none()
             }
             Message::ExtraPicked(id, kind, paths) => {
                 self.dialog_open = false;
@@ -479,6 +480,36 @@ impl App {
                 self.pump()
             }
         }
+    }
+
+    /// A file dialog parented to the window, one at a time and only while
+    /// the active file takes edits; `picked` carries the paths back, none
+    /// when the user cancels
+    fn pick_for_active<F>(
+        &mut self,
+        dialog: impl Fn(&dyn Window) -> F + Clone + Send + 'static,
+        picked: impl Fn(FileId, Vec<PathBuf>) -> Message + Clone + Send + 'static,
+    ) -> Task<Message>
+    where
+        F: Future<Output = Vec<PathBuf>> + Send + 'static,
+    {
+        if self.dialog_open || editing(&mut self.files, self.active).is_none() {
+            return Task::none();
+        }
+        let Some(id) = self.active else {
+            return Task::none();
+        };
+
+        self.dialog_open = true;
+        window::latest().then(move |window| {
+            let picked = picked.clone();
+            let picked = move |paths| picked(id, paths);
+            match window {
+                Some(window) => window::run(window, dialog.clone())
+                    .then(move |paths| Task::perform(paths, picked.clone())),
+                None => Task::done(picked(Vec::new())),
+            }
+        })
     }
 
     /// Start the queue's head once the single job slot is free; with the
@@ -1217,6 +1248,42 @@ mod tests {
             borrowed(&app),
             (2, 1, 1),
             "a file with a job takes no extras"
+        );
+    }
+
+    #[test]
+    fn picked_attachments_join_the_active_file() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let info = MediaInfo {
+            attachments: Vec::new(),
+            container: Default::default(),
+            tracks: vec![audio(0)],
+        };
+        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
+        app.dialog_open = true;
+        let attached = |app: &App| match &app.files.get(id).unwrap().probe {
+            Probe::Ready { edits, plan, .. } => (
+                edits.spec.attached_files().count(),
+                plan.changes
+                    .iter()
+                    .filter(|c| matches!(c, remux::Change::Attach { .. }))
+                    .count(),
+            ),
+            _ => unreachable!(),
+        };
+
+        let picked = vec!["x.ttf".into(), "x.ttf".into()];
+        let _ = app.handle(Message::AttachmentsPicked(id, picked));
+        assert!(!app.dialog_open);
+        assert_eq!(attached(&app), (1, 1), "a file picked twice attaches once");
+
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        let _ = app.handle(Message::AttachmentsPicked(id, vec!["y.ttf".into()]));
+        assert_eq!(
+            attached(&app),
+            (1, 1),
+            "a file with a job takes no attachments"
         );
     }
 

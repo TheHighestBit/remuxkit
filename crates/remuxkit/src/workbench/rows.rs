@@ -11,7 +11,7 @@ use remuxkit_core::remux::{Edit, TrackFlag, TrackRef, TrackSelection};
 use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
 use super::{Message, State, TEXT_INSET};
 use crate::theme::{self, Element};
-use crate::widgets::{Chip, chip, mono};
+use crate::widgets::{self, Chip, chip, mono};
 
 /// The picker's list is exactly as wide as its box, so the box is as wide
 /// as the longest entry (`es-419 · Spanish (LatAm)`) plus the chevron
@@ -321,12 +321,7 @@ pub(super) fn track_row<'a>(
     }
 
     if let Some(id) = r.id.filter(|_| borrowed) {
-        line = line.push(
-            button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
-                .on_press(Message::Remove(id))
-                .padding([2, 4])
-                .style(theme::button::ghost),
-        );
+        line = line.push(widgets::close().on_press(Message::Remove(id)));
     }
 
     let content = column([line.into()].into_iter().chain(more.map(Into::into))).spacing(8);

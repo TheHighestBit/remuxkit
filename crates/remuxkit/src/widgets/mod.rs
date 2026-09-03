@@ -64,3 +64,10 @@ pub fn action<'a, Message>(label: &'a str) -> Button<'a, Message, Theme> {
         .width(Fill)
         .padding([9, 12])
 }
+
+/// The small `×` that takes a row or strip away
+pub fn close<'a, Message>() -> Button<'a, Message, Theme> {
+    button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
+        .padding([2, 4])
+        .style(theme::button::ghost)
+}

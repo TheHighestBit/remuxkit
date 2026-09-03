@@ -5,7 +5,7 @@ use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
 use remuxkit_core::remux::{
     AttachmentSelection, Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection,
-    same_path,
+    cover_name, is_cover_name, same_path,
 };
 
 use super::{Message, State, scroll};
@@ -106,7 +106,10 @@ pub fn update(
         Message::ExcludeAllAttachments => spec
             .attachments
             .retain(|a| !matches!(a, AttachmentSelection::Keep(_))),
-        Message::Add(_) | Message::Dismiss(..) => {}
+        Message::RemoveAttachment(path) => spec.attachments.retain(
+            |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, &path)),
+        ),
+        Message::Add(_) | Message::AddAttachment | Message::Dismiss(..) => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
             if state.flags_open == Some(track) {
@@ -290,6 +293,35 @@ pub fn offers(info: &MediaInfo, kind: TrackKind) -> bool {
         .any(|s| s.kind == kind)
 }
 
+/// Attach a picked file. If it's an image, it will be attached under its reserved
+/// cover name.
+pub fn attach(edits: &mut Edits, sources: &[MediaInfo], path: PathBuf) {
+    let spec = &mut edits.spec;
+    let name = cover_name(&path).ok();
+    if let Some(name) = &name {
+        // check if the input has a cover with the same stem
+        let same_slot = |filename: &str| is_cover_name(filename) && stem(filename) == stem(name);
+        let input = &sources[0].attachments;
+        spec.attachments.retain(|a| match a {
+            AttachmentSelection::Keep(id) => !input
+                .iter()
+                .any(|x| x.id == *id && x.filename.as_deref().is_some_and(same_slot)),
+            AttachmentSelection::Attach { name: n, .. } => n.as_deref() != Some(name.as_str()),
+        });
+    }
+    // the same file twice is one row
+    spec.attachments.retain(
+        |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, &path)),
+    );
+    spec.attachments
+        .push(AttachmentSelection::Attach { path, name });
+}
+
+/// `cover` for `cover.jpg`
+fn stem(filename: &str) -> &str {
+    filename.rsplit_once('.').map_or(filename, |(stem, _)| stem)
+}
+
 /// Same text is no edit, nothing is a clear, anything else is set
 fn edit(new: String, source: Option<&str>) -> Edit<String> {
     if new == source.unwrap_or("") {
@@ -377,6 +409,8 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use remuxkit_core::probe::{
         Attachment, AudioTrack, ContainerInfo, SpatialAudio, SubtitleKind, SubtitleTrack,
     };
@@ -835,6 +869,90 @@ mod tests {
                 added("x.ttf"),
             ]
         );
+    }
+
+    /// A PNG signature and IHDR chunk, all `cover_name` reads
+    fn png_file(dir: &Path, name: &str, width: u32, height: u32) -> PathBuf {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_attached_image_takes_its_cover_slot_and_a_font_keeps_its_name() {
+        let dir = std::env::temp_dir().join("remuxkit-workbench-attach");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut sources, _) = file_with_attachments();
+        sources[0]
+            .attachments
+            .push(attached(4, "poster.jpg", "image/jpeg"));
+        let mut edits = Edits::new(RemuxSpec::keeping_all(&sources[0], "in.mkv", "out.mkv"));
+
+        let portrait = png_file(&dir, "p.png", 64, 96);
+        attach(&mut edits, &sources, portrait.clone());
+        assert_eq!(
+            edits.spec.attachments,
+            [
+                AttachmentSelection::Keep(2),
+                AttachmentSelection::Keep(3),
+                AttachmentSelection::Keep(4),
+                AttachmentSelection::Attach {
+                    path: portrait,
+                    name: Some("cover.png".to_owned()),
+                },
+            ],
+            "cover.jpg gave way; poster.jpg is no cover and stays"
+        );
+
+        // a second portrait takes the slot from the first; a landscape one
+        // has a slot of its own
+        let again = png_file(&dir, "q.png", 64, 96);
+        let wide = png_file(&dir, "w.png", 96, 64);
+        attach(&mut edits, &sources, again.clone());
+        attach(&mut edits, &sources, wide.clone());
+        assert_eq!(
+            edits.spec.attached_files().collect::<Vec<_>>(),
+            [
+                (again.as_path(), Some("cover.png")),
+                (wide.as_path(), Some("cover_land.png")),
+            ]
+        );
+
+        // anything else keeps its name, once
+        let font = PathBuf::from("x.ttf");
+        attach(&mut edits, &sources, font.clone());
+        attach(&mut edits, &sources, font.clone());
+        assert_eq!(edits.spec.attached_files().count(), 3);
+        assert_eq!(
+            edits.spec.attached_files().last(),
+            Some((font.as_path(), None))
+        );
+
+        // its × takes it away; the input's toggles still work, so the old
+        // cover can come back
+        let mut state = State::default();
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::RemoveAttachment(font),
+        );
+        assert_eq!(edits.spec.attached_files().count(), 2);
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::ToggleAttachment(1),
+        );
+        assert_eq!(kept_attachments(&edits.spec), [1, 2, 3, 4]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

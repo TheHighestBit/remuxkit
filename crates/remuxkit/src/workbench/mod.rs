@@ -23,7 +23,7 @@ mod update;
 
 use header::header;
 use tracks::tracks;
-pub use update::{add, borrow, offers, reset, reset_all, update};
+pub use update::{add, attach, borrow, offers, reset, reset_all, update};
 
 /// Widget state kept between views
 #[derive(Debug)]
@@ -98,6 +98,10 @@ pub enum Message {
     ToggleAttachment(u64),
     KeepAllAttachments,
     ExcludeAllAttachments,
+    /// Attach files
+    AddAttachment,
+    /// Take an attached file's row away
+    RemoveAttachment(PathBuf),
     /// Borrow this class's tracks from another file; the app runs the dialog
     Add(TrackKind),
     /// Take a borrowed track's row away, with its edits

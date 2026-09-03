@@ -15,6 +15,10 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
 ];
 
+/// What the attachments `+` dialog offers: cover art and the fonts
+/// subtitles use
+pub const ATTACHMENT_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "ttf", "otf", "ttc"];
+
 pub fn is_video(path: &Path) -> bool {
     has_extension(path, VIDEO_EXTENSIONS)
 }
