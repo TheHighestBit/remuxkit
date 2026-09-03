@@ -10,6 +10,7 @@ use super::attachments::attachments_section;
 use super::rows::{TrackRow, audio_row, subtitle_row, track_row, video_row};
 use super::update::track;
 use super::{HANDLE, Message, State, TRACKS};
+use crate::covers::Covers;
 use crate::files::{self, Edits};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::sortable::sortable;
@@ -22,6 +23,7 @@ pub(super) fn tracks<'a>(
     picks: &'a [files::Pick],
     warnings: &'a [Warning],
     state: &'a State,
+    covers: &'a Covers,
     compact: bool,
 ) -> Element<'a, Message> {
     if sources.iter().all(|s| s.tracks.is_empty()) {
@@ -107,7 +109,12 @@ pub(super) fn tracks<'a>(
         .into_iter()
         .filter(|(_, rows, kind)| kind.is_some() || !rows.is_empty())
         .map(|(name, rows, kind)| section(name, rows, kind, picks, state, compact))
-        .chain([attachments_section(&sources[0], &edits.spec, warnings)]);
+        .chain([attachments_section(
+            &sources[0],
+            &edits.spec,
+            warnings,
+            covers,
+        )]);
 
     scrollable(column(sections).spacing(14).width(Fill))
         .id(TRACKS)

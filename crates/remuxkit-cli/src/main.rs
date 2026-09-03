@@ -78,6 +78,10 @@ struct ToolArgs {
     #[arg(long)]
     mkvpropedit: Option<PathBuf>,
 
+    /// The mkvextract executable to use
+    #[arg(long)]
+    mkvextract: Option<PathBuf>,
+
     /// The mediainfo executable to use
     #[arg(long)]
     mediainfo: Option<PathBuf>,
@@ -94,6 +98,9 @@ impl ToolArgs {
         }
         if let Some(p) = self.mkvpropedit {
             tools.mkvpropedit = p;
+        }
+        if let Some(p) = self.mkvextract {
+            tools.mkvextract = p;
         }
         if let Some(p) = self.mediainfo {
             tools.mediainfo = p;

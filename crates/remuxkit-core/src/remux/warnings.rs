@@ -121,11 +121,7 @@ fn cover_naming(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
         .attachments
         .iter()
         .filter(|a| spec.kept_attachments().any(|id| id == a.id))
-        .filter(|a| {
-            a.mimetype
-                .as_deref()
-                .is_some_and(|m| m.starts_with("image/"))
-        })
+        .filter(|a| a.is_image())
         .filter_map(|a| {
             let filename = a.filename.clone()?;
             (!is_cover_name(&filename)).then_some(Warning::CoverNaming { id: a.id, filename })

@@ -6,8 +6,8 @@ use tokio::io::AsyncBufReadExt as _;
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::error::{Error, ProbeError};
-use crate::job::{Job, JobError, JobEvent, JobHandle, JobOutcome};
+use crate::error::{Error, ExtractError, ProbeError};
+use crate::job::{Job, JobError, JobEvent, JobHandle, JobOutcome, mkvmerge_event};
 
 /// Timeout for tools that would wedge the GUI if they never return
 pub const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -29,6 +29,7 @@ pub struct Tools {
     pub ffprobe: PathBuf,
     pub mkvmerge: PathBuf,
     pub mkvpropedit: PathBuf,
+    pub mkvextract: PathBuf,
     pub mediainfo: PathBuf,
 }
 
@@ -39,6 +40,7 @@ impl Default for Tools {
             ffprobe: "ffprobe".into(),
             mkvmerge: "mkvmerge".into(),
             mkvpropedit: "mkvpropedit".into(),
+            mkvextract: "mkvextract".into(),
             mediainfo: "mediainfo".into(),
         }
     }
@@ -55,6 +57,7 @@ impl Tools {
             ffprobe: locate("ffprobe"),
             mkvmerge: locate("mkvmerge"),
             mkvpropedit: locate("mkvpropedit"),
+            mkvextract: locate("mkvextract"),
             mediainfo: locate("mediainfo"),
         }
     }
@@ -64,6 +67,7 @@ impl Tools {
         check(&self.ffprobe, "ffprobe", &["-version"]).await?;
         check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
         check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
+        check(&self.mkvextract, "mkvextract", &["--version"]).await?;
         check(&self.mediainfo, "mediainfo", &["--Version"]).await?;
         Ok(())
     }
@@ -118,6 +122,54 @@ impl Tools {
         let output = run_with_timeout(TOOL_TIMEOUT, &mut cmd).await.ok()?.ok()?;
 
         output.status.success().then_some(output.stdout)
+    }
+
+    /// Write the attachment `id` of `input` to `dest`
+    pub async fn extract_attachment(
+        &self,
+        input: &Path,
+        id: u64,
+        dest: &Path,
+    ) -> Result<(), Error> {
+        let fail = |source| Error::Extract {
+            path: input.to_owned(),
+            id,
+            source,
+        };
+
+        let mut target = std::ffi::OsString::from(format!("{id}:"));
+        target.push(absolute_input(dest));
+        let mut cmd = command(&self.mkvextract);
+        cmd.arg("--gui-mode")
+            .arg(absolute_input(input))
+            .arg("attachments")
+            .arg(target);
+        let output = run_with_timeout(TOOL_TIMEOUT, &mut cmd)
+            .await
+            .map_err(|_| {
+                fail(ExtractError::Timeout {
+                    secs: TOOL_TIMEOUT.as_secs(),
+                })
+            })?
+            .map_err(|e| fail(ExtractError::Spawn(e)))?;
+
+        // 0 = written, 1 = written with warnings
+        if matches!(output.status.code(), Some(0 | 1)) {
+            return Ok(());
+        }
+
+        let errors: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| match mkvmerge_event(line) {
+                Some(JobEvent::Error(message)) => Some(message),
+                _ => None,
+            })
+            .collect();
+
+        Err(fail(ExtractError::Exit {
+            status: output.status,
+            message: errors.join("; "),
+        }))
     }
 
     /// Spawn mkvmerge with `args` as a streaming job.
@@ -441,6 +493,24 @@ mod tests {
         match tools.verify().await {
             Err(Error::ToolUnavailable { tool, .. }) => assert_eq!(tool, "ffprobe"),
             other => panic!("expected ToolUnavailable, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn extract_reports_a_missing_tool() {
+        let tools = Tools {
+            mkvextract: "definitely-not-a-real-mkvextract".into(),
+            ..Default::default()
+        };
+        let dest = std::env::temp_dir().join("remuxkit-extract-test.bin");
+
+        match tools.extract_attachment(Path::new("x.mkv"), 1, &dest).await {
+            Err(Error::Extract {
+                path,
+                id: 1,
+                source: ExtractError::Spawn(_),
+            }) => assert_eq!(path, Path::new("x.mkv")),
+            other => panic!("expected Extract, got: {other:?}"),
         }
     }
 

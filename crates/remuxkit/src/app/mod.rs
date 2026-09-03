@@ -13,6 +13,7 @@ use remuxkit_core::remux;
 use remuxkit_core::tools::Tools;
 use tokio::sync::Semaphore;
 
+use crate::covers::{Cover, CoverKey, Covers};
 use crate::files::{FileEntry, FileId, Files, JobState, Probe};
 use crate::jobs;
 use crate::theme::{self, Element, Theme};
@@ -60,6 +61,7 @@ pub struct App {
     /// The window was closed; the app exits once no job is running
     closing: bool,
     workbench: workbench::State,
+    covers: Covers,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +85,8 @@ pub enum Message {
     ),
     /// The attachments `+` dialog closed with these files, or none
     AttachmentsPicked(FileId, Vec<PathBuf>),
+    /// Shown as a thumbnail on the attachment row
+    CoverLoaded(CoverKey, Option<Cover>),
     Select(FileId),
     /// Take the file off the rail; refused while its job runs
     Remove(FileId),
@@ -154,6 +158,7 @@ impl App {
             dialog_open: false,
             closing: false,
             workbench: workbench::State::default(),
+            covers: Covers::default(),
         }
     }
 
@@ -229,12 +234,15 @@ impl App {
     }
 
     fn workbench(&self) -> Element<'_, Message> {
-        container(workbench::view(self.active_file(), &self.workbench).map(Message::Workbench))
-            .width(Fill)
-            .height(Fill)
-            .padding([16, 18])
-            .style(theme::container::workbench)
-            .into()
+        container(
+            workbench::view(self.active_file(), &self.workbench, &self.covers)
+                .map(Message::Workbench),
+        )
+        .width(Fill)
+        .height(Fill)
+        .padding([16, 18])
+        .style(theme::container::workbench)
+        .into()
     }
 
     fn job_rail(&self) -> Element<'_, Message> {

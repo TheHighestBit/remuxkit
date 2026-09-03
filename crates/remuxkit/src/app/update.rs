@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use super::dialogs::{pick_attachments, pick_extra, pick_files, pick_output};
 use super::{App, JobUpdate, Message};
+use crate::covers::{self, CoverKey};
 use crate::files::{
     self, Edits, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run,
 };
@@ -61,11 +62,15 @@ impl App {
                         Err(e) => Probe::Failed(e),
                     };
                 }
+                if self.active == Some(id) {
+                    return self.load_covers(id);
+                }
+
                 Task::none()
             }
             Message::Select(id) => {
                 self.active = Some(id);
-                Task::none()
+                self.load_covers(id)
             }
             Message::Remove(id) => {
                 let running = self
@@ -120,6 +125,10 @@ impl App {
                     replan(sources, edits, plan);
                 }
 
+                self.load_covers(id)
+            }
+            Message::CoverLoaded(key, cover) => {
+                self.covers.insert(key, cover);
                 Task::none()
             }
             Message::ExtraPicked(id, kind, paths) => {
@@ -510,6 +519,59 @@ impl App {
                 None => Task::done(picked(Vec::new())),
             }
         })
+    }
+
+    /// Decode the covers the file's rows show, those not claimed before.
+    /// An input's is extracted first, an attached image is read as picked
+    fn load_covers(&mut self, id: FileId) -> Task<Message> {
+        let Some(file) = self.files.get(id) else {
+            return Task::none();
+        };
+        let Probe::Ready { sources, edits, .. } = &file.probe else {
+            return Task::none();
+        };
+
+        let dir = self.covers.dir().map(Path::to_owned);
+        let mut tasks = Vec::new();
+        for a in &sources[0].attachments {
+            let (Some(key), Some(dir)) = (covers::key_for(a), &dir) else {
+                continue;
+            };
+            if !self.covers.claim(key.clone()) {
+                continue;
+            }
+
+            let tools = self.tools.clone();
+            let input = file.path.clone();
+            let id = a.id;
+            let dest = match &key {
+                CoverKey::Uid(uid) => dir.join(uid.to_string()),
+                CoverKey::File(path) => path.clone(),
+            };
+
+            tasks.push(Task::perform(
+                async move {
+                    tools.extract_attachment(&input, id, &dest).await.ok()?;
+                    covers::load(dest).await
+                },
+                move |cover| Message::CoverLoaded(key.clone(), cover),
+            ));
+        }
+
+        for (path, name) in edits.spec.attached_files() {
+            let Some(key) = covers::attached_key(path, name) else {
+                continue;
+            };
+            if !self.covers.claim(key.clone()) {
+                continue;
+            }
+
+            tasks.push(Task::perform(covers::load(path.to_owned()), move |cover| {
+                Message::CoverLoaded(key.clone(), cover)
+            }));
+        }
+
+        Task::batch(tasks)
     }
 
     /// Start the queue's head once the single job slot is free; with the
@@ -1251,6 +1313,52 @@ mod tests {
         );
     }
 
+    /// A PNG signature and IHDR chunk, all `cover_name` reads
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend(13u32.to_be_bytes());
+        bytes.extend(b"IHDR");
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn the_active_file_gets_its_covers_loaded() {
+        use remuxkit_core::probe::Attachment;
+
+        let mut app = App::new(Tools::default());
+        let (a, _) = app.files.open("a.mkv".into());
+        let (b, _) = app.files.open("b.mkv".into());
+        let cover = |uid| Attachment {
+            id: 1,
+            filename: Some("cover.png".to_owned()),
+            mimetype: Some("image/png".to_owned()),
+            size: Some(861),
+            description: None,
+            uid: Some(uid),
+        };
+        let info = |uid| MediaInfo {
+            attachments: vec![cover(uid)],
+            container: Default::default(),
+            tracks: vec![audio(0)],
+        };
+
+        // the active file's probe starts the load
+        app.active = Some(a);
+        let _ = app.handle(Message::Probed(a, Ok(info(10))));
+        assert!(!app.covers.claim(CoverKey::Uid(10)));
+
+        // a file probed in the background waits for its turn
+        let _ = app.handle(Message::Probed(b, Ok(info(20))));
+        assert!(app.covers.claim(CoverKey::Uid(20)), "not yet");
+        app.covers.insert(CoverKey::Uid(20), None);
+
+        let _ = app.handle(Message::Select(b));
+        assert!(!app.covers.claim(CoverKey::Uid(20)));
+    }
+
     #[test]
     fn picked_attachments_join_the_active_file() {
         let mut app = App::new(Tools::default());
@@ -1277,12 +1385,24 @@ mod tests {
         let _ = app.handle(Message::AttachmentsPicked(id, picked));
         assert!(!app.dialog_open);
         assert_eq!(attached(&app), (1, 1), "a file picked twice attaches once");
+        assert!(
+            app.covers.claim(CoverKey::File("x.ttf".into())),
+            "a font is no cover"
+        );
+
+        // a picked image is decoded for its row
+        let dir = tempfile::tempdir().unwrap();
+        let art = dir.path().join("art.png");
+        std::fs::write(&art, png_header(200, 300)).unwrap();
+        let _ = app.handle(Message::AttachmentsPicked(id, vec![art.clone()]));
+        assert_eq!(attached(&app), (2, 2));
+        assert!(!app.covers.claim(CoverKey::File(art)), "claimed on pick");
 
         app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
         let _ = app.handle(Message::AttachmentsPicked(id, vec!["y.ttf".into()]));
         assert_eq!(
             attached(&app),
-            (1, 1),
+            (2, 2),
             "a file with a job takes no attachments"
         );
     }

@@ -22,6 +22,7 @@ async fn available() -> Option<(Tools, PathBuf)> {
         ffprobe: tool_path("ffprobe"),
         mkvmerge: tool_path("mkvmerge"),
         mkvpropedit: tool_path("mkvpropedit"),
+        mkvextract: tool_path("mkvextract"),
         mediainfo: tool_path("mediainfo"),
     };
 

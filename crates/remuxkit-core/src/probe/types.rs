@@ -574,6 +574,15 @@ pub struct Attachment {
     pub uid: Option<u64>,
 }
 
+impl Attachment {
+    /// Whether the attachment is a picture by its MIME type
+    pub fn is_image(&self) -> bool {
+        self.mimetype
+            .as_deref()
+            .is_some_and(|m| m.starts_with("image/"))
+    }
+}
+
 /// For fields that can be string or num, depending on ffprobe cadence
 #[derive(serde::Deserialize)]
 #[serde(untagged)]

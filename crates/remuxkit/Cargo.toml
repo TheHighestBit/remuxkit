@@ -8,10 +8,9 @@ license = "MIT OR Apache-2.0"
 default-run = "remuxkit"
 
 [dependencies]
-iced = { version = "0.14", features = ["advanced", "tokio"] }
+iced = { version = "0.14", features = ["advanced", "image-without-codecs", "tokio"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 remuxkit-core = { version = "0.0.0", path = "../remuxkit-core" }
 rfd = "0.17"
-tokio = { version = "1", features = ["rt", "sync"] }
-
-[dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync"] }

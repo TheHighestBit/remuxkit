@@ -8,6 +8,7 @@ use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track};
 use remuxkit_core::remux::{TrackFlag, TrackKind, TrackRef, TrackSelection};
 
+use crate::covers::Covers;
 use crate::files::{self, FileEntry, FileId, Probe};
 use crate::theme::{self, Element, Theme};
 use crate::widgets;
@@ -143,7 +144,11 @@ pub fn scroll(dy: f32) -> Task<Message> {
 }
 
 /// The centre pane: the active file's container and tracks
-pub fn view<'a>(file: Option<&'a FileEntry>, state: &'a State) -> Element<'a, Message> {
+pub fn view<'a>(
+    file: Option<&'a FileEntry>,
+    state: &'a State,
+    covers: &'a Covers,
+) -> Element<'a, Message> {
     let Some(file) = file else {
         return container(
             column![
@@ -187,6 +192,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, state: &'a State) -> Element<'a, Me
                     &file.picks,
                     &plan.warnings,
                     state,
+                    covers,
                     size.width < COMPACT_BELOW
                 )))
                 .padding(padding::left(TEXT_INSET))
