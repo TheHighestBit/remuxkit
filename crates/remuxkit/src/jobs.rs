@@ -68,19 +68,21 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         return empty("No file chosen".to_owned());
     };
 
-    match (&file.probe, &file.job) {
-        (Probe::Pending, _) => empty("probing…".to_owned()),
-        (Probe::Failed(_), _) => empty("nothing to run: the probe failed".to_owned()),
-        (
-            Probe::Ready { .. },
-            Some(JobState::Running {
-                run,
-                progress,
-                started,
-                canceller,
-                cancelling,
-            }),
-        ) => running(
+    let session = match &file.probe {
+        Probe::Pending => return empty("probing…".to_owned()),
+        Probe::Failed(_) => return empty("nothing to run: the probe failed".to_owned()),
+        Probe::Ready(session) => session,
+    };
+    let (sources, edits, plan) = (session.sources(), session.edits(), session.plan());
+
+    match &file.job {
+        Some(JobState::Running {
+            run,
+            progress,
+            started,
+            canceller,
+            cancelling,
+        }) => running(
             &run.spec,
             *progress,
             *started,
@@ -88,15 +90,8 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
             canceller.is_some() && !cancelling,
             *cancelling,
         ),
-        (Probe::Ready { edits, plan, .. }, Some(JobState::Queued)) => queued(&edits.spec, plan),
-        (
-            Probe::Ready {
-                sources,
-                edits,
-                plan,
-            },
-            Some(JobState::Done { run, report, took }),
-        ) => finished(
+        Some(JobState::Queued) => queued(&edits.spec, plan),
+        Some(JobState::Done { run, report, took }) => finished(
             &sources[0],
             edits,
             run,
@@ -105,14 +100,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
             plan,
             palette,
         ),
-        (
-            Probe::Ready {
-                sources,
-                edits,
-                plan,
-            },
-            Some(JobState::Failed { run, error, took }),
-        ) => finished(
+        Some(JobState::Failed { run, error, took }) => finished(
             &sources[0],
             edits,
             run,
@@ -121,14 +109,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
             plan,
             palette,
         ),
-        (
-            Probe::Ready {
-                sources,
-                edits,
-                plan,
-            },
-            None,
-        ) => preview(
+        None => preview(
             &edits.spec,
             plan,
             in_place_possible(&edits.spec, sources),

@@ -281,32 +281,18 @@ fn tail(f: &mut Vec<String>, th: &Theme, c: &TrackCommon, extra_flags: &[(&str, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::fixture;
     use remuxkit_core::probe::{
         AudioTrack, BitstreamInfo, ColorInfo, ContainerInfo, DvProfile, Hdr10Info, SubtitleTrack,
         VideoTrack,
     };
+    use remuxkit_core::testing::{fixture, info};
 
     fn common(index: u32, codec: &str) -> TrackCommon {
-        TrackCommon {
-            index,
-            codec: codec.to_owned(),
-            codec_id: None,
-            language: Some("eng".to_owned()),
-            language_ietf: None,
-            title: None,
-            default: true,
-            forced: false,
-            hearing_impaired: false,
-            visual_impaired: false,
-            commentary: false,
-            original: false,
-            text_descriptions: false,
-            duration_secs: None,
-            bit_rate: None,
-            size_bytes: None,
-            uid: None,
-        }
+        let mut c = remuxkit_core::testing::common(index);
+        c.codec = codec.to_owned();
+        c.language = Some("eng".to_owned());
+        c.default = true;
+        c
     }
 
     #[test]
@@ -387,11 +373,7 @@ mod tests {
                 ..Default::default()
             }),
         }));
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: ContainerInfo::default(),
-            tracks: vec![t],
-        };
+        let info = info(vec![t]);
 
         let out = render(&info, &Theme::plain());
         assert!(
@@ -469,11 +451,7 @@ mod tests {
     fn duration_falls_back_to_track_max() {
         let mut c = common(0, "ac3");
         c.duration_secs = Some(11371.463);
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: ContainerInfo::default(),
-            tracks: vec![audio(c)],
-        };
+        let info = info(vec![audio(c)]);
 
         let out = render(&info, &Theme::plain());
         assert!(

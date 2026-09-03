@@ -134,7 +134,7 @@ fn attachment_args(args: &mut Vec<OsString>, spec: &RemuxSpec, input: &MediaInfo
 fn wants_webm(output: &std::path::Path) -> bool {
     let name = output.as_os_str().to_string_lossy().to_ascii_lowercase();
     let name = name
-        .strip_suffix(super::run::STAGING_SUFFIX)
+        .strip_suffix(super::spec::STAGING_SUFFIX)
         .unwrap_or(&name);
 
     name.ends_with(".webm")
@@ -183,7 +183,7 @@ fn track_edit_args(args: &mut Vec<OsString>, t: &TrackSelection) {
 mod tests {
     use super::*;
     use crate::remux::spec::{AttachmentSelection, Destination};
-    use crate::remux::testutil::{attachment, info};
+    use crate::testing::{attachment, info};
     use std::slice::from_ref;
 
     /// The input's probe: no tracks to consult, one attachment (id 1),

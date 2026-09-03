@@ -14,3 +14,6 @@ remuxkit-core = { version = "0.0.0", path = "../remuxkit-core" }
 rfd = "0.17"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+remuxkit-core = { version = "0.0.0", path = "../remuxkit-core", features = ["test-util"] }

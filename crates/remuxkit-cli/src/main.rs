@@ -1,6 +1,4 @@
 mod commands;
-#[cfg(test)]
-mod testutil;
 mod theme;
 
 use std::path::PathBuf;

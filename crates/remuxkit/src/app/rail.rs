@@ -41,7 +41,7 @@ impl App {
         let (status, style): (String, fn(&Theme) -> text::Style) = match (&file.probe, &file.job) {
             (Probe::Pending, _) => ("probing…".to_owned(), theme::text::faint),
             (Probe::Failed(e), _) => (describe(e.as_ref()), theme::text::danger),
-            (Probe::Ready { sources, .. }, None) => (summary(&sources[0]), theme::text::dim),
+            (Probe::Ready(session), None) => (summary(&session.sources()[0]), theme::text::dim),
             (_, Some(job)) => job_status(job),
         };
 

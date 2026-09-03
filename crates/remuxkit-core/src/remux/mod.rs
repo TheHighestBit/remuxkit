@@ -14,8 +14,6 @@ mod plan;
 mod propedit;
 mod run;
 mod spec;
-#[cfg(test)]
-mod testutil;
 mod verify;
 mod warnings;
 

@@ -160,36 +160,14 @@ pub(super) fn codec_label(codec: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::probe::{ColorInfo, DoviInfo, Hdr10Info, TrackCommon};
+    use remuxkit_core::probe::{ColorInfo, DoviInfo, Hdr10Info};
 
     use super::*;
-
-    fn common() -> TrackCommon {
-        TrackCommon {
-            index: 0,
-            codec: "ac3".to_owned(),
-            codec_id: None,
-            language: Some("eng".to_owned()),
-            language_ietf: Some("en".to_owned()),
-            title: None,
-            default: true,
-            forced: false,
-            hearing_impaired: false,
-            visual_impaired: false,
-            commentary: false,
-            original: false,
-            text_descriptions: false,
-            duration_secs: None,
-            bit_rate: None,
-            size_bytes: None,
-            uid: None,
-        }
-    }
 
     #[test]
     fn hdr_tip_says_what_the_row_no_longer_does() {
         let mut v = VideoTrack {
-            common: common(),
+            common: remuxkit_core::testing::common(0),
             width: 3840,
             height: 2160,
             pix_fmt: None,

@@ -1,10 +1,9 @@
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::plan::{Step, compile};
-use super::spec::{Destination, RemuxSpec};
+use super::spec::{Destination, RemuxSpec, staging_path};
 use super::verify::{self, Divergence};
 use crate::error::Error;
 use crate::job::{Job, JobCanceller, JobError, JobEvent, JobOutcome};
@@ -25,7 +24,7 @@ pub fn run(tools: &Tools, spec: &RemuxSpec) -> RunningJob {
 /// empty probe stands in for the input's
 #[cfg(test)]
 fn scripted(tools: &Tools, spec: &RemuxSpec, steps: Vec<Step>) -> RunningJob {
-    let input = super::testutil::info(Vec::new());
+    let input = crate::testing::info(Vec::new());
     start(tools.clone(), spec.clone(), Some((steps, input)))
 }
 
@@ -137,7 +136,7 @@ async fn drive(
 ) -> Result<JobReport, Error> {
     let in_place = spec.in_place();
     let tmp = match &spec.destination {
-        Destination::NewFile { path, .. } => Some(tmp_path(path)),
+        Destination::NewFile { path, .. } => Some(staging_path(path)),
         Destination::InPlace => None,
     };
 
@@ -239,16 +238,6 @@ async fn cancel_requested(cancel: &Notify) -> bool {
     }
 }
 
-/// Appended to the output path while a job is writing it
-pub(super) const STAGING_SUFFIX: &str = ".remuxkit-tmp";
-
-/// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
-pub(super) fn tmp_path(output: &Path) -> PathBuf {
-    let mut os = output.as_os_str().to_owned();
-    os.push(STAGING_SUFFIX);
-    PathBuf::from(os)
-}
-
 /// What the driver lends a step
 pub(super) struct StepContext<'a> {
     pub(super) tools: &'a Tools,
@@ -307,6 +296,8 @@ impl Step {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
     use crate::remux::Edit;
 
@@ -440,14 +431,6 @@ mod tests {
         return format!("echo out > '{}'; exit {code}", path.display());
     }
 
-    #[test]
-    fn tmp_path_is_a_sibling() {
-        assert_eq!(
-            tmp_path(Path::new("a/out.mkv")),
-            Path::new("a/out.mkv.remuxkit-tmp")
-        );
-    }
-
     #[tokio::test]
     async fn probe_failure_arrives_through_wait() {
         let spec = job_spec(PathBuf::from("out.mkv"));
@@ -461,7 +444,7 @@ mod tests {
     async fn failed_step_removes_the_temp_file() {
         let dir = test_dir("failed");
         let output = dir.join("out.mkv");
-        let tmp = tmp_path(&output);
+        let tmp = staging_path(&output);
 
         let steps = vec![Step::Script {
             script: writing_script(&tmp, 2),
@@ -480,7 +463,7 @@ mod tests {
     async fn preexisting_file_at_staging_path_is_never_deleted() {
         let dir = test_dir("alias");
         let output = dir.join("out.mkv");
-        let tmp = tmp_path(&output);
+        let tmp = staging_path(&output);
         std::fs::write(&tmp, b"not ours").unwrap();
 
         // the step fails without having created the staging file itself
@@ -501,7 +484,7 @@ mod tests {
     async fn wait_without_draining_events_completes() {
         let dir = test_dir("undrained");
         let output = dir.join("out.mkv");
-        let tmp = tmp_path(&output);
+        let tmp = staging_path(&output);
 
         // a chatty step overflowing the event channel, then success
         #[cfg(windows)]
@@ -532,7 +515,7 @@ mod tests {
     async fn successful_job_moves_the_temp_into_place() {
         let dir = test_dir("success");
         let output = dir.join("out.mkv");
-        let tmp = tmp_path(&output);
+        let tmp = staging_path(&output);
 
         // bogus tools: the rename must happen even when the verification
         // probe cannot run
@@ -555,7 +538,7 @@ mod tests {
         let source = dir.join("source.mkv");
         std::fs::write(&source, b"the source").unwrap();
         let output = dir.join("out.mkv");
-        let tmp = tmp_path(&output);
+        let tmp = staging_path(&output);
 
         let mut spec = job_spec(output.clone());
         spec.input = source.clone();
@@ -632,7 +615,7 @@ mod tests {
     async fn dropped_job_cancels_and_cleans_up() {
         let dir = test_dir("dropped");
         let output = dir.join("out.mkv");
-        let tmp = tmp_path(&output);
+        let tmp = staging_path(&output);
 
         let steps = vec![Step::Script {
             script: hanging_script(&tmp),
@@ -655,7 +638,7 @@ mod tests {
     async fn failure_at_step_k_stops_the_pipeline_and_cleans_up() {
         let dir = test_dir("step-k");
         let output = dir.join("out.mkv");
-        let tmp = tmp_path(&output);
+        let tmp = staging_path(&output);
         let marker = dir.join("step3-ran");
 
         let steps = vec![
@@ -684,7 +667,7 @@ mod tests {
     async fn cancel_stops_the_remaining_steps() {
         let dir = test_dir("cancel-multi");
         let output = dir.join("out.mkv");
-        let tmp = tmp_path(&output);
+        let tmp = staging_path(&output);
         let marker = dir.join("step2-ran");
 
         let steps = vec![
@@ -714,7 +697,7 @@ mod tests {
     async fn undrained_consumer_cannot_block_cancellation() {
         let dir = test_dir("undrained-cancel");
         let output = dir.join("out.mkv");
-        let tmp = tmp_path(&output);
+        let tmp = staging_path(&output);
 
         // far more events than the channels hold, then a hang
         #[cfg(windows)]

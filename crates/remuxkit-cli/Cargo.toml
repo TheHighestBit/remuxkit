@@ -18,3 +18,4 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 
 [dev-dependencies]
 insta = { version = "1", features = ["json"] }
+remuxkit-core = { version = "0.0.0", path = "../remuxkit-core", features = ["test-util"] }

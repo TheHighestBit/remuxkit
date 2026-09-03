@@ -8,7 +8,8 @@ use remuxkit_core::error::{AvError, Error};
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::remux::{
-    Destination, JobReport, Plan, RemuxSpec, TrackKind, TrackRef, TrackSelection, plan,
+    Destination, JobReport, Plan, RemuxSpec, TrackKind, TrackRef, TrackSelection,
+    in_place_possible, plan,
 };
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -206,26 +207,68 @@ pub enum JobState {
 #[derive(Debug)]
 pub enum Probe {
     Pending,
-    Ready {
-        /// The input's probe, then one per extra source
-        sources: Vec<MediaInfo>,
-        // boxed with `plan` to keep the probe-less variants small
-        edits: Box<Edits>,
-        /// What the spec will do, recomputed whenever the edits change
-        plan: Box<Plan>,
-    },
+    // boxed to keep the probe-less variants small
+    Ready(Box<Session>),
     Failed(Arc<Error>),
 }
 
 impl Probe {
     /// Starts as the identity remux: everything kept, nothing changed
     pub fn ready(info: MediaInfo, input: &Path) -> Probe {
+        Probe::Ready(Box::new(Session::new(info, input)))
+    }
+}
+
+/// A probed file's sources and edits with the plan they produce. Every
+/// change goes through [`Session::edit`], so the plan is never stale
+#[derive(Debug)]
+pub struct Session {
+    /// The input's probe, then one per extra source
+    sources: Vec<MediaInfo>,
+    edits: Edits,
+    plan: Plan,
+}
+
+impl Session {
+    pub fn new(info: MediaInfo, input: &Path) -> Session {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
-        Probe::Ready {
-            plan: Box::new(plan(&spec, from_ref(&info))),
+        Session {
+            plan: plan(&spec, from_ref(&info)),
             sources: vec![info],
-            edits: Box::new(Edits::new(spec)),
+            edits: Edits::new(spec),
         }
+    }
+
+    pub fn sources(&self) -> &[MediaInfo] {
+        &self.sources
+    }
+
+    pub fn edits(&self) -> &Edits {
+        &self.edits
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// Change the sources or the edits, then replan
+    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut Vec<MediaInfo>, &mut Edits) -> R) -> R {
+        let result = edit(&mut self.sources, &mut self.edits);
+        self.refresh();
+        result
+    }
+
+    /// Recompute the plan; after a job its validation is stale, since the
+    /// output now exists. In-place consent is dropped the moment the edits
+    /// stop qualifying for it, so the spec never carries an impossible
+    /// in-place request and the jobs pane only offers the toggle while it
+    /// can actually run
+    pub fn refresh(&mut self) {
+        if self.edits.spec.in_place() && !in_place_possible(&self.edits.spec, &self.sources) {
+            self.edits.set_in_place(false);
+        }
+
+        self.plan = plan(&self.edits.spec, &self.sources);
     }
 }
 

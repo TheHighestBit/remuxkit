@@ -4,31 +4,14 @@
 
 use std::slice::from_ref;
 
-use remuxkit_core::probe::{self, MediaInfo};
+use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::remux::{
     AttachmentSelection, Edit, RemuxSpec, SpecError, TrackKind, TrackRef, to_mkvmerge_args,
 };
-
-fn load(name: &str, doc: &str) -> Vec<u8> {
-    let path = format!(
-        "{}/tests/fixtures/{name}/{doc}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
-}
-
-fn assemble(name: &str) -> MediaInfo {
-    probe::assemble(
-        &load(name, "metadata"),
-        &[Some(&load(name, "frames"))],
-        Some(&load(name, "mkvmerge")),
-        Some(&load(name, "mediainfo")),
-    )
-    .expect("fixture assembles")
-}
+use remuxkit_core::testing::fixture;
 
 fn identity(name: &str) -> (MediaInfo, RemuxSpec) {
-    let info = assemble(name);
+    let info = fixture(name);
     let spec = RemuxSpec::keeping_all(&info, format!("{name}.mkv"), format!("{name}.remux.mkv"));
     (info, spec)
 }

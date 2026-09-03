@@ -17,7 +17,7 @@ use super::dialogs::{pick_attachments, pick_extra, pick_files, pick_output};
 use super::{App, JobUpdate, Message};
 use crate::covers::{self, CoverKey};
 use crate::files::{
-    self, Edits, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run,
+    self, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run, Session,
 };
 use crate::jobs;
 use crate::workbench;
@@ -29,19 +29,7 @@ impl App {
                 self.tools_check = Some(result);
                 Task::none()
             }
-            Message::AddFiles => {
-                if self.dialog_open {
-                    return Task::none();
-                }
-                self.dialog_open = true;
-
-                // parented to the window so it is modal and stays on top
-                window::latest().then(|id| match id {
-                    Some(id) => window::run(id, pick_files)
-                        .then(|picked| Task::perform(picked, Message::FilesPicked)),
-                    None => Task::done(Message::FilesPicked(Vec::new())),
-                })
-            }
+            Message::AddFiles => self.dialog(pick_files, Message::FilesPicked),
             Message::FilesPicked(paths) => {
                 self.dialog_open = false;
                 self.open_all(paths)
@@ -118,11 +106,12 @@ impl App {
             }
             Message::AttachmentsPicked(id, paths) => {
                 self.dialog_open = false;
-                if let Some((sources, edits, plan)) = editing(&mut self.files, Some(id)) {
-                    for path in paths {
-                        workbench::attach(edits, sources, path);
-                    }
-                    replan(sources, edits, plan);
+                if let Some(session) = editing(&mut self.files, Some(id)) {
+                    session.edit(|sources, edits| {
+                        for path in paths {
+                            workbench::attach(edits, sources, path);
+                        }
+                    });
                 }
 
                 self.load_covers(id)
@@ -133,7 +122,7 @@ impl App {
             }
             Message::ExtraPicked(id, kind, paths) => {
                 self.dialog_open = false;
-                let Some((sources, edits, plan)) = editing(&mut self.files, Some(id)) else {
+                let Some(session) = editing(&mut self.files, Some(id)) else {
                     return Task::none();
                 };
 
@@ -141,21 +130,22 @@ impl App {
                 let mut unknown = Vec::new();
                 let mut refused = Vec::new();
                 let mut borrowed = Vec::new();
-                for path in paths {
-                    let known = edits
-                        .spec
-                        .sources()
-                        .position(|p| remux::same_path(p, &path));
-                    match known {
-                        Some(source) if workbench::offers(&sources[source], kind) => {
-                            workbench::borrow(edits, sources, kind, source);
-                            borrowed.push(path);
+                session.edit(|sources, edits| {
+                    for path in paths {
+                        let known = edits
+                            .spec
+                            .sources()
+                            .position(|p| remux::same_path(p, &path));
+                        match known {
+                            Some(source) if workbench::offers(&sources[source], kind) => {
+                                workbench::borrow(edits, sources, kind, source);
+                                borrowed.push(path);
+                            }
+                            Some(_) => refused.push(path),
+                            None => unknown.push(path),
                         }
-                        Some(_) => refused.push(path),
-                        None => unknown.push(path),
                     }
-                }
-                replan(sources, edits, plan);
+                });
 
                 // picking a failed one again retries it; a borrow that
                 // landed clears its old error strip
@@ -201,13 +191,14 @@ impl App {
                     }
                 };
 
-                let Some((sources, edits, plan)) = editing(&mut self.files, Some(id)) else {
+                let Some(session) = editing(&mut self.files, Some(id)) else {
                     // unreachable through the UI: Remux waits for
                     // pending picks, and `+` is refused under a job
                     return Task::none();
                 };
-                if workbench::add(edits, sources, kind, path.clone(), info) {
-                    replan(sources, edits, plan);
+                if session
+                    .edit(|sources, edits| workbench::add(edits, sources, kind, path.clone(), info))
+                {
                     return Task::none();
                 }
 
@@ -228,75 +219,57 @@ impl App {
                 Task::none()
             }
             Message::Workbench(message) => match editing(&mut self.files, self.active) {
-                Some((sources, edits, plan)) => {
-                    let task = workbench::update(&mut self.workbench, edits, sources, message)
-                        .map(Message::Workbench);
-                    replan(sources, edits, plan);
-                    task
-                }
+                Some(session) => session
+                    .edit(|sources, edits| {
+                        workbench::update(&mut self.workbench, edits, sources, message)
+                    })
+                    .map(Message::Workbench),
                 None => match message {
                     workbench::Message::Scroll(dy) => workbench::scroll(dy).map(Message::Workbench),
                     _ => Task::none(),
                 },
             },
             Message::Jobs(jobs::Message::ChooseOutput) => {
-                if self.dialog_open {
-                    return Task::none();
-                }
-
                 let Some((target, current)) = self.active_file().and_then(|f| match &f.probe {
-                    Probe::Ready { edits, .. } => Some((f.id, edits.spec.target().to_path_buf())),
+                    Probe::Ready(session) => {
+                        Some((f.id, session.edits().spec.target().to_path_buf()))
+                    }
                     _ => None,
                 }) else {
                     return Task::none();
                 };
 
-                self.dialog_open = true;
-                window::latest().then(move |id| {
-                    let current = current.clone();
-                    let chosen =
-                        move |path| Message::Jobs(jobs::Message::OutputChosen(target, path));
-
-                    match id {
-                        Some(id) => window::run(id, move |parent| pick_output(parent, &current))
-                            .then(move |picked| Task::perform(picked, chosen)),
-                        None => Task::done(chosen(None)),
-                    }
-                })
+                self.dialog(
+                    move |parent| pick_output(parent, &current),
+                    move |path| Message::Jobs(jobs::Message::OutputChosen(target, path)),
+                )
             }
             Message::Jobs(jobs::Message::OutputChosen(id, path)) => {
                 self.dialog_open = false;
                 if let Some(path) = path
-                    && let Some(file) = self.files.get_mut(id)
-                    && file.job.is_none()
-                    && let Probe::Ready {
-                        sources,
-                        edits,
-                        plan,
-                    } = &mut file.probe
+                    && let Some(session) = editing(&mut self.files, Some(id))
                 {
                     // the save dialog already asked the user about replacing an
                     // existing file
-                    edits.spec.destination = remux::Destination::NewFile {
-                        overwrite: path.exists(),
-                        path,
-                    };
-                    replan(sources, edits, plan);
+                    session.edit(|_, edits| {
+                        edits.spec.destination = remux::Destination::NewFile {
+                            overwrite: path.exists(),
+                            path,
+                        };
+                    });
                 }
                 Task::none()
             }
             Message::Jobs(jobs::Message::Reset(change)) => {
-                if let Some((sources, edits, plan)) = editing(&mut self.files, self.active) {
-                    workbench::reset(edits, sources, &change);
-                    replan(sources, edits, plan);
+                if let Some(session) = editing(&mut self.files, self.active) {
+                    session.edit(|sources, edits| workbench::reset(edits, sources, &change));
                 }
 
                 Task::none()
             }
             Message::Jobs(jobs::Message::ResetAll) => {
-                if let Some((sources, edits, plan)) = editing(&mut self.files, self.active) {
-                    workbench::reset_all(edits, sources);
-                    replan(sources, edits, plan);
+                if let Some(session) = editing(&mut self.files, self.active) {
+                    session.edit(|sources, edits| workbench::reset_all(edits, sources));
                 }
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
                     file.picks.retain(|p| p.failure.is_none());
@@ -305,17 +278,15 @@ impl App {
                 Task::none()
             }
             Message::Jobs(jobs::Message::Overwrite(set)) => {
-                if let Some((sources, edits, plan)) = editing(&mut self.files, self.active) {
-                    edits.spec.set_overwrite(set);
-                    replan(sources, edits, plan);
+                if let Some(session) = editing(&mut self.files, self.active) {
+                    session.edit(|_, edits| edits.spec.set_overwrite(set));
                 }
 
                 Task::none()
             }
             Message::Jobs(jobs::Message::InPlace(set)) => {
-                if let Some((sources, edits, plan)) = editing(&mut self.files, self.active) {
-                    edits.set_in_place(set);
-                    replan(sources, edits, plan);
+                if let Some(session) = editing(&mut self.files, self.active) {
+                    session.edit(|_, edits| edits.set_in_place(set));
                 }
 
                 Task::none()
@@ -324,10 +295,10 @@ impl App {
                 let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) else {
                     return Task::none();
                 };
-                let Probe::Ready { plan, .. } = &file.probe else {
+                let Probe::Ready(session) = &file.probe else {
                     return Task::none();
                 };
-                if !plan.errors.is_empty()
+                if !session.plan().errors.is_empty()
                     || matches!(file.job, Some(JobState::Queued | JobState::Running { .. }))
                     || file.picks.iter().any(|p| p.failure.is_none())
                 {
@@ -423,31 +394,24 @@ impl App {
                             let Some((run, took)) = end_run(file) else {
                                 return Task::none();
                             };
-                            let in_place = run.spec.in_place();
+                            // an in-place job rewrote the source: what the
+                            // workbench shows is stale
+                            let reprobe = run.spec.in_place();
                             file.job = Some(JobState::Done { run, report, took });
 
-                            // an in-place job rewrote the source: what the
-                            // workbench shows is stale, so probe it afresh
-                            if in_place {
-                                file.probe = Probe::Pending;
-                                let path = file.path.clone();
-                                let probe = self.probe(path, move |r| Message::Probed(id, r));
-
-                                return Task::batch([probe, self.pump()]);
-                            }
-
-                            refresh_plan(file);
-                            return self.pump();
+                            return self.settle(id, reprobe);
                         }
                         JobUpdate::Failed(e) => {
                             let Some((run, took)) = end_run(file) else {
                                 return Task::none();
                             };
+                            // a failed mkvpropedit may have half-written the
+                            // source: re-probe rather than trust stale metadata
                             let ran = matches!(
                                 e.as_ref(),
                                 Error::Job(JobError::Failed { .. } | JobError::Io(_))
                             );
-                            let in_place = run.spec.in_place();
+                            let reprobe = run.spec.in_place() && ran;
                             file.job = match e.as_ref() {
                                 Error::Job(JobError::Cancelled) => None,
                                 _ => Some(JobState::Failed {
@@ -457,17 +421,7 @@ impl App {
                                 }),
                             };
 
-                            // a failed mkvpropedit may have half-written the
-                            // source: re-probe rather than trust stale metadata
-                            if in_place && ran {
-                                file.probe = Probe::Pending;
-                                let path = file.path.clone();
-                                let probe = self.probe(path, move |r| Message::Probed(id, r));
-                                return Task::batch([probe, self.pump()]);
-                            }
-
-                            refresh_plan(file);
-                            return self.pump();
+                            return self.settle(id, reprobe);
                         }
                     }
                 }
@@ -491,9 +445,34 @@ impl App {
         }
     }
 
-    /// A file dialog parented to the window, one at a time and only while
-    /// the active file takes edits; `picked` carries the paths back, none
-    /// when the user cancels
+    /// A file dialog parented to the window, one at a time; `done` carries
+    /// the result back, the empty result when no window can own it
+    fn dialog<F, T>(
+        &mut self,
+        dialog: impl Fn(&dyn Window) -> F + Clone + Send + 'static,
+        done: impl Fn(T) -> Message + Clone + Send + 'static,
+    ) -> Task<Message>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Default + Send + 'static,
+    {
+        if self.dialog_open {
+            return Task::none();
+        }
+
+        self.dialog_open = true;
+        window::latest().then(move |window| match window {
+            Some(window) => {
+                let done = done.clone();
+                window::run(window, dialog.clone())
+                    .then(move |result| Task::perform(result, done.clone()))
+            }
+            None => Task::done(done(T::default())),
+        })
+    }
+
+    /// A section's `+` dialog, only while the active file takes edits;
+    /// `picked` carries the paths back, none when the user cancels
     fn pick_for_active<F>(
         &mut self,
         dialog: impl Fn(&dyn Window) -> F + Clone + Send + 'static,
@@ -502,23 +481,14 @@ impl App {
     where
         F: Future<Output = Vec<PathBuf>> + Send + 'static,
     {
-        if self.dialog_open || editing(&mut self.files, self.active).is_none() {
+        if editing(&mut self.files, self.active).is_none() {
             return Task::none();
         }
         let Some(id) = self.active else {
             return Task::none();
         };
 
-        self.dialog_open = true;
-        window::latest().then(move |window| {
-            let picked = picked.clone();
-            let picked = move |paths| picked(id, paths);
-            match window {
-                Some(window) => window::run(window, dialog.clone())
-                    .then(move |paths| Task::perform(paths, picked.clone())),
-                None => Task::done(picked(Vec::new())),
-            }
-        })
+        self.dialog(dialog, move |paths| picked(id, paths))
     }
 
     /// Decode the covers the file's rows show, those not claimed before.
@@ -527,9 +497,10 @@ impl App {
         let Some(file) = self.files.get(id) else {
             return Task::none();
         };
-        let Probe::Ready { sources, edits, .. } = &file.probe else {
+        let Probe::Ready(session) = &file.probe else {
             return Task::none();
         };
+        let (sources, edits) = (session.sources(), session.edits());
 
         let dir = self.covers.dir().map(Path::to_owned);
         let mut tasks = Vec::new();
@@ -574,6 +545,26 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// After a job: the source is probed afresh when the job may have
+    /// rewritten it, else the plan is refreshed, since the output now
+    /// exists; then the queue moves on
+    fn settle(&mut self, id: FileId, reprobe: bool) -> Task<Message> {
+        let Some(file) = self.files.get_mut(id) else {
+            return self.pump();
+        };
+
+        if reprobe {
+            file.probe = Probe::Pending;
+            let path = file.path.clone();
+            let probe = self.probe(path, move |r| Message::Probed(id, r));
+
+            return Task::batch([probe, self.pump()]);
+        }
+
+        refresh_plan(file);
+        self.pump()
+    }
+
     /// Start the queue's head once the single job slot is free; with the
     /// window closed, a free slot means there is nothing left to wait for
     fn pump(&mut self) -> Task<Message> {
@@ -596,9 +587,9 @@ impl App {
         while let Some(id) = self.queue.pop_front() {
             if let Some(file) = self.files.get_mut(id)
                 && matches!(file.job, Some(JobState::Queued))
-                && let Probe::Ready { edits, .. } = &file.probe
+                && let Probe::Ready(session) = &file.probe
             {
-                let spec = edits.spec.clone();
+                let spec = session.edits().spec.clone();
                 file.job = Some(JobState::Running {
                     run: Run {
                         spec: spec.clone(),
@@ -728,48 +719,24 @@ fn cancel(file: &mut FileEntry) {
     }
 }
 
-/// The active file's edits, while no job holds them
-fn editing(
-    files: &mut Files,
-    active: Option<FileId>,
-) -> Option<(&mut Vec<MediaInfo>, &mut Edits, &mut remux::Plan)> {
+/// The active file's session, while no job holds it
+fn editing(files: &mut Files, active: Option<FileId>) -> Option<&mut Session> {
     let file = files.get_mut(active?)?;
     if file.job.is_some() {
         return None;
     }
 
     match &mut file.probe {
-        Probe::Ready {
-            sources,
-            edits,
-            plan,
-        } => Some((sources, edits, plan)),
+        Probe::Ready(session) => Some(session),
         _ => None,
     }
 }
 
 /// Once the job finishes the output now exists so the plan's validation is stale
 fn refresh_plan(file: &mut FileEntry) {
-    if let Probe::Ready {
-        sources,
-        edits,
-        plan,
-    } = &mut file.probe
-    {
-        replan(sources, edits, plan);
+    if let Probe::Ready(session) = &mut file.probe {
+        session.refresh();
     }
-}
-
-/// Recompute a file's plan after anything changed. In-place consent is
-/// dropped the moment the edits stop qualifying for it, so the spec never
-/// carries an impossible in-place request and the jobs pane only offers
-/// the toggle while it can actually run
-fn replan(sources: &[MediaInfo], edits: &mut Edits, plan: &mut remux::Plan) {
-    if edits.spec.in_place() && !remux::in_place_possible(&edits.spec, sources) {
-        edits.set_in_place(false);
-    }
-
-    *plan = remux::plan(&edits.spec, sources);
 }
 
 /// Drive one job as a stream of messages: the canceller first, events as
@@ -813,106 +780,77 @@ fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
 
 #[cfg(test)]
 mod tests {
-    use std::slice::from_ref;
-
     use remuxkit_core::job::JobOutcome;
+    use remuxkit_core::testing::{audio, info, png_header};
 
     use super::*;
     use crate::app::panes::Pane;
 
-    fn audio(index: u32) -> remuxkit_core::probe::Track {
-        use remuxkit_core::probe::{AudioTrack, SpatialAudio, Track, TrackCommon};
-
-        Track::Audio(AudioTrack {
-            common: TrackCommon {
-                index,
-                codec: "test".to_owned(),
-                codec_id: None,
-                language: None,
-                language_ietf: None,
-                title: None,
-                default: false,
-                forced: false,
-                hearing_impaired: false,
-                visual_impaired: false,
-                commentary: false,
-                original: false,
-                text_descriptions: false,
-                duration_secs: None,
-                bit_rate: None,
-                size_bytes: None,
-                uid: None,
-            },
-            channels: None,
-            channel_layout: None,
-            sample_rate: None,
-            profile: None,
-            commercial: None,
-            spatial: SpatialAudio::None,
-        })
-    }
-
     #[test]
-    fn replan_drops_impossible_in_place_consent() {
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: remuxkit_core::probe::ContainerInfo {
-                format: Some("matroska,webm".to_owned()),
-                ..Default::default()
-            },
-            tracks: vec![audio(0), audio(1)],
-        };
-        let mut edits = Edits::new(remux::RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv"));
-        let mut plan = remux::plan(&edits.spec, from_ref(&info));
+    fn a_session_drops_impossible_in_place_consent() {
+        let mut probe = info(vec![audio(0), audio(1)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        let mut session = Session::new(probe, Path::new("in.mkv"));
 
         // consent with a qualifying edit stands
-        edits
-            .spec
-            .track_mut(remux::TrackRef::input(1))
-            .unwrap()
-            .forced = Some(true);
-        edits.set_in_place(true);
-        replan(from_ref(&info), &mut edits, &mut plan);
-        assert!(edits.spec.in_place());
-        assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
+        session.edit(|_, edits| {
+            edits
+                .spec
+                .track_mut(remux::TrackRef::input(1))
+                .unwrap()
+                .forced = Some(true);
+            edits.set_in_place(true);
+        });
+        assert!(session.edits().spec.in_place());
+        assert!(
+            session.plan().errors.is_empty(),
+            "got: {:?}",
+            session.plan().errors
+        );
 
         // dropping a track disqualifies: consent is withdrawn and the
         // plan falls back to a staged remux
-        edits
-            .spec
-            .select_tracks(&[remux::TrackRef::input(0)])
-            .unwrap();
-        replan(from_ref(&info), &mut edits, &mut plan);
-        assert!(!edits.spec.in_place());
-        assert_eq!(edits.spec.target(), Path::new("out.mkv"));
-        assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
+        session.edit(|_, edits| {
+            edits
+                .spec
+                .select_tracks(&[remux::TrackRef::input(0)])
+                .unwrap();
+        });
+        assert!(!session.edits().spec.in_place());
+        assert_eq!(session.edits().spec.target(), Path::new("in.remux.mkv"));
+        assert!(
+            session.plan().errors.is_empty(),
+            "got: {:?}",
+            session.plan().errors
+        );
 
         // qualifying again does not silently re-enable consent
-        edits.spec.tracks = remux::RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv").tracks;
-        edits
-            .spec
-            .track_mut(remux::TrackRef::input(1))
-            .unwrap()
-            .forced = Some(true);
-        replan(from_ref(&info), &mut edits, &mut plan);
-        assert!(remux::in_place_possible(&edits.spec, from_ref(&info)));
-        assert!(!edits.spec.in_place());
+        session.edit(|sources, edits| {
+            edits.spec.tracks =
+                remux::RemuxSpec::keeping_all(&sources[0], "in.mkv", "out.mkv").tracks;
+            edits
+                .spec
+                .track_mut(remux::TrackRef::input(1))
+                .unwrap()
+                .forced = Some(true);
+        });
+        assert!(remux::in_place_possible(
+            &session.edits().spec,
+            session.sources()
+        ));
+        assert!(!session.edits().spec.in_place());
     }
 
     #[test]
     fn the_lineup_leads_with_the_running_job() {
         let mut app = App::new(Tools::default());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: Vec::new(),
-        };
+        let probe = info(Vec::new());
         let (second, _) = app.files.open("b.mkv".into());
         let (running, _) = app.files.open("a.mkv".into());
         let (first, _) = app.files.open("c.mkv".into());
         app.files.get_mut(running).unwrap().job = Some(JobState::Running {
             run: Run {
-                spec: remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv"),
+                spec: remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
             },
             progress: None,
@@ -952,15 +890,11 @@ mod tests {
     #[test]
     fn a_running_file_stays_on_the_rail() {
         let mut app = App::new(Tools::default());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: Vec::new(),
-        };
+        let probe = info(Vec::new());
         let (id, _) = app.files.open("a.mkv".into());
         app.files.get_mut(id).unwrap().job = Some(JobState::Running {
             run: Run {
-                spec: remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv"),
+                spec: remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
             },
             progress: None,
@@ -994,14 +928,10 @@ mod tests {
     #[test]
     fn a_paused_queue_holds_its_head() {
         let mut app = App::new(Tools::default());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: Vec::new(),
-        };
+        let probe = info(Vec::new());
         let (id, _) = app.files.open("a.mkv".into());
         let file = app.files.get_mut(id).unwrap();
-        file.probe = Probe::ready(info, Path::new("a.mkv"));
+        file.probe = Probe::ready(probe, Path::new("a.mkv"));
         file.job = Some(JobState::Queued);
         app.queue.push_back(id);
 
@@ -1045,12 +975,8 @@ mod tests {
             ..Default::default()
         };
         let mut app = App::new(bogus.clone());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: Vec::new(),
-        };
-        let spec = remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv");
+        let probe = info(Vec::new());
+        let spec = remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
         let (running, _) = app.files.open("a.mkv".into());
         let (queued, _) = app.files.open("b.mkv".into());
         app.files.get_mut(running).unwrap().job = Some(JobState::Running {
@@ -1096,15 +1022,11 @@ mod tests {
     fn an_in_place_finish_keeps_its_run_while_the_source_is_reprobed() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: Vec::new(),
-        };
-        let mut spec = remux::RemuxSpec::keeping_all(&info, "a.mkv", "out.mkv");
+        let probe = info(Vec::new());
+        let mut spec = remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
         spec.destination = remux::Destination::InPlace;
         let file = app.files.get_mut(id).unwrap();
-        file.probe = Probe::ready(info, Path::new("a.mkv"));
+        file.probe = Probe::ready(probe, Path::new("a.mkv"));
         file.job = Some(JobState::Running {
             run: Run {
                 spec,
@@ -1152,17 +1074,13 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         app.active = Some(id);
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0), audio(1)],
-        };
+        let probe = info(vec![audio(0), audio(1)]);
         let file = app.files.get_mut(id).unwrap();
-        file.probe = Probe::ready(info, Path::new("a.mkv"));
+        file.probe = Probe::ready(probe, Path::new("a.mkv"));
         file.job = Some(JobState::Queued);
 
         let kept = |app: &App| match &app.files.get(id).unwrap().probe {
-            Probe::Ready { edits, .. } => edits.spec.tracks.len(),
+            Probe::Ready(session) => session.edits().spec.tracks.len(),
             _ => unreachable!(),
         };
         let exclude = Message::Workbench(workbench::Message::ExcludeAll(remux::TrackKind::Audio));
@@ -1178,12 +1096,8 @@ mod tests {
     fn remux_waits_for_a_probing_pick() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0)],
-        };
-        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
+        let probe = info(vec![audio(0)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
         app.active = Some(id);
         let kind = remux::TrackKind::Audio;
 
@@ -1210,27 +1124,23 @@ mod tests {
     fn a_probe_landing_after_the_job_starts_changes_nothing() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0)],
-        };
-        app.files.get_mut(id).unwrap().probe = Probe::ready(info.clone(), Path::new("a.mkv"));
+        let probe = info(vec![audio(0)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe.clone(), Path::new("a.mkv"));
         app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
 
         let _ = app.handle(Message::ExtraProbed(
             id,
             remux::TrackKind::Audio,
             "x.ac3".into(),
-            Ok(info),
+            Ok(probe),
         ));
         let file = app.files.get(id).unwrap();
         assert!(file.picks.is_empty());
-        let Probe::Ready { sources, edits, .. } = &file.probe else {
+        let Probe::Ready(session) = &file.probe else {
             unreachable!()
         };
         assert_eq!(
-            (sources.len(), edits.spec.extras.len()),
+            (session.sources().len(), session.edits().spec.extras.len()),
             (1, 0),
             "nothing changed under the job"
         );
@@ -1240,20 +1150,12 @@ mod tests {
     fn a_successful_repick_clears_the_old_strip() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0)],
-        };
-        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
+        let probe = info(vec![audio(0)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
         let kind = remux::TrackKind::Audio;
 
         // x.ac3 became a source through an earlier probe…
-        let extra = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0)],
-        };
+        let extra = info(vec![audio(0)]);
         let _ = app.handle(Message::ExtraProbed(id, kind, "x.ac3".into(), Ok(extra)));
         // …but an old failed pick of it still shows a strip
         app.files.get_mut(id).unwrap().picks.push(Pick {
@@ -1273,27 +1175,17 @@ mod tests {
     fn a_probed_extra_joins_the_active_file() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0), audio(1)],
-        };
-        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
-        let extra = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0)],
-        };
+        let probe = info(vec![audio(0), audio(1)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
+        let extra = info(vec![audio(0)]);
         let probed = |r| Message::ExtraProbed(id, remux::TrackKind::Audio, "x.ac3".into(), r);
         let borrowed = |app: &App| match &app.files.get(id).unwrap().probe {
-            Probe::Ready {
-                sources,
-                edits,
-                plan,
-            } => (
-                sources.len(),
-                edits.spec.extras.len(),
-                plan.changes
+            Probe::Ready(session) => (
+                session.sources().len(),
+                session.edits().spec.extras.len(),
+                session
+                    .plan()
+                    .changes
                     .iter()
                     .filter(|c| matches!(c, remux::Change::Add { .. }))
                     .count(),
@@ -1313,17 +1205,6 @@ mod tests {
         );
     }
 
-    /// A PNG signature and IHDR chunk, all `cover_name` reads
-    fn png_header(width: u32, height: u32) -> Vec<u8> {
-        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        bytes.extend(13u32.to_be_bytes());
-        bytes.extend(b"IHDR");
-        bytes.extend(width.to_be_bytes());
-        bytes.extend(height.to_be_bytes());
-        bytes.extend([8, 6, 0, 0, 0]);
-        bytes
-    }
-
     #[test]
     fn the_active_file_gets_its_covers_loaded() {
         use remuxkit_core::probe::Attachment;
@@ -1339,7 +1220,7 @@ mod tests {
             description: None,
             uid: Some(uid),
         };
-        let info = |uid| MediaInfo {
+        let with_cover = |uid| MediaInfo {
             attachments: vec![cover(uid)],
             container: remuxkit_core::probe::ContainerInfo {
                 format: Some("matroska,webm".to_owned()),
@@ -1350,11 +1231,11 @@ mod tests {
 
         // the active file's probe starts the load
         app.active = Some(a);
-        let _ = app.handle(Message::Probed(a, Ok(info(10))));
+        let _ = app.handle(Message::Probed(a, Ok(with_cover(10))));
         assert!(!app.covers.claim(CoverKey::Uid(10)));
 
         // a file probed in the background waits for its turn
-        let _ = app.handle(Message::Probed(b, Ok(info(20))));
+        let _ = app.handle(Message::Probed(b, Ok(with_cover(20))));
         assert!(app.covers.claim(CoverKey::Uid(20)), "not yet");
         app.covers.insert(CoverKey::Uid(20), None);
 
@@ -1366,17 +1247,15 @@ mod tests {
     fn picked_attachments_join_the_active_file() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0)],
-        };
-        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
+        let probe = info(vec![audio(0)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
         app.dialog_open = true;
         let attached = |app: &App| match &app.files.get(id).unwrap().probe {
-            Probe::Ready { edits, plan, .. } => (
-                edits.spec.attached_files().count(),
-                plan.changes
+            Probe::Ready(session) => (
+                session.edits().spec.attached_files().count(),
+                session
+                    .plan()
+                    .changes
                     .iter()
                     .filter(|c| matches!(c, remux::Change::Attach { .. }))
                     .count(),
@@ -1414,12 +1293,8 @@ mod tests {
     fn a_failed_pick_stays_until_dismissed_or_picked_again() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0)],
-        };
-        app.files.get_mut(id).unwrap().probe = Probe::ready(info, Path::new("a.mkv"));
+        let probe = info(vec![audio(0)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
         app.active = Some(id);
         let kind = remux::TrackKind::Subtitle;
         let picked = |paths: &[&str]| {
@@ -1472,12 +1347,8 @@ mod tests {
     fn a_file_without_the_class_is_refused_with_a_reason() {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
-        let info = MediaInfo {
-            attachments: Vec::new(),
-            container: Default::default(),
-            tracks: vec![audio(0)],
-        };
-        app.files.get_mut(id).unwrap().probe = Probe::ready(info.clone(), Path::new("a.mkv"));
+        let probe = info(vec![audio(0)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe.clone(), Path::new("a.mkv"));
         let kind = remux::TrackKind::Subtitle;
         let strips = |app: &App| -> Vec<String> {
             let file = app.files.get(id).unwrap();
@@ -1495,16 +1366,16 @@ mod tests {
         assert_eq!(strips(&app), ["a.mkv · no subtitle tracks"]);
 
         // a probed extra with none of the class
-        let _ = app.handle(Message::ExtraProbed(id, kind, "x.mkv".into(), Ok(info)));
+        let _ = app.handle(Message::ExtraProbed(id, kind, "x.mkv".into(), Ok(probe)));
         assert_eq!(
             strips(&app),
             ["a.mkv · no subtitle tracks", "x.mkv · no subtitle tracks"]
         );
-        let Probe::Ready { sources, edits, .. } = &app.files.get(id).unwrap().probe else {
+        let Probe::Ready(session) = &app.files.get(id).unwrap().probe else {
             unreachable!()
         };
         assert_eq!(
-            (sources.len(), edits.spec.extras.len()),
+            (session.sources().len(), session.edits().spec.extras.len()),
             (1, 0),
             "never became a source"
         );

@@ -140,7 +140,7 @@ fn attachment_selector(probe: &MediaInfo, id: u64) -> String {
 mod tests {
     use super::*;
     use crate::remux::spec::{AttachmentSelection, Edit, TrackSelection};
-    use crate::remux::testutil::{attachment, audio, info, subtitle, video};
+    use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
     /// Video 0, audio 1 (default, `eng`/`en-US`, "Surround", UID 71),

@@ -166,7 +166,7 @@ mod tests {
     use super::*;
     use crate::probe::{Attachment, Track};
     use crate::remux::spec::AttachmentSelection;
-    use crate::remux::testutil::{attachment, audio, info, subtitle, video};
+    use crate::testing::{attachment, audio, info, subtitle, video};
 
     fn lasting(track: Track, secs: f64) -> Track {
         match track {

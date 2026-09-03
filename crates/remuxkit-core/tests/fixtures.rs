@@ -5,24 +5,7 @@
 use remuxkit_core::probe::{
     self, DvProfile, HdrFormat, MediaInfo, SpatialAudio, SubtitleKind, Track, VideoTrack,
 };
-
-fn load(name: &str, doc: &str) -> Vec<u8> {
-    let path = format!(
-        "{}/tests/fixtures/{name}/{doc}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
-}
-
-fn assemble(name: &str) -> MediaInfo {
-    probe::assemble(
-        &load(name, "metadata"),
-        &[Some(&load(name, "frames"))],
-        Some(&load(name, "mkvmerge")),
-        Some(&load(name, "mediainfo")),
-    )
-    .expect("fixture assembles")
-}
+use remuxkit_core::testing::{fixture, fixture_doc};
 
 fn video(info: &MediaInfo) -> &VideoTrack {
     let Track::Video(v) = &info.tracks[0] else {
@@ -33,7 +16,7 @@ fn video(info: &MediaInfo) -> &VideoTrack {
 
 #[test]
 fn green_mile_dv_and_atmos() {
-    let info = assemble("green-mile");
+    let info = fixture("green-mile");
     assert_eq!(
         info.container.title.as_deref(),
         Some("The Green Mile (1999)")
@@ -70,7 +53,7 @@ fn green_mile_dv_and_atmos() {
 
 #[test]
 fn pianist_sei_only_hdr10_is_backfilled() {
-    let info = assemble("pianist");
+    let info = fixture("pianist");
     assert_eq!(info.tracks.len(), 38);
 
     let v = video(&info);
@@ -95,7 +78,7 @@ fn pianist_sei_only_hdr10_is_backfilled() {
 
 #[test]
 fn expanse_hdr10plus_is_detected_from_frames() {
-    let info = assemble("expanse-s02e01");
+    let info = fixture("expanse-s02e01");
     assert_eq!(
         info.container.title.as_deref(),
         Some("The Expanse S02E01 Safe")
@@ -115,7 +98,7 @@ fn expanse_hdr10plus_is_detected_from_frames() {
 
 #[test]
 fn fireflies_sdr_avc_remux() {
-    let info = assemble("fireflies");
+    let info = fixture("fireflies");
     assert_eq!(info.tracks.len(), 14);
 
     let v = video(&info);
@@ -139,7 +122,7 @@ fn fireflies_sdr_avc_remux() {
 
 #[test]
 fn lantern_attachments_sit_beside_the_tracks() {
-    let info = assemble("lantern");
+    let info = fixture("lantern");
     assert_eq!(
         info.tracks.len(),
         2,
@@ -172,7 +155,7 @@ fn lantern_attachments_sit_beside_the_tracks() {
 
 #[test]
 fn assembles_from_metadata_alone() {
-    let info = probe::assemble(&load("green-mile", "metadata"), &[], None, None)
+    let info = probe::assemble(&fixture_doc("green-mile", "metadata"), &[], None, None)
         .expect("metadata alone suffices");
 
     let v = video(&info);

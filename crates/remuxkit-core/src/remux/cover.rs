@@ -93,17 +93,7 @@ pub fn cover_name(path: &Path) -> Result<String, CoverError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A PNG signature and IHDR chunk: all a header read looks at
-    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
-        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        bytes.extend(13u32.to_be_bytes());
-        bytes.extend(b"IHDR");
-        bytes.extend(width.to_be_bytes());
-        bytes.extend(height.to_be_bytes());
-        bytes.extend([8, 6, 0, 0, 0]); // depth, colour type, compression, filter, interlace
-        bytes
-    }
+    use crate::testing::png_header;
 
     #[test]
     fn cover_name_reads_the_file() {
@@ -114,8 +104,8 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             path
         };
-        let wide = write("wide.png", &png_bytes(300, 200));
-        let tall = write("tall.png", &png_bytes(200, 300));
+        let wide = write("wide.png", &png_header(300, 200));
+        let tall = write("tall.png", &png_header(200, 300));
         let gif = write("anim.gif", b"GIF89a\x01\x00\x01\x00\x00\x00\x00");
         let text = write("notes.txt", b"not an image");
         let short = write("tiny.txt", b"hi");

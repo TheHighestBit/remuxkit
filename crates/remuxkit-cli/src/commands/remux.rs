@@ -398,7 +398,7 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
-    use crate::testutil::fixture;
+    use remuxkit_core::testing::{fixture, jpeg_file, png_file};
 
     fn remux_opts() -> RemuxOpts {
         RemuxOpts {
@@ -478,32 +478,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("remuxkit-cli-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    /// A PNG signature and IHDR chunk at `dir/name`: all `cover_name`
-    /// reads
-    fn png_file(dir: &Path, name: &str, width: u32, height: u32) -> PathBuf {
-        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        bytes.extend(13u32.to_be_bytes());
-        bytes.extend(b"IHDR");
-        bytes.extend(width.to_be_bytes());
-        bytes.extend(height.to_be_bytes());
-        bytes.extend([8, 6, 0, 0, 0]);
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
-    }
-
-    /// A JPEG start-of-image and frame header at `dir/name`
-    fn jpeg_file(dir: &Path, name: &str, width: u16, height: u16) -> PathBuf {
-        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
-        bytes.extend(height.to_be_bytes());
-        bytes.extend(width.to_be_bytes());
-        // the format sniff reads a header longer than the frame header
-        bytes.resize(32, 0);
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
     }
 
     fn lantern_spec(opts: &RemuxOpts) -> anyhow::Result<RemuxSpec> {

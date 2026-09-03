@@ -1,8 +1,9 @@
 # Probe fixtures
 
 Raw tool outputs captured from real files, replayed through
-`probe::assemble` by `tests/fixtures.rs` (and snapshot-rendered by the CLI
-crate's tests).
+`probe::assemble` by `testing::fixture` (the `test-util` feature), which
+`tests/fixtures.rs`, the plan and args snapshots and the CLI crate's
+snapshot tests share.
 
 | fixture          | source                                  | exercises                                                        |
 | ---------------- | --------------------------------------- | ---------------------------------------------------------------- |

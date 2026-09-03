@@ -272,75 +272,13 @@ fn show(value: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{
-        AudioTrack, ColorInfo, ContainerInfo, HdrFormat, SpatialAudio, SubtitleKind, SubtitleTrack,
-        VideoTrack,
-    };
     use crate::remux::spec::AttachmentSelection;
-
-    fn common(index: u32) -> TrackCommon {
-        TrackCommon {
-            index,
-            codec: "test".to_owned(),
-            codec_id: None,
-            language: None,
-            language_ietf: None,
-            title: None,
-            default: false,
-            forced: false,
-            hearing_impaired: false,
-            visual_impaired: false,
-            commentary: false,
-            original: false,
-            text_descriptions: false,
-            duration_secs: None,
-            bit_rate: None,
-            size_bytes: None,
-            uid: None,
-        }
-    }
-
-    fn video(index: u32) -> Track {
-        Track::Video(Box::new(VideoTrack {
-            common: common(index),
-            width: 1920,
-            height: 1080,
-            pix_fmt: None,
-            bit_depth: None,
-            frame_rate: None,
-            color: ColorInfo::default(),
-            hdr: HdrFormat::Sdr,
-            hdr10: None,
-            dovi: None,
-            bitstream: None,
-        }))
-    }
+    use crate::testing::{common, info, subtitle, video};
 
     fn audio(c: TrackCommon) -> Track {
-        Track::Audio(AudioTrack {
-            common: c,
-            channels: None,
-            channel_layout: None,
-            sample_rate: None,
-            profile: None,
-            commercial: None,
-            spatial: SpatialAudio::None,
-        })
-    }
-
-    fn subtitle(index: u32) -> Track {
-        Track::Subtitle(SubtitleTrack {
-            common: common(index),
-            kind: SubtitleKind::Text,
-        })
-    }
-
-    fn info(tracks: Vec<Track>) -> MediaInfo {
-        MediaInfo {
-            container: ContainerInfo::default(),
-            tracks,
-            attachments: Vec::new(),
-        }
+        let mut track = crate::testing::audio(c.index);
+        *track.common_mut().unwrap() = c;
+        track
     }
 
     fn att(id: u64, filename: &str, size: u64) -> Attachment {

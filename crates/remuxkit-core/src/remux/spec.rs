@@ -55,6 +55,16 @@ impl Destination {
     }
 }
 
+/// Appended to the output path while a job is writing it
+pub(super) const STAGING_SUFFIX: &str = ".remuxkit-tmp";
+
+/// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
+pub(super) fn staging_path(output: &Path) -> PathBuf {
+    let mut os = output.as_os_str().to_owned();
+    os.push(STAGING_SUFFIX);
+    PathBuf::from(os)
+}
+
 /// One kept track and the edits applied to it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrackSelection {
@@ -577,7 +587,7 @@ impl RemuxSpec {
                     }
                 }
 
-                let staging = super::run::tmp_path(path);
+                let staging = staging_path(path);
                 if self
                     .read_sources()
                     .any(|source| same_path(source, &staging))
@@ -798,76 +808,21 @@ fn yes() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{
-        AudioTrack, ColorInfo, ContainerInfo, HdrFormat, SpatialAudio, SubtitleKind, SubtitleTrack,
-        TrackCommon, VideoTrack,
-    };
-    use crate::remux::testutil::attachment;
+    use crate::testing::{attachment, info, subtitle, video};
     use std::slice::from_ref;
 
-    fn common(index: u32, uid: Option<u64>) -> TrackCommon {
-        TrackCommon {
-            index,
-            codec: "test".to_owned(),
-            codec_id: None,
-            language: None,
-            language_ietf: None,
-            title: None,
-            default: false,
-            forced: false,
-            hearing_impaired: false,
-            visual_impaired: false,
-            commentary: false,
-            original: false,
-            text_descriptions: false,
-            duration_secs: None,
-            bit_rate: None,
-            size_bytes: None,
-            uid,
-        }
-    }
-
-    fn video(index: u32) -> Track {
-        Track::Video(Box::new(VideoTrack {
-            common: common(index, None),
-            width: 1920,
-            height: 1080,
-            pix_fmt: None,
-            bit_depth: None,
-            frame_rate: None,
-            color: ColorInfo::default(),
-            hdr: HdrFormat::Sdr,
-            hdr10: None,
-            dovi: None,
-            bitstream: None,
-        }))
-    }
-
     fn audio(index: u32, uid: Option<u64>) -> Track {
-        Track::Audio(AudioTrack {
-            common: common(index, uid),
-            channels: None,
-            channel_layout: None,
-            sample_rate: None,
-            profile: None,
-            commercial: None,
-            spatial: SpatialAudio::None,
-        })
+        let mut track = crate::testing::audio(index);
+        track.common_mut().unwrap().uid = uid;
+        track
     }
 
-    fn subtitle(index: u32) -> Track {
-        Track::Subtitle(SubtitleTrack {
-            common: common(index, None),
-            kind: SubtitleKind::Text,
-        })
-    }
-
-    fn info(tracks: Vec<Track>) -> MediaInfo {
-        MediaInfo {
-            container: ContainerInfo::default(),
-            tracks,
-            attachments: Vec::new(),
-        }
+    #[test]
+    fn staging_path_is_a_sibling() {
+        assert_eq!(
+            staging_path(Path::new("a/out.mkv")),
+            Path::new("a/out.mkv.remuxkit-tmp")
+        );
     }
 
     #[test]

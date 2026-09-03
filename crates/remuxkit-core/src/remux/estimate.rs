@@ -84,7 +84,7 @@ fn sizes<'a>(
 mod tests {
     use super::*;
     use crate::remux::spec::{AttachmentSelection, Destination, TrackSelection};
-    use crate::remux::testutil::{attachment, audio, info, subtitle, video};
+    use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
     /// Video 0 (2 GB), audio 1 (100 MB), audio 2 (unknown), an attachment

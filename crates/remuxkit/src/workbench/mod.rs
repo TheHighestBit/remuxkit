@@ -179,11 +179,8 @@ pub fn view<'a>(
         ]
         .spacing(6)
         .into(),
-        Probe::Ready {
-            sources,
-            edits,
-            plan,
-        } => {
+        Probe::Ready(session) => {
+            let (sources, edits, plan) = (session.sources(), session.edits(), session.plan());
             let content = column![
                 header(file, &sources[0], &edits.spec),
                 container(responsive(move |size| tracks(

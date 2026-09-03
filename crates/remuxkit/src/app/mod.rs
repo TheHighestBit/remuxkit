@@ -167,7 +167,7 @@ impl App {
         self.sync_queue_pane();
         // the language picker offers the active file's own tags
         let tags = match self.active_file().map(|f| &f.probe) {
-            Some(Probe::Ready { sources, .. }) => workbench::file_tags(sources),
+            Some(Probe::Ready(session)) => workbench::file_tags(session.sources()),
             _ => Vec::new(),
         };
         self.workbench.set_file(self.active, tags);

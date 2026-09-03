@@ -460,7 +460,7 @@ fn present(value: Option<&str>) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::remux::spec::AttachmentSelection;
-    use crate::remux::testutil::{attachment, audio, info, subtitle, video};
+    use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
     fn spec(probe: &MediaInfo) -> RemuxSpec {
