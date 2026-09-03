@@ -1,3 +1,5 @@
+mod bouncer;
+pub mod sortable;
 mod veil;
 
 use std::time::Duration;
@@ -6,6 +8,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Button, button, container, text, tooltip};
 use iced::{Color, Fill};
 
+pub use bouncer::bouncer;
 pub use veil::veil;
 
 use crate::theme::{self, Element, Theme};

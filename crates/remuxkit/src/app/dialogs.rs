@@ -1,0 +1,74 @@
+use std::path::{Path, PathBuf};
+
+use iced::window::Window;
+use remuxkit_core::remux;
+
+use crate::files;
+
+/// The add-files dialog, owned by `parent`
+pub(super) fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Add files")
+        .add_filter("Media files", &files::media_extensions())
+        .add_filter("Video files", files::VIDEO_EXTENSIONS)
+        .add_filter("All files", &["*"])
+        .set_parent(parent)
+        .pick_files();
+
+    async move {
+        picked
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.path().to_owned())
+            .collect()
+    }
+}
+
+/// A section's `+` dialog, owned by `parent`
+pub(super) fn pick_extra(
+    parent: &dyn Window,
+    kind: remux::TrackKind,
+) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
+    let mut label = kind.to_string();
+    label[..1].make_ascii_uppercase();
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title(format!("Add {kind} tracks"))
+        .add_filter(format!("{label} files"), &files::extensions(kind))
+        .add_filter("All files", &["*"])
+        .set_parent(parent)
+        .pick_files();
+
+    async move {
+        picked
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.path().to_owned())
+            .collect()
+    }
+}
+
+/// The save dialog for a job's output path, owned by `parent` and
+/// starting from `current`
+pub(super) fn pick_output(
+    parent: &dyn Window,
+    current: &Path,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Save remux as")
+        .add_filter("Matroska / WebM", &["mkv", "mka", "mks", "webm"])
+        .add_filter("All files", &["*"])
+        .set_parent(parent);
+
+    if let Some(dir) = current.parent() {
+        dialog = dialog.set_directory(dir);
+    }
+
+    if let Some(name) = current.file_name() {
+        dialog = dialog.set_file_name(name.to_string_lossy());
+    }
+
+    let picked = dialog.save_file();
+    async move { picked.await.map(|h| h.path().to_owned()) }
+}

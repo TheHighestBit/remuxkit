@@ -1,7 +1,7 @@
 use iced::{Shadow, Vector, border};
 
 use super::Theme;
-use crate::sortable::{Status, Style};
+use crate::widgets::sortable::{Status, Style};
 
 pub fn style(theme: &Theme, status: Status) -> Style {
     Style {

@@ -16,8 +16,8 @@ use remuxkit_core::remux::{
 };
 
 use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe, short_name};
-use crate::sortable::sortable;
 use crate::theme::{self, Element, Theme};
+use crate::widgets::sortable::sortable;
 use crate::widgets::{self, Chip, chip};
 
 /// The grip zone in front of a queued row; the running row is inset to line up
@@ -498,7 +498,7 @@ fn running<'a>(
 
     // the empty middle belongs to the screen saver until a warning needs it
     let middle: Element<'a, Message> = if warnings.is_empty() {
-        crate::bouncer::bouncer()
+        widgets::bouncer()
     } else {
         scrollable(
             column(

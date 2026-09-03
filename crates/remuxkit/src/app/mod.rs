@@ -1,0 +1,257 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iced::widget::container;
+use iced::widget::pane_grid::{self, PaneGrid};
+use iced::{Event, Fill, Size, Subscription, Task, event, window};
+use remuxkit_core::error::Error;
+use remuxkit_core::job::{JobCanceller, JobEvent};
+use remuxkit_core::probe::MediaInfo;
+use remuxkit_core::remux;
+use remuxkit_core::tools::Tools;
+use tokio::sync::Semaphore;
+
+use crate::files::{FileEntry, FileId, Files, JobState, Probe};
+use crate::jobs;
+use crate::theme::{self, Element, Theme};
+use crate::workbench;
+
+mod dialogs;
+mod panes;
+mod rail;
+mod update;
+
+use panes::{PANE_MIN_SIZE, PANE_SPACING, Pane, QUEUE_RATIO};
+
+pub const WINDOW_SIZE: Size = Size::new(1680.0, 1050.0);
+pub const MIN_WINDOW_SIZE: Size = Size::new(1000.0, 640.0);
+
+/// Probes running at once; each one is four child processes and a 4K
+/// frame decode, so a dropped season must not start them all together
+const PROBE_CONCURRENCY: usize = 4;
+
+#[derive(Debug)]
+pub struct App {
+    theme: Theme,
+    /// The three panes and their user-dragged split ratios
+    panes: pane_grid::State<Pane>,
+    /// The window's inner width, which turns pane minimums into ratios
+    width: f32,
+    tools: Tools,
+    /// `None` until the boot-time check returns
+    tools_check: Option<Result<(), Arc<Error>>>,
+    probe_limit: Arc<Semaphore>,
+    files: Files,
+    /// Files whose jobs wait for the single job slot, in start order
+    queue: VecDeque<FileId>,
+    /// The Jobs · Queue split while the QUEUE pane is open
+    queue_split: Option<pane_grid::Split>,
+    /// Where the user last dragged that split
+    queue_ratio: f32,
+    /// The current job keep running but the next one starts waiting
+    paused: bool,
+    active: Option<FileId>,
+    /// Files are being dragged over the window
+    drag_over: bool,
+    /// The add-files dialog is showing
+    dialog_open: bool,
+    /// The window was closed; the app exits once no job is running
+    closing: bool,
+    workbench: workbench::State,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    ToolsChecked(Result<(), Arc<Error>>),
+    AddFiles,
+    /// The dialog closed with these paths, or none if the user cancelled
+    FilesPicked(Vec<PathBuf>),
+    /// One directory's worth of files from a walk
+    Found(Vec<PathBuf>),
+    DragOver(bool),
+    FileDropped(PathBuf),
+    Probed(FileId, Result<MediaInfo, Arc<Error>>),
+    /// A section's `+` dialog closed with these files, or none
+    ExtraPicked(FileId, remux::TrackKind, Vec<PathBuf>),
+    ExtraProbed(
+        FileId,
+        remux::TrackKind,
+        PathBuf,
+        Result<MediaInfo, Arc<Error>>,
+    ),
+    Select(FileId),
+    /// Take the file off the rail; refused while its job runs
+    Remove(FileId),
+    PaneResized(pane_grid::ResizeEvent),
+    WindowResized(f32),
+    Workbench(workbench::Message),
+    Jobs(jobs::Message),
+    /// From a running job's stream
+    Job(FileId, JobUpdate),
+    /// A repaint pulse so elapsed time moves between progress events
+    Tick,
+    /// The window's close button
+    CloseRequested,
+}
+
+#[derive(Debug, Clone)]
+pub enum JobUpdate {
+    /// The driver is up; cancelling becomes possible
+    Started(JobCanceller),
+    Event(JobEvent),
+    Finished(Arc<remux::JobReport>),
+    Failed(Arc<Error>),
+}
+
+impl App {
+    pub fn boot() -> (App, Task<Message>) {
+        let mut app = App::new(Tools::discover());
+        let check = {
+            let tools = app.tools.clone();
+            Task::perform(async move { tools.verify().await }, |r| {
+                Message::ToolsChecked(r.map_err(Arc::new))
+            })
+        };
+
+        // files given on the command line ("Open with…")
+        // does not work on mac when launced via finder
+        let open = app.open_all(std::env::args_os().skip(1).map(PathBuf::from).collect());
+        (app, Task::batch([check, open]))
+    }
+
+    fn new(tools: Tools) -> App {
+        // files | workbench | jobs, at 20 / 60 / 20 until dragged
+        let panes = pane_grid::State::with_configuration(pane_grid::Configuration::Split {
+            axis: pane_grid::Axis::Vertical,
+            ratio: 0.2,
+            a: Box::new(pane_grid::Configuration::Pane(Pane::Files)),
+            b: Box::new(pane_grid::Configuration::Split {
+                axis: pane_grid::Axis::Vertical,
+                ratio: 0.75,
+                a: Box::new(pane_grid::Configuration::Pane(Pane::Workbench)),
+                b: Box::new(pane_grid::Configuration::Pane(Pane::Jobs)),
+            }),
+        });
+
+        App {
+            theme: Theme::default(),
+            panes,
+            width: WINDOW_SIZE.width,
+            tools,
+            tools_check: None,
+            probe_limit: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
+            files: Files::default(),
+            queue: VecDeque::new(),
+            queue_split: None,
+            queue_ratio: QUEUE_RATIO,
+            paused: false,
+            active: None,
+            drag_over: false,
+            dialog_open: false,
+            closing: false,
+            workbench: workbench::State::default(),
+        }
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.sync_queue_pane();
+        // the language picker offers the active file's own tags
+        let tags = match self.active_file().map(|f| &f.probe) {
+            Some(Probe::Ready { sources, .. }) => workbench::file_tags(sources),
+            _ => Vec::new(),
+        };
+        self.workbench.set_file(self.active, tags);
+        task
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let events = event::listen_with(|event, _status, _window| match event {
+            Event::Window(window::Event::FileHovered(_)) => Some(Message::DragOver(true)),
+            Event::Window(window::Event::FilesHoveredLeft) => Some(Message::DragOver(false)),
+            Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
+                Some(Message::WindowResized(size.width))
+            }
+            Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
+            _ => None,
+        });
+
+        let running = self
+            .files
+            .iter()
+            .any(|f| matches!(f.job, Some(JobState::Running { .. })));
+        if running {
+            return Subscription::batch([
+                events,
+                iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick),
+            ]);
+        }
+
+        events
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    fn active_file(&self) -> Option<&FileEntry> {
+        self.files.get(self.active?)
+    }
+
+    /// The running job on top, then the queued jobs in order, then the rest
+    fn lineup(&self) -> Vec<&FileEntry> {
+        self.files
+            .iter()
+            .filter(|f| matches!(f.job, Some(JobState::Running { .. })))
+            .chain(self.queue.iter().filter_map(|id| self.files.get(*id)))
+            .collect()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let panes = PaneGrid::new(&self.panes, |_, pane, _| {
+            pane_grid::Content::new(match pane {
+                Pane::Files => self.files_rail(),
+                Pane::Workbench => self.workbench(),
+                Pane::Jobs => self.job_rail(),
+                Pane::Queue => self.queue_pane(),
+            })
+        })
+        .spacing(PANE_SPACING)
+        .min_size(PANE_MIN_SIZE)
+        .on_resize(6, Message::PaneResized);
+
+        container(panes).style(theme::container::frame).into()
+    }
+
+    fn workbench(&self) -> Element<'_, Message> {
+        container(workbench::view(self.active_file(), &self.workbench).map(Message::Workbench))
+            .width(Fill)
+            .height(Fill)
+            .padding([16, 18])
+            .style(theme::container::workbench)
+            .into()
+    }
+
+    fn job_rail(&self) -> Element<'_, Message> {
+        container(jobs::view(self.active_file(), &self.theme).map(Message::Jobs))
+            .width(Fill)
+            .height(Fill)
+            .padding([16, 14])
+            .style(theme::container::rail)
+            .into()
+    }
+
+    fn queue_pane(&self) -> Element<'_, Message> {
+        let queue = jobs::queue(&self.lineup(), self.active, self.paused, &self.theme);
+
+        container(queue.map(Message::Jobs))
+            .width(Fill)
+            .height(Fill)
+            .padding([12, 14])
+            .style(theme::container::rail)
+            .into()
+    }
+}

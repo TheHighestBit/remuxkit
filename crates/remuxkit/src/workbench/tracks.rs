@@ -1,0 +1,282 @@
+use std::time::Duration;
+
+use iced::widget::text::Wrapping;
+use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
+use iced::{Center, Fill, padding};
+use remuxkit_core::probe::{MediaInfo, Track};
+use remuxkit_core::remux::{TrackKind, TrackRef, TrackSelection, Warning};
+
+use super::attachments::attachments_section;
+use super::rows::{TrackRow, audio_row, subtitle_row, track_row, video_row};
+use super::update::track;
+use super::{HANDLE, Message, State, TRACKS};
+use crate::files::{self, Edits};
+use crate::theme::{self, Element, Theme};
+use crate::widgets::Chip;
+use crate::widgets::sortable::sortable;
+
+/// Collects all tracks into a scrollable list of rows
+pub(super) fn tracks<'a>(
+    sources: &'a [MediaInfo],
+    edits: &'a Edits,
+    picks: &'a [files::Pick],
+    warnings: &'a [Warning],
+    state: &'a State,
+    compact: bool,
+) -> Element<'a, Message> {
+    if sources.iter().all(|s| s.tracks.is_empty()) {
+        return text("no streams found").style(theme::text::faint).into();
+    }
+
+    let mut video = Rows::default();
+    let mut audio = Rows::default();
+    let mut subtitles = Rows::default();
+    let mut other = Rows::default();
+    let mut place = |source: usize, track: &'a Track| {
+        // where the track sits in the output, if it is kept
+        let r = TrackSelection::keeping_from(source, track).map(|s| s.track_ref());
+        let kept = r.and_then(|r| edits.spec.tracks.iter().position(|t| t.track_ref() == r));
+        let selection = match kept {
+            Some(i) => Some(&edits.spec.tracks[i]),
+            None => r.and_then(|r| edits.parked.iter().find(|t| t.track_ref() == r)),
+        };
+
+        let mut row = match track {
+            Track::Video(v) => video_row(v, selection),
+            Track::Audio(a) => audio_row(a, selection),
+            Track::Subtitle(s) => subtitle_row(s, selection),
+            Track::Other { index, codec_type } => TrackRow {
+                stand_in: codec_type.clone(),
+                meta: vec![format!("#{index}"), "unsupported".to_owned()],
+                ..TrackRow::default()
+            },
+        };
+        row.id = r;
+        row.out = kept.map(|i| i + 1);
+        if let Some(r) = r {
+            row.warnings.extend(
+                warnings
+                    .iter()
+                    .filter(|w| w.track() == Some(r))
+                    .map(Warning::detail),
+            );
+        }
+        if let Some(path) = r
+            .filter(|r| r.source != 0)
+            .and_then(|r| edits.spec.source_path(r.source))
+        {
+            row.source = Some(
+                Chip::new(files::short_name(path, 40), |t| t.accent_alt)
+                    .tip(Some(path.display().to_string())),
+            );
+        }
+
+        let rows = match track {
+            Track::Video(_) => &mut video,
+            Track::Audio(_) => &mut audio,
+            Track::Subtitle(_) => &mut subtitles,
+            Track::Other { .. } => &mut other,
+        };
+        match r {
+            Some(r) => rows.keyed.push((r, row)),
+            None => rows.rest.push(row),
+        }
+    };
+    // the selectable tracks as the user has ordered them, then the input's rest
+    for r in &edits.order {
+        if let Some(t) = track(sources, *r) {
+            place(r.source, t);
+        }
+    }
+
+    for t in &sources[0].tracks {
+        if TrackSelection::keeping(t).is_none() {
+            place(0, t);
+        }
+    }
+
+    // always in this order, the selectable classes even when empty so their
+    // `+` is there; a track never moves between sections
+    let sections: [(&str, Rows<'a>, Option<TrackKind>); 4] = [
+        ("video", video, Some(TrackKind::Video)),
+        ("audio", audio, Some(TrackKind::Audio)),
+        ("subtitles", subtitles, Some(TrackKind::Subtitle)),
+        ("other", other, None),
+    ];
+    let sections = sections
+        .into_iter()
+        .filter(|(_, rows, kind)| kind.is_some() || !rows.is_empty())
+        .map(|(name, rows, kind)| section(name, rows, kind, picks, state, compact))
+        .chain(attachments_section(&sources[0], &edits.spec, warnings));
+
+    scrollable(column(sections).spacing(14).width(Fill))
+        .id(TRACKS)
+        .direction(scrollable::Direction::Vertical(
+            theme::scrollable::thin_scrollbar(),
+        ))
+        .height(Fill)
+        .into()
+}
+
+/// A section's rows: the selectable tracks, keyed by id and sortable
+#[derive(Default)]
+struct Rows<'a> {
+    keyed: Vec<(TrackRef, TrackRow<'a>)>,
+    rest: Vec<TrackRow<'a>>,
+}
+
+impl Rows<'_> {
+    fn is_empty(&self) -> bool {
+        self.keyed.is_empty() && self.rest.is_empty()
+    }
+}
+
+/// A class of tracks under its heading; `kind` brings the `+`, the keep-all
+/// and exclude-all links and the picks for the classes mkvmerge can select
+fn section<'a>(
+    name: &str,
+    rows: Rows<'a>,
+    kind: Option<TrackKind>,
+    picks: &'a [files::Pick],
+    state: &'a State,
+    compact: bool,
+) -> Element<'a, Message> {
+    let selectable = rows.keyed.len();
+    let kept = rows.keyed.iter().filter(|(_, r)| r.out.is_some()).count();
+    let heading = section_heading(
+        name,
+        kept_count(kept, selectable, rows.keyed.len() + rows.rest.len()),
+        kind,
+    );
+
+    let mut header = row![heading]
+        .spacing(8)
+        .align_y(Center)
+        .padding(padding::left(HANDLE));
+    if let Some(kind) = kind {
+        let add = button(theme::icon::glyph(theme::icon::PLUS).size(theme::text::SMALL))
+            .on_press(Message::Add(kind))
+            .padding([1, 5])
+            .style(theme::button::add(kind));
+        header = header.push(
+            tooltip(
+                add,
+                text("add from another file").size(theme::text::SMALL),
+                tooltip::Position::Bottom,
+            )
+            .gap(4)
+            .padding(8)
+            .delay(Duration::from_millis(200))
+            .style(theme::container::tooltip),
+        );
+        if picks.iter().any(|p| p.kind == kind && p.failure.is_none()) {
+            header = header.push(
+                text("probing…")
+                    .size(theme::text::SMALL)
+                    .style(theme::text::faint),
+            );
+        }
+
+        // an empty section has neither
+        if selectable > 0 {
+            header = header.push(space().width(Fill)).push(all_or_none(
+                (kept < selectable).then_some(Message::KeepAll(kind)),
+                (kept > 0).then_some(Message::ExcludeAll(kind)),
+            ));
+        }
+    }
+
+    let mut body = column![].spacing(3);
+    let failed = picks
+        .iter()
+        .filter(|p| Some(p.kind) == kind)
+        .filter_map(|p| p.failure.as_ref().map(|f| failed_pick(p, f)));
+    for strip in failed {
+        body = body.push(container(strip).padding(padding::left(HANDLE)));
+    }
+    if !rows.keyed.is_empty() {
+        body = body.push(
+            sortable(
+                rows.keyed
+                    .into_iter()
+                    .map(|(key, row)| (key, track_row(row, state, compact))),
+                Message::Move,
+            )
+            .on_scroll(Message::Scroll)
+            .spacing(3)
+            .handle(HANDLE),
+        );
+    }
+
+    if !rows.rest.is_empty() {
+        body = body.push(
+            container(
+                column(rows.rest.into_iter().map(|r| track_row(r, state, compact))).spacing(3),
+            )
+            .padding(padding::left(HANDLE)),
+        );
+    }
+
+    column![header, body].spacing(6).into()
+}
+
+/// `n`, or `k of n kept` once a selectable row is excluded
+pub(super) fn kept_count(kept: usize, selectable: usize, total: usize) -> String {
+    if selectable > 0 && kept < selectable {
+        format!("{kept} of {selectable} kept")
+    } else {
+        total.to_string()
+    }
+}
+
+pub(super) fn section_heading<'a>(
+    name: &str,
+    count: String,
+    kind: Option<TrackKind>,
+) -> text::Text<'a, Theme> {
+    text(format!("{} · {count}", name.to_uppercase()))
+        .size(theme::text::SMALL)
+        .font(theme::font::UI_SEMIBOLD)
+        .style(theme::text::class(kind))
+}
+
+/// The header's keep-all and exclude-all buttons
+pub(super) fn all_or_none<'a>(
+    keep_all: Option<Message>,
+    exclude_all: Option<Message>,
+) -> Element<'a, Message> {
+    let action = |label: &'static str, message: Option<Message>| {
+        button(text(label).size(theme::text::SMALL))
+            .on_press_maybe(message)
+            .padding([2, 9])
+            .style(theme::button::secondary)
+    };
+    row![
+        action("keep all", keep_all),
+        action("exclude all", exclude_all)
+    ]
+    .spacing(6)
+    .into()
+}
+
+/// A strip under the section header for a pick that is not a source
+fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> Element<'a, Message> {
+    let line = text(format!(
+        "{} · {}",
+        files::short_name(&pick.path, 40),
+        failure.reason(pick.kind, &pick.path)
+    ))
+    .size(theme::text::SMALL)
+    .wrapping(Wrapping::WordOrGlyph)
+    .width(Fill);
+    let dismiss = button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
+        .on_press_with(|| Message::Dismiss(pick.kind, pick.path.clone()))
+        .padding([2, 4])
+        .style(theme::button::ghost);
+
+    container(row![line, dismiss].spacing(8).align_y(Center))
+        .width(Fill)
+        .padding([7, 10])
+        .style(theme::container::danger)
+        .into()
+}
