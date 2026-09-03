@@ -33,6 +33,14 @@ impl Warning {
         }
     }
 
+    /// The input attachment the warning is about
+    pub fn attachment(&self) -> Option<u64> {
+        match self {
+            Warning::DurationGap { .. } => None,
+            Warning::CoverNaming { id, .. } => Some(*id),
+        }
+    }
+
     /// The warning without its subject
     pub fn detail(&self) -> String {
         match self {
@@ -173,6 +181,7 @@ mod tests {
             found[0].to_string(),
             "audio #A0 runs 1:55:00, the input 2:00:00"
         );
+        assert_eq!(found[0].attachment(), None);
 
         let mut unknown = input.clone();
         unknown.container.duration_secs = None;
@@ -216,6 +225,7 @@ mod tests {
             "reserved names and non-images pass; no duration needed"
         );
         assert_eq!(found[0].track(), None);
+        assert_eq!(found[0].attachment(), Some(1));
         assert_eq!(
             found[0].to_string(),
             "attachment #1 · poster.jpg not named cover.* or cover_land.*: players will not show it as cover art"

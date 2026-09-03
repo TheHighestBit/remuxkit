@@ -807,13 +807,15 @@ fn parts<'a>(c: &'a Change, spec: &RemuxSpec, nested: bool) -> Parts<'a> {
         Change::Reorder => ("reorder", Vec::new(), vec![plain("tracks".to_owned())]),
         Change::DropChapters => ("drop", Vec::new(), vec![plain("chapters".to_owned())]),
         Change::DropAttachment { id, filename, size } => {
-            let mut detail = vec![plain(match filename {
-                Some(name) => format!("attachment #{id} · {name}"),
-                None => format!("attachment #{id}"),
-            })];
-
+            let subject = vec![
+                text("attachment").style(theme::text::class(None)).into(),
+                plain(format!("#{id}")),
+            ];
+            let mut detail: Vec<Element<'a, Message>> =
+                filename.iter().map(|name| plain(name.clone())).collect();
             detail.extend(size.map(|b| faint(format_size(b))));
-            ("drop", Vec::new(), detail)
+
+            ("drop", subject, detail)
         }
         Change::Attach { name, size, .. } => {
             let mut detail = vec![plain(name.clone())];

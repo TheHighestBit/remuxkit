@@ -13,8 +13,8 @@ use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
 use remuxkit_core::probe::{
-    AudioTrack, DvProfile, HdrFormat, MediaInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track,
-    TrackCommon, VideoTrack,
+    Attachment, AudioTrack, DvProfile, HdrFormat, MediaInfo, SpatialAudio, SubtitleKind,
+    SubtitleTrack, Track, TrackCommon, VideoTrack,
 };
 use remuxkit_core::remux::{
     AttachmentSelection, Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection,
@@ -98,6 +98,10 @@ pub enum Message {
     Toggle(TrackRef),
     KeepAll(TrackKind),
     ExcludeAll(TrackKind),
+    /// Switch an attachment between kept and excluded
+    ToggleAttachment(u64),
+    KeepAllAttachments,
+    ExcludeAllAttachments,
     /// Borrow this class's tracks from another file; the app runs the dialog
     Add(TrackKind),
     /// Take a borrowed track's row away, with its edits
@@ -225,6 +229,23 @@ pub fn update(
                 state.flags_open = None;
             }
         }
+        Message::ToggleAttachment(id) => {
+            let keep = AttachmentSelection::Keep(id);
+            match spec.attachments.iter().position(|a| *a == keep) {
+                Some(at) => {
+                    spec.attachments.remove(at);
+                }
+                None => keep_attachment(spec, id),
+            }
+        }
+        Message::KeepAllAttachments => {
+            for a in &sources[0].attachments {
+                keep_attachment(spec, a.id);
+            }
+        }
+        Message::ExcludeAllAttachments => spec
+            .attachments
+            .retain(|a| !matches!(a, AttachmentSelection::Keep(_))),
         Message::Add(_) | Message::Dismiss(..) => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
@@ -328,18 +349,7 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
             }
         }
         Change::DropChapters => spec.keep_chapters = true,
-        Change::DropAttachment { id, .. } => {
-            let keep = AttachmentSelection::Keep(*id);
-            if !spec.attachments.contains(&keep) {
-                // among the keeps in id order, like the probe lists them
-                let at = spec
-                    .attachments
-                    .iter()
-                    .position(|a| !matches!(a, AttachmentSelection::Keep(k) if *k < *id))
-                    .unwrap_or(spec.attachments.len());
-                spec.attachments.insert(at, keep);
-            }
-        }
+        Change::DropAttachment { id, .. } => keep_attachment(spec, *id),
         Change::Attach { path, .. } => spec.attachments.retain(
             |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
         ),
@@ -474,6 +484,22 @@ fn include(
 fn follow(spec: &mut RemuxSpec, order: &[TrackRef]) {
     spec.tracks
         .sort_by_key(|t| order.iter().position(|r| *r == t.track_ref()));
+}
+
+/// Keeps the attachment if it is not already kept, in the order of the
+/// spec's attachments.
+fn keep_attachment(spec: &mut RemuxSpec, id: u64) {
+    let keep = AttachmentSelection::Keep(id);
+    if spec.attachments.contains(&keep) {
+        return;
+    }
+    let at = spec
+        .attachments
+        .iter()
+        .position(|a| !matches!(a, AttachmentSelection::Keep(k) if *k < id))
+        .unwrap_or(spec.attachments.len());
+
+    spec.attachments.insert(at, keep);
 }
 
 fn track(sources: &[MediaInfo], r: TrackRef) -> Option<&Track> {
@@ -842,7 +868,8 @@ fn tracks<'a>(
     let sections = sections
         .into_iter()
         .filter(|(_, rows, kind)| kind.is_some() || !rows.is_empty())
-        .map(|(name, rows, kind)| section(name, rows, kind, picks, state, compact));
+        .map(|(name, rows, kind)| section(name, rows, kind, picks, state, compact))
+        .chain(attachments_section(&sources[0], &edits.spec, warnings));
 
     scrollable(column(sections).spacing(14).width(Fill))
         .id(TRACKS)
@@ -878,15 +905,11 @@ fn section<'a>(
 ) -> Element<'a, Message> {
     let selectable = rows.keyed.len();
     let kept = rows.keyed.iter().filter(|(_, r)| r.out.is_some()).count();
-    let count = if selectable > 0 && kept < selectable {
-        format!("{kept} of {selectable} kept")
-    } else {
-        (rows.keyed.len() + rows.rest.len()).to_string()
-    };
-    let heading = text(format!("{} · {count}", name.to_uppercase()))
-        .size(theme::text::SMALL)
-        .font(theme::font::UI_SEMIBOLD)
-        .style(theme::text::class(kind));
+    let heading = section_heading(
+        name,
+        kept_count(kept, selectable, rows.keyed.len() + rows.rest.len()),
+        kind,
+    );
 
     let mut header = row![heading]
         .spacing(8)
@@ -916,28 +939,12 @@ fn section<'a>(
             );
         }
 
-        // whichever would change nothing is disabled; an empty section has
-        // neither
-        let action = |label: &'static str, message: Option<Message>| {
-            button(text(label).size(theme::text::SMALL))
-                .on_press_maybe(message)
-                .padding([2, 9])
-                .style(theme::button::secondary)
-        };
+        // an empty section has neither
         if selectable > 0 {
-            header = header.push(space().width(Fill)).push(
-                row![
-                    action(
-                        "keep all",
-                        (kept < selectable).then_some(Message::KeepAll(kind)),
-                    ),
-                    action(
-                        "exclude all",
-                        (kept > 0).then_some(Message::ExcludeAll(kind)),
-                    ),
-                ]
-                .spacing(6),
-            );
+            header = header.push(space().width(Fill)).push(all_or_none(
+                (kept < selectable).then_some(Message::KeepAll(kind)),
+                (kept > 0).then_some(Message::ExcludeAll(kind)),
+            ));
         }
     }
 
@@ -973,6 +980,132 @@ fn section<'a>(
     }
 
     column![header, body].spacing(6).into()
+}
+
+/// `n`, or `k of n kept` once a selectable row is excluded
+fn kept_count(kept: usize, selectable: usize, total: usize) -> String {
+    if selectable > 0 && kept < selectable {
+        format!("{kept} of {selectable} kept")
+    } else {
+        total.to_string()
+    }
+}
+
+fn section_heading<'a>(
+    name: &str,
+    count: String,
+    kind: Option<TrackKind>,
+) -> text::Text<'a, Theme> {
+    text(format!("{} · {count}", name.to_uppercase()))
+        .size(theme::text::SMALL)
+        .font(theme::font::UI_SEMIBOLD)
+        .style(theme::text::class(kind))
+}
+
+/// The header's keep-all and exclude-all buttons
+fn all_or_none<'a>(
+    keep_all: Option<Message>,
+    exclude_all: Option<Message>,
+) -> Element<'a, Message> {
+    let action = |label: &'static str, message: Option<Message>| {
+        button(text(label).size(theme::text::SMALL))
+            .on_press_maybe(message)
+            .padding([2, 9])
+            .style(theme::button::secondary)
+    };
+    row![
+        action("keep all", keep_all),
+        action("exclude all", exclude_all)
+    ]
+    .spacing(6)
+    .into()
+}
+
+/// The input's attachments under their heading, a row per item; there is
+/// no section until the file has any
+fn attachments_section<'a>(
+    info: &'a MediaInfo,
+    spec: &'a RemuxSpec,
+    warnings: &'a [Warning],
+) -> Option<Element<'a, Message>> {
+    if info.attachments.is_empty() {
+        return None;
+    }
+    let is_kept = |a: &Attachment| spec.kept_attachments().any(|id| id == a.id);
+    let total = info.attachments.len();
+    let kept = info.attachments.iter().filter(|a| is_kept(a)).count();
+
+    let header = row![
+        section_heading("attachments", kept_count(kept, total, total), None),
+        space().width(Fill),
+        all_or_none(
+            (kept < total).then_some(Message::KeepAllAttachments),
+            (kept > 0).then_some(Message::ExcludeAllAttachments),
+        ),
+    ]
+    .spacing(8)
+    .align_y(Center)
+    .padding(padding::left(HANDLE));
+    let rows = info
+        .attachments
+        .iter()
+        .map(|a| attachment_row(a, is_kept(a), warnings));
+    let body = container(column(rows).spacing(3)).padding(padding::left(HANDLE));
+
+    Some(column![header, body].spacing(6).into())
+}
+
+/// One input attachment
+fn attachment_row<'a>(
+    a: &'a Attachment,
+    kept: bool,
+    warnings: &'a [Warning],
+) -> Element<'a, Message> {
+    let out = mono(format!("#{}", a.id))
+        .style(if kept {
+            theme::text::color(|t| t.accent)
+        } else {
+            theme::text::color(|t| t.text_faint)
+        })
+        .width(40)
+        .center();
+
+    let name = a.filename.as_deref().unwrap_or("unnamed");
+    let name = if kept {
+        text(name).font(theme::font::UI_MEDIUM)
+    } else {
+        text(name).style(theme::text::dim)
+    };
+    let mut details = column![container(name).padding([3.0, TEXT_INSET])]
+        .spacing(2)
+        .width(Fill);
+
+    let mut facts = Vec::new();
+    facts.extend(a.mimetype.clone());
+    facts.extend(a.size.map(format_size));
+    facts.extend(a.description.clone());
+    if !facts.is_empty() {
+        let facts = mono(facts.join(" · ")).style(if kept {
+            theme::text::dim
+        } else {
+            theme::text::faint
+        });
+        details = details.push(container(facts).padding(padding::left(TEXT_INSET)));
+    }
+
+    let card = button(row![out, details].spacing(10).align_y(Center))
+        .on_press(Message::ToggleAttachment(a.id))
+        .width(Fill)
+        .padding(9)
+        .style(theme::button::track_row(kept, false));
+    let strips = warnings
+        .iter()
+        .filter(|w| w.attachment() == Some(a.id))
+        .map(|w| warning_strip(w.detail()));
+
+    column([card.into()].into_iter().chain(strips))
+        .spacing(3)
+        .into()
 }
 
 /// A strip under the section header for a pick that is not a source
@@ -1306,19 +1439,22 @@ fn track_row<'a>(r: TrackRow<'a>, state: &'a State, compact: bool) -> Element<'a
             .into(),
     };
 
-    let warnings = r.warnings.into_iter().map(|w| {
-        container(
-            text(w)
-                .size(theme::text::SMALL)
-                .wrapping(Wrapping::WordOrGlyph),
-        )
-        .width(Fill)
-        .padding([7, 10])
-        .style(theme::container::warning)
-        .into()
-    });
+    let warnings = r.warnings.into_iter().map(warning_strip);
 
     column([card].into_iter().chain(warnings)).spacing(3).into()
+}
+
+/// A warning under the row it is about
+fn warning_strip<'a>(w: String) -> Element<'a, Message> {
+    container(
+        text(w)
+            .size(theme::text::SMALL)
+            .wrapping(Wrapping::WordOrGlyph),
+    )
+    .width(Fill)
+    .padding([7, 10])
+    .style(theme::container::warning)
+    .into()
 }
 
 fn flag_pill<'a>(id: TrackRef, flag: TrackFlag, set: bool) -> Element<'a, Message> {
@@ -1481,6 +1617,39 @@ mod tests {
 
     fn ids(spec: &RemuxSpec) -> Vec<u64> {
         spec.tracks.iter().map(|t| t.id).collect()
+    }
+
+    fn attached(id: u64, filename: &str, mimetype: &str) -> Attachment {
+        Attachment {
+            id,
+            filename: Some(filename.to_owned()),
+            mimetype: Some(mimetype.to_owned()),
+            size: None,
+            description: None,
+            uid: None,
+        }
+    }
+
+    fn file_with_attachments() -> (Vec<MediaInfo>, Edits) {
+        let (mut sources, _) = file();
+        sources[0].attachments = vec![
+            attached(1, "cover.jpg", "image/jpeg"),
+            attached(2, "a.ttf", "font/ttf"),
+            attached(3, "b.ttf", "font/ttf"),
+        ];
+        let edits = Edits::new(RemuxSpec::keeping_all(&sources[0], "in.mkv", "out.mkv"));
+        (sources, edits)
+    }
+
+    fn kept_attachments(spec: &RemuxSpec) -> Vec<u64> {
+        spec.kept_attachments().collect()
+    }
+
+    fn added(path: &str) -> AttachmentSelection {
+        AttachmentSelection::Attach {
+            path: path.into(),
+            name: None,
+        }
     }
 
     #[test]
@@ -1804,6 +1973,82 @@ mod tests {
             Message::KeepAll(TrackKind::Audio),
         );
         assert_eq!(ids(&edits.spec), [1, 2, 3], "restored in source order");
+    }
+
+    #[test]
+    fn attachments_toggle_and_return_in_id_order() {
+        let (sources, mut edits) = file_with_attachments();
+        let mut state = State::default();
+        assert_eq!(kept_attachments(&edits.spec), [1, 2, 3]);
+
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::ToggleAttachment(2),
+        );
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::ToggleAttachment(1),
+        );
+        assert_eq!(kept_attachments(&edits.spec), [3]);
+
+        // back among the keeps by id, ahead of any added file
+        edits.spec.attachments.push(added("x.ttf"));
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::ToggleAttachment(2),
+        );
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::ToggleAttachment(1),
+        );
+        assert_eq!(
+            edits.spec.attachments,
+            [
+                AttachmentSelection::Keep(1),
+                AttachmentSelection::Keep(2),
+                AttachmentSelection::Keep(3),
+                added("x.ttf"),
+            ]
+        );
+    }
+
+    #[test]
+    fn keep_all_and_exclude_all_attachments_leave_added_files_alone() {
+        let (sources, mut edits) = file_with_attachments();
+        let mut state = State::default();
+        edits.spec.attachments.push(added("x.ttf"));
+
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::ExcludeAllAttachments,
+        );
+        assert_eq!(edits.spec.attachments, [added("x.ttf")]);
+
+        send(
+            &mut state,
+            &mut edits,
+            &sources,
+            Message::KeepAllAttachments,
+        );
+        assert_eq!(
+            edits.spec.attachments,
+            [
+                AttachmentSelection::Keep(1),
+                AttachmentSelection::Keep(2),
+                AttachmentSelection::Keep(3),
+                added("x.ttf"),
+            ]
+        );
     }
 
     #[test]
