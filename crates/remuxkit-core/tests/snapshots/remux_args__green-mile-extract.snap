@@ -1,0 +1,8 @@
+---
+source: crates/remuxkit-core/tests/remux_args.rs
+expression: rendered
+---
+green-mile.mkv
+tracks
+2:green-mile.eng.ac3
+4:green-mile.eng.sup

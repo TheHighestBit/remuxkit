@@ -86,7 +86,11 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsStri
             }
 
             // structural changes have no mkvpropedit form
-            Change::Drop { .. } | Change::Add { .. } | Change::Reorder | Change::DropChapters => {}
+            Change::Drop { .. }
+            | Change::Add { .. }
+            | Change::Reorder
+            | Change::DropChapters
+            | Change::Extract { .. } => {}
         }
     }
 

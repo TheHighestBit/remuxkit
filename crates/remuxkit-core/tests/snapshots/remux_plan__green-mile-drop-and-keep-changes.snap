@@ -1,0 +1,6 @@
+---
+source: crates/remuxkit-core/tests/remux_plan.rs
+expression: lines(&plan.changes)
+---
+Drop { track: 3, kind: Audio, saves: Some(271573248) }
+Extract { track: 3, kind: Audio, path: "green-mile.commentary.ac3", size: Some(271573248) }

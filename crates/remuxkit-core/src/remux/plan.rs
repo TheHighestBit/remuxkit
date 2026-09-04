@@ -3,8 +3,9 @@ use std::ffi::OsString;
 use super::args::to_mkvmerge_args;
 use super::changes::{Change, changes};
 use super::estimate::{Estimate, estimate};
+use super::extract::to_mkvextract_args;
 use super::propedit::to_mkvpropedit_args;
-use super::spec::{RemuxSpec, SpecError};
+use super::spec::{Destination, RemuxSpec, SpecError};
 use super::warnings::{Warning, warnings};
 use crate::probe::MediaInfo;
 
@@ -44,6 +45,10 @@ pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo]) -> Plan {
 
 /// An executable step; the frontends only ever see its [`StepInfo`]
 pub(super) enum Step {
+    /// Extracts tracks from one source file, which is the first of `args`
+    Mkvextract {
+        args: Vec<OsString>,
+    },
     Mkvmerge {
         args: Vec<OsString>,
     },
@@ -60,20 +65,34 @@ pub(super) enum Step {
 
 /// The steps that realize `spec`, in order
 pub(super) fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Step> {
-    if spec.in_place() {
-        vec![Step::Mkvpropedit {
-            args: to_mkvpropedit_args(spec, probes),
-        }]
-    } else {
-        vec![Step::Mkvmerge {
+    // the extractions first: a cancel during the long read is a clean
+    // cancel even when the container step cannot be interrupted
+    let mut steps: Vec<Step> = (0..=spec.extras.len())
+        .map(|source| to_mkvextract_args(spec, source))
+        .filter(|args| !args.is_empty())
+        .map(|args| Step::Mkvextract { args })
+        .collect();
+
+    match &spec.destination {
+        Destination::NewFile { .. } => steps.push(Step::Mkvmerge {
             args: to_mkvmerge_args(spec, probes),
-        }]
+        }),
+        Destination::InPlace => steps.push(Step::Mkvpropedit {
+            args: to_mkvpropedit_args(spec, probes),
+        }),
+        Destination::Untouched => {}
     }
+
+    steps
 }
 
 impl Step {
     pub(super) fn info(&self) -> StepInfo {
         match self {
+            Step::Mkvextract { .. } => StepInfo {
+                title: "extract".to_owned(),
+                engine: "mkvextract",
+            },
             Step::Mkvmerge { .. } => StepInfo {
                 title: "remux".to_owned(),
                 engine: "mkvmerge",

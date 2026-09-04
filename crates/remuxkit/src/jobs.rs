@@ -780,6 +780,17 @@ fn parts<'a>(c: &'a Change, spec: &RemuxSpec, nested: bool) -> Parts<'a> {
             subject(*kind, *track),
             vec![plain(format!("{} → {}", quoted(from), quoted(to)))],
         ),
+        Change::Extract {
+            track,
+            kind,
+            path,
+            size,
+        } => {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            let mut detail = vec![plain(name.to_string_lossy().into_owned())];
+            detail.extend(size.map(|b| faint(format_size(b))));
+            ("extract", subject(*kind, *track), detail)
+        }
         Change::Title { from, to } => (
             "title",
             Vec::new(),

@@ -4,8 +4,8 @@ use iced::Task;
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
 use remuxkit_core::remux::{
-    AttachmentSelection, Change, Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, TrackSelection,
-    cover_name, cover_slot, same_path,
+    AttachmentSelection, Change, Edit, Extraction, RemuxSpec, TrackFlag, TrackKind, TrackRef,
+    TrackSelection, cover_name, cover_slot, same_path,
 };
 
 use super::{Message, State, scroll};
@@ -211,6 +211,9 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
                 t.name = Edit::Keep;
             }
         }
+        Change::Extract { track, .. } => spec
+            .extracts
+            .retain(|e| !matches!(e, Extraction::Track { track: t, .. } if t == track)),
         Change::DropChapters => spec.keep_chapters = true,
         Change::DropAttachment { id, .. } => keep_attachment(spec, *id),
         Change::Attach { path, .. } => spec.attachments.retain(
@@ -913,6 +916,19 @@ mod tests {
             b.edits.spec.attachments,
             [1, 2, 3].map(AttachmentSelection::Keep)
         );
+
+        // an extraction's ↺ removes its entry
+        b.edits.spec.extracts.push(Extraction::Track {
+            track: input(2),
+            path: "in.ac3".into(),
+        });
+        b.reset(&Change::Extract {
+            track: input(2),
+            kind: TrackKind::Audio,
+            path: "in.ac3".into(),
+            size: None,
+        });
+        assert!(b.edits.spec.extracts.is_empty());
 
         b.send(Message::Name(input(2), "X".to_owned()));
         b.edits.spec.tracks[1].language = Some("et".to_owned());

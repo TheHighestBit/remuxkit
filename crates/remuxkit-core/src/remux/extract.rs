@@ -1,7 +1,35 @@
+use std::ffi::OsString;
+
 use crate::languages;
 use crate::probe::TrackCommon;
 
-use super::spec::{TrackFlag, TrackSelection};
+use super::args::safe_path;
+use super::spec::{Extraction, RemuxSpec, TrackFlag, TrackSelection};
+
+/// mkvextract's command line for the extractions of mkvmerge file `source`:
+/// the file, then `tracks` with one `id:path` item each; empty when the
+/// source has none
+pub fn to_mkvextract_args(spec: &RemuxSpec, source: usize) -> Vec<OsString> {
+    let items: Vec<OsString> = spec
+        .extracts
+        .iter()
+        .filter_map(|e| match e {
+            Extraction::Track { track, path } if track.source == source => {
+                let mut item = OsString::from(format!("{}:", track.id));
+                item.push(path);
+                Some(item)
+            }
+            Extraction::Track { .. } => None,
+        })
+        .collect();
+    let Some(input) = spec.source_path(source).filter(|_| !items.is_empty()) else {
+        return Vec::new();
+    };
+
+    let mut args = vec![safe_path(input), "tracks".into()];
+    args.extend(items);
+    args
+}
 
 /// The Matroska codec id the output would carry for `track`
 pub fn effective_codec_id<'a>(

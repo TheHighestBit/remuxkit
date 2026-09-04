@@ -5,8 +5,10 @@
 use std::slice::from_ref;
 
 use remuxkit_core::probe::MediaInfo;
+use remuxkit_core::remux::extract::to_mkvextract_args;
 use remuxkit_core::remux::{
-    AttachmentSelection, Edit, RemuxSpec, SpecError, TrackKind, TrackRef, to_mkvmerge_args,
+    AttachmentSelection, Edit, Extraction, RemuxSpec, SpecError, TrackKind, TrackRef,
+    to_mkvmerge_args,
 };
 use remuxkit_core::testing::fixture;
 
@@ -48,6 +50,29 @@ fn green_mile_identity_args() {
     let (info, spec) = identity("green-mile");
     assert_eq!(spec.validate(from_ref(&info)), Ok(()));
     insta::assert_snapshot!("green-mile-identity", rendered_args(&spec, &info));
+}
+
+#[test]
+fn green_mile_extract_args() {
+    let (info, mut spec) = identity("green-mile");
+    spec.extracts = [(2, "green-mile.eng.ac3"), (4, "green-mile.eng.sup")]
+        .map(|(id, name)| Extraction::Track {
+            track: TrackRef::input(id),
+            path: name.into(),
+        })
+        .to_vec();
+    assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+
+    let rendered = to_mkvextract_args(&spec, 0)
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!("green-mile-extract", rendered);
+    assert!(
+        to_mkvextract_args(&spec, 1).is_empty(),
+        "a source without extractions has no invocation"
+    );
 }
 
 #[test]

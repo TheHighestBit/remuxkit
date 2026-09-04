@@ -5,7 +5,9 @@
 use std::slice::from_ref;
 
 use remuxkit_core::probe::MediaInfo;
-use remuxkit_core::remux::{Change, Edit, RemuxSpec, SpecError, TrackKind, TrackRef, plan};
+use remuxkit_core::remux::{
+    Change, Destination, Edit, Extraction, RemuxSpec, SpecError, TrackKind, TrackRef, plan,
+};
 use remuxkit_core::testing::fixture;
 
 fn identity(name: &str) -> (MediaInfo, RemuxSpec) {
@@ -121,4 +123,51 @@ fn an_invalid_spec_still_gets_a_plan() {
         plan.changes
     );
     assert_eq!(plan.steps.len(), 1);
+}
+
+fn extract(id: u64, name: &str) -> Extraction {
+    Extraction::Track {
+        track: TrackRef::input(id),
+        path: name.into(),
+    }
+}
+
+#[test]
+fn extraction_steps_come_first_and_the_container_step_follows_the_destination() {
+    // drop the commentary and keep it as a file
+    let (info, mut spec) = identity("green-mile");
+    spec.tracks.retain(|t| t.id != 3);
+    spec.extracts.push(extract(3, "green-mile.commentary.ac3"));
+    let plan = remuxkit_core::remux::plan(&spec, from_ref(&info));
+    assert_eq!(plan.errors, Vec::new());
+    let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
+    assert_eq!(engines, ["mkvextract", "mkvmerge"]);
+    assert_eq!(plan.steps[0].title, "extract");
+    assert!(plan.estimate.output_bytes < plan.estimate.input_bytes);
+    insta::assert_snapshot!("green-mile-drop-and-keep-changes", lines(&plan.changes));
+
+    // in place beside a flag edit: the extraction still reads first
+    let (info, mut spec) = identity("green-mile");
+    spec.destination = Destination::InPlace;
+    spec.tracks[4].forced = Some(true);
+    spec.extracts.push(extract(4, "green-mile.eng.sup"));
+    let plan = remuxkit_core::remux::plan(&spec, from_ref(&info));
+    assert_eq!(plan.errors, Vec::new());
+    let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
+    assert_eq!(engines, ["mkvextract", "mkvpropedit"]);
+
+    // untouched: the read alone, and no container to size
+    let (info, mut spec) = identity("green-mile");
+    spec.destination = Destination::Untouched;
+    spec.extracts.push(extract(4, "green-mile.eng.sup"));
+    let plan = remuxkit_core::remux::plan(&spec, from_ref(&info));
+    assert_eq!(plan.errors, Vec::new());
+    let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
+    assert_eq!(engines, ["mkvextract"]);
+    assert_eq!(plan.estimate.output_bytes, None);
+    assert!(
+        matches!(plan.changes[..], [Change::Extract { .. }]),
+        "the extraction is the plan's one change: {:?}",
+        plan.changes
+    );
 }

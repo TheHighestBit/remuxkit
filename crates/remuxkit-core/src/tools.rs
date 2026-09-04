@@ -214,6 +214,24 @@ impl Tools {
             scratch,
         )
     }
+
+    /// Spawn mkvextract with `args` as a streaming job; it speaks mkvmerge's
+    /// `--gui-mode` protocol.
+    ///
+    /// Must be called from within a tokio runtime.
+    pub(crate) fn spawn_mkvextract_job(&self, args: &[std::ffi::OsString]) -> Result<Job, Error> {
+        let mut cmd = command(&self.mkvextract);
+        cmd.arg("--gui-mode");
+
+        let scratch = args_via_options_file(&mut cmd, args, "mkvextract")?;
+        spawn_job(
+            cmd,
+            "mkvextract",
+            crate::job::mkvmerge_event,
+            crate::job::mkvmerge_outcome,
+            scratch,
+        )
+    }
 }
 
 /// Pass `args` through a JSON options file, whose tokens MKVToolNix takes

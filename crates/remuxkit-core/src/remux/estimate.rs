@@ -1,4 +1,4 @@
-use super::spec::{RemuxSpec, TrackRef, selectable};
+use super::spec::{Destination, RemuxSpec, TrackRef, selectable};
 use crate::probe::MediaInfo;
 use std::path::Path;
 
@@ -19,10 +19,10 @@ impl Estimate {
 /// Container size minus every dropped track and attachment, plus every
 /// borrowed track and attached file.
 ///
-/// An in-place edit writes no new file, so its estimate is empty and the
-/// frontends have nothing to show
+/// Only a new file has a size to estimate: in place and untouched leave
+/// it empty and the frontends have nothing to show
 pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
-    if spec.in_place() {
+    if !matches!(spec.destination, Destination::NewFile { .. }) {
         return Estimate {
             input_bytes: None,
             output_bytes: None,

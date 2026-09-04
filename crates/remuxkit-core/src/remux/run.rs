@@ -286,6 +286,7 @@ impl Step {
 
     fn spawn(&self, tools: &Tools) -> Result<Job, Error> {
         match self {
+            Step::Mkvextract { args } => tools.spawn_mkvextract_job(args),
             Step::Mkvmerge { args } => tools.spawn_mkvmerge_job(args),
             Step::Mkvpropedit { args } => tools.spawn_mkvpropedit_job(args),
             #[cfg(test)]

@@ -633,7 +633,11 @@ impl RemuxSpec {
                 }
             }
             Destination::Untouched => {
-                if !super::changes::changes(self, probes).is_empty() {
+                let changes = super::changes::changes(self, probes);
+                if changes
+                    .iter()
+                    .any(super::changes::Change::touches_container)
+                {
                     errors.push(SpecError::UntouchedWithEdits);
                 } else if self.extracts.is_empty() {
                     errors.push(SpecError::UntouchedNothingToDo);

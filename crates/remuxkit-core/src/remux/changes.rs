@@ -1,5 +1,6 @@
 use super::spec::{
-    Edit, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackRef, TrackSelection, selectable,
+    Edit, Extraction, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackRef, TrackSelection,
+    selectable,
 };
 use crate::languages;
 use crate::probe::{MediaInfo, TrackCommon};
@@ -52,6 +53,14 @@ pub enum Change {
         from: Option<String>,
         to: Option<String>,
     },
+    /// A track written to a file of its own
+    Extract {
+        track: TrackRef,
+        kind: TrackKind,
+        path: std::path::PathBuf,
+        /// The track's size, when the probe knows it
+        size: Option<u64>,
+    },
     DropChapters,
     /// An input attachment left out of the output's set
     DropAttachment {
@@ -86,9 +95,16 @@ impl Change {
             | Change::Flag { .. }
             | Change::Language { .. }
             | Change::Name { .. }
+            | Change::Extract { .. }
             | Change::DropAttachment { .. }
             | Change::Attach { .. } => false,
         }
+    }
+
+    /// Whether the change is to the container at all: an extraction leaves
+    /// it as it is
+    pub fn touches_container(&self) -> bool {
+        !matches!(self, Change::Extract { .. })
     }
 
     /// The track the change is about
@@ -98,7 +114,8 @@ impl Change {
             | Change::Add { track, .. }
             | Change::Flag { track, .. }
             | Change::Language { track, .. }
-            | Change::Name { track, .. } => Some(*track),
+            | Change::Name { track, .. }
+            | Change::Extract { track, .. } => Some(*track),
             Change::Title { .. }
             | Change::Reorder
             | Change::Default { .. }
@@ -173,6 +190,19 @@ impl std::fmt::Display for Change {
                 from,
                 to,
             } => write!(f, "{kind} #{track} name: {} → {}", quoted(from), quoted(to)),
+            Change::Extract {
+                track,
+                kind,
+                path,
+                size,
+            } => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                write!(f, "extract {kind} #{track} · {}", name.to_string_lossy())?;
+                if let Some(bytes) = size {
+                    write!(f, " · {}", crate::probe::display::format_size(*bytes))?;
+                }
+                Ok(())
+            }
             Change::DropChapters => f.write_str("drop chapters"),
             Change::DropAttachment { id, filename, size } => {
                 write!(f, "drop attachment #{id}")?;
@@ -223,7 +253,7 @@ pub(super) fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<S
     }
 
     let changes = changes(spec, probes);
-    if changes.is_empty() {
+    if !changes.iter().any(Change::touches_container) {
         errors.push(SpecError::InPlaceNothingToDo);
     }
 
@@ -299,6 +329,21 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
                 out.push(Change::Add { track, kind, size });
                 track_changes(&mut out, selected, kind, common);
             }
+        }
+
+        // extractions should be kept last here so they are reported after the
+        // track's own changes in the GUI job preview
+        let extracted = spec.extracts.iter().find_map(|e| match e {
+            Extraction::Track { track: t, path } if *t == track => Some(path),
+            Extraction::Track { .. } => None,
+        });
+        if let Some(path) = extracted {
+            out.push(Change::Extract {
+                track,
+                kind,
+                path: path.clone(),
+                size,
+            });
         }
     }
 
@@ -459,7 +504,7 @@ fn present(value: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::spec::AttachmentSelection;
+    use crate::remux::spec::{AttachmentSelection, Destination};
     use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -886,6 +931,82 @@ mod tests {
     }
 
     #[test]
+    fn an_extraction_follows_its_tracks_lines() {
+        let probe = sample();
+        let mut s = spec(&probe);
+        s.select_tracks(&[0, 1, 3].map(TrackRef::input)).unwrap(); // drops 2
+        s.tracks[1].forced = Some(true);
+        let extract = |id: u64, name: &str| Extraction::Track {
+            track: TrackRef::input(id),
+            path: name.into(),
+        };
+        // listed out of order: the lines follow the tracks, not the list
+        s.extracts = vec![
+            extract(3, "in.srt"),
+            extract(2, "in.ger.ac3"),
+            extract(1, "in.eng.ac3"),
+        ];
+
+        let out = changes(&s, from_ref(&probe));
+        assert_eq!(
+            out,
+            vec![
+                Change::Flag {
+                    track: TrackRef::input(1),
+                    kind: TrackKind::Audio,
+                    flag: TrackFlag::Forced,
+                    set: true,
+                },
+                Change::Extract {
+                    track: TrackRef::input(1),
+                    kind: TrackKind::Audio,
+                    path: "in.eng.ac3".into(),
+                    size: None,
+                },
+                Change::Drop {
+                    track: TrackRef::input(2),
+                    kind: TrackKind::Audio,
+                    saves: Some(1_500_000),
+                },
+                Change::Extract {
+                    track: TrackRef::input(2),
+                    kind: TrackKind::Audio,
+                    path: "in.ger.ac3".into(),
+                    size: Some(1_500_000),
+                },
+                Change::Extract {
+                    track: TrackRef::input(3),
+                    kind: TrackKind::Subtitle,
+                    path: "in.srt".into(),
+                    size: None,
+                },
+            ]
+        );
+        assert!(out.iter().all(|c| c.track().is_some()));
+        assert!(!out[1].needs_remux() && !out[1].touches_container());
+    }
+
+    #[test]
+    fn an_extraction_is_not_an_in_place_change() {
+        let mut probe = sample();
+        probe.container.format = Some("matroska,webm".to_owned());
+        let mut s = spec(&probe);
+        s.destination = Destination::InPlace;
+        s.extracts.push(Extraction::Track {
+            track: TrackRef::input(1),
+            path: "in.ac3".into(),
+        });
+        assert_eq!(
+            in_place_blockers(&s, from_ref(&probe)),
+            vec![SpecError::InPlaceNothingToDo]
+        );
+
+        // beside a metadata edit it is an ordinary two-step job
+        s.tracks[1].forced = Some(true);
+        assert!(in_place_possible(&s, from_ref(&probe)));
+    }
+
+    #[test]
     fn display_wording() {
         let cases: Vec<(Change, &str)> = vec![
             (
@@ -945,6 +1066,24 @@ mod tests {
                     to: None,
                 },
                 "audio #2 name: \"Surround\" → none",
+            ),
+            (
+                Change::Extract {
+                    track: TrackRef::input(4),
+                    kind: TrackKind::Subtitle,
+                    path: "out/clip.eng.srt".into(),
+                    size: Some(12_595),
+                },
+                "extract subtitle #4 · clip.eng.srt · 12.3 KiB",
+            ),
+            (
+                Change::Extract {
+                    track: TrackRef::input(1),
+                    kind: TrackKind::Audio,
+                    path: "clip.ac3".into(),
+                    size: None,
+                },
+                "extract audio #1 · clip.ac3",
             ),
             (Change::Reorder, "reorder tracks"),
         ];
