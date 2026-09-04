@@ -136,8 +136,8 @@ async fn drive(
 ) -> Result<JobReport, Error> {
     let in_place = spec.in_place();
     let tmp = match &spec.destination {
-        Destination::NewFile { path, .. } => Some(staging_path(path)),
-        Destination::InPlace => None,
+        Destination::NewFile { path } => Some(staging_path(path)),
+        Destination::InPlace | Destination::Untouched => None,
     };
 
     // 0. injected steps for testing, skipping probe + validate + compile
@@ -411,6 +411,7 @@ mod tests {
             tracks: Vec::new(),
             keep_chapters: true,
             attachments: Vec::new(),
+            extracts: Vec::new(),
         }
     }
 

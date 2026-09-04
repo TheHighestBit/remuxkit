@@ -6,7 +6,7 @@ use super::spec::{TrackFlag, TrackSelection};
 /// The Matroska codec id the output would carry for `track`
 pub fn effective_codec_id<'a>(
     track: &'a TrackCommon,
-    _selection: &TrackSelection,
+    _selection: Option<&TrackSelection>,
 ) -> Option<&'a str> {
     track.codec_id.as_deref()
 }
@@ -57,7 +57,7 @@ pub fn file_name(
     selection: &TrackSelection,
     taken: &[impl AsRef<str>],
 ) -> Option<String> {
-    let ext = extension(effective_codec_id(track, selection)?)?;
+    let ext = extension(effective_codec_id(track, Some(selection))?)?;
 
     let mut base = stem.to_owned();
     if let Some(lang) = language(track, selection) {
