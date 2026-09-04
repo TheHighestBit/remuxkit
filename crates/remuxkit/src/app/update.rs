@@ -1042,6 +1042,7 @@ mod tests {
             outcome: JobOutcome::Success,
             verification: remux::Verification::Clean,
             output: None,
+            extracted: Vec::new(),
         });
         let _ = app.handle(Message::Job(id, JobUpdate::Finished(report)));
 

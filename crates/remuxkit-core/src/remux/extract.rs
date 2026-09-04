@@ -60,6 +60,12 @@ pub fn to_mkvextract_args(spec: &RemuxSpec, source: usize) -> Vec<OsString> {
     args
 }
 
+/// Whether the probe reads the format back; `usf` and `textst` have no
+/// demuxer in ffprobe
+pub fn probeable(ext: &str) -> bool {
+    !matches!(ext, "usf" | "textst")
+}
+
 /// The Matroska codec id the output would carry for `track`
 pub fn effective_codec_id<'a>(
     track: &'a TrackCommon,

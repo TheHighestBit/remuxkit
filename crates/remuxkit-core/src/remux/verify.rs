@@ -1,5 +1,5 @@
 use super::changes::attachment_name;
-use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind};
+use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, selectable};
 use crate::languages;
 use crate::probe::{Attachment, MediaInfo, Track, TrackCommon};
 
@@ -9,7 +9,7 @@ use crate::probe::{Attachment, MediaInfo, Track, TrackCommon};
 pub struct Divergence {
     /// Output track position (spec order); `None` = container level
     pub track: Option<usize>,
-    pub field: &'static str,
+    pub field: String,
     pub expected: String,
     pub actual: String,
 }
@@ -40,7 +40,7 @@ pub(crate) fn verify(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) ->
             if output.container.title.as_deref() != Some(title) {
                 out.push(Divergence {
                     track: None,
-                    field: "title",
+                    field: "title".to_owned(),
                     expected: format!("{title:?}"),
                     actual: show(output.container.title.as_deref()),
                 });
@@ -50,7 +50,7 @@ pub(crate) fn verify(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) ->
             if has_value(output.container.title.as_deref()) {
                 out.push(Divergence {
                     track: None,
-                    field: "title",
+                    field: "title".to_owned(),
                     expected: "(none)".to_owned(),
                     actual: show(output.container.title.as_deref()),
                 });
@@ -58,30 +58,21 @@ pub(crate) fn verify(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) ->
         }
     }
 
-    let actual: Vec<(TrackKind, &TrackCommon)> = output
-        .tracks
-        .iter()
-        .filter_map(|t| match t {
-            Track::Video(v) => Some((TrackKind::Video, &v.common)),
-            Track::Audio(a) => Some((TrackKind::Audio, &a.common)),
-            Track::Subtitle(s) => Some((TrackKind::Subtitle, &s.common)),
-            _ => None,
-        })
-        .collect();
+    let actual = selectable_tracks(output);
 
     if actual.len() != spec.tracks.len() {
         out.push(Divergence {
             track: None,
-            field: "track count",
+            field: "track count".to_owned(),
             expected: spec.tracks.len().to_string(),
             actual: actual.len().to_string(),
         });
     }
 
     for (position, (selected, (kind, common))) in spec.tracks.iter().zip(&actual).enumerate() {
-        let diverged = |field, expected: String, actual: String| Divergence {
+        let diverged = |field: &str, expected: String, actual: String| Divergence {
             track: Some(position),
-            field,
+            field: field.to_owned(),
             expected,
             actual,
         };
@@ -159,6 +150,67 @@ pub(crate) fn verify(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) ->
     out
 }
 
+/// The video, audio and subtitle tracks of a probe, in file order
+fn selectable_tracks(info: &MediaInfo) -> Vec<(TrackKind, &TrackCommon)> {
+    info.tracks
+        .iter()
+        .filter_map(|t| match t {
+            Track::Video(v) => Some((TrackKind::Video, &v.common)),
+            Track::Audio(a) => Some((TrackKind::Audio, &a.common)),
+            Track::Subtitle(s) => Some((TrackKind::Subtitle, &s.common)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the driver found at an extraction's path
+pub(crate) enum Found {
+    Missing,
+    Empty,
+    /// The probe could not read it
+    Unreadable,
+    Probed(MediaInfo),
+}
+
+/// The kind and ffprobe codec name of `track` as its source was probed.
+/// `probes` holds one probe per source
+pub(crate) fn source_codec(probes: &[MediaInfo], track: TrackRef) -> Option<(TrackKind, &str)> {
+    probes.get(track.source)?.tracks.iter().find_map(|t| {
+        let (id, kind, _) = selectable(t)?;
+        (id == track.id).then_some((kind, t.common()?.codec.as_str()))
+    })
+}
+
+/// An extracted file against the track it came from
+pub(crate) fn extraction(
+    name: &str,
+    kind: TrackKind,
+    codec: &str,
+    found: Found,
+) -> Option<Divergence> {
+    let actual = match found {
+        Found::Missing => "(missing)".to_owned(),
+        Found::Empty => "(empty)".to_owned(),
+        Found::Unreadable => "(unreadable)".to_owned(),
+        Found::Probed(file) => {
+            let tracks = selectable_tracks(&file);
+            match tracks[..] {
+                [(k, c)] if k == kind && c.codec == codec => return None,
+                [(k, c)] => format!("{k} ({})", c.codec),
+                [] => "no tracks".to_owned(),
+                _ => format!("{} tracks", tracks.len()),
+            }
+        }
+    };
+
+    Some(Divergence {
+        track: None,
+        field: format!("extracted {name}"),
+        expected: format!("{kind} ({codec})"),
+        actual,
+    })
+}
+
 /// Every kept and added attachment present, every dropped one gone, and
 /// nothing else there. Compared using filename and size, not the mkvmerge-assigned id,
 /// since we don't know it in advance for new attachments.
@@ -193,7 +245,8 @@ fn attachments(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) -> Vec<D
                 "dropped attachment"
             } else {
                 "attachment"
-            },
+            }
+            .to_owned(),
             expected: "(none)".to_owned(),
             actual: describe(extra),
         });
@@ -225,10 +278,10 @@ fn take(present: &mut Vec<Identity>, wanted: Identity) -> bool {
     }
 }
 
-fn missing(field: &'static str, wanted: Identity) -> Divergence {
+fn missing(field: &str, wanted: Identity) -> Divergence {
     Divergence {
         track: None,
-        field,
+        field: field.to_owned(),
         expected: describe(wanted),
         actual: "(missing)".to_owned(),
     }
@@ -297,6 +350,55 @@ mod tests {
     }
 
     #[test]
+    fn extracted_files_check_presence_kind_and_codec() {
+        let coded = |mut track: Track, codec: &str| {
+            track.common_mut().unwrap().codec = codec.to_owned();
+            track
+        };
+        let check = |found: Found| {
+            extraction("clip.eng.srt", TrackKind::Subtitle, "subrip", found).map(|d| d.to_string())
+        };
+        let diverged = |got: &str| {
+            Some(format!(
+                "extracted clip.eng.srt: expected subtitle (subrip), got {got}"
+            ))
+        };
+
+        assert_eq!(check(Found::Missing), diverged("(missing)"));
+        assert_eq!(check(Found::Empty), diverged("(empty)"));
+        assert_eq!(check(Found::Unreadable), diverged("(unreadable)"));
+        assert_eq!(
+            check(Found::Probed(info(vec![coded(subtitle(0), "subrip")]))),
+            None
+        );
+        assert_eq!(
+            check(Found::Probed(info(vec![coded(subtitle(0), "ass")]))),
+            diverged("subtitle (ass)")
+        );
+        assert_eq!(
+            check(Found::Probed(info(vec![coded(audio(common(0)), "ac3")]))),
+            diverged("audio (ac3)")
+        );
+        assert_eq!(check(Found::Probed(info(vec![]))), diverged("no tracks"));
+        assert_eq!(
+            check(Found::Probed(info(vec![
+                video(0),
+                coded(subtitle(1), "subrip")
+            ]))),
+            diverged("2 tracks")
+        );
+
+        // the expectation comes from the track's own probe
+        let probes = [info(vec![video(0), coded(subtitle(1), "subrip")])];
+        assert_eq!(
+            source_codec(&probes, TrackRef::input(1)),
+            Some((TrackKind::Subtitle, "subrip"))
+        );
+        assert_eq!(source_codec(&probes, TrackRef::input(9)), None);
+        assert_eq!(source_codec(&probes, TrackRef { source: 1, id: 0 }), None);
+    }
+
+    #[test]
     fn identity_is_clean() {
         let output = info(vec![video(0), audio(common(1)), subtitle(2)]);
         let spec = RemuxSpec::keeping_all(&output, "in.mkv", "out.mkv");
@@ -321,8 +423,8 @@ mod tests {
 
         // ...and one where nothing was applied
         let untouched = info(vec![video(0), audio(common(1))]);
-        let fields: Vec<&str> = verify(&spec, &source, &untouched)
-            .iter()
+        let fields: Vec<String> = verify(&spec, &source, &untouched)
+            .into_iter()
             .map(|d| d.field)
             .collect();
         assert_eq!(fields, ["title", "default flag", "name"]);
@@ -340,7 +442,7 @@ mod tests {
             divergences[0],
             Divergence {
                 track: None,
-                field: "track count",
+                field: "track count".to_owned(),
                 expected: "2".to_owned(),
                 actual: "1".to_owned(),
             }
@@ -373,8 +475,8 @@ mod tests {
         // ...but swapped within the class, every per-field check would
         // pass; only the UID identity betrays the wrong order
         let swapped = info(vec![audio(with_uid(0, 222)), audio(with_uid(1, 111))]);
-        let fields: Vec<&str> = verify(&spec, &source, &swapped)
-            .iter()
+        let fields: Vec<String> = verify(&spec, &source, &swapped)
+            .into_iter()
             .map(|d| d.field)
             .collect();
         assert_eq!(fields, ["uid", "uid"]);
@@ -443,8 +545,8 @@ mod tests {
         kept.title = Some("still here".to_owned());
         let mut output = info(vec![audio(kept)]);
         output.container.title = Some("still titled".to_owned());
-        let fields: Vec<&str> = verify(&spec, &source, &output)
-            .iter()
+        let fields: Vec<String> = verify(&spec, &source, &output)
+            .into_iter()
             .map(|d| d.field)
             .collect();
         assert_eq!(fields, ["title", "name"]);

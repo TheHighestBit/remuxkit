@@ -157,6 +157,16 @@ async fn extractions_land_beside_an_untouched_source() {
     ));
     assert_eq!(steps_announced(&events), [0], "one read of the source");
     assert!(report.output.is_none(), "no container was written");
+    match &report.verification {
+        Verification::Clean => {}
+        other => panic!("expected clean verification, got: {other:?}"),
+    }
+    let verified: Vec<(&Path, bool)> = report
+        .extracted
+        .iter()
+        .map(|e| (e.path.as_path(), e.size.is_some_and(|s| s > 0)))
+        .collect();
+    assert_eq!(verified, [(audio.as_path(), true), (subs.as_path(), true)]);
     for file in [&audio, &subs] {
         let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
         assert!(size > 0, "{} landed with content", file.display());
@@ -213,6 +223,8 @@ async fn drop_and_keep_reads_once_and_remuxes_once() {
     let kinds: Vec<&str> = tracks.iter().map(|t| t.0).collect();
     assert_eq!(kinds, ["video", "audio"]);
     assert!(std::fs::metadata(&german).unwrap().len() > 0);
+    assert_eq!(report.extracted.len(), 1);
+    assert_eq!(report.extracted[0].path, german);
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
         3,

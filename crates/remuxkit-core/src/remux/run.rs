@@ -6,7 +6,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use super::extract;
 use super::plan::{Step, compile};
 use super::spec::{Destination, Extraction, RemuxSpec, staging_path};
-use super::verify::{self, Divergence};
+use super::verify::{self, Divergence, Found};
 use crate::error::Error;
 use crate::job::{Job, JobCanceller, JobError, JobEvent, JobOutcome};
 use crate::probe::{self, MediaInfo};
@@ -110,6 +110,16 @@ pub struct JobReport {
     pub verification: Verification,
     /// The output as probed for verification; frontends read its size
     pub output: Option<MediaInfo>,
+    /// What the job wrote beside the container, as verified
+    pub extracted: Vec<Extracted>,
+}
+
+/// A file the job wrote beside the container
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extracted {
+    pub path: PathBuf,
+    /// Its size on disk; `None` when it is not there
+    pub size: Option<u64>,
 }
 
 /// Post-job verification
@@ -139,8 +149,8 @@ async fn drive(
     let (staged, files) = stage(spec);
 
     // 0. injected steps for testing, skipping probe + validate + compile
-    let (steps, input) = match injected {
-        Some(injected) => injected,
+    let (steps, probes) = match injected {
+        Some((steps, input)) => (steps, vec![input]),
         None => {
             // 1. the staleness check: every source must still match the
             // spec. A cancel during the probes takes effect once they return
@@ -154,8 +164,8 @@ async fn drive(
             // 2. compile, against the staging names
             let steps = compile(&staged, &probes);
 
-            // input's probe still needed for verification
-            (steps, probes.swap_remove(0))
+            // the probes are needed again for verification
+            (steps, probes)
         }
     };
     if cancel_requested(cancel).await {
@@ -211,22 +221,24 @@ async fn drive(
             .map_err(|source| Error::Finalize { tmp: f.tmp, source })?;
     }
 
-    // 5. verify: probe the result and check it against the spec.
-    //
-    // TODO: verify the extracts too.
+    // 5. verify: the extractions on disk, and the container probed and
+    // checked against the spec when one was written
+    let (extracted, mut divergences) = verify_extractions(tools, spec, &probes).await;
     if !spec.destination.writes_container() {
         return Ok(JobReport {
             outcome,
-            verification: Verification::Clean,
+            verification: verdict(divergences),
             output: None,
+            extracted,
         });
     }
 
     let (verification, output) = match probe::probe_with(tools, spec.target()).await {
-        Ok(output) => match verify::verify(spec, &input, &output) {
-            d if d.is_empty() => (Verification::Clean, Some(output)),
-            d => (Verification::Diverged(d), Some(output)),
-        },
+        Ok(output) => {
+            let mut container = verify::verify(spec, &probes[0], &output);
+            container.append(&mut divergences);
+            (verdict(container), Some(output))
+        }
         Err(e) => (Verification::Failed(e), None),
     };
 
@@ -234,7 +246,57 @@ async fn drive(
         outcome,
         verification,
         output,
+        extracted,
     })
+}
+
+fn verdict(divergences: Vec<Divergence>) -> Verification {
+    if divergences.is_empty() {
+        Verification::Clean
+    } else {
+        Verification::Diverged(divergences)
+    }
+}
+
+/// Every extraction as found on disk, with whatever disagrees with the
+/// track it came from
+async fn verify_extractions(
+    tools: &Tools,
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+) -> (Vec<Extracted>, Vec<Divergence>) {
+    let mut extracted = Vec::with_capacity(spec.extracts.len());
+    let mut divergences = Vec::new();
+    for Extraction::Track { track, path } in &spec.extracts {
+        let size = tokio::fs::metadata(path).await.ok().map(|m| m.len());
+        extracted.push(Extracted {
+            path: path.clone(),
+            size,
+        });
+
+        // TODO: the effective codec, once a transform can change it
+        let Some((kind, codec)) = verify::source_codec(probes, *track) else {
+            continue;
+        };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let found = match size {
+            None => Found::Missing,
+            Some(0) => Found::Empty,
+            // a format the probe does not read. Can only check for presence.
+            Some(_) if !extract::probeable(ext) => continue,
+            Some(_) => match probe::probe_with(tools, path).await {
+                Ok(file) => Found::Probed(file),
+                Err(_) => Found::Unreadable,
+            },
+        };
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        divergences.extend(verify::extraction(&name, kind, codec, found));
+    }
+
+    (extracted, divergences)
 }
 
 /// A file the job writes under a staging name, and where it lands
@@ -921,6 +983,9 @@ mod tests {
         assert!(matches!(report.verification, Verification::Clean));
         assert!(report.output.is_none(), "no container, no container facts");
         assert!(audio.exists());
+        assert_eq!(report.extracted.len(), 1);
+        assert_eq!(report.extracted[0].path, audio);
+        assert!(report.extracted[0].size.is_some_and(|s| s > 0));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 }
