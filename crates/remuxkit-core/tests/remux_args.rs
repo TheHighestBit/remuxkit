@@ -56,10 +56,7 @@ fn green_mile_identity_args() {
 fn green_mile_extract_args() {
     let (info, mut spec) = identity("green-mile");
     spec.extracts = [(2, "green-mile.eng.ac3"), (4, "green-mile.eng.sup")]
-        .map(|(id, name)| Extraction::Track {
-            track: TrackRef::input(id),
-            path: name.into(),
-        })
+        .map(|(id, name)| Extraction::track(TrackRef::input(id), name))
         .to_vec();
     assert_eq!(spec.validate(from_ref(&info)), Ok(()));
 

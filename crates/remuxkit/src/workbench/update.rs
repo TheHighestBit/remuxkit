@@ -918,10 +918,10 @@ mod tests {
         );
 
         // an extraction's ↺ removes its entry
-        b.edits.spec.extracts.push(Extraction::Track {
-            track: input(2),
-            path: "in.ac3".into(),
-        });
+        b.edits
+            .spec
+            .extracts
+            .push(Extraction::track(input(2), "in.ac3"));
         b.reset(&Change::Extract {
             track: input(2),
             kind: TrackKind::Audio,

@@ -4,7 +4,8 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobError, JobEvent, JobOutcome};
 use remuxkit_core::probe;
 use remuxkit_core::remux::{
-    self, AttachmentSelection, Edit, RemuxSpec, SpecError, TrackRef, TrackSelection, Verification,
+    self, AttachmentSelection, Edit, Extraction, RemuxSpec, SpecError, TrackRef, TrackSelection,
+    Verification,
 };
 use remuxkit_core::tools::Tools;
 
@@ -80,6 +81,145 @@ async fn synthesize(ffmpeg: &Path, dir: &Path) -> PathBuf {
 
     assert!(status.success(), "ffmpeg generates the synthetic input");
     input
+}
+
+/// Two seconds of test pattern with an AC-3 track and an SRT track, both
+/// English; the SRT source file is removed so the directory stays countable
+async fn synthesize_with_subtitle(ffmpeg: &Path, dir: &Path) -> PathBuf {
+    let subs = dir.join("source.srt");
+    std::fs::write(&subs, "1\n00:00:00,500 --> 00:00:01,500\nHello\n").unwrap();
+    let input = dir.join("input.mkv");
+    let status = tokio::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=320x240:rate=25",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+        .arg("-i")
+        .arg(&subs)
+        .args(["-map", "0:v", "-map", "1:a", "-map", "2:s"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast"])
+        .args(["-c:a", "ac3", "-c:s", "srt"])
+        .args(["-metadata:s:a:0", "language=eng"])
+        .args(["-metadata:s:s:0", "language=eng"])
+        .arg(&input)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+
+    assert!(status.success(), "ffmpeg generates the subtitled input");
+    std::fs::remove_file(&subs).unwrap();
+    input
+}
+
+/// The indices the driver announced, in order
+fn steps_announced(events: &[JobEvent]) -> Vec<usize> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            JobEvent::Step(i) => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn extractions_land_beside_an_untouched_source() {
+    let Some((tools, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("extract");
+    let input = synthesize_with_subtitle(&ffmpeg, &dir).await;
+    let before = std::fs::metadata(&input).unwrap().len();
+
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), remux::Destination::Untouched);
+    let audio = dir.join("input.eng.ac3");
+    let subs = dir.join("input.eng.srt");
+    spec.extracts = vec![
+        Extraction::track(TrackRef::input(1), &audio),
+        Extraction::track(TrackRef::input(2), &subs),
+    ];
+
+    let mut running = remux::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+
+    assert!(matches!(
+        report.outcome,
+        JobOutcome::Success | JobOutcome::SuccessWithWarnings
+    ));
+    assert_eq!(steps_announced(&events), [0], "one read of the source");
+    assert!(report.output.is_none(), "no container was written");
+    for file in [&audio, &subs] {
+        let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        assert!(size > 0, "{} landed with content", file.display());
+    }
+    assert!(std::fs::read_to_string(&subs).unwrap().contains("Hello"));
+    assert_eq!(
+        std::fs::metadata(&input).unwrap().len(),
+        before,
+        "the source is untouched"
+    );
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        3,
+        "the input and its two extractions; no staging name left behind"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn drop_and_keep_reads_once_and_remuxes_once() {
+    let Some((tools, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("drop-and-keep");
+    let input = synthesize(&ffmpeg, &dir).await;
+    let output = dir.join("out.mkv");
+
+    // the German audio leaves the container and lands as a file
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+    spec.tracks.retain(|t| t.id != 2);
+    let german = dir.join("out.ger.ac3");
+    spec.extracts
+        .push(Extraction::track(TrackRef::input(2), &german));
+
+    let mut running = remux::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+
+    assert!(matches!(
+        report.outcome,
+        JobOutcome::Success | JobOutcome::SuccessWithWarnings
+    ));
+    assert_eq!(steps_announced(&events), [0, 1], "extract, then remux");
+    match &report.verification {
+        Verification::Clean => {}
+        other => panic!("expected clean verification, got: {other:?}"),
+    }
+    let tracks = tracks_of(report.output.as_ref().expect("the output was probed"));
+    let kinds: Vec<&str> = tracks.iter().map(|t| t.0).collect();
+    assert_eq!(kinds, ["video", "audio"]);
+    assert!(std::fs::metadata(&german).unwrap().len() > 0);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        3,
+        "the input, the output and the extraction"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What a user borrows from: a bare audio stream and a subtitle file

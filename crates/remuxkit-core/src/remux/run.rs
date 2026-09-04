@@ -1,9 +1,11 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use super::extract;
 use super::plan::{Step, compile};
-use super::spec::{Destination, RemuxSpec, staging_path};
+use super::spec::{Destination, Extraction, RemuxSpec, staging_path};
 use super::verify::{self, Divergence};
 use crate::error::Error;
 use crate::job::{Job, JobCanceller, JobError, JobEvent, JobOutcome};
@@ -134,11 +136,7 @@ async fn drive(
     events: &mpsc::Sender<JobEvent>,
     cancel: &Notify,
 ) -> Result<JobReport, Error> {
-    let in_place = spec.in_place();
-    let tmp = match &spec.destination {
-        Destination::NewFile { path } => Some(staging_path(path)),
-        Destination::InPlace | Destination::Untouched => None,
-    };
+    let (staged, files) = stage(spec);
 
     // 0. injected steps for testing, skipping probe + validate + compile
     let (steps, input) = match injected {
@@ -153,16 +151,8 @@ async fn drive(
             spec.validate(&probes)
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
-            // 2. compile
-            let steps = if let Some(tmp) = &tmp {
-                let staged = RemuxSpec {
-                    destination: Destination::new_file(tmp.clone()),
-                    ..spec.clone()
-                };
-                compile(&staged, &probes)
-            } else {
-                compile(spec, &probes)
-            };
+            // 2. compile, against the staging names
+            let steps = compile(&staged, &probes);
 
             // input's probe still needed for verification
             (steps, probes.swap_remove(0))
@@ -172,8 +162,9 @@ async fn drive(
         return Err(Error::Job(JobError::Cancelled));
     }
 
-    // 3. the steps, in order
-    let owns_tmp = tmp.as_ref().is_some_and(|tmp| !tmp.exists());
+    // 3. the steps, in order; a staging file that sat there before the
+    // job is not the job's to delete
+    let owned: Vec<&Staged> = files.iter().filter(|f| !f.tmp.exists()).collect();
     let ctx = StepContext {
         tools,
         events,
@@ -181,39 +172,56 @@ async fn drive(
     };
 
     let mut outcome = JobOutcome::Success;
-    for step in &steps {
-        let result = match step.run(&ctx).await {
-            // a cancel that raced the step's completion still cancels a
-            // staged job; an in-place job has already changed the source,
-            // so reporting it cancelled would misrepresent what happened
-            Ok(_) if !in_place && cancel_requested(cancel).await => {
-                Err(Error::Job(JobError::Cancelled))
+    let result = async {
+        for (i, step) in steps.iter().enumerate() {
+            tokio::select! {
+                _ = events.send(JobEvent::Step(i)) => {}
+                _ = cancel.notified() => return Err(Error::Job(JobError::Cancelled)),
             }
-            result => result,
-        };
 
-        match result {
-            Ok(JobOutcome::Success) => {}
-            Ok(JobOutcome::SuccessWithWarnings) => outcome = JobOutcome::SuccessWithWarnings,
-            Err(e) => {
-                if let (true, Some(tmp)) = (owns_tmp, &tmp) {
-                    let _ = tokio::fs::remove_file(tmp).await;
-                }
+            if step.run(&ctx).await? == JobOutcome::SuccessWithWarnings {
+                outcome = JobOutcome::SuccessWithWarnings;
+            }
 
-                return Err(e);
+            // a cancel that raced the step's completion still cancels while
+            // the step could have been killed; mkvpropedit has already
+            // changed the source, so reporting it cancelled would
+            // misrepresent what happened
+            if step.interruptible() && cancel_requested(cancel).await {
+                return Err(Error::Job(JobError::Cancelled));
             }
         }
+
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = result {
+        for f in owned {
+            let _ = tokio::fs::remove_file(&f.tmp).await;
+        }
+
+        return Err(e);
     }
 
-    // 4. finalise: rename the staging file into place; an in-place job
-    // already wrote its target, the source
-    if let Some(tmp) = tmp {
-        tokio::fs::rename(&tmp, spec.target())
+    // 4. finalise: every staged file into place, the container first
+    for f in files {
+        tokio::fs::rename(&f.tmp, &f.target)
             .await
-            .map_err(|source| Error::Finalize { tmp, source })?;
+            .map_err(|source| Error::Finalize { tmp: f.tmp, source })?;
     }
 
-    // 5. verify: probe the result and check it against the spec
+    // 5. verify: probe the result and check it against the spec.
+    //
+    // TODO: verify the extracts too.
+    if !spec.destination.writes_container() {
+        return Ok(JobReport {
+            outcome,
+            verification: Verification::Clean,
+            output: None,
+        });
+    }
+
     let (verification, output) = match probe::probe_with(tools, spec.target()).await {
         Ok(output) => match verify::verify(spec, &input, &output) {
             d if d.is_empty() => (Verification::Clean, Some(output)),
@@ -227,6 +235,44 @@ async fn drive(
         verification,
         output,
     })
+}
+
+/// A file the job writes under a staging name, and where it lands
+struct Staged {
+    tmp: PathBuf,
+    target: PathBuf,
+}
+
+/// The spec with every path the job writes swapped for its staging name,
+/// beside the files that move into place after the last step
+fn stage(spec: &RemuxSpec) -> (RemuxSpec, Vec<Staged>) {
+    let mut staged = spec.clone();
+    let mut files = Vec::new();
+
+    if let Destination::NewFile { path } = &spec.destination {
+        let tmp = staging_path(path);
+        files.push(Staged {
+            tmp: tmp.clone(),
+            target: path.clone(),
+        });
+
+        staged.destination = Destination::new_file(tmp);
+    }
+
+    for Extraction::Track { path, .. } in &mut staged.extracts {
+        let tmp = extract::staging_path(path);
+        let written = extract::files_written(&tmp).into_iter();
+        for (from, to) in written.zip(extract::files_written(path)) {
+            files.push(Staged {
+                tmp: from,
+                target: to,
+            });
+        }
+
+        *path = tmp;
+    }
+
+    (staged, files)
 }
 
 /// Whether cancel has been requested, without awaiting it
@@ -300,7 +346,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::remux::Edit;
+    use crate::remux::{Edit, TrackRef};
 
     struct TestCtx {
         tools: Tools,
@@ -603,6 +649,17 @@ mod tests {
         );
     }
 
+    /// Drain events until the step reports progress
+    async fn until_progress(events: &mut mpsc::Receiver<JobEvent>) -> bool {
+        while let Some(event) = events.recv().await {
+            if matches!(event, JobEvent::Progress(_)) {
+                return true;
+            }
+        }
+
+        false
+    }
+
     /// The driver cleans up with nothing left to await; poll for it
     async fn removed(path: &Path) -> bool {
         for _ in 0..100 {
@@ -624,7 +681,10 @@ mod tests {
             script: hanging_script(&tmp),
         }];
         let mut running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
-        assert!(running.events.recv().await.is_some(), "the step is running");
+        assert!(
+            until_progress(&mut running.events).await,
+            "the step is running"
+        );
         assert!(tmp.exists(), "the step wrote its staging file");
 
         // e.g. a GUI task aborted without waiting for the report
@@ -682,7 +742,10 @@ mod tests {
             },
         ];
         let mut running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
-        assert!(running.events.recv().await.is_some(), "step 1 is running");
+        assert!(
+            until_progress(&mut running.events).await,
+            "step 1 is running"
+        );
         running.cancel();
 
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), running.wait())
@@ -716,7 +779,10 @@ mod tests {
 
         let steps = vec![Step::Script { script }];
         let mut running = scripted(&bogus_tools(), &job_spec(output.clone()), steps);
-        assert!(running.events.recv().await.is_some(), "the step is running");
+        assert!(
+            until_progress(&mut running.events).await,
+            "the step is running"
+        );
 
         // stop draining and let every channel in the chain fill up
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -730,5 +796,131 @@ mod tests {
             "got: {result:?}"
         );
         assert!(!tmp.exists(), "cancel must remove the staging file");
+    }
+
+    #[tokio::test]
+    async fn successful_job_renames_every_extraction() {
+        let dir = test_dir("extract-success");
+        let output = dir.join("out.mkv");
+        let audio = dir.join("out.eng.ac3");
+        let subs = dir.join("out.idx");
+        let mut spec = job_spec(output.clone());
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(1), &audio),
+            Extraction::track(TrackRef::input(2), &subs),
+        ];
+
+        // the marker sits before the extension, and VobSub's twin follows it
+        let staged_audio = extract::staging_path(&audio);
+        let staged_idx = extract::staging_path(&subs);
+        assert_eq!(staged_audio, dir.join("out.eng.remuxkit-tmp.ac3"));
+        let steps = [
+            staged_audio,
+            staged_idx.clone(),
+            staged_idx.with_extension("sub"),
+            staging_path(&output),
+        ]
+        .iter()
+        .map(|path| Step::Script {
+            script: writing_script(path, 0),
+        })
+        .collect();
+
+        let mut running = scripted(&bogus_tools(), &spec, steps);
+        let mut announced = Vec::new();
+        while let Some(event) = running.events.recv().await {
+            if let JobEvent::Step(i) = event {
+                announced.push(i);
+            }
+        }
+        let report = running.wait().await.unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert_eq!(announced, [0, 1, 2, 3], "one step event ahead of each step");
+        for file in [&output, &audio, &subs, &dir.join("out.sub")] {
+            assert!(file.exists(), "{} landed", file.display());
+        }
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            4,
+            "no staging name left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_container_step_removes_the_finished_extraction() {
+        let dir = test_dir("extract-failed");
+        let audio = dir.join("out.ac3");
+        let mut spec = job_spec(dir.join("out.mkv"));
+        spec.extracts = vec![Extraction::track(TrackRef::input(1), &audio)];
+        let staged = extract::staging_path(&audio);
+
+        let steps = vec![
+            Step::Script {
+                script: writing_script(&staged, 0),
+            },
+            Step::Script {
+                script: "exit 2".to_owned(),
+            },
+        ];
+        match scripted(&bogus_tools(), &spec, steps).wait().await {
+            Err(Error::Job(JobError::Failed { code: Some(2), .. })) => {}
+            other => panic!("expected the failure, got: {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "nothing is in place until everything is"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_removes_the_staged_extraction() {
+        let dir = test_dir("extract-cancel");
+        let audio = dir.join("out.ac3");
+        let mut spec = job_spec(dir.join("out.mkv"));
+        spec.destination = Destination::Untouched;
+        spec.extracts = vec![Extraction::track(TrackRef::input(1), &audio)];
+        let staged = extract::staging_path(&audio);
+
+        let steps = vec![Step::Script {
+            script: hanging_script(&staged),
+        }];
+        let mut running = scripted(&bogus_tools(), &spec, steps);
+        assert!(
+            until_progress(&mut running.events).await,
+            "the step is running"
+        );
+        assert!(staged.exists());
+        running.cancel();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), running.wait())
+            .await
+            .expect("cancel must not hang");
+        assert!(
+            matches!(result, Err(Error::Job(JobError::Cancelled))),
+            "got: {result:?}"
+        );
+        assert!(!staged.exists() && !audio.exists());
+    }
+
+    #[tokio::test]
+    async fn untouched_job_writes_its_extractions_alone() {
+        let dir = test_dir("extract-untouched");
+        let audio = dir.join("out.ac3");
+        let mut spec = job_spec(dir.join("out.mkv"));
+        spec.destination = Destination::Untouched;
+        spec.extracts = vec![Extraction::track(TrackRef::input(1), &audio)];
+
+        let steps = vec![Step::Script {
+            script: writing_script(&extract::staging_path(&audio), 0),
+        }];
+        let report = scripted(&bogus_tools(), &spec, steps).wait().await.unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert!(matches!(report.verification, Verification::Clean));
+        assert!(report.output.is_none(), "no container, no container facts");
+        assert!(audio.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 }

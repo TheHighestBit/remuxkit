@@ -125,19 +125,15 @@ fn an_invalid_spec_still_gets_a_plan() {
     assert_eq!(plan.steps.len(), 1);
 }
 
-fn extract(id: u64, name: &str) -> Extraction {
-    Extraction::Track {
-        track: TrackRef::input(id),
-        path: name.into(),
-    }
-}
-
 #[test]
 fn extraction_steps_come_first_and_the_container_step_follows_the_destination() {
     // drop the commentary and keep it as a file
     let (info, mut spec) = identity("green-mile");
     spec.tracks.retain(|t| t.id != 3);
-    spec.extracts.push(extract(3, "green-mile.commentary.ac3"));
+    spec.extracts.push(Extraction::track(
+        TrackRef::input(3),
+        "green-mile.commentary.ac3",
+    ));
     let plan = remuxkit_core::remux::plan(&spec, from_ref(&info));
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
@@ -150,7 +146,8 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
     let (info, mut spec) = identity("green-mile");
     spec.destination = Destination::InPlace;
     spec.tracks[4].forced = Some(true);
-    spec.extracts.push(extract(4, "green-mile.eng.sup"));
+    spec.extracts
+        .push(Extraction::track(TrackRef::input(4), "green-mile.eng.sup"));
     let plan = remuxkit_core::remux::plan(&spec, from_ref(&info));
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
@@ -159,7 +156,8 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
     // untouched: the read alone, and no container to size
     let (info, mut spec) = identity("green-mile");
     spec.destination = Destination::Untouched;
-    spec.extracts.push(extract(4, "green-mile.eng.sup"));
+    spec.extracts
+        .push(Extraction::track(TrackRef::input(4), "green-mile.eng.sup"));
     let plan = remuxkit_core::remux::plan(&spec, from_ref(&info));
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();

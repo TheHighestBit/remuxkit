@@ -340,6 +340,13 @@ pub enum Extraction {
 }
 
 impl Extraction {
+    pub fn track(track: TrackRef, path: impl Into<PathBuf>) -> Extraction {
+        Extraction::Track {
+            track,
+            path: path.into(),
+        }
+    }
+
     /// The mkvmerge file id the extraction reads
     pub fn source(&self) -> usize {
         match self {
@@ -1229,8 +1236,10 @@ mod tests {
         ];
         spec.extras.push("extra.mkv".into());
         spec.tracks[1].source = 1;
-        spec.extracts
-            .push(extract(TrackRef { source: 1, id: 1 }, "extra.ac3"));
+        spec.extracts.push(Extraction::track(
+            TrackRef { source: 1, id: 1 },
+            "extra.ac3",
+        ));
 
         let roundtrip = |spec: &RemuxSpec| {
             let json = serde_json::to_string(spec).unwrap();
@@ -1290,7 +1299,10 @@ mod tests {
         )
         .unwrap();
         assert!(!spec.destination.writes_container());
-        assert_eq!(spec.extracts, [extract(TrackRef::input(0), "in.hevc")]);
+        assert_eq!(
+            spec.extracts,
+            [Extraction::track(TrackRef::input(0), "in.hevc")]
+        );
     }
 
     #[test]
@@ -1578,18 +1590,12 @@ mod tests {
         probe
     }
 
-    fn extract(track: TrackRef, path: impl Into<PathBuf>) -> Extraction {
-        Extraction::Track {
-            track,
-            path: path.into(),
-        }
-    }
-
     #[test]
     fn untouched_only_extracts() {
         let probe = matroska();
         let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
-        spec.extracts.push(extract(TrackRef::input(1), "in.ac3"));
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(1), "in.ac3"));
         assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
         assert!(!spec.destination.writes_container());
         assert_eq!(spec.target(), Path::new("in.mkv"));
@@ -1616,10 +1622,10 @@ mod tests {
         probe.tracks.push(coded(subtitle(3), "S_DVBSUB"));
         let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
         spec.extracts = vec![
-            extract(TrackRef::input(1), "in.ac3"),
-            extract(TrackRef::input(1), "again.ac3"),
-            extract(TrackRef::input(9), "nine.bin"),
-            extract(TrackRef::input(3), "in.dvb"),
+            Extraction::track(TrackRef::input(1), "in.ac3"),
+            Extraction::track(TrackRef::input(1), "again.ac3"),
+            Extraction::track(TrackRef::input(9), "nine.bin"),
+            Extraction::track(TrackRef::input(3), "in.dvb"),
         ];
         assert_eq!(
             spec.validate(from_ref(&probe)),
@@ -1642,13 +1648,14 @@ mod tests {
         excluded.select_tracks(&[0].map(TrackRef::input)).unwrap();
         excluded
             .extracts
-            .push(extract(TrackRef::input(1), "in.ac3"));
+            .push(Extraction::track(TrackRef::input(1), "in.ac3"));
         assert_eq!(excluded.validate(from_ref(&probe)), Ok(()));
 
         // mkvextract reads Matroska only
         let mp4 = info(vec![video(0), audio(1, None)]);
         let mut spec = RemuxSpec::keeping_all_to(&mp4, "in.mp4", Destination::Untouched);
-        spec.extracts.push(extract(TrackRef::input(1), "in.aac"));
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(1), "in.aac"));
         assert_eq!(
             spec.validate(from_ref(&mp4)),
             Err(vec![SpecError::ExtractNotMatroska {
@@ -1665,8 +1672,8 @@ mod tests {
         // the output and a source are taken
         let mut spec = base.clone();
         spec.extracts = vec![
-            extract(TrackRef::input(0), "out.mkv"),
-            extract(TrackRef::input(1), "in.mkv"),
+            Extraction::track(TrackRef::input(0), "out.mkv"),
+            Extraction::track(TrackRef::input(1), "in.mkv"),
         ];
         assert_eq!(
             spec.validate(from_ref(&probe)),
@@ -1683,8 +1690,8 @@ mod tests {
         // of two extractions to one file, the second is at fault
         let mut spec = base.clone();
         spec.extracts = vec![
-            extract(TrackRef::input(1), "x.ac3"),
-            extract(TrackRef::input(2), "x.ac3"),
+            Extraction::track(TrackRef::input(1), "x.ac3"),
+            Extraction::track(TrackRef::input(2), "x.ac3"),
         ];
         assert_eq!(
             spec.validate(from_ref(&probe)),
@@ -1699,7 +1706,8 @@ mod tests {
         let existing = dir.join("existing.ac3");
         std::fs::write(&existing, b"precious").unwrap();
         let mut spec = base.clone();
-        spec.extracts.push(extract(TrackRef::input(1), &existing));
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(1), &existing));
         assert_eq!(
             spec.validate(from_ref(&probe)),
             Err(vec![SpecError::ExtractExists {
@@ -1719,7 +1727,8 @@ mod tests {
         std::fs::write(&existing, b"precious").unwrap();
 
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", &existing);
-        spec.extracts.push(extract(TrackRef::input(1), "in.ac3"));
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(1), "in.ac3"));
         assert_eq!(
             spec.validate(from_ref(&probe)),
             Err(vec![SpecError::OutputExists])
@@ -1733,8 +1742,10 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         assert_eq!(spec.add_extra("extra.mkv".into(), &extra), Some(1));
         assert_eq!(spec.add_extra("more.mkv".into(), &extra), Some(2));
-        spec.extracts
-            .push(extract(TrackRef { source: 1, id: 1 }, "extra.ac3"));
+        spec.extracts.push(Extraction::track(
+            TrackRef { source: 1, id: 1 },
+            "extra.ac3",
+        ));
         spec.tracks.retain(|t| t.source != 1);
 
         // mkvextract reads the extra: its path is no output
@@ -1753,12 +1764,12 @@ mod tests {
         );
 
         // once the extraction goes, the extra goes and the next moves up
-        spec.extracts = vec![extract(TrackRef { source: 2, id: 1 }, "more.ac3")];
+        spec.extracts = vec![Extraction::track(TrackRef { source: 2, id: 1 }, "more.ac3")];
         spec.prune_extras();
         assert_eq!(spec.extras, [PathBuf::from("more.mkv")]);
         assert_eq!(
             spec.extracts,
-            [extract(TrackRef { source: 1, id: 1 }, "more.ac3")]
+            [Extraction::track(TrackRef { source: 1, id: 1 }, "more.ac3")]
         );
         assert_eq!(spec.validate(&[input, extra]), Ok(()));
     }

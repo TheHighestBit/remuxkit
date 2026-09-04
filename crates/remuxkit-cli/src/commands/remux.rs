@@ -282,6 +282,8 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
                 }
                 // error messages resurface in the final job error
                 Some(JobEvent::Error(_)) => {}
+                // progress restarts per step
+                Some(JobEvent::Step(_)) => {}
                 None => break,
             },
             _ = &mut interrupt, if !cancelling => {

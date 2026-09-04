@@ -1,10 +1,39 @@
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use crate::languages;
 use crate::probe::TrackCommon;
 
 use super::args::safe_path;
-use super::spec::{Extraction, RemuxSpec, TrackFlag, TrackSelection};
+use super::spec::{Extraction, RemuxSpec, STAGING_SUFFIX, TrackFlag, TrackSelection};
+
+/// `clip.eng.srt` is written as `clip.eng.remuxkit-tmp.srt` until the job
+/// completes: the marker before the extension, since mkvextract derives
+/// VobSub's `.sub` from the name it is given
+pub(super) fn staging_path(path: &Path) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    name.push(STAGING_SUFFIX);
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+
+    path.with_file_name(name)
+}
+
+/// The files mkvextract writes for an extraction to `path`: the file, and
+/// VobSub's `.sub` beside its `.idx`
+pub(super) fn files_written(path: &Path) -> Vec<PathBuf> {
+    let mut files = vec![path.to_owned()];
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
+    {
+        files.push(path.with_extension("sub"));
+    }
+
+    files
+}
 
 /// mkvextract's command line for the extractions of mkvmerge file `source`:
 /// the file, then `tracks` with one `id:path` item each; empty when the
@@ -36,6 +65,7 @@ pub fn effective_codec_id<'a>(
     track: &'a TrackCommon,
     _selection: Option<&TrackSelection>,
 ) -> Option<&'a str> {
+    // TODO: a transform on the selection changes the id it carries
     track.codec_id.as_deref()
 }
 
@@ -138,6 +168,29 @@ mod tests {
         let mut track = common(4);
         track.codec_id = Some(codec_id.to_owned());
         (track, TrackSelection::keeping(&subtitle(4)).unwrap())
+    }
+
+    #[test]
+    fn staging_keeps_the_extension_last() {
+        assert_eq!(
+            staging_path(Path::new("a/clip.eng.srt")),
+            Path::new("a/clip.eng.remuxkit-tmp.srt")
+        );
+        assert_eq!(
+            staging_path(Path::new("noext")),
+            Path::new("noext.remuxkit-tmp")
+        );
+        assert_eq!(
+            files_written(Path::new("a/clip.remuxkit-tmp.idx")),
+            [
+                PathBuf::from("a/clip.remuxkit-tmp.idx"),
+                PathBuf::from("a/clip.remuxkit-tmp.sub")
+            ]
+        );
+        assert_eq!(
+            files_written(Path::new("clip.srt")),
+            [PathBuf::from("clip.srt")]
+        );
     }
 
     #[test]

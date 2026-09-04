@@ -5,7 +5,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 /// One parsed line of a running job's machine-readable output
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobEvent {
-    /// Overall progress, `0.0..=1.0`
+    /// The driver starts the plan's step at this index.
+    /// Progress resets to 0.0 at the start of each step.
+    Step(usize),
+    /// Progress within the current step, `0.0..=1.0`
     Progress(f32),
     Warning(String),
     /// An error message; the job will end in [`JobError::Failed`]

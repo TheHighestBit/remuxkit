@@ -936,15 +936,11 @@ mod tests {
         let mut s = spec(&probe);
         s.select_tracks(&[0, 1, 3].map(TrackRef::input)).unwrap(); // drops 2
         s.tracks[1].forced = Some(true);
-        let extract = |id: u64, name: &str| Extraction::Track {
-            track: TrackRef::input(id),
-            path: name.into(),
-        };
         // listed out of order: the lines follow the tracks, not the list
         s.extracts = vec![
-            extract(3, "in.srt"),
-            extract(2, "in.ger.ac3"),
-            extract(1, "in.eng.ac3"),
+            Extraction::track(TrackRef::input(3), "in.srt"),
+            Extraction::track(TrackRef::input(2), "in.ger.ac3"),
+            Extraction::track(TrackRef::input(1), "in.eng.ac3"),
         ];
 
         let out = changes(&s, from_ref(&probe));
@@ -992,10 +988,8 @@ mod tests {
         probe.container.format = Some("matroska,webm".to_owned());
         let mut s = spec(&probe);
         s.destination = Destination::InPlace;
-        s.extracts.push(Extraction::Track {
-            track: TrackRef::input(1),
-            path: "in.ac3".into(),
-        });
+        s.extracts
+            .push(Extraction::track(TrackRef::input(1), "in.ac3"));
         assert_eq!(
             in_place_blockers(&s, from_ref(&probe)),
             vec![SpecError::InPlaceNothingToDo]
