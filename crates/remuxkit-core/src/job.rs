@@ -8,6 +8,8 @@ pub enum JobEvent {
     /// The driver starts the plan's step at this index.
     /// Progress resets to 0.0 at the start of each step.
     Step(usize),
+    /// Verify the final output against the spec
+    Verifying,
     /// Progress within the current step, `0.0..=1.0`
     Progress(f32),
     Warning(String),

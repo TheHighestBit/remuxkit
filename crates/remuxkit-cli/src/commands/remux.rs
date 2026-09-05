@@ -1,17 +1,20 @@
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
+use anstyle::Style;
 use anyhow::Context as _;
+use indicatif::ProgressBar;
 use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
-    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, StepInfo, TrackFlag, TrackRef,
-    TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
+    AttachmentSelection, Change, Destination, Edit, Plan, RemuxSpec, StepInfo, TrackFlag,
+    TrackKind, TrackRef, TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
 };
 use remuxkit_core::tools::Tools;
 
-use crate::RemuxOpts;
-use crate::theme::{DIM, Theme, WARN};
+use crate::theme::{DIM, KIND_AUDIO, KIND_OTHER, KIND_SUBTITLE, KIND_VIDEO, Theme, WARN};
+use crate::{RemuxOpts, progress};
 
 /// Probe, build the spec from the flags, and run the remux with a
 /// `\r`-updating status line; Ctrl+C cancels
@@ -22,14 +25,15 @@ pub(crate) async fn run(
     opts: &RemuxOpts,
 ) -> anyhow::Result<()> {
     let adds = added_files(&path, &opts.add)?;
-    draw_status("Probing input…");
+    let probing = progress::spinner("Probing input…");
     let mut probes = vec![probe::probe_with(tools, &path).await?];
     if !adds.is_empty() {
-        draw_status("Probing added files…");
+        probing.set_message("Probing added files…");
     }
     for extra in &adds {
         probes.push(probe::probe_with(tools, extra).await?);
     }
+    probing.finish_and_clear();
 
     let spec = build_spec(&probes, path, output, opts)?;
     finish(tools, &spec, &probes, opts.dry_run).await
@@ -43,13 +47,21 @@ pub(super) async fn finish(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     let plan = plan(spec, probes);
+    let th = Theme::detect();
     if dry_run {
-        clear_status();
-        anstream::print!("{}", render_plan(spec, &plan, &Theme::detect()));
+        anstream::print!("{}", render_plan(spec, &plan, &th));
         return Ok(());
     }
 
-    execute(tools, spec, &plan.steps, &Theme::detect()).await
+    if !plan.errors.is_empty() {
+        let lines: Vec<String> = plan.errors.iter().map(|e| format!("  ! {e}")).collect();
+        anyhow::bail!("cannot run:\n{}", lines.join("\n"));
+    }
+    for w in &plan.warnings {
+        anstream::println!("{}", th.paint(WARN, format!("! {w}")));
+    }
+
+    execute(tools, spec, &plan, &th).await
 }
 
 pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
@@ -57,7 +69,7 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
 
     // the letters the change lines address an added file's tracks by
     if !spec.extras.is_empty() {
-        out.push_str("Sources:\n");
+        out.push_str(&label(th, "Sources"));
         for (source, path) in spec.sources().enumerate() {
             let label = match source {
                 0 => String::new(),
@@ -71,20 +83,22 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
     if plan.changes.is_empty() {
         out.push_str("No changes: the output would match the source.\n");
     } else {
-        out.push_str("Changes:\n");
+        out.push_str(&label(th, "Changes"));
         for c in &plan.changes {
-            out.push_str(&format!("  {c}\n"));
+            out.push_str(&format!("  {}\n", paint_change(c, th)));
         }
     }
 
     if !plan.warnings.is_empty() {
-        out.push_str("\nWarnings:\n");
+        out.push('\n');
+        out.push_str(&label(th, "Warnings"));
         for w in &plan.warnings {
             out.push_str(&format!("{}\n", th.paint(WARN, format!("  ! {w}"))));
         }
     }
 
-    out.push_str("\nSteps:\n");
+    out.push('\n');
+    out.push_str(&label(th, "Steps"));
     for (i, step) in plan.steps.iter().enumerate() {
         let engine = th.paint(DIM, format!("({})", step.engine));
         out.push_str(&format!("  {}. {} {engine}\n", i + 1, step.title));
@@ -95,7 +109,11 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
             Some(b) => format_size(b),
             None => "?".to_owned(),
         };
-        out.push_str(&format!("\nEstimate: {} → {output}", format_size(input)));
+        out.push_str(&format!(
+            "\n{} {} → {output}",
+            th.paint(DIM, "Estimate:"),
+            format_size(input)
+        ));
         if let Some(saves) = plan.estimate.saves().filter(|s| *s > 0) {
             out.push_str(&format!(" (saves {})", format_size(saves)));
         }
@@ -103,13 +121,78 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
     }
 
     if !plan.errors.is_empty() {
-        out.push_str("\nCannot run:\n");
+        out.push('\n');
+        out.push_str(&label(th, "Cannot run"));
         for e in &plan.errors {
             out.push_str(&format!("{}\n", th.paint(WARN, format!("  ! {e}"))));
         }
     }
 
     out
+}
+
+/// A section label
+fn label(th: &Theme, name: &str) -> String {
+    format!("{}\n", th.paint(DIM, format!("{name}:")))
+}
+
+/// Color the change list
+fn paint_change(c: &Change, th: &Theme) -> String {
+    let mut line = c.to_string();
+    let mut paint = |part: &str, style: Style| {
+        line = line.replacen(part, &th.paint(style, part), 1);
+    };
+
+    match c {
+        Change::Drop { track, kind, saves } => {
+            paint(&format!("{kind} #{track}"), kind_style(*kind));
+            if let Some(b) = saves {
+                paint(&format!("(saves {})", format_size(*b)), DIM);
+            }
+        }
+        Change::Add { track, kind, size } => {
+            paint(&format!("{kind} #{track}"), kind_style(*kind));
+            if let Some(b) = size {
+                paint(&format!("({})", format_size(*b)), DIM);
+            }
+        }
+        Change::Extract {
+            track, kind, size, ..
+        } => {
+            paint(&format!("{kind} #{track}"), kind_style(*kind));
+            if let Some(b) = size {
+                paint(&format_size(*b), DIM);
+            }
+        }
+        Change::Flag { track, kind, .. }
+        | Change::Language { track, kind, .. }
+        | Change::Name { track, kind, .. } => {
+            paint(&format!("{kind} #{track}"), kind_style(*kind));
+        }
+        Change::Default { kind, .. } => paint(&kind.to_string(), kind_style(*kind)),
+        Change::DropAttachment { id, size, .. } => {
+            paint(&format!("attachment #{id}"), KIND_OTHER);
+            if let Some(b) = size {
+                paint(&format_size(*b), DIM);
+            }
+        }
+        Change::Attach { size, .. } => {
+            if let Some(b) = size {
+                paint(&format_size(*b), DIM);
+            }
+        }
+        Change::Title { .. } | Change::Reorder | Change::DropChapters => {}
+    }
+
+    line
+}
+
+fn kind_style(kind: TrackKind) -> Style {
+    match kind {
+        TrackKind::Video => KIND_VIDEO,
+        TrackKind::Audio => KIND_AUDIO,
+        TrackKind::Subtitle => KIND_SUBTITLE,
+    }
 }
 
 /// Map the CLI flags onto a spec, starting from the identity remux of
@@ -280,84 +363,104 @@ fn kept<'a>(
         .with_context(|| format!("{flag}: track {track} is not among the kept tracks"))
 }
 
-/// Run the plan and display progress, warnings, and verification results
-async fn execute(
-    tools: &Tools,
-    spec: &RemuxSpec,
-    steps: &[StepInfo],
-    th: &Theme,
-) -> anyhow::Result<()> {
-    // the driver's first phase re-probes the input for the staleness check
-    draw_status("Validating input…");
-    let mut running = remuxkit_core::remux::run(tools, spec);
-
-    // one long-lived listener for the whole run
-    let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
-    let mut cancelling = false;
-    let mut verb = "Working";
-    loop {
-        tokio::select! {
-            event = running.events.recv() => match event {
-                Some(JobEvent::Progress(p)) => draw_progress(verb, p),
-                Some(JobEvent::Warning(w)) => {
-                    clear_status();
-                    anstream::println!("{}", th.paint(WARN, format!("! {w}")));
-                }
-                // error messages resurface in the final job error
-                Some(JobEvent::Error(_)) => {}
-                // progress restarts per step
-                Some(JobEvent::Step(i)) => verb = steps.get(i).map_or("Working", step_verb),
-                None => break,
-            },
-            _ = &mut interrupt, if !cancelling => {
-                cancelling = true;
-                running.cancel();
-                clear_status();
-                if spec.in_place() {
-                    // the driver never kills mkvpropedit; a cancel only
-                    // takes effect if the edit has not started yet
-                    anstream::println!("cancelling; a started edit still finishes…");
-                } else {
-                    anstream::println!("cancelling…");
-                }
-            }
-        }
-    }
-
+/// Run the plan with a bar per step, then print the report
+async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> anyhow::Result<()> {
     let (noun, failed, done) = match spec.destination {
         Destination::NewFile { .. } => ("remux", "remux failed", "Remux complete"),
         Destination::InPlace => ("edit", "in-place edit failed", "Edited in place"),
         Destination::Untouched => ("extraction", "extraction failed", "Extraction complete"),
     };
 
-    let report = if cancelling {
-        let result = running.wait().await;
-        clear_status();
-        result.context(failed)?
-    } else {
-        draw_status("Verifying output…");
+    // the driver's first phase re-probes the input for the staleness check
+    let mut status = progress::spinner("Validating input…");
+    let mut step: Option<ProgressBar> = None;
+    let mut verifying = false;
+    let mut running = remuxkit_core::remux::run(tools, spec);
+
+    // one long-lived listener for the whole run
+    let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut cancelling = false;
+    loop {
         tokio::select! {
-            result = running.wait() => {
-                clear_status();
-                result.context(failed)?
-            }
-            _ = &mut interrupt => {
-                clear_status();
-                if spec.target().exists() {
+            event = running.events.recv() => match event {
+                Some(JobEvent::Step(i)) => {
+                    status.finish_and_clear();
+                    if let Some(bar) = step.take() {
+                        progress::done(&bar);
+                    }
+                    step = Some(progress::bar(plan.steps.get(i).map_or("Working", step_verb)));
+                }
+                Some(JobEvent::Progress(p)) => {
+                    if let Some(bar) = &step {
+                        progress::set(bar, p);
+                    }
+                }
+                Some(JobEvent::Warning(w)) => {
+                    let line = th.paint(WARN, format!("! {w}"));
+                    step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
+                }
+                // error messages resurface in the final job error
+                Some(JobEvent::Error(_)) => {}
+                Some(JobEvent::Verifying) => {
+                    if let Some(bar) = step.take() {
+                        progress::done(&bar);
+                    }
+                    status = progress::spinner("Verifying output…");
+                    verifying = true;
+                }
+                None => break,
+            },
+            _ = &mut interrupt, if !cancelling => {
+                if verifying {
+                    status.finish_and_clear();
                     anstream::println!("The {noun} itself is complete; only verification was skipped.");
                     anyhow::bail!("interrupted while verifying the output");
                 }
 
-                anyhow::bail!("interrupted while finalizing the output");
+                cancelling = true;
+                running.cancel();
+                let line = if spec.in_place() {
+                    // the driver never kills mkvpropedit; a cancel only
+                    // takes effect if the edit has not started yet
+                    "cancelling; a started edit still finishes…"
+                } else {
+                    "cancelling…"
+                };
+                step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
             }
         }
-    };
+    }
 
+    // the stream ends with the driver, so the result is already in
+    status.finish_and_clear();
+    let result = running.wait().await;
+    if let Some(bar) = step.take() {
+        if result.is_ok() {
+            progress::done(&bar);
+        } else {
+            progress::stop(&bar);
+        }
+    }
+    let report = result.context(failed)?;
+
+    // the bars sit above the report on a terminal
+    if std::io::stderr().is_terminal() {
+        anstream::println!();
+    }
     match report.outcome {
         JobOutcome::Success => anstream::println!("{done}."),
         JobOutcome::SuccessWithWarnings => {
             anstream::println!("{}", th.paint(WARN, format!("{done}, with warnings.")));
         }
+    }
+    if !report.extracted.is_empty() {
+        let files = match report.extracted.len() {
+            1 => "1 file".to_owned(),
+            n => format!("{n} files"),
+        };
+
+        let bytes: u64 = report.extracted.iter().filter_map(|e| e.size).sum();
+        anstream::println!("Extracted {files} · {}.", format_size(bytes));
     }
 
     match report.verification {
@@ -374,6 +477,7 @@ async fn execute(
             );
         }
         Verification::Diverged(divergences) => {
+            anstream::println!();
             anstream::println!("{}", th.paint(WARN, "! the output diverges from the spec:"));
             for d in divergences {
                 anstream::println!("{}", th.paint(WARN, format!("  ! {d}")));
@@ -387,58 +491,16 @@ async fn execute(
         }
     }
 
-    if !report.extracted.is_empty() {
-        let files = match report.extracted.len() {
-            1 => "1 file".to_owned(),
-            n => format!("{n} files"),
-        };
-
-        let bytes: u64 = report.extracted.iter().filter_map(|e| e.size).sum();
-        anstream::println!("Extracted {files} · {}.", format_size(bytes));
-    }
-
     Ok(())
 }
 
-fn draw_progress(verb: &str, fraction: f32) {
-    let percent = (fraction * 100.0).round() as u32;
-    draw_status(&format!("{verb}… {percent:>3}%"));
-}
-
-/// The progress line's verb while a step runs
+/// The bar's verb while a step runs
 fn step_verb(step: &StepInfo) -> &'static str {
     match step.engine {
         "mkvextract" => "Extracting",
         "mkvpropedit" => "Editing",
         _ => "Remuxing",
     }
-}
-
-/// Width every transient line is padded to, so a shorter one fully
-/// overwrites a longer one
-const STATUS_WIDTH: usize = 24;
-
-/// The `\r`-rewriting only makes sense on a terminal; piped output would
-/// just collect control-character garbage
-fn status_enabled() -> bool {
-    use std::io::IsTerminal as _;
-    std::io::stdout().is_terminal()
-}
-
-pub(super) fn draw_status(text: &str) {
-    if !status_enabled() {
-        return;
-    }
-    anstream::print!("\r{text:<STATUS_WIDTH$}");
-    let _ = std::io::Write::flush(&mut anstream::stdout());
-}
-
-pub(super) fn clear_status() {
-    if !status_enabled() {
-        return;
-    }
-    anstream::print!("\r{:STATUS_WIDTH$}\r", "");
-    let _ = std::io::Write::flush(&mut anstream::stdout());
 }
 
 #[cfg(test)]
@@ -663,6 +725,45 @@ mod tests {
         .unwrap();
         let rendered = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile", rendered);
+    }
+
+    #[test]
+    fn change_lines_take_the_probe_colours() {
+        let th = Theme { enabled: true };
+        let drop = Change::Drop {
+            track: TrackRef::input(3),
+            kind: TrackKind::Audio,
+            saves: Some(2048),
+        };
+        assert_eq!(
+            paint_change(&drop, &th),
+            format!(
+                "drop {} {}",
+                th.paint(KIND_AUDIO, "audio #3"),
+                th.paint(DIM, format!("(saves {})", format_size(2048)))
+            )
+        );
+
+        let default = Change::Default {
+            kind: TrackKind::Subtitle,
+            from: Vec::new(),
+            to: vec![TrackRef::input(4)],
+        };
+        assert_eq!(
+            paint_change(&default, &th),
+            format!("default {}: none → #4", th.paint(KIND_SUBTITLE, "subtitle"))
+        );
+
+        let title = Change::Title {
+            from: None,
+            to: Some("T".to_owned()),
+        };
+        assert_eq!(paint_change(&title, &th), title.to_string());
+        assert_eq!(
+            paint_change(&drop, &Theme::plain()),
+            drop.to_string(),
+            "plain output is core's wording"
+        );
     }
 
     #[test]

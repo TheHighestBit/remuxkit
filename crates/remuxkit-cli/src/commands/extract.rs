@@ -8,13 +8,14 @@ use remuxkit_core::remux::{
 };
 use remuxkit_core::tools::Tools;
 
-use super::remux::{draw_status, finish};
-use crate::ExtractOpts;
+use super::remux::finish;
+use crate::{ExtractOpts, progress};
 
 /// Probe, build the extract-only spec, and run it
 pub(crate) async fn run(tools: &Tools, path: PathBuf, opts: &ExtractOpts) -> anyhow::Result<()> {
-    draw_status("Probing input…");
+    let probing = progress::spinner("Probing input…");
     let probes = [probe::probe_with(tools, &path).await?];
+    probing.finish_and_clear();
     let spec = build_spec(&probes, path, opts)?;
 
     finish(tools, &spec, &probes, opts.dry_run).await

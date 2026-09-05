@@ -222,7 +222,9 @@ async fn drive(
     }
 
     // 5. verify: the extractions on disk, and the container probed and
-    // checked against the spec when one was written
+    // checked against the spec when one was written. The event is a
+    // courtesy to the frontends, never worth waiting on
+    let _ = events.try_send(JobEvent::Verifying);
     let (extracted, mut divergences) = verify_extractions(tools, spec, &probes).await;
     if !spec.destination.writes_container() {
         return Ok(JobReport {

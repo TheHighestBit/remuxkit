@@ -1,4 +1,5 @@
 mod commands;
+mod progress;
 mod theme;
 
 use std::path::PathBuf;
@@ -355,8 +356,14 @@ enum ColorMode {
 fn apply_color(color: ColorMode) {
     match color {
         ColorMode::Auto => {}
-        ColorMode::Always => anstream::ColorChoice::Always.write_global(),
-        ColorMode::Never => anstream::ColorChoice::Never.write_global(),
+        ColorMode::Always => {
+            anstream::ColorChoice::Always.write_global();
+            console::set_colors_enabled_stderr(true);
+        }
+        ColorMode::Never => {
+            anstream::ColorChoice::Never.write_global();
+            console::set_colors_enabled_stderr(false);
+        }
     }
 }
 

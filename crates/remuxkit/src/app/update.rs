@@ -387,8 +387,9 @@ impl App {
                         }
                         // error lines reappear in the final failure report
                         JobUpdate::Event(JobEvent::Error(_)) => {}
-                        // TODO: the workbench could show the step name
-                        JobUpdate::Event(JobEvent::Step(_)) => {}
+                        // TODO: the workbench could show the step name and the
+                        // verification phase
+                        JobUpdate::Event(JobEvent::Step(_) | JobEvent::Verifying) => {}
                         // the slot is free: the queue's head can start
                         JobUpdate::Finished(report) => {
                             let Some((run, took)) = end_run(file) else {
