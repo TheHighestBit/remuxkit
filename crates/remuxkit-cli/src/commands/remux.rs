@@ -5,8 +5,8 @@ use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
-    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
-    Verification, cover_name, cover_slot, plan, same_path,
+    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, StepInfo, TrackFlag, TrackRef,
+    TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
 };
 use remuxkit_core::tools::Tools;
 
@@ -32,18 +32,27 @@ pub(crate) async fn run(
     }
 
     let spec = build_spec(&probes, path, output, opts)?;
-    if opts.dry_run {
-        clear_status();
-        anstream::print!(
-            "{}",
-            render_plan(&spec, &plan(&spec, &probes), &Theme::detect())
-        );
-        return Ok(());
-    }
-    execute(tools, &spec, &Theme::detect()).await
+    finish(tools, &spec, &probes, opts.dry_run).await
 }
 
-fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
+/// Print the plan, or run it
+pub(super) async fn finish(
+    tools: &Tools,
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let plan = plan(spec, probes);
+    if dry_run {
+        clear_status();
+        anstream::print!("{}", render_plan(spec, &plan, &Theme::detect()));
+        return Ok(());
+    }
+
+    execute(tools, spec, &plan.steps, &Theme::detect()).await
+}
+
+pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
     let mut out = String::new();
 
     // the letters the change lines address an added file's tracks by
@@ -223,6 +232,14 @@ fn build_spec(
         });
     }
 
+    super::extract::add_extractions(
+        &mut spec,
+        probes,
+        &opts.extract,
+        opts.extract_dir.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("--extract: {e}"))?;
+
     Ok(spec)
 }
 
@@ -263,8 +280,13 @@ fn kept<'a>(
         .with_context(|| format!("{flag}: track {track} is not among the kept tracks"))
 }
 
-/// Run the remux and display progress, warnings, and verification results
-async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<()> {
+/// Run the plan and display progress, warnings, and verification results
+async fn execute(
+    tools: &Tools,
+    spec: &RemuxSpec,
+    steps: &[StepInfo],
+    th: &Theme,
+) -> anyhow::Result<()> {
     // the driver's first phase re-probes the input for the staleness check
     draw_status("Validating input…");
     let mut running = remuxkit_core::remux::run(tools, spec);
@@ -272,10 +294,11 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
     // one long-lived listener for the whole run
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
     let mut cancelling = false;
+    let mut verb = "Working";
     loop {
         tokio::select! {
             event = running.events.recv() => match event {
-                Some(JobEvent::Progress(p)) => draw_progress(p),
+                Some(JobEvent::Progress(p)) => draw_progress(verb, p),
                 Some(JobEvent::Warning(w)) => {
                     clear_status();
                     anstream::println!("{}", th.paint(WARN, format!("! {w}")));
@@ -283,7 +306,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
                 // error messages resurface in the final job error
                 Some(JobEvent::Error(_)) => {}
                 // progress restarts per step
-                Some(JobEvent::Step(_)) => {}
+                Some(JobEvent::Step(i)) => verb = steps.get(i).map_or("Working", step_verb),
                 None => break,
             },
             _ = &mut interrupt, if !cancelling => {
@@ -301,10 +324,10 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
         }
     }
 
-    let failed = if spec.in_place() {
-        "in-place edit failed"
-    } else {
-        "remux failed"
+    let (noun, failed, done) = match spec.destination {
+        Destination::NewFile { .. } => ("remux", "remux failed", "Remux complete"),
+        Destination::InPlace => ("edit", "in-place edit failed", "Edited in place"),
+        Destination::Untouched => ("extraction", "extraction failed", "Extraction complete"),
     };
 
     let report = if cancelling {
@@ -321,7 +344,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
             _ = &mut interrupt => {
                 clear_status();
                 if spec.target().exists() {
-                    anstream::println!("The remux itself is complete; only verification was skipped.");
+                    anstream::println!("The {noun} itself is complete; only verification was skipped.");
                     anyhow::bail!("interrupted while verifying the output");
                 }
 
@@ -330,11 +353,6 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
         }
     };
 
-    let done = if spec.in_place() {
-        "Edited in place"
-    } else {
-        "Remux complete"
-    };
     match report.outcome {
         JobOutcome::Success => anstream::println!("{done}."),
         JobOutcome::SuccessWithWarnings => {
@@ -344,7 +362,16 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
 
     match report.verification {
         Verification::Clean => {
-            anstream::println!("{}", th.paint(DIM, "Output verified against the spec."));
+            let what = if spec.destination.writes_container() {
+                "Output"
+            } else {
+                "Extractions"
+            };
+
+            anstream::println!(
+                "{}",
+                th.paint(DIM, format!("{what} verified against the spec."))
+            );
         }
         Verification::Diverged(divergences) => {
             anstream::println!("{}", th.paint(WARN, "! the output diverges from the spec:"));
@@ -360,12 +387,31 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, th: &Theme) -> anyhow::Result<
         }
     }
 
+    if !report.extracted.is_empty() {
+        let files = match report.extracted.len() {
+            1 => "1 file".to_owned(),
+            n => format!("{n} files"),
+        };
+
+        let bytes: u64 = report.extracted.iter().filter_map(|e| e.size).sum();
+        anstream::println!("Extracted {files} · {}.", format_size(bytes));
+    }
+
     Ok(())
 }
 
-fn draw_progress(fraction: f32) {
+fn draw_progress(verb: &str, fraction: f32) {
     let percent = (fraction * 100.0).round() as u32;
-    draw_status(&format!("Remuxing… {percent:>3}%"));
+    draw_status(&format!("{verb}… {percent:>3}%"));
+}
+
+/// The progress line's verb while a step runs
+fn step_verb(step: &StepInfo) -> &'static str {
+    match step.engine {
+        "mkvextract" => "Extracting",
+        "mkvpropedit" => "Editing",
+        _ => "Remuxing",
+    }
 }
 
 /// Width every transient line is padded to, so a shorter one fully
@@ -379,7 +425,7 @@ fn status_enabled() -> bool {
     std::io::stdout().is_terminal()
 }
 
-fn draw_status(text: &str) {
+pub(super) fn draw_status(text: &str) {
     if !status_enabled() {
         return;
     }
@@ -387,7 +433,7 @@ fn draw_status(text: &str) {
     let _ = std::io::Write::flush(&mut anstream::stdout());
 }
 
-fn clear_status() {
+pub(super) fn clear_status() {
     if !status_enabled() {
         return;
     }
@@ -421,6 +467,8 @@ mod tests {
             drop_attachments: Vec::new(),
             attach: Vec::new(),
             cover: Vec::new(),
+            extract: Vec::new(),
+            extract_dir: None,
             overwrite: false,
             in_place: false,
             dry_run: false,
@@ -809,5 +857,50 @@ mod tests {
         let spec = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
         let rendered = render_plan(&spec, &plan(&spec, &probes), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-with-extra", rendered);
+    }
+
+    #[test]
+    fn dry_run_renders_an_extraction_of_a_dropped_track() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.keep = Some(
+            (0..=23)
+                .filter(|id| *id != 4)
+                .map(TrackRef::input)
+                .collect(),
+        );
+        opts.extract = vec![(TrackRef::input(4), None)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        let rendered = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-extract-dropped", rendered);
+    }
+
+    #[test]
+    fn an_extraction_rides_along_in_place() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.in_place = true;
+        opts.title = Some("A Different Title".to_owned());
+        opts.extract = vec![(TrackRef::input(2), Some("audio.ac3".into()))];
+
+        let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
+        let p = plan(&spec, from_ref(&info));
+        assert_eq!(p.errors, Vec::new());
+        let engines: Vec<&str> = p.steps.iter().map(|s| s.engine).collect();
+        assert_eq!(engines, ["mkvextract", "mkvpropedit"]);
+
+        opts.extract = vec![(TrackRef::input(99), None)];
+        let err = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap_err();
+        assert!(
+            err.to_string().starts_with("--extract: track 99"),
+            "got: {err}"
+        );
     }
 }

@@ -1,0 +1,28 @@
+---
+source: crates/remuxkit-cli/src/commands/extract.rs
+expression: rendered
+---
+Changes:
+  extract subtitle #4 · in.en.sdh.sup · 34.3 MiB
+  extract subtitle #5 · in.zh.sup · 27.4 MiB
+  extract subtitle #6 · in.da.sup · 26.4 MiB
+  extract subtitle #7 · in.nl.sup · 26.0 MiB
+  extract subtitle #8 · in.fi.sup · 25.8 MiB
+  extract subtitle #9 · in.fr.sup · 29.5 MiB
+  extract subtitle #10 · in.de.sdh.sup · 32.7 MiB
+  extract subtitle #11 · in.el.sup · 28.8 MiB
+  extract subtitle #12 · in.it.sup · 27.9 MiB
+  extract subtitle #13 · in.it.sdh.sup · 32.0 MiB
+  extract subtitle #14 · in.ja.sup · 22.8 MiB
+  extract subtitle #15 · in.ko.sup · 19.9 MiB
+  extract subtitle #16 · in.no.sup · 29.3 MiB
+  extract subtitle #17 · in.pt.sup · 26.0 MiB
+  extract subtitle #18 · in.pt.18.sup · 27.8 MiB
+  extract subtitle #19 · in.es.sup · 28.7 MiB
+  extract subtitle #20 · in.es.20.sup · 30.6 MiB
+  extract subtitle #21 · in.sv.sup · 23.4 MiB
+  extract subtitle #22 · in.th.sup · 24.3 MiB
+  extract subtitle #23 · in.tr.sup · 26.7 MiB
+
+Steps:
+  1. extract (mkvextract)

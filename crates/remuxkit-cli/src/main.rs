@@ -4,7 +4,7 @@ mod theme;
 use std::path::PathBuf;
 
 use clap::Parser;
-use remuxkit_core::remux::TrackRef;
+use remuxkit_core::remux::{TrackKind, TrackRef};
 use remuxkit_core::tools::Tools;
 
 #[derive(Parser)]
@@ -51,6 +51,28 @@ enum Cli {
         /// Boxed to keep the subcommand enum small
         #[command(flatten)]
         opts: Box<RemuxOpts>,
+
+        #[command(flatten)]
+        tools: ToolArgs,
+
+        /// When to color the output
+        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        color: ColorMode,
+    },
+
+    /// Write tracks of a Matroska file to files of their own
+    ///
+    /// Tracks are addressed by the `#N` ids shown by `probe`.
+    /// One named without a path is written beside the
+    /// input as `<input>[.<lang>][.forced][.sdh].<ext>`, `in.en.sdh.sup`
+    /// for an English SDH subtitle of `in.mkv`.
+    #[command(after_help = EXTRACT_EXAMPLES)]
+    Extract {
+        /// The Matroska file to read
+        path: PathBuf,
+
+        #[command(flatten)]
+        opts: ExtractOpts,
 
         #[command(flatten)]
         tools: ToolArgs,
@@ -191,7 +213,16 @@ struct RemuxOpts {
     #[arg(long, value_name = "FILE")]
     cover: Vec<PathBuf>,
 
-    /// Replace the output file if it already exists
+    /// Also write a track to a file of its own, as `ID` or `ID:PATH`; without
+    /// a path it is named after its source, beside the input (repeatable).
+    #[arg(long = "extract", value_parser = parse_extract_item, value_name = "ID[:PATH]")]
+    extract: Vec<ExtractItem>,
+
+    /// Where the extractions named after their source go
+    #[arg(long, value_name = "DIR")]
+    extract_dir: Option<PathBuf>,
+
+    /// Replace the output file and any extraction that already exists
     #[arg(long)]
     overwrite: bool,
 
@@ -203,6 +234,56 @@ struct RemuxOpts {
     /// Print the plan without running it
     #[arg(long)]
     dry_run: bool,
+}
+
+/// The extraction flags, mapped onto an extract-only `RemuxSpec` by the
+/// extract command
+#[derive(clap::Args)]
+struct ExtractOpts {
+    /// Tracks to write, as `ID` or `ID:PATH`
+    #[arg(
+        value_name = "ID[:PATH]",
+        value_parser = parse_extract_item,
+        required_unless_present = "kind"
+    )]
+    items: Vec<ExtractItem>,
+
+    /// Every extractable track of a class, named after the input (repeatable)
+    #[arg(long, value_enum, value_name = "KIND")]
+    kind: Vec<Kind>,
+
+    /// Where the files named after the input go (default: beside it)
+    #[arg(long, value_name = "DIR")]
+    dir: Option<PathBuf>,
+
+    /// Replace files that already exist
+    #[arg(long)]
+    overwrite: bool,
+
+    /// Print the plan without running it
+    #[arg(long)]
+    dry_run: bool,
+}
+
+/// A track and where it goes; `None` = the derived name
+type ExtractItem = (TrackRef, Option<PathBuf>);
+
+/// A track class as `--kind` names it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Kind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+impl From<Kind> for TrackKind {
+    fn from(kind: Kind) -> TrackKind {
+        match kind {
+            Kind::Video => TrackKind::Video,
+            Kind::Audio => TrackKind::Audio,
+            Kind::Subtitle => TrackKind::Subtitle,
+        }
+    }
 }
 
 const REMUX_EXAMPLES: &str = "Examples:
@@ -226,7 +307,20 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv --in-place --title \"Better Title\" --default 2
 
   Swap the cover art the same way (attachment ids come from `probe` too):
-      remuxkit-cli remux in.mkv --in-place --drop-attachment 1 --cover art.png";
+      remuxkit-cli remux in.mkv --in-place --drop-attachment 1 --cover art.png
+
+  Leave the commentary out of the copy but keep it as a file beside the input:
+      remuxkit-cli remux in.mkv -o out.mkv --keep 0,1,2,4 --extract 3";
+
+const EXTRACT_EXAMPLES: &str = "Examples:
+  Write the English SDH subtitles beside the input, as in.en.sdh.sup:
+      remuxkit-cli extract in.mkv 4
+
+  Name the files yourself:
+      remuxkit-cli extract in.mkv 1:audio.thd 4:subs.sup
+
+  Every subtitle track, into a folder:
+      remuxkit-cli extract in.mkv --kind subtitle --dir subs";
 
 /// "3:eng" -> (3, "eng"), "A0:en" -> (A0, "en"); the value may be empty
 /// ("3:") and may itself contain colons
@@ -237,6 +331,18 @@ fn parse_ref_value(s: &str) -> Result<(TrackRef, String), String> {
 
     let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
     Ok((id, value.to_owned()))
+}
+
+/// "4" -> (4, None), "4:subs.srt" -> (4, Some("subs.srt"))
+fn parse_extract_item(s: &str) -> Result<ExtractItem, String> {
+    let (id, path) = match s.split_once(':') {
+        Some((_, "")) => return Err(format!("expected ID or ID:PATH, got `{s}`")),
+        Some((id, path)) => (id, Some(PathBuf::from(path))),
+        None => (s, None),
+    };
+
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+    Ok((id, path))
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -279,6 +385,17 @@ async fn main() -> anyhow::Result<()> {
             let tools = tools.resolve();
             tools.verify().await?;
             commands::remux::run(&tools, path, output, &opts).await?;
+        }
+        Cli::Extract {
+            path,
+            opts,
+            tools,
+            color,
+        } => {
+            apply_color(color);
+            let tools = tools.resolve();
+            tools.verify().await?;
+            commands::extract::run(&tools, path, &opts).await?;
         }
     }
 
@@ -373,5 +490,78 @@ mod tests {
         );
         assert!(parse_ref_value("eng").is_err());
         assert!(parse_ref_value("x:eng").is_err());
+    }
+
+    #[test]
+    fn parses_extract_items() {
+        let input = |id| TrackRef::input(id);
+        assert_eq!(parse_extract_item("4"), Ok((input(4), None)));
+        assert_eq!(
+            parse_extract_item("4:subs.srt"),
+            Ok((input(4), Some(PathBuf::from("subs.srt"))))
+        );
+        assert_eq!(
+            parse_extract_item("A0:D:\\subs\\x.srt"),
+            Ok((
+                TrackRef { source: 1, id: 0 },
+                Some(PathBuf::from("D:\\subs\\x.srt"))
+            )),
+            "the first colon ends the id"
+        );
+        assert!(parse_extract_item("4:").is_err());
+        assert!(parse_extract_item("x").is_err());
+        assert!(parse_extract_item("subs.srt").is_err());
+    }
+
+    #[test]
+    fn extract_takes_items_or_a_kind() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+
+        assert!(parse(&["extract", "in.mkv", "4", "1:audio.thd"]).is_ok());
+        assert!(parse(&["extract", "in.mkv", "--kind", "subtitle", "--dir", "subs"]).is_ok());
+        assert!(parse(&["extract", "in.mkv"]).is_err(), "nothing named");
+        assert!(
+            parse(&["extract", "in.mkv", "4", "-o", "out.mkv"]).is_err(),
+            "no container is written"
+        );
+
+        let Ok(Cli::Extract { opts, .. }) = parse(&[
+            "extract",
+            "in.mkv",
+            "4",
+            "--kind",
+            "audio",
+            "--kind",
+            "subtitle",
+            "--overwrite",
+        ]) else {
+            panic!("items and kinds combine");
+        };
+        assert_eq!(opts.items, [(TrackRef::input(4), None)]);
+        assert_eq!(opts.kind, [Kind::Audio, Kind::Subtitle]);
+        assert!(opts.overwrite);
+
+        // remux takes the same items
+        let Ok(Cli::Remux { opts, .. }) = parse(&[
+            "remux",
+            "in.mkv",
+            "--in-place",
+            "--extract",
+            "4",
+            "--extract",
+            "A0:a.ac3",
+            "--extract-dir",
+            "x",
+        ]) else {
+            panic!("the remux flags parse");
+        };
+        assert_eq!(
+            opts.extract,
+            [
+                (TrackRef::input(4), None),
+                (TrackRef { source: 1, id: 0 }, Some(PathBuf::from("a.ac3")))
+            ]
+        );
+        assert_eq!(opts.extract_dir, Some(PathBuf::from("x")));
     }
 }

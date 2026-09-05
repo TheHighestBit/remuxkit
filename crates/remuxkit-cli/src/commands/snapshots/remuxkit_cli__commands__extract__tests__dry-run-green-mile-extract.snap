@@ -1,0 +1,10 @@
+---
+source: crates/remuxkit-cli/src/commands/extract.rs
+expression: rendered
+---
+Changes:
+  extract audio #2 · in.en.ac3 · 604.3 MiB
+  extract subtitle #4 · eng.sup · 34.3 MiB
+
+Steps:
+  1. extract (mkvextract)
