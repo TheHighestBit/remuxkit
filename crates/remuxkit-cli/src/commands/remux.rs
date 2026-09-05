@@ -1,19 +1,18 @@
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
-use anstyle::Style;
 use anyhow::Context as _;
 use indicatif::ProgressBar;
 use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
-    AttachmentSelection, Change, Destination, Edit, Plan, RemuxSpec, StepInfo, TrackFlag,
-    TrackKind, TrackRef, TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
+    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, StepInfo, TrackFlag, TrackRef,
+    TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
 };
 use remuxkit_core::tools::Tools;
 
-use crate::theme::{DIM, KIND_AUDIO, KIND_OTHER, KIND_SUBTITLE, KIND_VIDEO, Theme, WARN};
+use crate::theme::{DIM, Theme, WARN};
 use crate::{RemuxOpts, progress};
 
 /// Probe, build the spec from the flags, and run the remux with a
@@ -85,7 +84,7 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
     } else {
         out.push_str(&label(th, "Changes"));
         for c in &plan.changes {
-            out.push_str(&format!("  {}\n", paint_change(c, th)));
+            out.push_str(&format!("  {}\n", th.render(&c.spans())));
         }
     }
 
@@ -134,65 +133,6 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
 /// A section label
 fn label(th: &Theme, name: &str) -> String {
     format!("{}\n", th.paint(DIM, format!("{name}:")))
-}
-
-/// Color the change list
-fn paint_change(c: &Change, th: &Theme) -> String {
-    let mut line = c.to_string();
-    let mut paint = |part: &str, style: Style| {
-        line = line.replacen(part, &th.paint(style, part), 1);
-    };
-
-    match c {
-        Change::Drop { track, kind, saves } => {
-            paint(&format!("{kind} #{track}"), kind_style(*kind));
-            if let Some(b) = saves {
-                paint(&format!("(saves {})", format_size(*b)), DIM);
-            }
-        }
-        Change::Add { track, kind, size } => {
-            paint(&format!("{kind} #{track}"), kind_style(*kind));
-            if let Some(b) = size {
-                paint(&format!("({})", format_size(*b)), DIM);
-            }
-        }
-        Change::Extract {
-            track, kind, size, ..
-        } => {
-            paint(&format!("{kind} #{track}"), kind_style(*kind));
-            if let Some(b) = size {
-                paint(&format_size(*b), DIM);
-            }
-        }
-        Change::Flag { track, kind, .. }
-        | Change::Language { track, kind, .. }
-        | Change::Name { track, kind, .. } => {
-            paint(&format!("{kind} #{track}"), kind_style(*kind));
-        }
-        Change::Default { kind, .. } => paint(&kind.to_string(), kind_style(*kind)),
-        Change::DropAttachment { id, size, .. } => {
-            paint(&format!("attachment #{id}"), KIND_OTHER);
-            if let Some(b) = size {
-                paint(&format_size(*b), DIM);
-            }
-        }
-        Change::Attach { size, .. } => {
-            if let Some(b) = size {
-                paint(&format_size(*b), DIM);
-            }
-        }
-        Change::Title { .. } | Change::Reorder | Change::DropChapters => {}
-    }
-
-    line
-}
-
-fn kind_style(kind: TrackKind) -> Style {
-    match kind {
-        TrackKind::Video => KIND_VIDEO,
-        TrackKind::Audio => KIND_AUDIO,
-        TrackKind::Subtitle => KIND_SUBTITLE,
-    }
 }
 
 /// Map the CLI flags onto a spec, starting from the identity remux of
@@ -729,6 +669,9 @@ mod tests {
 
     #[test]
     fn change_lines_take_the_probe_colours() {
+        use crate::theme::{KIND_AUDIO, KIND_SUBTITLE};
+        use remuxkit_core::remux::{Change, TrackKind};
+
         let th = Theme { enabled: true };
         let drop = Change::Drop {
             track: TrackRef::input(3),
@@ -736,11 +679,11 @@ mod tests {
             saves: Some(2048),
         };
         assert_eq!(
-            paint_change(&drop, &th),
+            th.render(&drop.spans()),
             format!(
-                "drop {} {}",
-                th.paint(KIND_AUDIO, "audio #3"),
-                th.paint(DIM, format!("(saves {})", format_size(2048)))
+                "drop {} #3 ({})",
+                th.paint(KIND_AUDIO, "audio"),
+                th.paint(DIM, format!("saves {}", format_size(2048)))
             )
         );
 
@@ -750,17 +693,11 @@ mod tests {
             to: vec![TrackRef::input(4)],
         };
         assert_eq!(
-            paint_change(&default, &th),
+            th.render(&default.spans()),
             format!("default {}: none → #4", th.paint(KIND_SUBTITLE, "subtitle"))
         );
-
-        let title = Change::Title {
-            from: None,
-            to: Some("T".to_owned()),
-        };
-        assert_eq!(paint_change(&title, &th), title.to_string());
         assert_eq!(
-            paint_change(&drop, &Theme::plain()),
+            Theme::plain().render(&drop.spans()),
             drop.to_string(),
             "plain output is core's wording"
         );

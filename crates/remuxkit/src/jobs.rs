@@ -11,9 +11,10 @@ use remuxkit_core::error::Error;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::remux::{
-    Change, Estimate, JobReport, Plan, RemuxSpec, SpecError, StepInfo, TrackKind, TrackRef,
-    Verification, in_place_possible, quoted,
+    Change, Estimate, JobReport, Plan, RemuxSpec, SpecError, StepInfo, TrackRef, Verification,
+    in_place_possible,
 };
+use remuxkit_core::span::{Part, Role};
 
 use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe, short_name};
 use crate::theme::{self, Element, Theme};
@@ -669,7 +670,7 @@ fn change_line<'a>(
     editable: bool,
 ) -> Element<'a, Message> {
     let (verb, subject, detail) = parts(c, spec, nested);
-    let verb = mono(verb.to_owned()).style(theme::text::dim);
+    let verb = mono(verb).style(theme::text::dim);
     // a change on the same track as the line above hangs off it
     let verb: Element<'_, Message> = if nested {
         let corner = theme::icon::glyph(theme::icon::CORNER)
@@ -700,121 +701,38 @@ fn change_line<'a>(
     line.into()
 }
 
-type Parts<'a> = (
-    &'static str,
-    Vec<Element<'a, Message>>,
-    Vec<Element<'a, Message>>,
-);
+type Parts<'a> = (String, Vec<Element<'a, Message>>, Vec<Element<'a, Message>>);
 
-/// A change as its verb, the track it is about in its class colour (left
-/// out when nested) and the rest
-fn parts<'a>(c: &'a Change, spec: &RemuxSpec, nested: bool) -> Parts<'a> {
-    let class = |kind: TrackKind| -> Element<'a, Message> {
-        text(kind.to_string())
-            .style(theme::text::class(Some(kind)))
-            .into()
-    };
-    let subject = |kind: TrackKind, track: TrackRef| -> Vec<Element<'a, Message>> {
-        if nested {
-            return Vec::new();
-        }
+/// The change's spans regrouped for the columns: the verb, the track it
+/// is about (left out when nested) and the rest
+fn parts<'a>(c: &Change, spec: &RemuxSpec, nested: bool) -> Parts<'a> {
+    let mut verb = String::new();
+    let mut subject = Vec::new();
+    let mut detail = Vec::new();
+    for s in c.spans() {
+        let into = match s.part {
+            Part::Verb => {
+                verb = s.text;
+                continue;
+            }
+            Part::Joiner => continue,
+            Part::Subject if nested => continue,
+            Part::Subject => &mut subject,
+            Part::Detail => &mut detail,
+        };
 
-        let mut out = vec![class(kind)];
-        out.extend(source_chip(spec, track));
-        out.push(text(format!("#{track}")).into());
-        out
-    };
-    let plain = |s: String| -> Element<'a, Message> { text(s).into() };
-    let faint = |s: String| -> Element<'a, Message> { text(s).style(theme::text::faint).into() };
-
-    match c {
-        Change::Drop { track, kind, saves } => (
-            "drop",
-            subject(*kind, *track),
-            saves
-                .map(|b| faint(format!("saves {}", format_size(b))))
-                .into_iter()
-                .collect(),
-        ),
-        Change::Add { track, kind, size } => (
-            "add",
-            subject(*kind, *track),
-            size.map(|b| faint(format_size(b))).into_iter().collect(),
-        ),
-        Change::Default { kind, from, to } => {
-            let mut detail = refs(spec, from);
-            detail.push(plain("→".to_owned()));
-            detail.extend(refs(spec, to));
-            ("default", vec![class(*kind)], detail)
-        }
-        Change::Flag {
-            track,
-            kind,
-            flag,
-            set,
-        } => (
-            if *set { "set" } else { "clear" },
-            subject(*kind, *track),
-            vec![plain(flag.to_string())],
-        ),
-        Change::Language {
-            track,
-            kind,
-            from,
-            to,
-        } => (
-            "language",
-            subject(*kind, *track),
-            vec![plain(format!(
-                "{} → {to}",
-                from.as_deref().unwrap_or("none")
-            ))],
-        ),
-        Change::Name {
-            track,
-            kind,
-            from,
-            to,
-        } => (
-            "name",
-            subject(*kind, *track),
-            vec![plain(format!("{} → {}", quoted(from), quoted(to)))],
-        ),
-        Change::Extract {
-            track,
-            kind,
-            path,
-            size,
-        } => {
-            let name = path.file_name().unwrap_or(path.as_os_str());
-            let mut detail = vec![plain(name.to_string_lossy().into_owned())];
-            detail.extend(size.map(|b| faint(format_size(b))));
-            ("extract", subject(*kind, *track), detail)
-        }
-        Change::Title { from, to } => (
-            "title",
-            Vec::new(),
-            vec![plain(format!("{} → {}", quoted(from), quoted(to)))],
-        ),
-        Change::Reorder => ("reorder", Vec::new(), vec![plain("tracks".to_owned())]),
-        Change::DropChapters => ("drop", Vec::new(), vec![plain("chapters".to_owned())]),
-        Change::DropAttachment { id, filename, size } => {
-            let subject = vec![
-                text("attachment").style(theme::text::class(None)).into(),
-                plain(format!("#{id}")),
-            ];
-            let mut detail: Vec<Element<'a, Message>> =
-                filename.iter().map(|name| plain(name.clone())).collect();
-            detail.extend(size.map(|b| faint(format_size(b))));
-
-            ("drop", subject, detail)
-        }
-        Change::Attach { name, size, .. } => {
-            let mut detail = vec![plain(name.clone())];
-            detail.extend(size.map(|b| faint(format_size(b))));
-            ("attach", Vec::new(), detail)
+        match s.role {
+            Role::Kind(kind) => into.push(text(s.text).style(theme::text::class(kind)).into()),
+            Role::Track(track) => {
+                into.extend(source_chip(spec, track));
+                into.push(text(s.text).into());
+            }
+            Role::Quiet => into.push(text(s.text).style(theme::text::faint).into()),
+            _ => into.push(text(s.text).into()),
         }
     }
+
+    (verb, subject, detail)
 }
 
 /// The change row's source chip
@@ -829,21 +747,6 @@ fn source_chip<'a>(spec: &RemuxSpec, track: TrackRef) -> Option<Element<'a, Mess
 
 fn chip_element<'a>(c: Chip) -> Element<'a, Message> {
     chip(c, [1, 6])
-}
-
-/// `#1, ▮other.mkv #A1`: tracks with their chips, or `none`
-fn refs<'a>(spec: &RemuxSpec, tracks: &[TrackRef]) -> Vec<Element<'a, Message>> {
-    if tracks.is_empty() {
-        return vec![text("none").into()];
-    }
-
-    let mut out = Vec::new();
-    for (i, track) in tracks.iter().enumerate() {
-        out.extend(source_chip(spec, *track));
-        let comma = if i + 1 < tracks.len() { "," } else { "" };
-        out.push(text(format!("#{track}{comma}")).into());
-    }
-    out
 }
 
 /// Why the job cannot run yet

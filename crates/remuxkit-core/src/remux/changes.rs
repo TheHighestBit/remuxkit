@@ -3,7 +3,9 @@ use super::spec::{
     selectable,
 };
 use crate::languages;
+use crate::probe::display::format_size;
 use crate::probe::{MediaInfo, TrackCommon};
+use crate::span::{Line, Part, Role, Span};
 
 /// How the output differs from the source
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -126,70 +128,77 @@ impl Change {
     }
 }
 
-/// The dry-run wording
-impl std::fmt::Display for Change {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Change {
+    /// The line as spans: the wording every frontend shares, with the
+    /// parts marked for one that lays them out in columns
+    pub fn spans(&self) -> Vec<Span> {
+        let line = Line::new();
         match self {
             Change::Title { from, to } => {
-                write!(f, "title: {} → {}", quoted(from), quoted(to))
+                line.verb("title")
+                    .joiner(": ")
+                    .text(format!("{} → {}", quoted(from), quoted(to)))
             }
-            Change::Drop {
-                track,
-                kind,
-                saves: Some(bytes),
-            } => write!(
-                f,
-                "drop {kind} #{track} (saves {})",
-                crate::probe::display::format_size(*bytes)
-            ),
-            Change::Drop {
-                track,
-                kind,
-                saves: None,
-            } => write!(f, "drop {kind} #{track}"),
-            Change::Add {
-                track,
-                kind,
-                size: Some(bytes),
-            } => write!(
-                f,
-                "add {kind} #{track} ({})",
-                crate::probe::display::format_size(*bytes)
-            ),
-            Change::Add {
-                track,
-                kind,
-                size: None,
-            } => write!(f, "add {kind} #{track}"),
-            Change::Reorder => f.write_str("reorder tracks"),
-            Change::Default { kind, from, to } => {
-                write!(f, "default {kind}: {} → {}", id_list(from), id_list(to))
-            }
+            Change::Drop { track, kind, saves } => line
+                .verb("drop")
+                .joiner(" ")
+                .subject(*kind, *track)
+                .maybe(*saves, |line, bytes| {
+                    line.joiner(" (")
+                        .quiet(format!("saves {}", format_size(bytes)))
+                        .joiner(")")
+                }),
+            Change::Add { track, kind, size } => line
+                .verb("add")
+                .joiner(" ")
+                .subject(*kind, *track)
+                .maybe(*size, |line, bytes| {
+                    line.joiner(" (").quiet(format_size(bytes)).joiner(")")
+                }),
+            Change::Reorder => line.verb("reorder").joiner(" ").text("tracks"),
+            Change::Default { kind, from, to } => line
+                .verb("default")
+                .joiner(" ")
+                .class(Some(*kind))
+                .joiner(": ")
+                .refs(from)
+                .joiner(" ")
+                .text("→")
+                .joiner(" ")
+                .refs(to),
             Change::Flag {
                 track,
                 kind,
                 flag,
                 set,
-            } => {
-                let action = if *set { "set" } else { "clear" };
-                write!(f, "{kind} #{track}: {action} {flag}")
-            }
+            } => line
+                .subject(*kind, *track)
+                .joiner(": ")
+                .verb(if *set { "set" } else { "clear" })
+                .joiner(" ")
+                .text(flag.to_string()),
             Change::Language {
                 track,
                 kind,
                 from,
                 to,
-            } => write!(
-                f,
-                "{kind} #{track} language: {} → {to}",
-                from.as_deref().unwrap_or("none")
-            ),
+            } => line
+                .subject(*kind, *track)
+                .joiner(" ")
+                .verb("language")
+                .joiner(": ")
+                .text(format!("{} → {to}", from.as_deref().unwrap_or("none"))),
             Change::Name {
                 track,
                 kind,
                 from,
                 to,
-            } => write!(f, "{kind} #{track} name: {} → {}", quoted(from), quoted(to)),
+            } => line
+                .subject(*kind, *track)
+                .joiner(" ")
+                .verb("name")
+                .joiner(": ")
+                .text(format!("{} → {}", quoted(from), quoted(to))),
             Change::Extract {
                 track,
                 kind,
@@ -197,31 +206,74 @@ impl std::fmt::Display for Change {
                 size,
             } => {
                 let name = path.file_name().unwrap_or(path.as_os_str());
-                write!(f, "extract {kind} #{track} · {}", name.to_string_lossy())?;
-                if let Some(bytes) = size {
-                    write!(f, " · {}", crate::probe::display::format_size(*bytes))?;
-                }
-                Ok(())
+                line.verb("extract")
+                    .joiner(" ")
+                    .subject(*kind, *track)
+                    .joiner(" · ")
+                    .text(name.to_string_lossy())
+                    .maybe(*size, |line, bytes| {
+                        line.joiner(" · ").quiet(format_size(bytes))
+                    })
             }
-            Change::DropChapters => f.write_str("drop chapters"),
-            Change::DropAttachment { id, filename, size } => {
-                write!(f, "drop attachment #{id}")?;
-                if let Some(name) = filename {
-                    write!(f, " · {name}")?;
-                }
-                if let Some(bytes) = size {
-                    write!(f, " · {}", crate::probe::display::format_size(*bytes))?;
-                }
-                Ok(())
-            }
-            Change::Attach { name, size, .. } => {
-                write!(f, "attach {name}")?;
-                if let Some(bytes) = size {
-                    write!(f, " · {}", crate::probe::display::format_size(*bytes))?;
-                }
-                Ok(())
-            }
+            Change::DropChapters => line.verb("drop").joiner(" ").text("chapters"),
+            Change::DropAttachment { id, filename, size } => line
+                .verb("drop")
+                .joiner(" ")
+                .class(None)
+                .joiner(" ")
+                .push(Span::text(format!("#{id}")).in_part(Part::Subject))
+                .maybe(filename.as_deref(), |line, name| {
+                    line.joiner(" · ").text(name)
+                })
+                .maybe(*size, |line, bytes| {
+                    line.joiner(" · ").quiet(format_size(bytes))
+                }),
+            Change::Attach { name, size, .. } => line
+                .verb("attach")
+                .joiner(" ")
+                .text(name)
+                .maybe(*size, |line, bytes| {
+                    line.joiner(" · ").quiet(format_size(bytes))
+                }),
         }
+        .finish()
+    }
+}
+
+/// The pieces a change line is made of
+impl Line {
+    /// The class word of the subject
+    fn class(self, kind: Option<TrackKind>) -> Line {
+        let name = kind.map_or_else(|| "attachment".to_owned(), |k| k.to_string());
+        self.push(Span::new(Role::Kind(kind), name).in_part(Part::Subject))
+    }
+
+    /// `audio #3`: the track the change is about
+    fn subject(self, kind: TrackKind, track: TrackRef) -> Line {
+        self.class(Some(kind))
+            .joiner(" ")
+            .push(Span::new(Role::Track(track), format!("#{track}")).in_part(Part::Subject))
+    }
+
+    /// `#1, #B0`, or `none`
+    fn refs(self, tracks: &[TrackRef]) -> Line {
+        if tracks.is_empty() {
+            return self.text("none");
+        }
+
+        let last = tracks.len() - 1;
+        tracks.iter().enumerate().fold(self, |line, (i, track)| {
+            let comma = if i < last { "," } else { "" };
+            let line = if i > 0 { line.joiner(" ") } else { line };
+            line.push(Span::new(Role::Track(*track), format!("#{track}{comma}")))
+        })
+    }
+}
+
+/// The dry-run wording
+impl std::fmt::Display for Change {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::span::plain(&self.spans()))
     }
 }
 
@@ -231,16 +283,6 @@ pub fn quoted(s: &Option<String>) -> String {
         Some(s) => format!("\"{s}\""),
         None => "none".to_owned(),
     }
-}
-
-/// `#1, #B0`, or `none` when the class has no default
-pub fn id_list(tracks: &[TrackRef]) -> String {
-    if tracks.is_empty() {
-        return "none".to_owned();
-    }
-
-    let tracks: Vec<String> = tracks.iter().map(|t| format!("#{t}")).collect();
-    tracks.join(", ")
 }
 
 /// Why this spec cannot run in place; empty = mkvpropedit can realize it
@@ -1085,5 +1127,58 @@ mod tests {
         for (change, expected) in cases {
             assert_eq!(change.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn spans_split_a_line_into_its_parts() {
+        let flag = Change::Flag {
+            track: TrackRef::input(4),
+            kind: TrackKind::Subtitle,
+            flag: TrackFlag::Forced,
+            set: true,
+        };
+        let part = |p: Part| -> Vec<String> {
+            flag.spans()
+                .into_iter()
+                .filter(|s| s.part == p)
+                .map(|s| s.text)
+                .collect()
+        };
+        assert_eq!(part(Part::Verb), ["set"]);
+        assert_eq!(part(Part::Subject), ["subtitle", "#4"]);
+        assert_eq!(part(Part::Detail), ["forced"]);
+        assert_eq!(crate::span::plain(&flag.spans()), flag.to_string());
+
+        // the parentheses are the sentence's, not the detail's
+        let drop = Change::Drop {
+            track: TrackRef::input(3),
+            kind: TrackKind::Audio,
+            saves: Some(2048),
+        };
+        let detail: Vec<Span> = drop
+            .spans()
+            .into_iter()
+            .filter(|s| s.part == Part::Detail)
+            .collect();
+        assert_eq!(
+            detail,
+            [Span::new(
+                Role::Quiet,
+                format!("saves {}", format_size(2048))
+            )]
+        );
+        let subject: Vec<Role> = drop
+            .spans()
+            .into_iter()
+            .filter(|s| s.part == Part::Subject)
+            .map(|s| s.role)
+            .collect();
+        assert_eq!(
+            subject,
+            [
+                Role::Kind(Some(TrackKind::Audio)),
+                Role::Track(TrackRef::input(3))
+            ]
+        );
     }
 }

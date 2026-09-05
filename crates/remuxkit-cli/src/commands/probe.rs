@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use anstyle::Style;
 use remuxkit_core::probe::display::{
     format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
@@ -8,12 +7,11 @@ use remuxkit_core::probe::{
     self, Attachment, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind, Track,
     TrackCommon,
 };
-use remuxkit_core::remux::TrackFlag;
+use remuxkit_core::remux::{TrackFlag, TrackKind};
+use remuxkit_core::span::{Line, Role, Span};
 use remuxkit_core::tools::Tools;
 
-use crate::theme::{
-    BOLD, DIM, DV, FLAGS, HDR, KIND_AUDIO, KIND_OTHER, KIND_SUBTITLE, KIND_VIDEO, Theme, WARN,
-};
+use crate::theme::{Theme, WARN};
 
 /// Probe `path` and print its track table (or the `--json` document)
 pub(crate) async fn run(tools: &Tools, path: &Path, json: bool) -> anyhow::Result<()> {
@@ -66,11 +64,15 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
     let c = &info.container;
 
     if let Some(f) = &c.format {
-        out.push_str(&header_line(th, "Container", f));
+        out.push_str(&header_line(th, "Container", Span::text(f)));
     }
 
     if let Some(t) = &c.title {
-        out.push_str(&header_line(th, "Title", &th.paint(BOLD, format!("{t:?}"))));
+        out.push_str(&header_line(
+            th,
+            "Title",
+            Span::new(Role::Strong, format!("{t:?}")),
+        ));
     }
 
     let duration = c.duration_secs.or_else(|| {
@@ -80,7 +82,7 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
             .reduce(f64::max)
     });
     if let Some(d) = duration {
-        out.push_str(&header_line(th, "Duration", &format_duration(d)));
+        out.push_str(&header_line(th, "Duration", Span::text(format_duration(d))));
     }
 
     if let Some(s) = c.size_bytes {
@@ -88,7 +90,7 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
         if let Some(b) = c.bit_rate {
             value.push_str(&format!(" ({} overall)", format_bitrate(b)));
         }
-        out.push_str(&header_line(th, "Size", &value));
+        out.push_str(&header_line(th, "Size", Span::text(value)));
     }
 
     if !out.is_empty() {
@@ -122,159 +124,150 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
 }
 
 fn render_attachment(a: &Attachment, th: &Theme) -> String {
-    let mut f: Vec<String> = Vec::new();
-    head(&mut f, th, a.id, "attachment", KIND_OTHER);
-    if let Some(name) = &a.filename {
-        f.push(th.paint(BOLD, name.clone()));
-    }
-    if let Some(mime) = &a.mimetype {
-        f.push(mime.clone());
-    }
-    if let Some(size) = a.size {
-        f.push(format_size(size));
-    }
-    if let Some(d) = &a.description {
-        f.push(th.paint(DIM, format!("{d:?}")));
-    }
+    let line = Line::new()
+        .head(a.id, "attachment", None)
+        .maybe(a.filename.as_deref(), |l, name| l.field(Role::Strong, name))
+        .maybe(a.mimetype.as_deref(), |l, mime| l.field(Role::Text, mime))
+        .maybe(a.size, |l, size| l.field(Role::Text, format_size(size)))
+        .maybe(a.description.as_deref(), |l, d| {
+            l.field(Role::Quiet, format!("{d:?}"))
+        });
 
-    f.join("  ")
+    th.render(&line.finish())
 }
 
-fn header_line(th: &Theme, label: &str, value: &str) -> String {
-    format!("{}  {value}\n", th.paint(DIM, format!("{label:<9}")))
+fn header_line(th: &Theme, label: &str, value: Span) -> String {
+    let line = Line::new()
+        .quiet(format!("{label:<9}"))
+        .joiner("  ")
+        .push(value);
+    format!("{}\n", th.render(&line.finish()))
 }
 
 fn render_track(track: &Track, th: &Theme) -> String {
-    let mut f: Vec<String> = Vec::new();
-    match track {
+    let line = Line::new();
+    let line = match track {
         Track::Video(v) => {
-            head(&mut f, th, v.common.index, "video", KIND_VIDEO);
-            f.push(th.paint(BOLD, &*v.common.codec));
-            f.push(format!("{}x{}", v.width, v.height));
-
-            if let Some(r) = v.frame_rate {
-                f.push(format!("{} fps", format_fps(r)));
-            }
-
-            if let Some(d) = v.bit_depth {
-                f.push(format!("{d}-bit"));
-            }
-
-            if let Some(p) = &v.pix_fmt {
-                f.push(p.clone());
-            }
-
-            let hdr_style = match v.hdr {
-                HdrFormat::Sdr => DIM,
-                HdrFormat::Hdr10 | HdrFormat::Hdr10Plus => HDR,
-                HdrFormat::DolbyVision(_) => DV,
+            let hdr = match v.hdr {
+                HdrFormat::Sdr => Role::Quiet,
+                HdrFormat::Hdr10 | HdrFormat::Hdr10Plus => Role::Hdr,
+                HdrFormat::DolbyVision(_) => Role::DolbyVision,
             };
-            f.push(th.paint(hdr_style, v.hdr.to_string()));
-
-            if let Some(h) = v.hdr10 {
-                if let Some(cll) = h.max_cll {
-                    f.push(format!("MaxCLL {cll}"));
-                }
-
-                if let Some(fall) = h.max_fall {
-                    f.push(format!("MaxFALL {fall}"));
-                }
-
-                if let Some(peak) = h.max_luminance {
-                    f.push(format!("{peak:.0}-nit master"));
-                }
-            }
-
             let interlaced = v.bitstream.as_ref().is_some_and(|b| b.interlaced);
-            tail(&mut f, th, &v.common, &[("interlaced", interlaced)]);
+            line.head(v.common.index, "video", Some(TrackKind::Video))
+                .field(Role::Strong, v.common.codec.as_str())
+                .field(Role::Text, format!("{}x{}", v.width, v.height))
+                .maybe(v.frame_rate, |l, r| {
+                    l.field(Role::Text, format!("{} fps", format_fps(r)))
+                })
+                .maybe(v.bit_depth, |l, d| l.field(Role::Text, format!("{d}-bit")))
+                .maybe(v.pix_fmt.as_deref(), |l, p| l.field(Role::Text, p))
+                .field(hdr, v.hdr.to_string())
+                .maybe(v.hdr10, |l, h| {
+                    l.maybe(h.max_cll, |l, cll| {
+                        l.field(Role::Text, format!("MaxCLL {cll}"))
+                    })
+                    .maybe(h.max_fall, |l, fall| {
+                        l.field(Role::Text, format!("MaxFALL {fall}"))
+                    })
+                    .maybe(h.max_luminance, |l, peak| {
+                        l.field(Role::Text, format!("{peak:.0}-nit master"))
+                    })
+                })
+                .tail(&v.common, &[("interlaced", interlaced)])
         }
         Track::Audio(a) => {
-            head(&mut f, th, a.common.index, "audio", KIND_AUDIO);
-            f.push(th.paint(
-                BOLD,
-                match &a.profile {
-                    Some(p) => format!("{} ({p})", a.common.codec),
-                    None => a.common.codec.clone(),
-                },
-            ));
-
-            match a.spatial {
-                SpatialAudio::DtsX => f.push(th.paint(BOLD, "DTS:X")),
-                SpatialAudio::Atmos { objects: Some(n) } => f.push(format!("{n} objects")),
-                _ => {} // objectless Atmos is already covered by the profile
-            }
-
-            match (&a.channel_layout, a.channels) {
-                (Some(l), _) => f.push(l.clone()),
-                (None, Some(n)) => f.push(format!("{n}ch")),
-                (None, None) => {}
-            }
-
-            if let Some(hz) = a.sample_rate {
-                f.push(format_khz(hz));
-            }
-            tail(&mut f, th, &a.common, &[]);
+            let codec = match &a.profile {
+                Some(p) => format!("{} ({p})", a.common.codec),
+                None => a.common.codec.clone(),
+            };
+            let line = line
+                .head(a.common.index, "audio", Some(TrackKind::Audio))
+                .field(Role::Strong, codec);
+            let line = match a.spatial {
+                SpatialAudio::DtsX => line.field(Role::Strong, "DTS:X"),
+                SpatialAudio::Atmos { objects: Some(n) } => {
+                    line.field(Role::Text, format!("{n} objects"))
+                }
+                // objectless Atmos is already covered by the profile
+                _ => line,
+            };
+            let line = match (&a.channel_layout, a.channels) {
+                (Some(l), _) => line.field(Role::Text, l.as_str()),
+                (None, Some(n)) => line.field(Role::Text, format!("{n}ch")),
+                (None, None) => line,
+            };
+            line.maybe(a.sample_rate, |l, hz| l.field(Role::Text, format_khz(hz)))
+                .tail(&a.common, &[])
         }
         Track::Subtitle(s) => {
-            head(&mut f, th, s.common.index, "subtitle", KIND_SUBTITLE);
-            f.push(th.paint(BOLD, &*s.common.codec));
-
-            match s.kind {
-                SubtitleKind::Text => f.push("text".to_owned()),
-                SubtitleKind::Bitmap => f.push("bitmap".to_owned()),
-                SubtitleKind::Unknown => {}
-            }
-            tail(&mut f, th, &s.common, &[]);
+            let line = line
+                .head(s.common.index, "subtitle", Some(TrackKind::Subtitle))
+                .field(Role::Strong, s.common.codec.as_str());
+            let line = match s.kind {
+                SubtitleKind::Text => line.field(Role::Text, "text"),
+                SubtitleKind::Bitmap => line.field(Role::Text, "bitmap"),
+                SubtitleKind::Unknown => line,
+            };
+            line.tail(&s.common, &[])
         }
-        Track::Other { index, codec_type } => {
-            head(&mut f, th, *index, codec_type, KIND_OTHER);
-            f.push("(unsupported)".to_owned());
-        }
-    }
+        Track::Other { index, codec_type } => line
+            .head(*index, codec_type, None)
+            .field(Role::Text, "(unsupported)"),
+    };
 
-    f.join("  ")
+    th.render(&line.finish())
 }
 
-fn head(f: &mut Vec<String>, th: &Theme, index: impl std::fmt::Display, kind: &str, style: Style) {
-    // pad before painting: format widths count ANSI codes as characters.
-    f.push(format!(
-        "{}{}",
-        th.paint(DIM, format!("{:<3} ", format!("#{index}"))),
-        th.paint(style, format!("{kind:<10}")),
-    ));
+/// The table's line: fields two spaces apart
+trait Table: Sized {
+    fn field(self, role: Role, text: impl Into<String>) -> Self;
+    fn head(self, index: impl std::fmt::Display, kind: &str, class: Option<TrackKind>) -> Self;
+    fn tail(self, c: &TrackCommon, extra_flags: &[(&str, bool)]) -> Self;
 }
 
-fn tail(f: &mut Vec<String>, th: &Theme, c: &TrackCommon, extra_flags: &[(&str, bool)]) {
-    if let Some(b) = c.bit_rate {
-        f.push(format_bitrate(b));
+impl Table for Line {
+    fn field(self, role: Role, text: impl Into<String>) -> Line {
+        let line = if self.is_empty() {
+            self
+        } else {
+            self.joiner("  ")
+        };
+        line.span(role, text)
     }
 
-    let language = c
-        .language_ietf
-        .as_deref()
-        .filter(|l| *l != "und")
-        .or(c.language.as_deref());
-    if let Some(l) = language {
-        f.push(l.to_owned());
+    /// `#0  video     `: padded before styling, since format widths would
+    /// count the codes as characters
+    fn head(self, index: impl std::fmt::Display, kind: &str, class: Option<TrackKind>) -> Line {
+        self.quiet(format!("{:<3} ", format!("#{index}")))
+            .span(Role::Kind(class), format!("{kind:<10}"))
     }
 
-    if let Some(t) = &c.title {
-        f.push(th.paint(DIM, format!("{t:?}")));
-    }
+    fn tail(self, c: &TrackCommon, extra_flags: &[(&str, bool)]) -> Line {
+        let language = c
+            .language_ietf
+            .as_deref()
+            .filter(|l| *l != "und")
+            .or(c.language.as_deref());
+        let flags: Vec<String> = TrackFlag::ALL
+            .into_iter()
+            .filter(|flag| flag.of(c))
+            .map(|flag| flag.to_string())
+            .chain(
+                extra_flags
+                    .iter()
+                    .filter(|(_, set)| *set)
+                    .map(|(name, _)| (*name).to_owned()),
+            )
+            .collect();
+        let flags = (!flags.is_empty()).then(|| format!("[{}]", flags.join(", ")));
 
-    let flags: Vec<String> = TrackFlag::ALL
-        .into_iter()
-        .filter(|flag| flag.of(c))
-        .map(|flag| flag.to_string())
-        .chain(
-            extra_flags
-                .iter()
-                .filter(|(_, set)| *set)
-                .map(|(name, _)| (*name).to_owned()),
-        )
-        .collect();
-    if !flags.is_empty() {
-        f.push(th.paint(FLAGS, format!("[{}]", flags.join(", "))));
+        self.maybe(c.bit_rate, |l, b| l.field(Role::Text, format_bitrate(b)))
+            .maybe(language, |l, lang| l.field(Role::Text, lang))
+            .maybe(c.title.as_deref(), |l, t| {
+                l.field(Role::Quiet, format!("{t:?}"))
+            })
+            .maybe(flags, |l, f| l.field(Role::Flags, f))
     }
 }
 

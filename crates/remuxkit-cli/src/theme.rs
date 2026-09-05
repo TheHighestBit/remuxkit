@@ -1,4 +1,6 @@
 use anstyle::{AnsiColor, Style};
+use remuxkit_core::remux::TrackKind;
+use remuxkit_core::span::{Role, Span};
 
 pub(crate) const DIM: Style = Style::new().dimmed();
 pub(crate) const BOLD: Style = Style::new().bold();
@@ -40,4 +42,32 @@ impl Theme {
             s
         }
     }
+
+    /// The spans' text, each in its role's style
+    pub(crate) fn render(&self, spans: &[Span]) -> String {
+        spans
+            .iter()
+            .map(|s| match style(s.role) {
+                Some(st) => self.paint(st, s.text.clone()),
+                None => s.text.clone(),
+            })
+            .collect()
+    }
+}
+
+/// The palette's style for a role; `None` reads as the text around it
+fn style(role: Role) -> Option<Style> {
+    Some(match role {
+        Role::Text | Role::Track(_) => return None,
+        Role::Kind(Some(TrackKind::Video)) => KIND_VIDEO,
+        Role::Kind(Some(TrackKind::Audio)) => KIND_AUDIO,
+        Role::Kind(Some(TrackKind::Subtitle)) => KIND_SUBTITLE,
+        Role::Kind(None) => KIND_OTHER,
+        Role::Quiet => DIM,
+        Role::Strong => BOLD,
+        Role::Hdr => HDR,
+        Role::DolbyVision => DV,
+        Role::Flags => FLAGS,
+        Role::Warn => WARN,
+    })
 }
