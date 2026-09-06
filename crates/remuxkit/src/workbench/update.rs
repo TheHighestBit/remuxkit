@@ -1,8 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iced::Task;
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
+use remuxkit_core::remux::extract::{derived_path, effective_codec_id, extension, shared_folder};
 use remuxkit_core::remux::{
     AttachmentSelection, Change, Edit, Extraction, RemuxSpec, TrackFlag, TrackKind, TrackRef,
     TrackSelection, cover_name, cover_slot, same_path,
@@ -136,6 +137,13 @@ pub fn update(
         Message::Flags(track) => {
             state.flags_open = (state.flags_open != Some(track)).then_some(track);
         }
+        Message::Extract(track) => {
+            if !drop_extraction(spec, track)
+                && let Some(path) = extract_path(spec, parked, sources, track)
+            {
+                spec.extracts.push(Extraction::track(track, path));
+            }
+        }
         Message::Title(title) => spec.title = edit(title, sources[0].container.title.as_deref()),
         Message::Name(track, name) => {
             let Some(source) = source_track(sources, track) else {
@@ -211,9 +219,9 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
                 t.name = Edit::Keep;
             }
         }
-        Change::Extract { track, .. } => spec
-            .extracts
-            .retain(|e| !matches!(e, Extraction::Track { track: t, .. } if t == track)),
+        Change::Extract { track, .. } => {
+            drop_extraction(spec, *track);
+        }
         Change::DropChapters => spec.keep_chapters = true,
         Change::DropAttachment { id, .. } => keep_attachment(spec, *id),
         Change::Attach { path, .. } => spec.attachments.retain(
@@ -225,13 +233,8 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
 /// Back to the identity remux; only the destination survives, with
 /// in-place consent ended
 pub fn reset_all(edits: &mut Edits, sources: &mut Vec<MediaInfo>) {
-    edits.set_in_place(false);
     sources.truncate(1);
-    *edits = Edits::new(RemuxSpec::keeping_all_to(
-        &sources[0],
-        edits.spec.input.clone(),
-        edits.spec.destination.clone(),
-    ));
+    edits.reset(&sources[0]);
 }
 
 /// Borrow every `kind` track of `path`, probed as `info`, as kept rows at
@@ -345,6 +348,49 @@ fn remove(
     spec.tracks.retain(|t| t.track_ref() != track);
     parked.retain(|t| t.track_ref() != track);
     order.retain(|r| *r != track);
+    drop_extraction(spec, track);
+}
+
+/// Take the track's extraction out; returns true if it was there
+fn drop_extraction(spec: &mut RemuxSpec, track: TrackRef) -> bool {
+    let before = spec.extracts.len();
+    spec.extracts
+        .retain(|Extraction::Track { track: t, .. }| *t != track);
+
+    spec.extracts.len() < before
+}
+
+/// Where a new extraction of `r` goes
+fn extract_path(
+    spec: &RemuxSpec,
+    parked: &[TrackSelection],
+    sources: &[MediaInfo],
+    r: TrackRef,
+) -> Option<PathBuf> {
+    let selection = spec
+        .tracks
+        .iter()
+        .chain(parked)
+        .find(|t| t.track_ref() == r)
+        .filter(|s| extractable(sources, s))?;
+    let folder = shared_folder(spec)
+        .or_else(|| spec.input.parent())
+        .unwrap_or(Path::new(""))
+        .to_owned();
+
+    derived_path(spec, &folder, source_track(sources, r)?, selection)
+}
+
+/// Whether mkvextract can write the track as the output would carry it
+pub(super) fn extractable(sources: &[MediaInfo], selection: &TrackSelection) -> bool {
+    let r = selection.track_ref();
+    sources
+        .get(r.source)
+        .is_some_and(|s| s.container.is_matroska())
+        && source_track(sources, r)
+            .and_then(|t| effective_codec_id(t, Some(selection)))
+            .and_then(extension)
+            .is_some()
 }
 
 /// Put a parked track back among the kept ones, where the rows have it. If
@@ -408,6 +454,7 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 #[cfg(test)]
 mod tests {
     use remuxkit_core::probe::Attachment;
+    use remuxkit_core::remux::Destination;
     use remuxkit_core::testing::{self, info, jpeg_file, png_file, subtitle};
 
     use super::*;
@@ -495,6 +542,29 @@ mod tests {
             description: None,
             uid: None,
         }
+    }
+
+    /// `file()` as a Matroska file whose tracks mkvextract can write
+    fn extractable_file() -> Bench {
+        let mut b = file();
+        matroska(&mut b.sources[0]);
+        b
+    }
+
+    fn matroska(info: &mut MediaInfo) {
+        info.container.format = Some("matroska,webm".to_owned());
+        for t in &mut info.tracks {
+            if let Track::Audio(a) = t {
+                a.common.codec_id = Some("A_AC3".to_owned());
+            }
+        }
+    }
+
+    fn extracted(spec: &RemuxSpec) -> Vec<(TrackRef, &Path)> {
+        spec.extracts
+            .iter()
+            .map(|Extraction::Track { track, path }| (*track, path.as_path()))
+            .collect()
     }
 
     /// `file()` with a cover and two fonts attached
@@ -832,6 +902,106 @@ mod tests {
         assert_eq!(kept_attachments(&b.edits.spec), [1, 2, 3, 4]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_toggles_a_file_named_beside_the_input() {
+        let mut b = extractable_file();
+        b.send(Message::Extract(input(2)));
+        assert_eq!(
+            extracted(&b.edits.spec),
+            [(input(2), Path::new("in.en.ac3"))]
+        );
+        b.send(Message::Extract(input(2)));
+        assert!(b.edits.spec.extracts.is_empty(), "pressing again clears it");
+
+        // the effective language and flags name the file, on an excluded
+        // row as on a kept one
+        b.send(Message::Flag(input(1), TrackFlag::Forced));
+        b.send(Message::Toggle(input(1)));
+        b.send(Message::Extract(input(1)));
+        assert_eq!(
+            extracted(&b.edits.spec),
+            [(input(1), Path::new("in.en.forced.ac3"))]
+        );
+        b.send(Message::Toggle(input(1)));
+        assert_eq!(
+            ids(&b.edits.spec),
+            [1, 2, 3],
+            "the keep toggle never touches it"
+        );
+        assert_eq!(b.edits.spec.extracts.len(), 1);
+
+        b.send(Message::Extract(input(9)));
+        assert_eq!(b.edits.spec.extracts.len(), 1, "unknown ids are ignored");
+    }
+
+    #[test]
+    fn a_taken_name_steps_aside_within_the_jobs_folder() {
+        let mut b = extractable_file();
+        b.send(Message::Extract(input(2)));
+        b.send(Message::Extract(input(3)));
+        assert_eq!(
+            extracted(&b.edits.spec),
+            [
+                (input(2), Path::new("in.en.ac3")),
+                (input(3), Path::new("in.en.3.ac3"))
+            ],
+            "two English tracks: the newcomer carries its id"
+        );
+
+        // the folder the extractions share is the job's; a scattered set
+        // sends the next one beside the input
+        b.edits.spec.extracts = vec![Extraction::track(input(2), "subs/in.en.ac3")];
+        b.send(Message::Extract(input(3)));
+        assert_eq!(
+            extracted(&b.edits.spec)[1],
+            (input(3), Path::new("subs/in.en.3.ac3"))
+        );
+        b.edits.spec.extracts[1] = Extraction::track(input(3), "more/in.en.ac3");
+        b.send(Message::Extract(input(1)));
+        assert_eq!(
+            extracted(&b.edits.spec)[2],
+            (input(1), Path::new("in.en.ac3"))
+        );
+    }
+
+    #[test]
+    fn only_matroska_tracks_with_a_known_codec_extract() {
+        let mut b = file();
+        b.send(Message::Extract(input(2)));
+        assert!(b.edits.spec.extracts.is_empty(), "no codec id");
+
+        let mut b = extractable_file();
+        b.sources[0].container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        b.send(Message::Extract(input(2)));
+        assert!(b.edits.spec.extracts.is_empty(), "not Matroska");
+        assert!(!extractable(&b.sources, &b.edits.spec.tracks[1]));
+    }
+
+    #[test]
+    fn a_borrowed_rows_cross_and_reset_all_take_extractions_along() {
+        let mut b = extractable_file();
+        let mut extra = info(vec![audio(0, false)]);
+        matroska(&mut extra);
+        b.add(TrackKind::Audio, "x.mkv", extra);
+
+        b.send(Message::Extract(borrowed(0)));
+        assert_eq!(
+            extracted(&b.edits.spec),
+            [(borrowed(0), Path::new("x.en.ac3"))],
+            "named by its own source"
+        );
+        b.send(Message::Remove(borrowed(0)));
+        assert!(b.edits.spec.extracts.is_empty());
+
+        // reset all clears them and brings the container destination back
+        b.send(Message::Extract(input(2)));
+        b.edits.sync_destination(&b.sources);
+        assert_eq!(b.edits.spec.destination, Destination::Untouched);
+        b.reset_all();
+        assert!(b.edits.spec.extracts.is_empty());
+        assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
     }
 
     #[test]

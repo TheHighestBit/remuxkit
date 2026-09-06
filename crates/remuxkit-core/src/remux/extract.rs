@@ -5,7 +5,7 @@ use crate::languages;
 use crate::probe::TrackCommon;
 
 use super::args::safe_path;
-use super::spec::{Extraction, RemuxSpec, STAGING_SUFFIX, TrackFlag, TrackSelection};
+use super::spec::{Extraction, RemuxSpec, STAGING_SUFFIX, TrackFlag, TrackSelection, same_path};
 
 /// `clip.eng.srt` is written as `clip.eng.remuxkit-tmp.srt` until the job
 /// completes: the marker before the extension, since mkvextract derives
@@ -153,6 +153,45 @@ pub fn file_name(
         .find(|name| free(name))
 }
 
+/// Where an extraction of `track` into `dir` goes when it doesn't get
+/// an explicit path in `spec`
+pub fn derived_path(
+    spec: &RemuxSpec,
+    dir: &Path,
+    track: &TrackCommon,
+    selection: &TrackSelection,
+) -> Option<PathBuf> {
+    let source = spec.source_path(selection.source)?;
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+
+    let taken: Vec<String> = spec
+        .extracts
+        .iter()
+        .filter_map(|Extraction::Track { path, .. }| {
+            let folder = path.parent().unwrap_or(Path::new(""));
+            if !same_path(folder, dir) {
+                return None;
+            }
+
+            Some(path.file_name()?.to_string_lossy().into_owned())
+        })
+        .collect();
+
+    Some(dir.join(file_name(&stem, track, selection, &taken)?))
+}
+
+/// The folder every extraction of the spec sits in; `None` while there
+/// are none, or they are spread over several
+pub fn shared_folder(spec: &RemuxSpec) -> Option<&Path> {
+    let mut folders = spec
+        .extracts
+        .iter()
+        .map(|Extraction::Track { path, .. }| path.parent().unwrap_or(Path::new("")));
+    let first = folders.next()?;
+
+    folders.all(|f| same_path(f, first)).then_some(first)
+}
+
 /// The language the output would carry, as the tag mkvmerge writes
 fn language<'a>(track: &'a TrackCommon, selection: &'a TrackSelection) -> Option<&'a str> {
     let tag = selection
@@ -168,12 +207,41 @@ fn language<'a>(track: &'a TrackCommon, selection: &'a TrackSelection) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{common, subtitle};
+    use crate::testing::{common, info, subtitle};
 
     fn probed(codec_id: &str) -> (TrackCommon, TrackSelection) {
         let mut track = common(4);
         track.codec_id = Some(codec_id.to_owned());
         (track, TrackSelection::keeping(&subtitle(4)).unwrap())
+    }
+
+    #[test]
+    fn derived_paths_step_aside_within_their_folder() {
+        let (track, selection) = probed("S_TEXT/UTF8");
+        let mut spec = RemuxSpec::keeping_all(&info(vec![subtitle(4)]), "movies/in.mkv", "out.mkv");
+        assert_eq!(shared_folder(&spec), None, "nothing extracted yet");
+
+        let dir = Path::new("movies");
+        let first = derived_path(&spec, dir, &track, &selection).unwrap();
+        assert_eq!(first, Path::new("movies/in.srt"));
+        spec.extracts
+            .push(Extraction::track(selection.track_ref(), first));
+        assert_eq!(shared_folder(&spec), Some(dir));
+
+        assert_eq!(
+            derived_path(&spec, dir, &track, &selection).unwrap(),
+            Path::new("movies/in.4.srt"),
+            "the name is taken in that folder"
+        );
+        assert_eq!(
+            derived_path(&spec, Path::new("subs"), &track, &selection).unwrap(),
+            Path::new("subs/in.srt"),
+            "and free in another"
+        );
+
+        spec.extracts
+            .push(Extraction::track(selection.track_ref(), "subs/in.srt"));
+        assert_eq!(shared_folder(&spec), None, "spread over two folders");
     }
 
     #[test]

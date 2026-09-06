@@ -247,8 +247,7 @@ fn preview<'a>(
     }
 
     let ready = plan.errors.is_empty() && !probing;
-    let label = if spec.in_place() { "Apply" } else { "Remux" };
-    let remux = widgets::action(label)
+    let remux = widgets::action("Apply")
         .on_press_maybe(ready.then_some(Message::Remux))
         .style(theme::button::primary);
 
@@ -547,6 +546,8 @@ fn running<'a>(
 }
 
 /// Output specific options
+// TODO: no container line while the destination writes none, and the
+// extracts line with the folder they share
 fn output_section<'a>(
     spec: &'a RemuxSpec,
     controls: bool,

@@ -117,6 +117,8 @@ pub enum Message {
     Flag(TrackRef, TrackFlag),
     /// Open the track's strip of rarer flags, or close it
     Flags(TrackRef),
+    /// Write the track to a file of its own; again to clear the extraction
+    Extract(TrackRef),
     /// The container title as typed; empty clears it
     Title(String),
     /// A track's name as typed; empty clears it

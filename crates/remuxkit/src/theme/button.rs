@@ -160,6 +160,35 @@ pub fn add(kind: Option<TrackKind>) -> impl Fn(&Theme, Status) -> Style {
     }
 }
 
+/// The extract pill, in the class colour like the section's `+`
+pub fn extract(kind: Option<TrackKind>, set: bool) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let hovered = matches!(status, Status::Hovered | Status::Pressed);
+        let color = match kind {
+            Some(kind) => theme.class_color(kind),
+            None => theme.text_dim, // attachments
+        };
+
+        if set {
+            Style {
+                background: Some(color.scale_alpha(if hovered { 0.8 } else { 1.0 }).into()),
+                text_color: theme.on_accent,
+                border: border::rounded(3),
+                ..Style::default()
+            }
+        } else {
+            Style {
+                background: hovered.then(|| color.scale_alpha(0.12).into()),
+                text_color: color.scale_alpha(if hovered { 1.0 } else { 0.75 }),
+                border: border::rounded(3)
+                    .width(1)
+                    .color(color.scale_alpha(if hovered { 0.7 } else { 0.35 })),
+                ..Style::default()
+            }
+        }
+    }
+}
+
 /// A flag toggle: solid accent while set, outlined while not
 pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {

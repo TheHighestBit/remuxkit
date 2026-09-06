@@ -8,7 +8,7 @@ use remuxkit_core::error::{AvError, Error};
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::remux::{
-    Destination, JobReport, Plan, RemuxSpec, TrackKind, TrackRef, TrackSelection,
+    Change, Destination, JobReport, Plan, RemuxSpec, TrackKind, TrackRef, TrackSelection, changes,
     in_place_possible, plan,
 };
 
@@ -259,11 +259,9 @@ impl Session {
     }
 
     /// Recompute the plan; after a job its validation is stale, since the
-    /// output now exists. In-place consent is dropped the moment the edits
-    /// stop qualifying for it, so the spec never carries an impossible
-    /// in-place request and the jobs pane only offers the toggle while it
-    /// can actually run
+    /// output now exists.
     pub fn refresh(&mut self) {
+        self.edits.sync_destination(&self.sources);
         if self.edits.spec.in_place() && !in_place_possible(&self.edits.spec, &self.sources) {
             self.edits.set_in_place(false);
         }
@@ -285,6 +283,9 @@ pub struct Edits {
     /// The output path parked while in-place consent is on, so ending
     /// consent restores it
     parked_output: Option<PathBuf>,
+    /// The container destination parked while the job only extracts, so
+    /// a container edit brings it back
+    parked_destination: Option<Destination>,
 }
 
 impl Edits {
@@ -294,7 +295,42 @@ impl Edits {
             spec,
             parked: Vec::new(),
             parked_output: None,
+            parked_destination: None,
         }
+    }
+
+    /// `Untouched` while the spec extracts and changes nothing else,
+    /// the actual destination when the spec does something to the container.
+    pub fn sync_destination(&mut self, sources: &[MediaInfo]) {
+        let extract_only = !self.spec.extracts.is_empty()
+            && !changes(&self.spec, sources)
+                .iter()
+                .any(Change::touches_container);
+
+        if extract_only && self.spec.destination.writes_container() {
+            let parked = std::mem::replace(&mut self.spec.destination, Destination::Untouched);
+            self.parked_destination = Some(parked);
+        } else if !extract_only && !self.spec.destination.writes_container() {
+            self.spec.destination = self
+                .parked_destination
+                .take()
+                .unwrap_or_else(|| Destination::new_file(default_output(&self.spec.input)));
+        }
+    }
+
+    /// Back to the identity remux; only the container destination
+    /// survives, with in-place consent ended
+    pub fn reset(&mut self, info: &MediaInfo) {
+        if let Some(destination) = self.parked_destination.take() {
+            self.spec.destination = destination;
+        }
+
+        self.set_in_place(false);
+        *self = Edits::new(RemuxSpec::keeping_all_to(
+            info,
+            self.spec.input.clone(),
+            self.spec.destination.clone(),
+        ));
     }
 
     /// Grant or end in-place consent. Granting parks the output path;

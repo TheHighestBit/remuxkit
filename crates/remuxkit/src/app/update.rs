@@ -843,6 +843,74 @@ mod tests {
     }
 
     #[test]
+    fn a_session_parks_the_container_destination_while_it_only_extracts() {
+        let mut probe = info(vec![audio(0), audio(1)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        for t in &mut probe.tracks {
+            if let remuxkit_core::probe::Track::Audio(a) = t {
+                a.common.codec_id = Some("A_AC3".to_owned());
+            }
+        }
+        let mut session = Session::new(probe, Path::new("in.mkv"));
+        let track = remux::TrackRef::input(1);
+        let extraction = || remux::Extraction::track(track, "in.ac3");
+
+        // an extraction alone: the new-file destination waits in its slot
+        session.edit(|_, edits| edits.spec.extracts.push(extraction()));
+        assert_eq!(
+            session.edits().spec.destination,
+            remux::Destination::Untouched
+        );
+        assert!(
+            session.plan().errors.is_empty(),
+            "got: {:?}",
+            session.plan().errors
+        );
+        assert_eq!(session.plan().steps.len(), 1);
+
+        // a container edit brings it back; its end parks it again, and so
+        // does the last extraction going
+        session.edit(|_, edits| edits.spec.title = remux::Edit::Set("Mile".to_owned()));
+        assert_eq!(session.edits().spec.target(), Path::new("in.remux.mkv"));
+        assert_eq!(session.plan().steps.len(), 2);
+        session.edit(|_, edits| edits.spec.title = remux::Edit::Keep);
+        assert_eq!(
+            session.edits().spec.destination,
+            remux::Destination::Untouched
+        );
+        session.edit(|_, edits| edits.spec.extracts.clear());
+        assert_eq!(session.edits().spec.target(), Path::new("in.remux.mkv"));
+
+        // in-place consent waits in the slot too, and is checked again on
+        // its way back
+        session.edit(|_, edits| {
+            edits.spec.track_mut(track).unwrap().forced = Some(true);
+            edits.set_in_place(true);
+            edits.spec.extracts.push(extraction());
+        });
+        assert!(
+            session.edits().spec.in_place(),
+            "an edit beside the extraction"
+        );
+        session.edit(|_, edits| edits.spec.track_mut(track).unwrap().forced = None);
+        assert_eq!(
+            session.edits().spec.destination,
+            remux::Destination::Untouched
+        );
+        session.edit(|_, edits| edits.spec.track_mut(track).unwrap().forced = Some(true));
+        assert!(
+            session.edits().spec.in_place(),
+            "consent survived the parking"
+        );
+        session.edit(|_, edits| edits.spec.select_tracks(&[track]).unwrap());
+        assert_eq!(
+            session.edits().spec.target(),
+            Path::new("in.remux.mkv"),
+            "a drop needs a remux: consent is withdrawn on the way back"
+        );
+    }
+
+    #[test]
     fn the_lineup_leads_with_the_running_job() {
         let mut app = App::new(Tools::default());
         let probe = info(Vec::new());

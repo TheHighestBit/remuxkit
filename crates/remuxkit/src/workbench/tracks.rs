@@ -4,11 +4,11 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Center, Fill, padding};
 use remuxkit_core::probe::{MediaInfo, Track};
-use remuxkit_core::remux::{TrackKind, TrackRef, TrackSelection, Warning};
+use remuxkit_core::remux::{Extraction, TrackKind, TrackRef, TrackSelection, Warning};
 
 use super::attachments::attachments_section;
 use super::rows::{TrackRow, audio_row, subtitle_row, track_row, video_row};
-use super::update::track;
+use super::update::{extractable, track};
 use super::{HANDLE, Message, State, TRACKS};
 use crate::covers::Covers;
 use crate::files::{self, Edits};
@@ -55,6 +55,18 @@ pub(super) fn tracks<'a>(
         };
         row.id = r;
         row.out = kept.map(|i| i + 1);
+        if let Some(selection) = selection {
+            row.kind = Some(selection.kind);
+            row.extractable = extractable(sources, selection);
+            row.extract =
+                edits
+                    .spec
+                    .extracts
+                    .iter()
+                    .find_map(|Extraction::Track { track, path }| {
+                        (*track == selection.track_ref()).then_some(path.as_path())
+                    });
+        }
         if let Some(r) = r {
             row.warnings.extend(
                 warnings

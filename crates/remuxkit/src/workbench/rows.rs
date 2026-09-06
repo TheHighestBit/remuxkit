@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, combo_box, container, row, text, text_input};
 use iced::{Center, Fill, Right, padding};
@@ -6,11 +8,12 @@ use remuxkit_core::probe::display::{format_bitrate, format_fps, format_khz};
 use remuxkit_core::probe::{
     AudioTrack, SpatialAudio, SubtitleKind, SubtitleTrack, TrackCommon, VideoTrack,
 };
-use remuxkit_core::remux::{Edit, TrackFlag, TrackRef, TrackSelection};
+use remuxkit_core::remux::{Edit, TrackFlag, TrackKind, TrackRef, TrackSelection};
 
 use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
 use super::{Message, State, TEXT_INSET};
-use crate::theme::{self, Element};
+use crate::files::short_name;
+use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, Chip, chip, mono};
 
 /// The picker's list is exactly as wide as its box, so the box is as wide
@@ -27,6 +30,8 @@ const PILLS_MAX_WIDTH: f32 = 300.0;
 pub(super) struct TrackRow<'a> {
     /// `None` for what mkvmerge cannot select (unsupported streams)
     pub(super) id: Option<TrackRef>,
+    /// The class, for the colour of what crosses a file boundary
+    pub(super) kind: Option<TrackKind>,
     /// 1-based position in the output while kept
     pub(super) out: Option<usize>,
     /// The track's title as the spec leaves it
@@ -37,6 +42,10 @@ pub(super) struct TrackRow<'a> {
     pub(super) chips: Vec<Chip>,
     /// The file a borrowed track comes from
     pub(super) source: Option<Chip>,
+    /// mkvextract can write the track, so the row offers the pill
+    pub(super) extractable: bool,
+    /// The file the track goes to while the pill is set
+    pub(super) extract: Option<&'a Path>,
     /// `None` for tracks that have no language at all
     pub(super) language: Option<&'a str>,
     /// Every flag's effective state, in [`TrackFlag::ALL`] order
@@ -207,16 +216,30 @@ pub(super) fn track_row<'a>(
     } else {
         theme::text::dim
     });
-    let meta: Option<Element<'_, Message>> = match (r.source, r.meta.is_empty()) {
-        (Some(source), _) => Some(
-            row![chip(source, [1, 6]), facts]
+
+    // the chips say where a borrowed track comes from and where an
+    // extracted one goes
+    // TODO: pressing the extract chip opens the save dialog seeded with its path
+    let extract = r.extract.map(|path| {
+        Chip::new(short_name(path, 40), class_paint(r.kind)).tip(Some(path.display().to_string()))
+    });
+    let chips: Vec<Element<'_, Message>> = r
+        .source
+        .into_iter()
+        .chain(extract)
+        .map(|c| chip(c, [1, 6]))
+        .collect();
+    let meta: Option<Element<'_, Message>> = match (chips.is_empty(), r.meta.is_empty()) {
+        (false, _) => Some(
+            row(chips)
+                .push(facts)
                 .spacing(6)
                 .align_y(Center)
                 .wrap()
                 .into(),
         ),
-        (None, false) => Some(facts.into()),
-        (None, true) => None,
+        (true, false) => Some(facts.into()),
+        (true, true) => None,
     };
     let meta = meta.map(|m| container(m).padding(padding::left(TEXT_INSET)).into());
     let details = column([name].into_iter().chain(meta))
@@ -320,6 +343,16 @@ pub(super) fn track_row<'a>(
         (_, None) => {}
     }
 
+    // extract is separate from the flags
+    if let Some(id) = r.id.filter(|_| r.extractable) {
+        line = line.push(
+            button(text("extract").size(theme::text::SMALL))
+                .on_press(Message::Extract(id))
+                .padding([2, 7])
+                .style(theme::button::extract(r.kind, r.extract.is_some())),
+        );
+    }
+
     if let Some(id) = r.id.filter(|_| borrowed) {
         line = line.push(widgets::close().on_press(Message::Remove(id)));
     }
@@ -342,6 +375,16 @@ pub(super) fn track_row<'a>(
     let warnings = r.warnings.into_iter().map(warning_strip);
 
     column([card].into_iter().chain(warnings)).spacing(3).into()
+}
+
+/// [`Theme::class_color`] as a chip takes it
+fn class_paint(kind: Option<TrackKind>) -> fn(&Theme) -> iced::Color {
+    match kind {
+        Some(TrackKind::Video) => |t| t.video,
+        Some(TrackKind::Audio) => |t| t.audio,
+        Some(TrackKind::Subtitle) => |t| t.subtitle,
+        None => |t| t.text_dim,
+    }
 }
 
 /// A warning under the row it is about

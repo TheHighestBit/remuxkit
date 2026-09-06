@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use remuxkit_core::probe::{self, MediaInfo, TrackCommon};
-use remuxkit_core::remux::extract::{effective_codec_id, extension, file_name};
+use remuxkit_core::remux::extract::{derived_path, effective_codec_id, extension};
 use remuxkit_core::remux::{
-    Destination, Extraction, RemuxSpec, TrackKind, TrackRef, TrackSelection, same_path,
+    Destination, Extraction, RemuxSpec, TrackKind, TrackRef, TrackSelection,
 };
 use remuxkit_core::tools::Tools;
 
@@ -86,23 +86,7 @@ pub(super) fn add_extractions(
         let (common, selection) = extractable(spec, probes, *track)?;
         let path = match path {
             Some(path) => path.clone(),
-            None => {
-                let source = spec.source_path(track.source).expect("extractable");
-                let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-                let taken: Vec<String> = spec
-                    .extracts
-                    .iter()
-                    .filter_map(|Extraction::Track { path, .. }| {
-                        let folder = path.parent().unwrap_or(Path::new(""));
-                        if !same_path(folder, &dir) {
-                            return None;
-                        }
-
-                        Some(path.file_name()?.to_string_lossy().into_owned())
-                    })
-                    .collect();
-                dir.join(file_name(&stem, common, &selection, &taken).expect("extractable"))
-            }
+            None => derived_path(spec, &dir, common, &selection).expect("extractable"),
         };
         spec.extracts.push(Extraction::track(*track, path));
     }
