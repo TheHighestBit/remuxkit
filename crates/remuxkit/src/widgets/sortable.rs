@@ -173,13 +173,19 @@ struct Drag {
     scrolled: Option<Instant>,
 }
 
-/// The index the carried row lands on: past every other row whose middle it
-/// has crossed
+/// The index the carried row lands on: past every other row it covers by
+/// more than half. The leading edge does the crossing, not the middle: at
+/// the list's ends the middles of two rows can only meet, never pass
 fn target(rows: &[Rectangle], index: usize, dy: f32) -> usize {
-    let centre = rows[index].center_y() + dy;
+    let top = rows[index].y + dy;
+    let bottom = top + rows[index].height;
     rows.iter()
         .enumerate()
-        .filter(|(i, r)| *i != index && r.center_y() < centre)
+        .filter(|(i, r)| match i.cmp(&index) {
+            std::cmp::Ordering::Less => r.center_y() <= top,
+            std::cmp::Ordering::Equal => false,
+            std::cmp::Ordering::Greater => r.center_y() < bottom,
+        })
         .count()
 }
 
@@ -632,15 +638,26 @@ mod tests {
         // rows at 0, 43 and 86; middles at 20, 63 and 106
         assert_eq!(target(&rows, 0, 0.0), 0);
         assert_eq!(
-            target(&rows, 0, 30.0),
+            target(&rows, 0, 20.0),
             0,
-            "short of the second row's middle"
+            "its bottom edge short of the second row's middle"
         );
-        assert_eq!(target(&rows, 0, 45.0), 1, "past it");
-        assert_eq!(target(&rows, 0, 90.0), 2, "past the third's");
-        assert_eq!(target(&rows, 2, -45.0), 1, "and the same upwards");
-        assert_eq!(target(&rows, 2, -95.0), 0);
+        assert_eq!(target(&rows, 0, 25.0), 1, "past it");
+        assert_eq!(target(&rows, 0, 70.0), 2, "past the third's");
+        assert_eq!(
+            target(&rows, 0, 86.0),
+            2,
+            "clamped at the bottom, where the middles only meet"
+        );
+        assert_eq!(target(&rows, 2, -25.0), 1, "and the same upwards");
+        assert_eq!(target(&rows, 2, -86.0), 0, "clamped at the top");
         assert_eq!(target(&rows, 1, 5.0), 1, "a nudge changes nothing");
+        assert_eq!(target(&rows, 1, -5.0), 1);
+
+        // a tall row over short neighbours reaches both ends
+        let uneven = self::rows(&[20.0, 80.0, 20.0]);
+        assert_eq!(target(&uneven, 1, -23.0), 0);
+        assert_eq!(target(&uneven, 1, 23.0), 2);
     }
 
     #[test]
