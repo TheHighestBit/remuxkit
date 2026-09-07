@@ -10,6 +10,7 @@ pub const CHEVRON: char = '\u{e06d}';
 pub const CLOSE: char = '\u{e1b2}';
 pub const PLUS: char = '\u{e13d}';
 pub const CORNER: char = '\u{e0a2}';
+pub const PENCIL: char = '\u{e1f9}';
 
 pub fn glyph<'a>(c: char) -> Text<'a, Theme> {
     text(c.to_string()).font(font::ICON)

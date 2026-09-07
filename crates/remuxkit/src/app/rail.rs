@@ -1,6 +1,6 @@
-use iced::Fill;
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
+use iced::{Center, Fill};
 use remuxkit_core::job::JobOutcome;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
@@ -8,21 +8,27 @@ use remuxkit_core::probe::display::{format_duration, format_size};
 use super::{App, Message};
 use crate::files::{FileEntry, JobState, Probe, describe};
 use crate::theme::{self, Element, Theme};
-use crate::widgets;
+use crate::widgets::{self, mono};
 
 impl App {
     pub(super) fn files_rail(&self) -> Element<'_, Message> {
         let drop_zone = button(
             text("Drop files or folders here, or click to add")
+                .size(theme::text::SMALL)
                 .width(Fill)
                 .center(),
         )
         .on_press(Message::AddFiles)
         .width(Fill)
-        .padding([13, 10])
+        .padding([12, 10])
         .style(theme::button::drop_zone(self.drag_over));
 
-        let list = scrollable(column(self.files.iter().map(|f| self.file_row(f))).spacing(4))
+        let rows = self
+            .files
+            .iter()
+            .map(|f| self.file_row(f))
+            .flat_map(|row| [row, widgets::hairline(|t| t.border_subtle)]);
+        let list = scrollable(column(rows))
             .direction(scrollable::Direction::Vertical(
                 theme::scrollable::thin_scrollbar(),
             ))
@@ -37,42 +43,49 @@ impl App {
     }
 
     fn file_row<'a>(&'a self, file: &'a FileEntry) -> Element<'a, Message> {
+        let active = self.active == Some(file.id);
         // the job's state or the probe's in case no job is running
         let (status, style): (String, fn(&Theme) -> text::Style) = match (&file.probe, &file.job) {
-            (Probe::Pending, _) => ("probing…".to_owned(), theme::text::faint),
+            (Probe::Waiting, _) => ("waiting…".to_owned(), theme::text::dim),
+            (Probe::Pending, _) => ("probing…".to_owned(), theme::text::dim),
             (Probe::Failed(e), _) => (describe(e.as_ref()), theme::text::danger),
             (Probe::Ready(session), None) => (summary(&session.sources()[0]), theme::text::dim),
             (_, Some(job)) => job_status(job),
         };
 
-        let mut name = row![].spacing(6).align_y(iced::Center);
-        if let Some(color) = file.job.as_ref().map(|j| self.theme.job_color(j)) {
-            name = name.push(
-                container(space())
-                    .width(7)
-                    .height(7)
-                    .style(theme::container::dot(color)),
-            );
-        }
+        let rule = match (&file.job, &file.probe) {
+            (Some(job), _) => self.theme.job_color(job),
+            (None, Probe::Failed(_)) => self.theme.danger,
+            (None, _) if active => self.theme.accent,
+            (None, _) => self.theme.border,
+        };
+
         let removable = !matches!(file.job, Some(JobState::Running { .. }));
-        name = name
-            .push(
-                text(file.name())
-                    .font(theme::font::UI_MEDIUM)
-                    .wrapping(Wrapping::WordOrGlyph)
-                    .width(Fill),
-            )
-            .push(
-                widgets::close()
-                    .on_press_maybe(removable.then_some(Message::Remove(file.id)))
-                    .padding([1, 3]),
-            );
+        let name = row![
+            text(file.name())
+                .font(if active {
+                    theme::font::UI_MEDIUM
+                } else {
+                    theme::font::UI
+                })
+                .wrapping(Wrapping::WordOrGlyph)
+                .style(theme::text::color(if active {
+                    |t| t.text
+                } else {
+                    |t| t.text_soft
+                }))
+                .width(Fill),
+            widgets::close()
+                .on_press_maybe(removable.then_some(Message::Remove(file.id)))
+                .padding([1, 3]),
+        ]
+        .spacing(6)
+        .align_y(Center);
 
         let mut body = column![
             name,
-            text(status)
+            mono(status)
                 .size(theme::text::SMALL)
-                .font(theme::font::MONO)
                 .wrapping(Wrapping::WordOrGlyph)
                 .style(style),
         ]
@@ -86,23 +99,32 @@ impl App {
             );
         }
 
+        let body = row![
+            container(space())
+                .width(2)
+                .height(Fill)
+                .style(theme::container::paint(rule)),
+            container(body).width(Fill).padding([8, 10]),
+        ];
+
         button(body)
             .on_press(Message::Select(file.id))
             .width(Fill)
-            .padding([9, 10])
-            .style(theme::button::file_row(self.active == Some(file.id)))
+            .padding(0)
+            .style(theme::button::rail_row(active))
             .into()
     }
 
     fn tools_footer(&self) -> Element<'_, Message> {
         let line = match &self.tools_check {
-            None => text("checking tools…").style(theme::text::faint),
-            Some(Ok(())) => text("ffprobe · mkvmerge · mediainfo").style(theme::text::faint),
-            Some(Err(e)) => text(describe(e)).style(theme::text::warning),
+            None => "checking tools…".to_owned(),
+            Some(Ok(())) => "ffprobe · mkvmerge · mediainfo".to_owned(),
+            Some(Err(e)) => return widgets::strip(describe(e), |t| t.warning),
         };
-        line.size(theme::text::SMALL)
-            .font(theme::font::MONO)
+        mono(line)
+            .size(theme::text::SMALL)
             .wrapping(Wrapping::WordOrGlyph)
+            .style(theme::text::dim)
             .into()
     }
 }
@@ -123,7 +145,9 @@ fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) {
                 None => "starting…".to_owned(),
                 Some(p) => format!("{verb} · {:.0}%", p * 100.0),
             };
-            (line, theme::text::dim)
+            (line, |t: &Theme| text::Style {
+                color: Some(t.running),
+            })
         }
         JobState::Done { report, .. } => {
             let mut line = match report.outcome {

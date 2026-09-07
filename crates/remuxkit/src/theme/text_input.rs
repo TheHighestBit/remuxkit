@@ -1,5 +1,5 @@
+use iced::border;
 use iced::widget::text_input::{Catalog, Status, Style, StyleFn};
-use iced::{Color, border};
 
 use super::Theme;
 
@@ -7,7 +7,7 @@ impl Catalog for Theme {
     type Class<'a> = StyleFn<'a, Theme>;
 
     fn default<'a>() -> Self::Class<'a> {
-        Box::new(inline)
+        Box::new(field)
     }
 
     fn style(&self, class: &Self::Class<'_>, status: Status) -> Style {
@@ -15,19 +15,18 @@ impl Catalog for Theme {
     }
 }
 
-/// A value edited where it is shown: plain text until hovered, an outline
-/// on hover, the accent while focused. The placeholder is the stand-in a
-/// value would replace, so it reads as content, only dimmer
-pub fn inline(theme: &Theme, status: Status) -> Style {
+/// A bordered field on the pane: the language picker, a name being typed
+pub fn field(theme: &Theme, status: Status) -> Style {
     let border_color = match status {
-        Status::Active | Status::Disabled => Color::TRANSPARENT,
-        Status::Hovered => theme.border,
+        Status::Active => theme.border,
+        Status::Hovered => theme.text_dim,
         Status::Focused { .. } => theme.accent,
+        Status::Disabled => theme.border_subtle,
     };
 
     Style {
-        background: Color::TRANSPARENT.into(),
-        border: border::rounded(4).width(1).color(border_color),
+        background: theme.bg.into(),
+        border: border::rounded(3).width(1).color(border_color),
         icon: theme.text_dim,
         placeholder: theme.text_dim,
         value: theme.text,
@@ -35,18 +34,26 @@ pub fn inline(theme: &Theme, status: Status) -> Style {
     }
 }
 
-/// The language picker: outlined like a dropdown at all times, since it
-/// opens a list rather than taking free text. Its placeholder is the tag
-/// the track has now, so it reads as the value
-pub fn language(theme: &Theme, status: Status) -> Style {
-    let border_color = match status {
-        Status::Active | Status::Disabled => theme.border,
-        Status::Hovered => theme.text_dim,
-        Status::Focused { .. } => theme.accent,
-    };
+/// The container title: a raised box while set, a recessed one while
+/// empty, so the field carries both "editable" and "nothing here"
+pub fn title(empty: bool) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let (background, border_color) = match status {
+            Status::Focused { .. } => (theme.surface, theme.accent),
+            Status::Disabled => (theme.bg_rail, theme.border_subtle),
+            _ if empty => (theme.bg_rail, theme.border_subtle),
+            _ => (theme.surface, theme.border),
+        };
 
-    Style {
-        border: border::rounded(4).width(1).color(border_color),
-        ..inline(theme, status)
+        Style {
+            background: background.into(),
+            border: border::rounded(4).width(1).color(border_color),
+            value: if matches!(status, Status::Disabled) {
+                theme.text_soft
+            } else {
+                theme.text
+            },
+            ..field(theme, status)
+        }
     }
 }

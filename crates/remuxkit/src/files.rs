@@ -185,6 +185,9 @@ pub enum JobState {
         run: Run,
         /// `None` until the first progress event
         progress: Option<f32>,
+        /// The plan step current running, 1-based
+        step: Option<usize>,
+        verifying: bool,
         started: Instant,
         /// `None` until the driver hands one back
         canceller: Option<JobCanceller>,
@@ -206,6 +209,8 @@ pub enum JobState {
 
 #[derive(Debug)]
 pub enum Probe {
+    /// Behind the concurrency limit
+    Waiting,
     Pending,
     // boxed to keep the probe-less variants small
     Ready(Box<Session>),
@@ -428,7 +433,7 @@ impl Files {
             let file = self.get_mut(id).expect("indexed");
             let retry = matches!(file.probe, Probe::Failed(_));
             if retry {
-                file.probe = Probe::Pending;
+                file.probe = Probe::Waiting;
             }
 
             return (id, retry);
@@ -440,7 +445,7 @@ impl Files {
         self.entries.push(FileEntry {
             id,
             path,
-            probe: Probe::Pending,
+            probe: Probe::Waiting,
             job: None,
             picks: Vec::new(),
         });
@@ -648,7 +653,7 @@ mod tests {
         let (retry, new) = files.open("a.mkv".into());
         assert_eq!(retry, a);
         assert!(new, "re-opening a failed file probes it again");
-        assert!(matches!(files.get(a).unwrap().probe, Probe::Pending));
+        assert!(matches!(files.get(a).unwrap().probe, Probe::Waiting));
 
         let (b, _) = files.open("b.mkv".into());
         assert_ne!(a, b);

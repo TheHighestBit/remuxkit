@@ -5,13 +5,18 @@ use remuxkit_core::remux::TrackKind;
 use super::Theme;
 
 // The type scale
-pub const TITLE: f32 = 24.0;
+/// The container title, the file name in an empty pane
+pub const TITLE: f32 = 20.0;
 /// A pane's headline, like the job result
-pub const HEADING: f32 = 19.0;
-/// The default
-pub const BODY: f32 = 15.0;
-/// Metadata lines, footers
-pub const SMALL: f32 = 13.0;
+pub const HEADING: f32 = 16.0;
+/// Track names, buttons
+pub const BODY: f32 = 14.0;
+/// Section headings, the changes list, captions
+pub const SMALL: f32 = 12.5;
+/// Column labels: uppercase, `text_dim`
+pub const MICRO: f32 = 11.0;
+/// Every mono value in a row
+pub const MONO: f32 = 12.0;
 
 impl Catalog for Theme {
     type Class<'a> = StyleFn<'a, Theme>;
@@ -26,14 +31,21 @@ impl Catalog for Theme {
     }
 }
 
-/// Metadata and section headers
+/// Mono values in a table row
+pub fn soft(theme: &Theme) -> Style {
+    Style {
+        color: Some(theme.text_soft),
+    }
+}
+
+/// Labels, derived facts, section counts
 pub fn dim(theme: &Theme) -> Style {
     Style {
         color: Some(theme.text_dim),
     }
 }
 
-/// Disabled and least-important text
+/// Excluded rows
 pub fn faint(theme: &Theme) -> Style {
     Style {
         color: Some(theme.text_faint),
@@ -48,7 +60,7 @@ pub fn warning(theme: &Theme) -> Style {
 
 pub fn danger(theme: &Theme) -> Style {
     Style {
-        color: Some(theme.danger),
+        color: Some(theme.danger_text),
     }
 }
 

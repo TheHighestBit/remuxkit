@@ -1,29 +1,48 @@
 use std::path::Path;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, combo_box, container, row, text, text_input};
-use iced::{Center, Fill, Right, padding};
+use iced::widget::{Id, button, column, combo_box, container, row, space, text, text_input};
+use iced::{Center, Color, Fill, Padding, Right, padding};
 use remuxkit_core::languages::tag_for;
-use remuxkit_core::probe::display::{format_bitrate, format_fps, format_khz};
+use remuxkit_core::probe::display::{format_bitrate, format_fps, format_khz, format_size};
 use remuxkit_core::probe::{
     AudioTrack, SpatialAudio, SubtitleKind, SubtitleTrack, TrackCommon, VideoTrack,
 };
 use remuxkit_core::remux::{Edit, TrackFlag, TrackKind, TrackRef, TrackSelection};
 
 use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
-use super::{Message, State, TEXT_INSET};
+use super::{Message, State};
 use crate::files::short_name;
 use crate::theme::{self, Element, Theme};
-use crate::widgets::{self, Chip, chip, mono};
+use crate::widgets::{self, Chip, chip, lead, mono, tipped};
 
-/// The picker's list is exactly as wide as its box, so the box is as wide
-/// as the longest entry (`es-419 · Spanish (LatAm)`) plus the chevron
-const LANGUAGE_WIDTH: f32 = 180.0;
-/// So we don't clobber more important information
-const LANGUAGE_WIDTH_COMPACT: f32 = 120.0;
+/// The drag grip's gutter
+pub(super) const HANDLE: f32 = 18.0;
+pub(super) const OUT: f32 = 34.0;
+pub(super) const FORMAT: f32 = 200.0;
+pub(super) const SIZE: f32 = 112.0;
+/// The picker's menu is exactly as wide as its box,
+/// so it must be wide enough to read every lang tag in full
+pub(super) const LANG: f32 = 150.0;
+pub(super) const FLAGS: f32 = 96.0;
+pub(super) const EXTRACT: f32 = 64.0;
+pub(super) const GAP: f32 = 10.0;
+pub(super) const ROW_PAD: Padding = Padding {
+    top: 9.0,
+    right: 18.0,
+    bottom: 9.0,
+    left: 18.0,
+};
+/// Where NAME, the only flexible column, starts
+pub(super) const NAME_X: f32 = ROW_PAD.left + HANDLE + GAP + OUT + GAP;
+/// The mono glyphs that fit FORMAT: its width over the 0.6 em advance at MONO
+const FORMAT_CHARS: usize = 27;
+/// Below this workbench width, FORMAT and SIZE are dropped whole
+const COMPACT_BELOW: f32 = 900.0;
 
-/// The inline flag pills wrap within this
-const PILLS_MAX_WIDTH: f32 = 300.0;
+pub(super) fn is_compact(pane: f32) -> bool {
+    pane < COMPACT_BELOW
+}
 
 /// What a row shows, gathered per track kind and laid out by [`track_row`]
 #[derive(Default)]
@@ -32,16 +51,16 @@ pub(super) struct TrackRow<'a> {
     pub(super) id: Option<TrackRef>,
     /// The class, for the colour of what crosses a file boundary
     pub(super) kind: Option<TrackKind>,
-    /// 1-based position in the output while kept
-    pub(super) out: Option<usize>,
+    pub(super) kept: bool,
     /// The track's title as the spec leaves it
     pub(super) title: Option<String>,
-    /// What the row says instead while there is no title
-    pub(super) stand_in: String,
-    /// Capability chips like "HDR10", "Atmos", "DV P8.1"
+    /// The source's title while the spec renames the track: what `↺` restores
+    pub(super) reset: Option<String>,
+    /// The format of the stream: codec · geometry · rate
+    pub(super) format: String,
+    pub(super) size: Option<u64>,
+    /// Capability chips like "HDR10", "Atmos", and a borrowed track's source
     pub(super) chips: Vec<Chip>,
-    /// The file a borrowed track comes from
-    pub(super) source: Option<Chip>,
     /// mkvextract can write the track, so the row offers the pill
     pub(super) extractable: bool,
     /// The file the track goes to while the pill is set
@@ -50,10 +69,6 @@ pub(super) struct TrackRow<'a> {
     pub(super) language: Option<&'a str>,
     /// Every flag's effective state, in [`TrackFlag::ALL`] order
     pub(super) flags: Vec<(TrackFlag, bool)>,
-    /// Facts stated as outlined tags: interlaced for example
-    pub(super) tags: Vec<&'static str>,
-    /// The facts not already in the name, one mono line
-    pub(super) meta: Vec<String>,
     pub(super) warnings: Vec<String>,
 }
 
@@ -61,26 +76,19 @@ pub(super) fn video_row<'a>(
     v: &'a VideoTrack,
     selection: Option<&'a TrackSelection>,
 ) -> TrackRow<'a> {
-    let head = {
-        let mut h = vec![
-            codec_label(&v.common.codec).to_owned(),
-            format!("{}×{}", v.width, v.height),
-        ];
-        h.extend(v.bit_depth.map(|d| format!("{d}-bit")));
-        h
-    };
-
-    let mut tail = Vec::new();
-    tail.extend(v.frame_rate.map(|r| format!("{} fps", format_fps(r))));
-    tail.extend(v.common.bit_rate.map(format_bitrate));
-
-    let mut row = common_row(&v.common, selection, head, tail);
-    row.chips.extend(hdr_chip(v));
-
+    let mut facts = vec![
+        codec_label(&v.common.codec).to_owned(),
+        format!("{}×{}", v.width, v.height),
+    ];
+    facts.extend(v.bit_depth.map(|d| format!("{d}-bit")));
+    facts.extend(v.frame_rate.map(|r| format!("{} fps", format_fps(r))));
+    facts.extend(v.common.bit_rate.map(format_bitrate));
     if v.bitstream.as_ref().is_some_and(|b| b.interlaced) {
-        row.tags.push("interlaced");
+        facts.push("interlaced".to_owned());
     }
 
+    let mut row = common_row(&v.common, selection, facts);
+    row.chips.extend(hdr_chip(v));
     row.warnings = v.mismatches().iter().map(ToString::to_string).collect();
     row
 }
@@ -89,14 +97,12 @@ pub(super) fn audio_row<'a>(
     a: &'a AudioTrack,
     selection: Option<&'a TrackSelection>,
 ) -> TrackRow<'a> {
-    let layout = layout(a);
-    let mut head = vec![audio_format(a).to_owned()];
-    head.extend(layout.as_deref().map(short_layout));
-    let mut tail = Vec::new();
-    tail.extend(a.sample_rate.map(format_khz));
-    tail.extend(a.common.bit_rate.map(format_bitrate));
+    let mut facts = vec![audio_format(a).to_owned()];
+    facts.extend(layout(a).as_deref().map(short_layout));
+    facts.extend(a.sample_rate.map(format_khz));
+    facts.extend(a.common.bit_rate.map(format_bitrate));
 
-    let mut row = common_row(&a.common, selection, head, tail);
+    let mut row = common_row(&a.common, selection, facts);
     match a.spatial {
         SpatialAudio::None => {}
         SpatialAudio::Atmos { .. } => row
@@ -113,41 +119,31 @@ pub(super) fn subtitle_row<'a>(
     selection: Option<&'a TrackSelection>,
 ) -> TrackRow<'a> {
     let codec = codec_label(&s.common.codec);
-    let head = vec![codec.to_owned()];
-    let mut tail = Vec::new();
-
+    let mut facts = vec![codec.to_owned()];
     if codec == s.common.codec {
-        tail.extend(match s.kind {
+        facts.extend(match s.kind {
             SubtitleKind::Text => Some("text".to_owned()),
             SubtitleKind::Bitmap => Some("bitmap".to_owned()),
             SubtitleKind::Unknown => None,
         });
     }
-    tail.extend(s.common.bit_rate.map(format_bitrate));
+    facts.extend(s.common.bit_rate.map(format_bitrate));
 
-    common_row(&s.common, selection, head, tail)
+    common_row(&s.common, selection, facts)
 }
 
-/// The parts every track kind shares, as the spec's edits leave them.
-/// `head` is what a title would replace ("TrueHD 7.1"); it moves to the
-/// metadata line when the track shows a title
+/// The parts every track kind shares
 fn common_row<'a>(
     c: &'a TrackCommon,
     selection: Option<&'a TrackSelection>,
-    head: Vec<String>,
-    tail: Vec<String>,
+    facts: Vec<String>,
 ) -> TrackRow<'a> {
-    let title = match selection.map(|s| &s.name) {
-        Some(Edit::Set(name)) => Some(name.as_str()),
-        Some(Edit::Clear) => None,
-        Some(Edit::Keep) | None => c.title.as_deref(),
+    let source = || c.title.clone().unwrap_or_default();
+    let (title, reset) = match selection.map(|s| &s.name) {
+        Some(Edit::Set(name)) => (Some(name.clone()), Some(source())),
+        Some(Edit::Clear) => (None, Some(source())),
+        Some(Edit::Keep) | None => (c.title.clone(), None),
     };
-
-    let mut meta = Vec::new();
-    if title.is_some() {
-        meta.extend(head.iter().cloned());
-    }
-    meta.extend(tail);
 
     let language = selection
         .and_then(|s| s.language.as_deref())
@@ -164,11 +160,11 @@ fn common_row<'a>(
         .collect();
 
     TrackRow {
-        title: title.map(str::to_owned),
-        stand_in: head.join(" · "),
+        title,
+        reset,
+        format: facts.join(" · "),
         language: Some(language),
         flags,
-        meta,
         ..TrackRow::default()
     }
 }
@@ -179,206 +175,301 @@ pub(super) fn track_row<'a>(
     state: &'a State,
     compact: bool,
 ) -> Element<'a, Message> {
-    let kept = r.out.is_some();
-    let excluded = r.id.is_some() && !kept;
-    let borrowed = r.id.is_some_and(|r| r.source != 0);
+    let TrackRow {
+        id,
+        kind,
+        kept,
+        title,
+        reset,
+        format,
+        size,
+        chips,
+        extractable,
+        extract,
+        language,
+        flags,
+        warnings,
+    } = r;
+    let borrowed = id.is_some_and(|r| r.source != 0);
+    let editable = id.filter(|_| kept);
 
-    // the track as the change list: `#1`, `#A0`
-    let out = mono(match r.id {
-        Some(id) => format!("#{id}"),
-        None => String::new(),
-    })
-    .style(if kept {
-        theme::text::color(|t| t.accent)
+    // full-strength ink means a value exists; dim means the row is off
+    let ink: fn(&Theme) -> text::Style = if kept {
+        theme::text::soft
     } else {
-        theme::text::color(|t| t.text_faint)
+        theme::text::faint
+    };
+
+    let derived: fn(&Theme) -> text::Style = if kept {
+        theme::text::dim
+    } else {
+        theme::text::faint
+    };
+
+    let out: fn(&Theme) -> Color = if kept { |t| t.accent } else { |t| t.text_faint };
+    let out = mono(match editable {
+        Some(id) => format!("#{id}"),
+        None => "#·".to_owned(),
     })
-    .width(40)
+    .style(theme::text::color(out))
+    .width(OUT)
     .center();
 
-    // kept tracks are named in place; the rest just state theirs
-    let name: Element<'_, Message> = match r.id.filter(|_| kept) {
-        Some(id) => text_input(&r.stand_in, r.title.as_deref().unwrap_or(""))
-            .on_input(move |name| Message::Name(id, name))
-            .font(theme::font::UI_MEDIUM)
-            .padding([3.0, TEXT_INSET])
-            .into(),
-        None => container(if excluded {
-            text(r.title.unwrap_or(r.stand_in)).style(theme::text::dim)
-        } else {
-            text(r.title.unwrap_or(r.stand_in)).font(theme::font::UI_MEDIUM)
-        })
-        .padding([3.0, TEXT_INSET])
-        .into(),
-    };
-    let facts = mono(r.meta.join(" · ")).style(if excluded {
-        theme::text::faint
-    } else {
-        theme::text::dim
-    });
-
-    // the chips say where a borrowed track comes from and where an
-    // extracted one goes
-    // TODO: pressing the extract chip opens the save dialog seeded with its path
-    let extract = r.extract.map(|path| {
-        Chip::new(short_name(path, 40), class_paint(r.kind)).tip(Some(path.display().to_string()))
-    });
-    let chips: Vec<Element<'_, Message>> = r
-        .source
-        .into_iter()
-        .chain(extract)
-        .map(|c| chip(c, [1, 6]))
-        .collect();
-    let meta: Option<Element<'_, Message>> = match (chips.is_empty(), r.meta.is_empty()) {
-        (false, _) => Some(
-            row(chips)
-                .push(facts)
-                .spacing(6)
-                .align_y(Center)
-                .wrap()
-                .into(),
-        ),
-        (true, false) => Some(facts.into()),
-        (true, true) => None,
-    };
-    let meta = meta.map(|m| container(m).padding(padding::left(TEXT_INSET)).into());
-    let details = column([name].into_iter().chain(meta))
-        .spacing(2)
-        .width(Fill);
-
-    let mut line = row![out, details].spacing(10).align_y(Center);
-    if !r.chips.is_empty() {
-        line = line.push(row(r.chips.into_iter().map(|c| chip(c, [2, 8]))).spacing(5));
-    }
-    // the flags: default, forced and the set rarer ones show inline; `…`
-    // opens the rest on a second line of the card
-    let mut more = None;
-    if let Some(id) = r.id.filter(|_| kept) {
-        let open = state.flags_open == Some(id);
-        let (inline, folded): (Vec<_>, Vec<_>) = if compact {
-            (Vec::new(), r.flags)
-        } else {
-            let (mut inline, folded): (Vec<_>, Vec<_>) = r
-                .flags
-                .into_iter()
-                .partition(|(flag, _)| matches!(flag, TrackFlag::Default | TrackFlag::Forced));
-
-            inline.extend(folded.iter().filter(|(_, set)| *set).copied());
-            (inline, folded)
-        };
-
-        let shown = inline;
-        if open {
-            more = Some(
-                container(
-                    row(folded
-                        .into_iter()
-                        .map(|(flag, set)| flag_pill(id, flag, set)))
-                    .spacing(4)
-                    .wrap(),
-                )
-                .width(Fill)
-                .align_x(Right),
-            );
-        }
-
-        let toggles = shown
-            .into_iter()
-            .map(|(flag, set)| flag_pill(id, flag, set));
-        let ellipsis = button(theme::icon::glyph(theme::icon::MORE).size(theme::text::SMALL))
-            .on_press(Message::Flags(id))
-            .padding([2, 7])
-            .style(theme::button::secondary)
-            .into();
-        let tags = r.tags.into_iter().map(|tag| {
-            container(text(tag).size(theme::text::SMALL))
-                .padding([2, 7])
-                .style(theme::container::tag)
+    let name: Element<'_, Message> = match editable {
+        Some(id) if state.naming == Some(id) => {
+            text_input("unnamed", title.as_deref().unwrap_or(""))
+                .id(name_id(id))
+                .on_input(move |name| Message::Name(id, name))
+                .on_submit(Message::NameDone)
+                .font(theme::font::UI_MEDIUM)
+                .size(theme::text::BODY)
+                .padding([2, 8])
                 .into()
-        });
+        }
+        _ => {
+            let pencil = editable.map(|id| {
+                button(theme::icon::glyph(theme::icon::PENCIL).size(theme::text::SMALL))
+                    .on_press(Message::EditName(id))
+                    .padding([1, 2])
+                    .style(theme::button::ghost)
+            });
+            let undo = editable.zip(reset).map(|(id, original)| {
+                button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
+                    .on_press_with(move || Message::Name(id, original.clone()))
+                    .padding([1, 2])
+                    .style(theme::button::ghost)
+            });
+            let destination = extract.map(|path| {
+                Chip::new(short_name(path, 40), class_paint(kind))
+                    .tip(Some(path.display().to_string()))
+            });
 
-        line = line.push(
-            container(
-                row(toggles.chain([ellipsis]).chain(tags))
-                    .spacing(4)
-                    .align_y(Center)
-                    .wrap()
-                    .vertical_spacing(4)
-                    .align_x(Right),
-            )
-            .max_width(PILLS_MAX_WIDTH),
-        );
+            let size = size
+                .filter(|_| compact && !kept && id.is_some())
+                .map(|bytes| mono(format!("· {}", format_size(bytes))).style(theme::text::faint));
+
+            lead(name_text(title.as_deref(), kept))
+                .extend(pencil.map(Into::into))
+                .extend(undo.map(Into::into))
+                .extend(
+                    chips
+                        .into_iter()
+                        .chain(destination)
+                        .map(|c| chip(c, [1, 6])),
+                )
+                .extend(size.map(Into::into))
+                .into()
+        }
+    };
+
+    let mut line = row![space().width(HANDLE), out, name]
+        .spacing(GAP)
+        .align_y(Center);
+    if !compact {
+        line = line
+            .push(format_cell(format, derived))
+            .push(container(mono(size.map_or("—".to_owned(), format_size)).style(ink)).width(SIZE));
     }
 
-    match (r.id, r.language) {
+    let lang: Element<'_, Message> = match (editable, language) {
         // the box shows the current tag as its placeholder; typing filters
         // the list, so no selection is ever displayed
-        (Some(id), Some(language)) if kept => {
-            line = line.push(
-                combo_box(&state.language_picker, language, None, move |l| {
-                    Message::Language(id, l)
-                })
-                .on_close(Message::LanguagePickerClosed)
-                .width(if compact {
-                    LANGUAGE_WIDTH_COMPACT
-                } else {
-                    LANGUAGE_WIDTH
-                })
-                .size(theme::text::SMALL)
-                .padding([3, 8])
-                .icon(text_input::Icon {
-                    font: theme::font::ICON,
-                    code_point: theme::icon::CHEVRON,
-                    size: Some(9.into()),
-                    spacing: 6.0,
-                    side: text_input::Side::Right,
-                })
-                .input_style(theme::text_input::language)
-                .menu_style(theme::menu::default),
+        (Some(id), Some(language)) => combo_box(&state.language_picker, language, None, move |l| {
+            Message::Language(id, l)
+        })
+        .on_close(Message::LanguagePickerClosed)
+        .width(LANG)
+        .size(theme::text::MONO)
+        .font(theme::font::MONO)
+        .padding([3, 7])
+        .icon(text_input::Icon {
+            font: theme::font::ICON,
+            code_point: theme::icon::CHEVRON,
+            size: Some(9.into()),
+            spacing: 6.0,
+            side: text_input::Side::Right,
+        })
+        .menu_style(theme::menu::default)
+        .into(),
+        (None, Some(language)) => container(mono(language.to_owned()).style(ink))
+            .padding([4, 8])
+            .into(),
+        (_, None) => space().into(),
+    };
+    line = line.push(container(lang).width(LANG));
+
+    // the four rarer flags open on a second line
+    let is_rare_flag = |flag: &TrackFlag| {
+        !matches!(
+            flag,
+            TrackFlag::Default | TrackFlag::Forced | TrackFlag::HearingImpaired
+        )
+    };
+    let mut more = None;
+    if let Some(id) = editable {
+        let lit = flags.iter().any(|(f, set)| *set && is_rare_flag(f));
+        line = line.push(container(flag_field(id, &flags, lit)).width(FLAGS));
+
+        if state.flags_open == Some(id) {
+            let pills = flags
+                .iter()
+                .filter(|(f, _)| is_rare_flag(f))
+                .map(|&(flag, set)| flag_pill(id, flag, set));
+            more = Some(
+                container(row(pills).spacing(4).align_y(Center).wrap())
+                    .width(Fill)
+                    .align_x(Right),
             );
         }
-        (_, Some(language)) => {
-            line = line.push(mono(language.to_owned()).style(theme::text::faint));
-        }
-        (_, None) => {}
+    } else {
+        line = line.push(space().width(FLAGS));
     }
 
-    // extract is separate from the flags
-    if let Some(id) = r.id.filter(|_| r.extractable) {
-        line = line.push(
-            button(text("extract").size(theme::text::SMALL))
-                .on_press(Message::Extract(id))
-                .padding([2, 7])
-                .style(theme::button::extract(r.kind, r.extract.is_some())),
-        );
-    }
-
-    if let Some(id) = r.id.filter(|_| borrowed) {
+    // extract is an operation of its own, in the last column,
+    // regardless if the track is kept or not
+    let pill: Element<'_, Message> = match id.filter(|_| extractable) {
+        Some(id) => button(text("extract").size(theme::text::SMALL))
+            .on_press(Message::Extract(id))
+            .padding([2, 7])
+            .style(theme::button::extract(kind, extract.is_some()))
+            .into(),
+        None => space().into(),
+    };
+    line = line.push(container(pill).width(EXTRACT));
+    // past every column, so the width of nothing else can hide it
+    if let Some(id) = id.filter(|_| borrowed) {
         line = line.push(widgets::close().on_press(Message::Remove(id)));
     }
 
-    let content = column([line.into()].into_iter().chain(more.map(Into::into))).spacing(8);
-    let card: Element<'_, Message> = match r.id {
-        Some(id) => button(content)
-            .on_press(Message::Toggle(id))
+    table_row(
+        column([line.into()].into_iter().chain(more.map(Into::into)))
+            .spacing(8)
+            .into(),
+        id.map(Message::Toggle),
+        kept,
+        borrowed,
+        warnings,
+    )
+}
+
+/// Formats the row's body and wraps it in a button if `on_press` is set
+pub(super) fn table_row<'a>(
+    cells: Element<'a, Message>,
+    on_press: Option<Message>,
+    kept: bool,
+    borrowed: bool,
+    strips: Vec<String>,
+) -> Element<'a, Message> {
+    let body = container(cells).width(Fill).padding(ROW_PAD);
+    let body: Element<'_, Message> = if borrowed {
+        row![
+            container(space())
+                .width(2)
+                .height(Fill)
+                .style(theme::container::rule(|t| t.accent_alt)),
+            body
+        ]
+        .into()
+    } else {
+        body.into()
+    };
+    let card: Element<'_, Message> = match on_press {
+        Some(message) => button(body)
+            .on_press(message)
             .width(Fill)
-            .padding(9)
+            .padding(0)
             .style(theme::button::track_row(kept, borrowed))
             .into(),
-        None => container(content)
-            .width(Fill)
-            .padding(9)
-            .style(theme::container::card)
-            .into(),
+        None => body,
     };
 
-    let warnings = r.warnings.into_iter().map(warning_strip);
+    let strips = strips.into_iter().map(|w| inset_strip(w, |t| t.warning));
+    column(
+        [card]
+            .into_iter()
+            .chain(strips)
+            .flat_map(|e| [e, widgets::hairline(|t| t.border_subtle)]),
+    )
+    .into()
+}
 
-    column([card].into_iter().chain(warnings)).spacing(3).into()
+/// Styles the text according to whether the row is kept or not
+pub(super) fn name_text<'a>(title: Option<&str>, kept: bool) -> text::Text<'a, Theme> {
+    let (label, font) = match title {
+        Some(name) if kept => (name.to_owned(), theme::font::UI_MEDIUM),
+        Some(name) => (name.to_owned(), theme::font::UI),
+        None => ("unnamed".to_owned(), theme::font::UI_ITALIC),
+    };
+    let ink: fn(&Theme) -> Color = match (title, kept) {
+        (Some(_), true) => |t| t.text,
+        (None, true) => |t| t.text_dim,
+        (_, false) => |t| t.text_faint,
+    };
+
+    text(label)
+        .size(theme::text::BODY)
+        .font(font)
+        .wrapping(Wrapping::None)
+        .style(theme::text::color(ink))
+}
+
+/// The FORMAT cell: the mono line cut with an ellipsis where the column
+/// ends, the whole of it on hover
+pub(super) fn format_cell<'a>(
+    format: String,
+    ink: fn(&Theme) -> text::Style,
+) -> Element<'a, Message> {
+    let mut shown: String = format.chars().take(FORMAT_CHARS).collect();
+    let cut = shown.len() < format.len();
+    if cut {
+        shown.pop();
+        shown.push('…');
+    }
+
+    tipped(
+        container(mono(shown).style(ink))
+            .width(FORMAT)
+            .clip(true)
+            .into(),
+        cut.then_some(format),
+    )
+}
+
+/// The name input's id, so `✎` can focus it
+pub(super) fn name_id(id: TrackRef) -> Id {
+    Id::from(format!("name.{id}"))
+}
+
+/// `D | F | S  ⋯`: the three main flags, then the rest
+fn flag_field<'a>(id: TrackRef, flags: &[(TrackFlag, bool)], lit: bool) -> Element<'a, Message> {
+    let slot = |flag: TrackFlag, letter: &'static str| {
+        let set = flags.iter().any(|(f, set)| *f == flag && *set);
+        let slot = button(mono(letter.to_owned()).width(Fill).height(Fill).center())
+            .on_press(Message::Flag(id, flag))
+            .width(19)
+            .height(18)
+            .padding(0)
+            .style(theme::button::pill(set));
+        tipped(slot.into(), Some(flag_label(flag).to_owned()))
+    };
+    let more = button(theme::icon::glyph(theme::icon::MORE).size(theme::text::SMALL))
+        .on_press(Message::Flags(id))
+        .padding([0, 2])
+        .style(theme::button::more(lit));
+
+    row![
+        slot(TrackFlag::Default, "D"),
+        slot(TrackFlag::Forced, "F"),
+        slot(TrackFlag::HearingImpaired, "S"),
+        more
+    ]
+    .spacing(3)
+    .align_y(Center)
+    .into()
 }
 
 /// [`Theme::class_color`] as a chip takes it
-fn class_paint(kind: Option<TrackKind>) -> fn(&Theme) -> iced::Color {
+fn class_paint(kind: Option<TrackKind>) -> fn(&Theme) -> Color {
     match kind {
         Some(TrackKind::Video) => |t| t.video,
         Some(TrackKind::Audio) => |t| t.audio,
@@ -387,17 +478,11 @@ fn class_paint(kind: Option<TrackKind>) -> fn(&Theme) -> iced::Color {
     }
 }
 
-/// A warning under the row it is about
-pub(super) fn warning_strip<'a>(w: String) -> Element<'a, Message> {
-    container(
-        text(w)
-            .size(theme::text::SMALL)
-            .wrapping(Wrapping::WordOrGlyph),
-    )
-    .width(Fill)
-    .padding([7, 10])
-    .style(theme::container::warning)
-    .into()
+/// A strip under the row it is about, starting at its NAME
+pub(super) fn inset_strip<'a>(line: String, color: fn(&Theme) -> Color) -> Element<'a, Message> {
+    container(widgets::strip(line, color))
+        .padding(padding::left(NAME_X))
+        .into()
 }
 
 fn flag_pill<'a>(id: TrackRef, flag: TrackFlag, set: bool) -> Element<'a, Message> {
@@ -413,7 +498,7 @@ fn flag_label(flag: TrackFlag) -> &'static str {
     match flag {
         TrackFlag::Default => "default",
         TrackFlag::Forced => "forced",
-        TrackFlag::HearingImpaired => "sdh",
+        TrackFlag::HearingImpaired => "hearing impaired",
         TrackFlag::VisualImpaired => "visual impaired",
         TrackFlag::Commentary => "commentary",
         TrackFlag::Original => "original",

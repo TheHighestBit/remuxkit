@@ -6,7 +6,7 @@ use crate::widgets::sortable::{Status, Style};
 pub fn style(theme: &Theme, status: Status) -> Style {
     Style {
         handle: match status {
-            Status::Idle => theme.text_dim,
+            Status::Idle => theme.grip,
             Status::Hovered | Status::Dragging => theme.text,
         },
         shadow: Shadow {
@@ -14,7 +14,7 @@ pub fn style(theme: &Theme, status: Status) -> Style {
             offset: Vector::ZERO,
             blur_radius: 14.0,
         },
-        border: border::rounded(5)
+        border: border::rounded(3)
             .width(1)
             .color(theme.accent.scale_alpha(0.7)),
     }

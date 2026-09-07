@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 /// The thumbnail's height at the end of a row, in logical pixels.
 /// width comes from the image itself
-pub const THUMB: f32 = 56.0;
+pub const THUMB: f32 = 28.0;
 
 /// The longest side of the tooltip preview, in logical pixels
 pub const PREVIEW: f32 = 320.0;
@@ -223,13 +223,13 @@ mod tests {
         let small = decode(&write("small.png", 400, 600)).unwrap();
         assert_eq!(size(&small.preview), (400, 600), "never scaled up");
         assert_eq!(small.preview_size, (200.0, 300.0));
-        assert_eq!(size(&small.thumb), (75, 112));
+        assert_eq!(size(&small.thumb), (37, 56));
 
         // a large landscape is scaled to the preview's longest side
         let wide = decode(&write("wide.png", 2000, 1000)).unwrap();
         assert_eq!(size(&wide.preview), (640, 320));
         assert_eq!(wide.preview_size, (320.0, 160.0));
-        assert_eq!(size(&wide.thumb), (112, 56));
+        assert_eq!(size(&wide.thumb), (56, 28));
 
         // a header promising more pixels than the budget is refused: the
         // PNG signature and IHDR chunk are all the decoder reads first

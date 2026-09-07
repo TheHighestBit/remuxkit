@@ -29,11 +29,14 @@ pub fn frame(theme: &Theme) -> Style {
     Style::default().background(theme.border)
 }
 
-/// A row or panel on the pane background
-pub fn card(theme: &Theme) -> Style {
-    Style::default()
-        .background(theme.surface)
-        .border(border::rounded(5).width(1).color(theme.border_subtle))
+/// A solid fill in one of the theme's colours
+pub fn rule(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
+    move |theme| Style::default().background(pick(theme))
+}
+
+/// A strip's ground, under its rule
+pub fn tint(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
+    move |theme| Style::default().background(pick(theme).scale_alpha(0.08))
 }
 
 /// A tinted chip stating a fact, in a class colour: `chip(|t| t.audio)`
@@ -42,7 +45,7 @@ pub fn chip(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
         let color = pick(theme);
         Style::default()
             .color(color)
-            .background(color.scale_alpha(0.12))
+            .background(color.scale_alpha(0.14))
             .border(border::rounded(3))
     }
 }
@@ -60,41 +63,28 @@ pub fn tooltip(theme: &Theme) -> Style {
         })
 }
 
-pub fn tag(theme: &Theme) -> Style {
-    Style::default()
-        .color(theme.text_dim)
-        .border(border::rounded(3).width(1).color(theme.border))
+/// An attachment's cover slot while no cover has loaded
+pub fn slot(theme: &Theme) -> Style {
+    Style::default().border(border::rounded(3).width(1).color(theme.border))
 }
 
-/// A strip under a track for a probe warning
-pub fn warning(theme: &Theme) -> Style {
+/// The one text line on a covered pane
+pub fn cover_panel_text(theme: &Theme) -> Style {
     Style::default()
-        .color(theme.warning)
-        .background(theme.warning.scale_alpha(0.08))
-        .border(
-            border::rounded(5)
-                .width(1)
-                .color(theme.warning.scale_alpha(0.35)),
-        )
+        .background(theme.bg_rail)
+        .border(border::width(1).color(theme.border))
 }
 
-/// A file row's job status dot, in [`Theme::job_color`]
+/// A solid fill in a colour known only at view time, like a job's
+pub fn paint(color: Color) -> impl Fn(&Theme) -> Style {
+    move |_theme| Style::default().background(color)
+}
+
+/// A job status dot, in [`Theme::job_color`]
 pub fn dot(color: Color) -> impl Fn(&Theme) -> Style {
     move |_theme| {
         Style::default()
             .background(color)
             .border(border::rounded(4))
     }
-}
-
-/// A strip for what did not happen: a blocker, a file that was not added
-pub fn danger(theme: &Theme) -> Style {
-    Style::default()
-        .color(theme.danger)
-        .background(theme.danger.scale_alpha(0.08))
-        .border(
-            border::rounded(5)
-                .width(1)
-                .color(theme.danger.scale_alpha(0.35)),
-        )
 }

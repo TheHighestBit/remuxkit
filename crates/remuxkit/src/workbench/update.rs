@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use iced::Task;
+use iced::widget::operation;
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
 use remuxkit_core::remux::extract::{derived_path, effective_codec_id, extension, shared_folder};
@@ -9,6 +10,7 @@ use remuxkit_core::remux::{
     TrackSelection, cover_name, cover_slot, same_path,
 };
 
+use super::rows::name_id;
 use super::{Message, State, scroll};
 use crate::files::Edits;
 
@@ -24,6 +26,13 @@ pub fn update(
         order,
         ..
     } = edits;
+    // the field lost focus
+    if !matches!(
+        message,
+        Message::EditName(_) | Message::Name(..) | Message::Pressed | Message::NameFocus(true)
+    ) {
+        state.naming = None;
+    }
     match message {
         Message::Toggle(track) => {
             if let Some(at) = spec.tracks.iter().position(|t| t.track_ref() == track) {
@@ -145,6 +154,24 @@ pub fn update(
             }
         }
         Message::Title(title) => spec.title = edit(title, sources[0].container.title.as_deref()),
+        Message::EditName(track) => {
+            state.naming = Some(track);
+            return operation::focus(name_id(track));
+        }
+        Message::NameDone | Message::NameFocus(_) => {}
+        Message::Pressed => {
+            // the field goes with its row: a reset from the jobs pane may have
+            // excluded or removed it without a message here
+            let field = state
+                .naming
+                .filter(|track| spec.tracks.iter().any(|t| t.track_ref() == *track));
+            match field {
+                Some(track) => {
+                    return operation::is_focused(name_id(track)).map(Message::NameFocus);
+                }
+                None => state.naming = None,
+            }
+        }
         Message::Name(track, name) => {
             let Some(source) = source_track(sources, track) else {
                 return Task::none();

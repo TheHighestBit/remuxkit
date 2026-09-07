@@ -2,21 +2,24 @@ use std::time::Duration;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
-use iced::{Center, Fill, padding};
+use iced::{Center, Fill};
 use remuxkit_core::probe::{MediaInfo, Track};
 use remuxkit_core::remux::{Extraction, TrackKind, TrackRef, TrackSelection, Warning};
 
 use super::attachments::attachments_section;
-use super::rows::{TrackRow, audio_row, subtitle_row, track_row, video_row};
+use super::rows::{
+    EXTRACT, FLAGS, FORMAT, GAP, HANDLE, LANG, NAME_X, OUT, ROW_PAD, SIZE, TrackRow, audio_row,
+    is_compact, subtitle_row, track_row, video_row,
+};
 use super::update::{extractable, track};
-use super::{HANDLE, Message, State, TRACKS};
+use super::{Message, State, TRACKS};
 use crate::covers::Covers;
 use crate::files::{self, Edits};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::sortable::sortable;
 use crate::widgets::{self, Chip};
 
-/// Collects all tracks into a scrollable list of rows
+/// The main workbench tracks table
 pub(super) fn tracks<'a>(
     sources: &'a [MediaInfo],
     edits: &'a Edits,
@@ -24,10 +27,11 @@ pub(super) fn tracks<'a>(
     warnings: &'a [Warning],
     state: &'a State,
     covers: &'a Covers,
-    compact: bool,
+    pane: f32,
 ) -> Element<'a, Message> {
+    let compact = is_compact(pane);
     if sources.iter().all(|s| s.tracks.is_empty()) {
-        return text("no streams found").style(theme::text::faint).into();
+        return text("no streams found").style(theme::text::dim).into();
     }
 
     let mut video = Rows::default();
@@ -47,14 +51,15 @@ pub(super) fn tracks<'a>(
             Track::Video(v) => video_row(v, selection),
             Track::Audio(a) => audio_row(a, selection),
             Track::Subtitle(s) => subtitle_row(s, selection),
-            Track::Other { index, codec_type } => TrackRow {
-                stand_in: codec_type.clone(),
-                meta: vec![format!("#{index}"), "unsupported".to_owned()],
+            Track::Other { codec_type, .. } => TrackRow {
+                title: Some(codec_type.clone()),
+                format: "unsupported".to_owned(),
                 ..TrackRow::default()
             },
         };
         row.id = r;
-        row.out = kept.map(|i| i + 1);
+        row.kept = kept.is_some();
+        row.size = track.common().and_then(|c| sources[source].track_size(c));
         if let Some(selection) = selection {
             row.kind = Some(selection.kind);
             row.extractable = extractable(sources, selection);
@@ -79,7 +84,7 @@ pub(super) fn tracks<'a>(
             .filter(|r| r.source != 0)
             .and_then(|r| edits.spec.source_path(r.source))
         {
-            row.source = Some(
+            row.chips.push(
                 Chip::new(files::short_name(path, 40), |t| t.accent_alt)
                     .tip(Some(path.display().to_string())),
             );
@@ -126,15 +131,54 @@ pub(super) fn tracks<'a>(
             &edits.spec,
             warnings,
             covers,
+            compact,
         )]);
 
-    scrollable(column(sections).spacing(14).width(Fill))
+    let list = scrollable(column(sections).width(Fill))
         .id(TRACKS)
         .direction(scrollable::Direction::Vertical(
             theme::scrollable::thin_scrollbar(),
         ))
-        .height(Fill)
-        .into()
+        .height(Fill);
+
+    column![column_labels(compact), list].into()
+}
+
+/// The column labels, outside the scrollable so they never scroll away
+fn column_labels<'a>(compact: bool) -> Element<'a, Message> {
+    let label = |s: &'static str| {
+        text(s)
+            .size(theme::text::MICRO)
+            .wrapping(Wrapping::None)
+            .style(theme::text::dim)
+    };
+    let mut line = row![
+        space().width(HANDLE),
+        label("OUT").width(OUT).center(),
+        label("NAME").width(Fill),
+    ]
+    .spacing(GAP)
+    .align_y(Center);
+
+    if !compact {
+        line = line
+            .push(label("FORMAT").width(FORMAT))
+            .push(label("SIZE").width(SIZE));
+    }
+    line = line
+        .push(label("LANG").width(LANG))
+        .push(label("FLAGS").width(FLAGS))
+        .push(label("EXTRACT").width(EXTRACT));
+
+    column![
+        widgets::hairline(|t| t.border),
+        container(line)
+            .width(Fill)
+            .padding([7.0, ROW_PAD.right])
+            .style(theme::container::rail),
+        widgets::hairline(|t| t.border),
+    ]
+    .into()
 }
 
 /// A section's rows: the selectable tracks, keyed by id and sortable
@@ -150,8 +194,9 @@ impl Rows<'_> {
     }
 }
 
-/// A class of tracks under its heading; `kind` brings the `+`, the keep-all
-/// and exclude-all links and the picks for the classes mkvmerge can select
+/// A class of tracks under its group row; `kind` brings the `+`, the
+/// keep-all and exclude-all buttons and the picks for the classes mkvmerge
+/// can select
 fn section<'a>(
     name: &str,
     rows: Rows<'a>,
@@ -161,48 +206,35 @@ fn section<'a>(
     compact: bool,
 ) -> Element<'a, Message> {
     let selectable = rows.keyed.len();
-    let kept = rows.keyed.iter().filter(|(_, r)| r.out.is_some()).count();
+    let kept = rows.keyed.iter().filter(|(_, r)| r.kept).count();
     let heading = section_heading(
         name,
         kept_count(kept, selectable, rows.keyed.len() + rows.rest.len()),
         kind,
     );
 
-    let mut header = row![heading]
-        .spacing(8)
-        .align_y(Center)
-        .padding(padding::left(HANDLE));
-    if let Some(kind) = kind {
-        header = header.push(add_button(
-            Some(kind),
-            Message::Add(kind),
-            "add from another file",
-        ));
-        if picks.iter().any(|p| p.kind == kind && p.failure.is_none()) {
-            header = header.push(
-                text("probing…")
-                    .size(theme::text::SMALL)
-                    .style(theme::text::faint),
-            );
-        }
-
-        // an empty section has neither
-        if selectable > 0 {
-            header = header.push(space().width(Fill)).push(all_or_none(
+    let mut body = column![match kind {
+        Some(kind) => group_row(
+            heading,
+            Some(add_button(
+                Some(kind),
+                Message::Add(kind),
+                "add from another file"
+            )),
+            picks.iter().any(|p| p.kind == kind && p.failure.is_none()),
+            // an empty section has neither
+            (selectable > 0).then(|| all_or_none(
                 (kept < selectable).then_some(Message::KeepAll(kind)),
                 (kept > 0).then_some(Message::ExcludeAll(kind)),
-            ));
-        }
-    }
-
-    let mut body = column![].spacing(3);
+            )),
+        ),
+        None => group_row(heading, None, false, None),
+    }];
     let failed = picks
         .iter()
         .filter(|p| Some(p.kind) == kind)
         .filter_map(|p| p.failure.as_ref().map(|f| failed_pick(p, f)));
-    for strip in failed {
-        body = body.push(container(strip).padding(padding::left(HANDLE)));
-    }
+    body = body.extend(failed);
     if !rows.keyed.is_empty() {
         body = body.push(
             sortable(
@@ -212,21 +244,46 @@ fn section<'a>(
                 Message::Move,
             )
             .on_scroll(Message::Scroll)
-            .spacing(3)
-            .handle(HANDLE),
+            .handle(ROW_PAD.left + HANDLE),
         );
     }
 
-    if !rows.rest.is_empty() {
-        body = body.push(
-            container(
-                column(rows.rest.into_iter().map(|r| track_row(r, state, compact))).spacing(3),
-            )
-            .padding(padding::left(HANDLE)),
+    body.extend(rows.rest.into_iter().map(|r| track_row(r, state, compact)))
+        .into()
+}
+
+/// A section's heading row, in the table's grid: the class and count, its
+/// `+`, then keep all and exclude all pinned to the right
+pub(super) fn group_row<'a>(
+    heading: text::Text<'a, Theme>,
+    add: Option<Element<'a, Message>>,
+    probing: bool,
+    actions: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut left = row![heading].extend(add).spacing(8).align_y(Center);
+    if probing {
+        left = left.push(
+            text("probing…")
+                .size(theme::text::SMALL)
+                .style(theme::text::dim),
         );
     }
 
-    column![header, body].spacing(6).into()
+    let mut line = row![space().width(NAME_X - ROW_PAD.left - GAP), left]
+        .spacing(GAP)
+        .align_y(Center);
+    if let Some(actions) = actions {
+        line = line.push(space().width(Fill)).push(actions);
+    }
+
+    column![
+        container(line)
+            .width(Fill)
+            .padding([8.0, ROW_PAD.right])
+            .style(theme::container::rail),
+        widgets::hairline(|t| t.border_subtle),
+    ]
+    .into()
 }
 
 /// A section header's `+`
@@ -268,6 +325,7 @@ pub(super) fn section_heading<'a>(
     text(format!("{} · {count}", name.to_uppercase()))
         .size(theme::text::SMALL)
         .font(theme::font::UI_SEMIBOLD)
+        .wrapping(Wrapping::None)
         .style(theme::text::class(kind))
 }
 
@@ -277,10 +335,14 @@ pub(super) fn all_or_none<'a>(
     exclude_all: Option<Message>,
 ) -> Element<'a, Message> {
     let action = |label: &'static str, message: Option<Message>| {
-        button(text(label).size(theme::text::SMALL))
-            .on_press_maybe(message)
-            .padding([2, 9])
-            .style(theme::button::secondary)
+        button(
+            text(label)
+                .size(theme::text::SMALL)
+                .wrapping(Wrapping::None),
+        )
+        .on_press_maybe(message)
+        .padding([2, 9])
+        .style(theme::button::secondary)
     };
     row![
         action("keep all", keep_all),
@@ -290,7 +352,7 @@ pub(super) fn all_or_none<'a>(
     .into()
 }
 
-/// A strip under the section header for a pick that is not a source
+/// A strip under the section's row for a pick that is not a source
 fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> Element<'a, Message> {
     let line = text(format!(
         "{} · {}",
@@ -299,12 +361,16 @@ fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> El
     ))
     .size(theme::text::SMALL)
     .wrapping(Wrapping::WordOrGlyph)
+    .style(theme::text::danger)
     .width(Fill);
     let dismiss = widgets::close().on_press_with(|| Message::Dismiss(pick.kind, pick.path.clone()));
+    let strip = widgets::strip_with(row![line, dismiss].spacing(8).align_y(Center).into(), |t| {
+        t.danger
+    });
 
-    container(row![line, dismiss].spacing(8).align_y(Center))
-        .width(Fill)
-        .padding([7, 10])
-        .style(theme::container::danger)
-        .into()
+    column![
+        container(strip).padding(iced::padding::left(NAME_X)),
+        widgets::hairline(|t| t.border_subtle),
+    ]
+    .into()
 }

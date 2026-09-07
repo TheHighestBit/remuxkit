@@ -1,15 +1,15 @@
-mod bouncer;
+mod cover;
+mod lead;
 pub mod sortable;
-mod veil;
 
 use std::time::Duration;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Button, button, container, text, tooltip};
+use iced::widget::{Button, button, container, row, space, text, tooltip};
 use iced::{Color, Fill};
 
-pub use bouncer::bouncer;
-pub use veil::veil;
+pub use cover::cover;
+pub use lead::lead;
 
 use crate::theme::{self, Element, Theme};
 
@@ -35,34 +35,57 @@ impl Chip {
     }
 }
 
+/// The fact on its tinted ground
 pub fn chip<'a, Message: 'a>(chip: Chip, padding: [u16; 2]) -> Element<'a, Message> {
     let body = container(mono(chip.label))
         .padding(padding)
         .style(theme::container::chip(chip.color));
-    match chip.tip {
-        Some(tip) => tooltip(body, mono(tip), tooltip::Position::Bottom)
-            .gap(4)
-            .padding(8)
-            .delay(Duration::from_millis(200))
-            .style(theme::container::tooltip)
-            .into(),
-        None => body.into(),
+
+    tipped(body.into(), chip.tip)
+}
+
+/// The fact as bare coloured text, for the header's line of them
+pub fn fact<'a, Message: 'a>(chip: Chip) -> Element<'a, Message> {
+    let body = mono(chip.label)
+        .size(theme::text::SMALL)
+        .style(theme::text::color(chip.color));
+
+    tipped(body.into(), chip.tip)
+}
+
+/// `body` with the full text behind it on hover, for a cell that clips
+pub fn tipped<'a, Message: 'a>(
+    body: Element<'a, Message>,
+    tip: Option<String>,
+) -> Element<'a, Message> {
+    match tip {
+        Some(tip) => tooltip(
+            body,
+            mono(tip).wrapping(Wrapping::WordOrGlyph),
+            tooltip::Position::Bottom,
+        )
+        .gap(4)
+        .padding(8)
+        .delay(Duration::from_millis(200))
+        .style(theme::container::tooltip)
+        .into(),
+        None => body,
     }
 }
 
-/// Small monospace text
+/// A mono value at the row size
 pub fn mono<'a>(s: String) -> text::Text<'a, Theme> {
     text(s)
-        .size(theme::text::SMALL)
+        .size(theme::text::MONO)
         .font(theme::font::MONO)
-        .wrapping(Wrapping::WordOrGlyph)
+        .wrapping(Wrapping::None)
 }
 
 /// A pane's full-width action, what a state ends in: Remux, Cancel, Retry
 pub fn action<'a, Message>(label: &'a str) -> Button<'a, Message, Theme> {
     button(text(label).width(Fill).center())
         .width(Fill)
-        .padding([9, 12])
+        .padding([8, 12])
 }
 
 /// The small `×` that takes a row or strip away
@@ -70,4 +93,39 @@ pub fn close<'a, Message>() -> Button<'a, Message, Theme> {
     button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
         .padding([2, 4])
         .style(theme::button::ghost)
+}
+
+/// A warning or error line: a 2px rule on an 8% ground, no box
+pub fn strip<'a, Message: 'a>(line: String, color: fn(&Theme) -> Color) -> Element<'a, Message> {
+    let line = mono(line)
+        .size(theme::text::SMALL)
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(theme::text::color(color));
+
+    strip_with(line.into(), color)
+}
+
+pub fn strip_with<'a, Message: 'a>(
+    content: Element<'a, Message>,
+    color: fn(&Theme) -> Color,
+) -> Element<'a, Message> {
+    container(row![
+        container(space())
+            .width(2)
+            .height(Fill)
+            .style(theme::container::rule(color)),
+        container(content).width(Fill).padding([6, 10]),
+    ])
+    .width(Fill)
+    .style(theme::container::tint(color))
+    .into()
+}
+
+/// The line between rows
+pub fn hairline<'a, Message: 'a>(color: fn(&Theme) -> Color) -> Element<'a, Message> {
+    container(space())
+        .width(Fill)
+        .height(1)
+        .style(theme::container::rule(color))
+        .into()
 }

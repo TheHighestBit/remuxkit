@@ -16,12 +16,12 @@ impl Catalog for Theme {
     }
 }
 
-/// An action that keeps out of the way until hovered, like a row's ×
+/// A glyph that keeps out of the way until hovered: a row's ×, ✎, ↺
 pub fn ghost(theme: &Theme, status: Status) -> Style {
     Style {
         text_color: match status {
             Status::Hovered | Status::Pressed => theme.text,
-            Status::Active => theme.text_faint,
+            Status::Active => theme.text_dim,
             Status::Disabled => theme.text_faint.scale_alpha(0.4),
         },
         ..Style::default()
@@ -51,15 +51,15 @@ pub fn primary(theme: &Theme, status: Status) -> Style {
     Style {
         background: Some(background.into()),
         text_color,
-        border: border::rounded(5),
+        border: border::rounded(4),
         ..Style::default()
     }
 }
 
-/// A small outlined action, eg. keep all, exclude all
+/// An outlined action, eg. keep all, Choose…, Cancel
 pub fn secondary(theme: &Theme, status: Status) -> Style {
     let (background, text_color, border_color) = match status {
-        Status::Active => (Some(theme.surface), theme.text_dim, theme.border),
+        Status::Active => (None, theme.text_soft, theme.border),
         Status::Hovered | Status::Pressed => {
             (Some(theme.surface_raised), theme.text, theme.text_dim)
         }
@@ -69,7 +69,7 @@ pub fn secondary(theme: &Theme, status: Status) -> Style {
     Style {
         background: background.map(Into::into),
         text_color,
-        border: border::rounded(4).width(1).color(border_color),
+        border: border::rounded(3).width(1).color(border_color),
         ..Style::default()
     }
 }
@@ -81,61 +81,45 @@ pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
         Style {
             background: lit.then(|| theme.accent.scale_alpha(0.08).into()),
             text_color: if lit { theme.accent } else { theme.text_dim },
-            border: border::rounded(6).width(1).color(if lit {
+            border: border::rounded(4).width(1).color(if lit {
                 theme.accent
             } else {
-                theme.border_subtle
+                theme.border
             }),
             ..Style::default()
         }
     }
 }
 
-/// A row in the file rail; the active file is outlined in accent
-pub fn file_row(active: bool) -> impl Fn(&Theme, Status) -> Style {
+/// A row in the file rail or the queue; the active one is raised
+pub fn rail_row(active: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
         Style {
-            background: Some(if active || hovered {
-                theme.surface_raised.into()
-            } else {
-                theme.surface.into()
-            }),
+            background: (active || hovered).then(|| theme.surface_raised.into()),
             text_color: theme.text,
-            border: border::rounded(5).width(1).color(if active {
-                theme.accent
-            } else {
-                theme.border_subtle
-            }),
             ..Style::default()
         }
     }
 }
 
-/// A track's card; a borrowed track's is tinted `accent_alt`, the colour
-/// of what differs from the source
+/// A track's row: a kept track sits on `surface`, an excluded one on the
+/// pane, a borrowed one on the tint of what differs from the source
 pub fn track_row(kept: bool, borrowed: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
         let background = match (kept, borrowed, hovered) {
-            (true, false, false) => theme.surface,
-            (true, false, true) => theme.surface_raised,
-            (true, true, false) => theme.surface_borrowed,
-            (true, true, true) => theme.surface_borrowed_raised,
-            (false, _, false) => theme.bg_rail,
-            (false, _, true) => theme.surface,
-        };
-        let border_color = match (borrowed, hovered) {
-            (true, true) => theme.accent_alt.scale_alpha(0.7),
-            (true, false) => theme.accent_alt.scale_alpha(0.4),
-            (false, true) => theme.border,
-            (false, false) => theme.border_subtle,
+            (true, false, false) => Some(theme.surface),
+            (true, false, true) => Some(theme.surface_raised),
+            (true, true, false) => Some(theme.surface_borrowed),
+            (true, true, true) => Some(theme.surface_borrowed_raised),
+            (false, _, false) => None,
+            (false, _, true) => Some(theme.surface),
         };
 
         Style {
-            background: Some(background.into()),
+            background: background.map(Into::into),
             text_color: theme.text,
-            border: border::rounded(5).width(1).color(border_color),
             ..Style::default()
         }
     }
@@ -152,7 +136,7 @@ pub fn add(kind: Option<TrackKind>) -> impl Fn(&Theme, Status) -> Style {
         Style {
             background: hovered.then(|| color.scale_alpha(0.15).into()),
             text_color: color,
-            border: border::rounded(4)
+            border: border::rounded(3)
                 .width(1)
                 .color(color.scale_alpha(if hovered { 0.7 } else { 0.35 })),
             ..Style::default()
@@ -207,11 +191,7 @@ pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
             }
         } else {
             Style {
-                text_color: if hovered {
-                    theme.text
-                } else {
-                    theme.text_faint
-                },
+                text_color: if hovered { theme.text } else { theme.text_dim },
                 border: border::rounded(3).width(1).color(if hovered {
                     theme.text_dim
                 } else {
@@ -220,5 +200,17 @@ pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
                 ..Style::default()
             }
         }
+    }
+}
+
+/// The row's `⋯`, lit while one of the options behind it is set
+pub fn more(lit: bool) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| Style {
+        text_color: if lit || matches!(status, Status::Hovered | Status::Pressed) {
+            theme.text
+        } else {
+            theme.text_dim
+        },
+        ..Style::default()
     }
 }

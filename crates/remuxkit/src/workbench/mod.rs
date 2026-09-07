@@ -2,14 +2,14 @@ use std::path::PathBuf;
 
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text::Wrapping;
-use iced::widget::{column, combo_box, container, operation, responsive, stack, text};
-use iced::{Center, Fill, Task, padding};
+use iced::widget::{column, combo_box, container, operation, responsive, space, text};
+use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track};
 use remuxkit_core::remux::{TrackFlag, TrackKind, TrackRef, TrackSelection};
 
 use crate::covers::Covers;
-use crate::files::{self, FileEntry, FileId, Probe};
+use crate::files::{self, FileEntry, FileId, JobState, Probe};
 use crate::theme::{self, Element, Theme};
 use crate::widgets;
 use crate::workbench::languages::Entry;
@@ -37,6 +37,8 @@ pub struct State {
     language_picker: combo_box::State<Entry>,
     /// The track whose flag strip is open, if any
     flags_open: Option<TrackRef>,
+    /// The track whose name is being typed, if any
+    naming: Option<TrackRef>,
 }
 
 impl Default for State {
@@ -46,15 +48,32 @@ impl Default for State {
             file_tags: Vec::new(),
             language_picker: combo_box::State::new(languages::entries(&[])),
             flags_open: None,
+            naming: None,
         }
     }
 }
 
+/// While a name is being typed, every press is reported so the edit can
+/// end once one has taken the focus away
+pub fn subscription(state: &State) -> Subscription<Message> {
+    if state.naming.is_none() {
+        return Subscription::none();
+    }
+
+    event::listen_with(|event, _status, _window| match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_))
+        | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Message::Pressed),
+        _ => None,
+    })
+}
+
 impl State {
-    pub fn set_file(&mut self, file: Option<FileId>, tags: Vec<String>) {
-        if file != self.file {
+    /// `editing` is off while the file is locked
+    pub fn set_file(&mut self, file: Option<FileId>, editing: bool, tags: Vec<String>) {
+        if file != self.file || !editing {
             self.file = file;
             self.flags_open = None;
+            self.naming = None;
         }
 
         if tags != self.file_tags {
@@ -121,26 +140,27 @@ pub enum Message {
     Extract(TrackRef),
     /// The container title as typed; empty clears it
     Title(String),
+    /// The row's `✎`: the name becomes a field
+    EditName(TrackRef),
     /// A track's name as typed; empty clears it
     Name(TrackRef, String),
+    /// Enter in the name field
+    NameDone,
+    /// A press anywhere while a name is being typed
+    Pressed,
+    /// Whether the name field kept the focus through that press
+    NameFocus(bool),
     Language(TrackRef, Entry),
     /// A language picker lost focus without a pick
     LanguagePickerClosed,
 }
 
-/// Below this pane width the flag pills fold away behind the row's `…`
-const COMPACT_BELOW: f32 = 700.0;
-
-const TEXT_INSET: f32 = 6.0;
-
-/// The gutter the drag grips sit in
-const HANDLE: f32 = 18.0;
-
 /// The track list's scrollable, so a drag can scroll it
 const TRACKS: &str = "workbench.tracks";
 
-/// Outside `update` because a locked pane's scroll events still need
-/// to be passed through.
+/// The pane's side padding, where the table's rows bring their own
+const SIDE: f32 = 18.0;
+
 pub fn scroll(dy: f32) -> Task<Message> {
     operation::scroll_by(TRACKS, AbsoluteOffset { x: 0.0, y: dy })
 }
@@ -154,12 +174,12 @@ pub fn view<'a>(
     let Some(file) = file else {
         return container(
             column![
-                text("No file open").style(theme::text::faint),
+                text("No file open").style(theme::text::dim),
                 text("Drop video files anywhere on the window, or use the card on the left")
                     .size(theme::text::SMALL)
-                    .style(theme::text::faint),
+                    .style(theme::text::dim),
             ]
-            .spacing(4)
+            .spacing(6)
             .align_x(Center),
         )
         .center(Fill)
@@ -167,42 +187,78 @@ pub fn view<'a>(
     };
 
     match &file.probe {
-        Probe::Pending => column![
-            heading(file.name()),
-            text("probing…").style(theme::text::faint)
-        ]
-        .spacing(6)
-        .into(),
-        Probe::Failed(e) => column![
-            heading(file.name()),
-            text(files::describe(e))
-                .style(theme::text::danger)
-                .wrapping(Wrapping::WordOrGlyph)
-        ]
-        .spacing(6)
+        Probe::Waiting | Probe::Pending => {
+            let line = if matches!(file.probe, Probe::Waiting) {
+                "waiting…"
+            } else {
+                "probing… ffprobe · mediainfo · frame decode"
+            };
+            // three grey bars where the table will be
+            let skeleton = [0.62, 0.88, 0.74].map(|share| {
+                container(space())
+                    .width(Fill)
+                    .max_width(760.0 * share)
+                    .height(12)
+                    .style(theme::container::rule(|t| t.surface))
+                    .into()
+            });
+            container(
+                column![
+                    heading(file.name()),
+                    widgets::mono(line.to_owned())
+                        .size(theme::text::SMALL)
+                        .style(theme::text::dim),
+                    column(skeleton).spacing(4),
+                ]
+                .spacing(7),
+            )
+            .padding([0.0, SIDE])
+            .into()
+        }
+        Probe::Failed(e) => container(
+            column![
+                heading(file.name()),
+                widgets::strip(files::describe(e), |t| t.danger)
+            ]
+            .spacing(10),
+        )
+        .padding([0.0, SIDE])
         .into(),
         Probe::Ready(session) => {
             let (sources, edits, plan) = (session.sources(), session.edits(), session.plan());
-            let content = column![
-                header(file, &sources[0], &edits.spec),
-                container(responsive(move |size| tracks(
+            let locked = file.job.is_some();
+            let header = container(header(file, &sources[0], &edits.spec, locked))
+                .padding(padding::bottom(14).left(SIDE).right(SIDE));
+
+            // the covered pane keeps its header and shows nothing else
+            if let Some(job) = &file.job {
+                let line = match job {
+                    JobState::Queued => "Tracks are locked while the job is queued",
+                    JobState::Running { .. } => "Tracks cannot be edited while the job is running",
+                    JobState::Done { .. } | JobState::Failed { .. } => "Edit as new job",
+                };
+
+                return column![
+                    header,
+                    widgets::hairline(|t| t.border),
+                    widgets::cover(line)
+                ]
+                .into();
+            }
+
+            column![
+                header,
+                responsive(move |size| tracks(
                     sources,
                     edits,
                     &file.picks,
                     &plan.warnings,
                     state,
                     covers,
-                    size.width < COMPACT_BELOW
-                )))
-                .padding(padding::left(TEXT_INSET))
+                    size.width
+                ))
             ]
-            .spacing(16);
-
-            if file.job.is_some() {
-                stack![content, widgets::veil(Message::Scroll)].into()
-            } else {
-                content.into()
-            }
+            .into()
         }
     }
 }
@@ -212,4 +268,5 @@ fn heading<'a>(s: String) -> text::Text<'a, Theme> {
         .size(theme::text::TITLE)
         .font(theme::font::UI_SEMIBOLD)
         .wrapping(Wrapping::WordOrGlyph)
+        .style(theme::text::soft)
 }

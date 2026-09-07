@@ -6,14 +6,15 @@ use iced::alignment;
 use iced::keyboard::{self, key};
 use iced::time::Instant;
 use iced::{
-    Alignment, Border, Color, Event, Length, Pixels, Point, Rectangle, Renderer, Shadow, Size,
-    Vector, border, padding, window,
+    Alignment, Border, Color, Event, Length, Padding, Pixels, Point, Rectangle, Renderer, Shadow,
+    Size, Vector, border, window,
 };
 
 use crate::theme::{self, Element, Theme};
 
-/// A column whose rows can be dragged into a new order by the grip drawn in
-/// front of each. Rows are keyed so their widget state follows them
+/// A column whose rows can be dragged into a new order by the grip drawn
+/// over the head of each; a row leaves that gutter empty. Rows are keyed so
+/// their widget state follows them
 pub fn sortable<'a, K, Message>(
     rows: impl IntoIterator<Item = (K, Element<'a, Message>)>,
     on_reorder: impl Fn(K, usize) -> Message + 'a,
@@ -287,7 +288,7 @@ where
             limits,
             Length::Fill,
             Length::Shrink,
-            padding::left(self.handle),
+            Padding::ZERO,
             self.spacing,
             Alignment::Start,
             &mut self.children,
@@ -332,6 +333,24 @@ where
         } = tree;
         let state = state.downcast_mut::<State<K>>();
 
+        // a press on the grip needs to be processed before the children see it
+        if state.drag.is_none()
+            && let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
+            && let Some(position) = cursor.position()
+            && let Some(index) = self.handle_at(layout, position)
+        {
+            state.drag = Some(Drag {
+                index,
+                origin: position,
+                cursor: position,
+                target: index,
+                scrolled: None,
+            });
+
+            shell.capture_event();
+            shell.request_redraw();
+        }
+
         // rows see no pointer while one of them is in flight
         let child_cursor = if state.drag.is_some() {
             mouse::Cursor::Unavailable
@@ -374,23 +393,6 @@ where
 
         if !shell.is_event_captured() {
             match event {
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-                    if state.drag.is_none() =>
-                {
-                    if let Some(position) = cursor.position()
-                        && let Some(index) = self.handle_at(layout, position)
-                    {
-                        state.drag = Some(Drag {
-                            index,
-                            origin: position,
-                            cursor: position,
-                            target: index,
-                            scrolled: None,
-                        });
-                        shell.capture_event();
-                        shell.request_redraw();
-                    }
-                }
                 Event::Window(window::Event::RedrawRequested(now)) => {
                     if let Some(drag) = &mut state.drag
                         && let Some(on_scroll) = &self.on_scroll
@@ -555,7 +557,7 @@ where
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds,
-                            border: border::rounded(5),
+                            border: border::rounded(3),
                             shadow: lifted.shadow,
                             ..renderer::Quad::default()
                         },

@@ -1,43 +1,96 @@
-use iced::padding;
-use iced::widget::{column, container, row, text_input};
+use iced::widget::text::Wrapping;
+use iced::widget::{button, column, container, row, text, text_input};
+use iced::{Center, Fill, FillPortion, Right};
 use remuxkit_core::probe::display::{format_bitrate, format_duration, format_size};
 use remuxkit_core::probe::{AudioTrack, MediaInfo, SpatialAudio, Track, VideoTrack};
 use remuxkit_core::remux::{Edit, RemuxSpec};
 
+use super::Message;
 use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
-use super::{Message, TEXT_INSET};
 use crate::files::FileEntry;
 use crate::theme::{self, Element};
-use crate::widgets::{Chip, chip};
+use crate::widgets::{Chip, fact, mono};
 
+/// The title box; the file name is the usual title and fits this
+const TITLE_WIDTH: f32 = 480.0;
+
+/// The container title with the source path beside it, then one line of
+/// colour-coded facts. `locked` while a job runs
 pub(super) fn header<'a>(
     file: &'a FileEntry,
     info: &'a MediaInfo,
     spec: &'a RemuxSpec,
+    locked: bool,
 ) -> Element<'a, Message> {
+    let source = info.container.title.as_deref();
     let title = match &spec.title {
         Edit::Set(title) => title.as_str(),
         Edit::Clear => "",
-        Edit::Keep => info.container.title.as_deref().unwrap_or(""),
+        Edit::Keep => source.unwrap_or(""),
     };
-    let title = text_input(&file.name(), title)
-        .on_input(Message::Title)
+    let empty = title.is_empty();
+    // an empty box is what says "untitled"
+    let title = text_input("untitled", title)
+        .on_input_maybe((!locked).then_some(Message::Title))
         .size(theme::text::TITLE)
-        .font(theme::font::UI_SEMIBOLD)
-        .padding([3.0, TEXT_INSET]);
+        .font(if empty {
+            theme::font::UI_ITALIC
+        } else {
+            theme::font::UI_SEMIBOLD
+        })
+        .padding([4, 9])
+        .style(theme::text_input::title(empty));
 
-    let chips = row(summary_chips(info).into_iter().map(|c| chip(c, [3, 8])))
-        .spacing(5)
-        .wrap();
+    let mut line = row![
+        container(title)
+            .width(FillPortion(2))
+            .max_width(TITLE_WIDTH)
+    ]
+    .spacing(9)
+    .align_y(Center);
 
-    column![title, container(chips).padding(padding::left(TEXT_INSET))]
-        .spacing(9)
-        .into()
+    if !locked {
+        if spec.title != Edit::Keep {
+            line = line.push(
+                button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
+                    .on_press_with(move || Message::Title(source.unwrap_or("").to_owned()))
+                    .padding([1, 2])
+                    .style(theme::button::ghost),
+            );
+        }
+
+        if empty {
+            let stem = file
+                .path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned());
+            line = line.push(
+                button(text("use file name").size(theme::text::SMALL))
+                    .on_press_maybe(stem.map(Message::Title))
+                    .padding([2, 7])
+                    .style(theme::button::secondary),
+            );
+        }
+    }
+
+    line = line.push(
+        container(
+            mono(file.path.display().to_string())
+                .wrapping(Wrapping::WordOrGlyph)
+                .style(theme::text::dim),
+        )
+        .width(FillPortion(3))
+        .align_x(Right),
+    );
+
+    let facts = row(facts(info).into_iter().map(fact)).spacing(14).wrap();
+
+    column![line, facts].spacing(9).width(Fill).into()
 }
 
 /// `4K HEVC 10-bit` · `DV P8.1` · `Atmos 7.1` · `3:08:36 · 31.9 GiB` · `1 warning`
-fn summary_chips(info: &MediaInfo) -> Vec<Chip> {
-    let mut chips = Vec::new();
+fn facts(info: &MediaInfo) -> Vec<Chip> {
+    let mut facts = Vec::new();
 
     let mut warnings = 0;
     if let Some(v) = info.tracks.iter().find_map(|t| match t {
@@ -49,8 +102,8 @@ fn summary_chips(info: &MediaInfo) -> Vec<Chip> {
             label.push_str(&format!(" {d}-bit"));
         }
 
-        chips.push(Chip::new(label, |t| t.video));
-        chips.extend(hdr_chip(v));
+        facts.push(Chip::new(label, |t| t.video));
+        facts.extend(hdr_chip(v));
         warnings = v.mismatches().len();
     }
 
@@ -75,11 +128,11 @@ fn summary_chips(info: &MediaInfo) -> Vec<Chip> {
             None => format.to_owned(),
         };
 
-        chips.push(Chip::new(label, |t| t.audio).tip(spatial_tip(a)));
+        facts.push(Chip::new(label, |t| t.audio).tip(spatial_tip(a)));
     }
 
     let c = &info.container;
-    let facts: Vec<String> = [
+    let container: Vec<String> = [
         c.duration_secs.map(format_duration),
         c.size_bytes.map(format_size),
         c.bit_rate.map(format_bitrate),
@@ -88,17 +141,17 @@ fn summary_chips(info: &MediaInfo) -> Vec<Chip> {
     .flatten()
     .collect();
 
-    if !facts.is_empty() {
-        chips.push(Chip::new(facts.join(" · "), |t| t.neutral));
+    if !container.is_empty() {
+        facts.push(Chip::new(container.join(" · "), |t| t.text_dim));
     }
 
     match warnings {
         0 => {}
-        1 => chips.push(Chip::new("1 warning", |t| t.warning)),
-        n => chips.push(Chip::new(format!("{n} warnings"), |t| t.warning)),
+        1 => facts.push(Chip::new("1 warning", |t| t.warning)),
+        n => facts.push(Chip::new(format!("{n} warnings"), |t| t.warning)),
     }
 
-    chips
+    facts
 }
 
 fn resolution_class(v: &VideoTrack) -> String {

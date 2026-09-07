@@ -18,8 +18,9 @@ impl Catalog for Theme {
     }
 }
 
+/// Floating over the content's edge padding, so nothing shifts when it shows
 pub fn thin_scrollbar() -> Scrollbar {
-    Scrollbar::new().width(6).scroller_width(6).spacing(6)
+    Scrollbar::new().width(6).scroller_width(6)
 }
 
 /// A thin scroller on a bare rail, invisible while nothing overflows

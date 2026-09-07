@@ -43,6 +43,15 @@ impl App {
                 self.drag_over = false;
                 self.open_all(vec![path])
             }
+            Message::Probing(id) => {
+                if let Some(file) = self.files.get_mut(id)
+                    && matches!(file.probe, Probe::Waiting)
+                {
+                    file.probe = Probe::Pending;
+                }
+
+                Task::none()
+            }
             Message::Probed(id, result) => {
                 if let Some(file) = self.files.get_mut(id) {
                     file.probe = match result {
@@ -168,7 +177,7 @@ impl App {
                 }));
 
                 Task::batch(unknown.into_iter().map(|path| {
-                    self.probe(path.clone(), move |r| {
+                    self.probe(path.clone(), None, move |r| {
                         Message::ExtraProbed(id, kind, path.clone(), r)
                     })
                 }))
@@ -387,9 +396,16 @@ impl App {
                         }
                         // error lines reappear in the final failure report
                         JobUpdate::Event(JobEvent::Error(_)) => {}
-                        // TODO: the workbench could show the step name and the
-                        // verification phase
-                        JobUpdate::Event(JobEvent::Step(_) | JobEvent::Verifying) => {}
+                        JobUpdate::Event(JobEvent::Step(i)) => {
+                            if let Some(JobState::Running { step, .. }) = &mut file.job {
+                                *step = Some(i);
+                            }
+                        }
+                        JobUpdate::Event(JobEvent::Verifying) => {
+                            if let Some(JobState::Running { verifying, .. }) = &mut file.job {
+                                *verifying = true;
+                            }
+                        }
                         // the slot is free: the queue's head can start
                         JobUpdate::Finished(report) => {
                             let Some((run, took)) = end_run(file) else {
@@ -555,9 +571,11 @@ impl App {
         };
 
         if reprobe {
-            file.probe = Probe::Pending;
+            file.probe = Probe::Waiting;
             let path = file.path.clone();
-            let probe = self.probe(path, move |r| Message::Probed(id, r));
+            let probe = self.probe(path, Some(Message::Probing(id)), move |r| {
+                Message::Probed(id, r)
+            });
 
             return Task::batch([probe, self.pump()]);
         }
@@ -597,6 +615,8 @@ impl App {
                         warnings: Vec::new(),
                     },
                     progress: None,
+                    step: None,
+                    verifying: false,
                     started: Instant::now(),
                     canceller: None,
                     cancelling: false,
@@ -633,27 +653,34 @@ impl App {
             }
 
             if needs_probe {
-                probes.push(self.probe(path, move |r| Message::Probed(id, r)));
+                probes.push(self.probe(path, Some(Message::Probing(id)), move |r| {
+                    Message::Probed(id, r)
+                }));
             }
         }
 
         Task::batch(probes)
     }
 
+    /// Probe `path` once a slot is free, saying so with `started`.
+    /// `started` is constructed by the caller so that the individual
+    /// args don't have to be passed one-by-one
     fn probe(
         &self,
         path: PathBuf,
+        started: Option<Message>,
         done: impl Fn(Result<MediaInfo, Arc<Error>>) -> Message + Send + 'static,
     ) -> Task<Message> {
         let tools = self.tools.clone();
         let limit = Arc::clone(&self.probe_limit);
-        Task::perform(
-            async move {
-                let _permit = limit.acquire_owned().await.expect("never closed");
-                probe::probe_with(&tools, &path).await
-            },
-            move |r| done(r.map_err(Arc::new)),
-        )
+        Task::stream(iced::stream::channel(2, async move |mut out| {
+            let _permit = limit.acquire_owned().await.expect("never closed");
+            if let Some(started) = started {
+                let _ = out.send(started).await;
+            }
+            let result = probe::probe_with(&tools, &path).await;
+            let _ = out.send(done(result.map_err(Arc::new))).await;
+        }))
     }
 }
 
@@ -923,6 +950,8 @@ mod tests {
                 warnings: Vec::new(),
             },
             progress: None,
+            step: None,
+            verifying: false,
             started: Instant::now(),
             canceller: None,
             cancelling: false,
@@ -967,6 +996,8 @@ mod tests {
                 warnings: Vec::new(),
             },
             progress: None,
+            step: None,
+            verifying: false,
             started: Instant::now(),
             canceller: None,
             cancelling: false,
@@ -1054,6 +1085,8 @@ mod tests {
                 warnings: Vec::new(),
             },
             progress: None,
+            step: None,
+            verifying: false,
             started: Instant::now(),
             canceller: None,
             cancelling: false,
@@ -1102,6 +1135,8 @@ mod tests {
                 warnings: vec!["boo".to_owned()],
             },
             progress: None,
+            step: None,
+            verifying: false,
             started: Instant::now(),
             canceller: None,
             cancelling: false,
@@ -1117,7 +1152,7 @@ mod tests {
 
         let file = app.files.get(id).unwrap();
         assert!(
-            matches!(file.probe, Probe::Pending),
+            matches!(file.probe, Probe::Waiting),
             "the edited source is probed afresh"
         );
         assert!(

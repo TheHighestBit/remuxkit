@@ -1,4 +1,4 @@
-use iced::font::{Font, Weight};
+use iced::font::{Font, Style, Weight};
 
 pub const UI: Font = Font::with_name("IBM Plex Sans");
 pub const UI_MEDIUM: Font = Font {
@@ -7,6 +7,11 @@ pub const UI_MEDIUM: Font = Font {
 };
 pub const UI_SEMIBOLD: Font = Font {
     weight: Weight::Semibold,
+    ..UI
+};
+/// `unnamed` and `untitled`
+pub const UI_ITALIC: Font = Font {
+    style: Style::Italic,
     ..UI
 };
 

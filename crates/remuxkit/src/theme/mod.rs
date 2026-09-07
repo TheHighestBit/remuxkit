@@ -27,29 +27,33 @@ pub struct Theme {
     // surfaces, dark to light
     /// The window and the centre pane
     pub bg: Color,
-    /// The side rails
+    /// Both rails, group rows, fields
     pub bg_rail: Color,
-    /// Rows, cards, inputs
+    /// A kept track's row
     pub surface: Color,
-    /// A hovered or active surface
+    /// Hover, and the active file's row
     pub surface_raised: Color,
-    /// A borrowed track's row: `surface` tinted towards `accent_alt`
+    /// A borrowed track's row
     pub surface_borrowed: Color,
     pub surface_borrowed_raised: Color,
-    /// Pane dividers
+    /// Pane dividers, control borders
     pub border: Color,
-    /// Card and row borders
+    /// Row hairlines
     pub border_subtle: Color,
+    /// The drag grip; not a text colour
+    pub grip: Color,
 
-    // text
+    // ink: every tone clears 4.5:1 on `bg` except `text_faint`
     pub text: Color,
-    /// Metadata, section headers
+    /// Mono values in a row
+    pub text_soft: Color,
+    /// Labels, derived facts, section counts
     pub text_dim: Color,
-    /// Disabled and least-important text
+    /// Excluded rows only
     pub text_faint: Color,
 
     // signal: only where something has state
-    /// Selection, the primary action, links
+    /// Selection, the primary action, set flags
     pub accent: Color,
     /// Text on an `accent` fill
     pub on_accent: Color,
@@ -58,8 +62,11 @@ pub struct Theme {
     pub running: Color,
     pub success: Color,
     pub warning: Color,
+    /// Dots, rules and bars; too dark for text on `bg`
     pub danger: Color,
+    pub danger_text: Color,
 
+    // track classes: small text and 14%-alpha chips only, never a row
     pub video: Color,
     pub audio: Color,
     pub subtitle: Color,
@@ -68,35 +75,38 @@ pub struct Theme {
 }
 
 impl Theme {
-    pub const NEON: Theme = Theme {
-        name: "neon",
+    pub const INSTRUMENT: Theme = Theme {
+        name: "instrument",
 
-        bg: color!(0x0b0e14),
-        bg_rail: color!(0x10141c),
-        surface: color!(0x151b26),
-        surface_raised: color!(0x1c2433),
-        surface_borrowed: color!(0x281e30),
-        surface_borrowed_raised: color!(0x2e263c),
-        border: color!(0x1e2636),
-        border_subtle: color!(0x232c3b),
+        bg: color!(0x0f1113),
+        bg_rail: color!(0x121517),
+        surface: color!(0x151a1d),
+        surface_raised: color!(0x1b2226),
+        surface_borrowed: color!(0x191621),
+        surface_borrowed_raised: color!(0x1f1a29),
+        border: color!(0x262b30),
+        border_subtle: color!(0x1c2023),
+        grip: color!(0x4a545c),
 
-        text: color!(0xdbe4f0),
-        text_dim: color!(0x8a9ab0),
-        text_faint: color!(0x56657a),
+        text: color!(0xdfe4e8),
+        text_soft: color!(0xb3bac1),
+        text_dim: color!(0x8b939b),
+        text_faint: color!(0x7d858d),
 
-        accent: color!(0x2ee6ff),
-        on_accent: color!(0x061017),
-        accent_alt: color!(0xff3fa4),
-        running: color!(0xf2e14a),
-        success: color!(0x3ef2a1),
-        warning: color!(0xffa94d),
-        danger: color!(0xff4f79),
+        accent: color!(0x4fa8c7),
+        on_accent: color!(0x0f1113),
+        accent_alt: color!(0xb48cc9),
+        running: color!(0xe0a33c),
+        success: color!(0x63c08a),
+        warning: color!(0xd0a765),
+        danger: color!(0xc96b4a),
+        danger_text: color!(0xe08f70),
 
-        video: color!(0x5ab0ff),
-        audio: color!(0x3ef2a1),
-        subtitle: color!(0xffc857),
-        dolby_vision: color!(0xc084fc),
-        neutral: color!(0x8a9ab0),
+        video: color!(0x7cc3dc),
+        audio: color!(0x63c08a),
+        subtitle: color!(0xc9a13f),
+        dolby_vision: color!(0xb48cc9),
+        neutral: color!(0x8b939b),
     };
 
     /// The colour a track class is drawn in wherever it appears
@@ -121,13 +131,13 @@ impl Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Theme::NEON
+        Theme::INSTRUMENT
     }
 }
 
 impl theme::Base for Theme {
     fn default(_preference: theme::Mode) -> Self {
-        Theme::NEON
+        Theme::INSTRUMENT
     }
 
     fn mode(&self) -> theme::Mode {

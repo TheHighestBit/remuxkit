@@ -6,7 +6,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{
     button, column, container, operation, progress_bar, row, scrollable, space, text,
 };
-use iced::{Center, Fill, Task, padding};
+use iced::{Center, Color, Fill, Task};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
@@ -19,11 +19,15 @@ use remuxkit_core::span::{Part, Role};
 use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe, short_name};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::sortable::sortable;
-use crate::widgets::{self, Chip, chip};
+use crate::widgets::{self, Chip, chip, hairline, mono, strip};
 
-/// The grip zone in front of a queued row; the running row is inset to line up
+/// The grip zone in front of a queued row
 const HANDLE: f32 = 18.0;
 const QUEUE: &str = "jobs.queue";
+/// A change's verb, behind a nested line's `↳`
+const VERB_COLUMN: f32 = 70.0;
+/// A fact grid's labels
+const LABEL_COLUMN: f32 = 52.0;
 
 /// The job pane: what the active file's spec will do, before it runs
 #[derive(Debug, Clone)]
@@ -64,13 +68,14 @@ pub fn scroll(dy: f32) -> Task<Message> {
     operation::scroll_by(QUEUE, AbsoluteOffset { x: 0.0, y: dy })
 }
 
+/// The right most pane
 pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
     let Some(file) = file else {
         return empty("No file chosen".to_owned());
     };
 
     let session = match &file.probe {
-        Probe::Pending => return empty("probing…".to_owned()),
+        Probe::Waiting | Probe::Pending => return empty("probing…".to_owned()),
         Probe::Failed(_) => return empty("nothing to run: the probe failed".to_owned()),
         Probe::Ready(session) => session,
     };
@@ -80,17 +85,31 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         Some(JobState::Running {
             run,
             progress,
+            step,
+            verifying,
             started,
             canceller,
             cancelling,
-        }) => running(
-            &run.spec,
-            *progress,
-            *started,
-            &run.warnings,
-            canceller.is_some() && !cancelling,
-            *cancelling,
-        ),
+        }) => {
+            let mut details = Vec::new();
+            if !run.warnings.is_empty() {
+                details.push(title(format!("WARNINGS · {}", run.warnings.len())).into());
+                details.extend(run.warnings.iter().map(|w| strip(w.clone(), |t| t.warning)));
+            }
+
+            column![
+                output_section(&run.spec, false, false),
+                progress_section(&run.spec, plan, *progress, (*step, *verifying), *started),
+                middle(details),
+                cancel_section(
+                    run.spec.in_place(),
+                    canceller.is_some() && !cancelling,
+                    *cancelling
+                ),
+            ]
+            .spacing(18)
+            .into()
+        }
         Some(JobState::Queued) => queued(&edits.spec, plan),
         Some(JobState::Done { run, report, took }) => finished(
             &sources[0],
@@ -138,13 +157,11 @@ pub fn queue<'a>(
     };
 
     // the running job keeps its place; the queued ones can be dragged
-    let mut rows = column(running.iter().map(|file| {
-        container(queue_row(file, active == Some(file.id), palette))
-            .padding(padding::left(HANDLE))
-            .into()
-    }))
-    .spacing(3);
-
+    let mut rows = column(
+        running
+            .iter()
+            .map(|file| queue_row(file, active == Some(file.id), palette)),
+    );
     if !queued.is_empty() {
         rows = rows.push(
             sortable(
@@ -154,14 +171,15 @@ pub fn queue<'a>(
                 Message::Move,
             )
             .on_scroll(Message::Scroll)
-            .spacing(3)
             .handle(HANDLE),
         );
     }
 
     column![
         row![
-            mono(summary).style(theme::text::faint),
+            mono(summary)
+                .size(theme::text::SMALL)
+                .style(theme::text::dim),
             space::horizontal(),
             button(text("paused").size(theme::text::SMALL))
                 .on_press(Message::Pause(!paused))
@@ -177,15 +195,16 @@ pub fn queue<'a>(
             ))
             .height(Fill),
     ]
-    .spacing(8)
+    .spacing(6)
     .into()
 }
 
+/// A status dot, the file name, the percentage while it runs
 fn queue_row<'a>(file: &'a FileEntry, active: bool, palette: &Theme) -> Element<'a, Message> {
     let dot = file.job.as_ref().map(|job| {
         container(space())
-            .width(7)
-            .height(7)
+            .width(6)
+            .height(6)
             .style(theme::container::dot(palette.job_color(job)))
     });
     let progress = match &file.job {
@@ -198,31 +217,47 @@ fn queue_row<'a>(file: &'a FileEntry, active: bool, palette: &Theme) -> Element<
         _ => None,
     };
 
-    let line = row![]
+    let line = row![space().width(HANDLE)]
         .extend(dot.map(Element::from))
         .push(
-            text(file.name())
-                .size(theme::text::SMALL)
-                .wrapping(Wrapping::WordOrGlyph)
-                .width(Fill),
+            container(
+                text(file.name())
+                    .size(theme::text::SMALL)
+                    .wrapping(Wrapping::None)
+                    .style(theme::text::color(if active {
+                        |t| t.text
+                    } else {
+                        |t| t.text_soft
+                    })),
+            )
+            .width(Fill)
+            .clip(true),
         )
-        .extend(progress.map(|p| mono(p).style(theme::text::dim).into()))
-        .spacing(6)
+        .extend(progress.map(|p| {
+            mono(p)
+                .size(theme::text::SMALL)
+                .style(theme::text::color(|t| t.running))
+                .into()
+        }))
+        .spacing(8)
         .align_y(Center);
 
-    button(line)
-        .on_press(Message::Select(file.id))
-        .width(Fill)
-        .padding([6, 8])
-        .style(theme::button::file_row(active))
-        .into()
+    column![
+        button(line)
+            .on_press(Message::Select(file.id))
+            .width(Fill)
+            .padding([5, 0])
+            .style(theme::button::rail_row(active)),
+        hairline(|t| t.border_subtle),
+    ]
+    .into()
 }
 
 fn empty<'a>(status: String) -> Element<'a, Message> {
     container(
         text(status)
             .size(theme::text::SMALL)
-            .style(theme::text::faint)
+            .style(theme::text::dim)
             .wrapping(Wrapping::WordOrGlyph),
     )
     .center(Fill)
@@ -281,7 +316,7 @@ fn finished<'a>(
     let in_place = run.spec.in_place();
     let (word, color) = match result {
         Ok(_) => ("Success", palette.success),
-        Err(_) => ("Failed", palette.danger),
+        Err(_) => ("Failed", palette.danger_text),
     };
 
     let headline = row![
@@ -300,7 +335,7 @@ fn finished<'a>(
     let mut notes = Vec::new();
     if let Ok(report) = result {
         match &report.verification {
-            Verification::Clean => {}
+            Verification::Clean => notes.push("verified clean".to_owned()),
             Verification::Diverged(d) => notes.push(plural(d.len(), "divergence")),
             Verification::Failed(_) => notes.push("verification failed".to_owned()),
         }
@@ -309,54 +344,49 @@ fn finished<'a>(
         notes.push(plural(run.warnings.len(), "warning"));
     }
 
-    let mut facts: Vec<(&str, String)> = Vec::new();
+    let mut facts: Vec<Fact> = Vec::new();
     if let Ok(report) = result {
         let output = report.output.as_ref().and_then(|o| o.container.size_bytes);
         if in_place {
             if let Some(size) = output {
-                facts.push(("size", format_size(size)));
+                facts.push(("size", format_size(size), |t| t.text_soft));
             }
         } else {
             let input = info.container.size_bytes;
             if let Some(input) = input {
-                facts.push(("in", format_size(input)));
+                facts.push(("in", format_size(input), |t| t.text_soft));
             }
             if let Some(output) = output {
-                facts.push(("out", format_size(output)));
+                facts.push(("out", format_size(output), |t| t.text_soft));
             }
             if let (Some(input), Some(output)) = (input, output)
                 && input > output
             {
-                facts.push(("saved", format_size(input - output)));
+                facts.push(("saved", format_size(input - output), |t| t.success));
             }
         }
     }
 
     // a run that never got going has no useful time
     if took.as_secs() > 0 {
-        facts.push(("took", format_duration(took.as_secs_f64())));
+        facts.push(("took", format_duration(took.as_secs_f64()), |t| t.text_soft));
     }
-    let facts = column(facts.into_iter().map(|(label, value)| {
-        row![
-            mono(label.to_owned()).style(theme::text::faint).width(52),
-            mono(value)
-        ]
-        .spacing(8)
-        .into()
-    }))
-    .spacing(3);
 
     let mut result_section = column![title("RESULT".to_owned()), headline].spacing(8);
     if !notes.is_empty() {
-        result_section = result_section.push(mono(notes.join(" · ")).style(theme::text::dim));
+        result_section = result_section.push(
+            mono(notes.join(" · "))
+                .size(theme::text::SMALL)
+                .style(theme::text::dim),
+        );
     }
-    result_section = result_section.push(facts);
+    result_section = result_section.push(facts_grid(facts));
 
     let mut details: Vec<Element<'a, Message>> = Vec::new();
     match result {
         Err(e) => {
             details.push(title("ERROR".to_owned()).into());
-            details.push(strip(describe(e), theme::container::danger));
+            details.push(strip(describe(e), |t| t.danger));
         }
         Ok(report) => match &report.verification {
             Verification::Diverged(divergences) => {
@@ -364,34 +394,20 @@ fn finished<'a>(
                 details.extend(
                     divergences
                         .iter()
-                        .map(|d| strip(d.to_string(), theme::container::warning)),
+                        .map(|d| strip(d.to_string(), |t| t.warning)),
                 );
             }
             Verification::Failed(e) => {
                 details.push(title("VERIFICATION".to_owned()).into());
-                details.push(strip(describe(e), theme::container::danger));
+                details.push(strip(describe(e), |t| t.danger));
             }
             Verification::Clean => {}
         },
     }
     if !run.warnings.is_empty() {
         details.push(title(format!("WARNINGS · {}", run.warnings.len())).into());
-        details.extend(
-            run.warnings
-                .iter()
-                .map(|w| strip(w.clone(), theme::container::warning)),
-        );
+        details.extend(run.warnings.iter().map(|w| strip(w.clone(), |t| t.warning)));
     }
-    let middle: Element<'a, Message> = if details.is_empty() {
-        space().height(Fill).into()
-    } else {
-        scrollable(column(details).spacing(6))
-            .direction(scrollable::Direction::Vertical(
-                theme::scrollable::thin_scrollbar(),
-            ))
-            .height(Fill)
-            .into()
-    };
 
     let retry = result.is_err() && edits.spec == run.spec;
     let mut secondary = row![
@@ -418,7 +434,7 @@ fn finished<'a>(
     let mut pane = column![
         output_section(&run.spec, false, false),
         result_section,
-        middle
+        middle(details)
     ]
     .spacing(18);
     if retry && !plan.errors.is_empty() {
@@ -436,30 +452,34 @@ fn plural(n: usize, noun: &str) -> String {
     }
 }
 
-fn strip<'a>(
-    line: String,
-    style: fn(&Theme) -> iced::widget::container::Style,
-) -> Element<'a, Message> {
-    container(
-        text(line)
-            .size(theme::text::SMALL)
-            .wrapping(Wrapping::WordOrGlyph),
-    )
-    .width(Fill)
-    .padding([7, 10])
-    .style(style)
-    .into()
+/// Right most pane middle area
+fn middle<'a>(details: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    if details.is_empty() {
+        return space().height(Fill).into();
+    }
+
+    scrollable(column(details).spacing(6))
+        .direction(scrollable::Direction::Vertical(
+            theme::scrollable::thin_scrollbar(),
+        ))
+        .height(Fill)
+        .into()
 }
 
-/// The job while it runs: the bar, progress facts, warnings, Cancel
-fn running<'a>(
+/// The bar, the status line and what the driver has said about its steps
+fn progress_section<'a>(
     spec: &'a RemuxSpec,
+    plan: &'a Plan,
     progress: Option<f32>,
+    (step, verifying): (Option<usize>, bool),
     started: Instant,
-    warnings: &'a [String],
-    can_cancel: bool,
-    cancelling: bool,
 ) -> Element<'a, Message> {
+    let heading = title(if spec.in_place() {
+        "EDITING IN PLACE".to_owned()
+    } else {
+        "REMUXING".to_owned()
+    })
+    .style(theme::text::color(|t| t.running));
     let bar = progress_bar(0.0..=1.0, progress.unwrap_or(0.0)).girth(6);
 
     let status = match progress {
@@ -477,71 +497,86 @@ fn running<'a>(
         }
     };
 
-    // the empty middle belongs to the screen saver until a warning needs it
-    let middle: Element<'a, Message> = if warnings.is_empty() {
-        widgets::bouncer()
-    } else {
-        scrollable(
-            column(
-                warnings
-                    .iter()
-                    .map(|w| strip(w.clone(), theme::container::warning)),
-            )
-            .spacing(3),
-        )
-        .direction(scrollable::Direction::Vertical(
-            theme::scrollable::thin_scrollbar(),
-        ))
-        .height(Fill)
-        .into()
-    };
-
-    let bottom: Element<'a, Message> = if spec.in_place() {
-        text("edits the source directly and cannot be cancelled")
-            .size(theme::text::SMALL)
-            .style(theme::text::faint)
-            .width(Fill)
-            .center()
-            .into()
-    } else {
-        let cancel = widgets::action(if cancelling {
-            "cancelling…"
-        } else {
-            "Cancel"
-        })
-        .on_press_maybe(can_cancel.then_some(Message::Cancel))
-        .style(theme::button::secondary);
-
-        column![
-            cancel,
-            text("stops the job and removes the partial output")
-                .size(theme::text::SMALL)
-                .style(theme::text::faint)
-                .width(Fill)
-                .center(),
-        ]
-        .spacing(6)
-        .into()
-    };
-
-    let heading = if spec.in_place() {
-        "EDITING IN PLACE"
-    } else {
-        "REMUXING"
-    };
+    let mut facts: Vec<Fact> = Vec::new();
+    match (
+        verifying,
+        step.and_then(|i| plan.steps.get(i).map(|s| (i, s))),
+    ) {
+        (true, _) => facts.push(("step", "verifying".to_owned(), |t| t.text_soft)),
+        (false, Some((i, s))) => facts.push((
+            "step",
+            format!(
+                "{} of {} · {} · {}",
+                i + 1,
+                plan.steps.len(),
+                s.title,
+                s.engine
+            ),
+            |t| t.text_soft,
+        )),
+        (false, None) => {}
+    }
 
     column![
-        output_section(spec, false, false),
-        column![
-            title(heading.to_owned()),
-            bar,
-            mono(status).style(theme::text::dim)
-        ]
-        .spacing(8),
-        middle,
-        bottom,
+        heading,
+        bar,
+        mono(status)
+            .size(theme::text::SMALL)
+            .style(theme::text::soft),
+        facts_grid(facts)
     ]
-    .spacing(18)
+    .spacing(8)
+    .into()
+}
+
+/// Cancel and its one-line caption
+fn cancel_section<'a>(in_place: bool, can_cancel: bool, cancelling: bool) -> Element<'a, Message> {
+    let caption = |s: &'static str| {
+        text(s)
+            .size(theme::text::SMALL)
+            .style(theme::text::dim)
+            .width(Fill)
+            .center()
+    };
+    if in_place {
+        return caption("edits the source directly and cannot be cancelled").into();
+    }
+
+    let cancel = widgets::action(if cancelling {
+        "cancelling…"
+    } else {
+        "Cancel"
+    })
+    .on_press_maybe(can_cancel.then_some(Message::Cancel))
+    .style(theme::button::secondary);
+
+    column![
+        cancel,
+        caption("stops the job and removes the partial output")
+    ]
+    .spacing(6)
+    .into()
+}
+
+/// A label, its value, and the value's colour
+type Fact = (&'static str, String, fn(&Theme) -> Color);
+
+/// `in  4.6 GiB` / `out  4.2 GiB`, labels in one column
+fn facts_grid<'a>(facts: Vec<Fact>) -> Element<'a, Message> {
+    column(facts.into_iter().map(|(label, value, color)| {
+        row![
+            mono(label.to_owned())
+                .size(theme::text::SMALL)
+                .style(theme::text::dim)
+                .width(LABEL_COLUMN),
+            mono(value)
+                .size(theme::text::SMALL)
+                .style(theme::text::color(color))
+        ]
+        .spacing(8)
+        .into()
+    }))
+    .spacing(3)
     .into()
 }
 
@@ -597,7 +632,7 @@ fn output_section<'a>(
             .font(theme::font::UI_MEDIUM)
             .wrapping(Wrapping::WordOrGlyph),
         mono(directory)
-            .style(theme::text::faint)
+            .style(theme::text::dim)
             .wrapping(Wrapping::WordOrGlyph),
     ]
     .spacing(4);
@@ -614,9 +649,6 @@ fn output_section<'a>(
     section.into()
 }
 
-/// The verb column, behind a nested line's `↳`
-const VERB_COLUMN: f32 = 82.0;
-
 fn changes_section<'a>(
     changes: &'a [Change],
     spec: &'a RemuxSpec,
@@ -629,30 +661,41 @@ fn changes_section<'a>(
     .align_y(Center);
     if editable && !changes.is_empty() {
         header = header.push(space().width(Fill)).push(
-            button(text("reset all").size(theme::text::SMALL))
-                .on_press(Message::ResetAll)
-                .padding([2, 9])
-                .style(theme::button::secondary),
+            button(
+                text("reset all")
+                    .size(theme::text::SMALL)
+                    .wrapping(Wrapping::None),
+            )
+            .on_press(Message::ResetAll)
+            .padding([2, 9])
+            .style(theme::button::secondary),
         );
     }
 
     let body: Element<'a, Message> = if changes.is_empty() {
         text("none — the output matches the source")
             .size(theme::text::SMALL)
-            .style(theme::text::faint)
+            .style(theme::text::dim)
             .wrapping(Wrapping::WordOrGlyph)
             .into()
     } else {
         // consecutive changes on one track share its subject
         let mut previous = None;
-        let lines = changes.iter().map(move |c| {
-            let track = c.track();
-            let nested = track.is_some() && track == previous;
-            previous = track;
-            change_line(c, spec, nested, editable)
-        });
+        let mut lines: Vec<Element<'a, Message>> = changes
+            .iter()
+            .flat_map(|c| {
+                let track = c.track();
+                let nested = track.is_some() && track == previous;
+                previous = track;
+                [
+                    change_line(c, spec, nested, editable),
+                    hairline(|t| t.border_subtle),
+                ]
+            })
+            .collect();
+        lines.pop();
 
-        scrollable(column(lines).spacing(6))
+        scrollable(column(lines))
             .direction(scrollable::Direction::Vertical(
                 theme::scrollable::thin_scrollbar(),
             ))
@@ -676,14 +719,14 @@ fn change_line<'a>(
     let verb: Element<'_, Message> = if nested {
         let corner = theme::icon::glyph(theme::icon::CORNER)
             .size(theme::text::SMALL)
-            .style(theme::text::faint);
+            .style(theme::text::dim);
         row![corner, verb].spacing(4).align_y(Center).into()
     } else {
         verb.into()
     };
     let verb = container(verb).width(VERB_COLUMN);
     let content = row(subject.into_iter().chain(detail))
-        .spacing(6)
+        .spacing(5)
         .align_y(Center)
         .wrap();
 
@@ -694,12 +737,12 @@ fn change_line<'a>(
         line = line.push(
             button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
                 .on_press_with(|| Message::Reset(c.clone()))
-                .padding([2, 7])
-                .style(theme::button::secondary),
+                .padding([2, 4])
+                .style(theme::button::ghost),
         );
     }
 
-    line.into()
+    container(line).padding([5, 0]).into()
 }
 
 type Parts<'a> = (String, Vec<Element<'a, Message>>, Vec<Element<'a, Message>>);
@@ -722,14 +765,15 @@ fn parts<'a>(c: &Change, spec: &RemuxSpec, nested: bool) -> Parts<'a> {
             Part::Detail => &mut detail,
         };
 
+        let line = text(s.text).size(theme::text::SMALL);
         match s.role {
-            Role::Kind(kind) => into.push(text(s.text).style(theme::text::class(kind)).into()),
+            Role::Kind(kind) => into.push(line.style(theme::text::class(kind)).into()),
             Role::Track(track) => {
                 into.extend(source_chip(spec, track));
-                into.push(text(s.text).into());
+                into.push(line.into());
             }
-            Role::Quiet => into.push(text(s.text).style(theme::text::faint).into()),
-            _ => into.push(text(s.text).into()),
+            Role::Quiet => into.push(line.style(theme::text::dim).into()),
+            _ => into.push(line.into()),
         }
     }
 
@@ -741,30 +785,16 @@ fn source_chip<'a>(spec: &RemuxSpec, track: TrackRef) -> Option<Element<'a, Mess
     let path = spec
         .source_path(track.source)
         .filter(|_| track.source != 0)?;
-    let chip =
+    let source =
         Chip::new(short_name(path, 16), |t| t.accent_alt).tip(Some(path.display().to_string()));
-    Some(chip_element(chip))
-}
-
-fn chip_element<'a>(c: Chip) -> Element<'a, Message> {
-    chip(c, [1, 6])
+    Some(chip(source, [1, 6]))
 }
 
 /// Why the job cannot run yet
 fn blockers<'a>(errors: &'a [SpecError]) -> Element<'a, Message> {
-    column(errors.iter().map(|e| {
-        container(
-            text(e.to_string())
-                .size(theme::text::SMALL)
-                .wrapping(Wrapping::WordOrGlyph),
-        )
-        .width(Fill)
-        .padding([7, 10])
-        .style(theme::container::danger)
+    column(errors.iter().map(|e| strip(e.to_string(), |t| t.danger)))
+        .spacing(4)
         .into()
-    }))
-    .spacing(3)
-    .into()
 }
 
 fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {
@@ -778,15 +808,12 @@ fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {
 
 /// `remux · mkvmerge`; a numbered PLAN only when there is more than one step
 fn steps<'a>(steps: &'a [StepInfo]) -> Element<'a, Message> {
+    let line = |s: String| mono(s).size(theme::text::SMALL).style(theme::text::dim);
     match steps {
-        [step] => mono(format!("{} · {}", step.title, step.engine))
-            .style(theme::text::faint)
-            .into(),
+        [step] => line(format!("{} · {}", step.title, step.engine)).into(),
         many => column(std::iter::once(title("PLAN".to_owned()).into()).chain(
             many.iter().enumerate().map(|(i, step)| {
-                mono(format!("{}. {} · {}", i + 1, step.title, step.engine))
-                    .style(theme::text::dim)
-                    .into()
+                line(format!("{}. {} · {}", i + 1, step.title, step.engine)).into()
             }),
         ))
         .spacing(3)
@@ -802,11 +829,17 @@ fn estimate<'a>(estimate: &Estimate) -> Option<Element<'a, Message>> {
         None => "?".to_owned(),
     };
 
-    let mut parts =
-        row![mono(format!("{} → {output}", format_size(input))).style(theme::text::dim)].spacing(8);
+    let mut parts = row![
+        mono(format!("{} → {output}", format_size(input)))
+            .size(theme::text::SMALL)
+            .style(theme::text::soft)
+    ]
+    .spacing(8);
     if let Some(saves) = estimate.saves().filter(|s| *s > 0) {
         parts = parts.push(
-            mono(format!("saves {}", format_size(saves))).style(theme::text::color(|t| t.success)),
+            mono(format!("saves {}", format_size(saves)))
+                .size(theme::text::SMALL)
+                .style(theme::text::color(|t| t.success)),
         );
     }
 
@@ -818,9 +851,6 @@ fn title<'a>(s: String) -> text::Text<'a, Theme> {
     text(s)
         .size(theme::text::SMALL)
         .font(theme::font::UI_SEMIBOLD)
+        .wrapping(Wrapping::None)
         .style(theme::text::dim)
-}
-
-fn mono<'a>(s: String) -> text::Text<'a, Theme> {
-    text(s).size(theme::text::SMALL).font(theme::font::MONO)
 }

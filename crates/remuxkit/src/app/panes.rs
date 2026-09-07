@@ -3,6 +3,7 @@ use iced::widget::pane_grid;
 
 const RAIL_MIN_WIDTH: f32 = 220.0;
 const WORKBENCH_MIN_WIDTH: f32 = 540.0;
+const JOBS_MIN_WIDTH: f32 = 300.0;
 /// The divider between panes
 pub(super) const PANE_SPACING: f32 = 1.0;
 /// The drag backstop; the rails' widths are held by `clamp_panes`
@@ -80,23 +81,23 @@ impl App {
 
 /// The split ratios that keep every pane at its floor in a window `width`
 /// wide: `files` splits files | rest, `workbench` splits workbench | jobs.
-/// A range is left alone when the window is too narrow to honour it
+/// The ratios pass through when the window is too narrow for every floor
 fn clamp_ratios(width: f32, files: f32, workbench: f32) -> (f32, f32) {
-    let clamp = |ratio: f32, lo: f32, hi: f32| if lo <= hi { ratio.clamp(lo, hi) } else { ratio };
+    let floors = RAIL_MIN_WIDTH + WORKBENCH_MIN_WIDTH + JOBS_MIN_WIDTH + 2.0 * PANE_SPACING;
+    if width < floors {
+        return (files, workbench);
+    }
 
-    let files = clamp(
-        files,
-        RAIL_MIN_WIDTH / width,
-        1.0 - (WORKBENCH_MIN_WIDTH + RAIL_MIN_WIDTH + 2.0 * PANE_SPACING) / width,
-    );
-    let rest = (1.0 - files) * width - PANE_SPACING;
-    let workbench = clamp(
-        workbench,
-        WORKBENCH_MIN_WIDTH / rest,
-        1.0 - RAIL_MIN_WIDTH / rest,
-    );
+    // in pixels, the grid's arithmetic; `min` before `max` so the floor wins
+    let files_px = (files * width)
+        .min(width - WORKBENCH_MIN_WIDTH - JOBS_MIN_WIDTH - 2.0 * PANE_SPACING)
+        .max(RAIL_MIN_WIDTH);
+    let rest = width - files_px - PANE_SPACING;
+    let workbench_px = (workbench * rest)
+        .min(rest - JOBS_MIN_WIDTH - PANE_SPACING)
+        .max(WORKBENCH_MIN_WIDTH);
 
-    (files, workbench)
+    (files_px / width, workbench_px / rest)
 }
 
 #[cfg(test)]
@@ -114,7 +115,8 @@ mod tests {
 
     #[test]
     fn default_split_is_left_alone() {
-        assert_eq!(clamp_ratios(1440.0, 0.2, 0.75), (0.2, 0.75));
+        let (files, workbench) = clamp_ratios(1920.0, 0.2, 0.75);
+        assert!((files - 0.2).abs() < 1e-5 && (workbench - 0.75).abs() < 1e-5);
     }
 
     #[test]
@@ -126,7 +128,7 @@ mod tests {
             workbench >= WORKBENCH_MIN_WIDTH - 0.5,
             "workbench {workbench}"
         );
-        assert!(jobs >= RAIL_MIN_WIDTH - 0.5, "jobs {jobs}");
+        assert!(jobs >= JOBS_MIN_WIDTH - 0.5, "jobs {jobs}");
         assert!(files < 0.6 * 1440.0, "the files rail gave way");
 
         // the jobs rail dragged wide
@@ -144,7 +146,7 @@ mod tests {
             workbench >= WORKBENCH_MIN_WIDTH - 0.5,
             "workbench {workbench}"
         );
-        assert!(files >= RAIL_MIN_WIDTH - 0.5 && jobs >= RAIL_MIN_WIDTH - 0.5);
+        assert!(files >= RAIL_MIN_WIDTH - 0.5 && jobs >= JOBS_MIN_WIDTH - 0.5);
     }
 
     #[test]

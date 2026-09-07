@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use iced::widget::container;
 use iced::widget::pane_grid::{self, PaneGrid};
-use iced::{Event, Fill, Size, Subscription, Task, event, window};
+use iced::{Event, Fill, Size, Subscription, Task, event, padding, window};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{JobCanceller, JobEvent};
 use remuxkit_core::probe::MediaInfo;
@@ -26,8 +26,8 @@ mod update;
 
 use panes::{PANE_MIN_SIZE, PANE_SPACING, Pane, QUEUE_RATIO};
 
-pub const WINDOW_SIZE: Size = Size::new(1680.0, 1050.0);
-pub const MIN_WINDOW_SIZE: Size = Size::new(1000.0, 640.0);
+pub const WINDOW_SIZE: Size = Size::new(1920.0, 1160.0);
+pub const MIN_WINDOW_SIZE: Size = Size::new(1080.0, 640.0);
 
 /// Probes running at once; each one is four child processes and a 4K
 /// frame decode, so a dropped season must not start them all together
@@ -74,6 +74,7 @@ pub enum Message {
     Found(Vec<PathBuf>),
     DragOver(bool),
     FileDropped(PathBuf),
+    Probing(FileId),
     Probed(FileId, Result<MediaInfo, Arc<Error>>),
     /// A section's `+` dialog closed with these files, or none
     ExtraPicked(FileId, remux::TrackKind, Vec<PathBuf>),
@@ -170,7 +171,8 @@ impl App {
             Some(Probe::Ready(session)) => workbench::file_tags(session.sources()),
             _ => Vec::new(),
         };
-        self.workbench.set_file(self.active, tags);
+        let editing = self.active_file().is_some_and(|f| f.job.is_none());
+        self.workbench.set_file(self.active, editing, tags);
         task
     }
 
@@ -190,14 +192,16 @@ impl App {
             .files
             .iter()
             .any(|f| matches!(f.job, Some(JobState::Running { .. })));
-        if running {
-            return Subscription::batch([
-                events,
-                iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick),
-            ]);
-        }
-
-        events
+        let tick = if running {
+            iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([
+            events,
+            workbench::subscription(&self.workbench).map(Message::Workbench),
+            tick,
+        ])
     }
 
     pub fn theme(&self) -> Theme {
@@ -240,7 +244,7 @@ impl App {
         )
         .width(Fill)
         .height(Fill)
-        .padding([16, 18])
+        .padding(padding::top(16))
         .style(theme::container::workbench)
         .into()
     }

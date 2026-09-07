@@ -15,10 +15,10 @@ impl Catalog for Theme {
     }
 }
 
-/// A running job's bar
+/// A running job's bar: width 2 on a pane's edge, 6 in the rail
 pub fn job(theme: &Theme) -> Style {
     Style {
-        background: theme.surface.into(),
+        background: theme.border.into(),
         bar: theme.running.into(),
         border: border::rounded(3),
     }
