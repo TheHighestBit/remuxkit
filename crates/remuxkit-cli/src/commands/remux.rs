@@ -7,8 +7,8 @@ use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
-    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, StepInfo, TrackFlag, TrackRef,
-    TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
+    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, StepInfo, StepKind, TrackFlag,
+    TrackRef, TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
 };
 use remuxkit_core::tools::Tools;
 
@@ -436,10 +436,10 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
 
 /// The bar's verb while a step runs
 fn step_verb(step: &StepInfo) -> &'static str {
-    match step.engine {
-        "mkvextract" => "Extracting",
-        "mkvpropedit" => "Editing",
-        _ => "Remuxing",
+    match step.kind {
+        StepKind::Extract => "Extracting",
+        StepKind::EditInPlace => "Editing",
+        StepKind::Remux => "Remuxing",
     }
 }
 

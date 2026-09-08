@@ -11,8 +11,8 @@ use remuxkit_core::error::Error;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::remux::{
-    Change, Estimate, JobReport, Plan, RemuxSpec, SpecError, StepInfo, Verification,
-    in_place_possible,
+    Change, Estimate, Extracted, JobReport, Plan, RemuxSpec, SpecError, StepInfo, StepKind,
+    Verification, in_place_possible,
 };
 use remuxkit_core::span::{Part, Role};
 
@@ -88,6 +88,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
             step,
             verifying,
             started,
+            step_started,
             canceller,
             cancelling,
         }) => {
@@ -99,10 +100,15 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
 
             column![
                 output_section(&run.spec, false, false),
-                progress_section(&run.spec, plan, *progress, (*step, *verifying), *started),
+                progress_section(
+                    run,
+                    *progress,
+                    (*step, *verifying),
+                    (*started, *step_started)
+                ),
                 middle(details),
                 cancel_section(
-                    run.spec.in_place(),
+                    run.step(*step).is_none_or(|s| s.interruptible),
                     canceller.is_some() && !cancelling,
                     *cancelling
                 ),
@@ -365,6 +371,9 @@ fn finished<'a>(
                 facts.push(("saved", format_size(input - output), |t| t.success));
             }
         }
+        if let Some(summary) = extracted_summary(&report.extracted) {
+            facts.push(("extract", summary, |t| t.text_soft));
+        }
     }
 
     // a run that never got going has no useful time
@@ -445,6 +454,29 @@ fn finished<'a>(
 }
 
 /// `1 warning`, `3 warnings`
+/// `3 files · 412 MiB` for the extractions
+fn extracted_summary(extracted: &[Extracted]) -> Option<String> {
+    if extracted.is_empty() {
+        return None;
+    }
+    let total: u64 = extracted.iter().filter_map(|e| e.size).sum();
+
+    Some(format!(
+        "{} · {}",
+        plural(extracted.len(), "file"),
+        format_size(total)
+    ))
+}
+
+/// The rail's verb while a step of this kind runs
+pub fn step_verb(kind: StepKind) -> &'static str {
+    match kind {
+        StepKind::Extract => "extracting",
+        StepKind::Remux => "remuxing",
+        StepKind::EditInPlace => "applying",
+    }
+}
+
 fn plural(n: usize, noun: &str) -> String {
     match n {
         1 => format!("1 {noun}"),
@@ -468,30 +500,34 @@ fn middle<'a>(details: Vec<Element<'a, Message>>) -> Element<'a, Message> {
 
 /// The bar, the status line and what the driver has said about its steps
 fn progress_section<'a>(
-    spec: &'a RemuxSpec,
-    plan: &'a Plan,
+    run: &'a Run,
     progress: Option<f32>,
     (step, verifying): (Option<usize>, bool),
-    started: Instant,
+    (started, step_started): (Instant, Instant),
 ) -> Element<'a, Message> {
-    // TODO: the heading and the rail verb per step, cancel per step
-    let heading = title(if spec.in_place() {
-        "EDITING IN PLACE".to_owned()
-    } else {
-        "REMUXING".to_owned()
-    })
+    let kind = run.step(step).map(|s| s.kind);
+    let heading = title(
+        match kind {
+            Some(StepKind::Extract) => "EXTRACTING",
+            Some(StepKind::EditInPlace) => "EDITING IN PLACE",
+            Some(StepKind::Remux) | None => "REMUXING",
+        }
+        .to_owned(),
+    )
     .style(theme::text::color(|t| t.running));
     let bar = progress_bar(0.0..=1.0, progress.unwrap_or(0.0)).girth(6);
 
     let status = match progress {
         // mkvpropedit reports no progress since it is instant
-        None if spec.in_place() => "applying…".to_owned(),
+        None if kind == Some(StepKind::EditInPlace) => "applying…".to_owned(),
         None => "starting…".to_owned(),
         Some(p) => {
             let elapsed = started.elapsed().as_secs_f64();
             let mut s = format!("{:.0}% · {} elapsed", p * 100.0, format_duration(elapsed));
             if p > 0.01 {
-                let left = elapsed * (1.0 - f64::from(p)) / f64::from(p);
+                // linear within the step, whose progress runs 0 to 1 on its own
+                let in_step = step_started.elapsed().as_secs_f64();
+                let left = in_step * (1.0 - f64::from(p)) / f64::from(p);
                 s.push_str(&format!(" · about {} left", format_duration(left)));
             }
             s
@@ -501,7 +537,7 @@ fn progress_section<'a>(
     let mut facts: Vec<Fact> = Vec::new();
     match (
         verifying,
-        step.and_then(|i| plan.steps.get(i).map(|s| (i, s))),
+        step.and_then(|i| run.steps.get(i).map(|s| (i, s))),
     ) {
         (true, _) => facts.push(("step", "verifying".to_owned(), |t| t.text_soft)),
         (false, Some((i, s))) => facts.push((
@@ -509,7 +545,7 @@ fn progress_section<'a>(
             format!(
                 "{} of {} · {} · {}",
                 i + 1,
-                plan.steps.len(),
+                run.steps.len(),
                 s.title,
                 s.engine
             ),
@@ -530,8 +566,13 @@ fn progress_section<'a>(
     .into()
 }
 
-/// Cancel and its one-line caption
-fn cancel_section<'a>(in_place: bool, can_cancel: bool, cancelling: bool) -> Element<'a, Message> {
+/// Cancel and its one-line caption; a step that cannot be killed shows
+/// why instead
+fn cancel_section<'a>(
+    interruptible: bool,
+    can_cancel: bool,
+    cancelling: bool,
+) -> Element<'a, Message> {
     let caption = |s: &'static str| {
         text(s)
             .size(theme::text::SMALL)
@@ -539,7 +580,7 @@ fn cancel_section<'a>(in_place: bool, can_cancel: bool, cancelling: bool) -> Ele
             .width(Fill)
             .center()
     };
-    if in_place {
+    if !interruptible {
         return caption("edits the source directly and cannot be cancelled").into();
     }
 
@@ -854,4 +895,28 @@ fn title<'a>(s: String) -> text::Text<'a, Theme> {
         .font(theme::font::UI_SEMIBOLD)
         .wrapping(Wrapping::None)
         .style(theme::text::dim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_extract_fact_counts_the_files_and_sums_what_is_there() {
+        assert_eq!(extracted_summary(&[]), None);
+        let files = [
+            Extracted {
+                path: "a.srt".into(),
+                size: Some(1024),
+            },
+            Extracted {
+                path: "b.srt".into(),
+                size: None,
+            },
+        ];
+        assert_eq!(
+            extracted_summary(&files),
+            Some(format!("2 files · {}", format_size(1024)))
+        );
+    }
 }

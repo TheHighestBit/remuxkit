@@ -358,7 +358,7 @@ pub(super) struct StepContext<'a> {
 impl Step {
     /// Whether cancel may kill the tool mid-run. mkvpropedit rewrites the
     /// source file, so once started it must always run to completion
-    fn interruptible(&self) -> bool {
+    pub(super) fn interruptible(&self) -> bool {
         !matches!(self, Step::Mkvpropedit { .. })
     }
 

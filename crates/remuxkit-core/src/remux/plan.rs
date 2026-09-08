@@ -28,6 +28,17 @@ pub struct StepInfo {
     pub title: String,
     /// The tool or library doing the work
     pub engine: &'static str,
+    pub kind: StepKind,
+    /// Whether cancel may kill the tool mid-run
+    pub interruptible: bool,
+}
+
+/// What a step does, for a frontend's wording
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    Extract,
+    Remux,
+    EditInPlace,
 }
 
 /// Always produces a plan: an invalid spec still has changes worth showing
@@ -88,24 +99,19 @@ pub(super) fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Step> {
 
 impl Step {
     pub(super) fn info(&self) -> StepInfo {
-        match self {
-            Step::Mkvextract { .. } => StepInfo {
-                title: "extract".to_owned(),
-                engine: "mkvextract",
-            },
-            Step::Mkvmerge { .. } => StepInfo {
-                title: "remux".to_owned(),
-                engine: "mkvmerge",
-            },
-            Step::Mkvpropedit { .. } => StepInfo {
-                title: "edit in place".to_owned(),
-                engine: "mkvpropedit",
-            },
+        let (title, engine, kind) = match self {
+            Step::Mkvextract { .. } => ("extract", "mkvextract", StepKind::Extract),
+            Step::Mkvmerge { .. } => ("remux", "mkvmerge", StepKind::Remux),
+            Step::Mkvpropedit { .. } => ("edit in place", "mkvpropedit", StepKind::EditInPlace),
             #[cfg(test)]
-            Step::Script { .. } => StepInfo {
-                title: "script".to_owned(),
-                engine: "script",
-            },
+            Step::Script { .. } => ("script", "script", StepKind::Remux),
+        };
+
+        StepInfo {
+            title: title.to_owned(),
+            engine,
+            kind,
+            interruptible: self.interruptible(),
         }
     }
 }

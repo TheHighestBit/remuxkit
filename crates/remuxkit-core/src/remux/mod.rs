@@ -22,7 +22,7 @@ pub use args::to_mkvmerge_args;
 pub use changes::{Change, attachment_name, changes, in_place_possible, quoted};
 pub use cover::{CoverError, cover_mime, cover_name, cover_slot, is_cover_name};
 pub use estimate::{Estimate, estimate};
-pub use plan::{Plan, StepInfo, plan};
+pub use plan::{Plan, StepInfo, StepKind, plan};
 pub use propedit::to_mkvpropedit_args;
 pub use run::{Extracted, JobReport, RunningJob, Verification, run};
 pub use spec::{

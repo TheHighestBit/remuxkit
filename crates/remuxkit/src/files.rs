@@ -8,8 +8,8 @@ use remuxkit_core::error::{AvError, Error};
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::remux::{
-    Change, Destination, JobReport, Plan, RemuxSpec, TrackKind, TrackRef, TrackSelection, changes,
-    in_place_possible, plan,
+    Change, Destination, JobReport, Plan, RemuxSpec, StepInfo, TrackKind, TrackRef, TrackSelection,
+    changes, in_place_possible, plan,
 };
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -175,6 +175,15 @@ pub struct Run {
     /// The spec as it was when the run started
     pub spec: RemuxSpec,
     pub warnings: Vec<String>,
+    /// The plan's steps as compiled
+    pub steps: Vec<StepInfo>,
+}
+
+impl Run {
+    /// The step the driver is on, the first before it has sent any
+    pub fn step(&self, index: Option<usize>) -> Option<&StepInfo> {
+        self.steps.get(index.unwrap_or(0))
+    }
 }
 
 #[derive(Debug)]
@@ -189,6 +198,8 @@ pub enum JobState {
         step: Option<usize>,
         verifying: bool,
         started: Instant,
+        /// When the current step began
+        step_started: Instant,
         /// `None` until the driver hands one back
         canceller: Option<JobCanceller>,
         /// Cancel was pressed; the driver is stopping

@@ -4,9 +4,11 @@ use iced::{Center, Fill};
 use remuxkit_core::job::JobOutcome;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
+use remuxkit_core::remux::StepKind;
 
 use super::{App, Message};
 use crate::files::{FileEntry, JobState, Probe, describe};
+use crate::jobs;
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, mono};
 
@@ -130,20 +132,28 @@ impl App {
 }
 
 /// The rail row's one-word job status, `remuxing · 62%`, `done · 5.9 GiB`
-fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) {
+pub(super) fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) {
     match job {
         JobState::Queued => ("queued".to_owned(), theme::text::dim),
         JobState::Running {
             cancelling: true, ..
         } => ("cancelling…".to_owned(), theme::text::dim),
-        JobState::Running { run, progress, .. } => {
-            let in_place = run.spec.in_place();
-            let verb = if in_place { "applying" } else { "remuxing" };
+        JobState::Running {
+            run,
+            progress,
+            step,
+            ..
+        } => {
+            let kind = run.step(*step).map(|s| s.kind);
             let line = match progress {
                 // mkvpropedit reports no progress
-                None if in_place => "applying…".to_owned(),
+                None if kind == Some(StepKind::EditInPlace) => "applying…".to_owned(),
                 None => "starting…".to_owned(),
-                Some(p) => format!("{verb} · {:.0}%", p * 100.0),
+                Some(p) => format!(
+                    "{} · {:.0}%",
+                    kind.map_or("remuxing", jobs::step_verb),
+                    p * 100.0
+                ),
             };
             (line, |t: &Theme| text::Style {
                 color: Some(t.running),

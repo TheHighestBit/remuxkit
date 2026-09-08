@@ -392,7 +392,7 @@ impl App {
                     && let Some(JobState::Done { run, .. } | JobState::Failed { run, .. }) =
                         &file.job
                 {
-                    reveal(run.spec.target());
+                    reveal(open_target(run));
                 }
 
                 Task::none()
@@ -434,9 +434,18 @@ impl App {
                         }
                         // error lines reappear in the final failure report
                         JobUpdate::Event(JobEvent::Error(_)) => {}
+                        // progress starts over with each step
                         JobUpdate::Event(JobEvent::Step(i)) => {
-                            if let Some(JobState::Running { step, .. }) = &mut file.job {
+                            if let Some(JobState::Running {
+                                step,
+                                step_started,
+                                progress,
+                                ..
+                            }) = &mut file.job
+                            {
                                 *step = Some(i);
+                                *step_started = Instant::now();
+                                *progress = None;
                             }
                         }
                         JobUpdate::Event(JobEvent::Verifying) => {
@@ -647,15 +656,18 @@ impl App {
                 && let Probe::Ready(session) = &file.probe
             {
                 let spec = session.edits().spec.clone();
+                let steps = session.plan().steps.clone();
                 file.job = Some(JobState::Running {
                     run: Run {
                         spec: spec.clone(),
                         warnings: Vec::new(),
+                        steps,
                     },
                     progress: None,
                     step: None,
                     verifying: false,
                     started: Instant::now(),
+                    step_started: Instant::now(),
                     canceller: None,
                     cancelling: false,
                 });
@@ -732,6 +744,19 @@ fn end_run(file: &mut FileEntry) -> Option<(Run, Duration)> {
             None
         }
     }
+}
+
+/// The Open folder button in the job report
+fn open_target(run: &Run) -> &Path {
+    if run.spec.destination.writes_container() {
+        return run.spec.target();
+    }
+
+    run.spec
+        .extracts
+        .first()
+        .map(|remux::Extraction::Track { path, .. }| path.as_path())
+        .unwrap_or(run.spec.target())
 }
 
 /// Show `target` in the file manager
@@ -1048,11 +1073,13 @@ mod tests {
             run: Run {
                 spec: remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
+                steps: Vec::new(),
             },
             progress: None,
             step: None,
             verifying: false,
             started: Instant::now(),
+            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });
@@ -1094,17 +1121,101 @@ mod tests {
             run: Run {
                 spec: remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
+                steps: Vec::new(),
             },
             progress: None,
             step: None,
             verifying: false,
             started: Instant::now(),
+            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });
 
         let _ = app.handle(Message::Remove(id));
         assert!(app.files.get(id).is_some());
+    }
+
+    #[test]
+    fn the_running_view_follows_the_driver_from_step_to_step() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let probe = info(vec![audio(0)]);
+        let step = |title: &str, engine, kind, interruptible| remux::StepInfo {
+            title: title.to_owned(),
+            engine,
+            kind,
+            interruptible,
+        };
+        app.files.get_mut(id).unwrap().job = Some(JobState::Running {
+            run: Run {
+                spec: remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
+                warnings: Vec::new(),
+                steps: vec![
+                    step("extract", "mkvextract", remux::StepKind::Extract, true),
+                    step(
+                        "edit in place",
+                        "mkvpropedit",
+                        remux::StepKind::EditInPlace,
+                        false,
+                    ),
+                ],
+            },
+            progress: None,
+            step: None,
+            verifying: false,
+            started: Instant::now(),
+            step_started: Instant::now(),
+            canceller: None,
+            cancelling: false,
+        });
+        let status = |app: &App| {
+            let job = app.files.get(id).unwrap().job.as_ref().unwrap();
+            crate::app::rail::job_status(job).0
+        };
+        let event = |e| Message::Job(id, JobUpdate::Event(e));
+
+        assert_eq!(status(&app), "starting…");
+        let _ = app.handle(event(JobEvent::Step(0)));
+        let _ = app.handle(event(JobEvent::Progress(0.5)));
+        assert_eq!(status(&app), "extracting · 50%");
+
+        // the next step starts over, and mkvpropedit reports no progress
+        let _ = app.handle(event(JobEvent::Step(1)));
+        assert_eq!(status(&app), "applying…");
+        let Some(JobState::Running {
+            run,
+            step,
+            progress,
+            ..
+        }) = &app.files.get(id).unwrap().job
+        else {
+            unreachable!()
+        };
+        assert_eq!((*step, *progress), (Some(1), None));
+        assert!(
+            !run.step(*step).unwrap().interruptible,
+            "no cancel once mkvpropedit runs"
+        );
+    }
+
+    #[test]
+    fn open_folder_falls_back_to_the_extractions() {
+        let probe = info(vec![audio(0)]);
+        let mut spec = remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
+        let run = |spec: &remux::RemuxSpec| Run {
+            spec: spec.clone(),
+            warnings: Vec::new(),
+            steps: Vec::new(),
+        };
+        assert_eq!(open_target(&run(&spec)), Path::new("out.mkv"));
+
+        spec.destination = remux::Destination::Untouched;
+        spec.extracts.push(remux::Extraction::track(
+            remux::TrackRef::input(0),
+            "s/a.ac3",
+        ));
+        assert_eq!(open_target(&run(&spec)), Path::new("s/a.ac3"));
     }
 
     #[test]
@@ -1183,11 +1294,13 @@ mod tests {
             run: Run {
                 spec: spec.clone(),
                 warnings: Vec::new(),
+                steps: Vec::new(),
             },
             progress: None,
             step: None,
             verifying: false,
             started: Instant::now(),
+            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });
@@ -1233,11 +1346,13 @@ mod tests {
             run: Run {
                 spec,
                 warnings: vec!["boo".to_owned()],
+                steps: Vec::new(),
             },
             progress: None,
             step: None,
             verifying: false,
             started: Instant::now(),
+            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });
