@@ -1,4 +1,5 @@
 use iced::widget::{Text, text};
+use remuxkit_core::remux::Change;
 
 use super::{Theme, font};
 
@@ -11,7 +12,33 @@ pub const CLOSE: char = '\u{e1b2}';
 pub const PLUS: char = '\u{e13d}';
 pub const CORNER: char = '\u{e0a2}';
 pub const PENCIL: char = '\u{e1f9}';
+pub const MINUS: char = '\u{e11c}';
+pub const PAPERCLIP: char = '\u{e12d}';
+pub const UP_DOWN: char = '\u{e37d}';
+pub const STAR: char = '\u{e176}';
+pub const FLAG: char = '\u{e0d1}';
+pub const FLAG_OFF: char = '\u{e292}';
+pub const LANGUAGES: char = '\u{e0fe}';
+pub const FILE_OUT: char = '\u{e0c8}';
+pub const TYPE: char = '\u{e198}';
 
 pub fn glyph<'a>(c: char) -> Text<'a, Theme> {
     text(c.to_string()).font(font::ICON)
+}
+
+/// A change's verb as a glyph; the word stays in its tooltip
+pub fn verb(c: &Change) -> char {
+    match c {
+        Change::Title { .. } => TYPE,
+        Change::Drop { .. } | Change::DropChapters | Change::DropAttachment { .. } => MINUS,
+        Change::Add { .. } => PLUS,
+        Change::Attach { .. } => PAPERCLIP,
+        Change::Reorder => UP_DOWN,
+        Change::Default { .. } => STAR,
+        Change::Flag { set: true, .. } => FLAG,
+        Change::Flag { set: false, .. } => FLAG_OFF,
+        Change::Language { .. } => LANGUAGES,
+        Change::Name { .. } => PENCIL,
+        Change::Extract { .. } => FILE_OUT,
+    }
 }

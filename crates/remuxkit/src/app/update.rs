@@ -13,7 +13,7 @@ use remuxkit_core::remux;
 use remuxkit_core::tools::Tools;
 use tokio::sync::mpsc;
 
-use super::dialogs::{pick_attachments, pick_extra, pick_files, pick_output};
+use super::dialogs::{pick_attachments, pick_extra, pick_extract, pick_files, pick_output};
 use super::{App, JobUpdate, Message};
 use crate::covers::{self, CoverKey};
 use crate::files::{
@@ -112,6 +112,44 @@ impl App {
             ),
             Message::Workbench(workbench::Message::AddAttachment) => {
                 self.pick_for_active(pick_attachments, Message::AttachmentsPicked)
+            }
+            Message::Workbench(workbench::Message::ChooseExtract(track)) => {
+                let Some((id, current)) = self.active_file().and_then(|f| match &f.probe {
+                    Probe::Ready(session) => session.edits().spec.extracts.iter().find_map(
+                        |remux::Extraction::Track { track: t, path }| {
+                            (*t == track).then(|| (f.id, path.clone()))
+                        },
+                    ),
+                    _ => None,
+                }) else {
+                    return Task::none();
+                };
+
+                self.dialog(
+                    move |parent| pick_extract(parent, &current),
+                    move |path| Message::ExtractPathChosen(id, track, path),
+                )
+            }
+            Message::ExtractPathChosen(id, track, path) => {
+                self.dialog_open = false;
+                if let Some(path) = path
+                    && let Some(session) = editing(&mut self.files, Some(id))
+                {
+                    session.edit(|_, edits| {
+                        // the save dialog already asked about replacing an
+                        // existing file; another target may still need the
+                        // consent, so it is never withdrawn here
+                        edits.spec.overwrite |= path.exists();
+                        for remux::Extraction::Track { track: t, path: p } in
+                            &mut edits.spec.extracts
+                        {
+                            if *t == track {
+                                *p = path.clone();
+                            }
+                        }
+                    });
+                }
+                Task::none()
             }
             Message::AttachmentsPicked(id, paths) => {
                 self.dialog_open = false;
@@ -869,15 +907,20 @@ mod tests {
         assert!(!session.edits().spec.in_place());
     }
 
-    #[test]
-    fn a_session_parks_the_container_destination_while_it_only_extracts() {
-        let mut probe = info(vec![audio(0), audio(1)]);
+    /// `probe` as a Matroska file with AC-3 audio, so its tracks extract
+    fn extractable(mut probe: MediaInfo) -> MediaInfo {
         probe.container.format = Some("matroska,webm".to_owned());
         for t in &mut probe.tracks {
             if let remuxkit_core::probe::Track::Audio(a) = t {
                 a.common.codec_id = Some("A_AC3".to_owned());
             }
         }
+        probe
+    }
+
+    #[test]
+    fn a_session_parks_the_container_destination_while_it_only_extracts() {
+        let probe = extractable(info(vec![audio(0), audio(1)]));
         let mut session = Session::new(probe, Path::new("in.mkv"));
         let track = remux::TrackRef::input(1);
         let extraction = || remux::Extraction::track(track, "in.ac3");
@@ -935,6 +978,63 @@ mod tests {
             Path::new("in.remux.mkv"),
             "a drop needs a remux: consent is withdrawn on the way back"
         );
+    }
+
+    #[test]
+    fn a_chosen_extraction_path_is_kept_as_it_came() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("m/in.mkv".into());
+        let probe = extractable(info(vec![audio(0), audio(1)]));
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
+        app.active = Some(id);
+        let spec = |app: &App| match &app.files.get(id).unwrap().probe {
+            Probe::Ready(session) => session.edits().spec.clone(),
+            _ => unreachable!(),
+        };
+        let paths = |app: &App| -> Vec<PathBuf> {
+            spec(app)
+                .extracts
+                .iter()
+                .map(|remux::Extraction::Track { path, .. }| path.clone())
+                .collect()
+        };
+        let track = remux::TrackRef::input;
+
+        for i in 0..2 {
+            let _ = app.handle(Message::Workbench(workbench::Message::Extract(track(i))));
+        }
+        let derived = paths(&app);
+        assert_eq!(derived.len(), 2);
+
+        // the chip's dialog stores what it returns, for its row alone
+        app.dialog_open = true;
+        let elsewhere = PathBuf::from("s/track.ac3");
+        let chosen = Message::ExtractPathChosen(id, track(1), Some(elsewhere.clone()));
+        let _ = app.handle(chosen);
+        assert!(!app.dialog_open);
+        assert_eq!(paths(&app), [derived[0].clone(), elsewhere]);
+        assert!(!spec(&app).overwrite, "a new path needs no consent");
+
+        // a cancelled dialog changes nothing
+        let _ = app.handle(Message::ExtractPathChosen(id, track(0), None));
+        assert_eq!(paths(&app)[0], derived[0]);
+
+        // a path confirmed over an existing file consents to replacing it
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("track.ac3");
+        std::fs::write(&existing, b"").unwrap();
+        let _ = app.handle(Message::ExtractPathChosen(id, track(1), Some(existing)));
+        assert!(spec(&app).overwrite);
+
+        // a file with a job takes none
+        let held = paths(&app);
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        let _ = app.handle(Message::ExtractPathChosen(
+            id,
+            track(0),
+            Some("x/a.ac3".into()),
+        ));
+        assert_eq!(paths(&app), held);
     }
 
     #[test]

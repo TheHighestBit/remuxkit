@@ -11,21 +11,21 @@ use remuxkit_core::error::Error;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::remux::{
-    Change, Estimate, JobReport, Plan, RemuxSpec, SpecError, StepInfo, TrackRef, Verification,
+    Change, Estimate, JobReport, Plan, RemuxSpec, SpecError, StepInfo, Verification,
     in_place_possible,
 };
 use remuxkit_core::span::{Part, Role};
 
-use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe, short_name};
+use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::sortable::sortable;
-use crate::widgets::{self, Chip, chip, hairline, mono, strip};
+use crate::widgets::{self, hairline, mono, strip, tipped};
 
 /// The grip zone in front of a queued row
 const HANDLE: f32 = 18.0;
 const QUEUE: &str = "jobs.queue";
-/// A change's verb, behind a nested line's `↳`
-const VERB_COLUMN: f32 = 70.0;
+/// A change's glyph, behind a nested line's `↳`
+const VERB_COLUMN: f32 = 30.0;
 /// A fact grid's labels
 const LABEL_COLUMN: f32 = 52.0;
 
@@ -272,7 +272,7 @@ fn preview<'a>(
 ) -> Element<'a, Message> {
     let mut pane = column![
         output_section(spec, true, can_in_place),
-        changes_section(&plan.changes, spec, true).height(Fill),
+        changes_section(&plan.changes, true).height(Fill),
         footer(plan),
     ]
     .spacing(18);
@@ -293,7 +293,7 @@ fn preview<'a>(
 fn queued<'a>(spec: &'a RemuxSpec, plan: &'a Plan) -> Element<'a, Message> {
     column![
         output_section(spec, false, false),
-        changes_section(&plan.changes, spec, false).height(Fill),
+        changes_section(&plan.changes, false).height(Fill),
         footer(plan),
         widgets::action("Remove from queue")
             .on_press(Message::Dequeue)
@@ -474,6 +474,7 @@ fn progress_section<'a>(
     (step, verifying): (Option<usize>, bool),
     started: Instant,
 ) -> Element<'a, Message> {
+    // TODO: the heading and the rail verb per step, cancel per step
     let heading = title(if spec.in_place() {
         "EDITING IN PLACE".to_owned()
     } else {
@@ -581,17 +582,16 @@ fn facts_grid<'a>(facts: Vec<Fact>) -> Element<'a, Message> {
 }
 
 /// Output specific options
-// TODO: no container line while the destination writes none, and the
-// extracts line with the folder they share
 fn output_section<'a>(
     spec: &'a RemuxSpec,
     controls: bool,
     can_in_place: bool,
 ) -> Element<'a, Message> {
+    let writes_container = spec.destination.writes_container();
     let mut header = row![title("OUTPUT".to_owned()), space().width(Fill)]
         .spacing(6)
         .align_y(Center);
-    if controls && (can_in_place || spec.in_place()) {
+    if controls && writes_container && (can_in_place || spec.in_place()) {
         header = header.push(
             button(text("in place").size(theme::text::SMALL))
                 .on_press(Message::InPlace(!spec.in_place()))
@@ -599,44 +599,56 @@ fn output_section<'a>(
                 .style(theme::button::pill(spec.in_place())),
         );
     }
-    if controls && !spec.in_place() {
-        header = header
-            .push(
-                button(text("overwrite").size(theme::text::SMALL))
-                    .on_press(Message::Overwrite(!spec.overwrite))
-                    .padding([2, 7])
-                    .style(theme::button::pill(spec.overwrite)),
-            )
-            .push(
-                button(text("Choose…").size(theme::text::SMALL))
-                    .on_press(Message::ChooseOutput)
-                    .padding([2, 9])
-                    .style(theme::button::secondary),
-            );
+
+    // Show the appropriate buttons depending on what the spec does
+    if controls && (!spec.in_place() || !spec.extracts.is_empty()) {
+        header = header.push(
+            button(text("overwrite").size(theme::text::SMALL))
+                .on_press(Message::Overwrite(!spec.overwrite))
+                .padding([2, 7])
+                .style(theme::button::pill(spec.overwrite)),
+        );
+    }
+    if controls && writes_container && !spec.in_place() {
+        header = header.push(
+            button(text("Choose…").size(theme::text::SMALL))
+                .on_press(Message::ChooseOutput)
+                .padding([2, 9])
+                .style(theme::button::secondary),
+        );
     }
 
-    // in place, the source is the target
-    let target = spec.target();
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| target.display().to_string());
-    let directory = target
-        .parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-
-    let mut section = column![
-        header,
-        text(name)
-            .font(theme::font::UI_MEDIUM)
-            .wrapping(Wrapping::WordOrGlyph),
-        mono(directory)
-            .style(theme::text::dim)
-            .wrapping(Wrapping::WordOrGlyph),
-    ]
-    .spacing(4);
-
+    let mut section = column![header].spacing(4);
+    if writes_container {
+        // in place, the source is the target
+        let target = spec.target();
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.display().to_string());
+        let directory = target
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        section = section
+            .push(
+                text(name)
+                    .font(theme::font::UI_MEDIUM)
+                    .wrapping(Wrapping::WordOrGlyph),
+            )
+            .push(
+                mono(directory)
+                    .style(theme::text::dim)
+                    .wrapping(Wrapping::WordOrGlyph),
+            );
+    } else {
+        section = section.push(
+            text("none — extractions only")
+                .size(theme::text::SMALL)
+                .style(theme::text::dim)
+                .wrapping(Wrapping::WordOrGlyph),
+        );
+    }
     if spec.in_place() {
         section = section.push(
             text("edits the source file directly — no copy is written")
@@ -651,7 +663,6 @@ fn output_section<'a>(
 
 fn changes_section<'a>(
     changes: &'a [Change],
-    spec: &'a RemuxSpec,
     editable: bool,
 ) -> iced::widget::Column<'a, Message, Theme> {
     let mut header = row![title(match changes.len() {
@@ -688,7 +699,7 @@ fn changes_section<'a>(
                 let nested = track.is_some() && track == previous;
                 previous = track;
                 [
-                    change_line(c, spec, nested, editable),
+                    change_line(c, nested, editable),
                     hairline(|t| t.border_subtle),
                 ]
             })
@@ -705,16 +716,17 @@ fn changes_section<'a>(
     column![header, body].spacing(8)
 }
 
-/// One change as verb · subject · detail, and its `↺`, which undoes the
+/// One change as glyph · subject · detail, and its `↺`, which undoes the
 /// edit behind it. A nested line leaves the subject to the line above it.
-fn change_line<'a>(
-    c: &'a Change,
-    spec: &RemuxSpec,
-    nested: bool,
-    editable: bool,
-) -> Element<'a, Message> {
-    let (verb, subject, detail) = parts(c, spec, nested);
-    let verb = mono(verb).style(theme::text::dim);
+fn change_line<'a>(c: &'a Change, nested: bool, editable: bool) -> Element<'a, Message> {
+    let (word, subject, detail) = parts(c, nested);
+    let verb = tipped(
+        theme::icon::glyph(theme::icon::verb(c))
+            .size(theme::text::SMALL)
+            .style(theme::text::dim)
+            .into(),
+        Some(word),
+    );
     // a change on the same track as the line above hangs off it
     let verb: Element<'_, Message> = if nested {
         let corner = theme::icon::glyph(theme::icon::CORNER)
@@ -722,7 +734,7 @@ fn change_line<'a>(
             .style(theme::text::dim);
         row![corner, verb].spacing(4).align_y(Center).into()
     } else {
-        verb.into()
+        verb
     };
     let verb = container(verb).width(VERB_COLUMN);
     let content = row(subject.into_iter().chain(detail))
@@ -749,7 +761,7 @@ type Parts<'a> = (String, Vec<Element<'a, Message>>, Vec<Element<'a, Message>>);
 
 /// The change's spans regrouped for the columns: the verb, the track it
 /// is about (left out when nested) and the rest
-fn parts<'a>(c: &Change, spec: &RemuxSpec, nested: bool) -> Parts<'a> {
+fn parts<'a>(c: &Change, nested: bool) -> Parts<'a> {
     let mut verb = String::new();
     let mut subject = Vec::new();
     let mut detail = Vec::new();
@@ -765,29 +777,18 @@ fn parts<'a>(c: &Change, spec: &RemuxSpec, nested: bool) -> Parts<'a> {
             Part::Detail => &mut detail,
         };
 
-        let line = text(s.text).size(theme::text::SMALL);
+        // a long file name breaks rather than run under the `↺`
+        let line = text(s.text)
+            .size(theme::text::SMALL)
+            .wrapping(Wrapping::WordOrGlyph);
         match s.role {
             Role::Kind(kind) => into.push(line.style(theme::text::class(kind)).into()),
-            Role::Track(track) => {
-                into.extend(source_chip(spec, track));
-                into.push(line.into());
-            }
             Role::Quiet => into.push(line.style(theme::text::dim).into()),
             _ => into.push(line.into()),
         }
     }
 
     (verb, subject, detail)
-}
-
-/// The change row's source chip
-fn source_chip<'a>(spec: &RemuxSpec, track: TrackRef) -> Option<Element<'a, Message>> {
-    let path = spec
-        .source_path(track.source)
-        .filter(|_| track.source != 0)?;
-    let source =
-        Chip::new(short_name(path, 16), |t| t.accent_alt).tip(Some(path.display().to_string()));
-    Some(chip(source, [1, 6]))
 }
 
 /// Why the job cannot run yet

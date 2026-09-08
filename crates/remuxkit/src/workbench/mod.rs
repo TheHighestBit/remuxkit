@@ -33,7 +33,8 @@ pub struct State {
     /// The tags the open file uses; the picker offers them beside the list
     file_tags: Vec<String>,
     /// One search state serves every row's language picker: only one can be
-    /// open at a time, and it is rebuilt fresh whenever one closes
+    /// open at a time, and it is rebuilt fresh whenever one closes. A closed
+    /// box shows its tag as its selection, never this state's text
     language_picker: combo_box::State<Entry>,
     /// The track whose flag strip is open, if any
     flags_open: Option<TrackRef>,
@@ -138,6 +139,8 @@ pub enum Message {
     Flags(TrackRef),
     /// Write the track to a file of its own; again to clear the extraction
     Extract(TrackRef),
+    /// Pick the extraction's path; the app runs the dialog
+    ChooseExtract(TrackRef),
     /// The container title as typed; empty clears it
     Title(String),
     /// The row's `✎`: the name becomes a field
@@ -234,8 +237,10 @@ pub fn view<'a>(
             if let Some(job) = &file.job {
                 let line = match job {
                     JobState::Queued => "Tracks are locked while the job is queued",
-                    JobState::Running { .. } => "Tracks cannot be edited while the job is running",
-                    JobState::Done { .. } | JobState::Failed { .. } => "Edit as new job",
+                    JobState::Running { .. } => "Tracks are locked while the job is running",
+                    JobState::Done { .. } | JobState::Failed { .. } => {
+                        "Tracks are locked. Edit as a new job to unlock them."
+                    }
                 };
 
                 return column![

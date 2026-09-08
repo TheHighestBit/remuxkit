@@ -25,11 +25,25 @@ pub struct Entry {
     pub name: String,
 }
 
+impl Entry {
+    /// The tag alone, what a closed box shows
+    pub fn bare(tag: &str) -> Entry {
+        Entry {
+            tag: tag.to_owned(),
+            name: String::new(),
+        }
+    }
+}
+
 /// Tag first so a cut-off entry still shows it; also what the picker's
 /// search matches against
 impl fmt::Display for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} \u{b7} {}", self.tag, self.name)
+        if self.name.is_empty() {
+            f.write_str(&self.tag)
+        } else {
+            write!(f, "{} \u{b7} {}", self.tag, self.name)
+        }
     }
 }
 

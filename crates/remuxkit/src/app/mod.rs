@@ -24,7 +24,7 @@ mod panes;
 mod rail;
 mod update;
 
-use panes::{PANE_MIN_SIZE, PANE_SPACING, Pane, QUEUE_RATIO};
+use panes::{DIVIDER_INSET, PANE_MIN_SIZE, PANE_SPACING, Pane, QUEUE_RATIO, RESIZE_LEEWAY};
 
 pub const WINDOW_SIZE: Size = Size::new(1920.0, 1160.0);
 pub const MIN_WINDOW_SIZE: Size = Size::new(1080.0, 640.0);
@@ -86,6 +86,8 @@ pub enum Message {
     ),
     /// The attachments `+` dialog closed with these files, or none
     AttachmentsPicked(FileId, Vec<PathBuf>),
+    /// A chip's save dialog closed with the extraction's new path, or none
+    ExtractPathChosen(FileId, remux::TrackRef, Option<PathBuf>),
     /// Shown as a thumbnail on the attachment row
     CoverLoaded(CoverKey, Option<Cover>),
     Select(FileId),
@@ -232,7 +234,7 @@ impl App {
         })
         .spacing(PANE_SPACING)
         .min_size(PANE_MIN_SIZE)
-        .on_resize(6, Message::PaneResized);
+        .on_resize(RESIZE_LEEWAY, Message::PaneResized);
 
         container(panes).style(theme::container::frame).into()
     }
@@ -244,7 +246,7 @@ impl App {
         )
         .width(Fill)
         .height(Fill)
-        .padding(padding::top(16))
+        .padding(padding::top(16).right(DIVIDER_INSET))
         .style(theme::container::workbench)
         .into()
     }

@@ -16,8 +16,8 @@ use super::{Message, State, TRACKS};
 use crate::covers::Covers;
 use crate::files::{self, Edits};
 use crate::theme::{self, Element, Theme};
+use crate::widgets;
 use crate::widgets::sortable::sortable;
-use crate::widgets::{self, Chip};
 
 /// The main workbench tracks table
 pub(super) fn tracks<'a>(
@@ -80,15 +80,9 @@ pub(super) fn tracks<'a>(
                     .map(Warning::detail),
             );
         }
-        if let Some(path) = r
+        row.source = r
             .filter(|r| r.source != 0)
-            .and_then(|r| edits.spec.source_path(r.source))
-        {
-            row.chips.push(
-                Chip::new(files::short_name(path, 40), |t| t.accent_alt)
-                    .tip(Some(path.display().to_string())),
-            );
-        }
+            .and_then(|r| edits.spec.source_path(r.source));
 
         let rows = match track {
             Track::Video(_) => &mut video,
@@ -364,13 +358,11 @@ fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> El
     .style(theme::text::danger)
     .width(Fill);
     let dismiss = widgets::close().on_press_with(|| Message::Dismiss(pick.kind, pick.path.clone()));
-    let strip = widgets::strip_with(row![line, dismiss].spacing(8).align_y(Center).into(), |t| {
-        t.danger
-    });
+    let strip = widgets::strip_with(
+        row![line, dismiss].spacing(8).align_y(Center).into(),
+        |t| t.danger,
+        [6, 10],
+    );
 
-    column![
-        container(strip).padding(iced::padding::left(NAME_X)),
-        widgets::hairline(|t| t.border_subtle),
-    ]
-    .into()
+    column![strip, widgets::hairline(|t| t.border_subtle)].into()
 }

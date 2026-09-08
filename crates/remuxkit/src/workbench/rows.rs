@@ -2,7 +2,7 @@ use std::path::Path;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{Id, button, column, combo_box, container, row, space, text, text_input};
-use iced::{Center, Color, Fill, Padding, Right, padding};
+use iced::{Center, Color, Fill, Padding, Right};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::display::{format_bitrate, format_fps, format_khz, format_size};
 use remuxkit_core::probe::{
@@ -11,8 +11,8 @@ use remuxkit_core::probe::{
 use remuxkit_core::remux::{Edit, TrackFlag, TrackKind, TrackRef, TrackSelection};
 
 use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
+use super::languages::Entry;
 use super::{Message, State};
-use crate::files::short_name;
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, Chip, chip, lead, mono, tipped};
 
@@ -59,8 +59,10 @@ pub(super) struct TrackRow<'a> {
     /// The format of the stream: codec · geometry · rate
     pub(super) format: String,
     pub(super) size: Option<u64>,
-    /// Capability chips like "HDR10", "Atmos", and a borrowed track's source
+    /// Capability chips like "HDR10" and "Atmos"
     pub(super) chips: Vec<Chip>,
+    /// A borrowed track's file, behind its `#A0`
+    pub(super) source: Option<&'a Path>,
     /// mkvextract can write the track, so the row offers the pill
     pub(super) extractable: bool,
     /// The file the track goes to while the pill is set
@@ -184,6 +186,7 @@ pub(super) fn track_row<'a>(
         format,
         size,
         chips,
+        source,
         extractable,
         extract,
         language,
@@ -214,6 +217,7 @@ pub(super) fn track_row<'a>(
     .style(theme::text::color(out))
     .width(OUT)
     .center();
+    let out = tipped(out.into(), source.map(|p| p.display().to_string()));
 
     let name: Element<'_, Message> = match editable {
         Some(id) if state.naming == Some(id) => {
@@ -239,11 +243,6 @@ pub(super) fn track_row<'a>(
                     .padding([1, 2])
                     .style(theme::button::ghost)
             });
-            let destination = extract.map(|path| {
-                Chip::new(short_name(path, 40), class_paint(kind))
-                    .tip(Some(path.display().to_string()))
-            });
-
             let size = size
                 .filter(|_| compact && !kept && id.is_some())
                 .map(|bytes| mono(format!("· {}", format_size(bytes))).style(theme::text::faint));
@@ -251,12 +250,7 @@ pub(super) fn track_row<'a>(
             lead(name_text(title.as_deref(), kept))
                 .extend(pencil.map(Into::into))
                 .extend(undo.map(Into::into))
-                .extend(
-                    chips
-                        .into_iter()
-                        .chain(destination)
-                        .map(|c| chip(c, [1, 6])),
-                )
+                .extend(chips.into_iter().map(|c| chip(c, [1, 6])))
                 .extend(size.map(Into::into))
                 .into()
         }
@@ -272,11 +266,15 @@ pub(super) fn track_row<'a>(
     }
 
     let lang: Element<'_, Message> = match (editable, language) {
-        // the box shows the current tag as its placeholder; typing filters
-        // the list, so no selection is ever displayed
-        (Some(id), Some(language)) => combo_box(&state.language_picker, language, None, move |l| {
-            Message::Language(id, l)
-        })
+        // the tag is the box's selection, which shows while the box is not
+        // focused: the typed text lives in the state every row shares, so
+        // a closed box must never display it
+        (Some(id), Some(language)) => combo_box(
+            &state.language_picker,
+            language,
+            Some(&Entry::bare(language)),
+            move |l| Message::Language(id, l),
+        )
         .on_close(Message::LanguagePickerClosed)
         .width(LANG)
         .size(theme::text::MONO)
@@ -341,6 +339,16 @@ pub(super) fn track_row<'a>(
         line = line.push(widgets::close().on_press(Message::Remove(id)));
     }
 
+    let strips = extract
+        .map(|path| extract_strip(path, id))
+        .into_iter()
+        .chain(
+            warnings
+                .into_iter()
+                .map(|w| widgets::strip(w, |t| t.warning)),
+        )
+        .collect();
+
     table_row(
         column([line.into()].into_iter().chain(more.map(Into::into)))
             .spacing(8)
@@ -348,7 +356,7 @@ pub(super) fn track_row<'a>(
         id.map(Message::Toggle),
         kept,
         borrowed,
-        warnings,
+        strips,
     )
 }
 
@@ -358,7 +366,7 @@ pub(super) fn table_row<'a>(
     on_press: Option<Message>,
     kept: bool,
     borrowed: bool,
-    strips: Vec<String>,
+    strips: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let body = container(cells).width(Fill).padding(ROW_PAD);
     let body: Element<'_, Message> = if borrowed {
@@ -383,7 +391,6 @@ pub(super) fn table_row<'a>(
         None => body,
     };
 
-    let strips = strips.into_iter().map(|w| inset_strip(w, |t| t.warning));
     column(
         [card]
             .into_iter()
@@ -468,21 +475,33 @@ fn flag_field<'a>(id: TrackRef, flags: &[(TrackFlag, bool)], lit: bool) -> Eleme
     .into()
 }
 
-/// [`Theme::class_color`] as a chip takes it
-fn class_paint(kind: Option<TrackKind>) -> fn(&Theme) -> Color {
-    match kind {
-        Some(TrackKind::Video) => |t| t.video,
-        Some(TrackKind::Audio) => |t| t.audio,
-        Some(TrackKind::Subtitle) => |t| t.subtitle,
-        None => |t| t.text_dim,
-    }
-}
+/// Where the track's extracted file goes
+fn extract_strip<'a>(path: &Path, id: Option<TrackRef>) -> Element<'a, Message> {
+    let line = mono(format!("→ {}", path.display()))
+        .size(theme::text::SMALL)
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(theme::text::soft)
+        .width(Fill);
+    let choose: Element<'_, Message> = match id {
+        Some(id) => button(text("Choose…").size(theme::text::SMALL))
+            .on_press(Message::ChooseExtract(id))
+            .padding([2, 7])
+            .style(theme::button::secondary)
+            .into(),
+        None => space().into(),
+    };
+    // Choose… stands in the pill's column, so the two line up
+    let content = row![line, container(choose).width(EXTRACT)]
+        .spacing(GAP)
+        .align_y(Center);
+    let padding = Padding {
+        top: 6.0,
+        right: ROW_PAD.right,
+        bottom: 6.0,
+        left: 10.0,
+    };
 
-/// A strip under the row it is about, starting at its NAME
-pub(super) fn inset_strip<'a>(line: String, color: fn(&Theme) -> Color) -> Element<'a, Message> {
-    container(widgets::strip(line, color))
-        .padding(padding::left(NAME_X))
-        .into()
+    widgets::strip_with(content.into(), |t| t.text_dim, padding)
 }
 
 fn flag_pill<'a>(id: TrackRef, flag: TrackFlag, set: bool) -> Element<'a, Message> {

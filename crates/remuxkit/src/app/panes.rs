@@ -6,6 +6,12 @@ const WORKBENCH_MIN_WIDTH: f32 = 540.0;
 const JOBS_MIN_WIDTH: f32 = 300.0;
 /// The divider between panes
 pub(super) const PANE_SPACING: f32 = 1.0;
+/// How far from a divider a press still grabs it, on top of its width
+pub(super) const RESIZE_LEEWAY: f32 = 6.0;
+/// What a pane keeps clear beside a divider: more than half the grab
+/// zone, so a press on the divider never lands on a scrollbar at the
+/// pane's edge
+pub(super) const DIVIDER_INSET: f32 = 4.0;
 /// The drag backstop; the rails' widths are held by `clamp_panes`
 pub(super) const PANE_MIN_SIZE: f32 = 120.0;
 /// The jobs pane's share of the right rail when QUEUE first opens under it

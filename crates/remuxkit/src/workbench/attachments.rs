@@ -107,7 +107,7 @@ fn attachment_row<'a>(
     let strips = warnings
         .iter()
         .filter(|w| w.attachment() == Some(a.id))
-        .map(Warning::detail)
+        .map(|w| widgets::strip(w.detail(), |t| t.warning))
         .collect();
 
     table_row(

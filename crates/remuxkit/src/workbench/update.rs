@@ -119,7 +119,10 @@ pub fn update(
         Message::RemoveAttachment(path) => spec.attachments.retain(
             |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, &path)),
         ),
-        Message::Add(_) | Message::AddAttachment | Message::Dismiss(..) => {}
+        Message::Add(_)
+        | Message::AddAttachment
+        | Message::Dismiss(..)
+        | Message::ChooseExtract(_) => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
             if state.flags_open == Some(track) {

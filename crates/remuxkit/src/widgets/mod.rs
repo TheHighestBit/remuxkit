@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{Button, button, container, row, space, text, tooltip};
-use iced::{Color, Fill};
+use iced::{Color, Fill, Padding};
 
 pub use cover::cover;
 pub use lead::lead;
@@ -102,19 +102,20 @@ pub fn strip<'a, Message: 'a>(line: String, color: fn(&Theme) -> Color) -> Eleme
         .wrapping(Wrapping::WordOrGlyph)
         .style(theme::text::color(color));
 
-    strip_with(line.into(), color)
+    strip_with(line.into(), color, [6, 10])
 }
 
 pub fn strip_with<'a, Message: 'a>(
     content: Element<'a, Message>,
     color: fn(&Theme) -> Color,
+    padding: impl Into<Padding>,
 ) -> Element<'a, Message> {
     container(row![
         container(space())
             .width(2)
             .height(Fill)
             .style(theme::container::rule(color)),
-        container(content).width(Fill).padding([6, 10]),
+        container(content).width(Fill).padding(padding),
     ])
     .width(Fill)
     .style(theme::container::tint(color))

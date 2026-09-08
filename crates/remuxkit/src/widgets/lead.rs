@@ -172,7 +172,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Lead<'_, Message> {
             .zip(&tree.children)
             .zip(layout.children());
 
-        renderer.with_layer(bounds, |renderer| {
+        renderer.with_layer(viewport, |renderer| {
             // the first is cut at its own box
             if let Some(((first, tree), layout)) = children.next()
                 && let Some(clip) = layout.bounds().intersection(&viewport)

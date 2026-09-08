@@ -66,16 +66,39 @@ pub(super) fn pick_output(
     parent: &dyn Window,
     current: &Path,
 ) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
-    let mut dialog = rfd::AsyncFileDialog::new()
+    let dialog = rfd::AsyncFileDialog::new()
         .set_title("Save remux as")
         .add_filter("Matroska / WebM", &["mkv", "mka", "mks", "webm"])
         .add_filter("All files", &["*"])
         .set_parent(parent);
 
+    save_as(dialog, current)
+}
+
+/// The save dialog for one extraction's path
+pub(super) fn pick_extract(
+    parent: &dyn Window,
+    current: &Path,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Save track as")
+        .set_parent(parent);
+    if let Some(ext) = current.extension().and_then(|e| e.to_str()) {
+        dialog = dialog.add_filter(format!("{} files", ext.to_ascii_uppercase()), &[ext]);
+    }
+
+    save_as(dialog.add_filter("All files", &["*"]), current)
+}
+
+/// `dialog` opened on `current`'s folder with its name filled in.
+/// Returns the picked path, or `None` if the user cancelled.
+fn save_as(
+    mut dialog: rfd::AsyncFileDialog,
+    current: &Path,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
     if let Some(dir) = current.parent() {
         dialog = dialog.set_directory(dir);
     }
-
     if let Some(name) = current.file_name() {
         dialog = dialog.set_file_name(name.to_string_lossy());
     }
