@@ -141,6 +141,12 @@ pub enum Message {
     Extract(TrackRef),
     /// The same for an input attachment
     ExtractAttachment(u64),
+    /// Set the pill on every extractable row of the class that has it clear
+    ExtractAll(TrackKind),
+    ExtractAllAttachments,
+    /// Clear the pill on every row of the class
+    ExtractNone(TrackKind),
+    ExtractNoneAttachments,
     /// Pick the extraction's path; the app runs the dialog
     ChooseExtract(ExtractRef),
     /// The container title as typed; empty clears it

@@ -167,6 +167,63 @@ pub fn update(
                 spec.extracts.push(Extraction::attachment(id, path));
             }
         }
+        // the row's message once per row, in row order, so names collide
+        // and resolve exactly as they would one press at a time
+        Message::ExtractAll(kind) => {
+            let clear: Vec<TrackRef> = order
+                .iter()
+                .copied()
+                .filter(|r| {
+                    spec.tracks
+                        .iter()
+                        .chain(parked.iter())
+                        .any(|t| t.track_ref() == *r && t.kind == kind)
+                })
+                .filter(|r| {
+                    !spec
+                        .extracts
+                        .iter()
+                        .any(|e| e.subject() == ExtractRef::Track(*r))
+                })
+                .collect();
+
+            for track in clear {
+                if let Some(path) = extract_path(spec, parked, sources, track) {
+                    spec.extracts.push(Extraction::track(track, path));
+                }
+            }
+        }
+        Message::ExtractAllAttachments => {
+            if sources[0].container.is_matroska() {
+                for a in &sources[0].attachments {
+                    let set = spec
+                        .extracts
+                        .iter()
+                        .any(|e| e.subject() == ExtractRef::Attachment(a.id));
+                    if !set {
+                        let path = attachment_path(spec, &extract_folder(spec), a);
+                        spec.extracts.push(Extraction::attachment(a.id, path));
+                    }
+                }
+            }
+        }
+        Message::ExtractNone(kind) => {
+            let of_kind: Vec<TrackRef> = spec
+                .tracks
+                .iter()
+                .chain(parked.iter())
+                .filter(|t| t.kind == kind)
+                .map(TrackSelection::track_ref)
+                .collect();
+            spec.extracts.retain(|e| match e.subject() {
+                ExtractRef::Track(track) => !of_kind.contains(&track),
+                ExtractRef::Attachment(_) => true,
+            });
+        }
+        Message::ExtractNoneAttachments => {
+            spec.extracts
+                .retain(|e| matches!(e.subject(), ExtractRef::Track(_)));
+        }
         Message::Title(title) => spec.title = edit(title, sources[0].container.title.as_deref()),
         Message::EditName(track) => {
             state.naming = Some(track);
@@ -1019,6 +1076,70 @@ mod tests {
             extracted(&b.edits.spec)[2],
             (input(1), Path::new("in.en.ac3"))
         );
+    }
+
+    #[test]
+    fn extract_all_presses_each_clear_pill_in_row_order() {
+        let mut b = extractable_file();
+        b.send(Message::Extract(input(2)));
+        b.send(Message::ExtractAll(TrackKind::Audio));
+        assert_eq!(
+            extracted(&b.edits.spec),
+            [
+                (input(2), Path::new("in.en.ac3")),
+                (input(1), Path::new("in.en.1.ac3")),
+                (input(3), Path::new("in.en.3.ac3")),
+            ],
+            "the set row keeps its name; the rest step aside in row order"
+        );
+        b.send(Message::ExtractAll(TrackKind::Audio));
+        assert_eq!(b.edits.spec.extracts.len(), 3, "nothing left to set");
+        b.send(Message::ExtractNone(TrackKind::Subtitle));
+        assert_eq!(
+            b.edits.spec.extracts.len(),
+            3,
+            "another class is left alone"
+        );
+        b.send(Message::ExtractNone(TrackKind::Audio));
+        assert!(b.edits.spec.extracts.is_empty());
+
+        // an excluded row counts; another class does not
+        let mut b = extractable_file();
+        b.send(Message::Toggle(input(1)));
+        b.send(Message::ExtractAll(TrackKind::Subtitle));
+        assert!(b.edits.spec.extracts.is_empty());
+        b.send(Message::ExtractAll(TrackKind::Audio));
+        assert_eq!(b.edits.spec.extracts.len(), 3);
+
+        let mut b = file();
+        b.send(Message::ExtractAll(TrackKind::Audio));
+        assert!(b.edits.spec.extracts.is_empty(), "no codec id");
+
+        let mut b = file_with_attachments();
+        b.send(Message::ExtractAllAttachments);
+        assert!(b.edits.spec.extracts.is_empty(), "not Matroska");
+        matroska(&mut b.sources[0]);
+        b.send(Message::ExtractAttachment(2));
+        b.send(Message::ExtractAllAttachments);
+        assert_eq!(
+            b.edits.spec.extracts,
+            [
+                Extraction::attachment(2, "a.ttf"),
+                Extraction::attachment(1, "cover.jpg"),
+                Extraction::attachment(3, "b.ttf"),
+            ]
+        );
+
+        // each pair clears its own rows only
+        b.send(Message::Extract(input(2)));
+        b.send(Message::ExtractNoneAttachments);
+        assert_eq!(
+            b.edits.spec.extracts,
+            [Extraction::track(input(2), "in.en.ac3")]
+        );
+        b.send(Message::ExtractAllAttachments);
+        b.send(Message::ExtractNone(TrackKind::Audio));
+        assert_eq!(b.edits.spec.extracts.len(), 3);
     }
 
     #[test]

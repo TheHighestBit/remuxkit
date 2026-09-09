@@ -12,7 +12,9 @@ use super::rows::{
     EXTRACT, FLAGS, GAP, HANDLE, LANG, OUT, SIZE, extract_pill, extract_strip, format_cell,
     name_text, table_row,
 };
-use super::tracks::{add_button, all_or_none, group_row, kept_count, section_heading};
+use super::tracks::{
+    add_button, all_or_none, extract_pair, group_row, kept_count, section_heading,
+};
 use crate::covers::{self, Cover, Covers};
 use crate::files;
 use crate::theme::{self, Element, Theme};
@@ -32,6 +34,16 @@ pub(super) fn attachments_section<'a>(
     let kept = info.attachments.iter().filter(|a| is_kept(a)).count();
     // an added file is always in the output; it leaves through its ×
     let added = spec.attached_files().count();
+    // mkvextract reads only Matroska
+    let extractable = info.container.is_matroska();
+    let extract = |a: &Attachment| {
+        spec.extracts
+            .iter()
+            .find(|e| e.subject() == ExtractRef::Attachment(a.id))
+            .map(Extraction::path)
+    };
+    let clear = info.attachments.iter().any(|a| extract(a).is_none());
+    let set = info.attachments.iter().any(|a| extract(a).is_some());
 
     let heading = section_heading(
         "attachments",
@@ -48,26 +60,25 @@ pub(super) fn attachments_section<'a>(
         false,
         // keep-all and exclude-all act on the input's rows
         (input > 0).then(|| {
-            all_or_none(
+            let actions = all_or_none(
                 (kept < input).then_some(Message::KeepAllAttachments),
                 (kept > 0).then_some(Message::ExcludeAllAttachments),
+            );
+            extract_pair(
+                actions,
+                extractable,
+                clear.then_some(Message::ExtractAllAttachments),
+                set.then_some(Message::ExtractNoneAttachments),
             )
         }),
     );
 
-    // mkvextract reads only Matroska
-    let extractable = info.container.is_matroska();
     let rows = info
         .attachments
         .iter()
         .map(|a| {
             let cover =
                 covers::key_for(info, a).map(|key| cover_slot(covers.get(&key), is_kept(a)));
-            let extract = spec
-                .extracts
-                .iter()
-                .find(|e| e.subject() == ExtractRef::Attachment(a.id))
-                .map(Extraction::path);
             attachment_row(
                 a,
                 is_kept(a),
@@ -75,7 +86,7 @@ pub(super) fn attachments_section<'a>(
                 cover,
                 compact,
                 extractable,
-                extract,
+                extract(a),
             )
         })
         .chain(

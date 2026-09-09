@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
+use iced::widget::{Row, button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Center, Fill};
 use remuxkit_core::probe::{MediaInfo, Track};
 use remuxkit_core::remux::{ExtractRef, Extraction, TrackKind, TrackRef, TrackSelection, Warning};
@@ -199,6 +199,12 @@ fn section<'a>(
 ) -> Element<'a, Message> {
     let selectable = rows.keyed.len();
     let kept = rows.keyed.iter().filter(|(_, r)| r.kept).count();
+    let extractable = rows.keyed.iter().filter(|(_, r)| r.extractable).count();
+    let clear = rows
+        .keyed
+        .iter()
+        .filter(|(_, r)| r.extractable && r.extract.is_none())
+        .count();
     let heading = section_heading(
         name,
         kept_count(kept, selectable, rows.keyed.len() + rows.rest.len()),
@@ -214,11 +220,19 @@ fn section<'a>(
                 "add from another file"
             )),
             picks.iter().any(|p| p.kind == kind && p.failure.is_none()),
-            // an empty section has neither
-            (selectable > 0).then(|| all_or_none(
-                (kept < selectable).then_some(Message::KeepAll(kind)),
-                (kept > 0).then_some(Message::ExcludeAll(kind)),
-            )),
+            // the extract pair only where a row can be extracted at all
+            (selectable > 0).then(|| {
+                let actions = all_or_none(
+                    (kept < selectable).then_some(Message::KeepAll(kind)),
+                    (kept > 0).then_some(Message::ExcludeAll(kind)),
+                );
+                extract_pair(
+                    actions,
+                    extractable > 0,
+                    (clear > 0).then_some(Message::ExtractAll(kind)),
+                    (clear < extractable).then_some(Message::ExtractNone(kind)),
+                )
+            }),
         ),
         None => group_row(heading, None, false, None),
     }];
@@ -325,22 +339,40 @@ pub(super) fn section_heading<'a>(
 pub(super) fn all_or_none<'a>(
     keep_all: Option<Message>,
     exclude_all: Option<Message>,
-) -> Element<'a, Message> {
-    let action = |label: &'static str, message: Option<Message>| {
-        button(
-            text(label)
-                .size(theme::text::SMALL)
-                .wrapping(Wrapping::None),
-        )
-        .on_press_maybe(message)
-        .padding([2, 9])
-        .style(theme::button::secondary)
-    };
+) -> Row<'a, Message, Theme> {
     row![
-        action("keep all", keep_all),
-        action("exclude all", exclude_all)
+        header_action("keep all", keep_all),
+        header_action("exclude all", exclude_all)
     ]
     .spacing(6)
+}
+
+/// The extract-none and extract-all buttons after `actions`, when `shown`
+pub(super) fn extract_pair<'a>(
+    actions: Row<'a, Message, Theme>,
+    shown: bool,
+    all: Option<Message>,
+    none: Option<Message>,
+) -> Element<'a, Message> {
+    if shown {
+        actions
+            .push(header_action("extract none", none))
+            .push(header_action("extract all", all))
+            .into()
+    } else {
+        actions.into()
+    }
+}
+
+fn header_action<'a>(label: &'static str, message: Option<Message>) -> Element<'a, Message> {
+    button(
+        text(label)
+            .size(theme::text::SMALL)
+            .wrapping(Wrapping::None),
+    )
+    .on_press_maybe(message)
+    .padding([2, 9])
+    .style(theme::button::secondary)
     .into()
 }
 
