@@ -262,6 +262,13 @@ fn build_spec(
         opts.extract_dir.as_deref(),
     )
     .map_err(|e| anyhow::anyhow!("--extract: {e}"))?;
+    super::extract::add_extractions(
+        &mut spec,
+        probes,
+        &opts.extract_attachments,
+        opts.extract_dir.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("--extract-attachment: {e}"))?;
 
     Ok(spec)
 }
@@ -448,6 +455,7 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
+    use remuxkit_core::remux::{ExtractRef, Extraction};
     use remuxkit_core::testing::{fixture, jpeg_file, png_file};
 
     fn remux_opts() -> RemuxOpts {
@@ -470,6 +478,7 @@ mod tests {
             attach: Vec::new(),
             cover: Vec::new(),
             extract: Vec::new(),
+            extract_attachments: Vec::new(),
             extract_dir: None,
             overwrite: false,
             in_place: false,
@@ -907,7 +916,7 @@ mod tests {
                 .map(TrackRef::input)
                 .collect(),
         );
-        opts.extract = vec![(TrackRef::input(4), None)];
+        opts.extract = vec![(ExtractRef::Track(TrackRef::input(4)), None)];
 
         let spec = build_spec(
             from_ref(&info),
@@ -921,12 +930,44 @@ mod tests {
     }
 
     #[test]
+    fn an_attachment_extraction_rides_along() {
+        let lantern = fixture("lantern");
+        let mut opts = remux_opts();
+        opts.in_place = true;
+        opts.extract_attachments = vec![(ExtractRef::Attachment(2), None)];
+        opts.extract_dir = Some("fonts".into());
+
+        let spec = lantern_spec(&opts).unwrap();
+        assert_eq!(
+            spec.extracts,
+            [Extraction::attachment(2, "fonts/lantern.ttf")]
+        );
+        let engines: Vec<_> = plan(&spec, from_ref(&lantern))
+            .steps
+            .iter()
+            .map(|s| s.engine)
+            .collect();
+        assert_eq!(engines, ["mkvextract", "mkvpropedit"]);
+
+        opts.extract_attachments = vec![(ExtractRef::Attachment(9), None)];
+        let err = lantern_spec(&opts).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("--extract-attachment: attachment 9"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
     fn an_extraction_rides_along_in_place() {
         let info = fixture("green-mile");
         let mut opts = remux_opts();
         opts.in_place = true;
         opts.title = Some("A Different Title".to_owned());
-        opts.extract = vec![(TrackRef::input(2), Some("audio.ac3".into()))];
+        opts.extract = vec![(
+            ExtractRef::Track(TrackRef::input(2)),
+            Some("audio.ac3".into()),
+        )];
 
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
         let p = plan(&spec, from_ref(&info));
@@ -934,7 +975,7 @@ mod tests {
         let engines: Vec<&str> = p.steps.iter().map(|s| s.engine).collect();
         assert_eq!(engines, ["mkvextract", "mkvpropedit"]);
 
-        opts.extract = vec![(TrackRef::input(99), None)];
+        opts.extract = vec![(ExtractRef::Track(TrackRef::input(99)), None)];
         let err = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap_err();
         assert!(
             err.to_string().starts_with("--extract: track 99"),

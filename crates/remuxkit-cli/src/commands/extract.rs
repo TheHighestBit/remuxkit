@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use remuxkit_core::probe::{self, MediaInfo, TrackCommon};
-use remuxkit_core::remux::extract::{derived_path, effective_codec_id, extension};
+use remuxkit_core::probe::{self, Attachment, MediaInfo, TrackCommon};
+use remuxkit_core::remux::extract::{attachment_path, derived_path, effective_codec_id, extension};
 use remuxkit_core::remux::{
-    Destination, Extraction, RemuxSpec, TrackKind, TrackRef, TrackSelection,
+    Destination, ExtractRef, Extraction, RemuxSpec, TrackKind, TrackRef, TrackSelection,
 };
 use remuxkit_core::tools::Tools;
 
@@ -40,12 +40,13 @@ fn build_spec(
     for kind in opts.kind.iter().map(|k| TrackKind::from(*k)) {
         for selection in probes[0].tracks.iter().filter_map(TrackSelection::keeping) {
             let track = selection.track_ref();
-            let listed = items.iter().any(|(t, _)| *t == track);
+            let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(track));
             if selection.kind == kind && !listed && extractable(&spec, probes, track).is_ok() {
-                items.push((track, None));
+                items.push((ExtractRef::Track(track), None));
             }
         }
     }
+    items.extend(opts.attachments.iter().cloned());
 
     if items.is_empty() {
         let kinds: Vec<String> = opts
@@ -64,34 +65,64 @@ fn build_spec(
     Ok(spec)
 }
 
-/// One extraction per item: the path as given, else the track's derived
-/// name in `dir`, beside the input by default.
+/// One extraction per item: the path as given, else the derived name in
+/// `dir`, beside the input by default
 pub(super) fn add_extractions(
     spec: &mut RemuxSpec,
     probes: &[MediaInfo],
-    items: &[(TrackRef, Option<PathBuf>)],
+    items: &[(ExtractRef, Option<PathBuf>)],
     dir: Option<&Path>,
 ) -> anyhow::Result<()> {
     let dir = dir.map_or_else(
         || spec.input.parent().unwrap_or(Path::new("")).to_owned(),
         Path::to_owned,
     );
-    for (track, path) in items {
-        let listed = spec
-            .extracts
-            .iter()
-            .any(|Extraction::Track { track: t, .. }| t == track);
-        anyhow::ensure!(!listed, "track {track} is listed twice");
+    for (subject, path) in items {
+        let listed = spec.extracts.iter().any(|e| e.subject() == *subject);
+        anyhow::ensure!(!listed, "{subject} is listed twice");
 
-        let (common, selection) = extractable(spec, probes, *track)?;
-        let path = match path {
-            Some(path) => path.clone(),
-            None => derived_path(spec, &dir, common, &selection).expect("extractable"),
+        let derived = match *subject {
+            ExtractRef::Track(track) => {
+                let (common, selection) = extractable(spec, probes, track)?;
+                derived_path(spec, &dir, common, &selection).expect("extractable")
+            }
+            ExtractRef::Attachment(id) => {
+                attachment_path(spec, &dir, attachment(spec, probes, id)?)
+            }
         };
-        spec.extracts.push(Extraction::track(*track, path));
+        let path = path.clone().unwrap_or(derived);
+        spec.extracts.push(match *subject {
+            ExtractRef::Track(track) => Extraction::track(track, path),
+            ExtractRef::Attachment(id) => Extraction::attachment(id, path),
+        });
     }
 
     Ok(())
+}
+
+/// The input's attachment `id`, when mkvextract can read it
+fn attachment<'p>(
+    spec: &RemuxSpec,
+    probes: &'p [MediaInfo],
+    id: u64,
+) -> anyhow::Result<&'p Attachment> {
+    let a = probes[0]
+        .attachments
+        .iter()
+        .find(|a| a.id == id)
+        .with_context(|| {
+            format!(
+                "attachment {id} does not exist in `{}`",
+                spec.input.display()
+            )
+        })?;
+    anyhow::ensure!(
+        probes[0].container.is_matroska(),
+        "attachment {id}: `{}` is not a Matroska file",
+        spec.input.display()
+    );
+
+    Ok(a)
 }
 
 /// The track and the selection its file is named by, when mkvextract can
@@ -160,17 +191,23 @@ mod tests {
         ExtractOpts {
             items: Vec::new(),
             kind: Vec::new(),
+            attachments: Vec::new(),
             dir: None,
             overwrite: false,
             dry_run: false,
         }
     }
 
+    fn track(id: u64) -> ExtractRef {
+        ExtractRef::Track(TrackRef::input(id))
+    }
+
+    fn att(id: u64) -> ExtractRef {
+        ExtractRef::Attachment(id)
+    }
+
     fn paths(spec: &RemuxSpec) -> Vec<&Path> {
-        spec.extracts
-            .iter()
-            .map(|Extraction::Track { path, .. }| path.as_path())
-            .collect()
+        spec.extracts.iter().map(Extraction::path).collect()
     }
 
     #[test]
@@ -178,9 +215,9 @@ mod tests {
         let green = fixture("green-mile");
         let mut opts = extract_opts();
         opts.items = vec![
-            (TrackRef::input(2), None),
-            (TrackRef::input(4), Some("subs/eng.sup".into())),
-            (TrackRef::input(0), None),
+            (track(2), None),
+            (track(4), Some("subs/eng.sup".into())),
+            (track(0), None),
         ];
 
         let spec = build_spec(from_ref(&green), "movies/in.mkv".into(), &opts).unwrap();
@@ -213,10 +250,7 @@ mod tests {
         let green = fixture("green-mile");
         let mut opts = extract_opts();
         // two Portuguese tracks; the named path holds the plain name
-        opts.items = vec![
-            (TrackRef::input(18), Some("in.pt.sup".into())),
-            (TrackRef::input(17), None),
-        ];
+        opts.items = vec![(track(18), Some("in.pt.sup".into())), (track(17), None)];
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
         assert_eq!(
             paths(&spec),
@@ -236,7 +270,7 @@ mod tests {
     fn a_kind_adds_what_is_not_named() {
         let green = fixture("green-mile");
         let mut opts = extract_opts();
-        opts.items = vec![(TrackRef::input(3), Some("commentary.ac3".into()))];
+        opts.items = vec![(track(3), Some("commentary.ac3".into()))];
         opts.kind = vec![Kind::Audio, Kind::Audio];
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
@@ -255,21 +289,18 @@ mod tests {
     fn items_are_checked() {
         let green = fixture("green-mile");
         let mut opts = extract_opts();
-        opts.items = vec![(TrackRef::input(99), None)];
+        opts.items = vec![(track(99), None)];
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
         assert!(
             err.to_string().starts_with("track 99 does not exist"),
             "got: {err}"
         );
 
-        opts.items = vec![
-            (TrackRef::input(4), None),
-            (TrackRef::input(4), Some("x.sup".into())),
-        ];
+        opts.items = vec![(track(4), None), (track(4), Some("x.sup".into()))];
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
         assert!(err.to_string().contains("listed twice"), "got: {err}");
 
-        opts.items = vec![(TrackRef { source: 1, id: 0 }, None)];
+        opts.items = vec![(ExtractRef::Track(TrackRef { source: 1, id: 0 }), None)];
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
         assert!(err.to_string().contains("no added file A"), "got: {err}");
 
@@ -280,7 +311,7 @@ mod tests {
         }
         let mut synthetic = info(vec![video(0), dvb]);
         synthetic.container.format = Some("matroska".to_owned());
-        opts.items = vec![(TrackRef::input(1), None)];
+        opts.items = vec![(track(1), None)];
         let err = build_spec(from_ref(&synthetic), "in.mkv".into(), &opts).unwrap_err();
         assert!(err.to_string().contains("S_DVBSUB"), "got: {err}");
 
@@ -301,13 +332,55 @@ mod tests {
     }
 
     #[test]
+    fn attachments_keep_their_names_beside_the_input() {
+        let lantern = fixture("lantern");
+        let mut opts = extract_opts();
+        opts.attachments = vec![(att(2), None), (att(1), Some("art/front.jpg".into()))];
+
+        let spec = build_spec(from_ref(&lantern), "movies/in.mkv".into(), &opts).unwrap();
+        assert_eq!(spec.destination, Destination::Untouched);
+        assert_eq!(
+            paths(&spec),
+            [Path::new("movies/lantern.ttf"), Path::new("art/front.jpg")]
+        );
+        assert_eq!(spec.validate(from_ref(&lantern)), Ok(()));
+
+        opts.dir = Some("out".into());
+        opts.items = vec![(track(1), None)];
+        let spec = build_spec(from_ref(&lantern), "movies/in.mkv".into(), &opts).unwrap();
+        assert_eq!(
+            paths(&spec)[..2],
+            [Path::new("out/in.en.aac"), Path::new("out/lantern.ttf")],
+            "tracks first, then the attachments, all in --dir"
+        );
+
+        opts.attachments = vec![(att(9), None)];
+        let err = build_spec(from_ref(&lantern), "in.mkv".into(), &opts).unwrap_err();
+        assert!(
+            err.to_string().starts_with("attachment 9 does not exist"),
+            "got: {err}"
+        );
+        opts.attachments = vec![(att(1), None), (att(1), Some("x.jpg".into()))];
+        let err = build_spec(from_ref(&lantern), "in.mkv".into(), &opts).unwrap_err();
+        assert!(err.to_string().contains("listed twice"), "got: {err}");
+    }
+
+    #[test]
+    fn dry_run_renders_an_attachment() {
+        let lantern = fixture("lantern");
+        let mut opts = extract_opts();
+        opts.attachments = vec![(att(1), None)];
+
+        let spec = build_spec(from_ref(&lantern), "in.mkv".into(), &opts).unwrap();
+        let rendered = render_plan(&spec, &plan(&spec, from_ref(&lantern)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-lantern-extract-attachment", rendered);
+    }
+
+    #[test]
     fn dry_run_renders_two_items() {
         let green = fixture("green-mile");
         let mut opts = extract_opts();
-        opts.items = vec![
-            (TrackRef::input(2), None),
-            (TrackRef::input(4), Some("eng.sup".into())),
-        ];
+        opts.items = vec![(track(2), None), (track(4), Some("eng.sup".into()))];
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
         let rendered = render_plan(&spec, &plan(&spec, from_ref(&green)), &Theme::plain());

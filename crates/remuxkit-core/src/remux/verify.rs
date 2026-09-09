@@ -211,6 +211,28 @@ pub(crate) fn extraction(
     })
 }
 
+/// An extracted attachment against its source: mkvextract copies the
+/// bytes, so the size is exact whenever the probe knows it
+pub(crate) fn attachment_extraction(
+    name: &str,
+    expected: Option<u64>,
+    size: Option<u64>,
+) -> Option<Divergence> {
+    let actual = match size {
+        None => "(missing)".to_owned(),
+        Some(0) => "(empty)".to_owned(),
+        Some(bytes) if expected.is_none_or(|e| e == bytes) => return None,
+        Some(bytes) => format!("{bytes} bytes"),
+    };
+
+    Some(Divergence {
+        track: None,
+        field: format!("extracted {name}"),
+        expected: expected.map_or_else(|| "a file".to_owned(), |e| format!("{e} bytes")),
+        actual,
+    })
+}
+
 /// Every kept and added attachment present, every dropped one gone, and
 /// nothing else there. Compared using filename and size, not the mkvmerge-assigned id,
 /// since we don't know it in advance for new attachments.
@@ -550,6 +572,27 @@ mod tests {
             .map(|d| d.field)
             .collect();
         assert_eq!(fields, ["title", "name"]);
+    }
+
+    #[test]
+    fn extracted_attachments_match_their_source_byte_for_byte() {
+        let check = |expected: Option<u64>, size: Option<u64>| {
+            attachment_extraction("cover.jpg", expected, size).map(|d| d.to_string())
+        };
+        assert_eq!(check(Some(100), Some(100)), None);
+        assert_eq!(
+            check(Some(100), Some(99)).as_deref(),
+            Some("extracted cover.jpg: expected 100 bytes, got 99 bytes")
+        );
+        assert_eq!(
+            check(Some(100), None).as_deref(),
+            Some("extracted cover.jpg: expected 100 bytes, got (missing)")
+        );
+        assert_eq!(
+            check(None, Some(0)).as_deref(),
+            Some("extracted cover.jpg: expected a file, got (empty)")
+        );
+        assert_eq!(check(None, Some(1)), None, "any size when none is known");
     }
 
     #[test]

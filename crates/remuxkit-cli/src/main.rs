@@ -5,7 +5,7 @@ mod theme;
 use std::path::PathBuf;
 
 use clap::Parser;
-use remuxkit_core::remux::{TrackKind, TrackRef};
+use remuxkit_core::remux::{ExtractRef, TrackKind, TrackRef};
 use remuxkit_core::tools::Tools;
 
 #[derive(Parser)]
@@ -219,6 +219,12 @@ struct RemuxOpts {
     #[arg(long = "extract", value_parser = parse_extract_item, value_name = "ID[:PATH]")]
     extract: Vec<ExtractItem>,
 
+    /// Also write an input attachment to a file of its own, as `ID` or
+    /// `ID:PATH`; without a path it keeps its own name, beside the input
+    /// (repeatable)
+    #[arg(long = "extract-attachment", value_parser = parse_attachment_item, value_name = "ID[:PATH]")]
+    extract_attachments: Vec<ExtractItem>,
+
     /// Where the extractions named after their source go
     #[arg(long, value_name = "DIR")]
     extract_dir: Option<PathBuf>,
@@ -245,13 +251,18 @@ struct ExtractOpts {
     #[arg(
         value_name = "ID[:PATH]",
         value_parser = parse_extract_item,
-        required_unless_present = "kind"
+        required_unless_present_any = ["kind", "attachments"]
     )]
     items: Vec<ExtractItem>,
 
     /// Every extractable track of a class, named after the input (repeatable)
     #[arg(long, value_enum, value_name = "KIND")]
     kind: Vec<Kind>,
+
+    /// Attachments to write, as `ID` or `ID:PATH`; without a path the
+    /// file keeps its own name (repeatable)
+    #[arg(long = "attachment", value_parser = parse_attachment_item, value_name = "ID[:PATH]")]
+    attachments: Vec<ExtractItem>,
 
     /// Where the files named after the input go (default: beside it)
     #[arg(long, value_name = "DIR")]
@@ -266,8 +277,8 @@ struct ExtractOpts {
     dry_run: bool,
 }
 
-/// A track and where it goes; `None` = the derived name
-type ExtractItem = (TrackRef, Option<PathBuf>);
+/// A track or attachment and where it goes; `None` = the derived name
+type ExtractItem = (ExtractRef, Option<PathBuf>);
 
 /// A track class as `--kind` names it
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -336,14 +347,26 @@ fn parse_ref_value(s: &str) -> Result<(TrackRef, String), String> {
 
 /// "4" -> (4, None), "4:subs.srt" -> (4, Some("subs.srt"))
 fn parse_extract_item(s: &str) -> Result<ExtractItem, String> {
-    let (id, path) = match s.split_once(':') {
-        Some((_, "")) => return Err(format!("expected ID or ID:PATH, got `{s}`")),
-        Some((id, path)) => (id, Some(PathBuf::from(path))),
-        None => (s, None),
-    };
-
+    let (id, path) = split_item(s)?;
     let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
-    Ok((id, path))
+    Ok((ExtractRef::Track(id), path))
+}
+
+fn parse_attachment_item(s: &str) -> Result<ExtractItem, String> {
+    let (id, path) = split_item(s)?;
+    let id = id
+        .parse::<u64>()
+        .map_err(|_| format!("expected an attachment id, got `{id}`"))?;
+    Ok((ExtractRef::Attachment(id), path))
+}
+
+/// The id before the first colon, the path after it
+fn split_item(s: &str) -> Result<(&str, Option<PathBuf>), String> {
+    match s.split_once(':') {
+        Some((_, "")) => Err(format!("expected ID or ID:PATH, got `{s}`")),
+        Some((id, path)) => Ok((id, Some(PathBuf::from(path)))),
+        None => Ok((s, None)),
+    }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -501,7 +524,7 @@ mod tests {
 
     #[test]
     fn parses_extract_items() {
-        let input = |id| TrackRef::input(id);
+        let input = |id| ExtractRef::Track(TrackRef::input(id));
         assert_eq!(parse_extract_item("4"), Ok((input(4), None)));
         assert_eq!(
             parse_extract_item("4:subs.srt"),
@@ -510,7 +533,7 @@ mod tests {
         assert_eq!(
             parse_extract_item("A0:D:\\subs\\x.srt"),
             Ok((
-                TrackRef { source: 1, id: 0 },
+                ExtractRef::Track(TrackRef { source: 1, id: 0 }),
                 Some(PathBuf::from("D:\\subs\\x.srt"))
             )),
             "the first colon ends the id"
@@ -518,6 +541,20 @@ mod tests {
         assert!(parse_extract_item("4:").is_err());
         assert!(parse_extract_item("x").is_err());
         assert!(parse_extract_item("subs.srt").is_err());
+
+        assert_eq!(
+            parse_attachment_item("1"),
+            Ok((ExtractRef::Attachment(1), None))
+        );
+        assert_eq!(
+            parse_attachment_item("2:fonts/a.ttf"),
+            Ok((
+                ExtractRef::Attachment(2),
+                Some(PathBuf::from("fonts/a.ttf"))
+            ))
+        );
+        assert!(parse_attachment_item("A0").is_err(), "no letters");
+        assert!(parse_attachment_item("1:").is_err());
     }
 
     #[test]
@@ -526,6 +563,7 @@ mod tests {
 
         assert!(parse(&["extract", "in.mkv", "4", "1:audio.thd"]).is_ok());
         assert!(parse(&["extract", "in.mkv", "--kind", "subtitle", "--dir", "subs"]).is_ok());
+        assert!(parse(&["extract", "in.mkv", "--attachment", "1"]).is_ok());
         assert!(parse(&["extract", "in.mkv"]).is_err(), "nothing named");
         assert!(
             parse(&["extract", "in.mkv", "4", "-o", "out.mkv"]).is_err(),
@@ -544,7 +582,7 @@ mod tests {
         ]) else {
             panic!("items and kinds combine");
         };
-        assert_eq!(opts.items, [(TrackRef::input(4), None)]);
+        assert_eq!(opts.items, [(ExtractRef::Track(TrackRef::input(4)), None)]);
         assert_eq!(opts.kind, [Kind::Audio, Kind::Subtitle]);
         assert!(opts.overwrite);
 
@@ -557,6 +595,8 @@ mod tests {
             "4",
             "--extract",
             "A0:a.ac3",
+            "--extract-attachment",
+            "2",
             "--extract-dir",
             "x",
         ]) else {
@@ -565,9 +605,16 @@ mod tests {
         assert_eq!(
             opts.extract,
             [
-                (TrackRef::input(4), None),
-                (TrackRef { source: 1, id: 0 }, Some(PathBuf::from("a.ac3")))
+                (ExtractRef::Track(TrackRef::input(4)), None),
+                (
+                    ExtractRef::Track(TrackRef { source: 1, id: 0 }),
+                    Some(PathBuf::from("a.ac3"))
+                )
             ]
+        );
+        assert_eq!(
+            opts.extract_attachments,
+            [(ExtractRef::Attachment(2), None)]
         );
         assert_eq!(opts.extract_dir, Some(PathBuf::from("x")));
     }

@@ -6,7 +6,7 @@ use iced::widget::{column, combo_box, container, operation, responsive, space, t
 use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track};
-use remuxkit_core::remux::{TrackFlag, TrackKind, TrackRef, TrackSelection};
+use remuxkit_core::remux::{ExtractRef, TrackFlag, TrackKind, TrackRef, TrackSelection};
 
 use crate::covers::Covers;
 use crate::files::{self, FileEntry, FileId, JobState, Probe};
@@ -139,8 +139,10 @@ pub enum Message {
     Flags(TrackRef),
     /// Write the track to a file of its own; again to clear the extraction
     Extract(TrackRef),
+    /// The same for an input attachment
+    ExtractAttachment(u64),
     /// Pick the extraction's path; the app runs the dialog
-    ChooseExtract(TrackRef),
+    ChooseExtract(ExtractRef),
     /// The container title as typed; empty clears it
     Title(String),
     /// The row's `✎`: the name becomes a field

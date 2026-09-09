@@ -86,8 +86,8 @@ pub enum Message {
     ),
     /// The attachments `+` dialog closed with these files, or none
     AttachmentsPicked(FileId, Vec<PathBuf>),
-    /// A chip's save dialog closed with the extraction's new path, or none
-    ExtractPathChosen(FileId, remux::TrackRef, Option<PathBuf>),
+    /// A strip's save dialog closed with the extraction's new path, or none
+    ExtractPathChosen(FileId, remux::ExtractRef, Option<PathBuf>),
     /// Shown as a thumbnail on the attachment row
     CoverLoaded(CoverKey, Option<Cover>),
     Select(FileId),

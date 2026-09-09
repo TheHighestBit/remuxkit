@@ -5,11 +5,12 @@ use iced::widget::{Row, column, container, image, row, space, tooltip};
 use iced::{Center, ContentFit};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{Attachment, MediaInfo};
-use remuxkit_core::remux::{RemuxSpec, Warning, attachment_name};
+use remuxkit_core::remux::{ExtractRef, Extraction, RemuxSpec, Warning, attachment_name};
 
 use super::Message;
 use super::rows::{
-    EXTRACT, FLAGS, GAP, HANDLE, LANG, OUT, SIZE, format_cell, name_text, table_row,
+    EXTRACT, FLAGS, GAP, HANDLE, LANG, OUT, SIZE, extract_pill, extract_strip, format_cell,
+    name_text, table_row,
 };
 use super::tracks::{add_button, all_or_none, group_row, kept_count, section_heading};
 use crate::covers::{self, Cover, Covers};
@@ -53,13 +54,29 @@ pub(super) fn attachments_section<'a>(
             )
         }),
     );
+
+    // mkvextract reads only Matroska
+    let extractable = info.container.is_matroska();
     let rows = info
         .attachments
         .iter()
         .map(|a| {
             let cover =
                 covers::key_for(info, a).map(|key| cover_slot(covers.get(&key), is_kept(a)));
-            attachment_row(a, is_kept(a), warnings, cover, compact)
+            let extract = spec
+                .extracts
+                .iter()
+                .find(|e| e.subject() == ExtractRef::Attachment(a.id))
+                .map(Extraction::path);
+            attachment_row(
+                a,
+                is_kept(a),
+                warnings,
+                cover,
+                compact,
+                extractable,
+                extract,
+            )
         })
         .chain(
             spec.attached_files()
@@ -76,6 +93,8 @@ fn attachment_row<'a>(
     warnings: &'a [Warning],
     cover: Option<Element<'a, Message>>,
     compact: bool,
+    extractable: bool,
+    extract: Option<&'a Path>,
 ) -> Element<'a, Message> {
     let out: fn(&Theme) -> iced::Color = if kept { |t| t.accent } else { |t| t.text_faint };
     let ink: fn(&Theme) -> iced::widget::text::Style = if kept {
@@ -93,6 +112,11 @@ fn attachment_row<'a>(
     let mut facts = Vec::new();
     facts.extend(a.mimetype.clone());
     facts.extend(a.description.clone());
+    let pill: Element<'_, Message> = if extractable {
+        extract_pill(None, extract.is_some(), Message::ExtractAttachment(a.id))
+    } else {
+        space().into()
+    };
     let cells = cells(
         mono(format!("#{}", a.id)).style(theme::text::color(out)),
         name.into(),
@@ -103,11 +127,17 @@ fn attachment_row<'a>(
             )
         }),
         derived,
+        pill,
     );
-    let strips = warnings
-        .iter()
-        .filter(|w| w.attachment() == Some(a.id))
-        .map(|w| widgets::strip(w.detail(), |t| t.warning))
+    let strips = extract
+        .map(|path| extract_strip(path, Some(ExtractRef::Attachment(a.id))))
+        .into_iter()
+        .chain(
+            warnings
+                .iter()
+                .filter(|w| w.attachment() == Some(a.id))
+                .map(|w| widgets::strip(w.detail(), |t| t.warning)),
+        )
         .collect();
 
     table_row(
@@ -139,18 +169,20 @@ fn attached_row<'a>(
         name.into(),
         (!compact).then(|| (String::new(), mono(String::new()))),
         theme::text::dim,
+        space().into(),
     )
     .push(remove);
 
     table_row(cells.into(), None, true, true, Vec::new())
 }
 
-/// The cells on the table's columns; LANG, FLAGS and EXTRACT stay empty
+/// The cells on the table's columns; LANG and FLAGS stay empty
 fn cells<'a>(
     out: iced::widget::Text<'a, Theme>,
     name: Element<'a, Message>,
     facts: Option<(String, iced::widget::Text<'a, Theme>)>,
     derived: fn(&Theme) -> iced::widget::text::Style,
+    pill: Element<'a, Message>,
 ) -> Row<'a, Message, Theme> {
     let mut line = row![space().width(HANDLE), out.width(OUT).center(), name]
         .spacing(GAP)
@@ -161,7 +193,8 @@ fn cells<'a>(
             .push(container(size).width(SIZE));
     }
 
-    line.push(space().width(LANG + GAP + FLAGS + GAP + EXTRACT))
+    line.push(space().width(LANG + GAP + FLAGS))
+        .push(container(pill).width(EXTRACT))
 }
 
 /// Preview of the cover image, the full picture on hover

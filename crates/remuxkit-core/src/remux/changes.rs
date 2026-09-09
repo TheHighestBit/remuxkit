@@ -79,6 +79,13 @@ pub enum Change {
         /// The file's size on disk, when it exists
         size: Option<u64>,
     },
+    /// An input attachment written to a file of its own
+    ExtractAttachment {
+        id: u64,
+        path: std::path::PathBuf,
+        /// The attachment's size, when the probe knows it
+        size: Option<u64>,
+    },
 }
 
 impl Change {
@@ -99,14 +106,18 @@ impl Change {
             | Change::Name { .. }
             | Change::Extract { .. }
             | Change::DropAttachment { .. }
-            | Change::Attach { .. } => false,
+            | Change::Attach { .. }
+            | Change::ExtractAttachment { .. } => false,
         }
     }
 
     /// Whether the change is to the container at all: an extraction leaves
     /// it as it is
     pub fn touches_container(&self) -> bool {
-        !matches!(self, Change::Extract { .. })
+        !matches!(
+            self,
+            Change::Extract { .. } | Change::ExtractAttachment { .. }
+        )
     }
 
     /// The track the change is about
@@ -123,7 +134,8 @@ impl Change {
             | Change::Default { .. }
             | Change::DropChapters
             | Change::DropAttachment { .. }
-            | Change::Attach { .. } => None,
+            | Change::Attach { .. }
+            | Change::ExtractAttachment { .. } => None,
         }
     }
 }
@@ -228,6 +240,19 @@ impl Change {
                 .maybe(*size, |line, bytes| {
                     line.joiner(" · ").quiet(format_size(bytes))
                 }),
+            Change::ExtractAttachment { id, path, size } => {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                line.verb("extract")
+                    .joiner(" ")
+                    .class(None)
+                    .joiner(" ")
+                    .push(Span::text(format!("#{id}")).in_part(Part::Subject))
+                    .joiner(" · ")
+                    .text(name.to_string_lossy())
+                    .maybe(*size, |line, bytes| {
+                        line.joiner(" · ").quiet(format_size(bytes))
+                    })
+            }
             Change::Attach { name, size, .. } => line
                 .verb("attach")
                 .joiner(" ")
@@ -377,7 +402,7 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
         // track's own changes in the GUI job preview
         let extracted = spec.extracts.iter().find_map(|e| match e {
             Extraction::Track { track: t, path } if *t == track => Some(path),
-            Extraction::Track { .. } => None,
+            _ => None,
         });
         if let Some(path) = extracted {
             out.push(Change::Extract {
@@ -443,6 +468,17 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
             out.push(Change::DropAttachment {
                 id: a.id,
                 filename: a.filename.clone(),
+                size: a.size,
+            });
+        }
+        let extracted = spec.extracts.iter().find_map(|e| match e {
+            Extraction::Attachment { id, path } if *id == a.id => Some(path),
+            _ => None,
+        });
+        if let Some(path) = extracted {
+            out.push(Change::ExtractAttachment {
+                id: a.id,
+                path: path.clone(),
                 size: a.size,
             });
         }
@@ -1022,6 +1058,41 @@ mod tests {
         );
         assert!(out.iter().all(|c| c.track().is_some()));
         assert!(!out[1].needs_remux() && !out[1].touches_container());
+    }
+
+    #[test]
+    fn an_attachment_extraction_follows_its_drop() {
+        let mut probe = sample();
+        let mut att = attachment(1);
+        att.filename = Some("cover.jpg".to_owned());
+        att.size = Some(86_513);
+        probe.attachments.push(att);
+        let mut s = spec(&probe);
+        s.attachments.clear();
+        s.extracts = vec![Extraction::attachment(1, "out/cover.jpg")];
+
+        let out = changes(&s, from_ref(&probe));
+        assert_eq!(
+            out,
+            vec![
+                Change::DropAttachment {
+                    id: 1,
+                    filename: Some("cover.jpg".to_owned()),
+                    size: Some(86_513),
+                },
+                Change::ExtractAttachment {
+                    id: 1,
+                    path: "out/cover.jpg".into(),
+                    size: Some(86_513),
+                },
+            ]
+        );
+        assert!(!out[1].needs_remux() && !out[1].touches_container());
+        assert_eq!(out[1].track(), None);
+        assert_eq!(
+            out[1].to_string(),
+            "extract attachment #1 · cover.jpg · 84.5 KiB"
+        );
     }
 
     #[test]

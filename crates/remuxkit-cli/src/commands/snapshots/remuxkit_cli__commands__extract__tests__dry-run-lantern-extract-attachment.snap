@@ -1,0 +1,9 @@
+---
+source: crates/remuxkit-cli/src/commands/extract.rs
+expression: rendered
+---
+Changes:
+  extract attachment #1 · cover.jpg · 84.5 KiB
+
+Steps:
+  1. extract (mkvextract)

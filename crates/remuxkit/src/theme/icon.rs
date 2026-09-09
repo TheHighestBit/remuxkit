@@ -39,6 +39,6 @@ pub fn verb(c: &Change) -> char {
         Change::Flag { set: false, .. } => FLAG_OFF,
         Change::Language { .. } => LANGUAGES,
         Change::Name { .. } => PENCIL,
-        Change::Extract { .. } => FILE_OUT,
+        Change::Extract { .. } | Change::ExtractAttachment { .. } => FILE_OUT,
     }
 }

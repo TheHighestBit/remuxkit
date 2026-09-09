@@ -336,7 +336,31 @@ pub enum AttachmentSelection {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Extraction {
-    Track { track: TrackRef, path: PathBuf },
+    Track {
+        track: TrackRef,
+        path: PathBuf,
+    },
+    /// An input attachment, by mkvmerge id
+    Attachment {
+        id: u64,
+        path: PathBuf,
+    },
+}
+
+/// What an extraction reads
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum ExtractRef {
+    Track(TrackRef),
+    Attachment(u64),
+}
+
+impl std::fmt::Display for ExtractRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExtractRef::Track(track) => write!(f, "track {track}"),
+            ExtractRef::Attachment(id) => write!(f, "attachment {id}"),
+        }
+    }
 }
 
 impl Extraction {
@@ -347,10 +371,37 @@ impl Extraction {
         }
     }
 
+    pub fn attachment(id: u64, path: impl Into<PathBuf>) -> Extraction {
+        Extraction::Attachment {
+            id,
+            path: path.into(),
+        }
+    }
+
+    pub fn subject(&self) -> ExtractRef {
+        match self {
+            Extraction::Track { track, .. } => ExtractRef::Track(*track),
+            Extraction::Attachment { id, .. } => ExtractRef::Attachment(*id),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Extraction::Track { path, .. } | Extraction::Attachment { path, .. } => path,
+        }
+    }
+
+    pub fn path_mut(&mut self) -> &mut PathBuf {
+        match self {
+            Extraction::Track { path, .. } | Extraction::Attachment { path, .. } => path,
+        }
+    }
+
     /// The mkvmerge file id the extraction reads
     pub fn source(&self) -> usize {
         match self {
             Extraction::Track { track, .. } => track.source,
+            Extraction::Attachment { .. } => 0,
         }
     }
 }
@@ -431,11 +482,11 @@ pub enum SpecError {
     #[error("nothing to do: the container is untouched and nothing is extracted")]
     UntouchedNothingToDo,
 
-    #[error("track {track} is extracted more than once")]
-    DuplicateExtraction { track: TrackRef },
+    #[error("{subject} is extracted more than once")]
+    DuplicateExtraction { subject: ExtractRef },
 
-    #[error("track {track} cannot be extracted: its source is not a Matroska file")]
-    ExtractNotMatroska { track: TrackRef },
+    #[error("{subject} cannot be extracted: its source is not a Matroska file")]
+    ExtractNotMatroska { subject: ExtractRef },
 
     #[error("track {track} cannot be extracted: mkvextract has no output format for {codec_id}")]
     ExtractUnsupported { track: TrackRef, codec_id: String },
@@ -556,8 +607,10 @@ impl RemuxSpec {
         for t in &mut self.tracks {
             renumber(&mut t.source);
         }
-        for Extraction::Track { track, .. } in &mut self.extracts {
-            renumber(&mut track.source);
+        for e in &mut self.extracts {
+            if let Extraction::Track { track, .. } = e {
+                renumber(&mut track.source);
+            }
         }
     }
 
@@ -723,29 +776,40 @@ impl RemuxSpec {
         };
         let mut extracted = std::collections::HashSet::new();
         let mut written: Vec<&Path> = Vec::new();
-        for Extraction::Track { track, path } in &self.extracts {
-            if !extracted.insert(*track) {
-                errors.push(SpecError::DuplicateExtraction { track: *track });
+        for e in &self.extracts {
+            let subject = e.subject();
+            if !extracted.insert(subject) {
+                errors.push(SpecError::DuplicateExtraction { subject });
                 continue;
             }
 
-            match known.get(track) {
-                None => errors.push(SpecError::UnknownTrack { track: *track }),
-                Some(_) if !probes[track.source].container.is_matroska() => {
-                    errors.push(SpecError::ExtractNotMatroska { track: *track });
-                }
-                Some((.., common)) => {
-                    let selection = self.tracks.iter().find(|t| t.track_ref() == *track);
-                    let codec_id = super::extract::effective_codec_id(common, selection);
-                    if codec_id.and_then(super::extract::extension).is_none() {
-                        errors.push(SpecError::ExtractUnsupported {
-                            track: *track,
-                            codec_id: codec_id.unwrap_or_default().to_owned(),
-                        });
+            match subject {
+                ExtractRef::Track(track) => match known.get(&track) {
+                    None => errors.push(SpecError::UnknownTrack { track }),
+                    Some(_) if !probes[track.source].container.is_matroska() => {
+                        errors.push(SpecError::ExtractNotMatroska { subject });
+                    }
+                    Some((.., common)) => {
+                        let selection = self.tracks.iter().find(|t| t.track_ref() == track);
+                        let codec_id = super::extract::effective_codec_id(common, selection);
+                        if codec_id.and_then(super::extract::extension).is_none() {
+                            errors.push(SpecError::ExtractUnsupported {
+                                track,
+                                codec_id: codec_id.unwrap_or_default().to_owned(),
+                            });
+                        }
+                    }
+                },
+                ExtractRef::Attachment(id) => {
+                    if !probes[0].attachments.iter().any(|a| a.id == id) {
+                        errors.push(SpecError::UnknownAttachment { id });
+                    } else if !probes[0].container.is_matroska() {
+                        errors.push(SpecError::ExtractNotMatroska { subject });
                     }
                 }
             }
 
+            let path = e.path();
             // the job already writes or reads the path
             let clashes = written
                 .iter()
@@ -759,11 +823,15 @@ impl RemuxSpec {
             };
 
             if clashes || (path.exists() && aliased()) {
-                errors.push(SpecError::ExtractPathClash { path: path.clone() });
+                errors.push(SpecError::ExtractPathClash {
+                    path: path.to_owned(),
+                });
             } else {
                 written.push(path);
                 if path.exists() && !self.overwrite {
-                    errors.push(SpecError::ExtractExists { path: path.clone() });
+                    errors.push(SpecError::ExtractExists {
+                        path: path.to_owned(),
+                    });
                 }
             }
         }
@@ -1240,6 +1308,7 @@ mod tests {
             TrackRef { source: 1, id: 1 },
             "extra.ac3",
         ));
+        spec.extracts.push(Extraction::attachment(2, "cover.png"));
 
         let roundtrip = |spec: &RemuxSpec| {
             let json = serde_json::to_string(spec).unwrap();
@@ -1631,7 +1700,7 @@ mod tests {
             spec.validate(from_ref(&probe)),
             Err(vec![
                 SpecError::DuplicateExtraction {
-                    track: TrackRef::input(1)
+                    subject: ExtractRef::Track(TrackRef::input(1))
                 },
                 SpecError::UnknownTrack {
                     track: TrackRef::input(9)
@@ -1659,7 +1728,40 @@ mod tests {
         assert_eq!(
             spec.validate(from_ref(&mp4)),
             Err(vec![SpecError::ExtractNotMatroska {
-                track: TrackRef::input(1)
+                subject: ExtractRef::Track(TrackRef::input(1))
+            }])
+        );
+    }
+
+    #[test]
+    fn attachment_extractions_name_the_inputs_attachments() {
+        let mut probe = matroska();
+        probe.attachments.push(attachment(1));
+        let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
+        spec.extracts = vec![
+            Extraction::attachment(1, "cover.jpg"),
+            Extraction::attachment(1, "again.jpg"),
+            Extraction::attachment(9, "nine.bin"),
+        ];
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![
+                SpecError::DuplicateExtraction {
+                    subject: ExtractRef::Attachment(1)
+                },
+                SpecError::UnknownAttachment { id: 9 },
+            ])
+        );
+
+        spec.extracts.truncate(1);
+        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(spec.extracts[0].source(), 0);
+
+        probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::ExtractNotMatroska {
+                subject: ExtractRef::Attachment(1)
             }])
         );
     }

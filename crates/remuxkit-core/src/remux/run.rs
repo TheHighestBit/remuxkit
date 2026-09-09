@@ -5,7 +5,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::extract;
 use super::plan::{Step, compile};
-use super::spec::{Destination, Extraction, RemuxSpec, staging_path};
+use super::spec::{Destination, ExtractRef, Extraction, RemuxSpec, staging_path};
 use super::verify::{self, Divergence, Found};
 use crate::error::Error;
 use crate::job::{Job, JobCanceller, JobError, JobEvent, JobOutcome};
@@ -269,15 +269,32 @@ async fn verify_extractions(
 ) -> (Vec<Extracted>, Vec<Divergence>) {
     let mut extracted = Vec::with_capacity(spec.extracts.len());
     let mut divergences = Vec::new();
-    for Extraction::Track { track, path } in &spec.extracts {
+    for e in &spec.extracts {
+        let path = e.path();
         let size = tokio::fs::metadata(path).await.ok().map(|m| m.len());
         extracted.push(Extracted {
-            path: path.clone(),
+            path: path.to_owned(),
             size,
         });
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
 
+        let track = match e.subject() {
+            ExtractRef::Track(track) => track,
+            ExtractRef::Attachment(id) => {
+                let expected = probes[0]
+                    .attachments
+                    .iter()
+                    .find(|a| a.id == id)
+                    .and_then(|a| a.size);
+                divergences.extend(verify::attachment_extraction(&name, expected, size));
+                continue;
+            }
+        };
         // TODO: the effective codec, once a transform can change it
-        let Some((kind, codec)) = verify::source_codec(probes, *track) else {
+        let Some((kind, codec)) = verify::source_codec(probes, track) else {
             continue;
         };
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -291,10 +308,6 @@ async fn verify_extractions(
                 Err(_) => Found::Unreadable,
             },
         };
-        let name = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy();
         divergences.extend(verify::extraction(&name, kind, codec, found));
     }
 
@@ -323,17 +336,21 @@ fn stage(spec: &RemuxSpec) -> (RemuxSpec, Vec<Staged>) {
         staged.destination = Destination::new_file(tmp);
     }
 
-    for Extraction::Track { path, .. } in &mut staged.extracts {
-        let tmp = extract::staging_path(path);
-        let written = extract::files_written(&tmp).into_iter();
-        for (from, to) in written.zip(extract::files_written(path)) {
-            files.push(Staged {
-                tmp: from,
-                target: to,
-            });
-        }
+    for e in &mut staged.extracts {
+        let tmp = extract::staging_path(e.path());
+        let (from, to) = match e {
+            Extraction::Track { path, .. } => {
+                (extract::files_written(&tmp), extract::files_written(path))
+            }
+            Extraction::Attachment { path, .. } => (vec![tmp.clone()], vec![path.clone()]),
+        };
+        files.extend(
+            from.into_iter()
+                .zip(to)
+                .map(|(tmp, target)| Staged { tmp, target }),
+        );
 
-        *path = tmp;
+        *e.path_mut() = tmp;
     }
 
     (staged, files)

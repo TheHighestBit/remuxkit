@@ -4,10 +4,12 @@ use iced::Task;
 use iced::widget::operation;
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
-use remuxkit_core::remux::extract::{derived_path, effective_codec_id, extension, shared_folder};
+use remuxkit_core::remux::extract::{
+    attachment_path, derived_path, effective_codec_id, extension, shared_folder,
+};
 use remuxkit_core::remux::{
-    AttachmentSelection, Change, Edit, Extraction, RemuxSpec, TrackFlag, TrackKind, TrackRef,
-    TrackSelection, cover_name, cover_slot, same_path,
+    AttachmentSelection, Change, Edit, ExtractRef, Extraction, RemuxSpec, TrackFlag, TrackKind,
+    TrackRef, TrackSelection, cover_name, cover_slot, same_path,
 };
 
 use super::rows::name_id;
@@ -150,10 +152,19 @@ pub fn update(
             state.flags_open = (state.flags_open != Some(track)).then_some(track);
         }
         Message::Extract(track) => {
-            if !drop_extraction(spec, track)
+            if !drop_extraction(spec, ExtractRef::Track(track))
                 && let Some(path) = extract_path(spec, parked, sources, track)
             {
                 spec.extracts.push(Extraction::track(track, path));
+            }
+        }
+        Message::ExtractAttachment(id) => {
+            if !drop_extraction(spec, ExtractRef::Attachment(id))
+                && sources[0].container.is_matroska()
+                && let Some(a) = sources[0].attachments.iter().find(|a| a.id == id)
+            {
+                let path = attachment_path(spec, &extract_folder(spec), a);
+                spec.extracts.push(Extraction::attachment(id, path));
             }
         }
         Message::Title(title) => spec.title = edit(title, sources[0].container.title.as_deref()),
@@ -250,7 +261,10 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
             }
         }
         Change::Extract { track, .. } => {
-            drop_extraction(spec, *track);
+            drop_extraction(spec, ExtractRef::Track(*track));
+        }
+        Change::ExtractAttachment { id, .. } => {
+            drop_extraction(spec, ExtractRef::Attachment(*id));
         }
         Change::DropChapters => spec.keep_chapters = true,
         Change::DropAttachment { id, .. } => keep_attachment(spec, *id),
@@ -378,16 +392,23 @@ fn remove(
     spec.tracks.retain(|t| t.track_ref() != track);
     parked.retain(|t| t.track_ref() != track);
     order.retain(|r| *r != track);
-    drop_extraction(spec, track);
+    drop_extraction(spec, ExtractRef::Track(track));
 }
 
-/// Take the track's extraction out; returns true if it was there
-fn drop_extraction(spec: &mut RemuxSpec, track: TrackRef) -> bool {
+/// Take the extraction of `subject` out; returns true if it was there
+fn drop_extraction(spec: &mut RemuxSpec, subject: ExtractRef) -> bool {
     let before = spec.extracts.len();
-    spec.extracts
-        .retain(|Extraction::Track { track: t, .. }| *t != track);
+    spec.extracts.retain(|e| e.subject() != subject);
 
     spec.extracts.len() < before
+}
+
+/// The folder a new extraction goes to
+fn extract_folder(spec: &RemuxSpec) -> PathBuf {
+    shared_folder(spec)
+        .or_else(|| spec.input.parent())
+        .unwrap_or(Path::new(""))
+        .to_owned()
 }
 
 /// Where a new extraction of `r` goes
@@ -403,12 +424,13 @@ fn extract_path(
         .chain(parked)
         .find(|t| t.track_ref() == r)
         .filter(|s| extractable(sources, s))?;
-    let folder = shared_folder(spec)
-        .or_else(|| spec.input.parent())
-        .unwrap_or(Path::new(""))
-        .to_owned();
 
-    derived_path(spec, &folder, source_track(sources, r)?, selection)
+    derived_path(
+        spec,
+        &extract_folder(spec),
+        source_track(sources, r)?,
+        selection,
+    )
 }
 
 /// Whether mkvextract can write the track as the output would carry it
@@ -593,7 +615,10 @@ mod tests {
     fn extracted(spec: &RemuxSpec) -> Vec<(TrackRef, &Path)> {
         spec.extracts
             .iter()
-            .map(|Extraction::Track { track, path }| (*track, path.as_path()))
+            .filter_map(|e| match e {
+                Extraction::Track { track, path } => Some((*track, path.as_path())),
+                Extraction::Attachment { .. } => None,
+            })
             .collect()
     }
 
@@ -994,6 +1019,55 @@ mod tests {
             extracted(&b.edits.spec)[2],
             (input(1), Path::new("in.en.ac3"))
         );
+    }
+
+    #[test]
+    fn extract_on_an_attachment_row_keeps_its_own_name() {
+        let mut b = file_with_attachments();
+        matroska(&mut b.sources[0]);
+        b.send(Message::ExtractAttachment(1));
+        b.send(Message::ExtractAttachment(2));
+        assert_eq!(
+            b.edits.spec.extracts,
+            [
+                Extraction::attachment(1, "cover.jpg"),
+                Extraction::attachment(2, "a.ttf"),
+            ]
+        );
+        b.send(Message::ExtractAttachment(1));
+        assert_eq!(
+            b.edits.spec.extracts,
+            [Extraction::attachment(2, "a.ttf")],
+            "pressing again clears it"
+        );
+
+        // a name another extraction holds steps aside, in the shared folder
+        b.sources[0].attachments[2].filename = Some("a.ttf".to_owned());
+        b.edits.spec.extracts = vec![Extraction::attachment(2, "fonts/a.ttf")];
+        b.send(Message::ExtractAttachment(3));
+        assert_eq!(
+            b.edits.spec.extracts[1],
+            Extraction::attachment(3, "fonts/a.3.ttf")
+        );
+
+        // excluding the attachment never touches it; the change's reset does
+        b.send(Message::ToggleAttachment(3));
+        assert_eq!(b.edits.spec.extracts.len(), 2);
+        b.reset(&Change::ExtractAttachment {
+            id: 3,
+            path: "fonts/a.3.ttf".into(),
+            size: None,
+        });
+        assert_eq!(
+            b.edits.spec.extracts,
+            [Extraction::attachment(2, "fonts/a.ttf")]
+        );
+
+        b.send(Message::ExtractAttachment(9));
+        assert_eq!(b.edits.spec.extracts.len(), 1, "unknown ids are ignored");
+        let mut b = file_with_attachments();
+        b.send(Message::ExtractAttachment(1));
+        assert!(b.edits.spec.extracts.is_empty(), "not Matroska");
     }
 
     #[test]

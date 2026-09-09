@@ -8,7 +8,7 @@ use remuxkit_core::probe::display::{format_bitrate, format_fps, format_khz, form
 use remuxkit_core::probe::{
     AudioTrack, SpatialAudio, SubtitleKind, SubtitleTrack, TrackCommon, VideoTrack,
 };
-use remuxkit_core::remux::{Edit, TrackFlag, TrackKind, TrackRef, TrackSelection};
+use remuxkit_core::remux::{Edit, ExtractRef, TrackFlag, TrackKind, TrackRef, TrackSelection};
 
 use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
 use super::languages::Entry;
@@ -326,11 +326,7 @@ pub(super) fn track_row<'a>(
     // extract is an operation of its own, in the last column,
     // regardless if the track is kept or not
     let pill: Element<'_, Message> = match id.filter(|_| extractable) {
-        Some(id) => button(text("extract").size(theme::text::SMALL))
-            .on_press(Message::Extract(id))
-            .padding([2, 7])
-            .style(theme::button::extract(kind, extract.is_some()))
-            .into(),
+        Some(id) => extract_pill(kind, extract.is_some(), Message::Extract(id)),
         None => space().into(),
     };
     line = line.push(container(pill).width(EXTRACT));
@@ -340,7 +336,7 @@ pub(super) fn track_row<'a>(
     }
 
     let strips = extract
-        .map(|path| extract_strip(path, id))
+        .map(|path| extract_strip(path, id.map(ExtractRef::Track)))
         .into_iter()
         .chain(
             warnings
@@ -475,16 +471,29 @@ fn flag_field<'a>(id: TrackRef, flags: &[(TrackFlag, bool)], lit: bool) -> Eleme
     .into()
 }
 
-/// Where the track's extracted file goes
-fn extract_strip<'a>(path: &Path, id: Option<TrackRef>) -> Element<'a, Message> {
+/// The row's extract toggle, in the class's colour
+pub(super) fn extract_pill<'a>(
+    kind: Option<TrackKind>,
+    set: bool,
+    message: Message,
+) -> Element<'a, Message> {
+    button(text("extract").size(theme::text::SMALL))
+        .on_press(message)
+        .padding([2, 7])
+        .style(theme::button::extract(kind, set))
+        .into()
+}
+
+/// Where the row's extracted file goes
+pub(super) fn extract_strip<'a>(path: &Path, subject: Option<ExtractRef>) -> Element<'a, Message> {
     let line = mono(format!("→ {}", path.display()))
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph)
         .style(theme::text::soft)
         .width(Fill);
-    let choose: Element<'_, Message> = match id {
-        Some(id) => button(text("Choose…").size(theme::text::SMALL))
-            .on_press(Message::ChooseExtract(id))
+    let choose: Element<'_, Message> = match subject {
+        Some(subject) => button(text("Choose…").size(theme::text::SMALL))
+            .on_press(Message::ChooseExtract(subject))
             .padding([2, 7])
             .style(theme::button::secondary)
             .into(),

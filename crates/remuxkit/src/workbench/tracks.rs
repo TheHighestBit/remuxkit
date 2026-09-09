@@ -4,7 +4,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Center, Fill};
 use remuxkit_core::probe::{MediaInfo, Track};
-use remuxkit_core::remux::{Extraction, TrackKind, TrackRef, TrackSelection, Warning};
+use remuxkit_core::remux::{ExtractRef, Extraction, TrackKind, TrackRef, TrackSelection, Warning};
 
 use super::attachments::attachments_section;
 use super::rows::{
@@ -63,14 +63,12 @@ pub(super) fn tracks<'a>(
         if let Some(selection) = selection {
             row.kind = Some(selection.kind);
             row.extractable = extractable(sources, selection);
-            row.extract =
-                edits
-                    .spec
-                    .extracts
-                    .iter()
-                    .find_map(|Extraction::Track { track, path }| {
-                        (*track == selection.track_ref()).then_some(path.as_path())
-                    });
+            row.extract = edits
+                .spec
+                .extracts
+                .iter()
+                .find(|e| e.subject() == ExtractRef::Track(selection.track_ref()))
+                .map(Extraction::path);
         }
         if let Some(r) = r {
             row.warnings.extend(

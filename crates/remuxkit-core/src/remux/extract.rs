@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::languages;
-use crate::probe::TrackCommon;
+use crate::probe::{Attachment, TrackCommon};
 
 use super::args::safe_path;
 use super::spec::{Extraction, RemuxSpec, STAGING_SUFFIX, TrackFlag, TrackSelection, same_path};
@@ -36,27 +36,41 @@ pub(super) fn files_written(path: &Path) -> Vec<PathBuf> {
 }
 
 /// mkvextract's command line for the extractions of mkvmerge file `source`:
-/// the file, then `tracks` with one `id:path` item each; empty when the
-/// source has none
+/// the file, then each mode it has items for, `tracks` and `attachments`,
+/// with one `id:path` item each; empty when the source has none
 pub fn to_mkvextract_args(spec: &RemuxSpec, source: usize) -> Vec<OsString> {
-    let items: Vec<OsString> = spec
-        .extracts
-        .iter()
-        .filter_map(|e| match e {
+    let item = |id: u64, path: &Path| {
+        let mut item = OsString::from(format!("{id}:"));
+        item.push(path);
+        item
+    };
+    let (mut tracks, mut attachments) = (Vec::new(), Vec::new());
+    for e in &spec.extracts {
+        match e {
             Extraction::Track { track, path } if track.source == source => {
-                let mut item = OsString::from(format!("{}:", track.id));
-                item.push(path);
-                Some(item)
+                tracks.push(item(track.id, path));
             }
-            Extraction::Track { .. } => None,
-        })
-        .collect();
-    let Some(input) = spec.source_path(source).filter(|_| !items.is_empty()) else {
+            Extraction::Attachment { id, path } if source == 0 => {
+                attachments.push(item(*id, path));
+            }
+            Extraction::Track { .. } | Extraction::Attachment { .. } => {}
+        }
+    }
+    let Some(input) = spec
+        .source_path(source)
+        .filter(|_| !tracks.is_empty() || !attachments.is_empty())
+    else {
         return Vec::new();
     };
 
-    let mut args = vec![safe_path(input), "tracks".into()];
-    args.extend(items);
+    let mut args = vec![safe_path(input)];
+    for (mode, items) in [("tracks", tracks), ("attachments", attachments)] {
+        if !items.is_empty() {
+            args.push(mode.into());
+            args.extend(items);
+        }
+    }
+
     args
 }
 
@@ -136,21 +150,61 @@ pub fn file_name(
         base.push_str(".sdh");
     }
 
-    // case does not tell files apart on the file systems the outputs land on
-    let free = |name: &str| !taken.iter().any(|t| t.as_ref().eq_ignore_ascii_case(name));
-    let plain = format!("{base}.{ext}");
-    if free(&plain) {
-        return Some(plain);
-    }
-    let id = selection.track_ref();
-    let with_id = format!("{base}.{id}.{ext}");
-    if free(&with_id) {
-        return Some(with_id);
-    }
+    Some(free_name(
+        &base,
+        ext,
+        &selection.track_ref().to_string(),
+        taken,
+    ))
+}
 
-    (2..)
-        .map(|n| format!("{base}.{id}-{n}.{ext}"))
-        .find(|name| free(name))
+/// The attachment's own name, `attachment-<id>` when it has none; when
+/// `taken` already holds the name, the id goes before the extension
+pub fn attachment_file_name(a: &Attachment, taken: &[impl AsRef<str>]) -> String {
+    let own = a
+        .filename
+        .as_deref()
+        .map(Path::new)
+        .and_then(Path::file_name)
+        .map_or_else(
+            || format!("attachment-{}", a.id),
+            |n| n.to_string_lossy().into_owned(),
+        );
+    let own = Path::new(&own);
+    let base = own.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = own.extension().unwrap_or_default().to_string_lossy();
+
+    free_name(&base, &ext, &a.id.to_string(), taken)
+}
+
+/// `base.ext` unless `taken` holds it, then with `id` before the
+/// extension, then numbered
+fn free_name(base: &str, ext: &str, id: &str, taken: &[impl AsRef<str>]) -> String {
+    let free = |name: &str| !taken.iter().any(|t| t.as_ref().eq_ignore_ascii_case(name));
+    let with = |infix: &str| {
+        if ext.is_empty() {
+            format!("{base}{infix}")
+        } else {
+            format!("{base}{infix}.{ext}")
+        }
+    };
+
+    let plain = with("");
+    if free(&plain) {
+        return plain;
+    }
+    let with_id = with(&format!(".{id}"));
+    if free(&with_id) {
+        return with_id;
+    }
+    let mut n = 2;
+    loop {
+        let name = with(&format!(".{id}-{n}"));
+        if free(&name) {
+            return name;
+        }
+        n += 1;
+    }
 }
 
 /// Where an extraction of `track` into `dir` goes when it doesn't get
@@ -164,20 +218,23 @@ pub fn derived_path(
     let source = spec.source_path(selection.source)?;
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
 
-    let taken: Vec<String> = spec
-        .extracts
+    Some(dir.join(file_name(&stem, track, selection, &taken(spec, dir))?))
+}
+
+/// Where an extraction of attachment `a` into `dir` goes when it doesn't
+/// get an explicit path in `spec`
+pub fn attachment_path(spec: &RemuxSpec, dir: &Path, a: &Attachment) -> PathBuf {
+    dir.join(attachment_file_name(a, &taken(spec, dir)))
+}
+
+/// The names the spec's extractions already hold in `dir`
+fn taken(spec: &RemuxSpec, dir: &Path) -> Vec<String> {
+    spec.extracts
         .iter()
-        .filter_map(|Extraction::Track { path, .. }| {
-            let folder = path.parent().unwrap_or(Path::new(""));
-            if !same_path(folder, dir) {
-                return None;
-            }
-
-            Some(path.file_name()?.to_string_lossy().into_owned())
-        })
-        .collect();
-
-    Some(dir.join(file_name(&stem, track, selection, &taken)?))
+        .map(Extraction::path)
+        .filter(|path| same_path(path.parent().unwrap_or(Path::new("")), dir))
+        .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .collect()
 }
 
 /// The folder every extraction of the spec sits in; `None` while there
@@ -186,7 +243,7 @@ pub fn shared_folder(spec: &RemuxSpec) -> Option<&Path> {
     let mut folders = spec
         .extracts
         .iter()
-        .map(|Extraction::Track { path, .. }| path.parent().unwrap_or(Path::new("")));
+        .map(|e| e.path().parent().unwrap_or(Path::new("")));
     let first = folders.next()?;
 
     folders.all(|f| same_path(f, first)).then_some(first)
@@ -206,8 +263,9 @@ fn language<'a>(track: &'a TrackCommon, selection: &'a TrackSelection) -> Option
 
 #[cfg(test)]
 mod tests {
+    use super::super::spec::TrackRef;
     use super::*;
-    use crate::testing::{common, info, subtitle};
+    use crate::testing::{attachment, common, info, subtitle};
 
     fn probed(codec_id: &str) -> (TrackCommon, TrackSelection) {
         let mut track = common(4);
@@ -242,6 +300,69 @@ mod tests {
         spec.extracts
             .push(Extraction::track(selection.track_ref(), "subs/in.srt"));
         assert_eq!(shared_folder(&spec), None, "spread over two folders");
+    }
+
+    #[test]
+    fn attachments_keep_their_own_names() {
+        let named = |id: u64, name: &str| {
+            let mut a = attachment(id);
+            a.filename = Some(name.to_owned());
+            a
+        };
+        let none: &[&str] = &[];
+        assert_eq!(
+            attachment_file_name(&named(1, "cover.jpg"), none),
+            "cover.jpg"
+        );
+        assert_eq!(
+            attachment_file_name(&named(1, "cover.jpg"), &["Cover.JPG"]),
+            "cover.1.jpg"
+        );
+        assert_eq!(
+            attachment_file_name(&named(1, "cover.jpg"), &["cover.jpg", "cover.1.jpg"]),
+            "cover.1-2.jpg"
+        );
+        assert_eq!(
+            attachment_file_name(&named(2, "fonts/a.ttf"), none),
+            "a.ttf",
+            "a stored path keeps its last part"
+        );
+        assert_eq!(
+            attachment_file_name(&named(3, "README"), &["README"]),
+            "README.3"
+        );
+        assert_eq!(attachment_file_name(&attachment(4), none), "attachment-4");
+
+        let mut spec = RemuxSpec::keeping_all(&info(Vec::new()), "movies/in.mkv", "out.mkv");
+        spec.extracts
+            .push(Extraction::attachment(1, "movies/cover.jpg"));
+        assert_eq!(
+            attachment_path(&spec, Path::new("movies"), &named(2, "cover.jpg")),
+            Path::new("movies/cover.2.jpg")
+        );
+        assert_eq!(shared_folder(&spec), Some(Path::new("movies")));
+    }
+
+    #[test]
+    fn args_carry_each_mode_the_source_has_items_for() {
+        let mut spec = RemuxSpec::keeping_all(&info(Vec::new()), "in.mkv", "out.mkv");
+        spec.extras.push("extra.mkv".into());
+        assert!(to_mkvextract_args(&spec, 0).is_empty());
+
+        spec.extracts = vec![
+            Extraction::attachment(1, "cover.jpg"),
+            Extraction::track(TrackRef::input(2), "in.ac3"),
+            Extraction::track(TrackRef { source: 1, id: 0 }, "extra.ac3"),
+        ];
+        assert_eq!(
+            to_mkvextract_args(&spec, 0),
+            ["in.mkv", "tracks", "2:in.ac3", "attachments", "1:cover.jpg"].map(OsString::from)
+        );
+        assert_eq!(
+            to_mkvextract_args(&spec, 1),
+            ["extra.mkv", "tracks", "0:extra.ac3"].map(OsString::from),
+            "attachments are the input's alone"
+        );
     }
 
     #[test]

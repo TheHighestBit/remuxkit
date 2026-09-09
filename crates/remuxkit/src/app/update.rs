@@ -113,13 +113,15 @@ impl App {
             Message::Workbench(workbench::Message::AddAttachment) => {
                 self.pick_for_active(pick_attachments, Message::AttachmentsPicked)
             }
-            Message::Workbench(workbench::Message::ChooseExtract(track)) => {
+            Message::Workbench(workbench::Message::ChooseExtract(subject)) => {
                 let Some((id, current)) = self.active_file().and_then(|f| match &f.probe {
-                    Probe::Ready(session) => session.edits().spec.extracts.iter().find_map(
-                        |remux::Extraction::Track { track: t, path }| {
-                            (*t == track).then(|| (f.id, path.clone()))
-                        },
-                    ),
+                    Probe::Ready(session) => session
+                        .edits()
+                        .spec
+                        .extracts
+                        .iter()
+                        .find(|e| e.subject() == subject)
+                        .map(|e| (f.id, e.path().to_owned())),
                     _ => None,
                 }) else {
                     return Task::none();
@@ -127,10 +129,10 @@ impl App {
 
                 self.dialog(
                     move |parent| pick_extract(parent, &current),
-                    move |path| Message::ExtractPathChosen(id, track, path),
+                    move |path| Message::ExtractPathChosen(id, subject, path),
                 )
             }
-            Message::ExtractPathChosen(id, track, path) => {
+            Message::ExtractPathChosen(id, subject, path) => {
                 self.dialog_open = false;
                 if let Some(path) = path
                     && let Some(session) = editing(&mut self.files, Some(id))
@@ -140,11 +142,9 @@ impl App {
                         // existing file; another target may still need the
                         // consent, so it is never withdrawn here
                         edits.spec.overwrite |= path.exists();
-                        for remux::Extraction::Track { track: t, path: p } in
-                            &mut edits.spec.extracts
-                        {
-                            if *t == track {
-                                *p = path.clone();
+                        for e in &mut edits.spec.extracts {
+                            if e.subject() == subject {
+                                *e.path_mut() = path.clone();
                             }
                         }
                     });
@@ -755,8 +755,7 @@ fn open_target(run: &Run) -> &Path {
     run.spec
         .extracts
         .first()
-        .map(|remux::Extraction::Track { path, .. }| path.as_path())
-        .unwrap_or(run.spec.target())
+        .map_or(run.spec.target(), remux::Extraction::path)
 }
 
 /// Show `target` in the file manager
@@ -1020,13 +1019,15 @@ mod tests {
             spec(app)
                 .extracts
                 .iter()
-                .map(|remux::Extraction::Track { path, .. }| path.clone())
+                .map(|e| e.path().to_owned())
                 .collect()
         };
-        let track = remux::TrackRef::input;
+        let track = |id| remux::ExtractRef::Track(remux::TrackRef::input(id));
 
         for i in 0..2 {
-            let _ = app.handle(Message::Workbench(workbench::Message::Extract(track(i))));
+            let _ = app.handle(Message::Workbench(workbench::Message::Extract(
+                remux::TrackRef::input(i),
+            )));
         }
         let derived = paths(&app);
         assert_eq!(derived.len(), 2);
