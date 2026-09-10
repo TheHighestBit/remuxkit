@@ -1,6 +1,6 @@
 use iced::Color;
 use iced::widget::text::{Catalog, Style, StyleFn};
-use remuxkit_core::remux::TrackKind;
+use remuxkit_core::probe::TrackKind;
 
 use super::Theme;
 

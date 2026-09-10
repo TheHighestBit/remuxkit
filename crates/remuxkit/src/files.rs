@@ -4,13 +4,13 @@ use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use remuxkit_core::changes::{Change, changes};
 use remuxkit_core::error::{AvError, Error};
 use remuxkit_core::job::JobCanceller;
-use remuxkit_core::probe::MediaInfo;
-use remuxkit_core::remux::{
-    Change, Destination, JobReport, Plan, RemuxSpec, StepInfo, TrackKind, TrackRef, TrackSelection,
-    changes, in_place_possible, plan,
-};
+use remuxkit_core::job::JobReport;
+use remuxkit_core::plan::{Plan, StepInfo, plan};
+use remuxkit_core::probe::{MediaInfo, TrackKind};
+use remuxkit_core::spec::{Destination, RemuxSpec, TrackRef, TrackSelection};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
@@ -278,7 +278,7 @@ impl Session {
     /// output now exists.
     pub fn refresh(&mut self) {
         self.edits.sync_destination(&self.sources);
-        if self.edits.spec.in_place() && !in_place_possible(&self.edits.spec, &self.sources) {
+        if self.edits.spec.in_place() && !self.edits.spec.in_place_possible(&self.sources) {
             self.edits.set_in_place(false);
         }
 

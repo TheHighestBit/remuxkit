@@ -5,10 +5,10 @@ use remuxkit_core::probe::display::{
 };
 use remuxkit_core::probe::{
     self, Attachment, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind, Track,
-    TrackCommon,
+    TrackCommon, TrackKind,
 };
-use remuxkit_core::remux::{TrackFlag, TrackKind};
 use remuxkit_core::span::{Line, Role, Span};
+use remuxkit_core::spec::TrackFlag;
 use remuxkit_core::tools::Tools;
 
 use crate::theme::{Theme, WARN};

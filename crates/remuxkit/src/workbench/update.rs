@@ -2,14 +2,17 @@ use std::path::{Path, PathBuf};
 
 use iced::Task;
 use iced::widget::operation;
+use remuxkit_core::backends::mkvextract::extension;
+use remuxkit_core::changes::Change;
+use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::languages::tag_for;
-use remuxkit_core::probe::{MediaInfo, Track, TrackCommon};
-use remuxkit_core::remux::extract::{
-    attachment_path, derived_path, effective_codec_id, extension, shared_folder,
+use remuxkit_core::ops::extract::{
+    attachment_path, derived_path, effective_codec_id, shared_folder,
 };
-use remuxkit_core::remux::{
-    AttachmentSelection, Change, Edit, ExtractRef, Extraction, RemuxSpec, TrackFlag, TrackKind,
-    TrackRef, TrackSelection, cover_name, cover_slot, same_path,
+use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
+use remuxkit_core::spec::{
+    AttachmentSelection, Edit, ExtractRef, Extraction, RemuxSpec, TrackFlag, TrackRef,
+    TrackSelection, same_path,
 };
 
 use super::rows::name_id;
@@ -563,7 +566,7 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 #[cfg(test)]
 mod tests {
     use remuxkit_core::probe::Attachment;
-    use remuxkit_core::remux::Destination;
+    use remuxkit_core::spec::Destination;
     use remuxkit_core::testing::{self, info, jpeg_file, png_file, subtitle};
 
     use super::*;
@@ -1370,7 +1373,7 @@ mod tests {
     #[test]
     fn reset_all_returns_to_the_identity() {
         let mut b = file();
-        b.edits.spec.destination = remuxkit_core::remux::Destination::new_file("picked.mkv");
+        b.edits.spec.destination = remuxkit_core::spec::Destination::new_file("picked.mkv");
         b.send(Message::Title("Mile".to_owned()));
         b.send(Message::Name(input(2), "X".to_owned()));
         b.send(Message::Toggle(input(2)));
@@ -1524,13 +1527,13 @@ mod tests {
         follow(&mut b.edits.spec, &b.edits.order);
         b.send(Message::Toggle(input(0)));
         assert!(
-            remuxkit_core::remux::changes(&b.edits.spec, &b.sources).contains(&Change::Reorder)
+            remuxkit_core::changes::changes(&b.edits.spec, &b.sources).contains(&Change::Reorder)
         );
 
         b.reset(&Change::Reorder);
         assert_eq!(b.edits.order, [0, 1, 2].map(input));
         assert!(
-            !remuxkit_core::remux::changes(&b.edits.spec, &b.sources).contains(&Change::Reorder),
+            !remuxkit_core::changes::changes(&b.edits.spec, &b.sources).contains(&Change::Reorder),
             "the line resets away"
         );
     }
@@ -1543,13 +1546,13 @@ mod tests {
         let extra = info(vec![audio(0, true)]);
         b.add(TrackKind::Audio, "x.ac3", extra);
 
-        let line = remuxkit_core::remux::changes(&b.edits.spec, &b.sources)
+        let line = remuxkit_core::changes::changes(&b.edits.spec, &b.sources)
             .into_iter()
             .find(|c| matches!(c, Change::Default { .. }))
             .expect("the borrowed flag makes a default line");
         b.reset(&line);
         assert!(
-            remuxkit_core::remux::changes(&b.edits.spec, &b.sources)
+            remuxkit_core::changes::changes(&b.edits.spec, &b.sources)
                 .iter()
                 .all(|c| !matches!(c, Change::Default { .. })),
             "the line resets away"
@@ -1636,7 +1639,7 @@ mod tests {
             "the file's rows sit in its own order"
         );
         assert!(
-            !remuxkit_core::remux::changes(&b.edits.spec, &b.sources).contains(&Change::Reorder),
+            !remuxkit_core::changes::changes(&b.edits.spec, &b.sources).contains(&Change::Reorder),
             "two sections of one file are not a reorder"
         );
         assert_eq!(

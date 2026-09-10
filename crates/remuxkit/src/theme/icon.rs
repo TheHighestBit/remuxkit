@@ -1,5 +1,5 @@
 use iced::widget::{Text, text};
-use remuxkit_core::remux::Change;
+use remuxkit_core::changes::Change;
 
 use super::{Theme, font};
 

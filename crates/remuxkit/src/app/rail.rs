@@ -2,9 +2,9 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Center, Fill};
 use remuxkit_core::job::JobOutcome;
+use remuxkit_core::plan::StepKind;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
-use remuxkit_core::remux::StepKind;
 
 use super::{App, Message};
 use crate::files::{FileEntry, JobState, Probe, describe};

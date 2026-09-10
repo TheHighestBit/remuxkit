@@ -1,5 +1,5 @@
 use anstyle::{AnsiColor, Style};
-use remuxkit_core::remux::TrackKind;
+use remuxkit_core::probe::TrackKind;
 use remuxkit_core::span::{Role, Span};
 
 pub(crate) const DIM: Style = Style::new().dimmed();

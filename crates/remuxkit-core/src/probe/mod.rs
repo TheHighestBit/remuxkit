@@ -6,6 +6,7 @@ pub use types::*;
 
 use std::path::Path;
 
+use crate::backends::{ffprobe, mediainfo, mkvmerge};
 use crate::error::{Error, ProbeError};
 use crate::tools::Tools;
 
@@ -16,13 +17,6 @@ struct RawProbeOutput {
     streams: Vec<RawStream>,
     #[serde(default)]
     format: RawFormat,
-}
-
-/// Probe `input` with tools located via [`Tools::discover`].
-///
-/// Must be called from within a tokio runtime.
-pub async fn probe(input: impl AsRef<Path>) -> Result<MediaInfo, Error> {
-    probe_with(&Tools::discover(), input.as_ref()).await
 }
 
 /// Ceiling for the best-effort enrichment probes
@@ -49,10 +43,10 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     ];
 
     let (metadata, frame, mkv, mi) = tokio::join!(
-        tools.run_ffprobe(METADATA_ARGS, input),
+        ffprobe::run(tools, METADATA_ARGS, input),
         frame_probe(tools, input, 0),
-        tokio::time::timeout(SOFT_TIMEOUT, tools.mkvmerge_identify(input)),
-        tokio::time::timeout(SOFT_TIMEOUT, tools.mediainfo_json(input)),
+        tokio::time::timeout(SOFT_TIMEOUT, mkvmerge::identify(tools, input)),
+        tokio::time::timeout(SOFT_TIMEOUT, mediainfo::json(tools, input)),
     );
 
     let metadata = metadata.map_err(|e| e.at(input))?;
@@ -90,7 +84,7 @@ async fn frame_probe(tools: &Tools, input: &Path, nth: usize) -> Option<Vec<u8>>
         "-show_error",
     ];
 
-    tokio::time::timeout(SOFT_TIMEOUT, tools.run_ffprobe(&args, input))
+    tokio::time::timeout(SOFT_TIMEOUT, ffprobe::run(tools, &args, input))
         .await
         .ok()?
         .ok()

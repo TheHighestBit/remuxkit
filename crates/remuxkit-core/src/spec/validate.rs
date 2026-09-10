@@ -1,0 +1,1036 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use super::{AttachmentSelection, Destination, ExtractRef, RemuxSpec, TrackRef, same_path};
+use crate::backends::mkvextract;
+use crate::changes::{Change, changes};
+use crate::ops;
+use crate::probe::{MediaInfo, TrackCommon, TrackKind};
+
+/// A problem with a [`RemuxSpec`]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+pub enum SpecError {
+    #[error("track {track} does not exist in its source")]
+    UnknownTrack { track: TrackRef },
+
+    #[error("track {track} names a source the spec does not have")]
+    UnknownSource { track: TrackRef },
+
+    #[error("track {track} is not part of the selection")]
+    NotSelected { track: TrackRef },
+
+    #[error("track {track} is selected more than once")]
+    DuplicateTrack { track: TrackRef },
+
+    #[error(
+        "track {track} was selected as {spec}, but the source has {probed}; \
+         the file has changed since it was probed"
+    )]
+    KindMismatch {
+        track: TrackRef,
+        spec: TrackKind,
+        probed: TrackKind,
+    },
+
+    #[error(
+        "track {track} was selected with UID {spec}, but the source has UID {probed}; \
+         the file has changed since it was probed"
+    )]
+    UidMismatch {
+        track: TrackRef,
+        spec: u64,
+        probed: u64,
+    },
+
+    #[error("no tracks selected")]
+    NoTracksSelected,
+
+    #[error("attachment {id} does not exist in the input")]
+    UnknownAttachment { id: u64 },
+
+    #[error("attachment {id} is listed more than once")]
+    DuplicateAttachment { id: u64 },
+
+    #[error("`{}` is attached more than once", path.display())]
+    DuplicateAttach { path: PathBuf },
+
+    #[error("the output path is the input path")]
+    OutputIsInput,
+
+    #[error("the output path is an existing directory, not a file")]
+    OutputIsDirectory,
+
+    #[error("the output file already exists (set `overwrite` to replace it)")]
+    OutputExists,
+
+    #[error(
+        "the input is the output's temporary staging path; the remux would overwrite its own input"
+    )]
+    InputIsStaging,
+
+    #[error("in-place editing only works on Matroska files")]
+    InPlaceNotMatroska,
+
+    #[error("cannot edit in place: \"{change}\" needs a full remux")]
+    InPlaceNeedsRemux { change: String },
+
+    #[error("no changes to apply in place")]
+    InPlaceNothingToDo,
+
+    #[error("the spec changes the container, but its destination is untouched")]
+    UntouchedWithEdits,
+
+    #[error("nothing to do: the container is untouched and nothing is extracted")]
+    UntouchedNothingToDo,
+
+    #[error("{subject} is extracted more than once")]
+    DuplicateExtraction { subject: ExtractRef },
+
+    #[error("{subject} cannot be extracted: its source is not a Matroska file")]
+    ExtractNotMatroska { subject: ExtractRef },
+
+    #[error("track {track} cannot be extracted: mkvextract has no output format for {codec_id}")]
+    ExtractUnsupported { track: TrackRef, codec_id: String },
+
+    #[error("an extraction to `{}` collides with another path of the job", path.display())]
+    ExtractPathClash { path: PathBuf },
+
+    #[error("the extraction path `{}` is an existing directory, not a file", path.display())]
+    ExtractIsDirectory { path: PathBuf },
+
+    #[error("`{}` already exists (set `overwrite` to replace it)", path.display())]
+    ExtractExists { path: PathBuf },
+}
+
+impl RemuxSpec {
+    /// Check the spec against the probes of its sources (one per source,
+    /// the input's first), collecting every problem rather than stopping
+    /// at the first
+    pub fn validate(&self, probes: &[MediaInfo]) -> Result<(), Vec<SpecError>> {
+        let mut errors = Vec::new();
+
+        if self.tracks.is_empty() {
+            errors.push(SpecError::NoTracksSelected);
+        }
+
+        match &self.destination {
+            Destination::InPlace => {
+                errors.extend(in_place_blockers(self, probes));
+            }
+            Destination::NewFile { path } => {
+                if self.read_sources().any(|source| same_path(source, path)) {
+                    errors.push(SpecError::OutputIsInput);
+                } else if path.is_dir() {
+                    errors.push(SpecError::OutputIsDirectory);
+                } else if path.exists() {
+                    let aliased = self
+                        .read_sources()
+                        .any(|source| same_file::is_same_file(source, path).unwrap_or(false));
+                    if aliased {
+                        errors.push(SpecError::OutputIsInput);
+                    } else if !self.overwrite {
+                        errors.push(SpecError::OutputExists);
+                    }
+                }
+
+                let staging = ops::remux::staging_path(path);
+                if self
+                    .read_sources()
+                    .any(|source| same_path(source, &staging))
+                {
+                    errors.push(SpecError::InputIsStaging);
+                }
+            }
+            Destination::Untouched => {
+                let changes = changes(self, probes);
+                if changes.iter().any(Change::touches_container) {
+                    errors.push(SpecError::UntouchedWithEdits);
+                } else if self.extracts.is_empty() {
+                    errors.push(SpecError::UntouchedNothingToDo);
+                }
+            }
+        }
+
+        let known: HashMap<TrackRef, (TrackKind, &TrackCommon)> = probes
+            .iter()
+            .enumerate()
+            .flat_map(|(source, probe)| {
+                probe.selectable().map(move |(kind, common)| {
+                    let id = u64::from(common.index);
+                    (TrackRef { source, id }, (kind, common))
+                })
+            })
+            .collect();
+
+        let mut seen = std::collections::HashSet::new();
+        for t in &self.tracks {
+            let track = t.track_ref();
+            if !seen.insert(track) {
+                errors.push(SpecError::DuplicateTrack { track });
+                continue;
+            }
+            if self.source_path(t.source).is_none() {
+                errors.push(SpecError::UnknownSource { track });
+                continue;
+            }
+
+            match known.get(&track) {
+                None => errors.push(SpecError::UnknownTrack { track }),
+                Some((kind, ..)) if *kind != t.kind => errors.push(SpecError::KindMismatch {
+                    track,
+                    spec: t.kind,
+                    probed: *kind,
+                }),
+                Some((_, common)) => {
+                    if let (Some(spec), Some(probed)) = (t.uid, common.uid)
+                        && spec != probed
+                    {
+                        errors.push(SpecError::UidMismatch {
+                            track,
+                            spec,
+                            probed,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut kept = std::collections::HashSet::new();
+        let mut attached: Vec<&PathBuf> = Vec::new();
+        for a in &self.attachments {
+            match a {
+                AttachmentSelection::Keep(id) => {
+                    if !kept.insert(*id) {
+                        errors.push(SpecError::DuplicateAttachment { id: *id });
+                    } else if !probes[0].attachments.iter().any(|p| p.id == *id) {
+                        errors.push(SpecError::UnknownAttachment { id: *id });
+                    }
+                }
+                AttachmentSelection::Attach { path, .. } => {
+                    if attached.iter().any(|p| same_path(p, path)) {
+                        errors.push(SpecError::DuplicateAttach { path: path.clone() });
+                    } else {
+                        attached.push(path);
+                    }
+                }
+            }
+        }
+
+        let output = match &self.destination {
+            Destination::NewFile { path } => Some(path.as_path()),
+            Destination::InPlace | Destination::Untouched => None,
+        };
+        let mut extracted = std::collections::HashSet::new();
+        let mut written: Vec<PathBuf> = Vec::new();
+        for e in &self.extracts {
+            let subject = e.subject();
+            if !extracted.insert(subject) {
+                errors.push(SpecError::DuplicateExtraction { subject });
+                continue;
+            }
+
+            match subject {
+                ExtractRef::Track(track) => match known.get(&track) {
+                    None => errors.push(SpecError::UnknownTrack { track }),
+                    Some(_) if !probes[track.source].container.is_matroska() => {
+                        errors.push(SpecError::ExtractNotMatroska { subject });
+                    }
+                    Some((.., common)) => {
+                        let selection = self.tracks.iter().find(|t| t.track_ref() == track);
+                        let codec_id = ops::extract::effective_codec_id(common, selection);
+                        if codec_id.and_then(mkvextract::extension).is_none() {
+                            errors.push(SpecError::ExtractUnsupported {
+                                track,
+                                codec_id: codec_id.unwrap_or_default().to_owned(),
+                            });
+                        }
+                    }
+                },
+                ExtractRef::Attachment(id) => {
+                    if !probes[0].attachments.iter().any(|a| a.id == id) {
+                        errors.push(SpecError::UnknownAttachment { id });
+                    } else if !probes[0].container.is_matroska() {
+                        errors.push(SpecError::ExtractNotMatroska { subject });
+                    }
+                }
+            }
+
+            // every file it writes, the twin included
+            for path in e.files(probes) {
+                // the job already writes or reads the path
+                let clashes = written
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .chain(output)
+                    .chain(self.read_sources())
+                    .any(|p| same_path(p, &path));
+                let aliased = || {
+                    self.read_sources()
+                        .any(|source| same_file::is_same_file(source, &path).unwrap_or(false))
+                };
+
+                if clashes || (path.exists() && aliased()) {
+                    errors.push(SpecError::ExtractPathClash { path });
+                } else if path.is_dir() {
+                    errors.push(SpecError::ExtractIsDirectory { path });
+                } else {
+                    if path.exists() && !self.overwrite {
+                        errors.push(SpecError::ExtractExists { path: path.clone() });
+                    }
+                    written.push(path);
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Whether mkvpropedit can realize this spec against this source in
+    /// place: a Matroska file, at least one change, and no change that needs
+    /// a full remux
+    pub fn in_place_possible(&self, probes: &[MediaInfo]) -> bool {
+        in_place_blockers(self, probes).is_empty()
+    }
+}
+
+/// Why this spec cannot run in place; empty = mkvpropedit can realize it
+/// against this source
+fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
+    let mut errors = Vec::new();
+
+    if !probes[0].container.is_matroska() {
+        errors.push(SpecError::InPlaceNotMatroska);
+    }
+
+    let changes = changes(spec, probes);
+    if !changes.iter().any(Change::touches_container) {
+        errors.push(SpecError::InPlaceNothingToDo);
+    }
+
+    for change in changes.iter().filter(|c| c.needs_remux()) {
+        errors.push(SpecError::InPlaceNeedsRemux {
+            change: change.to_string(),
+        });
+    }
+
+    errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::Track;
+    use crate::spec::{Extraction, TrackSelection};
+    use crate::testing::{attachment, info, subtitle, video};
+    use std::path::Path;
+    use std::slice::from_ref;
+
+    fn audio(index: u32, uid: Option<u64>) -> Track {
+        let mut track = crate::testing::audio(index);
+        track.common_mut().unwrap().uid = uid;
+        track
+    }
+
+    #[test]
+    fn attachment_selections_validate() {
+        let mut info = info(vec![video(0)]);
+        info.attachments.push(attachment(1));
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        spec.attachments.push(AttachmentSelection::Keep(1));
+        spec.attachments.push(AttachmentSelection::Keep(9));
+        spec.attachments.extend([
+            AttachmentSelection::Attach {
+                path: "cover.png".into(),
+                name: None,
+            },
+            AttachmentSelection::Attach {
+                path: "cover.png".into(),
+                name: Some("cover_land.png".into()),
+            },
+        ]);
+
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![
+                SpecError::DuplicateAttachment { id: 1 },
+                SpecError::UnknownAttachment { id: 9 },
+                SpecError::DuplicateAttach {
+                    path: "cover.png".into()
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn validate_rejects_unknown_duplicate_empty() {
+        let info = info(vec![audio(0, None)]);
+
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+        spec.tracks.push(spec.tracks[0].clone());
+        spec.tracks.push(TrackSelection {
+            id: 9,
+            ..spec.tracks[0].clone()
+        });
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![
+                SpecError::DuplicateTrack {
+                    track: TrackRef::input(0)
+                },
+                SpecError::UnknownTrack {
+                    track: TrackRef::input(9)
+                },
+            ])
+        );
+
+        let mut empty = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+        empty.tracks.clear();
+        assert_eq!(
+            empty.validate(from_ref(&info)),
+            Err(vec![SpecError::NoTracksSelected])
+        );
+    }
+
+    #[test]
+    fn validate_rejects_output_equals_input() {
+        let info = info(vec![audio(0, None)]);
+        let spec = RemuxSpec::keeping_all(&info, "movie.mkv", "movie.mkv");
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::OutputIsInput])
+        );
+
+        // case-insensitive where the platform's filesystems are
+        if cfg!(any(windows, target_os = "macos")) {
+            let spec = RemuxSpec::keeping_all(&info, "Movie.MKV", "movie.mkv");
+            assert_eq!(
+                spec.validate(from_ref(&info)),
+                Err(vec![SpecError::OutputIsInput])
+            );
+        }
+    }
+
+    #[test]
+    fn validate_checks_what_exists_at_the_output() {
+        let info = info(vec![audio(0, None)]);
+        let dir = std::env::temp_dir().join("remuxkit-spec-output");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // a directory is never a valid output
+        let spec = RemuxSpec::keeping_all(&info, "in.mkv", &dir);
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::OutputIsDirectory])
+        );
+
+        // a not-yet-existing file is the normal case
+        let fresh = dir.join("fresh.mkv");
+        let _ = std::fs::remove_file(&fresh);
+        let spec = RemuxSpec::keeping_all(&info, "in.mkv", &fresh);
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+
+        // an existing file is refused unless overwrite is set
+        let existing = dir.join("existing.mkv");
+        std::fs::write(&existing, b"precious").unwrap();
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", &existing);
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::OutputExists])
+        );
+        spec.overwrite = true;
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+    }
+
+    #[test]
+    fn validate_sees_through_output_aliases_of_the_input() {
+        let info = info(vec![audio(0, None)]);
+        let dir = std::env::temp_dir().join("remuxkit-spec-alias");
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("input.mkv");
+        std::fs::write(&input, b"source").unwrap();
+
+        // a different spelling of the same file, via a `..` hop, that a
+        // lexical comparison may not normalize away
+        let alias = dir
+            .join("..")
+            .join(dir.file_name().unwrap())
+            .join("input.mkv");
+        assert_ne!(
+            alias, input,
+            "the spellings must differ for this to test anything"
+        );
+
+        let mut spec = RemuxSpec::keeping_all(&info, &input, &alias);
+        spec.overwrite = true; // even an explicit overwrite must not clobber the input
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::OutputIsInput])
+        );
+    }
+
+    #[test]
+    fn validate_rejects_input_at_staging_path() {
+        let info = info(vec![audio(0, None)]);
+
+        let spec = RemuxSpec::keeping_all(&info, "out.mkv.remuxkit-tmp", "out.mkv");
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::InputIsStaging])
+        );
+
+        if cfg!(any(windows, target_os = "macos")) {
+            let spec = RemuxSpec::keeping_all(&info, "OUT.MKV.REMUXKIT-TMP", "out.mkv");
+            assert_eq!(
+                spec.validate(from_ref(&info)),
+                Err(vec![SpecError::InputIsStaging])
+            );
+        }
+
+        // a same-named file elsewhere is fine
+        let spec = RemuxSpec::keeping_all(&info, "elsewhere/out.mkv.remuxkit-tmp", "out.mkv");
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+    }
+
+    #[test]
+    fn validate_in_place_skips_output_checks() {
+        let mut probe = info(vec![video(0), audio(1, Some(7))]);
+        probe.container.format = Some("matroska,webm".to_owned());
+
+        // output == input would be rejected for a staged job; in place it
+        // is meaningless and ignored
+        let mut spec = RemuxSpec::keeping_all(&probe, "movie.mkv", "movie.mkv");
+        spec.destination = Destination::InPlace;
+        spec.tracks[1].forced = Some(true);
+        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+    }
+
+    #[test]
+    fn validate_in_place_needs_changes_mkvpropedit_can_apply() {
+        let mut probe = info(vec![video(0), audio(1, Some(7))]);
+        probe.container.format = Some("matroska,webm".to_owned());
+
+        // nothing to change: an in-place no-op is refused
+        let mut idle = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
+        idle.destination = Destination::InPlace;
+        assert_eq!(
+            idle.validate(from_ref(&probe)),
+            Err(vec![SpecError::InPlaceNothingToDo])
+        );
+
+        // dropping a track takes a full remux
+        let mut dropping = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
+        dropping.destination = Destination::InPlace;
+        dropping.select_tracks(&[0].map(TrackRef::input)).unwrap();
+        assert_eq!(
+            dropping.validate(from_ref(&probe)),
+            Err(vec![SpecError::InPlaceNeedsRemux {
+                change: "drop audio #1".to_owned()
+            }])
+        );
+
+        // a metadata edit alongside keeps the remux-only blocker
+        let mut mixed = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
+        mixed.destination = Destination::InPlace;
+        mixed.select_tracks(&[1, 0].map(TrackRef::input)).unwrap();
+        mixed.tracks[0].forced = Some(true);
+        assert_eq!(
+            mixed.validate(from_ref(&probe)),
+            Err(vec![SpecError::InPlaceNeedsRemux {
+                change: "reorder tracks".to_owned()
+            }])
+        );
+    }
+
+    #[test]
+    fn validate_in_place_requires_matroska() {
+        let mut mp4 = info(vec![video(0), audio(1, None)]);
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+
+        let mut spec = RemuxSpec::keeping_all(&mp4, "movie.mp4", "out.mkv");
+        spec.destination = Destination::InPlace;
+        spec.tracks[1].forced = Some(true);
+        assert_eq!(
+            spec.validate(from_ref(&mp4)),
+            Err(vec![SpecError::InPlaceNotMatroska])
+        );
+    }
+
+    #[test]
+    fn validate_detects_staleness() {
+        let info = info(vec![video(0), audio(1, Some(7))]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        // the file changed: the probed UID no longer matches the spec's
+        spec.tracks[1].uid = Some(8);
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::UidMismatch {
+                track: TrackRef::input(1),
+                spec: 8,
+                probed: 7,
+            }])
+        );
+
+        // ...or the track at this id is now a different kind entirely
+        spec.tracks[1].uid = Some(7);
+        spec.tracks[1].kind = TrackKind::Subtitle;
+        assert_eq!(
+            spec.validate(from_ref(&info)),
+            Err(vec![SpecError::KindMismatch {
+                track: TrackRef::input(1),
+                spec: TrackKind::Subtitle,
+                probed: TrackKind::Audio,
+            }])
+        );
+
+        // a selection without a UID (non-Matroska source) is not stale
+        spec.tracks[1].kind = TrackKind::Audio;
+        spec.tracks[1].uid = None;
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+    }
+
+    /// The input (video 0, audio 1) with `extra.mkv` (audio 0 with UID 9,
+    /// subtitle 1) borrowed whole
+    fn with_extra() -> (Vec<MediaInfo>, RemuxSpec) {
+        let input = info(vec![video(0), audio(1, None)]);
+        let extra = info(vec![audio(0, Some(9)), subtitle(1)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        spec.extras.push("extra.mkv".into());
+        spec.tracks.extend(
+            extra
+                .tracks
+                .iter()
+                .filter_map(|t| TrackSelection::keeping_from(1, t)),
+        );
+        (vec![input, extra], spec)
+    }
+
+    #[test]
+    fn tracks_are_addressed_per_source() {
+        let (probes, spec) = with_extra();
+        assert_eq!(spec.validate(&probes), Ok(()), "1 and 1:1 differ");
+        assert_eq!(
+            spec.sources().collect::<Vec<_>>(),
+            [Path::new("in.mkv"), Path::new("extra.mkv")]
+        );
+        assert_eq!(spec.source_path(1), Some(Path::new("extra.mkv")));
+        assert_eq!(spec.source_path(2), None);
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(
+            refs,
+            [
+                TrackRef::input(0),
+                TrackRef::input(1),
+                TrackRef { source: 1, id: 0 },
+                TrackRef { source: 1, id: 1 },
+            ]
+        );
+
+        // the extra changed since probing, a track it does not have, and
+        // a file the spec does not list
+        let mut broken = spec.clone();
+        broken.tracks[2].uid = Some(8);
+        broken.tracks[3].id = 5;
+        broken.tracks.push(TrackSelection {
+            source: 2,
+            ..spec.tracks[3].clone()
+        });
+        assert_eq!(
+            broken.validate(&probes),
+            Err(vec![
+                SpecError::UidMismatch {
+                    track: TrackRef { source: 1, id: 0 },
+                    spec: 8,
+                    probed: 9,
+                },
+                SpecError::UnknownTrack {
+                    track: TrackRef { source: 1, id: 5 }
+                },
+                SpecError::UnknownSource {
+                    track: TrackRef { source: 2, id: 1 }
+                },
+            ])
+        );
+
+        // the output may not be any of the sources
+        let mut clobbering = spec.clone();
+        clobbering.destination = Destination::new_file("extra.mkv");
+        assert_eq!(
+            clobbering.validate(&probes),
+            Err(vec![SpecError::OutputIsInput])
+        );
+    }
+
+    #[test]
+    fn an_unreferenced_extra_does_not_block_its_own_path() {
+        // nothing borrows from the extra any more: `prune_extras` would
+        // shed it at run, so its path is a fine output
+        let (probes, mut spec) = with_extra();
+        spec.tracks.retain(|t| t.source == 0);
+        spec.destination = Destination::new_file("extra.mkv");
+        assert_eq!(spec.validate(&probes), Ok(()));
+
+        // still borrowed, still blocked
+        let (probes, mut spec) = with_extra();
+        spec.destination = Destination::new_file("extra.mkv");
+        assert_eq!(spec.validate(&probes), Err(vec![SpecError::OutputIsInput]));
+    }
+
+    fn coded(mut track: Track, codec_id: &str) -> Track {
+        track.common_mut().unwrap().codec_id = Some(codec_id.to_owned());
+        track
+    }
+
+    /// A Matroska input: HEVC video 0, AC-3 audio 1, SRT subtitle 2
+    fn matroska() -> MediaInfo {
+        let mut probe = info(vec![
+            coded(video(0), "V_MPEGH/ISO/HEVC"),
+            coded(audio(1, Some(7)), "A_AC3"),
+            coded(subtitle(2), "S_TEXT/UTF8"),
+        ]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        probe
+    }
+
+    #[test]
+    fn untouched_only_extracts() {
+        let probe = matroska();
+        let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(1), "in.ac3"));
+        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+        assert!(!spec.destination.writes_container());
+        assert_eq!(spec.target(), Path::new("in.mkv"));
+
+        // an edit has nowhere to go
+        spec.tracks[2].forced = Some(true);
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::UntouchedWithEdits])
+        );
+
+        // and without extractions there is no job
+        spec.tracks[2].forced = None;
+        spec.extracts.clear();
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::UntouchedNothingToDo])
+        );
+    }
+
+    #[test]
+    fn extractions_name_probed_matroska_tracks_with_a_format() {
+        let mut probe = matroska();
+        probe.tracks.push(coded(subtitle(3), "S_DVBSUB"));
+        let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(1), "in.ac3"),
+            Extraction::track(TrackRef::input(1), "again.ac3"),
+            Extraction::track(TrackRef::input(9), "nine.bin"),
+            Extraction::track(TrackRef::input(3), "in.dvb"),
+        ];
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![
+                SpecError::DuplicateExtraction {
+                    subject: ExtractRef::Track(TrackRef::input(1))
+                },
+                SpecError::UnknownTrack {
+                    track: TrackRef::input(9)
+                },
+                SpecError::ExtractUnsupported {
+                    track: TrackRef::input(3),
+                    codec_id: "S_DVBSUB".to_owned(),
+                },
+            ])
+        );
+
+        // a track the container leaves out is still extracted
+        let mut excluded = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        excluded.select_tracks(&[0].map(TrackRef::input)).unwrap();
+        excluded
+            .extracts
+            .push(Extraction::track(TrackRef::input(1), "in.ac3"));
+        assert_eq!(excluded.validate(from_ref(&probe)), Ok(()));
+
+        // mkvextract reads Matroska only
+        let mp4 = info(vec![video(0), audio(1, None)]);
+        let mut spec = RemuxSpec::keeping_all_to(&mp4, "in.mp4", Destination::Untouched);
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(1), "in.aac"));
+        assert_eq!(
+            spec.validate(from_ref(&mp4)),
+            Err(vec![SpecError::ExtractNotMatroska {
+                subject: ExtractRef::Track(TrackRef::input(1))
+            }])
+        );
+    }
+
+    #[test]
+    fn attachment_extractions_name_the_inputs_attachments() {
+        let mut probe = matroska();
+        probe.attachments.push(attachment(1));
+        let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
+        spec.extracts = vec![
+            Extraction::attachment(1, "cover.jpg"),
+            Extraction::attachment(1, "again.jpg"),
+            Extraction::attachment(9, "nine.bin"),
+        ];
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![
+                SpecError::DuplicateExtraction {
+                    subject: ExtractRef::Attachment(1)
+                },
+                SpecError::UnknownAttachment { id: 9 },
+            ])
+        );
+
+        spec.extracts.truncate(1);
+        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(spec.extracts[0].source(), 0);
+
+        probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::ExtractNotMatroska {
+                subject: ExtractRef::Attachment(1)
+            }])
+        );
+    }
+
+    #[test]
+    fn extraction_paths_are_the_jobs_alone() {
+        let probe = matroska();
+        let base = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+
+        // the output and a source are taken
+        let mut spec = base.clone();
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(0), "out.mkv"),
+            Extraction::track(TrackRef::input(1), "in.mkv"),
+        ];
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![
+                SpecError::ExtractPathClash {
+                    path: "out.mkv".into()
+                },
+                SpecError::ExtractPathClash {
+                    path: "in.mkv".into()
+                },
+            ])
+        );
+
+        // of two extractions to one file, the second is at fault
+        let mut spec = base.clone();
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(1), "x.ac3"),
+            Extraction::track(TrackRef::input(2), "x.ac3"),
+        ];
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::ExtractPathClash {
+                path: "x.ac3".into()
+            }])
+        );
+
+        // VobSub's twin is a path of the job too, whatever the path's
+        // extension; another codec's `.idx` has none
+        let mut vobsub = probe.clone();
+        vobsub.tracks.push(coded(subtitle(3), "S_VOBSUB"));
+        let mut spec = base.clone();
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(3), "x.bin"),
+            Extraction::track(TrackRef::input(2), "x.sub"),
+        ];
+        assert_eq!(
+            spec.extracts[0].files(from_ref(&vobsub)),
+            [PathBuf::from("x.idx"), PathBuf::from("x.sub")]
+        );
+        assert_eq!(
+            spec.validate(from_ref(&vobsub)),
+            Err(vec![SpecError::ExtractPathClash {
+                path: "x.sub".into()
+            }])
+        );
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(1), "x.idx"),
+            Extraction::track(TrackRef::input(2), "x.sub"),
+        ];
+        assert_eq!(spec.validate(from_ref(&vobsub)), Ok(()));
+
+        // what exists at the path is precious unless overwrite says otherwise
+        let dir = std::env::temp_dir().join("remuxkit-spec-extract");
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("existing.ac3");
+        std::fs::write(&existing, b"precious").unwrap();
+        let mut spec = base.clone();
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(1), &existing));
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::ExtractExists {
+                path: existing.clone()
+            }])
+        );
+        spec.overwrite = true;
+        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+
+        // a directory is never a file to write, consent or not
+        spec.extracts = vec![Extraction::track(TrackRef::input(1), &dir)];
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::ExtractIsDirectory { path: dir.clone() }])
+        );
+
+        // a twin that exists is as precious as the file itself
+        let twin = dir.join("subs.sub");
+        std::fs::write(&twin, b"precious").unwrap();
+        let mut spec = base.clone();
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(3), dir.join("subs.idx")));
+        assert_eq!(
+            spec.validate(from_ref(&vobsub)),
+            Err(vec![SpecError::ExtractExists { path: twin.clone() }])
+        );
+        let _ = std::fs::remove_file(twin);
+    }
+
+    #[test]
+    fn extract_only_on_a_new_file_still_copies() {
+        let probe = matroska();
+        let dir = std::env::temp_dir().join("remuxkit-spec-extract");
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("existing.mkv");
+        std::fs::write(&existing, b"precious").unwrap();
+
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", &existing);
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(1), "in.ac3"));
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::OutputExists])
+        );
+    }
+
+    #[test]
+    fn an_extraction_keeps_its_extra() {
+        let input = info(vec![video(0)]);
+        let extra = matroska();
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        assert_eq!(spec.add_extra("extra.mkv".into(), &extra), Some(1));
+        assert_eq!(spec.add_extra("more.mkv".into(), &extra), Some(2));
+        spec.extracts.push(Extraction::track(
+            TrackRef { source: 1, id: 1 },
+            "extra.ac3",
+        ));
+        spec.tracks.retain(|t| t.source != 1);
+
+        // mkvextract reads the extra: its path is no output
+        assert_eq!(spec.read_sources().count(), 3);
+        let mut clobbering = spec.clone();
+        clobbering.destination = Destination::new_file("extra.mkv");
+        assert_eq!(
+            clobbering.validate(&[input.clone(), extra.clone(), extra.clone()]),
+            Err(vec![SpecError::OutputIsInput])
+        );
+
+        spec.prune_extras();
+        assert_eq!(
+            spec.extras,
+            [PathBuf::from("extra.mkv"), PathBuf::from("more.mkv")]
+        );
+
+        // once the extraction goes, the extra goes and the next moves up
+        spec.extracts = vec![Extraction::track(TrackRef { source: 2, id: 1 }, "more.ac3")];
+        spec.prune_extras();
+        assert_eq!(spec.extras, [PathBuf::from("more.mkv")]);
+        assert_eq!(
+            spec.extracts,
+            [Extraction::track(TrackRef { source: 1, id: 1 }, "more.ac3")]
+        );
+        assert_eq!(spec.validate(&[input, extra]), Ok(()));
+    }
+
+    /// Video 0, audio 1 (default, `eng`/`en-US`, "Surround"), audio 2
+    /// (`ger`, 1.5 MB), subtitle 3
+    fn sample() -> MediaInfo {
+        let mut a1 = crate::testing::audio(1);
+        let mut a2 = crate::testing::audio(2);
+        {
+            let c1 = a1.common_mut().unwrap();
+            c1.default = true;
+            c1.language = Some("eng".to_owned());
+            c1.language_ietf = Some("en-US".to_owned());
+            c1.title = Some("Surround".to_owned());
+            let c2 = a2.common_mut().unwrap();
+            c2.language = Some("ger".to_owned());
+            c2.size_bytes = Some(1_500_000);
+        }
+        let mut probe = info(vec![video(0), a1, a2, subtitle(3)]);
+        probe.container.title = Some("Film".to_owned());
+        probe
+    }
+
+    fn spec(probe: &MediaInfo) -> RemuxSpec {
+        RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv")
+    }
+
+    #[test]
+    fn in_place_possible_needs_matroska_and_quick_changes() {
+        let mut probe = sample();
+        probe.container.format = Some("matroska,webm".to_owned());
+        probe.attachments.push(attachment(1));
+
+        // no changes: nothing to apply
+        assert!(!spec(&probe).in_place_possible(from_ref(&probe)));
+
+        // a metadata edit qualifies
+        let mut s = spec(&probe);
+        s.tracks[1].forced = Some(true);
+        assert!(s.in_place_possible(from_ref(&probe)));
+
+        // so does an attachment swap
+        let mut s = spec(&probe);
+        s.attachments = vec![AttachmentSelection::Attach {
+            path: "cover.png".into(),
+            name: None,
+        }];
+        assert!(s.in_place_possible(from_ref(&probe)));
+
+        // a drop alongside poisons the whole set
+        s.select_tracks(&[0, 1, 3].map(TrackRef::input)).unwrap();
+        assert!(!s.in_place_possible(from_ref(&probe)));
+
+        // never for a non-Matroska source
+        let mut mp4 = sample();
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let mut s = spec(&mp4);
+        s.tracks[1].forced = Some(true);
+        assert!(!s.in_place_possible(from_ref(&mp4)));
+    }
+
+    #[test]
+    fn an_extraction_is_not_an_in_place_change() {
+        let mut probe = sample();
+        probe.container.format = Some("matroska,webm".to_owned());
+        let mut s = spec(&probe);
+        s.destination = Destination::InPlace;
+        s.extracts
+            .push(Extraction::track(TrackRef::input(1), "in.ac3"));
+        assert_eq!(
+            in_place_blockers(&s, from_ref(&probe)),
+            vec![SpecError::InPlaceNothingToDo]
+        );
+
+        // beside a metadata edit it is an ordinary two-step job
+        s.tracks[1].forced = Some(true);
+        assert!(s.in_place_possible(from_ref(&probe)));
+    }
+}

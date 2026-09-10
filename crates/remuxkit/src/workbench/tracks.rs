@@ -3,8 +3,9 @@ use std::time::Duration;
 use iced::widget::text::Wrapping;
 use iced::widget::{Row, button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Center, Fill};
-use remuxkit_core::probe::{MediaInfo, Track};
-use remuxkit_core::remux::{ExtractRef, Extraction, TrackKind, TrackRef, TrackSelection, Warning};
+use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
+use remuxkit_core::spec::{ExtractRef, Extraction, TrackRef, TrackSelection};
+use remuxkit_core::warnings::Warning;
 
 use super::attachments::attachments_section;
 use super::rows::{

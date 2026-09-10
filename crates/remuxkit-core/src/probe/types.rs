@@ -365,6 +365,24 @@ pub enum Track {
     Other { index: u32, codec_type: String }, // catch-all: unrecognized AND unnormalizable
 }
 
+/// The track classes mkvmerge selects by
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+impl std::fmt::Display for TrackKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TrackKind::Video => "video",
+            TrackKind::Audio => "audio",
+            TrackKind::Subtitle => "subtitle",
+        })
+    }
+}
+
 impl Track {
     /// Shared fields, for the track kinds that carry them
     pub fn common(&self) -> Option<&TrackCommon> {
@@ -372,6 +390,17 @@ impl Track {
             Track::Video(v) => Some(&v.common),
             Track::Audio(a) => Some(&a.common),
             Track::Subtitle(s) => Some(&s.common),
+            Track::Other { .. } => None,
+        }
+    }
+
+    /// The class mkvmerge selects the track by; `None` for the streams it
+    /// cannot select
+    pub fn kind(&self) -> Option<TrackKind> {
+        match self {
+            Track::Video(_) => Some(TrackKind::Video),
+            Track::Audio(_) => Some(TrackKind::Audio),
+            Track::Subtitle(_) => Some(TrackKind::Subtitle),
             Track::Other { .. } => None,
         }
     }
@@ -409,16 +438,25 @@ pub struct TrackCommon {
 }
 
 impl MediaInfo {
+    /// The video, audio and subtitle tracks in file order, each with its
+    /// class; the mkvmerge track id is the index of the shared fields
+    pub fn selectable(&self) -> impl Iterator<Item = (TrackKind, &TrackCommon)> {
+        self.tracks
+            .iter()
+            .filter_map(|t| Some((t.kind()?, t.common()?)))
+    }
+
+    /// The selectable track at mkvmerge id `id`
+    pub fn track(&self, id: u64) -> Option<(TrackKind, &TrackCommon)> {
+        self.selectable().find(|(_, c)| u64::from(c.index) == id)
+    }
+
     /// A track's size on disk: its own estimate, else the file's size when
     /// the track is a bare stream
     pub fn track_size(&self, track: &TrackCommon) -> Option<u64> {
-        track.size_estimate().or_else(|| {
-            let selectable = self
-                .tracks
-                .iter()
-                .filter(|t| matches!(t, Track::Video(_) | Track::Audio(_) | Track::Subtitle(_)));
-            (selectable.count() == 1).then_some(self.container.size_bytes?)
-        })
+        track
+            .size_estimate()
+            .or_else(|| (self.selectable().count() == 1).then_some(self.container.size_bytes?))
     }
 }
 

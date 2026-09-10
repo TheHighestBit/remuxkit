@@ -12,7 +12,7 @@ pub mod text_input;
 
 use iced::theme::{self, Palette};
 use iced::{Color, color};
-use remuxkit_core::remux::TrackKind;
+use remuxkit_core::probe::TrackKind;
 
 use crate::files::JobState;
 

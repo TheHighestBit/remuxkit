@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use iced::window::Window;
-use remuxkit_core::remux;
+use remuxkit_core::{probe, spec};
 use rfd::FileHandle;
 
 use crate::files;
@@ -22,7 +22,7 @@ pub(super) fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBu
 /// A section's `+` dialog, owned by `parent`
 pub(super) fn pick_extra(
     parent: &dyn Window,
-    kind: remux::TrackKind,
+    kind: probe::TrackKind,
 ) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
     let mut label = kind.to_string();
     label[..1].make_ascii_uppercase();
@@ -79,11 +79,11 @@ pub(super) fn pick_output(
 pub(super) fn pick_extract(
     parent: &dyn Window,
     current: &Path,
-    subject: remux::ExtractRef,
+    subject: spec::ExtractRef,
 ) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
     let title = match subject {
-        remux::ExtractRef::Track(_) => "Save track as",
-        remux::ExtractRef::Attachment(_) => "Save attachment as",
+        spec::ExtractRef::Track(_) => "Save track as",
+        spec::ExtractRef::Attachment(_) => "Save attachment as",
     };
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title(title)

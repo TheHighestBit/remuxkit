@@ -7,14 +7,15 @@ use iced::widget::{
     button, column, container, operation, progress_bar, row, scrollable, space, text,
 };
 use iced::{Center, Color, Fill, Task};
+use remuxkit_core::changes::Change;
 use remuxkit_core::error::Error;
+use remuxkit_core::estimate::Estimate;
+use remuxkit_core::job::{Extracted, JobReport, Verification};
+use remuxkit_core::plan::{Plan, StepInfo, StepKind};
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
-use remuxkit_core::remux::{
-    Change, Estimate, Extracted, JobReport, Plan, RemuxSpec, SpecError, StepInfo, StepKind,
-    Verification, in_place_possible,
-};
 use remuxkit_core::span::{Part, Role};
+use remuxkit_core::spec::{RemuxSpec, SpecError};
 
 use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe};
 use crate::theme::{self, Element, Theme};
@@ -138,7 +139,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         None => preview(
             &edits.spec,
             plan,
-            in_place_possible(&edits.spec, sources),
+            edits.spec.in_place_possible(sources),
             file.picks.iter().any(|p| p.failure.is_none()),
         ),
     }

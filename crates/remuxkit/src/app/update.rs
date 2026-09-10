@@ -7,10 +7,10 @@ use iced::widget::pane_grid;
 use iced::window::Window;
 use iced::{Task, window};
 use remuxkit_core::error::Error;
-use remuxkit_core::job::{JobError, JobEvent};
+use remuxkit_core::job::{self, JobError, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::remux;
 use remuxkit_core::tools::Tools;
+use remuxkit_core::{plan, spec};
 use tokio::sync::mpsc;
 
 use super::dialogs::{pick_attachments, pick_extra, pick_extract, pick_files, pick_output};
@@ -181,10 +181,7 @@ impl App {
                 let mut borrowed = Vec::new();
                 session.edit(|sources, edits| {
                     for path in paths {
-                        let known = edits
-                            .spec
-                            .sources()
-                            .position(|p| remux::same_path(p, &path));
+                        let known = edits.spec.sources().position(|p| spec::same_path(p, &path));
                         match known {
                             Some(source) if workbench::offers(&sources[source], kind) => {
                                 workbench::borrow(edits, sources, kind, source);
@@ -300,7 +297,7 @@ impl App {
                 {
                     session.edit(|_, edits| {
                         edits.spec.overwrite |= path.exists();
-                        edits.spec.destination = remux::Destination::new_file(path);
+                        edits.spec.destination = spec::Destination::new_file(path);
                     });
                 }
                 Task::none()
@@ -478,7 +475,7 @@ impl App {
                             let reprobe = ran
                                 && run
                                     .step(step)
-                                    .is_none_or(|s| s.kind == remux::StepKind::EditInPlace);
+                                    .is_none_or(|s| s.kind == plan::StepKind::EditInPlace);
                             file.job = match e.as_ref() {
                                 Error::Job(JobError::Cancelled) => None,
                                 _ => Some(JobState::Failed {
@@ -589,7 +586,11 @@ impl App {
 
             tasks.push(Task::perform(
                 async move {
-                    tools.extract_attachment(&input, id, &dest).await.ok()?;
+                    remuxkit_core::backends::mkvextract::extract_attachment(
+                        &tools, &input, id, &dest,
+                    )
+                    .await
+                    .ok()?;
                     covers::load(dest).await
                 },
                 move |cover| Message::CoverLoaded(key.clone(), cover),
@@ -761,7 +762,7 @@ fn open_target(run: &Run) -> &Path {
     run.spec
         .extracts
         .first()
-        .map_or(run.spec.target(), remux::Extraction::path)
+        .map_or(run.spec.target(), spec::Extraction::path)
 }
 
 /// Show `target` in the file manager
@@ -837,9 +838,9 @@ fn refresh_plan(file: &mut FileEntry) {
 
 /// Drive one job as a stream of messages: the canceller first, events as
 /// they come, then the report
-fn run_job(tools: Tools, spec: remux::RemuxSpec, id: FileId) -> Task<Message> {
+fn run_job(tools: Tools, spec: spec::RemuxSpec, id: FileId) -> Task<Message> {
     Task::stream(iced::stream::channel(16, async move |mut out| {
-        let mut job = remux::run(&tools, &spec);
+        let mut job = job::run(&tools, &spec);
         let started = Message::Job(id, JobUpdate::Started(job.canceller()));
         let _ = out.send(started).await;
 
@@ -876,6 +877,7 @@ fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
 
 #[cfg(test)]
 mod tests {
+    use remuxkit_core::changes;
     use remuxkit_core::job::JobOutcome;
     use remuxkit_core::testing::{audio, info, png_header};
 
@@ -892,7 +894,7 @@ mod tests {
         session.edit(|_, edits| {
             edits
                 .spec
-                .track_mut(remux::TrackRef::input(1))
+                .track_mut(spec::TrackRef::input(1))
                 .unwrap()
                 .forced = Some(true);
             edits.set_in_place(true);
@@ -909,7 +911,7 @@ mod tests {
         session.edit(|_, edits| {
             edits
                 .spec
-                .select_tracks(&[remux::TrackRef::input(0)])
+                .select_tracks(&[spec::TrackRef::input(0)])
                 .unwrap();
         });
         assert!(!session.edits().spec.in_place());
@@ -923,17 +925,14 @@ mod tests {
         // qualifying again does not silently re-enable consent
         session.edit(|sources, edits| {
             edits.spec.tracks =
-                remux::RemuxSpec::keeping_all(&sources[0], "in.mkv", "out.mkv").tracks;
+                spec::RemuxSpec::keeping_all(&sources[0], "in.mkv", "out.mkv").tracks;
             edits
                 .spec
-                .track_mut(remux::TrackRef::input(1))
+                .track_mut(spec::TrackRef::input(1))
                 .unwrap()
                 .forced = Some(true);
         });
-        assert!(remux::in_place_possible(
-            &session.edits().spec,
-            session.sources()
-        ));
+        assert!(session.edits().spec.in_place_possible(session.sources()));
         assert!(!session.edits().spec.in_place());
     }
 
@@ -952,14 +951,14 @@ mod tests {
     fn a_session_parks_the_container_destination_while_it_only_extracts() {
         let probe = extractable(info(vec![audio(0), audio(1)]));
         let mut session = Session::new(probe, Path::new("in.mkv"));
-        let track = remux::TrackRef::input(1);
-        let extraction = || remux::Extraction::track(track, "in.ac3");
+        let track = spec::TrackRef::input(1);
+        let extraction = || spec::Extraction::track(track, "in.ac3");
 
         // an extraction alone: the new-file destination waits in its slot
         session.edit(|_, edits| edits.spec.extracts.push(extraction()));
         assert_eq!(
             session.edits().spec.destination,
-            remux::Destination::Untouched
+            spec::Destination::Untouched
         );
         assert!(
             session.plan().errors.is_empty(),
@@ -970,13 +969,13 @@ mod tests {
 
         // a container edit brings it back; its end parks it again, and so
         // does the last extraction going
-        session.edit(|_, edits| edits.spec.title = remux::Edit::Set("Mile".to_owned()));
+        session.edit(|_, edits| edits.spec.title = spec::Edit::Set("Mile".to_owned()));
         assert_eq!(session.edits().spec.target(), Path::new("in.remux.mkv"));
         assert_eq!(session.plan().steps.len(), 2);
-        session.edit(|_, edits| edits.spec.title = remux::Edit::Keep);
+        session.edit(|_, edits| edits.spec.title = spec::Edit::Keep);
         assert_eq!(
             session.edits().spec.destination,
-            remux::Destination::Untouched
+            spec::Destination::Untouched
         );
         session.edit(|_, edits| edits.spec.extracts.clear());
         assert_eq!(session.edits().spec.target(), Path::new("in.remux.mkv"));
@@ -995,7 +994,7 @@ mod tests {
         session.edit(|_, edits| edits.spec.track_mut(track).unwrap().forced = None);
         assert_eq!(
             session.edits().spec.destination,
-            remux::Destination::Untouched
+            spec::Destination::Untouched
         );
         session.edit(|_, edits| edits.spec.track_mut(track).unwrap().forced = Some(true));
         assert!(
@@ -1028,11 +1027,11 @@ mod tests {
                 .map(|e| e.path().to_owned())
                 .collect()
         };
-        let track = |id| remux::ExtractRef::Track(remux::TrackRef::input(id));
+        let track = |id| spec::ExtractRef::Track(spec::TrackRef::input(id));
 
         for i in 0..2 {
             let _ = app.handle(Message::Workbench(workbench::Message::Extract(
-                remux::TrackRef::input(i),
+                spec::TrackRef::input(i),
             )));
         }
         let derived = paths(&app);
@@ -1100,16 +1099,16 @@ mod tests {
         let _ = app.handle(Message::Workbench(workbench::Message::ExtractAttachment(1)));
         assert_eq!(
             extracts(&app),
-            [remux::Extraction::attachment(1, "m/cover.jpg")]
+            [spec::Extraction::attachment(1, "m/cover.jpg")]
         );
         let _ = app.handle(Message::ExtractPathChosen(
             id,
-            remux::ExtractRef::Attachment(1),
+            spec::ExtractRef::Attachment(1),
             Some("art/front.jpg".into()),
         ));
         assert_eq!(
             extracts(&app),
-            [remux::Extraction::attachment(1, "art/front.jpg")]
+            [spec::Extraction::attachment(1, "art/front.jpg")]
         );
     }
 
@@ -1122,7 +1121,7 @@ mod tests {
         let (first, _) = app.files.open("c.mkv".into());
         app.files.get_mut(running).unwrap().job = Some(JobState::Running {
             run: Run {
-                spec: remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
+                spec: spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
                 steps: Vec::new(),
             },
@@ -1170,7 +1169,7 @@ mod tests {
         let (id, _) = app.files.open("a.mkv".into());
         app.files.get_mut(id).unwrap().job = Some(JobState::Running {
             run: Run {
-                spec: remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
+                spec: spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
                 steps: Vec::new(),
             },
@@ -1192,7 +1191,7 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let probe = info(vec![audio(0)]);
-        let step = |title: &str, engine, kind, interruptible| remux::StepInfo {
+        let step = |title: &str, engine, kind, interruptible| plan::StepInfo {
             title: title.to_owned(),
             engine,
             kind,
@@ -1200,14 +1199,14 @@ mod tests {
         };
         app.files.get_mut(id).unwrap().job = Some(JobState::Running {
             run: Run {
-                spec: remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
+                spec: spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
                 steps: vec![
-                    step("extract", "mkvextract", remux::StepKind::Extract, true),
+                    step("extract", "mkvextract", plan::StepKind::Extract, true),
                     step(
                         "edit in place",
                         "mkvpropedit",
-                        remux::StepKind::EditInPlace,
+                        plan::StepKind::EditInPlace,
                         false,
                     ),
                 ],
@@ -1252,7 +1251,7 @@ mod tests {
 
     #[test]
     fn a_failure_before_the_in_place_step_keeps_the_edits() {
-        let step = |title: &str, engine, kind, interruptible| remux::StepInfo {
+        let step = |title: &str, engine, kind, interruptible| plan::StepInfo {
             title: title.to_owned(),
             engine,
             kind,
@@ -1270,8 +1269,8 @@ mod tests {
         let running = |app: &mut App, at: Option<usize>| {
             let (id, _) = app.files.open("a.mkv".into());
             let probe = info(vec![audio(0)]);
-            let mut spec = remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
-            spec.destination = remux::Destination::InPlace;
+            let mut spec = spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
+            spec.destination = spec::Destination::InPlace;
             let file = app.files.get_mut(id).unwrap();
             file.probe = Probe::ready(probe, Path::new("a.mkv"));
             file.job = Some(JobState::Running {
@@ -1279,11 +1278,11 @@ mod tests {
                     spec,
                     warnings: Vec::new(),
                     steps: vec![
-                        step("extract", "mkvextract", remux::StepKind::Extract, true),
+                        step("extract", "mkvextract", plan::StepKind::Extract, true),
                         step(
                             "edit in place",
                             "mkvpropedit",
-                            remux::StepKind::EditInPlace,
+                            plan::StepKind::EditInPlace,
                             false,
                         ),
                     ],
@@ -1317,19 +1316,17 @@ mod tests {
     #[test]
     fn open_folder_falls_back_to_the_extractions() {
         let probe = info(vec![audio(0)]);
-        let mut spec = remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
-        let run = |spec: &remux::RemuxSpec| Run {
+        let mut spec = spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
+        let run = |spec: &spec::RemuxSpec| Run {
             spec: spec.clone(),
             warnings: Vec::new(),
             steps: Vec::new(),
         };
         assert_eq!(open_target(&run(&spec)), Path::new("out.mkv"));
 
-        spec.destination = remux::Destination::Untouched;
-        spec.extracts.push(remux::Extraction::track(
-            remux::TrackRef::input(0),
-            "s/a.ac3",
-        ));
+        spec.destination = spec::Destination::Untouched;
+        spec.extracts
+            .push(spec::Extraction::track(spec::TrackRef::input(0), "s/a.ac3"));
         assert_eq!(open_target(&run(&spec)), Path::new("s/a.ac3"));
     }
 
@@ -1402,7 +1399,7 @@ mod tests {
         };
         let mut app = App::new(bogus.clone());
         let probe = info(Vec::new());
-        let spec = remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
+        let spec = spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
         let (running, _) = app.files.open("a.mkv".into());
         let (queued, _) = app.files.open("b.mkv".into());
         app.files.get_mut(running).unwrap().job = Some(JobState::Running {
@@ -1436,7 +1433,7 @@ mod tests {
             .unwrap();
         let job = {
             let _rt = rt.enter();
-            remux::run(&bogus, &spec)
+            job::run(&bogus, &spec)
         };
         let _ = app.handle(Message::Job(running, JobUpdate::Started(job.canceller())));
         assert!(matches!(
@@ -1453,8 +1450,8 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let probe = info(Vec::new());
-        let mut spec = remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
-        spec.destination = remux::Destination::InPlace;
+        let mut spec = spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
+        spec.destination = spec::Destination::InPlace;
         let file = app.files.get_mut(id).unwrap();
         file.probe = Probe::ready(probe, Path::new("a.mkv"));
         file.job = Some(JobState::Running {
@@ -1472,9 +1469,9 @@ mod tests {
             cancelling: false,
         });
 
-        let report = Arc::new(remux::JobReport {
+        let report = Arc::new(job::JobReport {
             outcome: JobOutcome::Success,
-            verification: remux::Verification::Clean,
+            verification: job::Verification::Clean,
             output: None,
             extracted: Vec::new(),
         });
@@ -1518,7 +1515,7 @@ mod tests {
             Probe::Ready(session) => session.edits().spec.tracks.len(),
             _ => unreachable!(),
         };
-        let exclude = Message::Workbench(workbench::Message::ExcludeAll(remux::TrackKind::Audio));
+        let exclude = Message::Workbench(workbench::Message::ExcludeAll(probe::TrackKind::Audio));
         let _ = app.handle(exclude.clone());
         assert_eq!(kept(&app), 2, "queued: the spec is what will run");
 
@@ -1534,7 +1531,7 @@ mod tests {
         let probe = info(vec![audio(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
         app.active = Some(id);
-        let kind = remux::TrackKind::Audio;
+        let kind = probe::TrackKind::Audio;
 
         // a pick still probing holds the job back
         app.files.get_mut(id).unwrap().picks.push(Pick {
@@ -1565,7 +1562,7 @@ mod tests {
 
         let _ = app.handle(Message::ExtraProbed(
             id,
-            remux::TrackKind::Audio,
+            probe::TrackKind::Audio,
             "x.ac3".into(),
             Ok(probe),
         ));
@@ -1587,7 +1584,7 @@ mod tests {
         let (id, _) = app.files.open("a.mkv".into());
         let probe = info(vec![audio(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
-        let kind = remux::TrackKind::Audio;
+        let kind = probe::TrackKind::Audio;
 
         // x.ac3 became a source through an earlier probe…
         let extra = info(vec![audio(0)]);
@@ -1613,7 +1610,7 @@ mod tests {
         let probe = info(vec![audio(0), audio(1)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
         let extra = info(vec![audio(0)]);
-        let probed = |r| Message::ExtraProbed(id, remux::TrackKind::Audio, "x.ac3".into(), r);
+        let probed = |r| Message::ExtraProbed(id, probe::TrackKind::Audio, "x.ac3".into(), r);
         let borrowed = |app: &App| match &app.files.get(id).unwrap().probe {
             Probe::Ready(session) => (
                 session.sources().len(),
@@ -1622,7 +1619,7 @@ mod tests {
                     .plan()
                     .changes
                     .iter()
-                    .filter(|c| matches!(c, remux::Change::Add { .. }))
+                    .filter(|c| matches!(c, changes::Change::Add { .. }))
                     .count(),
             ),
             _ => unreachable!(),
@@ -1692,7 +1689,7 @@ mod tests {
                     .plan()
                     .changes
                     .iter()
-                    .filter(|c| matches!(c, remux::Change::Attach { .. }))
+                    .filter(|c| matches!(c, changes::Change::Attach { .. }))
                     .count(),
             ),
             _ => unreachable!(),
@@ -1731,7 +1728,7 @@ mod tests {
         let probe = info(vec![audio(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
         app.active = Some(id);
-        let kind = remux::TrackKind::Subtitle;
+        let kind = probe::TrackKind::Subtitle;
         let picked = |paths: &[&str]| {
             Message::ExtraPicked(id, kind, paths.iter().map(PathBuf::from).collect())
         };
@@ -1784,7 +1781,7 @@ mod tests {
         let (id, _) = app.files.open("a.mkv".into());
         let probe = info(vec![audio(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe.clone(), Path::new("a.mkv"));
-        let kind = remux::TrackKind::Subtitle;
+        let kind = probe::TrackKind::Subtitle;
         let strips = |app: &App| -> Vec<String> {
             let file = app.files.get(id).unwrap();
             file.picks

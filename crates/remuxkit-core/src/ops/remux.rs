@@ -1,30 +1,16 @@
-use super::changes::attachment_name;
-use super::spec::{Edit, RemuxSpec, TrackFlag, TrackKind, TrackRef, selectable};
+use std::path::{Path, PathBuf};
+
+use super::STAGING_SUFFIX;
+use crate::job::Divergence;
 use crate::languages;
-use crate::probe::{Attachment, MediaInfo, Track, TrackCommon};
+use crate::probe::{Attachment, MediaInfo};
+use crate::spec::{Edit, RemuxSpec, TrackFlag, attachment_name};
 
-/// One disagreement between the spec and a probe of the produced output.
-/// Despite errors the output might still be usable.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct Divergence {
-    /// Output track position (spec order); `None` = container level
-    pub track: Option<usize>,
-    pub field: String,
-    pub expected: String,
-    pub actual: String,
-}
-
-impl std::fmt::Display for Divergence {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(i) = self.track {
-            write!(f, "track {i} ")?;
-        }
-        write!(
-            f,
-            "{}: expected {}, got {}",
-            self.field, self.expected, self.actual
-        )
-    }
+/// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
+pub(crate) fn staging_path(output: &Path) -> PathBuf {
+    let mut os = output.as_os_str().to_owned();
+    os.push(STAGING_SUFFIX);
+    PathBuf::from(os)
 }
 
 /// Check a probe of the produced output against the spec that produced
@@ -58,7 +44,7 @@ pub(crate) fn verify(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) ->
         }
     }
 
-    let actual = selectable_tracks(output);
+    let actual: Vec<_> = output.selectable().collect();
 
     if actual.len() != spec.tracks.len() {
         out.push(Divergence {
@@ -148,105 +134,6 @@ pub(crate) fn verify(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) ->
     out.extend(attachments(spec, input, output));
 
     out
-}
-
-/// The video, audio and subtitle tracks of a probe, in file order
-fn selectable_tracks(info: &MediaInfo) -> Vec<(TrackKind, &TrackCommon)> {
-    info.tracks
-        .iter()
-        .filter_map(|t| match t {
-            Track::Video(v) => Some((TrackKind::Video, &v.common)),
-            Track::Audio(a) => Some((TrackKind::Audio, &a.common)),
-            Track::Subtitle(s) => Some((TrackKind::Subtitle, &s.common)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// What the driver found at an extraction's path
-pub(crate) enum Found {
-    Missing,
-    Empty,
-    /// The probe could not read it
-    Unreadable,
-    Probed(MediaInfo),
-}
-
-/// The kind and ffprobe codec name of `track` as its source was probed.
-/// `probes` holds one probe per source
-pub(crate) fn source_codec(probes: &[MediaInfo], track: TrackRef) -> Option<(TrackKind, &str)> {
-    probes.get(track.source)?.tracks.iter().find_map(|t| {
-        let (id, kind, _) = selectable(t)?;
-        (id == track.id).then_some((kind, t.common()?.codec.as_str()))
-    })
-}
-
-/// An extracted file against the track it came from
-pub(crate) fn extraction(
-    name: &str,
-    kind: TrackKind,
-    codec: &str,
-    found: Found,
-) -> Option<Divergence> {
-    let actual = match found {
-        Found::Missing => "(missing)".to_owned(),
-        Found::Empty => "(empty)".to_owned(),
-        Found::Unreadable => "(unreadable)".to_owned(),
-        Found::Probed(file) => {
-            let tracks = selectable_tracks(&file);
-            match tracks[..] {
-                [(k, c)] if k == kind && same_codec(codec, &c.codec) => return None,
-                [(k, c)] => format!("{k} ({})", c.codec),
-                [] => "no tracks".to_owned(),
-                _ => format!("{} tracks", tracks.len()),
-            }
-        }
-    };
-
-    Some(Divergence {
-        track: None,
-        field: format!("extracted {name}"),
-        expected: format!("{kind} ({codec})"),
-        actual,
-    })
-}
-
-/// ffprobe's name for the stream in Matroska against its name in the
-/// bare file mkvextract writes, where the two differ
-fn same_codec(source: &str, extracted: &str) -> bool {
-    source == extracted
-        || matches!(
-            (source, extracted),
-            // S_TEXT/ASCII is `text` in Matroska and SubRip on its own;
-            // big-endian PCM is byte-swapped into WAV
-            ("text", "subrip")
-                | ("pcm_s16be", "pcm_s16le")
-                | ("pcm_s24be", "pcm_s24le")
-                | ("pcm_s32be", "pcm_s32le")
-        )
-}
-
-/// An extracted attachment against its source: mkvextract copies the
-/// bytes, so the size is exact whenever the probe knows it
-pub(crate) fn attachment_extraction(
-    name: &str,
-    expected: Option<u64>,
-    size: Option<u64>,
-) -> Option<Divergence> {
-    let actual = match size {
-        None => "(missing)".to_owned(),
-        Some(bytes) if expected.is_some_and(|e| e == bytes) => return None,
-        Some(0) => "(empty)".to_owned(),
-        Some(_) if expected.is_none() => return None,
-        Some(bytes) => format!("{bytes} bytes"),
-    };
-
-    Some(Divergence {
-        track: None,
-        field: format!("extracted {name}"),
-        expected: expected.map_or_else(|| "a file".to_owned(), |e| format!("{e} bytes")),
-        actual,
-    })
 }
 
 /// Every kept and added attachment present, every dropped one gone, and
@@ -363,8 +250,17 @@ fn show(value: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::spec::AttachmentSelection;
+    use crate::probe::{Track, TrackCommon};
+    use crate::spec::AttachmentSelection;
     use crate::testing::{common, info, subtitle, video};
+
+    #[test]
+    fn staging_path_is_a_sibling() {
+        assert_eq!(
+            staging_path(Path::new("a/out.mkv")),
+            Path::new("a/out.mkv.remuxkit-tmp")
+        );
+    }
 
     fn audio(c: TrackCommon) -> Track {
         let mut track = crate::testing::audio(c.index);
@@ -385,75 +281,6 @@ mod tests {
 
     fn lines(divergences: &[Divergence]) -> Vec<String> {
         divergences.iter().map(ToString::to_string).collect()
-    }
-
-    #[test]
-    fn extracted_files_check_presence_kind_and_codec() {
-        let coded = |mut track: Track, codec: &str| {
-            track.common_mut().unwrap().codec = codec.to_owned();
-            track
-        };
-        let check = |found: Found| {
-            extraction("clip.eng.srt", TrackKind::Subtitle, "subrip", found).map(|d| d.to_string())
-        };
-        let diverged = |got: &str| {
-            Some(format!(
-                "extracted clip.eng.srt: expected subtitle (subrip), got {got}"
-            ))
-        };
-
-        assert_eq!(check(Found::Missing), diverged("(missing)"));
-        assert_eq!(check(Found::Empty), diverged("(empty)"));
-        assert_eq!(check(Found::Unreadable), diverged("(unreadable)"));
-        assert_eq!(
-            check(Found::Probed(info(vec![coded(subtitle(0), "subrip")]))),
-            None
-        );
-        assert_eq!(
-            extraction(
-                "clip.srt",
-                TrackKind::Subtitle,
-                "text",
-                Found::Probed(info(vec![coded(subtitle(0), "subrip")]))
-            ),
-            None,
-            "S_TEXT/ASCII probes as text in Matroska, subrip on its own"
-        );
-        assert_eq!(
-            extraction(
-                "clip.wav",
-                TrackKind::Audio,
-                "pcm_s16be",
-                Found::Probed(info(vec![coded(audio(common(0)), "pcm_s16le")]))
-            ),
-            None
-        );
-        assert!(!same_codec("subrip", "text"), "one way only");
-        assert_eq!(
-            check(Found::Probed(info(vec![coded(subtitle(0), "ass")]))),
-            diverged("subtitle (ass)")
-        );
-        assert_eq!(
-            check(Found::Probed(info(vec![coded(audio(common(0)), "ac3")]))),
-            diverged("audio (ac3)")
-        );
-        assert_eq!(check(Found::Probed(info(vec![]))), diverged("no tracks"));
-        assert_eq!(
-            check(Found::Probed(info(vec![
-                video(0),
-                coded(subtitle(1), "subrip")
-            ]))),
-            diverged("2 tracks")
-        );
-
-        // the expectation comes from the track's own probe
-        let probes = [info(vec![video(0), coded(subtitle(1), "subrip")])];
-        assert_eq!(
-            source_codec(&probes, TrackRef::input(1)),
-            Some((TrackKind::Subtitle, "subrip"))
-        );
-        assert_eq!(source_codec(&probes, TrackRef::input(9)), None);
-        assert_eq!(source_codec(&probes, TrackRef { source: 1, id: 0 }), None);
     }
 
     #[test]
@@ -608,28 +435,6 @@ mod tests {
             .map(|d| d.field)
             .collect();
         assert_eq!(fields, ["title", "name"]);
-    }
-
-    #[test]
-    fn extracted_attachments_match_their_source_byte_for_byte() {
-        let check = |expected: Option<u64>, size: Option<u64>| {
-            attachment_extraction("cover.jpg", expected, size).map(|d| d.to_string())
-        };
-        assert_eq!(check(Some(100), Some(100)), None);
-        assert_eq!(check(Some(0), Some(0)), None, "an empty one copied whole");
-        assert_eq!(
-            check(Some(100), Some(99)).as_deref(),
-            Some("extracted cover.jpg: expected 100 bytes, got 99 bytes")
-        );
-        assert_eq!(
-            check(Some(100), None).as_deref(),
-            Some("extracted cover.jpg: expected 100 bytes, got (missing)")
-        );
-        assert_eq!(
-            check(None, Some(0)).as_deref(),
-            Some("extracted cover.jpg: expected a file, got (empty)")
-        );
-        assert_eq!(check(None, Some(1)), None, "any size when none is known");
     }
 
     #[test]

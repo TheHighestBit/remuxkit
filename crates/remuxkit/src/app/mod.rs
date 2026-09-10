@@ -7,9 +7,9 @@ use iced::widget::container;
 use iced::widget::pane_grid::{self, PaneGrid};
 use iced::{Event, Fill, Size, Subscription, Task, event, padding, window};
 use remuxkit_core::error::Error;
-use remuxkit_core::job::{JobCanceller, JobEvent};
-use remuxkit_core::probe::MediaInfo;
-use remuxkit_core::remux;
+use remuxkit_core::job::{self, JobCanceller, JobEvent};
+use remuxkit_core::probe::{self, MediaInfo};
+use remuxkit_core::spec;
 use remuxkit_core::tools::Tools;
 use tokio::sync::Semaphore;
 
@@ -77,17 +77,17 @@ pub enum Message {
     Probing(FileId),
     Probed(FileId, Result<MediaInfo, Arc<Error>>),
     /// A section's `+` dialog closed with these files, or none
-    ExtraPicked(FileId, remux::TrackKind, Vec<PathBuf>),
+    ExtraPicked(FileId, probe::TrackKind, Vec<PathBuf>),
     ExtraProbed(
         FileId,
-        remux::TrackKind,
+        probe::TrackKind,
         PathBuf,
         Result<MediaInfo, Arc<Error>>,
     ),
     /// The attachments `+` dialog closed with these files, or none
     AttachmentsPicked(FileId, Vec<PathBuf>),
     /// A strip's save dialog closed with the extraction's new path, or none
-    ExtractPathChosen(FileId, remux::ExtractRef, Option<PathBuf>),
+    ExtractPathChosen(FileId, spec::ExtractRef, Option<PathBuf>),
     /// Shown as a thumbnail on the attachment row
     CoverLoaded(CoverKey, Option<Cover>),
     Select(FileId),
@@ -110,7 +110,7 @@ pub enum JobUpdate {
     /// The driver is up; cancelling becomes possible
     Started(JobCanceller),
     Event(JobEvent),
-    Finished(Arc<remux::JobReport>),
+    Finished(Arc<job::JobReport>),
     Failed(Arc<Error>),
 }
 

@@ -1,4 +1,5 @@
-use crate::remux::{TrackKind, TrackRef};
+use crate::probe::TrackKind;
+use crate::spec::TrackRef;
 
 /// A piece of a line with what it is
 #[derive(Debug, Clone, PartialEq, Eq)]

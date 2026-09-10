@@ -1,0 +1,857 @@
+mod track;
+mod validate;
+
+use std::path::{Path, PathBuf};
+
+use crate::probe::{MediaInfo, Track, TrackKind};
+
+pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
+pub use validate::SpecError;
+
+/// A declarative description of the desired output: what the plan
+/// compiles and the job realizes
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemuxSpec {
+    pub input: PathBuf,
+    /// Files inserted tracks come from
+    #[serde(default)]
+    pub extras: Vec<PathBuf>,
+    /// output destination
+    pub destination: Destination,
+    /// Replace what exists at any path the job writes
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Container title
+    #[serde(default)]
+    pub title: Edit<String>,
+    /// The kept tracks; the order here is the output track order
+    pub tracks: Vec<TrackSelection>,
+    #[serde(default = "yes")]
+    pub keep_chapters: bool,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentSelection>,
+    /// Tracks written to files of their own
+    #[serde(default)]
+    pub extracts: Vec<Extraction>,
+}
+
+/// Where a realized spec lands
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Destination {
+    /// Remux into a new file
+    NewFile { path: PathBuf },
+    /// Apply the edits to the source file itself with mkvpropedit; only
+    /// metadata edits qualify
+    InPlace,
+    /// The source is left alone and no copy is written: only the
+    /// extractions happen
+    Untouched,
+}
+
+impl Destination {
+    pub fn new_file(path: impl Into<PathBuf>) -> Destination {
+        Destination::NewFile { path: path.into() }
+    }
+
+    pub fn in_place(&self) -> bool {
+        matches!(self, Destination::InPlace)
+    }
+
+    /// Whether the job writes a container at all
+    pub fn writes_container(&self) -> bool {
+        !matches!(self, Destination::Untouched)
+    }
+}
+
+/// One kept track and the edits applied to it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrackSelection {
+    /// mkvmerge file id: 0 = the input, n = `extras[n-1]`
+    #[serde(default)]
+    pub source: usize,
+    /// mkvmerge track id (file order; equals the ffprobe stream index)
+    pub id: u64,
+    pub kind: TrackKind,
+    /// Matroska track UID, for staleness checks at validation time
+    #[serde(default)]
+    pub uid: Option<u64>,
+    /// `None` = leave the flag as-is
+    #[serde(default)]
+    pub default: Option<bool>,
+    /// `None` = leave the flag as-is
+    #[serde(default)]
+    pub forced: Option<bool>,
+    #[serde(default)]
+    pub hearing_impaired: Option<bool>,
+    #[serde(default)]
+    pub visual_impaired: Option<bool>,
+    #[serde(default)]
+    pub commentary: Option<bool>,
+    #[serde(default)]
+    pub original: Option<bool>,
+    #[serde(default)]
+    pub text_descriptions: Option<bool>,
+    /// `None` = leave the language as-is
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Track name
+    #[serde(default)]
+    pub name: Edit<String>,
+}
+
+impl TrackSelection {
+    /// The edit for `flag`; `None` = leave as-is
+    pub fn flag(&self, flag: TrackFlag) -> Option<bool> {
+        *self.flag_ref(flag)
+    }
+
+    pub fn flag_mut(&mut self, flag: TrackFlag) -> &mut Option<bool> {
+        match flag {
+            TrackFlag::Default => &mut self.default,
+            TrackFlag::Forced => &mut self.forced,
+            TrackFlag::HearingImpaired => &mut self.hearing_impaired,
+            TrackFlag::VisualImpaired => &mut self.visual_impaired,
+            TrackFlag::Commentary => &mut self.commentary,
+            TrackFlag::Original => &mut self.original,
+            TrackFlag::TextDescriptions => &mut self.text_descriptions,
+        }
+    }
+
+    fn flag_ref(&self, flag: TrackFlag) -> &Option<bool> {
+        match flag {
+            TrackFlag::Default => &self.default,
+            TrackFlag::Forced => &self.forced,
+            TrackFlag::HearingImpaired => &self.hearing_impaired,
+            TrackFlag::VisualImpaired => &self.visual_impaired,
+            TrackFlag::Commentary => &self.commentary,
+            TrackFlag::Original => &self.original,
+            TrackFlag::TextDescriptions => &self.text_descriptions,
+        }
+    }
+}
+
+/// Tri-state edit for values where mkvmerge distinguishes "don't touch"
+/// from "set" and "remove"
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Edit<T> {
+    /// Keep whatever the source has
+    #[default]
+    Keep,
+    Set(T),
+    /// Remove the value from the output
+    Clear,
+}
+
+/// One entry of the output's attachment set
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentSelection {
+    /// An input attachment, by mkvmerge id
+    Keep(u64),
+    /// A file attached to the output
+    Attach {
+        path: PathBuf,
+        /// Stored name; the file's own when `None`. Cover art gets a
+        /// reserved name here (`cover.jpg`, `cover_land.png`)
+        #[serde(default)]
+        name: Option<String>,
+    },
+}
+
+/// A stream written to a file of its own by mkvextract
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Extraction {
+    Track {
+        track: TrackRef,
+        path: PathBuf,
+    },
+    /// An input attachment, by mkvmerge id
+    Attachment {
+        id: u64,
+        path: PathBuf,
+    },
+}
+
+/// What an extraction reads
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum ExtractRef {
+    Track(TrackRef),
+    Attachment(u64),
+}
+
+impl std::fmt::Display for ExtractRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExtractRef::Track(track) => write!(f, "track {track}"),
+            ExtractRef::Attachment(id) => write!(f, "attachment {id}"),
+        }
+    }
+}
+
+impl Extraction {
+    pub fn track(track: TrackRef, path: impl Into<PathBuf>) -> Extraction {
+        Extraction::Track {
+            track,
+            path: path.into(),
+        }
+    }
+
+    pub fn attachment(id: u64, path: impl Into<PathBuf>) -> Extraction {
+        Extraction::Attachment {
+            id,
+            path: path.into(),
+        }
+    }
+
+    pub fn subject(&self) -> ExtractRef {
+        match self {
+            Extraction::Track { track, .. } => ExtractRef::Track(*track),
+            Extraction::Attachment { id, .. } => ExtractRef::Attachment(*id),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Extraction::Track { path, .. } | Extraction::Attachment { path, .. } => path,
+        }
+    }
+
+    pub fn path_mut(&mut self) -> &mut PathBuf {
+        match self {
+            Extraction::Track { path, .. } | Extraction::Attachment { path, .. } => path,
+        }
+    }
+
+    /// Every file the extraction writes, as `probes` name the track's
+    /// codec: a VobSub track's `.idx` and `.sub` whatever extension its
+    /// path carries, one file otherwise
+    pub fn files(&self, probes: &[MediaInfo]) -> Vec<PathBuf> {
+        crate::ops::extract::files(self, probes)
+    }
+
+    /// Point the path at the file mkvextract writes first: VobSub's
+    /// `.idx`, whatever extension the path was given
+    pub fn normalise_path(&mut self, probes: &[MediaInfo]) {
+        let mut files = self.files(probes);
+        *self.path_mut() = files.swap_remove(0);
+    }
+
+    /// The mkvmerge file id the extraction reads
+    pub fn source(&self) -> usize {
+        match self {
+            Extraction::Track { track, .. } => track.source,
+            Extraction::Attachment { .. } => 0,
+        }
+    }
+}
+
+impl RemuxSpec {
+    /// The identity remux, into a new file
+    pub fn keeping_all(
+        info: &MediaInfo,
+        input: impl Into<PathBuf>,
+        output: impl Into<PathBuf>,
+    ) -> RemuxSpec {
+        RemuxSpec::keeping_all_to(info, input, Destination::new_file(output))
+    }
+
+    /// The identity spec towards `destination`
+    pub fn keeping_all_to(
+        info: &MediaInfo,
+        input: impl Into<PathBuf>,
+        destination: Destination,
+    ) -> RemuxSpec {
+        RemuxSpec {
+            input: input.into(),
+            extras: Vec::new(),
+            destination,
+            overwrite: false,
+            title: Edit::Keep,
+            tracks: info
+                .tracks
+                .iter()
+                .filter_map(TrackSelection::keeping)
+                .collect(),
+            keep_chapters: true,
+            attachments: info
+                .attachments
+                .iter()
+                .map(|a| AttachmentSelection::Keep(a.id))
+                .collect(),
+            extracts: Vec::new(),
+        }
+    }
+
+    /// The input attachment ids the output keeps
+    pub fn kept_attachments(&self) -> impl Iterator<Item = u64> {
+        self.attachments.iter().filter_map(|a| match a {
+            AttachmentSelection::Keep(id) => Some(*id),
+            AttachmentSelection::Attach { .. } => None,
+        })
+    }
+
+    /// The files attached to the output, with their stored-name overrides
+    pub fn attached_files(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
+        self.attachments.iter().filter_map(|a| match a {
+            AttachmentSelection::Attach { path, name } => Some((path.as_path(), name.as_deref())),
+            AttachmentSelection::Keep(_) => None,
+        })
+    }
+
+    /// Borrow every selectable track of the file at `path`, described by
+    /// `info`, after the tracks already kept. A path already among the
+    /// extras is reused, and a track already kept is not doubled. Returns
+    /// the file's source id, or `None` for a file with nothing to borrow,
+    /// which is left out
+    pub fn add_extra(&mut self, path: PathBuf, info: &MediaInfo) -> Option<usize> {
+        if !info
+            .tracks
+            .iter()
+            .any(|t| TrackSelection::keeping(t).is_some())
+        {
+            return None;
+        }
+
+        let source = match self.extras.iter().position(|p| same_path(p, &path)) {
+            Some(at) => at + 1,
+            None => {
+                self.extras.push(path);
+                self.extras.len()
+            }
+        };
+
+        for selection in info
+            .tracks
+            .iter()
+            .filter_map(|t| TrackSelection::keeping_from(source, t))
+        {
+            if self.track_mut(selection.track_ref()).is_none() {
+                self.tracks.push(selection);
+            }
+        }
+
+        Some(source)
+    }
+
+    /// Drop the extras nothing reads, renumbering the rest.
+    pub fn prune_extras(&mut self) {
+        let referenced: Vec<usize> = (1..=self.extras.len())
+            .filter(|source| self.reads(*source))
+            .collect();
+        if referenced.len() == self.extras.len() {
+            return;
+        }
+
+        self.extras = referenced
+            .iter()
+            .map(|&source| self.extras[source - 1].clone())
+            .collect();
+        let renumber = |source: &mut usize| {
+            if let Some(at) = referenced.iter().position(|s| s == source) {
+                *source = at + 1;
+            }
+        };
+        for t in &mut self.tracks {
+            renumber(&mut t.source);
+        }
+        for e in &mut self.extracts {
+            if let Extraction::Track { track, .. } = e {
+                renumber(&mut track.source);
+            }
+        }
+    }
+
+    /// The container the job leaves behind: the new file, else the source,
+    /// edited in place or left untouched
+    pub fn target(&self) -> &Path {
+        match &self.destination {
+            Destination::NewFile { path } => path,
+            Destination::InPlace | Destination::Untouched => &self.input,
+        }
+    }
+
+    pub fn in_place(&self) -> bool {
+        self.destination.in_place()
+    }
+
+    /// The file behind mkvmerge file id `source`
+    pub fn source_path(&self, source: usize) -> Option<&Path> {
+        match source {
+            0 => Some(&self.input),
+            n => self.extras.get(n - 1).map(PathBuf::as_path),
+        }
+    }
+
+    /// Every file mkvmerge reads, in file id order
+    pub fn sources(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.input.as_path()).chain(self.extras.iter().map(PathBuf::as_path))
+    }
+
+    /// Sources that will actually be read during the processing
+    pub fn read_sources(&self) -> impl Iterator<Item = &Path> {
+        self.sources()
+            .enumerate()
+            .filter(|(source, _)| *source == 0 || self.reads(*source))
+            .map(|(_, path)| path)
+    }
+
+    /// Whether a kept track or an extraction reads mkvmerge file `source`
+    fn reads(&self, source: usize) -> bool {
+        self.tracks.iter().any(|t| t.source == source)
+            || self.extracts.iter().any(|e| e.source() == source)
+    }
+
+    /// The selection for `track`, if it is part of this spec
+    pub fn track_mut(&mut self, track: TrackRef) -> Option<&mut TrackSelection> {
+        self.tracks.iter_mut().find(|t| t.track_ref() == track)
+    }
+
+    /// Reduce and reorder the selection to exactly `tracks`, in that order.
+    pub fn select_tracks(&mut self, tracks: &[TrackRef]) -> Result<(), SpecError> {
+        let mut selected = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            match self.tracks.iter().find(|t| t.track_ref() == *track) {
+                Some(t) => selected.push(t.clone()),
+                None => return Err(SpecError::UnknownTrack { track: *track }),
+            }
+        }
+
+        self.tracks = selected;
+        Ok(())
+    }
+
+    /// Make `track` the default of its class: its flag is set, every other
+    /// selected track of the same class is explicitly demoted.
+    /// [`SpecError::NotSelected`] when `track` is not part of the selection
+    pub fn make_default(&mut self, track: TrackRef) -> Result<(), SpecError> {
+        let Some(kind) = self.track_mut(track).map(|t| t.kind) else {
+            return Err(SpecError::NotSelected { track });
+        };
+
+        for t in &mut self.tracks {
+            if t.kind == kind {
+                t.default = Some(t.track_ref() == track);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// A borrowed track flagged default in its file yields to the input's
+    /// default of the class
+    pub fn yield_borrowed_defaults(&mut self, probes: &[MediaInfo]) {
+        for i in 0..self.tracks.len() {
+            let t = &self.tracks[i];
+            if t.source == 0 || !t.is_default(probes) {
+                continue;
+            }
+
+            let taken =
+                self.tracks.iter().enumerate().any(|(j, o)| {
+                    o.kind == t.kind && (o.source == 0 || j < i) && o.is_default(probes)
+                });
+            if taken {
+                self.tracks[i].default = Some(false);
+            }
+        }
+    }
+}
+
+impl TrackSelection {
+    /// The flag as the spec has it: either applied edit or the probed value
+    pub fn is_default(&self, probes: &[MediaInfo]) -> bool {
+        self.default.unwrap_or_else(|| {
+            probes
+                .get(self.source)
+                .and_then(|p| p.track(self.id))
+                .is_some_and(|(_, c)| c.default)
+        })
+    }
+
+    /// The identity selection for `track` of the input
+    pub fn keeping(track: &Track) -> Option<TrackSelection> {
+        TrackSelection::keeping_from(0, track)
+    }
+
+    /// The identity selection for `track` of mkvmerge file `source`
+    pub fn keeping_from(source: usize, track: &Track) -> Option<TrackSelection> {
+        let kind = track.kind()?;
+        let common = track.common()?;
+        Some(TrackSelection {
+            source,
+            id: u64::from(common.index),
+            kind,
+            uid: common.uid,
+            default: None,
+            forced: None,
+            hearing_impaired: None,
+            visual_impaired: None,
+            commentary: None,
+            original: None,
+            text_descriptions: None,
+            language: None,
+            name: Edit::Keep,
+        })
+    }
+
+    pub fn track_ref(&self) -> TrackRef {
+        TrackRef {
+            source: self.source,
+            id: self.id,
+        }
+    }
+}
+
+/// The name an attached file is stored under: the given one, else the
+/// file's own
+pub fn attachment_name(path: &Path, name: Option<&str>) -> String {
+    match name {
+        Some(name) => name.to_owned(),
+        None => path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+    }
+}
+
+/// Best-effort "same file" check without touching the filesystem
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let abs = |p: &Path| {
+        // `absolute("")` is an error, though an empty parent means the
+        // current folder
+        let p = if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        };
+        std::path::absolute(p).unwrap_or_else(|_| p.to_owned())
+    };
+    let (a, b) = (abs(a), abs(b));
+
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+// `serde` doesn't support `#[serde(default = true)]` for bools, so we need a function
+fn yes() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{attachment, info, subtitle, video};
+    use std::slice::from_ref;
+
+    fn audio(index: u32, uid: Option<u64>) -> Track {
+        let mut track = crate::testing::audio(index);
+        track.common_mut().unwrap().uid = uid;
+        track
+    }
+
+    #[test]
+    fn keeping_all_selects_real_tracks_only() {
+        let mut info = info(vec![
+            video(0),
+            audio(1, Some(7)),
+            subtitle(2),
+            Track::Other {
+                index: 3,
+                codec_type: "data".to_owned(),
+            },
+        ]);
+        info.attachments.push(attachment(1));
+
+        let spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        let picked: Vec<(u64, TrackKind)> = spec.tracks.iter().map(|t| (t.id, t.kind)).collect();
+        assert_eq!(
+            picked,
+            vec![
+                (0, TrackKind::Video),
+                (1, TrackKind::Audio),
+                (2, TrackKind::Subtitle),
+            ]
+        );
+        assert_eq!(spec.tracks[1].uid, Some(7));
+        assert_eq!(spec.title, Edit::Keep);
+        assert!(spec.keep_chapters);
+        assert_eq!(spec.attachments, vec![AttachmentSelection::Keep(1)]);
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+    }
+
+    #[test]
+    fn spec_roundtrips_through_serde() {
+        let info = info(vec![video(0), audio(1, Some(7))]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+        spec.title = Edit::Set("New Title".to_owned());
+        spec.tracks[1].default = Some(true);
+        spec.tracks[1].name = Edit::Clear;
+        spec.attachments = vec![
+            AttachmentSelection::Keep(2),
+            AttachmentSelection::Attach {
+                path: "cover.png".into(),
+                name: Some("cover.png".into()),
+            },
+        ];
+        spec.extras.push("extra.mkv".into());
+        spec.tracks[1].source = 1;
+        spec.extracts.push(Extraction::track(
+            TrackRef { source: 1, id: 1 },
+            "extra.ac3",
+        ));
+        spec.extracts.push(Extraction::attachment(2, "cover.png"));
+
+        let roundtrip = |spec: &RemuxSpec| {
+            let json = serde_json::to_string(spec).unwrap();
+            assert_eq!(serde_json::from_str::<RemuxSpec>(&json).unwrap(), *spec);
+        };
+        roundtrip(&spec);
+        spec.destination = Destination::InPlace;
+        roundtrip(&spec);
+        spec.destination = Destination::Untouched;
+        roundtrip(&spec);
+    }
+
+    #[test]
+    fn spec_deserializes_with_defaults() {
+        // hand-written presets may omit everything that has a default
+        let spec: RemuxSpec = serde_json::from_str(
+            r#"{
+                "input": "in.mkv",
+                "destination": {"new_file": {"path": "out.mkv"}},
+                "tracks": [{"id": 0, "kind": "Video"}]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(spec.title, Edit::Keep);
+        assert!(spec.keep_chapters);
+        assert!(spec.attachments.is_empty());
+        assert!(spec.extracts.is_empty());
+        assert!(!spec.overwrite, "overwriting is opt-in");
+        assert_eq!(spec.target(), Path::new("out.mkv"));
+        assert!(spec.extras.is_empty());
+        let t = &spec.tracks[0];
+        assert_eq!(t.source, 0, "a bare track is the input's");
+        assert_eq!((t.uid, t.default, t.forced), (None, None, None));
+        assert_eq!((&t.language, &t.name), (&None, &Edit::Keep));
+
+        // in place is a bare tag: no path to fabricate or ignore
+        let spec: RemuxSpec = serde_json::from_str(
+            r#"{
+                "input": "in.mkv",
+                "destination": "in_place",
+                "tracks": [{"id": 0, "kind": "Video"}]
+            }"#,
+        )
+        .unwrap();
+        assert!(spec.in_place());
+        assert_eq!(spec.target(), Path::new("in.mkv"));
+
+        // so is untouched; an extraction spells its track out
+        let spec: RemuxSpec = serde_json::from_str(
+            r#"{
+                "input": "in.mkv",
+                "destination": "untouched",
+                "tracks": [{"id": 0, "kind": "Video"}],
+                "extracts": [{"track": {"track": {"source": 0, "id": 0}, "path": "in.hevc"}}]
+            }"#,
+        )
+        .unwrap();
+        assert!(!spec.destination.writes_container());
+        assert_eq!(
+            spec.extracts,
+            [Extraction::track(TrackRef::input(0), "in.hevc")]
+        );
+    }
+
+    #[test]
+    fn select_tracks_reduces_and_reorders() {
+        let info = info(vec![video(0), audio(1, None), subtitle(2)]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        spec.select_tracks(&[2, 0].map(TrackRef::input)).unwrap();
+        let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [2, 0]);
+
+        // an unknown id leaves the selection untouched
+        assert_eq!(
+            spec.select_tracks(&[0, 9].map(TrackRef::input)),
+            Err(SpecError::UnknownTrack {
+                track: TrackRef::input(9)
+            })
+        );
+        let ids: Vec<u64> = spec.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [2, 0]);
+    }
+
+    #[test]
+    fn make_default_is_exclusive_within_the_class() {
+        let info = info(vec![video(0), audio(1, None), audio(2, None), subtitle(3)]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+
+        spec.make_default(TrackRef::input(2)).unwrap();
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(
+            defaults,
+            [None, Some(false), Some(true), None],
+            "the sibling audio is demoted; video and subtitle are untouched"
+        );
+
+        assert_eq!(
+            spec.make_default(TrackRef::input(9)),
+            Err(SpecError::NotSelected {
+                track: TrackRef::input(9)
+            }),
+            "an unselected id changes nothing"
+        );
+    }
+
+    /// The input (video 0, audio 1) with `extra.mkv` (audio 0 with UID 9,
+    /// subtitle 1) borrowed whole
+    fn with_extra() -> (Vec<MediaInfo>, RemuxSpec) {
+        let input = info(vec![video(0), audio(1, None)]);
+        let extra = info(vec![audio(0, Some(9)), subtitle(1)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        spec.extras.push("extra.mkv".into());
+        spec.tracks.extend(
+            extra
+                .tracks
+                .iter()
+                .filter_map(|t| TrackSelection::keeping_from(1, t)),
+        );
+        (vec![input, extra], spec)
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn an_extra_is_the_same_source_in_any_case_spelling() {
+        let input = info(vec![video(0)]);
+        let extra = info(vec![audio(0, None)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+
+        assert_eq!(spec.add_extra("extra.mkv".into(), &extra), Some(1));
+        assert_eq!(spec.add_extra("EXTRA.mkv".into(), &extra), Some(1));
+        assert_eq!(spec.extras, [PathBuf::from("extra.mkv")]);
+    }
+
+    #[test]
+    fn selection_edits_reach_across_sources() {
+        let (_, mut spec) = with_extra();
+        let borrowed = TrackRef { source: 1, id: 0 };
+
+        // the extra's audio becomes the default: the input's is demoted
+        spec.make_default(borrowed).unwrap();
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(defaults, [None, Some(false), Some(true), None]);
+
+        spec.track_mut(borrowed).unwrap().forced = Some(true);
+        assert_eq!(spec.tracks[2].forced, Some(true));
+        assert_eq!(spec.tracks[1].forced, None, "1 is another track");
+
+        spec.select_tracks(&[borrowed, TrackRef::input(0)]).unwrap();
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(refs, [borrowed, TrackRef::input(0)]);
+    }
+
+    #[test]
+    fn borrowed_defaults_yield_to_the_inputs() {
+        let flagged = |mut track: Track| {
+            track.common_mut().unwrap().default = true;
+            track
+        };
+        let input = info(vec![video(0), flagged(audio(1, None))]);
+        let extra = info(vec![flagged(audio(0, None)), flagged(audio(1, None))]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        spec.add_extra("extra.mkv".into(), &extra);
+        spec.yield_borrowed_defaults(&[input.clone(), extra.clone()]);
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(
+            defaults,
+            [None, None, Some(false), Some(false)],
+            "the input keeps its default"
+        );
+
+        // an input without one: the first borrowed default stands
+        let quiet = info(vec![video(0), audio(1, None)]);
+        let mut spec = RemuxSpec::keeping_all(&quiet, "in.mkv", "out.mkv");
+        spec.add_extra("extra.mkv".into(), &extra);
+        spec.yield_borrowed_defaults(&[quiet, extra]);
+        let defaults: Vec<Option<bool>> = spec.tracks.iter().map(|t| t.default).collect();
+        assert_eq!(defaults, [None, None, None, Some(false)]);
+    }
+
+    #[test]
+    fn pruning_drops_the_extras_nothing_borrows_from() {
+        let input = info(vec![video(0)]);
+        let first = info(vec![audio(0, None)]);
+        let second = info(vec![subtitle(0)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        assert_eq!(spec.add_extra("a.ac3".into(), &first), Some(1));
+        assert_eq!(spec.add_extra("b.srt".into(), &second), Some(2));
+
+        spec.prune_extras();
+        assert_eq!(spec.extras.len(), 2, "everything borrowed: no change");
+
+        spec.tracks.retain(|t| t.source != 1);
+        spec.prune_extras();
+        assert_eq!(spec.extras, [PathBuf::from("b.srt")]);
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(
+            refs,
+            [TrackRef::input(0), TrackRef { source: 1, id: 0 }],
+            "the survivor is renumbered"
+        );
+
+        spec.tracks.retain(|t| t.source == 0);
+        spec.prune_extras();
+        assert_eq!(spec.extras, [] as [PathBuf; 0]);
+    }
+
+    #[test]
+    fn add_extra_borrows_a_file_once() {
+        let input = info(vec![video(0)]);
+        let extra = info(vec![audio(0, None), subtitle(1)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+
+        assert_eq!(spec.add_extra("extra.mkv".into(), &extra), Some(1));
+        assert_eq!(
+            spec.add_extra("extra.mkv".into(), &extra),
+            Some(1),
+            "reused"
+        );
+        assert_eq!(spec.extras, [PathBuf::from("extra.mkv")]);
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(
+            refs,
+            [
+                TrackRef::input(0),
+                TrackRef { source: 1, id: 0 },
+                TrackRef { source: 1, id: 1 }
+            ]
+        );
+
+        let subs = info(vec![subtitle(0)]);
+        assert_eq!(spec.add_extra("subs.srt".into(), &subs), Some(2));
+        assert_eq!(
+            spec.add_extra("empty.mkv".into(), &info(vec![])),
+            None,
+            "nothing to borrow"
+        );
+        assert_eq!(spec.extras.len(), 2, "and not registered");
+        assert_eq!(spec.validate(&[input, extra, subs]), Ok(()));
+    }
+
+    #[test]
+    fn an_empty_folder_is_the_current_one() {
+        assert!(same_path(Path::new(""), Path::new(".")));
+        assert!(same_path(Path::new("a.srt"), Path::new("./a.srt")));
+        assert!(!same_path(Path::new("a.srt"), Path::new("b/a.srt")));
+    }
+}

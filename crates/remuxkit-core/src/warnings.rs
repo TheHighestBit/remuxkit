@@ -1,10 +1,9 @@
 use std::fmt;
 
-use super::changes::attachment_name;
-use super::cover::is_cover_name;
-use super::spec::{RemuxSpec, TrackKind, TrackRef, selectable};
-use crate::probe::MediaInfo;
+use crate::cover::is_cover_name;
 use crate::probe::display::format_duration;
+use crate::probe::{MediaInfo, TrackKind};
+use crate::spec::{RemuxSpec, TrackRef, attachment_name};
 
 /// How far a borrowed track's length may stray from the input's before it
 /// looks like another cut, or the wrong file
@@ -102,15 +101,9 @@ fn duration_gaps(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
         .filter(|t| t.source != 0 && matches!(t.kind, TrackKind::Video | TrackKind::Audio))
         .filter_map(|t| {
             let probe = probes.get(t.source)?;
-            let track = probe
-                .tracks
-                .iter()
-                .find(|track| selectable(track).is_some_and(|(id, ..)| id == t.id))?;
+            let (_, common) = probe.track(t.id)?;
             // a bare stream's length is its file's
-            let secs = track
-                .common()?
-                .duration_secs
-                .or(probe.container.duration_secs)?;
+            let secs = common.duration_secs.or(probe.container.duration_secs)?;
 
             ((secs - input_secs).abs() > DURATION_TOLERANCE_SECS).then(|| Warning::DurationGap {
                 track: t.track_ref(),
@@ -168,7 +161,7 @@ fn name_clashes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
 mod tests {
     use super::*;
     use crate::probe::{Attachment, Track};
-    use crate::remux::spec::AttachmentSelection;
+    use crate::spec::AttachmentSelection;
     use crate::testing::{attachment, audio, info, subtitle, video};
 
     fn lasting(track: Track, secs: f64) -> Track {
@@ -264,7 +257,7 @@ mod tests {
 
         // a job that leaves the container alone carries no cover art
         let mut alone = spec.clone();
-        alone.destination = crate::remux::Destination::Untouched;
+        alone.destination = crate::spec::Destination::Untouched;
         assert!(warnings(&alone, std::slice::from_ref(&input)).is_empty());
 
         // dropping it settles the matter

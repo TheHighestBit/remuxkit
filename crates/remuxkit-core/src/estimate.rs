@@ -1,6 +1,7 @@
-use super::spec::{Destination, RemuxSpec, TrackRef, selectable};
-use crate::probe::MediaInfo;
 use std::path::Path;
+
+use crate::probe::MediaInfo;
+use crate::spec::{Destination, RemuxSpec, TrackRef};
 
 /// Estimate of the output size
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -71,19 +72,21 @@ fn sizes<'a>(
     probe: &'a MediaInfo,
     kept: bool,
 ) -> impl Iterator<Item = Option<u64>> + 'a {
-    probe.tracks.iter().filter_map(move |t| {
-        let (id, ..) = selectable(t)?;
-        let track = TrackRef { source, id };
+    probe.selectable().filter_map(move |(_, common)| {
+        let track = TrackRef {
+            source,
+            id: u64::from(common.index),
+        };
         let selected = spec.tracks.iter().any(|s| s.track_ref() == track);
 
-        (selected == kept).then(|| probe.track_size(t.common()?))
+        (selected == kept).then(|| probe.track_size(common))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::spec::{AttachmentSelection, Destination, TrackSelection};
+    use crate::spec::{AttachmentSelection, Destination, TrackSelection};
     use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 

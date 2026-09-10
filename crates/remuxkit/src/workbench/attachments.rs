@@ -5,7 +5,8 @@ use iced::widget::{Row, column, container, image, row, space, tooltip};
 use iced::{Center, ContentFit};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{Attachment, MediaInfo};
-use remuxkit_core::remux::{ExtractRef, Extraction, RemuxSpec, Warning, attachment_name};
+use remuxkit_core::spec::{ExtractRef, Extraction, RemuxSpec, attachment_name};
+use remuxkit_core::warnings::Warning;
 
 use super::Message;
 use super::rows::{

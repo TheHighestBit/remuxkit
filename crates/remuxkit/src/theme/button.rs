@@ -1,6 +1,6 @@
 use iced::border;
 use iced::widget::button::{Catalog, Status, Style, StyleFn};
-use remuxkit_core::remux::TrackKind;
+use remuxkit_core::probe::TrackKind;
 
 use super::Theme;
 

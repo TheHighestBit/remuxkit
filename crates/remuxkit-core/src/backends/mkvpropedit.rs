@@ -1,15 +1,30 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-use super::args::safe_path;
-use super::changes::{Change, changes};
-use super::cover::cover_mime;
-use super::spec::{RemuxSpec, TrackRef};
+use super::command;
+use super::mkvmerge::safe_path;
+use super::mkvtoolnix::{self, Job};
+use crate::changes::{Change, changes};
+use crate::cover::cover_mime;
+use crate::error::Error;
 use crate::probe::MediaInfo;
+use crate::spec::{RemuxSpec, TrackFlag, TrackRef};
+use crate::tools::Tools;
+
+/// Spawn mkvpropedit with `args` as a streaming job. Must be called from
+/// within a tokio runtime
+pub(crate) fn spawn(tools: &Tools, args: &[OsString]) -> Result<Job, Error> {
+    let mut cmd = command(&tools.mkvpropedit);
+    // leave the process orphaned on drop, otherwise the source might get
+    // corrupted
+    cmd.kill_on_drop(false);
+
+    mkvtoolnix::spawn(cmd, "mkvpropedit", args)
+}
 
 /// Compile the metadata and attachment edits of an in-place [`RemuxSpec`]
-/// into the mkvpropedit argument vector applying them to the source file.
-pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
+/// into the mkvpropedit argument vector applying them to the source file
+pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
     let mut args = vec![safe_path(&spec.input)];
     // each track's `--set`/`--delete` ops, keyed and emitted in source order
     let mut tracks: BTreeMap<TrackRef, Vec<OsString>> = BTreeMap::new();
@@ -36,7 +51,7 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsStri
                 track, flag, set, ..
             } => tracks.entry(track).or_default().extend([
                 "--set".into(),
-                format!("{}={}", flag.mkvpropedit_property(), u8::from(set)).into(),
+                format!("{}={}", flag_property(flag), u8::from(set)).into(),
             ]),
             Change::Default { from, to, .. } => {
                 for track in from.iter().filter(|t| !to.contains(t)) {
@@ -105,6 +120,19 @@ pub fn to_mkvpropedit_args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsStri
     args
 }
 
+/// The flag as `--set` names it
+fn flag_property(flag: TrackFlag) -> &'static str {
+    match flag {
+        TrackFlag::Default => "flag-default",
+        TrackFlag::Forced => "flag-forced",
+        TrackFlag::HearingImpaired => "flag-hearing-impaired",
+        TrackFlag::VisualImpaired => "flag-visual-impaired",
+        TrackFlag::Commentary => "flag-commentary",
+        TrackFlag::Original => "flag-original",
+        TrackFlag::TextDescriptions => "flag-text-descriptions",
+    }
+}
+
 /// `track:=UID` pins the exact track; positional `track:N` (1-based file
 /// order) when the source carries no UIDs
 fn selector(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> String {
@@ -143,8 +171,9 @@ fn attachment_selector(probe: &MediaInfo, id: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::args as compile;
     use super::*;
-    use crate::remux::spec::{AttachmentSelection, Edit, TrackSelection};
+    use crate::spec::{AttachmentSelection, Edit, TrackSelection};
     use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -178,10 +207,7 @@ mod tests {
     #[test]
     fn identity_emits_only_the_input() {
         let probe = sample();
-        assert_eq!(
-            strs(&to_mkvpropedit_args(&spec(&probe), from_ref(&probe))),
-            ["in.mkv"]
-        );
+        assert_eq!(strs(&compile(&spec(&probe), from_ref(&probe))), ["in.mkv"]);
     }
 
     #[test]
@@ -195,7 +221,7 @@ mod tests {
         s.tracks[1].forced = Some(false); // was not forced
         s.tracks[2].language = Some("de".to_owned()); // `ger` already
         s.tracks[2].name = Edit::Clear; // had no name
-        assert_eq!(strs(&to_mkvpropedit_args(&s, from_ref(&probe))), ["in.mkv"]);
+        assert_eq!(strs(&compile(&s, from_ref(&probe))), ["in.mkv"]);
     }
 
     #[test]
@@ -210,7 +236,7 @@ mod tests {
         s.tracks[2].name = Edit::Set("German".to_owned());
 
         assert_eq!(
-            strs(&to_mkvpropedit_args(&s, from_ref(&probe))),
+            strs(&compile(&s, from_ref(&probe))),
             [
                 "in.mkv",
                 "--edit",
@@ -249,7 +275,7 @@ mod tests {
         s.tracks[3].text_descriptions = Some(true);
 
         assert_eq!(
-            strs(&to_mkvpropedit_args(&s, from_ref(&probe))),
+            strs(&compile(&s, from_ref(&probe))),
             [
                 "in.mkv",
                 "--edit",
@@ -280,7 +306,7 @@ mod tests {
         let mut s = spec(&probe);
         s.select_tracks(&[3, 0].map(TrackRef::input)).unwrap(); // drops both audios, reorders
         s.keep_chapters = false;
-        assert_eq!(strs(&to_mkvpropedit_args(&s, from_ref(&probe))), ["in.mkv"]);
+        assert_eq!(strs(&compile(&s, from_ref(&probe))), ["in.mkv"]);
 
         // a borrowed track's edits have no in-place form either
         let probes = vec![sample(), info(vec![audio(0)])];
@@ -289,7 +315,7 @@ mod tests {
         let mut borrowed = TrackSelection::keeping_from(1, &probes[1].tracks[0]).unwrap();
         borrowed.forced = Some(true);
         s.tracks.push(borrowed);
-        assert_eq!(strs(&to_mkvpropedit_args(&s, &probes)), ["in.mkv"]);
+        assert_eq!(strs(&compile(&s, &probes)), ["in.mkv"]);
     }
 
     #[test]
@@ -312,7 +338,7 @@ mod tests {
         ]; // drops 1 (pinned by UID) and 2 (by id: the probe knows no UID)
 
         assert_eq!(
-            strs(&to_mkvpropedit_args(&s, from_ref(&probe))),
+            strs(&compile(&s, from_ref(&probe))),
             [
                 "in.mkv",
                 "--edit",
@@ -347,7 +373,7 @@ mod tests {
             name: None,
         });
 
-        let args = to_mkvpropedit_args(&s, from_ref(&probe));
+        let args = compile(&s, from_ref(&probe));
         for (arg, name) in [(&args[0], "-weird.mkv"), (&args[4], "=cover.png")] {
             let path = std::path::Path::new(arg);
             assert!(path.is_absolute() && path.ends_with(name), "got: {path:?}");

@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use remuxkit_core::probe::{self, Attachment, MediaInfo, TrackCommon};
-use remuxkit_core::remux::extract::{attachment_path, derived_path, effective_codec_id, extension};
-use remuxkit_core::remux::{
-    Destination, ExtractRef, Extraction, RemuxSpec, TrackKind, TrackRef, TrackSelection,
+use remuxkit_core::backends::mkvextract::extension;
+use remuxkit_core::ops::extract::{attachment_path, derived_path, effective_codec_id};
+use remuxkit_core::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind};
+use remuxkit_core::spec::{
+    Destination, ExtractRef, Extraction, RemuxSpec, TrackRef, TrackSelection,
 };
 use remuxkit_core::tools::Tools;
 
@@ -187,8 +188,8 @@ mod tests {
     use crate::Kind;
     use crate::commands::remux::render_plan;
     use crate::theme::Theme;
+    use remuxkit_core::plan::plan;
     use remuxkit_core::probe::Track;
-    use remuxkit_core::remux::plan;
     use remuxkit_core::testing::{attachment, fixture, info, subtitle, video};
 
     fn extract_opts() -> ExtractOpts {

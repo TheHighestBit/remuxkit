@@ -6,9 +6,9 @@ use iced::{Center, Color, Fill, Padding, Right};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::display::{format_bitrate, format_fps, format_khz, format_size};
 use remuxkit_core::probe::{
-    AudioTrack, SpatialAudio, SubtitleKind, SubtitleTrack, TrackCommon, VideoTrack,
+    AudioTrack, SpatialAudio, SubtitleKind, SubtitleTrack, TrackCommon, TrackKind, VideoTrack,
 };
-use remuxkit_core::remux::{Edit, ExtractRef, TrackFlag, TrackKind, TrackRef, TrackSelection};
+use remuxkit_core::spec::{Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection};
 
 use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
 use super::languages::Entry;

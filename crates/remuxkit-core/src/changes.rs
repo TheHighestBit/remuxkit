@@ -1,11 +1,10 @@
-use super::spec::{
-    Edit, Extraction, RemuxSpec, SpecError, TrackFlag, TrackKind, TrackRef, TrackSelection,
-    selectable,
-};
 use crate::languages;
 use crate::probe::display::format_size;
-use crate::probe::{MediaInfo, TrackCommon};
+use crate::probe::{MediaInfo, TrackCommon, TrackKind};
 use crate::span::{Line, Part, Role, Span};
+use crate::spec::{
+    Edit, Extraction, RemuxSpec, TrackFlag, TrackRef, TrackSelection, attachment_name,
+};
 
 /// How the output differs from the source
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -303,41 +302,11 @@ impl std::fmt::Display for Change {
 }
 
 /// `"The Title"`, or `none` when absent
-pub fn quoted(s: &Option<String>) -> String {
+fn quoted(s: &Option<String>) -> String {
     match s {
         Some(s) => format!("\"{s}\""),
         None => "none".to_owned(),
     }
-}
-
-/// Why this spec cannot run in place; empty = mkvpropedit can realize it
-/// against this source.
-pub(super) fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
-    let mut errors = Vec::new();
-
-    if !probes[0].container.is_matroska() {
-        errors.push(SpecError::InPlaceNotMatroska);
-    }
-
-    let changes = changes(spec, probes);
-    if !changes.iter().any(Change::touches_container) {
-        errors.push(SpecError::InPlaceNothingToDo);
-    }
-
-    for change in changes.iter().filter(|c| c.needs_remux()) {
-        errors.push(SpecError::InPlaceNeedsRemux {
-            change: change.to_string(),
-        });
-    }
-
-    errors
-}
-
-/// Whether mkvpropedit can realize this spec against this source in
-/// place: a Matroska file, at least one change, and no change that needs
-/// a full remux.
-pub fn in_place_possible(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
-    in_place_blockers(spec, probes).is_empty()
 }
 
 /// Calculates the differences between the sources and the resulting
@@ -369,15 +338,14 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
         .iter()
         .enumerate()
         .flat_map(|(source, probe)| {
-            probe.tracks.iter().filter_map(move |t| {
-                let (id, kind, _) = selectable(t)?;
-                let common = t.common()?;
-                Some((
+            probe.selectable().map(move |(kind, common)| {
+                let id = u64::from(common.index);
+                (
                     TrackRef { source, id },
                     kind,
                     common,
                     probe.track_size(common),
-                ))
+                )
             })
         })
         .collect();
@@ -495,18 +463,6 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
     out
 }
 
-/// The name an attached file is stored under. Either the user supplied name
-/// or the name from the file path.
-pub fn attachment_name(path: &std::path::Path, name: Option<&str>) -> String {
-    match name {
-        Some(name) => name.to_owned(),
-        None => path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string()),
-    }
-}
-
 /// The kept track's edits that take effect, in flag, language, name order
 fn track_changes(
     out: &mut Vec<Change>,
@@ -582,7 +538,7 @@ fn present(value: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remux::spec::{AttachmentSelection, Destination};
+    use crate::spec::AttachmentSelection;
     use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -785,40 +741,6 @@ mod tests {
     }
 
     #[test]
-    fn in_place_possible_needs_matroska_and_quick_changes() {
-        let mut probe = sample();
-        probe.container.format = Some("matroska,webm".to_owned());
-        probe.attachments.push(attachment(1));
-
-        // no changes: nothing to apply
-        assert!(!in_place_possible(&spec(&probe), from_ref(&probe)));
-
-        // a metadata edit qualifies
-        let mut s = spec(&probe);
-        s.tracks[1].forced = Some(true);
-        assert!(in_place_possible(&s, from_ref(&probe)));
-
-        // so does an attachment swap
-        let mut s = spec(&probe);
-        s.attachments = vec![AttachmentSelection::Attach {
-            path: "cover.png".into(),
-            name: None,
-        }];
-        assert!(in_place_possible(&s, from_ref(&probe)));
-
-        // a drop alongside poisons the whole set
-        s.select_tracks(&[0, 1, 3].map(TrackRef::input)).unwrap();
-        assert!(!in_place_possible(&s, from_ref(&probe)));
-
-        // never for a non-Matroska source
-        let mut mp4 = sample();
-        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
-        let mut s = spec(&mp4);
-        s.tracks[1].forced = Some(true);
-        assert!(!in_place_possible(&s, from_ref(&mp4)));
-    }
-
-    #[test]
     fn structural_changes_need_a_remux() {
         let need: &[Change] = &[
             Change::Drop {
@@ -924,7 +846,7 @@ mod tests {
         );
 
         probes[0].container.format = Some("matroska,webm".to_owned());
-        assert!(!in_place_possible(&s, &probes));
+        assert!(!s.in_place_possible(&probes));
 
         // its edits diff against its own file; the class default reaches it
         let (probes, mut s) = with_extra();
@@ -1093,24 +1015,6 @@ mod tests {
             out[1].to_string(),
             "extract attachment #1 · cover.jpg · 84.5 KiB"
         );
-    }
-
-    #[test]
-    fn an_extraction_is_not_an_in_place_change() {
-        let mut probe = sample();
-        probe.container.format = Some("matroska,webm".to_owned());
-        let mut s = spec(&probe);
-        s.destination = Destination::InPlace;
-        s.extracts
-            .push(Extraction::track(TrackRef::input(1), "in.ac3"));
-        assert_eq!(
-            in_place_blockers(&s, from_ref(&probe)),
-            vec![SpecError::InPlaceNothingToDo]
-        );
-
-        // beside a metadata edit it is an ordinary two-step job
-        s.tracks[1].forced = Some(true);
-        assert!(in_place_possible(&s, from_ref(&probe)));
     }
 
     #[test]

@@ -1,11 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use remuxkit_core::error::Error;
-use remuxkit_core::job::{JobError, JobEvent, JobOutcome};
+use remuxkit_core::job::{self, JobError, JobEvent, JobOutcome, Verification};
 use remuxkit_core::probe;
-use remuxkit_core::remux::{
-    self, AttachmentSelection, Edit, Extraction, RemuxSpec, SpecError, TrackRef, TrackSelection,
-    Verification,
+use remuxkit_core::spec::{
+    AttachmentSelection, Destination, Edit, Extraction, RemuxSpec, SpecError, TrackRef,
+    TrackSelection,
 };
 use remuxkit_core::tools::Tools;
 
@@ -136,7 +136,7 @@ async fn extractions_land_beside_an_untouched_source() {
     let before = std::fs::metadata(&input).unwrap().len();
 
     let info = probe::probe_with(&tools, &input).await.unwrap();
-    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), remux::Destination::Untouched);
+    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), Destination::Untouched);
     let audio = dir.join("input.eng.ac3");
     let subs = dir.join("input.eng.srt");
     spec.extracts = vec![
@@ -144,7 +144,7 @@ async fn extractions_land_beside_an_untouched_source() {
         Extraction::track(TrackRef::input(2), &subs),
     ];
 
-    let mut running = remux::run(&tools, &spec);
+    let mut running = job::run(&tools, &spec);
     let mut events = Vec::new();
     while let Some(event) = running.events.recv().await {
         events.push(event);
@@ -203,7 +203,7 @@ async fn drop_and_keep_reads_once_and_remuxes_once() {
     spec.extracts
         .push(Extraction::track(TrackRef::input(2), &german));
 
-    let mut running = remux::run(&tools, &spec);
+    let mut running = job::run(&tools, &spec);
     let mut events = Vec::new();
     while let Some(event) = running.events.recv().await {
         events.push(event);
@@ -294,7 +294,7 @@ async fn remux_round_trips_through_verification() {
     spec.tracks[1].name = Edit::Set("Main Audio".to_owned());
     spec.title = Edit::Set("@Round Trip".to_owned());
 
-    let mut running = remux::run(&tools, &spec);
+    let mut running = job::run(&tools, &spec);
     let mut saw_progress = false;
     while let Some(event) = running.events.recv().await {
         if matches!(event, JobEvent::Progress(_)) {
@@ -332,7 +332,7 @@ async fn in_place_edit_round_trips_through_verification() {
     let input = synthesize(&ffmpeg, &dir).await;
 
     let info = probe::probe_with(&tools, &input).await.unwrap();
-    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), remux::Destination::InPlace);
+    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), Destination::InPlace);
 
     // retitle, promote the German audio, and re-tag the English one
     spec.title = Edit::Set("Edited In Place".to_owned());
@@ -340,7 +340,7 @@ async fn in_place_edit_round_trips_through_verification() {
     spec.tracks[1].language = Some("de".to_owned());
     spec.tracks[1].name = Edit::Set("Was English".to_owned());
 
-    let mut running = remux::run(&tools, &spec);
+    let mut running = job::run(&tools, &spec);
     while running.events.recv().await.is_some() {}
     let report = running.wait().await.unwrap();
 
@@ -378,7 +378,7 @@ async fn in_place_attachment_swap_round_trips() {
     // attach the cover under its reserved name
     let info = probe::probe_with(&tools, &input).await.unwrap();
     assert!(info.attachments.is_empty());
-    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), remux::Destination::InPlace);
+    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), Destination::InPlace);
     spec.attachments.push(AttachmentSelection::Attach {
         path: cover.clone(),
         name: Some("cover.png".to_owned()),
@@ -394,8 +394,7 @@ async fn in_place_attachment_swap_round_trips() {
     assert_eq!(stored, [(Some("cover.png"), Some(cover_bytes))]);
 
     // then take it out again
-    let mut spec =
-        RemuxSpec::keeping_all_to(&with_cover, input.clone(), remux::Destination::InPlace);
+    let mut spec = RemuxSpec::keeping_all_to(&with_cover, input.clone(), Destination::InPlace);
     spec.attachments.clear();
     apply(&tools, &spec).await;
 
@@ -437,16 +436,25 @@ async fn cover_names_follow_real_encoders_headers() {
     let portrait = synthesize_image(&ffmpeg, &dir, "p.png", "64x96").await;
     let landscape = synthesize_image(&ffmpeg, &dir, "l.jpg", "96x64").await;
     let square = synthesize_image(&ffmpeg, &dir, "s.jpg", "64x64").await;
-    assert_eq!(remux::cover_name(&portrait).unwrap(), "cover.png");
-    assert_eq!(remux::cover_name(&landscape).unwrap(), "cover_land.jpg");
-    assert_eq!(remux::cover_name(&square).unwrap(), "cover.jpg");
+    assert_eq!(
+        remuxkit_core::cover::cover_name(&portrait).unwrap(),
+        "cover.png"
+    );
+    assert_eq!(
+        remuxkit_core::cover::cover_name(&landscape).unwrap(),
+        "cover_land.jpg"
+    );
+    assert_eq!(
+        remuxkit_core::cover::cover_name(&square).unwrap(),
+        "cover.jpg"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Run an in-place spec to a clean, successful finish
 async fn apply(tools: &Tools, spec: &RemuxSpec) {
-    let mut running = remux::run(tools, spec);
+    let mut running = job::run(tools, spec);
     while running.events.recv().await.is_some() {}
     let report = running.wait().await.unwrap();
 
@@ -473,7 +481,7 @@ async fn staging_named_input_is_rejected_and_untouched() {
     let info = probe::probe_with(&tools, &tmp_named).await.unwrap();
     let spec = RemuxSpec::keeping_all(&info, tmp_named.clone(), dir.join("out.mkv"));
 
-    match remux::run(&tools, &spec).wait().await {
+    match job::run(&tools, &spec).wait().await {
         Err(Error::InvalidSpec { errors }) => {
             assert!(
                 errors.contains(&SpecError::InputIsStaging),
@@ -501,7 +509,7 @@ async fn webm_output_enforces_webm_compliance() {
     let info = probe::probe_with(&tools, &input).await.unwrap();
     let spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("out.webm"));
 
-    let mut running = remux::run(&tools, &spec);
+    let mut running = job::run(&tools, &spec);
     while running.events.recv().await.is_some() {}
     match running.wait().await {
         Err(Error::Job(JobError::Failed { .. })) => {}
@@ -528,7 +536,7 @@ async fn stale_spec_is_rejected_at_remux_time() {
     let uid = spec.tracks[1].uid.expect("matroska tracks carry UIDs");
     spec.tracks[1].uid = Some(uid ^ 1); // "the file changed since probing"
 
-    match remux::run(&tools, &spec).wait().await {
+    match job::run(&tools, &spec).wait().await {
         Err(Error::InvalidSpec { errors }) => {
             assert!(
                 matches!(
@@ -589,7 +597,7 @@ async fn borrowed_tracks_round_trip_through_verification() {
     t.language = Some("en".to_owned());
     t.name = Edit::Set("English".to_owned());
 
-    let mut running = remux::run(&tools, &spec);
+    let mut running = job::run(&tools, &spec);
     while running.events.recv().await.is_some() {}
     let report = running.wait().await.unwrap();
 
@@ -644,7 +652,7 @@ async fn a_container_builds_from_bare_streams() {
     borrow_all(&mut spec, 2, &probes[2]);
     spec.title = Edit::Set("Built".to_owned());
 
-    let mut running = remux::run(&tools, &spec);
+    let mut running = job::run(&tools, &spec);
     while running.events.recv().await.is_some() {}
     let report = running.wait().await.unwrap();
 

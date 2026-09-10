@@ -5,8 +5,8 @@ use iced::widget::text::Wrapping;
 use iced::widget::{column, combo_box, container, operation, responsive, space, text};
 use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
-use remuxkit_core::probe::{MediaInfo, Track};
-use remuxkit_core::remux::{ExtractRef, TrackFlag, TrackKind, TrackRef, TrackSelection};
+use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
+use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection};
 
 use crate::covers::Covers;
 use crate::files::{self, FileEntry, FileId, JobState, Probe};

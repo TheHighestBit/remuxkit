@@ -1,19 +1,19 @@
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use super::STAGING_SUFFIX;
+use crate::backends::mkvextract;
+use crate::job::{Divergence, Extracted};
 use crate::languages;
-use crate::probe::{Attachment, MediaInfo, TrackCommon};
-
-use super::args::safe_path;
-use super::spec::{
-    Destination, Extraction, RemuxSpec, STAGING_SUFFIX, TrackFlag, TrackRef, TrackSelection,
-    same_path, selectable,
+use crate::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind};
+use crate::spec::{
+    Destination, ExtractRef, Extraction, RemuxSpec, TrackFlag, TrackRef, TrackSelection, same_path,
 };
+use crate::tools::Tools;
 
 /// `clip.eng.srt` is written as `clip.eng.remuxkit-tmp.srt` until the job
 /// completes: the marker before the extension, since mkvextract derives
 /// VobSub's `.sub` from the name it is given
-pub(super) fn staging_path(path: &Path) -> PathBuf {
+pub(crate) fn staging_path(path: &Path) -> PathBuf {
     let mut name = path.file_stem().unwrap_or_default().to_owned();
     name.push(STAGING_SUFFIX);
     if let Some(ext) = path.extension() {
@@ -24,71 +24,29 @@ pub(super) fn staging_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The files mkvextract writes for an extraction of a `codec_id` track
-/// to `path`: for VobSub it strips the extension it is given and writes
-/// the `.idx` and `.sub` pair, for anything else the file as named
-pub(super) fn files_written(path: &Path, codec_id: Option<&str>) -> Vec<PathBuf> {
-    if codec_id == Some("S_VOBSUB") {
-        vec![path.with_extension("idx"), path.with_extension("sub")]
-    } else {
-        vec![path.to_owned()]
+/// Every file the extraction writes, as `probes` name the track's codec:
+/// a VobSub track's `.idx` and `.sub` whatever extension its path carries,
+/// one file otherwise
+pub(crate) fn files(e: &Extraction, probes: &[MediaInfo]) -> Vec<PathBuf> {
+    match e {
+        Extraction::Track { track, path } => {
+            mkvextract::files_written(path, codec_id(probes, *track))
+        }
+        Extraction::Attachment { path, .. } => vec![path.clone()],
     }
 }
 
 /// The codec id of `track` as `probes` know it
-pub(super) fn codec_id(probes: &[MediaInfo], track: TrackRef) -> Option<&str> {
-    let probed = probes
-        .get(track.source)?
-        .tracks
-        .iter()
-        .find(|t| selectable(t).is_some_and(|(id, ..)| id == track.id))?;
+fn codec_id(probes: &[MediaInfo], track: TrackRef) -> Option<&str> {
+    let (_, common) = probes.get(track.source)?.track(track.id)?;
 
     // TODO: the selection's transform, once one can change the id
-    effective_codec_id(probed.common()?, None)
-}
-
-/// mkvextract's command line for the extractions of mkvmerge file `source`:
-/// the file, then each mode it has items for, `tracks` and `attachments`,
-/// with one `id:path` item each; empty when the source has none
-pub fn to_mkvextract_args(spec: &RemuxSpec, source: usize) -> Vec<OsString> {
-    let item = |id: u64, path: &Path| {
-        let mut item = OsString::from(format!("{id}:"));
-        item.push(path);
-        item
-    };
-    let (mut tracks, mut attachments) = (Vec::new(), Vec::new());
-    for e in &spec.extracts {
-        match e {
-            Extraction::Track { track, path } if track.source == source => {
-                tracks.push(item(track.id, path));
-            }
-            Extraction::Attachment { id, path } if source == 0 => {
-                attachments.push(item(*id, path));
-            }
-            Extraction::Track { .. } | Extraction::Attachment { .. } => {}
-        }
-    }
-    let Some(input) = spec
-        .source_path(source)
-        .filter(|_| !tracks.is_empty() || !attachments.is_empty())
-    else {
-        return Vec::new();
-    };
-
-    let mut args = vec![safe_path(input)];
-    for (mode, items) in [("tracks", tracks), ("attachments", attachments)] {
-        if !items.is_empty() {
-            args.push(mode.into());
-            args.extend(items);
-        }
-    }
-
-    args
+    effective_codec_id(common, None)
 }
 
 /// Whether the probe reads the format back; `usf` and `textst` have no
 /// demuxer in ffprobe
-pub fn probeable(ext: &str) -> bool {
+fn probeable(ext: &str) -> bool {
     !matches!(ext, "usf" | "textst")
 }
 
@@ -101,43 +59,6 @@ pub fn effective_codec_id<'a>(
     track.codec_id.as_deref()
 }
 
-/// The extension of the file mkvextract writes for a codec id
-pub fn extension(codec_id: &str) -> Option<&'static str> {
-    let ext = match codec_id {
-        "V_MPEG1" | "V_MPEG2" => "mpg",
-        "V_MPEG4/ISO/AVC" => "h264",
-        "V_MPEGH/ISO/HEVC" => "hevc",
-        "V_VP8" | "V_VP9" | "V_AV1" => "ivf",
-        "V_THEORA" | "A_VORBIS" | "S_KATE" => "ogg",
-        "V_MS/VFW/FOURCC" => "avi",
-        "A_AC3" => "ac3",
-        "A_EAC3" => "eac3",
-        "A_DTS" => "dts",
-        "A_TRUEHD" => "thd",
-        "A_MLP" => "mlp",
-        "A_FLAC" => "flac",
-        "A_OPUS" => "opus",
-        "A_MPEG/L2" => "mp2",
-        "A_MPEG/L3" => "mp3",
-        "A_ALAC" => "caf",
-        "A_TTA1" => "tta",
-        "A_WAVPACK4" => "wv",
-        "S_TEXT/UTF8" | "S_TEXT/ASCII" => "srt",
-        "S_TEXT/ASS" => "ass",
-        "S_TEXT/SSA" => "ssa",
-        "S_TEXT/WEBVTT" => "vtt",
-        "S_TEXT/USF" => "usf",
-        "S_HDMV/PGS" => "sup",
-        "S_HDMV/TEXTST" => "textst",
-        "S_VOBSUB" => "idx",
-        id if id.starts_with("A_AAC") => "aac",
-        id if id.starts_with("A_PCM/") => "wav",
-        _ => return None,
-    };
-
-    Some(ext)
-}
-
 /// `<stem>[.<lang>][.forced][.sdh].<ext>` When `taken` already
 /// holds the name, the track's ref goes before the extension;
 /// `None` for a codec mkvextract cannot write
@@ -147,7 +68,7 @@ pub fn file_name(
     selection: &TrackSelection,
     taken: &[impl AsRef<str>],
 ) -> Option<String> {
-    let ext = extension(effective_codec_id(track, Some(selection))?)?;
+    let ext = mkvextract::extension(effective_codec_id(track, Some(selection))?)?;
 
     let mut base = stem.to_owned();
     if let Some(lang) = language(track, selection) {
@@ -281,11 +202,152 @@ fn language<'a>(track: &'a TrackCommon, selection: &'a TrackSelection) -> Option
     (!tag.is_empty() && !tag.eq_ignore_ascii_case("und")).then_some(tag)
 }
 
+/// Every extraction as found on disk, with whatever disagrees with the
+/// track or attachment it came from
+pub(crate) async fn verify(
+    tools: &Tools,
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+) -> (Vec<Extracted>, Vec<Divergence>) {
+    let mut extracted = Vec::with_capacity(spec.extracts.len());
+    let mut divergences = Vec::new();
+    for e in &spec.extracts {
+        let files = e.files(probes);
+        let Some((path, twins)) = files.split_first() else {
+            continue;
+        };
+        let size = tokio::fs::metadata(path).await.ok().map(|m| m.len());
+        extracted.push(Extracted {
+            path: path.clone(),
+            size,
+        });
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+
+        // the twin landed with it, or finalize would have failed
+        for twin in twins {
+            let size = tokio::fs::metadata(twin).await.ok().map(|m| m.len());
+            extracted.push(Extracted {
+                path: twin.clone(),
+                size,
+            });
+        }
+
+        let track = match e.subject() {
+            ExtractRef::Track(track) => track,
+            ExtractRef::Attachment(id) => {
+                let expected = probes[0]
+                    .attachments
+                    .iter()
+                    .find(|a| a.id == id)
+                    .and_then(|a| a.size);
+                divergences.extend(attachment_check(&name, expected, size));
+                continue;
+            }
+        };
+        // TODO: the effective codec, once a transform can change it
+        let Some((kind, codec)) = source_codec(probes, track) else {
+            continue;
+        };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let found = match size {
+            None => Found::Missing,
+            Some(0) => Found::Empty,
+            // a format the probe does not read. Can only check for presence.
+            Some(_) if !probeable(ext) => continue,
+            Some(_) => match probe::probe_with(tools, path).await {
+                Ok(file) => Found::Probed(file),
+                Err(_) => Found::Unreadable,
+            },
+        };
+        divergences.extend(track_check(&name, kind, codec, found));
+    }
+
+    (extracted, divergences)
+}
+
+/// What the driver found at an extraction's path
+enum Found {
+    Missing,
+    Empty,
+    /// The probe could not read it
+    Unreadable,
+    Probed(MediaInfo),
+}
+
+/// The kind and ffprobe codec name of `track` as its source was probed.
+/// `probes` holds one probe per source
+fn source_codec(probes: &[MediaInfo], track: TrackRef) -> Option<(TrackKind, &str)> {
+    let (kind, common) = probes.get(track.source)?.track(track.id)?;
+    Some((kind, common.codec.as_str()))
+}
+
+/// An extracted file against the track it came from
+fn track_check(name: &str, kind: TrackKind, codec: &str, found: Found) -> Option<Divergence> {
+    let actual = match found {
+        Found::Missing => "(missing)".to_owned(),
+        Found::Empty => "(empty)".to_owned(),
+        Found::Unreadable => "(unreadable)".to_owned(),
+        Found::Probed(file) => {
+            let tracks: Vec<_> = file.selectable().collect();
+            match tracks[..] {
+                [(k, c)] if k == kind && same_codec(codec, &c.codec) => return None,
+                [(k, c)] => format!("{k} ({})", c.codec),
+                [] => "no tracks".to_owned(),
+                _ => format!("{} tracks", tracks.len()),
+            }
+        }
+    };
+
+    Some(Divergence {
+        track: None,
+        field: format!("extracted {name}"),
+        expected: format!("{kind} ({codec})"),
+        actual,
+    })
+}
+
+/// ffprobe's name for the stream in Matroska against its name in the
+/// bare file mkvextract writes, where the two differ
+fn same_codec(source: &str, extracted: &str) -> bool {
+    source == extracted
+        || matches!(
+            (source, extracted),
+            // S_TEXT/ASCII is `text` in Matroska and SubRip on its own;
+            // big-endian PCM is byte-swapped into WAV
+            ("text", "subrip")
+                | ("pcm_s16be", "pcm_s16le")
+                | ("pcm_s24be", "pcm_s24le")
+                | ("pcm_s32be", "pcm_s32le")
+        )
+}
+
+/// An extracted attachment against its source: mkvextract copies the
+/// bytes, so the size is exact whenever the probe knows it
+fn attachment_check(name: &str, expected: Option<u64>, size: Option<u64>) -> Option<Divergence> {
+    let actual = match size {
+        None => "(missing)".to_owned(),
+        Some(bytes) if expected.is_some_and(|e| e == bytes) => return None,
+        Some(0) => "(empty)".to_owned(),
+        Some(_) if expected.is_none() => return None,
+        Some(bytes) => format!("{bytes} bytes"),
+    };
+
+    Some(Divergence {
+        track: None,
+        field: format!("extracted {name}"),
+        expected: expected.map_or_else(|| "a file".to_owned(), |e| format!("{e} bytes")),
+        actual,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::spec::TrackRef;
     use super::*;
-    use crate::testing::{attachment, common, info, subtitle};
+    use crate::probe::Track;
+    use crate::testing::{attachment, common, info, subtitle, video};
 
     fn probed(codec_id: &str) -> (TrackCommon, TrackSelection) {
         let mut track = common(4);
@@ -395,28 +457,6 @@ mod tests {
     }
 
     #[test]
-    fn args_carry_each_mode_the_source_has_items_for() {
-        let mut spec = RemuxSpec::keeping_all(&info(Vec::new()), "in.mkv", "out.mkv");
-        spec.extras.push("extra.mkv".into());
-        assert!(to_mkvextract_args(&spec, 0).is_empty());
-
-        spec.extracts = vec![
-            Extraction::attachment(1, "cover.jpg"),
-            Extraction::track(TrackRef::input(2), "in.ac3"),
-            Extraction::track(TrackRef { source: 1, id: 0 }, "extra.ac3"),
-        ];
-        assert_eq!(
-            to_mkvextract_args(&spec, 0),
-            ["in.mkv", "tracks", "2:in.ac3", "attachments", "1:cover.jpg"].map(OsString::from)
-        );
-        assert_eq!(
-            to_mkvextract_args(&spec, 1),
-            ["extra.mkv", "tracks", "0:extra.ac3"].map(OsString::from),
-            "attachments are the input's alone"
-        );
-    }
-
-    #[test]
     fn staging_keeps_the_extension_last() {
         assert_eq!(
             staging_path(Path::new("a/clip.eng.srt")),
@@ -426,54 +466,6 @@ mod tests {
             staging_path(Path::new("noext")),
             Path::new("noext.remuxkit-tmp")
         );
-        let vobsub = Some("S_VOBSUB");
-        assert_eq!(
-            files_written(Path::new("a/clip.remuxkit-tmp.idx"), vobsub),
-            [
-                PathBuf::from("a/clip.remuxkit-tmp.idx"),
-                PathBuf::from("a/clip.remuxkit-tmp.sub")
-            ]
-        );
-        assert_eq!(
-            files_written(Path::new("clip.bin"), vobsub),
-            [PathBuf::from("clip.idx"), PathBuf::from("clip.sub")],
-            "mkvextract replaces the extension it is given"
-        );
-        assert_eq!(
-            files_written(Path::new("clip.idx"), Some("S_TEXT/UTF8")),
-            [PathBuf::from("clip.idx")],
-            "the pair is the codec's, not the extension's"
-        );
-        assert_eq!(
-            files_written(Path::new("clip.srt"), None),
-            [PathBuf::from("clip.srt")]
-        );
-    }
-
-    #[test]
-    fn extensions_follow_the_manual() {
-        for (id, ext) in [
-            ("V_MPEGH/ISO/HEVC", "hevc"),
-            ("V_MPEG4/ISO/AVC", "h264"),
-            ("V_AV1", "ivf"),
-            ("A_AAC", "aac"),
-            ("A_AAC/MPEG4/LC/SBR", "aac"),
-            ("A_PCM/INT/LIT", "wav"),
-            ("A_PCM/FLOAT/IEEE", "wav"),
-            ("A_TRUEHD", "thd"),
-            ("A_OPUS", "opus"),
-            ("S_TEXT/UTF8", "srt"),
-            ("S_TEXT/ASCII", "srt"),
-            ("S_HDMV/PGS", "sup"),
-            ("S_VOBSUB", "idx"),
-        ] {
-            assert_eq!(extension(id), Some(ext), "{id}");
-        }
-        for id in ["V_REAL/RV40", "A_REAL/COOK", "S_DVBSUB", "A_MS/ACM", ""] {
-            assert_eq!(extension(id), None, "{id}");
-        }
-
-        // TODO add assertions here for invariants that the extensions must uphold.
     }
 
     #[test]
@@ -584,5 +576,102 @@ mod tests {
         let (mut track, selection) = probed("S_TEXT/UTF8");
         track.codec_id = None;
         assert_eq!(file_name("clip", &track, &selection, none), None);
+    }
+
+    fn audio(c: TrackCommon) -> Track {
+        let mut track = crate::testing::audio(c.index);
+        *track.common_mut().unwrap() = c;
+        track
+    }
+
+    #[test]
+    fn extracted_files_check_presence_kind_and_codec() {
+        let coded = |mut track: Track, codec: &str| {
+            track.common_mut().unwrap().codec = codec.to_owned();
+            track
+        };
+        let check = |found: Found| {
+            track_check("clip.eng.srt", TrackKind::Subtitle, "subrip", found).map(|d| d.to_string())
+        };
+        let diverged = |got: &str| {
+            Some(format!(
+                "extracted clip.eng.srt: expected subtitle (subrip), got {got}"
+            ))
+        };
+
+        assert_eq!(check(Found::Missing), diverged("(missing)"));
+        assert_eq!(check(Found::Empty), diverged("(empty)"));
+        assert_eq!(check(Found::Unreadable), diverged("(unreadable)"));
+        assert_eq!(
+            check(Found::Probed(info(vec![coded(subtitle(0), "subrip")]))),
+            None
+        );
+        assert_eq!(
+            track_check(
+                "clip.srt",
+                TrackKind::Subtitle,
+                "text",
+                Found::Probed(info(vec![coded(subtitle(0), "subrip")]))
+            ),
+            None,
+            "S_TEXT/ASCII probes as text in Matroska, subrip on its own"
+        );
+        assert_eq!(
+            track_check(
+                "clip.wav",
+                TrackKind::Audio,
+                "pcm_s16be",
+                Found::Probed(info(vec![coded(audio(common(0)), "pcm_s16le")]))
+            ),
+            None
+        );
+        assert!(!same_codec("subrip", "text"), "one way only");
+        assert_eq!(
+            check(Found::Probed(info(vec![coded(subtitle(0), "ass")]))),
+            diverged("subtitle (ass)")
+        );
+        assert_eq!(
+            check(Found::Probed(info(vec![coded(audio(common(0)), "ac3")]))),
+            diverged("audio (ac3)")
+        );
+        assert_eq!(check(Found::Probed(info(vec![]))), diverged("no tracks"));
+        assert_eq!(
+            check(Found::Probed(info(vec![
+                video(0),
+                coded(subtitle(1), "subrip")
+            ]))),
+            diverged("2 tracks")
+        );
+
+        // the expectation comes from the track's own probe
+        let probes = [info(vec![video(0), coded(subtitle(1), "subrip")])];
+        assert_eq!(
+            source_codec(&probes, TrackRef::input(1)),
+            Some((TrackKind::Subtitle, "subrip"))
+        );
+        assert_eq!(source_codec(&probes, TrackRef::input(9)), None);
+        assert_eq!(source_codec(&probes, TrackRef { source: 1, id: 0 }), None);
+    }
+
+    #[test]
+    fn extracted_attachments_match_their_source_byte_for_byte() {
+        let check = |expected: Option<u64>, size: Option<u64>| {
+            attachment_check("cover.jpg", expected, size).map(|d| d.to_string())
+        };
+        assert_eq!(check(Some(100), Some(100)), None);
+        assert_eq!(check(Some(0), Some(0)), None, "an empty one copied whole");
+        assert_eq!(
+            check(Some(100), Some(99)).as_deref(),
+            Some("extracted cover.jpg: expected 100 bytes, got 99 bytes")
+        );
+        assert_eq!(
+            check(Some(100), None).as_deref(),
+            Some("extracted cover.jpg: expected 100 bytes, got (missing)")
+        );
+        assert_eq!(
+            check(None, Some(0)).as_deref(),
+            Some("extracted cover.jpg: expected a file, got (empty)")
+        );
+        assert_eq!(check(None, Some(1)), None, "any size when none is known");
     }
 }

@@ -24,20 +24,10 @@ pub enum Error {
     },
 
     #[error("Invalid remux spec: {}", join(errors))]
-    InvalidSpec {
-        errors: Vec<crate::remux::SpecError>,
-    },
+    InvalidSpec { errors: Vec<crate::spec::SpecError> },
 
     #[error(transparent)]
     Job(#[from] crate::job::JobError),
-
-    #[error("Failed to extract attachment #{id} from `{}`", path.display())]
-    Extract {
-        path: std::path::PathBuf,
-        id: u64,
-        #[source]
-        source: ExtractError,
-    },
 
     #[error("Failed to move the finished {} into place; still at {}", plural(tmps.len()), listed(tmps))]
     Finalize {
@@ -79,23 +69,6 @@ pub enum ProbeError {
 
     #[error("{tool} gave no answer within {secs} seconds")]
     Timeout { tool: &'static str, secs: u64 },
-}
-
-/// Why mkvextract wrote no file
-#[derive(Debug, thiserror::Error)]
-pub enum ExtractError {
-    #[error("Failed to execute mkvextract")]
-    Spawn(#[source] std::io::Error),
-
-    #[error("mkvextract: {message}")]
-    Exit {
-        status: std::process::ExitStatus,
-        /// The `#GUI#error` lines mkvextract printed, joined
-        message: String,
-    },
-
-    #[error("mkvextract gave no answer within {secs} seconds")]
-    Timeout { secs: u64 },
 }
 
 /// An error code from ffprobe's `-show_error`. ffmpeg's own are
@@ -160,7 +133,7 @@ impl ProbeError {
     }
 }
 
-fn join(errors: &[crate::remux::SpecError]) -> String {
+fn join(errors: &[crate::spec::SpecError]) -> String {
     let list: Vec<String> = errors.iter().map(ToString::to_string).collect();
     list.join("; ")
 }

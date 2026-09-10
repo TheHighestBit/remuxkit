@@ -5,7 +5,8 @@ mod theme;
 use std::path::PathBuf;
 
 use clap::Parser;
-use remuxkit_core::remux::{ExtractRef, TrackKind, TrackRef};
+use remuxkit_core::probe::TrackKind;
+use remuxkit_core::spec::{ExtractRef, TrackRef};
 use remuxkit_core::tools::Tools;
 
 #[derive(Parser)]

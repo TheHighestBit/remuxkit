@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use indicatif::ProgressBar;
-use remuxkit_core::job::{JobEvent, JobOutcome};
+use remuxkit_core::cover::{cover_name, cover_slot};
+use remuxkit_core::job::{self, JobEvent, JobOutcome, Verification};
+use remuxkit_core::plan::{Plan, StepInfo, StepKind, plan};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::remux::{
-    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, SpecError, StepInfo, StepKind,
-    TrackFlag, TrackRef, TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
+use remuxkit_core::spec::{
+    AttachmentSelection, Destination, Edit, RemuxSpec, SpecError, TrackFlag, TrackRef,
+    TrackSelection, same_path,
 };
 use remuxkit_core::tools::Tools;
 
@@ -338,7 +340,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
     let mut status = progress::spinner("Validating input…");
     let mut step: Option<ProgressBar> = None;
     let mut verifying = false;
-    let mut running = remuxkit_core::remux::run(tools, spec);
+    let mut running = job::run(tools, spec);
 
     // one long-lived listener for the whole run
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
@@ -483,7 +485,7 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
-    use remuxkit_core::remux::{ExtractRef, Extraction};
+    use remuxkit_core::spec::{ExtractRef, Extraction};
     use remuxkit_core::testing::{fixture, jpeg_file, png_file};
 
     fn remux_opts() -> RemuxOpts {
@@ -707,7 +709,8 @@ mod tests {
     #[test]
     fn change_lines_take_the_probe_colours() {
         use crate::theme::{KIND_AUDIO, KIND_SUBTITLE};
-        use remuxkit_core::remux::{Change, TrackKind};
+        use remuxkit_core::changes::Change;
+        use remuxkit_core::probe::TrackKind;
 
         let th = Theme { enabled: true };
         let drop = Change::Drop {

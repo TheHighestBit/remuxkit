@@ -3,7 +3,7 @@ use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Center, Fill, FillPortion, Right};
 use remuxkit_core::probe::display::{format_bitrate, format_duration, format_size};
 use remuxkit_core::probe::{AudioTrack, MediaInfo, SpatialAudio, Track, VideoTrack};
-use remuxkit_core::remux::{Edit, RemuxSpec};
+use remuxkit_core::spec::{Edit, RemuxSpec};
 
 use super::Message;
 use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
