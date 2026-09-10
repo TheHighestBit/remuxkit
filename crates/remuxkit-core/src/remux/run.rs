@@ -5,7 +5,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::extract;
 use super::plan::{Step, compile};
-use super::spec::{Destination, ExtractRef, Extraction, RemuxSpec, staging_path};
+use super::spec::{Destination, ExtractRef, RemuxSpec, staging_path};
 use super::verify::{self, Divergence, Found};
 use crate::error::Error;
 use crate::job::{Job, JobCanceller, JobError, JobEvent, JobOutcome};
@@ -214,11 +214,19 @@ async fn drive(
         return Err(e);
     }
 
-    // 4. finalise: every staged file into place, the container first
+    // 4. finalise: every staged file into place, the container first. A
+    // rename that fails stops nothing else: the finished file stays under
+    // its staging name for the user, and the error says where
+    let mut failed = Vec::new();
     for f in files {
-        tokio::fs::rename(&f.tmp, &f.target)
-            .await
-            .map_err(|source| Error::Finalize { tmp: f.tmp, source })?;
+        if let Err(source) = tokio::fs::rename(&f.tmp, &f.target).await {
+            failed.push((f.tmp, source));
+        }
+    }
+    if let Some((_, source)) = failed.first() {
+        let source = std::io::Error::new(source.kind(), source.to_string());
+        let tmps = failed.into_iter().map(|(tmp, _)| tmp).collect();
+        return Err(Error::Finalize { tmps, source });
     }
 
     // 5. verify: the extractions on disk, and the container probed and
@@ -281,6 +289,12 @@ async fn verify_extractions(
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
 
+        // the twin landed with it, or finalize would have failed
+        for twin in e.files().into_iter().skip(1) {
+            let size = tokio::fs::metadata(&twin).await.ok().map(|m| m.len());
+            extracted.push(Extracted { path: twin, size });
+        }
+
         let track = match e.subject() {
             ExtractRef::Track(track) => track,
             ExtractRef::Attachment(id) => {
@@ -337,20 +351,14 @@ fn stage(spec: &RemuxSpec) -> (RemuxSpec, Vec<Staged>) {
     }
 
     for e in &mut staged.extracts {
-        let tmp = extract::staging_path(e.path());
-        let (from, to) = match e {
-            Extraction::Track { path, .. } => {
-                (extract::files_written(&tmp), extract::files_written(path))
-            }
-            Extraction::Attachment { path, .. } => (vec![tmp.clone()], vec![path.clone()]),
-        };
+        let targets = e.files();
+        *e.path_mut() = extract::staging_path(e.path());
         files.extend(
-            from.into_iter()
-                .zip(to)
+            e.files()
+                .into_iter()
+                .zip(targets)
                 .map(|(tmp, target)| Staged { tmp, target }),
         );
-
-        *e.path_mut() = tmp;
     }
 
     (staged, files)
@@ -427,6 +435,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::remux::Extraction;
     use crate::remux::{Edit, TrackRef};
 
     struct TestCtx {
@@ -921,11 +930,57 @@ mod tests {
         for file in [&output, &audio, &subs, &dir.join("out.sub")] {
             assert!(file.exists(), "{} landed", file.display());
         }
+        let reported: Vec<&Path> = report.extracted.iter().map(|e| e.path.as_path()).collect();
+        assert_eq!(
+            reported,
+            [audio.as_path(), subs.as_path(), &dir.join("out.sub")],
+            "the twin is reported with the rest"
+        );
         assert_eq!(
             std::fs::read_dir(&dir).unwrap().count(),
             4,
             "no staging name left behind"
         );
+    }
+
+    #[tokio::test]
+    async fn a_rename_that_fails_stops_nothing_else() {
+        let dir = test_dir("extract-finalize");
+        let output = dir.join("out.mkv");
+        let audio = dir.join("out.ac3");
+        let subs = dir.join("out.srt");
+        let mut spec = job_spec(output.clone());
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(1), &audio),
+            Extraction::track(TrackRef::input(2), &subs),
+        ];
+        // a directory in the way of the first extraction's rename
+        std::fs::create_dir(&audio).unwrap();
+
+        let steps = [
+            staging_path(&output),
+            extract::staging_path(&audio),
+            extract::staging_path(&subs),
+        ]
+        .iter()
+        .map(|path| Step::Script {
+            script: writing_script(path, 0),
+        })
+        .collect();
+        let result = scripted(&bogus_tools(), &spec, steps).wait().await;
+
+        match result {
+            Err(Error::Finalize { tmps, .. }) => {
+                assert_eq!(tmps, [extract::staging_path(&audio)]);
+            }
+            other => panic!("expected the finalize error, got: {other:?}"),
+        }
+        assert!(output.exists() && subs.exists(), "the others still land");
+        assert!(
+            extract::staging_path(&audio).exists(),
+            "the finished file waits under its staging name"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -1006,5 +1061,38 @@ mod tests {
         assert_eq!(report.extracted[0].path, audio);
         assert!(report.extracted[0].size.is_some_and(|s| s > 0));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_twin_is_reported_with_its_size() {
+        let dir = test_dir("extract-twin");
+        let subs = dir.join("out.idx");
+        let mut spec = job_spec(dir.join("out.mkv"));
+        spec.destination = Destination::Untouched;
+        spec.extracts = vec![Extraction::track(TrackRef::input(2), &subs)];
+
+        let staged = extract::staging_path(&subs);
+        let steps = [staged.clone(), staged.with_extension("sub")]
+            .iter()
+            .map(|path| Step::Script {
+                script: writing_script(path, 0),
+            })
+            .collect();
+        let report = scripted(&bogus_tools(), &spec, steps).wait().await.unwrap();
+
+        assert!(matches!(report.verification, Verification::Clean));
+        let reported: Vec<(&Path, bool)> = report
+            .extracted
+            .iter()
+            .map(|e| (e.path.as_path(), e.size.is_some_and(|s| s > 0)))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (subs.as_path(), true),
+                (dir.join("out.sub").as_path(), true)
+            ]
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     }
 }

@@ -397,6 +397,15 @@ impl Extraction {
         }
     }
 
+    /// Every file the extraction writes: the path, and VobSub's `.sub`
+    /// beside a track's `.idx`; an attachment is one file
+    pub fn files(&self) -> Vec<PathBuf> {
+        match self {
+            Extraction::Track { path, .. } => super::extract::files_written(path),
+            Extraction::Attachment { path, .. } => vec![path.clone()],
+        }
+    }
+
     /// The mkvmerge file id the extraction reads
     pub fn source(&self) -> usize {
         match self {
@@ -775,7 +784,7 @@ impl RemuxSpec {
             Destination::InPlace | Destination::Untouched => None,
         };
         let mut extracted = std::collections::HashSet::new();
-        let mut written: Vec<&Path> = Vec::new();
+        let mut written: Vec<PathBuf> = Vec::new();
         for e in &self.extracts {
             let subject = e.subject();
             if !extracted.insert(subject) {
@@ -809,29 +818,27 @@ impl RemuxSpec {
                 }
             }
 
-            let path = e.path();
-            // the job already writes or reads the path
-            let clashes = written
-                .iter()
-                .copied()
-                .chain(output)
-                .chain(self.read_sources())
-                .any(|p| same_path(p, path));
-            let aliased = || {
-                self.read_sources()
-                    .any(|source| same_file::is_same_file(source, path).unwrap_or(false))
-            };
+            // every file it writes, the twin included
+            for path in e.files() {
+                // the job already writes or reads the path
+                let clashes = written
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .chain(output)
+                    .chain(self.read_sources())
+                    .any(|p| same_path(p, &path));
+                let aliased = || {
+                    self.read_sources()
+                        .any(|source| same_file::is_same_file(source, &path).unwrap_or(false))
+                };
 
-            if clashes || (path.exists() && aliased()) {
-                errors.push(SpecError::ExtractPathClash {
-                    path: path.to_owned(),
-                });
-            } else {
-                written.push(path);
-                if path.exists() && !self.overwrite {
-                    errors.push(SpecError::ExtractExists {
-                        path: path.to_owned(),
-                    });
+                if clashes || (path.exists() && aliased()) {
+                    errors.push(SpecError::ExtractPathClash { path });
+                } else {
+                    if path.exists() && !self.overwrite {
+                        errors.push(SpecError::ExtractExists { path: path.clone() });
+                    }
+                    written.push(path);
                 }
             }
         }
@@ -1802,6 +1809,19 @@ mod tests {
             }])
         );
 
+        // VobSub's twin is a path of the job too
+        let mut spec = base.clone();
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(1), "x.idx"),
+            Extraction::track(TrackRef::input(2), "x.sub"),
+        ];
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::ExtractPathClash {
+                path: "x.sub".into()
+            }])
+        );
+
         // what exists at the path is precious unless overwrite says otherwise
         let dir = std::env::temp_dir().join("remuxkit-spec-extract");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1818,6 +1838,18 @@ mod tests {
         );
         spec.overwrite = true;
         assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+
+        // a twin that exists is as precious as the file itself
+        let twin = dir.join("subs.sub");
+        std::fs::write(&twin, b"precious").unwrap();
+        let mut spec = base.clone();
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(2), dir.join("subs.idx")));
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::ExtractExists { path: twin.clone() }])
+        );
+        let _ = std::fs::remove_file(twin);
     }
 
     #[test]

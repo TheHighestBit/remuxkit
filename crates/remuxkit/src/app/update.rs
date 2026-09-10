@@ -455,7 +455,7 @@ impl App {
                         }
                         // the slot is free: the queue's head can start
                         JobUpdate::Finished(report) => {
-                            let Some((run, took)) = end_run(file) else {
+                            let Some((run, took, _)) = end_run(file) else {
                                 return Task::none();
                             };
                             // an in-place job rewrote the source: what the
@@ -466,16 +466,19 @@ impl App {
                             return self.settle(id, reprobe);
                         }
                         JobUpdate::Failed(e) => {
-                            let Some((run, took)) = end_run(file) else {
+                            let Some((run, took, step)) = end_run(file) else {
                                 return Task::none();
                             };
                             // a failed mkvpropedit may have half-written the
-                            // source: re-probe rather than trust stale metadata
+                            // source: re-probe rather than trust stale metadata.
                             let ran = matches!(
                                 e.as_ref(),
                                 Error::Job(JobError::Failed { .. } | JobError::Io(_))
                             );
-                            let reprobe = run.spec.in_place() && ran;
+                            let reprobe = ran
+                                && run
+                                    .step(step)
+                                    .is_none_or(|s| s.kind == remux::StepKind::EditInPlace);
                             file.job = match e.as_ref() {
                                 Error::Job(JobError::Cancelled) => None,
                                 _ => Some(JobState::Failed {
@@ -736,9 +739,12 @@ impl App {
 
 /// Take a running job's `Run` out of the file for its report, with how
 /// long it ran
-fn end_run(file: &mut FileEntry) -> Option<(Run, Duration)> {
+/// The run, how long it took, and the step the driver had reached
+fn end_run(file: &mut FileEntry) -> Option<(Run, Duration, Option<usize>)> {
     match file.job.take() {
-        Some(JobState::Running { run, started, .. }) => Some((run, started.elapsed())),
+        Some(JobState::Running {
+            run, started, step, ..
+        }) => Some((run, started.elapsed(), step)),
         other => {
             file.job = other;
             None
@@ -1198,6 +1204,70 @@ mod tests {
             !run.step(*step).unwrap().interruptible,
             "no cancel once mkvpropedit runs"
         );
+    }
+
+    #[test]
+    fn a_failure_before_the_in_place_step_keeps_the_edits() {
+        let step = |title: &str, engine, kind, interruptible| remux::StepInfo {
+            title: title.to_owned(),
+            engine,
+            kind,
+            interruptible,
+        };
+        let failed = |id| {
+            Message::Job(
+                id,
+                JobUpdate::Failed(Arc::new(Error::Job(JobError::Failed {
+                    code: Some(2),
+                    errors: Vec::new(),
+                }))),
+            )
+        };
+        let running = |app: &mut App, at: Option<usize>| {
+            let (id, _) = app.files.open("a.mkv".into());
+            let probe = info(vec![audio(0)]);
+            let mut spec = remux::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
+            spec.destination = remux::Destination::InPlace;
+            let file = app.files.get_mut(id).unwrap();
+            file.probe = Probe::ready(probe, Path::new("a.mkv"));
+            file.job = Some(JobState::Running {
+                run: Run {
+                    spec,
+                    warnings: Vec::new(),
+                    steps: vec![
+                        step("extract", "mkvextract", remux::StepKind::Extract, true),
+                        step(
+                            "edit in place",
+                            "mkvpropedit",
+                            remux::StepKind::EditInPlace,
+                            false,
+                        ),
+                    ],
+                },
+                progress: None,
+                step: at,
+                verifying: false,
+                started: Instant::now(),
+                step_started: Instant::now(),
+                canceller: None,
+                cancelling: false,
+            });
+            id
+        };
+
+        // mkvextract failed: the source was never opened for writing
+        let mut app = App::new(Tools::default());
+        let id = running(&mut app, Some(0));
+        let _ = app.handle(failed(id));
+        let file = app.files.get(id).unwrap();
+        assert!(matches!(file.probe, Probe::Ready(_)), "the session stays");
+        assert!(matches!(file.job, Some(JobState::Failed { .. })));
+
+        // mkvpropedit failed: the source may be half-written
+        let mut app = App::new(Tools::default());
+        let id = running(&mut app, Some(1));
+        let _ = app.handle(failed(id));
+        assert!(matches!(app.files.get(id).unwrap().probe, Probe::Waiting));
     }
 
     #[test]

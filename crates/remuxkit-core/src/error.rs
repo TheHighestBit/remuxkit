@@ -39,12 +39,23 @@ pub enum Error {
         source: ExtractError,
     },
 
-    #[error("Failed to move the finished output `{}` into place", tmp.display())]
+    #[error("Failed to move the finished {} into place; still at {}", plural(tmps.len()), listed(tmps))]
     Finalize {
-        tmp: std::path::PathBuf,
+        /// The staging paths the files stayed at
+        tmps: Vec<std::path::PathBuf>,
+        /// The first rename's error
         #[source]
         source: std::io::Error,
     },
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "file" } else { "files" }
+}
+
+fn listed(paths: &[std::path::PathBuf]) -> String {
+    let quoted: Vec<String> = paths.iter().map(|p| format!("`{}`", p.display())).collect();
+    quoted.join(", ")
 }
 
 /// Why ffprobe produced no usable document for a file
