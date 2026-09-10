@@ -141,7 +141,7 @@ fn attachment_row<'a>(
         pill,
     );
     let strips = extract
-        .map(|path| extract_strip(path, Some(ExtractRef::Attachment(a.id))))
+        .map(|path| extract_strip(path, Some(ExtractRef::Attachment(a.id)), false))
         .into_iter()
         .chain(
             warnings

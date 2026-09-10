@@ -2,10 +2,13 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::languages;
-use crate::probe::{Attachment, TrackCommon};
+use crate::probe::{Attachment, MediaInfo, TrackCommon};
 
 use super::args::safe_path;
-use super::spec::{Extraction, RemuxSpec, STAGING_SUFFIX, TrackFlag, TrackSelection, same_path};
+use super::spec::{
+    Destination, Extraction, RemuxSpec, STAGING_SUFFIX, TrackFlag, TrackRef, TrackSelection,
+    same_path, selectable,
+};
 
 /// `clip.eng.srt` is written as `clip.eng.remuxkit-tmp.srt` until the job
 /// completes: the marker before the extension, since mkvextract derives
@@ -21,18 +24,27 @@ pub(super) fn staging_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The files mkvextract writes for an extraction to `path`: the file, and
-/// VobSub's `.sub` beside its `.idx`
-pub(super) fn files_written(path: &Path) -> Vec<PathBuf> {
-    let mut files = vec![path.to_owned()];
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
-    {
-        files.push(path.with_extension("sub"));
+/// The files mkvextract writes for an extraction of a `codec_id` track
+/// to `path`: for VobSub it strips the extension it is given and writes
+/// the `.idx` and `.sub` pair, for anything else the file as named
+pub(super) fn files_written(path: &Path, codec_id: Option<&str>) -> Vec<PathBuf> {
+    if codec_id == Some("S_VOBSUB") {
+        vec![path.with_extension("idx"), path.with_extension("sub")]
+    } else {
+        vec![path.to_owned()]
     }
+}
 
-    files
+/// The codec id of `track` as `probes` know it
+pub(super) fn codec_id(probes: &[MediaInfo], track: TrackRef) -> Option<&str> {
+    let probed = probes
+        .get(track.source)?
+        .tracks
+        .iter()
+        .find(|t| selectable(t).is_some_and(|(id, ..)| id == track.id))?;
+
+    // TODO: the selection's transform, once one can change the id
+    effective_codec_id(probed.common()?, None)
 }
 
 /// mkvextract's command line for the extractions of mkvmerge file `source`:
@@ -227,11 +239,19 @@ pub fn attachment_path(spec: &RemuxSpec, dir: &Path, a: &Attachment) -> PathBuf 
     dir.join(attachment_file_name(a, &taken(spec, dir)))
 }
 
-/// The names the spec's extractions already hold in `dir`
+/// The names the job already writes or reads in `dir`: its extractions,
+/// its output and every source it reads
 fn taken(spec: &RemuxSpec, dir: &Path) -> Vec<String> {
+    let output = match &spec.destination {
+        Destination::NewFile { path } => Some(path.as_path()),
+        Destination::InPlace | Destination::Untouched => None,
+    };
+
     spec.extracts
         .iter()
         .map(Extraction::path)
+        .chain(output)
+        .chain(spec.read_sources())
         .filter(|path| same_path(path.parent().unwrap_or(Path::new("")), dir))
         .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
         .collect()
@@ -300,6 +320,37 @@ mod tests {
         spec.extracts
             .push(Extraction::track(selection.track_ref(), "subs/in.srt"));
         assert_eq!(shared_folder(&spec), None, "spread over two folders");
+    }
+
+    #[test]
+    fn what_the_job_reads_or_writes_holds_its_name() {
+        let (track, selection) = probed("S_TEXT/UTF8");
+        let dir = Path::new("movies");
+
+        // a borrowed file under the derived name
+        let mut spec = RemuxSpec::keeping_all(&info(vec![subtitle(4)]), "movies/in.mkv", "out.mkv");
+        spec.extras.push("movies/in.srt".into());
+        let mut borrowed = TrackSelection::keeping(&subtitle(0)).unwrap();
+        borrowed.source = 1;
+        spec.tracks.push(borrowed);
+        assert_eq!(
+            derived_path(&spec, dir, &track, &selection).unwrap(),
+            Path::new("movies/in.4.srt")
+        );
+
+        // an extra nothing reads is not in the way
+        spec.tracks.pop();
+        assert_eq!(
+            derived_path(&spec, dir, &track, &selection).unwrap(),
+            Path::new("movies/in.srt")
+        );
+
+        // the output
+        spec.destination = Destination::new_file("movies/in.srt");
+        assert_eq!(
+            derived_path(&spec, dir, &track, &selection).unwrap(),
+            Path::new("movies/in.4.srt")
+        );
     }
 
     #[test]
@@ -375,15 +426,26 @@ mod tests {
             staging_path(Path::new("noext")),
             Path::new("noext.remuxkit-tmp")
         );
+        let vobsub = Some("S_VOBSUB");
         assert_eq!(
-            files_written(Path::new("a/clip.remuxkit-tmp.idx")),
+            files_written(Path::new("a/clip.remuxkit-tmp.idx"), vobsub),
             [
                 PathBuf::from("a/clip.remuxkit-tmp.idx"),
                 PathBuf::from("a/clip.remuxkit-tmp.sub")
             ]
         );
         assert_eq!(
-            files_written(Path::new("clip.srt")),
+            files_written(Path::new("clip.bin"), vobsub),
+            [PathBuf::from("clip.idx"), PathBuf::from("clip.sub")],
+            "mkvextract replaces the extension it is given"
+        );
+        assert_eq!(
+            files_written(Path::new("clip.idx"), Some("S_TEXT/UTF8")),
+            [PathBuf::from("clip.idx")],
+            "the pair is the codec's, not the extension's"
+        );
+        assert_eq!(
+            files_written(Path::new("clip.srt"), None),
             [PathBuf::from("clip.srt")]
         );
     }

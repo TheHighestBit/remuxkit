@@ -26,6 +26,8 @@ pub(super) const SIZE: f32 = 112.0;
 pub(super) const LANG: f32 = 150.0;
 pub(super) const FLAGS: f32 = 96.0;
 pub(super) const EXTRACT: f32 = 64.0;
+/// A borrowed row's ×, past every column; its strips keep the slot
+pub(super) const CLOSE: f32 = 22.0;
 pub(super) const GAP: f32 = 10.0;
 pub(super) const ROW_PAD: Padding = Padding {
     top: 9.0,
@@ -332,11 +334,11 @@ pub(super) fn track_row<'a>(
     line = line.push(container(pill).width(EXTRACT));
     // past every column, so the width of nothing else can hide it
     if let Some(id) = id.filter(|_| borrowed) {
-        line = line.push(widgets::close().on_press(Message::Remove(id)));
+        line = line.push(widgets::close().width(CLOSE).on_press(Message::Remove(id)));
     }
 
     let strips = extract
-        .map(|path| extract_strip(path, id.map(ExtractRef::Track)))
+        .map(|path| extract_strip(path, id.map(ExtractRef::Track), borrowed))
         .into_iter()
         .chain(
             warnings
@@ -484,8 +486,13 @@ pub(super) fn extract_pill<'a>(
         .into()
 }
 
-/// Where the row's extracted file goes
-pub(super) fn extract_strip<'a>(path: &Path, subject: Option<ExtractRef>) -> Element<'a, Message> {
+/// Where the row's extracted file goes; `trailing` leaves the row's ×
+/// its slot
+pub(super) fn extract_strip<'a>(
+    path: &Path,
+    subject: Option<ExtractRef>,
+    trailing: bool,
+) -> Element<'a, Message> {
     let line = mono(format!("→ {}", path.display()))
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph)
@@ -500,9 +507,12 @@ pub(super) fn extract_strip<'a>(path: &Path, subject: Option<ExtractRef>) -> Ele
         None => space().into(),
     };
     // Choose… stands in the pill's column, so the two line up
-    let content = row![line, container(choose).width(EXTRACT)]
+    let mut content = row![line, container(choose).width(EXTRACT)]
         .spacing(GAP)
         .align_y(Center);
+    if trailing {
+        content = content.push(space().width(CLOSE));
+    }
     let padding = Padding {
         top: 6.0,
         right: ROW_PAD.right,

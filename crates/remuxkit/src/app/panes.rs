@@ -2,7 +2,7 @@ use super::App;
 use iced::widget::pane_grid;
 
 const RAIL_MIN_WIDTH: f32 = 220.0;
-const WORKBENCH_MIN_WIDTH: f32 = 540.0;
+const WORKBENCH_MIN_WIDTH: f32 = 640.0;
 const JOBS_MIN_WIDTH: f32 = 300.0;
 /// The divider between panes
 pub(super) const PANE_SPACING: f32 = 1.0;

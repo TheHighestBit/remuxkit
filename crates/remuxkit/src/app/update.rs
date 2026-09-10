@@ -128,7 +128,7 @@ impl App {
                 };
 
                 self.dialog(
-                    move |parent| pick_extract(parent, &current),
+                    move |parent| pick_extract(parent, &current, subject),
                     move |path| Message::ExtractPathChosen(id, subject, path),
                 )
             }
@@ -137,15 +137,17 @@ impl App {
                 if let Some(path) = path
                     && let Some(session) = editing(&mut self.files, Some(id))
                 {
-                    session.edit(|_, edits| {
-                        // the save dialog already asked about replacing an
-                        // existing file; another target may still need the
-                        // consent, so it is never withdrawn here
-                        edits.spec.overwrite |= path.exists();
+                    session.edit(|sources, edits| {
+                        let mut matched = false;
                         for e in &mut edits.spec.extracts {
                             if e.subject() == subject {
                                 *e.path_mut() = path.clone();
+                                e.normalise_path(sources);
+                                matched = true;
                             }
+                        }
+                        if matched {
+                            edits.spec.overwrite |= path.exists();
                         }
                     });
                 }
@@ -296,10 +298,8 @@ impl App {
                 if let Some(path) = path
                     && let Some(session) = editing(&mut self.files, Some(id))
                 {
-                    // the save dialog already asked the user about replacing an
-                    // existing file
                     session.edit(|_, edits| {
-                        edits.spec.overwrite = path.exists();
+                        edits.spec.overwrite |= path.exists();
                         edits.spec.destination = remux::Destination::new_file(path);
                     });
                 }
@@ -1055,7 +1055,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let existing = dir.path().join("track.ac3");
         std::fs::write(&existing, b"").unwrap();
+        let _ = app.handle(Message::ExtractPathChosen(
+            id,
+            track(7),
+            Some(existing.clone()),
+        ));
+        assert!(!spec(&app).overwrite);
         let _ = app.handle(Message::ExtractPathChosen(id, track(1), Some(existing)));
+        assert!(spec(&app).overwrite);
+
+        // a fresh container path leaves that consent standing
+        let _ = app.handle(Message::Jobs(jobs::Message::OutputChosen(
+            id,
+            Some("m/new.mkv".into()),
+        )));
         assert!(spec(&app).overwrite);
 
         // a file with a job takes none
@@ -1067,6 +1080,37 @@ mod tests {
             Some("x/a.ac3".into()),
         ));
         assert_eq!(paths(&app), held);
+    }
+
+    #[test]
+    fn an_attachment_extraction_takes_a_chosen_path_too() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("m/in.mkv".into());
+        let mut probe = extractable(info(vec![audio(0)]));
+        let mut cover = remuxkit_core::testing::attachment(1);
+        cover.filename = Some("cover.jpg".to_owned());
+        probe.attachments.push(cover);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
+        app.active = Some(id);
+        let extracts = |app: &App| match &app.files.get(id).unwrap().probe {
+            Probe::Ready(session) => session.edits().spec.extracts.clone(),
+            _ => unreachable!(),
+        };
+
+        let _ = app.handle(Message::Workbench(workbench::Message::ExtractAttachment(1)));
+        assert_eq!(
+            extracts(&app),
+            [remux::Extraction::attachment(1, "m/cover.jpg")]
+        );
+        let _ = app.handle(Message::ExtractPathChosen(
+            id,
+            remux::ExtractRef::Attachment(1),
+            Some("art/front.jpg".into()),
+        ));
+        assert_eq!(
+            extracts(&app),
+            [remux::Extraction::attachment(1, "art/front.jpg")]
+        );
     }
 
     #[test]

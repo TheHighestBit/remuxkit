@@ -247,7 +247,8 @@ struct RemuxOpts {
 /// extract command
 #[derive(clap::Args)]
 struct ExtractOpts {
-    /// Tracks to write, as `ID` or `ID:PATH`
+    /// Tracks to write, as `ID` or `ID:PATH`; `--kind` or `--attachment`
+    /// may stand in for the list
     #[arg(
         value_name = "ID[:PATH]",
         value_parser = parse_extract_item,

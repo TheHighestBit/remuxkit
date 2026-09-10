@@ -7,8 +7,8 @@ use remuxkit_core::job::{JobEvent, JobOutcome};
 use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::remux::{
-    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, StepInfo, StepKind, TrackFlag,
-    TrackRef, TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
+    AttachmentSelection, Destination, Edit, Plan, RemuxSpec, SpecError, StepInfo, StepKind,
+    TrackFlag, TrackRef, TrackSelection, Verification, cover_name, cover_slot, plan, same_path,
 };
 use remuxkit_core::tools::Tools;
 
@@ -53,7 +53,8 @@ pub(super) async fn finish(
     }
 
     if !plan.errors.is_empty() {
-        let lines: Vec<String> = plan.errors.iter().map(|e| format!("  ! {e}")).collect();
+        let mut lines: Vec<String> = plan.errors.iter().map(|e| format!("  ! {e}")).collect();
+        lines.extend(hint(spec, &plan.errors).map(|h| format!("  {h}")));
         anyhow::bail!("cannot run:\n{}", lines.join("\n"));
     }
     for w in &plan.warnings {
@@ -125,9 +126,18 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
         for e in &plan.errors {
             out.push_str(&format!("{}\n", th.paint(WARN, format!("  ! {e}"))));
         }
+        if let Some(h) = hint(spec, &plan.errors) {
+            out.push_str(&format!("{}\n", th.paint(DIM, format!("  {h}"))));
+        }
     }
 
     out
+}
+
+/// What a blocker leaves unsaid
+fn hint(spec: &RemuxSpec, errors: &[SpecError]) -> Option<&'static str> {
+    (errors.contains(&SpecError::InPlaceNothingToDo) && !spec.extracts.is_empty())
+        .then_some("the extractions alone are the `extract` command")
 }
 
 /// A section label
@@ -317,6 +327,12 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
         Destination::InPlace => ("edit", "in-place edit failed", "Edited in place"),
         Destination::Untouched => ("extraction", "extraction failed", "Extraction complete"),
     };
+    // what verify looks at
+    let (what, diverge, verify_line) = if spec.destination.writes_container() {
+        ("output", "diverges", "Verifying output…")
+    } else {
+        ("extractions", "diverge", "Verifying extractions…")
+    };
 
     // the driver's first phase re-probes the input for the staleness check
     let mut status = progress::spinner("Validating input…");
@@ -327,10 +343,12 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
     // one long-lived listener for the whole run
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
     let mut cancelling = false;
+    let mut current: Option<usize> = None;
     loop {
         tokio::select! {
             event = running.events.recv() => match event {
                 Some(JobEvent::Step(i)) => {
+                    current = Some(i);
                     status.finish_and_clear();
                     if let Some(bar) = step.take() {
                         progress::done(&bar);
@@ -352,7 +370,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
                     if let Some(bar) = step.take() {
                         progress::done(&bar);
                     }
-                    status = progress::spinner("Verifying output…");
+                    status = progress::spinner(verify_line);
                     verifying = true;
                 }
                 None => break,
@@ -361,17 +379,20 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
                 if verifying {
                     status.finish_and_clear();
                     anstream::println!("The {noun} itself is complete; only verification was skipped.");
-                    anyhow::bail!("interrupted while verifying the output");
+                    anyhow::bail!("interrupted while verifying the {what}");
                 }
 
                 cancelling = true;
                 running.cancel();
-                let line = if spec.in_place() {
-                    // the driver never kills mkvpropedit; a cancel only
-                    // takes effect if the edit has not started yet
-                    "cancelling; a started edit still finishes…"
-                } else {
+                // the driver never kills mkvpropedit: while that step runs
+                // a cancel only takes effect once it is done
+                let killable = current
+                    .and_then(|i| plan.steps.get(i))
+                    .is_none_or(|s| s.interruptible);
+                let line = if killable {
                     "cancelling…"
+                } else {
+                    "cancelling; a started edit still finishes…"
                 };
                 step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
             }
@@ -400,14 +421,18 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
             anstream::println!("{}", th.paint(WARN, format!("{done}, with warnings.")));
         }
     }
-    if !report.extracted.is_empty() {
-        let files = match report.extracted.len() {
+    // what landed; a missing file is a divergence below
+    let landed: Vec<u64> = report.extracted.iter().filter_map(|e| e.size).collect();
+    if !landed.is_empty() {
+        let files = match landed.len() {
             1 => "1 file".to_owned(),
             n => format!("{n} files"),
         };
 
-        let bytes: u64 = report.extracted.iter().filter_map(|e| e.size).sum();
-        anstream::println!("Extracted {files} · {}.", format_size(bytes));
+        anstream::println!(
+            "Extracted {files} · {}.",
+            format_size(landed.iter().sum::<u64>())
+        );
     }
 
     match report.verification {
@@ -425,7 +450,10 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
         }
         Verification::Diverged(divergences) => {
             anstream::println!();
-            anstream::println!("{}", th.paint(WARN, "! the output diverges from the spec:"));
+            anstream::println!(
+                "{}",
+                th.paint(WARN, format!("! the {what} {diverge} from the spec:"))
+            );
             for d in divergences {
                 anstream::println!("{}", th.paint(WARN, format!("  ! {d}")));
             }
@@ -433,7 +461,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
         Verification::Failed(e) => {
             anstream::println!(
                 "{}",
-                th.paint(WARN, format!("! could not verify the output: {e}"))
+                th.paint(WARN, format!("! could not verify the {what}: {e}"))
             );
         }
     }
@@ -955,6 +983,44 @@ mod tests {
             err.to_string()
                 .starts_with("--extract-attachment: attachment 9"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn an_in_place_plan_of_extractions_alone_points_at_extract() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.in_place = true;
+        opts.extract = vec![(ExtractRef::Track(TrackRef::input(2)), None)];
+
+        let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
+        let out = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
+        assert!(
+            out.contains(
+                "! no changes to apply in place\n  the extractions alone are the `extract` command"
+            ),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn a_derived_name_carries_the_language_the_spec_sets() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.languages = vec![(TrackRef::input(4), "de".to_owned())];
+        opts.extract = vec![(ExtractRef::Track(TrackRef::input(4)), None)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.extracts[0].path(),
+            std::path::Path::new("in.de.sdh.sup"),
+            "the language the spec sets, the flag the track has"
         );
     }
 

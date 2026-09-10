@@ -456,15 +456,16 @@ fn finished<'a>(
 /// `1 warning`, `3 warnings`
 /// `3 files · 412 MiB` for the extractions
 fn extracted_summary(extracted: &[Extracted]) -> Option<String> {
-    if extracted.is_empty() {
+    // A missing file is a divergence
+    let landed: Vec<u64> = extracted.iter().filter_map(|e| e.size).collect();
+    if landed.is_empty() {
         return None;
     }
-    let total: u64 = extracted.iter().filter_map(|e| e.size).sum();
 
     Some(format!(
         "{} · {}",
-        plural(extracted.len(), "file"),
-        format_size(total)
+        plural(landed.len(), "file"),
+        format_size(landed.iter().sum::<u64>())
     ))
 }
 
@@ -902,7 +903,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_extract_fact_counts_the_files_and_sums_what_is_there() {
+    fn the_extract_fact_counts_what_landed() {
         assert_eq!(extracted_summary(&[]), None);
         let files = [
             Extracted {
@@ -916,7 +917,8 @@ mod tests {
         ];
         assert_eq!(
             extracted_summary(&files),
-            Some(format!("2 files · {}", format_size(1024)))
+            Some(format!("1 file · {}", format_size(1024)))
         );
+        assert_eq!(extracted_summary(&files[1..]), None, "nothing landed");
     }
 }

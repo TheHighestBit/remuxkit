@@ -397,13 +397,23 @@ impl Extraction {
         }
     }
 
-    /// Every file the extraction writes: the path, and VobSub's `.sub`
-    /// beside a track's `.idx`; an attachment is one file
-    pub fn files(&self) -> Vec<PathBuf> {
+    /// Every file the extraction writes, as `probes` name the track's
+    /// codec: a VobSub track's `.idx` and `.sub` whatever extension its
+    /// path carries, one file otherwise
+    pub fn files(&self, probes: &[MediaInfo]) -> Vec<PathBuf> {
         match self {
-            Extraction::Track { path, .. } => super::extract::files_written(path),
+            Extraction::Track { track, path } => {
+                super::extract::files_written(path, super::extract::codec_id(probes, *track))
+            }
             Extraction::Attachment { path, .. } => vec![path.clone()],
         }
+    }
+
+    /// Point the path at the file mkvextract writes first: VobSub's
+    /// `.idx`, whatever extension the path was given
+    pub fn normalise_path(&mut self, probes: &[MediaInfo]) {
+        let mut files = self.files(probes);
+        *self.path_mut() = files.swap_remove(0);
     }
 
     /// The mkvmerge file id the extraction reads
@@ -502,6 +512,9 @@ pub enum SpecError {
 
     #[error("an extraction to `{}` collides with another path of the job", path.display())]
     ExtractPathClash { path: PathBuf },
+
+    #[error("the extraction path `{}` is an existing directory, not a file", path.display())]
+    ExtractIsDirectory { path: PathBuf },
 
     #[error("`{}` already exists (set `overwrite` to replace it)", path.display())]
     ExtractExists { path: PathBuf },
@@ -819,7 +832,7 @@ impl RemuxSpec {
             }
 
             // every file it writes, the twin included
-            for path in e.files() {
+            for path in e.files(probes) {
                 // the job already writes or reads the path
                 let clashes = written
                     .iter()
@@ -834,6 +847,8 @@ impl RemuxSpec {
 
                 if clashes || (path.exists() && aliased()) {
                     errors.push(SpecError::ExtractPathClash { path });
+                } else if path.is_dir() {
+                    errors.push(SpecError::ExtractIsDirectory { path });
                 } else {
                     if path.exists() && !self.overwrite {
                         errors.push(SpecError::ExtractExists { path: path.clone() });
@@ -970,7 +985,16 @@ pub(super) fn selectable(track: &Track) -> Option<(u64, TrackKind, Option<u64>)>
 
 /// Best-effort "same file" check without touching the filesystem
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    let abs = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
+    let abs = |p: &Path| {
+        // `absolute("")` is an error, though an empty parent means the
+        // current folder
+        let p = if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        };
+        std::path::absolute(p).unwrap_or_else(|_| p.to_owned())
+    };
     let (a, b) = (abs(a), abs(b));
 
     if cfg!(any(windows, target_os = "macos")) {
@@ -1809,18 +1833,32 @@ mod tests {
             }])
         );
 
-        // VobSub's twin is a path of the job too
+        // VobSub's twin is a path of the job too, whatever the path's
+        // extension; another codec's `.idx` has none
+        let mut vobsub = probe.clone();
+        vobsub.tracks.push(coded(subtitle(3), "S_VOBSUB"));
         let mut spec = base.clone();
         spec.extracts = vec![
-            Extraction::track(TrackRef::input(1), "x.idx"),
+            Extraction::track(TrackRef::input(3), "x.bin"),
             Extraction::track(TrackRef::input(2), "x.sub"),
         ];
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.extracts[0].files(from_ref(&vobsub)),
+            [PathBuf::from("x.idx"), PathBuf::from("x.sub")]
+        );
+        assert_eq!(
+            spec.validate(from_ref(&vobsub)),
             Err(vec![SpecError::ExtractPathClash {
                 path: "x.sub".into()
             }])
         );
+        spec.extracts[0].normalise_path(from_ref(&vobsub));
+        assert_eq!(spec.extracts[0].path(), Path::new("x.idx"));
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(1), "x.idx"),
+            Extraction::track(TrackRef::input(2), "x.sub"),
+        ];
+        assert_eq!(spec.validate(from_ref(&vobsub)), Ok(()));
 
         // what exists at the path is precious unless overwrite says otherwise
         let dir = std::env::temp_dir().join("remuxkit-spec-extract");
@@ -1839,17 +1877,31 @@ mod tests {
         spec.overwrite = true;
         assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
 
+        // a directory is never a file to write, consent or not
+        spec.extracts = vec![Extraction::track(TrackRef::input(1), &dir)];
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::ExtractIsDirectory { path: dir.clone() }])
+        );
+
         // a twin that exists is as precious as the file itself
         let twin = dir.join("subs.sub");
         std::fs::write(&twin, b"precious").unwrap();
         let mut spec = base.clone();
         spec.extracts
-            .push(Extraction::track(TrackRef::input(2), dir.join("subs.idx")));
+            .push(Extraction::track(TrackRef::input(3), dir.join("subs.idx")));
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&vobsub)),
             Err(vec![SpecError::ExtractExists { path: twin.clone() }])
         );
         let _ = std::fs::remove_file(twin);
+    }
+
+    #[test]
+    fn an_empty_folder_is_the_current_one() {
+        assert!(same_path(Path::new(""), Path::new(".")));
+        assert!(same_path(Path::new("a.srt"), Path::new("./a.srt")));
+        assert!(!same_path(Path::new("a.srt"), Path::new("b/a.srt")));
     }
 
     #[test]

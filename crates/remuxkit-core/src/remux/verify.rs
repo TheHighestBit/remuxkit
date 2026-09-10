@@ -195,7 +195,7 @@ pub(crate) fn extraction(
         Found::Probed(file) => {
             let tracks = selectable_tracks(&file);
             match tracks[..] {
-                [(k, c)] if k == kind && c.codec == codec => return None,
+                [(k, c)] if k == kind && same_codec(codec, &c.codec) => return None,
                 [(k, c)] => format!("{k} ({})", c.codec),
                 [] => "no tracks".to_owned(),
                 _ => format!("{} tracks", tracks.len()),
@@ -211,6 +211,21 @@ pub(crate) fn extraction(
     })
 }
 
+/// ffprobe's name for the stream in Matroska against its name in the
+/// bare file mkvextract writes, where the two differ
+fn same_codec(source: &str, extracted: &str) -> bool {
+    source == extracted
+        || matches!(
+            (source, extracted),
+            // S_TEXT/ASCII is `text` in Matroska and SubRip on its own;
+            // big-endian PCM is byte-swapped into WAV
+            ("text", "subrip")
+                | ("pcm_s16be", "pcm_s16le")
+                | ("pcm_s24be", "pcm_s24le")
+                | ("pcm_s32be", "pcm_s32le")
+        )
+}
+
 /// An extracted attachment against its source: mkvextract copies the
 /// bytes, so the size is exact whenever the probe knows it
 pub(crate) fn attachment_extraction(
@@ -220,8 +235,9 @@ pub(crate) fn attachment_extraction(
 ) -> Option<Divergence> {
     let actual = match size {
         None => "(missing)".to_owned(),
+        Some(bytes) if expected.is_some_and(|e| e == bytes) => return None,
         Some(0) => "(empty)".to_owned(),
-        Some(bytes) if expected.is_none_or(|e| e == bytes) => return None,
+        Some(_) if expected.is_none() => return None,
         Some(bytes) => format!("{bytes} bytes"),
     };
 
@@ -393,6 +409,26 @@ mod tests {
             check(Found::Probed(info(vec![coded(subtitle(0), "subrip")]))),
             None
         );
+        assert_eq!(
+            extraction(
+                "clip.srt",
+                TrackKind::Subtitle,
+                "text",
+                Found::Probed(info(vec![coded(subtitle(0), "subrip")]))
+            ),
+            None,
+            "S_TEXT/ASCII probes as text in Matroska, subrip on its own"
+        );
+        assert_eq!(
+            extraction(
+                "clip.wav",
+                TrackKind::Audio,
+                "pcm_s16be",
+                Found::Probed(info(vec![coded(audio(common(0)), "pcm_s16le")]))
+            ),
+            None
+        );
+        assert!(!same_codec("subrip", "text"), "one way only");
         assert_eq!(
             check(Found::Probed(info(vec![coded(subtitle(0), "ass")]))),
             diverged("subtitle (ass)")
@@ -580,6 +616,7 @@ mod tests {
             attachment_extraction("cover.jpg", expected, size).map(|d| d.to_string())
         };
         assert_eq!(check(Some(100), Some(100)), None);
+        assert_eq!(check(Some(0), Some(0)), None, "an empty one copied whole");
         assert_eq!(
             check(Some(100), Some(99)).as_deref(),
             Some("extracted cover.jpg: expected 100 bytes, got 99 bytes")

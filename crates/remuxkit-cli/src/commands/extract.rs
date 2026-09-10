@@ -36,30 +36,32 @@ fn build_spec(
     let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, Destination::Untouched);
     spec.overwrite = opts.overwrite;
 
-    let mut items = opts.items.clone();
+    let mut kinds: Vec<TrackKind> = Vec::new();
     for kind in opts.kind.iter().map(|k| TrackKind::from(*k)) {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    let mut items = opts.items.clone();
+    for kind in &kinds {
         for selection in probes[0].tracks.iter().filter_map(TrackSelection::keeping) {
             let track = selection.track_ref();
             let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(track));
-            if selection.kind == kind && !listed && extractable(&spec, probes, track).is_ok() {
+            if selection.kind == *kind && !listed && extractable(&spec, probes, track).is_ok() {
                 items.push((ExtractRef::Track(track), None));
             }
         }
     }
-    items.extend(opts.attachments.iter().cloned());
-
-    if items.is_empty() {
-        let kinds: Vec<String> = opts
-            .kind
-            .iter()
-            .map(|k| TrackKind::from(*k).to_string())
-            .collect();
+    // a kind that names no track is an error whatever the attachments add
+    if items.is_empty() && !kinds.is_empty() {
+        let kinds: Vec<String> = kinds.iter().map(ToString::to_string).collect();
         anyhow::bail!(
             "`{}` has no extractable {} track",
             spec.input.display(),
             kinds.join(" or ")
         );
     }
+    items.extend(opts.attachments.iter().cloned());
     add_extractions(&mut spec, probes, &items, opts.dir.as_deref())?;
 
     Ok(spec)
@@ -91,10 +93,12 @@ pub(super) fn add_extractions(
             }
         };
         let path = path.clone().unwrap_or(derived);
-        spec.extracts.push(match *subject {
+        let mut extraction = match *subject {
             ExtractRef::Track(track) => Extraction::track(track, path),
             ExtractRef::Attachment(id) => Extraction::attachment(id, path),
-        });
+        };
+        extraction.normalise_path(probes);
+        spec.extracts.push(extraction);
     }
 
     Ok(())
@@ -185,7 +189,7 @@ mod tests {
     use crate::theme::Theme;
     use remuxkit_core::probe::Track;
     use remuxkit_core::remux::plan;
-    use remuxkit_core::testing::{fixture, info, subtitle, video};
+    use remuxkit_core::testing::{attachment, fixture, info, subtitle, video};
 
     fn extract_opts() -> ExtractOpts {
         ExtractOpts {
@@ -233,6 +237,7 @@ mod tests {
         assert_eq!(spec.validate(from_ref(&green)), Ok(()));
 
         opts.dir = Some("out".into());
+        opts.overwrite = true;
         let spec = build_spec(from_ref(&green), "movies/in.mkv".into(), &opts).unwrap();
         assert_eq!(
             paths(&spec),
@@ -243,6 +248,7 @@ mod tests {
             ],
             "--dir re-homes the derived names only"
         );
+        assert!(spec.overwrite);
     }
 
     #[test]
@@ -264,6 +270,21 @@ mod tests {
             paths(&spec),
             [Path::new("subs/in.pt.sup"), Path::new("in.pt.sup")]
         );
+
+        // `./` and the bare name are one folder, as is `--dir .`
+        opts.items = vec![(track(18), Some("./in.pt.sup".into())), (track(17), None)];
+        let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(
+            paths(&spec),
+            [Path::new("./in.pt.sup"), Path::new("in.pt.17.sup")]
+        );
+        opts.items = vec![(track(18), Some("in.pt.sup".into())), (track(17), None)];
+        opts.dir = Some(".".into());
+        let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(
+            paths(&spec),
+            [Path::new("in.pt.sup"), Path::new("./in.pt.17.sup")]
+        );
     }
 
     #[test]
@@ -282,6 +303,36 @@ mod tests {
                 Path::new("in.en.ac3")
             ],
             "the named track is skipped, the repeated kind adds nothing"
+        );
+    }
+
+    #[test]
+    fn the_dry_run_shows_a_path_blocker() {
+        let green = fixture("green-mile");
+        let mut opts = extract_opts();
+        opts.items = vec![(track(2), Some("in.mkv".into()))];
+        let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
+
+        let out = render_plan(&spec, &plan(&spec, from_ref(&green)), &Theme::plain());
+        assert!(
+            out.contains("Cannot run:\n  ! an extraction to `in.mkv` collides"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn a_kind_that_names_nothing_is_an_error() {
+        let mut probe = info(vec![video(0)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        probe.attachments.push(attachment(1));
+        let mut opts = extract_opts();
+        opts.kind = vec![Kind::Video, Kind::Video, Kind::Audio];
+        opts.attachments = vec![(att(1), None)];
+
+        let err = build_spec(from_ref(&probe), "in.mkv".into(), &opts).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`in.mkv` has no extractable video or audio track"
         );
     }
 

@@ -1425,6 +1425,10 @@ mod tests {
         assert_eq!(b.edits.order, [borrowed, input(1), input(2), input(3)]);
         assert_eq!(ids(&b.edits.spec), [0, 1, 2, 3]);
 
+        matroska(&mut b.sources[1]);
+        b.send(Message::Extract(borrowed));
+        assert_eq!(extracted(&b.edits.spec).len(), 1);
+
         let add = Change::Add {
             track: borrowed,
             kind: TrackKind::Audio,
@@ -1433,6 +1437,24 @@ mod tests {
         b.reset(&add);
         assert!(b.edits.spec.track_mut(borrowed).is_none());
         assert_eq!(b.edits.order, [1, 2, 3].map(input), "its row goes with it");
+        assert!(b.edits.spec.extracts.is_empty(), "and its extraction");
+    }
+
+    #[test]
+    fn reset_all_ends_a_parked_in_place_consent() {
+        let mut b = extractable_file();
+        b.edits.set_in_place(true);
+        b.send(Message::Extract(input(1)));
+        b.edits.sync_destination(&b.sources);
+        assert_eq!(
+            b.edits.spec.destination,
+            Destination::Untouched,
+            "in place waits behind the extraction"
+        );
+
+        b.reset_all();
+        assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
+        assert!(b.edits.spec.extracts.is_empty());
     }
 
     #[test]

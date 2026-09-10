@@ -79,9 +79,14 @@ pub(super) fn pick_output(
 pub(super) fn pick_extract(
     parent: &dyn Window,
     current: &Path,
+    subject: remux::ExtractRef,
 ) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    let title = match subject {
+        remux::ExtractRef::Track(_) => "Save track as",
+        remux::ExtractRef::Attachment(_) => "Save attachment as",
+    };
     let mut dialog = rfd::AsyncFileDialog::new()
-        .set_title("Save track as")
+        .set_title(title)
         .set_parent(parent);
     if let Some(ext) = current.extension().and_then(|e| e.to_str()) {
         dialog = dialog.add_filter(format!("{} files", ext.to_ascii_uppercase()), &[ext]);

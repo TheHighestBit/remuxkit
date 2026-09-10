@@ -82,8 +82,11 @@ impl fmt::Display for Warning {
 /// All the warnings a spec produces, given the probes of its sources.
 pub fn warnings(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = duration_gaps(spec, probes);
-    out.extend(cover_naming(spec, probes));
-    out.extend(name_clashes(spec, probes));
+    // the attachment set only matters where a container is written
+    if spec.destination.writes_container() {
+        out.extend(cover_naming(spec, probes));
+        out.extend(name_clashes(spec, probes));
+    }
 
     out
 }
@@ -258,6 +261,11 @@ mod tests {
             found[0].to_string(),
             "attachment #1 · poster.jpg not named cover.* or cover_land.*: players will not show it as cover art"
         );
+
+        // a job that leaves the container alone carries no cover art
+        let mut alone = spec.clone();
+        alone.destination = crate::remux::Destination::Untouched;
+        assert!(warnings(&alone, std::slice::from_ref(&input)).is_empty());
 
         // dropping it settles the matter
         spec.attachments

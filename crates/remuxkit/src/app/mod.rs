@@ -27,7 +27,7 @@ mod update;
 use panes::{DIVIDER_INSET, PANE_MIN_SIZE, PANE_SPACING, Pane, QUEUE_RATIO, RESIZE_LEEWAY};
 
 pub const WINDOW_SIZE: Size = Size::new(1920.0, 1160.0);
-pub const MIN_WINDOW_SIZE: Size = Size::new(1080.0, 640.0);
+pub const MIN_WINDOW_SIZE: Size = Size::new(1180.0, 640.0);
 
 /// Probes running at once; each one is four child processes and a 4K
 /// frame decode, so a dropped season must not start them all together

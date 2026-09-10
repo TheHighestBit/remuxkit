@@ -26,7 +26,17 @@ pub fn run(tools: &Tools, spec: &RemuxSpec) -> RunningJob {
 /// empty probe stands in for the input's
 #[cfg(test)]
 fn scripted(tools: &Tools, spec: &RemuxSpec, steps: Vec<Step>) -> RunningJob {
-    let input = crate::testing::info(Vec::new());
+    scripted_from(tools, spec, steps, crate::testing::info(Vec::new()))
+}
+
+/// `scripted` with a probe of the input
+#[cfg(test)]
+fn scripted_from(
+    tools: &Tools,
+    spec: &RemuxSpec,
+    steps: Vec<Step>,
+    input: MediaInfo,
+) -> RunningJob {
     start(tools.clone(), spec.clone(), Some((steps, input)))
 }
 
@@ -146,11 +156,9 @@ async fn drive(
     events: &mpsc::Sender<JobEvent>,
     cancel: &Notify,
 ) -> Result<JobReport, Error> {
-    let (staged, files) = stage(spec);
-
     // 0. injected steps for testing, skipping probe + validate + compile
-    let (steps, probes) = match injected {
-        Some((steps, input)) => (steps, vec![input]),
+    let (injected, probes) = match injected {
+        Some((steps, input)) => (Some(steps), vec![input]),
         None => {
             // 1. the staleness check: every source must still match the
             // spec. A cancel during the probes takes effect once they return
@@ -161,13 +169,13 @@ async fn drive(
             spec.validate(&probes)
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
-            // 2. compile, against the staging names
-            let steps = compile(&staged, &probes);
-
-            // the probes are needed again for verification
-            (steps, probes)
+            (None, probes)
         }
     };
+    // 2. compile, against the staging names; the probes name VobSub's
+    // pair here and are needed again for verification
+    let (staged, files) = stage(spec, &probes);
+    let steps = injected.unwrap_or_else(|| compile(&staged, &probes));
     if cancel_requested(cancel).await {
         return Err(Error::Job(JobError::Cancelled));
     }
@@ -193,10 +201,10 @@ async fn drive(
                 outcome = JobOutcome::SuccessWithWarnings;
             }
 
-            // a cancel that raced the step's completion still cancels while
-            // the step could have been killed; mkvpropedit has already
-            // changed the source, so reporting it cancelled would
-            // misrepresent what happened
+            // a cancel between steps still cancels while the step could
+            // have been killed; mkvpropedit has already changed the
+            // source, so reporting it cancelled would misrepresent what
+            // happened
             if step.interruptible() && cancel_requested(cancel).await {
                 return Err(Error::Job(JobError::Cancelled));
             }
@@ -278,10 +286,13 @@ async fn verify_extractions(
     let mut extracted = Vec::with_capacity(spec.extracts.len());
     let mut divergences = Vec::new();
     for e in &spec.extracts {
-        let path = e.path();
+        let files = e.files(probes);
+        let Some((path, twins)) = files.split_first() else {
+            continue;
+        };
         let size = tokio::fs::metadata(path).await.ok().map(|m| m.len());
         extracted.push(Extracted {
-            path: path.to_owned(),
+            path: path.clone(),
             size,
         });
         let name = path
@@ -290,9 +301,12 @@ async fn verify_extractions(
             .to_string_lossy();
 
         // the twin landed with it, or finalize would have failed
-        for twin in e.files().into_iter().skip(1) {
-            let size = tokio::fs::metadata(&twin).await.ok().map(|m| m.len());
-            extracted.push(Extracted { path: twin, size });
+        for twin in twins {
+            let size = tokio::fs::metadata(twin).await.ok().map(|m| m.len());
+            extracted.push(Extracted {
+                path: twin.clone(),
+                size,
+            });
         }
 
         let track = match e.subject() {
@@ -336,7 +350,7 @@ struct Staged {
 
 /// The spec with every path the job writes swapped for its staging name,
 /// beside the files that move into place after the last step
-fn stage(spec: &RemuxSpec) -> (RemuxSpec, Vec<Staged>) {
+fn stage(spec: &RemuxSpec, probes: &[MediaInfo]) -> (RemuxSpec, Vec<Staged>) {
     let mut staged = spec.clone();
     let mut files = Vec::new();
 
@@ -350,11 +364,13 @@ fn stage(spec: &RemuxSpec) -> (RemuxSpec, Vec<Staged>) {
         staged.destination = Destination::new_file(tmp);
     }
 
+    // the staging name is the first file's: VobSub's `.idx` however the
+    // path was spelled, so the pair lands under the marker
     for e in &mut staged.extracts {
-        let targets = e.files();
-        *e.path_mut() = extract::staging_path(e.path());
+        let targets = e.files(probes);
+        *e.path_mut() = extract::staging_path(&targets[0]);
         files.extend(
-            e.files()
+            e.files(probes)
                 .into_iter()
                 .zip(targets)
                 .map(|(tmp, target)| Staged { tmp, target }),
@@ -415,8 +431,12 @@ impl Step {
             }
         }
 
+        // cancelled even when the child already finished, since the
+        // outcome it left is not what the user asked for and needs
+        // to be cleaned up
         job.handle.cancel();
-        job.handle.wait().await.map_err(Error::Job)
+        let _ = job.handle.wait().await;
+        Err(Error::Job(JobError::Cancelled))
     }
 
     fn spawn(&self, tools: &Tools) -> Result<Job, Error> {
@@ -550,6 +570,13 @@ mod tests {
             attachments: Vec::new(),
             extracts: Vec::new(),
         }
+    }
+
+    /// The input with a VobSub track 2, for the twin
+    fn vobsub_input() -> MediaInfo {
+        let mut subs = crate::testing::subtitle(2);
+        subs.common_mut().unwrap().codec_id = Some("S_VOBSUB".to_owned());
+        crate::testing::info(vec![subs])
     }
 
     /// The verification probe must fail rather than hit a real tool
@@ -916,7 +943,7 @@ mod tests {
         })
         .collect();
 
-        let mut running = scripted(&bogus_tools(), &spec, steps);
+        let mut running = scripted_from(&bogus_tools(), &spec, steps, vobsub_input());
         let mut announced = Vec::new();
         while let Some(event) = running.events.recv().await {
             if let JobEvent::Step(i) = event {
@@ -1069,7 +1096,8 @@ mod tests {
         let subs = dir.join("out.idx");
         let mut spec = job_spec(dir.join("out.mkv"));
         spec.destination = Destination::Untouched;
-        spec.extracts = vec![Extraction::track(TrackRef::input(2), &subs)];
+        // spelled without `.idx`: the pair is staged and lands all the same
+        spec.extracts = vec![Extraction::track(TrackRef::input(2), dir.join("out.bin"))];
 
         let staged = extract::staging_path(&subs);
         let steps = [staged.clone(), staged.with_extension("sub")]
@@ -1078,9 +1106,15 @@ mod tests {
                 script: writing_script(path, 0),
             })
             .collect();
-        let report = scripted(&bogus_tools(), &spec, steps).wait().await.unwrap();
+        let report = scripted_from(&bogus_tools(), &spec, steps, vobsub_input())
+            .wait()
+            .await
+            .unwrap();
 
-        assert!(matches!(report.verification, Verification::Clean));
+        assert!(
+            matches!(report.verification, Verification::Diverged(_)),
+            "the bogus ffprobe cannot read the pair back"
+        );
         let reported: Vec<(&Path, bool)> = report
             .extracted
             .iter()
