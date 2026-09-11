@@ -49,7 +49,7 @@ pub(super) fn tracks<'a>(
         };
 
         let mut row = match track {
-            Track::Video(v) => video_row(v, selection),
+            Track::Video(v) => video_row(v, &sources[source].container, selection),
             Track::Audio(a) => audio_row(a, selection),
             Track::Subtitle(s) => subtitle_row(s, selection),
             Track::Other { codec_type, .. } => TrackRow {

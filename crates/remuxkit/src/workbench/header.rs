@@ -104,7 +104,7 @@ fn facts(info: &MediaInfo) -> Vec<Chip> {
 
         facts.push(Chip::new(label, |t| t.video));
         facts.extend(hdr_chip(v));
-        warnings = v.mismatches().len();
+        warnings = v.mismatches(&info.container).len();
     }
 
     let audio: Vec<&AudioTrack> = info

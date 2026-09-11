@@ -37,7 +37,7 @@ fn green_mile_dv_and_atmos() {
 
     let bs = v.bitstream.as_ref().expect("frame analysis");
     assert!(bs.dv_rpu && !bs.hdr10plus);
-    assert!(v.mismatches().is_empty());
+    assert!(v.mismatches(&info.container).is_empty());
     assert_eq!(
         v.rpu,
         Some(RpuInfo {
@@ -74,7 +74,7 @@ fn pianist_sei_only_hdr10_is_backfilled() {
     let h = v.hdr10.expect("backfilled from SEI");
     assert_eq!((h.max_cll, h.max_fall), (Some(797), Some(114)));
     assert_eq!(h.max_luminance, Some(1000.0));
-    assert!(v.mismatches().is_empty());
+    assert!(v.mismatches(&info.container).is_empty());
     assert_eq!(
         v.rpu.map(|r| r.dm_version),
         Some(2),
@@ -118,7 +118,7 @@ fn fireflies_sdr_avc_remux() {
     assert_eq!(v.hdr, HdrFormat::Sdr);
     assert_eq!(v.bit_depth, Some(8));
     assert!(v.hdr10.is_none());
-    assert!(v.mismatches().is_empty());
+    assert!(v.mismatches(&info.container).is_empty());
 
     let Track::Audio(a) = &info.tracks[1] else {
         panic!("track 1 is not audio")
@@ -173,7 +173,10 @@ fn assembles_from_metadata_alone() {
 
     let v = video(&info);
     assert!(v.bitstream.is_none());
-    assert!(v.mismatches().is_empty(), "no frame data, no verdicts");
+    assert!(
+        v.mismatches(&info.container).is_empty(),
+        "no frame data, no verdicts"
+    );
     assert!(v.common.language_ietf.is_none(), "no mkvmerge enrichment");
 
     let Track::Audio(a) = &info.tracks[1] else {

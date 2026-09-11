@@ -6,7 +6,8 @@ use iced::{Center, Color, Fill, Padding, Right};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::display::{format_bitrate, format_fps, format_khz, format_size};
 use remuxkit_core::probe::{
-    AudioTrack, SpatialAudio, SubtitleKind, SubtitleTrack, TrackCommon, TrackKind, VideoTrack,
+    AudioTrack, ContainerInfo, SpatialAudio, SubtitleKind, SubtitleTrack, TrackCommon, TrackKind,
+    VideoTrack,
 };
 use remuxkit_core::spec::{Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection};
 
@@ -78,6 +79,7 @@ pub(super) struct TrackRow<'a> {
 
 pub(super) fn video_row<'a>(
     v: &'a VideoTrack,
+    container: &ContainerInfo,
     selection: Option<&'a TrackSelection>,
 ) -> TrackRow<'a> {
     let mut facts = vec![
@@ -93,7 +95,11 @@ pub(super) fn video_row<'a>(
 
     let mut row = common_row(&v.common, selection, facts);
     row.chips.extend(hdr_chip(v));
-    row.warnings = v.mismatches().iter().map(ToString::to_string).collect();
+    row.warnings = v
+        .mismatches(container)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     row
 }
 

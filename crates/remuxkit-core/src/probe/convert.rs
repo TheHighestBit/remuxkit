@@ -201,7 +201,7 @@ fn video_mut(tracks: &mut [Track], nth: usize) -> Option<&mut VideoTrack> {
 
 impl VideoTrack {
     /// Disagreements between declared metadata and the decoded bitstream
-    pub fn mismatches(&self) -> Vec<Mismatch> {
+    pub fn mismatches(&self, container: &ContainerInfo) -> Vec<Mismatch> {
         let Some(bs) = &self.bitstream else {
             return Vec::new();
         };
@@ -209,7 +209,10 @@ impl VideoTrack {
 
         match (self.dovi.is_some(), bs.dv_rpu) {
             (true, false) => out.push(Mismatch::DvDeclaredButNoRpu),
-            (false, true) => out.push(Mismatch::RpuWithoutConfigRecord),
+            // a bare stream has no container to declare one in
+            (false, true) if !container.is_hevc_stream() => {
+                out.push(Mismatch::RpuWithoutConfigRecord);
+            }
             _ => {}
         }
 
@@ -783,7 +786,7 @@ mod tests {
         assert_eq!(h.max_fall, Some(109));
         assert_eq!(h.max_luminance, Some(4000.0));
         // and the healthy SEI-only direction raises no mismatch
-        assert!(v.mismatches().is_empty());
+        assert!(v.mismatches(&ContainerInfo::default()).is_empty());
     }
 
     #[test]
@@ -859,12 +862,13 @@ mod tests {
 
     #[test]
     fn mismatch_detection() {
+        let mkv = ContainerInfo::default();
         // DV declared, no RPUs in the bitstream
         let mut r = raw_video();
         r.side_data_list = vec![dovi(8, 0, 1)];
         let mut v = video(r);
         v.bitstream = Some(BitstreamInfo::default());
-        assert_eq!(v.mismatches(), vec![Mismatch::DvDeclaredButNoRpu]);
+        assert_eq!(v.mismatches(&mkv), vec![Mismatch::DvDeclaredButNoRpu]);
 
         // RPUs found, nothing declared
         let mut v = video(raw_video());
@@ -872,7 +876,13 @@ mod tests {
             dv_rpu: true,
             ..Default::default()
         });
-        assert_eq!(v.mismatches(), vec![Mismatch::RpuWithoutConfigRecord]);
+        assert_eq!(v.mismatches(&mkv), vec![Mismatch::RpuWithoutConfigRecord]);
+        // unless there is no container to declare it in
+        let hevc = ContainerInfo {
+            format: Some("hevc".into()),
+            ..Default::default()
+        };
+        assert!(v.mismatches(&hevc).is_empty());
 
         // HDR10 metadata only at container level
         let mut r = raw_video();
@@ -882,7 +892,10 @@ mod tests {
         })];
         let mut v = video(r);
         v.bitstream = Some(BitstreamInfo::default());
-        assert_eq!(v.mismatches(), vec![Mismatch::Hdr10MetadataOnlyInContainer]);
+        assert_eq!(
+            v.mismatches(&mkv),
+            vec![Mismatch::Hdr10MetadataOnlyInContainer]
+        );
 
         // color disagreement, only when both sides are known
         let mut r = raw_video();
@@ -896,7 +909,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            v.mismatches(),
+            v.mismatches(&mkv),
             vec![Mismatch::ColorDisagrees {
                 field: "transfer",
                 declared: "bt709".into(),
@@ -908,12 +921,12 @@ mod tests {
         let mut r = raw_video();
         r.side_data_list = vec![dovi(8, 0, 1)];
         let mut v = video(r);
-        assert!(v.mismatches().is_empty());
+        assert!(v.mismatches(&mkv).is_empty());
         v.bitstream = Some(BitstreamInfo {
             dv_rpu: true,
             ..Default::default()
         });
-        assert!(v.mismatches().is_empty());
+        assert!(v.mismatches(&mkv).is_empty());
     }
 
     #[test]

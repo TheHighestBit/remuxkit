@@ -46,7 +46,7 @@ fn json_report(info: &MediaInfo) -> JsonReport<'_> {
         .iter()
         .filter_map(|t| match t {
             Track::Video(v) => {
-                let m = v.mismatches();
+                let m = v.mismatches(&info.container);
                 (!m.is_empty()).then_some(TrackMismatches {
                     track: v.common.index,
                     mismatches: m,
@@ -106,7 +106,7 @@ fn render(info: &MediaInfo, th: &Theme) -> String {
         out.push_str(&render_track(t, th));
         out.push('\n');
         if let Track::Video(v) = t {
-            for m in v.mismatches() {
+            for m in v.mismatches(&info.container) {
                 out.push_str(&format!("    {}\n", th.paint(WARN, format!("! {m}"))));
             }
         }
