@@ -302,6 +302,7 @@ mod tests {
                 Extraction::track(TrackRef::input(0), "video.hevc"),
                 Extraction::track(TrackRef { source: 1, id: 0 }, "extra.hevc"),
             ],
+            transforms: Vec::new(),
         }
     }
 

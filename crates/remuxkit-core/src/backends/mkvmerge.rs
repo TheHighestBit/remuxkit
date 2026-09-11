@@ -264,6 +264,7 @@ mod tests {
             // the probe's whole set: the args stay flagless
             attachments: vec![AttachmentSelection::Keep(1)],
             extracts: Vec::new(),
+            transforms: Vec::new(),
         }
     }
 

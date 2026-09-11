@@ -1,4 +1,5 @@
 mod track;
+mod transform;
 mod validate;
 
 use std::path::{Path, PathBuf};
@@ -6,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::probe::{MediaInfo, Track, TrackKind};
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
+pub use transform::{DolbyVision, Intents, TrackTransform, VideoIntents};
 pub use validate::SpecError;
 
 /// A declarative description of the desired output: what the plan
@@ -33,6 +35,9 @@ pub struct RemuxSpec {
     /// Tracks written to files of their own
     #[serde(default)]
     pub extracts: Vec<Extraction>,
+    /// Transformations applied to tracks
+    #[serde(default)]
+    pub transforms: Vec<TrackTransform>,
 }
 
 /// Where a realized spec lands
@@ -281,7 +286,16 @@ impl RemuxSpec {
                 .map(|a| AttachmentSelection::Keep(a.id))
                 .collect(),
             extracts: Vec::new(),
+            transforms: Vec::new(),
         }
+    }
+
+    /// The intents on `track`, if the spec has any
+    pub fn transform(&self, track: TrackRef) -> Option<&Intents> {
+        self.transforms
+            .iter()
+            .find(|t| t.track == track)
+            .map(|t| &t.intents)
     }
 
     /// The input attachment ids the output keeps
@@ -360,6 +374,10 @@ impl RemuxSpec {
             if let Extraction::Track { track, .. } = e {
                 renumber(&mut track.source);
             }
+        }
+        // A track that is not extracted or kept should not be transformed
+        for t in &mut self.transforms {
+            renumber(&mut t.track.source);
         }
     }
 
@@ -606,6 +624,12 @@ mod tests {
             "extra.ac3",
         ));
         spec.extracts.push(Extraction::attachment(2, "cover.png"));
+        spec.transforms.push(TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision::Profile81),
+            }),
+        });
 
         let roundtrip = |spec: &RemuxSpec| {
             let json = serde_json::to_string(spec).unwrap();
@@ -799,6 +823,11 @@ mod tests {
         spec.prune_extras();
         assert_eq!(spec.extras.len(), 2, "everything borrowed: no change");
 
+        let intents = Intents::Video(VideoIntents::default());
+        spec.transforms.push(TrackTransform {
+            track: TrackRef { source: 2, id: 0 },
+            intents: intents.clone(),
+        });
         spec.tracks.retain(|t| t.source != 1);
         spec.prune_extras();
         assert_eq!(spec.extras, [PathBuf::from("b.srt")]);
@@ -808,10 +837,20 @@ mod tests {
             [TrackRef::input(0), TrackRef { source: 1, id: 0 }],
             "the survivor is renumbered"
         );
+        assert_eq!(
+            spec.transform(TrackRef { source: 1, id: 0 }),
+            Some(&intents),
+            "with its transform"
+        );
 
         spec.tracks.retain(|t| t.source == 0);
         spec.prune_extras();
-        assert_eq!(spec.extras, [] as [PathBuf; 0]);
+        assert_eq!(
+            spec.extras,
+            [] as [PathBuf; 0],
+            "a transform holds no extra"
+        );
+        assert_eq!(spec.transforms[0].track, TrackRef { source: 1, id: 0 });
     }
 
     #[test]

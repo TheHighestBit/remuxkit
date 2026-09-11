@@ -505,6 +505,7 @@ mod tests {
             keep_chapters: true,
             attachments: Vec::new(),
             extracts: Vec::new(),
+            transforms: Vec::new(),
         }
     }
 
