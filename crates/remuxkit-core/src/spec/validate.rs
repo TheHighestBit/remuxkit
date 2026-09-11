@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::{AttachmentSelection, Destination, ExtractRef, RemuxSpec, TrackRef, same_path};
+use super::{
+    AttachmentSelection, Destination, ExtractRef, Intents, RemuxSpec, TrackRef, same_path,
+};
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
 use crate::ops;
-use crate::probe::{MediaInfo, TrackCommon, TrackKind};
+use crate::probe::{DvProfile, HdrFormat, MediaInfo, Mismatch, Track, TrackCommon, TrackKind};
 
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
@@ -100,6 +102,29 @@ pub enum SpecError {
 
     #[error("`{}` already exists (set `overwrite` to replace it)", path.display())]
     ExtractExists { path: PathBuf },
+
+    #[error("track {track} is transformed more than once")]
+    DuplicateTransform { track: TrackRef },
+
+    #[error("track {track} is transformed, but the transform asks for nothing")]
+    TransformEmpty { track: TrackRef },
+
+    #[error("track {track} is not a {kind} track")]
+    TransformKind { track: TrackRef, kind: TrackKind },
+
+    #[error(
+        "track {track} is transformed, but neither kept nor extracted; nothing would carry the result"
+    )]
+    TransformUnused { track: TrackRef },
+
+    #[error("track {track} cannot be transformed: its source is not a Matroska file")]
+    TransformNotMatroska { track: TrackRef },
+
+    #[error("track {track} is {found}, not Dolby Vision profile 7")]
+    NotDolbyVision7 { track: TrackRef, found: HdrFormat },
+
+    #[error("track {track} declares Dolby Vision, but its frames carry no RPUs to convert")]
+    DolbyVisionWithoutRpu { track: TrackRef },
 }
 
 impl RemuxSpec {
@@ -282,6 +307,54 @@ impl RemuxSpec {
             }
         }
 
+        let mut transformed = std::collections::HashSet::new();
+        for t in &self.transforms {
+            let track = t.track;
+            if !transformed.insert(track) {
+                errors.push(SpecError::DuplicateTransform { track });
+                continue;
+            }
+            if self.source_path(track.source).is_none() {
+                errors.push(SpecError::UnknownSource { track });
+                continue;
+            }
+            let Some((kind, _)) = known.get(&track) else {
+                errors.push(SpecError::UnknownTrack { track });
+                continue;
+            };
+
+            if t.intents.is_empty() {
+                errors.push(SpecError::TransformEmpty { track });
+            }
+            let carried = self.tracks.iter().any(|s| s.track_ref() == track)
+                || extracted.contains(&ExtractRef::Track(track));
+            if !carried {
+                errors.push(SpecError::TransformUnused { track });
+            }
+            if *kind != t.intents.kind() {
+                errors.push(SpecError::TransformKind {
+                    track,
+                    kind: t.intents.kind(),
+                });
+                continue;
+            }
+            // dovi_tool reads bare HEVC too, but the profile lives in the
+            // container's DOVI record, so the probe cannot name one on a
+            // bare stream; mkvextract, the fallback, reads Matroska only
+            // TODO: bare streams, once dovi_tool probes their profile
+            if !probes[track.source].container.is_matroska() {
+                errors.push(SpecError::TransformNotMatroska { track });
+            }
+
+            match &t.intents {
+                Intents::Video(video) => {
+                    if video.dolby_vision.is_some() {
+                        errors.extend(dolby_vision_blocker(track, &probes[track.source]));
+                    }
+                }
+            }
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -320,11 +393,33 @@ fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
     errors
 }
 
+/// Why the video `track` of `probe` cannot become Dolby Vision profile
+/// 8.1: only profile 7, MEL or FEL, whose frames carry the RPUs its
+/// record declares
+fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option<SpecError> {
+    let video = probe.tracks.iter().find_map(|t| match t {
+        Track::Video(video) if u64::from(video.common.index) == track.id => Some(video),
+        _ => None,
+    })?;
+
+    if video.hdr != HdrFormat::DolbyVision(DvProfile::P7) {
+        return Some(SpecError::NotDolbyVision7 {
+            track,
+            found: video.hdr,
+        });
+    }
+    if video.mismatches().contains(&Mismatch::DvDeclaredButNoRpu) {
+        return Some(SpecError::DolbyVisionWithoutRpu { track });
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::Track;
-    use crate::spec::{Extraction, TrackSelection};
+    use crate::probe::{BitstreamInfo, DoviInfo};
+    use crate::spec::{DolbyVision, Extraction, TrackSelection, TrackTransform, VideoIntents};
     use crate::testing::{attachment, info, subtitle, video};
     use std::path::Path;
     use std::slice::from_ref;
@@ -1032,5 +1127,177 @@ mod tests {
         // beside a metadata edit it is an ordinary two-step job
         s.tracks[1].forced = Some(true);
         assert!(s.in_place_possible(from_ref(&probe)));
+    }
+
+    /// `matroska()` with its video declaring Dolby Vision `profile`, the
+    /// RPUs in the frames
+    fn dolby_vision(profile: DvProfile) -> MediaInfo {
+        let mut probe = matroska();
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        video.hdr = HdrFormat::DolbyVision(profile);
+        video.dovi = Some(DoviInfo {
+            profile: 7,
+            level: 6,
+            rpu_present: true,
+            el_present: true,
+            bl_present: true,
+            compat_id: 0,
+        });
+        video.bitstream = Some(BitstreamInfo {
+            dv_rpu: true,
+            ..Default::default()
+        });
+        probe
+    }
+
+    fn to_dv81(track: TrackRef) -> TrackTransform {
+        TrackTransform {
+            track,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision::Profile81),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_transform_passes_on_a_kept_or_extracted_track() {
+        let probe = dolby_vision(DvProfile::P7);
+        let video = TrackRef::input(0);
+
+        // kept
+        let mut kept = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        kept.transforms.push(to_dv81(video));
+        assert_eq!(kept.validate(from_ref(&probe)), Ok(()));
+
+        // kept and extracted
+        kept.extracts.push(Extraction::track(video, "in.hevc"));
+        assert_eq!(kept.validate(from_ref(&probe)), Ok(()));
+
+        // extracted only, beside a container without it
+        let mut extracted = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        extracted.select_tracks(&[TrackRef::input(1)]).unwrap();
+        extracted.extracts.push(Extraction::track(video, "in.hevc"));
+        extracted.transforms.push(to_dv81(video));
+        assert_eq!(extracted.validate(from_ref(&probe)), Ok(()));
+
+        // extracted only, no container at all
+        let mut untouched = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
+        untouched.extracts.push(Extraction::track(video, "in.hevc"));
+        untouched.transforms.push(to_dv81(video));
+        assert_eq!(untouched.validate(from_ref(&probe)), Ok(()));
+    }
+
+    #[test]
+    fn a_transform_is_one_per_track_and_asks_for_something() {
+        let probe = dolby_vision(DvProfile::P7);
+        let video = TrackRef::input(0);
+
+        let mut twice = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        twice.transforms.push(to_dv81(video));
+        twice.transforms.push(to_dv81(video));
+        assert_eq!(
+            twice.validate(from_ref(&probe)),
+            Err(vec![SpecError::DuplicateTransform { track: video }])
+        );
+
+        let mut empty = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        empty.transforms.push(TrackTransform {
+            track: video,
+            intents: Intents::Video(VideoIntents::default()),
+        });
+        assert_eq!(
+            empty.validate(from_ref(&probe)),
+            Err(vec![SpecError::TransformEmpty { track: video }])
+        );
+    }
+
+    #[test]
+    fn a_transform_names_a_carried_track_of_its_kind() {
+        let probe = dolby_vision(DvProfile::P7);
+        let video = TrackRef::input(0);
+
+        // neither kept nor extracted
+        let mut unused = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        unused.select_tracks(&[TrackRef::input(1)]).unwrap();
+        unused.transforms.push(to_dv81(video));
+        assert_eq!(
+            unused.validate(from_ref(&probe)),
+            Err(vec![SpecError::TransformUnused { track: video }])
+        );
+
+        // a video intent on the audio track
+        let mut audio = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        audio.transforms.push(to_dv81(TrackRef::input(1)));
+        assert_eq!(
+            audio.validate(from_ref(&probe)),
+            Err(vec![SpecError::TransformKind {
+                track: TrackRef::input(1),
+                kind: TrackKind::Video,
+            }])
+        );
+
+        // tracks and sources the probes do not have
+        let mut unknown = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        unknown.transforms.push(to_dv81(TrackRef::input(9)));
+        unknown
+            .transforms
+            .push(to_dv81(TrackRef { source: 1, id: 0 }));
+        assert_eq!(
+            unknown.validate(from_ref(&probe)),
+            Err(vec![
+                SpecError::UnknownTrack {
+                    track: TrackRef::input(9)
+                },
+                SpecError::UnknownSource {
+                    track: TrackRef { source: 1, id: 0 }
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn dolby_vision_needs_a_matroska_profile_7_source_with_rpus() {
+        let video = TrackRef::input(0);
+        let with_transform = |probe: &MediaInfo| {
+            let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+            spec.transforms.push(to_dv81(video));
+            spec.validate(from_ref(probe))
+        };
+
+        let mut mp4 = dolby_vision(DvProfile::P7);
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        assert_eq!(
+            with_transform(&mp4),
+            Err(vec![SpecError::TransformNotMatroska { track: video }])
+        );
+
+        let already = dolby_vision(DvProfile::P8 { compat_id: 1 });
+        assert_eq!(
+            with_transform(&already),
+            Err(vec![SpecError::NotDolbyVision7 {
+                track: video,
+                found: HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }),
+            }])
+        );
+        assert_eq!(
+            with_transform(&matroska()),
+            Err(vec![SpecError::NotDolbyVision7 {
+                track: video,
+                found: HdrFormat::Sdr,
+            }])
+        );
+
+        // a record with nothing behind it has nothing to convert
+        let mut hollow = dolby_vision(DvProfile::P7);
+        let Track::Video(track) = &mut hollow.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        track.bitstream.as_mut().unwrap().dv_rpu = false;
+        assert_eq!(
+            with_transform(&hollow),
+            Err(vec![SpecError::DolbyVisionWithoutRpu { track: video }])
+        );
     }
 }
