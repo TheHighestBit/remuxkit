@@ -1,6 +1,7 @@
 use crate::changes::{Change, changes};
 use crate::estimate::{Estimate, estimate};
 use crate::ops::compile;
+use crate::ops::graph::anchor;
 use crate::probe::MediaInfo;
 use crate::spec::{RemuxSpec, SpecError};
 use crate::warnings::{Warning, warnings};
@@ -41,7 +42,7 @@ pub enum StepKind {
 /// beside its errors. `probes` holds one probe per source, the input's
 /// first
 pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo]) -> Plan {
-    let graph = compile(spec, probes);
+    let graph = compile(spec, probes, anchor(spec));
     // Steps waiting on each other are a compiler bug.
     // Fail loudly in debug builds but for release builds let
     // the actual run fail later with a more useful error message

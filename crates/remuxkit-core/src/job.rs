@@ -4,10 +4,10 @@ use std::sync::Arc;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::error::Error;
-use crate::ops::graph::Graph;
+use crate::ops::graph::{Graph, anchor};
 use crate::ops::{self, StepContext, compile};
 use crate::probe::{self, MediaInfo};
-use crate::spec::{Destination, RemuxSpec};
+use crate::spec::{Destination, RemuxSpec, SpecError, same_path};
 use crate::tools::Tools;
 
 /// One parsed line of a running job's machine-readable output
@@ -244,8 +244,18 @@ async fn drive(
     // 2. compile, against the staging names; the probes name VobSub's
     // pair here and are needed again for verification
     let (staged, files) = stage(spec, &probes);
-    let graph = injected.unwrap_or_else(|| compile(&staged, &probes));
+    let graph = injected.unwrap_or_else(|| compile(&staged, &probes, anchor(spec)));
     let order = graph.order()?;
+    // `validate` refuses the container's staging path as a source and
+    // cannot name the scratch paths, so those are refused here
+    if spec
+        .sources()
+        .any(|source| graph.scratch().iter().any(|s| same_path(source, s)))
+    {
+        return Err(Error::InvalidSpec {
+            errors: vec![SpecError::InputIsStaging],
+        });
+    }
     if cancel_requested(cancel).await {
         return Err(Error::Job(JobError::Cancelled));
     }
@@ -271,6 +281,9 @@ async fn drive(
             if step.run(&ctx).await? == JobOutcome::SuccessWithWarnings {
                 outcome = JobOutcome::SuccessWithWarnings;
             }
+            for path in graph.freed_by(&order, i) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
 
             // a cancel between steps still cancels while the step could
             // have been killed; mkvpropedit has already changed the
@@ -288,6 +301,9 @@ async fn drive(
     if let Err(e) = result {
         for f in owned {
             let _ = tokio::fs::remove_file(&f.tmp).await;
+        }
+        for path in graph.scratch() {
+            let _ = tokio::fs::remove_file(path).await;
         }
 
         return Err(e);
@@ -406,18 +422,27 @@ mod tests {
     /// A driver over injected steps, skipping probe + validate + compile;
     /// an empty probe stands in for the input's
     fn scripted(tools: &Tools, spec: &RemuxSpec, steps: Vec<Step>) -> RunningJob {
-        scripted_from(tools, spec, steps, crate::testing::info(Vec::new()))
+        scripted_from(
+            tools,
+            spec,
+            plain(spec, steps),
+            crate::testing::info(Vec::new()),
+        )
     }
 
-    /// `scripted` with a probe of the input; the steps touch no files, so
-    /// they run as given
+    /// `scripted` over a graph, with a probe of the input
     fn scripted_from(
         tools: &Tools,
         spec: &RemuxSpec,
-        steps: Vec<Step>,
+        graph: Graph,
         input: MediaInfo,
     ) -> RunningJob {
-        let mut graph = Graph::new();
+        start(tools.clone(), spec.clone(), Some((graph, input)))
+    }
+
+    /// `steps` as nodes touching no files, so they run as given
+    fn plain(spec: &RemuxSpec, steps: Vec<Step>) -> Graph {
+        let mut graph = Graph::new(anchor(spec));
         for step in steps {
             graph.add(Node {
                 step,
@@ -428,7 +453,20 @@ mod tests {
             });
         }
 
-        start(tools.clone(), spec.clone(), Some((graph, input)))
+        graph
+    }
+
+    /// A script step with the files it touches
+    fn node(script: impl Into<String>, reads: Vec<PathBuf>, writes: Vec<PathBuf>) -> Node {
+        Node {
+            step: Step::Script {
+                script: script.into(),
+            },
+            reads,
+            writes,
+            rewrites: None,
+            track: None,
+        }
     }
 
     #[test]
@@ -841,7 +879,7 @@ mod tests {
         })
         .collect();
 
-        let mut running = scripted_from(&bogus_tools(), &spec, steps, vobsub_input());
+        let mut running = scripted_from(&bogus_tools(), &spec, plain(&spec, steps), vobsub_input());
         let mut announced = Vec::new();
         while let Some(event) = running.events.recv().await {
             if let JobEvent::Step(i) = event {
@@ -1004,7 +1042,7 @@ mod tests {
                 script: writing_script(path, 0),
             })
             .collect();
-        let report = scripted_from(&bogus_tools(), &spec, steps, vobsub_input())
+        let report = scripted_from(&bogus_tools(), &spec, plain(&spec, steps), vobsub_input())
             .wait()
             .await
             .unwrap();
@@ -1026,5 +1064,129 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    /// Plays a tool copying `from` to `to`
+    fn copying_script(from: &Path, to: &Path) -> String {
+        #[cfg(windows)]
+        return format!("copy {} {} > NUL & exit 0", from.display(), to.display());
+        #[cfg(not(windows))]
+        return format!("cp '{}' '{}'; exit 0", from.display(), to.display());
+    }
+
+    #[tokio::test]
+    async fn scratch_goes_after_its_last_reader() {
+        let dir = test_dir("scratch");
+        let output = dir.join("out.mkv");
+        let tmp = remux::staging_path(&output);
+        let spec = job_spec(output.clone());
+        let mut graph = Graph::new(anchor(&spec));
+        let scratch = graph.scratch_path("txt");
+        // the first writes the scratch, the second copies it into the output
+        graph.add(node(
+            writing_script(&scratch, 0),
+            Vec::new(),
+            vec![scratch.clone()],
+        ));
+        graph.add(node(
+            copying_script(&scratch, &tmp),
+            vec![scratch.clone()],
+            vec![tmp],
+        ));
+
+        let input = crate::testing::info(Vec::new());
+        let report = scripted_from(&bogus_tools(), &spec, graph, input)
+            .wait()
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert!(
+            output.exists(),
+            "the copy proves the scratch was there for its reader"
+        );
+        assert!(!scratch.exists());
+    }
+
+    #[tokio::test]
+    async fn scratch_goes_when_a_step_fails() {
+        let dir = test_dir("scratch-failure");
+        let output = dir.join("out.mkv");
+        let spec = job_spec(output);
+        let mut graph = Graph::new(anchor(&spec));
+        let scratch = graph.scratch_path("txt");
+        // written, then the writer fails before its reader runs
+        graph.add(node(
+            writing_script(&scratch, 2),
+            Vec::new(),
+            vec![scratch.clone()],
+        ));
+        graph.add(node("exit 0", vec![scratch.clone()], Vec::new()));
+
+        let input = crate::testing::info(Vec::new());
+        let result = scripted_from(&bogus_tools(), &spec, graph, input)
+            .wait()
+            .await;
+
+        assert!(result.is_err());
+        assert!(!scratch.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_scratch_goes_and_staged_files_stay() {
+        let dir = test_dir("scratch-stale");
+        let output = dir.join("out.mkv");
+        let tmp = remux::staging_path(&output);
+        let spec = job_spec(output.clone());
+        let mut graph = Graph::new(anchor(&spec));
+        let scratch = graph.scratch_path("txt");
+        std::fs::write(&scratch, b"from a crashed run").unwrap();
+        // the step writes only its staged file; nobody reads the scratch,
+        // so it is freed right after
+        graph.add(node(
+            writing_script(&tmp, 0),
+            Vec::new(),
+            vec![scratch.clone(), tmp],
+        ));
+
+        let input = crate::testing::info(Vec::new());
+        let report = scripted_from(&bogus_tools(), &spec, graph, input)
+            .wait()
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success);
+        assert!(!scratch.exists(), "stale scratch is the job's to remove");
+        assert!(output.exists(), "freeing never touches a staged file");
+    }
+
+    #[tokio::test]
+    async fn a_source_at_a_scratch_path_is_refused_before_any_step() {
+        let dir = test_dir("scratch-alias");
+        let output = dir.join("out.mkv");
+        let mut spec = job_spec(output.clone());
+        let mut graph = Graph::new(anchor(&spec));
+        let scratch = graph.scratch_path("txt");
+        spec.input = scratch.clone();
+        std::fs::write(&scratch, b"precious").unwrap();
+        graph.add(node(
+            writing_script(&remux::staging_path(&output), 0),
+            vec![scratch.clone()],
+            Vec::new(),
+        ));
+
+        let input = crate::testing::info(Vec::new());
+        match scripted_from(&bogus_tools(), &spec, graph, input)
+            .wait()
+            .await
+        {
+            Err(Error::InvalidSpec { errors }) => {
+                assert_eq!(errors, [SpecError::InputIsStaging]);
+            }
+            other => panic!("expected the refusal, got: {other:?}"),
+        }
+
+        assert_eq!(std::fs::read(&scratch).unwrap(), b"precious");
+        assert!(!output.exists(), "nothing ran");
     }
 }

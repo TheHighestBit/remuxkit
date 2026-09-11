@@ -36,8 +36,8 @@ pub(crate) enum Step {
 }
 
 /// The steps that realize `spec`, with the files each touches
-pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Graph {
-    let mut graph = Graph::new();
+pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> Graph {
+    let mut graph = Graph::new(anchor);
 
     // the extractions first: a cancel during the long read is a clean
     // cancel even when the container step cannot be interrupted
@@ -309,12 +309,29 @@ mod tests {
         paths.iter().map(PathBuf::from).collect()
     }
 
+    fn compiled(destination: Destination) -> Graph {
+        let spec = spec(destination);
+        compile(&spec, &[info(vec![video(0)])], graph::anchor(&spec))
+    }
+
+    #[test]
+    fn the_anchor_is_the_output_else_the_first_extraction_else_the_input() {
+        assert_eq!(
+            graph::anchor(&spec(Destination::new_file("out.mkv"))),
+            Path::new("out.mkv")
+        );
+        assert_eq!(
+            graph::anchor(&spec(Destination::InPlace)),
+            Path::new("video.hevc")
+        );
+        let mut untouched = spec(Destination::Untouched);
+        untouched.extracts.clear();
+        assert_eq!(graph::anchor(&untouched), Path::new("in.mkv"));
+    }
+
     #[test]
     fn compile_names_what_each_step_reads_and_writes() {
-        let graph = compile(
-            &spec(Destination::new_file("out.mkv")),
-            &[info(vec![video(0)])],
-        );
+        let graph = compiled(Destination::new_file("out.mkv"));
         let order = graph.order().unwrap();
         let &[input, extra, remux] = order.as_slice() else {
             panic!("three steps, got {}", order.len());
@@ -332,7 +349,7 @@ mod tests {
 
     #[test]
     fn an_in_place_edit_rewrites_the_input_after_its_extraction() {
-        let graph = compile(&spec(Destination::InPlace), &[info(vec![video(0)])]);
+        let graph = compiled(Destination::InPlace);
         let order = graph.order().unwrap();
         let edit = &graph[order[2]];
 
@@ -345,7 +362,7 @@ mod tests {
 
     #[test]
     fn untouched_has_no_container_step() {
-        let graph = compile(&spec(Destination::Untouched), &[info(vec![video(0)])]);
+        let graph = compiled(Destination::Untouched);
 
         assert_eq!(graph.order().unwrap().len(), 2);
     }
