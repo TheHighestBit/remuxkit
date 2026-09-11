@@ -83,12 +83,21 @@ mod tests {
             Some(JobEvent::Error("Input file doesn't exist.".to_owned()))
         );
 
-        // the bar as ConPTY draws it: the line cleared, the cursor homed,
-        // the window title set
+        // captured under ConPTY: the title on start, the bar in colour,
+        // padded to the width, the cursor put back (bar and padding
+        // shortened here), modes reset in front of a line, the exit
+        assert_eq!(event("\x1b[m\x1b]0;dovi_tool.exe\x07\x1b[?25h"), None);
         assert_eq!(
-            event("\x1b[2K\x1b[1G\x1b]0;dovi_tool\x07[00:00:01] ████████░░░░░░░░ 45%"),
-            Some(JobEvent::Progress(0.45))
+            event("[00:00:00] \x1b[36m████████ \x1b[m100%        \x1b[1;325H"),
+            Some(JobEvent::Progress(1.0))
         );
+        assert_eq!(
+            event("\x1b[?9001l\x1b[?1004lError: boom "),
+            Some(JobEvent::Error("boom".to_owned()))
+        );
+        assert_eq!(event("\x1b[?25l\x1b[?9001l\x1b[?1004l\x1b[H"), None);
+
+        // a title with the string terminator, the form ConPTY does not use
         assert_eq!(
             event("\x1b]0;dovi_tool\x1b\\Error: boom\x1b[0m"),
             Some(JobEvent::Error("boom".to_owned()))

@@ -17,6 +17,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt",
 imagesize = { version = "0.15.0", default-features = false, features = ["jpeg", "png"] }
 petgraph = { version = "0.8", default-features = false, features = ["std"] }
 regex-lite = "0.1.9"
+portable-pty = "0.9.0"
 
 [features]
 test-util = []
