@@ -21,3 +21,6 @@ MediaInfoLib 26.05):
 - `frames.json` — `ffprobe -v error -print_format json -select_streams v:0 -read_intervals %+#1 -show_frames -show_error`
 - `mkvmerge.json` — `mkvmerge -J`
 - `mediainfo.json` — `mediainfo --Output=JSON`
+- `rpu.txt` — `dovi_tool info --summary` on the file `dovi_tool extract-rpu
+  --limit 1` wrote for the first video track (dovi_tool 2.3.4); the
+  Dolby Vision sources only, the others have no RPU to record

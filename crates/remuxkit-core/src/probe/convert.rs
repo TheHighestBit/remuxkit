@@ -105,6 +105,7 @@ pub(crate) fn attach_mkv_ident(info: &mut MediaInfo, ident: RawMkvIdent) {
         c.codec_id = mt.properties.codec_id;
         c.language_ietf = mt.properties.language_ietf;
         c.uid = mt.properties.uid;
+        c.number = mt.properties.number;
     }
 }
 
@@ -145,14 +146,7 @@ fn spatial_audio(mt: &RawMediaInfoTrack) -> SpatialAudio {
 
 /// Adds first-frame analysis data to the `nth` video track
 pub(crate) fn attach_bitstream(tracks: &mut [Track], nth: usize, frame: RawFrame) {
-    let Some(v) = tracks
-        .iter_mut()
-        .filter_map(|t| match t {
-            Track::Video(v) => Some(v),
-            _ => None,
-        })
-        .nth(nth)
-    else {
+    let Some(v) = video_mut(tracks, nth) else {
         return;
     };
 
@@ -174,6 +168,35 @@ pub(crate) fn attach_bitstream(tracks: &mut [Track], nth: usize, frame: RawFrame
         v.hdr10 = bs.hdr10;
     }
     v.bitstream = Some(bs);
+}
+
+/// Attaches what dovi_tool read from the `nth` video track's first RPU.
+/// Without a DOVI record, as on a bare stream, the RPU is the only word
+/// on the profile
+pub(crate) fn attach_rpu(tracks: &mut [Track], nth: usize, rpu: RpuInfo) {
+    let Some(v) = video_mut(tracks, nth) else {
+        return;
+    };
+
+    if v.dovi.is_none() {
+        v.hdr = HdrFormat::DolbyVision(match rpu.profile {
+            5 => DvProfile::P5,
+            7 => DvProfile::P7,
+            // the summary names no compatibility id
+            p => DvProfile::Other(p),
+        });
+    }
+    v.rpu = Some(rpu);
+}
+
+fn video_mut(tracks: &mut [Track], nth: usize) -> Option<&mut VideoTrack> {
+    tracks
+        .iter_mut()
+        .filter_map(|t| match t {
+            Track::Video(v) => Some(v.as_mut()),
+            _ => None,
+        })
+        .nth(nth)
 }
 
 impl VideoTrack {
@@ -238,6 +261,7 @@ impl From<RawStream> for Track {
                     hdr: hdr_format(&raw),
                     hdr10: hdr10_info(&raw),
                     bitstream: None, // attached later via frame analysis
+                    rpu: None,       // attached later from dovi_tool
                     common: common(&raw),
                 })),
                 _ => other(raw),
@@ -267,6 +291,7 @@ fn common(raw: &RawStream) -> TrackCommon {
         codec_id: None,      // from mkvmerge, attached later
         language_ietf: None, // from mkvmerge, attached later
         uid: None,           // from mkvmerge, attached later
+        number: None,        // from mkvmerge, attached later
         language: tag(raw, "language").map(|s| s.to_ascii_lowercase()),
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,

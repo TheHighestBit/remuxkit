@@ -24,6 +24,7 @@ pub fn common(index: u32) -> TrackCommon {
         bit_rate: None,
         size_bytes: None,
         uid: None,
+        number: None,
     }
 }
 
@@ -40,6 +41,7 @@ pub fn video(index: u32) -> Track {
         hdr10: None,
         dovi: None,
         bitstream: None,
+        rpu: None,
     }))
 }
 
@@ -83,20 +85,27 @@ pub fn info(tracks: Vec<Track>) -> MediaInfo {
 
 /// One of the recorded tool outputs under `tests/fixtures`, see its README
 pub fn fixture_doc(name: &str, doc: &str) -> Vec<u8> {
-    let path = format!(
-        "{}/tests/fixtures/{name}/{doc}.json",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = fixture_path(name, &format!("{doc}.json"));
     std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
+}
+
+fn fixture_path(name: &str, file: &str) -> String {
+    format!(
+        "{}/tests/fixtures/{name}/{file}",
+        env!("CARGO_MANIFEST_DIR")
+    )
 }
 
 /// A recorded fixture assembled as `probe_with` would from the live tools
 pub fn fixture(name: &str) -> MediaInfo {
+    // the RPU summary is recorded for the Dolby Vision sources only
+    let rpu = std::fs::read(fixture_path(name, "rpu.txt")).ok();
     probe::assemble(
         &fixture_doc(name, "metadata"),
         &[Some(&fixture_doc(name, "frames"))],
         Some(&fixture_doc(name, "mkvmerge")),
         Some(&fixture_doc(name, "mediainfo")),
+        &[rpu.as_deref()],
     )
     .expect("fixture assembles")
 }

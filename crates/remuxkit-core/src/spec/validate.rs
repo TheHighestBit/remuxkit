@@ -7,7 +7,7 @@ use super::{
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
 use crate::ops;
-use crate::probe::{DvProfile, HdrFormat, MediaInfo, Mismatch, TrackCommon, TrackKind};
+use crate::probe::{HdrFormat, MediaInfo, RpuInfo, TrackCommon, TrackKind};
 
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
@@ -117,7 +117,9 @@ pub enum SpecError {
     )]
     TransformUnused { track: TrackRef },
 
-    #[error("track {track} cannot be transformed: its source is not a Matroska file")]
+    #[error(
+        "track {track} cannot be transformed: its source is neither a Matroska file nor a bare HEVC stream"
+    )]
     TransformNotMatroska { track: TrackRef },
 
     #[error("track {track} is {found}, not Dolby Vision profile 7")]
@@ -341,12 +343,10 @@ impl RemuxSpec {
                 });
                 continue;
             }
-            // dovi_tool reads bare HEVC too, but the profile lives in the
-            // container's DOVI record, so the probe cannot name one on a
-            // bare stream; mkvextract, the fallback, reads Matroska only
-            // TODO: bare streams, once dovi_tool probes their profile
-            if !probes[track.source].container.is_matroska() {
+            let container = &probes[track.source].container;
+            if !container.is_matroska() && !container.is_hevc_stream() {
                 errors.push(SpecError::TransformNotMatroska { track });
+                continue;
             }
 
             match &t.intents {
@@ -397,28 +397,25 @@ fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
 }
 
 /// Why the video `track` of `probe` cannot become Dolby Vision profile
-/// 8.1: only profile 7, MEL or FEL, whose frames carry the RPUs its
-/// record declares
+/// 8.1
 fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option<SpecError> {
     let video = probe.video(track.id)?;
 
-    if video.hdr != HdrFormat::DolbyVision(DvProfile::P7) {
-        return Some(SpecError::NotDolbyVision7 {
+    match video.rpu {
+        Some(RpuInfo { profile: 7, .. }) => None,
+        // a record with nothing behind it has nothing to convert
+        None if video.dovi.is_some() => Some(SpecError::DolbyVisionWithoutRpu { track }),
+        _ => Some(SpecError::NotDolbyVision7 {
             track,
             found: video.hdr,
-        });
+        }),
     }
-    if video.mismatches().contains(&Mismatch::DvDeclaredButNoRpu) {
-        return Some(SpecError::DolbyVisionWithoutRpu { track });
-    }
-
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{BitstreamInfo, DoviInfo, Track};
+    use crate::probe::{BitstreamInfo, DoviInfo, DvProfile, Enhancement, Track};
     use crate::spec::{DolbyVision, Extraction, TrackSelection, TrackTransform, VideoIntents};
     use crate::testing::{attachment, info, subtitle, video};
     use std::path::Path;
@@ -1149,7 +1146,23 @@ mod tests {
             dv_rpu: true,
             ..Default::default()
         });
+        video.rpu = Some(rpu(profile));
         probe
+    }
+
+    /// What dovi_tool would read from a stream of `profile`
+    fn rpu(profile: DvProfile) -> RpuInfo {
+        let number = match profile {
+            DvProfile::P5 => 5,
+            DvProfile::P7 => 7,
+            DvProfile::P8 { .. } => 8,
+            DvProfile::Other(p) => p,
+        };
+        RpuInfo {
+            profile: number,
+            enhancement: (number == 7).then_some(Enhancement::Mel),
+            dm_version: 1,
+        }
     }
 
     fn to_dv81(track: TrackRef) -> TrackTransform {
@@ -1311,9 +1324,37 @@ mod tests {
             unreachable!("track 0 is the video");
         };
         track.bitstream.as_mut().unwrap().dv_rpu = false;
+        track.rpu = None;
         assert_eq!(
             with_transform(&hollow),
             Err(vec![SpecError::DolbyVisionWithoutRpu { track: video }])
+        );
+    }
+
+    #[test]
+    fn a_bare_hevc_stream_is_a_source_when_its_rpu_says_profile_7() {
+        let track = TrackRef::input(0);
+        let bare = |profile: Option<DvProfile>| {
+            let mut probe = info(vec![coded(video(0), "V_MPEGH/ISO/HEVC")]);
+            probe.container.format = Some("hevc".to_owned());
+            // no DOVI record on a bare stream: the RPU is all there is
+            let Track::Video(video) = &mut probe.tracks[0] else {
+                unreachable!("track 0 is the video");
+            };
+            video.hdr = profile.map_or(HdrFormat::Hdr10, HdrFormat::DolbyVision);
+            video.rpu = profile.map(rpu);
+            let mut spec = RemuxSpec::keeping_all(&probe, "in.hevc", "out.mkv");
+            spec.transforms.push(to_dv81(track));
+            spec.validate(from_ref(&probe))
+        };
+
+        assert_eq!(bare(Some(DvProfile::P7)), Ok(()));
+        assert_eq!(
+            bare(None),
+            Err(vec![SpecError::NotDolbyVision7 {
+                track,
+                found: HdrFormat::Hdr10,
+            }])
         );
     }
 }

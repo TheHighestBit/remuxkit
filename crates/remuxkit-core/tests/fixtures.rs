@@ -3,7 +3,7 @@
 //! JSON shapes the tools produce in the wild. See `tests/fixtures/README.md`.
 
 use remuxkit_core::probe::{
-    self, DvProfile, HdrFormat, MediaInfo, SpatialAudio, SubtitleKind, Track, VideoTrack,
+    self, DvProfile, HdrFormat, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, Track, VideoTrack,
 };
 use remuxkit_core::testing::{fixture, fixture_doc};
 
@@ -38,6 +38,14 @@ fn green_mile_dv_and_atmos() {
     let bs = v.bitstream.as_ref().expect("frame analysis");
     assert!(bs.dv_rpu && !bs.hdr10plus);
     assert!(v.mismatches().is_empty());
+    assert_eq!(
+        v.rpu,
+        Some(RpuInfo {
+            profile: 8,
+            enhancement: None,
+            dm_version: 1,
+        })
+    );
 
     let Track::Audio(a) = &info.tracks[1] else {
         panic!("track 1 is not audio")
@@ -67,6 +75,11 @@ fn pianist_sei_only_hdr10_is_backfilled() {
     assert_eq!((h.max_cll, h.max_fall), (Some(797), Some(114)));
     assert_eq!(h.max_luminance, Some(1000.0));
     assert!(v.mismatches().is_empty());
+    assert_eq!(
+        v.rpu.map(|r| r.dm_version),
+        Some(2),
+        "CM v4.0, read from the RPU"
+    );
 
     let ietf: Vec<&str> = info
         .tracks
@@ -155,7 +168,7 @@ fn lantern_attachments_sit_beside_the_tracks() {
 
 #[test]
 fn assembles_from_metadata_alone() {
-    let info = probe::assemble(&fixture_doc("green-mile", "metadata"), &[], None, None)
+    let info = probe::assemble(&fixture_doc("green-mile", "metadata"), &[], None, None, &[])
         .expect("metadata alone suffices");
 
     let v = video(&info);

@@ -30,7 +30,8 @@ expression: json_report(&info)
           "duration_secs": 300.0,
           "bit_rate": 1200000,
           "size_bytes": 45000000,
-          "uid": 3271145387
+          "uid": 3271145387,
+          "number": 1
         },
         "width": 1920,
         "height": 1080,
@@ -60,7 +61,8 @@ expression: json_report(&info)
             "range": "tv"
           },
           "interlaced": false
-        }
+        },
+        "rpu": null
       }
     },
     {
@@ -82,7 +84,8 @@ expression: json_report(&info)
           "duration_secs": 300.0,
           "bit_rate": 128000,
           "size_bytes": 4800000,
-          "uid": 924506518
+          "uid": 924506518,
+          "number": 2
         },
         "channels": 2,
         "channel_layout": "stereo",

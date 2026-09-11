@@ -5,7 +5,10 @@ use std::sync::LazyLock;
 use regex_lite::Regex;
 
 use super::mkvmerge::safe_path;
+use super::{TOOL_TIMEOUT, command, output_within};
 use crate::job::JobEvent;
+use crate::probe::{Enhancement, RpuInfo};
+use crate::tools::Tools;
 
 /// `-m 2 convert --discard`: the RPUs rewritten for profile 8.1, the
 /// enhancement layer dropped. On a Matroska `input` the converter takes
@@ -19,6 +22,65 @@ pub fn args(input: &Path, output: &Path) -> Vec<OsString> {
     args.push("-o".into());
     args.push(safe_path(output));
     args
+}
+
+/// The first RPU of `input`'s HEVC track `number` (the Matroska track
+/// number): `extract-rpu --limit 1` into a temp file and `info --summary` on it.
+pub(crate) async fn probe_rpu(tools: &Tools, input: &Path, number: Option<u64>) -> Option<RpuInfo> {
+    let rpu = tempfile::Builder::new()
+        .prefix("remuxkit-rpu-")
+        .suffix(".bin")
+        .tempfile()
+        .ok()?
+        .into_temp_path();
+
+    let mut extract = command(&tools.dovi_tool);
+    extract.args(["extract-rpu", "--limit", "1"]);
+    if let Some(number) = number {
+        extract.arg("--track-number").arg(number.to_string());
+    }
+    extract.arg("-i").arg(safe_path(input)).arg("-o").arg(&*rpu);
+    let extracted = output_within(TOOL_TIMEOUT, &mut extract).await.ok()?.ok()?;
+    if !extracted.status.success() {
+        return None;
+    }
+
+    let mut info = command(&tools.dovi_tool);
+    info.args(["info", "--summary", "-i"]).arg(&*rpu);
+    let summary = output_within(TOOL_TIMEOUT, &mut info).await.ok()?.ok()?;
+    if !summary.status.success() {
+        return None;
+    }
+
+    parse_summary(&String::from_utf8_lossy(&summary.stdout))
+}
+
+/// `Profile: 7 (MEL)` and `DM version: 1 (CM v2.9)` out of the summary
+pub(crate) fn parse_summary(summary: &str) -> Option<RpuInfo> {
+    let field = |name: &str| {
+        summary
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix(name))
+    };
+
+    let mut profile = field("Profile:")?.split_whitespace();
+    let number = profile.next()?.parse().ok()?;
+    let enhancement = match profile.next() {
+        Some("(MEL)") => Some(Enhancement::Mel),
+        Some("(FEL)") => Some(Enhancement::Fel),
+        _ => None,
+    };
+    let dm_version = field("DM version:")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+
+    Some(RpuInfo {
+        profile: number,
+        enhancement,
+        dm_version,
+    })
 }
 
 /// CSI (`ESC [ … final`) and OSC (`ESC ] … BEL` or `ESC \`) sequences
@@ -68,6 +130,40 @@ mod tests {
         // a name the converter would read as an option reaches it absolute
         let weird = args(Path::new("-weird.mkv"), Path::new("out.hevc"));
         assert!(Path::new(&weird[5]).is_absolute(), "got {:?}", weird[5]);
+    }
+
+    #[test]
+    fn the_summary_names_the_profile_its_layer_and_the_dm_version() {
+        let summary = |profile: &str, dm: &str| {
+            format!(
+                "Parsing RPU file...\n\nSummary:\n  Frames: 1\n  Profile: {profile}\n  DM version: {dm}\n  Scene/shot count: 0\n"
+            )
+        };
+        let rpu = |profile, enhancement, dm_version| RpuInfo {
+            profile,
+            enhancement,
+            dm_version,
+        };
+
+        assert_eq!(
+            parse_summary(&summary("7 (MEL)", "1 (CM v2.9)")),
+            Some(rpu(7, Some(Enhancement::Mel), 1))
+        );
+        assert_eq!(
+            parse_summary(&summary("7 (FEL)", "1 (CM v2.9)")),
+            Some(rpu(7, Some(Enhancement::Fel), 1))
+        );
+        assert_eq!(
+            parse_summary(&summary("8", "2 (CM v4.0)")),
+            Some(rpu(8, None, 2))
+        );
+        for broken in [
+            "",
+            "Error: No RPU was found in input file",
+            "Profile: 7 (MEL)",
+        ] {
+            assert_eq!(parse_summary(broken), None, "summary: {broken:?}");
+        }
     }
 
     #[test]

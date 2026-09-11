@@ -6,7 +6,7 @@ pub use types::*;
 
 use std::path::Path;
 
-use crate::backends::{ffprobe, mediainfo, mkvmerge};
+use crate::backends::{dovi_tool, ffprobe, mediainfo, mkvmerge};
 use crate::error::{Error, ProbeError};
 use crate::tools::Tools;
 
@@ -28,7 +28,9 @@ const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// metadata (required), ffprobe decoding the first frame of the first
 /// video track for bitstream analysis (best-effort), and `mkvmerge -J` for
 /// container-native track data (best-effort). Any further video tracks
-/// get their frame decoded in a second round.
+/// get their frame decoded in a second round, and every HEVC video
+/// track its first RPU read by dovi_tool, once the identification has
+/// named the tracks' numbers.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
@@ -62,9 +64,34 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         &frames,
         mkv.ok().flatten().as_deref(),
         mi.ok().flatten().as_deref(),
+        &[],
     );
+    attach_rpus(tools, input, &mut info).await;
 
     Ok(info)
+}
+
+/// The first RPU of every HEVC video track, the tracks in parallel.
+async fn attach_rpus(tools: &Tools, input: &Path, info: &mut MediaInfo) {
+    let videos = info.tracks.iter().filter_map(|t| match t {
+        Track::Video(v) => Some(v),
+        _ => None,
+    });
+
+    let mut probes = tokio::task::JoinSet::new();
+    for (nth, v) in videos.enumerate() {
+        if v.common.codec != "hevc" {
+            continue;
+        }
+        let (tools, input, number) = (tools.clone(), input.to_owned(), v.common.number);
+        probes.spawn(async move { (nth, dovi_tool::probe_rpu(&tools, &input, number).await) });
+    }
+
+    while let Some(joined) = probes.join_next().await {
+        if let Ok((nth, Some(rpu))) = joined {
+            convert::attach_rpu(&mut info.tracks, nth, rpu);
+        }
+    }
 }
 
 /// The first frame of the `nth` video track, for bitstream analysis
@@ -99,15 +126,17 @@ fn video_tracks(tracks: &[Track]) -> usize {
 }
 
 /// Builds a [`MediaInfo`] from raw tool outputs. `frames[n]` is the
-/// first-frame document of the `n`th video track
+/// first-frame document of the `n`th video track, `rpus[n]` the
+/// dovi_tool summary of its first RPU
 pub fn assemble(
     metadata: &[u8],
     frames: &[Option<&[u8]>],
     mkvmerge: Option<&[u8]>,
     mediainfo: Option<&[u8]>,
+    rpus: &[Option<&[u8]>],
 ) -> Result<MediaInfo, ProbeError> {
     let mut info = parse(metadata)?;
-    enrich(&mut info, frames, mkvmerge, mediainfo);
+    enrich(&mut info, frames, mkvmerge, mediainfo, rpus);
     Ok(info)
 }
 
@@ -116,6 +145,7 @@ fn enrich(
     frames: &[Option<&[u8]>],
     mkvmerge: Option<&[u8]>,
     mediainfo: Option<&[u8]>,
+    rpus: &[Option<&[u8]>],
 ) {
     for (nth, doc) in frames.iter().enumerate() {
         if let Some(frame) = doc.and_then(parse_first_frame) {
@@ -127,6 +157,12 @@ fn enrich(
     }
     if let Some(raw) = mediainfo.and_then(parse_mediainfo) {
         convert::attach_mediainfo(&mut info.tracks, raw);
+    }
+    for (nth, doc) in rpus.iter().enumerate() {
+        let summary = doc.map(String::from_utf8_lossy);
+        if let Some(rpu) = summary.and_then(|s| dovi_tool::parse_summary(&s)) {
+            convert::attach_rpu(&mut info.tracks, nth, rpu);
+        }
     }
 }
 
@@ -265,7 +301,7 @@ mod tests {
             br#"{"frames": [{"side_data_list": [{"side_data_type": "Dolby Vision RPU Data"}]}]}"#;
         let plain = br#"{"frames": [{"interlaced_frame": 1}]}"#;
 
-        let info = assemble(metadata, &[Some(rpu), Some(plain)], None, None).unwrap();
+        let info = assemble(metadata, &[Some(rpu), Some(plain)], None, None, &[]).unwrap();
         assert_eq!(info.tracks.len(), 3, "the cover is not a track");
         assert_eq!(video_tracks(&info.tracks), 2);
 
@@ -277,11 +313,38 @@ mod tests {
         assert!(bitstream(2).is_some_and(|b| b.interlaced && !b.dv_rpu));
 
         // a failed first probe does not shift the second
-        let info = assemble(metadata, &[None, Some(plain)], None, None).unwrap();
+        let info = assemble(metadata, &[None, Some(plain)], None, None, &[]).unwrap();
         let Track::Video(v) = &info.tracks[2] else {
             panic!("expected video track")
         };
         assert!(v.bitstream.as_ref().is_some_and(|b| b.interlaced));
+    }
+
+    #[test]
+    fn the_rpu_follows_its_video_track_and_names_a_profile_no_record_does() {
+        let metadata = br#"{"streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720},
+            {"index": 1, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080}
+        ]}"#;
+        let summary = b"Summary:\n  Frames: 1\n  Profile: 7 (FEL)\n  DM version: 1 (CM v2.9)\n";
+
+        let info = assemble(metadata, &[], None, None, &[None, Some(summary)]).unwrap();
+        let video = |i: usize| match &info.tracks[i] {
+            Track::Video(v) => (v.rpu, v.hdr),
+            _ => panic!("expected video track"),
+        };
+        assert_eq!(video(0), (None, HdrFormat::Sdr));
+        assert_eq!(
+            video(1),
+            (
+                Some(RpuInfo {
+                    profile: 7,
+                    enhancement: Some(Enhancement::Fel),
+                    dm_version: 1,
+                }),
+                HdrFormat::DolbyVision(DvProfile::P7)
+            )
+        );
     }
 
     #[test]

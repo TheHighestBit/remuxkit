@@ -354,6 +354,11 @@ impl ContainerInfo {
             .as_deref()
             .is_some_and(|f| f.split(',').any(|name| matches!(name, "matroska" | "webm")))
     }
+
+    /// Whether the file is a bare HEVC stream
+    pub fn is_hevc_stream(&self) -> bool {
+        self.format.as_deref() == Some("hevc")
+    }
 }
 
 /// Typed stream element
@@ -435,6 +440,7 @@ pub struct TrackCommon {
     pub bit_rate: Option<u64>,
     pub size_bytes: Option<u64>, // "NUMBER_OF_BYTES" statistics tag
     pub uid: Option<u64>,        // Matroska track UID, from mkvmerge
+    pub number: Option<u64>,     // Matroska track number, 1-based, from mkvmerge
 }
 
 impl MediaInfo {
@@ -493,6 +499,9 @@ pub struct VideoTrack {
     pub hdr10: Option<Hdr10Info>, // static HDR10 metadata, from side data records
     pub dovi: Option<DoviInfo>,   // from the DOVI side data record
     pub bitstream: Option<BitstreamInfo>, // first-frame analysis; None if the decode failed
+    /// From the first RPU dovi_tool finds; `None` when it finds none or
+    /// cannot read the source.
+    pub rpu: Option<RpuInfo>,
 }
 
 /// Ground truth decoded from the first video frame, as opposed to the
@@ -570,6 +579,23 @@ pub struct DoviInfo {
     pub el_present: bool,
     pub bl_present: bool,
     pub compat_id: u8,
+}
+
+/// What `dovi_tool info --summary` says of the first RPU
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct RpuInfo {
+    pub profile: u8,
+    /// Profile 7 only
+    pub enhancement: Option<Enhancement>,
+    /// 1 = CM v2.9, 2 = CM v4.0
+    pub dm_version: u8,
+}
+
+/// The enhancement layer of a profile 7 stream
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum Enhancement {
+    Mel,
+    Fel,
 }
 
 /// Stream element classified as an audio track
