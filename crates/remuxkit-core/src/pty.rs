@@ -2,8 +2,9 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use portable_pty::{CommandBuilder, ExitStatus, PtyPair, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, ExitStatus, PtyPair, PtySize, native_pty_system};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -27,6 +28,9 @@ const SIZE: PtySize = PtySize {
 /// start, and blocks the child until the terminal answers
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 const CURSOR_AT_HOME: &[u8] = b"\x1b[1;1R";
+
+/// How long the stream may still deliver once the child is gone
+const GRACE: Duration = Duration::from_secs(2);
 
 /// Spawn `program` on a pseudo-terminal, for a tool that draws its
 /// progress only on one. The stream carries stdout and stderr together;
@@ -52,11 +56,12 @@ pub(crate) fn spawn(
     cmd.args(args);
     let mut child = slave.spawn_command(cmd).map_err(failed)?;
     drop(slave);
+    let killer = child.clone_killer();
     let reader = master.try_clone_reader().map_err(failed)?;
     let writer = master.take_writer().map_err(failed)?;
 
-    let (chunks_tx, chunks) = mpsc::channel(256);
-    tokio::task::spawn_blocking(move || read_chunks(reader, writer, &chunks_tx));
+    let (events_tx, events) = mpsc::channel(256);
+    let pumped = tokio::task::spawn_blocking(move || pump(reader, writer, parse, &events_tx));
     let waited = tokio::task::spawn_blocking(move || {
         let status = child.wait();
         // the reader sees the end of the stream only once the terminal
@@ -66,11 +71,9 @@ pub(crate) fn spawn(
         status
     });
 
-    let (events_tx, events) = mpsc::channel(256);
     let cancel = Arc::new(Notify::new());
     let (done_tx, done_rx) = oneshot::channel();
-    // TODO: cancel and abandon kill the child
-    tokio::spawn(drive(chunks, waited, parse, events_tx, done_tx));
+    tokio::spawn(drive(waited, pumped, killer, Arc::clone(&cancel), done_tx));
 
     Ok(Job {
         events,
@@ -81,18 +84,21 @@ pub(crate) fn spawn(
     })
 }
 
-/// Feeds the stream to `chunks` until its end or until nobody listens.
-/// A chunk ends at a carriage return, a newline, or the end of a read.
-fn read_chunks(
+/// Feeds the stream through `parse` to `events` until its end or until
+/// nobody listens, and returns the `Error:` lines seen. A chunk ends at a
+/// carriage return, a newline, or the end of a read.
+fn pump(
     mut reader: Box<dyn Read + Send>,
     mut writer: Box<dyn Write + Send>,
-    chunks: &mpsc::Sender<String>,
-) {
+    parse: Parser,
+    events: &mpsc::Sender<JobEvent>,
+) -> Vec<String> {
     let mut buf = [0u8; 4096];
+    let mut errors = Vec::new();
 
     loop {
         let mut bytes = match reader.read(&mut buf) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => return errors,
             Ok(n) => buf[..n].to_vec(),
         };
 
@@ -105,48 +111,44 @@ fn read_chunks(
         }
 
         for piece in bytes.split(|&b| b == b'\r' || b == b'\n') {
-            if !piece.is_empty()
-                && chunks
-                    .blocking_send(String::from_utf8_lossy(piece).into_owned())
-                    .is_err()
-            {
-                return;
+            let Some(event) = parse(&String::from_utf8_lossy(piece)) else {
+                continue;
+            };
+            if let JobEvent::Error(message) = &event {
+                errors.push(message.clone());
+            }
+            if events.blocking_send(event).is_err() {
+                return errors;
             }
         }
     }
 }
 
-/// Pumps parsed chunks into the event channel and reports the outcome
-/// through the handle
+/// Reports the outcome through the handle once the child is gone, and
+/// kills it when the job is cancelled or abandoned
 async fn drive(
-    mut chunks: mpsc::Receiver<String>,
-    waited: JoinHandle<std::io::Result<ExitStatus>>,
-    parse: Parser,
-    events: mpsc::Sender<JobEvent>,
+    mut waited: JoinHandle<std::io::Result<ExitStatus>>,
+    pumped: JoinHandle<Vec<String>>,
+    mut killer: Box<dyn ChildKiller + Send + Sync>,
+    cancel: Arc<Notify>,
     mut done: oneshot::Sender<Result<JobOutcome, JobError>>,
 ) {
-    let mut errors: Vec<String> = Vec::new();
+    let exited = tokio::select! {
+        status = &mut waited => Some(status),
+        _ = cancel.notified() => None,
+        _ = done.closed() => None,
+    };
 
-    let result = loop {
-        tokio::select! {
-            _ = done.closed() => return,
-            chunk = chunks.recv() => match chunk {
-                Some(chunk) => {
-                    let Some(event) = parse(&chunk) else { continue };
-                    if let JobEvent::Error(message) = &event {
-                        errors.push(message.clone());
-                    }
-
-                    tokio::select! {
-                        _ = events.send(event) => {}
-                        _ = done.closed() => return,
-                    }
-                }
-                None => break match waited.await {
-                    Ok(status) => outcome(status, errors),
-                    Err(join) => Err(JobError::Io(std::io::Error::other(join))),
-                },
-            }
+    let result = match exited {
+        Some(Ok(status)) => {
+            let errors = tokio::time::timeout(GRACE, pumped).await;
+            outcome(status, errors.ok().and_then(Result::ok).unwrap_or_default())
+        }
+        Some(Err(join)) => Err(JobError::Io(std::io::Error::other(join))),
+        None => {
+            let _ = killer.kill();
+            let _ = waited.await;
+            Err(JobError::Cancelled)
         }
     };
 
@@ -187,12 +189,23 @@ mod tests {
         spawn(Path::new(shell), "script", &args, dovi_tool::event)
     }
 
-    async fn drain(job: &mut Job) -> Vec<JobEvent> {
-        let mut events = Vec::new();
-        while let Some(e) = job.events.recv().await {
-            events.push(e);
+    async fn drain(events: &mut mpsc::Receiver<JobEvent>) -> Vec<JobEvent> {
+        let mut seen = Vec::new();
+        while let Some(e) = events.recv().await {
+            seen.push(e);
         }
-        events
+
+        seen
+    }
+
+    /// A script that reports once, then runs on
+    fn hanging() -> Job {
+        #[cfg(windows)]
+        let script = "echo 10% & ping -n 60 127.0.0.1 > NUL";
+        #[cfg(not(windows))]
+        let script = "echo '10%'; sleep 60";
+
+        self::script(script).unwrap()
     }
 
     #[tokio::test]
@@ -204,7 +217,7 @@ mod tests {
 
         let mut job = script(failing).unwrap();
         assert_eq!(
-            drain(&mut job).await,
+            drain(&mut job.events).await,
             vec![JobEvent::Progress(0.5), JobEvent::Error("boom".to_owned())]
         );
         match job.handle.wait().await {
@@ -216,7 +229,7 @@ mod tests {
         }
 
         let mut job = script("exit 0").unwrap();
-        assert_eq!(drain(&mut job).await, vec![]);
+        assert_eq!(drain(&mut job.events).await, vec![]);
         assert!(matches!(job.handle.wait().await, Ok(JobOutcome::Success)));
     }
 
@@ -228,5 +241,66 @@ mod tests {
             Ok(_) => panic!("expected JobSpawn, got a running job"),
             Err(other) => panic!("expected JobSpawn, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_kills_a_hanging_script() {
+        let Job { mut events, handle } = hanging();
+        assert_eq!(events.recv().await, Some(JobEvent::Progress(0.1)));
+
+        handle.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), handle.wait())
+            .await
+            .expect("cancellation must not hang");
+        assert!(
+            matches!(outcome, Err(JobError::Cancelled)),
+            "got: {outcome:?}"
+        );
+
+        // the child is gone, and the terminal with it
+        let ended = tokio::time::timeout(Duration::from_secs(10), drain(&mut events)).await;
+        assert!(
+            ended.is_ok(),
+            "the stream must end once the child is killed"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_job_kills_the_child() {
+        let Job { mut events, handle } = hanging();
+        assert_eq!(events.recv().await, Some(JobEvent::Progress(0.1)));
+
+        // e.g. a GUI task aborted without waiting for the outcome
+        drop(handle);
+
+        let ended = tokio::time::timeout(Duration::from_secs(10), drain(&mut events)).await;
+        assert!(
+            ended.is_ok(),
+            "the stream must end once the handle is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_works_while_the_event_channel_is_full() {
+        // far more events than the channel's capacity, then a long run
+        #[cfg(windows)]
+        let script = "(for /L %i in (1,1,400) do @echo 50%) & ping -n 60 127.0.0.1 > NUL";
+        #[cfg(not(windows))]
+        let script = "i=0; while [ $i -lt 400 ]; do echo '50%'; i=$((i+1)); done; sleep 60";
+
+        let Job { mut events, handle } = self::script(script).unwrap();
+        assert!(events.recv().await.is_some(), "the job is running");
+
+        // stop draining and let the reader fill the channel to the brim
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        handle.cancel();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), handle.wait())
+            .await
+            .expect("cancel must not wait for a reader blocked on a full channel");
+        assert!(
+            matches!(outcome, Err(JobError::Cancelled)),
+            "got: {outcome:?}"
+        );
     }
 }
