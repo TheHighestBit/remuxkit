@@ -1,4 +1,7 @@
 pub mod extract;
+// TODO: `compile` builds one once the steps carry their files
+#[allow(dead_code)]
+pub(crate) mod graph;
 pub(crate) mod remux;
 
 use std::ffi::OsString;
