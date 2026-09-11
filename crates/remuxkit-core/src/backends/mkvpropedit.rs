@@ -105,6 +105,7 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
             | Change::Add { .. }
             | Change::Reorder
             | Change::DropChapters
+            | Change::Transform { .. }
             | Change::Extract { .. }
             | Change::ExtractAttachment { .. } => {}
         }

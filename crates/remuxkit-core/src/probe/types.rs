@@ -451,6 +451,14 @@ impl MediaInfo {
         self.selectable().find(|(_, c)| u64::from(c.index) == id)
     }
 
+    /// The video track at mkvmerge id `id`, whole
+    pub fn video(&self, id: u64) -> Option<&VideoTrack> {
+        self.tracks.iter().find_map(|t| match t {
+            Track::Video(video) if u64::from(video.common.index) == id => Some(video.as_ref()),
+            _ => None,
+        })
+    }
+
     /// A track's size on disk: its own estimate, else the file's size when
     /// the track is a bare stream
     pub fn track_size(&self, track: &TrackCommon) -> Option<u64> {

@@ -7,7 +7,7 @@ use super::{
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
 use crate::ops;
-use crate::probe::{DvProfile, HdrFormat, MediaInfo, Mismatch, Track, TrackCommon, TrackKind};
+use crate::probe::{DvProfile, HdrFormat, MediaInfo, Mismatch, TrackCommon, TrackKind};
 
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
@@ -326,9 +326,12 @@ impl RemuxSpec {
             if t.intents.is_empty() {
                 errors.push(SpecError::TransformEmpty { track });
             }
-            let carried = self.tracks.iter().any(|s| s.track_ref() == track)
-                || extracted.contains(&ExtractRef::Track(track));
-            if !carried {
+
+            // the container carries the transformed track only when it is
+            // written anew; in place it keeps its own
+            let kept = matches!(self.destination, Destination::NewFile { .. })
+                && self.tracks.iter().any(|s| s.track_ref() == track);
+            if !kept && !extracted.contains(&ExtractRef::Track(track)) {
                 errors.push(SpecError::TransformUnused { track });
             }
             if *kind != t.intents.kind() {
@@ -397,10 +400,7 @@ fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
 /// 8.1: only profile 7, MEL or FEL, whose frames carry the RPUs its
 /// record declares
 fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option<SpecError> {
-    let video = probe.tracks.iter().find_map(|t| match t {
-        Track::Video(video) if u64::from(video.common.index) == track.id => Some(video),
-        _ => None,
-    })?;
+    let video = probe.video(track.id)?;
 
     if video.hdr != HdrFormat::DolbyVision(DvProfile::P7) {
         return Some(SpecError::NotDolbyVision7 {
@@ -418,7 +418,7 @@ fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option<SpecError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{BitstreamInfo, DoviInfo};
+    use crate::probe::{BitstreamInfo, DoviInfo, Track};
     use crate::spec::{DolbyVision, Extraction, TrackSelection, TrackTransform, VideoIntents};
     use crate::testing::{attachment, info, subtitle, video};
     use std::path::Path;
@@ -1187,6 +1187,22 @@ mod tests {
         untouched.extracts.push(Extraction::track(video, "in.hevc"));
         untouched.transforms.push(to_dv81(video));
         assert_eq!(untouched.validate(from_ref(&probe)), Ok(()));
+    }
+
+    #[test]
+    fn in_place_keeps_its_own_track_so_a_transform_needs_an_extraction() {
+        let probe = dolby_vision(DvProfile::P7);
+        let video = TrackRef::input(0);
+        let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::InPlace);
+        spec.tracks[1].forced = Some(true);
+        spec.transforms.push(to_dv81(video));
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::TransformUnused { track: video }])
+        );
+
+        spec.extracts.push(Extraction::track(video, "in.hevc"));
+        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
     }
 
     #[test]

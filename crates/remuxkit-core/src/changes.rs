@@ -1,9 +1,10 @@
 use crate::languages;
 use crate::probe::display::format_size;
-use crate::probe::{MediaInfo, TrackCommon, TrackKind};
+use crate::probe::{DvProfile, HdrFormat, MediaInfo, TrackCommon, TrackKind};
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
-    Edit, Extraction, RemuxSpec, TrackFlag, TrackRef, TrackSelection, attachment_name,
+    Destination, DolbyVision, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
+    TrackSelection, attachment_name,
 };
 
 /// How the output differs from the source
@@ -54,6 +55,15 @@ pub enum Change {
         from: Option<String>,
         to: Option<String>,
     },
+    /// A track's content changed on its way out
+    Transform {
+        track: TrackRef,
+        kind: TrackKind,
+        /// Whether the output container carries the transformed track:
+        /// only a container written anew does, in place it keeps its own
+        kept: bool,
+        change: TransformChange,
+    },
     /// A track written to a file of its own
     Extract {
         track: TrackRef,
@@ -87,6 +97,13 @@ pub enum Change {
     },
 }
 
+/// What a transform does to the track
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum TransformChange {
+    DolbyVision { from: DvProfile, to: DvProfile },
+    // TODO: the other video intents, audio and subtitle transforms
+}
+
 impl Change {
     /// Whether realizing this change takes a full mkvmerge remux, or
     /// whether mkvpropedit can apply it to the file in place.
@@ -98,6 +115,7 @@ impl Change {
             Change::Drop { .. } | Change::Add { .. } | Change::Reorder | Change::DropChapters => {
                 true
             }
+            Change::Transform { kept, .. } => *kept,
             Change::Title { .. }
             | Change::Default { .. }
             | Change::Flag { .. }
@@ -111,12 +129,13 @@ impl Change {
     }
 
     /// Whether the change is to the container at all: an extraction leaves
-    /// it as it is
+    /// it as it is, and so does a transform it does not carry
     pub fn touches_container(&self) -> bool {
-        !matches!(
-            self,
-            Change::Extract { .. } | Change::ExtractAttachment { .. }
-        )
+        match self {
+            Change::Extract { .. } | Change::ExtractAttachment { .. } => false,
+            Change::Transform { kept, .. } => *kept,
+            _ => true,
+        }
     }
 
     /// The track the change is about
@@ -127,6 +146,7 @@ impl Change {
             | Change::Flag { track, .. }
             | Change::Language { track, .. }
             | Change::Name { track, .. }
+            | Change::Transform { track, .. }
             | Change::Extract { track, .. } => Some(*track),
             Change::Title { .. }
             | Change::Reorder
@@ -210,6 +230,22 @@ impl Change {
                 .verb("name")
                 .joiner(": ")
                 .text(format!("{} → {}", quoted(from), quoted(to))),
+            Change::Transform {
+                track,
+                kind,
+                change,
+                ..
+            } => match change {
+                TransformChange::DolbyVision { from, to } => line
+                    .subject(*kind, *track)
+                    .joiner(" ")
+                    .verb("Dolby Vision")
+                    .joiner(": ")
+                    .span(
+                        Role::DolbyVision,
+                        format!("{} → {}", profile(*from), profile(*to)),
+                    ),
+            },
             Change::Extract {
                 track,
                 kind,
@@ -309,6 +345,44 @@ fn quoted(s: &Option<String>) -> String {
     }
 }
 
+/// `P8.1`, without the compatibility words the probe's display adds
+fn profile(profile: DvProfile) -> String {
+    match profile {
+        DvProfile::P8 { compat_id } => format!("P8.{compat_id}"),
+        other => other.to_string(),
+    }
+}
+
+/// The transform's line, when the probe knows what the track is now: a
+/// video track with a Dolby Vision profile to convert from. Otherwise
+/// there is nothing true to print, and `validate` reports why
+fn transform_change(
+    track: TrackRef,
+    kind: TrackKind,
+    kept: bool,
+    intents: &Intents,
+    probe: &MediaInfo,
+) -> Option<Change> {
+    let change = match intents {
+        Intents::Video(video) => {
+            let HdrFormat::DolbyVision(from) = probe.video(track.id)?.hdr else {
+                return None;
+            };
+            let to = match video.dolby_vision? {
+                DolbyVision::Profile81 => DvProfile::P8 { compat_id: 1 },
+            };
+            TransformChange::DolbyVision { from, to }
+        }
+    };
+
+    Some(Change::Transform {
+        track,
+        kind,
+        kept,
+        change,
+    })
+}
+
 /// Calculates the differences between the sources and the resulting
 /// file. `probes` holds one probe per source, the input's first
 pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
@@ -364,6 +438,19 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
                 out.push(Change::Add { track, kind, size });
                 track_changes(&mut out, selected, kind, common);
             }
+        }
+
+        if let Some(intents) = spec.transform(track) {
+            let kept =
+                selected.is_some() && matches!(spec.destination, Destination::NewFile { .. });
+
+            out.extend(transform_change(
+                track,
+                kind,
+                kept,
+                intents,
+                &probes[track.source],
+            ));
         }
 
         // extractions should be kept last here so they are reported after the
@@ -538,7 +625,8 @@ fn present(value: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::AttachmentSelection;
+    use crate::probe::Track;
+    use crate::spec::{AttachmentSelection, TrackTransform, VideoIntents};
     use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -1097,11 +1185,116 @@ mod tests {
                 "extract audio #1 · clip.ac3",
             ),
             (Change::Reorder, "reorder tracks"),
+            (
+                Change::Transform {
+                    track: TrackRef::input(0),
+                    kind: TrackKind::Video,
+                    kept: true,
+                    change: TransformChange::DolbyVision {
+                        from: DvProfile::P7,
+                        to: DvProfile::P8 { compat_id: 1 },
+                    },
+                },
+                "video #0 Dolby Vision: P7 → P8.1",
+            ),
         ];
 
         for (change, expected) in cases {
             assert_eq!(change.to_string(), expected);
         }
+    }
+
+    /// `sample()` with its video as Dolby Vision profile 7
+    fn dolby_vision() -> MediaInfo {
+        let mut probe = sample();
+        if let Track::Video(video) = &mut probe.tracks[0] {
+            video.hdr = HdrFormat::DolbyVision(DvProfile::P7);
+        }
+        probe
+    }
+
+    fn to_dv81(track: TrackRef) -> TrackTransform {
+        TrackTransform {
+            track,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision::Profile81),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_transform_follows_the_tracks_lines_and_precedes_its_extraction() {
+        let probe = dolby_vision();
+        let video = TrackRef::input(0);
+        let mut s = spec(&probe);
+        s.tracks[0].name = Edit::Set("Main".to_owned());
+        s.extracts.push(Extraction::track(video, "in.hevc"));
+        s.transforms.push(to_dv81(video));
+
+        let out = changes(&s, from_ref(&probe));
+        let converted = Change::Transform {
+            track: video,
+            kind: TrackKind::Video,
+            kept: true,
+            change: TransformChange::DolbyVision {
+                from: DvProfile::P7,
+                to: DvProfile::P8 { compat_id: 1 },
+            },
+        };
+        assert_eq!(
+            out,
+            vec![
+                Change::Name {
+                    track: video,
+                    kind: TrackKind::Video,
+                    from: None,
+                    to: Some("Main".to_owned()),
+                },
+                converted.clone(),
+                Change::Extract {
+                    track: video,
+                    kind: TrackKind::Video,
+                    path: "in.hevc".into(),
+                    size: None,
+                },
+            ]
+        );
+        assert!(converted.needs_remux() && converted.touches_container());
+        assert_eq!(converted.track(), Some(video));
+    }
+
+    #[test]
+    fn a_transform_is_kept_only_by_a_container_written_anew() {
+        let probe = dolby_vision();
+        let video = TrackRef::input(0);
+
+        // extracted beside a container that leaves the track out
+        let mut s = spec(&probe);
+        s.select_tracks(&[1, 2, 3].map(TrackRef::input)).unwrap();
+        s.extracts.push(Extraction::track(video, "in.hevc"));
+        s.transforms.push(to_dv81(video));
+        let out = changes(&s, from_ref(&probe));
+        let transform = out
+            .iter()
+            .find(|c| matches!(c, Change::Transform { .. }))
+            .unwrap();
+        assert!(matches!(transform, Change::Transform { kept: false, .. }));
+        assert!(!transform.needs_remux() && !transform.touches_container());
+
+        // in place the container keeps its own track
+        let mut s = spec(&probe);
+        s.destination = Destination::InPlace;
+        s.transforms.push(to_dv81(video));
+        assert!(matches!(
+            changes(&s, from_ref(&probe))[..],
+            [Change::Transform { kept: false, .. }]
+        ));
+
+        // a track the probe cannot place is validate's to report
+        let plain = sample();
+        let mut s = spec(&plain);
+        s.transforms.push(to_dv81(video));
+        assert_eq!(changes(&s, from_ref(&plain)), Vec::new());
     }
 
     #[test]

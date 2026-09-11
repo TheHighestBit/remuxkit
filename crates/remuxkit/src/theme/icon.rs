@@ -21,6 +21,7 @@ pub const FLAG_OFF: char = '\u{e292}';
 pub const LANGUAGES: char = '\u{e0fe}';
 pub const FILE_OUT: char = '\u{e0c8}';
 pub const TYPE: char = '\u{e198}';
+pub const WAND: char = '\u{e246}';
 
 pub fn glyph<'a>(c: char) -> Text<'a, Theme> {
     text(c.to_string()).font(font::ICON)
@@ -39,6 +40,7 @@ pub fn verb(c: &Change) -> char {
         Change::Flag { set: false, .. } => FLAG_OFF,
         Change::Language { .. } => LANGUAGES,
         Change::Name { .. } => PENCIL,
+        Change::Transform { .. } => WAND,
         Change::Extract { .. } | Change::ExtractAttachment { .. } => FILE_OUT,
     }
 }

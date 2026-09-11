@@ -320,6 +320,7 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
                 t.name = Edit::Keep;
             }
         }
+        Change::Transform { track, .. } => spec.transforms.retain(|t| t.track != *track),
         Change::Extract { track, .. } => {
             drop_extraction(spec, ExtractRef::Track(*track));
         }
