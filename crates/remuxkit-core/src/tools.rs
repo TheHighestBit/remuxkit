@@ -12,6 +12,7 @@ pub struct Tools {
     pub mkvpropedit: PathBuf,
     pub mkvextract: PathBuf,
     pub mediainfo: PathBuf,
+    pub dovi_tool: PathBuf,
 }
 
 impl Default for Tools {
@@ -23,6 +24,7 @@ impl Default for Tools {
             mkvpropedit: "mkvpropedit".into(),
             mkvextract: "mkvextract".into(),
             mediainfo: "mediainfo".into(),
+            dovi_tool: "dovi_tool".into(),
         }
     }
 }
@@ -40,6 +42,7 @@ impl Tools {
             mkvpropedit: locate("mkvpropedit"),
             mkvextract: locate("mkvextract"),
             mediainfo: locate("mediainfo"),
+            dovi_tool: locate("dovi_tool"),
         }
     }
 
@@ -50,6 +53,8 @@ impl Tools {
         check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         check(&self.mkvextract, "mkvextract", &["--version"]).await?;
         check(&self.mediainfo, "mediainfo", &["--Version"]).await?;
+        // TODO: a warning below dovi_tool 2.3.4, with tool discovery
+        check(&self.dovi_tool, "dovi_tool", &["--version"]).await?;
         Ok(())
     }
 }

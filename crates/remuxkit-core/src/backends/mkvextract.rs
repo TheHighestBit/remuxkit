@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::mkvmerge::safe_path;
-use super::mkvtoolnix::{self, Job};
-use super::{TOOL_TIMEOUT, command};
+use super::mkvtoolnix;
+use super::{Job, TOOL_TIMEOUT, command};
 use crate::error::Error;
 use crate::job::JobError;
 use crate::spec::{Extraction, RemuxSpec};

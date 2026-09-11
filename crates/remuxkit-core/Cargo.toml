@@ -16,6 +16,7 @@ thiserror = "2.0.20"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 imagesize = { version = "0.15.0", default-features = false, features = ["jpeg", "png"] }
 petgraph = { version = "0.8", default-features = false, features = ["std"] }
+regex-lite = "0.1.9"
 
 [features]
 test-util = []

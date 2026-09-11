@@ -9,8 +9,7 @@ use tokio::sync::{Notify, mpsc};
 
 #[cfg(test)]
 use crate::backends::mkvtoolnix;
-use crate::backends::mkvtoolnix::Job;
-use crate::backends::{mkvextract, mkvmerge, mkvpropedit};
+use crate::backends::{Job, mkvextract, mkvmerge, mkvpropedit};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::plan::{StepInfo, StepKind};

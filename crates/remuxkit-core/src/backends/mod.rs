@@ -1,3 +1,4 @@
+pub mod dovi_tool;
 pub mod ffprobe;
 pub mod mediainfo;
 pub mod mkvextract;
@@ -7,6 +8,39 @@ pub mod mkvtoolnix;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use crate::job::{JobError, JobEvent, JobOutcome};
+
+/// A running tool: the live event stream plus the control handle
+pub(crate) struct Job {
+    pub(crate) events: mpsc::Receiver<JobEvent>,
+    pub(crate) handle: JobHandle,
+}
+
+/// Control side of a running job
+pub(crate) struct JobHandle {
+    pub(crate) cancel: Arc<Notify>,
+    pub(crate) outcome: oneshot::Receiver<Result<JobOutcome, JobError>>,
+}
+
+impl JobHandle {
+    /// Ask the job to stop; the child process is killed. Idempotent
+    pub(crate) fn cancel(&self) {
+        self.cancel.notify_one();
+    }
+
+    /// Wait for the job to finish
+    pub(crate) async fn wait(self) -> Result<JobOutcome, JobError> {
+        self.outcome.await.unwrap_or_else(|_| {
+            Err(JobError::Io(std::io::Error::other(
+                "the job driver vanished",
+            )))
+        })
+    }
+}
 
 /// Timeout for tools that would wedge the GUI if they never return
 pub(crate) const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

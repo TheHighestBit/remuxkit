@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-use super::command;
 use super::mkvmerge::safe_path;
-use super::mkvtoolnix::{self, Job};
+use super::mkvtoolnix;
+use super::{Job, command};
 use crate::changes::{Change, changes};
 use crate::cover::cover_mime;
 use crate::error::Error;

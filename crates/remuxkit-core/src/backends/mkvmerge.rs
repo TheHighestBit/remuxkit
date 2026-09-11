@@ -1,8 +1,8 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use super::mkvtoolnix::{self, Job};
-use super::{TOOL_TIMEOUT, absolute_input, command, output_within};
+use super::mkvtoolnix;
+use super::{Job, TOOL_TIMEOUT, absolute_input, command, output_within};
 use crate::cover::cover_mime;
 use crate::error::Error;
 use crate::ops::STAGING_SUFFIX;

@@ -6,37 +6,9 @@ use tokio::io::AsyncBufReadExt as _;
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Notify, mpsc, oneshot};
 
+use super::{Job, JobHandle};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
-
-/// An MKVToolNix tool running in `--gui-mode`: the live event stream plus
-/// the control handle
-pub(crate) struct Job {
-    pub(crate) events: mpsc::Receiver<JobEvent>,
-    pub(crate) handle: JobHandle,
-}
-
-/// Control side of a running job
-pub(crate) struct JobHandle {
-    cancel: Arc<Notify>,
-    outcome: oneshot::Receiver<Result<JobOutcome, JobError>>,
-}
-
-impl JobHandle {
-    /// Ask the job to stop; the child process is killed. Idempotent
-    pub(crate) fn cancel(&self) {
-        self.cancel.notify_one();
-    }
-
-    /// Wait for the job to finish
-    pub(crate) async fn wait(self) -> Result<JobOutcome, JobError> {
-        self.outcome.await.unwrap_or_else(|_| {
-            Err(JobError::Io(std::io::Error::other(
-                "the job driver vanished",
-            )))
-        })
-    }
-}
 
 /// Spawn `cmd` as a job speaking the `--gui-mode` protocol. The arguments
 /// go through a JSON options file, whose tokens the tool takes literally;
