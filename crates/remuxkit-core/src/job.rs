@@ -4,7 +4,8 @@ use std::sync::Arc;
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::error::Error;
-use crate::ops::{self, Step, StepContext, compile};
+use crate::ops::graph::Graph;
+use crate::ops::{self, StepContext, compile};
 use crate::probe::{self, MediaInfo};
 use crate::spec::{Destination, RemuxSpec};
 use crate::tools::Tools;
@@ -88,29 +89,7 @@ pub fn run(tools: &Tools, spec: &RemuxSpec) -> RunningJob {
     start(tools.clone(), spec.clone(), None)
 }
 
-/// A driver over injected steps, skipping probe + validate + compile; an
-/// empty probe stands in for the input's
-#[cfg(test)]
-fn scripted(tools: &Tools, spec: &RemuxSpec, steps: Vec<Step>) -> RunningJob {
-    scripted_from(tools, spec, steps, crate::testing::info(Vec::new()))
-}
-
-/// `scripted` with a probe of the input
-#[cfg(test)]
-fn scripted_from(
-    tools: &Tools,
-    spec: &RemuxSpec,
-    steps: Vec<Step>,
-    input: MediaInfo,
-) -> RunningJob {
-    start(tools.clone(), spec.clone(), Some((steps, input)))
-}
-
-fn start(
-    tools: Tools,
-    mut spec: RemuxSpec,
-    injected: Option<(Vec<Step>, MediaInfo)>,
-) -> RunningJob {
+fn start(tools: Tools, mut spec: RemuxSpec, injected: Option<(Graph, MediaInfo)>) -> RunningJob {
     spec.prune_extras();
 
     let (events_tx, events) = mpsc::channel(256);
@@ -242,13 +221,13 @@ impl std::fmt::Display for Divergence {
 async fn drive(
     tools: &Tools,
     spec: &RemuxSpec,
-    injected: Option<(Vec<Step>, MediaInfo)>,
+    injected: Option<(Graph, MediaInfo)>,
     events: &mpsc::Sender<JobEvent>,
     cancel: &Notify,
 ) -> Result<JobReport, Error> {
     // 0. injected steps for testing, skipping probe + validate + compile
     let (injected, probes) = match injected {
-        Some((steps, input)) => (Some(steps), vec![input]),
+        Some((graph, input)) => (Some(graph), vec![input]),
         None => {
             // 1. the staleness check: every source must still match the
             // spec. A cancel during the probes takes effect once they return
@@ -265,7 +244,8 @@ async fn drive(
     // 2. compile, against the staging names; the probes name VobSub's
     // pair here and are needed again for verification
     let (staged, files) = stage(spec, &probes);
-    let steps = injected.unwrap_or_else(|| compile(&staged, &probes));
+    let graph = injected.unwrap_or_else(|| compile(&staged, &probes));
+    let order = graph.order()?;
     if cancel_requested(cancel).await {
         return Err(Error::Job(JobError::Cancelled));
     }
@@ -281,7 +261,8 @@ async fn drive(
 
     let mut outcome = JobOutcome::Success;
     let result = async {
-        for (i, step) in steps.iter().enumerate() {
+        for (i, ix) in order.iter().enumerate() {
+            let step = &graph[*ix].step;
             tokio::select! {
                 _ = events.send(JobEvent::Step(i)) => {}
                 _ = cancel.notified() => return Err(Error::Job(JobError::Cancelled)),
@@ -418,8 +399,37 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::ops::{extract, remux};
+    use crate::ops::graph::Node;
+    use crate::ops::{Step, extract, remux};
     use crate::spec::{Edit, Extraction, TrackRef};
+
+    /// A driver over injected steps, skipping probe + validate + compile;
+    /// an empty probe stands in for the input's
+    fn scripted(tools: &Tools, spec: &RemuxSpec, steps: Vec<Step>) -> RunningJob {
+        scripted_from(tools, spec, steps, crate::testing::info(Vec::new()))
+    }
+
+    /// `scripted` with a probe of the input; the steps touch no files, so
+    /// they run as given
+    fn scripted_from(
+        tools: &Tools,
+        spec: &RemuxSpec,
+        steps: Vec<Step>,
+        input: MediaInfo,
+    ) -> RunningJob {
+        let mut graph = Graph::new();
+        for step in steps {
+            graph.add(Node {
+                step,
+                reads: Vec::new(),
+                writes: Vec::new(),
+                rewrites: None,
+                track: None,
+            });
+        }
+
+        start(tools.clone(), spec.clone(), Some((graph, input)))
+    }
 
     #[test]
     fn job_error_messages() {

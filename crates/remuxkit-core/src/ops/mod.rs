@@ -1,10 +1,9 @@
 pub mod extract;
-// TODO: `compile` builds one once the steps carry their files
-#[allow(dead_code)]
 pub(crate) mod graph;
 pub(crate) mod remux;
 
 use std::ffi::OsString;
+use std::path::Path;
 
 use tokio::sync::{Notify, mpsc};
 
@@ -18,6 +17,7 @@ use crate::plan::{StepInfo, StepKind};
 use crate::probe::MediaInfo;
 use crate::spec::{Destination, RemuxSpec};
 use crate::tools::Tools;
+use graph::{Graph, Node};
 
 /// Appended to a path while a job is writing it
 pub(crate) const STAGING_SUFFIX: &str = ".remuxkit-tmp";
@@ -35,27 +35,73 @@ pub(crate) enum Step {
     Script { script: String },
 }
 
-/// The steps that realize `spec`, in order
-pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Step> {
+/// The steps that realize `spec`, with the files each touches
+pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Graph {
+    let mut graph = Graph::new();
+
     // the extractions first: a cancel during the long read is a clean
     // cancel even when the container step cannot be interrupted
-    let mut steps: Vec<Step> = (0..=spec.extras.len())
-        .map(|source| mkvextract::args(spec, source))
-        .filter(|args| !args.is_empty())
-        .map(|args| Step::Extract { args })
-        .collect();
+    for source in 0..=spec.extras.len() {
+        let args = mkvextract::args(spec, source);
+        if args.is_empty() {
+            continue;
+        }
 
+        graph.add(Node {
+            step: Step::Extract { args },
+            reads: spec
+                .source_path(source)
+                .map(Path::to_owned)
+                .into_iter()
+                .collect(),
+            writes: spec
+                .extracts
+                .iter()
+                .filter(|e| e.source() == source)
+                .flat_map(|e| e.files(probes))
+                .collect(),
+            rewrites: None,
+            track: None,
+        });
+    }
+
+    let attached = spec.attached_files().map(|(path, _)| path.to_owned());
     match &spec.destination {
-        Destination::NewFile { .. } => steps.push(Step::Remux {
-            args: mkvmerge::args(spec, probes),
-        }),
-        Destination::InPlace => steps.push(Step::EditInPlace {
-            args: mkvpropedit::args(spec, probes),
-        }),
+        Destination::NewFile { path } => {
+            // mkvmerge opens the input and every extra with a kept track
+            let sources = spec
+                .sources()
+                .enumerate()
+                .filter(|(source, _)| {
+                    *source == 0 || spec.tracks.iter().any(|t| t.source == *source)
+                })
+                .map(|(_, path)| path.to_owned());
+
+            graph.add(Node {
+                step: Step::Remux {
+                    args: mkvmerge::args(spec, probes),
+                },
+                reads: sources.chain(attached).collect(),
+                writes: vec![path.clone()],
+                rewrites: None,
+                track: None,
+            });
+        }
+        Destination::InPlace => {
+            graph.add(Node {
+                step: Step::EditInPlace {
+                    args: mkvpropedit::args(spec, probes),
+                },
+                reads: attached.collect(),
+                writes: Vec::new(),
+                rewrites: Some(spec.input.clone()),
+                track: None,
+            });
+        }
         Destination::Untouched => {}
     }
 
-    steps
+    graph
 }
 
 impl Step {
@@ -138,7 +184,11 @@ pub(crate) struct StepContext<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::spec::{AttachmentSelection, Edit, Extraction, TrackRef};
+    use crate::testing::{info, video};
 
     struct TestCtx {
         tools: Tools,
@@ -231,5 +281,72 @@ mod tests {
             Err(Error::JobSpawn { tool, .. }) => assert_eq!(tool, "mkvmerge"),
             other => panic!("expected JobSpawn, got: {other:?}"),
         }
+    }
+
+    /// An extraction from the input and one from an extra nothing keeps,
+    /// and a file to attach
+    fn spec(destination: Destination) -> RemuxSpec {
+        RemuxSpec {
+            input: "in.mkv".into(),
+            extras: vec!["extra.mkv".into()],
+            destination,
+            overwrite: false,
+            title: Edit::Keep,
+            tracks: Vec::new(),
+            keep_chapters: true,
+            attachments: vec![AttachmentSelection::Attach {
+                path: "font.ttf".into(),
+                name: None,
+            }],
+            extracts: vec![
+                Extraction::track(TrackRef::input(0), "video.hevc"),
+                Extraction::track(TrackRef { source: 1, id: 0 }, "extra.hevc"),
+            ],
+        }
+    }
+
+    fn paths(paths: &[&str]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn compile_names_what_each_step_reads_and_writes() {
+        let graph = compile(
+            &spec(Destination::new_file("out.mkv")),
+            &[info(vec![video(0)])],
+        );
+        let order = graph.order().unwrap();
+        let &[input, extra, remux] = order.as_slice() else {
+            panic!("three steps, got {}", order.len());
+        };
+
+        assert_eq!(graph[input].reads, paths(&["in.mkv"]));
+        assert_eq!(graph[input].writes, paths(&["video.hevc"]));
+        assert_eq!(graph[extra].reads, paths(&["extra.mkv"]));
+        assert_eq!(graph[extra].writes, paths(&["extra.hevc"]));
+        // the extra has no kept track, so mkvmerge never opens it
+        assert!(matches!(graph[remux].step, Step::Remux { .. }));
+        assert_eq!(graph[remux].reads, paths(&["in.mkv", "font.ttf"]));
+        assert_eq!(graph[remux].writes, paths(&["out.mkv"]));
+    }
+
+    #[test]
+    fn an_in_place_edit_rewrites_the_input_after_its_extraction() {
+        let graph = compile(&spec(Destination::InPlace), &[info(vec![video(0)])]);
+        let order = graph.order().unwrap();
+        let edit = &graph[order[2]];
+
+        assert!(matches!(edit.step, Step::EditInPlace { .. }));
+        assert_eq!(edit.rewrites, Some(PathBuf::from("in.mkv")));
+        assert_eq!(edit.reads, paths(&["font.ttf"]));
+        assert!(edit.writes.is_empty());
+        insta::assert_snapshot!("dot-in-place-after-extraction", graph.dot());
+    }
+
+    #[test]
+    fn untouched_has_no_container_step() {
+        let graph = compile(&spec(Destination::Untouched), &[info(vec![video(0)])]);
+
+        assert_eq!(graph.order().unwrap().len(), 2);
     }
 }

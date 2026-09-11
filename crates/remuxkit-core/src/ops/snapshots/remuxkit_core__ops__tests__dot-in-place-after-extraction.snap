@@ -1,0 +1,10 @@
+---
+source: crates/remuxkit-core/src/ops/mod.rs
+expression: graph.dot()
+---
+digraph {
+    0 [ label = "extract" ]
+    1 [ label = "extract" ]
+    2 [ label = "edit in place" ]
+    0 -> 2 [ label = "in.mkv" ]
+}

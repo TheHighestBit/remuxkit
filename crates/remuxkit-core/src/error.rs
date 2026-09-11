@@ -26,6 +26,10 @@ pub enum Error {
     #[error("Invalid remux spec: {}", join(errors))]
     InvalidSpec { errors: Vec<crate::spec::SpecError> },
 
+    /// A bug in the planner, never a bad spec
+    #[error("Cannot order the job's steps: {cycle}")]
+    Compile { cycle: String },
+
     #[error(transparent)]
     Job(#[from] crate::job::JobError),
 

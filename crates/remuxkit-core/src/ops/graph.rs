@@ -8,6 +8,7 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
 
 use super::Step;
+use crate::error::Error;
 use crate::probe::TrackKind;
 use crate::spec::TrackRef;
 
@@ -21,6 +22,8 @@ pub(crate) struct Node {
     /// The source the tool edits in place
     pub(crate) rewrites: Option<PathBuf>,
     /// The track the step serves; `None` for one serving several
+    // TODO: `StepInfo::track`, with the first chain
+    #[allow(dead_code)]
     pub(crate) track: Option<(TrackRef, TrackKind)>,
 }
 
@@ -39,9 +42,22 @@ pub(crate) struct Cycle {
     pub(crate) stuck: Vec<NodeIndex>,
 }
 
+impl From<Cycle> for Error {
+    fn from(cycle: Cycle) -> Error {
+        Error::Compile {
+            cycle: cycle.to_string(),
+        }
+    }
+}
+
 impl Graph {
     pub(crate) fn new() -> Graph {
         Graph::default()
+    }
+
+    /// Every node, in emission order
+    pub(crate) fn indices(&self) -> impl Iterator<Item = NodeIndex> {
+        self.inner.node_indices()
     }
 
     /// Adds `node` after every node so far and wires it to them
@@ -127,6 +143,8 @@ impl Graph {
 
     /// Graphviz, the step titles on the nodes and the file names on
     /// the edges
+    // TODO: `--dot` on the dry run
+    #[allow(dead_code)]
     pub(crate) fn dot(&self) -> String {
         let named = self.inner.map(
             |_, node| node.step.info().title,
