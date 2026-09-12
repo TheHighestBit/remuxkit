@@ -9,6 +9,7 @@ pub mod scrollable;
 pub mod sortable;
 pub mod text;
 pub mod text_input;
+pub mod toggler;
 
 use iced::theme::{self, Palette};
 use iced::{Color, color};

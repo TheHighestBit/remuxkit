@@ -304,14 +304,18 @@ impl App {
             }
             Message::Jobs(jobs::Message::Reset(change)) => {
                 if let Some(session) = editing(&mut self.files, self.active) {
-                    session.edit(|sources, edits| workbench::reset(edits, sources, &change));
+                    session.edit(|sources, edits| {
+                        workbench::reset(&mut self.workbench, edits, sources, &change)
+                    });
                 }
 
                 Task::none()
             }
             Message::Jobs(jobs::Message::ResetAll) => {
                 if let Some(session) = editing(&mut self.files, self.active) {
-                    session.edit(|sources, edits| workbench::reset_all(edits, sources));
+                    session.edit(|sources, edits| {
+                        workbench::reset_all(&mut self.workbench, edits, sources)
+                    });
                 }
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
                     file.picks.retain(|p| p.failure.is_none());

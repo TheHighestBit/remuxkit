@@ -27,6 +27,8 @@ pub(super) const SIZE: f32 = 112.0;
 pub(super) const LANG: f32 = 150.0;
 pub(super) const FLAGS: f32 = 96.0;
 pub(super) const EXTRACT: f32 = 64.0;
+/// The gear that opens a track's PROCESSING
+pub(super) const OP: f32 = 26.0;
 /// A borrowed row's ×, past every column; its strips keep the slot
 pub(super) const CLOSE: f32 = 22.0;
 pub(super) const GAP: f32 = 10.0;
@@ -70,6 +72,10 @@ pub(super) struct TrackRow<'a> {
     pub(super) extractable: bool,
     /// The file the track goes to while the pill is set
     pub(super) extract: Option<&'a Path>,
+    /// A transform applies to the track, so the row offers the gear
+    pub(super) transformable: bool,
+    /// An intent is set on the track
+    pub(super) transformed: bool,
     /// `None` for tracks that have no language at all
     pub(super) language: Option<&'a str>,
     /// Every flag's effective state, in [`TrackFlag::ALL`] order
@@ -197,6 +203,8 @@ pub(super) fn track_row<'a>(
         source,
         extractable,
         extract,
+        transformable,
+        transformed,
         language,
         flags,
         warnings,
@@ -338,6 +346,22 @@ pub(super) fn track_row<'a>(
         None => space().into(),
     };
     line = line.push(container(pill).width(EXTRACT));
+    let gear: Element<'_, Message> = match id.filter(|_| transformable) {
+        Some(id) => tipped(
+            button(theme::icon::glyph(theme::icon::SETTINGS).size(theme::text::SMALL))
+                .on_press(Message::Processing(Some(id)))
+                .padding([1, 4])
+                .style(theme::button::gear(
+                    state.processing == Some(id),
+                    transformed,
+                ))
+                .into(),
+            Some("processing".to_owned()),
+        ),
+        None => space().into(),
+    };
+    line = line.push(container(gear).width(OP));
+
     // past every column, so the width of nothing else can hide it
     if let Some(id) = id.filter(|_| borrowed) {
         line = line.push(widgets::close().width(CLOSE).on_press(Message::Remove(id)));
@@ -513,7 +537,7 @@ pub(super) fn extract_strip<'a>(
         None => space().into(),
     };
     // Choose… stands in the pill's column, so the two line up
-    let mut content = row![line, container(choose).width(EXTRACT)]
+    let mut content = row![line, container(choose).width(EXTRACT), space().width(OP)]
         .spacing(GAP)
         .align_y(Center);
     if trailing {

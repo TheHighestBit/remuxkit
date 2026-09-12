@@ -4,12 +4,12 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Row, button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Center, Fill};
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
-use remuxkit_core::spec::{ExtractRef, Extraction, TrackRef, TrackSelection};
+use remuxkit_core::spec::{ExtractRef, Extraction, TrackRef, TrackSelection, offers};
 use remuxkit_core::warnings::Warning;
 
 use super::attachments::attachments_section;
 use super::rows::{
-    EXTRACT, FLAGS, FORMAT, GAP, HANDLE, LANG, NAME_X, OUT, ROW_PAD, SIZE, TrackRow, audio_row,
+    EXTRACT, FLAGS, FORMAT, GAP, HANDLE, LANG, NAME_X, OP, OUT, ROW_PAD, SIZE, TrackRow, audio_row,
     is_compact, subtitle_row, track_row, video_row,
 };
 use super::update::{extractable, track};
@@ -62,8 +62,11 @@ pub(super) fn tracks<'a>(
         row.kept = kept.is_some();
         row.size = track.common().and_then(|c| sources[source].track_size(c));
         if let Some(selection) = selection {
+            let track = selection.track_ref();
             row.kind = Some(selection.kind);
             row.extractable = extractable(sources, selection);
+            row.transformable = !offers(track, &sources[source]).is_empty();
+            row.transformed = edits.spec.transform(track).is_some();
             row.extract = edits
                 .spec
                 .extracts
@@ -161,7 +164,8 @@ fn column_labels<'a>(compact: bool) -> Element<'a, Message> {
     line = line
         .push(label("LANG").width(LANG))
         .push(label("FLAGS").width(FLAGS))
-        .push(label("EXTRACT").width(EXTRACT));
+        .push(label("EXTRACT").width(EXTRACT))
+        .push(label("OP").width(OP));
 
     column![
         widgets::hairline(|t| t.border),

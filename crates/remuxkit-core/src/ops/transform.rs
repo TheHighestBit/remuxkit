@@ -6,8 +6,7 @@ use crate::backends::dovi_tool;
 use crate::changes;
 use crate::job::Divergence;
 use crate::probe::{
-    ContainerInfo, DoviInfo, DvProfile, HdrFormat, MediaInfo, Track, TrackCommon, TrackKind,
-    VideoTrack,
+    ContainerInfo, DoviInfo, HdrFormat, MediaInfo, Track, TrackCommon, TrackKind, VideoTrack,
 };
 use crate::spec::{
     DolbyVision, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
@@ -195,7 +194,7 @@ pub(crate) fn check(
     container: &ContainerInfo,
 ) -> Option<Divergence> {
     let Intents::Video(VideoIntents {
-        dolby_vision: Some(DolbyVision::Profile81),
+        dolby_vision: Some(target),
     }) = intents
     else {
         return None;
@@ -208,7 +207,7 @@ pub(crate) fn check(
     };
 
     if !container.is_hevc_stream() {
-        let expected = DvProfile::P8 { compat_id: 1 };
+        let expected = target.profile();
         if video.hdr != HdrFormat::DolbyVision(expected) {
             let actual = match video.hdr {
                 HdrFormat::DolbyVision(p) => changes::profile(p),

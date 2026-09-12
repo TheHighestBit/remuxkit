@@ -3,8 +3,8 @@ use crate::probe::display::format_size;
 use crate::probe::{DvProfile, HdrFormat, MediaInfo, TrackCommon, TrackKind};
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
-    Destination, DolbyVision, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, attachment_name,
+    Destination, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
+    attachment_name,
 };
 
 /// How the output differs from the source
@@ -346,7 +346,7 @@ fn quoted(s: &Option<String>) -> String {
 }
 
 /// `P8.1`, without the compatibility words the probe's display adds
-pub(crate) fn profile(profile: DvProfile) -> String {
+pub fn profile(profile: DvProfile) -> String {
     match profile {
         DvProfile::P8 { compat_id } => format!("P8.{compat_id}"),
         other => other.to_string(),
@@ -368,9 +368,7 @@ fn transform_change(
             let HdrFormat::DolbyVision(from) = probe.video(track.id)?.hdr else {
                 return None;
             };
-            let to = match video.dolby_vision? {
-                DolbyVision::Profile81 => DvProfile::P8 { compat_id: 1 },
-            };
+            let to = video.dolby_vision?.profile();
             TransformChange::DolbyVision { from, to }
         }
     };
@@ -626,7 +624,7 @@ fn present(value: Option<&str>) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::probe::Track;
-    use crate::spec::{AttachmentSelection, TrackTransform, VideoIntents};
+    use crate::spec::{AttachmentSelection, DolbyVision, TrackTransform, VideoIntents};
     use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 

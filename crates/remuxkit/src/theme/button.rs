@@ -203,6 +203,37 @@ pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
     }
 }
 
+/// The row's transform operation gear
+pub fn gear(open: bool, set: bool) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let hovered = matches!(status, Status::Hovered | Status::Pressed);
+        if open {
+            Style {
+                text_color: theme.accent,
+                background: Some(
+                    theme
+                        .accent
+                        .scale_alpha(if hovered { 0.22 } else { 0.14 })
+                        .into(),
+                ),
+                border: border::rounded(3).width(1).color(theme.accent),
+                ..Style::default()
+            }
+        } else {
+            Style {
+                text_color: if set {
+                    theme.accent
+                } else if hovered {
+                    theme.text
+                } else {
+                    theme.text_dim
+                },
+                ..Style::default()
+            }
+        }
+    }
+}
+
 /// The row's `⋯`, lit while one of the options behind it is set
 pub fn more(lit: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| Style {

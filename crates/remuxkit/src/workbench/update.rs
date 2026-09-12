@@ -130,9 +130,7 @@ pub fn update(
         | Message::ChooseExtract(_) => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
-            if state.flags_open == Some(track) {
-                state.flags_open = None;
-            }
+            state.close_missing(order);
         }
         Message::Flag(track, flag) => {
             let Some(source) = source_track(sources, track) else {
@@ -159,6 +157,7 @@ pub fn update(
                 set_intents(spec, track, intents);
             }
         }
+        Message::Processing(track) => state.processing = track,
         Message::Extract(track) => {
             if !drop_extraction(spec, ExtractRef::Track(track))
                 && let Some(path) = extract_path(spec, parked, sources, track)
@@ -279,7 +278,7 @@ pub fn update(
 }
 
 /// Undo the edit behind one planned change, the jobs pane's `↺`
-pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
+pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
     let Edits {
         spec,
         parked,
@@ -338,13 +337,15 @@ pub fn reset(edits: &mut Edits, sources: &[MediaInfo], change: &Change) {
             |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
         ),
     }
+    state.close_missing(order);
 }
 
 /// Back to the identity remux; only the destination survives, with
 /// in-place consent ended
-pub fn reset_all(edits: &mut Edits, sources: &mut Vec<MediaInfo>) {
+pub fn reset_all(state: &mut State, edits: &mut Edits, sources: &mut Vec<MediaInfo>) {
     sources.truncate(1);
     edits.reset(&sources[0]);
+    state.close_missing(&edits.order);
 }
 
 /// Borrow every `kind` track of `path`, probed as `info`, as kept rows at
@@ -616,11 +617,11 @@ mod tests {
         }
 
         fn reset(&mut self, change: &Change) {
-            reset(&mut self.edits, &self.sources, change);
+            reset(&mut self.state, &mut self.edits, &self.sources, change);
         }
 
         fn reset_all(&mut self) {
-            reset_all(&mut self.edits, &mut self.sources);
+            reset_all(&mut self.state, &mut self.edits, &mut self.sources);
         }
 
         fn add(&mut self, kind: TrackKind, path: &str, info: MediaInfo) -> bool {
@@ -1810,5 +1811,36 @@ mod tests {
         assert!(b.edits.spec.transforms.is_empty());
         b.edits.sync_destination(&b.sources);
         assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
+    }
+
+    #[test]
+    fn processing_opens_on_a_row_and_closes_with_it() {
+        let mut b = file();
+        let extra = info(vec![audio(0, false)]);
+        b.add(TrackKind::Audio, "x.mkv", extra);
+
+        b.send(Message::Processing(Some(borrowed(0))));
+        assert_eq!(b.state.processing, Some(borrowed(0)));
+        b.send(Message::Remove(borrowed(0)));
+        assert_eq!(b.state.processing, None, "the row is gone");
+
+        b.send(Message::Processing(Some(input(1))));
+        b.send(Message::Processing(None));
+        assert_eq!(b.state.processing, None);
+
+        // the row can also go through the jobs pane
+        b.add(TrackKind::Audio, "x.mkv", info(vec![audio(0, false)]));
+        b.send(Message::Processing(Some(borrowed(0))));
+        b.reset(&Change::Add {
+            track: borrowed(0),
+            kind: TrackKind::Audio,
+            size: None,
+        });
+        assert_eq!(b.state.processing, None, "the ↺ on the add");
+
+        b.add(TrackKind::Audio, "x.mkv", info(vec![audio(0, false)]));
+        b.send(Message::Processing(Some(borrowed(0))));
+        b.reset_all();
+        assert_eq!(b.state.processing, None, "reset all");
     }
 }

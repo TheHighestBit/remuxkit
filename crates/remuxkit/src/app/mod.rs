@@ -252,7 +252,16 @@ impl App {
     }
 
     fn job_rail(&self) -> Element<'_, Message> {
-        container(jobs::view(self.active_file(), &self.theme).map(Message::Jobs))
+        let file = self.active_file();
+        let content = match (self.workbench.processing(), file.map(|f| &f.probe)) {
+            (Some(track), Some(Probe::Ready(session))) => {
+                workbench::processing(track, session.sources(), session.edits())
+                    .map(Message::Workbench)
+            }
+            _ => jobs::view(file, &self.theme).map(Message::Jobs),
+        };
+
+        container(content)
             .width(Fill)
             .height(Fill)
             .padding([16, 14])

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::probe::{MediaInfo, Track, TrackKind};
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
-pub use transform::{DolbyVision, Intents, TrackTransform, VideoIntents};
+pub use transform::{DolbyVision, Intents, Offer, TrackTransform, VideoIntents, offers};
 pub use validate::SpecError;
 
 /// A declarative description of the desired output: what the plan

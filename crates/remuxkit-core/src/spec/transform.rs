@@ -1,5 +1,5 @@
-use super::TrackRef;
-use crate::probe::TrackKind;
+use super::{TrackRef, validate};
+use crate::probe::{DvProfile, HdrFormat, MediaInfo, TrackKind};
 
 /// What transformation operations to apply to a track
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -44,6 +44,48 @@ pub struct VideoIntents {
 pub enum DolbyVision {
     // Only from profile 7 for now
     Profile81,
+}
+
+impl DolbyVision {
+    /// The profile the conversion produces
+    pub fn profile(self) -> DvProfile {
+        match self {
+            DolbyVision::Profile81 => DvProfile::P8 { compat_id: 1 },
+        }
+    }
+}
+
+/// A transform the probe allows for a track, with what it can produce
+#[derive(Debug, Clone, PartialEq)]
+pub enum Offer {
+    /// The track is Dolby Vision `from` and can become any of `targets`
+    DolbyVision {
+        from: DvProfile,
+        targets: Vec<DolbyVision>,
+    },
+    // TODO: hdr10plus, encode, crop, scale; audio and subtitle offers
+}
+
+/// The transforms the probe allows for `track`, one per intent, in the
+/// order the pane lists them
+pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
+    let mut out = Vec::new();
+    let container = &probe.container;
+    if !container.is_matroska() && !container.is_hevc_stream() {
+        return out;
+    }
+
+    if let Some(video) = probe.video(track.id)
+        && let HdrFormat::DolbyVision(from) = video.hdr
+        && validate::dolby_vision_blocker(track, probe).is_none()
+    {
+        out.push(Offer::DolbyVision {
+            from,
+            targets: vec![DolbyVision::Profile81],
+        });
+    }
+
+    out
 }
 
 #[cfg(test)]

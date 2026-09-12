@@ -398,7 +398,7 @@ fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
 
 /// Why the video `track` of `probe` cannot become Dolby Vision profile
 /// 8.1
-fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option<SpecError> {
+pub(super) fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option<SpecError> {
     let video = probe.video(track.id)?;
 
     match video.rpu {
@@ -416,7 +416,9 @@ fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option<SpecError>
 mod tests {
     use super::*;
     use crate::probe::{BitstreamInfo, DoviInfo, DvProfile, Enhancement, Track};
-    use crate::spec::{DolbyVision, Extraction, TrackSelection, TrackTransform, VideoIntents};
+    use crate::spec::{
+        DolbyVision, Extraction, Offer, TrackSelection, TrackTransform, VideoIntents, offers,
+    };
     use crate::testing::{attachment, info, subtitle, video};
     use std::path::Path;
     use std::slice::from_ref;
@@ -1301,6 +1303,18 @@ mod tests {
             with_transform(&mp4),
             Err(vec![SpecError::TransformNotMatroska { track: video }])
         );
+        // the pane's offers ask the same gate; an audio track has none
+        let p7 = dolby_vision(DvProfile::P7);
+        assert_eq!(
+            offers(video, &p7),
+            [Offer::DolbyVision {
+                from: DvProfile::P7,
+                targets: vec![DolbyVision::Profile81],
+            }]
+        );
+        assert!(offers(TrackRef::input(1), &p7).is_empty());
+        assert!(offers(video, &mp4).is_empty());
+        assert!(offers(video, &matroska()).is_empty());
 
         let already = dolby_vision(DvProfile::P8 { compat_id: 1 });
         assert_eq!(

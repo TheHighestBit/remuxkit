@@ -63,6 +63,13 @@ pub fn tooltip(theme: &Theme) -> Style {
         })
 }
 
+/// A transform's box on the right pane
+pub fn panel(theme: &Theme) -> Style {
+    Style::default()
+        .background(theme.surface)
+        .border(border::rounded(6).width(1).color(theme.border))
+}
+
 /// An attachment's cover slot while no cover has loaded
 pub fn slot(theme: &Theme) -> Style {
     Style::default().border(border::rounded(3).width(1).color(theme.border))

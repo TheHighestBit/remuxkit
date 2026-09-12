@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text::Wrapping;
 use iced::widget::{column, combo_box, container, operation, responsive, space, text};
-use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
+use iced::{Center, Event, Fill, Subscription, Task, event, keyboard, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{ExtractRef, Intents, TrackFlag, TrackRef, TrackSelection};
@@ -18,11 +18,13 @@ mod attachments;
 mod header;
 mod labels;
 mod languages;
+mod processing;
 mod rows;
 mod tracks;
 mod update;
 
 use header::header;
+pub use processing::processing;
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
 
@@ -40,6 +42,8 @@ pub struct State {
     flags_open: Option<TrackRef>,
     /// The track whose name is being typed, if any
     naming: Option<TrackRef>,
+    /// The track whose PROCESSING view the right pane shows, if any
+    processing: Option<TrackRef>,
 }
 
 impl Default for State {
@@ -50,22 +54,38 @@ impl Default for State {
             language_picker: combo_box::State::new(languages::entries(&[])),
             flags_open: None,
             naming: None,
+            processing: None,
         }
     }
 }
 
 /// While a name is being typed, every press is reported so the edit can
-/// end once one has taken the focus away
+/// end once one has taken the focus away. While a track's PROCESSING is
+/// open, Escape closes it
 pub fn subscription(state: &State) -> Subscription<Message> {
-    if state.naming.is_none() {
-        return Subscription::none();
-    }
+    let presses = if state.naming.is_some() {
+        event::listen_with(|event, _status, _window| match event {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Message::Pressed),
+            _ => None,
+        })
+    } else {
+        Subscription::none()
+    };
 
-    event::listen_with(|event, _status, _window| match event {
-        Event::Mouse(mouse::Event::ButtonPressed(_))
-        | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Message::Pressed),
-        _ => None,
-    })
+    let escape = if state.processing.is_some() {
+        event::listen_with(|event, status, _window| match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) if status == event::Status::Ignored => Some(Message::Processing(None)),
+            _ => None,
+        })
+    } else {
+        Subscription::none()
+    };
+
+    Subscription::batch([presses, escape])
 }
 
 impl State {
@@ -75,6 +95,7 @@ impl State {
             self.file = file;
             self.flags_open = None;
             self.naming = None;
+            self.processing = None;
         }
 
         if tags != self.file_tags {
@@ -85,6 +106,19 @@ impl State {
 
     fn reset_picker(&mut self) {
         self.language_picker = combo_box::State::new(languages::entries(&self.file_tags));
+    }
+
+    pub fn processing(&self) -> Option<TrackRef> {
+        self.processing
+    }
+
+    fn close_missing(&mut self, rows: &[TrackRef]) {
+        if self.flags_open.is_some_and(|t| !rows.contains(&t)) {
+            self.flags_open = None;
+        }
+        if self.processing.is_some_and(|t| !rows.contains(&t)) {
+            self.processing = None;
+        }
     }
 }
 
@@ -150,9 +184,10 @@ pub enum Message {
     /// Pick the extraction's path; the app runs the dialog
     ChooseExtract(ExtractRef),
     /// A track's intents as edited; an empty set takes the entry out
-    // TODO: the PROCESSING pane sends it
-    #[allow(dead_code)]
     Intents(TrackRef, Intents),
+    /// Show the track's PROCESSING view in the right pane. `None` returns
+    /// to the job
+    Processing(Option<TrackRef>),
     /// The container title as typed; empty clears it
     Title(String),
     /// The row's `✎`: the name becomes a field
