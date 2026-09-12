@@ -10,8 +10,7 @@ use petgraph::visit::EdgeRef;
 use super::{STAGING_SUFFIX, Step};
 use crate::error::Error;
 use crate::plan::StepInfo;
-use crate::probe::TrackKind;
-use crate::spec::{Destination, Extraction, RemuxSpec, TrackRef};
+use crate::spec::{Destination, Extraction, RemuxSpec};
 
 /// One processing step with the files it touches
 pub(crate) struct Node {
@@ -22,16 +21,11 @@ pub(crate) struct Node {
     pub(crate) writes: Vec<PathBuf>,
     /// The source the tool edits in place
     pub(crate) rewrites: Option<PathBuf>,
-    /// The track this step is for. `None` when it is for several
-    pub(crate) track: Option<(TrackRef, TrackKind)>,
 }
 
 impl Node {
     pub(crate) fn info(&self) -> StepInfo {
-        StepInfo {
-            track: self.track,
-            ..self.step.info()
-        }
+        self.step.info()
     }
 }
 
@@ -251,7 +245,6 @@ mod tests {
             reads: reads.iter().map(PathBuf::from).collect(),
             writes: writes.iter().map(PathBuf::from).collect(),
             rewrites: None,
-            track: None,
         }
     }
 

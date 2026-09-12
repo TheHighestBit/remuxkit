@@ -449,7 +449,6 @@ mod tests {
                 reads: Vec::new(),
                 writes: Vec::new(),
                 rewrites: None,
-                track: None,
             });
         }
 
@@ -465,7 +464,6 @@ mod tests {
             reads,
             writes,
             rewrites: None,
-            track: None,
         }
     }
 

@@ -2,8 +2,8 @@ use crate::changes::{Change, changes};
 use crate::estimate::{Estimate, estimate};
 use crate::ops::compile;
 use crate::ops::graph::anchor;
-use crate::probe::{MediaInfo, TrackKind};
-use crate::spec::{RemuxSpec, SpecError, TrackRef};
+use crate::probe::MediaInfo;
+use crate::spec::{RemuxSpec, SpecError};
 use crate::warnings::{Warning, warnings};
 
 /// What a spec will do and how, for a frontend to show before it runs
@@ -28,10 +28,6 @@ pub struct StepInfo {
     pub kind: StepKind,
     /// Whether cancel may kill the tool mid-run
     pub interruptible: bool,
-    /// The track this step is for, with its kind. `None` when the step
-    /// is for several tracks: an mkvextract run, the remux, the
-    /// in-place edit
-    pub track: Option<(TrackRef, TrackKind)>,
 }
 
 /// What a step does, for a frontend's wording

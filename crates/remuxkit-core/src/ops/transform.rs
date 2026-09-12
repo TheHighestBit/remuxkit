@@ -5,9 +5,7 @@ use super::graph::Node;
 use crate::backends::dovi_tool;
 use crate::changes;
 use crate::job::Divergence;
-use crate::probe::{
-    ContainerInfo, DoviInfo, HdrFormat, MediaInfo, Track, TrackCommon, TrackKind, VideoTrack,
-};
+use crate::probe::{ContainerInfo, DoviInfo, HdrFormat, MediaInfo, Track, TrackCommon, VideoTrack};
 use crate::spec::{
     DolbyVision, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
     VideoIntents,
@@ -17,7 +15,6 @@ use crate::spec::{
 /// the spec asks for. Each pass reads the previous pass's output
 pub(crate) struct Conversion {
     pub(crate) track: TrackRef,
-    pub(crate) kind: TrackKind,
     /// In the order the stream goes through them; never empty
     pub(crate) passes: Vec<Pass>,
     /// Whether the first pass reads the source file itself. A tool that
@@ -103,7 +100,6 @@ pub(crate) fn conversions(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Convers
 
             Some(Conversion {
                 track: t.track,
-                kind,
                 passes,
                 direct,
                 extraction,
@@ -120,7 +116,6 @@ impl Conversion {
             reads: vec![input],
             writes: vec![output],
             rewrites: None,
-            track: Some((self.track, self.kind)),
         }
     }
 }
@@ -298,7 +293,6 @@ mod tests {
             summary,
             [(1, 1, true, None), (2, 1, false, Some("second.hevc"))]
         );
-        assert!(found.iter().all(|t| t.kind == TrackKind::Video));
     }
 
     #[test]

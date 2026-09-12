@@ -89,7 +89,6 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
                 .chain(streams.into_iter().map(|(_, path)| path))
                 .collect(),
             rewrites: None,
-            track: None,
         });
     }
 
@@ -140,7 +139,6 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
                 reads: sources.chain(attached).collect(),
                 writes: vec![path.clone()],
                 rewrites: None,
-                track: None,
             });
         }
         Destination::InPlace => {
@@ -151,7 +149,6 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
                 reads: attached.collect(),
                 writes: Vec::new(),
                 rewrites: Some(spec.input.clone()),
-                track: None,
             });
         }
         Destination::Untouched => {}
@@ -176,7 +173,6 @@ impl Step {
             engine,
             kind,
             interruptible: self.interruptible(),
-            track: None,
         }
     }
 
@@ -248,7 +244,6 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
-    use crate::probe::TrackKind;
     use crate::spec::{
         AttachmentSelection, DolbyVision, Edit, Extraction, Intents, TrackRef, TrackTransform,
         VideoIntents,
@@ -442,8 +437,7 @@ mod tests {
         }
     }
 
-    /// The steps in order, each with the track it serves and its
-    /// arguments
+    /// The steps in order with their arguments
     fn render(graph: &Graph) -> String {
         let mut out = String::new();
         for ix in graph.order().unwrap() {
@@ -460,11 +454,8 @@ mod tests {
                 .iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
-            let track = info
-                .track
-                .map_or(String::new(), |(t, _)| format!(" for track {t}"));
             out.push_str(&format!(
-                "{} ({}){track}: {}\n",
+                "{} ({}): {}\n",
                 info.title,
                 info.engine,
                 args.join(" ")
@@ -488,10 +479,6 @@ mod tests {
         let scratch = PathBuf::from("out.mkv.remuxkit-tmp.0.hevc");
         assert_eq!(graph[convert].reads, paths(&["in.mkv"]));
         assert_eq!(graph[convert].writes, from_ref(&scratch));
-        assert_eq!(
-            graph[convert].track,
-            Some((TrackRef::input(0), TrackKind::Video))
-        );
         assert!(graph[remux].reads.contains(&scratch));
         assert_eq!(graph.freed_by(&order, 1), [scratch.as_path()]);
         insta::assert_snapshot!("chain-kept", render(&graph));
