@@ -6,7 +6,7 @@ use super::{Job, TOOL_TIMEOUT, absolute_input, command, output_within};
 use crate::cover::cover_mime;
 use crate::error::Error;
 use crate::ops::STAGING_SUFFIX;
-use crate::probe::{MediaInfo, TrackKind};
+use crate::probe::{MediaInfo, TrackHeader, TrackKind};
 use crate::spec::{Edit, RemuxSpec, TrackFlag, TrackSelection};
 use crate::tools::Tools;
 
@@ -67,7 +67,15 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
             continue;
         }
 
-        file_args(&mut args, spec, source_id, &tracks, path, &probes[0]);
+        file_args(
+            &mut args,
+            spec,
+            source_id,
+            &tracks,
+            path,
+            &probes[0],
+            probes.get(source_id),
+        );
         emitted.push(source_id);
     }
 
@@ -94,6 +102,7 @@ fn file_args(
     tracks: &[&TrackSelection],
     path: &std::path::Path,
     input: &MediaInfo,
+    own: Option<&MediaInfo>,
 ) {
     for (kind, keep_flag, none_flag) in [
         (TrackKind::Video, "--video-tracks", "--no-video"),
@@ -131,7 +140,64 @@ fn file_args(
         track_edit_args(args, track);
     }
 
+    // a bare stream declares nothing about itself, so what its probe
+    // knows of the header goes on the command line
+    if let Some(probe) = own.filter(|p| p.container.is_hevc_stream()) {
+        for track in tracks.iter().filter(|t| t.kind == TrackKind::Video) {
+            if let Some(header) = probe.video(track.id).and_then(|v| v.header.as_ref()) {
+                header_args(args, track.id, header);
+            }
+        }
+    }
+
     args.push(safe_path(path));
+}
+
+/// A track's frame rate and colour elements
+fn header_args(args: &mut Vec<OsString>, id: u64, h: &TrackHeader) {
+    let mut push = |option: &str, value: String| {
+        args.extend([option.into(), format!("{id}:{value}").into()]);
+    };
+
+    if let Some(ns) = h.default_duration {
+        push("--default-duration", format!("{ns}ns"));
+    }
+    let numbers = [
+        ("--colour-primaries", h.color_primaries),
+        (
+            "--colour-transfer-characteristics",
+            h.color_transfer_characteristics,
+        ),
+        ("--colour-matrix-coefficients", h.color_matrix_coefficients),
+        ("--colour-range", h.color_range),
+        ("--max-content-light", h.max_content_light),
+        ("--max-frame-light", h.max_frame_light),
+    ];
+    for (option, value) in numbers {
+        if let Some(v) = value {
+            push(option, v.to_string());
+        }
+    }
+    let nits = [
+        ("--min-luminance", h.min_luminance),
+        ("--max-luminance", h.max_luminance),
+    ];
+    for (option, value) in nits {
+        if let Some(v) = value {
+            push(option, v.to_string());
+        }
+    }
+    let pairs = [
+        ("--chroma-siting", &h.chroma_siting),
+        ("--chromaticity-coordinates", &h.chromaticity_coordinates),
+        ("--white-colour-coordinates", &h.white_color_coordinates),
+    ];
+
+    for (option, value) in pairs {
+        if let Some(v) = value {
+            push(option, v.clone());
+        }
+    }
 }
 
 /// The input's attachment selection: the probe's whole set is mkvmerge's

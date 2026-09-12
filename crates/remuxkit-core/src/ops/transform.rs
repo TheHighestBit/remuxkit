@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 use super::Step;
 use super::graph::Node;
 use crate::backends::dovi_tool;
-use crate::probe::{MediaInfo, TrackKind};
-use crate::spec::{DolbyVision, Extraction, Intents, RemuxSpec, TrackRef};
+use crate::probe::{ContainerInfo, MediaInfo, Track, TrackCommon, TrackKind};
+use crate::spec::{
+    DolbyVision, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
+};
 
 /// One track's conversion: the tool passes that make its stream what
 /// the spec asks for. Each pass reads the previous pass's output
@@ -118,9 +120,73 @@ impl Conversion {
     }
 }
 
+/// Internal state used to pass forward the ContainerInfo with a bare track.
+pub(crate) fn lower(
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+    converted: &[(TrackRef, PathBuf)],
+) -> (RemuxSpec, Vec<MediaInfo>) {
+    let mut lowered = spec.clone();
+    let mut probes = probes.to_vec();
+
+    for (track, path) in converted {
+        let video = probes
+            .get(track.source)
+            .and_then(|p| p.video(track.id))
+            .cloned();
+        let at = lowered.tracks.iter().position(|t| t.track_ref() == *track);
+        let (Some(mut video), Some(at)) = (video, at) else {
+            continue;
+        };
+
+        lowered.extras.push(path.clone());
+        let selection = &mut lowered.tracks[at];
+        selection.source = lowered.extras.len();
+        selection.id = 0;
+        selection.uid = None;
+        resolve(selection, &video.common);
+
+        video.common.index = 0;
+        probes.push(MediaInfo {
+            container: ContainerInfo {
+                format: Some("hevc".to_owned()),
+                ..ContainerInfo::default()
+            },
+            tracks: vec![Track::Video(Box::new(video))],
+            attachments: Vec::new(),
+        });
+    }
+
+    (lowered, probes)
+}
+
+/// Resolve user's edits with the source track's values
+fn resolve(selection: &mut TrackSelection, source: &TrackCommon) {
+    for flag in TrackFlag::ALL {
+        let edit = selection.flag_mut(flag);
+        if edit.is_none() {
+            *edit = Some(flag.of(source));
+        }
+    }
+    if selection.language.is_none() {
+        selection.language = source
+            .language_ietf
+            .clone()
+            .or_else(|| source.language.clone());
+    }
+    if selection.name == Edit::Keep {
+        selection.name = source.title.clone().map_or(Edit::Keep, Edit::Set);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::slice::from_ref;
+
     use super::*;
+    use crate::backends::mkvmerge;
+    use crate::probe::TrackHeader;
     use crate::spec::{TrackTransform, VideoIntents};
     use crate::testing::{audio, info, video};
 
@@ -177,5 +243,88 @@ mod tests {
         ));
 
         assert!(conversions(&spec, &[probe])[0].direct);
+    }
+
+    fn render(args: Vec<OsString>) -> String {
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn lowering_moves_the_track_to_an_extra_that_declares_what_the_source_did() {
+        let mut probe = info(vec![video(0), audio(1)]);
+        let Track::Video(v) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        v.common.language = Some("eng".to_owned());
+        v.common.language_ietf = Some("en".to_owned());
+        v.common.title = Some("Main".to_owned());
+        v.common.default = true;
+        v.header = Some(TrackHeader {
+            default_duration: Some(41_708_333),
+            color_primaries: Some(9),
+            color_transfer_characteristics: Some(16),
+            color_matrix_coefficients: Some(9),
+            color_range: Some(1),
+            chroma_siting: Some("1,1".to_owned()),
+            max_content_light: Some(1114),
+            max_frame_light: Some(109),
+            min_luminance: Some(0.005),
+            max_luminance: Some(4000.0),
+            chromaticity_coordinates: Some("0.68,0.32,0.265,0.69,0.15,0.06".to_owned()),
+            white_color_coordinates: Some("0.3127,0.329".to_owned()),
+        });
+        let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        let converted = [(
+            TrackRef::input(0),
+            PathBuf::from("out.mkv.remuxkit-tmp.0.hevc"),
+        )];
+
+        let (lowered, probes) = lower(&spec, from_ref(&probe), &converted);
+        assert_eq!(
+            lowered.extras,
+            [PathBuf::from("out.mkv.remuxkit-tmp.0.hevc")]
+        );
+        let moved = &lowered.tracks[0];
+        assert_eq!((moved.source, moved.id, moved.uid), (1, 0, None));
+        assert_eq!(moved.language.as_deref(), Some("en"));
+        assert_eq!(moved.name, Edit::Set("Main".to_owned()));
+        assert_eq!((moved.default, moved.forced), (Some(true), Some(false)));
+        assert!(probes[1].container.is_hevc_stream());
+        insta::assert_snapshot!(
+            "lowered-with-header",
+            render(mkvmerge::args(&lowered, &probes))
+        );
+
+        // a source without a header has nothing to declare
+        let Track::Video(v) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        v.header = None;
+        let (lowered, probes) = lower(&spec, from_ref(&probe), &converted);
+        insta::assert_snapshot!(
+            "lowered-without-header",
+            render(mkvmerge::args(&lowered, &probes))
+        );
+    }
+
+    #[test]
+    fn lowering_leaves_the_edits_the_spec_already_has() {
+        let probe = info(vec![video(0)]);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.tracks[0].forced = Some(true);
+        spec.tracks[0].language = Some("de".to_owned());
+        spec.tracks[0].name = Edit::Clear;
+        let converted = [(TrackRef::input(0), PathBuf::from("video.hevc"))];
+
+        let (lowered, _) = lower(&spec, from_ref(&probe), &converted);
+        let moved = &lowered.tracks[0];
+        assert_eq!(moved.forced, Some(true));
+        assert_eq!(moved.language.as_deref(), Some("de"));
+        assert_eq!(moved.name, Edit::Clear);
+        // only what was left alone comes from the source
+        assert_eq!(moved.default, Some(false));
     }
 }

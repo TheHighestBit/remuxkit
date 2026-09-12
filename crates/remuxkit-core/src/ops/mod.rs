@@ -96,7 +96,7 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
     // the conversions' passes. The first reads the source file, or the
     // raw stream extracted above. The last writes the track's own
     // extraction when the spec has one, otherwise scratch for the remux
-    let mut converted: Vec<PathBuf> = Vec::new();
+    let mut converted: Vec<(TrackRef, PathBuf)> = Vec::new();
     for c in &conversions {
         let input = raw
             .iter()
@@ -115,26 +115,29 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
             input = output;
         }
         if spec.tracks.iter().any(|t| t.track_ref() == c.track) {
-            converted.push(input);
+            converted.push((c.track, input));
         }
     }
 
     let attached = spec.attached_files().map(|(path, _)| path.to_owned());
     match &spec.destination {
         Destination::NewFile { path } => {
-            let sources = spec
+            let (lowered, lowered_probes) = transform::lower(spec, probes, &converted);
+            // mkvmerge opens the input and every extra with a kept track,
+            // the converted streams among them
+            let sources = lowered
                 .sources()
                 .enumerate()
                 .filter(|(source, _)| {
-                    *source == 0 || spec.tracks.iter().any(|t| t.source == *source)
+                    *source == 0 || lowered.tracks.iter().any(|t| t.source == *source)
                 })
                 .map(|(_, path)| path.to_owned());
 
             graph.add(Node {
                 step: Step::Remux {
-                    args: mkvmerge::args(spec, probes),
+                    args: mkvmerge::args(&lowered, &lowered_probes),
                 },
-                reads: sources.chain(attached).chain(converted).collect(),
+                reads: sources.chain(attached).collect(),
                 writes: vec![path.clone()],
                 rewrites: None,
                 track: None,
