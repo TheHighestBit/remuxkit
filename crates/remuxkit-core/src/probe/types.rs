@@ -245,6 +245,19 @@ pub struct RawMkvTrackProperties {
     pub language_ietf: Option<String>, // "en" (BCP-47)
     pub uid: Option<u64>,              // 15640654146314211685
     pub number: Option<u64>,           // 1-based Matroska track number
+    // the header elements, see `TrackHeader`
+    pub default_duration: Option<u64>, // nanoseconds per frame
+    pub color_primaries: Option<u64>,
+    pub color_transfer_characteristics: Option<u64>,
+    pub color_matrix_coefficients: Option<u64>,
+    pub color_range: Option<u64>,
+    pub chroma_siting: Option<String>,            // "h,v"
+    pub max_content_light: Option<u64>,           // nits
+    pub max_frame_light: Option<u64>,             // nits
+    pub min_luminance: Option<f64>,               // nits
+    pub max_luminance: Option<f64>,               // nits
+    pub chromaticity_coordinates: Option<String>, // "rx,ry,gx,gy,bx,by"
+    pub white_color_coordinates: Option<String>,  // "x,y"
 }
 
 /// One attachment element from `mkvmerge -J` output
@@ -502,6 +515,29 @@ pub struct VideoTrack {
     /// From the first RPU dovi_tool finds; `None` when it finds none or
     /// cannot read the source.
     pub rpu: Option<RpuInfo>,
+    /// What mkvmerge declares about the track, see `TrackHeader`. `None`
+    /// when the identification did not name the track
+    pub header: Option<TrackHeader>,
+}
+
+/// The track header as `mkvmerge -J` reports it. On a Matroska
+/// source they are the header's own; on a bare stream, what mkvmerge
+/// reads out of the bitstream. The names are mkvmerge's, and its command
+/// line takes the values back as they are
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct TrackHeader {
+    pub default_duration: Option<u64>, // nanoseconds per frame
+    pub color_primaries: Option<u64>,
+    pub color_transfer_characteristics: Option<u64>,
+    pub color_matrix_coefficients: Option<u64>,
+    pub color_range: Option<u64>,
+    pub chroma_siting: Option<String>,            // "h,v"
+    pub max_content_light: Option<u64>,           // nits
+    pub max_frame_light: Option<u64>,             // nits
+    pub min_luminance: Option<f64>,               // nits
+    pub max_luminance: Option<f64>,               // nits
+    pub chromaticity_coordinates: Option<String>, // "rx,ry,gx,gy,bx,by"
+    pub white_color_coordinates: Option<String>,  // "x,y"
 }
 
 /// Ground truth decoded from the first video frame, as opposed to the

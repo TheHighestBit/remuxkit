@@ -47,6 +47,23 @@ fn green_mile_dv_and_atmos() {
         })
     );
 
+    // the header carries every colour element this file declares
+    let header = v.header.as_ref().expect("mkvmerge names the track");
+    assert_eq!(header.default_duration, Some(41_708_333));
+    assert_eq!(
+        (
+            header.color_primaries,
+            header.color_transfer_characteristics
+        ),
+        (Some(9), Some(16))
+    );
+    assert_eq!(header.max_content_light, Some(1114));
+    assert_eq!(header.max_luminance, Some(4000.0));
+    assert_eq!(
+        header.white_color_coordinates.as_deref(),
+        Some("0.3127,0.329")
+    );
+
     let Track::Audio(a) = &info.tracks[1] else {
         panic!("track 1 is not audio")
     };
@@ -120,6 +137,11 @@ fn fireflies_sdr_avc_remux() {
     assert!(v.hdr10.is_none());
     assert!(v.mismatches(&info.container).is_empty());
 
+    // an SDR remux declares its frame rate and no colour
+    let header = v.header.as_ref().expect("mkvmerge names the track");
+    assert_eq!(header.default_duration, Some(41_708_333));
+    assert_eq!(header.color_primaries, None);
+
     let Track::Audio(a) = &info.tracks[1] else {
         panic!("track 1 is not audio")
     };
@@ -177,6 +199,7 @@ fn assembles_from_metadata_alone() {
         v.mismatches(&info.container).is_empty(),
         "no frame data, no verdicts"
     );
+    assert!(v.header.is_none(), "no identification, no header");
     assert!(v.common.language_ietf.is_none(), "no mkvmerge enrichment");
 
     let Track::Audio(a) = &info.tracks[1] else {

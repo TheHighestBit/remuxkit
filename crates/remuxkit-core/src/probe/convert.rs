@@ -102,10 +102,27 @@ pub(crate) fn attach_mkv_ident(info: &mut MediaInfo, ident: RawMkvIdent) {
         let Some(c) = track.common_mut() else {
             continue;
         };
-        c.codec_id = mt.properties.codec_id;
-        c.language_ietf = mt.properties.language_ietf;
-        c.uid = mt.properties.uid;
-        c.number = mt.properties.number;
+        let p = mt.properties;
+        c.codec_id = p.codec_id;
+        c.language_ietf = p.language_ietf;
+        c.uid = p.uid;
+        c.number = p.number;
+        if let Track::Video(v) = track {
+            v.header = Some(TrackHeader {
+                default_duration: p.default_duration,
+                color_primaries: p.color_primaries,
+                color_transfer_characteristics: p.color_transfer_characteristics,
+                color_matrix_coefficients: p.color_matrix_coefficients,
+                color_range: p.color_range,
+                chroma_siting: p.chroma_siting,
+                max_content_light: p.max_content_light,
+                max_frame_light: p.max_frame_light,
+                min_luminance: p.min_luminance,
+                max_luminance: p.max_luminance,
+                chromaticity_coordinates: p.chromaticity_coordinates,
+                white_color_coordinates: p.white_color_coordinates,
+            });
+        }
     }
 }
 
@@ -265,6 +282,7 @@ impl From<RawStream> for Track {
                     hdr10: hdr10_info(&raw),
                     bitstream: None, // attached later via frame analysis
                     rpu: None,       // attached later from dovi_tool
+                    header: None,    // attached later from mkvmerge
                     common: common(&raw),
                 })),
                 _ => other(raw),

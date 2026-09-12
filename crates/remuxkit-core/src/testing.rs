@@ -42,6 +42,7 @@ pub fn video(index: u32) -> Track {
         dovi: None,
         bitstream: None,
         rpu: None,
+        header: None,
     }))
 }
 

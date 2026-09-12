@@ -308,6 +308,7 @@ mod tests {
             dovi: None,
             bitstream: None,
             rpu: None,
+            header: None,
         }));
 
         assert_eq!(
@@ -367,6 +368,7 @@ mod tests {
                 ..Default::default()
             }),
             rpu: None,
+            header: None,
         }));
         let info = info(vec![t]);
 
@@ -504,6 +506,7 @@ mod tests {
                 ..Default::default()
             }),
             rpu: None,
+            header: None,
         }));
         let info = MediaInfo {
             attachments: Vec::new(),

@@ -72,7 +72,21 @@ expression: json_report(&info)
           },
           "interlaced": false
         },
-        "rpu": null
+        "rpu": null,
+        "header": {
+          "default_duration": 41708333,
+          "color_primaries": 9,
+          "color_transfer_characteristics": 16,
+          "color_matrix_coefficients": 9,
+          "color_range": 1,
+          "chroma_siting": "1,1",
+          "max_content_light": null,
+          "max_frame_light": null,
+          "min_luminance": null,
+          "max_luminance": null,
+          "chromaticity_coordinates": null,
+          "white_color_coordinates": null
+        }
       }
     },
     {
