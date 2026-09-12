@@ -3,9 +3,15 @@ use std::path::{Path, PathBuf};
 use super::Step;
 use super::graph::Node;
 use crate::backends::dovi_tool;
-use crate::probe::{ContainerInfo, MediaInfo, Track, TrackCommon, TrackKind};
+use crate::changes;
+use crate::job::Divergence;
+use crate::probe::{
+    ContainerInfo, DoviInfo, DvProfile, HdrFormat, MediaInfo, Track, TrackCommon, TrackKind,
+    VideoTrack,
+};
 use crate::spec::{
     DolbyVision, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
+    VideoIntents,
 };
 
 /// One track's conversion: the tool passes that make its stream what
@@ -161,7 +167,7 @@ pub(crate) fn lower(
 }
 
 /// Resolve user's edits with the source track's values
-fn resolve(selection: &mut TrackSelection, source: &TrackCommon) {
+pub(crate) fn resolve(selection: &mut TrackSelection, source: &TrackCommon) {
     for flag in TrackFlag::ALL {
         let edit = selection.flag_mut(flag);
         if edit.is_none() {
@@ -179,6 +185,70 @@ fn resolve(selection: &mut TrackSelection, source: &TrackCommon) {
     }
 }
 
+/// The first disagreement between `video`, a track a conversion wrote,
+/// and what `intents` asked for. `container` is the file the track is
+/// in. A bare stream has no configuration record, so there only the RPU
+/// names the profile
+pub(crate) fn check(
+    intents: &Intents,
+    video: &VideoTrack,
+    container: &ContainerInfo,
+) -> Option<Divergence> {
+    let Intents::Video(VideoIntents {
+        dolby_vision: Some(DolbyVision::Profile81),
+    }) = intents
+    else {
+        return None;
+    };
+    let diverged = |field: &str, expected: String, actual: String| Divergence {
+        track: None,
+        field: field.to_owned(),
+        expected,
+        actual,
+    };
+
+    if !container.is_hevc_stream() {
+        let expected = DvProfile::P8 { compat_id: 1 };
+        if video.hdr != HdrFormat::DolbyVision(expected) {
+            let actual = match video.hdr {
+                HdrFormat::DolbyVision(p) => changes::profile(p),
+                other => other.to_string(),
+            };
+            return Some(diverged("Dolby Vision", changes::profile(expected), actual));
+        }
+        if let Some(d) = &video.dovi
+            && (!d.rpu_present || d.el_present)
+        {
+            return Some(diverged(
+                "Dolby Vision layers",
+                "BL+RPU".to_owned(),
+                layers(d),
+            ));
+        }
+    }
+    let profile = video.rpu.map(|r| r.profile);
+    (profile != Some(8)).then(|| {
+        let actual = profile.map_or_else(|| "(none)".to_owned(), |p| p.to_string());
+        diverged("RPU profile", "8".to_owned(), actual)
+    })
+}
+
+/// `BL+EL+RPU`: the layers the configuration record says are there
+fn layers(d: &DoviInfo) -> String {
+    let present = [
+        ("BL", d.bl_present),
+        ("EL", d.el_present),
+        ("RPU", d.rpu_present),
+    ];
+
+    present
+        .iter()
+        .filter(|(_, present)| *present)
+        .map(|(layer, _)| *layer)
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -187,7 +257,7 @@ mod tests {
     use super::*;
     use crate::backends::mkvmerge;
     use crate::probe::TrackHeader;
-    use crate::spec::{TrackTransform, VideoIntents};
+    use crate::spec::TrackTransform;
     use crate::testing::{audio, info, video};
 
     fn dolby_vision(track: TrackRef, dolby_vision: Option<DolbyVision>) -> TrackTransform {

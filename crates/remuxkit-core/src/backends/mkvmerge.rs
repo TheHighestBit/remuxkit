@@ -155,49 +155,51 @@ fn file_args(
 
 /// A track's frame rate and colour elements
 fn header_args(args: &mut Vec<OsString>, id: u64, h: &TrackHeader) {
-    let mut push = |option: &str, value: String| {
-        args.extend([option.into(), format!("{id}:{value}").into()]);
-    };
-
-    if let Some(ns) = h.default_duration {
-        push("--default-duration", format!("{ns}ns"));
+    for (option, value) in header_elements(h) {
+        args.extend([format!("--{option}").into(), format!("{id}:{value}").into()]);
     }
+}
+
+/// Each element the header has, as mkvmerge's option name and the value
+/// the option takes
+pub(crate) fn header_elements(h: &TrackHeader) -> Vec<(&'static str, String)> {
     let numbers = [
-        ("--colour-primaries", h.color_primaries),
+        ("colour-primaries", h.color_primaries),
         (
-            "--colour-transfer-characteristics",
+            "colour-transfer-characteristics",
             h.color_transfer_characteristics,
         ),
-        ("--colour-matrix-coefficients", h.color_matrix_coefficients),
-        ("--colour-range", h.color_range),
-        ("--max-content-light", h.max_content_light),
-        ("--max-frame-light", h.max_frame_light),
+        ("colour-matrix-coefficients", h.color_matrix_coefficients),
+        ("colour-range", h.color_range),
+        ("max-content-light", h.max_content_light),
+        ("max-frame-light", h.max_frame_light),
     ];
-    for (option, value) in numbers {
-        if let Some(v) = value {
-            push(option, v.to_string());
-        }
-    }
     let nits = [
-        ("--min-luminance", h.min_luminance),
-        ("--max-luminance", h.max_luminance),
+        ("min-luminance", h.min_luminance),
+        ("max-luminance", h.max_luminance),
     ];
-    for (option, value) in nits {
-        if let Some(v) = value {
-            push(option, v.to_string());
-        }
-    }
     let pairs = [
-        ("--chroma-siting", &h.chroma_siting),
-        ("--chromaticity-coordinates", &h.chromaticity_coordinates),
-        ("--white-colour-coordinates", &h.white_color_coordinates),
+        ("chroma-siting", &h.chroma_siting),
+        ("chromaticity-coordinates", &h.chromaticity_coordinates),
+        ("white-colour-coordinates", &h.white_color_coordinates),
     ];
 
-    for (option, value) in pairs {
-        if let Some(v) = value {
-            push(option, v.clone());
-        }
-    }
+    let mut out = Vec::new();
+    out.extend(
+        h.default_duration
+            .map(|ns| ("default-duration", format!("{ns}ns"))),
+    );
+    out.extend(
+        numbers
+            .into_iter()
+            .filter_map(|(o, v)| Some((o, v?.to_string()))),
+    );
+    out.extend(
+        nits.into_iter()
+            .filter_map(|(o, v)| Some((o, v?.to_string()))),
+    );
+    out.extend(pairs.into_iter().filter_map(|(o, v)| Some((o, v.clone()?))));
+    out
 }
 
 /// The input's attachment selection: the probe's whole set is mkvmerge's

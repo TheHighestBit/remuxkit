@@ -340,7 +340,7 @@ async fn drive(
 
     let (verification, output) = match probe::probe_with(tools, spec.target()).await {
         Ok(output) => {
-            let mut container = ops::remux::verify(spec, &probes[0], &output);
+            let mut container = ops::remux::verify(spec, &probes, &output);
             container.append(&mut divergences);
             (verdict(container), Some(output))
         }

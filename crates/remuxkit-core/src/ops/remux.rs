@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use super::STAGING_SUFFIX;
+use super::{STAGING_SUFFIX, transform};
+use crate::backends::mkvmerge;
 use crate::job::Divergence;
 use crate::languages;
 use crate::probe::{Attachment, MediaInfo};
@@ -15,9 +16,13 @@ pub(crate) fn staging_path(output: &Path) -> PathBuf {
 
 /// Check a probe of the produced output against the spec that produced
 /// it: track count, order, kinds, every explicitly requested edit, and the
-/// attachment set item by item. `input` is the source as probed before
-/// the job ran.
-pub(crate) fn verify(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) -> Vec<Divergence> {
+/// attachment set item by item. `probes` are the sources as probed
+/// before the job ran
+pub(crate) fn verify(
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+    output: &MediaInfo,
+) -> Vec<Divergence> {
     let mut out = Vec::new();
 
     match &spec.title {
@@ -73,7 +78,22 @@ pub(crate) fn verify(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) ->
             continue; // the per-field checks would only cascade
         }
 
-        if let (Some(expected), Some(actual)) = (selected.uid, common.uid)
+        // a converted track is new to mkvmerge, so its UID is new too. The
+        // lowering resolved its edits from the source track, and the same
+        // values are expected back
+        let converted = spec.transform(selected.track_ref()).and_then(|intents| {
+            let source = probes.get(selected.source)?.video(selected.id)?;
+            Some((intents, source))
+        });
+        let resolved = converted.map(|(_, source)| {
+            let mut selection = selected.clone();
+            transform::resolve(&mut selection, &source.common);
+            selection
+        });
+        let selected = resolved.as_ref().unwrap_or(selected);
+
+        if converted.is_none()
+            && let (Some(expected), Some(actual)) = (selected.uid, common.uid)
             && expected != actual
         {
             out.push(diverged("uid", expected.to_string(), actual.to_string()));
@@ -129,9 +149,36 @@ pub(crate) fn verify(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) ->
                 }
             }
         }
+
+        if let Some((intents, source)) = converted
+            && let Some(video) = output.video(u64::from(common.index))
+        {
+            // each header element the lowering passed on must be back
+            let found = video.header.as_ref().map(mkvmerge::header_elements);
+            let found = found.unwrap_or_default();
+            let passed = source.header.as_ref().map(mkvmerge::header_elements);
+            for (option, expected) in passed.unwrap_or_default() {
+                let actual = found
+                    .iter()
+                    .find(|(o, _)| *o == option)
+                    .map(|(_, v)| v.as_str());
+                if actual != Some(expected.as_str()) {
+                    let actual = actual.map_or_else(|| "(none)".to_owned(), str::to_owned);
+                    out.push(diverged(&option.replace('-', " "), expected, actual));
+                }
+            }
+
+            let short = transform::check(intents, video, &output.container);
+            out.extend(short.map(|d| Divergence {
+                track: Some(position),
+                ..d
+            }));
+        }
     }
 
-    out.extend(attachments(spec, input, output));
+    if let Some(input) = probes.first() {
+        out.extend(attachments(spec, input, output));
+    }
 
     out
 }
@@ -249,9 +296,16 @@ fn show(value: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
-    use crate::probe::{Track, TrackCommon};
-    use crate::spec::AttachmentSelection;
+    use crate::probe::{
+        DoviInfo, DvProfile, Enhancement, HdrFormat, RpuInfo, Track, TrackCommon, TrackHeader,
+        VideoTrack,
+    };
+    use crate::spec::{
+        AttachmentSelection, DolbyVision, Intents, TrackRef, TrackTransform, VideoIntents,
+    };
     use crate::testing::{common, info, subtitle, video};
 
     #[test]
@@ -287,7 +341,7 @@ mod tests {
     fn identity_is_clean() {
         let output = info(vec![video(0), audio(common(1)), subtitle(2)]);
         let spec = RemuxSpec::keeping_all(&output, "in.mkv", "out.mkv");
-        assert_eq!(verify(&spec, &output, &output), Vec::new());
+        assert_eq!(verify(&spec, from_ref(&output), &output), Vec::new());
     }
 
     #[test]
@@ -304,11 +358,11 @@ mod tests {
         done.title = Some("Main".to_owned());
         let mut output = info(vec![video(0), audio(done)]);
         output.container.title = Some("New Title".to_owned());
-        assert_eq!(verify(&spec, &source, &output), Vec::new());
+        assert_eq!(verify(&spec, from_ref(&source), &output), Vec::new());
 
         // ...and one where nothing was applied
         let untouched = info(vec![video(0), audio(common(1))]);
-        let fields: Vec<String> = verify(&spec, &source, &untouched)
+        let fields: Vec<String> = verify(&spec, from_ref(&source), &untouched)
             .into_iter()
             .map(|d| d.field)
             .collect();
@@ -321,7 +375,7 @@ mod tests {
         let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
 
         let short = info(vec![video(0)]);
-        let divergences = verify(&spec, &source, &short);
+        let divergences = verify(&spec, from_ref(&source), &short);
         assert_eq!(divergences.len(), 1);
         assert_eq!(
             divergences[0],
@@ -334,7 +388,7 @@ mod tests {
         );
 
         let swapped = info(vec![video(0), subtitle(1)]);
-        let divergences = verify(&spec, &source, &swapped);
+        let divergences = verify(&spec, from_ref(&source), &swapped);
         assert_eq!(divergences.len(), 1);
         assert_eq!(divergences[0].field, "kind");
         assert_eq!(
@@ -355,12 +409,12 @@ mod tests {
         let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
 
         // the same tracks in the same order verify clean
-        assert_eq!(verify(&spec, &source, &source), Vec::new());
+        assert_eq!(verify(&spec, from_ref(&source), &source), Vec::new());
 
         // ...but swapped within the class, every per-field check would
         // pass; only the UID identity betrays the wrong order
         let swapped = info(vec![audio(with_uid(0, 222)), audio(with_uid(1, 111))]);
-        let fields: Vec<String> = verify(&spec, &source, &swapped)
+        let fields: Vec<String> = verify(&spec, from_ref(&source), &swapped)
             .into_iter()
             .map(|d| d.field)
             .collect();
@@ -378,7 +432,7 @@ mod tests {
         normalized.language = Some("eng".to_owned());
         normalized.language_ietf = Some("en".to_owned());
         assert_eq!(
-            verify(&spec, &source, &info(vec![audio(normalized)])),
+            verify(&spec, from_ref(&source), &info(vec![audio(normalized)])),
             Vec::new()
         );
 
@@ -389,7 +443,7 @@ mod tests {
         canonical.language = Some("eng".to_owned());
         canonical.language_ietf = Some("en-US".to_owned());
         assert_eq!(
-            verify(&cased, &source, &info(vec![audio(canonical)])),
+            verify(&cased, from_ref(&source), &info(vec![audio(canonical)])),
             Vec::new()
         );
 
@@ -399,14 +453,14 @@ mod tests {
         let mut legacy = common(0);
         legacy.language = Some("ger".to_owned());
         assert_eq!(
-            verify(&german, &source, &info(vec![audio(legacy)])),
+            verify(&german, from_ref(&source), &info(vec![audio(legacy)])),
             Vec::new()
         );
 
         let mut wrong = common(0);
         wrong.language = Some("ger".to_owned());
         wrong.language_ietf = Some("de".to_owned());
-        let divergences = verify(&spec, &source, &info(vec![audio(wrong)]));
+        let divergences = verify(&spec, from_ref(&source), &info(vec![audio(wrong)]));
         assert_eq!(divergences.len(), 1);
         assert_eq!(
             divergences[0].to_string(),
@@ -424,13 +478,13 @@ mod tests {
         let mut empty = common(0);
         empty.title = Some(String::new());
         let output = info(vec![audio(empty)]);
-        assert_eq!(verify(&spec, &source, &output), Vec::new());
+        assert_eq!(verify(&spec, from_ref(&source), &output), Vec::new());
 
         let mut kept = common(0);
         kept.title = Some("still here".to_owned());
         let mut output = info(vec![audio(kept)]);
         output.container.title = Some("still titled".to_owned());
-        let fields: Vec<String> = verify(&spec, &source, &output)
+        let fields: Vec<String> = verify(&spec, from_ref(&source), &output)
             .into_iter()
             .map(|d| d.field)
             .collect();
@@ -455,14 +509,14 @@ mod tests {
             att(2, "a.ttf", 50),
             att(3, "cover.jpg", 100),
         ];
-        assert_eq!(verify(&spec, &source, &output), Vec::new());
+        assert_eq!(verify(&spec, from_ref(&source), &output), Vec::new());
 
         let mut one_twin = spec.clone();
         one_twin
             .attachments
             .retain(|a| !matches!(a, AttachmentSelection::Keep(3)));
         assert_eq!(
-            lines(&verify(&one_twin, &source, &output)),
+            lines(&verify(&one_twin, from_ref(&source), &output)),
             ["dropped attachment: expected (none), got \"a.ttf\" (50 bytes)"]
         );
     }
@@ -484,13 +538,13 @@ mod tests {
         // no file behind art/new.png, so its size is unknown and uncompared
         let mut output = info(vec![video(0)]);
         output.attachments = vec![att(1, "a.ttf", 50), att(2, "cover.png", 200)];
-        assert_eq!(verify(&spec, &source, &output), Vec::new());
+        assert_eq!(verify(&spec, from_ref(&source), &output), Vec::new());
 
         // the font shrank, the cover never arrived
         let mut output = info(vec![video(0)]);
         output.attachments = vec![att(1, "a.ttf", 49)];
         assert_eq!(
-            lines(&verify(&spec, &source, &output)),
+            lines(&verify(&spec, from_ref(&source), &output)),
             [
                 "kept attachment: expected \"a.ttf\" (50 bytes), got (missing)",
                 "added attachment: expected \"cover.png\", got (missing)",
@@ -507,11 +561,98 @@ mod tests {
         spec.attachments.clear();
 
         assert_eq!(
-            lines(&verify(&spec, &source, &source)),
+            lines(&verify(&spec, from_ref(&source), &source)),
             ["dropped attachment: expected (none), got \"font.ttf\" (50 bytes)"]
         );
 
         let clean = info(vec![video(0), audio(common(1))]);
-        assert_eq!(verify(&spec, &source, &clean), Vec::new());
+        assert_eq!(verify(&spec, from_ref(&source), &clean), Vec::new());
+    }
+
+    #[test]
+    fn a_converted_track_is_checked_against_its_source_and_its_intent() {
+        let dovi = |profile: u8, el_present: bool| DoviInfo {
+            profile,
+            level: 6,
+            rpu_present: true,
+            el_present,
+            bl_present: true,
+            compat_id: if profile == 8 { 1 } else { 0 },
+        };
+        let rpu = |profile: u8| RpuInfo {
+            profile,
+            enhancement: (profile == 7).then_some(Enhancement::Fel),
+            dm_version: 1,
+        };
+        let set = |file: &mut MediaInfo, edit: &dyn Fn(&mut VideoTrack)| {
+            let Track::Video(v) = &mut file.tracks[0] else {
+                unreachable!()
+            };
+            edit(v);
+        };
+
+        let mut source = info(vec![video(0), audio(common(1))]);
+        set(&mut source, &|v| {
+            v.common.uid = Some(111);
+            v.common.language = Some("eng".to_owned());
+            v.hdr = HdrFormat::DolbyVision(DvProfile::P7);
+            v.dovi = Some(dovi(7, true));
+            v.rpu = Some(rpu(7));
+            v.header = Some(TrackHeader {
+                color_primaries: Some(9),
+                ..TrackHeader::default()
+            });
+        });
+        let mut spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision::Profile81),
+            }),
+        });
+
+        // the converted stream as mkvmerge wrote it, with a UID of its own
+        let mut done = source.clone();
+        set(&mut done, &|v| {
+            v.common.uid = Some(999);
+            v.hdr = HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 });
+            v.dovi = Some(dovi(8, false));
+            v.rpu = Some(rpu(8));
+        });
+        assert_eq!(verify(&spec, from_ref(&source), &done), Vec::new());
+
+        // the stream as it was
+        assert_eq!(
+            lines(&verify(&spec, from_ref(&source), &source)),
+            ["track 0 Dolby Vision: expected P8.1, got P7"]
+        );
+
+        let mut layered = done.clone();
+        set(&mut layered, &|v| v.dovi = Some(dovi(8, true)));
+        assert_eq!(
+            lines(&verify(&spec, from_ref(&source), &layered)),
+            ["track 0 Dolby Vision layers: expected BL+RPU, got BL+EL+RPU"]
+        );
+
+        let mut no_rpu = done.clone();
+        set(&mut no_rpu, &|v| v.rpu = None);
+        assert_eq!(
+            lines(&verify(&spec, from_ref(&source), &no_rpu)),
+            ["track 0 RPU profile: expected 8, got (none)"]
+        );
+
+        // what the lowering should have passed on, and did not
+        let mut stripped = done.clone();
+        set(&mut stripped, &|v| {
+            v.common.language = None;
+            v.header = Some(TrackHeader::default());
+        });
+        assert_eq!(
+            lines(&verify(&spec, from_ref(&source), &stripped)),
+            [
+                "track 0 language: expected \"eng\", got (none)",
+                "track 0 colour primaries: expected 9, got (none)",
+            ]
+        );
     }
 }

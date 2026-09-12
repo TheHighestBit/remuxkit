@@ -346,7 +346,7 @@ fn quoted(s: &Option<String>) -> String {
 }
 
 /// `P8.1`, without the compatibility words the probe's display adds
-fn profile(profile: DvProfile) -> String {
+pub(crate) fn profile(profile: DvProfile) -> String {
     match profile {
         DvProfile::P8 { compat_id } => format!("P8.{compat_id}"),
         other => other.to_string(),

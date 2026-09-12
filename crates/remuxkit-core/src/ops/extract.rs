@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use super::STAGING_SUFFIX;
+use super::{STAGING_SUFFIX, transform};
 use crate::backends::mkvextract;
 use crate::job::{Divergence, Extracted};
 use crate::languages;
 use crate::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind};
 use crate::spec::{
-    Destination, ExtractRef, Extraction, RemuxSpec, TrackFlag, TrackRef, TrackSelection, same_path,
+    Destination, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
+    same_path,
 };
 use crate::tools::Tools;
 
@@ -262,7 +263,13 @@ pub(crate) async fn verify(
                 Err(_) => Found::Unreadable,
             },
         };
-        divergences.extend(track_check(&name, kind, codec, found));
+        divergences.extend(track_check(
+            &name,
+            kind,
+            codec,
+            spec.transform(track),
+            found,
+        ));
     }
 
     (extracted, divergences)
@@ -285,7 +292,13 @@ fn source_codec(probes: &[MediaInfo], track: TrackRef) -> Option<(TrackKind, &st
 }
 
 /// An extracted file against the track it came from
-fn track_check(name: &str, kind: TrackKind, codec: &str, found: Found) -> Option<Divergence> {
+fn track_check(
+    name: &str,
+    kind: TrackKind,
+    codec: &str,
+    intents: Option<&Intents>,
+    found: Found,
+) -> Option<Divergence> {
     let actual = match found {
         Found::Missing => "(missing)".to_owned(),
         Found::Empty => "(empty)".to_owned(),
@@ -293,7 +306,18 @@ fn track_check(name: &str, kind: TrackKind, codec: &str, found: Found) -> Option
         Found::Probed(file) => {
             let tracks: Vec<_> = file.selectable().collect();
             match tracks[..] {
-                [(k, c)] if k == kind && same_codec(codec, &c.codec) => return None,
+                [(k, c)] if k == kind && same_codec(codec, &c.codec) => {
+                    let video = file.video(u64::from(c.index));
+                    return intents
+                        .zip(video)
+                        .and_then(|(intents, video)| {
+                            transform::check(intents, video, &file.container)
+                        })
+                        .map(|d| Divergence {
+                            field: format!("extracted {name} {}", d.field),
+                            ..d
+                        });
+                }
                 [(k, c)] => format!("{k} ({})", c.codec),
                 [] => "no tracks".to_owned(),
                 _ => format!("{} tracks", tracks.len()),
@@ -346,7 +370,8 @@ fn attachment_check(name: &str, expected: Option<u64>, size: Option<u64>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::Track;
+    use crate::probe::{RpuInfo, Track};
+    use crate::spec::{DolbyVision, VideoIntents};
     use crate::testing::{attachment, common, info, subtitle, video};
 
     fn probed(codec_id: &str) -> (TrackCommon, TrackSelection) {
@@ -591,7 +616,8 @@ mod tests {
             track
         };
         let check = |found: Found| {
-            track_check("clip.eng.srt", TrackKind::Subtitle, "subrip", found).map(|d| d.to_string())
+            track_check("clip.eng.srt", TrackKind::Subtitle, "subrip", None, found)
+                .map(|d| d.to_string())
         };
         let diverged = |got: &str| {
             Some(format!(
@@ -611,6 +637,7 @@ mod tests {
                 "clip.srt",
                 TrackKind::Subtitle,
                 "text",
+                None,
                 Found::Probed(info(vec![coded(subtitle(0), "subrip")]))
             ),
             None,
@@ -621,6 +648,7 @@ mod tests {
                 "clip.wav",
                 TrackKind::Audio,
                 "pcm_s16be",
+                None,
                 Found::Probed(info(vec![coded(audio(common(0)), "pcm_s16le")]))
             ),
             None
@@ -651,6 +679,42 @@ mod tests {
         );
         assert_eq!(source_codec(&probes, TrackRef::input(9)), None);
         assert_eq!(source_codec(&probes, TrackRef { source: 1, id: 0 }), None);
+    }
+
+    #[test]
+    fn a_converted_stream_must_carry_the_profile() {
+        let intents = Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision::Profile81),
+        });
+        let stream = |profile: Option<u8>| {
+            let mut file = info(vec![video(0)]);
+            file.container.format = Some("hevc".to_owned());
+            let Track::Video(v) = &mut file.tracks[0] else {
+                unreachable!()
+            };
+            v.common.codec = "hevc".to_owned();
+            v.rpu = profile.map(|profile| RpuInfo {
+                profile,
+                enhancement: None,
+                dm_version: 1,
+            });
+            Found::Probed(file)
+        };
+        let check = |intents: Option<&Intents>, found: Found| {
+            track_check("clip.hevc", TrackKind::Video, "hevc", intents, found)
+                .map(|d| d.to_string())
+        };
+
+        assert_eq!(check(Some(&intents), stream(Some(8))), None);
+        assert_eq!(
+            check(Some(&intents), stream(Some(7))).as_deref(),
+            Some("extracted clip.hevc RPU profile: expected 8, got 7")
+        );
+        assert_eq!(
+            check(Some(&intents), stream(None)).as_deref(),
+            Some("extracted clip.hevc RPU profile: expected 8, got (none)")
+        );
+        assert_eq!(check(None, stream(Some(7))), None, "no intent, no promise");
     }
 
     #[test]
