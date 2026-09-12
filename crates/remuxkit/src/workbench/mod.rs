@@ -6,7 +6,7 @@ use iced::widget::{column, combo_box, container, operation, responsive, space, t
 use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
-use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection};
+use remuxkit_core::spec::{ExtractRef, Intents, TrackFlag, TrackRef, TrackSelection};
 
 use crate::covers::Covers;
 use crate::files::{self, FileEntry, FileId, JobState, Probe};
@@ -149,6 +149,10 @@ pub enum Message {
     ExtractNoneAttachments,
     /// Pick the extraction's path; the app runs the dialog
     ChooseExtract(ExtractRef),
+    /// A track's intents as edited; an empty set takes the entry out
+    // TODO: the PROCESSING pane sends it
+    #[allow(dead_code)]
+    Intents(TrackRef, Intents),
     /// The container title as typed; empty clears it
     Title(String),
     /// The row's `✎`: the name becomes a field

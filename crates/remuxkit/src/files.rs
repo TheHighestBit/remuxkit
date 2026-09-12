@@ -318,10 +318,7 @@ impl Edits {
     /// `Untouched` while the spec extracts and changes nothing else,
     /// the actual destination when the spec does something to the container.
     pub fn sync_destination(&mut self, sources: &[MediaInfo]) {
-        let extract_only = !self.spec.extracts.is_empty()
-            && !changes(&self.spec, sources)
-                .iter()
-                .any(Change::touches_container);
+        let extract_only = !self.spec.extracts.is_empty() && !self.touches_container(sources);
 
         if extract_only && self.spec.destination.writes_container() {
             let parked = std::mem::replace(&mut self.spec.destination, Destination::Untouched);
@@ -332,6 +329,21 @@ impl Edits {
                 .take()
                 .unwrap_or_else(|| Destination::new_file(default_output(&self.spec.input)));
         }
+    }
+
+    /// Whether the edits change the output container.
+    fn touches_container(&self, sources: &[MediaInfo]) -> bool {
+        let mut spec = self.spec.clone();
+        if !spec.destination.writes_container() {
+            spec.destination = self
+                .parked_destination
+                .clone()
+                .unwrap_or_else(|| Destination::new_file(default_output(&spec.input)));
+        }
+
+        changes(&spec, sources)
+            .iter()
+            .any(Change::touches_container)
     }
 
     /// Back to the identity remux; only the container destination

@@ -11,8 +11,8 @@ use remuxkit_core::ops::extract::{
 };
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
-    AttachmentSelection, Edit, ExtractRef, Extraction, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, same_path,
+    AttachmentSelection, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
+    TrackSelection, TrackTransform, same_path,
 };
 
 use super::rows::name_id;
@@ -153,6 +153,11 @@ pub fn update(
         }
         Message::Flags(track) => {
             state.flags_open = (state.flags_open != Some(track)).then_some(track);
+        }
+        Message::Intents(track, intents) => {
+            if order.contains(&track) {
+                set_intents(spec, track, intents);
+            }
         }
         Message::Extract(track) => {
             if !drop_extraction(spec, ExtractRef::Track(track))
@@ -454,6 +459,7 @@ fn remove(
     parked.retain(|t| t.track_ref() != track);
     order.retain(|r| *r != track);
     drop_extraction(spec, ExtractRef::Track(track));
+    spec.transforms.retain(|t| t.track != track);
 }
 
 /// Take the extraction of `subject` out; returns true if it was there
@@ -462,6 +468,20 @@ fn drop_extraction(spec: &mut RemuxSpec, subject: ExtractRef) -> bool {
     spec.extracts.retain(|e| e.subject() != subject);
 
     spec.extracts.len() < before
+}
+
+/// Replace the track's intents, in place. An empty set takes the entry
+/// out
+fn set_intents(spec: &mut RemuxSpec, track: TrackRef, intents: Intents) {
+    let at = spec.transforms.iter().position(|t| t.track == track);
+    match (at, intents.is_empty()) {
+        (Some(at), true) => {
+            spec.transforms.remove(at);
+        }
+        (Some(at), false) => spec.transforms[at].intents = intents,
+        (None, false) => spec.transforms.push(TrackTransform { track, intents }),
+        (None, true) => {}
+    }
 }
 
 /// The folder a new extraction goes to
@@ -566,8 +586,9 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::probe::Attachment;
-    use remuxkit_core::spec::Destination;
+    use remuxkit_core::changes::changes;
+    use remuxkit_core::probe::{Attachment, DvProfile, HdrFormat};
+    use remuxkit_core::spec::{Destination, DolbyVision, VideoIntents};
     use remuxkit_core::testing::{self, info, jpeg_file, png_file, subtitle};
 
     use super::*;
@@ -671,6 +692,29 @@ mod tests {
                 a.common.codec_id = Some("A_AC3".to_owned());
             }
         }
+    }
+
+    /// A Dolby Vision profile 7 track mkvextract can write
+    fn p7(index: u32) -> Track {
+        let mut track = testing::video(index);
+        if let Track::Video(v) = &mut track {
+            v.common.codec_id = Some("V_MPEGH/ISO/HEVC".to_owned());
+            v.hdr = HdrFormat::DolbyVision(DvProfile::P7);
+        }
+        track
+    }
+
+    /// A Matroska file whose video is profile 7, the transform's subject
+    fn dolby_vision_file() -> Bench {
+        let mut b = Bench::new(vec![info(vec![p7(0), audio(1, true)])]);
+        matroska(&mut b.sources[0]);
+        b
+    }
+
+    fn dv81() -> Intents {
+        Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision::Profile81),
+        })
     }
 
     fn extracted(spec: &RemuxSpec) -> Vec<(TrackRef, &Path)> {
@@ -1694,5 +1738,77 @@ mod tests {
         b.reset_all();
         assert_eq!(b.sources.len(), 1);
         assert!(b.edits.spec.extras.is_empty());
+    }
+
+    #[test]
+    fn intents_replace_the_entry_and_an_empty_set_takes_it_out() {
+        let mut b = dolby_vision_file();
+        let set = || Message::Intents(input(0), dv81());
+        b.send(set());
+        assert_eq!(b.edits.spec.transform(input(0)), Some(&dv81()));
+        b.send(set());
+        assert_eq!(b.edits.spec.transforms.len(), 1, "one entry per track");
+        b.send(Message::Intents(
+            input(0),
+            Intents::Video(VideoIntents::default()),
+        ));
+        assert!(
+            b.edits.spec.transforms.is_empty(),
+            "an empty set takes the entry out"
+        );
+
+        // the line's ↺ and reset all clear it as well
+        b.send(set());
+        let line = changes(&b.edits.spec, &b.sources)
+            .into_iter()
+            .find(|c| matches!(c, Change::Transform { .. }))
+            .expect("the transform has a line");
+        b.reset(&line);
+        assert!(b.edits.spec.transforms.is_empty());
+        b.send(set());
+        b.reset_all();
+        assert!(b.edits.spec.transforms.is_empty());
+    }
+
+    #[test]
+    fn a_conversion_of_a_kept_track_brings_the_destination_back() {
+        let mut b = dolby_vision_file();
+        b.send(Message::Extract(input(0)));
+        b.edits.sync_destination(&b.sources);
+        assert_eq!(b.edits.spec.destination, Destination::Untouched);
+
+        // the output carries the converted track, so the container changes
+        b.send(Message::Intents(input(0), dv81()));
+        b.edits.sync_destination(&b.sources);
+        assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
+
+        b.send(Message::Intents(
+            input(0),
+            Intents::Video(VideoIntents::default()),
+        ));
+        b.edits.sync_destination(&b.sources);
+        assert_eq!(b.edits.spec.destination, Destination::Untouched);
+    }
+
+    #[test]
+    fn a_borrowed_row_takes_its_transform_along() {
+        let mut b = extractable_file();
+        let mut extra = info(vec![p7(0)]);
+        matroska(&mut extra);
+        b.add(TrackKind::Video, "x.mkv", extra);
+        b.send(Message::Intents(borrowed(0), dv81()));
+        assert_eq!(b.edits.spec.transform(borrowed(0)), Some(&dv81()));
+
+        // excluded, only its extraction carries the result, and the
+        // container is left alone
+        b.send(Message::Toggle(borrowed(0)));
+        b.send(Message::Extract(borrowed(0)));
+        b.edits.sync_destination(&b.sources);
+        assert_eq!(b.edits.spec.destination, Destination::Untouched);
+
+        b.send(Message::Remove(borrowed(0)));
+        assert!(b.edits.spec.transforms.is_empty());
+        b.edits.sync_destination(&b.sources);
+        assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
     }
 }
