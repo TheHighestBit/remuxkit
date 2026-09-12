@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::probe::{
-    self, Attachment, AudioTrack, ColorInfo, ContainerInfo, HdrFormat, MediaInfo, SpatialAudio,
-    SubtitleKind, SubtitleTrack, Track, TrackCommon, VideoTrack,
+    self, Attachment, AudioTrack, ColorInfo, ContainerInfo, DoviInfo, DvProfile, Enhancement,
+    HdrFormat, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track, TrackCommon,
+    VideoTrack,
 };
 
 pub fn common(index: u32) -> TrackCommon {
@@ -44,6 +45,29 @@ pub fn video(index: u32) -> Track {
         rpu: None,
         header: None,
     }))
+}
+
+/// A profile 7 HEVC video track with its RPU, the conversion's subject
+pub fn dolby_vision_7(index: u32) -> Track {
+    let mut track = video(index);
+    if let Track::Video(v) = &mut track {
+        v.common.codec_id = Some("V_MPEGH/ISO/HEVC".to_owned());
+        v.hdr = HdrFormat::DolbyVision(DvProfile::P7);
+        v.dovi = Some(DoviInfo {
+            profile: 7,
+            level: 6,
+            rpu_present: true,
+            el_present: true,
+            bl_present: true,
+            compat_id: 0,
+        });
+        v.rpu = Some(RpuInfo {
+            profile: 7,
+            enhancement: Some(Enhancement::Fel),
+            dm_version: 2,
+        });
+    }
+    track
 }
 
 pub fn audio(index: u32) -> Track {

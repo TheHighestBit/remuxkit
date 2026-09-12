@@ -588,9 +588,9 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 #[cfg(test)]
 mod tests {
     use remuxkit_core::changes::changes;
-    use remuxkit_core::probe::{Attachment, DvProfile, HdrFormat};
+    use remuxkit_core::probe::Attachment;
     use remuxkit_core::spec::{Destination, DolbyVision, VideoIntents};
-    use remuxkit_core::testing::{self, info, jpeg_file, png_file, subtitle};
+    use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
 
     use super::*;
     use crate::workbench::{file_tags, languages};
@@ -695,19 +695,9 @@ mod tests {
         }
     }
 
-    /// A Dolby Vision profile 7 track mkvextract can write
-    fn p7(index: u32) -> Track {
-        let mut track = testing::video(index);
-        if let Track::Video(v) = &mut track {
-            v.common.codec_id = Some("V_MPEGH/ISO/HEVC".to_owned());
-            v.hdr = HdrFormat::DolbyVision(DvProfile::P7);
-        }
-        track
-    }
-
     /// A Matroska file whose video is profile 7, the transform's subject
     fn dolby_vision_file() -> Bench {
-        let mut b = Bench::new(vec![info(vec![p7(0), audio(1, true)])]);
+        let mut b = Bench::new(vec![info(vec![dolby_vision_7(0), audio(1, true)])]);
         matroska(&mut b.sources[0]);
         b
     }
@@ -1794,7 +1784,7 @@ mod tests {
     #[test]
     fn a_borrowed_row_takes_its_transform_along() {
         let mut b = extractable_file();
-        let mut extra = info(vec![p7(0)]);
+        let mut extra = info(vec![dolby_vision_7(0)]);
         matroska(&mut extra);
         b.add(TrackKind::Video, "x.mkv", extra);
         b.send(Message::Intents(borrowed(0), dv81()));

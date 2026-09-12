@@ -883,7 +883,7 @@ fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
 mod tests {
     use remuxkit_core::changes;
     use remuxkit_core::job::JobOutcome;
-    use remuxkit_core::testing::{audio, info, png_header};
+    use remuxkit_core::testing::{audio, dolby_vision_7, info, png_header};
 
     use super::*;
     use crate::app::panes::Pane;
@@ -1251,6 +1251,56 @@ mod tests {
         assert!(
             !run.step(*step).unwrap().interruptible,
             "no cancel once mkvpropedit runs"
+        );
+    }
+
+    #[test]
+    fn a_conversion_step_reads_converting_and_keeps_cancel() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let probe = extractable(info(vec![dolby_vision_7(0)]));
+        let mut spec = spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv");
+        spec.transforms.push(spec::TrackTransform {
+            track: spec::TrackRef::input(0),
+            intents: spec::Intents::Video(spec::VideoIntents {
+                dolby_vision: Some(spec::DolbyVision::Profile81),
+            }),
+        });
+        let plan = plan::plan(&spec, std::slice::from_ref(&probe));
+        assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
+        let steps: Vec<(&str, &str)> = plan
+            .steps
+            .iter()
+            .map(|s| (s.title.as_str(), s.engine))
+            .collect();
+        assert_eq!(steps, [("convert", "dovi_tool"), ("remux", "mkvmerge")]);
+
+        app.files.get_mut(id).unwrap().job = Some(JobState::Running {
+            run: Run {
+                spec,
+                warnings: Vec::new(),
+                steps: plan.steps,
+            },
+            progress: None,
+            step: None,
+            verifying: false,
+            started: Instant::now(),
+            step_started: Instant::now(),
+            canceller: None,
+            cancelling: false,
+        });
+        let event = |e| Message::Job(id, JobUpdate::Event(e));
+        let _ = app.handle(event(JobEvent::Step(0)));
+        let _ = app.handle(event(JobEvent::Progress(0.45)));
+
+        let job = app.files.get(id).unwrap().job.as_ref().unwrap();
+        assert_eq!(crate::app::rail::job_status(job).0, "converting · 45%");
+        let JobState::Running { run, step, .. } = job else {
+            unreachable!()
+        };
+        assert!(
+            run.step(*step).unwrap().interruptible,
+            "dovi_tool can be killed, so Cancel stays"
         );
     }
 
