@@ -12,6 +12,7 @@ snapshot tests share.
 | `expanse-s02e01` | 2160p WEB-DL                            | HDR10+ detection from frame SEI, DTS-HD MA, SRT subs             |
 | `fireflies`      | 1080p BD AVC remux                      | SDR baseline, FLAC audio, forced PGS subs                        |
 | `lantern`        | crafted, not captured                   | attachments: a cover + a font beside two real tracks             |
+| `transformers`   | UHD BD remux, a 12 s cut                | DV P7 FEL with its RPU, the transform's source; TrueHD Atmos     |
 
 Each fixture holds the four documents `probe_with` gathers, produced with
 the same invocations (tool versions: ffprobe 8.1, mkvmerge v100.0,

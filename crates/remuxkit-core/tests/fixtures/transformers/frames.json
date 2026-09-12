@@ -1,0 +1,146 @@
+{
+    "frames": [
+        {
+            "media_type": "video",
+            "stream_index": 0,
+            "key_frame": 1,
+            "pts": 0,
+            "pts_time": "0.000000",
+            "best_effort_timestamp": 0,
+            "best_effort_timestamp_time": "0.000000",
+            "duration": 41,
+            "duration_time": "0.041000",
+            "pkt_pos": "2132",
+            "pkt_size": "3137",
+            "width": 3840,
+            "height": 2160,
+            "crop_top": 0,
+            "crop_bottom": 0,
+            "crop_left": 0,
+            "crop_right": 0,
+            "pix_fmt": "yuv420p10le",
+            "sample_aspect_ratio": "1:1",
+            "pict_type": "I",
+            "interlaced_frame": 0,
+            "top_field_first": 0,
+            "lossless": 0,
+            "repeat_pict": 0,
+            "color_range": "tv",
+            "color_space": "bt2020nc",
+            "color_primaries": "bt2020",
+            "color_transfer": "smpte2084",
+            "chroma_location": "topleft",
+            "side_data_list": [
+                {
+                    "side_data_type": "Mastering display metadata",
+                    "red_x": "34000/50000",
+                    "red_y": "16000/50000",
+                    "green_x": "13250/50000",
+                    "green_y": "34500/50000",
+                    "blue_x": "7500/50000",
+                    "blue_y": "3000/50000",
+                    "white_point_x": "15635/50000",
+                    "white_point_y": "16450/50000",
+                    "min_luminance": "1/10000",
+                    "max_luminance": "10000000/10000"
+                },
+                {
+                    "side_data_type": "Content light level metadata",
+                    "max_content": 0,
+                    "max_average": 0
+                },
+                {
+                    "side_data_type": "Dolby Vision RPU Data"
+                },
+                {
+                    "side_data_type": "Dolby Vision Metadata",
+                    "rpu_type": 2,
+                    "rpu_format": 18,
+                    "vdr_rpu_profile": 1,
+                    "vdr_rpu_level": 0,
+                    "chroma_resampling_explicit_filter_flag": 0,
+                    "coef_data_type": 0,
+                    "coef_log2_denom": 23,
+                    "vdr_rpu_normalized_idc": 1,
+                    "bl_video_full_range_flag": 0,
+                    "bl_bit_depth": 10,
+                    "el_bit_depth": 10,
+                    "vdr_bit_depth": 12,
+                    "spatial_resampling_filter_flag": 0,
+                    "el_spatial_resampling_filter_flag": 1,
+                    "disable_residual_flag": 0,
+                    "vdr_rpu_id": 0,
+                    "mapping_color_space": 0,
+                    "mapping_chroma_format_idc": 0,
+                    "nlq_method_idc": 0,
+                    "nlq_method_idc_name": "linear_dz",
+                    "num_x_partitions": 1,
+                    "num_y_partitions": 1,
+                    "components": [
+                        {
+                            "pivots": "0 1023",
+                            "pieces": [
+                                {
+                                    "mapping_idc": 0,
+                                    "mapping_idc_name": "polynomial",
+                                    "poly_order": 1,
+                                    "poly_coef": "524288 0"
+                                }
+                            ],
+                            "nlq_offset": 512,
+                            "vdr_in_max": 0,
+                            "linear_deadzone_slope": 0,
+                            "linear_deadzone_threshold": 0
+                        },
+                        {
+                            "pivots": "0 1023",
+                            "pieces": [
+                                {
+                                    "mapping_idc": 0,
+                                    "mapping_idc_name": "polynomial",
+                                    "poly_order": 1,
+                                    "poly_coef": "4194304 0"
+                                }
+                            ],
+                            "nlq_offset": 512,
+                            "vdr_in_max": 0,
+                            "linear_deadzone_slope": 0,
+                            "linear_deadzone_threshold": 0
+                        },
+                        {
+                            "pivots": "0 1023",
+                            "pieces": [
+                                {
+                                    "mapping_idc": 0,
+                                    "mapping_idc_name": "polynomial",
+                                    "poly_order": 1,
+                                    "poly_coef": "4194304 0"
+                                }
+                            ],
+                            "nlq_offset": 512,
+                            "vdr_in_max": 0,
+                            "linear_deadzone_slope": 0,
+                            "linear_deadzone_threshold": 0
+                        }
+                    ],
+                    "dm_metadata_id": 0,
+                    "scene_refresh_flag": 1,
+                    "ycc_to_rgb_matrix": "9574/8192 0/8192 13802/8192 9574/8192 -1540/8192 -5348/8192 9574/8192 17610/8192 0/8192",
+                    "ycc_to_rgb_offset": "16777216/268435456 134217728/268435456 134217728/268435456",
+                    "rgb_to_lms_matrix": "7222/16384 8771/16384 390/16384 2654/16384 12430/16384 1300/16384 0/16384 422/16384 15962/16384",
+                    "signal_eotf": 65535,
+                    "signal_eotf_param0": 0,
+                    "signal_eotf_param1": 0,
+                    "signal_eotf_param2": 0,
+                    "signal_bit_depth": 12,
+                    "signal_color_space": 0,
+                    "signal_chroma_format": 0,
+                    "signal_full_range_flag": 1,
+                    "source_min_pq": 62,
+                    "source_max_pq": 3696,
+                    "source_diagonal": 42
+                }
+            ]
+        }
+    ]
+}

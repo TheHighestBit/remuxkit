@@ -1,0 +1,12 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  video #0 Dolby Vision: P7 → P8.1
+
+Steps:
+  1. convert (dovi_tool)
+  2. remux (mkvmerge)
+
+Estimate: 35.1 MiB → 35.1 MiB

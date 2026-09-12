@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{ExtractRef, TrackRef};
+use remuxkit_core::spec::{DolbyVision, ExtractRef, TrackRef};
 use remuxkit_core::tools::Tools;
 
 #[derive(Parser)]
@@ -107,6 +107,10 @@ struct ToolArgs {
     /// The mediainfo executable to use
     #[arg(long)]
     mediainfo: Option<PathBuf>,
+
+    /// The dovi_tool executable to use
+    #[arg(long)]
+    dovi_tool: Option<PathBuf>,
 }
 
 impl ToolArgs {
@@ -126,6 +130,9 @@ impl ToolArgs {
         }
         if let Some(p) = self.mediainfo {
             tools.mediainfo = p;
+        }
+        if let Some(p) = self.dovi_tool {
+            tools.dovi_tool = p;
         }
 
         tools
@@ -215,6 +222,11 @@ struct RemuxOpts {
     #[arg(long, value_name = "FILE")]
     cover: Vec<PathBuf>,
 
+    /// Convert a Dolby Vision profile 7 track to profile 8.1, as `ID:8.1`;
+    /// the enhancement layer is dropped (repeatable)
+    #[arg(long = "dolby-vision", value_parser = parse_dolby_vision, value_name = "ID:8.1")]
+    dolby_vision: Vec<(TrackRef, DolbyVision)>,
+
     /// Also write a track to a file of its own, as `ID` or `ID:PATH`; without
     /// a path it is named after its source, beside the input (repeatable).
     #[arg(long = "extract", value_parser = parse_extract_item, value_name = "ID[:PATH]")]
@@ -248,12 +260,12 @@ struct RemuxOpts {
 /// extract command
 #[derive(clap::Args)]
 struct ExtractOpts {
-    /// Tracks to write, as `ID` or `ID:PATH`; `--kind` or `--attachment`
-    /// may stand in for the list
+    /// Tracks to write, as `ID` or `ID:PATH`; `--kind`, `--attachment` or
+    /// `--dolby-vision` may stand in for the list
     #[arg(
         value_name = "ID[:PATH]",
         value_parser = parse_extract_item,
-        required_unless_present_any = ["kind", "attachments"]
+        required_unless_present_any = ["kind", "attachments", "dolby_vision"]
     )]
     items: Vec<ExtractItem>,
 
@@ -265,6 +277,12 @@ struct ExtractOpts {
     /// file keeps its own name (repeatable)
     #[arg(long = "attachment", value_parser = parse_attachment_item, value_name = "ID[:PATH]")]
     attachments: Vec<ExtractItem>,
+
+    /// Convert a Dolby Vision profile 7 track to profile 8.1 and write the
+    /// converted stream, as `ID:8.1`; the track need not be listed
+    /// (repeatable)
+    #[arg(long = "dolby-vision", value_parser = parse_dolby_vision, value_name = "ID:8.1")]
+    dolby_vision: Vec<(TrackRef, DolbyVision)>,
 
     /// Where the files named after the input go (default: beside it)
     #[arg(long, value_name = "DIR")]
@@ -324,7 +342,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv --in-place --drop-attachment 1 --cover art.png
 
   Leave the commentary out of the copy but keep it as a file beside the input:
-      remuxkit-cli remux in.mkv -o out.mkv --keep 0,1,2,4 --extract 3";
+      remuxkit-cli remux in.mkv -o out.mkv --keep 0,1,2,4 --extract 3
+
+  Convert the Dolby Vision video from profile 7 to 8.1, which more players support:
+      remuxkit-cli remux in.mkv -o out.mkv --dolby-vision 0:8.1";
 
 const EXTRACT_EXAMPLES: &str = "Examples:
   Write the English SDH subtitles beside the input, as in.en.sdh.sup:
@@ -334,7 +355,10 @@ const EXTRACT_EXAMPLES: &str = "Examples:
       remuxkit-cli extract in.mkv 1:audio.thd 4:subs.sup
 
   Every subtitle track, into a folder:
-      remuxkit-cli extract in.mkv --kind subtitle --dir subs";
+      remuxkit-cli extract in.mkv --kind subtitle --dir subs
+
+  The video converted to Dolby Vision profile 8.1, as a bare stream beside the input:
+      remuxkit-cli extract in.mkv --dolby-vision 0:8.1";
 
 /// "3:eng" -> (3, "eng"), "A0:en" -> (A0, "en"); the value may be empty
 /// ("3:") and may itself contain colons
@@ -360,6 +384,22 @@ fn parse_attachment_item(s: &str) -> Result<ExtractItem, String> {
         .parse::<u64>()
         .map_err(|_| format!("expected an attachment id, got `{id}`"))?;
     Ok((ExtractRef::Attachment(id), path))
+}
+
+/// "0:8.1" -> (0, Profile81); the target is required, and 8.1 is the
+/// only one
+fn parse_dolby_vision(s: &str) -> Result<(TrackRef, DolbyVision), String> {
+    let (id, target) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected ID:8.1, got `{s}`"))?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+
+    match target {
+        "8.1" => Ok((id, DolbyVision::Profile81)),
+        other => Err(format!(
+            "`{other}` is not a Dolby Vision target; 8.1 is the only one"
+        )),
+    }
 }
 
 /// The id before the first colon, the path after it
@@ -560,12 +600,29 @@ mod tests {
     }
 
     #[test]
+    fn parses_dolby_vision_targets() {
+        assert_eq!(
+            parse_dolby_vision("0:8.1"),
+            Ok((TrackRef::input(0), DolbyVision::Profile81))
+        );
+        assert_eq!(
+            parse_dolby_vision("A0:8.1"),
+            Ok((TrackRef { source: 1, id: 0 }, DolbyVision::Profile81))
+        );
+        assert!(parse_dolby_vision("0").is_err(), "the target is required");
+        assert!(parse_dolby_vision("0:8").is_err());
+        assert!(parse_dolby_vision("0:5").is_err());
+        assert!(parse_dolby_vision("x:8.1").is_err());
+    }
+
+    #[test]
     fn extract_takes_items_or_a_kind() {
         let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
 
         assert!(parse(&["extract", "in.mkv", "4", "1:audio.thd"]).is_ok());
         assert!(parse(&["extract", "in.mkv", "--kind", "subtitle", "--dir", "subs"]).is_ok());
         assert!(parse(&["extract", "in.mkv", "--attachment", "1"]).is_ok());
+        assert!(parse(&["extract", "in.mkv", "--dolby-vision", "0:8.1"]).is_ok());
         assert!(parse(&["extract", "in.mkv"]).is_err(), "nothing named");
         assert!(
             parse(&["extract", "in.mkv", "4", "-o", "out.mkv"]).is_err(),

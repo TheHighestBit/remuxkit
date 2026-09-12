@@ -281,6 +281,8 @@ fn build_spec(
         opts.extract_dir.as_deref(),
     )
     .map_err(|e| anyhow::anyhow!("--extract-attachment: {e}"))?;
+    super::transform::add_dolby_vision(&mut spec, &opts.dolby_vision)
+        .map_err(|e| anyhow::anyhow!("--dolby-vision: {e}"))?;
 
     Ok(spec)
 }
@@ -486,7 +488,7 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
-    use remuxkit_core::spec::{ExtractRef, Extraction};
+    use remuxkit_core::spec::{DolbyVision, ExtractRef, Extraction};
     use remuxkit_core::testing::{fixture, jpeg_file, png_file};
 
     fn remux_opts() -> RemuxOpts {
@@ -508,6 +510,7 @@ mod tests {
             drop_attachments: Vec::new(),
             attach: Vec::new(),
             cover: Vec::new(),
+            dolby_vision: Vec::new(),
             extract: Vec::new(),
             extract_attachments: Vec::new(),
             extract_dir: None,
@@ -959,6 +962,57 @@ mod tests {
         .unwrap();
         let rendered = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-extract-dropped", rendered);
+    }
+
+    #[test]
+    fn dry_run_renders_a_dolby_vision_conversion() {
+        let info = fixture("transformers");
+        let mut opts = remux_opts();
+        opts.dolby_vision = vec![(TrackRef::input(0), DolbyVision::Profile81)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-transformers-dolby-vision", rendered);
+    }
+
+    #[test]
+    fn a_dolby_vision_target_is_checked() {
+        // the profile is validate's to check; the plan reports it
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.dolby_vision = vec![(TrackRef::input(0), DolbyVision::Profile81)];
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        let out = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
+        assert!(
+            out.contains(
+                "Cannot run:\n  ! track 0 is Dolby Vision P8.1 (HDR10 compatible), not Dolby Vision profile 7"
+            ),
+            "got: {out}"
+        );
+
+        opts.dolby_vision
+            .push((TrackRef::input(0), DolbyVision::Profile81));
+        let err = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "--dolby-vision: track 0 is listed twice");
     }
 
     #[test]

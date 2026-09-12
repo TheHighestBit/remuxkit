@@ -62,8 +62,17 @@ fn build_spec(
             kinds.join(" or ")
         );
     }
+    // the converted stream is the file, so the flag alone names an item
+    for (track, _) in &opts.dolby_vision {
+        let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(*track));
+        if !listed {
+            items.push((ExtractRef::Track(*track), None));
+        }
+    }
     items.extend(opts.attachments.iter().cloned());
     add_extractions(&mut spec, probes, &items, opts.dir.as_deref())?;
+    super::transform::add_dolby_vision(&mut spec, &opts.dolby_vision)
+        .map_err(|e| anyhow::anyhow!("--dolby-vision: {e}"))?;
 
     Ok(spec)
 }
@@ -190,6 +199,7 @@ mod tests {
     use crate::theme::Theme;
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::Track;
+    use remuxkit_core::spec::DolbyVision;
     use remuxkit_core::testing::{attachment, fixture, info, subtitle, video};
 
     fn extract_opts() -> ExtractOpts {
@@ -197,6 +207,7 @@ mod tests {
             items: Vec::new(),
             kind: Vec::new(),
             attachments: Vec::new(),
+            dolby_vision: Vec::new(),
             dir: None,
             overwrite: false,
             dry_run: false,
@@ -415,6 +426,25 @@ mod tests {
         opts.attachments = vec![(att(1), None), (att(1), Some("x.jpg".into()))];
         let err = build_spec(from_ref(&lantern), "in.mkv".into(), &opts).unwrap_err();
         assert!(err.to_string().contains("listed twice"), "got: {err}");
+    }
+
+    #[test]
+    fn the_flag_alone_converts_and_writes() {
+        let clip = fixture("transformers");
+        let mut opts = extract_opts();
+        opts.dolby_vision = vec![(TrackRef::input(0), DolbyVision::Profile81)];
+
+        let spec = build_spec(from_ref(&clip), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("in.en.hevc")]);
+        assert_eq!(spec.validate(from_ref(&clip)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, from_ref(&clip)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-transformers-extract-dolby-vision", rendered);
+
+        // a listed item keeps its path
+        opts.items = vec![(track(0), Some("video.hevc".into()))];
+        let spec = build_spec(from_ref(&clip), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("video.hevc")]);
+        assert_eq!(spec.transforms.len(), 1);
     }
 
     #[test]

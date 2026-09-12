@@ -1,0 +1,125 @@
+{
+  "attachments": [],
+  "chapters": [
+    {
+      "num_entries": 1
+    }
+  ],
+  "container": {
+    "properties": {
+      "container_type": 17,
+      "duration": 12220000000,
+      "is_providing_timestamps": true,
+      "muxing_application": "Lavf62.12.102",
+      "segment_uid": "5f191ea1c670ab482ddb0b4f2135862b",
+      "timestamp_scale": 1000000,
+      "title": "Transformers.Dark.of.the.Moon.2011.PROPER.2160p.BluRay.REMUX.HEVC.DTS-HD.MA.TrueHD.7.1.Atmos",
+      "writing_application": "Lavf62.12.102"
+    },
+    "recognized": true,
+    "supported": true,
+    "type": "Matroska"
+  },
+  "errors": [],
+  "file_name": "transformers.mkv",
+  "global_tags": [
+    {
+      "num_entries": 1
+    }
+  ],
+  "identification_format_version": 20,
+  "track_tags": [],
+  "tracks": [
+    {
+      "codec": "HEVC/H.265/MPEG-H",
+      "id": 0,
+      "properties": {
+        "chroma_siting": "1,1",
+        "codec_id": "V_MPEGH/ISO/HEVC",
+        "codec_private_data": "012220000000b0000000000099f000fcfdfafa00000f04200001002240010c01ffff222000000300b0000003000003009914860300000303e900005dc050210001003e420101222000000300b00000030000030099a001e020021c4db1486924294af016a1220136c2000007d20000bb80c4681cdc0002765600013b2b7cf1e3d022000100074401c172f63b64270002001e4e01891833c286c41d4c0bb884d03e803d13404200989680000003000180000a4e019004000003000080",
+        "codec_private_length": 188,
+        "color_matrix_coefficients": 9,
+        "color_primaries": 9,
+        "color_range": 1,
+        "color_transfer_characteristics": 16,
+        "default_duration": 41708333,
+        "default_track": false,
+        "display_dimensions": "3840x2160",
+        "display_unit": 0,
+        "enabled_track": true,
+        "forced_track": false,
+        "language": "eng",
+        "minimum_timestamp": 0,
+        "num_index_entries": 13,
+        "number": 1,
+        "packetizer": "mpegh_p2_video",
+        "pixel_dimensions": "3840x2160",
+        "tag__statistics_tags": "BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES SOURCE_ID",
+        "tag__statistics_writing_app": "mkvmerge v74.0.0 ('You Oughta Know') 64-bit",
+        "tag__statistics_writing_date_utc": "2023-04-10 16:54:27",
+        "tag_bps": "67470248",
+        "tag_duration": "00:00:12.220000000",
+        "tag_number_of_bytes": "78124610385",
+        "tag_number_of_frames": "222097",
+        "tag_source_id": "001011",
+        "uid": 12055842466767937962
+      },
+      "type": "video"
+    },
+    {
+      "codec": "TrueHD Atmos",
+      "id": 1,
+      "properties": {
+        "audio_bits_per_sample": 24,
+        "audio_channels": 8,
+        "audio_sampling_frequency": 48000,
+        "codec_id": "A_TRUEHD",
+        "codec_private_length": 0,
+        "default_track": true,
+        "enabled_track": true,
+        "forced_track": false,
+        "language": "eng",
+        "minimum_timestamp": 0,
+        "num_index_entries": 0,
+        "number": 2,
+        "tag__statistics_tags": "BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES SOURCE_ID",
+        "tag__statistics_writing_app": "mkvmerge v74.0.0 ('You Oughta Know') 64-bit",
+        "tag__statistics_writing_date_utc": "2023-04-10 16:54:27",
+        "tag_bps": "4387880",
+        "tag_duration": "00:00:12.000000000",
+        "tag_number_of_bytes": "5080779710",
+        "tag_number_of_frames": "11115955",
+        "tag_source_id": "001100",
+        "track_name": "TrueHD 7.1 Atmos",
+        "uid": 17938292488331621684
+      },
+      "type": "audio"
+    },
+    {
+      "codec": "SubRip/SRT",
+      "id": 2,
+      "properties": {
+        "codec_id": "S_TEXT/UTF8",
+        "codec_private_length": 0,
+        "default_track": true,
+        "enabled_track": true,
+        "encoding": "UTF-8",
+        "forced_track": false,
+        "language": "eng",
+        "num_index_entries": 0,
+        "number": 3,
+        "tag__statistics_tags": "BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES",
+        "tag__statistics_writing_app": "mkvmerge v74.0.0 ('You Oughta Know') 64-bit",
+        "tag__statistics_writing_date_utc": "2023-04-10 16:54:27",
+        "tag_bps": "66",
+        "tag_duration": "00:00:00.000000000",
+        "tag_number_of_bytes": "73076",
+        "tag_number_of_frames": "2044",
+        "text_subtitles": true,
+        "uid": 15686102494869256565
+      },
+      "type": "subtitles"
+    }
+  ],
+  "warnings": []
+}
