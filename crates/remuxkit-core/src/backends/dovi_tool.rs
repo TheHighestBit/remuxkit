@@ -5,10 +5,20 @@ use std::sync::LazyLock;
 use regex_lite::Regex;
 
 use super::mkvmerge::safe_path;
-use super::{TOOL_TIMEOUT, command, output_within};
+use super::{Job, TOOL_TIMEOUT, command, output_within};
+use crate::error::Error;
 use crate::job::JobEvent;
 use crate::probe::{Enhancement, RpuInfo};
+use crate::pty;
 use crate::tools::Tools;
+
+/// The converter reads a Matroska file as well as a bare stream. From a
+/// Matroska file it takes the first video track and no other
+pub(crate) const READS_MATROSKA: bool = true;
+
+/// The converted stream's extension. The codec stays HEVC, the only
+/// one that carries an RPU
+pub(crate) const EXTENSION: &str = "hevc";
 
 /// `-m 2 convert --discard`: the RPUs rewritten for profile 8.1, the
 /// enhancement layer dropped. On a Matroska `input` the converter takes
@@ -89,11 +99,15 @@ static VT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PERCENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)%").unwrap());
 
+/// Spawn dovi_tool with `args` on a pseudo-terminal, the only place it
+/// draws its progress. Must be called from within a tokio runtime
+pub(crate) fn spawn(tools: &Tools, args: &[OsString]) -> Result<Job, Error> {
+    pty::spawn(&tools.dovi_tool, "dovi_tool", args, event)
+}
+
 /// One chunk of the pty stream, a line or a redraw of the progress bar,
 /// as an event: an `Error:` line is the failure, the last percentage is
 /// progress, anything else is nothing
-// TODO: the pty reader feeds it
-#[allow(dead_code)]
 pub(crate) fn event(chunk: &str) -> Option<JobEvent> {
     let plain = VT.replace_all(chunk, "");
     let plain = plain.trim();

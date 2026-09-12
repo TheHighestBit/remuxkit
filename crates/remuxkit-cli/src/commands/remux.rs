@@ -475,6 +475,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
 fn step_verb(step: &StepInfo) -> &'static str {
     match step.kind {
         StepKind::Extract => "Extracting",
+        StepKind::Transform => "Converting",
         StepKind::EditInPlace => "Editing",
         StepKind::Remux => "Remuxing",
     }

@@ -9,6 +9,7 @@ use petgraph::visit::EdgeRef;
 
 use super::{STAGING_SUFFIX, Step};
 use crate::error::Error;
+use crate::plan::StepInfo;
 use crate::probe::TrackKind;
 use crate::spec::{Destination, Extraction, RemuxSpec, TrackRef};
 
@@ -21,10 +22,17 @@ pub(crate) struct Node {
     pub(crate) writes: Vec<PathBuf>,
     /// The source the tool edits in place
     pub(crate) rewrites: Option<PathBuf>,
-    /// The track the step serves; `None` for one serving several
-    // TODO: `StepInfo::track`, with the first chain
-    #[allow(dead_code)]
+    /// The track this step is for. `None` when it is for several
     pub(crate) track: Option<(TrackRef, TrackKind)>,
+}
+
+impl Node {
+    pub(crate) fn info(&self) -> StepInfo {
+        StepInfo {
+            track: self.track,
+            ..self.step.info()
+        }
+    }
 }
 
 /// The steps of a job by their data flow. An edge runs from the writer
@@ -79,8 +87,6 @@ impl Graph {
 
     /// Names a scratch file for the node added next:
     /// `<anchor>.remuxkit-tmp.<k>.<ext>`, `k` that node's index
-    // TODO: the first chain writes one
-    #[allow(dead_code)]
     pub(crate) fn scratch_path(&mut self, ext: &str) -> PathBuf {
         let mut name = self.anchor.file_name().unwrap_or_default().to_owned();
         name.push(format!(
@@ -212,7 +218,7 @@ impl Graph {
     #[allow(dead_code)]
     pub(crate) fn dot(&self) -> String {
         let named = self.inner.map(
-            |_, node| node.step.info().title,
+            |_, node| node.info().title,
             |_, path| {
                 path.file_name()
                     .unwrap_or_default()

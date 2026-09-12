@@ -9,14 +9,23 @@ use crate::job::JobError;
 use crate::spec::{Extraction, RemuxSpec};
 use crate::tools::Tools;
 
-/// mkvextract's command line for the extractions of mkvmerge file `source`:
-/// the file, then each mode it has items for, `tracks` and `attachments`,
-/// with one `id:path` item each; empty when the source has none
-pub fn args(spec: &RemuxSpec, source: usize) -> Vec<OsString> {
+/// mkvextract's command line for the extractions from file `source`.
+/// Empty when there is nothing to extract.
+///
+/// `raw` adds tracks to extract beyond the spec's extractions. The
+/// tracks in `converted` are skipped: dovi_tool writes their files.
+pub fn args(
+    spec: &RemuxSpec,
+    source: usize,
+    raw: &[(u64, PathBuf)],
+    converted: &[u64],
+) -> Vec<OsString> {
     let (mut tracks, mut attachments) = (Vec::new(), Vec::new());
     for e in &spec.extracts {
         match e {
-            Extraction::Track { track, path } if track.source == source => {
+            Extraction::Track { track, path }
+                if track.source == source && !converted.contains(&track.id) =>
+            {
                 tracks.push(item(track.id, path));
             }
             Extraction::Attachment { id, path } if source == 0 => {
@@ -25,6 +34,8 @@ pub fn args(spec: &RemuxSpec, source: usize) -> Vec<OsString> {
             Extraction::Track { .. } | Extraction::Attachment { .. } => {}
         }
     }
+
+    tracks.extend(raw.iter().map(|(id, path)| item(*id, path)));
     let Some(input) = spec
         .source_path(source)
         .filter(|_| !tracks.is_empty() || !attachments.is_empty())
@@ -134,7 +145,7 @@ mod tests {
     fn args_carry_each_mode_the_source_has_items_for() {
         let mut spec = RemuxSpec::keeping_all(&info(Vec::new()), "in.mkv", "out.mkv");
         spec.extras.push("extra.mkv".into());
-        assert!(args(&spec, 0).is_empty());
+        assert!(args(&spec, 0, &[], &[]).is_empty());
 
         spec.extracts = vec![
             Extraction::attachment(1, "cover.jpg"),
@@ -142,13 +153,27 @@ mod tests {
             Extraction::track(TrackRef { source: 1, id: 0 }, "extra.ac3"),
         ];
         assert_eq!(
-            args(&spec, 0),
+            args(&spec, 0, &[], &[]),
             ["in.mkv", "tracks", "2:in.ac3", "attachments", "1:cover.jpg"].map(OsString::from)
         );
         assert_eq!(
-            args(&spec, 1),
+            args(&spec, 1, &[], &[]),
             ["extra.mkv", "tracks", "0:extra.ac3"].map(OsString::from),
             "attachments are the input's alone"
+        );
+
+        // the chain's raw stream joins, the converted track's item leaves
+        let raw = [(3, PathBuf::from("raw.hevc"))];
+        assert_eq!(
+            args(&spec, 0, &raw, &[2]),
+            [
+                "in.mkv",
+                "tracks",
+                "3:raw.hevc",
+                "attachments",
+                "1:cover.jpg"
+            ]
+            .map(OsString::from)
         );
     }
 

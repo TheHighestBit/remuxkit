@@ -1,0 +1,7 @@
+---
+source: crates/remuxkit-core/src/ops/mod.rs
+expression: render(&graph)
+---
+extract (mkvextract): in.mkv tracks 0:first.hevc 1:out.mkv.remuxkit-tmp.0.1.hevc
+convert (dovi_tool) for track 1: -m 2 convert --discard -i out.mkv.remuxkit-tmp.0.1.hevc -o out.mkv.remuxkit-tmp.1.hevc
+remux (mkvmerge): --output out.mkv --video-tracks 0,1 --no-audio --no-subtitles in.mkv --track-order 0:0,0:1

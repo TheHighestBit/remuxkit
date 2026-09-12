@@ -474,6 +474,7 @@ fn extracted_summary(extracted: &[Extracted]) -> Option<String> {
 pub fn step_verb(kind: StepKind) -> &'static str {
     match kind {
         StepKind::Extract => "extracting",
+        StepKind::Transform => "converting",
         StepKind::Remux => "remuxing",
         StepKind::EditInPlace => "applying",
     }
@@ -511,6 +512,7 @@ fn progress_section<'a>(
     let heading = title(
         match kind {
             Some(StepKind::Extract) => "EXTRACTING",
+            Some(StepKind::Transform) => "CONVERTING",
             Some(StepKind::EditInPlace) => "EDITING IN PLACE",
             Some(StepKind::Remux) | None => "REMUXING",
         }

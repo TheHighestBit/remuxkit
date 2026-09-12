@@ -1,20 +1,21 @@
 pub mod extract;
 pub(crate) mod graph;
 pub(crate) mod remux;
+pub(crate) mod transform;
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tokio::sync::{Notify, mpsc};
 
 #[cfg(test)]
 use crate::backends::mkvtoolnix;
-use crate::backends::{Job, mkvextract, mkvmerge, mkvpropedit};
+use crate::backends::{Job, dovi_tool, mkvextract, mkvmerge, mkvpropedit};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::plan::{StepInfo, StepKind};
 use crate::probe::MediaInfo;
-use crate::spec::{Destination, RemuxSpec};
+use crate::spec::{Destination, ExtractRef, RemuxSpec, TrackRef};
 use crate::tools::Tools;
 use graph::{Graph, Node};
 
@@ -25,6 +26,8 @@ pub(crate) const STAGING_SUFFIX: &str = ".remuxkit-tmp";
 pub(crate) enum Step {
     /// Extracts tracks and attachments from one source file
     Extract { args: Vec<OsString> },
+    /// Converts one video track's stream
+    Transform { args: Vec<OsString> },
     /// Writes the new container
     Remux { args: Vec<OsString> },
     /// Edits the source file itself
@@ -37,15 +40,44 @@ pub(crate) enum Step {
 /// The steps that realize `spec`, with the files each touches
 pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> Graph {
     let mut graph = Graph::new(anchor);
+    let conversions = transform::conversions(spec, probes);
+
+    // dovi_tool reads only a file's first video track. Any other video
+    // track it converts is extracted to a raw stream first, and the
+    // converter reads that file.
+    let mut raw: Vec<(TrackRef, PathBuf)> = Vec::new();
 
     // the extractions first: a cancel during the long read is a clean
     // cancel even when the container step cannot be interrupted
     for source in 0..=spec.extras.len() {
-        let args = mkvextract::args(spec, source);
+        let chained = conversions.iter().filter(|c| c.track.source == source);
+        let converted: Vec<u64> = chained.clone().map(|c| c.track.id).collect();
+        let streams: Vec<(u64, PathBuf)> = chained
+            .filter(|c| !c.direct)
+            // the track id is part of the name: one mkvextract run may
+            // write several raw streams, and the node index alone would
+            // name them all the same
+            .map(|c| {
+                let ext = format!("{}.{}", c.track.id, c.passes[0].extension());
+                (c.track.id, graph.scratch_path(&ext))
+            })
+            .collect();
+        let args = mkvextract::args(spec, source, &streams, &converted);
         if args.is_empty() {
             continue;
         }
 
+        let extracted = spec
+            .extracts
+            .iter()
+            .filter(|e| e.source() == source)
+            .filter(|e| !matches!(e.subject(), ExtractRef::Track(t) if converted.contains(&t.id)))
+            .flat_map(|e| e.files(probes));
+        raw.extend(
+            streams
+                .iter()
+                .map(|(id, path)| (TrackRef { source, id: *id }, path.clone())),
+        );
         graph.add(Node {
             step: Step::Extract { args },
             reads: spec
@@ -53,21 +85,43 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
                 .map(Path::to_owned)
                 .into_iter()
                 .collect(),
-            writes: spec
-                .extracts
-                .iter()
-                .filter(|e| e.source() == source)
-                .flat_map(|e| e.files(probes))
+            writes: extracted
+                .chain(streams.into_iter().map(|(_, path)| path))
                 .collect(),
             rewrites: None,
             track: None,
         });
     }
 
+    // the conversions' passes. The first reads the source file, or the
+    // raw stream extracted above. The last writes the track's own
+    // extraction when the spec has one, otherwise scratch for the remux
+    let mut converted: Vec<PathBuf> = Vec::new();
+    for c in &conversions {
+        let input = raw
+            .iter()
+            .find(|(track, _)| *track == c.track)
+            .map(|(_, path)| path.clone())
+            .or_else(|| spec.source_path(c.track.source).map(Path::to_owned));
+        let Some(mut input) = input else {
+            continue;
+        };
+        for (i, pass) in c.passes.iter().enumerate() {
+            let output = match &c.extraction {
+                Some(extraction) if i + 1 == c.passes.len() => extraction.clone(),
+                _ => graph.scratch_path(pass.extension()),
+            };
+            graph.add(c.node(pass, input, output.clone()));
+            input = output;
+        }
+        if spec.tracks.iter().any(|t| t.track_ref() == c.track) {
+            converted.push(input);
+        }
+    }
+
     let attached = spec.attached_files().map(|(path, _)| path.to_owned());
     match &spec.destination {
         Destination::NewFile { path } => {
-            // mkvmerge opens the input and every extra with a kept track
             let sources = spec
                 .sources()
                 .enumerate()
@@ -80,7 +134,7 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
                 step: Step::Remux {
                     args: mkvmerge::args(spec, probes),
                 },
-                reads: sources.chain(attached).collect(),
+                reads: sources.chain(attached).chain(converted).collect(),
                 writes: vec![path.clone()],
                 rewrites: None,
                 track: None,
@@ -107,6 +161,7 @@ impl Step {
     pub(crate) fn info(&self) -> StepInfo {
         let (title, engine, kind) = match self {
             Step::Extract { .. } => ("extract", "mkvextract", StepKind::Extract),
+            Step::Transform { .. } => ("convert", "dovi_tool", StepKind::Transform),
             Step::Remux { .. } => ("remux", "mkvmerge", StepKind::Remux),
             Step::EditInPlace { .. } => ("edit in place", "mkvpropedit", StepKind::EditInPlace),
             #[cfg(test)]
@@ -118,6 +173,7 @@ impl Step {
             engine,
             kind,
             interruptible: self.interruptible(),
+            track: None,
         }
     }
 
@@ -166,6 +222,7 @@ impl Step {
     fn spawn(&self, tools: &Tools) -> Result<Job, Error> {
         match self {
             Step::Extract { args } => mkvextract::spawn(tools, args),
+            Step::Transform { args } => dovi_tool::spawn(tools, args),
             Step::Remux { args } => mkvmerge::spawn(tools, args),
             Step::EditInPlace { args } => mkvpropedit::spawn(tools, args),
             #[cfg(test)]
@@ -185,8 +242,14 @@ pub(crate) struct StepContext<'a> {
 mod tests {
     use std::path::PathBuf;
 
+    use std::slice::from_ref;
+
     use super::*;
-    use crate::spec::{AttachmentSelection, Edit, Extraction, TrackRef};
+    use crate::probe::TrackKind;
+    use crate::spec::{
+        AttachmentSelection, DolbyVision, Edit, Extraction, Intents, TrackRef, TrackTransform,
+        VideoIntents,
+    };
     use crate::testing::{info, video};
 
     struct TestCtx {
@@ -365,5 +428,125 @@ mod tests {
         let graph = compiled(Destination::Untouched);
 
         assert_eq!(graph.order().unwrap().len(), 2);
+    }
+
+    fn profile81(track: TrackRef) -> TrackTransform {
+        TrackTransform {
+            track,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision::Profile81),
+            }),
+        }
+    }
+
+    /// The steps in order, each with the track it serves and its
+    /// arguments
+    fn render(graph: &Graph) -> String {
+        let mut out = String::new();
+        for ix in graph.order().unwrap() {
+            let node = &graph[ix];
+            let info = node.info();
+            let args = match &node.step {
+                Step::Extract { args }
+                | Step::Transform { args }
+                | Step::Remux { args }
+                | Step::EditInPlace { args } => args,
+                Step::Script { .. } => unreachable!(),
+            };
+            let args: Vec<String> = args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let track = info
+                .track
+                .map_or(String::new(), |(t, _)| format!(" for track {t}"));
+            out.push_str(&format!(
+                "{} ({}){track}: {}\n",
+                info.title,
+                info.engine,
+                args.join(" ")
+            ));
+        }
+
+        out
+    }
+
+    #[test]
+    fn a_kept_conversion_feeds_the_remux_from_scratch() {
+        let probe = info(vec![video(0)]);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms.push(profile81(TrackRef::input(0)));
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        let &[convert, remux] = order.as_slice() else {
+            panic!("two steps, got {}", order.len());
+        };
+
+        let scratch = PathBuf::from("out.mkv.remuxkit-tmp.0.hevc");
+        assert_eq!(graph[convert].reads, paths(&["in.mkv"]));
+        assert_eq!(graph[convert].writes, from_ref(&scratch));
+        assert_eq!(
+            graph[convert].track,
+            Some((TrackRef::input(0), TrackKind::Video))
+        );
+        assert!(graph[remux].reads.contains(&scratch));
+        assert_eq!(graph.freed_by(&order, 1), [scratch.as_path()]);
+        insta::assert_snapshot!("chain-kept", render(&graph));
+    }
+
+    #[test]
+    fn a_conversion_writes_the_track_s_own_extraction() {
+        // kept and extracted: no mkvextract step, the converter writes
+        // the file and the remux reads it
+        let probe = info(vec![video(0)]);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(0), "video.hevc"));
+        spec.transforms.push(profile81(TrackRef::input(0)));
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+
+        assert_eq!(order.len(), 2);
+        assert_eq!(graph[order[0]].writes, paths(&["video.hevc"]));
+        assert!(graph[order[1]].reads.contains(&PathBuf::from("video.hevc")));
+        assert!(graph.scratch().is_empty());
+        insta::assert_snapshot!("chain-extracted", render(&graph));
+
+        // extracted alone, the container untouched: the converter is the job
+        spec.destination = Destination::Untouched;
+        spec.tracks.clear();
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+
+        assert_eq!(graph.order().unwrap().len(), 1);
+        insta::assert_snapshot!("chain-extracted-only", render(&graph));
+    }
+
+    #[test]
+    fn a_later_video_track_is_extracted_raw_for_the_converter() {
+        let probe = info(vec![video(0), video(1)]);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        // a user extraction shares the node
+        spec.extracts
+            .push(Extraction::track(TrackRef::input(0), "first.hevc"));
+        spec.transforms.push(profile81(TrackRef::input(1)));
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        let &[extract, convert, remux] = order.as_slice() else {
+            panic!("three steps, got {}", order.len());
+        };
+
+        let raw = PathBuf::from("out.mkv.remuxkit-tmp.0.1.hevc");
+        let converted = PathBuf::from("out.mkv.remuxkit-tmp.1.hevc");
+        assert_eq!(
+            graph[extract].writes,
+            [PathBuf::from("first.hevc"), raw.clone()]
+        );
+        assert_eq!(graph[convert].reads, from_ref(&raw));
+        assert_eq!(graph[convert].writes, from_ref(&converted));
+        assert!(graph[remux].reads.contains(&converted));
+        assert_eq!(graph.freed_by(&order, 1), [raw.as_path()]);
+        assert_eq!(graph.freed_by(&order, 2), [converted.as_path()]);
+        insta::assert_snapshot!("chain-fallback", render(&graph));
+        insta::assert_snapshot!("dot-chain-fallback", graph.dot());
     }
 }

@@ -36,8 +36,6 @@ const GRACE: Duration = Duration::from_secs(2);
 /// progress only on one. The stream carries stdout and stderr together;
 /// `parse` sees it a chunk at a time. Must be called from within a tokio
 /// runtime
-// TODO: `dovi_tool::spawn`, with the chain
-#[allow(dead_code)]
 pub(crate) fn spawn(
     program: &Path,
     tool: &'static str,

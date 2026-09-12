@@ -1196,6 +1196,7 @@ mod tests {
             engine,
             kind,
             interruptible,
+            track: None,
         };
         app.files.get_mut(id).unwrap().job = Some(JobState::Running {
             run: Run {
@@ -1256,6 +1257,7 @@ mod tests {
             engine,
             kind,
             interruptible,
+            track: None,
         };
         let failed = |id| {
             Message::Job(

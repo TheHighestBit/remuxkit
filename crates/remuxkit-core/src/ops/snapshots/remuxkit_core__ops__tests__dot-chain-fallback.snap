@@ -1,0 +1,11 @@
+---
+source: crates/remuxkit-core/src/ops/mod.rs
+expression: graph.dot()
+---
+digraph {
+    0 [ label = "extract" ]
+    1 [ label = "convert" ]
+    2 [ label = "remux" ]
+    0 -> 1 [ label = "out.mkv.remuxkit-tmp.0.1.hevc" ]
+    1 -> 2 [ label = "out.mkv.remuxkit-tmp.1.hevc" ]
+}
