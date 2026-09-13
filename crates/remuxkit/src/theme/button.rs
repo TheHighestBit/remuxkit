@@ -1,5 +1,5 @@
-use iced::border;
 use iced::widget::button::{Catalog, Status, Style, StyleFn};
+use iced::{Color, border};
 use remuxkit_core::probe::TrackKind;
 
 use super::Theme;
@@ -175,13 +175,21 @@ pub fn extract(kind: Option<TrackKind>, set: bool) -> impl Fn(&Theme, Status) ->
 
 /// A flag toggle: solid accent while set, outlined while not
 pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
+    toggle(|t| t.accent, set)
+}
+
+/// A transform's option. It is a [`pill`] in the edit colour
+pub fn option(set: bool) -> impl Fn(&Theme, Status) -> Style {
+    toggle(|t| t.accent_alt, set)
+}
+
+fn toggle(fill: fn(&Theme) -> Color, set: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
         if set {
             Style {
                 background: Some(
-                    theme
-                        .accent
+                    fill(theme)
                         .scale_alpha(if hovered { 0.8 } else { 1.0 })
                         .into(),
                 ),

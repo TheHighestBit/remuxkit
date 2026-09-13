@@ -2,9 +2,11 @@ use remuxkit_core::probe::{AudioTrack, DvProfile, HdrFormat, SpatialAudio, Video
 
 use crate::widgets::Chip;
 
-pub(super) fn hdr_chip(v: &VideoTrack) -> Option<Chip> {
+/// The HDR format's chip. A Dolby Vision track whose frames also carry
+/// HDR10+ gets a second chip for it
+pub(super) fn hdr_chips(v: &VideoTrack) -> Vec<Chip> {
     let chip = match v.hdr {
-        HdrFormat::Sdr => return None,
+        HdrFormat::Sdr => return Vec::new(),
         HdrFormat::Hdr10 => Chip::new("HDR10", |t| t.video),
         HdrFormat::Hdr10Plus => Chip::new("HDR10+", |t| t.video),
         HdrFormat::DolbyVision(p) => {
@@ -17,7 +19,12 @@ pub(super) fn hdr_chip(v: &VideoTrack) -> Option<Chip> {
             Chip::new(label, |t| t.dolby_vision)
         }
     };
-    Some(chip.tip(hdr_tip(v)))
+    let mut chips = vec![chip.tip(hdr_tip(v))];
+    let hdr10plus = v.bitstream.as_ref().is_some_and(|b| b.hdr10plus);
+    if matches!(v.hdr, HdrFormat::DolbyVision(_)) && hdr10plus {
+        chips.push(Chip::new("HDR10+", |t| t.video));
+    }
+    chips
 }
 
 /// In-depth HDR information

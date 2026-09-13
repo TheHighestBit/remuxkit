@@ -63,11 +63,20 @@ pub fn tooltip(theme: &Theme) -> Style {
         })
 }
 
-/// A transform's box on the right pane
+/// The frame around a track's transforms on the right pane
 pub fn panel(theme: &Theme) -> Style {
-    Style::default()
-        .background(theme.surface)
-        .border(border::rounded(6).width(1).color(theme.border))
+    Style::default().border(border::rounded(4).width(1).color(theme.border))
+}
+
+/// One transform in the frame. It is tinted in the edit colour while on
+pub fn transform(on: bool) -> impl Fn(&Theme) -> Style {
+    move |theme| {
+        if on {
+            Style::default().background(theme.accent_alt.scale_alpha(0.07))
+        } else {
+            Style::default()
+        }
+    }
 }
 
 /// An attachment's cover slot while no cover has loaded

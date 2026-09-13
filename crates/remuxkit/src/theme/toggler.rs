@@ -15,14 +15,15 @@ impl Catalog for Theme {
     }
 }
 
-/// A box's on/off switch: the accent while on, the border colour while off
+/// A transform's on/off switch. It is in the edit colour while on and in
+/// the border colour while off
 pub fn switch(theme: &Theme, status: Status) -> Style {
     let (on, hovered) = match status {
         Status::Active { is_toggled } | Status::Disabled { is_toggled } => (is_toggled, false),
         Status::Hovered { is_toggled } => (is_toggled, true),
     };
-    let track = if on { theme.accent } else { theme.border };
-    let knob = if on { theme.on_accent } else { theme.text_dim };
+    let track = if on { theme.accent_alt } else { theme.border };
+    let knob = if on { theme.text } else { theme.text_dim };
     let alpha = match status {
         Status::Disabled { .. } => 0.5,
         _ if hovered => 0.85,

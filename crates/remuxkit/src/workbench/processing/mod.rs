@@ -1,20 +1,19 @@
-use iced::Center;
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, row, text};
+use iced::widget::{button, column, container, row, space, text, toggler};
+use iced::{Center, Fill};
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::spec::{Intents, Offer, TrackRef, offers};
 
 use super::Message;
 use crate::files::Edits;
 use crate::theme::{self, Element, Theme};
-use crate::widgets::mono;
+use crate::widgets::{hairline, mono};
 
 mod dolby_vision;
 mod hdr10plus;
 
 /// The right pane while a track is being edited: `‹ back · #0 VIDEO ·
-/// PROCESSING`, then the widget of every transform the probe offers,
-/// one under the other
+/// PROCESSING`, then every transform the probe offers in one frame
 pub fn processing<'a>(
     track: TrackRef,
     sources: &'a [MediaInfo],
@@ -42,15 +41,55 @@ pub fn processing<'a>(
     .align_y(Center);
 
     let intents = edits.spec.transform(track);
-    let widgets = sources
+    let mut sections: Vec<Element<'_, Message>> = sources
         .get(track.source)
         .map(|probe| offers(track, probe))
         .unwrap_or_default()
         .into_iter()
-        .map(|offer| widget(track, offer, intents));
+        .flat_map(|offer| [widget(track, offer, intents), hairline(|t| t.border)])
+        .collect();
+    sections.pop();
 
-    column![heading, column(widgets).spacing(8)]
-        .spacing(12)
+    column![
+        heading,
+        container(column(sections))
+            .padding(1)
+            .style(theme::container::panel),
+    ]
+    .spacing(12)
+    .into()
+}
+
+/// A transform's first line: its switch, its name and its summary
+fn header<'a>(
+    name: &'static str,
+    on: bool,
+    toggle: impl Fn(bool) -> Message + 'a,
+    summary: String,
+) -> Element<'a, Message> {
+    row![
+        toggler(on)
+            .on_toggle(toggle)
+            .size(14)
+            .style(theme::toggler::switch),
+        text(name)
+            .font(theme::font::UI_SEMIBOLD)
+            .style(theme::text::name(on)),
+        space().width(Fill),
+        mono(summary)
+            .size(theme::text::SMALL)
+            .style(theme::text::lit(on)),
+    ]
+    .spacing(8)
+    .align_y(Center)
+    .into()
+}
+
+fn section<'a>(body: impl Into<Element<'a, Message>>, on: bool) -> Element<'a, Message> {
+    container(body)
+        .width(Fill)
+        .padding([10, 12])
+        .style(theme::container::transform(on))
         .into()
 }
 

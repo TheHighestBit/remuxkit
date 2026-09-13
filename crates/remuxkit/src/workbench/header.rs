@@ -6,7 +6,7 @@ use remuxkit_core::probe::{AudioTrack, MediaInfo, SpatialAudio, Track, VideoTrac
 use remuxkit_core::spec::{Edit, RemuxSpec};
 
 use super::Message;
-use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
+use super::labels::{audio_format, codec_label, hdr_chips, layout, short_layout, spatial_tip};
 use crate::files::FileEntry;
 use crate::theme::{self, Element};
 use crate::widgets::{Chip, fact, mono};
@@ -103,7 +103,7 @@ fn facts(info: &MediaInfo) -> Vec<Chip> {
         }
 
         facts.push(Chip::new(label, |t| t.video));
-        facts.extend(hdr_chip(v));
+        facts.extend(hdr_chips(v));
         warnings = v.mismatches(&info.container).len();
     }
 

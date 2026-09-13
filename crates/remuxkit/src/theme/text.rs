@@ -45,9 +45,27 @@ pub fn dim(theme: &Theme) -> Style {
     }
 }
 
-/// A box's summary: `text_soft` while the box is on, `text_dim` while off
+/// A transform's summary. It is in the edit colour while the transform is
+/// on and `text_dim` while off
 pub fn lit(on: bool) -> fn(&Theme) -> Style {
-    if on { soft } else { dim }
+    if on { edited } else { dim }
+}
+
+/// A transform's name. It is `text_soft` while the transform is off
+pub fn name(on: bool) -> fn(&Theme) -> Style {
+    if on { ink } else { soft }
+}
+
+fn ink(theme: &Theme) -> Style {
+    Style {
+        color: Some(theme.text),
+    }
+}
+
+fn edited(theme: &Theme) -> Style {
+    Style {
+        color: Some(theme.accent_alt),
+    }
 }
 
 /// Excluded rows

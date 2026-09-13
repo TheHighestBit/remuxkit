@@ -1,5 +1,5 @@
-use iced::widget::{column, container, pick_list, row, space, text, text_input, toggler};
-use iced::{Center, Fill};
+use iced::widget::{button, column, pick_list, row, space, text, text_input};
+use iced::{Center, Fill, Right};
 use remuxkit_core::changes::{area, enhancement, level6, profile};
 use remuxkit_core::probe::{DvProfile, Enhancement};
 use remuxkit_core::spec::{
@@ -41,18 +41,19 @@ impl Area {
     }
 }
 
+/// The picker has no label beside it, so each choice names the area
 impl std::fmt::Display for Area {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Area::Keep => "keep",
-            Area::Crop => "crop",
-            Area::Offsets => "offsets",
+            Area::Keep => "area · keep",
+            Area::Crop => "area · crop",
+            Area::Offsets => "area · offsets",
         })
     }
 }
 
-/// The Dolby Vision box: a switch, the name and the profile the track has
-/// or becomes. While on, the target and the edits below
+/// The Dolby Vision section: the switch, the name and the profile the
+/// track has or becomes. While on, the target and the edits follow
 pub(super) fn view<'a>(
     track: TrackRef,
     facts: Facts,
@@ -75,162 +76,150 @@ pub(super) fn view<'a>(
     };
 
     let targets = facts.targets.clone();
-    let switch = toggler(on)
-        .on_toggle(move |on| set(switched(&targets, on)))
-        .size(16)
-        .style(theme::toggler::switch);
-    let header = row![
-        switch,
-        text("Dolby Vision").font(theme::font::UI_MEDIUM),
-        space().width(Fill),
-        mono(summary(on, &dv, &facts))
-            .size(theme::text::SMALL)
-            .style(theme::text::lit(on)),
-    ]
-    .spacing(8)
-    .align_y(Center);
-
-    let mut body = column![header].spacing(10);
-    if on {
-        let target = pick_list(facts.targets.clone(), Some(dv.target), move |target| {
-            set(Some(retargeted(dv, target)))
-        });
-        body = body.push(labeled("TARGET", picker(target)));
+    let mut body = column![super::header(
+        "Dolby Vision",
+        on,
+        move |on| set(switched(&targets, on)),
+        summary(on, &dv, &facts),
+    )]
+    .spacing(8);
+    if !on {
+        return super::section(body, on);
     }
-    // none leaves nothing to edit
-    if on && dv.target != DvTarget::Removed {
-        let current = facts.active_area;
-        let choice = pick_list(
-            Area::ALL.to_vec(),
-            Some(Area::of(dv.active_area)),
-            move |choice| {
-                let active_area = match choice {
-                    Area::Keep => None,
-                    Area::Crop => Some(ActiveArea::Crop),
-                    Area::Offsets => Some(offsets_of(current)),
-                };
-                set(Some(DolbyVision { active_area, ..dv }))
-            },
-        );
-        let mut line = row![picker(choice)].spacing(8).align_y(Center);
-        match dv.active_area {
-            Some(ActiveArea::Offsets {
-                left,
-                right,
-                top,
-                bottom,
-            }) => {
-                let offsets = move |left, right, top, bottom| {
-                    set(Some(DolbyVision {
-                        active_area: Some(ActiveArea::Offsets {
-                            left,
-                            right,
-                            top,
-                            bottom,
-                        }),
-                        ..dv
-                    }))
-                };
-                line = line
-                    .push(number("L", left, move |n| offsets(n, right, top, bottom)))
-                    .push(number("R", right, move |n| offsets(left, n, top, bottom)))
-                    .push(number("T", top, move |n| offsets(left, right, n, bottom)))
-                    .push(number("B", bottom, move |n| offsets(left, right, top, n)));
-            }
-            _ => line = line.push(fact(current.map_or_else(|| "none".to_owned(), area))),
-        }
-        body = body.push(labeled("ACTIVE AREA", line));
 
-        let fallback = facts.level6.unwrap_or_default();
-        let l6_switch = toggler(dv.level6.is_some())
-            .on_toggle(move |on| {
+    let target = pick_list(facts.targets.clone(), Some(dv.target), move |target| {
+        set(Some(retargeted(dv, target)))
+    });
+    let mut line = row![picker(target)].spacing(8).align_y(Center);
+    // none leaves nothing to edit
+    if dv.target == DvTarget::Removed {
+        return super::section(body.push(line), on);
+    }
+    if facts.cm_v40 {
+        let cm_version = dv.cm_version.is_none().then_some(CmVersion::V29);
+        line = line.push(option(
+            "CM v2.9",
+            dv.cm_version.is_some(),
+            set(Some(DolbyVision { cm_version, ..dv })),
+        ));
+    }
+    body = body.push(line);
+
+    let current = facts.active_area;
+    let choice = pick_list(
+        Area::ALL.to_vec(),
+        Some(Area::of(dv.active_area)),
+        move |choice| {
+            let active_area = match choice {
+                Area::Keep => None,
+                Area::Crop => Some(ActiveArea::Crop),
+                Area::Offsets => Some(offsets_of(current)),
+            };
+            set(Some(DolbyVision { active_area, ..dv }))
+        },
+    );
+    body = match dv.active_area {
+        Some(ActiveArea::Offsets {
+            left,
+            right,
+            top,
+            bottom,
+        }) => {
+            let offsets = move |left, right, top, bottom| {
                 set(Some(DolbyVision {
-                    level6: on.then_some(fallback),
+                    active_area: Some(ActiveArea::Offsets {
+                        left,
+                        right,
+                        top,
+                        bottom,
+                    }),
                     ..dv
                 }))
-            })
-            .size(14)
-            .style(theme::toggler::switch);
-        let mut line = row![l6_switch].spacing(8).align_y(Center);
-        match dv.level6 {
-            Some(l6) => {
-                let with = move |l6: Level6| {
-                    set(Some(DolbyVision {
-                        level6: Some(l6),
-                        ..dv
-                    }))
-                };
-                line = line
-                    .push(number(
-                        "MAX",
-                        l6.max_display_mastering_luminance,
-                        move |n| {
-                            with(Level6 {
-                                max_display_mastering_luminance: n,
-                                ..l6
-                            })
-                        },
-                    ))
-                    .push(number(
-                        "MIN",
-                        l6.min_display_mastering_luminance,
-                        move |n| {
-                            with(Level6 {
-                                min_display_mastering_luminance: n,
-                                ..l6
-                            })
-                        },
-                    ))
-                    .push(number("CLL", l6.max_content_light_level, move |n| {
+            };
+            body.push(picker(choice)).push(
+                row![
+                    number("L", left, move |n| offsets(n, right, top, bottom)),
+                    number("R", right, move |n| offsets(left, n, top, bottom)),
+                    number("T", top, move |n| offsets(left, right, n, bottom)),
+                    number("B", bottom, move |n| offsets(left, right, top, n)),
+                ]
+                .spacing(8),
+            )
+        }
+        _ => body.push(
+            row![
+                picker(choice),
+                fact(current.map_or_else(|| "none".to_owned(), area))
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ),
+    };
+
+    let fallback = facts.level6.unwrap_or_default();
+    let l6_option = option(
+        "L6",
+        dv.level6.is_some(),
+        set(Some(DolbyVision {
+            level6: dv.level6.is_none().then_some(fallback),
+            ..dv
+        })),
+    );
+    body = match dv.level6 {
+        Some(l6) => {
+            let with = move |l6: Level6| {
+                set(Some(DolbyVision {
+                    level6: Some(l6),
+                    ..dv
+                }))
+            };
+            body.push(l6_option).push(
+                row![
+                    number("MAX", l6.max_display_mastering_luminance, move |n| {
+                        with(Level6 {
+                            max_display_mastering_luminance: n,
+                            ..l6
+                        })
+                    }),
+                    number("MIN", l6.min_display_mastering_luminance, move |n| {
+                        with(Level6 {
+                            min_display_mastering_luminance: n,
+                            ..l6
+                        })
+                    }),
+                    number("CLL", l6.max_content_light_level, move |n| {
                         with(Level6 {
                             max_content_light_level: n,
                             ..l6
                         })
-                    }))
-                    .push(number("FALL", l6.max_frame_average_light_level, move |n| {
+                    }),
+                    number("FALL", l6.max_frame_average_light_level, move |n| {
                         with(Level6 {
                             max_frame_average_light_level: n,
                             ..l6
                         })
-                    }));
-            }
-            None => {
-                line = line.push(fact(
+                    }),
+                ]
+                .spacing(8),
+            )
+        }
+        None => body.push(
+            row![
+                l6_option,
+                space().width(Fill),
+                fact(
                     facts
                         .level6
                         .as_ref()
-                        .map_or_else(|| "none".to_owned(), level6),
-                ));
-            }
-        }
-        body = body.push(labeled("L6", line));
+                        .map_or_else(|| "none".to_owned(), level6)
+                ),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ),
+    };
 
-        if facts.cm_v40 {
-            let cm29 = dv.cm_version.is_some();
-            let cm_switch = toggler(cm29)
-                .on_toggle(move |on| {
-                    set(Some(DolbyVision {
-                        cm_version: on.then_some(CmVersion::V29),
-                        ..dv
-                    }))
-                })
-                .size(14)
-                .style(theme::toggler::switch);
-            let words = if cm29 { "v4.0 → v2.9" } else { "v4.0" };
-            body = body.push(labeled(
-                "CM",
-                row![cm_switch, fact(words.to_owned())]
-                    .spacing(8)
-                    .align_y(Center),
-            ));
-        }
-    }
-
-    container(body)
-        .width(Fill)
-        .padding([10, 12])
-        .style(theme::container::panel)
-        .into()
+    super::section(body, on)
 }
 
 /// The conversion on at the first target that is not `Removed`, or off.
@@ -299,31 +288,34 @@ fn parse(s: &str) -> Option<u16> {
     }
 }
 
-fn labeled<'a>(
-    label: &'static str,
-    control: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    row![
-        text(label)
-            .size(theme::text::MICRO)
-            .style(theme::text::dim)
-            .width(84),
-        control.into(),
-    ]
-    .spacing(8)
-    .align_y(Center)
-    .into()
-}
-
+/// A picker that shares its line with the rest
 fn picker<'a, T>(
     list: pick_list::PickList<'a, T, Vec<T>, T, Message, theme::Theme>,
 ) -> Element<'a, Message>
 where
     T: ToString + PartialEq + Clone + 'a,
 {
-    list.text_size(theme::text::SMALL)
-        .padding([3, 8])
+    list.width(Fill)
+        .font(theme::font::MONO)
+        .text_size(theme::text::MONO)
+        .padding([4, 8])
+        .handle(pick_list::Handle::Static(pick_list::Icon {
+            font: theme::font::ICON,
+            code_point: theme::icon::CHEVRON,
+            size: Some(9.into()),
+            line_height: text::LineHeight::default(),
+            shaping: text::Shaping::Basic,
+        }))
         .style(theme::pick_list::field)
+        .into()
+}
+
+/// An edit that is either set or not, like `CM v2.9`
+fn option<'a>(label: &'static str, set: bool, toggle: Message) -> Element<'a, Message> {
+    button(text(label).size(theme::text::SMALL))
+        .on_press(toggle)
+        .padding([4, 9])
+        .style(theme::button::option(set))
         .into()
 }
 
@@ -344,17 +336,21 @@ fn number<'a>(
 ) -> Element<'a, Message> {
     let field = text_input("", &value.to_string())
         .on_input(move |s| on(parse(&s).unwrap_or(value)))
-        .size(theme::text::SMALL)
-        .padding([3, 6])
-        .width(56)
+        .font(theme::font::MONO)
+        .size(theme::text::MONO)
+        .padding([4, 6])
         .style(theme::text_input::field);
-    row![
-        text(label).size(theme::text::MICRO).style(theme::text::dim),
-        field
-    ]
-    .spacing(4)
-    .align_y(Center)
-    .into()
+    // one label width for every row, so the fields of two rows line up
+    let label = text(label)
+        .size(theme::text::MICRO)
+        .style(theme::text::dim)
+        .width(28)
+        .align_x(Right);
+    row![label, field]
+        .spacing(4)
+        .align_y(Center)
+        .width(Fill)
+        .into()
 }
 
 #[cfg(test)]

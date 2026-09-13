@@ -11,7 +11,7 @@ use remuxkit_core::probe::{
 };
 use remuxkit_core::spec::{Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection};
 
-use super::labels::{audio_format, codec_label, hdr_chip, layout, short_layout, spatial_tip};
+use super::labels::{audio_format, codec_label, hdr_chips, layout, short_layout, spatial_tip};
 use super::languages::Entry;
 use super::{Message, State};
 use crate::theme::{self, Element, Theme};
@@ -100,7 +100,7 @@ pub(super) fn video_row<'a>(
     }
 
     let mut row = common_row(&v.common, selection, facts);
-    row.chips.extend(hdr_chip(v));
+    row.chips.extend(hdr_chips(v));
     row.warnings = v
         .mismatches(container)
         .iter()
