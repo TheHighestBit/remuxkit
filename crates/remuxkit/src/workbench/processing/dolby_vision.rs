@@ -4,7 +4,7 @@ use remuxkit_core::changes::profile;
 use remuxkit_core::probe::DvProfile;
 use remuxkit_core::spec::{DolbyVision, Intents, TrackRef, VideoIntents};
 
-use crate::theme::{self, Element, Theme};
+use crate::theme::{self, Element};
 use crate::widgets::mono;
 use crate::workbench::Message;
 
@@ -26,12 +26,6 @@ pub(super) fn view<'a>(
         Some(to) => format!("{} → {}", profile(from), profile(to.profile())),
         None => profile(from),
     };
-    let ink: fn(&Theme) -> text::Style = if on {
-        theme::text::soft
-    } else {
-        theme::text::dim
-    };
-
     let switch = toggler(on)
         .on_toggle(move |on| Message::Intents(track, switched(&video, &targets, on)))
         .size(16)
@@ -40,7 +34,9 @@ pub(super) fn view<'a>(
         switch,
         text("Dolby Vision").font(theme::font::UI_MEDIUM),
         space().width(Fill),
-        mono(summary).size(theme::text::SMALL).style(ink),
+        mono(summary)
+            .size(theme::text::SMALL)
+            .style(theme::text::lit(on)),
     ]
     .spacing(8)
     .align_y(Center);

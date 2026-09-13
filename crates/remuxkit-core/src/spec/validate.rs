@@ -112,9 +112,7 @@ pub enum SpecError {
     #[error("track {track} is not a {kind} track")]
     TransformKind { track: TrackRef, kind: TrackKind },
 
-    #[error(
-        "track {track} is transformed, but neither kept nor extracted; nothing would carry the result"
-    )]
+    #[error("track {track} is transformed, but it is not in the output and not extracted")]
     TransformUnused { track: TrackRef },
 
     #[error(
@@ -127,6 +125,9 @@ pub enum SpecError {
 
     #[error("track {track} declares Dolby Vision, but its frames carry no RPUs to convert")]
     DolbyVisionWithoutRpu { track: TrackRef },
+
+    #[error("track {track} declares Dolby Vision, but its RPUs could not be read")]
+    DolbyVisionRpuUnread { track: TrackRef },
 }
 
 impl RemuxSpec {
@@ -259,6 +260,11 @@ impl RemuxSpec {
             match subject {
                 ExtractRef::Track(track) => match known.get(&track) {
                     None => errors.push(SpecError::UnknownTrack { track }),
+                    // a converted track of a bare stream is written by its
+                    // last pass, not by mkvextract
+                    Some(_)
+                        if probes[track.source].container.is_hevc_stream()
+                            && self.transform(track).is_some() => {}
                     Some(_) if !probes[track.source].container.is_matroska() => {
                         errors.push(SpecError::ExtractNotMatroska { subject });
                     }
@@ -330,10 +336,11 @@ impl RemuxSpec {
             }
 
             // the container carries the transformed track only when it is
-            // written anew; in place it keeps its own
+            // written anew. In place it keeps its own, and the in-place
+            // blockers ask for the remux
             let kept = matches!(self.destination, Destination::NewFile { .. })
                 && self.tracks.iter().any(|s| s.track_ref() == track);
-            if !kept && !extracted.contains(&ExtractRef::Track(track)) {
+            if !kept && !self.in_place() && !extracted.contains(&ExtractRef::Track(track)) {
                 errors.push(SpecError::TransformUnused { track });
             }
             if *kind != t.intents.kind() {
@@ -383,11 +390,12 @@ fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
     }
 
     let changes = changes(spec, probes);
-    if !changes.iter().any(Change::touches_container) {
+    let remuxes: Vec<&Change> = changes.iter().filter(|c| c.needs_remux()).collect();
+    if remuxes.is_empty() && !changes.iter().any(Change::touches_container) {
         errors.push(SpecError::InPlaceNothingToDo);
     }
 
-    for change in changes.iter().filter(|c| c.needs_remux()) {
+    for change in remuxes {
         errors.push(SpecError::InPlaceNeedsRemux {
             change: change.to_string(),
         });
@@ -403,6 +411,9 @@ pub(super) fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option
 
     match video.rpu {
         Some(RpuInfo { profile: 7, .. }) => None,
+        None if video.bitstream.as_ref().is_some_and(|b| b.dv_rpu) => {
+            Some(SpecError::DolbyVisionRpuUnread { track })
+        }
         // a record with nothing behind it has nothing to convert
         None if video.dovi.is_some() => Some(SpecError::DolbyVisionWithoutRpu { track }),
         _ => Some(SpecError::NotDolbyVision7 {
@@ -1205,19 +1216,28 @@ mod tests {
     }
 
     #[test]
-    fn in_place_keeps_its_own_track_so_a_transform_needs_an_extraction() {
+    fn in_place_keeps_its_own_track_so_a_transform_needs_an_extraction_or_a_remux() {
         let probe = dolby_vision(DvProfile::P7);
         let video = TrackRef::input(0);
         let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::InPlace);
-        spec.tracks[1].forced = Some(true);
         spec.transforms.push(to_dv81(video));
+        let needs_remux = SpecError::InPlaceNeedsRemux {
+            change: "video #0 Dolby Vision: P7 → P8.1".to_owned(),
+        };
         assert_eq!(
             spec.validate(from_ref(&probe)),
-            Err(vec![SpecError::TransformUnused { track: video }])
+            Err(vec![needs_remux.clone()]),
+            "the one blocker, not also nothing to do"
         );
+        assert!(!spec.in_place_possible(from_ref(&probe)));
 
+        spec.tracks[1].forced = Some(true);
+        assert_eq!(spec.validate(from_ref(&probe)), Err(vec![needs_remux]));
+
+        // its extraction carries the result beside the in-place edit
         spec.extracts.push(Extraction::track(video, "in.hevc"));
         assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+        assert!(spec.in_place_possible(from_ref(&probe)));
     }
 
     #[test]
@@ -1343,6 +1363,42 @@ mod tests {
             with_transform(&hollow),
             Err(vec![SpecError::DolbyVisionWithoutRpu { track: video }])
         );
+
+        // RPUs in the frames that dovi_tool could not read
+        let mut unread = dolby_vision(DvProfile::P7);
+        let Track::Video(track) = &mut unread.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        track.rpu = None;
+        assert_eq!(
+            with_transform(&unread),
+            Err(vec![SpecError::DolbyVisionRpuUnread { track: video }])
+        );
+        assert!(offers(video, &unread).is_empty());
+    }
+
+    #[test]
+    fn a_converted_track_of_a_bare_stream_can_be_extracted() {
+        let track = TrackRef::input(0);
+        let mut probe = info(vec![coded(video(0), "V_MPEGH/ISO/HEVC")]);
+        probe.container.format = Some("hevc".to_owned());
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        video.hdr = HdrFormat::DolbyVision(DvProfile::P7);
+        video.rpu = Some(rpu(DvProfile::P7));
+
+        // mkvextract reads no bare stream, but the last pass writes the file
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.hevc", "out.mkv");
+        spec.extracts.push(Extraction::track(track, "conv.hevc"));
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::ExtractNotMatroska {
+                subject: ExtractRef::Track(track),
+            }])
+        );
+        spec.transforms.push(to_dv81(track));
+        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
     }
 
     #[test]

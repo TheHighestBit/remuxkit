@@ -120,7 +120,9 @@ impl Conversion {
     }
 }
 
-/// Internal state used to pass forward the ContainerInfo with a bare track.
+/// The spec the container step runs and its probes. Each converted track
+/// moves to an extra of its own as track 0. Its `Keep` edits become the
+/// source's values, since the bare stream has nothing to keep
 pub(crate) fn lower(
     spec: &RemuxSpec,
     probes: &[MediaInfo],

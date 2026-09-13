@@ -41,10 +41,8 @@ pub(crate) struct Graph {
 }
 
 /// The file a job's scratch sits beside: the container output, else the
-/// first extraction's target, else the input.
-///
-/// Idea is to put the scratch in the same directory where the user
-/// already anticipates the need for extra space.
+/// first extraction's target, else the input. The scratch then lands
+/// where the user already expects the job to take space
 pub(crate) fn anchor(spec: &RemuxSpec) -> &Path {
     match &spec.destination {
         Destination::NewFile { path } => path,
@@ -125,7 +123,9 @@ impl Graph {
         self.inner.node_indices()
     }
 
-    /// Adds `node` after every node so far and wires it to them
+    /// Adds `node` after every node so far and wires it to them. Two
+    /// writers of one scratch file are a compiler bug. Two writers of an
+    /// output or extraction path are validate's to report
     pub(crate) fn add(&mut self, node: Node) -> NodeIndex {
         let ix = self.inner.add_node(node);
         let mut edges = Vec::new();
@@ -135,7 +135,7 @@ impl Graph {
 
             for path in &new.writes {
                 debug_assert!(
-                    !old.writes.contains(path),
+                    !self.scratch.contains(path) || !old.writes.contains(path),
                     "two writers of `{}`",
                     path.display()
                 );
@@ -260,6 +260,15 @@ mod tests {
         g.add(node(&["b.tmp"], &["out.tmp"]));
 
         assert_eq!(g.order().unwrap(), indices(&[1, 0, 2]));
+    }
+
+    #[test]
+    fn two_writers_of_a_spec_path_are_validates_to_report() {
+        let mut g = Graph::new("out.mkv");
+        g.add(node(&["in.mkv"], &["x.hevc"]));
+        g.add(node(&["other.mkv"], &["x.hevc"]));
+
+        assert_eq!(g.order().unwrap(), indices(&[0, 1]));
     }
 
     #[test]

@@ -1297,8 +1297,14 @@ mod tests {
         let JobState::Running { run, step, .. } = job else {
             unreachable!()
         };
+        let current = run.step(*step).unwrap();
+        assert_eq!(
+            current.kind,
+            plan::StepKind::Transform,
+            "the heading reads CONVERTING off the kind"
+        );
         assert!(
-            run.step(*step).unwrap().interruptible,
+            current.interruptible,
             "dovi_tool can be killed, so Cancel stays"
         );
     }

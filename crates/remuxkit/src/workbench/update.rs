@@ -1804,6 +1804,49 @@ mod tests {
     }
 
     #[test]
+    fn a_transform_is_set_and_cleared_on_a_row_with_an_offer() {
+        let mut b = dolby_vision_file();
+        let offers = |id| remuxkit_core::spec::offers(input(id), &b.sources[0]);
+        assert!(!offers(0).is_empty(), "the gear shows on the video");
+        assert!(offers(1).is_empty(), "and not on the audio");
+
+        b.send(Message::Processing(Some(input(0))));
+        b.send(Message::Intents(input(0), dv81()));
+        assert_eq!(b.edits.spec.transform(input(0)), Some(&dv81()));
+
+        b.send(Message::Intents(
+            input(0),
+            Intents::Video(VideoIntents::default()),
+        ));
+        assert!(
+            b.edits.spec.transforms.is_empty(),
+            "an empty set takes the entry out"
+        );
+        assert_eq!(b.state.processing, Some(input(0)), "the pane stays open");
+    }
+
+    #[test]
+    fn an_excluded_row_keeps_its_transform_until_it_is_cleared() {
+        let mut b = dolby_vision_file();
+        b.send(Message::Intents(input(0), dv81()));
+        b.send(Message::Toggle(input(0)));
+        assert_eq!(b.edits.spec.transform(input(0)), Some(&dv81()));
+
+        // nothing carries the result until the row is extracted or back
+        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.sources);
+        assert!(
+            plan.errors
+                .iter()
+                .any(|e| matches!(e, remuxkit_core::spec::SpecError::TransformUnused { .. })),
+            "got: {:?}",
+            plan.errors
+        );
+        b.send(Message::Extract(input(0)));
+        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.sources);
+        assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
+    }
+
+    #[test]
     fn processing_opens_on_a_row_and_closes_with_it() {
         let mut b = file();
         let extra = info(vec![audio(0, false)]);

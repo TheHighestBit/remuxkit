@@ -33,8 +33,14 @@ impl JobHandle {
     }
 
     /// Wait for the job to finish
-    pub(crate) async fn wait(self) -> Result<JobOutcome, JobError> {
-        self.outcome.await.unwrap_or_else(|_| {
+    pub(crate) async fn wait(mut self) -> Result<JobOutcome, JobError> {
+        self.finished().await
+    }
+
+    /// The outcome, once the job is finished. Borrowed, so a step can
+    /// wait for it beside the stream
+    pub(crate) async fn finished(&mut self) -> Result<JobOutcome, JobError> {
+        (&mut self.outcome).await.unwrap_or_else(|_| {
             Err(JobError::Io(std::io::Error::other(
                 "the job driver vanished",
             )))

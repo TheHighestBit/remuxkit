@@ -45,6 +45,11 @@ pub fn dim(theme: &Theme) -> Style {
     }
 }
 
+/// A box's summary: `text_soft` while the box is on, `text_dim` while off
+pub fn lit(on: bool) -> fn(&Theme) -> Style {
+    if on { soft } else { dim }
+}
+
 /// Excluded rows
 pub fn faint(theme: &Theme) -> Style {
     Style {

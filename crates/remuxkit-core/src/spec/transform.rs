@@ -42,7 +42,7 @@ pub struct VideoIntents {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DolbyVision {
-    // Only from profile 7 for now
+    // TODO: profile 5 to 8.1, dovi_tool mode 3
     Profile81,
 }
 

@@ -63,7 +63,13 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
             .iter()
             .filter(|t| t.source == source_id)
             .collect();
-        if source_id != 0 && tracks.is_empty() {
+
+        // the input carries the chapters and attachments even without
+        // tracks; a bare stream left without its track has nothing else
+        let bare = probes
+            .get(source_id)
+            .is_some_and(|p| p.container.is_hevc_stream());
+        if tracks.is_empty() && (source_id != 0 || bare) {
             continue;
         }
 
@@ -648,6 +654,23 @@ mod tests {
         assert_eq!(files, ["out.mkv", "in.mkv", "b.srt"]);
         let order = args.iter().position(|a| *a == "--track-order").unwrap();
         assert_eq!(args[order + 1], "1:0,0:0");
+    }
+
+    #[test]
+    fn a_bare_input_left_without_tracks_is_left_out() {
+        // lowering moved the only track to its converted stream
+        let mut bare = info(Vec::new());
+        bare.container.format = Some("hevc".to_owned());
+        let mut s = spec(vec![sel_from(1, 0, TrackKind::Video)]);
+        s.input = "in.hevc".into();
+        s.extras = vec!["conv.hevc".into()];
+        s.attachments = Vec::new();
+
+        let args = compile(&s, from_ref(&bare));
+        let args = strs(&args);
+        assert!(!args.contains(&"in.hevc"), "got: {args:?}");
+        let order = args.iter().position(|a| *a == "--track-order").unwrap();
+        assert_eq!(args[order + 1], "0:0");
     }
 
     #[test]

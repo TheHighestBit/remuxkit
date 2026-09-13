@@ -161,6 +161,7 @@ impl Step {
     pub(crate) fn info(&self) -> StepInfo {
         let (title, engine, kind) = match self {
             Step::Extract { .. } => ("extract", "mkvextract", StepKind::Extract),
+            // TODO: the engine from the pass, once a second tool converts
             Step::Transform { .. } => ("convert", "dovi_tool", StepKind::Transform),
             Step::Remux { .. } => ("remux", "mkvmerge", StepKind::Remux),
             Step::EditInPlace { .. } => ("edit in place", "mkvpropedit", StepKind::EditInPlace),
@@ -183,44 +184,66 @@ impl Step {
     }
 
     pub(crate) async fn run(&self, ctx: &StepContext<'_>) -> Result<JobOutcome, Error> {
-        let mut job = self.spawn(ctx.tools)?;
+        enum Next {
+            Cancel,
+            Done(Result<JobOutcome, JobError>),
+            Event(Option<JobEvent>),
+        }
+
+        let Job {
+            mut events,
+            mut handle,
+        } = self.spawn(ctx.tools)?;
 
         if !self.interruptible() {
-            while let Some(event) = job.events.recv().await {
+            while let Some(event) = events.recv().await {
                 let _ = ctx.events.send(event).await;
             }
 
-            return job.handle.wait().await.map_err(Error::Job);
+            return handle.wait().await.map_err(Error::Job);
         }
 
         loop {
-            tokio::select! {
-                _ = ctx.cancel.notified() => break,
-                event = job.events.recv() => match event {
-                    // a send error means nobody is listening; the step
-                    // still runs to its end
-                    Some(event) => tokio::select! {
-                        _ = ctx.events.send(event) => {}
-                        // the consumer stopped draining and the channel
-                        // is full: cancel must still get through
-                        _ = ctx.cancel.notified() => break,
-                    },
-                    None => return job.handle.wait().await.map_err(Error::Job),
+            let next = tokio::select! {
+                _ = ctx.cancel.notified() => Next::Cancel,
+                // the child is gone and its stream did not end in the grace
+                outcome = handle.finished() => Next::Done(outcome),
+                event = events.recv() => Next::Event(event),
+            };
+            match next {
+                Next::Cancel => break,
+                Next::Done(outcome) => {
+                    while let Ok(event) = events.try_recv() {
+                        let _ = ctx.events.send(event).await;
+                    }
+                    return outcome.map_err(Error::Job);
+                }
+                Next::Event(None) => return handle.wait().await.map_err(Error::Job),
+                // a send error means nobody is listening; the step still
+                // runs to its end
+                Next::Event(Some(event)) => tokio::select! {
+                    _ = ctx.events.send(event) => {}
+                    // the consumer stopped draining and the channel is
+                    // full: cancel must still get through
+                    _ = ctx.cancel.notified() => break,
                 },
             }
         }
 
         // cancelled even when the child already finished, since the
         // outcome it left is not what the user asked for and needs
-        // to be cleaned up
-        job.handle.cancel();
-        let _ = job.handle.wait().await;
+        // to be cleaned up. The stream loses its reader first, so the
+        // pump cannot hold the terminal open
+        drop(events);
+        handle.cancel();
+        let _ = handle.wait().await;
         Err(Error::Job(JobError::Cancelled))
     }
 
     fn spawn(&self, tools: &Tools) -> Result<Job, Error> {
         match self {
             Step::Extract { args } => mkvextract::spawn(tools, args),
+            // TODO: spawn by the pass's tool
             Step::Transform { args } => dovi_tool::spawn(tools, args),
             Step::Remux { args } => mkvmerge::spawn(tools, args),
             Step::EditInPlace { args } => mkvpropedit::spawn(tools, args),

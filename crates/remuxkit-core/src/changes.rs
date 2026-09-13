@@ -62,6 +62,8 @@ pub enum Change {
         /// Whether the output container carries the transformed track:
         /// only a container written anew does, in place it keeps its own
         kept: bool,
+        /// Whether an extraction carries it
+        extracted: bool,
         change: TransformChange,
     },
     /// A track written to a file of its own
@@ -115,7 +117,10 @@ impl Change {
             Change::Drop { .. } | Change::Add { .. } | Change::Reorder | Change::DropChapters => {
                 true
             }
-            Change::Transform { kept, .. } => *kept,
+            // a transform nothing carries does not need to be realized
+            Change::Transform {
+                kept, extracted, ..
+            } => *kept || !extracted,
             Change::Title { .. }
             | Change::Default { .. }
             | Change::Flag { .. }
@@ -360,6 +365,7 @@ fn transform_change(
     track: TrackRef,
     kind: TrackKind,
     kept: bool,
+    extracted: bool,
     intents: &Intents,
     probe: &MediaInfo,
 ) -> Option<Change> {
@@ -377,6 +383,7 @@ fn transform_change(
         track,
         kind,
         kept,
+        extracted,
         change,
     })
 }
@@ -441,11 +448,16 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
         if let Some(intents) = spec.transform(track) {
             let kept =
                 selected.is_some() && matches!(spec.destination, Destination::NewFile { .. });
+            let extracted = spec
+                .extracts
+                .iter()
+                .any(|e| matches!(e, Extraction::Track { track: t, .. } if *t == track));
 
             out.extend(transform_change(
                 track,
                 kind,
                 kept,
+                extracted,
                 intents,
                 &probes[track.source],
             ));
@@ -1188,6 +1200,7 @@ mod tests {
                     track: TrackRef::input(0),
                     kind: TrackKind::Video,
                     kept: true,
+                    extracted: false,
                     change: TransformChange::DolbyVision {
                         from: DvProfile::P7,
                         to: DvProfile::P8 { compat_id: 1 },
@@ -1234,6 +1247,7 @@ mod tests {
             track: video,
             kind: TrackKind::Video,
             kept: true,
+            extracted: true,
             change: TransformChange::DolbyVision {
                 from: DvProfile::P7,
                 to: DvProfile::P8 { compat_id: 1 },
@@ -1276,17 +1290,38 @@ mod tests {
             .iter()
             .find(|c| matches!(c, Change::Transform { .. }))
             .unwrap();
-        assert!(matches!(transform, Change::Transform { kept: false, .. }));
+        assert!(matches!(
+            transform,
+            Change::Transform {
+                kept: false,
+                extracted: true,
+                ..
+            }
+        ));
         assert!(!transform.needs_remux() && !transform.touches_container());
 
-        // in place the container keeps its own track
+        // in place the container keeps its own track, so a transform
+        // nothing else carries asks for the remux
         let mut s = spec(&probe);
         s.destination = Destination::InPlace;
         s.transforms.push(to_dv81(video));
+        let out = changes(&s, from_ref(&probe));
         assert!(matches!(
-            changes(&s, from_ref(&probe))[..],
-            [Change::Transform { kept: false, .. }]
+            out[..],
+            [Change::Transform {
+                kept: false,
+                extracted: false,
+                ..
+            }]
         ));
+        assert!(out[0].needs_remux() && !out[0].touches_container());
+        s.extracts.push(Extraction::track(video, "in.hevc"));
+        let out = changes(&s, from_ref(&probe));
+        let transform = out
+            .iter()
+            .find(|c| matches!(c, Change::Transform { .. }))
+            .unwrap();
+        assert!(!transform.needs_remux(), "its extraction carries it");
 
         // a track the probe cannot place is validate's to report
         let plain = sample();

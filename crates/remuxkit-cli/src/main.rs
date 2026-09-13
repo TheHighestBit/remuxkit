@@ -613,6 +613,10 @@ mod tests {
         assert!(parse_dolby_vision("0:8").is_err());
         assert!(parse_dolby_vision("0:5").is_err());
         assert!(parse_dolby_vision("x:8.1").is_err());
+        assert!(
+            parse_dolby_vision("0:8.1,1:8.1").is_err(),
+            "the flag repeats, it takes no list"
+        );
     }
 
     #[test]

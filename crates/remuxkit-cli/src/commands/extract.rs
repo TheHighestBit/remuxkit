@@ -29,8 +29,10 @@ fn build_spec(
     input: PathBuf,
     opts: &ExtractOpts,
 ) -> anyhow::Result<RemuxSpec> {
+    // a bare HEVC stream can also be extracted if a conversion is requested
+    let converted_stream = probes[0].container.is_hevc_stream() && !opts.dolby_vision.is_empty();
     anyhow::ensure!(
-        probes[0].container.is_matroska(),
+        probes[0].container.is_matroska() || converted_stream,
         "`{}` is not a Matroska file",
         input.display()
     );
@@ -62,8 +64,11 @@ fn build_spec(
             kinds.join(" or ")
         );
     }
+    super::transform::add_dolby_vision(&mut spec, &opts.dolby_vision)
+        .map_err(|e| anyhow::anyhow!("--dolby-vision: {e}"))?;
     // the converted stream is the file, so the flag alone names an item
     for (track, _) in &opts.dolby_vision {
+        extractable(&spec, probes, *track).map_err(|e| anyhow::anyhow!("--dolby-vision: {e}"))?;
         let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(*track));
         if !listed {
             items.push((ExtractRef::Track(*track), None));
@@ -71,8 +76,6 @@ fn build_spec(
     }
     items.extend(opts.attachments.iter().cloned());
     add_extractions(&mut spec, probes, &items, opts.dir.as_deref())?;
-    super::transform::add_dolby_vision(&mut spec, &opts.dolby_vision)
-        .map_err(|e| anyhow::anyhow!("--dolby-vision: {e}"))?;
 
     Ok(spec)
 }
@@ -167,8 +170,11 @@ fn extractable<'p>(
     let Some((common, identity)) = found else {
         anyhow::bail!("track {track} does not exist in `{}`", source.display());
     };
+
+    // a bare stream's converted track is written by its last pass
+    let converted_stream = probe.container.is_hevc_stream() && spec.transform(track).is_some();
     anyhow::ensure!(
-        probe.container.is_matroska(),
+        probe.container.is_matroska() || converted_stream,
         "track {track}: `{}` is not a Matroska file",
         source.display()
     );
@@ -392,6 +398,37 @@ mod tests {
             err.to_string().contains("not a Matroska file"),
             "got: {err}"
         );
+
+        // the conversion's id, named by its flag
+        opts.kind.clear();
+        opts.dolby_vision = vec![(TrackRef::input(99), DolbyVision::Profile81)];
+        let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("--dolby-vision: track 99 does not exist"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_bare_stream_is_taken_for_its_conversion_alone() {
+        let mut bare = info(vec![video(0)]);
+        bare.container.format = Some("hevc".to_owned());
+        if let Track::Video(v) = &mut bare.tracks[0] {
+            v.common.codec_id = Some("V_MPEGH/ISO/HEVC".to_owned());
+        }
+        let mut opts = extract_opts();
+        let err = build_spec(from_ref(&bare), "in.hevc".into(), &opts).unwrap_err();
+        assert!(
+            err.to_string().contains("not a Matroska file"),
+            "got: {err}"
+        );
+
+        opts.dolby_vision = vec![(TrackRef::input(0), DolbyVision::Profile81)];
+        let spec = build_spec(from_ref(&bare), "in.hevc".into(), &opts).unwrap();
+        assert_eq!(spec.transforms.len(), 1);
+        assert_eq!(paths(&spec).len(), 1);
+        assert_ne!(paths(&spec)[0], Path::new("in.hevc"), "not over the input");
     }
 
     #[test]

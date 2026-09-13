@@ -375,7 +375,6 @@ impl RemuxSpec {
                 renumber(&mut track.source);
             }
         }
-        // A track that is not extracted or kept should not be transformed
         for t in &mut self.transforms {
             renumber(&mut t.track.source);
         }

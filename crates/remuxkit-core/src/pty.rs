@@ -1,10 +1,12 @@
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use portable_pty::{ChildKiller, CommandBuilder, ExitStatus, PtyPair, PtySize, native_pty_system};
+use regex_lite::Regex;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -32,8 +34,20 @@ const CURSOR_AT_HOME: &[u8] = b"\x1b[1;1R";
 /// How long the stream may still deliver once the child is gone
 const GRACE: Duration = Duration::from_secs(2);
 
+/// CSI (`ESC [ … final`) and OSC (`ESC ] … BEL` or `ESC \\`) sequences
+pub(crate) static VT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap()
+});
+
+/// How many plain lines are kept for a tool that dies without an
+/// `Error:` line
+const TAIL: usize = 3;
+
+/// The most an error cut by a read boundary waits for the end of its line
+const HELD_MAX: usize = 4096;
+
 /// Spawn `program` on a pseudo-terminal, for a tool that draws its
-/// progress only on one. The stream carries stdout and stderr together;
+/// progress only on one. The stream carries stdout and stderr together.
 /// `parse` sees it a chunk at a time. Must be called from within a tokio
 /// runtime
 pub(crate) fn spawn(
@@ -52,6 +66,9 @@ pub(crate) fn spawn(
     let PtyPair { master, slave } = native_pty_system().openpty(SIZE).map_err(failed)?;
     let mut cmd = CommandBuilder::new(program);
     cmd.args(args);
+    // portable-pty starts the child in the home directory otherwise, and
+    // the spec's relative paths are the parent's
+    cmd.cwd(std::env::current_dir().map_err(|source| Error::JobSpawn { tool, source })?);
     let mut child = slave.spawn_command(cmd).map_err(failed)?;
     drop(slave);
     let killer = child.clone_killer();
@@ -83,8 +100,10 @@ pub(crate) fn spawn(
 }
 
 /// Feeds the stream through `parse` to `events` until its end or until
-/// nobody listens, and returns the `Error:` lines seen. A chunk ends at a
-/// carriage return, a newline, or the end of a read.
+/// nobody listens. A chunk ends at a carriage return, a newline, or the
+/// end of a read. An error chunk that ends at a read waits for the rest
+/// of its line. Returns the `Error:` lines seen, else the last plain
+/// lines
 fn pump(
     mut reader: Box<dyn Read + Send>,
     mut writer: Box<dyn Write + Send>,
@@ -93,10 +112,12 @@ fn pump(
 ) -> Vec<String> {
     let mut buf = [0u8; 4096];
     let mut errors = Vec::new();
+    let mut tail: VecDeque<String> = VecDeque::new();
+    let mut held = String::new();
 
     loop {
         let mut bytes = match reader.read(&mut buf) {
-            Ok(0) | Err(_) => return errors,
+            Ok(0) | Err(_) => break,
             Ok(n) => buf[..n].to_vec(),
         };
 
@@ -108,17 +129,53 @@ fn pump(
             let _ = writer.write_all(CURSOR_AT_HOME);
         }
 
-        for piece in bytes.split(|&b| b == b'\r' || b == b'\n') {
-            let Some(event) = parse(&String::from_utf8_lossy(piece)) else {
-                continue;
-            };
-            if let JobEvent::Error(message) = &event {
-                errors.push(message.clone());
-            }
-            if events.blocking_send(event).is_err() {
-                return errors;
+        let lossy = String::from_utf8_lossy(&bytes);
+        let text = VT.replace_all(&lossy, "");
+        let pieces: Vec<&str> = text.split(['\r', '\n']).collect();
+        let last = pieces.len() - 1;
+        for (i, piece) in pieces.iter().enumerate() {
+            let chunk = format!("{held}{piece}");
+            held.clear();
+            match parse(&chunk) {
+                Some(JobEvent::Error(_)) if i == last && chunk.len() < HELD_MAX => held = chunk,
+                Some(JobEvent::Error(message)) => {
+                    if message.is_empty() {
+                        continue;
+                    }
+                    errors.push(message.clone());
+                    if events.blocking_send(JobEvent::Error(message)).is_err() {
+                        return errors;
+                    }
+                }
+                Some(event) => {
+                    if events.blocking_send(event).is_err() {
+                        return errors;
+                    }
+                }
+                None if i < last => {
+                    let line = chunk.trim();
+                    if !line.is_empty() {
+                        if tail.len() == TAIL {
+                            tail.pop_front();
+                        }
+                        tail.push_back(line.to_owned());
+                    }
+                }
+                None => {}
             }
         }
+    }
+
+    if let Some(JobEvent::Error(message)) = parse(&held)
+        && !message.is_empty()
+    {
+        errors.push(message.clone());
+        let _ = events.blocking_send(JobEvent::Error(message));
+    }
+    if errors.is_empty() {
+        tail.into()
+    } else {
+        errors
     }
 }
 
@@ -154,7 +211,7 @@ async fn drive(
 }
 
 /// Exit semantics: 0 clean, everything else failure with the `Error:`
-/// lines seen
+/// lines seen, else the last plain lines
 fn outcome(
     status: std::io::Result<ExitStatus>,
     errors: Vec<String>,
@@ -229,6 +286,119 @@ mod tests {
         let mut job = script("exit 0").unwrap();
         assert_eq!(drain(&mut job.events).await, vec![]);
         assert!(matches!(job.handle.wait().await, Ok(JobOutcome::Success)));
+
+        // a panic has no `Error:` line, so the last lines stand in
+        #[cfg(windows)]
+        let panicking = "echo thread main panicked & echo Cannot create file & exit 101";
+        #[cfg(not(windows))]
+        let panicking = "echo 'thread main panicked'; echo 'Cannot create file'; exit 101";
+
+        let mut job = script(panicking).unwrap();
+        assert_eq!(drain(&mut job.events).await, vec![]);
+        match job.handle.wait().await {
+            Err(JobError::Failed {
+                code: Some(101),
+                errors,
+            }) => assert_eq!(errors, ["thread main panicked", "Cannot create file"]),
+            other => panic!("expected Failed with code 101, got: {other:?}"),
+        }
+    }
+
+    /// A stream that hands out its reads as given
+    struct Reads(VecDeque<&'static str>);
+
+    impl Read for Reads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                Some(chunk) => {
+                    buf[..chunk.len()].copy_from_slice(chunk.as_bytes());
+                    Ok(chunk.len())
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    /// `pump` over `reads`: the events it sent and what it returned
+    fn pumped(reads: &[&'static str]) -> (Vec<JobEvent>, Vec<String>) {
+        let (tx, mut rx) = mpsc::channel(64);
+        let reader = Box::new(Reads(reads.iter().copied().collect()));
+        let returned = pump(reader, Box::new(std::io::sink()), dovi_tool::event, &tx);
+        drop(tx);
+
+        let mut seen = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            seen.push(event);
+        }
+        (seen, returned)
+    }
+
+    #[test]
+    fn an_error_cut_by_a_read_boundary_is_reported_whole() {
+        // ConPTY hands the prefix and the message over separately
+        let (seen, errors) = pumped(&[
+            "\x1b]0;dovi_tool.exe\x07[00:00:00] \x1b[36m█ \x1b[m42%\x1b[1;326H",
+            "\x1b[?9001l\x1b[?1004lError: ",
+            "Invalid RPU last byte: 207\r\n",
+        ]);
+        assert_eq!(
+            seen,
+            [
+                JobEvent::Progress(0.42),
+                JobEvent::Error("Invalid RPU last byte: 207".to_owned()),
+            ]
+        );
+        assert_eq!(errors, ["Invalid RPU last byte: 207"]);
+
+        // the stream ends with the error still open
+        let (seen, errors) = pumped(&["Error: boom"]);
+        assert_eq!(seen, [JobEvent::Error("boom".to_owned())]);
+        assert_eq!(errors, ["boom"]);
+    }
+
+    #[test]
+    fn a_tool_that_dies_without_an_error_line_leaves_its_last_lines() {
+        let (seen, lines) = pumped(&[
+            "Converter: Matroska input is experimental!\r\n[00:00:00] 10%",
+            "\r\nthread 'main' panicked at src/main.rs:1:1:\r\n",
+            "Can't create file for SL output: Os { code: 5 }\r\n",
+        ]);
+        assert_eq!(seen, [JobEvent::Progress(0.1)]);
+        assert_eq!(
+            lines,
+            [
+                "Converter: Matroska input is experimental!",
+                "thread 'main' panicked at src/main.rs:1:1:",
+                "Can't create file for SL output: Os { code: 5 }",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_child_starts_in_the_parents_working_directory() {
+        /// Every line as an error, to carry it out of the stream
+        fn text(chunk: &str) -> Option<JobEvent> {
+            let line = chunk.trim();
+            (!line.is_empty()).then(|| JobEvent::Error(line.to_owned()))
+        }
+        #[cfg(windows)]
+        let (shell, flag, script) = ("cmd", "/C", "cd");
+        #[cfg(not(windows))]
+        let (shell, flag, script) = ("sh", "-c", "pwd");
+
+        let args = [flag.into(), script.into()];
+        let mut job = spawn(Path::new(shell), "script", &args, text).unwrap();
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let seen = drain(&mut job.events).await;
+        let printed = |e: &JobEvent| match e {
+            JobEvent::Error(line) => Path::new(line).canonicalize().ok() == Some(cwd.clone()),
+            _ => false,
+        };
+        assert!(
+            seen.iter().any(printed),
+            "got: {seen:?}, want {}",
+            cwd.display()
+        );
     }
 
     #[tokio::test]

@@ -517,6 +517,43 @@ mod tests {
     }
 
     #[test]
+    fn a_transform_nothing_carries_ends_the_in_place_consent() {
+        use remuxkit_core::spec::{
+            DolbyVision, Edit, Intents, TrackRef, TrackTransform, VideoIntents,
+        };
+        use remuxkit_core::testing::{audio, dolby_vision_7, info};
+
+        let mut probe = info(vec![dolby_vision_7(0), audio(1)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        let mut session = Session::new(probe, Path::new("in.mkv"));
+        session.edit(|_, edits| {
+            edits.spec.title = Edit::Set("Retitled".to_owned());
+            edits.set_in_place(true);
+        });
+        assert!(session.edits.spec.in_place(), "a title edit goes in place");
+
+        // in place the file keeps its own track, so the conversion needs
+        // the remux: the consent ends and the output comes back
+        session.edit(|_, edits| {
+            edits.spec.transforms.push(TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(VideoIntents {
+                    dolby_vision: Some(DolbyVision::Profile81),
+                }),
+            });
+        });
+        assert_eq!(
+            session.edits.spec.destination,
+            Destination::new_file("in.remux.mkv")
+        );
+        assert!(
+            session.plan.errors.is_empty(),
+            "got: {:?}",
+            session.plan.errors
+        );
+    }
+
+    #[test]
     fn the_dialogs_offer_each_extension_once() {
         let media = media_extensions();
         for ext in ["mkv", "h264", "ac3", "srt"] {

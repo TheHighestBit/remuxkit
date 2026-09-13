@@ -93,10 +93,6 @@ pub(crate) fn parse_summary(summary: &str) -> Option<RpuInfo> {
     })
 }
 
-/// CSI (`ESC [ … final`) and OSC (`ESC ] … BEL` or `ESC \`) sequences
-static VT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap()
-});
 static PERCENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)%").unwrap());
 
 /// Spawn dovi_tool with `args` on a pseudo-terminal, the only place it
@@ -105,11 +101,10 @@ pub(crate) fn spawn(tools: &Tools, args: &[OsString]) -> Result<Job, Error> {
     pty::spawn(&tools.dovi_tool, "dovi_tool", args, event)
 }
 
-/// One chunk of the pty stream, a line or a redraw of the progress bar,
-/// as an event: an `Error:` line is the failure, the last percentage is
-/// progress, anything else is nothing
+/// One chunk of the pty stream as an event. An `Error:` line is the
+/// failure. The last percentage is the progress. Anything else is nothing
 pub(crate) fn event(chunk: &str) -> Option<JobEvent> {
-    let plain = VT.replace_all(chunk, "");
+    let plain = pty::VT.replace_all(chunk, "");
     let plain = plain.trim();
 
     if let Some(message) = plain.strip_prefix("Error:") {

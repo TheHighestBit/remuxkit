@@ -228,6 +228,8 @@ pub fn gear(open: bool, set: bool) -> impl Fn(&Theme, Status) -> Style {
                 } else {
                     theme.text_dim
                 },
+                background: (set && hovered).then(|| theme.accent.scale_alpha(0.12).into()),
+                border: border::rounded(3),
                 ..Style::default()
             }
         }

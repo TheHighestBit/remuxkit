@@ -24,13 +24,13 @@ const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Probe `input` with specific tool executables.
 ///
-/// Runs the tool invocations in parallel: ffprobe for stream/format
-/// metadata (required), ffprobe decoding the first frame of the first
-/// video track for bitstream analysis (best-effort), and `mkvmerge -J` for
-/// container-native track data (best-effort). Any further video tracks
-/// get their frame decoded in a second round, and every HEVC video
-/// track its first RPU read by dovi_tool, once the identification has
-/// named the tracks' numbers.
+/// The tools run in parallel. ffprobe reads the streams and the format,
+/// and the probe fails without it. ffprobe also decodes the first frame
+/// of the first video track for the bitstream facts. `mkvmerge -J` reads
+/// the container's own track data. Both of those are best-effort. Any
+/// further video tracks get their frame decoded in a second round. Every
+/// HEVC video track gets its first RPU read by dovi_tool, once the
+/// tracks' numbers are known.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
