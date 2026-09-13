@@ -1,0 +1,253 @@
+use dolby_vision::rpu::ConversionMode;
+use dolby_vision::rpu::dovi_rpu::DoviRpu;
+use dolby_vision::rpu::extension_metadata::blocks::{ExtMetadataBlock, ExtMetadataBlockLevel6};
+use dolby_vision::rpu::rpu_data_mapping::{DoviMappingMethod, RpuDataMapping};
+use dolby_vision::rpu::rpu_data_nlq::DoviELType;
+
+use crate::probe::{Enhancement, Level6, RpuInfo};
+use crate::spec::{ActiveArea, CmVersion, DolbyVision, DvTarget};
+
+/// What one RPU NAL says. `None` when the bytes are not an RPU
+pub(crate) fn rpu_info(nal: &[u8]) -> Option<RpuInfo> {
+    DoviRpu::parse_unspec62_nalu(nal)
+        .ok()
+        .map(|rpu| describe(&rpu))
+}
+
+pub(crate) fn describe(rpu: &DoviRpu) -> RpuInfo {
+    let dm = rpu.vdr_dm_data.as_ref();
+    let active_area = dm
+        .and_then(|d| d.get_block(5))
+        .and_then(|block| match block {
+            ExtMetadataBlock::Level5(l5) => Some([
+                l5.active_area_left_offset,
+                l5.active_area_right_offset,
+                l5.active_area_top_offset,
+                l5.active_area_bottom_offset,
+            ]),
+            _ => None,
+        });
+    let level6 = dm
+        .and_then(|d| d.get_block(6))
+        .and_then(|block| match block {
+            ExtMetadataBlock::Level6(l6) => Some(Level6 {
+                max_display_mastering_luminance: l6.max_display_mastering_luminance,
+                min_display_mastering_luminance: l6.min_display_mastering_luminance,
+                max_content_light_level: l6.max_content_light_level,
+                max_frame_average_light_level: l6.max_frame_average_light_level,
+            }),
+            _ => None,
+        });
+
+    RpuInfo {
+        profile: rpu.dovi_profile,
+        enhancement: rpu.el_type.as_ref().map(|el| match el {
+            DoviELType::MEL => Enhancement::Mel,
+            DoviELType::FEL => Enhancement::Fel,
+        }),
+        dm_version: if dm.is_some_and(|d| d.cmv40_metadata.is_some()) {
+            2
+        } else {
+            1
+        },
+        active_area,
+        level6,
+        mapped: rpu.rpu_data_mapping.as_ref().is_some_and(mapped),
+    }
+}
+
+/// Whether the mapping curves change the picture. Profile 8.1 carries the
+/// identity curve dovi_tool writes: one piece, first order, coefficients
+/// 0 and 1
+fn mapped(mapping: &RpuDataMapping) -> bool {
+    mapping.curves.iter().any(|curve| {
+        let identity = curve.polynomial.as_ref().is_some_and(|p| {
+            p.poly_order_minus1.as_slice() == [0]
+                && p.poly_coef_int.len() == 1
+                && p.poly_coef_int[0].as_slice() == [0, 1]
+                && p.poly_coef.len() == 1
+                && p.poly_coef[0].as_slice() == [0, 0]
+        });
+        curve.num_pivots_minus2 != 0
+            || curve.mapping_idc != DoviMappingMethod::Polynomial
+            || !identity
+    })
+}
+
+/// The edits of one pass on every RPU, in the order dovi_tool's editor
+/// applies them
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Edits {
+    cm29: bool,
+    mode: Option<ConversionMode>,
+    level6: Option<Level6>,
+    active_area: Option<ActiveArea>,
+}
+
+impl Edits {
+    /// The edits `dolby_vision` asks for. `None` when the RPU is copied
+    /// as it is
+    pub(crate) fn of(dolby_vision: &DolbyVision) -> Option<Edits> {
+        let mode = match dolby_vision.target {
+            DvTarget::Keep | DvTarget::Removed => None,
+            DvTarget::Profile81 => Some(ConversionMode::To81),
+            DvTarget::Profile81Mapped => Some(ConversionMode::To81MappingPreserved),
+            DvTarget::Mel => Some(ConversionMode::ToMel),
+            DvTarget::Profile84 => Some(ConversionMode::To84),
+        };
+        let edits = Edits {
+            cm29: dolby_vision.cm_version == Some(CmVersion::V29),
+            mode,
+            level6: dolby_vision.level6,
+            active_area: dolby_vision.active_area,
+        };
+        let noop = !edits.cm29
+            && edits.mode.is_none()
+            && edits.level6.is_none()
+            && edits.active_area.is_none();
+
+        (!noop).then_some(edits)
+    }
+
+    /// The RPU NAL `nal` with the edits applied, as a NAL again
+    pub(crate) fn rewrite(&self, nal: &[u8]) -> Result<Vec<u8>, String> {
+        let mut rpu = DoviRpu::parse_unspec62_nalu(nal).map_err(|e| e.to_string())?;
+        self.apply(&mut rpu).map_err(|e| e.to_string())?;
+        rpu.write_hevc_unspec62_nalu().map_err(|e| e.to_string())
+    }
+
+    fn apply(&self, rpu: &mut DoviRpu) -> anyhow::Result<()> {
+        if self.cm29 {
+            rpu.remove_cmv40_extension_metadata()?;
+        }
+        if let Some(mode) = self.mode {
+            rpu.convert_with_mode(mode)?;
+        }
+        if let Some(l6) = self.level6
+            && let Some(dm) = rpu.vdr_dm_data.as_mut()
+        {
+            dm.replace_metadata_block(ExtMetadataBlock::Level6(ExtMetadataBlockLevel6 {
+                max_display_mastering_luminance: l6.max_display_mastering_luminance,
+                min_display_mastering_luminance: l6.min_display_mastering_luminance,
+                max_content_light_level: l6.max_content_light_level,
+                max_frame_average_light_level: l6.max_frame_average_light_level,
+            }))?;
+            // the writer keeps the old CRC unless told the RPU changed
+            rpu.modified = true;
+        }
+        match self.active_area {
+            Some(ActiveArea::Crop) => rpu.crop()?,
+            Some(ActiveArea::Offsets {
+                left,
+                right,
+                top,
+                bottom,
+            }) => rpu.set_active_area_offsets(left, right, top, bottom)?,
+            None => {}
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::rpu_nal;
+
+    #[test]
+    fn the_fixture_rpu_is_profile_7_fel_with_its_letterbox_and_fallback_values() {
+        let info = rpu_info(&rpu_nal("transformers")).unwrap();
+        assert_eq!(
+            info,
+            RpuInfo {
+                profile: 7,
+                enhancement: Some(Enhancement::Fel),
+                dm_version: 1,
+                active_area: Some([0, 0, 280, 280]),
+                level6: Some(Level6 {
+                    max_display_mastering_luminance: 4000,
+                    min_display_mastering_luminance: 50,
+                    max_content_light_level: 5183,
+                    max_frame_average_light_level: 1180,
+                }),
+                mapped: true,
+            }
+        );
+
+        // CM v4.0, the identity mapping of a converted profile 8 stream
+        let info = rpu_info(&rpu_nal("pianist")).unwrap();
+        assert_eq!((info.profile, info.dm_version, info.mapped), (8, 2, false));
+        assert_eq!(info.active_area, Some([0, 0, 42, 42]));
+
+        assert_eq!(rpu_info(b"not an rpu"), None);
+        assert_eq!(rpu_info(&[0x7C, 0x01]), None);
+    }
+
+    #[test]
+    fn each_edit_is_read_back_from_the_rewritten_rpu() {
+        let nal = rpu_nal("transformers");
+        let rewritten = |dv: DolbyVision| {
+            let edits = Edits::of(&dv).expect("an edit");
+            rpu_info(&edits.rewrite(&nal).unwrap()).unwrap()
+        };
+        let target = |target| DolbyVision {
+            target,
+            ..DolbyVision::default()
+        };
+
+        let p81 = rewritten(target(DvTarget::Profile81));
+        assert_eq!((p81.profile, p81.enhancement, p81.mapped), (8, None, false));
+        let mapped = rewritten(target(DvTarget::Profile81Mapped));
+        assert_eq!((mapped.profile, mapped.mapped), (8, true));
+        let mel = rewritten(target(DvTarget::Mel));
+        assert_eq!((mel.profile, mel.enhancement), (7, Some(Enhancement::Mel)));
+        assert_eq!(rewritten(target(DvTarget::Profile84)).profile, 8);
+
+        let cropped = rewritten(DolbyVision {
+            active_area: Some(ActiveArea::Crop),
+            ..DolbyVision::default()
+        });
+        assert_eq!(cropped.active_area, Some([0, 0, 0, 0]));
+        assert_eq!(cropped.profile, 7, "Keep leaves the profile");
+        let offsets = rewritten(DolbyVision {
+            active_area: Some(ActiveArea::Offsets {
+                left: 1,
+                right: 2,
+                top: 3,
+                bottom: 4,
+            }),
+            ..DolbyVision::default()
+        });
+        assert_eq!(offsets.active_area, Some([1, 2, 3, 4]));
+
+        let l6 = Level6 {
+            max_display_mastering_luminance: 1000,
+            min_display_mastering_luminance: 1,
+            max_content_light_level: 900,
+            max_frame_average_light_level: 300,
+        };
+        let lit = rewritten(DolbyVision {
+            level6: Some(l6),
+            ..DolbyVision::default()
+        });
+        assert_eq!(lit.level6, Some(l6));
+
+        // CM v2.9 on a v4.0 RPU
+        let edits = Edits::of(&DolbyVision {
+            cm_version: Some(CmVersion::V29),
+            ..DolbyVision::default()
+        })
+        .unwrap();
+        let v29 = rpu_info(&edits.rewrite(&rpu_nal("pianist")).unwrap()).unwrap();
+        assert_eq!(v29.dm_version, 1);
+
+        assert_eq!(
+            Edits::of(&DolbyVision::default()),
+            None,
+            "Keep alone copies"
+        );
+        assert_eq!(Edits::of(&target(DvTarget::Removed)), None, "Removed drops");
+        assert!(edits.rewrite(b"junk").is_err());
+    }
+}

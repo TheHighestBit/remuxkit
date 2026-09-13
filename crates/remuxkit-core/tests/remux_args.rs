@@ -57,14 +57,14 @@ fn green_mile_extract_args() {
         .to_vec();
     assert_eq!(spec.validate(from_ref(&info)), Ok(()));
 
-    let rendered = mkvextract::args(&spec, 0, &[], &[])
+    let rendered = mkvextract::args(&spec, 0, &[])
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("\n");
     insta::assert_snapshot!("green-mile-extract", rendered);
     assert!(
-        mkvextract::args(&spec, 1, &[], &[]).is_empty(),
+        mkvextract::args(&spec, 1, &[]).is_empty(),
         "a source without extractions has no invocation"
     );
 }

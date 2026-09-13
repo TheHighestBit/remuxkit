@@ -10,6 +10,7 @@ use crate::theme::{self, Element, Theme};
 use crate::widgets::mono;
 
 mod dolby_vision;
+mod hdr10plus;
 
 /// The right pane while a track is being edited: `‹ back · #0 VIDEO ·
 /// PROCESSING`, then the widget of every transform the probe offers,
@@ -56,7 +57,25 @@ pub fn processing<'a>(
 /// Each transform draws its own widget, with whatever it needs inside.
 fn widget<'a>(track: TrackRef, offer: Offer, intents: Option<&Intents>) -> Element<'a, Message> {
     match offer {
-        Offer::DolbyVision { from, targets } => dolby_vision::view(track, from, targets, intents),
+        Offer::DolbyVision {
+            from,
+            enhancement,
+            targets,
+            active_area,
+            level6,
+            cm_v40,
+        } => {
+            let facts = dolby_vision::Facts {
+                from,
+                enhancement,
+                targets,
+                active_area,
+                level6,
+                cm_v40,
+            };
+            dolby_vision::view(track, facts, intents)
+        }
+        Offer::Hdr10Plus => hdr10plus::view(track, intents),
     }
 }
 

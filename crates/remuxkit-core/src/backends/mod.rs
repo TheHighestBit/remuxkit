@@ -1,4 +1,3 @@
-pub mod dovi_tool;
 pub mod ffprobe;
 pub mod mediainfo;
 pub mod mkvextract;

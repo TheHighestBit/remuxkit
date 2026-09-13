@@ -3,7 +3,8 @@
 //! JSON shapes the tools produce in the wild. See `tests/fixtures/README.md`.
 
 use remuxkit_core::probe::{
-    self, DvProfile, HdrFormat, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, Track, VideoTrack,
+    self, DvProfile, HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, Track,
+    VideoTrack,
 };
 use remuxkit_core::testing::{fixture, fixture_doc};
 
@@ -44,6 +45,14 @@ fn green_mile_dv_and_atmos() {
             profile: 8,
             enhancement: None,
             dm_version: 1,
+            active_area: Some([0, 0, 0, 0]),
+            level6: Some(Level6 {
+                max_display_mastering_luminance: 4000,
+                min_display_mastering_luminance: 50,
+                max_content_light_level: 0,
+                max_frame_average_light_level: 0,
+            }),
+            mapped: false,
         })
     );
 

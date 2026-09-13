@@ -6,10 +6,11 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{DolbyVision, ExtractRef, TrackRef};
+use remuxkit_core::spec::{DvTarget, ExtractRef, Level6, TrackRef};
 use remuxkit_core::tools::Tools;
 
 #[derive(Parser)]
+#[allow(clippy::large_enum_variant)]
 #[command(version, about = "A toolkit for working with video files")]
 enum Cli {
     /// Inspect a media file and print its tracks
@@ -107,10 +108,6 @@ struct ToolArgs {
     /// The mediainfo executable to use
     #[arg(long)]
     mediainfo: Option<PathBuf>,
-
-    /// The dovi_tool executable to use
-    #[arg(long)]
-    dovi_tool: Option<PathBuf>,
 }
 
 impl ToolArgs {
@@ -130,9 +127,6 @@ impl ToolArgs {
         }
         if let Some(p) = self.mediainfo {
             tools.mediainfo = p;
-        }
-        if let Some(p) = self.dovi_tool {
-            tools.dovi_tool = p;
         }
 
         tools
@@ -222,10 +216,8 @@ struct RemuxOpts {
     #[arg(long, value_name = "FILE")]
     cover: Vec<PathBuf>,
 
-    /// Convert a Dolby Vision profile 7 track to profile 8.1, as `ID:8.1`;
-    /// the enhancement layer is dropped (repeatable)
-    #[arg(long = "dolby-vision", value_parser = parse_dolby_vision, value_name = "ID:8.1")]
-    dolby_vision: Vec<(TrackRef, DolbyVision)>,
+    #[command(flatten)]
+    dolby_vision: DolbyVisionOpts,
 
     /// Also write a track to a file of its own, as `ID` or `ID:PATH`; without
     /// a path it is named after its source, beside the input (repeatable).
@@ -261,11 +253,14 @@ struct RemuxOpts {
 #[derive(clap::Args)]
 struct ExtractOpts {
     /// Tracks to write, as `ID` or `ID:PATH`; `--kind`, `--attachment` or
-    /// `--dolby-vision` may stand in for the list
+    /// a conversion flag may stand in for the list
     #[arg(
         value_name = "ID[:PATH]",
         value_parser = parse_extract_item,
-        required_unless_present_any = ["kind", "attachments", "dolby_vision"]
+        required_unless_present_any = [
+            "kind", "attachments", "dolby_vision", "dv_crop", "dv_active_area",
+            "dv_level6", "dv_cm29", "drop_hdr10plus"
+        ]
     )]
     items: Vec<ExtractItem>,
 
@@ -278,11 +273,9 @@ struct ExtractOpts {
     #[arg(long = "attachment", value_parser = parse_attachment_item, value_name = "ID[:PATH]")]
     attachments: Vec<ExtractItem>,
 
-    /// Convert a Dolby Vision profile 7 track to profile 8.1 and write the
-    /// converted stream, as `ID:8.1`; the track need not be listed
-    /// (repeatable)
-    #[arg(long = "dolby-vision", value_parser = parse_dolby_vision, value_name = "ID:8.1")]
-    dolby_vision: Vec<(TrackRef, DolbyVision)>,
+    /// The converted stream is written; the track need not be listed
+    #[command(flatten)]
+    dolby_vision: DolbyVisionOpts,
 
     /// Where the files named after the input go (default: beside it)
     #[arg(long, value_name = "DIR")]
@@ -299,6 +292,83 @@ struct ExtractOpts {
 
 /// A track or attachment and where it goes; `None` = the derived name
 type ExtractItem = (ExtractRef, Option<PathBuf>);
+
+/// The flags of the one pass over a video track's stream: the Dolby
+/// Vision target, the RPU edits and the HDR10+ drop
+#[derive(Debug, Default, clap::Args)]
+struct DolbyVisionOpts {
+    /// Convert a Dolby Vision track, as `ID:TARGET`: `8.1` (profile 7
+    /// or 5 to 8.1, the enhancement layer dropped), `8.1-mapped` (8.1
+    /// with the mapping kept), `mel` (FEL to MEL), `8.4` (an HLG base
+    /// layer), `none` (Dolby Vision removed) or `keep` (the RPU as it
+    /// is, for the edits below) (repeatable)
+    #[arg(long = "dolby-vision", value_parser = parse_dolby_vision, value_name = "ID:TARGET")]
+    dolby_vision: Vec<(TrackRef, DvTarget)>,
+
+    /// Zero the active area offsets of a Dolby Vision track, so the
+    /// picture fills the frame (repeatable)
+    #[arg(long = "dv-crop", value_name = "ID")]
+    dv_crop: Vec<TrackRef>,
+
+    /// Set the active area offsets of a Dolby Vision track, in pixels
+    /// (repeatable)
+    #[arg(long = "dv-active-area", value_parser = parse_active_area, value_name = "ID:LEFT,RIGHT,TOP,BOTTOM")]
+    dv_active_area: Vec<(TrackRef, [u16; 4])>,
+
+    /// Set the L6 fallback values of a Dolby Vision track: the mastering
+    /// display's maximum and minimum, MaxCLL and MaxFALL (repeatable)
+    #[arg(long = "dv-level6", value_parser = parse_level6, value_name = "ID:MAXDML,MINDML,MAXCLL,MAXFALL")]
+    dv_level6: Vec<(TrackRef, Level6)>,
+
+    /// Remove the CM v4.0 metadata of a Dolby Vision track, leaving
+    /// CM v2.9 (repeatable)
+    #[arg(long = "dv-cm29", value_name = "ID")]
+    dv_cm29: Vec<TrackRef>,
+
+    /// Drop the HDR10+ metadata of a video track (repeatable)
+    #[arg(long = "drop-hdr10plus", value_name = "ID")]
+    drop_hdr10plus: Vec<TrackRef>,
+}
+
+impl DolbyVisionOpts {
+    /// Every track each flag names, flag by flag
+    fn named(&self) -> impl Iterator<Item = (&'static str, TrackRef)> + '_ {
+        let with = |flag: &'static str| move |track: TrackRef| (flag, track);
+        let targets = self.dolby_vision.iter().map(|(t, _)| *t);
+        let areas = self.dv_active_area.iter().map(|(t, _)| *t);
+        let level6 = self.dv_level6.iter().map(|(t, _)| *t);
+        targets
+            .map(with("--dolby-vision"))
+            .chain(self.dv_crop.iter().copied().map(with("--dv-crop")))
+            .chain(areas.map(with("--dv-active-area")))
+            .chain(level6.map(with("--dv-level6")))
+            .chain(self.dv_cm29.iter().copied().map(with("--dv-cm29")))
+            .chain(
+                self.drop_hdr10plus
+                    .iter()
+                    .copied()
+                    .map(with("--drop-hdr10plus")),
+            )
+    }
+
+    /// The first flag that names `track`
+    fn flag(&self, track: TrackRef) -> &'static str {
+        self.named()
+            .find(|(_, t)| *t == track)
+            .map_or("--dolby-vision", |(flag, _)| flag)
+    }
+
+    /// Every track a flag names, once each, in the order first named
+    fn tracks(&self) -> Vec<TrackRef> {
+        let mut out: Vec<TrackRef> = Vec::new();
+        for (_, track) in self.named() {
+            if !out.contains(&track) {
+                out.push(track);
+            }
+        }
+        out
+    }
+}
 
 /// A track class as `--kind` names it
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -345,7 +415,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --keep 0,1,2,4 --extract 3
 
   Convert the Dolby Vision video from profile 7 to 8.1, which more players support:
-      remuxkit-cli remux in.mkv -o out.mkv --dolby-vision 0:8.1";
+      remuxkit-cli remux in.mkv -o out.mkv --dolby-vision 0:8.1
+
+  Keep the Dolby Vision but zero its letterbox offsets:
+      remuxkit-cli remux in.mkv -o out.mkv --dv-crop 0";
 
 const EXTRACT_EXAMPLES: &str = "Examples:
   Write the English SDH subtitles beside the input, as in.en.sdh.sup:
@@ -386,20 +459,64 @@ fn parse_attachment_item(s: &str) -> Result<ExtractItem, String> {
     Ok((ExtractRef::Attachment(id), path))
 }
 
-/// "0:8.1" -> (0, Profile81); the target is required, and 8.1 is the
-/// only one
-fn parse_dolby_vision(s: &str) -> Result<(TrackRef, DolbyVision), String> {
+/// "0:8.1" -> (0, Profile81); the target is required
+fn parse_dolby_vision(s: &str) -> Result<(TrackRef, DvTarget), String> {
     let (id, target) = s
         .split_once(':')
-        .ok_or_else(|| format!("expected ID:8.1, got `{s}`"))?;
+        .ok_or_else(|| format!("expected ID:TARGET, got `{s}`"))?;
     let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
 
-    match target {
-        "8.1" => Ok((id, DolbyVision::Profile81)),
-        other => Err(format!(
-            "`{other}` is not a Dolby Vision target; 8.1 is the only one"
-        )),
-    }
+    let target = match target {
+        "8.1" => DvTarget::Profile81,
+        "8.1-mapped" => DvTarget::Profile81Mapped,
+        "mel" => DvTarget::Mel,
+        "8.4" => DvTarget::Profile84,
+        "none" => DvTarget::Removed,
+        "keep" => DvTarget::Keep,
+        other => {
+            return Err(format!(
+                "`{other}` is not a Dolby Vision target; the targets are 8.1, 8.1-mapped, mel, 8.4, none and keep"
+            ));
+        }
+    };
+    Ok((id, target))
+}
+
+/// "0:1,2,3,4" -> (0, [1, 2, 3, 4]): the four numbers are one value
+fn parse_four(s: &str, names: &str) -> Result<(TrackRef, [u16; 4]), String> {
+    let (id, rest) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected ID:{names}, got `{s}`"))?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+    let numbers: Vec<u16> = rest
+        .split(',')
+        .map(|n| {
+            n.trim()
+                .parse::<u16>()
+                .map_err(|_| format!("`{n}` is not a number from 0 to 65535"))
+        })
+        .collect::<Result<_, _>>()?;
+    let four: [u16; 4] = numbers
+        .try_into()
+        .map_err(|_| format!("expected four numbers as {names}, got `{rest}`"))?;
+    Ok((id, four))
+}
+
+fn parse_active_area(s: &str) -> Result<(TrackRef, [u16; 4]), String> {
+    parse_four(s, "LEFT,RIGHT,TOP,BOTTOM")
+}
+
+fn parse_level6(s: &str) -> Result<(TrackRef, Level6), String> {
+    let (id, [max, min, cll, fall]) = parse_four(s, "MAXDML,MINDML,MAXCLL,MAXFALL")?;
+    Ok((
+        id,
+        Level6 {
+            max_display_mastering_luminance: max,
+            min_display_mastering_luminance: min,
+            max_content_light_level: cll,
+            max_frame_average_light_level: fall,
+        },
+    ))
 }
 
 /// The id before the first colon, the path after it
@@ -603,12 +720,24 @@ mod tests {
     fn parses_dolby_vision_targets() {
         assert_eq!(
             parse_dolby_vision("0:8.1"),
-            Ok((TrackRef::input(0), DolbyVision::Profile81))
+            Ok((TrackRef::input(0), DvTarget::Profile81))
         );
         assert_eq!(
             parse_dolby_vision("A0:8.1"),
-            Ok((TrackRef { source: 1, id: 0 }, DolbyVision::Profile81))
+            Ok((TrackRef { source: 1, id: 0 }, DvTarget::Profile81))
         );
+        for (word, target) in [
+            ("8.1-mapped", DvTarget::Profile81Mapped),
+            ("mel", DvTarget::Mel),
+            ("8.4", DvTarget::Profile84),
+            ("none", DvTarget::Removed),
+            ("keep", DvTarget::Keep),
+        ] {
+            assert_eq!(
+                parse_dolby_vision(&format!("1:{word}")),
+                Ok((TrackRef::input(1), target))
+            );
+        }
         assert!(parse_dolby_vision("0").is_err(), "the target is required");
         assert!(parse_dolby_vision("0:8").is_err());
         assert!(parse_dolby_vision("0:5").is_err());
@@ -617,6 +746,53 @@ mod tests {
             parse_dolby_vision("0:8.1,1:8.1").is_err(),
             "the flag repeats, it takes no list"
         );
+    }
+
+    #[test]
+    fn parses_the_edit_flags() {
+        assert_eq!(
+            parse_active_area("0:0,0,280,280"),
+            Ok((TrackRef::input(0), [0, 0, 280, 280]))
+        );
+        assert_eq!(
+            parse_level6("A0:4000, 50, 1000, 400"),
+            Ok((
+                TrackRef { source: 1, id: 0 },
+                Level6 {
+                    max_display_mastering_luminance: 4000,
+                    min_display_mastering_luminance: 50,
+                    max_content_light_level: 1000,
+                    max_frame_average_light_level: 400,
+                }
+            ))
+        );
+        assert!(parse_active_area("0:0,0,280").is_err(), "four numbers");
+        assert!(parse_active_area("0:0,0,280,280,1").is_err());
+        assert!(parse_active_area("0:0,0,x,280").is_err());
+        assert!(parse_level6("0").is_err());
+
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+        let Ok(Cli::Remux { opts, .. }) = parse(&[
+            "remux",
+            "in.mkv",
+            "-o",
+            "out.mkv",
+            "--dolby-vision",
+            "0:keep",
+            "--dv-crop",
+            "0",
+            "--dv-cm29",
+            "0",
+            "--drop-hdr10plus",
+            "1",
+        ]) else {
+            panic!("the flags parse");
+        };
+        assert_eq!(
+            opts.dolby_vision.tracks(),
+            [TrackRef::input(0), TrackRef::input(1)]
+        );
+        assert!(parse(&["extract", "in.mkv", "--dv-crop", "0"]).is_ok());
     }
 
     #[test]

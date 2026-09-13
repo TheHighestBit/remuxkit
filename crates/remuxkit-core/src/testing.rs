@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::probe::{
     self, Attachment, AudioTrack, ColorInfo, ContainerInfo, DoviInfo, DvProfile, Enhancement,
-    HdrFormat, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track, TrackCommon,
-    VideoTrack,
+    HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track,
+    TrackCommon, VideoTrack,
 };
 
 pub fn common(index: u32) -> TrackCommon {
@@ -65,6 +65,14 @@ pub fn dolby_vision_7(index: u32) -> Track {
             profile: 7,
             enhancement: Some(Enhancement::Fel),
             dm_version: 2,
+            active_area: Some([0, 0, 280, 280]),
+            level6: Some(Level6 {
+                max_display_mastering_luminance: 4000,
+                min_display_mastering_luminance: 50,
+                max_content_light_level: 5183,
+                max_frame_average_light_level: 1180,
+            }),
+            mapped: true,
         });
     }
     track
@@ -123,8 +131,8 @@ fn fixture_path(name: &str, file: &str) -> String {
 
 /// A recorded fixture assembled as `probe_with` would from the live tools
 pub fn fixture(name: &str) -> MediaInfo {
-    // the RPU summary is recorded for the Dolby Vision sources only
-    let rpu = std::fs::read(fixture_path(name, "rpu.txt")).ok();
+    // the first RPU NAL is recorded for the Dolby Vision sources only
+    let rpu = std::fs::read(fixture_path(name, "rpu.bin")).ok();
     probe::assemble(
         &fixture_doc(name, "metadata"),
         &[Some(&fixture_doc(name, "frames"))],
@@ -133,6 +141,44 @@ pub fn fixture(name: &str) -> MediaInfo {
         &[rpu.as_deref()],
     )
     .expect("fixture assembles")
+}
+
+/// The first RPU NAL of a fixture's video, header included, no start code
+pub fn rpu_nal(name: &str) -> Vec<u8> {
+    let path = fixture_path(name, "rpu.bin");
+    std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
+}
+
+/// `nals` as an Annex B stream, each behind a four-byte start code
+pub fn annex_b(nals: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for nal in nals {
+        out.extend([0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
+/// The NAL units of an Annex B stream, without their start codes
+pub fn nals(stream: &[u8]) -> Vec<&[u8]> {
+    let starts: Vec<usize> = (0..stream.len().saturating_sub(2))
+        .filter(|&i| stream[i..i + 3] == [0, 0, 1])
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(n, &at)| {
+            let end = starts.get(n + 1).map_or(stream.len(), |&next| {
+                // the zero in front of a four-byte start code is the code's
+                if next > 0 && stream[next - 1] == 0 {
+                    next - 1
+                } else {
+                    next
+                }
+            });
+            &stream[at + 3..end]
+        })
+        .collect()
 }
 
 /// A PNG signature and IHDR chunk: all a header read looks at
@@ -166,4 +212,79 @@ pub fn jpeg_file(dir: &Path, name: &str, width: u16, height: u16) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, jpeg_header(width, height)).unwrap();
     path
+}
+
+/// A Matroska file with one HEVC video track, number 1: `parameter_sets`
+/// in its configuration record, `blocks` as its SimpleBlocks, each block
+/// the NAL units given behind four-byte lengths
+pub fn matroska_hevc(parameter_sets: &[&[u8]], blocks: &[&[&[u8]]]) -> Vec<u8> {
+    fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        // an eight-byte size, whatever the length
+        out.push(0x01);
+        out.extend_from_slice(&(body.len() as u64).to_be_bytes()[1..]);
+        out.extend_from_slice(body);
+        out
+    }
+    fn uint(id: &[u8], value: u64) -> Vec<u8> {
+        element(id, &value.to_be_bytes())
+    }
+
+    let header = [
+        uint(&[0x42, 0x86], 1),
+        uint(&[0x42, 0xF7], 1),
+        element(&[0x42, 0x82], b"matroska"),
+        uint(&[0x42, 0x87], 4),
+        uint(&[0x42, 0x85], 2),
+    ]
+    .concat();
+    let info = [
+        uint(&[0x2A, 0xD7, 0xB1], 1_000_000),
+        element(&[0x4D, 0x80], b"test"),
+        element(&[0x57, 0x41], b"test"),
+    ]
+    .concat();
+
+    // the record: 23 bytes of header naming four-byte lengths, then one
+    // array per parameter set
+    let mut hvcc = vec![1u8; 21];
+    hvcc.push(0xFF);
+    hvcc.push(parameter_sets.len() as u8);
+    for set in parameter_sets {
+        hvcc.push(set[0] >> 1);
+        hvcc.extend(1u16.to_be_bytes());
+        hvcc.extend((set.len() as u16).to_be_bytes());
+        hvcc.extend_from_slice(set);
+    }
+    let entry = [
+        uint(&[0xD7], 1),
+        uint(&[0x73, 0xC5], 1),
+        uint(&[0x83], 1),
+        element(&[0x86], b"V_MPEGH/ISO/HEVC"),
+        element(&[0x63, 0xA2], &hvcc),
+    ]
+    .concat();
+
+    let mut cluster = uint(&[0xE7], 0);
+    for (n, block) in blocks.iter().enumerate() {
+        // track 1, the timecode, the keyframe flag
+        let mut data = vec![0x81, 0, n as u8, 0x80];
+        for nal in block.iter() {
+            data.extend((nal.len() as u32).to_be_bytes());
+            data.extend_from_slice(nal);
+        }
+        cluster.extend(element(&[0xA3], &data));
+    }
+
+    let segment = [
+        element(&[0x15, 0x49, 0xA9, 0x66], &info),
+        element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &entry)),
+        element(&[0x1F, 0x43, 0xB6, 0x75], &cluster),
+    ]
+    .concat();
+    [
+        element(&[0x1A, 0x45, 0xDF, 0xA3], &header),
+        element(&[0x18, 0x53, 0x80, 0x67], &segment),
+    ]
+    .concat()
 }

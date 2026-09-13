@@ -88,7 +88,20 @@ expression: json_report(&info)
         "rpu": {
           "profile": 8,
           "enhancement": null,
-          "dm_version": 2
+          "dm_version": 2,
+          "active_area": [
+            0,
+            0,
+            42,
+            42
+          ],
+          "level6": {
+            "max_display_mastering_luminance": 1000,
+            "min_display_mastering_luminance": 1,
+            "max_content_light_level": 797,
+            "max_frame_average_light_level": 114
+          },
+          "mapped": false
         },
         "header": {
           "default_duration": 41708333,

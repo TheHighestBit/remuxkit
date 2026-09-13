@@ -4,7 +4,7 @@ use super::{STAGING_SUFFIX, transform};
 use crate::backends::mkvextract;
 use crate::job::{Divergence, Extracted};
 use crate::languages;
-use crate::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind};
+use crate::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind, VideoTrack};
 use crate::spec::{
     Destination, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
     same_path,
@@ -263,11 +263,12 @@ pub(crate) async fn verify(
                 Err(_) => Found::Unreadable,
             },
         };
+        let source = probes.get(track.source).and_then(|p| p.video(track.id));
         divergences.extend(track_check(
             &name,
             kind,
             codec,
-            spec.transform(track),
+            spec.transform(track).zip(source),
             found,
         ));
     }
@@ -291,12 +292,13 @@ fn source_codec(probes: &[MediaInfo], track: TrackRef) -> Option<(TrackKind, &st
     Some((kind, common.codec.as_str()))
 }
 
-/// An extracted file against the track it came from
+/// An extracted file against the track it came from. `converted` is the
+/// intents of its conversion with the source track, when it had one
 fn track_check(
     name: &str,
     kind: TrackKind,
     codec: &str,
-    intents: Option<&Intents>,
+    converted: Option<(&Intents, &VideoTrack)>,
     found: Found,
 ) -> Option<Divergence> {
     let actual = match found {
@@ -308,10 +310,12 @@ fn track_check(
             match tracks[..] {
                 [(k, c)] if k == kind && same_codec(codec, &c.codec) => {
                     let video = file.video(u64::from(c.index));
-                    return intents
+                    return converted
                         .zip(video)
-                        .and_then(|(intents, video)| {
-                            transform::check(intents, video, &file.container)
+                        .and_then(|((intents, source), video)| {
+                            transform::check(intents, source, video, &file.container)
+                                .into_iter()
+                                .next()
                         })
                         .map(|d| Divergence {
                             field: format!("extracted {name} {}", d.field),
@@ -684,8 +688,15 @@ mod tests {
     #[test]
     fn a_converted_stream_must_carry_the_profile() {
         let intents = Intents::Video(VideoIntents {
-            dolby_vision: Some(DolbyVision::Profile81),
+            dolby_vision: Some(DolbyVision {
+                target: crate::spec::DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
         });
+        let Track::Video(source) = crate::testing::dolby_vision_7(0) else {
+            unreachable!()
+        };
         let stream = |profile: Option<u8>| {
             let mut file = info(vec![video(0)]);
             file.container.format = Some("hevc".to_owned());
@@ -697,11 +708,15 @@ mod tests {
                 profile,
                 enhancement: None,
                 dm_version: 1,
+                active_area: None,
+                level6: None,
+                mapped: false,
             });
             Found::Probed(file)
         };
         let check = |intents: Option<&Intents>, found: Found| {
-            track_check("clip.hevc", TrackKind::Video, "hevc", intents, found)
+            let converted = intents.map(|i| (i, &*source));
+            track_check("clip.hevc", TrackKind::Video, "hevc", converted, found)
                 .map(|d| d.to_string())
         };
 

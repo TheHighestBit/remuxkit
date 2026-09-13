@@ -4,6 +4,7 @@ pub mod font;
 pub mod icon;
 pub mod menu;
 pub mod pane_grid;
+pub mod pick_list;
 pub mod progress_bar;
 pub mod scrollable;
 pub mod sortable;

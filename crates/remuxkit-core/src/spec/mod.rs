@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use crate::probe::{MediaInfo, Track, TrackKind};
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
-pub use transform::{DolbyVision, Intents, Offer, TrackTransform, VideoIntents, offers};
+pub use transform::{
+    ActiveArea, CmVersion, DolbyVision, DvTarget, Hdr10Plus, Intents, Level6, Offer,
+    TrackTransform, VideoIntents, offers,
+};
 pub use validate::SpecError;
 
 /// A declarative description of the desired output: what the plan
@@ -626,7 +629,11 @@ mod tests {
         spec.transforms.push(TrackTransform {
             track: TrackRef::input(0),
             intents: Intents::Video(VideoIntents {
-                dolby_vision: Some(DolbyVision::Profile81),
+                dolby_vision: Some(DolbyVision {
+                    target: DvTarget::Profile81,
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
             }),
         });
 

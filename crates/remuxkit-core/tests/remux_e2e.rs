@@ -25,7 +25,6 @@ async fn available() -> Option<(Tools, PathBuf)> {
         mkvpropedit: tool_path("mkvpropedit"),
         mkvextract: tool_path("mkvextract"),
         mediainfo: tool_path("mediainfo"),
-        dovi_tool: tool_path("dovi_tool"),
     };
 
     if tools.verify().await.is_err() {

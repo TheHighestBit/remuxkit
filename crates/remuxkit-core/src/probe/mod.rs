@@ -6,7 +6,8 @@ pub use types::*;
 
 use std::path::Path;
 
-use crate::backends::{dovi_tool, ffprobe, mediainfo, mkvmerge};
+use crate::backends::{ffprobe, mediainfo, mkvmerge};
+use crate::dovi::{self, StreamFormat};
 use crate::error::{Error, ProbeError};
 use crate::tools::Tools;
 
@@ -29,8 +30,8 @@ const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// of the first video track for the bitstream facts. `mkvmerge -J` reads
 /// the container's own track data. Both of those are best-effort. Any
 /// further video tracks get their frame decoded in a second round. Every
-/// HEVC video track gets its first RPU read by dovi_tool, once the
-/// tracks' numbers are known.
+/// HEVC video track gets its first RPU read, once the tracks' numbers
+/// are known.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
@@ -66,13 +67,17 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         mi.ok().flatten().as_deref(),
         &[],
     );
-    attach_rpus(tools, input, &mut info).await;
+    attach_rpus(input, &mut info).await;
 
     Ok(info)
 }
 
-/// The first RPU of every HEVC video track, the tracks in parallel.
-async fn attach_rpus(tools: &Tools, input: &Path, info: &mut MediaInfo) {
+/// The first RPU of every HEVC video track, the tracks in parallel on
+/// the blocking pool
+async fn attach_rpus(input: &Path, info: &mut MediaInfo) {
+    let Some(format) = StreamFormat::of(&info.container) else {
+        return;
+    };
     let videos = info.tracks.iter().filter_map(|t| match t {
         Track::Video(v) => Some(v),
         _ => None,
@@ -83,8 +88,8 @@ async fn attach_rpus(tools: &Tools, input: &Path, info: &mut MediaInfo) {
         if v.common.codec != "hevc" {
             continue;
         }
-        let (tools, input, number) = (tools.clone(), input.to_owned(), v.common.number);
-        probes.spawn(async move { (nth, dovi_tool::probe_rpu(&tools, &input, number).await) });
+        let (input, number) = (input.to_owned(), v.common.number);
+        probes.spawn_blocking(move || (nth, dovi::first_rpu(&input, format, number)));
     }
 
     while let Some(joined) = probes.join_next().await {
@@ -126,8 +131,8 @@ fn video_tracks(tracks: &[Track]) -> usize {
 }
 
 /// Builds a [`MediaInfo`] from raw tool outputs. `frames[n]` is the
-/// first-frame document of the `n`th video track, `rpus[n]` the
-/// dovi_tool summary of its first RPU
+/// first-frame document of the `n`th video track, `rpus[n]` its first
+/// RPU NAL
 pub fn assemble(
     metadata: &[u8],
     frames: &[Option<&[u8]>],
@@ -158,9 +163,8 @@ fn enrich(
     if let Some(raw) = mediainfo.and_then(parse_mediainfo) {
         convert::attach_mediainfo(&mut info.tracks, raw);
     }
-    for (nth, doc) in rpus.iter().enumerate() {
-        let summary = doc.map(String::from_utf8_lossy);
-        if let Some(rpu) = summary.and_then(|s| dovi_tool::parse_summary(&s)) {
+    for (nth, nal) in rpus.iter().enumerate() {
+        if let Some(rpu) = nal.and_then(dovi::rpu_info) {
             convert::attach_rpu(&mut info.tracks, nth, rpu);
         }
     }
@@ -326,9 +330,9 @@ mod tests {
             {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720},
             {"index": 1, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080}
         ]}"#;
-        let summary = b"Summary:\n  Frames: 1\n  Profile: 7 (FEL)\n  DM version: 1 (CM v2.9)\n";
+        let rpu = crate::testing::rpu_nal("transformers");
 
-        let info = assemble(metadata, &[], None, None, &[None, Some(summary)]).unwrap();
+        let info = assemble(metadata, &[], None, None, &[None, Some(&rpu)]).unwrap();
         let video = |i: usize| match &info.tracks[i] {
             Track::Video(v) => (v.rpu, v.hdr),
             _ => panic!("expected video track"),
@@ -341,6 +345,14 @@ mod tests {
                     profile: 7,
                     enhancement: Some(Enhancement::Fel),
                     dm_version: 1,
+                    active_area: Some([0, 0, 280, 280]),
+                    level6: Some(Level6 {
+                        max_display_mastering_luminance: 4000,
+                        min_display_mastering_luminance: 50,
+                        max_content_light_level: 5183,
+                        max_frame_average_light_level: 1180,
+                    }),
+                    mapped: true,
                 }),
                 HdrFormat::DolbyVision(DvProfile::P7)
             )

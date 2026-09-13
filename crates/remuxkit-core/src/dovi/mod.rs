@@ -1,0 +1,299 @@
+mod convert;
+mod matroska;
+mod probe;
+mod rpu;
+mod sei;
+
+use std::fs::File;
+use std::io::{self, BufWriter};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+pub(crate) use probe::first_rpu;
+pub(crate) use rpu::rpu_info;
+
+use crate::job::{JobError, JobOutcome};
+use crate::local::Sink;
+use crate::probe::ContainerInfo;
+use crate::spec::{DolbyVision, Hdr10Plus};
+
+/// The engine word on the step and the rail
+pub(crate) const ENGINE: &str = "dolby_vision";
+
+/// Bytes per read and per write, as dovi_tool reads and writes
+const CHUNK: usize = 100_000;
+
+/// How the HEVC stream is stored
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamFormat {
+    /// A bare Annex B stream
+    Raw,
+    Matroska,
+}
+
+impl StreamFormat {
+    /// The format of a source the pass can read
+    pub(crate) fn of(container: &ContainerInfo) -> Option<StreamFormat> {
+        if container.is_hevc_stream() {
+            Some(StreamFormat::Raw)
+        } else if container.is_matroska() {
+            Some(StreamFormat::Matroska)
+        } else {
+            None
+        }
+    }
+}
+
+/// What one pass does to the stream, from the intents
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Conversion {
+    pub(crate) input: PathBuf,
+    pub(crate) format: StreamFormat,
+    /// The Matroska track number, `None` for a bare stream
+    pub(crate) track: Option<u64>,
+    pub(crate) output: PathBuf,
+    pub(crate) dolby_vision: Option<DolbyVision>,
+    pub(crate) hdr10plus: Option<Hdr10Plus>,
+}
+
+/// Why a pass stopped short
+#[derive(Debug)]
+pub(crate) enum Failure {
+    Cancelled,
+    Io(io::Error),
+    /// The stream or an RPU in it is not what the pass can read
+    Stream(String),
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Failure {
+        Failure::Io(error)
+    }
+}
+
+/// Progress as the share of the bytes, reported in half-percent steps
+pub(crate) struct Progress<'a> {
+    len: u64,
+    reported: u32,
+    sink: &'a mut dyn FnMut(f32),
+}
+
+impl<'a> Progress<'a> {
+    pub(crate) fn new(len: u64, sink: &'a mut dyn FnMut(f32)) -> Progress<'a> {
+        Progress {
+            len,
+            reported: u32::MAX,
+            sink,
+        }
+    }
+
+    pub(crate) fn at(&mut self, bytes: u64) {
+        let share = if self.len == 0 {
+            1.0
+        } else {
+            (bytes as f64 / self.len as f64).min(1.0) as f32
+        };
+        let step = (share * 200.0) as u32;
+        if step != self.reported {
+            self.reported = step;
+            (self.sink)(share);
+        }
+    }
+}
+
+/// The pass `conversion` asks for. Blocks until the output is written.
+/// `cancel` is read once per chunk
+pub(crate) fn convert(
+    conversion: &Conversion,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<convert::Summary, Failure> {
+    let out = BufWriter::with_capacity(CHUNK, File::create(&conversion.output)?);
+    let pass = convert::Pass::new(out, conversion.dolby_vision.as_ref(), conversion.hdr10plus);
+    let summary = match conversion.format {
+        StreamFormat::Raw => convert::stream(&conversion.input, pass, progress, cancel),
+        StreamFormat::Matroska => {
+            matroska::matroska(&conversion.input, conversion.track, pass, progress, cancel)
+        }
+    }?;
+    if conversion.dolby_vision.is_some() && summary.rpus == 0 {
+        return Err(Failure::Stream("the stream carries no RPU".to_owned()));
+    }
+
+    Ok(summary)
+}
+
+/// `convert` as a job's work
+pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, JobError> {
+    match convert(conversion, &mut |p| sink.progress(p), sink.cancel()) {
+        Ok(summary) => {
+            let counted = [
+                (summary.duplicates, "duplicate RPUs dropped"),
+                (summary.unread_seis, "unreadable SEI NALs kept"),
+            ];
+            let mut outcome = JobOutcome::Success;
+            for (count, what) in counted {
+                if count > 0 {
+                    sink.warning(format!("{count} {what}"));
+                    outcome = JobOutcome::SuccessWithWarnings;
+                }
+            }
+            Ok(outcome)
+        }
+        Err(Failure::Cancelled) => Err(JobError::Cancelled),
+        Err(Failure::Io(error)) => Err(JobError::Io(error)),
+        Err(Failure::Stream(message)) => {
+            sink.error(message.clone());
+            Err(JobError::Conversion {
+                errors: vec![message],
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::DvTarget;
+    use crate::testing::{annex_b, matroska_hevc, nals, rpu_nal};
+
+    #[test]
+    fn progress_steps_by_half_a_percent_and_ends_at_one() {
+        let mut seen = Vec::new();
+        let mut sink = |p| seen.push(p);
+        let mut progress = Progress::new(1000, &mut sink);
+        for bytes in [0, 1, 4, 5, 6, 500, 999, 1000, 1000] {
+            progress.at(bytes);
+        }
+        assert_eq!(seen, [0.0, 0.005, 0.5, 0.999, 1.0]);
+
+        let mut seen = Vec::new();
+        let mut sink = |p| seen.push(p);
+        Progress::new(0, &mut sink).at(0);
+        assert_eq!(seen, [1.0], "an empty file is done at once");
+    }
+
+    #[test]
+    fn a_conversion_writes_its_output_and_a_stream_without_rpus_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let rpu = rpu_nal("transformers");
+        let idr: &[u8] = &[0x26, 0x01, 0xAF];
+        let input = dir.path().join("in.hevc");
+        std::fs::write(&input, annex_b(&[idr, &rpu, &[0x7E, 0x01, 0xAA]])).unwrap();
+        let conversion = Conversion {
+            input: input.clone(),
+            format: StreamFormat::Raw,
+            track: None,
+            output: dir.path().join("out.hevc"),
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
+        };
+
+        convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let out = std::fs::read(&conversion.output).unwrap();
+        assert_eq!(nals(&out).len(), 2);
+        assert_eq!(rpu_info(nals(&out)[1]).unwrap().profile, 8);
+
+        std::fs::write(&input, annex_b(&[idr, idr])).unwrap();
+        let failed = convert(&conversion, &mut |_| {}, &AtomicBool::new(false));
+        assert!(
+            matches!(failed, Err(Failure::Stream(ref m)) if m.contains("no RPU")),
+            "got: {failed:?}"
+        );
+        assert!(StreamFormat::of(&ContainerInfo::default()).is_none());
+    }
+
+    #[test]
+    fn a_matroska_track_is_converted_with_the_records_sets_behind_its_delimiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let rpu = rpu_nal("transformers");
+        let aud: &[u8] = &[0x46, 0x01, 0x50];
+        let vps: &[u8] = &[0x40, 0x01, 0x0C];
+        let sps: &[u8] = &[0x42, 0x01, 0x01];
+        let pps: &[u8] = &[0x44, 0x01, 0xC0];
+        let idr: &[u8] = &[0x26, 0x01, 0xAF];
+        let trail: &[u8] = &[0x02, 0x01, 0xD0];
+        let el: &[u8] = &[0x7E, 0x01, 0xAA];
+        let input = dir.path().join("in.mkv");
+        let blocks: &[&[&[u8]]] = &[&[aud, idr, &rpu, el], &[aud, trail, &rpu, el]];
+        std::fs::write(&input, matroska_hevc(&[vps, sps, pps], blocks)).unwrap();
+        let conversion = Conversion {
+            input: input.clone(),
+            format: StreamFormat::Matroska,
+            track: Some(1),
+            output: dir.path().join("out.hevc"),
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
+        };
+
+        let mut seen = Vec::new();
+        let summary = convert(&conversion, &mut |p| seen.push(p), &AtomicBool::new(false)).unwrap();
+        assert_eq!(summary.rpus, 2);
+        let out = std::fs::read(&conversion.output).unwrap();
+        let kinds: Vec<u8> = nals(&out).iter().map(|n| n[0] >> 1).collect();
+        assert_eq!(
+            kinds,
+            [35, 32, 33, 34, 19, 62, 35, 1, 62],
+            "the sets follow the first delimiter, the layer is gone"
+        );
+        assert_eq!(rpu_info(nals(&out)[5]).unwrap().profile, 8);
+        assert_eq!(seen.last(), Some(&1.0));
+
+        // a first block with its own parameter sets gets nothing added
+        let blocks: &[&[&[u8]]] = &[&[vps, sps, pps, idr, &rpu, el]];
+        std::fs::write(&input, matroska_hevc(&[vps, sps, pps], blocks)).unwrap();
+        convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let out = std::fs::read(&conversion.output).unwrap();
+        assert_eq!(nals(&out).len(), 5);
+    }
+
+    /// Set `REMUXKIT_DV_CLIP` to a profile 7 Matroska file to compare the
+    /// pass with dovi_tool in `tools/` byte for byte
+    #[test]
+    fn the_pass_writes_the_bytes_dovi_tool_writes() {
+        let Ok(clip) = std::env::var("REMUXKIT_DV_CLIP") else {
+            return;
+        };
+        let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools")
+            .join(format!("dovi_tool{}", std::env::consts::EXE_SUFFIX));
+        if !tool.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir.path().join("reference.hevc");
+        let status = std::process::Command::new(&tool)
+            .args(["-m", "2", "convert", "--discard", "-i"])
+            .arg(&clip)
+            .arg("-o")
+            .arg(&reference)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "dovi_tool failed on {clip}");
+
+        let conversion = Conversion {
+            input: clip.into(),
+            format: StreamFormat::Matroska,
+            track: None,
+            output: dir.path().join("ours.hevc"),
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
+        };
+        convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let ours = std::fs::read(&conversion.output).unwrap();
+        let theirs = std::fs::read(&reference).unwrap();
+        assert_eq!(ours.len(), theirs.len(), "the lengths differ");
+        assert!(ours == theirs, "the bytes differ");
+    }
+}

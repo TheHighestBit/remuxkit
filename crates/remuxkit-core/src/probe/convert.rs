@@ -187,7 +187,7 @@ pub(crate) fn attach_bitstream(tracks: &mut [Track], nth: usize, frame: RawFrame
     v.bitstream = Some(bs);
 }
 
-/// Attaches what dovi_tool read from the `nth` video track's first RPU.
+/// Attaches what the `nth` video track's first RPU says.
 /// Without a DOVI record, as on a bare stream, the RPU is the only word
 /// on the profile
 pub(crate) fn attach_rpu(tracks: &mut [Track], nth: usize, rpu: RpuInfo) {
@@ -281,7 +281,7 @@ impl From<RawStream> for Track {
                     hdr: hdr_format(&raw),
                     hdr10: hdr10_info(&raw),
                     bitstream: None, // attached later via frame analysis
-                    rpu: None,       // attached later from dovi_tool
+                    rpu: None,       // attached later from the first RPU
                     header: None,    // attached later from mkvmerge
                     common: common(&raw),
                 })),

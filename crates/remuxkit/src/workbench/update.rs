@@ -589,7 +589,7 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 mod tests {
     use remuxkit_core::changes::changes;
     use remuxkit_core::probe::Attachment;
-    use remuxkit_core::spec::{Destination, DolbyVision, VideoIntents};
+    use remuxkit_core::spec::{Destination, DolbyVision, DvTarget, VideoIntents};
     use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
 
     use super::*;
@@ -704,7 +704,11 @@ mod tests {
 
     fn dv81() -> Intents {
         Intents::Video(VideoIntents {
-            dolby_vision: Some(DolbyVision::Profile81),
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
         })
     }
 

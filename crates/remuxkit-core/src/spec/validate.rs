@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use super::transform::targets;
 use super::{
-    AttachmentSelection, Destination, ExtractRef, Intents, RemuxSpec, TrackRef, same_path,
+    ActiveArea, AttachmentSelection, Destination, DolbyVision, DvTarget, ExtractRef, Intents,
+    RemuxSpec, TrackRef, same_path,
 };
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
 use crate::ops;
-use crate::probe::{HdrFormat, MediaInfo, RpuInfo, TrackCommon, TrackKind};
+use crate::probe::{HdrFormat, MediaInfo, TrackCommon, TrackKind};
 
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
@@ -120,8 +122,23 @@ pub enum SpecError {
     )]
     TransformNotMatroska { track: TrackRef },
 
-    #[error("track {track} is {found}, not Dolby Vision profile 7")]
-    NotDolbyVision7 { track: TrackRef, found: HdrFormat },
+    #[error("track {track} is {found}, not Dolby Vision")]
+    NotDolbyVision { track: TrackRef, found: HdrFormat },
+
+    #[error("track {track} cannot become Dolby Vision {target}")]
+    DolbyVisionTargetUnavailable { track: TrackRef, target: DvTarget },
+
+    #[error("track {track} drops its Dolby Vision, so there is nothing to edit")]
+    DolbyVisionRemovedExclusive { track: TrackRef },
+
+    #[error("track {track}: the active area offsets leave no picture")]
+    ActiveAreaExceedsFrame { track: TrackRef },
+
+    #[error("track {track} is CM v2.9 already")]
+    DolbyVisionCmAlready { track: TrackRef },
+
+    #[error("track {track} carries no HDR10+ metadata to drop")]
+    NoHdr10Plus { track: TrackRef },
 
     #[error("track {track} declares Dolby Vision, but its frames carry no RPUs to convert")]
     DolbyVisionWithoutRpu { track: TrackRef },
@@ -356,10 +373,24 @@ impl RemuxSpec {
                 continue;
             }
 
+            let probe = &probes[track.source];
             match &t.intents {
                 Intents::Video(video) => {
-                    if video.dolby_vision.is_some() {
-                        errors.extend(dolby_vision_blocker(track, &probes[track.source]));
+                    if let Some(dv) = &video.dolby_vision {
+                        if dv.asks_nothing() && video.hdr10plus.is_none() {
+                            errors.push(SpecError::TransformEmpty { track });
+                        }
+                        match dolby_vision_blocker(track, probe) {
+                            Some(blocker) => errors.push(blocker),
+                            None => errors.extend(dolby_vision_gates(track, dv, probe)),
+                        }
+                    }
+                    let hdr10plus = probe
+                        .video(track.id)
+                        .and_then(|v| v.bitstream.as_ref())
+                        .is_some_and(|b| b.hdr10plus);
+                    if video.hdr10plus.is_some() && !hdr10plus {
+                        errors.push(SpecError::NoHdr10Plus { track });
                     }
                 }
             }
@@ -404,31 +435,70 @@ fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
     errors
 }
 
-/// Why the video `track` of `probe` cannot become Dolby Vision profile
-/// 8.1
+/// Why the video `track` of `probe` has no Dolby Vision to work on
 pub(super) fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option<SpecError> {
     let video = probe.video(track.id)?;
 
     match video.rpu {
-        Some(RpuInfo { profile: 7, .. }) => None,
+        Some(_) => None,
         None if video.bitstream.as_ref().is_some_and(|b| b.dv_rpu) => {
             Some(SpecError::DolbyVisionRpuUnread { track })
         }
         // a record with nothing behind it has nothing to convert
         None if video.dovi.is_some() => Some(SpecError::DolbyVisionWithoutRpu { track }),
-        _ => Some(SpecError::NotDolbyVision7 {
+        None => Some(SpecError::NotDolbyVision {
             track,
             found: video.hdr,
         }),
     }
 }
 
+/// What the target and the edits of `dolby_vision` break, given the RPU
+/// of `track`
+fn dolby_vision_gates(
+    track: TrackRef,
+    dolby_vision: &DolbyVision,
+    probe: &MediaInfo,
+) -> Vec<SpecError> {
+    let mut errors = Vec::new();
+    let Some(video) = probe.video(track.id) else {
+        return errors;
+    };
+
+    if !targets(video).contains(&dolby_vision.target) {
+        errors.push(SpecError::DolbyVisionTargetUnavailable {
+            track,
+            target: dolby_vision.target,
+        });
+    }
+    if dolby_vision.target == DvTarget::Removed && dolby_vision.has_edit() {
+        errors.push(SpecError::DolbyVisionRemovedExclusive { track });
+    }
+    if let Some(ActiveArea::Offsets {
+        left,
+        right,
+        top,
+        bottom,
+    }) = dolby_vision.active_area
+        && (u32::from(left) + u32::from(right) >= video.width
+            || u32::from(top) + u32::from(bottom) >= video.height)
+    {
+        errors.push(SpecError::ActiveAreaExceedsFrame { track });
+    }
+    if dolby_vision.cm_version.is_some() && video.rpu.is_some_and(|r| r.dm_version != 2) {
+        errors.push(SpecError::DolbyVisionCmAlready { track });
+    }
+
+    errors
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{BitstreamInfo, DoviInfo, DvProfile, Enhancement, Track};
+    use crate::probe::{BitstreamInfo, DoviInfo, DvProfile, Enhancement, RpuInfo, Track};
     use crate::spec::{
-        DolbyVision, Extraction, Offer, TrackSelection, TrackTransform, VideoIntents, offers,
+        CmVersion, DolbyVision, DvTarget, Extraction, Hdr10Plus, Offer, TrackSelection,
+        TrackTransform, VideoIntents, offers,
     };
     use crate::testing::{attachment, info, subtitle, video};
     use std::path::Path;
@@ -1175,6 +1245,9 @@ mod tests {
             profile: number,
             enhancement: (number == 7).then_some(Enhancement::Mel),
             dm_version: 1,
+            active_area: None,
+            level6: None,
+            mapped: true,
         }
     }
 
@@ -1182,7 +1255,11 @@ mod tests {
         TrackTransform {
             track,
             intents: Intents::Video(VideoIntents {
-                dolby_vision: Some(DolbyVision::Profile81),
+                dolby_vision: Some(DolbyVision {
+                    target: DvTarget::Profile81,
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
             }),
         }
     }
@@ -1309,7 +1386,7 @@ mod tests {
     }
 
     #[test]
-    fn dolby_vision_needs_a_matroska_profile_7_source_with_rpus() {
+    fn dolby_vision_needs_a_matroska_source_with_rpus_and_an_offered_target() {
         let video = TrackRef::input(0);
         let with_transform = |probe: &MediaInfo| {
             let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
@@ -1329,24 +1406,34 @@ mod tests {
             offers(video, &p7),
             [Offer::DolbyVision {
                 from: DvProfile::P7,
-                targets: vec![DolbyVision::Profile81],
+                enhancement: Some(Enhancement::Mel),
+                targets: vec![
+                    DvTarget::Profile81,
+                    DvTarget::Profile81Mapped,
+                    DvTarget::Removed,
+                    DvTarget::Keep
+                ],
+                active_area: None,
+                level6: None,
+                cm_v40: false,
             }]
         );
         assert!(offers(TrackRef::input(1), &p7).is_empty());
         assert!(offers(video, &mp4).is_empty());
         assert!(offers(video, &matroska()).is_empty());
 
+        // profile 8 has no 8.1 to become
         let already = dolby_vision(DvProfile::P8 { compat_id: 1 });
         assert_eq!(
             with_transform(&already),
-            Err(vec![SpecError::NotDolbyVision7 {
+            Err(vec![SpecError::DolbyVisionTargetUnavailable {
                 track: video,
-                found: HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 }),
+                target: DvTarget::Profile81,
             }])
         );
         assert_eq!(
             with_transform(&matroska()),
-            Err(vec![SpecError::NotDolbyVision7 {
+            Err(vec![SpecError::NotDolbyVision {
                 track: video,
                 found: HdrFormat::Sdr,
             }])
@@ -1421,10 +1508,110 @@ mod tests {
         assert_eq!(bare(Some(DvProfile::P7)), Ok(()));
         assert_eq!(
             bare(None),
-            Err(vec![SpecError::NotDolbyVision7 {
+            Err(vec![SpecError::NotDolbyVision {
                 track,
                 found: HdrFormat::Hdr10,
             }])
         );
+    }
+
+    #[test]
+    fn the_target_and_the_edits_are_gated_on_the_rpu() {
+        // a MEL source, CM v2.9, 1920 by 1080
+        let probe = dolby_vision(DvProfile::P7);
+        let video = TrackRef::input(0);
+        let with = |dv: DolbyVision| {
+            let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+            spec.transforms.push(TrackTransform {
+                track: video,
+                intents: Intents::Video(VideoIntents {
+                    dolby_vision: Some(dv),
+                    hdr10plus: None,
+                }),
+            });
+            spec.validate(from_ref(&probe))
+        };
+        let target = |target| DolbyVision {
+            target,
+            ..DolbyVision::default()
+        };
+        let unavailable = |target| {
+            Err(vec![SpecError::DolbyVisionTargetUnavailable {
+                track: video,
+                target,
+            }])
+        };
+
+        assert_eq!(with(target(DvTarget::Profile81Mapped)), Ok(()));
+        assert_eq!(with(target(DvTarget::Removed)), Ok(()));
+        // MEL to MEL, and 8.4 off a PQ layer
+        assert_eq!(with(target(DvTarget::Mel)), unavailable(DvTarget::Mel));
+        assert_eq!(
+            with(target(DvTarget::Profile84)),
+            unavailable(DvTarget::Profile84)
+        );
+        // Keep alone asks for nothing
+        assert_eq!(
+            with(target(DvTarget::Keep)),
+            Err(vec![SpecError::TransformEmpty { track: video }])
+        );
+        let edit = |active_area| DolbyVision {
+            active_area: Some(active_area),
+            ..DolbyVision::default()
+        };
+        assert_eq!(with(edit(ActiveArea::Crop)), Ok(()));
+        assert_eq!(
+            with(DolbyVision {
+                target: DvTarget::Removed,
+                ..edit(ActiveArea::Crop)
+            }),
+            Err(vec![SpecError::DolbyVisionRemovedExclusive {
+                track: video
+            }])
+        );
+        let wide = ActiveArea::Offsets {
+            left: 1000,
+            right: 920,
+            top: 0,
+            bottom: 0,
+        };
+        assert_eq!(
+            with(edit(wide)),
+            Err(vec![SpecError::ActiveAreaExceedsFrame { track: video }])
+        );
+        let fits = ActiveArea::Offsets {
+            left: 0,
+            right: 0,
+            top: 138,
+            bottom: 138,
+        };
+        assert_eq!(with(edit(fits)), Ok(()));
+        assert_eq!(
+            with(DolbyVision {
+                cm_version: Some(CmVersion::V29),
+                ..DolbyVision::default()
+            }),
+            Err(vec![SpecError::DolbyVisionCmAlready { track: video }])
+        );
+
+        // HDR10+ needs the metadata in the frames
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track: video,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: None,
+                hdr10plus: Some(Hdr10Plus::Drop),
+            }),
+        });
+        assert_eq!(
+            spec.validate(from_ref(&probe)),
+            Err(vec![SpecError::NoHdr10Plus { track: video }])
+        );
+        let mut plus = probe.clone();
+        let Track::Video(v) = &mut plus.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        v.bitstream.as_mut().unwrap().hdr10plus = true;
+        assert_eq!(spec.validate(from_ref(&plus)), Ok(()));
     }
 }

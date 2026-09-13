@@ -1,10 +1,10 @@
 use crate::languages;
 use crate::probe::display::format_size;
-use crate::probe::{DvProfile, HdrFormat, MediaInfo, TrackCommon, TrackKind};
+use crate::probe::{DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, TrackCommon, TrackKind};
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
-    Destination, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
-    attachment_name,
+    Destination, DvTarget, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
+    TrackSelection, attachment_name,
 };
 
 /// How the output differs from the source
@@ -99,10 +99,33 @@ pub enum Change {
     },
 }
 
-/// What a transform does to the track
+/// One thing a transform does to the track
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum TransformChange {
-    DolbyVision { from: DvProfile, to: DvProfile },
+    /// The profile, and the enhancement layer when the profile stays
+    DolbyVision {
+        from: DvProfile,
+        from_layer: Option<Enhancement>,
+        /// `None` once the Dolby Vision is removed
+        to: Option<DvProfile>,
+        to_layer: Option<Enhancement>,
+    },
+    /// The L5 offsets: left, right, top, bottom
+    ActiveArea {
+        from: Option<[u16; 4]>,
+        to: [u16; 4],
+    },
+    Level6 {
+        from: Option<Level6>,
+        to: Level6,
+    },
+    /// The DM version: 1 is CM v2.9, 2 is CM v4.0
+    CmVersion {
+        from: u8,
+        to: u8,
+    },
+    /// The ST 2094-40 SEI messages dropped
+    Hdr10Plus,
     // TODO: the other video intents, audio and subtitle transforms
 }
 
@@ -240,17 +263,45 @@ impl Change {
                 kind,
                 change,
                 ..
-            } => match change {
-                TransformChange::DolbyVision { from, to } => line
-                    .subject(*kind, *track)
-                    .joiner(" ")
-                    .verb("Dolby Vision")
-                    .joiner(": ")
-                    .span(
-                        Role::DolbyVision,
-                        format!("{} → {}", profile(*from), profile(*to)),
-                    ),
-            },
+            } => {
+                let line = line.subject(*kind, *track).joiner(" ");
+                let none = || "none".to_owned();
+                match change {
+                    TransformChange::DolbyVision {
+                        from,
+                        from_layer,
+                        to,
+                        to_layer,
+                    } => {
+                        // the layers are named when they are what changes
+                        let layered = *to == Some(*from);
+                        let was = dolby_vision(*from, from_layer.filter(|_| layered));
+                        let becomes =
+                            to.map_or_else(none, |p| dolby_vision(p, to_layer.filter(|_| layered)));
+                        line.verb("Dolby Vision")
+                            .joiner(": ")
+                            .span(Role::DolbyVision, format!("{was} → {becomes}"))
+                    }
+                    TransformChange::ActiveArea { from, to } => line
+                        .verb("active area")
+                        .joiner(": ")
+                        .text(format!("{} → {}", from.map_or_else(none, area), area(*to))),
+                    TransformChange::Level6 { from, to } => {
+                        line.verb("L6").joiner(": ").text(format!(
+                            "{} → {}",
+                            from.as_ref().map_or_else(none, level6),
+                            level6(to)
+                        ))
+                    }
+                    TransformChange::CmVersion { from, to } => line
+                        .verb("CM")
+                        .joiner(": ")
+                        .text(format!("{} → {}", cm(*from), cm(*to))),
+                    TransformChange::Hdr10Plus => {
+                        line.verb("HDR10+").joiner(": ").span(Role::Hdr, "dropped")
+                    }
+                }
+            }
             Change::Extract {
                 track,
                 kind,
@@ -358,34 +409,114 @@ pub fn profile(profile: DvProfile) -> String {
     }
 }
 
-/// The transform's line, when the probe knows what the track is now: a
-/// video track with a Dolby Vision profile to convert from. Otherwise
-/// there is nothing true to print, and `validate` reports why
-fn transform_change(
+/// `P7 FEL`, or the profile alone without a layer
+fn dolby_vision(p: DvProfile, layer: Option<Enhancement>) -> String {
+    match layer {
+        Some(layer) => format!("{} {}", profile(p), enhancement(layer)),
+        None => profile(p),
+    }
+}
+
+pub fn enhancement(layer: Enhancement) -> &'static str {
+    match layer {
+        Enhancement::Mel => "MEL",
+        Enhancement::Fel => "FEL",
+    }
+}
+
+/// `0/0/280/280`: left, right, top, bottom
+pub fn area(offsets: [u16; 4]) -> String {
+    offsets
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `4000/50/5183/1180`: the mastering display's maximum and minimum,
+/// MaxCLL and MaxFALL
+pub fn level6(l6: &Level6) -> String {
+    format!(
+        "{}/{}/{}/{}",
+        l6.max_display_mastering_luminance,
+        l6.min_display_mastering_luminance,
+        l6.max_content_light_level,
+        l6.max_frame_average_light_level
+    )
+}
+
+/// `v2.9` or `v4.0`, from the DM version
+pub fn cm(dm_version: u8) -> String {
+    match dm_version {
+        2 => "v4.0",
+        _ => "v2.9",
+    }
+    .to_owned()
+}
+
+/// The transform's lines, one per thing it does, when the probe knows
+/// what the track is now. Otherwise there is nothing true to print, and
+/// `validate` reports why
+fn transform_changes(
     track: TrackRef,
     kind: TrackKind,
     kept: bool,
     extracted: bool,
     intents: &Intents,
     probe: &MediaInfo,
-) -> Option<Change> {
-    let change = match intents {
-        Intents::Video(video) => {
-            let HdrFormat::DolbyVision(from) = probe.video(track.id)?.hdr else {
-                return None;
-            };
-            let to = video.dolby_vision?.profile();
-            TransformChange::DolbyVision { from, to }
-        }
+) -> Vec<Change> {
+    let mut changes: Vec<TransformChange> = Vec::new();
+    let Intents::Video(video) = intents;
+    let Some(found) = probe.video(track.id) else {
+        return Vec::new();
     };
 
-    Some(Change::Transform {
-        track,
-        kind,
-        kept,
-        extracted,
-        change,
-    })
+    if let Some(dv) = &video.dolby_vision
+        && let HdrFormat::DolbyVision(from) = found.hdr
+    {
+        let rpu = found.rpu;
+        let from_layer = rpu.and_then(|r| r.enhancement);
+        if dv.target != DvTarget::Keep {
+            changes.push(TransformChange::DolbyVision {
+                from,
+                from_layer,
+                to: dv.target.profile(from),
+                to_layer: dv.target.enhancement(from_layer),
+            });
+        }
+        if let Some(area) = dv.active_area {
+            changes.push(TransformChange::ActiveArea {
+                from: rpu.and_then(|r| r.active_area),
+                to: area.offsets(),
+            });
+        }
+        if let Some(l6) = dv.level6 {
+            changes.push(TransformChange::Level6 {
+                from: rpu.and_then(|r| r.level6),
+                to: l6,
+            });
+        }
+        if dv.cm_version.is_some() {
+            changes.push(TransformChange::CmVersion {
+                from: rpu.map_or(1, |r| r.dm_version),
+                to: 1,
+            });
+        }
+    }
+    if video.hdr10plus.is_some() {
+        changes.push(TransformChange::Hdr10Plus);
+    }
+
+    changes
+        .into_iter()
+        .map(|change| Change::Transform {
+            track,
+            kind,
+            kept,
+            extracted,
+            change,
+        })
+        .collect()
 }
 
 /// Calculates the differences between the sources and the resulting
@@ -453,7 +584,7 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
                 .iter()
                 .any(|e| matches!(e, Extraction::Track { track: t, .. } if *t == track));
 
-            out.extend(transform_change(
+            out.extend(transform_changes(
                 track,
                 kind,
                 kept,
@@ -636,7 +767,10 @@ fn present(value: Option<&str>) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::probe::Track;
-    use crate::spec::{AttachmentSelection, DolbyVision, TrackTransform, VideoIntents};
+    use crate::spec::{
+        ActiveArea, AttachmentSelection, CmVersion, DolbyVision, Hdr10Plus, TrackTransform,
+        VideoIntents,
+    };
     use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
 
@@ -1203,7 +1337,9 @@ mod tests {
                     extracted: false,
                     change: TransformChange::DolbyVision {
                         from: DvProfile::P7,
-                        to: DvProfile::P8 { compat_id: 1 },
+                        from_layer: Some(Enhancement::Fel),
+                        to: Some(DvProfile::P8 { compat_id: 1 }),
+                        to_layer: None,
                     },
                 },
                 "video #0 Dolby Vision: P7 → P8.1",
@@ -1212,6 +1348,61 @@ mod tests {
 
         for (change, expected) in cases {
             assert_eq!(change.to_string(), expected);
+        }
+
+        let transform = |change| Change::Transform {
+            track: TrackRef::input(0),
+            kind: TrackKind::Video,
+            kept: true,
+            extracted: false,
+            change,
+        };
+        let lines = [
+            (
+                TransformChange::DolbyVision {
+                    from: DvProfile::P7,
+                    from_layer: Some(Enhancement::Fel),
+                    to: Some(DvProfile::P7),
+                    to_layer: Some(Enhancement::Mel),
+                },
+                "video #0 Dolby Vision: P7 FEL → P7 MEL",
+            ),
+            (
+                TransformChange::DolbyVision {
+                    from: DvProfile::P7,
+                    from_layer: Some(Enhancement::Fel),
+                    to: None,
+                    to_layer: None,
+                },
+                "video #0 Dolby Vision: P7 → none",
+            ),
+            (
+                TransformChange::ActiveArea {
+                    from: Some([0, 0, 276, 276]),
+                    to: [0; 4],
+                },
+                "video #0 active area: 0/0/276/276 → 0/0/0/0",
+            ),
+            (
+                TransformChange::Level6 {
+                    from: None,
+                    to: Level6 {
+                        max_display_mastering_luminance: 4000,
+                        min_display_mastering_luminance: 50,
+                        max_content_light_level: 1000,
+                        max_frame_average_light_level: 400,
+                    },
+                },
+                "video #0 L6: none → 4000/50/1000/400",
+            ),
+            (
+                TransformChange::CmVersion { from: 2, to: 1 },
+                "video #0 CM: v4.0 → v2.9",
+            ),
+            (TransformChange::Hdr10Plus, "video #0 HDR10+: dropped"),
+        ];
+        for (change, expected) in lines {
+            assert_eq!(transform(change).to_string(), expected);
         }
     }
 
@@ -1228,9 +1419,70 @@ mod tests {
         TrackTransform {
             track,
             intents: Intents::Video(VideoIntents {
-                dolby_vision: Some(DolbyVision::Profile81),
+                dolby_vision: Some(DolbyVision {
+                    target: DvTarget::Profile81,
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
             }),
         }
+    }
+
+    #[test]
+    fn each_field_of_the_set_is_a_line_of_its_own() {
+        let mut probe = dolby_vision();
+        let video = TrackRef::input(0);
+        let Track::Video(v) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        v.rpu = crate::testing::dolby_vision_7(0).common().and(None);
+        let Track::Video(fel) = crate::testing::dolby_vision_7(0) else {
+            unreachable!()
+        };
+        v.rpu = fel.rpu;
+        let mut s = spec(&probe);
+        s.transforms.push(TrackTransform {
+            track: video,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    target: DvTarget::Mel,
+                    active_area: Some(ActiveArea::Crop),
+                    level6: None,
+                    cm_version: Some(CmVersion::V29),
+                }),
+                hdr10plus: Some(Hdr10Plus::Drop),
+            }),
+        });
+
+        let lines: Vec<String> = changes(&s, from_ref(&probe))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "video #0 Dolby Vision: P7 FEL → P7 MEL",
+                "video #0 active area: 0/0/280/280 → 0/0/0/0",
+                "video #0 CM: v4.0 → v2.9",
+                "video #0 HDR10+: dropped",
+            ]
+        );
+
+        // Keep is no line: the edits alone change the track
+        s.transforms[0].intents = Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                active_area: Some(ActiveArea::Crop),
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
+        });
+        assert_eq!(
+            changes(&s, from_ref(&probe))
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["video #0 active area: 0/0/280/280 → 0/0/0/0"]
+        );
     }
 
     #[test]
@@ -1250,7 +1502,9 @@ mod tests {
             extracted: true,
             change: TransformChange::DolbyVision {
                 from: DvProfile::P7,
-                to: DvProfile::P8 { compat_id: 1 },
+                from_layer: None,
+                to: Some(DvProfile::P8 { compat_id: 1 }),
+                to_layer: None,
             },
         };
         assert_eq!(

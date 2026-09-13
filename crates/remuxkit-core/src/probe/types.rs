@@ -512,8 +512,8 @@ pub struct VideoTrack {
     pub hdr10: Option<Hdr10Info>, // static HDR10 metadata, from side data records
     pub dovi: Option<DoviInfo>,   // from the DOVI side data record
     pub bitstream: Option<BitstreamInfo>, // first-frame analysis; None if the decode failed
-    /// From the first RPU dovi_tool finds; `None` when it finds none or
-    /// cannot read the source.
+    /// What the track's first RPU says. `None` when there is none, or
+    /// the stream could not be read
     pub rpu: Option<RpuInfo>,
     /// What mkvmerge declares about the track, see `TrackHeader`. `None`
     /// when the identification did not name the track
@@ -617,7 +617,7 @@ pub struct DoviInfo {
     pub compat_id: u8,
 }
 
-/// What `dovi_tool info --summary` says of the first RPU
+/// What the first RPU of a track says
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct RpuInfo {
     pub profile: u8,
@@ -625,6 +625,23 @@ pub struct RpuInfo {
     pub enhancement: Option<Enhancement>,
     /// 1 = CM v2.9, 2 = CM v4.0
     pub dm_version: u8,
+    /// The L5 letterbox offsets: left, right, top, bottom
+    pub active_area: Option<[u16; 4]>,
+    /// The L6 ST 2086 fallback values
+    pub level6: Option<Level6>,
+    /// Whether the mapping curves change the picture. Profile 8.1 carries
+    /// an identity mapping
+    pub mapped: bool,
+}
+
+/// The L6 ST 2086 fallback values of an RPU. The luminances are in nits,
+/// the minimum in ten-thousandths of a nit
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Level6 {
+    pub max_display_mastering_luminance: u16,
+    pub min_display_mastering_luminance: u16,
+    pub max_content_light_level: u16,
+    pub max_frame_average_light_level: u16,
 }
 
 /// The enhancement layer of a profile 7 stream

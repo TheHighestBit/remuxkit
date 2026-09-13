@@ -519,7 +519,7 @@ mod tests {
     #[test]
     fn a_transform_nothing_carries_ends_the_in_place_consent() {
         use remuxkit_core::spec::{
-            DolbyVision, Edit, Intents, TrackRef, TrackTransform, VideoIntents,
+            DolbyVision, DvTarget, Edit, Intents, TrackRef, TrackTransform, VideoIntents,
         };
         use remuxkit_core::testing::{audio, dolby_vision_7, info};
 
@@ -538,7 +538,11 @@ mod tests {
             edits.spec.transforms.push(TrackTransform {
                 track: TrackRef::input(0),
                 intents: Intents::Video(VideoIntents {
-                    dolby_vision: Some(DolbyVision::Profile81),
+                    dolby_vision: Some(DolbyVision {
+                        target: DvTarget::Profile81,
+                        ..DolbyVision::default()
+                    }),
+                    hdr10plus: None,
                 }),
             });
         });

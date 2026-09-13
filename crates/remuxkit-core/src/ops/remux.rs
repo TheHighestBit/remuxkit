@@ -168,8 +168,8 @@ pub(crate) fn verify(
                 }
             }
 
-            let short = transform::check(intents, video, &output.container);
-            out.extend(short.map(|d| Divergence {
+            let short = transform::check(intents, source, video, &output.container);
+            out.extend(short.into_iter().map(|d| Divergence {
                 track: Some(position),
                 ..d
             }));
@@ -304,7 +304,7 @@ mod tests {
         VideoTrack,
     };
     use crate::spec::{
-        AttachmentSelection, DolbyVision, Intents, TrackRef, TrackTransform, VideoIntents,
+        AttachmentSelection, DolbyVision, DvTarget, Intents, TrackRef, TrackTransform, VideoIntents,
     };
     use crate::testing::{common, info, subtitle, video};
 
@@ -583,6 +583,9 @@ mod tests {
             profile,
             enhancement: (profile == 7).then_some(Enhancement::Fel),
             dm_version: 1,
+            active_area: None,
+            level6: None,
+            mapped: profile == 7,
         };
         let set = |file: &mut MediaInfo, edit: &dyn Fn(&mut VideoTrack)| {
             let Track::Video(v) = &mut file.tracks[0] else {
@@ -607,7 +610,11 @@ mod tests {
         spec.transforms.push(TrackTransform {
             track: TrackRef::input(0),
             intents: Intents::Video(VideoIntents {
-                dolby_vision: Some(DolbyVision::Profile81),
+                dolby_vision: Some(DolbyVision {
+                    target: DvTarget::Profile81,
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
             }),
         });
 
@@ -621,10 +628,13 @@ mod tests {
         });
         assert_eq!(verify(&spec, from_ref(&source), &done), Vec::new());
 
-        // the stream as it was
+        // the stream as it was: the record and the RPU both say so
         assert_eq!(
             lines(&verify(&spec, from_ref(&source), &source)),
-            ["track 0 Dolby Vision: expected P8.1, got P7"]
+            [
+                "track 0 Dolby Vision: expected P8.1, got P7",
+                "track 0 RPU profile: expected 8, got 7",
+            ]
         );
 
         let mut layered = done.clone();

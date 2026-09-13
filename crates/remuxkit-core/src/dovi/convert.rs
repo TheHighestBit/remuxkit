@@ -1,0 +1,475 @@
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+use hevc_parser::HevcParser;
+use hevc_parser::hevc::{NAL_SEI_PREFIX, NAL_UNSPEC62, NAL_UNSPEC63, NALUnit};
+use hevc_parser::io::processor::{HevcProcessor, HevcProcessorOpts};
+use hevc_parser::io::{IoFormat, IoProcessor};
+
+use super::rpu::Edits;
+use super::sei::{self, Sei};
+use super::{CHUNK, Failure, Progress};
+use crate::spec::{DolbyVision, DvTarget, Hdr10Plus};
+
+/// The four-byte start code every NAL goes out with
+const START_CODE: [u8; 4] = [0, 0, 0, 1];
+
+/// One pass over the NAL units of a stream, writing what the intents
+/// make of each
+pub(crate) struct Pass<W: Write> {
+    out: W,
+    /// The RPU edits. `None` copies the RPU as it is
+    edits: Option<Edits>,
+    /// `Removed`: no RPU goes out
+    drop_rpu: bool,
+    keep_el: bool,
+    drop_hdr10plus: bool,
+    /// An RPU went out since the last slice. A second one is the
+    /// duplicate dovi_tool drops
+    rpu_pending: bool,
+    rpus: u64,
+    duplicates: u64,
+    /// SEI prefix NALs the drop could not read, kept as they were
+    unread_seis: u64,
+}
+
+/// What the pass counted
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Summary {
+    pub(crate) rpus: u64,
+    pub(crate) duplicates: u64,
+    pub(crate) unread_seis: u64,
+}
+
+impl<W: Write> Pass<W> {
+    pub(crate) fn new(
+        out: W,
+        dolby_vision: Option<&DolbyVision>,
+        hdr10plus: Option<Hdr10Plus>,
+    ) -> Pass<W> {
+        Pass {
+            out,
+            edits: dolby_vision.and_then(Edits::of),
+            drop_rpu: dolby_vision.is_some_and(|dv| dv.target == DvTarget::Removed),
+            keep_el: dolby_vision
+                .is_none_or(|dv| matches!(dv.target, DvTarget::Keep | DvTarget::Mel)),
+            drop_hdr10plus: hdr10plus == Some(Hdr10Plus::Drop),
+            rpu_pending: false,
+            rpus: 0,
+            duplicates: 0,
+            unread_seis: 0,
+        }
+    }
+
+    /// One NAL unit without its start code
+    pub(crate) fn nal(&mut self, data: &[u8]) -> Result<(), Failure> {
+        let Some(&first) = data.first() else {
+            return Ok(());
+        };
+        match first >> 1 {
+            NAL_UNSPEC63 if !self.keep_el => return Ok(()),
+            NAL_UNSPEC62 => {
+                self.rpus += 1;
+                if self.drop_rpu {
+                    return Ok(());
+                }
+                if self.rpu_pending {
+                    self.duplicates += 1;
+                    return Ok(());
+                }
+                self.rpu_pending = true;
+                if let Some(edits) = &self.edits {
+                    let rewritten = edits.rewrite(data).map_err(Failure::Stream)?;
+                    return self.write(&rewritten);
+                }
+            }
+            NAL_SEI_PREFIX if self.drop_hdr10plus => match sei::without_hdr10plus(data) {
+                Sei::Kept => {}
+                Sei::Unread => self.unread_seis += 1,
+                Sei::Dropped => return Ok(()),
+                Sei::Trimmed(trimmed) => return self.write(&trimmed),
+            },
+            kind if NALUnit::is_type_slice(kind) => self.rpu_pending = false,
+            _ => {}
+        }
+
+        self.write(data)
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), Failure> {
+        self.out.write_all(&START_CODE)?;
+        self.out.write_all(data)?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Summary, Failure> {
+        self.out.flush()?;
+        Ok(Summary {
+            rpus: self.rpus,
+            duplicates: self.duplicates,
+            unread_seis: self.unread_seis,
+        })
+    }
+}
+
+/// What the reader saw, shared with the driver that reports it
+#[derive(Default)]
+struct Reading {
+    bytes: AtomicU64,
+    error: Mutex<Option<io::Error>>,
+}
+
+/// A reader that fills the buffer it is given. hevc_parser takes a short
+/// read for the end of the stream
+pub(super) struct Counted<R> {
+    inner: R,
+    reading: Arc<Reading>,
+}
+
+impl<R> Counted<R> {
+    pub(super) fn new(inner: R) -> Counted<R> {
+        Counted {
+            inner,
+            reading: Arc::default(),
+        }
+    }
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.inner.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    *self.reading.error.lock().unwrap() =
+                        Some(io::Error::new(e.kind(), e.to_string()));
+                    return Err(e);
+                }
+            }
+        }
+        self.reading.bytes.fetch_add(filled as u64, Relaxed);
+        Ok(filled)
+    }
+}
+
+/// The pass as hevc_parser's callback over a bare stream
+struct Driver<'a, W: Write> {
+    input: PathBuf,
+    pass: Pass<W>,
+    reading: Arc<Reading>,
+    progress: Progress<'a>,
+    cancel: &'a AtomicBool,
+    /// The failure behind the error hevc_parser hands back
+    failure: Option<Failure>,
+}
+
+impl<W: Write> IoProcessor for Driver<'_, W> {
+    fn input(&self) -> &PathBuf {
+        &self.input
+    }
+
+    fn update_progress(&mut self, _delta: u64) {}
+
+    fn process_nals(
+        &mut self,
+        _parser: &HevcParser,
+        nals: &[NALUnit],
+        chunk: &[u8],
+    ) -> anyhow::Result<()> {
+        if self.cancel.load(Relaxed) {
+            self.failure = Some(Failure::Cancelled);
+            anyhow::bail!("cancelled");
+        }
+        for nal in nals {
+            if let Err(failure) = self.pass.nal(&chunk[nal.start..nal.end]) {
+                self.failure = Some(failure);
+                anyhow::bail!("failed");
+            }
+        }
+        self.progress.at(self.reading.bytes.load(Relaxed));
+        Ok(())
+    }
+
+    fn finalize(&mut self, _parser: &HevcParser) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// hevc_parser's walk over a bare stream, `parse_nals` off: it splits at
+/// the start codes and nothing more. A panic in it is a stream failure.
+/// It reads the first byte of a NAL unit that has none
+pub(super) fn split(reader: &mut dyn Read, processor: &mut dyn IoProcessor) -> Result<(), Failure> {
+    let opts = HevcProcessorOpts {
+        buffer_frame: false,
+        parse_nals: false,
+        limit: None,
+        container_opts: None,
+    };
+    let mut hevc = HevcProcessor::new(IoFormat::Raw, opts, CHUNK);
+    match std::panic::catch_unwind(AssertUnwindSafe(|| hevc.process_io(reader, processor))) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(Failure::Stream(error.to_string())),
+        Err(_) => Err(Failure::Stream(
+            "the stream could not be split into NAL units".to_owned(),
+        )),
+    }
+}
+
+/// One pass over the bare stream `input`
+pub(crate) fn stream<W: Write>(
+    input: &Path,
+    pass: Pass<W>,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<Summary, Failure> {
+    let file = File::open(input)?;
+    let len = file.metadata()?.len();
+    let mut reader = Counted::new(BufReader::with_capacity(CHUNK, file));
+    let reading = Arc::clone(&reader.reading);
+    let mut driver = Driver {
+        input: input.to_owned(),
+        pass,
+        reading: Arc::clone(&reading),
+        progress: Progress::new(len, progress),
+        cancel,
+        failure: None,
+    };
+    let result = split(&mut reader, &mut driver);
+    if let Some(failure) = driver.failure {
+        return Err(failure);
+    }
+    result?;
+    if let Some(error) = reading.error.lock().unwrap().take() {
+        return Err(Failure::Io(error));
+    }
+    let read = reading.bytes.load(Relaxed);
+    if read != len {
+        return Err(Failure::Stream(format!(
+            "the stream ended after {read} of {len} bytes"
+        )));
+    }
+    driver.progress.at(len);
+
+    driver.pass.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::Enhancement;
+    use crate::spec::{ActiveArea, CmVersion};
+    use crate::testing::{annex_b, nals, rpu_nal};
+
+    // hand-made NALs: the header bytes name the type, the rest is filler
+    const VPS: &[u8] = &[0x40, 0x01, 0x0C, 0x01];
+    const SPS: &[u8] = &[0x42, 0x01, 0x01, 0x02];
+    const PPS: &[u8] = &[0x44, 0x01, 0xC0];
+    const IDR: &[u8] = &[0x26, 0x01, 0xAF, 0x10, 0x20];
+    const TRAIL: &[u8] = &[0x02, 0x01, 0xD0, 0x30];
+    const EL: &[u8] = &[0x7E, 0x01, 0x7E, 0x01, 0xAA];
+    const SEI_PLAIN: &[u8] = &[0x4E, 0x01, 0x05, 0x03, 0x01, 0x02, 0x03, 0x80];
+
+    fn kinds(stream: &[u8]) -> Vec<u8> {
+        nals(stream).iter().map(|n| n[0] >> 1).collect()
+    }
+
+    fn run(
+        stream: &[u8],
+        dolby_vision: Option<DolbyVision>,
+        hdr10plus: Option<Hdr10Plus>,
+    ) -> (Vec<u8>, Summary) {
+        let mut out = Vec::new();
+        let mut pass = Pass::new(&mut out, dolby_vision.as_ref(), hdr10plus);
+        for nal in nals(stream) {
+            pass.nal(nal).unwrap();
+        }
+        let summary = pass.finish().unwrap();
+        (out, summary)
+    }
+
+    fn target(target: DvTarget) -> Option<DolbyVision> {
+        Some(DolbyVision {
+            target,
+            ..DolbyVision::default()
+        })
+    }
+
+    #[test]
+    fn profile_81_drops_the_enhancement_layer_and_rewrites_the_rpu() {
+        let rpu = rpu_nal("transformers");
+        let input = annex_b(&[VPS, SPS, PPS, IDR, &rpu, EL, TRAIL, &rpu, EL]);
+
+        let (out, summary) = run(&input, target(DvTarget::Profile81), None);
+        assert_eq!(kinds(&out), [32, 33, 34, 19, 62, 1, 62]);
+        assert_eq!(
+            summary,
+            Summary {
+                rpus: 2,
+                duplicates: 0,
+                unread_seis: 0,
+            }
+        );
+        let written = super::super::rpu_info(nals(&out)[4]).unwrap();
+        assert_eq!((written.profile, written.enhancement), (8, None));
+        assert!(out.starts_with(&START_CODE));
+        assert_eq!(
+            out.windows(4).filter(|w| *w == START_CODE).count(),
+            7,
+            "every NAL behind a four-byte start code"
+        );
+    }
+
+    #[test]
+    fn each_target_leaves_the_layers_it_says() {
+        let rpu = rpu_nal("transformers");
+        let input = annex_b(&[IDR, &rpu, EL]);
+
+        let (mel, _) = run(&input, target(DvTarget::Mel), None);
+        assert_eq!(kinds(&mel), [19, 62, 63], "MEL keeps the layer");
+        let written = super::super::rpu_info(nals(&mel)[1]).unwrap();
+        assert_eq!(written.enhancement, Some(Enhancement::Mel));
+
+        let (removed, summary) = run(&input, target(DvTarget::Removed), None);
+        assert_eq!(kinds(&removed), [19]);
+        assert_eq!(summary.rpus, 1, "the dropped RPUs are still counted");
+
+        let (mapped, _) = run(&input, target(DvTarget::Profile81Mapped), None);
+        assert_eq!(kinds(&mapped), [19, 62]);
+        assert!(super::super::rpu_info(nals(&mapped)[1]).unwrap().mapped);
+
+        // Keep alone copies the bytes
+        let (kept, _) = run(&input, target(DvTarget::Keep), None);
+        assert_eq!(kept, input);
+        let (untouched, _) = run(&input, None, None);
+        assert_eq!(untouched, input);
+
+        // Keep with an edit rewrites the RPU and keeps the layer
+        let (cropped, _) = run(
+            &input,
+            Some(DolbyVision {
+                active_area: Some(ActiveArea::Crop),
+                cm_version: Some(CmVersion::V29),
+                ..DolbyVision::default()
+            }),
+            None,
+        );
+        assert_eq!(kinds(&cropped), [19, 62, 63]);
+        let written = super::super::rpu_info(nals(&cropped)[1]).unwrap();
+        assert_eq!(
+            (written.profile, written.active_area),
+            (7, Some([0, 0, 0, 0]))
+        );
+    }
+
+    #[test]
+    fn a_second_rpu_before_the_next_slice_is_dropped() {
+        let rpu = rpu_nal("transformers");
+        let input = annex_b(&[IDR, &rpu, &rpu, TRAIL, &rpu]);
+
+        let (out, summary) = run(&input, target(DvTarget::Profile81), None);
+        assert_eq!(kinds(&out), [19, 62, 1, 62]);
+        assert_eq!(
+            summary,
+            Summary {
+                rpus: 3,
+                duplicates: 1,
+                unread_seis: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn the_hdr10plus_sei_goes_with_the_drop() {
+        let hdr10plus: Vec<u8> = [0x4E, 0x01, 0x04, 0x0A]
+            .into_iter()
+            .chain([0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 1, 2, 3])
+            .chain([0x80])
+            .collect();
+        let input = annex_b(&[SEI_PLAIN, &hdr10plus, IDR]);
+
+        let (out, _) = run(&input, None, Some(Hdr10Plus::Drop));
+        assert_eq!(nals(&out), [SEI_PLAIN, IDR]);
+        let (kept, _) = run(&input, None, None);
+        assert_eq!(kept, input);
+    }
+
+    #[test]
+    fn an_empty_nal_unit_is_a_stream_failure_and_no_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.hevc");
+        let run = |bytes: &[u8]| {
+            std::fs::write(&input, bytes).unwrap();
+            stream(
+                &input,
+                Pass::new(Vec::new(), None, None),
+                &mut |_| {},
+                &AtomicBool::new(false),
+            )
+        };
+
+        // two start codes in a row
+        let doubled = run(&annex_b(&[IDR, &[], TRAIL]));
+        assert!(
+            matches!(doubled, Err(Failure::Stream(_))),
+            "got: {doubled:?}"
+        );
+        // a start code at the very end
+        let trailing = run(&annex_b(&[IDR, TRAIL, &[]]));
+        assert!(
+            matches!(trailing, Err(Failure::Stream(_))),
+            "got: {trailing:?}"
+        );
+        assert!(run(&annex_b(&[IDR, TRAIL])).is_ok());
+    }
+
+    #[test]
+    fn a_bare_stream_file_is_read_whole_with_its_progress() {
+        let rpu = rpu_nal("transformers");
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.hevc");
+        let mut bytes = Vec::new();
+        for _ in 0..2000 {
+            bytes.extend(annex_b(&[IDR, &rpu, EL, TRAIL, &rpu, EL]));
+        }
+        std::fs::write(&input, &bytes).unwrap();
+
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        let pass = Pass::new(&mut out, target(DvTarget::Profile81).as_ref(), None);
+        let summary = stream(&input, pass, &mut |p| seen.push(p), &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            summary,
+            Summary {
+                rpus: 4000,
+                duplicates: 0,
+                unread_seis: 0,
+            }
+        );
+        assert_eq!(kinds(&out).len(), 8000, "the layer is gone");
+        assert!(seen.len() > 2, "more than one chunk: {seen:?}");
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "climbing: {seen:?}");
+        assert_eq!(seen.last(), Some(&1.0));
+
+        // a cancel is read on the first chunk
+        let mut out = Vec::new();
+        let pass = Pass::new(&mut out, None, None);
+        let cancelled = stream(&input, pass, &mut |_| {}, &AtomicBool::new(true));
+        assert!(matches!(cancelled, Err(Failure::Cancelled)));
+        assert!(out.is_empty());
+
+        let missing = stream(
+            &dir.path().join("none.hevc"),
+            Pass::new(Vec::new(), None, None),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(missing, Err(Failure::Io(_))));
+    }
+}

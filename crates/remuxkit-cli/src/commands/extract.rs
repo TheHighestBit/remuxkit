@@ -30,7 +30,8 @@ fn build_spec(
     opts: &ExtractOpts,
 ) -> anyhow::Result<RemuxSpec> {
     // a bare HEVC stream can also be extracted if a conversion is requested
-    let converted_stream = probes[0].container.is_hevc_stream() && !opts.dolby_vision.is_empty();
+    let converted_stream =
+        probes[0].container.is_hevc_stream() && !opts.dolby_vision.tracks().is_empty();
     anyhow::ensure!(
         probes[0].container.is_matroska() || converted_stream,
         "`{}` is not a Matroska file",
@@ -64,14 +65,14 @@ fn build_spec(
             kinds.join(" or ")
         );
     }
-    super::transform::add_dolby_vision(&mut spec, &opts.dolby_vision)
-        .map_err(|e| anyhow::anyhow!("--dolby-vision: {e}"))?;
+    super::transform::add(&mut spec, &opts.dolby_vision)?;
     // the converted stream is the file, so the flag alone names an item
-    for (track, _) in &opts.dolby_vision {
-        extractable(&spec, probes, *track).map_err(|e| anyhow::anyhow!("--dolby-vision: {e}"))?;
-        let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(*track));
+    for track in opts.dolby_vision.tracks() {
+        let flag = opts.dolby_vision.flag(track);
+        extractable(&spec, probes, track).map_err(|e| anyhow::anyhow!("{flag}: {e}"))?;
+        let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(track));
         if !listed {
-            items.push((ExtractRef::Track(*track), None));
+            items.push((ExtractRef::Track(track), None));
         }
     }
     items.extend(opts.attachments.iter().cloned());
@@ -205,7 +206,7 @@ mod tests {
     use crate::theme::Theme;
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::Track;
-    use remuxkit_core::spec::DolbyVision;
+    use remuxkit_core::spec::DvTarget;
     use remuxkit_core::testing::{attachment, fixture, info, subtitle, video};
 
     fn extract_opts() -> ExtractOpts {
@@ -213,7 +214,7 @@ mod tests {
             items: Vec::new(),
             kind: Vec::new(),
             attachments: Vec::new(),
-            dolby_vision: Vec::new(),
+            dolby_vision: crate::DolbyVisionOpts::default(),
             dir: None,
             overwrite: false,
             dry_run: false,
@@ -401,11 +402,20 @@ mod tests {
 
         // the conversion's id, named by its flag
         opts.kind.clear();
-        opts.dolby_vision = vec![(TrackRef::input(99), DolbyVision::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![(TrackRef::input(99), DvTarget::Profile81)];
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("--dolby-vision: track 99 does not exist"),
+            "got: {err}"
+        );
+        // named by an edit alone, the error carries that flag
+        opts.dolby_vision.dolby_vision.clear();
+        opts.dolby_vision.dv_crop = vec![TrackRef::input(99)];
+        let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("--dv-crop: track 99 does not exist"),
             "got: {err}"
         );
     }
@@ -424,7 +434,7 @@ mod tests {
             "got: {err}"
         );
 
-        opts.dolby_vision = vec![(TrackRef::input(0), DolbyVision::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![(TrackRef::input(0), DvTarget::Profile81)];
         let spec = build_spec(from_ref(&bare), "in.hevc".into(), &opts).unwrap();
         assert_eq!(spec.transforms.len(), 1);
         assert_eq!(paths(&spec).len(), 1);
@@ -469,7 +479,7 @@ mod tests {
     fn the_flag_alone_converts_and_writes() {
         let clip = fixture("transformers");
         let mut opts = extract_opts();
-        opts.dolby_vision = vec![(TrackRef::input(0), DolbyVision::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![(TrackRef::input(0), DvTarget::Profile81)];
 
         let spec = build_spec(from_ref(&clip), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.en.hevc")]);

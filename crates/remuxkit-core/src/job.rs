@@ -46,6 +46,12 @@ pub enum JobError {
         errors: Vec<String>,
     },
 
+    #[error("the conversion failed{}", error_list(errors))]
+    Conversion {
+        /// What the pass reported
+        errors: Vec<String>,
+    },
+
     #[error("failed to read the tool's output")]
     Io(#[from] std::io::Error),
 }

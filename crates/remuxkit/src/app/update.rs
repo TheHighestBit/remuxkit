@@ -1262,7 +1262,11 @@ mod tests {
         spec.transforms.push(spec::TrackTransform {
             track: spec::TrackRef::input(0),
             intents: spec::Intents::Video(spec::VideoIntents {
-                dolby_vision: Some(spec::DolbyVision::Profile81),
+                dolby_vision: Some(spec::DolbyVision {
+                    target: spec::DvTarget::Profile81,
+                    ..spec::DolbyVision::default()
+                }),
+                hdr10plus: None,
             }),
         });
         let plan = plan::plan(&spec, std::slice::from_ref(&probe));
@@ -1272,7 +1276,7 @@ mod tests {
             .iter()
             .map(|s| (s.title.as_str(), s.engine))
             .collect();
-        assert_eq!(steps, [("convert", "dovi_tool"), ("remux", "mkvmerge")]);
+        assert_eq!(steps, [("convert", "dolby_vision"), ("remux", "mkvmerge")]);
 
         app.files.get_mut(id).unwrap().job = Some(JobState::Running {
             run: Run {
@@ -1305,7 +1309,7 @@ mod tests {
         );
         assert!(
             current.interruptible,
-            "dovi_tool can be killed, so Cancel stays"
+            "the pass reads its cancel flag, so Cancel stays"
         );
     }
 
