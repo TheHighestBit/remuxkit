@@ -202,13 +202,20 @@ impl<W: Write> IoProcessor for Driver<'_, W> {
     }
 }
 
-/// hevc_parser's walk over a bare stream, `parse_nals` off: it splits at
-/// the start codes and nothing more. A panic in it is a stream failure.
-/// It reads the first byte of a NAL unit that has none
-pub(super) fn split(reader: &mut dyn Read, processor: &mut dyn IoProcessor) -> Result<(), Failure> {
+/// hevc_parser's walk over a bare stream. With `parse_nals` off it only
+/// splits at the start codes. With it on it also numbers the frames in
+/// display order, and keeps a record of every NAL unit to do so.
+///
+/// A panic in the walk is a stream failure. It reads the first byte of a
+/// NAL unit that has none
+pub(super) fn split(
+    reader: &mut dyn Read,
+    processor: &mut dyn IoProcessor,
+    parse_nals: bool,
+) -> Result<(), Failure> {
     let opts = HevcProcessorOpts {
         buffer_frame: false,
-        parse_nals: false,
+        parse_nals,
         limit: None,
         container_opts: None,
     };
@@ -241,7 +248,7 @@ pub(crate) fn stream<W: Write>(
         cancel,
         failure: None,
     };
-    let result = split(&mut reader, &mut driver);
+    let result = split(&mut reader, &mut driver, false);
     if let Some(failure) = driver.failure {
         return Err(failure);
     }

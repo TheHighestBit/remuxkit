@@ -23,8 +23,10 @@ pub(crate) fn first_rpu(input: &Path, format: StreamFormat, track: Option<u64>) 
         StreamFormat::Raw => raw(input),
         StreamFormat::Matroska => {
             let mut source = Source::open(input, track).ok()?;
-            let nals = source.next().ok()??;
-            nals.into_iter()
+            let block = source.next().ok()??;
+            block
+                .nals
+                .into_iter()
                 .find_map(|nal| is_rpu(nal).then(|| rpu_info(nal))?)
         }
     }
@@ -44,7 +46,7 @@ fn raw(input: &Path) -> Option<RpuInfo> {
         found: None,
     };
     // the finder stops the read with an error once it knows
-    let _ = convert::split(&mut reader, &mut finder);
+    let _ = convert::split(&mut reader, &mut finder, false);
     finder.found.flatten()
 }
 

@@ -8,7 +8,7 @@ use hevc_parser::hevc::{NAL_AUD, NAL_PPS, NAL_SPS, NAL_VPS};
 use matroska_demuxer::{DemuxError, Frame, MatroskaFile, TrackEntry, TrackType};
 
 use super::convert::{Pass, Summary};
-use super::{Failure, Progress};
+use super::{Failure, Nal, Progress};
 
 const HEVC: &str = "V_MPEGH/ISO/HEVC";
 
@@ -42,6 +42,14 @@ pub(crate) struct Source {
     number: u64,
     record: Record,
     frame: Frame,
+}
+
+/// One block of the track: one access unit
+pub(crate) struct Block<'a> {
+    // TODO: this is needed to order the blocks
+    #[allow(dead_code)]
+    pub(crate) timestamp: u64,
+    pub(crate) nals: Vec<Nal<'a>>,
 }
 
 impl Source {
@@ -89,14 +97,17 @@ impl Source {
         })
     }
 
-    /// The next block of the track, as its NAL units. `None` at the end
-    pub(crate) fn next(&mut self) -> Result<Option<Vec<&[u8]>>, Failure> {
+    /// The next block of the track. `None` at the end
+    pub(crate) fn next(&mut self) -> Result<Option<Block<'_>>, Failure> {
         loop {
             if !self.file.next_frame(&mut self.frame).map_err(demux)? {
                 return Ok(None);
             }
             if self.frame.track == self.number {
-                return Ok(Some(units(&self.frame.data, self.record.length_size)));
+                return Ok(Some(Block {
+                    timestamp: self.frame.timestamp,
+                    nals: units(&self.frame.data, self.record.length_size),
+                }));
             }
         }
     }
@@ -155,7 +166,7 @@ impl Record {
 
 /// The length-prefixed NAL units of a block. An empty unit is skipped,
 /// a unit past the end of the block is left out
-fn units(data: &[u8], length_size: usize) -> Vec<&[u8]> {
+fn units(data: &[u8], length_size: usize) -> Vec<Nal<'_>> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(prefix) = data.get(at..at + length_size) {
@@ -199,7 +210,7 @@ pub(crate) fn matroska<W: Write>(
     let parameter_sets = source.record.parameter_sets.clone();
     let mut first = true;
 
-    while let Some(nals) = source.next()? {
+    while let Some(Block { nals, .. }) = source.next()? {
         if cancel.load(Relaxed) {
             return Err(Failure::Cancelled);
         }

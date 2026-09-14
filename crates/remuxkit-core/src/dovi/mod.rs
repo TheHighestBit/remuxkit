@@ -1,4 +1,7 @@
 mod convert;
+// TODO: will be used later
+#[allow(dead_code)]
+mod display_order;
 mod files;
 mod matroska;
 mod probe;
@@ -24,6 +27,12 @@ pub(crate) const ENGINE: &str = "dolby_vision";
 
 /// Bytes per read and per write, as dovi_tool reads and writes
 const CHUNK: usize = 100_000;
+
+/// The bytes of one NAL unit, without a start code or length
+pub type Nal<'a> = &'a [u8];
+
+/// The NAL units of one access unit, in order
+pub type Unit<'a> = &'a [Nal<'a>];
 
 /// How the HEVC stream is stored
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,7 +166,7 @@ pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, Jo
 mod tests {
     use super::*;
     use crate::spec::DvTarget;
-    use crate::testing::{annex_b, matroska_hevc, nals, rpu_nal};
+    use crate::testing::{Unit, annex_b, matroska_hevc, nals, rpu_nal};
 
     #[test]
     fn progress_steps_by_half_a_percent_and_ends_at_one() {
@@ -220,7 +229,7 @@ mod tests {
         let trail: &[u8] = &[0x02, 0x01, 0xD0];
         let el: &[u8] = &[0x7E, 0x01, 0xAA];
         let input = dir.path().join("in.mkv");
-        let blocks: &[&[&[u8]]] = &[&[aud, idr, &rpu, el], &[aud, trail, &rpu, el]];
+        let blocks: &[Unit] = &[&[aud, idr, &rpu, el], &[aud, trail, &rpu, el]];
         std::fs::write(&input, matroska_hevc(&[vps, sps, pps], blocks)).unwrap();
         let conversion = Conversion {
             input: input.clone(),
@@ -248,7 +257,7 @@ mod tests {
         assert_eq!(seen.last(), Some(&1.0));
 
         // a first block with its own parameter sets gets nothing added
-        let blocks: &[&[&[u8]]] = &[&[vps, sps, pps, idr, &rpu, el]];
+        let blocks: &[Unit] = &[&[vps, sps, pps, idr, &rpu, el]];
         std::fs::write(&input, matroska_hevc(&[vps, sps, pps], blocks)).unwrap();
         convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         let out = std::fs::read(&conversion.output).unwrap();

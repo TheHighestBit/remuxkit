@@ -6,6 +6,8 @@ use crate::probe::{
     TrackCommon, VideoTrack,
 };
 
+pub use crate::dovi::{Nal, Unit};
+
 pub fn common(index: u32) -> TrackCommon {
     TrackCommon {
         index,
@@ -151,7 +153,7 @@ pub fn rpu_nal(name: &str) -> Vec<u8> {
 }
 
 /// `nals` as an Annex B stream, each behind a four-byte start code
-pub fn annex_b(nals: &[&[u8]]) -> Vec<u8> {
+pub fn annex_b(nals: &[Nal]) -> Vec<u8> {
     let mut out = Vec::new();
     for nal in nals {
         out.extend([0, 0, 0, 1]);
@@ -161,7 +163,7 @@ pub fn annex_b(nals: &[&[u8]]) -> Vec<u8> {
 }
 
 /// The NAL units of an Annex B stream, without their start codes
-pub fn nals(stream: &[u8]) -> Vec<&[u8]> {
+pub fn nals(stream: &[u8]) -> Vec<Nal<'_>> {
     let starts: Vec<usize> = (0..stream.len().saturating_sub(2))
         .filter(|&i| stream[i..i + 3] == [0, 0, 1])
         .collect();
@@ -217,8 +219,21 @@ pub fn jpeg_file(dir: &Path, name: &str, width: u16, height: u16) -> PathBuf {
 
 /// A Matroska file with one HEVC video track, number 1: `parameter_sets`
 /// in its configuration record, `blocks` as its SimpleBlocks, each block
-/// the NAL units given behind four-byte lengths
-pub fn matroska_hevc(parameter_sets: &[&[u8]], blocks: &[&[&[u8]]]) -> Vec<u8> {
+/// the NAL units given behind four-byte lengths. The blocks' timecodes
+/// count up from 0
+pub fn matroska_hevc(parameter_sets: &[Nal], blocks: &[Unit]) -> Vec<u8> {
+    let timed: Vec<(i16, Unit)> = blocks
+        .iter()
+        .enumerate()
+        .map(|(n, block)| (n as i16, *block))
+        .collect();
+
+    matroska_hevc_timed(parameter_sets, &timed)
+}
+
+/// `matroska_hevc` with each block's timecode given. The cluster's
+/// timestamp is 0, so a timecode is the block's timestamp
+pub fn matroska_hevc_timed(parameter_sets: &[Nal], blocks: &[(i16, Unit)]) -> Vec<u8> {
     fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
         let mut out = id.to_vec();
         // an eight-byte size, whatever the length
@@ -267,9 +282,11 @@ pub fn matroska_hevc(parameter_sets: &[&[u8]], blocks: &[&[&[u8]]]) -> Vec<u8> {
     .concat();
 
     let mut cluster = uint(&[0xE7], 0);
-    for (n, block) in blocks.iter().enumerate() {
+    for (timecode, block) in blocks {
         // track 1, the timecode, the keyframe flag
-        let mut data = vec![0x81, 0, n as u8, 0x80];
+        let mut data = vec![0x81];
+        data.extend(timecode.to_be_bytes());
+        data.push(0x80);
         for nal in block.iter() {
             data.extend((nal.len() as u32).to_be_bytes());
             data.extend_from_slice(nal);
