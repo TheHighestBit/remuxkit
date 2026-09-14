@@ -1,7 +1,6 @@
 mod convert;
-// TODO: will be used later
-#[allow(dead_code)]
 mod display_order;
+mod extract;
 mod files;
 mod matroska;
 mod probe;
@@ -62,9 +61,14 @@ pub(crate) struct Conversion {
     pub(crate) format: StreamFormat,
     /// The Matroska track number, `None` for a bare stream
     pub(crate) track: Option<u64>,
-    pub(crate) output: PathBuf,
+    /// `None` when the pass writes only the metadata files
+    pub(crate) output: Option<PathBuf>,
     pub(crate) dolby_vision: Option<DolbyVision>,
     pub(crate) hdr10plus: Option<Hdr10Plus>,
+    /// Where the RPUs go, as `extract-rpu` writes them
+    pub(crate) rpu_out: Option<PathBuf>,
+    /// Where the HDR10+ metadata goes, as hdr10plus_tool writes it
+    pub(crate) hdr10plus_out: Option<PathBuf>,
 }
 
 /// Why a pass stopped short
@@ -119,8 +123,14 @@ pub(crate) fn convert(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<convert::Summary, Failure> {
-    let out = BufWriter::with_capacity(CHUNK, File::create(&conversion.output)?);
-    let pass = convert::Pass::new(out, conversion.dolby_vision.as_ref(), conversion.hdr10plus);
+    let out: Box<dyn io::Write> = match &conversion.output {
+        Some(path) => Box::new(BufWriter::with_capacity(CHUNK, File::create(path)?)),
+        None => Box::new(io::sink()),
+    };
+    let extracts =
+        extract::Extracts::new(conversion.rpu_out.clone(), conversion.hdr10plus_out.clone());
+    let pass = convert::Pass::new(out, conversion.dolby_vision.as_ref(), conversion.hdr10plus)
+        .extracting(extracts);
     let summary = match conversion.format {
         StreamFormat::Raw => convert::stream(&conversion.input, pass, progress, cancel),
         StreamFormat::Matroska => {
@@ -149,6 +159,17 @@ pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, Jo
                     outcome = JobOutcome::SuccessWithWarnings;
                 }
             }
+            let repeated = [
+                (&summary.repeated.rpus, "an RPU"),
+                (&summary.repeated.hdr10plus, "HDR10+ metadata"),
+            ];
+            for (frames, what) in repeated {
+                if !frames.is_empty() {
+                    sink.warning(repeated_warning(frames, what));
+                    outcome = JobOutcome::SuccessWithWarnings;
+                }
+            }
+
             Ok(outcome)
         }
         Err(Failure::Cancelled) => Err(JobError::Cancelled),
@@ -160,6 +181,25 @@ pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, Jo
             })
         }
     }
+}
+
+/// `2 frames without an RPU get a copy of the previous frame's: 2875,
+/// 2876`. The copy is the pass's, the stream has none there. At most ten
+/// frame numbers are listed
+fn repeated_warning(frames: &[u64], what: &str) -> String {
+    let (subject, get) = match frames.len() {
+        1 => ("1 frame".to_owned(), "gets"),
+        n => (format!("{n} frames"), "get"),
+    };
+    let mut listed: Vec<String> = frames.iter().take(10).map(u64::to_string).collect();
+    if frames.len() > 10 {
+        listed.push("…".to_owned());
+    }
+
+    format!(
+        "{subject} without {what} {get} a copy of the previous frame's: {}",
+        listed.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -195,16 +235,18 @@ mod tests {
             input: input.clone(),
             format: StreamFormat::Raw,
             track: None,
-            output: dir.path().join("out.hevc"),
+            output: Some(dir.path().join("out.hevc")),
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
                 ..DolbyVision::default()
             }),
             hdr10plus: None,
+            rpu_out: None,
+            hdr10plus_out: None,
         };
 
         convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-        let out = std::fs::read(&conversion.output).unwrap();
+        let out = std::fs::read(conversion.output.as_ref().unwrap()).unwrap();
         assert_eq!(nals(&out).len(), 2);
         assert_eq!(rpu_info(nals(&out)[1]).unwrap().profile, 8);
 
@@ -235,18 +277,20 @@ mod tests {
             input: input.clone(),
             format: StreamFormat::Matroska,
             track: Some(1),
-            output: dir.path().join("out.hevc"),
+            output: Some(dir.path().join("out.hevc")),
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
                 ..DolbyVision::default()
             }),
             hdr10plus: None,
+            rpu_out: None,
+            hdr10plus_out: None,
         };
 
         let mut seen = Vec::new();
         let summary = convert(&conversion, &mut |p| seen.push(p), &AtomicBool::new(false)).unwrap();
         assert_eq!(summary.rpus, 2);
-        let out = std::fs::read(&conversion.output).unwrap();
+        let out = std::fs::read(conversion.output.as_ref().unwrap()).unwrap();
         let kinds: Vec<u8> = nals(&out).iter().map(|n| n[0] >> 1).collect();
         assert_eq!(
             kinds,
@@ -260,7 +304,7 @@ mod tests {
         let blocks: &[Unit] = &[&[vps, sps, pps, idr, &rpu, el]];
         std::fs::write(&input, matroska_hevc(&[vps, sps, pps], blocks)).unwrap();
         convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-        let out = std::fs::read(&conversion.output).unwrap();
+        let out = std::fs::read(conversion.output.as_ref().unwrap()).unwrap();
         assert_eq!(nals(&out).len(), 5);
     }
 
@@ -294,17 +338,33 @@ mod tests {
             input: clip.into(),
             format: StreamFormat::Matroska,
             track: None,
-            output: dir.path().join("ours.hevc"),
+            output: Some(dir.path().join("ours.hevc")),
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
                 ..DolbyVision::default()
             }),
             hdr10plus: None,
+            rpu_out: None,
+            hdr10plus_out: None,
         };
         convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-        let ours = std::fs::read(&conversion.output).unwrap();
+        let ours = std::fs::read(conversion.output.as_ref().unwrap()).unwrap();
         let theirs = std::fs::read(&reference).unwrap();
         assert_eq!(ours.len(), theirs.len(), "the lengths differ");
         assert!(ours == theirs, "the bytes differ");
+    }
+
+    #[test]
+    fn the_warning_names_the_frames_that_repeat() {
+        assert_eq!(
+            repeated_warning(&[2875, 2876], "an RPU"),
+            "2 frames without an RPU get a copy of the previous frame's: 2875, 2876"
+        );
+        assert_eq!(
+            repeated_warning(&[7], "HDR10+ metadata"),
+            "1 frame without HDR10+ metadata gets a copy of the previous frame's: 7"
+        );
+        let many: Vec<u64> = (0..12).collect();
+        assert!(repeated_warning(&many, "an RPU").ends_with("8, 9, …"));
     }
 }

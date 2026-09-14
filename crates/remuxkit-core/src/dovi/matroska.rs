@@ -8,9 +8,14 @@ use hevc_parser::hevc::{NAL_AUD, NAL_PPS, NAL_SPS, NAL_VPS};
 use matroska_demuxer::{DemuxError, Frame, MatroskaFile, TrackEntry, TrackType};
 
 use super::convert::{Pass, Summary};
+use super::display_order::{Timestamps, is_irap};
 use super::{Failure, Nal, Progress};
 
 const HEVC: &str = "V_MPEGH/ISO/HEVC";
+
+/// The read buffer under the demuxer. The demuxer seeks at every block,
+/// and every seek empties the buffer, so a small buffer is the fastest.
+const BUFFER: usize = 16 << 10;
 
 /// A reader that knows where it is, for the progress
 struct Positioned<R> {
@@ -46,8 +51,6 @@ pub(crate) struct Source {
 
 /// One block of the track: one access unit
 pub(crate) struct Block<'a> {
-    // TODO: this is needed to order the blocks
-    #[allow(dead_code)]
     pub(crate) timestamp: u64,
     pub(crate) nals: Vec<Nal<'a>>,
 }
@@ -59,7 +62,7 @@ impl Source {
         let len = file.metadata()?.len();
         let position = Arc::new(AtomicU64::new(0));
         let reader = Positioned {
-            inner: BufReader::with_capacity(1 << 20, file),
+            inner: BufReader::with_capacity(BUFFER, file),
             position: Arc::clone(&position),
         };
         let file = MatroskaFile::open(reader).map_err(demux)?;
@@ -208,32 +211,36 @@ pub(crate) fn matroska<W: Write>(
     let mut source = Source::open(input, track)?;
     let mut progress = Progress::new(source.len, progress);
     let parameter_sets = source.record.parameter_sets.clone();
-    let mut first = true;
+    let mut timestamps = Timestamps::default();
+    let mut decoded = 0;
 
-    while let Some(Block { nals, .. }) = source.next()? {
+    while let Some(Block { timestamp, nals }) = source.next()? {
         if cancel.load(Relaxed) {
             return Err(Failure::Cancelled);
         }
+        pass.placed(timestamps.push(timestamp, is_irap(&nals)));
+        pass.unit(decoded);
+
         let mut nals = nals.as_slice();
-        if first {
-            first = false;
-            if !nals.iter().any(|n| is_parameter_set(n)) {
-                if let [aud, rest @ ..] = nals
-                    && is_aud(aud)
-                {
-                    pass.nal(aud)?;
-                    nals = rest;
-                }
-                for set in &parameter_sets {
-                    pass.nal(set)?;
-                }
+        if decoded == 0 && !nals.iter().any(|n| is_parameter_set(n)) {
+            if let [aud, rest @ ..] = nals
+                && is_aud(aud)
+            {
+                pass.nal(aud)?;
+                nals = rest;
+            }
+            for set in &parameter_sets {
+                pass.nal(set)?;
             }
         }
         for nal in nals {
             pass.nal(nal)?;
         }
+
+        decoded += 1;
         progress.at(source.position.load(Relaxed));
     }
+    pass.placed(timestamps.finish());
     progress.at(source.len);
 
     pass.finish()

@@ -69,9 +69,12 @@ impl Pass {
                 input: input.to_owned(),
                 format,
                 track,
-                output: output.to_owned(),
+                output: Some(output.to_owned()),
                 dolby_vision: *dolby_vision,
                 hdr10plus: *hdr10plus,
+                // TODO: the RPU and HDR10+ extractions are planned here
+                rpu_out: None,
+                hdr10plus_out: None,
             }),
         }
     }

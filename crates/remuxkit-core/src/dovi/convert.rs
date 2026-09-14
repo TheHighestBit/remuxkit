@@ -10,13 +10,15 @@ use hevc_parser::hevc::{NAL_SEI_PREFIX, NAL_UNSPEC62, NAL_UNSPEC63, NALUnit};
 use hevc_parser::io::processor::{HevcProcessor, HevcProcessorOpts};
 use hevc_parser::io::{IoFormat, IoProcessor};
 
+use super::display_order::{Placed, presented};
+use super::extract::{Extracts, Repeated};
 use super::rpu::Edits;
 use super::sei::{self, Sei};
 use super::{CHUNK, Failure, Progress};
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus};
 
 /// The four-byte start code every NAL goes out with
-const START_CODE: [u8; 4] = [0, 0, 0, 1];
+pub(super) const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
 /// One pass over the NAL units of a stream, writing what the intents
 /// make of each
@@ -35,14 +37,20 @@ pub(crate) struct Pass<W: Write> {
     duplicates: u64,
     /// SEI prefix NALs the drop could not read, kept as they were
     unread_seis: u64,
+    /// The metadata kept for files, when the conversion writes any
+    extracts: Option<Extracts>,
+    /// The decode number of the access unit the NAL units belong to
+    decoded: u64,
 }
 
 /// What the pass counted
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub(crate) rpus: u64,
     pub(crate) duplicates: u64,
     pub(crate) unread_seis: u64,
+    /// The frames of the metadata files that repeat the frame before them
+    pub(crate) repeated: Repeated,
 }
 
 impl<W: Write> Pass<W> {
@@ -62,6 +70,32 @@ impl<W: Write> Pass<W> {
             rpus: 0,
             duplicates: 0,
             unread_seis: 0,
+            extracts: None,
+            decoded: 0,
+        }
+    }
+
+    /// The pass with the metadata files it keeps
+    pub(crate) fn extracting(mut self, extracts: Option<Extracts>) -> Pass<W> {
+        self.extracts = extracts;
+        self
+    }
+
+    /// Whether the pass keeps metadata for files. Its driver then tells it
+    /// each access unit and where the unit is shown
+    pub(crate) fn extracts(&self) -> bool {
+        self.extracts.is_some()
+    }
+
+    /// The access unit the next NAL units belong to, by decode number
+    pub(crate) fn unit(&mut self, decoded: u64) {
+        self.decoded = decoded;
+    }
+
+    /// Where access units are shown, as the driver learns it
+    pub(crate) fn placed(&mut self, placed: Vec<Placed>) {
+        if let Some(extracts) = &mut self.extracts {
+            extracts.placed(placed);
         }
     }
 
@@ -82,10 +116,18 @@ impl<W: Write> Pass<W> {
                     return Ok(());
                 }
                 self.rpu_pending = true;
-                if let Some(edits) = &self.edits {
-                    let rewritten = edits.rewrite(data).map_err(Failure::Stream)?;
-                    return self.write(&rewritten);
+                let rewritten = self
+                    .edits
+                    .as_ref()
+                    .map(|edits| edits.rewrite(data))
+                    .transpose()
+                    .map_err(Failure::Stream)?;
+                let written = rewritten.as_deref().unwrap_or(data);
+                if let Some(extracts) = &mut self.extracts {
+                    extracts.rpu(self.decoded, written);
                 }
+
+                return self.write(written);
             }
             NAL_SEI_PREFIX if self.drop_hdr10plus => match sei::without_hdr10plus(data) {
                 Sei::Kept => {}
@@ -93,6 +135,11 @@ impl<W: Write> Pass<W> {
                 Sei::Dropped => return Ok(()),
                 Sei::Trimmed(trimmed) => return self.write(&trimmed),
             },
+            NAL_SEI_PREFIX => {
+                if let Some(extracts) = &mut self.extracts {
+                    extracts.sei(self.decoded, data)?;
+                }
+            }
             kind if NALUnit::is_type_slice(kind) => self.rpu_pending = false,
             _ => {}
         }
@@ -106,12 +153,19 @@ impl<W: Write> Pass<W> {
         Ok(())
     }
 
+    /// Flushes the stream, then writes the metadata files
     pub(crate) fn finish(mut self) -> Result<Summary, Failure> {
         self.out.flush()?;
+        let repeated = match &self.extracts {
+            Some(extracts) => extracts.write()?,
+            None => Repeated::default(),
+        };
+
         Ok(Summary {
             rpus: self.rpus,
             duplicates: self.duplicates,
             unread_seis: self.unread_seis,
+            repeated,
         })
     }
 }
@@ -168,6 +222,8 @@ struct Driver<'a, W: Write> {
     cancel: &'a AtomicBool,
     /// The failure behind the error hevc_parser hands back
     failure: Option<Failure>,
+    /// The frames the parser has numbered so far
+    seen: usize,
 }
 
 impl<W: Write> IoProcessor for Driver<'_, W> {
@@ -179,7 +235,7 @@ impl<W: Write> IoProcessor for Driver<'_, W> {
 
     fn process_nals(
         &mut self,
-        _parser: &HevcParser,
+        parser: &HevcParser,
         nals: &[NALUnit],
         chunk: &[u8],
     ) -> anyhow::Result<()> {
@@ -188,16 +244,21 @@ impl<W: Write> IoProcessor for Driver<'_, W> {
             anyhow::bail!("cancelled");
         }
         for nal in nals {
+            self.pass.unit(nal.decoded_frame_index);
             if let Err(failure) = self.pass.nal(&chunk[nal.start..nal.end]) {
                 self.failure = Some(failure);
                 anyhow::bail!("failed");
             }
         }
+        self.pass.placed(presented(parser, &mut self.seen));
         self.progress.at(self.reading.bytes.load(Relaxed));
+
         Ok(())
     }
 
-    fn finalize(&mut self, _parser: &HevcParser) -> anyhow::Result<()> {
+    fn finalize(&mut self, parser: &HevcParser) -> anyhow::Result<()> {
+        self.pass.placed(presented(parser, &mut self.seen));
+
         Ok(())
     }
 }
@@ -229,7 +290,9 @@ pub(super) fn split(
     }
 }
 
-/// One pass over the bare stream `input`
+/// One pass over the bare stream `input`. The parser numbers the frames
+/// only when the pass extracts metadata, since it keeps a record of every
+/// NAL unit to do so
 pub(crate) fn stream<W: Write>(
     input: &Path,
     pass: Pass<W>,
@@ -240,6 +303,7 @@ pub(crate) fn stream<W: Write>(
     let len = file.metadata()?.len();
     let mut reader = Counted::new(BufReader::with_capacity(CHUNK, file));
     let reading = Arc::clone(&reader.reading);
+    let parse_nals = pass.extracts();
     let mut driver = Driver {
         input: input.to_owned(),
         pass,
@@ -247,8 +311,9 @@ pub(crate) fn stream<W: Write>(
         progress: Progress::new(len, progress),
         cancel,
         failure: None,
+        seen: 0,
     };
-    let result = split(&mut reader, &mut driver, false);
+    let result = split(&mut reader, &mut driver, parse_nals);
     if let Some(failure) = driver.failure {
         return Err(failure);
     }
@@ -321,6 +386,7 @@ mod tests {
                 rpus: 2,
                 duplicates: 0,
                 unread_seis: 0,
+                repeated: Repeated::default(),
             }
         );
         let written = super::super::rpu_info(nals(&out)[4]).unwrap();
@@ -388,6 +454,7 @@ mod tests {
                 rpus: 3,
                 duplicates: 1,
                 unread_seis: 0,
+                repeated: Repeated::default(),
             }
         );
     }
@@ -457,6 +524,7 @@ mod tests {
                 rpus: 4000,
                 duplicates: 0,
                 unread_seis: 0,
+                repeated: Repeated::default(),
             }
         );
         assert_eq!(kinds(&out).len(), 8000, "the layer is gone");

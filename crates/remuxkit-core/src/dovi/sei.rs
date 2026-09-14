@@ -3,6 +3,8 @@ use hevc_parser::utils::{
     add_start_code_emulation_prevention_3_byte, clear_start_code_emulation_prevention_3_byte,
 };
 
+use super::Nal;
+
 /// What becomes of an SEI prefix NAL under `Hdr10Plus::Drop`
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Sei {
@@ -22,7 +24,7 @@ const HDR10PLUS: [u8; 7] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01];
 
 /// dovi_tool's `--drop-hdr10plus` walk over one SEI prefix NAL, header
 /// included
-pub(crate) fn without_hdr10plus(nal: &[u8]) -> Sei {
+pub(crate) fn without_hdr10plus(nal: Nal) -> Sei {
     let mut payload = clear_start_code_emulation_prevention_3_byte(nal);
     if payload.len() < 4 {
         return Sei::Kept;
@@ -40,6 +42,22 @@ pub(crate) fn without_hdr10plus(nal: &[u8]) -> Sei {
     payload.drain(found.msg_offset..found.payload_offset + found.payload_size);
     add_start_code_emulation_prevention_3_byte(&mut payload);
     Sei::Trimmed(payload)
+}
+
+/// The payload of the ST 2094-40 message in one SEI prefix NAL, header
+/// included. It comes without prevention bytes and starts at the country
+/// code, as `Hdr10PlusMetadata::parse` reads it. `None` without the message
+pub(crate) fn hdr10plus_payload(nal: Nal) -> Option<Vec<u8>> {
+    let payload = clear_start_code_emulation_prevention_3_byte(nal);
+    if payload.len() < 4 {
+        return None;
+    }
+    let messages = SeiMessage::parse_sei_rbsp(&payload).ok()?;
+    let found = messages.iter().find(|m| is_hdr10plus(m, &payload))?;
+
+    payload
+        .get(found.payload_offset..found.payload_offset + found.payload_size)
+        .map(<[u8]>::to_vec)
 }
 
 fn is_hdr10plus(message: &SeiMessage, payload: &[u8]) -> bool {
@@ -132,5 +150,18 @@ mod tests {
             without_hdr10plus(&[0x4E, 0x01, 0x05, 0x20, 0, 0]),
             Sei::Unread
         );
+    }
+
+    #[test]
+    fn the_hdr10plus_payload_comes_out_without_prevention_bytes() {
+        let hdr10plus: Vec<u8> = HDR10PLUS.iter().copied().chain([0, 0, 1, 7]).collect();
+        let other = (5, &b"0123456789abcdef-user-data"[..]);
+
+        assert_eq!(
+            hdr10plus_payload(&escaped(sei(&[other, (4, &hdr10plus)]))),
+            Some(hdr10plus)
+        );
+        assert_eq!(hdr10plus_payload(&sei(&[other])), None);
+        assert_eq!(hdr10plus_payload(&[0x4E, 0x01, 0x05, 0x20, 0, 0]), None);
     }
 }

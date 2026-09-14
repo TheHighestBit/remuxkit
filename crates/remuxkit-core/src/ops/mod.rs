@@ -469,7 +469,9 @@ mod tests {
                     c.input.display(),
                     c.format,
                     c.track,
-                    c.output.display(),
+                    c.output
+                        .as_ref()
+                        .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()),
                     c.dolby_vision.map(|dv| dv.target),
                     c.hdr10plus
                 ),
