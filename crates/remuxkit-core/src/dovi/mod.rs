@@ -1,4 +1,5 @@
 mod convert;
+mod files;
 mod matroska;
 mod probe;
 mod rpu;
@@ -9,6 +10,7 @@ use std::io::{self, BufWriter};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use probe::first_rpu;
 pub(crate) use rpu::rpu_info;
 

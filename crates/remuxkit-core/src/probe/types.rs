@@ -452,6 +452,7 @@ pub struct TrackCommon {
     pub duration_secs: Option<f64>,
     pub bit_rate: Option<u64>,
     pub size_bytes: Option<u64>, // "NUMBER_OF_BYTES" statistics tag
+    pub frames: Option<u64>,     // "NUMBER_OF_FRAMES" statistics tag
     pub uid: Option<u64>,        // Matroska track UID, from mkvmerge
     pub number: Option<u64>,     // Matroska track number, 1-based, from mkvmerge
 }
@@ -649,6 +650,24 @@ pub struct Level6 {
 pub enum Enhancement {
     Mel,
     Fel,
+}
+
+/// What an RPU file or an HDR10+ JSON file holds
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MetadataFile {
+    /// How many RPUs, and what the first one says
+    Rpu { count: u64, first: RpuInfo },
+    /// How many frames
+    Hdr10Plus { count: u64 },
+}
+
+/// Why a metadata file cannot be used
+#[derive(Debug, thiserror::Error)]
+pub enum MetadataFileError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// Stream element classified as an audio track

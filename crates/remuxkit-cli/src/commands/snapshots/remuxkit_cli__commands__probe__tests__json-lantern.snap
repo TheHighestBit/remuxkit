@@ -30,6 +30,7 @@ expression: json_report(&info)
           "duration_secs": 300.0,
           "bit_rate": 1200000,
           "size_bytes": 45000000,
+          "frames": null,
           "uid": 3271145387,
           "number": 1
         },
@@ -98,6 +99,7 @@ expression: json_report(&info)
           "duration_secs": 300.0,
           "bit_rate": 128000,
           "size_bytes": 4800000,
+          "frames": null,
           "uid": 924506518,
           "number": 2
         },

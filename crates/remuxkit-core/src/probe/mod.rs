@@ -4,6 +4,8 @@ mod types;
 
 pub use types::*;
 
+pub use crate::dovi::{hdr10plus_file, rpu_file};
+
 use std::path::Path;
 
 use crate::backends::{ffprobe, mediainfo, mkvmerge};

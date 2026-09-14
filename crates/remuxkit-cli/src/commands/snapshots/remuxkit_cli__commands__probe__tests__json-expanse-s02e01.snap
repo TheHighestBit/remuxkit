@@ -30,6 +30,7 @@ expression: json_report(&info)
           "duration_secs": 2728.308,
           "bit_rate": 14485610,
           "size_bytes": 4940152763,
+          "frames": 65414,
           "uid": 4756928401566052417,
           "number": 1
         },
@@ -108,6 +109,7 @@ expression: json_report(&info)
           "duration_secs": 2728.373,
           "bit_rate": 1822916,
           "size_bytes": 621699704,
+          "frames": 255785,
           "uid": 14121636218149602421,
           "number": 2
         },
@@ -138,6 +140,7 @@ expression: json_report(&info)
           "duration_secs": 2728.373,
           "bit_rate": 74,
           "size_bytes": 24426,
+          "frames": 754,
           "uid": 3262827012667546164,
           "number": 3
         },
@@ -163,6 +166,7 @@ expression: json_report(&info)
           "duration_secs": 2728.373,
           "bit_rate": 77,
           "size_bytes": 25893,
+          "frames": 806,
           "uid": 1840202568576881673,
           "number": 4
         },
@@ -188,6 +192,7 @@ expression: json_report(&info)
           "duration_secs": 2728.373,
           "bit_rate": 73,
           "size_bytes": 24294,
+          "frames": 641,
           "uid": 789833509232261751,
           "number": 5
         },

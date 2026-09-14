@@ -329,6 +329,7 @@ fn common(raw: &RawStream) -> TrackCommon {
             .bit_rate
             .or_else(|| tag(raw, "BPS").and_then(|s| s.parse().ok())),
         size_bytes: tag(raw, "NUMBER_OF_BYTES").and_then(|s| s.parse().ok()),
+        frames: tag(raw, "NUMBER_OF_FRAMES").and_then(|s| s.parse().ok()),
     }
 }
 
