@@ -10,7 +10,7 @@ use hevc_parser::io::IoProcessor;
 
 use super::convert::{self, Counted};
 use super::matroska::Source;
-use super::{CHUNK, StreamFormat, rpu_info};
+use super::{CHUNK, Nal, StreamFormat, rpu_info};
 use crate::probe::RpuInfo;
 
 /// How far into a bare stream the first access unit is looked for
@@ -32,7 +32,7 @@ pub(crate) fn first_rpu(input: &Path, format: StreamFormat, track: Option<u64>) 
     }
 }
 
-fn is_rpu(nal: &[u8]) -> bool {
+fn is_rpu(nal: Nal) -> bool {
     nal.first().is_some_and(|b| b >> 1 == NAL_UNSPEC62)
 }
 
@@ -110,9 +110,9 @@ mod tests {
     use crate::probe::Enhancement;
     use crate::testing::{annex_b, matroska_hevc, rpu_nal};
 
-    const IDR: &[u8] = &[0x26, 0x01, 0xAF, 0x10];
-    const TRAIL: &[u8] = &[0x02, 0x01, 0xD0, 0x30];
-    const EL: &[u8] = &[0x7E, 0x01, 0x7E, 0x01, 0xAA];
+    const IDR: Nal = &[0x26, 0x01, 0xAF, 0x10];
+    const TRAIL: Nal = &[0x02, 0x01, 0xD0, 0x30];
+    const EL: Nal = &[0x7E, 0x01, 0x7E, 0x01, 0xAA];
 
     #[test]
     fn the_first_rpu_of_a_bare_stream_is_read_and_a_stream_without_one_gives_none() {

@@ -189,12 +189,12 @@ fn units(data: &[u8], length_size: usize) -> Vec<Nal<'_>> {
     out
 }
 
-fn is_parameter_set(nal: &[u8]) -> bool {
+fn is_parameter_set(nal: Nal) -> bool {
     nal.first()
         .is_some_and(|b| matches!(b >> 1, NAL_VPS | NAL_SPS | NAL_PPS))
 }
 
-fn is_aud(nal: &[u8]) -> bool {
+fn is_aud(nal: Nal) -> bool {
     nal.first().is_some_and(|b| b >> 1 == NAL_AUD)
 }
 

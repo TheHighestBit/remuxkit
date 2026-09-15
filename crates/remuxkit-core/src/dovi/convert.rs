@@ -14,7 +14,7 @@ use super::display_order::{Placed, presented};
 use super::extract::{Extracts, Repeated};
 use super::rpu::Edits;
 use super::sei::{self, Sei};
-use super::{CHUNK, Failure, Progress};
+use super::{CHUNK, Failure, Nal, Progress};
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus};
 
 /// The four-byte start code every NAL goes out with
@@ -100,7 +100,7 @@ impl<W: Write> Pass<W> {
     }
 
     /// One NAL unit without its start code
-    pub(crate) fn nal(&mut self, data: &[u8]) -> Result<(), Failure> {
+    pub(crate) fn nal(&mut self, data: Nal) -> Result<(), Failure> {
         let Some(&first) = data.first() else {
             return Ok(());
         };
@@ -147,7 +147,7 @@ impl<W: Write> Pass<W> {
         self.write(data)
     }
 
-    fn write(&mut self, data: &[u8]) -> Result<(), Failure> {
+    fn write(&mut self, data: Nal) -> Result<(), Failure> {
         self.out.write_all(&START_CODE)?;
         self.out.write_all(data)?;
         Ok(())
@@ -340,13 +340,13 @@ mod tests {
     use crate::testing::{annex_b, nals, rpu_nal};
 
     // hand-made NALs: the header bytes name the type, the rest is filler
-    const VPS: &[u8] = &[0x40, 0x01, 0x0C, 0x01];
-    const SPS: &[u8] = &[0x42, 0x01, 0x01, 0x02];
-    const PPS: &[u8] = &[0x44, 0x01, 0xC0];
-    const IDR: &[u8] = &[0x26, 0x01, 0xAF, 0x10, 0x20];
-    const TRAIL: &[u8] = &[0x02, 0x01, 0xD0, 0x30];
-    const EL: &[u8] = &[0x7E, 0x01, 0x7E, 0x01, 0xAA];
-    const SEI_PLAIN: &[u8] = &[0x4E, 0x01, 0x05, 0x03, 0x01, 0x02, 0x03, 0x80];
+    const VPS: Nal = &[0x40, 0x01, 0x0C, 0x01];
+    const SPS: Nal = &[0x42, 0x01, 0x01, 0x02];
+    const PPS: Nal = &[0x44, 0x01, 0xC0];
+    const IDR: Nal = &[0x26, 0x01, 0xAF, 0x10, 0x20];
+    const TRAIL: Nal = &[0x02, 0x01, 0xD0, 0x30];
+    const EL: Nal = &[0x7E, 0x01, 0x7E, 0x01, 0xAA];
+    const SEI_PLAIN: Nal = &[0x4E, 0x01, 0x05, 0x03, 0x01, 0x02, 0x03, 0x80];
 
     fn kinds(stream: &[u8]) -> Vec<u8> {
         nals(stream).iter().map(|n| n[0] >> 1).collect()

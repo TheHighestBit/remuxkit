@@ -229,9 +229,9 @@ mod tests {
     use crate::spec::{DolbyVision, DvTarget};
     use crate::testing::{Unit, annex_b, matroska_hevc_timed, nals, rpu_nal};
 
-    const AUD: &[u8] = &[0x46, 0x01, 0x50];
-    const IDR: &[u8] = &[0x26, 0x01, 0xAF];
-    const TRAIL: &[u8] = &[0x02, 0x01, 0xD0];
+    const AUD: Nal = &[0x46, 0x01, 0x50];
+    const IDR: Nal = &[0x26, 0x01, 0xAF];
+    const TRAIL: Nal = &[0x02, 0x01, 0xD0];
 
     /// A conversion of the Matroska file `input` that writes only the
     /// metadata files

@@ -4,11 +4,12 @@ use dolby_vision::rpu::extension_metadata::blocks::{ExtMetadataBlock, ExtMetadat
 use dolby_vision::rpu::rpu_data_mapping::{DoviMappingMethod, RpuDataMapping};
 use dolby_vision::rpu::rpu_data_nlq::DoviELType;
 
+use super::Nal;
 use crate::probe::{Enhancement, Level6, RpuInfo};
 use crate::spec::{ActiveArea, CmVersion, DolbyVision, DvTarget};
 
 /// What one RPU NAL says. `None` when the bytes are not an RPU
-pub(crate) fn rpu_info(nal: &[u8]) -> Option<RpuInfo> {
+pub(crate) fn rpu_info(nal: Nal) -> Option<RpuInfo> {
     DoviRpu::parse_unspec62_nalu(nal)
         .ok()
         .map(|rpu| describe(&rpu))
@@ -110,7 +111,7 @@ impl Edits {
     }
 
     /// The RPU NAL `nal` with the edits applied, as a NAL again
-    pub(crate) fn rewrite(&self, nal: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn rewrite(&self, nal: Nal) -> Result<Vec<u8>, String> {
         let mut rpu = DoviRpu::parse_unspec62_nalu(nal).map_err(|e| e.to_string())?;
         self.apply(&mut rpu).map_err(|e| e.to_string())?;
         rpu.write_hevc_unspec62_nalu().map_err(|e| e.to_string())

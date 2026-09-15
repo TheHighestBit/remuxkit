@@ -98,13 +98,13 @@ mod tests {
     use super::super::convert::{self, Pass};
     use super::super::matroska::{self, Source};
     use super::*;
-    use crate::testing::{Unit, matroska_hevc_timed};
+    use crate::testing::{Nal, Unit, matroska_hevc_timed};
 
-    const AUD: &[u8] = &[0x46, 0x01, 0x50];
-    const IDR: &[u8] = &[0x26, 0x01, 0xAF];
-    const CRA: &[u8] = &[0x2A, 0x01, 0xAF];
-    const TRAIL: &[u8] = &[0x02, 0x01, 0xD0];
-    const RASL: &[u8] = &[0x10, 0x01, 0xD0];
+    const AUD: Nal = &[0x46, 0x01, 0x50];
+    const IDR: Nal = &[0x26, 0x01, 0xAF];
+    const CRA: Nal = &[0x2A, 0x01, 0xAF];
+    const TRAIL: Nal = &[0x02, 0x01, 0xD0];
+    const RASL: Nal = &[0x10, 0x01, 0xD0];
 
     /// Each unit's display number, in decode order
     fn displays(mut placed: Vec<Placed>) -> Vec<u64> {

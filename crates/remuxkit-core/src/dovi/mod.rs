@@ -228,7 +228,7 @@ mod tests {
     fn a_conversion_writes_its_output_and_a_stream_without_rpus_is_a_failure() {
         let dir = tempfile::tempdir().unwrap();
         let rpu = rpu_nal("transformers");
-        let idr: &[u8] = &[0x26, 0x01, 0xAF];
+        let idr: Nal = &[0x26, 0x01, 0xAF];
         let input = dir.path().join("in.hevc");
         std::fs::write(&input, annex_b(&[idr, &rpu, &[0x7E, 0x01, 0xAA]])).unwrap();
         let conversion = Conversion {
@@ -263,13 +263,13 @@ mod tests {
     fn a_matroska_track_is_converted_with_the_records_sets_behind_its_delimiter() {
         let dir = tempfile::tempdir().unwrap();
         let rpu = rpu_nal("transformers");
-        let aud: &[u8] = &[0x46, 0x01, 0x50];
-        let vps: &[u8] = &[0x40, 0x01, 0x0C];
-        let sps: &[u8] = &[0x42, 0x01, 0x01];
-        let pps: &[u8] = &[0x44, 0x01, 0xC0];
-        let idr: &[u8] = &[0x26, 0x01, 0xAF];
-        let trail: &[u8] = &[0x02, 0x01, 0xD0];
-        let el: &[u8] = &[0x7E, 0x01, 0xAA];
+        let aud: Nal = &[0x46, 0x01, 0x50];
+        let vps: Nal = &[0x40, 0x01, 0x0C];
+        let sps: Nal = &[0x42, 0x01, 0x01];
+        let pps: Nal = &[0x44, 0x01, 0xC0];
+        let idr: Nal = &[0x26, 0x01, 0xAF];
+        let trail: Nal = &[0x02, 0x01, 0xD0];
+        let el: Nal = &[0x7E, 0x01, 0xAA];
         let input = dir.path().join("in.mkv");
         let blocks: &[Unit] = &[&[aud, idr, &rpu, el], &[aud, trail, &rpu, el]];
         std::fs::write(&input, matroska_hevc(&[vps, sps, pps], blocks)).unwrap();
