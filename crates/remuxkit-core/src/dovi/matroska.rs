@@ -218,7 +218,7 @@ pub(crate) fn matroska<W: Write>(
         if cancel.load(Relaxed) {
             return Err(Failure::Cancelled);
         }
-        pass.placed(timestamps.push(timestamp, is_irap(&nals)));
+        pass.placed(timestamps.push(timestamp, is_irap(&nals)))?;
         pass.unit(decoded);
 
         let mut nals = nals.as_slice();
@@ -240,7 +240,7 @@ pub(crate) fn matroska<W: Write>(
         decoded += 1;
         progress.at(source.position.load(Relaxed));
     }
-    pass.placed(timestamps.finish());
+    pass.placed(timestamps.finish())?;
     progress.at(source.len);
 
     pass.finish()

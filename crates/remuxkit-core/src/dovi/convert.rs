@@ -12,6 +12,7 @@ use hevc_parser::io::{IoFormat, IoProcessor};
 
 use super::display_order::{Placed, presented};
 use super::extract::{Extracts, Repeated};
+use super::inject::Injection;
 use super::rpu::Edits;
 use super::sei::{self, Sei};
 use super::{CHUNK, Failure, Nal, Progress};
@@ -26,7 +27,8 @@ pub(crate) struct Pass<W: Write> {
     out: W,
     /// The RPU edits. `None` copies the RPU as it is
     edits: Option<Edits>,
-    /// `Removed`: no RPU goes out
+    /// The track's RPUs are dropped. Either because DV is removed, or
+    /// because a new set of RPUs is written instead.
     drop_rpu: bool,
     keep_el: bool,
     drop_hdr10plus: bool,
@@ -39,6 +41,8 @@ pub(crate) struct Pass<W: Write> {
     unread_seis: u64,
     /// The metadata kept for files, when the conversion writes any
     extracts: Option<Extracts>,
+    /// The RPU file written in place of the track's RPUs
+    injection: Option<Injection>,
     /// The decode number of the access unit the NAL units belong to
     decoded: u64,
 }
@@ -71,6 +75,7 @@ impl<W: Write> Pass<W> {
             duplicates: 0,
             unread_seis: 0,
             extracts: None,
+            injection: None,
             decoded: 0,
         }
     }
@@ -81,10 +86,23 @@ impl<W: Write> Pass<W> {
         self
     }
 
-    /// Whether the pass keeps metadata for files. Its driver then tells it
-    /// each access unit and where the unit is shown
-    pub(crate) fn extracts(&self) -> bool {
-        self.extracts.is_some()
+    /// The pass with the RPU file it writes. The track's own RPUs and
+    /// enhancement layer are dropped
+    pub(crate) fn injecting(mut self, injection: Option<Injection>) -> Pass<W> {
+        if injection.is_some() {
+            self.drop_rpu = true;
+            self.keep_el = false;
+        }
+
+        self.injection = injection;
+        self
+    }
+
+    /// Whether the pass needs each access unit's display number. It does to
+    /// keep metadata for files and to write an RPU file. Its driver then
+    /// tells it each access unit and where the unit is shown
+    pub(crate) fn needs_display_order(&self) -> bool {
+        self.extracts.is_some() || self.injection.is_some()
     }
 
     /// The access unit the next NAL units belong to, by decode number
@@ -92,11 +110,17 @@ impl<W: Write> Pass<W> {
         self.decoded = decoded;
     }
 
-    /// Where access units are shown, as the driver learns it
-    pub(crate) fn placed(&mut self, placed: Vec<Placed>) {
+    /// Where access units are shown, as the driver learns it. The units
+    /// whose RPU from the file is now known go out
+    pub(crate) fn placed(&mut self, placed: Vec<Placed>) -> Result<(), Failure> {
+        if let Some(injection) = &mut self.injection {
+            injection.placed(&placed)?;
+        }
         if let Some(extracts) = &mut self.extracts {
             extracts.placed(placed);
         }
+
+        self.release()
     }
 
     /// One NAL unit without its start code
@@ -147,14 +171,53 @@ impl<W: Write> Pass<W> {
         self.write(data)
     }
 
+    /// Writes a NAL unit out. While an RPU file is written, the NAL unit
+    /// goes to its access unit, which waits for its RPU
     fn write(&mut self, data: Nal) -> Result<(), Failure> {
-        self.out.write_all(&START_CODE)?;
-        self.out.write_all(data)?;
+        let out: &mut dyn Write = match &mut self.injection {
+            Some(injection) => injection.unit(self.decoded)?,
+            None => &mut self.out,
+        };
+        out.write_all(&START_CODE)?;
+        out.write_all(data)?;
         Ok(())
     }
 
-    /// Flushes the stream, then writes the metadata files
+    /// Writes the access units whose RPU from the file is known, each with
+    /// the RPU after its last NAL unit, as dovi_tool places it
+    fn release(&mut self) -> Result<(), Failure> {
+        let Some(injection) = &mut self.injection else {
+            return Ok(());
+        };
+        while let Some(ready) = injection.ready()? {
+            let rewritten = self
+                .edits
+                .as_ref()
+                .map(|edits| edits.rewrite(&ready.rpu))
+                .transpose()
+                .map_err(|e| {
+                    Failure::Stream(format!("RPU {} of the RPU file: {e}", ready.display))
+                })?;
+            let rpu = rewritten.as_deref().unwrap_or(&ready.rpu);
+            if let Some(extracts) = &mut self.extracts {
+                extracts.rpu(ready.decoded, rpu);
+            }
+
+            self.out.write_all(&ready.bytes)?;
+            self.out.write_all(&START_CODE)?;
+            self.out.write_all(rpu)?;
+        }
+
+        Ok(())
+    }
+
+    /// Writes the rest of the stream and flushes it, then writes the
+    /// metadata files
     pub(crate) fn finish(mut self) -> Result<Summary, Failure> {
+        if let Some(injection) = &mut self.injection {
+            let rest = injection.finish()?;
+            self.out.write_all(&rest)?;
+        }
         self.out.flush()?;
         let repeated = match &self.extracts {
             Some(extracts) => extracts.write()?,
@@ -245,19 +308,30 @@ impl<W: Write> IoProcessor for Driver<'_, W> {
         }
         for nal in nals {
             self.pass.unit(nal.decoded_frame_index);
-            if let Err(failure) = self.pass.nal(&chunk[nal.start..nal.end]) {
-                self.failure = Some(failure);
-                anyhow::bail!("failed");
-            }
+            let written = self.pass.nal(&chunk[nal.start..nal.end]);
+            self.checked(written)?;
         }
-        self.pass.placed(presented(parser, &mut self.seen));
+        let placed = self.pass.placed(presented(parser, &mut self.seen));
+        self.checked(placed)?;
         self.progress.at(self.reading.bytes.load(Relaxed));
 
         Ok(())
     }
 
     fn finalize(&mut self, parser: &HevcParser) -> anyhow::Result<()> {
-        self.pass.placed(presented(parser, &mut self.seen));
+        let placed = self.pass.placed(presented(parser, &mut self.seen));
+
+        self.checked(placed)
+    }
+}
+
+impl<W: Write> Driver<'_, W> {
+    /// Keeps a failure of the pass for `stream`, and stops the parser on it
+    fn checked(&mut self, result: Result<(), Failure>) -> anyhow::Result<()> {
+        if let Err(failure) = result {
+            self.failure = Some(failure);
+            anyhow::bail!("failed");
+        }
 
         Ok(())
     }
@@ -291,8 +365,8 @@ pub(super) fn split(
 }
 
 /// One pass over the bare stream `input`. The parser numbers the frames
-/// only when the pass extracts metadata, since it keeps a record of every
-/// NAL unit to do so
+/// only when the pass needs their display order, since it keeps a record
+/// of every NAL unit to do so
 pub(crate) fn stream<W: Write>(
     input: &Path,
     pass: Pass<W>,
@@ -303,7 +377,7 @@ pub(crate) fn stream<W: Write>(
     let len = file.metadata()?.len();
     let mut reader = Counted::new(BufReader::with_capacity(CHUNK, file));
     let reading = Arc::clone(&reader.reading);
-    let parse_nals = pass.extracts();
+    let parse_nals = pass.needs_display_order();
     let mut driver = Driver {
         input: input.to_owned(),
         pass,

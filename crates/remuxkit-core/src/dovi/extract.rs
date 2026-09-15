@@ -247,6 +247,7 @@ mod tests {
             output: None,
             dolby_vision: None,
             hdr10plus: None,
+            rpu_in: None,
             rpu_out,
             hdr10plus_out,
         }

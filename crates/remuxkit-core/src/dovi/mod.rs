@@ -2,6 +2,7 @@ mod convert;
 mod display_order;
 mod extract;
 mod files;
+mod inject;
 mod matroska;
 mod probe;
 mod rpu;
@@ -65,6 +66,9 @@ pub(crate) struct Conversion {
     pub(crate) output: Option<PathBuf>,
     pub(crate) dolby_vision: Option<DolbyVision>,
     pub(crate) hdr10plus: Option<Hdr10Plus>,
+    /// The RPUs written in place of the track's, as `extract-rpu` writes
+    /// them. The track's enhancement layer is dropped too
+    pub(crate) rpu_in: Option<PathBuf>,
     /// Where the RPUs go, as `extract-rpu` writes them
     pub(crate) rpu_out: Option<PathBuf>,
     /// Where the HDR10+ metadata goes, as hdr10plus_tool writes it
@@ -123,6 +127,12 @@ pub(crate) fn convert(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<convert::Summary, Failure> {
+    // read before the output is created, since the rpu file may not match
+    let injection = conversion
+        .rpu_in
+        .as_deref()
+        .map(inject::Injection::read)
+        .transpose()?;
     let out: Box<dyn io::Write> = match &conversion.output {
         Some(path) => Box::new(BufWriter::with_capacity(CHUNK, File::create(path)?)),
         None => Box::new(io::sink()),
@@ -130,14 +140,15 @@ pub(crate) fn convert(
     let extracts =
         extract::Extracts::new(conversion.rpu_out.clone(), conversion.hdr10plus_out.clone());
     let pass = convert::Pass::new(out, conversion.dolby_vision.as_ref(), conversion.hdr10plus)
-        .extracting(extracts);
+        .extracting(extracts)
+        .injecting(injection);
     let summary = match conversion.format {
         StreamFormat::Raw => convert::stream(&conversion.input, pass, progress, cancel),
         StreamFormat::Matroska => {
             matroska::matroska(&conversion.input, conversion.track, pass, progress, cancel)
         }
     }?;
-    if conversion.dolby_vision.is_some() && summary.rpus == 0 {
+    if conversion.dolby_vision.is_some() && conversion.rpu_in.is_none() && summary.rpus == 0 {
         return Err(Failure::Stream("the stream carries no RPU".to_owned()));
     }
 
@@ -241,6 +252,7 @@ mod tests {
                 ..DolbyVision::default()
             }),
             hdr10plus: None,
+            rpu_in: None,
             rpu_out: None,
             hdr10plus_out: None,
         };
@@ -283,6 +295,7 @@ mod tests {
                 ..DolbyVision::default()
             }),
             hdr10plus: None,
+            rpu_in: None,
             rpu_out: None,
             hdr10plus_out: None,
         };
@@ -344,6 +357,7 @@ mod tests {
                 ..DolbyVision::default()
             }),
             hdr10plus: None,
+            rpu_in: None,
             rpu_out: None,
             hdr10plus_out: None,
         };

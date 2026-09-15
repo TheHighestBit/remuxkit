@@ -72,7 +72,8 @@ impl Pass {
                 output: Some(output.to_owned()),
                 dolby_vision: *dolby_vision,
                 hdr10plus: *hdr10plus,
-                // TODO: the RPU and HDR10+ extractions are planned here
+                // TODO: the RPU file and the RPU and HDR10+ extractions are planned here
+                rpu_in: None,
                 rpu_out: None,
                 hdr10plus_out: None,
             }),
