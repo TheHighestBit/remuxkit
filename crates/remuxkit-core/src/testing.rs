@@ -184,6 +184,47 @@ pub fn nals(stream: &[u8]) -> Vec<Nal<'_>> {
         .collect()
 }
 
+/// One frame of hdr10plus_tool's JSON, its AverageRGB `average`
+pub fn hdr10plus_frame(average: u32) -> String {
+    format!(
+        r#"{{
+            "LuminanceParameters": {{
+                "AverageRGB": {average},
+                "LuminanceDistributions": {{
+                    "DistributionIndex": [1, 5, 10, 25, 50, 75, 90, 95, 99],
+                    "DistributionValues": [10, 20, 30, 40, 50, 60, 70, 80, 90]
+                }},
+                "MaxScl": [4000, 3900, 3800]
+            }},
+            "NumberOfWindows": 1,
+            "TargetedSystemDisplayMaximumLuminance": 0,
+            "SceneFrameIndex": 0,
+            "SceneId": 0,
+            "SequenceFrameIndex": 0
+        }}"#
+    )
+}
+
+/// hdr10plus_tool's JSON of `frames`
+pub fn hdr10plus_json(frames: &[String]) -> String {
+    format!(
+        r#"{{
+            "JSONInfo": {{"HDR10plusProfile": "A", "Version": "1.0"}},
+            "SceneInfo": [{}],
+            "SceneInfoSummary": {{"SceneFirstFrameIndex": [0], "SceneFrameNumbers": [{}]}},
+            "ToolInfo": {{"Tool": "test", "Version": "0"}}
+        }}"#,
+        frames.join(", "),
+        frames.len()
+    )
+}
+
+/// The SEI prefix NAL of `hdr10plus_frame(average)`
+pub fn hdr10plus_sei(average: u32) -> Vec<u8> {
+    let frame = serde_json::from_str(&hdr10plus_frame(average)).expect("a frame");
+    hdr10plus::hevc::encode_hevc_from_json(&frame, true).expect("an encoded frame")
+}
+
 /// A PNG signature and IHDR chunk: all a header read looks at
 pub fn png_header(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];

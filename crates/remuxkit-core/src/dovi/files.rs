@@ -4,6 +4,7 @@ use std::path::Path;
 
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, JsonInfo};
+use serde::Deserialize;
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 
 use super::CHUNK;
@@ -57,13 +58,13 @@ pub fn rpu_file(path: &Path) -> Result<MetadataFile, MetadataFileError> {
 }
 
 /// A JSON file as hdr10plus_tool writes it. The file is read to the end
-/// without being kept in memory. `count_frames` checks the first frame and
-/// counts the rest
+/// without being kept in memory. `Count` checks the first frame and counts
+/// the rest
 pub fn hdr10plus_file(path: &Path) -> Result<MetadataFile, MetadataFileError> {
     let reader = BufReader::with_capacity(CHUNK, File::open(path)?);
-    let json: Json = serde_json::from_reader(reader).map_err(|e| invalid(&e.to_string()))?;
+    let json: Json<Count> = serde_json::from_reader(reader).map_err(|e| invalid(&e.to_string()))?;
 
-    match json.frames {
+    match json.frames.0 {
         0 => Err(invalid("the file holds no frames")),
         count => Ok(MetadataFile::Hdr10Plus { count }),
     }
@@ -73,14 +74,14 @@ fn invalid(reason: &str) -> MetadataFileError {
     MetadataFileError::Invalid(reason.to_owned())
 }
 
-/// The top level of hdr10plus_tool's JSON. Every key must be there, since
-/// the crate's own reader wants them all
+/// The top level of hdr10plus_tool's JSON, its frame list read as `F`.
+/// Every key must be there, since the crate's own reader wants them all
 #[derive(serde::Deserialize)]
-struct Json {
+pub(super) struct Json<F> {
     #[serde(rename = "JSONInfo")]
     _info: JsonInfo,
-    #[serde(rename = "SceneInfo", deserialize_with = "count_frames")]
-    frames: u64,
+    #[serde(rename = "SceneInfo")]
+    pub(super) frames: F,
     #[serde(rename = "SceneInfoSummary")]
     _summary: IgnoredAny,
     #[serde(rename = "ToolInfo")]
@@ -90,30 +91,34 @@ struct Json {
 /// The length of the frame list. The first frame is read into the crate's
 /// frame type, so a list of something else fails. The rest are skipped
 /// without being checked
-fn count_frames<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    struct Frames;
+struct Count(u64);
 
-    impl<'de> Visitor<'de> for Frames {
-        type Value = u64;
+impl<'de> Deserialize<'de> for Count {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Count, D::Error> {
+        struct Frames;
 
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a list of frames")
-        }
+        impl<'de> Visitor<'de> for Frames {
+            type Value = Count;
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<u64, A::Error> {
-            if seq.next_element::<Hdr10PlusJsonMetadata>()?.is_none() {
-                return Ok(0);
-            }
-            let mut count = 1;
-            while seq.next_element::<IgnoredAny>()?.is_some() {
-                count += 1;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of frames")
             }
 
-            Ok(count)
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Count, A::Error> {
+                if seq.next_element::<Hdr10PlusJsonMetadata>()?.is_none() {
+                    return Ok(Count(0));
+                }
+                let mut count = 1;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    count += 1;
+                }
+
+                Ok(Count(count))
+            }
         }
+
+        deserializer.deserialize_seq(Frames)
     }
-
-    deserializer.deserialize_seq(Frames)
 }
 
 #[cfg(test)]

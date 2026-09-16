@@ -41,7 +41,7 @@ pub(crate) struct Pass<W: Write> {
     unread_seis: u64,
     /// The metadata kept for files, when the conversion writes any
     extracts: Option<Extracts>,
-    /// The RPU file written in place of the track's RPUs
+    /// The metadata files written in place of the track's
     injection: Option<Injection>,
     /// The decode number of the access unit the NAL units belong to
     decoded: u64,
@@ -86,12 +86,19 @@ impl<W: Write> Pass<W> {
         self
     }
 
-    /// The pass with the RPU file it writes. The track's own RPUs and
-    /// enhancement layer are dropped
+    /// The pass with the metadata files it writes. An RPU file drops the
+    /// track's own RPUs and enhancement layer. An HDR10+ file drops the
+    /// track's own HDR10+ messages
     pub(crate) fn injecting(mut self, injection: Option<Injection>) -> Pass<W> {
-        if injection.is_some() {
-            self.drop_rpu = true;
-            self.keep_el = false;
+        if let Some(injection) = &injection {
+            if injection.writes_rpus() {
+                self.drop_rpu = true;
+                self.keep_el = false;
+            }
+
+            if injection.writes_hdr10plus() {
+                self.drop_hdr10plus = true;
+            }
         }
 
         self.injection = injection;
@@ -99,7 +106,7 @@ impl<W: Write> Pass<W> {
     }
 
     /// Whether the pass needs each access unit's display number. It does to
-    /// keep metadata for files and to write an RPU file. Its driver then
+    /// keep metadata for files and to write metadata files. Its driver then
     /// tells it each access unit and where the unit is shown
     pub(crate) fn needs_display_order(&self) -> bool {
         self.extracts.is_some() || self.injection.is_some()
@@ -111,7 +118,7 @@ impl<W: Write> Pass<W> {
     }
 
     /// Where access units are shown, as the driver learns it. The units
-    /// whose RPU from the file is now known go out
+    /// whose metadata from the files is now known go out
     pub(crate) fn placed(&mut self, placed: Vec<Placed>) -> Result<(), Failure> {
         if let Some(injection) = &mut self.injection {
             injection.placed(&placed)?;
@@ -171,41 +178,55 @@ impl<W: Write> Pass<W> {
         self.write(data)
     }
 
-    /// Writes a NAL unit out. While an RPU file is written, the NAL unit
-    /// goes to its access unit, which waits for its RPU
+    /// Writes a NAL unit out. While metadata files are written, the NAL
+    /// unit goes to its access unit, which waits for its metadata
     fn write(&mut self, data: Nal) -> Result<(), Failure> {
-        let out: &mut dyn Write = match &mut self.injection {
-            Some(injection) => injection.unit(self.decoded)?,
-            None => &mut self.out,
-        };
-        out.write_all(&START_CODE)?;
-        out.write_all(data)?;
+        if let Some(injection) = &mut self.injection {
+            return injection.nal(self.decoded, data);
+        }
+
+        self.out.write_all(&START_CODE)?;
+        self.out.write_all(data)?;
         Ok(())
     }
 
-    /// Writes the access units whose RPU from the file is known, each with
-    /// the RPU after its last NAL unit, as dovi_tool places it
+    /// Writes the access units whose metadata from the files is known. The
+    /// HDR10+ SEI goes before the unit's first slice, as hdr10plus_tool
+    /// places it. The RPU goes after its last NAL unit, as dovi_tool places
+    /// it
     fn release(&mut self) -> Result<(), Failure> {
         let Some(injection) = &mut self.injection else {
             return Ok(());
         };
         while let Some(ready) = injection.ready()? {
-            let rewritten = self
-                .edits
-                .as_ref()
-                .map(|edits| edits.rewrite(&ready.rpu))
-                .transpose()
-                .map_err(|e| {
+            let rewritten = match (&self.edits, &ready.rpu) {
+                (Some(edits), Some(rpu)) => Some(edits.rewrite(rpu).map_err(|e| {
                     Failure::Stream(format!("RPU {} of the RPU file: {e}", ready.display))
-                })?;
-            let rpu = rewritten.as_deref().unwrap_or(&ready.rpu);
-            if let Some(extracts) = &mut self.extracts {
-                extracts.rpu(ready.decoded, rpu);
+                })?),
+                _ => None,
+            };
+
+            let rpu = rewritten.as_deref().or(ready.rpu.as_deref());
+            let (head, tail) = ready.bytes.split_at(ready.slice);
+            self.out.write_all(head)?;
+            if let Some(sei) = &ready.hdr10plus {
+                if let Some(extracts) = &mut self.extracts {
+                    extracts.sei(ready.decoded, sei)?;
+                }
+
+                self.out.write_all(&START_CODE)?;
+                self.out.write_all(sei)?;
             }
 
-            self.out.write_all(&ready.bytes)?;
-            self.out.write_all(&START_CODE)?;
-            self.out.write_all(rpu)?;
+            self.out.write_all(tail)?;
+            if let Some(rpu) = rpu {
+                if let Some(extracts) = &mut self.extracts {
+                    extracts.rpu(ready.decoded, rpu);
+                }
+
+                self.out.write_all(&START_CODE)?;
+                self.out.write_all(rpu)?;
+            }
         }
 
         Ok(())

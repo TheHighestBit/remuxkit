@@ -69,6 +69,9 @@ pub(crate) struct Conversion {
     /// The RPUs written in place of the track's, as `extract-rpu` writes
     /// them. The track's enhancement layer is dropped too
     pub(crate) rpu_in: Option<PathBuf>,
+    /// The HDR10+ metadata written in place of the track's, as
+    /// hdr10plus_tool writes it
+    pub(crate) hdr10plus_in: Option<PathBuf>,
     /// Where the RPUs go, as `extract-rpu` writes them
     pub(crate) rpu_out: Option<PathBuf>,
     /// Where the HDR10+ metadata goes, as hdr10plus_tool writes it
@@ -127,12 +130,11 @@ pub(crate) fn convert(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<convert::Summary, Failure> {
-    // read before the output is created, since the rpu file may not match
-    let injection = conversion
-        .rpu_in
-        .as_deref()
-        .map(inject::Injection::read)
-        .transpose()?;
+    // read before the output is created, since a file may not match
+    let injection = inject::Injection::read(
+        conversion.rpu_in.as_deref(),
+        conversion.hdr10plus_in.as_deref(),
+    )?;
     let out: Box<dyn io::Write> = match &conversion.output {
         Some(path) => Box::new(BufWriter::with_capacity(CHUNK, File::create(path)?)),
         None => Box::new(io::sink()),
@@ -253,6 +255,7 @@ mod tests {
             }),
             hdr10plus: None,
             rpu_in: None,
+            hdr10plus_in: None,
             rpu_out: None,
             hdr10plus_out: None,
         };
@@ -296,6 +299,7 @@ mod tests {
             }),
             hdr10plus: None,
             rpu_in: None,
+            hdr10plus_in: None,
             rpu_out: None,
             hdr10plus_out: None,
         };
@@ -358,6 +362,7 @@ mod tests {
             }),
             hdr10plus: None,
             rpu_in: None,
+            hdr10plus_in: None,
             rpu_out: None,
             hdr10plus_out: None,
         };

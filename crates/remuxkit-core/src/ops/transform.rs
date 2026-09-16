@@ -65,18 +65,19 @@ impl Pass {
             Pass::Dovi {
                 dolby_vision,
                 hdr10plus,
-            } => Step::Convert(Conversion {
+            } => Step::Convert(Box::new(Conversion {
                 input: input.to_owned(),
                 format,
                 track,
                 output: Some(output.to_owned()),
                 dolby_vision: *dolby_vision,
                 hdr10plus: *hdr10plus,
-                // TODO: the RPU file and the RPU and HDR10+ extractions are planned here
+                // TODO: the RPU and HDR10+ files and extractions are planned here
                 rpu_in: None,
+                hdr10plus_in: None,
                 rpu_out: None,
                 hdr10plus_out: None,
-            }),
+            })),
         }
     }
 }

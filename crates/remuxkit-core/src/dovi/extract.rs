@@ -220,14 +220,13 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicBool;
 
-    use hdr10plus::hevc::encode_hevc_from_json;
-    use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, MetadataJsonRoot};
+    use hdr10plus::metadata_json::MetadataJsonRoot;
 
     use super::super::{Conversion, StreamFormat, convert, rpu_info};
     use super::*;
     use crate::probe::{MetadataFile, hdr10plus_file};
     use crate::spec::{DolbyVision, DvTarget};
-    use crate::testing::{Unit, annex_b, matroska_hevc_timed, nals, rpu_nal};
+    use crate::testing::{Unit, annex_b, hdr10plus_sei, matroska_hevc_timed, nals, rpu_nal};
 
     const AUD: Nal = &[0x46, 0x01, 0x50];
     const IDR: Nal = &[0x26, 0x01, 0xAF];
@@ -248,6 +247,7 @@ mod tests {
             dolby_vision: None,
             hdr10plus: None,
             rpu_in: None,
+            hdr10plus_in: None,
             rpu_out,
             hdr10plus_out,
         }
@@ -255,30 +255,6 @@ mod tests {
 
     fn run(conversion: &Conversion) -> Result<(), Failure> {
         convert(conversion, &mut |_| {}, &AtomicBool::new(false)).map(|_| ())
-    }
-
-    /// An SEI prefix NAL of HDR10+ metadata whose AverageRGB is `average`
-    fn hdr10plus_sei(average: u32) -> Vec<u8> {
-        let frame: Hdr10PlusJsonMetadata = serde_json::from_str(&format!(
-            r#"{{
-                "LuminanceParameters": {{
-                    "AverageRGB": {average},
-                    "LuminanceDistributions": {{
-                        "DistributionIndex": [1, 5, 10, 25, 50, 75, 90, 95, 99],
-                        "DistributionValues": [10, 20, 30, 40, 50, 60, 70, 80, 90]
-                    }},
-                    "MaxScl": [4000, 3900, 3800]
-                }},
-                "NumberOfWindows": 1,
-                "TargetedSystemDisplayMaximumLuminance": 0,
-                "SceneFrameIndex": 0,
-                "SceneId": 0,
-                "SequenceFrameIndex": 0
-            }}"#
-        ))
-        .unwrap();
-
-        encode_hevc_from_json(&frame, true).unwrap()
     }
 
     #[test]

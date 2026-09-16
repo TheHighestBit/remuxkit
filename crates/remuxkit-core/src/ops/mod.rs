@@ -29,7 +29,7 @@ pub(crate) enum Step {
     /// Extracts tracks and attachments from one source file
     Extract { args: Vec<OsString> },
     /// One pass of the in-process converter over a track's stream
-    Convert(dovi::Conversion),
+    Convert(Box<dovi::Conversion>),
     /// Writes the new container
     Remux { args: Vec<OsString> },
     /// Edits the source file itself
