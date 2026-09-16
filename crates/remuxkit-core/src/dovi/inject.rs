@@ -13,54 +13,46 @@ use serde::de::{self, SeqAccess, Visitor};
 use super::convert::START_CODE;
 use super::display_order::Placed;
 use super::files::Json;
-use super::{CHUNK, Failure, Nal};
+use super::{CHUNK, Failure, Nal, NalBuf, StreamBuf};
 
 /// The NAL header of an RPU, which an RPU file leaves out
 const RPU_HEADER: [u8; 2] = [0x7C, 0x01];
 
-/// A metadata file held in memory, one payload per frame in display order
-struct Payloads {
+/// A metadata file held in memory, one NAL unit per frame in display order
+struct FileNals {
     /// `the RPU file`, for the messages
     name: &'static str,
     /// What the file holds one and many of, for the messages
     noun: (&'static str, &'static str),
-    bytes: Vec<u8>,
-    /// Where each payload lies in `bytes`
-    ranges: Vec<Range<usize>>,
+    nals: Vec<NalBuf>,
 }
 
-impl Payloads {
-    fn new(name: &'static str, noun: (&'static str, &'static str)) -> Payloads {
-        Payloads {
+impl FileNals {
+    fn new(name: &'static str, noun: (&'static str, &'static str)) -> FileNals {
+        FileNals {
             name,
             noun,
-            bytes: Vec::new(),
-            ranges: Vec::new(),
+            nals: Vec::new(),
         }
     }
 
-    fn push(&mut self, payload: &[u8]) {
-        let start = self.bytes.len();
-        self.bytes.extend_from_slice(payload);
-        self.ranges.push(start..self.bytes.len());
+    /// The NAL unit shown at `display`. Fails when the file ends before it
+    fn get(&self, display: u64) -> Result<Nal<'_>, Failure> {
+        self.nals
+            .get(display as usize)
+            .map(Vec::as_slice)
+            .ok_or_else(|| {
+                failed(&format!(
+                    "{} holds {} for more frames",
+                    self.name,
+                    self.count()
+                ))
+            })
     }
 
-    /// The payload shown at `display`. Fails when the file ends before it
-    fn get(&self, display: u64) -> Result<&[u8], Failure> {
-        let range = self.ranges.get(display as usize).ok_or_else(|| {
-            failed(&format!(
-                "{} holds {} for more frames",
-                self.name,
-                self.count()
-            ))
-        })?;
-
-        Ok(&self.bytes[range.clone()])
-    }
-
-    /// Fails when the file holds a payload for another number of frames
+    /// Fails when the file holds a NAL unit for another number of frames
     fn check(&self, frames: u64) -> Result<(), Failure> {
-        if self.ranges.len() as u64 == frames {
+        if self.nals.len() as u64 == frames {
             return Ok(());
         }
 
@@ -74,64 +66,65 @@ impl Payloads {
 
     /// `2 RPUs`
     fn count(&self) -> String {
-        plural(self.ranges.len() as u64, self.noun)
+        plural(self.nals.len() as u64, self.noun)
     }
 }
 
 /// An RPU file as `extract-rpu` writes it, read whole. Each RPU runs from
-/// behind its start code to the next start code. The zeros in front of a
-/// start code belong to the code
-fn read_rpus(path: &Path) -> Result<Payloads, Failure> {
+/// behind its start code to the next start code, and gets its NAL header
+/// back. The zeros in front of a start code belong to the code
+fn read_rpus(path: &Path) -> Result<FileNals, Failure> {
     let bytes = std::fs::read(path)?;
-    let mut rpus: Vec<Range<usize>> = Vec::new();
+    let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut zeros = 0;
     for (at, &byte) in bytes.iter().enumerate() {
         if byte == 1 && zeros >= 3 {
-            if let Some(last) = rpus.last_mut() {
+            if let Some(last) = ranges.last_mut() {
                 last.end = at - zeros;
             }
-            rpus.push(at + 1..bytes.len());
-        } else if rpus.is_empty() && byte != 0 {
+            ranges.push(at + 1..bytes.len());
+        } else if ranges.is_empty() && byte != 0 {
             return Err(failed("the RPU file does not start with a start code"));
         }
 
         zeros = if byte == 0 { zeros + 1 } else { 0 };
     }
-    if let Some(last) = rpus.last_mut() {
+    if let Some(last) = ranges.last_mut() {
         last.end = bytes.len() - zeros;
     }
 
-    if rpus.is_empty() {
+    if ranges.is_empty() {
         return Err(failed("the RPU file holds no RPU"));
     }
-    if let Some(empty) = rpus.iter().position(Range::is_empty) {
+    if let Some(empty) = ranges.iter().position(Range::is_empty) {
         return Err(failed(&format!("RPU {empty} of the RPU file is empty")));
     }
 
-    Ok(Payloads {
-        bytes,
-        ranges: rpus,
-        ..Payloads::new("the RPU file", ("RPU", "RPUs"))
-    })
+    let mut rpus = FileNals::new("the RPU file", ("RPU", "RPUs"));
+    rpus.nals = ranges
+        .into_iter()
+        .map(|range| [&RPU_HEADER[..], &bytes[range]].concat())
+        .collect();
+    Ok(rpus)
 }
 
 /// A JSON file as hdr10plus_tool writes it. Each frame is encoded as an SEI
 /// prefix NAL while the file is read, so the JSON is never held whole
-fn read_hdr10plus(path: &Path) -> Result<Payloads, Failure> {
+fn read_hdr10plus(path: &Path) -> Result<FileNals, Failure> {
     let reader = BufReader::with_capacity(CHUNK, File::open(path)?);
     let json: Json<Encoded> = serde_json::from_reader(reader)
         .map_err(|e| failed(&format!("the HDR10+ file cannot be read: {e}")))?;
-    let nals = json.frames.0;
-    if nals.ranges.is_empty() {
+    let file = json.frames.0;
+    if file.nals.is_empty() {
         return Err(failed("the HDR10+ file holds no frames"));
     }
 
-    Ok(nals)
+    Ok(file)
 }
 
 /// The frame list of an HDR10+ file, each frame as the SEI prefix NAL
 /// hdr10plus_tool's inject writes for it
-struct Encoded(Payloads);
+struct Encoded(FileNals);
 
 impl<'de> Deserialize<'de> for Encoded {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Encoded, D::Error> {
@@ -145,16 +138,16 @@ impl<'de> Deserialize<'de> for Encoded {
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Encoded, A::Error> {
-                let mut nals = Payloads::new("the HDR10+ file", ("entry", "entries"));
+                let mut file = FileNals::new("the HDR10+ file", ("entry", "entries"));
                 while let Some(frame) = seq.next_element::<Hdr10PlusJsonMetadata>()? {
                     // validated, as hdr10plus_tool validates by default
                     let nal = encode_hevc_from_json(&frame, true).map_err(|e| {
-                        de::Error::custom(format!("frame {}: {e}", nals.ranges.len()))
+                        de::Error::custom(format!("frame {}: {e}", file.nals.len()))
                     })?;
-                    nals.push(&nal);
+                    file.nals.push(nal);
                 }
 
-                Ok(Encoded(nals))
+                Ok(Encoded(file))
             }
         }
 
@@ -168,10 +161,9 @@ impl<'de> Deserialize<'de> for Encoded {
 /// A unit's metadata is known once its display number is. Units go out in
 /// decode order, so a unit also waits for every unit before it
 pub(crate) struct Injection {
-    /// RPUs without their NAL header
-    rpus: Option<Payloads>,
+    rpus: Option<FileNals>,
     /// SEI prefix NALs
-    hdr10plus: Option<Payloads>,
+    hdr10plus: Option<FileNals>,
     /// The units from decode number `first` on
     waiting: VecDeque<Waiting>,
     first: u64,
@@ -182,9 +174,9 @@ pub(crate) struct Injection {
 /// One access unit as it will go out, before its metadata
 #[derive(Default)]
 struct Waiting {
-    /// Its NAL units, each behind a start code
-    bytes: Vec<u8>,
-    /// Where its first slice starts in `bytes`
+    /// Its NAL units
+    stream: StreamBuf,
+    /// Where its first slice starts in `stream`
     slice: Option<usize>,
     display: Option<u64>,
 }
@@ -193,14 +185,14 @@ struct Waiting {
 pub(crate) struct Ready {
     pub(crate) decoded: u64,
     pub(crate) display: u64,
-    /// Its NAL units, each behind a start code
-    pub(crate) bytes: Vec<u8>,
-    /// Where its first slice starts in `bytes`, the end without one
+    /// Its NAL units
+    pub(crate) stream: StreamBuf,
+    /// Where its first slice starts in `stream`, the end without one
     pub(crate) slice: usize,
-    /// The RPU file's RPU for it, header included
-    pub(crate) rpu: Option<Vec<u8>>,
+    /// The RPU file's RPU for it
+    pub(crate) rpu: Option<NalBuf>,
     /// The HDR10+ file's SEI prefix NAL for it
-    pub(crate) hdr10plus: Option<Vec<u8>>,
+    pub(crate) hdr10plus: Option<NalBuf>,
 }
 
 impl Injection {
@@ -236,11 +228,11 @@ impl Injection {
         let unit = self.slot(decoded)?;
         let slice = data.first().is_some_and(|b| NALUnit::is_type_slice(b >> 1));
         if slice && unit.slice.is_none() {
-            unit.slice = Some(unit.bytes.len());
+            unit.slice = Some(unit.stream.len());
         }
 
-        unit.bytes.extend_from_slice(&START_CODE);
-        unit.bytes.extend_from_slice(data);
+        unit.stream.extend_from_slice(&START_CODE);
+        unit.stream.extend_from_slice(data);
 
         Ok(())
     }
@@ -265,7 +257,7 @@ impl Injection {
             return Ok(None);
         };
         let rpu = match &self.rpus {
-            Some(rpus) => Some([&RPU_HEADER[..], rpus.get(display)?].concat()),
+            Some(rpus) => Some(rpus.get(display)?.to_vec()),
             None => None,
         };
 
@@ -288,8 +280,8 @@ impl Injection {
         Ok(Some(Ready {
             decoded,
             display,
-            slice: unit.slice.unwrap_or(unit.bytes.len()),
-            bytes: unit.bytes,
+            slice: unit.slice.unwrap_or(unit.stream.len()),
+            stream: unit.stream,
             rpu,
             hdr10plus,
         }))
@@ -299,7 +291,7 @@ impl Injection {
     /// numbers only units with a picture, so these hold none, like a
     /// delimiter at the very end. Fails when a file and the frames differ
     /// in count
-    pub(crate) fn finish(&mut self) -> Result<Vec<u8>, Failure> {
+    pub(crate) fn finish(&mut self) -> Result<StreamBuf, Failure> {
         if self.waiting.iter().any(|unit| unit.display.is_some()) {
             return Err(failed("the frames could not be put in display order"));
         }
@@ -307,7 +299,11 @@ impl Injection {
             file.check(self.frames)?;
         }
 
-        Ok(self.waiting.drain(..).flat_map(|unit| unit.bytes).collect())
+        Ok(self
+            .waiting
+            .drain(..)
+            .flat_map(|unit| unit.stream)
+            .collect())
     }
 
     /// The waiting unit `decoded`, added when it is new
@@ -372,6 +368,7 @@ mod tests {
             hdr10plus_in: None,
             rpu_out: None,
             hdr10plus_out: None,
+            generate: None,
         }
     }
 
@@ -394,8 +391,8 @@ mod tests {
 
         let file = read_rpus(&path).unwrap();
         assert_eq!(file.count(), "2 RPUs");
-        assert_eq!(file.get(0).unwrap(), &fel[2..]);
-        assert_eq!(file.get(1).unwrap(), &p8[2..]);
+        assert_eq!(file.get(0).unwrap(), fel);
+        assert_eq!(file.get(1).unwrap(), p8);
         assert!(file.get(2).is_err());
 
         let reason = |bytes: &[u8]| {

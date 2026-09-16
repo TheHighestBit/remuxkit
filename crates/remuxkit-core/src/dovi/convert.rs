@@ -207,7 +207,7 @@ impl<W: Write> Pass<W> {
             };
 
             let rpu = rewritten.as_deref().or(ready.rpu.as_deref());
-            let (head, tail) = ready.bytes.split_at(ready.slice);
+            let (head, tail) = ready.stream.split_at(ready.slice);
             self.out.write_all(head)?;
             if let Some(sei) = &ready.hdr10plus {
                 if let Some(extracts) = &mut self.extracts {
@@ -429,6 +429,7 @@ pub(crate) fn stream<W: Write>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{NalBuf, Stream, StreamBuf};
     use super::*;
     use crate::probe::Enhancement;
     use crate::spec::{ActiveArea, CmVersion};
@@ -443,15 +444,16 @@ mod tests {
     const EL: Nal = &[0x7E, 0x01, 0x7E, 0x01, 0xAA];
     const SEI_PLAIN: Nal = &[0x4E, 0x01, 0x05, 0x03, 0x01, 0x02, 0x03, 0x80];
 
-    fn kinds(stream: &[u8]) -> Vec<u8> {
+    /// The NAL unit type of each NAL unit
+    fn kinds(stream: Stream) -> Vec<u8> {
         nals(stream).iter().map(|n| n[0] >> 1).collect()
     }
 
     fn run(
-        stream: &[u8],
+        stream: Stream,
         dolby_vision: Option<DolbyVision>,
         hdr10plus: Option<Hdr10Plus>,
-    ) -> (Vec<u8>, Summary) {
+    ) -> (StreamBuf, Summary) {
         let mut out = Vec::new();
         let mut pass = Pass::new(&mut out, dolby_vision.as_ref(), hdr10plus);
         for nal in nals(stream) {
@@ -556,7 +558,7 @@ mod tests {
 
     #[test]
     fn the_hdr10plus_sei_goes_with_the_drop() {
-        let hdr10plus: Vec<u8> = [0x4E, 0x01, 0x04, 0x0A]
+        let hdr10plus: NalBuf = [0x4E, 0x01, 0x04, 0x0A]
             .into_iter()
             .chain([0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 1, 2, 3])
             .chain([0x80])
@@ -573,8 +575,8 @@ mod tests {
     fn an_empty_nal_unit_is_a_stream_failure_and_no_panic() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.hevc");
-        let run = |bytes: &[u8]| {
-            std::fs::write(&input, bytes).unwrap();
+        let run = |written: Stream| {
+            std::fs::write(&input, written).unwrap();
             stream(
                 &input,
                 Pass::new(Vec::new(), None, None),

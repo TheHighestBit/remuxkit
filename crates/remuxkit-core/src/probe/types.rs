@@ -599,6 +599,23 @@ pub struct Hdr10Info {
     pub max_luminance: Option<f64>, // mastering display peak, nits
 }
 
+impl Hdr10Info {
+    /// The L6 fallback values of these, for a generated RPU. `None` without
+    /// the mastering display's range. A missing MaxCLL or MaxFALL is 0, the
+    /// value for unknown
+    pub fn level6(&self) -> Option<Level6> {
+        let whole = |value: f64| value.round().clamp(0.0, f64::from(u16::MAX)) as u16;
+        let light = |value: Option<u32>| value.map_or(0, |v| v.min(u16::MAX.into()) as u16);
+
+        Some(Level6 {
+            max_display_mastering_luminance: whole(self.max_luminance?),
+            min_display_mastering_luminance: whole(self.min_luminance? * 10_000.0),
+            max_content_light_level: light(self.max_cll),
+            max_frame_average_light_level: light(self.max_fall),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum DvProfile {
     P5,
@@ -867,6 +884,31 @@ mod tests {
             serde_json::from_str(r#"{"side_data_type": "Stereo 3D", "type": "side by side"}"#)
                 .unwrap();
         assert!(matches!(unknown, SideData::Unknown(_)));
+    }
+
+    #[test]
+    fn the_mastering_display_gives_l6_in_its_units() {
+        let hdr10 = Hdr10Info {
+            max_cll: Some(1114),
+            max_fall: None,
+            min_luminance: Some(0.005),
+            max_luminance: Some(4000.0),
+        };
+        assert_eq!(
+            hdr10.level6(),
+            Some(Level6 {
+                max_display_mastering_luminance: 4000,
+                min_display_mastering_luminance: 50,
+                max_content_light_level: 1114,
+                max_frame_average_light_level: 0,
+            })
+        );
+
+        let unmastered = Hdr10Info {
+            max_luminance: None,
+            ..hdr10
+        };
+        assert_eq!(unmastered.level6(), None);
     }
 
     #[test]

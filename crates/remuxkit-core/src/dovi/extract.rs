@@ -1,87 +1,92 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hdr10plus::metadata::Hdr10PlusMetadata;
 use hdr10plus::metadata_json::generate_json;
 
 use super::convert::START_CODE;
 use super::display_order::Placed;
+use super::generate::Generate;
 use super::sei;
-use super::{CHUNK, Failure, Nal};
+use super::{CHUNK, Failure, Nal, Payload, PayloadBuf};
 
 /// The metadata a pass keeps for its files, and where each access unit is
 /// shown
 pub(crate) struct Extracts {
-    rpus: Option<Kept>,
-    hdr10plus: Option<Kept>,
+    /// Where the RPUs go, as `extract-rpu` writes them
+    rpu_file: Option<PathBuf>,
+    /// Where the HDR10+ metadata goes, as hdr10plus_tool writes it
+    json: Option<PathBuf>,
+    /// The RPU file made from the HDR10+ metadata
+    generate: Option<Generate>,
+    rpus: Kept,
+    hdr10plus: Kept,
     placed: Vec<Placed>,
 }
 
-/// A file to write, and the payload of each access unit by decode number
-struct Kept {
-    path: PathBuf,
-    payloads: Vec<Option<Vec<u8>>>,
-}
+/// The payload of each access unit, by decode number
+#[derive(Default)]
+struct Kept(Vec<Option<PayloadBuf>>);
 
 impl Kept {
-    fn new(path: PathBuf) -> Kept {
-        Kept {
-            path,
-            payloads: Vec::new(),
-        }
+    fn payload(&self, decoded: usize) -> Option<Payload<'_>> {
+        self.0.get(decoded)?.as_deref()
     }
 
-    fn payload(&self, decoded: usize) -> Option<&[u8]> {
-        self.payloads.get(decoded)?.as_deref()
-    }
-
-    fn keep(&mut self, decoded: usize, payload: Vec<u8>) {
-        if self.payloads.len() <= decoded {
-            self.payloads.resize(decoded + 1, None);
+    fn keep(&mut self, decoded: usize, payload: PayloadBuf) {
+        if self.0.len() <= decoded {
+            self.0.resize(decoded + 1, None);
         }
 
-        self.payloads[decoded] = Some(payload);
+        self.0[decoded] = Some(payload);
     }
 }
 
 impl Extracts {
     /// The files to write. `None` when there are none
-    pub(crate) fn new(rpus: Option<PathBuf>, hdr10plus: Option<PathBuf>) -> Option<Extracts> {
-        if rpus.is_none() && hdr10plus.is_none() {
+    pub(crate) fn new(
+        rpu_file: Option<PathBuf>,
+        json: Option<PathBuf>,
+        generate: Option<Generate>,
+    ) -> Option<Extracts> {
+        if rpu_file.is_none() && json.is_none() && generate.is_none() {
             return None;
         }
 
         Some(Extracts {
-            rpus: rpus.map(Kept::new),
-            hdr10plus: hdr10plus.map(Kept::new),
+            rpu_file,
+            json,
+            generate,
+            rpus: Kept::default(),
+            hdr10plus: Kept::default(),
             placed: Vec::new(),
         })
     }
 
     /// An RPU NAL as it goes out, in the access unit `decoded`
     pub(crate) fn rpu(&mut self, decoded: u64, nal: Nal) {
-        if let Some(rpus) = &mut self.rpus {
+        if self.rpu_file.is_some() {
             // the file carries each RPU without its NAL header
-            let rpu = nal.get(2..).unwrap_or_default().to_vec();
-            rpus.keep(decoded as usize, rpu);
+            let rpu: PayloadBuf = nal.get(2..).unwrap_or_default().to_vec();
+            self.rpus.keep(decoded as usize, rpu);
         }
     }
 
     /// An SEI prefix NAL as it goes out, in the access unit `decoded`
     pub(crate) fn sei(&mut self, decoded: u64, nal: Nal) -> Result<(), Failure> {
-        let Some(kept) = &mut self.hdr10plus else {
+        if self.json.is_none() && self.generate.is_none() {
             return Ok(());
-        };
+        }
         let Some(payload) = sei::hdr10plus_payload(nal) else {
             return Ok(());
         };
-        if kept.payload(decoded as usize).is_some() {
+        if self.hdr10plus.payload(decoded as usize).is_some() {
             return Err(Failure::Stream(format!(
                 "frame {decoded} in stream order carries two HDR10+ messages"
             )));
         }
-        kept.keep(decoded as usize, payload);
+        self.hdr10plus.keep(decoded as usize, payload);
 
         Ok(())
     }
@@ -105,11 +110,23 @@ impl Extracts {
         };
 
         let mut repeated = Repeated::default();
-        if let Some(rpus) = &self.rpus {
-            repeated.rpus = displayed(write_rpus(rpus, &order)?);
+        if let Some(path) = &self.rpu_file {
+            let (rpus, decoded) = fill(&self.rpus, &order, "RPU")?;
+            write_rpus(path, &rpus)?;
+            repeated.rpus = displayed(decoded);
         }
-        if let Some(hdr10plus) = &self.hdr10plus {
-            repeated.hdr10plus = displayed(write_hdr10plus(hdr10plus, &order)?);
+
+        if self.json.is_some() || self.generate.is_some() {
+            let (frames, decoded) = fill(&self.hdr10plus, &order, "HDR10+ metadata")?;
+            if let Some(path) = &self.json {
+                write_hdr10plus(path, &frames)?;
+            }
+
+            if let Some(generate) = &self.generate {
+                generate.write(&frames)?;
+            }
+
+            repeated.hdr10plus = displayed(decoded);
         }
 
         Ok(repeated)
@@ -146,18 +163,18 @@ pub(crate) struct Repeated {
     pub(crate) hdr10plus: Vec<u64>,
 }
 
-/// Each access unit's payload, in stream order. A unit without one repeats
-/// the unit before it, as hdr10plus_tool does for HDR10+. Returns the
-/// payloads and the decode numbers that repeat
+/// Each frame's payload, in display order. An access unit without one
+/// repeats the unit before it in stream order, as hdr10plus_tool does for
+/// HDR10+. Returns the payloads and the decode numbers that repeat
 fn fill<'a>(
     kept: &'a Kept,
-    frames: usize,
+    order: &[usize],
     what: &str,
-) -> Result<(Vec<&'a [u8]>, Vec<usize>), Failure> {
-    let mut filled = Vec::with_capacity(frames);
+) -> Result<(Vec<Payload<'a>>, Vec<usize>), Failure> {
+    let mut filled = Vec::with_capacity(order.len());
     let mut repeated = Vec::new();
     let mut last = None;
-    for decoded in 0..frames {
+    for decoded in 0..order.len() {
         match kept.payload(decoded) {
             Some(payload) => last = Some(payload),
             None => repeated.push(decoded),
@@ -170,48 +187,54 @@ fn fill<'a>(
         filled.push(payload);
     }
 
-    Ok((filled, repeated))
+    let shown = order.iter().map(|&decoded| filled[decoded]).collect();
+    Ok((shown, repeated))
 }
 
 /// The RPUs as `extract-rpu` writes them: each behind a four-byte start
-/// code, in display order. Returns the decode numbers that repeat
-fn write_rpus(kept: &Kept, order: &[usize]) -> Result<Vec<usize>, Failure> {
-    let (filled, repeated) = fill(kept, order.len(), "RPU")?;
-    let mut out = BufWriter::with_capacity(CHUNK, File::create(&kept.path)?);
-    for &decoded in order {
+/// code
+fn write_rpus(path: &Path, rpus: &[Payload]) -> Result<(), Failure> {
+    let mut out = BufWriter::with_capacity(CHUNK, File::create(path)?);
+    for rpu in rpus {
         out.write_all(&START_CODE)?;
-        out.write_all(filled[decoded])?;
+        out.write_all(rpu)?;
     }
     out.flush()?;
 
-    Ok(repeated)
+    Ok(())
 }
 
-/// The metadata as hdr10plus_tool writes it, in display order. Returns the
-/// decode numbers that repeat
-fn write_hdr10plus(kept: &Kept, order: &[usize]) -> Result<Vec<usize>, Failure> {
-    let (filled, repeated) = fill(kept, order.len(), "HDR10+ metadata")?;
-
-    let mut metadata = Vec::with_capacity(order.len());
-    for (display, &decoded) in order.iter().enumerate() {
-        let read = Hdr10PlusMetadata::parse(filled[decoded])
-            .and_then(|meta| meta.validate().map(|()| meta))
-            .map_err(|e| {
-                Failure::Stream(format!(
-                    "frame {display}: the HDR10+ metadata cannot be read: {e}"
-                ))
-            })?;
-        metadata.push(read);
-    }
+/// The metadata as hdr10plus_tool writes it
+fn write_hdr10plus(path: &Path, frames: &[Payload]) -> Result<(), Failure> {
+    let metadata = frames
+        .iter()
+        .enumerate()
+        .map(|(display, payload)| hdr10plus_metadata(payload, display))
+        .collect::<Result<Vec<_>, _>>()?;
     let list: Vec<&Hdr10PlusMetadata> = metadata.iter().collect();
     let json = generate_json(&list, "remuxkit", env!("CARGO_PKG_VERSION"));
 
-    let mut out = BufWriter::with_capacity(CHUNK, File::create(&kept.path)?);
+    let mut out = BufWriter::with_capacity(CHUNK, File::create(path)?);
     serde_json::to_writer_pretty(&mut out, &json).map_err(|e| failed(&e.to_string()))?;
     writeln!(out)?;
     out.flush()?;
 
-    Ok(repeated)
+    Ok(())
+}
+
+/// The HDR10+ metadata of the frame shown at `display`, read and checked
+/// as hdr10plus_tool reads it
+pub(super) fn hdr10plus_metadata(
+    payload: Payload,
+    display: usize,
+) -> Result<Hdr10PlusMetadata, Failure> {
+    Hdr10PlusMetadata::parse(payload)
+        .and_then(|meta| meta.validate().map(|()| meta))
+        .map_err(|e| {
+            Failure::Stream(format!(
+                "frame {display}: the HDR10+ metadata cannot be read: {e}"
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -250,6 +273,7 @@ mod tests {
             hdr10plus_in: None,
             rpu_out,
             hdr10plus_out,
+            generate: None,
         }
     }
 

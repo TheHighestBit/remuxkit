@@ -9,7 +9,7 @@ use matroska_demuxer::{DemuxError, Frame, MatroskaFile, TrackEntry, TrackType};
 
 use super::convert::{Pass, Summary};
 use super::display_order::{Timestamps, is_irap};
-use super::{Failure, Nal, Progress};
+use super::{Failure, Nal, NalBuf, Progress};
 
 const HEVC: &str = "V_MPEGH/ISO/HEVC";
 
@@ -196,7 +196,7 @@ struct Record {
     /// Bytes in front of every NAL unit of a block
     length_size: usize,
     /// The VPS, SPS and PPS of the record's arrays
-    parameter_sets: Vec<Vec<u8>>,
+    parameter_sets: Vec<NalBuf>,
 }
 
 impl Record {

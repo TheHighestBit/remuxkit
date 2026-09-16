@@ -3,7 +3,7 @@ use hevc_parser::utils::{
     add_start_code_emulation_prevention_3_byte, clear_start_code_emulation_prevention_3_byte,
 };
 
-use super::Nal;
+use super::{Nal, NalBuf, PayloadBuf};
 
 /// What becomes of an SEI prefix NAL under `Hdr10Plus::Drop`
 #[derive(Debug, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub(crate) enum Sei {
     /// The ST 2094-40 message was its only one
     Dropped,
     /// The NAL with the ST 2094-40 message cut out
-    Trimmed(Vec<u8>),
+    Trimmed(NalBuf),
 }
 
 /// The country code, provider code, provider oriented code, application
@@ -47,7 +47,7 @@ pub(crate) fn without_hdr10plus(nal: Nal) -> Sei {
 /// The payload of the ST 2094-40 message in one SEI prefix NAL, header
 /// included. It comes without prevention bytes and starts at the country
 /// code, as `Hdr10PlusMetadata::parse` reads it. `None` without the message
-pub(crate) fn hdr10plus_payload(nal: Nal) -> Option<Vec<u8>> {
+pub(crate) fn hdr10plus_payload(nal: Nal) -> Option<PayloadBuf> {
     let payload = clear_start_code_emulation_prevention_3_byte(nal);
     if payload.len() < 4 {
         return None;
@@ -60,22 +60,25 @@ pub(crate) fn hdr10plus_payload(nal: Nal) -> Option<Vec<u8>> {
         .map(<[u8]>::to_vec)
 }
 
-fn is_hdr10plus(message: &SeiMessage, payload: &[u8]) -> bool {
+/// `unescaped` is the SEI NAL the message was parsed from, without
+/// prevention bytes
+fn is_hdr10plus(message: &SeiMessage, unescaped: Nal) -> bool {
     if message.payload_type != USER_DATA_REGISTERED_ITU_T_35 || message.payload_size < 7 {
         return false;
     }
     let start = message.payload_offset;
-    payload
+    unescaped
         .get(start..start + 7)
         .is_some_and(|head| head == HDR10PLUS)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Payload;
     use super::*;
 
     /// An SEI prefix NAL of `messages`, each `(payload type, payload)`
-    fn sei(messages: &[(u8, &[u8])]) -> Vec<u8> {
+    fn sei(messages: &[(u8, Payload)]) -> NalBuf {
         let mut nal = vec![0x4E, 0x01];
         for (kind, payload) in messages {
             nal.push(*kind);
@@ -88,14 +91,14 @@ mod tests {
 
     /// `nal` as the stream carries it: a 03 behind every 00 00 that a
     /// byte of three or less follows
-    fn escaped(mut nal: Vec<u8>) -> Vec<u8> {
+    fn escaped(mut nal: NalBuf) -> NalBuf {
         add_start_code_emulation_prevention_3_byte(&mut nal);
         nal
     }
 
     #[test]
     fn the_hdr10plus_message_goes_and_the_rest_stays() {
-        let hdr10plus: Vec<u8> = HDR10PLUS.iter().copied().chain([1, 2, 3, 4, 5]).collect();
+        let hdr10plus: PayloadBuf = HDR10PLUS.iter().copied().chain([1, 2, 3, 4, 5]).collect();
         let other = (5, &b"0123456789abcdef-user-data"[..]);
 
         assert_eq!(
@@ -122,7 +125,7 @@ mod tests {
 
     #[test]
     fn prevention_bytes_come_out_for_the_walk_and_go_back_in() {
-        let hdr10plus: Vec<u8> = HDR10PLUS
+        let hdr10plus: PayloadBuf = HDR10PLUS
             .iter()
             .copied()
             .chain([0, 0, 1, 0, 0, 0, 7])
@@ -154,7 +157,7 @@ mod tests {
 
     #[test]
     fn the_hdr10plus_payload_comes_out_without_prevention_bytes() {
-        let hdr10plus: Vec<u8> = HDR10PLUS.iter().copied().chain([0, 0, 1, 7]).collect();
+        let hdr10plus: PayloadBuf = HDR10PLUS.iter().copied().chain([0, 0, 1, 7]).collect();
         let other = (5, &b"0123456789abcdef-user-data"[..]);
 
         assert_eq!(

@@ -2,6 +2,7 @@ mod convert;
 mod display_order;
 mod extract;
 mod files;
+mod generate;
 mod inject;
 mod matroska;
 mod probe;
@@ -31,8 +32,24 @@ const CHUNK: usize = 100_000;
 /// The bytes of one NAL unit, without a start code or length
 pub type Nal<'a> = &'a [u8];
 
+/// One NAL unit held on its own, where `Nal` borrows one
+pub type NalBuf = Vec<u8>;
+
 /// The NAL units of one access unit, in order
 pub type Unit<'a> = &'a [Nal<'a>];
+
+/// NAL units in Annex B form, each behind a start code
+pub type Stream<'a> = &'a [u8];
+
+/// A `Stream` held on its own
+pub type StreamBuf = Vec<u8>;
+
+/// The body of one frame's metadata: an RPU after its NAL header, as RPU
+/// files carry it, or an SEI message's payload without prevention bytes
+pub type Payload<'a> = &'a [u8];
+
+/// A `Payload` held on its own
+pub type PayloadBuf = Vec<u8>;
 
 /// How the HEVC stream is stored
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +93,9 @@ pub(crate) struct Conversion {
     pub(crate) rpu_out: Option<PathBuf>,
     /// Where the HDR10+ metadata goes, as hdr10plus_tool writes it
     pub(crate) hdr10plus_out: Option<PathBuf>,
+    /// The RPU file made from the HDR10+ metadata, for the pass that reads
+    /// it as `rpu_in`
+    pub(crate) generate: Option<generate::Generate>,
 }
 
 /// Why a pass stopped short
@@ -139,8 +159,11 @@ pub(crate) fn convert(
         Some(path) => Box::new(BufWriter::with_capacity(CHUNK, File::create(path)?)),
         None => Box::new(io::sink()),
     };
-    let extracts =
-        extract::Extracts::new(conversion.rpu_out.clone(), conversion.hdr10plus_out.clone());
+    let extracts = extract::Extracts::new(
+        conversion.rpu_out.clone(),
+        conversion.hdr10plus_out.clone(),
+        conversion.generate.clone(),
+    );
     let pass = convert::Pass::new(out, conversion.dolby_vision.as_ref(), conversion.hdr10plus)
         .extracting(extracts)
         .injecting(injection);
@@ -258,6 +281,7 @@ mod tests {
             hdr10plus_in: None,
             rpu_out: None,
             hdr10plus_out: None,
+            generate: None,
         };
 
         convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
@@ -302,6 +326,7 @@ mod tests {
             hdr10plus_in: None,
             rpu_out: None,
             hdr10plus_out: None,
+            generate: None,
         };
 
         let mut seen = Vec::new();
@@ -365,6 +390,7 @@ mod tests {
             hdr10plus_in: None,
             rpu_out: None,
             hdr10plus_out: None,
+            generate: None,
         };
         convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         let ours = std::fs::read(conversion.output.as_ref().unwrap()).unwrap();

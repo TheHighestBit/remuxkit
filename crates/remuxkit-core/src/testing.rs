@@ -6,7 +6,7 @@ use crate::probe::{
     TrackCommon, VideoTrack,
 };
 
-pub use crate::dovi::{Nal, Unit};
+pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
 
 pub fn common(index: u32) -> TrackCommon {
     TrackCommon {
@@ -147,13 +147,13 @@ pub fn fixture(name: &str) -> MediaInfo {
 }
 
 /// The first RPU NAL of a fixture's video, header included, no start code
-pub fn rpu_nal(name: &str) -> Vec<u8> {
+pub fn rpu_nal(name: &str) -> NalBuf {
     let path = fixture_path(name, "rpu.bin");
     std::fs::read(&path).unwrap_or_else(|e| panic!("reading {path}: {e}"))
 }
 
 /// `nals` as an Annex B stream, each behind a four-byte start code
-pub fn annex_b(nals: &[Nal]) -> Vec<u8> {
+pub fn annex_b(nals: &[Nal]) -> StreamBuf {
     let mut out = Vec::new();
     for nal in nals {
         out.extend([0, 0, 0, 1]);
@@ -163,7 +163,7 @@ pub fn annex_b(nals: &[Nal]) -> Vec<u8> {
 }
 
 /// The NAL units of an Annex B stream, without their start codes
-pub fn nals(stream: &[u8]) -> Vec<Nal<'_>> {
+pub fn nals(stream: Stream<'_>) -> Vec<Nal<'_>> {
     let starts: Vec<usize> = (0..stream.len().saturating_sub(2))
         .filter(|&i| stream[i..i + 3] == [0, 0, 1])
         .collect();
@@ -220,8 +220,13 @@ pub fn hdr10plus_json(frames: &[String]) -> String {
 }
 
 /// The SEI prefix NAL of `hdr10plus_frame(average)`
-pub fn hdr10plus_sei(average: u32) -> Vec<u8> {
-    let frame = serde_json::from_str(&hdr10plus_frame(average)).expect("a frame");
+pub fn hdr10plus_sei(average: u32) -> NalBuf {
+    hdr10plus_nal(&hdr10plus_frame(average))
+}
+
+/// The SEI prefix NAL of one frame of hdr10plus_tool's JSON
+pub fn hdr10plus_nal(frame: &str) -> NalBuf {
+    let frame = serde_json::from_str(frame).expect("a frame");
     hdr10plus::hevc::encode_hevc_from_json(&frame, true).expect("an encoded frame")
 }
 
