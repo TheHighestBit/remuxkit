@@ -13,35 +13,85 @@ use super::{Failure, Nal, Progress};
 
 const HEVC: &str = "V_MPEGH/ISO/HEVC";
 
-/// The read buffer under the demuxer. The demuxer seeks at every block,
-/// and every seek empties the buffer, so a small buffer is the fastest.
-const BUFFER: usize = 16 << 10;
+/// The read buffer under the demuxer. Most blocks fit in it, so the
+/// demuxer's seeks past a block and back stay within it
+const BUFFER: usize = 1 << 20;
 
-/// A reader that knows where it is, for the progress
-struct Positioned<R> {
-    inner: R,
-    position: Arc<AtomicU64>,
+/// A buffered reader for the demuxer, which seeks at every block. It skips
+/// each element's data and seeks back to read it. It seeks to the end of
+/// the file and back for every frame. `BufReader::seek` empties the buffer
+/// every time.
+///
+/// Here a seek only records where the next read starts. That read moves
+/// within the buffer when the target lies in it. The end of the file is
+/// where it was when the file was opened
+struct Lazy<R> {
+    inner: BufReader<R>,
+    /// Where the demuxer is
+    position: u64,
+    /// Where `inner` is
+    buffered: u64,
+    len: u64,
+    /// `position` as of the last read, for the progress
+    shared: Arc<AtomicU64>,
 }
 
-impl<R: Read> Read for Positioned<R> {
+impl<R: Read + Seek> Lazy<R> {
+    fn new(inner: R, len: u64, shared: Arc<AtomicU64>) -> Lazy<R> {
+        Lazy {
+            inner: BufReader::with_capacity(BUFFER, inner),
+            position: 0,
+            buffered: 0,
+            len,
+            shared,
+        }
+    }
+}
+
+impl<R: Read + Seek> Read for Lazy<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.position != self.buffered {
+            // the wrapped difference is the signed distance, back or ahead
+            let distance = self.position.wrapping_sub(self.buffered) as i64;
+            self.inner.seek_relative(distance)?;
+            self.buffered = self.position;
+        }
         let n = self.inner.read(buf)?;
-        self.position.fetch_add(n as u64, Relaxed);
+        self.position += n as u64;
+        self.buffered = self.position;
+        self.shared.store(self.position, Relaxed);
+
         Ok(n)
     }
 }
 
-impl<R: Seek> Seek for Positioned<R> {
+impl<R: Read + Seek> Seek for Lazy<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let at = self.inner.seek(pos)?;
-        self.position.store(at, Relaxed);
-        Ok(at)
+        let target = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+            SeekFrom::Current(n) => self.position.checked_add_signed(n),
+        };
+        self.position = target.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative or overflowing position",
+            )
+        })?;
+
+        Ok(self.position)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.position)
     }
 }
 
 /// An open Matroska file with its HEVC track picked
 pub(crate) struct Source {
-    file: MatroskaFile<Positioned<BufReader<File>>>,
+    file: MatroskaFile<Lazy<File>>,
+    /// The file again, for its length when the demuxer fails
+    handle: File,
     position: Arc<AtomicU64>,
     len: u64,
     number: u64,
@@ -60,12 +110,10 @@ impl Source {
     pub(crate) fn open(input: &Path, track: Option<u64>) -> Result<Source, Failure> {
         let file = File::open(input)?;
         let len = file.metadata()?.len();
+        let handle = file.try_clone()?;
         let position = Arc::new(AtomicU64::new(0));
-        let reader = Positioned {
-            inner: BufReader::with_capacity(BUFFER, file),
-            position: Arc::clone(&position),
-        };
-        let file = MatroskaFile::open(reader).map_err(demux)?;
+        let reader = Lazy::new(file, len, Arc::clone(&position));
+        let file = MatroskaFile::open(reader).map_err(|e| demux(e, &handle, len))?;
 
         let entry =
             match track {
@@ -92,6 +140,7 @@ impl Source {
 
         Ok(Source {
             file,
+            handle,
             position,
             len,
             number,
@@ -103,7 +152,11 @@ impl Source {
     /// The next block of the track. `None` at the end
     pub(crate) fn next(&mut self) -> Result<Option<Block<'_>>, Failure> {
         loop {
-            if !self.file.next_frame(&mut self.frame).map_err(demux)? {
+            let more = self
+                .file
+                .next_frame(&mut self.frame)
+                .map_err(|e| demux(e, &self.handle, self.len))?;
+            if !more {
                 return Ok(None);
             }
             if self.frame.track == self.number {
@@ -120,9 +173,19 @@ fn is_hevc(track: &TrackEntry) -> bool {
     track.track_type() == TrackType::Video && track.codec_id() == HEVC
 }
 
-fn demux(error: DemuxError) -> Failure {
+/// The failure for a demuxer error. The demuxer checks each element's size
+/// against `len`, the length at open. A file longer than that by now is
+/// likely still being written
+fn demux(error: DemuxError, file: &File, len: u64) -> Failure {
+    let grown = file.metadata().is_ok_and(|m| m.len() > len);
     match error {
         DemuxError::IoError(e) => Failure::Io(e),
+        other if grown => Failure::Stream(format!(
+            "the file grew while it was read and is likely still being written: {other}"
+        )),
+        other @ DemuxError::ElementSizeExceedsStream { .. } => {
+            Failure::Stream(format!("the file is cut short or damaged: {other}"))
+        }
         other => Failure::Stream(other.to_string()),
     }
 }
@@ -316,5 +379,79 @@ mod tests {
             Source::open(&dir.path().join("none.mkv"), None),
             Err(Failure::Io(_))
         ));
+    }
+
+    /// A reader that counts the reads that reach it
+    struct Counting {
+        inner: io::Cursor<Vec<u8>>,
+        reads: usize,
+    }
+
+    impl Read for Counting {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for Counting {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn take(lazy: &mut Lazy<Counting>, count: usize) -> Vec<u8> {
+        let mut bytes = vec![0; count];
+        lazy.read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_seek_only_moves_where_the_next_read_starts() {
+        let bytes: Vec<u8> = (0..3 * BUFFER).map(|n| (n % 251) as u8).collect();
+        let len = bytes.len() as u64;
+        let counting = Counting {
+            inner: io::Cursor::new(bytes.clone()),
+            reads: 0,
+        };
+        let mut lazy = Lazy::new(counting, len, Arc::default());
+        assert_eq!(take(&mut lazy, 10), bytes[..10]);
+        assert_eq!(lazy.inner.get_ref().reads, 1);
+
+        // past a block and back, to the end and back: all within the buffer
+        lazy.seek(SeekFrom::Start(5000)).unwrap();
+        lazy.seek(SeekFrom::Start(10)).unwrap();
+        assert_eq!(lazy.seek(SeekFrom::End(0)).unwrap(), len);
+        lazy.seek(SeekFrom::Start(4)).unwrap();
+        assert_eq!(lazy.stream_position().unwrap(), 4);
+        assert_eq!(take(&mut lazy, 6), bytes[4..10]);
+        assert_eq!(lazy.seek(SeekFrom::Current(-2)).unwrap(), 8);
+        assert_eq!(take(&mut lazy, 2), bytes[8..10]);
+        assert_eq!(lazy.inner.get_ref().reads, 1, "the buffer survived");
+        assert_eq!(lazy.shared.load(Relaxed), 10);
+
+        // a target outside the buffer is one real move
+        lazy.seek(SeekFrom::Start(2 * BUFFER as u64 + 7)).unwrap();
+        assert_eq!(take(&mut lazy, 3), bytes[2 * BUFFER + 7..2 * BUFFER + 10]);
+        assert_eq!(lazy.inner.get_ref().reads, 2);
+        lazy.seek(SeekFrom::End(-1)).unwrap();
+        assert_eq!(take(&mut lazy, 1), bytes[bytes.len() - 1..]);
+        assert_eq!(lazy.read(&mut [0; 4]).unwrap(), 0, "the end");
+
+        let before_start = lazy.seek(SeekFrom::Current(-(len as i64) - 1));
+        assert_eq!(
+            before_start.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let before_start = lazy.seek(SeekFrom::End(-(len as i64) - 1));
+        assert_eq!(
+            before_start.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            lazy.stream_position().unwrap(),
+            len,
+            "a failed seek stays put"
+        );
     }
 }
