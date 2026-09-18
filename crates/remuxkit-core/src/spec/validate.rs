@@ -137,6 +137,9 @@ pub enum SpecError {
     #[error("track {track} is CM v2.9 already")]
     DolbyVisionCmAlready { track: TrackRef },
 
+    #[error("track {track}: Dolby Vision keeps the profile and has no edit, so it changes nothing")]
+    DolbyVisionChangesNothing { track: TrackRef },
+
     #[error("track {track} carries no HDR10+ metadata to drop")]
     NoHdr10Plus { track: TrackRef },
 
@@ -147,6 +150,9 @@ pub enum SpecError {
 
     #[error("track {track} stretches by {stretch}, which is not a positive ratio")]
     SyncStretchInvalid { track: TrackRef, stretch: Rational },
+
+    #[error("track {track}: the sync is 0 ms with no stretch, so it moves nothing")]
+    SyncMovesNothing { track: TrackRef },
 
     #[error("track {track} declares Dolby Vision, but its frames carry no RPUs to convert")]
     DolbyVisionWithoutRpu { track: TrackRef },
@@ -388,7 +394,7 @@ impl RemuxSpec {
 
                     if let Some(dv) = &video.dolby_vision {
                         if dv.asks_nothing() && video.hdr10plus.is_none() {
-                            errors.push(SpecError::TransformEmpty { track });
+                            errors.push(SpecError::DolbyVisionChangesNothing { track });
                         }
                         match dolby_vision_blocker(track, probe) {
                             Some(blocker) => errors.push(blocker),
@@ -406,7 +412,7 @@ impl RemuxSpec {
                 Intents::Subtitle(subtitle) => {
                     if let Some(sync) = subtitle.sync {
                         if sync.asks_nothing() {
-                            errors.push(SpecError::TransformEmpty { track });
+                            errors.push(SpecError::SyncMovesNothing { track });
                         }
                         if let Some(stretch) = sync.stretch.filter(|_| !sync.stretch_is_valid()) {
                             errors.push(SpecError::SyncStretchInvalid { track, stretch });
@@ -1576,10 +1582,10 @@ mod tests {
             with(target(DvTarget::Profile84)),
             unavailable(DvTarget::Profile84)
         );
-        // Keep alone asks for nothing
+        // Keep alone changes nothing
         assert_eq!(
             with(target(DvTarget::Keep)),
-            Err(vec![SpecError::TransformEmpty { track: video }])
+            Err(vec![SpecError::DolbyVisionChangesNothing { track: video }])
         );
         let edit = |active_area| DolbyVision {
             active_area: Some(active_area),
@@ -1735,10 +1741,10 @@ mod tests {
             .push(synced(subtitle, TrackSync::default()));
         assert_eq!(
             nothing.validate(from_ref(&probe)),
-            Err(vec![SpecError::TransformEmpty { track: subtitle }])
+            Err(vec![SpecError::SyncMovesNothing { track: subtitle }])
         );
 
-        // the intent with no sync at all is the same emptiness
+        // with no sync at all there is no section to name
         let mut none = spec(&probe);
         none.transforms.push(TrackTransform {
             track: subtitle,

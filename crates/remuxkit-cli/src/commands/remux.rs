@@ -1093,6 +1093,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sync_that_moves_nothing_cannot_run() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.sync = vec![(TrackRef::input(4), shift(0))];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        let out = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
+        assert!(
+            out.contains(
+                "Cannot run:\n  ! track 4: the sync is 0 ms with no stretch, so it moves nothing"
+            ),
+            "got: {out}"
+        );
+    }
+
+    #[test]
     fn a_sync_names_a_kept_subtitle_once() {
         let info = fixture("green-mile");
         let error = |sync: Vec<(TrackRef, TrackSync)>, keep: Option<Vec<TrackRef>>| {
