@@ -20,12 +20,14 @@ mod labels;
 mod languages;
 mod processing;
 mod rows;
+mod skeleton;
 mod tracks;
 mod update;
 
 use header::header;
 pub use processing::processing;
 use processing::{Pane, Scope, SyncField};
+use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
 
@@ -257,31 +259,15 @@ pub fn view<'a>(
 
     match &file.probe {
         Probe::Waiting | Probe::Pending => {
-            let line = if matches!(file.probe, Probe::Waiting) {
-                "waiting…"
-            } else {
-                "probing… ffprobe · mediainfo · frame decode"
-            };
-            // three grey bars where the table will be
-            let skeleton = [0.62, 0.88, 0.74].map(|share| {
-                container(space())
-                    .width(Fill)
-                    .max_width(760.0 * share)
-                    .height(12)
-                    .style(theme::container::rule(|t| t.surface))
-                    .into()
-            });
-            container(
-                column![
-                    heading(file.name()),
-                    widgets::mono(line.to_owned())
-                        .size(theme::text::SMALL)
-                        .style(theme::text::dim),
-                    column(skeleton).spacing(4),
-                ]
-                .spacing(7),
-            )
-            .padding([0.0, SIDE])
+            // the name sits where the title box will, over the room the
+            // line of facts will take, so the table does not move once
+            // they come
+            let facts = space().height(theme::text::SMALL * 1.3);
+            let header = column![container(heading(file.name())).padding([4, 9]), facts].spacing(9);
+            column![
+                container(header).padding(padding::bottom(14).left(SIDE).right(SIDE)),
+                skeleton(matches!(file.probe, Probe::Pending)),
+            ]
             .into()
         }
         Probe::Failed(e) => container(

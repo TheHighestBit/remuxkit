@@ -76,7 +76,8 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
     };
 
     let session = match &file.probe {
-        Probe::Waiting | Probe::Pending => return empty("probing…".to_owned()),
+        Probe::Waiting => return probing(false),
+        Probe::Pending => return probing(true),
         Probe::Failed(_) => return empty("nothing to run: the probe failed".to_owned()),
         Probe::Ready(session) => session,
     };
@@ -266,6 +267,21 @@ fn empty<'a>(status: String) -> Element<'a, Message> {
             .size(theme::text::SMALL)
             .style(theme::text::dim)
             .wrapping(Wrapping::WordOrGlyph),
+    )
+    .center(Fill)
+    .into()
+}
+
+/// The pane until the probe is done
+fn probing<'a>(busy: bool) -> Element<'a, Message> {
+    let line = if busy { "probing…" } else { "waiting…" };
+    container(
+        column![
+            widgets::spinner(18.0, busy),
+            text(line).size(theme::text::SMALL).style(theme::text::dim),
+        ]
+        .spacing(10)
+        .align_x(Center),
     )
     .center(Fill)
     .into()

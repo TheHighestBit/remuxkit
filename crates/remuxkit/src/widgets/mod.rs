@@ -1,6 +1,7 @@
 mod cover;
 mod lead;
 pub mod sortable;
+mod spinner;
 
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use iced::{Color, Fill, Padding};
 
 pub use cover::cover;
 pub use lead::lead;
+pub use spinner::{Clock, spinner};
 
 use crate::theme::{self, Element, Theme};
 

@@ -148,7 +148,7 @@ pub(super) fn tracks<'a>(
 }
 
 /// The column labels, outside the scrollable so they never scroll away
-fn column_labels<'a>(compact: bool) -> Element<'a, Message> {
+pub(super) fn column_labels<'a>(compact: bool) -> Element<'a, Message> {
     let label = |s: &'static str| {
         text(s)
             .size(theme::text::MICRO)
@@ -283,9 +283,14 @@ pub(super) fn group_row<'a>(
     let mut left = row![heading].extend(add).spacing(8).align_y(Center);
     if probing {
         left = left.push(
-            text("probing…")
-                .size(theme::text::SMALL)
-                .style(theme::text::dim),
+            row![
+                widgets::spinner(10.0, true),
+                text("probing…")
+                    .size(theme::text::SMALL)
+                    .style(theme::text::dim),
+            ]
+            .spacing(6)
+            .align_y(Center),
         );
     }
 

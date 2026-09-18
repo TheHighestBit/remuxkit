@@ -84,14 +84,22 @@ impl App {
         .spacing(6)
         .align_y(Center);
 
-        let mut body = column![
-            name,
-            mono(status)
-                .size(theme::text::SMALL)
-                .wrapping(Wrapping::WordOrGlyph)
-                .style(style),
-        ]
-        .spacing(4);
+        let status = mono(status)
+            .size(theme::text::SMALL)
+            .wrapping(Wrapping::WordOrGlyph)
+            .style(style);
+        let status: Element<'_, Message> = match file.probe {
+            Probe::Waiting | Probe::Pending => row![
+                widgets::spinner(10.0, matches!(file.probe, Probe::Pending)),
+                status
+            ]
+            .spacing(6)
+            .align_y(Center)
+            .into(),
+            _ => status.into(),
+        };
+
+        let mut body = column![name, status].spacing(4);
 
         if let Some(JobState::Running { progress, .. }) = &file.job {
             body = body.push(
