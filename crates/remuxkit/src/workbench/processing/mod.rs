@@ -11,14 +11,36 @@ use crate::widgets::{hairline, mono};
 
 mod dolby_vision;
 mod hdr10plus;
+mod sync;
+
+use sync::Drafts;
+pub use sync::SyncField;
+
+/// The open PROCESSING pane: its track, and the text typed into its
+/// fields, which the spec has no place for
+#[derive(Debug)]
+pub struct Pane {
+    pub(super) track: TrackRef,
+    pub(super) drafts: Drafts,
+}
+
+impl Pane {
+    pub(super) fn new(track: TrackRef) -> Pane {
+        Pane {
+            track,
+            drafts: Drafts::default(),
+        }
+    }
+}
 
 /// The right pane while a track is being edited: `‹ back · #0 VIDEO ·
 /// PROCESSING`, then every transform the probe offers in one frame
 pub fn processing<'a>(
-    track: TrackRef,
+    pane: &Pane,
     sources: &'a [MediaInfo],
     edits: &'a Edits,
 ) -> Element<'a, Message> {
+    let track = pane.track;
     let kind = edits
         .spec
         .tracks
@@ -46,7 +68,12 @@ pub fn processing<'a>(
         .map(|probe| offers(track, probe))
         .unwrap_or_default()
         .into_iter()
-        .flat_map(|offer| [widget(track, offer, intents), hairline(|t| t.border)])
+        .flat_map(|offer| {
+            [
+                widget(track, offer, intents, &pane.drafts),
+                hairline(|t| t.border),
+            ]
+        })
         .collect();
     sections.pop();
 
@@ -94,7 +121,12 @@ fn section<'a>(body: impl Into<Element<'a, Message>>, on: bool) -> Element<'a, M
 }
 
 /// Each transform draws its own widget, with whatever it needs inside.
-fn widget<'a>(track: TrackRef, offer: Offer, intents: Option<&Intents>) -> Element<'a, Message> {
+fn widget<'a>(
+    track: TrackRef,
+    offer: Offer,
+    intents: Option<&Intents>,
+    drafts: &Drafts,
+) -> Element<'a, Message> {
     match offer {
         Offer::DolbyVision {
             from,
@@ -115,6 +147,7 @@ fn widget<'a>(track: TrackRef, offer: Offer, intents: Option<&Intents>) -> Eleme
             dolby_vision::view(track, facts, intents)
         }
         Offer::Hdr10Plus => hdr10plus::view(track, intents),
+        Offer::TrackSync => sync::view(track, intents, drafts),
     }
 }
 

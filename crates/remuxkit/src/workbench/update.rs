@@ -15,6 +15,7 @@ use remuxkit_core::spec::{
     TrackSelection, TrackTransform, same_path,
 };
 
+use super::processing::Pane;
 use super::rows::name_id;
 use super::{Message, State, scroll};
 use crate::files::Edits;
@@ -154,10 +155,41 @@ pub fn update(
         }
         Message::Intents(track, intents) => {
             if order.contains(&track) {
+                // the sync switched on or off starts its fields afresh
+                let synced = spec.transform(track).and_then(Intents::sync).is_some();
+                if synced != intents.sync().is_some()
+                    && let Some(pane) = state.pane_of(track)
+                {
+                    pane.drafts = Default::default();
+                }
                 set_intents(spec, track, intents);
             }
         }
-        Message::Processing(track) => state.processing = track,
+        Message::Processing(track) => {
+            // the open pane's gear opens it again, keeping what is typed
+            if state.processing() != track {
+                state.processing = track.map(Pane::new);
+            }
+        }
+        Message::SyncDraft(track, field, typed) => {
+            // a keystroke the field cannot hold leaves it as it was
+            if !field.accepts(&typed) {
+                return Task::none();
+            }
+            let Some(Intents::Subtitle(mut subtitle)) = spec.transform(track).cloned() else {
+                return Task::none();
+            };
+            let Some(sync) = subtitle.sync else {
+                return Task::none();
+            };
+            if let Some(sync) = field.apply(sync, &typed) {
+                subtitle.sync = Some(sync);
+                set_intents(spec, track, Intents::Subtitle(subtitle));
+            }
+            if let Some(pane) = state.pane_of(track) {
+                pane.drafts.set(field, typed);
+            }
+        }
         Message::Extract(track) => {
             if !drop_extraction(spec, ExtractRef::Track(track))
                 && let Some(path) = extract_path(spec, parked, sources, track)
@@ -324,7 +356,12 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                 t.name = Edit::Keep;
             }
         }
-        Change::Transform { track, .. } => spec.transforms.retain(|t| t.track != *track),
+        Change::Transform { track, .. } => {
+            spec.transforms.retain(|t| t.track != *track);
+            if let Some(pane) = state.pane_of(*track) {
+                pane.drafts = Default::default();
+            }
+        }
         Change::Extract { track, .. } => {
             drop_extraction(spec, ExtractRef::Track(*track));
         }
@@ -346,6 +383,9 @@ pub fn reset_all(state: &mut State, edits: &mut Edits, sources: &mut Vec<MediaIn
     sources.truncate(1);
     edits.reset(&sources[0]);
     state.close_missing(&edits.order);
+    if let Some(pane) = state.processing.as_mut() {
+        pane.drafts = Default::default();
+    }
 }
 
 /// Borrow every `kind` track of `path`, probed as `info`, as kept rows at
@@ -589,10 +629,14 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 mod tests {
     use remuxkit_core::changes::changes;
     use remuxkit_core::probe::Attachment;
-    use remuxkit_core::spec::{Destination, DolbyVision, DvTarget, VideoIntents};
+    use remuxkit_core::spec::{
+        Destination, DolbyVision, DvTarget, Offer, SpecError, SubtitleIntents, TrackSync,
+        VideoIntents,
+    };
     use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
 
     use super::*;
+    use crate::workbench::processing::SyncField;
     use crate::workbench::{file_tags, languages};
 
     /// A file open in the workbench, driven as the app drives it
@@ -1826,7 +1870,143 @@ mod tests {
             b.edits.spec.transforms.is_empty(),
             "an empty set takes the entry out"
         );
-        assert_eq!(b.state.processing, Some(input(0)), "the pane stays open");
+        assert_eq!(b.state.processing(), Some(input(0)), "the pane stays open");
+    }
+
+    /// A Matroska file with a subtitle at track 2
+    fn subtitle_file() -> Bench {
+        let tracks = vec![dolby_vision_7(0), audio(1, true), subtitle(2)];
+        let mut b = Bench::new(vec![info(tracks)]);
+        matroska(&mut b.sources[0]);
+        b
+    }
+
+    /// What the sync's switch sends
+    fn sync_switch(on: bool) -> Message {
+        let sync = on.then(TrackSync::default);
+        Message::Intents(input(2), Intents::Subtitle(SubtitleIntents { sync }))
+    }
+
+    fn typed(field: SyncField, text: &str) -> Message {
+        Message::SyncDraft(input(2), field, text.to_owned())
+    }
+
+    /// Track 2's sync as `Display` writes it, then the text its shift and
+    /// stretch fields show in the open pane
+    fn sync_fields(b: &Bench) -> [String; 3] {
+        let spec = &b.edits.spec;
+        let sync = spec.transform(input(2)).and_then(Intents::sync);
+        let sync = sync.expect("the sync is on");
+        let pane = b.state.pane().expect("the pane is open");
+        let (shift, stretch) = pane.drafts.shown(sync);
+        [sync.to_string(), shift, stretch]
+    }
+
+    fn errors(b: &Bench) -> Vec<SpecError> {
+        remuxkit_core::plan::plan(&b.edits.spec, &b.sources).errors
+    }
+
+    #[test]
+    fn a_subtitle_row_switches_its_sync_on_at_no_shift() {
+        let mut b = subtitle_file();
+        let offered = |id| remuxkit_core::spec::offers(input(id), &b.sources[0]);
+        assert_eq!(
+            offered(2),
+            [Offer::TrackSync],
+            "the gear shows on the subtitle"
+        );
+        assert!(offered(1).is_empty(), "and not on the audio");
+
+        b.send(Message::Processing(Some(input(2))));
+        b.send(sync_switch(true));
+        assert_eq!(sync_fields(&b), ["0 ms", "0", ""]);
+        // held back until a shift or a stretch is typed
+        assert_eq!(
+            errors(&b),
+            [SpecError::SyncMovesNothing { track: input(2) }]
+        );
+
+        b.send(sync_switch(false));
+        assert_eq!(b.edits.spec.transforms, []);
+        assert_eq!(errors(&b), []);
+    }
+
+    #[test]
+    fn the_sync_follows_its_fields_whenever_they_read_as_a_value() {
+        let mut b = subtitle_file();
+        b.send(Message::Processing(Some(input(2))));
+        b.send(sync_switch(true));
+
+        // a lone minus stays as typed; the sync waits for a number
+        b.send(typed(SyncField::Shift, "-"));
+        assert_eq!(sync_fields(&b), ["0 ms", "-", ""]);
+        b.send(typed(SyncField::Shift, "-1500"));
+        assert_eq!(sync_fields(&b), ["-1500 ms", "-1500", ""]);
+        // a letter is refused, and the field keeps what it had
+        b.send(typed(SyncField::Shift, "-1500x"));
+        assert_eq!(sync_fields(&b), ["-1500 ms", "-1500", ""]);
+
+        b.send(typed(SyncField::Stretch, "25/"));
+        assert_eq!(sync_fields(&b), ["-1500 ms", "-1500", "25/"]);
+        b.send(typed(SyncField::Stretch, "25/23.976"));
+        assert_eq!(
+            sync_fields(&b),
+            ["-1500 ms × 25000/23976", "-1500", "25/23.976"]
+        );
+        assert_eq!(errors(&b), []);
+
+        // an emptied field is no shift, then no stretch
+        b.send(typed(SyncField::Shift, ""));
+        assert_eq!(sync_fields(&b), ["× 25000/23976", "", "25/23.976"]);
+        b.send(typed(SyncField::Stretch, ""));
+        assert_eq!(sync_fields(&b), ["0 ms", "", ""]);
+        assert_eq!(
+            errors(&b),
+            [SpecError::SyncMovesNothing { track: input(2) }]
+        );
+
+        // with the sync off there is nothing for a field to set
+        b.send(sync_switch(false));
+        b.send(typed(SyncField::Shift, "250"));
+        assert_eq!(b.edits.spec.transforms, []);
+    }
+
+    #[test]
+    fn typed_text_ends_with_the_switch_the_pane_and_a_reset() {
+        let mut b = subtitle_file();
+        b.send(Message::Processing(Some(input(2))));
+        b.send(sync_switch(true));
+
+        // off and on again starts afresh
+        b.send(typed(SyncField::Shift, "-"));
+        b.send(sync_switch(false));
+        b.send(sync_switch(true));
+        assert_eq!(sync_fields(&b)[1], "0");
+
+        // the gear of the open pane keeps it; another pane does not
+        b.send(typed(SyncField::Shift, "-"));
+        b.send(Message::Processing(Some(input(2))));
+        assert_eq!(sync_fields(&b)[1], "-");
+        b.send(Message::Processing(Some(input(0))));
+        b.send(Message::Processing(Some(input(2))));
+        assert_eq!(sync_fields(&b)[1], "0");
+
+        // the ↺ on the sync's line, then reset all
+        b.send(typed(SyncField::Shift, "-25"));
+        let line = changes(&b.edits.spec, &b.sources)
+            .into_iter()
+            .find(|c| matches!(c, Change::Transform { .. }))
+            .unwrap();
+        b.reset(&line);
+        assert_eq!(b.edits.spec.transforms, []);
+        b.send(sync_switch(true));
+        assert_eq!(sync_fields(&b)[1], "0");
+
+        b.send(typed(SyncField::Shift, "-25"));
+        b.reset_all();
+        assert_eq!(b.state.processing(), Some(input(2)), "the pane stays");
+        b.send(sync_switch(true));
+        assert_eq!(sync_fields(&b)[1], "0");
     }
 
     #[test]
@@ -1857,13 +2037,13 @@ mod tests {
         b.add(TrackKind::Audio, "x.mkv", extra);
 
         b.send(Message::Processing(Some(borrowed(0))));
-        assert_eq!(b.state.processing, Some(borrowed(0)));
+        assert_eq!(b.state.processing(), Some(borrowed(0)));
         b.send(Message::Remove(borrowed(0)));
-        assert_eq!(b.state.processing, None, "the row is gone");
+        assert_eq!(b.state.processing(), None, "the row is gone");
 
         b.send(Message::Processing(Some(input(1))));
         b.send(Message::Processing(None));
-        assert_eq!(b.state.processing, None);
+        assert_eq!(b.state.processing(), None);
 
         // the row can also go through the jobs pane
         b.add(TrackKind::Audio, "x.mkv", info(vec![audio(0, false)]));
@@ -1873,11 +2053,11 @@ mod tests {
             kind: TrackKind::Audio,
             size: None,
         });
-        assert_eq!(b.state.processing, None, "the ↺ on the add");
+        assert_eq!(b.state.processing(), None, "the ↺ on the add");
 
         b.add(TrackKind::Audio, "x.mkv", info(vec![audio(0, false)]));
         b.send(Message::Processing(Some(borrowed(0))));
         b.reset_all();
-        assert_eq!(b.state.processing, None, "reset all");
+        assert_eq!(b.state.processing(), None, "reset all");
     }
 }

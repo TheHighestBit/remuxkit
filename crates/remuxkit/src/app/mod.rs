@@ -253,9 +253,9 @@ impl App {
 
     fn job_rail(&self) -> Element<'_, Message> {
         let file = self.active_file();
-        let content = match (self.workbench.processing(), file.map(|f| &f.probe)) {
-            (Some(track), Some(Probe::Ready(session))) => {
-                workbench::processing(track, session.sources(), session.edits())
+        let content = match (self.workbench.pane(), file.map(|f| &f.probe)) {
+            (Some(pane), Some(Probe::Ready(session))) => {
+                workbench::processing(pane, session.sources(), session.edits())
                     .map(Message::Workbench)
             }
             _ => jobs::view(file, &self.theme).map(Message::Jobs),

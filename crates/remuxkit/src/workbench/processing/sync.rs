@@ -1,0 +1,201 @@
+use iced::widget::{column, row, text, text_input};
+use iced::{Center, Fill};
+use remuxkit_core::spec::{Intents, Rational, SubtitleIntents, TrackRef, TrackSync};
+
+use crate::theme::{self, Element};
+use crate::workbench::Message;
+
+/// Which of the sync's two fields a keystroke is in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncField {
+    Shift,
+    Stretch,
+}
+
+impl SyncField {
+    pub(crate) fn accepts(self, typed: &str) -> bool {
+        match self {
+            SyncField::Shift => {
+                let digits = typed.strip_prefix(['+', '-']).unwrap_or(typed);
+                digits.bytes().all(|b| b.is_ascii_digit())
+            }
+            SyncField::Stretch => typed
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'/'),
+        }
+    }
+
+    /// `sync` with this field set from `typed`, when it reads as a value.
+    /// An empty field is no shift, or no stretch
+    pub(crate) fn apply(self, sync: TrackSync, typed: &str) -> Option<TrackSync> {
+        match self {
+            SyncField::Shift => {
+                let shift_ms = if typed.is_empty() {
+                    0
+                } else {
+                    typed.parse().ok()?
+                };
+                Some(TrackSync { shift_ms, ..sync })
+            }
+            SyncField::Stretch => {
+                let stretch = if typed.is_empty() {
+                    None
+                } else {
+                    Some(typed.parse::<Rational>().ok()?)
+                };
+                Some(TrackSync { stretch, ..sync })
+            }
+        }
+    }
+}
+
+/// The sync's fields as typed, so a lone `-` survives a keystroke. `None`
+/// shows the intent's own value
+#[derive(Debug, Default)]
+pub(crate) struct Drafts {
+    shift: Option<String>,
+    stretch: Option<String>,
+}
+
+impl Drafts {
+    pub(crate) fn set(&mut self, field: SyncField, typed: String) {
+        match field {
+            SyncField::Shift => self.shift = Some(typed),
+            SyncField::Stretch => self.stretch = Some(typed),
+        }
+    }
+
+    /// The text the shift and the stretch fields show: what was typed,
+    /// else the sync's own value
+    pub(crate) fn shown(&self, sync: TrackSync) -> (String, String) {
+        let shift = (self.shift.clone()).unwrap_or_else(|| sync.shift_ms.to_string());
+        let stretch = (self.stretch.clone())
+            .unwrap_or_else(|| sync.stretch.map_or_else(String::new, |r| r.to_string()));
+        (shift, stretch)
+    }
+}
+
+/// The sync section: the switch, then the shift and the stretch, laid
+/// out as the summary reads them, `-1500 ms × 25/23.976`
+pub(super) fn view<'a>(
+    track: TrackRef,
+    intents: Option<&Intents>,
+    drafts: &Drafts,
+) -> Element<'a, Message> {
+    let sync = intents.and_then(Intents::sync);
+    let header = super::header(
+        "Sync",
+        sync.is_some(),
+        move |on| Message::Intents(track, switched(on)),
+        sync.unwrap_or_default().to_string(),
+    );
+    let Some(sync) = sync else {
+        return super::section(header, false);
+    };
+
+    let (shift, stretch) = drafts.shown(sync);
+    // an empty stretch is none; its placeholder shows the format with the
+    // case it is for, a 25 fps subtitle on a 23.976 fps video
+    let fields = row![
+        field(shift, "0", move |typed| {
+            Message::SyncDraft(track, SyncField::Shift, typed)
+        }),
+        unit("ms"),
+        unit("×"),
+        field(stretch, "25/23.976", move |typed| {
+            Message::SyncDraft(track, SyncField::Stretch, typed)
+        }),
+    ]
+    .spacing(6)
+    .align_y(Center);
+
+    super::section(column![header, fields].spacing(8), true)
+}
+
+/// The set with the sync on at no shift, which validation holds back
+/// until a shift or a stretch is typed, or off
+fn switched(on: bool) -> Intents {
+    Intents::Subtitle(SubtitleIntents {
+        sync: on.then(TrackSync::default),
+    })
+}
+
+fn field<'a>(
+    value: String,
+    placeholder: &str,
+    on: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    text_input(placeholder, &value)
+        .on_input(on)
+        .font(theme::font::MONO)
+        .size(theme::text::MONO)
+        .padding([4, 6])
+        .width(Fill)
+        .style(theme::text_input::field)
+        .into()
+}
+
+fn unit<'a>(s: &'static str) -> Element<'a, Message> {
+    text(s)
+        .size(theme::text::SMALL)
+        .style(theme::text::dim)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sync(shift_ms: i64, stretch: Option<&str>) -> TrackSync {
+        TrackSync {
+            shift_ms,
+            stretch: stretch.map(|r| r.parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_field_reads_what_is_typed_or_leaves_the_sync_alone() {
+        let now = sync(250, Some("25/24"));
+        let shift = |typed| SyncField::Shift.apply(now, typed);
+        let stretch = |typed| SyncField::Stretch.apply(now, typed);
+
+        assert_eq!(shift("-1500"), Some(sync(-1500, Some("25/24"))));
+        assert_eq!(shift("+40"), Some(sync(40, Some("25/24"))));
+        assert_eq!(shift(""), Some(sync(0, Some("25/24"))), "empty is no shift");
+        for typing in ["-", "+", "1.5", "12a"] {
+            assert_eq!(shift(typing), None, "{typing}");
+        }
+
+        assert_eq!(stretch("25/23.976"), Some(sync(250, Some("25000/23976"))));
+        assert_eq!(stretch(""), Some(sync(250, None)), "empty is no stretch");
+        for typing in ["25/", "/", "x"] {
+            assert_eq!(stretch(typing), None, "{typing}");
+        }
+    }
+
+    #[test]
+    fn a_field_takes_only_what_it_can_hold() {
+        let shift = |typed| SyncField::Shift.accepts(typed);
+        for typing in ["", "-", "+", "-1500", "+40", "250"] {
+            assert!(shift(typing), "{typing}");
+        }
+        for typing in ["1-", "--5", "+-5", "12a", " 5", "1.5", "5ms"] {
+            assert!(!shift(typing), "{typing}");
+        }
+
+        // a slash first is the middle of an edit: `25` deleted before it
+        let stretch = |typed| SyncField::Stretch.accepts(typed);
+        for typing in ["", "25/23.976", "/23.976", "25.", "1.001"] {
+            assert!(stretch(typing), "{typing}");
+        }
+        for typing in ["-1", "+2", "25:24", "x", "25 /24", "1,5"] {
+            assert!(!stretch(typing), "{typing}");
+        }
+    }
+
+    #[test]
+    fn the_switch_turns_on_at_no_shift() {
+        assert_eq!(switched(true).sync(), Some(TrackSync::default()));
+        assert!(switched(false).is_empty());
+    }
+}

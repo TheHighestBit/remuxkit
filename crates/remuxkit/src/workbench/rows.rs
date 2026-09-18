@@ -352,7 +352,7 @@ pub(super) fn track_row<'a>(
                 .on_press(Message::Processing(Some(id)))
                 .padding([1, 4])
                 .style(theme::button::gear(
-                    state.processing == Some(id),
+                    state.processing() == Some(id),
                     transformed,
                 ))
                 .into(),

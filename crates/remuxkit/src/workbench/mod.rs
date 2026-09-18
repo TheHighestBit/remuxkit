@@ -25,6 +25,7 @@ mod update;
 
 use header::header;
 pub use processing::processing;
+use processing::{Pane, SyncField};
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
 
@@ -42,8 +43,8 @@ pub struct State {
     flags_open: Option<TrackRef>,
     /// The track whose name is being typed, if any
     naming: Option<TrackRef>,
-    /// The track whose PROCESSING view the right pane shows, if any
-    processing: Option<TrackRef>,
+    /// The PROCESSING view the right pane shows, if any
+    processing: Option<Pane>,
 }
 
 impl Default for State {
@@ -108,15 +109,25 @@ impl State {
         self.language_picker = combo_box::State::new(languages::entries(&self.file_tags));
     }
 
-    pub fn processing(&self) -> Option<TrackRef> {
-        self.processing
+    pub fn pane(&self) -> Option<&Pane> {
+        self.processing.as_ref()
+    }
+
+    /// The track the open PROCESSING pane is for
+    fn processing(&self) -> Option<TrackRef> {
+        self.processing.as_ref().map(|p| p.track)
+    }
+
+    /// The open pane when it is `track`'s
+    fn pane_of(&mut self, track: TrackRef) -> Option<&mut Pane> {
+        self.processing.as_mut().filter(|p| p.track == track)
     }
 
     fn close_missing(&mut self, rows: &[TrackRef]) {
         if self.flags_open.is_some_and(|t| !rows.contains(&t)) {
             self.flags_open = None;
         }
-        if self.processing.is_some_and(|t| !rows.contains(&t)) {
+        if self.processing().is_some_and(|t| !rows.contains(&t)) {
             self.processing = None;
         }
     }
@@ -188,6 +199,9 @@ pub enum Message {
     /// Show the track's PROCESSING view in the right pane. `None` returns
     /// to the job
     Processing(Option<TrackRef>),
+    /// Text typed into one of the sync's fields; the intent follows
+    /// whenever it reads as a value
+    SyncDraft(TrackRef, SyncField, String),
     /// The container title as typed; empty clears it
     Title(String),
     /// The row's `✎`: the name becomes a field

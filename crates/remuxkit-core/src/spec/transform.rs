@@ -272,12 +272,19 @@ pub enum Offer {
     },
     /// The frames carry ST 2094-40 metadata
     Hdr10Plus,
-    // TODO: encode, crop, scale; audio and subtitle offers
+    /// A subtitle, which mkvmerge shifts and stretches as it writes it
+    TrackSync,
+    // TODO: encode, crop, scale; audio offers
 }
 
 /// The transforms the probe allows for `track`, one per intent, in the
 /// order the pane lists them
 pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
+    // mkvmerge syncs whatever it reads, an SRT file too
+    if matches!(probe.track(track.id), Some((TrackKind::Subtitle, _))) {
+        return vec![Offer::TrackSync];
+    }
+
     let mut out = Vec::new();
     let container = &probe.container;
     if !container.is_matroska() && !container.is_hevc_stream() {
@@ -351,6 +358,23 @@ mod tests {
     use super::*;
     use crate::probe::{RpuInfo, Track};
     use crate::testing::{dolby_vision_7, info};
+
+    #[test]
+    fn every_subtitle_is_offered_a_sync_whatever_its_container() {
+        use crate::testing::{audio, subtitle};
+
+        let mut srt = info(vec![subtitle(0)]);
+        srt.container.format = Some("srt".to_owned());
+        assert_eq!(offers(TrackRef::input(0), &srt), [Offer::TrackSync]);
+
+        let mut mkv = info(vec![dolby_vision_7(0), audio(1), subtitle(2)]);
+        mkv.container.format = Some("matroska,webm".to_owned());
+        assert_eq!(offers(TrackRef::input(2), &mkv), [Offer::TrackSync]);
+        assert!(
+            offers(TrackRef::input(1), &mkv).is_empty(),
+            "no audio offer yet"
+        );
+    }
 
     #[test]
     fn a_sync_reads_in_mkvmerges_order() {
