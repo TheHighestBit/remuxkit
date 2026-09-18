@@ -488,7 +488,9 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
-    use remuxkit_core::spec::{DvTarget, ExtractRef, Extraction, TrackSync};
+    use remuxkit_core::spec::{
+        ActiveArea, DolbyVision, DvTarget, ExtractRef, Extraction, Intents, TrackSync,
+    };
     use remuxkit_core::testing::{fixture, jpeg_file, png_file};
 
     fn remux_opts() -> RemuxOpts {
@@ -1013,6 +1015,35 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "--dolby-vision: track 0 is listed twice");
+    }
+
+    #[test]
+    fn an_edit_flag_needs_no_target() {
+        // without --dolby-vision the profile stays and the edit applies
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.dolby_vision.dv_crop = vec![TrackRef::input(0)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+        let dolby_vision = spec
+            .transform(TrackRef::input(0))
+            .and_then(Intents::video)
+            .and_then(|v| v.dolby_vision);
+        assert_eq!(
+            dolby_vision,
+            Some(DolbyVision {
+                target: DvTarget::Keep,
+                active_area: Some(ActiveArea::Crop),
+                ..DolbyVision::default()
+            })
+        );
     }
 
     fn shift(shift_ms: i64) -> TrackSync {

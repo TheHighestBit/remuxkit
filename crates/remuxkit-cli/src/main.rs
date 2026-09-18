@@ -312,8 +312,8 @@ struct DolbyVisionOpts {
     /// Convert a Dolby Vision track, as `ID:TARGET`: `8.1` (profile 7
     /// or 5 to 8.1, the enhancement layer dropped), `8.1-mapped` (8.1
     /// with the mapping kept), `mel` (FEL to MEL), `8.4` (an HLG base
-    /// layer), `none` (Dolby Vision removed) or `keep` (the RPU as it
-    /// is, for the edits below) (repeatable)
+    /// layer) or `none` (Dolby Vision removed). The edits below need no
+    /// target; without one the profile stays (repeatable)
     #[arg(long = "dolby-vision", value_parser = parse_dolby_vision, value_name = "ID:TARGET")]
     dolby_vision: Vec<(TrackRef, DvTarget)>,
 
@@ -484,10 +484,9 @@ fn parse_dolby_vision(s: &str) -> Result<(TrackRef, DvTarget), String> {
         "mel" => DvTarget::Mel,
         "8.4" => DvTarget::Profile84,
         "none" => DvTarget::Removed,
-        "keep" => DvTarget::Keep,
         other => {
             return Err(format!(
-                "`{other}` is not a Dolby Vision target; the targets are 8.1, 8.1-mapped, mel, 8.4, none and keep"
+                "`{other}` is not a Dolby Vision target; the targets are 8.1, 8.1-mapped, mel, 8.4 and none"
             ));
         }
     };
@@ -830,13 +829,16 @@ mod tests {
             ("mel", DvTarget::Mel),
             ("8.4", DvTarget::Profile84),
             ("none", DvTarget::Removed),
-            ("keep", DvTarget::Keep),
         ] {
             assert_eq!(
                 parse_dolby_vision(&format!("1:{word}")),
                 Ok((TrackRef::input(1), target))
             );
         }
+        assert!(
+            parse_dolby_vision("0:keep").is_err(),
+            "the edit flags alone keep the profile"
+        );
         assert!(parse_dolby_vision("0").is_err(), "the target is required");
         assert!(parse_dolby_vision("0:8").is_err());
         assert!(parse_dolby_vision("0:5").is_err());
@@ -876,8 +878,6 @@ mod tests {
             "in.mkv",
             "-o",
             "out.mkv",
-            "--dolby-vision",
-            "0:keep",
             "--dv-crop",
             "0",
             "--dv-cm29",
