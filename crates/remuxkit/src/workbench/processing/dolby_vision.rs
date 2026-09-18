@@ -87,7 +87,7 @@ pub(super) fn view<'a>(
     let target = pick_list(facts.targets.clone(), Some(dv.target), move |target| {
         set(Some(retargeted(dv, target)))
     });
-    let mut line = row![picker(target)].spacing(8).align_y(Center);
+    let mut line = row![super::picker(target)].spacing(8).align_y(Center);
     // none leaves nothing to edit
     if dv.target == DvTarget::Removed {
         return super::section(body.push(line), on);
@@ -133,7 +133,7 @@ pub(super) fn view<'a>(
                     ..dv
                 }))
             };
-            body.push(picker(choice)).push(
+            body.push(super::picker(choice)).push(
                 row![
                     number("L", left, move |n| offsets(n, right, top, bottom)),
                     number("R", right, move |n| offsets(left, n, top, bottom)),
@@ -145,7 +145,7 @@ pub(super) fn view<'a>(
         }
         _ => body.push(
             row![
-                picker(choice),
+                super::picker(choice),
                 fact(current.map_or_else(|| "none".to_owned(), area))
             ]
             .spacing(8)
@@ -283,28 +283,6 @@ fn parse(s: &str) -> Option<u16> {
     } else {
         s.parse().ok()
     }
-}
-
-/// A picker that shares its line with the rest
-fn picker<'a, T>(
-    list: pick_list::PickList<'a, T, Vec<T>, T, Message, theme::Theme>,
-) -> Element<'a, Message>
-where
-    T: ToString + PartialEq + Clone + 'a,
-{
-    list.width(Fill)
-        .font(theme::font::MONO)
-        .text_size(theme::text::MONO)
-        .padding([4, 8])
-        .handle(pick_list::Handle::Static(pick_list::Icon {
-            font: theme::font::ICON,
-            code_point: theme::icon::CHEVRON,
-            size: Some(9.into()),
-            line_height: text::LineHeight::default(),
-            shaping: text::Shaping::Basic,
-        }))
-        .style(theme::pick_list::field)
-        .into()
 }
 
 /// An edit that is either set or not, like `CM v2.9`

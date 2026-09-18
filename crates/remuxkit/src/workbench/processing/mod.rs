@@ -1,5 +1,5 @@
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, space, text, toggler};
+use iced::widget::{button, column, container, pick_list, row, space, text, toggler};
 use iced::{Center, Fill};
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::spec::{Intents, Offer, TrackRef, offers};
@@ -117,6 +117,28 @@ fn section<'a>(body: impl Into<Element<'a, Message>>, on: bool) -> Element<'a, M
         .width(Fill)
         .padding([10, 12])
         .style(theme::container::transform(on))
+        .into()
+}
+
+/// A picker that shares its line with the rest
+fn picker<'a, T>(
+    list: pick_list::PickList<'a, T, Vec<T>, T, Message, Theme>,
+) -> Element<'a, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+{
+    list.width(Fill)
+        .font(theme::font::MONO)
+        .text_size(theme::text::MONO)
+        .padding([4, 8])
+        .handle(pick_list::Handle::Static(pick_list::Icon {
+            font: theme::font::ICON,
+            code_point: theme::icon::CHEVRON,
+            size: Some(9.into()),
+            line_height: text::LineHeight::default(),
+            shaping: text::Shaping::Basic,
+        }))
+        .style(theme::pick_list::field)
         .into()
 }
 

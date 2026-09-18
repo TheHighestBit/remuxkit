@@ -39,6 +39,8 @@ pub type NalBuf = Vec<u8>;
 pub type Unit<'a> = &'a [Nal<'a>];
 
 /// NAL units in Annex B form, each behind a start code
+// only the tests use it at the moment
+#[allow(dead_code)]
 pub type Stream<'a> = &'a [u8];
 
 /// A `Stream` held on its own

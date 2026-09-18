@@ -1,4 +1,4 @@
-use iced::widget::{column, row, text, text_input};
+use iced::widget::{column, pick_list, row, text, text_input};
 use iced::{Center, Fill};
 use remuxkit_core::spec::{Intents, Rational, SubtitleIntents, TrackRef, TrackSync};
 
@@ -75,6 +75,57 @@ impl Drafts {
     }
 }
 
+/// A common drift: a subtitle timed for one frame rate, on a video of
+/// another. Picking one types its ratio into the stretch field
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Preset {
+    /// The frame rate the subtitle was timed for
+    from: &'static str,
+    /// The video's
+    to: &'static str,
+}
+
+/// PAL's 4% speed-up and back, from film rate and from 24 fps
+const PRESETS: [Preset; 4] = [
+    Preset {
+        from: "25",
+        to: "23.976",
+    },
+    Preset {
+        from: "23.976",
+        to: "25",
+    },
+    Preset {
+        from: "24",
+        to: "23.976",
+    },
+    Preset {
+        from: "23.976",
+        to: "24",
+    },
+];
+
+impl Preset {
+    /// The ratio it types into the stretch field
+    fn typed(self) -> String {
+        format!("{}/{}", self.from, self.to)
+    }
+
+    /// The preset whose ratio `stretch` is, however it was typed
+    fn of(stretch: Option<Rational>) -> Option<Preset> {
+        PRESETS
+            .into_iter()
+            .find(|p| p.typed().parse().ok() == stretch)
+    }
+}
+
+/// `25 → 23.976 fps`: the subtitle's rate, then the video's
+impl std::fmt::Display for Preset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} → {} fps", self.from, self.to)
+    }
+}
+
 /// The sync section: the switch, then the shift and the stretch, laid
 /// out as the summary reads them, `-1500 ms × 25/23.976`
 pub(super) fn view<'a>(
@@ -108,8 +159,15 @@ pub(super) fn view<'a>(
     ]
     .spacing(6)
     .align_y(Center);
+    let presets = pick_list(
+        PRESETS.to_vec(),
+        Preset::of(sync.stretch),
+        move |p: Preset| Message::SyncDraft(track, SyncField::Stretch, p.typed()),
+    )
+    .placeholder("subtitle fps → video fps");
 
-    super::section(column![header, fields].spacing(8), true)
+    let body = column![header, fields, super::picker(presets)].spacing(8);
+    super::section(body, true)
 }
 
 /// The set with the sync on at no shift, which validation holds back
@@ -191,6 +249,29 @@ mod tests {
         for typing in ["-1", "+2", "25:24", "x", "25 /24", "1,5"] {
             assert!(!stretch(typing), "{typing}");
         }
+    }
+
+    #[test]
+    fn a_preset_types_a_ratio_the_stretch_field_takes() {
+        for preset in PRESETS {
+            let typed = preset.typed();
+            assert!(SyncField::Stretch.accepts(&typed), "{typed}");
+            let set = SyncField::Stretch.apply(TrackSync::default(), &typed);
+            assert_eq!(Preset::of(set.unwrap().stretch), Some(preset), "{typed}");
+        }
+
+        // a PAL subtitle on a film-rate video is stretched out
+        let pal = PRESETS[0];
+        assert_eq!(pal.to_string(), "25 → 23.976 fps");
+        assert_eq!(pal.typed(), "25/23.976");
+        let stretch = |typed: &str| Some(typed.parse().unwrap());
+        assert_eq!(
+            Preset::of(stretch("25000/23976")),
+            Some(pal),
+            "the same ratio typed out whole"
+        );
+        assert_eq!(Preset::of(stretch("1.04")), None);
+        assert_eq!(Preset::of(None), None);
     }
 
     #[test]
