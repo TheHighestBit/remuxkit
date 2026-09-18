@@ -13,7 +13,7 @@ use remuxkit_core::spec::{Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection}
 
 use super::labels::{audio_format, codec_label, hdr_chips, layout, short_layout, spatial_tip};
 use super::languages::Entry;
-use super::{Message, State};
+use super::{Message, Scope, State};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, Chip, chip, lead, mono, tipped};
 
@@ -349,10 +349,10 @@ pub(super) fn track_row<'a>(
     let gear: Element<'_, Message> = match id.filter(|_| transformable) {
         Some(id) => tipped(
             button(theme::icon::glyph(theme::icon::SETTINGS).size(theme::text::SMALL))
-                .on_press(Message::Processing(Some(id)))
+                .on_press(Message::Processing(Some(Scope::Track(id))))
                 .padding([1, 4])
                 .style(theme::button::gear(
-                    state.processing() == Some(id),
+                    state.processing() == Some(Scope::Track(id)),
                     transformed,
                 ))
                 .into(),

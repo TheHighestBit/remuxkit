@@ -1,8 +1,9 @@
 use iced::widget::{column, pick_list, row, text, text_input};
 use iced::{Center, Fill};
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{Intents, Rational, TrackRef, TrackSync};
+use remuxkit_core::spec::{Rational, TrackSync};
 
+use super::Scope;
 use crate::theme::{self, Element};
 use crate::workbench::Message;
 
@@ -67,13 +68,58 @@ impl Drafts {
     }
 
     /// The text the shift and the stretch fields show: what was typed,
-    /// else the sync's own value
-    pub(crate) fn shown(&self, sync: TrackSync) -> (String, String) {
-        let shift = (self.shift.clone()).unwrap_or_else(|| sync.shift_ms.to_string());
-        let stretch = (self.stretch.clone())
-            .unwrap_or_else(|| sync.stretch.map_or_else(String::new, |r| r.to_string()));
+    /// else the value the tracks share, else nothing
+    pub(crate) fn shown(&self, shared: &Shared) -> (String, String) {
+        let shift = (self.shift.clone())
+            .unwrap_or_else(|| shared.shift.map_or_else(String::new, |s| s.to_string()));
+        let stretch = (self.stretch.clone()).unwrap_or_else(|| {
+            (shared.stretch.flatten()).map_or_else(String::new, |r| r.to_string())
+        });
         (shift, stretch)
     }
+}
+
+/// What the syncs of the tracks in scope share. A part is `None` where
+/// they differ, and the pane shows it as mixed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shared {
+    /// Every track is synced
+    on: bool,
+    /// Some track is
+    any: bool,
+    whole: Option<TrackSync>,
+    shift: Option<i64>,
+    stretch: Option<Option<Rational>>,
+}
+
+impl Shared {
+    pub(crate) fn of(syncs: &[Option<TrackSync>]) -> Shared {
+        let on = !syncs.is_empty() && syncs.iter().all(Option::is_some);
+        let set = || syncs.iter().flatten().copied();
+        Shared {
+            on,
+            any: set().next().is_some(),
+            whole: alike(set()).filter(|_| on),
+            shift: alike(set().map(|s| s.shift_ms)).filter(|_| on),
+            stretch: alike(set().map(|s| s.stretch)).filter(|_| on),
+        }
+    }
+
+    /// The header's summary: the sync the tracks share, `0 ms` while
+    /// none is synced, or `mixed`
+    fn summary(&self) -> String {
+        match self.whole {
+            Some(sync) => sync.to_string(),
+            None if !self.any => TrackSync::default().to_string(),
+            None => "mixed".to_owned(),
+        }
+    }
+}
+
+/// The value every item has, when they all have the same one
+fn alike<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
+    let first = values.next()?;
+    values.all(|v| v == first).then_some(first)
 }
 
 /// A common drift: a subtitle timed for one frame rate, on a video of
@@ -128,30 +174,34 @@ impl std::fmt::Display for Preset {
 }
 
 /// The sync section: the switch, then the shift and the stretch, laid
-/// out as the summary reads them, `-1500 ms × 25/23.976`
+/// out as the summary reads them, `-1500 ms × 25/23.976`. `syncs` are the
+/// tracks' in scope, one for a track's pane, each kept one for a class's
 pub(super) fn view<'a>(
-    track: TrackRef,
+    scope: Scope,
     kind: TrackKind,
-    intents: Option<&Intents>,
+    syncs: &[Option<TrackSync>],
     drafts: &Drafts,
 ) -> Element<'a, Message> {
-    let sync = intents.and_then(Intents::sync);
-    let base = intents.cloned().unwrap_or_else(|| Intents::of(kind));
+    let shared = Shared::of(syncs);
     let header = super::header(
         "Sync",
-        sync.is_some(),
-        move |on| Message::Intents(track, switched(base.clone(), on)),
-        sync.unwrap_or_default().to_string(),
+        shared.on,
+        move |on| Message::SyncSwitch(scope, on),
+        shared.summary(),
     );
-    let Some(sync) = sync else {
+    if !shared.on {
         return super::section(header, false);
-    };
+    }
 
-    let (shift, stretch) = drafts.shown(sync);
+    let (shift, stretch) = drafts.shown(&shared);
+    // a part the tracks do not share reads as mixed until one is typed
+    let placeholder = |alike: bool, example| if alike { example } else { "mixed" };
     let fields = row![
-        field(shift, "0", move |typed| {
-            Message::SyncDraft(track, SyncField::Shift, typed)
-        }),
+        field(
+            shift,
+            placeholder(shared.shift.is_some(), "0"),
+            move |typed| { Message::SyncDraft(scope, SyncField::Shift, typed) }
+        ),
         unit("ms"),
     ]
     .spacing(6)
@@ -163,26 +213,21 @@ pub(super) fn view<'a>(
 
     // an empty stretch is none; its placeholder shows the format with the
     // case it is for, a 25 fps subtitle on a 23.976 fps video
+    let example = placeholder(shared.stretch.is_some(), "25/23.976");
     let fields = fields
         .push(unit("×"))
-        .push(field(stretch, "25/23.976", move |typed| {
-            Message::SyncDraft(track, SyncField::Stretch, typed)
+        .push(field(stretch, example, move |typed| {
+            Message::SyncDraft(scope, SyncField::Stretch, typed)
         }));
     let presets = pick_list(
         PRESETS.to_vec(),
-        Preset::of(sync.stretch),
-        move |p: Preset| Message::SyncDraft(track, SyncField::Stretch, p.typed()),
+        shared.stretch.and_then(Preset::of),
+        move |p: Preset| Message::SyncDraft(scope, SyncField::Stretch, p.typed()),
     )
     .placeholder("subtitle fps → video fps");
 
     let body = column![header, fields, super::picker(presets)].spacing(8);
     super::section(body, true)
-}
-
-/// `base` with its sync on at no shift, which validation holds back until
-/// a value is typed, or off
-fn switched(base: Intents, on: bool) -> Intents {
-    base.with_sync(on.then(TrackSync::default))
 }
 
 fn field<'a>(
@@ -282,11 +327,30 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_turns_on_at_no_shift_in_the_set_of_its_kind() {
-        for kind in [TrackKind::Audio, TrackKind::Subtitle] {
-            let on = switched(Intents::of(kind), true);
-            assert_eq!((on.kind(), on.sync()), (kind, Some(TrackSync::default())));
-            assert!(switched(on, false).is_empty());
-        }
+    fn tracks_share_what_they_all_have_and_mix_the_rest() {
+        let a = sync(250, Some("25/24"));
+        let b = sync(250, None);
+
+        // one track shares all it has
+        assert_eq!(Shared::of(&[Some(a)]).summary(), "+250 ms × 25/24");
+        assert_eq!(Shared::of(&[None]).summary(), "0 ms");
+
+        // the shift alike, the stretch not
+        let mixed = Shared::of(&[Some(a), Some(b)]);
+        assert_eq!(
+            (mixed.on, mixed.shift, mixed.stretch),
+            (true, Some(250), None)
+        );
+        assert_eq!(mixed.summary(), "mixed");
+        assert_eq!(
+            Drafts::default().shown(&mixed),
+            ("250".to_owned(), String::new())
+        );
+
+        // some synced, some not: off, and mixed
+        let partly = Shared::of(&[Some(a), None]);
+        assert!(!partly.on);
+        assert_eq!(partly.summary(), "mixed");
+        assert_eq!(Shared::of(&[]).summary(), "0 ms");
     }
 }

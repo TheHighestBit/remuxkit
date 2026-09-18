@@ -4,10 +4,11 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Row, button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Center, Fill};
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
-use remuxkit_core::spec::{ExtractRef, Extraction, TrackRef, TrackSelection, offers};
+use remuxkit_core::spec::{ExtractRef, Extraction, RemuxSpec, TrackRef, TrackSelection, offers};
 use remuxkit_core::warnings::Warning;
 
 use super::attachments::attachments_section;
+use super::processing::{Scope, class_wide};
 use super::rows::{
     EXTRACT, FLAGS, FORMAT, GAP, HANDLE, LANG, NAME_X, OP, OUT, ROW_PAD, SIZE, TrackRow, audio_row,
     is_compact, subtitle_row, track_row, video_row,
@@ -121,7 +122,13 @@ pub(super) fn tracks<'a>(
     let sections = sections
         .into_iter()
         .filter(|(_, rows, kind)| kind.is_some() || !rows.is_empty())
-        .map(|(name, rows, kind)| section(name, rows, kind, picks, state, compact))
+        .map(|(name, rows, kind)| {
+            // a gear of its own when one edit can reach every kept track
+            let gear = kind
+                .filter(|&kind| class_wide(&edits.spec, sources, kind))
+                .map(|kind| class_gear(kind, &edits.spec, state));
+            section(name, rows, kind, gear, picks, state, compact)
+        })
         .chain([attachments_section(
             &sources[0],
             &edits.spec,
@@ -193,11 +200,12 @@ impl Rows<'_> {
 
 /// A class of tracks under its group row; `kind` brings the `+`, the
 /// keep-all and exclude-all buttons and the picks for the classes mkvmerge
-/// can select
+/// can select, and `gear` the class's PROCESSING
 fn section<'a>(
     name: &str,
     rows: Rows<'a>,
     kind: Option<TrackKind>,
+    gear: Option<Element<'a, Message>>,
     picks: &'a [files::Pick],
     state: &'a State,
     compact: bool,
@@ -231,12 +239,13 @@ fn section<'a>(
                     (kept < selectable).then_some(Message::KeepAll(kind)),
                     (kept > 0).then_some(Message::ExcludeAll(kind)),
                 );
-                extract_pair(
+                let actions = extract_pair(
                     actions,
                     extractable > 0,
                     (clear > 0).then_some(Message::ExtractAll(kind)),
                     (clear < extractable).then_some(Message::ExtractNone(kind)),
-                )
+                );
+                row![actions].extend(gear).spacing(6).align_y(Center).into()
             }),
         ),
         None => group_row(heading, None, false, None),
@@ -295,6 +304,24 @@ pub(super) fn group_row<'a>(
         widgets::hairline(|t| t.border_subtle),
     ]
     .into()
+}
+
+/// A class's gear: the PROCESSING view for every kept track of it, lit
+/// while each of them is transformed
+fn class_gear<'a>(kind: TrackKind, spec: &RemuxSpec, state: &State) -> Element<'a, Message> {
+    let scope = Scope::Class(kind);
+    let transformed = (scope.tracks(spec).iter()).all(|&track| spec.transform(track).is_some());
+    widgets::tipped(
+        button(theme::icon::glyph(theme::icon::SETTINGS).size(theme::text::SMALL))
+            .on_press(Message::Processing(Some(scope)))
+            .padding([1, 4])
+            .style(theme::button::gear(
+                state.processing() == Some(scope),
+                transformed,
+            ))
+            .into(),
+        Some(format!("processing for every kept {kind} track")),
+    )
 }
 
 /// A section header's `+`

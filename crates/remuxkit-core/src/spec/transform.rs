@@ -322,6 +322,34 @@ pub enum Offer {
     // TODO: encode, crop, scale
 }
 
+impl Offer {
+    /// Whether the transform means the same on every track of its class,
+    /// so one edit can set it on all of them. A sync does; a Dolby Vision
+    /// or HDR10+ edit depends on what each track carries
+    pub fn class_wide(&self) -> bool {
+        matches!(self, Offer::TrackSync { .. })
+    }
+}
+
+/// The transforms one edit can set on all of `tracks` alike: the
+/// class-wide offers every one of them has. None for no tracks
+pub fn class_offers(tracks: &[TrackRef], probes: &[MediaInfo]) -> Vec<Offer> {
+    let mut each = tracks.iter().map(|&track| {
+        probes
+            .get(track.source)
+            .map_or_else(Vec::new, |probe| offers(track, probe))
+    });
+    let Some(first) = each.next() else {
+        return Vec::new();
+    };
+
+    let mut shared: Vec<Offer> = first.into_iter().filter(Offer::class_wide).collect();
+    for offered in each {
+        shared.retain(|offer| offered.contains(offer));
+    }
+    shared
+}
+
 /// The transforms the probe allows for `track`, one per intent, in the
 /// order the pane lists them
 pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
@@ -426,6 +454,38 @@ mod tests {
             }),
             "video is never synced"
         );
+    }
+
+    #[test]
+    fn a_class_is_offered_what_every_track_of_it_can_take_alike() {
+        use crate::testing::{audio, subtitle};
+
+        let mut mkv = info(vec![
+            dolby_vision_7(0),
+            dolby_vision_7(1),
+            audio(2),
+            subtitle(3),
+            subtitle(4),
+        ]);
+        mkv.container.format = Some("matroska,webm".to_owned());
+        let mut srt = info(vec![subtitle(0)]);
+        srt.container.format = Some("srt".to_owned());
+        let probes = [mkv, srt];
+        let class = |tracks: &[TrackRef]| class_offers(tracks, &probes);
+
+        // subtitles from both files, and a lone audio track
+        let subtitles = [3, 4].map(TrackRef::input);
+        let with_extra = [TrackRef::input(3), TrackRef { source: 1, id: 0 }];
+        for tracks in [&subtitles[..], &with_extra, &[TrackRef::input(2)]] {
+            assert!(class(tracks).iter().all(Offer::class_wide), "{tracks:?}");
+            assert_eq!(class(tracks).len(), 1, "{tracks:?}");
+        }
+
+        // two alike Dolby Vision tracks still are not one edit
+        let videos = [0, 1].map(TrackRef::input);
+        assert_eq!(offers(videos[0], &probes[0]), offers(videos[1], &probes[0]));
+        assert!(class(&videos).is_empty());
+        assert!(class(&[]).is_empty());
     }
 
     #[test]

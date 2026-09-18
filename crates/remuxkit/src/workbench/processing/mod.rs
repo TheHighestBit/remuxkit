@@ -1,8 +1,10 @@
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, pick_list, row, space, text, toggler};
 use iced::{Center, Fill};
-use remuxkit_core::probe::MediaInfo;
-use remuxkit_core::spec::{Intents, Offer, TrackRef, offers};
+use remuxkit_core::probe::{MediaInfo, TrackKind};
+use remuxkit_core::spec::{
+    Intents, Offer, RemuxSpec, TrackRef, TrackSelection, class_offers, offers,
+};
 
 use super::Message;
 use crate::files::Edits;
@@ -14,66 +16,116 @@ mod hdr10plus;
 mod sync;
 
 use sync::Drafts;
+#[cfg(test)]
+pub(super) use sync::Shared;
 pub use sync::SyncField;
 
-/// The open PROCESSING pane: its track, and the text typed into its
+/// What an edit in the PROCESSING pane reaches
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// One track, kept or not, from its row's gear
+    Track(TrackRef),
+    /// Every kept track of the class, from its section's gear
+    Class(TrackKind),
+}
+
+impl Scope {
+    /// The tracks an edit here reaches, in output order
+    pub(super) fn tracks(self, spec: &RemuxSpec) -> Vec<TrackRef> {
+        match self {
+            Scope::Track(track) => vec![track],
+            Scope::Class(kind) => kept(spec, kind),
+        }
+    }
+}
+
+impl From<TrackRef> for Scope {
+    fn from(track: TrackRef) -> Scope {
+        Scope::Track(track)
+    }
+}
+
+/// The kept tracks of `kind`, in output order
+fn kept(spec: &RemuxSpec, kind: TrackKind) -> Vec<TrackRef> {
+    spec.tracks
+        .iter()
+        .filter(|t| t.kind == kind)
+        .map(TrackSelection::track_ref)
+        .collect()
+}
+
+/// Whether the section of `kind` gets a gear of its own: two kept tracks
+/// or more, and a transform one edit can set on all of them
+pub(super) fn class_wide(spec: &RemuxSpec, sources: &[MediaInfo], kind: TrackKind) -> bool {
+    let kept = kept(spec, kind);
+    kept.len() >= 2 && !class_offers(&kept, sources).is_empty()
+}
+
+/// The open PROCESSING pane: what it edits, and the text typed into its
 /// fields, which the spec has no place for
 #[derive(Debug)]
 pub struct Pane {
-    pub(super) track: TrackRef,
+    pub(super) scope: Scope,
     pub(super) drafts: Drafts,
 }
 
 impl Pane {
-    pub(super) fn new(track: TrackRef) -> Pane {
+    pub(super) fn new(scope: Scope) -> Pane {
         Pane {
-            track,
+            scope,
             drafts: Drafts::default(),
         }
     }
 }
 
-/// The right pane while a track is being edited: `‹ back · #0 VIDEO ·
-/// PROCESSING`, then every transform the probe offers in one frame
+/// The right pane while a track or a class is being edited: `‹ back · #0
+/// VIDEO · PROCESSING` or `‹ back · all SUBTITLES · PROCESSING`, then
+/// every transform it is offered, in one frame
 pub fn processing<'a>(
     pane: &Pane,
     sources: &'a [MediaInfo],
     edits: &'a Edits,
 ) -> Element<'a, Message> {
-    let track = pane.track;
-    let kind = edits
-        .spec
-        .tracks
-        .iter()
-        .chain(&edits.parked)
-        .find(|t| t.track_ref() == track)
-        .map(|t| t.kind);
+    let spec = &edits.spec;
+    let tracks = pane.scope.tracks(spec);
+    let (subject, name, kind, offered) = match pane.scope {
+        Scope::Track(track) => {
+            let kind = (spec.tracks.iter().chain(&edits.parked))
+                .find(|t| t.track_ref() == track)
+                .map(|t| t.kind);
+            let name = kind.map_or_else(|| "TRACK".to_owned(), |k| k.to_string().to_uppercase());
+            let offered = (sources.get(track.source))
+                .map(|probe| offers(track, probe))
+                .unwrap_or_default();
+            (format!("#{track}"), name, kind, offered)
+        }
+        Scope::Class(kind) => {
+            let name = class_name(kind).to_owned();
+            (
+                "all".to_owned(),
+                name,
+                Some(kind),
+                class_offers(&tracks, sources),
+            )
+        }
+    };
     let heading = row![
         back(),
         dot(),
-        mono(format!("#{track}"))
+        mono(subject)
             .size(theme::text::SMALL)
             .style(theme::text::color(|t| t.accent)),
-        label(kind.map_or_else(|| "TRACK".to_owned(), |k| k.to_string().to_uppercase()))
-            .style(theme::text::class(kind)),
+        label(name).style(theme::text::class(kind)),
         dot(),
         label("PROCESSING".to_owned()).style(theme::text::dim),
     ]
     .spacing(6)
     .align_y(Center);
 
-    let intents = edits.spec.transform(track);
-    let mut sections: Vec<Element<'_, Message>> = sources
-        .get(track.source)
-        .map(|probe| offers(track, probe))
-        .unwrap_or_default()
+    let mut sections: Vec<Element<'_, Message>> = offered
         .into_iter()
-        .flat_map(|offer| {
-            [
-                widget(track, offer, intents, &pane.drafts),
-                hairline(|t| t.border),
-            ]
-        })
+        .filter_map(|offer| widget(pane, offer, spec, &tracks))
+        .flat_map(|widget| [widget, hairline(|t| t.border)])
         .collect();
     sections.pop();
 
@@ -142,14 +194,29 @@ where
         .into()
 }
 
+/// A class as its section names it
+fn class_name(kind: TrackKind) -> &'static str {
+    match kind {
+        TrackKind::Video => "VIDEO",
+        TrackKind::Audio => "AUDIO",
+        TrackKind::Subtitle => "SUBTITLES",
+    }
+}
+
 /// Each transform draws its own widget, with whatever it needs inside.
+/// Only a class-wide one is offered to a class; the rest need their track
 fn widget<'a>(
-    track: TrackRef,
+    pane: &Pane,
     offer: Offer,
-    intents: Option<&Intents>,
-    drafts: &Drafts,
-) -> Element<'a, Message> {
-    match offer {
+    spec: &RemuxSpec,
+    tracks: &[TrackRef],
+) -> Option<Element<'a, Message>> {
+    let track = match pane.scope {
+        Scope::Track(track) => Some(track),
+        Scope::Class(_) => None,
+    };
+    let intents = track.and_then(|track| spec.transform(track));
+    Some(match offer {
         Offer::DolbyVision {
             from,
             enhancement,
@@ -166,11 +233,16 @@ fn widget<'a>(
                 level6,
                 cm_v40,
             };
-            dolby_vision::view(track, facts, intents)
+            dolby_vision::view(track?, facts, intents)
         }
-        Offer::Hdr10Plus => hdr10plus::view(track, intents),
-        Offer::TrackSync { kind } => sync::view(track, kind, intents, drafts),
-    }
+        Offer::Hdr10Plus => hdr10plus::view(track?, intents),
+        Offer::TrackSync { kind } => {
+            let syncs: Vec<_> = (tracks.iter())
+                .map(|&track| spec.transform(track).and_then(Intents::sync))
+                .collect();
+            sync::view(pane.scope, kind, &syncs, &pane.drafts)
+        }
+    })
 }
 
 /// `‹ back`, to the job the pane shows otherwise

@@ -25,7 +25,7 @@ mod update;
 
 use header::header;
 pub use processing::processing;
-use processing::{Pane, SyncField};
+use processing::{Pane, Scope, SyncField};
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
 
@@ -113,21 +113,23 @@ impl State {
         self.processing.as_ref()
     }
 
-    /// The track the open PROCESSING pane is for
-    fn processing(&self) -> Option<TrackRef> {
-        self.processing.as_ref().map(|p| p.track)
+    /// What the open PROCESSING pane edits
+    fn processing(&self) -> Option<Scope> {
+        self.processing.as_ref().map(|p| p.scope)
     }
 
-    /// The open pane when it is `track`'s
-    fn pane_of(&mut self, track: TrackRef) -> Option<&mut Pane> {
-        self.processing.as_mut().filter(|p| p.track == track)
+    /// The open pane when it edits `scope`
+    fn pane_in(&mut self, scope: Scope) -> Option<&mut Pane> {
+        self.processing.as_mut().filter(|p| p.scope == scope)
     }
 
     fn close_missing(&mut self, rows: &[TrackRef]) {
         if self.flags_open.is_some_and(|t| !rows.contains(&t)) {
             self.flags_open = None;
         }
-        if self.processing().is_some_and(|t| !rows.contains(&t)) {
+        if let Some(Scope::Track(track)) = self.processing()
+            && !rows.contains(&track)
+        {
             self.processing = None;
         }
     }
@@ -196,12 +198,15 @@ pub enum Message {
     ChooseExtract(ExtractRef),
     /// A track's intents as edited; an empty set takes the entry out
     Intents(TrackRef, Intents),
-    /// Show the track's PROCESSING view in the right pane. `None` returns
-    /// to the job
-    Processing(Option<TrackRef>),
-    /// Text typed into one of the sync's fields; the intent follows
+    /// Show a track's or a class's PROCESSING view in the right pane.
+    /// `None` returns to the job
+    Processing(Option<Scope>),
+    /// The sync switched on or off for everything in scope. On keeps a
+    /// track's own sync, and starts the rest at no shift
+    SyncSwitch(Scope, bool),
+    /// Text typed into one of the sync's fields; the syncs in scope follow
     /// whenever it reads as a value
-    SyncDraft(TrackRef, SyncField, String),
+    SyncDraft(Scope, SyncField, String),
     /// The container title as typed; empty clears it
     Title(String),
     /// The row's `✎`: the name becomes a field
