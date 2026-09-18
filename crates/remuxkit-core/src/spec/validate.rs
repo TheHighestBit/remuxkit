@@ -1683,13 +1683,18 @@ mod tests {
             Err(vec![SpecError::SyncNotCarried { track: subtitle }])
         );
 
-        // in place: mkvpropedit rewrites headers, never timestamps
+        // in place: mkvpropedit rewrites headers, never timestamps, so the
+        // sync is named as the change that needs the remux
         let mut in_place = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::InPlace);
         in_place.transforms.push(synced(subtitle, shift(250)));
-        let errors = in_place.validate(from_ref(&probe)).unwrap_err();
-        assert!(
-            errors.contains(&SpecError::SyncNotCarried { track: subtitle }),
-            "got {errors:?}"
+        assert_eq!(
+            in_place.validate(from_ref(&probe)),
+            Err(vec![
+                SpecError::InPlaceNeedsRemux {
+                    change: "subtitle #2 sync: +250 ms".to_owned(),
+                },
+                SpecError::SyncNotCarried { track: subtitle },
+            ])
         );
 
         // a borrowed track is no different: extracted and left out of the

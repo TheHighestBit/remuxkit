@@ -1,10 +1,12 @@
 use crate::languages;
 use crate::probe::display::format_size;
-use crate::probe::{DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, TrackCommon, TrackKind};
+use crate::probe::{
+    DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack,
+};
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     Destination, DvTarget, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, attachment_name,
+    TrackSelection, TrackSync, VideoIntents, attachment_name,
 };
 
 /// How the output differs from the source
@@ -126,7 +128,9 @@ pub enum TransformChange {
     },
     /// The ST 2094-40 SEI messages dropped
     Hdr10Plus,
-    // TODO: the other video intents, audio and subtitle transforms
+    /// The timestamps stretched, then shifted, by the muxer
+    TrackSync(TrackSync),
+    // TODO: the other video intents
 }
 
 impl Change {
@@ -300,6 +304,9 @@ impl Change {
                     TransformChange::Hdr10Plus => {
                         line.verb("HDR10+").joiner(": ").span(Role::Hdr, "dropped")
                     }
+                    TransformChange::TrackSync(sync) => {
+                        line.verb("sync").joiner(": ").text(sync.to_string())
+                    }
                 }
             }
             Change::Extract {
@@ -465,14 +472,36 @@ fn transform_changes(
     intents: &Intents,
     probe: &MediaInfo,
 ) -> Vec<Change> {
+    // an intent on a track of another kind is validate's to report
+    if kind != intents.kind() {
+        return Vec::new();
+    }
+
     let mut changes: Vec<TransformChange> = Vec::new();
-    // TODO: the sync's own line lands with the mkvmerge option
-    let Intents::Video(video) = intents else {
-        return Vec::new();
-    };
-    let Some(found) = probe.video(track.id) else {
-        return Vec::new();
-    };
+    if let Some(sync) = intents.sync().filter(|s| !s.asks_nothing()) {
+        changes.push(TransformChange::TrackSync(sync));
+    }
+    if let Some(video) = intents.video()
+        && let Some(found) = probe.video(track.id)
+    {
+        changes.extend(video_changes(&video, found));
+    }
+
+    changes
+        .into_iter()
+        .map(|change| Change::Transform {
+            track,
+            kind,
+            kept,
+            extracted,
+            change,
+        })
+        .collect()
+}
+
+/// What the video intents do to `found`, the track as the probe saw it
+fn video_changes(video: &VideoIntents, found: &VideoTrack) -> Vec<TransformChange> {
+    let mut changes = Vec::new();
 
     if let Some(dv) = &video.dolby_vision
         && let HdrFormat::DolbyVision(from) = found.hdr
@@ -511,15 +540,6 @@ fn transform_changes(
     }
 
     changes
-        .into_iter()
-        .map(|change| Change::Transform {
-            track,
-            kind,
-            kept,
-            extracted,
-            change,
-        })
-        .collect()
 }
 
 /// Calculates the differences between the sources and the resulting
@@ -771,8 +791,8 @@ mod tests {
     use super::*;
     use crate::probe::Track;
     use crate::spec::{
-        ActiveArea, AttachmentSelection, CmVersion, DolbyVision, Hdr10Plus, TrackTransform,
-        VideoIntents,
+        ActiveArea, AttachmentSelection, CmVersion, DolbyVision, Hdr10Plus, SubtitleIntents,
+        TrackSync, TrackTransform, VideoIntents,
     };
     use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
@@ -1585,6 +1605,64 @@ mod tests {
         let mut s = spec(&plain);
         s.transforms.push(to_dv81(video));
         assert_eq!(changes(&s, from_ref(&plain)), Vec::new());
+    }
+
+    fn synced(track: TrackRef, shift_ms: i64, stretch: Option<&str>) -> TrackTransform {
+        TrackTransform {
+            track,
+            intents: Intents::Subtitle(SubtitleIntents {
+                sync: Some(TrackSync {
+                    shift_ms,
+                    stretch: stretch.map(|r| r.parse().unwrap()),
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_sync_line_names_its_track_and_the_value() {
+        let sync = TrackSync {
+            shift_ms: -1500,
+            stretch: Some("25/23.976".parse().unwrap()),
+        };
+        let line = Change::Transform {
+            track: TrackRef::input(3),
+            kind: TrackKind::Subtitle,
+            kept: true,
+            extracted: false,
+            change: TransformChange::TrackSync(sync),
+        };
+        assert_eq!(line.to_string(), "subtitle #3 sync: -1500 ms × 25000/23976");
+    }
+
+    #[test]
+    fn a_sync_is_a_line_of_its_own_kept_track() {
+        let probe = sample();
+        let subtitle = TrackRef::input(3);
+
+        let mut s = spec(&probe);
+        s.transforms.push(synced(subtitle, 250, None));
+        let synced_line = Change::Transform {
+            track: subtitle,
+            kind: TrackKind::Subtitle,
+            kept: true,
+            extracted: false,
+            change: TransformChange::TrackSync(TrackSync {
+                shift_ms: 250,
+                stretch: None,
+            }),
+        };
+        assert_eq!(changes(&s, from_ref(&probe)), vec![synced_line.clone()]);
+        assert!(synced_line.needs_remux() && synced_line.touches_container());
+        assert_eq!(synced_line.track(), Some(subtitle));
+
+        // a sync that moves nothing has nothing true to print
+        s.transforms = vec![synced(subtitle, 0, None)];
+        assert_eq!(changes(&s, from_ref(&probe)), Vec::new());
+
+        // nor has one on a track of another kind
+        s.transforms = vec![synced(TrackRef::input(1), 250, None)];
+        assert_eq!(changes(&s, from_ref(&probe)), Vec::new());
     }
 
     #[test]

@@ -88,6 +88,20 @@ impl TrackSync {
     }
 }
 
+/// `+250 ms`, `-1500 ms × 25000/23976`, or `× 25000/23976` when the
+/// stretch moves the timestamps alone, in mkvmerge's own `d,o/p` order.
+/// `0 ms` when nothing moves, so the text is never blank
+impl std::fmt::Display for TrackSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.shift_ms, self.stretch) {
+            (0, None) => f.write_str("0 ms"),
+            (0, Some(stretch)) => write!(f, "× {stretch}"),
+            (shift, None) => write!(f, "{shift:+} ms"),
+            (shift, Some(stretch)) => write!(f, "{shift:+} ms × {stretch}"),
+        }
+    }
+}
+
 /// A set: each field is one intent, at most once, in no order
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VideoIntents {
@@ -337,6 +351,22 @@ mod tests {
     use super::*;
     use crate::probe::{RpuInfo, Track};
     use crate::testing::{dolby_vision_7, info};
+
+    #[test]
+    fn a_sync_reads_in_mkvmerges_order() {
+        let sync = |shift_ms, stretch: Option<&str>| {
+            TrackSync {
+                shift_ms,
+                stretch: stretch.map(|r| r.parse().unwrap()),
+            }
+            .to_string()
+        };
+
+        assert_eq!(sync(250, None), "+250 ms");
+        assert_eq!(sync(-1500, Some("25/23.976")), "-1500 ms × 25000/23976");
+        assert_eq!(sync(0, Some("25/24")), "× 25/24");
+        assert_eq!(sync(0, None), "0 ms", "never blank");
+    }
 
     #[test]
     fn the_kind_is_the_tag_and_an_omitted_field_is_no_intent() {

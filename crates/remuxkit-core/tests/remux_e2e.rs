@@ -4,8 +4,8 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobError, JobEvent, JobOutcome, Verification};
 use remuxkit_core::probe;
 use remuxkit_core::spec::{
-    AttachmentSelection, Destination, Edit, Extraction, RemuxSpec, SpecError, TrackRef,
-    TrackSelection,
+    AttachmentSelection, Destination, Edit, Extraction, Intents, RemuxSpec, SpecError,
+    SubtitleIntents, TrackRef, TrackSelection, TrackSync, TrackTransform,
 };
 use remuxkit_core::tools::Tools;
 
@@ -667,6 +667,92 @@ async fn a_container_builds_from_bare_streams() {
     let tracks = tracks_of(report.output.as_ref().expect("the output was probed"));
     let kinds: Vec<&str> = tracks.iter().map(|t| t.0).collect();
     assert_eq!(kinds, ["video", "audio", "subtitle"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every subtitle packet's start in seconds, with the output stream it
+/// belongs to
+async fn cue_starts(tools: &Tools, path: &Path) -> Vec<(u32, f64)> {
+    let output = tokio::process::Command::new(&tools.ffprobe)
+        .args(["-v", "error", "-select_streams", "s"])
+        .args(["-show_entries", "packet=stream_index,pts_time"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .await
+        .expect("ffprobe launches");
+    assert!(output.status.success(), "ffprobe reads the output");
+
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let (stream, secs) = line.split_once(',')?;
+            Some((stream.parse().ok()?, secs.parse().ok()?))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_sync_moves_the_cues_of_a_kept_and_a_borrowed_subtitle() {
+    let Some((tools, ffmpeg)) = available().await else {
+        return;
+    };
+    let dir = test_dir("sync");
+    // the input's subtitle has one cue, at 0.5 s
+    let input = synthesize_with_subtitle(&ffmpeg, &dir).await;
+    // a borrowed SRT, which no conversion could read, with two
+    let subs = dir.join("extra.srt");
+    std::fs::write(
+        &subs,
+        "1\n00:00:00,500 --> 00:00:00,900\nOne\n\n2\n00:00:01,000 --> 00:00:01,400\nTwo\n",
+    )
+    .unwrap();
+    let output = dir.join("out.mkv");
+
+    let probes = [
+        probe::probe_with(&tools, &input).await.unwrap(),
+        probe::probe_with(&tools, &subs).await.unwrap(),
+    ];
+    let mut spec = RemuxSpec::keeping_all(&probes[0], input.clone(), output.clone());
+    spec.extras = vec![subs];
+    borrow_all(&mut spec, 1, &probes[1]);
+
+    let synced = |track, shift_ms, stretch: Option<&str>| TrackTransform {
+        track,
+        intents: Intents::Subtitle(SubtitleIntents {
+            sync: Some(TrackSync {
+                shift_ms,
+                stretch: stretch.map(|r| r.parse().unwrap()),
+            }),
+        }),
+    };
+    spec.transforms = vec![
+        synced(TrackRef::input(2), 250, None),
+        synced(TrackRef { source: 1, id: 0 }, -100, Some("25/24")),
+    ];
+
+    apply(&tools, &spec).await;
+
+    // output order: video, audio, the input's subtitle, the borrowed one
+    let cues = cue_starts(&tools, &output).await;
+    let of = |stream: u32| -> Vec<f64> {
+        let times = cues.iter().filter(|(s, _)| *s == stream);
+        times.map(|(_, secs)| *secs).collect()
+    };
+    // mkvmerge stretches first, then shifts, and keeps whole milliseconds
+    let stretched = |secs: f64| secs * 25.0 / 24.0 - 0.1;
+    for (stream, expected) in [(2, vec![0.75]), (3, vec![stretched(0.5), stretched(1.0)])] {
+        let actual = of(stream);
+        assert_eq!(actual.len(), expected.len(), "stream {stream}: {actual:?}");
+        for (a, e) in actual.iter().zip(&expected) {
+            assert!(
+                (a - e).abs() < 0.002,
+                "stream {stream}: {actual:?}, expected {expected:?}"
+            );
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

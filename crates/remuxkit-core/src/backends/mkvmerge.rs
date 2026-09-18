@@ -7,7 +7,7 @@ use crate::cover::cover_mime;
 use crate::error::Error;
 use crate::ops::STAGING_SUFFIX;
 use crate::probe::{MediaInfo, TrackHeader, TrackKind};
-use crate::spec::{Edit, RemuxSpec, TrackFlag, TrackSelection};
+use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, TrackSelection};
 use crate::tools::Tools;
 
 /// Spawn mkvmerge with `args` as a streaming job. Must be called from
@@ -144,6 +144,7 @@ fn file_args(
 
     for track in tracks {
         track_edit_args(args, track);
+        sync_args(args, spec, track);
     }
 
     // a bare stream declares nothing about itself, so what its probe
@@ -265,6 +266,20 @@ fn flag_option(flag: TrackFlag) -> &'static str {
     }
 }
 
+/// The track's timestamp correction, as `--sync TID:d[,o/p]`: mkvmerge
+/// multiplies by `o/p`, then adds `d` milliseconds
+fn sync_args(args: &mut Vec<OsString>, spec: &RemuxSpec, t: &TrackSelection) {
+    let Some(sync) = spec.transform(t.track_ref()).and_then(Intents::sync) else {
+        return;
+    };
+
+    let mut value = format!("{}:{}", t.id, sync.shift_ms);
+    if let Some(stretch) = sync.stretch {
+        value.push_str(&format!(",{stretch}"));
+    }
+    args.extend(["--sync".into(), value.into()]);
+}
+
 /// Per-track re-flagging, in mkvmerge's `TID:value` addressing
 fn track_edit_args(args: &mut Vec<OsString>, t: &TrackSelection) {
     for flag in TrackFlag::ALL {
@@ -291,7 +306,9 @@ fn track_edit_args(args: &mut Vec<OsString>, t: &TrackSelection) {
 mod tests {
     use super::args as compile;
     use super::*;
-    use crate::spec::{AttachmentSelection, Destination};
+    use crate::spec::{
+        AttachmentSelection, Destination, SubtitleIntents, TrackRef, TrackSync, TrackTransform,
+    };
     use crate::testing::{attachment, info};
     use std::slice::from_ref;
 
@@ -558,6 +575,73 @@ mod tests {
         // selection lists follow vec order too; only --track-order reorders
         let audio = args.iter().position(|a| *a == "--audio-tracks").unwrap();
         assert_eq!(args[audio + 1], "2,1");
+    }
+
+    fn synced(track: TrackRef, shift_ms: i64, stretch: Option<&str>) -> TrackTransform {
+        TrackTransform {
+            track,
+            intents: Intents::Subtitle(SubtitleIntents {
+                sync: Some(TrackSync {
+                    shift_ms,
+                    stretch: stretch.map(|r| r.parse().unwrap()),
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_sync_rides_its_track_in_its_own_files_block() {
+        // the input's subtitle shifted; the extra's stretched and shifted,
+        // addressed by its id in the extra
+        let mut s = spec(vec![
+            sel(0, TrackKind::Video),
+            sel(1, TrackKind::Audio),
+            sel(2, TrackKind::Subtitle),
+            sel_from(1, 0, TrackKind::Subtitle),
+        ]);
+        s.extras = vec!["subs.srt".into()];
+        s.transforms = vec![
+            synced(TrackRef::input(2), 250, None),
+            synced(TrackRef { source: 1, id: 0 }, -1500, Some("25/23.976")),
+        ];
+
+        assert_eq!(
+            strs(&compile(&s, from_ref(&probe()))),
+            [
+                "--output",
+                "out.mkv",
+                "--video-tracks",
+                "0",
+                "--audio-tracks",
+                "1",
+                "--subtitle-tracks",
+                "2",
+                "--sync",
+                "2:250",
+                "in.mkv",
+                "--no-video",
+                "--no-audio",
+                "--subtitle-tracks",
+                "0",
+                "--no-chapters",
+                "--no-attachments",
+                "--no-global-tags",
+                "--sync",
+                "0:-1500,25000/23976",
+                "subs.srt",
+                "--track-order",
+                "0:0,0:1,0:2,1:0",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_kept_track_is_synced() {
+        // the subtitle is left out, so nothing carries its sync; validate
+        // reports it, and the command line stays as it would be
+        let mut s = spec(vec![sel(0, TrackKind::Video)]);
+        s.transforms = vec![synced(TrackRef::input(2), 250, Some("25/24"))];
+        assert!(!strs(&compile(&s, from_ref(&probe()))).contains(&"--sync"));
     }
 
     #[test]
