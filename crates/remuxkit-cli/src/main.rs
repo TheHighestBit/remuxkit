@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{DvTarget, ExtractRef, Level6, TrackRef};
+use remuxkit_core::spec::{DvTarget, ExtractRef, Level6, Rational, TrackRef, TrackSync};
 use remuxkit_core::tools::Tools;
 
 #[derive(Parser)]
@@ -218,6 +218,18 @@ struct RemuxOpts {
 
     #[command(flatten)]
     dolby_vision: DolbyVisionOpts,
+
+    /// Shift a subtitle track by SHIFT milliseconds, negative to start
+    /// earlier. A STRETCH multiplies its timestamps first, for a drift:
+    /// `25/23.976` fits a 25 fps subtitle to a 23.976 fps video
+    /// (repeatable)
+    #[arg(
+        long = "sync",
+        value_parser = parse_sync,
+        value_name = "ID:SHIFT[,STRETCH]",
+        conflicts_with = "in_place"
+    )]
+    sync: Vec<(TrackRef, TrackSync)>,
 
     /// Also write a track to a file of its own, as `ID` or `ID:PATH`; without
     /// a path it is named after its source, beside the input (repeatable).
@@ -519,6 +531,34 @@ fn parse_level6(s: &str) -> Result<(TrackRef, Level6), String> {
     ))
 }
 
+/// "3:-1500" -> (3, -1500 ms); "3:0,25/23.976" -> (3, stretched by
+/// 25000/23976, not shifted)
+fn parse_sync(s: &str) -> Result<(TrackRef, TrackSync), String> {
+    let expected = || format!("expected ID:SHIFT or ID:SHIFT,STRETCH, got `{s}`");
+    let (id, value) = s.split_once(':').ok_or_else(expected)?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+
+    let (shift, stretch) = match value.split_once(',') {
+        Some((shift, stretch)) => (shift, Some(stretch)),
+        None => (value, None),
+    };
+    if shift.is_empty() || stretch.is_some_and(str::is_empty) {
+        return Err(expected());
+    }
+
+    let shift_ms = shift
+        .parse::<i64>()
+        .map_err(|_| format!("`{shift}` is not a whole number of milliseconds"))?;
+    let stretch = stretch
+        .map(|r| {
+            r.parse::<Rational>()
+                .map_err(|_| format!("`{r}` is not a ratio like 25/23.976"))
+        })
+        .transpose()?;
+
+    Ok((id, TrackSync { shift_ms, stretch }))
+}
+
 /// The id before the first colon, the path after it
 fn split_item(s: &str) -> Result<(&str, Option<PathBuf>), String> {
     match s.split_once(':') {
@@ -679,6 +719,65 @@ mod tests {
         );
         assert!(parse_ref_value("eng").is_err());
         assert!(parse_ref_value("x:eng").is_err());
+    }
+
+    #[test]
+    fn parses_syncs() {
+        let sync = |shift_ms, stretch: Option<&str>| TrackSync {
+            shift_ms,
+            stretch: stretch.map(|r| r.parse().unwrap()),
+        };
+        let input = TrackRef::input;
+
+        assert_eq!(parse_sync("3:250"), Ok((input(3), sync(250, None))));
+        assert_eq!(parse_sync("3:+250"), Ok((input(3), sync(250, None))));
+        assert_eq!(parse_sync("3:-1500"), Ok((input(3), sync(-1500, None))));
+        assert_eq!(
+            parse_sync("A0:0,25/23.976"),
+            Ok((TrackRef { source: 1, id: 0 }, sync(0, Some("25000/23976"))))
+        );
+        assert_eq!(
+            parse_sync("3:-1500,1.001"),
+            Ok((input(3), sync(-1500, Some("1001/1000"))))
+        );
+
+        for bad in ["3", "3:", "3:,25/24", "3:250,", "x:250"] {
+            assert!(parse_sync(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse_sync("3:1.5"),
+            Err("`1.5` is not a whole number of milliseconds".to_owned())
+        );
+        assert_eq!(
+            parse_sync("3:250,fast"),
+            Err("`fast` is not a ratio like 25/23.976".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_sync_is_a_remux_flag() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+
+        // a negative shift after the colon is a value, not a flag
+        let Ok(Cli::Remux { opts, .. }) = parse(&[
+            "remux",
+            "in.mkv",
+            "-o",
+            "out.mkv",
+            "--sync",
+            "4:-1500",
+            "--sync",
+            "5:0,25/24",
+        ]) else {
+            panic!("the sync flags parse");
+        };
+        assert_eq!(opts.sync.len(), 2);
+        assert_eq!(opts.sync[0].1.shift_ms, -1500);
+
+        assert!(
+            parse(&["remux", "in.mkv", "--in-place", "--sync", "4:250"]).is_err(),
+            "mkvpropedit cannot move timestamps"
+        );
     }
 
     #[test]

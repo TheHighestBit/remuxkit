@@ -1,0 +1,12 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  subtitle #4 sync: +250 ms
+  subtitle #5 sync: -1500 ms × 25000/23976
+
+Steps:
+  1. remux (mkvmerge)
+
+Estimate: 31.9 GiB → 31.9 GiB

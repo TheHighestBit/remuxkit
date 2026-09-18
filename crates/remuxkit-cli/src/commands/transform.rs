@@ -1,6 +1,7 @@
+use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
-    ActiveArea, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec, TrackRef, TrackTransform,
-    VideoIntents,
+    ActiveArea, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec, SubtitleIntents, TrackRef,
+    TrackSync, TrackTransform, VideoIntents,
 };
 
 use crate::DolbyVisionOpts;
@@ -70,6 +71,38 @@ pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Resul
                 hdr10plus,
             }),
         });
+    }
+
+    Ok(())
+}
+
+/// One transform per `--sync`, its intents the kind the probe gives the
+/// track. A sync is written into the output, so, like a language or a
+/// name, it needs its track kept
+pub(super) fn add_syncs(
+    spec: &mut RemuxSpec,
+    probes: &[MediaInfo],
+    syncs: &[(TrackRef, TrackSync)],
+) -> anyhow::Result<()> {
+    twice("--sync", syncs.iter().map(|(t, _)| *t))?;
+
+    for &(track, sync) in syncs {
+        let (kind, _) = probes
+            .get(track.source)
+            .and_then(|p| p.track(track.id))
+            .ok_or_else(|| anyhow::anyhow!("--sync: track {track} does not exist"))?;
+        let intents = match kind {
+            TrackKind::Subtitle => Intents::Subtitle(SubtitleIntents { sync: Some(sync) }),
+            TrackKind::Video | TrackKind::Audio => {
+                anyhow::bail!("--sync: track {track} is {kind}; only subtitle tracks are synced")
+            }
+        };
+        anyhow::ensure!(
+            spec.tracks.iter().any(|t| t.track_ref() == track),
+            "--sync: track {track} is not among the kept tracks"
+        );
+
+        spec.transforms.push(TrackTransform { track, intents });
     }
 
     Ok(())

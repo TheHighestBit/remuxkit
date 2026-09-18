@@ -282,6 +282,7 @@ fn build_spec(
     )
     .map_err(|e| anyhow::anyhow!("--extract-attachment: {e}"))?;
     super::transform::add(&mut spec, &opts.dolby_vision)?;
+    super::transform::add_syncs(&mut spec, probes, &opts.sync)?;
 
     Ok(spec)
 }
@@ -487,7 +488,7 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
-    use remuxkit_core::spec::{DvTarget, ExtractRef, Extraction};
+    use remuxkit_core::spec::{DvTarget, ExtractRef, Extraction, TrackSync};
     use remuxkit_core::testing::{fixture, jpeg_file, png_file};
 
     fn remux_opts() -> RemuxOpts {
@@ -510,6 +511,7 @@ mod tests {
             attach: Vec::new(),
             cover: Vec::new(),
             dolby_vision: crate::DolbyVisionOpts::default(),
+            sync: Vec::new(),
             extract: Vec::new(),
             extract_attachments: Vec::new(),
             extract_dir: None,
@@ -1011,6 +1013,99 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "--dolby-vision: track 0 is listed twice");
+    }
+
+    fn shift(shift_ms: i64) -> TrackSync {
+        TrackSync {
+            shift_ms,
+            stretch: None,
+        }
+    }
+
+    #[test]
+    fn dry_run_renders_a_sync() {
+        // PGS subtitles: mkvmerge syncs a bitmap track as it does text
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        let stretched = TrackSync {
+            shift_ms: -1500,
+            stretch: Some("25/23.976".parse().unwrap()),
+        };
+        opts.sync = vec![
+            (TrackRef::input(4), shift(250)),
+            (TrackRef::input(5), stretched),
+        ];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+        let synced: Vec<_> = spec
+            .transforms
+            .iter()
+            .map(|t| (t.track, t.intents.sync()))
+            .collect();
+        assert_eq!(
+            synced,
+            [
+                (TrackRef::input(4), Some(shift(250))),
+                (TrackRef::input(5), Some(stretched)),
+            ]
+        );
+
+        let rendered = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-sync", rendered);
+    }
+
+    #[test]
+    fn a_sync_names_a_kept_subtitle_once() {
+        let info = fixture("green-mile");
+        let error = |sync: Vec<(TrackRef, TrackSync)>, keep: Option<Vec<TrackRef>>| {
+            let mut opts = remux_opts();
+            opts.sync = sync;
+            opts.keep = keep;
+            build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                &opts,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let input = TrackRef::input;
+
+        assert_eq!(
+            error(vec![(input(0), shift(250))], None),
+            "--sync: track 0 is video; only subtitle tracks are synced"
+        );
+        assert_eq!(
+            error(vec![(input(1), shift(250))], None),
+            "--sync: track 1 is audio; only subtitle tracks are synced"
+        );
+        assert_eq!(
+            error(vec![(input(99), shift(250))], None),
+            "--sync: track 99 does not exist"
+        );
+        assert_eq!(
+            error(vec![(TrackRef { source: 1, id: 0 }, shift(250))], None),
+            "--sync: track A0 does not exist"
+        );
+        assert_eq!(
+            error(vec![(input(4), shift(250)), (input(4), shift(-250))], None),
+            "--sync: track 4 is listed twice"
+        );
+        assert_eq!(
+            error(
+                vec![(input(5), shift(250))],
+                Some([0, 1, 4].map(input).to_vec())
+            ),
+            "--sync: track 5 is not among the kept tracks"
+        );
     }
 
     #[test]
