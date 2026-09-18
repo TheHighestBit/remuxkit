@@ -5,10 +5,7 @@ use crate::workbench::Message;
 
 /// The HDR10+ section: a switch that drops the metadata
 pub(super) fn view<'a>(track: TrackRef, intents: Option<&Intents>) -> Element<'a, Message> {
-    let video = match intents {
-        Some(Intents::Video(v)) => *v,
-        None => VideoIntents::default(),
-    };
+    let video = intents.and_then(Intents::video).unwrap_or_default();
     let on = video.hdr10plus.is_some();
     let header = super::header(
         "HDR10+",

@@ -59,10 +59,7 @@ pub(super) fn view<'a>(
     facts: Facts,
     intents: Option<&Intents>,
 ) -> Element<'a, Message> {
-    let video = match intents {
-        Some(Intents::Video(v)) => *v,
-        None => VideoIntents::default(),
-    };
+    let video = intents.and_then(Intents::video).unwrap_or_default();
     let on = video.dolby_vision.is_some();
     let dv = video.dolby_vision.unwrap_or_default();
     let set = move |dolby_vision: Option<DolbyVision>| {

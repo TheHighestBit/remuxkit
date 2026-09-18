@@ -8,8 +8,8 @@ use crate::probe::{MediaInfo, Track, TrackKind};
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{
-    ActiveArea, CmVersion, DolbyVision, DvTarget, Hdr10Plus, Intents, Level6, Offer,
-    TrackTransform, VideoIntents, offers,
+    ActiveArea, CmVersion, DolbyVision, DvTarget, Hdr10Plus, Intents, Level6, Offer, Rational,
+    SubtitleIntents, TrackSync, TrackTransform, VideoIntents, offers,
 };
 pub use validate::SpecError;
 

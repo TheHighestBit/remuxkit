@@ -794,7 +794,7 @@ where
 }
 
 /// Mainly for framerate, eg. "24000/1001"
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rational {
     pub num: i64,
     pub den: i64,
@@ -804,8 +804,9 @@ pub struct Rational {
 #[error("invalid rational `{input}`")]
 pub struct ParseRationalError {
     input: String,
+    /// Absent when the digits were fine but the scaling overflowed
     #[source]
-    source: std::num::ParseIntError,
+    source: Option<std::num::ParseIntError>,
 }
 
 impl Rational {
@@ -815,18 +816,59 @@ impl Rational {
     }
 }
 
+/// `24000/1001`, the form `FromStr` reads
+impl std::fmt::Display for Rational {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.num, self.den)
+    }
+}
+
+/// One side as written: its digits without the point, and how many of
+/// them followed it. `23.976` is `(23976, 3)`, `24` is `(24, 0)`
+fn decimal(s: &str) -> Option<(i64, u32)> {
+    let Some((whole, frac)) = s.split_once('.') else {
+        return Some((s.parse().ok()?, 0));
+    };
+
+    // a bare point, a sign or a second point after it is not a number
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    let digits = u32::try_from(frac.len()).ok()?;
+    let mantissa = format!("{whole}{frac}").parse().ok()?;
+
+    Some((mantissa, digits))
+}
+
+/// `24000/1001`, a whole `24`, and decimals on either side: `23.976` is
+/// `23976/1000` and `25/23.976` is `25000/23976`, so the pair stays whole
 impl std::str::FromStr for Rational {
     type Err = ParseRationalError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (n, d) = s.split_once('/').unwrap_or((s, "1"));
-        let mk = |source| ParseRationalError {
+        let invalid = |source| ParseRationalError {
             input: s.to_owned(),
             source,
         };
+        // the integer error says more than "invalid" when there is one
+        let side = |part: &str| decimal(part).ok_or_else(|| invalid(part.parse::<i64>().err()));
+        // each side is scaled by the other's digits, which keeps the value.
+        // Essentially, what value do we need to multiply the value by to
+        // get rid of the decimal point
+        let scale = |v: i64, digits: u32| {
+            10i64
+                .checked_pow(digits)
+                .and_then(|factor| v.checked_mul(factor))
+                .ok_or_else(|| invalid(None))
+        };
+
+        let (num, num_digits) = side(n)?;
+        let (den, den_digits) = side(d)?;
 
         Ok(Self {
-            num: n.parse().map_err(mk)?,
-            den: d.parse().map_err(mk)?,
+            num: scale(num, den_digits)?,
+            den: scale(den, num_digits)?,
         })
     }
 }
@@ -924,8 +966,20 @@ mod tests {
             ("1/", None),
             ("/2", None),
             ("1/2/3", None),
-            ("1.5/2", None),
             (" 1/2", None),
+            ("1.", None),
+            (".", None),
+            ("1/2.", None),
+            ("1.2.3", None),
+            ("2.-5", None),              // a sign after the point is not a digit
+            ("1/-2.5", Some((10, -25))), // a sign before it is fine
+            // a decimal on either side scales both, so the pair stays whole
+            ("23.976", Some((23976, 1000))),
+            ("1.5/2", Some((15, 20))),
+            ("25/23.976", Some((25000, 23976))),
+            ("-0.5", Some((-5, 10))),
+            ("9223372036854775807.1", None), // the mantissa overflows
+            ("1/0.0000000000000000001", None), // the scaling overflows
         ];
 
         for (input, expected) in cases {

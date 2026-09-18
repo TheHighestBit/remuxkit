@@ -466,7 +466,10 @@ fn transform_changes(
     probe: &MediaInfo,
 ) -> Vec<Change> {
     let mut changes: Vec<TransformChange> = Vec::new();
-    let Intents::Video(video) = intents;
+    // TODO: the sync's own line lands with the mkvmerge option
+    let Intents::Video(video) = intents else {
+        return Vec::new();
+    };
     let Some(found) = probe.video(track.id) else {
         return Vec::new();
     };

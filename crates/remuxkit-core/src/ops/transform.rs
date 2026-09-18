@@ -49,6 +49,9 @@ impl Pass {
                     hdr10plus: video.hdr10plus,
                 }]
             }
+            // a sync is applied by the muxer, so the stream is untouched
+            // and no pass reads it
+            Intents::Subtitle(_) => Vec::new(),
         }
     }
 
@@ -204,7 +207,11 @@ pub(crate) fn check(
     let Intents::Video(VideoIntents {
         dolby_vision,
         hdr10plus,
-    }) = intents;
+    }) = intents
+    else {
+        // nothing to check for sync
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let diverged = |field: &str, expected: String, actual: String| Divergence {
         track: None,

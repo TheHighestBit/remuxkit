@@ -1,6 +1,6 @@
 use super::{TrackRef, validate};
-pub use crate::probe::Level6;
 use crate::probe::{DvProfile, Enhancement, HdrFormat, MediaInfo, TrackKind, VideoTrack};
+pub use crate::probe::{Level6, Rational};
 
 /// What transformation operations to apply to a track
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -14,13 +14,15 @@ pub struct TrackTransform {
 #[serde(rename_all = "snake_case")]
 pub enum Intents {
     Video(VideoIntents),
-    // TODO: Audio(AudioIntents), Subtitle(SubtitleIntents)
+    Subtitle(SubtitleIntents),
+    // TODO: Audio(AudioIntents)
 }
 
 impl Intents {
     pub fn kind(&self) -> TrackKind {
         match self {
             Intents::Video(_) => TrackKind::Video,
+            Intents::Subtitle(_) => TrackKind::Subtitle,
         }
     }
 
@@ -28,7 +30,61 @@ impl Intents {
     pub fn is_empty(&self) -> bool {
         match self {
             Intents::Video(video) => video.dolby_vision.is_none() && video.hdr10plus.is_none(),
+            Intents::Subtitle(subtitle) => subtitle.sync.is_none(),
         }
+    }
+
+    /// The video set, when the track is a video track
+    pub fn video(&self) -> Option<VideoIntents> {
+        match self {
+            Intents::Video(video) => Some(*video),
+            Intents::Subtitle(_) => None,
+        }
+    }
+
+    /// The timestamp correction the set asks for, whatever the kind.
+    /// Every kind that can be synced answers here, so nothing downstream
+    /// has to know which one it is
+    pub fn sync(&self) -> Option<TrackSync> {
+        match self {
+            Intents::Video(_) => None,
+            Intents::Subtitle(subtitle) => subtitle.sync,
+        }
+    }
+}
+
+/// A set: each field is one intent, at most once, in no order
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubtitleIntents {
+    #[serde(default)]
+    pub sync: Option<TrackSync>,
+    // TODO: convert between text formats also maybe?
+}
+
+/// A correction to a track's timestamps, applied by the muxer as it
+/// writes the output: the stretch multiplies, then the shift moves.
+/// Not applicable to a video track.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrackSync {
+    /// Milliseconds, negative to start earlier
+    #[serde(default)]
+    pub shift_ms: i64,
+    /// Multiplies every timestamp, for a linear drift; `None` is 1.
+    /// `25/23.976` fits a 25 fps subtitle to a 23.976 fps video
+    #[serde(default)]
+    pub stretch: Option<Rational>,
+}
+
+impl TrackSync {
+    /// Whether the correction would move nothing: no shift and no stretch
+    pub fn asks_nothing(&self) -> bool {
+        self.shift_ms == 0 && self.stretch.is_none()
+    }
+
+    /// Whether the stretch is a ratio that can be multiplied by: both
+    /// halves positive.
+    pub fn stretch_is_valid(&self) -> bool {
+        self.stretch.is_none_or(|r| r.num > 0 && r.den > 0)
     }
 }
 

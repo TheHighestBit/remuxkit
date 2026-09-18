@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use super::transform::targets;
 use super::{
     ActiveArea, AttachmentSelection, Destination, DolbyVision, DvTarget, ExtractRef, Intents,
-    RemuxSpec, TrackRef, same_path,
+    Rational, RemuxSpec, TrackRef, same_path,
 };
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
@@ -139,6 +139,14 @@ pub enum SpecError {
 
     #[error("track {track} carries no HDR10+ metadata to drop")]
     NoHdr10Plus { track: TrackRef },
+
+    #[error(
+        "track {track} is synced, but nothing carries it: only a remux into a new file applies a sync"
+    )]
+    SyncNotCarried { track: TrackRef },
+
+    #[error("track {track} stretches by {stretch}, which is not a positive ratio")]
+    SyncStretchInvalid { track: TrackRef, stretch: Rational },
 
     #[error("track {track} declares Dolby Vision, but its frames carry no RPUs to convert")]
     DolbyVisionWithoutRpu { track: TrackRef },
@@ -367,15 +375,17 @@ impl RemuxSpec {
                 });
                 continue;
             }
-            let container = &probes[track.source].container;
-            if !container.is_matroska() && !container.is_hevc_stream() {
-                errors.push(SpecError::TransformNotMatroska { track });
-                continue;
-            }
-
             let probe = &probes[track.source];
             match &t.intents {
                 Intents::Video(video) => {
+                    // the conversion reads the stream itself, and only
+                    // these two containers hand it over
+                    let container = &probe.container;
+                    if !container.is_matroska() && !container.is_hevc_stream() {
+                        errors.push(SpecError::TransformNotMatroska { track });
+                        continue;
+                    }
+
                     if let Some(dv) = &video.dolby_vision {
                         if dv.asks_nothing() && video.hdr10plus.is_none() {
                             errors.push(SpecError::TransformEmpty { track });
@@ -391,6 +401,22 @@ impl RemuxSpec {
                         .is_some_and(|b| b.hdr10plus);
                     if video.hdr10plus.is_some() && !hdr10plus {
                         errors.push(SpecError::NoHdr10Plus { track });
+                    }
+                }
+                Intents::Subtitle(subtitle) => {
+                    if let Some(sync) = subtitle.sync {
+                        if sync.asks_nothing() {
+                            errors.push(SpecError::TransformEmpty { track });
+                        }
+                        if let Some(stretch) = sync.stretch.filter(|_| !sync.stretch_is_valid()) {
+                            errors.push(SpecError::SyncStretchInvalid { track, stretch });
+                        }
+
+                        // the muxer applies a sync as it writes the output,
+                        // so nothing else realizes it
+                        if !kept {
+                            errors.push(SpecError::SyncNotCarried { track });
+                        }
                     }
                 }
             }
@@ -497,8 +523,8 @@ mod tests {
     use super::*;
     use crate::probe::{BitstreamInfo, DoviInfo, DvProfile, Enhancement, RpuInfo, Track};
     use crate::spec::{
-        CmVersion, DolbyVision, DvTarget, Extraction, Hdr10Plus, Offer, TrackSelection,
-        TrackTransform, VideoIntents, offers,
+        CmVersion, DolbyVision, DvTarget, Extraction, Hdr10Plus, Offer, SubtitleIntents,
+        TrackSelection, TrackSync, TrackTransform, VideoIntents, offers,
     };
     use crate::testing::{attachment, info, subtitle, video};
     use std::path::Path;
@@ -1613,5 +1639,186 @@ mod tests {
         };
         v.bitstream.as_mut().unwrap().hdr10plus = true;
         assert_eq!(spec.validate(from_ref(&plus)), Ok(()));
+    }
+
+    fn synced(track: TrackRef, sync: TrackSync) -> TrackTransform {
+        TrackTransform {
+            track,
+            intents: Intents::Subtitle(SubtitleIntents { sync: Some(sync) }),
+        }
+    }
+
+    fn shift(shift_ms: i64) -> TrackSync {
+        TrackSync {
+            shift_ms,
+            stretch: None,
+        }
+    }
+
+    #[test]
+    fn a_sync_needs_a_container_written_anew_to_carry_it() {
+        let probe = matroska();
+        let subtitle = TrackRef::input(2);
+
+        // kept: the remux applies it as it writes the track
+        let mut kept = spec(&probe);
+        kept.transforms.push(synced(subtitle, shift(-1500)));
+        assert_eq!(kept.validate(from_ref(&probe)), Ok(()));
+
+        // extracted as well: the extraction carries the source's own
+        // timestamps, but the output still carries the sync
+        kept.extracts.push(Extraction::track(subtitle, "subs.srt"));
+        assert_eq!(kept.validate(from_ref(&probe)), Ok(()));
+
+        // extracted only: mkvextract copies the timestamps as they are,
+        // so nothing would apply the shift
+        let mut extracted = spec(&probe);
+        extracted.select_tracks(&[TrackRef::input(0)]).unwrap();
+        extracted
+            .extracts
+            .push(Extraction::track(subtitle, "subs.srt"));
+        extracted.transforms.push(synced(subtitle, shift(250)));
+        assert_eq!(
+            extracted.validate(from_ref(&probe)),
+            Err(vec![SpecError::SyncNotCarried { track: subtitle }])
+        );
+
+        // in place: mkvpropedit rewrites headers, never timestamps
+        let mut in_place = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::InPlace);
+        in_place.transforms.push(synced(subtitle, shift(250)));
+        let errors = in_place.validate(from_ref(&probe)).unwrap_err();
+        assert!(
+            errors.contains(&SpecError::SyncNotCarried { track: subtitle }),
+            "got {errors:?}"
+        );
+
+        // a borrowed track is no different: extracted and left out of the
+        // output, its extraction carries the extra's own timestamps
+        let extra = matroska();
+        let mut borrowed = spec(&probe);
+        let source = borrowed.add_extra("other.mkv".into(), &extra).unwrap();
+        let from_extra = TrackRef { source, id: 2 };
+        borrowed.tracks.retain(|t| t.source == 0);
+        borrowed
+            .extracts
+            .push(Extraction::track(from_extra, "subs.srt"));
+        borrowed.transforms.push(synced(from_extra, shift(250)));
+        assert_eq!(
+            borrowed.validate(&[probe.clone(), extra.clone()]),
+            Err(vec![SpecError::SyncNotCarried { track: from_extra }])
+        );
+
+        // kept from the extra as well, and the output carries the sync
+        let mut kept_extra = spec(&probe);
+        kept_extra.add_extra("other.mkv".into(), &extra).unwrap();
+        kept_extra
+            .extracts
+            .push(Extraction::track(from_extra, "subs.srt"));
+        kept_extra.transforms.push(synced(from_extra, shift(250)));
+        assert_eq!(kept_extra.validate(&[probe, extra]), Ok(()));
+    }
+
+    #[test]
+    fn a_sync_asks_for_something_on_a_track_of_its_kind() {
+        let probe = matroska();
+        let subtitle = TrackRef::input(2);
+
+        // neither a shift nor a stretch moves anything
+        let mut nothing = spec(&probe);
+        nothing
+            .transforms
+            .push(synced(subtitle, TrackSync::default()));
+        assert_eq!(
+            nothing.validate(from_ref(&probe)),
+            Err(vec![SpecError::TransformEmpty { track: subtitle }])
+        );
+
+        // the intent with no sync at all is the same emptiness
+        let mut none = spec(&probe);
+        none.transforms.push(TrackTransform {
+            track: subtitle,
+            intents: Intents::Subtitle(SubtitleIntents::default()),
+        });
+        assert_eq!(
+            none.validate(from_ref(&probe)),
+            Err(vec![SpecError::TransformEmpty { track: subtitle }])
+        );
+
+        // a stretch alone is not empty
+        let mut stretched = spec(&probe);
+        stretched.transforms.push(synced(
+            subtitle,
+            TrackSync {
+                shift_ms: 0,
+                stretch: Some("25/23.976".parse().unwrap()),
+            },
+        ));
+        assert_eq!(stretched.validate(from_ref(&probe)), Ok(()));
+
+        // a subtitle intent on the audio track
+        let mut audio = spec(&probe);
+        audio
+            .transforms
+            .push(synced(TrackRef::input(1), shift(250)));
+        assert_eq!(
+            audio.validate(from_ref(&probe)),
+            Err(vec![SpecError::TransformKind {
+                track: TrackRef::input(1),
+                kind: TrackKind::Subtitle,
+            }])
+        );
+    }
+
+    #[test]
+    fn a_stretch_multiplies_only_by_a_positive_ratio() {
+        let probe = matroska();
+        let subtitle = TrackRef::input(2);
+
+        for ratio in ["0/1", "1/0", "-25/24", "25/-24"] {
+            let stretch: Rational = ratio.parse().unwrap();
+            let mut s = spec(&probe);
+            s.transforms.push(synced(
+                subtitle,
+                TrackSync {
+                    shift_ms: 0,
+                    stretch: Some(stretch),
+                },
+            ));
+            assert_eq!(
+                s.validate(from_ref(&probe)),
+                Err(vec![SpecError::SyncStretchInvalid {
+                    track: subtitle,
+                    stretch,
+                }]),
+                "ratio: {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sync_works_on_a_source_no_conversion_could_read() {
+        // mkvmerge syncs whatever it demuxes, so a borrowed SRT is fine
+        // where a Dolby Vision conversion would be refused
+        let probe = matroska();
+        let mut srt = info(vec![subtitle(0)]);
+        srt.container.format = Some("srt".to_owned());
+
+        let mut s = spec(&probe);
+        let source = s.add_extra("subs.srt".into(), &srt).unwrap();
+        let borrowed = TrackRef { source, id: 0 };
+        s.transforms.push(synced(borrowed, shift(-1500)));
+        assert_eq!(s.validate(&[probe.clone(), srt.clone()]), Ok(()));
+
+        // the same source still refuses a conversion
+        let mut converted = spec(&probe);
+        converted.add_extra("subs.srt".into(), &srt).unwrap();
+        converted.transforms.push(to_dv81(borrowed));
+        assert_eq!(
+            converted.validate(&[probe, srt]),
+            Err(vec![SpecError::TransformKind {
+                track: borrowed,
+                kind: TrackKind::Video,
+            },])
+        );
     }
 }
