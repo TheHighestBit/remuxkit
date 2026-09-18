@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use super::transform::targets;
 use super::{
     ActiveArea, AttachmentSelection, Destination, DolbyVision, DvTarget, ExtractRef, Intents,
-    Rational, RemuxSpec, TrackRef, same_path,
+    Rational, RemuxSpec, TrackRef, TrackSync, same_path,
 };
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
@@ -153,6 +153,11 @@ pub enum SpecError {
 
     #[error("track {track}: the sync is 0 ms with no stretch, so it moves nothing")]
     SyncMovesNothing { track: TrackRef },
+
+    #[error(
+        "track {track}: audio can only be shifted; a stretch changes its timestamps but not the speed of its sound"
+    )]
+    SyncStretchesAudio { track: TrackRef },
 
     #[error("track {track} declares Dolby Vision, but its frames carry no RPUs to convert")]
     DolbyVisionWithoutRpu { track: TrackRef },
@@ -409,12 +414,16 @@ impl RemuxSpec {
                         errors.push(SpecError::NoHdr10Plus { track });
                     }
                 }
-                Intents::Subtitle(subtitle) => {
-                    if let Some(sync) = subtitle.sync {
+                Intents::Audio(_) | Intents::Subtitle(_) => {
+                    if let Some(sync) = t.intents.sync() {
                         if sync.asks_nothing() {
                             errors.push(SpecError::SyncMovesNothing { track });
                         }
-                        if let Some(stretch) = sync.stretch.filter(|_| !sync.stretch_is_valid()) {
+                        if sync.stretch.is_some() && !TrackSync::can_stretch(t.intents.kind()) {
+                            errors.push(SpecError::SyncStretchesAudio { track });
+                        } else if let Some(stretch) =
+                            sync.stretch.filter(|_| !sync.stretch_is_valid())
+                        {
                             errors.push(SpecError::SyncStretchInvalid { track, stretch });
                         }
 
@@ -1432,7 +1441,7 @@ mod tests {
             with_transform(&mp4),
             Err(vec![SpecError::TransformNotMatroska { track: video }])
         );
-        // the pane's offers ask the same gate; an audio track has none
+        // the pane's offers ask the same gate; an audio track has only its sync
         let p7 = dolby_vision(DvProfile::P7);
         assert_eq!(
             offers(video, &p7),
@@ -1450,7 +1459,12 @@ mod tests {
                 cm_v40: false,
             }]
         );
-        assert!(offers(TrackRef::input(1), &p7).is_empty());
+        assert_eq!(
+            offers(TrackRef::input(1), &p7),
+            [Offer::TrackSync {
+                kind: TrackKind::Audio
+            }]
+        );
         assert!(offers(video, &mp4).is_empty());
         assert!(offers(video, &matroska()).is_empty());
 
@@ -1777,6 +1791,53 @@ mod tests {
                 track: TrackRef::input(1),
                 kind: TrackKind::Subtitle,
             }])
+        );
+    }
+
+    #[test]
+    fn an_audio_track_is_shifted_but_never_stretched() {
+        let probe = matroska();
+        let audio = TrackRef::input(1);
+        let audio_sync = |sync| TrackTransform {
+            track: audio,
+            intents: Intents::of(TrackKind::Audio).with_sync(Some(sync)),
+        };
+        let validated = |sync| {
+            let mut s = spec(&probe);
+            s.transforms.push(audio_sync(sync));
+            s.validate(from_ref(&probe))
+        };
+
+        assert_eq!(validated(shift(-80)), Ok(()));
+
+        // any stretch is refused as one, a ratio that is invalid anyway too
+        for ratio in ["25/23.976", "0/1"] {
+            let stretched = TrackSync {
+                shift_ms: 250,
+                stretch: Some(ratio.parse().unwrap()),
+            };
+            assert_eq!(
+                validated(stretched),
+                Err(vec![SpecError::SyncStretchesAudio { track: audio }]),
+                "{ratio}"
+            );
+        }
+
+        // the other gates hold as they do for a subtitle
+        assert_eq!(
+            validated(TrackSync::default()),
+            Err(vec![SpecError::SyncMovesNothing { track: audio }])
+        );
+        // extracted and left out: the extraction keeps the source's timing
+        let mut dropped = spec(&probe);
+        dropped
+            .select_tracks(&[TrackRef::input(0), TrackRef::input(2)])
+            .unwrap();
+        dropped.extracts.push(Extraction::track(audio, "in.ac3"));
+        dropped.transforms.push(audio_sync(shift(-80)));
+        assert_eq!(
+            dropped.validate(from_ref(&probe)),
+            Err(vec![SpecError::SyncNotCarried { track: audio }])
         );
     }
 

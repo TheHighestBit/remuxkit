@@ -176,15 +176,14 @@ pub fn update(
             if !field.accepts(&typed) {
                 return Task::none();
             }
-            let Some(Intents::Subtitle(mut subtitle)) = spec.transform(track).cloned() else {
+            let Some(intents) = spec.transform(track).cloned() else {
                 return Task::none();
             };
-            let Some(sync) = subtitle.sync else {
+            let Some(sync) = intents.sync() else {
                 return Task::none();
             };
             if let Some(sync) = field.apply(sync, &typed) {
-                subtitle.sync = Some(sync);
-                set_intents(spec, track, Intents::Subtitle(subtitle));
+                set_intents(spec, track, intents.with_sync(Some(sync)));
             }
             if let Some(pane) = state.pane_of(track) {
                 pane.drafts.set(field, typed);
@@ -1856,7 +1855,13 @@ mod tests {
         let mut b = dolby_vision_file();
         let offers = |id| remuxkit_core::spec::offers(input(id), &b.sources[0]);
         assert!(!offers(0).is_empty(), "the gear shows on the video");
-        assert!(offers(1).is_empty(), "and not on the audio");
+        assert_eq!(
+            offers(1),
+            [Offer::TrackSync {
+                kind: TrackKind::Audio
+            }],
+            "and on the audio for its sync alone"
+        );
 
         b.send(Message::Processing(Some(input(0))));
         b.send(Message::Intents(input(0), dv81()));
@@ -1910,12 +1915,13 @@ mod tests {
     fn a_subtitle_row_switches_its_sync_on_at_no_shift() {
         let mut b = subtitle_file();
         let offered = |id| remuxkit_core::spec::offers(input(id), &b.sources[0]);
+        let sync = |kind| [Offer::TrackSync { kind }];
         assert_eq!(
             offered(2),
-            [Offer::TrackSync],
+            sync(TrackKind::Subtitle),
             "the gear shows on the subtitle"
         );
-        assert!(offered(1).is_empty(), "and not on the audio");
+        assert_eq!(offered(1), sync(TrackKind::Audio), "and on the audio");
 
         b.send(Message::Processing(Some(input(2))));
         b.send(sync_switch(true));
@@ -1928,6 +1934,32 @@ mod tests {
 
         b.send(sync_switch(false));
         assert_eq!(b.edits.spec.transforms, []);
+        assert_eq!(errors(&b), []);
+    }
+
+    #[test]
+    fn an_audio_row_syncs_by_its_shift() {
+        let mut b = subtitle_file();
+        let audio = input(1);
+        let synced = |shift_ms| {
+            let sync = TrackSync {
+                shift_ms,
+                stretch: None,
+            };
+            Intents::of(TrackKind::Audio).with_sync(Some(sync))
+        };
+        b.send(Message::Processing(Some(audio)));
+
+        // what the audio's switch sends, held back until a shift is typed
+        b.send(Message::Intents(audio, synced(0)));
+        assert_eq!(errors(&b), [SpecError::SyncMovesNothing { track: audio }]);
+
+        b.send(Message::SyncDraft(
+            audio,
+            SyncField::Shift,
+            "-80".to_owned(),
+        ));
+        assert_eq!(b.edits.spec.transform(audio), Some(&synced(-80)));
         assert_eq!(errors(&b), []);
     }
 

@@ -14,14 +14,24 @@ pub struct TrackTransform {
 #[serde(rename_all = "snake_case")]
 pub enum Intents {
     Video(VideoIntents),
+    Audio(AudioIntents),
     Subtitle(SubtitleIntents),
-    // TODO: Audio(AudioIntents)
 }
 
 impl Intents {
+    /// The set of a track of `kind` that asks for nothing yet
+    pub fn of(kind: TrackKind) -> Intents {
+        match kind {
+            TrackKind::Video => Intents::Video(VideoIntents::default()),
+            TrackKind::Audio => Intents::Audio(AudioIntents::default()),
+            TrackKind::Subtitle => Intents::Subtitle(SubtitleIntents::default()),
+        }
+    }
+
     pub fn kind(&self) -> TrackKind {
         match self {
             Intents::Video(_) => TrackKind::Video,
+            Intents::Audio(_) => TrackKind::Audio,
             Intents::Subtitle(_) => TrackKind::Subtitle,
         }
     }
@@ -30,6 +40,7 @@ impl Intents {
     pub fn is_empty(&self) -> bool {
         match self {
             Intents::Video(video) => video.dolby_vision.is_none() && video.hdr10plus.is_none(),
+            Intents::Audio(audio) => audio.sync.is_none(),
             Intents::Subtitle(subtitle) => subtitle.sync.is_none(),
         }
     }
@@ -38,7 +49,7 @@ impl Intents {
     pub fn video(&self) -> Option<VideoIntents> {
         match self {
             Intents::Video(video) => Some(*video),
-            Intents::Subtitle(_) => None,
+            Intents::Audio(_) | Intents::Subtitle(_) => None,
         }
     }
 
@@ -48,9 +59,34 @@ impl Intents {
     pub fn sync(&self) -> Option<TrackSync> {
         match self {
             Intents::Video(_) => None,
+            Intents::Audio(audio) => audio.sync,
             Intents::Subtitle(subtitle) => subtitle.sync,
         }
     }
+
+    /// The set with its sync replaced, the rest as it was. Video is never
+    /// synced, so a video set comes back unchanged
+    pub fn with_sync(self, sync: Option<TrackSync>) -> Intents {
+        match self {
+            Intents::Video(_) => self,
+            Intents::Audio(mut audio) => {
+                audio.sync = sync;
+                Intents::Audio(audio)
+            }
+            Intents::Subtitle(mut subtitle) => {
+                subtitle.sync = sync;
+                Intents::Subtitle(subtitle)
+            }
+        }
+    }
+}
+
+/// A set, like the video intents; only one member so far
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AudioIntents {
+    /// A shift only: see [`TrackSync::can_stretch`]
+    #[serde(default)]
+    pub sync: Option<TrackSync>,
 }
 
 /// A set: each field is one intent, at most once, in no order
@@ -76,6 +112,13 @@ pub struct TrackSync {
 }
 
 impl TrackSync {
+    /// Whether a track of `kind` can be stretched. A subtitle's cues are
+    /// only timestamps, but audio plays its samples at their own rate: a
+    /// stretch would move its timestamps and leave its sound as it was
+    pub fn can_stretch(kind: TrackKind) -> bool {
+        kind == TrackKind::Subtitle
+    }
+
     /// Whether the correction would move nothing: no shift and no stretch
     pub fn asks_nothing(&self) -> bool {
         self.shift_ms == 0 && self.stretch.is_none()
@@ -273,16 +316,18 @@ pub enum Offer {
     /// The frames carry ST 2094-40 metadata
     Hdr10Plus,
     /// A subtitle, which mkvmerge shifts and stretches as it writes it
-    TrackSync,
-    // TODO: encode, crop, scale; audio offers
+    /// An audio or subtitle track, which mkvmerge shifts as it writes it,
+    /// and stretches when it is a subtitle
+    TrackSync { kind: TrackKind },
+    // TODO: encode, crop, scale
 }
 
 /// The transforms the probe allows for `track`, one per intent, in the
 /// order the pane lists them
 pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
     // mkvmerge syncs whatever it reads, an SRT file too
-    if matches!(probe.track(track.id), Some((TrackKind::Subtitle, _))) {
-        return vec![Offer::TrackSync];
+    if let Some((kind @ (TrackKind::Audio | TrackKind::Subtitle), _)) = probe.track(track.id) {
+        return vec![Offer::TrackSync { kind }];
     }
 
     let mut out = Vec::new();
@@ -360,20 +405,45 @@ mod tests {
     use crate::testing::{dolby_vision_7, info};
 
     #[test]
-    fn every_subtitle_is_offered_a_sync_whatever_its_container() {
+    fn every_audio_and_subtitle_track_is_offered_a_sync_whatever_its_container() {
         use crate::testing::{audio, subtitle};
+        let sync = |kind| [Offer::TrackSync { kind }];
 
         let mut srt = info(vec![subtitle(0)]);
         srt.container.format = Some("srt".to_owned());
-        assert_eq!(offers(TrackRef::input(0), &srt), [Offer::TrackSync]);
+        assert_eq!(offers(TrackRef::input(0), &srt), sync(TrackKind::Subtitle));
+        let mut ac3 = info(vec![audio(0)]);
+        ac3.container.format = Some("ac3".to_owned());
+        assert_eq!(offers(TrackRef::input(0), &ac3), sync(TrackKind::Audio));
 
         let mut mkv = info(vec![dolby_vision_7(0), audio(1), subtitle(2)]);
         mkv.container.format = Some("matroska,webm".to_owned());
-        assert_eq!(offers(TrackRef::input(2), &mkv), [Offer::TrackSync]);
+        assert_eq!(offers(TrackRef::input(1), &mkv), sync(TrackKind::Audio));
+        assert_eq!(offers(TrackRef::input(2), &mkv), sync(TrackKind::Subtitle));
         assert!(
-            offers(TrackRef::input(1), &mkv).is_empty(),
-            "no audio offer yet"
+            !offers(TrackRef::input(0), &mkv).contains(&Offer::TrackSync {
+                kind: TrackKind::Video
+            }),
+            "video is never synced"
         );
+    }
+
+    #[test]
+    fn a_sync_lands_in_the_set_of_its_kind() {
+        let shift = Some(TrackSync {
+            shift_ms: -80,
+            stretch: None,
+        });
+        for kind in [TrackKind::Audio, TrackKind::Subtitle] {
+            let set = Intents::of(kind).with_sync(shift);
+            assert_eq!((set.kind(), set.sync()), (kind, shift));
+            assert!(set.with_sync(None).is_empty());
+        }
+        let video = Intents::of(TrackKind::Video).with_sync(shift);
+        assert_eq!(video.sync(), None, "video is never synced");
+
+        assert!(TrackSync::can_stretch(TrackKind::Subtitle));
+        assert!(!TrackSync::can_stretch(TrackKind::Audio));
     }
 
     #[test]

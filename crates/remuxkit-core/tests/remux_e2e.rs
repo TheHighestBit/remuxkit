@@ -671,11 +671,11 @@ async fn a_container_builds_from_bare_streams() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Every subtitle packet's start in seconds, with the output stream it
-/// belongs to
-async fn cue_starts(tools: &Tools, path: &Path) -> Vec<(u32, f64)> {
+/// The start in seconds of every packet of the streams `select` names,
+/// `a` or `s`, with the stream it belongs to
+async fn packet_starts(tools: &Tools, path: &Path, select: &str) -> Vec<(u32, f64)> {
     let output = tokio::process::Command::new(&tools.ffprobe)
-        .args(["-v", "error", "-select_streams", "s"])
+        .args(["-v", "error", "-select_streams", select])
         .args(["-show_entries", "packet=stream_index,pts_time"])
         .args(["-of", "csv=p=0"])
         .arg(path)
@@ -695,7 +695,7 @@ async fn cue_starts(tools: &Tools, path: &Path) -> Vec<(u32, f64)> {
 }
 
 #[tokio::test]
-async fn a_sync_moves_the_cues_of_a_kept_and_a_borrowed_subtitle() {
+async fn a_sync_moves_the_audio_and_the_cues_of_a_kept_and_a_borrowed_subtitle() {
     let Some((tools, ffmpeg)) = available().await else {
         return;
     };
@@ -728,15 +728,31 @@ async fn a_sync_moves_the_cues_of_a_kept_and_a_borrowed_subtitle() {
             }),
         }),
     };
+    // the audio is shifted alone: a stretch would not change its speed
+    let audio = TrackTransform {
+        track: TrackRef::input(1),
+        intents: Intents::of(probe::TrackKind::Audio).with_sync(Some(TrackSync {
+            shift_ms: 500,
+            stretch: None,
+        })),
+    };
     spec.transforms = vec![
+        audio,
         synced(TrackRef::input(2), 250, None),
         synced(TrackRef { source: 1, id: 0 }, -100, Some("25/24")),
     ];
 
+    let audio_starts = packet_starts(&tools, &input, "a").await;
     apply(&tools, &spec).await;
 
+    // the audio's first packet, from wherever the encoder put it, half a
+    // second later
+    let first = |starts: &[(u32, f64)]| starts.first().map(|(_, secs)| *secs).unwrap();
+    let moved = first(&packet_starts(&tools, &output, "a").await) - first(&audio_starts);
+    assert!((moved - 0.5).abs() < 0.002, "the audio moved {moved} s");
+
     // output order: video, audio, the input's subtitle, the borrowed one
-    let cues = cue_starts(&tools, &output).await;
+    let cues = packet_starts(&tools, &output, "s").await;
     let of = |stream: u32| -> Vec<f64> {
         let times = cues.iter().filter(|(s, _)| *s == stream);
         times.map(|(_, secs)| *secs).collect()

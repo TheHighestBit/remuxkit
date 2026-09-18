@@ -169,7 +169,7 @@ fn widget<'a>(
             dolby_vision::view(track, facts, intents)
         }
         Offer::Hdr10Plus => hdr10plus::view(track, intents),
-        Offer::TrackSync => sync::view(track, intents, drafts),
+        Offer::TrackSync { kind } => sync::view(track, kind, intents, drafts),
     }
 }
 

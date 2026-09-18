@@ -51,7 +51,7 @@ impl Pass {
             }
             // a sync is applied by the muxer, so the stream is untouched
             // and no pass reads it
-            Intents::Subtitle(_) => Vec::new(),
+            Intents::Audio(_) | Intents::Subtitle(_) => Vec::new(),
         }
     }
 

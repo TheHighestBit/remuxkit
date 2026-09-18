@@ -1663,6 +1663,22 @@ mod tests {
         // nor has one on a track of another kind
         s.transforms = vec![synced(TrackRef::input(1), 250, None)];
         assert_eq!(changes(&s, from_ref(&probe)), Vec::new());
+
+        // an audio track's own sync reads the same
+        let audio = TrackRef::input(1);
+        let shift = TrackSync {
+            shift_ms: -80,
+            stretch: None,
+        };
+        s.transforms = vec![TrackTransform {
+            track: audio,
+            intents: Intents::of(TrackKind::Audio).with_sync(Some(shift)),
+        }];
+        let lines: Vec<String> = changes(&s, from_ref(&probe))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(lines, ["audio #1 sync: -80 ms"]);
     }
 
     #[test]

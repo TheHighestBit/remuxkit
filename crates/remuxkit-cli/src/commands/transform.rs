@@ -1,7 +1,7 @@
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
-    ActiveArea, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec, SubtitleIntents, TrackRef,
-    TrackSync, TrackTransform, VideoIntents,
+    ActiveArea, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec, TrackRef, TrackSync,
+    TrackTransform, VideoIntents,
 };
 
 use crate::DolbyVisionOpts;
@@ -91,12 +91,11 @@ pub(super) fn add_syncs(
             .get(track.source)
             .and_then(|p| p.track(track.id))
             .ok_or_else(|| anyhow::anyhow!("--sync: track {track} does not exist"))?;
-        let intents = match kind {
-            TrackKind::Subtitle => Intents::Subtitle(SubtitleIntents { sync: Some(sync) }),
-            TrackKind::Video | TrackKind::Audio => {
-                anyhow::bail!("--sync: track {track} is {kind}; only subtitle tracks are synced")
-            }
-        };
+        anyhow::ensure!(
+            kind != TrackKind::Video,
+            "--sync: track {track} is video; only audio and subtitle tracks are synced"
+        );
+        let intents = Intents::of(kind).with_sync(Some(sync));
         anyhow::ensure!(
             spec.tracks.iter().any(|t| t.track_ref() == track),
             "--sync: track {track} is not among the kept tracks"

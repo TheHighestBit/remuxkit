@@ -488,6 +488,7 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
+    use remuxkit_core::probe::TrackKind;
     use remuxkit_core::spec::{
         ActiveArea, DolbyVision, DvTarget, ExtractRef, Extraction, Intents, TrackSync,
     };
@@ -1093,6 +1094,46 @@ mod tests {
     }
 
     #[test]
+    fn an_audio_track_is_synced_by_a_shift_alone() {
+        let info = fixture("green-mile");
+        let plan_of = |sync: TrackSync| {
+            let mut opts = remux_opts();
+            opts.sync = vec![(TrackRef::input(1), sync)];
+            let spec = build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                &opts,
+            )
+            .unwrap();
+            let rendered = render_plan(&spec, &plan(&spec, from_ref(&info)), &Theme::plain());
+            (spec, rendered)
+        };
+
+        let (spec, rendered) = plan_of(shift(-80));
+        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+        assert_eq!(
+            spec.transform(TrackRef::input(1)),
+            Some(&Intents::of(TrackKind::Audio).with_sync(Some(shift(-80))))
+        );
+        assert!(
+            rendered.contains("audio #1 sync: -80 ms"),
+            "got: {rendered}"
+        );
+
+        let (_, rendered) = plan_of(TrackSync {
+            shift_ms: -80,
+            stretch: Some("25/23.976".parse().unwrap()),
+        });
+        assert!(
+            rendered.contains(
+                "Cannot run:\n  ! track 1: audio can only be shifted; a stretch changes its timestamps but not the speed of its sound"
+            ),
+            "got: {rendered}"
+        );
+    }
+
+    #[test]
     fn a_sync_that_moves_nothing_cannot_run() {
         let info = fixture("green-mile");
         let mut opts = remux_opts();
@@ -1115,7 +1156,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_names_a_kept_subtitle_once() {
+    fn a_sync_names_a_kept_audio_or_subtitle_track_once() {
         let info = fixture("green-mile");
         let error = |sync: Vec<(TrackRef, TrackSync)>, keep: Option<Vec<TrackRef>>| {
             let mut opts = remux_opts();
@@ -1134,11 +1175,7 @@ mod tests {
 
         assert_eq!(
             error(vec![(input(0), shift(250))], None),
-            "--sync: track 0 is video; only subtitle tracks are synced"
-        );
-        assert_eq!(
-            error(vec![(input(1), shift(250))], None),
-            "--sync: track 1 is audio; only subtitle tracks are synced"
+            "--sync: track 0 is video; only audio and subtitle tracks are synced"
         );
         assert_eq!(
             error(vec![(input(99), shift(250))], None),

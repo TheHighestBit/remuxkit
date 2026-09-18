@@ -1,6 +1,7 @@
 use iced::widget::{column, pick_list, row, text, text_input};
 use iced::{Center, Fill};
-use remuxkit_core::spec::{Intents, Rational, SubtitleIntents, TrackRef, TrackSync};
+use remuxkit_core::probe::TrackKind;
+use remuxkit_core::spec::{Intents, Rational, TrackRef, TrackSync};
 
 use crate::theme::{self, Element};
 use crate::workbench::Message;
@@ -130,14 +131,16 @@ impl std::fmt::Display for Preset {
 /// out as the summary reads them, `-1500 ms × 25/23.976`
 pub(super) fn view<'a>(
     track: TrackRef,
+    kind: TrackKind,
     intents: Option<&Intents>,
     drafts: &Drafts,
 ) -> Element<'a, Message> {
     let sync = intents.and_then(Intents::sync);
+    let base = intents.cloned().unwrap_or_else(|| Intents::of(kind));
     let header = super::header(
         "Sync",
         sync.is_some(),
-        move |on| Message::Intents(track, switched(on)),
+        move |on| Message::Intents(track, switched(base.clone(), on)),
         sync.unwrap_or_default().to_string(),
     );
     let Some(sync) = sync else {
@@ -145,20 +148,26 @@ pub(super) fn view<'a>(
     };
 
     let (shift, stretch) = drafts.shown(sync);
-    // an empty stretch is none; its placeholder shows the format with the
-    // case it is for, a 25 fps subtitle on a 23.976 fps video
     let fields = row![
         field(shift, "0", move |typed| {
             Message::SyncDraft(track, SyncField::Shift, typed)
         }),
         unit("ms"),
-        unit("×"),
-        field(stretch, "25/23.976", move |typed| {
-            Message::SyncDraft(track, SyncField::Stretch, typed)
-        }),
     ]
     .spacing(6)
     .align_y(Center);
+    // audio plays its samples at their own rate, so a shift is all it takes
+    if !TrackSync::can_stretch(kind) {
+        return super::section(column![header, fields].spacing(8), true);
+    }
+
+    // an empty stretch is none; its placeholder shows the format with the
+    // case it is for, a 25 fps subtitle on a 23.976 fps video
+    let fields = fields
+        .push(unit("×"))
+        .push(field(stretch, "25/23.976", move |typed| {
+            Message::SyncDraft(track, SyncField::Stretch, typed)
+        }));
     let presets = pick_list(
         PRESETS.to_vec(),
         Preset::of(sync.stretch),
@@ -170,12 +179,10 @@ pub(super) fn view<'a>(
     super::section(body, true)
 }
 
-/// The set with the sync on at no shift, which validation holds back
-/// until a shift or a stretch is typed, or off
-fn switched(on: bool) -> Intents {
-    Intents::Subtitle(SubtitleIntents {
-        sync: on.then(TrackSync::default),
-    })
+/// `base` with its sync on at no shift, which validation holds back until
+/// a value is typed, or off
+fn switched(base: Intents, on: bool) -> Intents {
+    base.with_sync(on.then(TrackSync::default))
 }
 
 fn field<'a>(
@@ -275,8 +282,11 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_turns_on_at_no_shift() {
-        assert_eq!(switched(true).sync(), Some(TrackSync::default()));
-        assert!(switched(false).is_empty());
+    fn the_switch_turns_on_at_no_shift_in_the_set_of_its_kind() {
+        for kind in [TrackKind::Audio, TrackKind::Subtitle] {
+            let on = switched(Intents::of(kind), true);
+            assert_eq!((on.kind(), on.sync()), (kind, Some(TrackSync::default())));
+            assert!(switched(on, false).is_empty());
+        }
     }
 }

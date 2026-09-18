@@ -219,10 +219,10 @@ struct RemuxOpts {
     #[command(flatten)]
     dolby_vision: DolbyVisionOpts,
 
-    /// Shift a subtitle track by SHIFT milliseconds, negative to start
-    /// earlier. A STRETCH multiplies its timestamps first, for a drift:
-    /// `25/23.976` fits a 25 fps subtitle to a 23.976 fps video
-    /// (repeatable)
+    /// Shift an audio or subtitle track by SHIFT milliseconds, negative to
+    /// start earlier. A subtitle also takes a STRETCH, which multiplies
+    /// its timestamps first, for a drift: `25/23.976` fits a 25 fps
+    /// subtitle to a 23.976 fps video (repeatable)
     #[arg(
         long = "sync",
         value_parser = parse_sync,

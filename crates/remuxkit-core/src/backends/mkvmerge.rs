@@ -591,8 +591,8 @@ mod tests {
 
     #[test]
     fn a_sync_rides_its_track_in_its_own_files_block() {
-        // the input's subtitle shifted; the extra's stretched and shifted,
-        // addressed by its id in the extra
+        // the input's audio and subtitle shifted; the extra's subtitle
+        // stretched and shifted, addressed by its id in the extra
         let mut s = spec(vec![
             sel(0, TrackKind::Video),
             sel(1, TrackKind::Audio),
@@ -601,6 +601,13 @@ mod tests {
         ]);
         s.extras = vec!["subs.srt".into()];
         s.transforms = vec![
+            TrackTransform {
+                track: TrackRef::input(1),
+                intents: Intents::of(TrackKind::Audio).with_sync(Some(TrackSync {
+                    shift_ms: -80,
+                    stretch: None,
+                })),
+            },
             synced(TrackRef::input(2), 250, None),
             synced(TrackRef { source: 1, id: 0 }, -1500, Some("25/23.976")),
         ];
@@ -616,6 +623,8 @@ mod tests {
                 "1",
                 "--subtitle-tracks",
                 "2",
+                "--sync",
+                "1:-80",
                 "--sync",
                 "2:250",
                 "in.mkv",
