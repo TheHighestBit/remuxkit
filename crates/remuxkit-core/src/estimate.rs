@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::probe::MediaInfo;
-use crate::spec::{Destination, RemuxSpec, TrackRef};
+use crate::spec::{AudioIntents, Destination, Intents, RemuxSpec, TrackRef};
 
 /// Estimate of the output size
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -31,6 +31,7 @@ pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
     }
 
     let input_bytes = probes[0].container.size_bytes;
+    let (before, after): (Vec<_>, Vec<_>) = encoded(spec, probes).unzip();
 
     // summing Options: None as soon as one is None
     let shed: Option<u64> = sizes(spec, 0, &probes[0], false)
@@ -41,6 +42,7 @@ pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
                 .filter(|a| !spec.kept_attachments().any(|id| id == a.id))
                 .map(|a| a.size),
         )
+        .chain(before)
         .sum();
     let added: Option<u64> = probes
         .iter()
@@ -48,15 +50,44 @@ pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
         .skip(1)
         .flat_map(|(source, probe)| sizes(spec, source, probe, true))
         .chain(spec.attached_files().map(|(path, _)| file_size(path)))
+        .chain(after)
         .sum();
 
+    // added first: a borrowed encoded track is added, then shed, whole
     Estimate {
         input_bytes,
         output_bytes: input_bytes
             .zip(shed)
             .zip(added)
-            .map(|((input, shed), added)| input.saturating_sub(shed) + added),
+            .map(|((input, shed), added)| (input + added).saturating_sub(shed)),
     }
+}
+
+/// Each kept track the spec encodes: its size now, and the size its
+/// bitrate gives it over its length
+fn encoded<'a>(
+    spec: &'a RemuxSpec,
+    probes: &'a [MediaInfo],
+) -> impl Iterator<Item = (Option<u64>, Option<u64>)> + 'a {
+    spec.tracks.iter().filter_map(move |t| {
+        let Some(Intents::Audio(AudioIntents {
+            encode: Some(encode),
+            ..
+        })) = spec.transform(t.track_ref())
+        else {
+            return None;
+        };
+
+        let probe = probes.get(t.source)?;
+        let (_, common) = probe.track(t.id)?;
+        // a bare stream's length is its file's
+        let secs = (common.duration_secs.or(probe.container.duration_secs))
+            .filter(|secs| secs.is_finite() && *secs >= 0.0);
+        let after = (encode.bitrate_kbps.zip(secs))
+            .map(|(kbps, secs)| (f64::from(kbps) * 1000.0 / 8.0 * secs).round() as u64);
+
+        Some((probe.track_size(common), after))
+    })
 }
 
 /// An attached file's size on disk, when it exists
@@ -223,6 +254,54 @@ mod tests {
         spec.tracks
             .push(TrackSelection::keeping_from(1, &probes[1].tracks[1]).unwrap());
         assert_eq!(estimate(&spec, &probes).output_bytes, None);
+    }
+
+    #[test]
+    fn an_encoded_track_trades_its_size_for_its_bitrate() {
+        use crate::spec::{AudioCodec, AudioEncode, TrackTransform};
+        let encode = |track, codec, bitrate_kbps| TrackTransform {
+            track,
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(AudioEncode {
+                    codec,
+                    bitrate_kbps,
+                }),
+                ..AudioIntents::default()
+            }),
+        };
+        let lasting = |mut track: crate::probe::Track, secs| {
+            track.common_mut().unwrap().duration_secs = secs;
+            track
+        };
+
+        // audio 1, 100 MB over 1000 s, at 256 kbps comes out at 32 MB
+        let mut input = probe();
+        input.tracks[1] = lasting(input.tracks[1].clone(), Some(1000.0));
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        spec.transforms = vec![encode(TrackRef::input(1), AudioCodec::Opus, Some(256))];
+        let e = estimate(&spec, from_ref(&input));
+        assert_eq!(e.output_bytes, Some(2_082_000_000));
+        assert_eq!(e.saves(), Some(68_000_000));
+
+        // lossless, or of unknown length, it has no size yet
+        spec.transforms = vec![encode(TrackRef::input(1), AudioCodec::Flac, None)];
+        assert_eq!(estimate(&spec, from_ref(&input)).output_bytes, None);
+        input.tracks[1] = lasting(input.tracks[1].clone(), None);
+        spec.transforms = vec![encode(TrackRef::input(1), AudioCodec::Opus, Some(256))];
+        assert_eq!(estimate(&spec, from_ref(&input)).output_bytes, None);
+
+        // a borrowed track comes in at its encoded size, however big it was
+        let mut big = lasting(audio(0), Some(1000.0));
+        big.common_mut().unwrap().size_bytes = Some(3_000_000_000);
+        let probes = vec![probe(), info(vec![big])];
+        let mut spec = RemuxSpec::keeping_all(&probes[0], "in.mkv", "out.mkv");
+        spec.add_extra("extra.mkv".into(), &probes[1]);
+        let borrowed = TrackRef { source: 1, id: 0 };
+        spec.transforms = vec![encode(borrowed, AudioCodec::Ac3, Some(640))];
+        assert_eq!(
+            estimate(&spec, &probes).output_bytes,
+            Some(2_150_000_000 + 80_000_000)
+        );
     }
 
     #[test]

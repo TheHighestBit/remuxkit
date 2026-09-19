@@ -119,6 +119,17 @@ impl AudioCodec {
     pub fn is_lossless(self) -> bool {
         self == AudioCodec::Flac
     }
+
+    /// The name ffprobe reports a track of the codec by
+    pub fn probe_name(self) -> &'static str {
+        match self {
+            AudioCodec::Flac => "flac",
+            AudioCodec::Opus => "opus",
+            AudioCodec::Aac => "aac",
+            AudioCodec::Eac3 => "eac3",
+            AudioCodec::Ac3 => "ac3",
+        }
+    }
 }
 
 impl std::fmt::Display for AudioCodec {

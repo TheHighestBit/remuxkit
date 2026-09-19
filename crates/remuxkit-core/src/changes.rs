@@ -5,8 +5,8 @@ use crate::probe::{
 };
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
-    Destination, DvTarget, Edit, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, TrackSync, VideoIntents, attachment_name,
+    AudioEncode, AudioIntents, Destination, DvTarget, Edit, Extraction, Intents, RemuxSpec,
+    TrackFlag, TrackRef, TrackSelection, TrackSync, VideoIntents, attachment_name,
 };
 
 /// How the output differs from the source
@@ -130,6 +130,11 @@ pub enum TransformChange {
     Hdr10Plus,
     /// The timestamps stretched, then shifted, by the muxer
     TrackSync(TrackSync),
+    /// The track encoded anew; `from` is its codec as ffprobe names it
+    AudioEncode {
+        from: String,
+        to: AudioEncode,
+    },
     // TODO: the other video intents
 }
 
@@ -307,6 +312,18 @@ impl Change {
                     TransformChange::TrackSync(sync) => {
                         line.verb("sync").joiner(": ").text(sync.to_string())
                     }
+                    // both codecs in ffprobe's names, as `probe` prints them
+                    TransformChange::AudioEncode { from, to } => line
+                        .verb("encode")
+                        .joiner(": ")
+                        .span(Role::Strong, from.as_str())
+                        .joiner(" ")
+                        .text("→")
+                        .joiner(" ")
+                        .span(Role::Strong, to.codec.probe_name())
+                        .maybe(to.bitrate_kbps, |line, kbps| {
+                            line.joiner(" · ").quiet(format!("{kbps} kbps"))
+                        }),
                 }
             }
             Change::Extract {
@@ -478,6 +495,16 @@ fn transform_changes(
     }
 
     let mut changes: Vec<TransformChange> = Vec::new();
+    if let Intents::Audio(AudioIntents {
+        encode: Some(to), ..
+    }) = intents
+        && let Some(found) = probe.audio(track.id)
+    {
+        changes.push(TransformChange::AudioEncode {
+            from: found.common.codec.clone(),
+            to: *to,
+        });
+    }
     if let Some(sync) = intents.sync().filter(|s| !s.asks_nothing()) {
         changes.push(TransformChange::TrackSync(sync));
     }
@@ -1679,6 +1706,51 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(lines, ["audio #1 sync: -80 ms"]);
+    }
+
+    #[test]
+    fn an_encode_line_names_both_codecs_as_probe_does_and_leads_the_sync() {
+        use crate::spec::AudioCodec;
+        let mut probe = sample();
+        probe.tracks[1].common_mut().unwrap().codec = "truehd".to_owned();
+        let audio = TrackRef::input(1);
+        let encoded = |codec, bitrate_kbps, sync| TrackTransform {
+            track: audio,
+            intents: Intents::Audio(AudioIntents {
+                sync,
+                encode: Some(AudioEncode {
+                    codec,
+                    bitrate_kbps,
+                }),
+            }),
+        };
+        let mut s = spec(&probe);
+        let shift = TrackSync {
+            shift_ms: -80,
+            stretch: None,
+        };
+        s.transforms = vec![encoded(AudioCodec::Opus, Some(256), Some(shift))];
+        let lines: Vec<String> = changes(&s, from_ref(&probe))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "audio #1 encode: truehd → opus · 256 kbps",
+                "audio #1 sync: -80 ms"
+            ]
+        );
+
+        s.transforms = vec![encoded(AudioCodec::Flac, None, None)];
+        let out = changes(&s, from_ref(&probe));
+        assert_eq!(out[0].to_string(), "audio #1 encode: truehd → flac");
+        assert!(out[0].needs_remux() && out[0].touches_container());
+        let strong: Vec<String> = (out[0].spans().into_iter())
+            .filter(|s| s.role == Role::Strong)
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(strong, ["truehd", "flac"], "the codecs stand out");
     }
 
     #[test]
