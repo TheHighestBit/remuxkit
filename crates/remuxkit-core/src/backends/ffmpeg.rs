@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use super::{Job, JobHandle, command, pump};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
+use crate::spec::{AudioCodec, AudioEncode};
 use crate::tools::Tools;
 
 /// Ahead of a step's own arguments: no prompt and no banner, errors alone
@@ -29,6 +31,45 @@ const GLOBAL: [&str; 8] = [
 /// The stderr lines a failure keeps, the last ones: a damaged source can
 /// print one per frame before the line that ends the run
 const KEPT_ERRORS: usize = 20;
+
+/// The arguments that encode track `track` of `input` as `encode` asks,
+/// into Matroska at `output`.
+pub(crate) fn audio_args(
+    input: &Path,
+    track: u64,
+    encode: &AudioEncode,
+    output: &Path,
+) -> Vec<OsString> {
+    let mut args = vec!["-i".into(), file(input), "-map".into()];
+    args.push(format!("0:{track}").into());
+    args.extend(["-map_metadata", "-1", "-map_chapters", "-1"].map(OsString::from));
+    args.extend(["-c:a".into(), encoder(encode.codec).into()]);
+    if let Some(kbps) = encode.bitrate_kbps {
+        args.extend(["-b:a".into(), format!("{kbps}k").into()]);
+    }
+    args.extend(["-f".into(), "matroska".into(), file(output)]);
+
+    args
+}
+
+/// ffmpeg's encoder for `codec`
+fn encoder(codec: AudioCodec) -> &'static str {
+    match codec {
+        AudioCodec::Flac => "flac",
+        AudioCodec::Opus => "libopus",
+        AudioCodec::Aac => "aac",
+        AudioCodec::Eac3 => "eac3",
+        AudioCodec::Ac3 => "ac3",
+    }
+}
+
+/// `path` as a `file:` URL. Bare, ffmpeg would take a leading `-` for an
+/// option, and `name:` for a protocol it lacks
+fn file(path: &Path) -> OsString {
+    let mut url = OsString::from("file:");
+    url.push(path);
+    url
+}
 
 /// Spawn ffmpeg with `args` after the global flags. The progress is the
 /// share written of `duration`, the source's length in seconds.
@@ -173,6 +214,60 @@ progress=end
         assert_eq!(share("out_time_us=N/A", 6e6), None, "nothing written yet");
         assert_eq!(share("out_time_us=-23220", 6e6), Some(0.0));
         assert_eq!(share("out_time_us=7000000", 6e6), Some(1.0));
+    }
+
+    fn strs(args: &[OsString]) -> Vec<&str> {
+        args.iter().map(|a| a.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn an_audio_encode_takes_its_track_alone_into_matroska() {
+        let opus = AudioEncode {
+            codec: AudioCodec::Opus,
+            bitrate_kbps: Some(256),
+        };
+        let args = audio_args(Path::new("in.mkv"), 1, &opus, Path::new("out.mka"));
+        assert_eq!(
+            strs(&args),
+            [
+                "-i",
+                "file:in.mkv",
+                "-map",
+                "0:1",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "256k",
+                "-f",
+                "matroska",
+                "file:out.mka",
+            ]
+        );
+
+        // lossless takes no bitrate, and names like an option or a
+        // protocol stay files
+        let flac = AudioEncode {
+            codec: AudioCodec::Flac,
+            bitrate_kbps: None,
+        };
+        let args = audio_args(Path::new("-in.mkv"), 2, &flac, Path::new("a:out.mka"));
+        let args = strs(&args);
+        assert_eq!(args[..2], ["-i", "file:-in.mkv"]);
+        assert_eq!(
+            args[8..],
+            ["-c:a", "flac", "-f", "matroska", "file:a:out.mka"]
+        );
+    }
+
+    #[test]
+    fn each_codec_has_its_encoder() {
+        use AudioCodec::*;
+        let encoders = [Flac, Opus, Aac, Eac3, Ac3].map(encoder);
+        assert_eq!(encoders, ["flac", "libopus", "aac", "eac3", "ac3"]);
     }
 
     /// ffmpeg played by a shell one-liner, over a 1 s source

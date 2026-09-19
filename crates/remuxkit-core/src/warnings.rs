@@ -39,6 +39,13 @@ pub enum Warning {
         spatial: SpatialAudio,
         to: AudioCodec,
     },
+    /// An audio track with more channels than the encoder writes, which
+    /// ffmpeg downmixes without a word
+    Downmixed {
+        track: TrackRef,
+        channels: u32,
+        to: AudioCodec,
+    },
 }
 
 impl Warning {
@@ -47,7 +54,8 @@ impl Warning {
         match self {
             Warning::DurationGap { track, .. }
             | Warning::LossyAgain { track, .. }
-            | Warning::SpatialLost { track, .. } => Some(*track),
+            | Warning::SpatialLost { track, .. }
+            | Warning::Downmixed { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } => None,
         }
     }
@@ -57,7 +65,8 @@ impl Warning {
         match self {
             Warning::DurationGap { .. }
             | Warning::LossyAgain { .. }
-            | Warning::SpatialLost { .. } => None,
+            | Warning::SpatialLost { .. }
+            | Warning::Downmixed { .. } => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
     }
@@ -91,10 +100,15 @@ impl Warning {
                     SpatialAudio::None => "spatial audio",
                 };
                 format!(
-                    "carries {spatial}: encoding it to {} keeps the channels, not the objects",
+                    "carries {spatial}: encoding it to {} drops the objects",
                     to.probe_name()
                 )
             }
+            Warning::Downmixed { channels, to, .. } => format!(
+                "has {channels} channels: encoding it to {} downmixes it to {}",
+                to.probe_name(),
+                to.max_channels()
+            ),
         }
     }
 }
@@ -108,7 +122,9 @@ impl fmt::Display for Warning {
             Warning::CoverNaming { id, filename } | Warning::NameClash { id, filename } => {
                 write!(f, "attachment #{id} · {filename} {}", self.detail())
             }
-            Warning::LossyAgain { track, .. } | Warning::SpatialLost { track, .. } => {
+            Warning::LossyAgain { track, .. }
+            | Warning::SpatialLost { track, .. }
+            | Warning::Downmixed { track, .. } => {
                 write!(f, "{} #{track} {}", TrackKind::Audio, self.detail())
             }
         }
@@ -153,8 +169,8 @@ fn duration_gaps(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
         .collect()
 }
 
-/// What each audio encode loses: another generation of a lossy track, or
-/// the objects of a spatial one
+/// What each audio encode loses: another generation of a lossy track, the
+/// objects of a spatial one, or the channels past what the encoder writes
 fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = Vec::new();
     for t in &spec.transforms {
@@ -180,6 +196,13 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
             out.push(Warning::SpatialLost {
                 track: t.track,
                 spatial: audio.spatial,
+                to: encode.codec,
+            });
+        }
+        if let Some(channels) = audio.channels.filter(|n| *n > encode.codec.max_channels()) {
+            out.push(Warning::Downmixed {
+                track: t.track,
+                channels,
                 to: encode.codec,
             });
         }
@@ -298,7 +321,7 @@ mod tests {
     #[test]
     fn an_encode_is_warned_of_what_it_loses() {
         use crate::spec::{AudioEncode, TrackTransform};
-        // TrueHD Atmos #1, then AC-3 #2 and #3, as recorded
+        // TrueHD Atmos 7.1 #1, then AC-3 5.1 #2 and stereo #3, as recorded
         let probe = crate::testing::fixture("green-mile");
         let encode = |id, codec, bitrate_kbps| TrackTransform {
             track: TrackRef::input(id),
@@ -317,23 +340,34 @@ mod tests {
             encode(3, AudioCodec::Flac, None),
         ];
 
-        let found: Vec<Warning> = warnings(&spec, std::slice::from_ref(&probe))
-            .into_iter()
-            .filter(|w| matches!(w, Warning::LossyAgain { .. } | Warning::SpatialLost { .. }))
-            .collect();
-        let lines: Vec<String> = found.iter().map(ToString::to_string).collect();
+        let found = |spec: &RemuxSpec| -> Vec<Warning> {
+            warnings(spec, std::slice::from_ref(&probe))
+                .into_iter()
+                .filter(|w| w.track().is_some_and(|t| t.source == 0))
+                .collect()
+        };
+        let lines: Vec<String> = found(&spec).iter().map(ToString::to_string).collect();
         assert_eq!(
             lines,
             [
-                "audio #1 carries Dolby Atmos: encoding it to eac3 keeps the channels, not the objects",
+                "audio #1 carries Dolby Atmos: encoding it to eac3 drops the objects",
+                "audio #1 has 8 channels: encoding it to eac3 downmixes it to 6",
                 "audio #2 is already lossy ac3: encoding it to aac lowers its quality further",
             ],
             "TrueHD is lossless, and FLAC loses nothing more"
         );
         assert_eq!(
-            found[0].track(),
+            found(&spec)[0].track(),
             Some(TrackRef::input(1)),
             "its row shows it"
+        );
+
+        // Opus writes all eight channels
+        spec.transforms = vec![encode(1, AudioCodec::Opus, Some(512))];
+        assert!(
+            !found(&spec)
+                .iter()
+                .any(|w| matches!(w, Warning::Downmixed { .. }))
         );
     }
 

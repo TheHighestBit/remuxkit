@@ -130,6 +130,15 @@ impl AudioCodec {
             AudioCodec::Ac3 => "ac3",
         }
     }
+
+    /// The most channels ffmpeg's encoder writes. A track with more is
+    /// downmixed to fit: E-AC-3 carries 7.1, but ffmpeg writes 5.1 at most
+    pub fn max_channels(self) -> u32 {
+        match self {
+            AudioCodec::Eac3 | AudioCodec::Ac3 => 6,
+            AudioCodec::Flac | AudioCodec::Opus | AudioCodec::Aac => 8,
+        }
+    }
 }
 
 impl std::fmt::Display for AudioCodec {
