@@ -8,8 +8,9 @@ use crate::probe::{MediaInfo, Track, TrackKind};
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{
-    ActiveArea, AudioIntents, CmVersion, DolbyVision, DvTarget, Hdr10Plus, Intents, Level6, Offer,
-    Rational, SubtitleIntents, TrackSync, TrackTransform, VideoIntents, class_offers, offers,
+    ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Hdr10Plus,
+    Intents, Level6, Offer, Rational, SubtitleIntents, TrackSync, TrackTransform, VideoIntents,
+    class_offers, offers,
 };
 pub use validate::SpecError;
 
@@ -634,6 +635,16 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+            }),
+        });
+        spec.transforms.push(TrackTransform {
+            track: TrackRef::input(1),
+            intents: Intents::Audio(AudioIntents {
+                sync: None,
+                encode: Some(AudioEncode {
+                    codec: AudioCodec::Opus,
+                    bitrate_kbps: Some(256),
+                }),
             }),
         });
 

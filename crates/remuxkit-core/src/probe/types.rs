@@ -479,6 +479,14 @@ impl MediaInfo {
         })
     }
 
+    /// The audio track at mkvmerge id `id`, whole
+    pub fn audio(&self, id: u64) -> Option<&AudioTrack> {
+        self.tracks.iter().find_map(|t| match t {
+            Track::Audio(audio) if u64::from(audio.common.index) == id => Some(audio),
+            _ => None,
+        })
+    }
+
     /// A track's size on disk: its own estimate, else the file's size when
     /// the track is a bare stream
     pub fn track_size(&self, track: &TrackCommon) -> Option<u64> {

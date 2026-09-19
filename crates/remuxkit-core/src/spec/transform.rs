@@ -1,5 +1,7 @@
 use super::{TrackRef, validate};
-use crate::probe::{DvProfile, Enhancement, HdrFormat, MediaInfo, TrackKind, VideoTrack};
+use crate::probe::{
+    DvProfile, Enhancement, HdrFormat, MediaInfo, SpatialAudio, TrackKind, VideoTrack,
+};
 pub use crate::probe::{Level6, Rational};
 
 /// What transformation operations to apply to a track
@@ -40,7 +42,7 @@ impl Intents {
     pub fn is_empty(&self) -> bool {
         match self {
             Intents::Video(video) => video.dolby_vision.is_none() && video.hdr10plus.is_none(),
-            Intents::Audio(audio) => audio.sync.is_none(),
+            Intents::Audio(audio) => audio.sync.is_none() && audio.encode.is_none(),
             Intents::Subtitle(subtitle) => subtitle.sync.is_none(),
         }
     }
@@ -81,12 +83,54 @@ impl Intents {
     }
 }
 
-/// A set, like the video intents; only one member so far
+/// A set: each field is one intent, at most once, in no order
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioIntents {
     /// A shift only: see [`TrackSync::can_stretch`]
     #[serde(default)]
     pub sync: Option<TrackSync>,
+    #[serde(default)]
+    pub encode: Option<AudioEncode>,
+}
+
+/// The track encoded anew by ffmpeg
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AudioEncode {
+    pub codec: AudioCodec,
+    /// Kilobits per second. A lossy codec needs one, a lossless one takes
+    /// none
+    #[serde(default)]
+    pub bitrate_kbps: Option<u32>,
+}
+
+/// What an audio track can be encoded to
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodec {
+    Flac,
+    Opus,
+    Aac,
+    Eac3,
+    Ac3,
+}
+
+impl AudioCodec {
+    /// Whether every sample comes out as it went in, so no bitrate applies
+    pub fn is_lossless(self) -> bool {
+        self == AudioCodec::Flac
+    }
+}
+
+impl std::fmt::Display for AudioCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AudioCodec::Flac => "FLAC",
+            AudioCodec::Opus => "Opus",
+            AudioCodec::Aac => "AAC",
+            AudioCodec::Eac3 => "E-AC-3",
+            AudioCodec::Ac3 => "AC-3",
+        })
+    }
 }
 
 /// A set: each field is one intent, at most once, in no order
@@ -319,6 +363,13 @@ pub enum Offer {
     /// An audio or subtitle track, which mkvmerge shifts as it writes it,
     /// and stretches when it is a subtitle
     TrackSync { kind: TrackKind },
+    /// An audio track, which ffmpeg encodes anew, as it is now
+    AudioEncode {
+        codec: String,
+        channels: Option<u32>,
+        sample_rate: Option<u32>,
+        spatial: SpatialAudio,
+    },
     // TODO: encode, crop, scale
 }
 
@@ -353,8 +404,20 @@ pub fn class_offers(tracks: &[TrackRef], probes: &[MediaInfo]) -> Vec<Offer> {
 /// The transforms the probe allows for `track`, one per intent, in the
 /// order the pane lists them
 pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
-    // mkvmerge syncs whatever it reads, an SRT file too
-    if let Some((kind @ (TrackKind::Audio | TrackKind::Subtitle), _)) = probe.track(track.id) {
+    if let Some(audio) = probe.audio(track.id) {
+        return vec![
+            Offer::AudioEncode {
+                codec: audio.common.codec.clone(),
+                channels: audio.channels,
+                sample_rate: audio.sample_rate,
+                spatial: audio.spatial,
+            },
+            Offer::TrackSync {
+                kind: TrackKind::Audio,
+            },
+        ];
+    }
+    if let Some((kind @ TrackKind::Subtitle, _)) = probe.track(track.id) {
         return vec![Offer::TrackSync { kind }];
     }
 
@@ -442,11 +505,11 @@ mod tests {
         assert_eq!(offers(TrackRef::input(0), &srt), sync(TrackKind::Subtitle));
         let mut ac3 = info(vec![audio(0)]);
         ac3.container.format = Some("ac3".to_owned());
-        assert_eq!(offers(TrackRef::input(0), &ac3), sync(TrackKind::Audio));
+        assert!(offers(TrackRef::input(0), &ac3).ends_with(&sync(TrackKind::Audio)));
 
         let mut mkv = info(vec![dolby_vision_7(0), audio(1), subtitle(2)]);
         mkv.container.format = Some("matroska,webm".to_owned());
-        assert_eq!(offers(TrackRef::input(1), &mkv), sync(TrackKind::Audio));
+        assert!(offers(TrackRef::input(1), &mkv).ends_with(&sync(TrackKind::Audio)));
         assert_eq!(offers(TrackRef::input(2), &mkv), sync(TrackKind::Subtitle));
         assert!(
             !offers(TrackRef::input(0), &mkv).contains(&Offer::TrackSync {
@@ -520,6 +583,51 @@ mod tests {
         assert_eq!(sync(-1500, Some("25/23.976")), "-1500 ms × 25000/23976");
         assert_eq!(sync(0, Some("25/24")), "× 25/24");
         assert_eq!(sync(0, None), "0 ms", "never blank");
+    }
+
+    #[test]
+    fn an_audio_track_is_offered_an_encode_with_what_it_is_now() {
+        let mut atmos = crate::testing::audio(1);
+        if let Track::Audio(a) = &mut atmos {
+            a.common.codec = "truehd".to_owned();
+            a.channels = Some(8);
+            a.sample_rate = Some(48_000);
+            a.spatial = SpatialAudio::Atmos { objects: Some(11) };
+        }
+        let probe = info(vec![crate::testing::video(0), atmos]);
+
+        let offered = offers(TrackRef::input(1), &probe);
+        assert_eq!(
+            offered,
+            [
+                Offer::AudioEncode {
+                    codec: "truehd".to_owned(),
+                    channels: Some(8),
+                    sample_rate: Some(48_000),
+                    spatial: SpatialAudio::Atmos { objects: Some(11) },
+                },
+                Offer::TrackSync {
+                    kind: TrackKind::Audio
+                },
+            ]
+        );
+        assert!(!offered[0].class_wide(), "each track picks its own bitrate");
+    }
+
+    #[test]
+    fn an_audio_encode_reads_by_name_and_a_lossless_one_needs_no_bitrate() {
+        let set: AudioIntents =
+            serde_json::from_str(r#"{"encode": {"codec": "eac3", "bitrate_kbps": 640}}"#).unwrap();
+        let eac3 = AudioEncode {
+            codec: AudioCodec::Eac3,
+            bitrate_kbps: Some(640),
+        };
+        assert_eq!(set.encode, Some(eac3));
+        assert!(!Intents::Audio(set).is_empty(), "an encode alone asks");
+        let flac: AudioEncode = serde_json::from_str(r#"{"codec": "flac"}"#).unwrap();
+        assert_eq!((flac.codec, flac.bitrate_kbps), (AudioCodec::Flac, None));
+        assert!(flac.codec.is_lossless() && !eac3.codec.is_lossless());
+        assert_eq!(eac3.codec.to_string(), "E-AC-3");
     }
 
     #[test]

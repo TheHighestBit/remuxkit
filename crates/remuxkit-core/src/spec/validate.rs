@@ -3,8 +3,9 @@ use std::path::PathBuf;
 
 use super::transform::targets;
 use super::{
-    ActiveArea, AttachmentSelection, Destination, DolbyVision, DvTarget, ExtractRef, Intents,
-    Rational, RemuxSpec, TrackRef, TrackSync, same_path,
+    ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
+    DolbyVision, DvTarget, ExtractRef, Intents, Rational, RemuxSpec, TrackRef, TrackSync,
+    same_path,
 };
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
@@ -161,6 +162,13 @@ pub enum SpecError {
 
     #[error("track {track} declares Dolby Vision, but its frames carry no RPUs to convert")]
     DolbyVisionWithoutRpu { track: TrackRef },
+
+    /// No bitrate given, or 0
+    #[error("track {track}: {codec} is lossy, so it needs a bitrate")]
+    EncodeNeedsBitrate { track: TrackRef, codec: AudioCodec },
+
+    #[error("track {track}: {codec} is lossless, so it takes no bitrate")]
+    EncodeBitrateLossless { track: TrackRef, codec: AudioCodec },
 
     #[error("track {track} declares Dolby Vision, but its RPUs could not be read")]
     DolbyVisionRpuUnread { track: TrackRef },
@@ -431,6 +439,25 @@ impl RemuxSpec {
                         // so nothing else realizes it
                         if !kept {
                             errors.push(SpecError::SyncNotCarried { track });
+                        }
+                    }
+                    if let Intents::Audio(AudioIntents {
+                        encode:
+                            Some(AudioEncode {
+                                codec,
+                                bitrate_kbps,
+                            }),
+                        ..
+                    }) = t.intents
+                    {
+                        match (codec.is_lossless(), bitrate_kbps) {
+                            (false, None | Some(0)) => {
+                                errors.push(SpecError::EncodeNeedsBitrate { track, codec });
+                            }
+                            (true, Some(_)) => {
+                                errors.push(SpecError::EncodeBitrateLossless { track, codec });
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1441,7 +1468,8 @@ mod tests {
             with_transform(&mp4),
             Err(vec![SpecError::TransformNotMatroska { track: video }])
         );
-        // the pane's offers ask the same gate; an audio track has only its sync
+        // the pane's offers ask the same gate; an audio track has only its
+        // encode and its sync
         let p7 = dolby_vision(DvProfile::P7);
         assert_eq!(
             offers(video, &p7),
@@ -1459,12 +1487,15 @@ mod tests {
                 cm_v40: false,
             }]
         );
-        assert_eq!(
-            offers(TrackRef::input(1), &p7),
-            [Offer::TrackSync {
-                kind: TrackKind::Audio
-            }]
-        );
+        assert!(matches!(
+            offers(TrackRef::input(1), &p7)[..],
+            [
+                Offer::AudioEncode { .. },
+                Offer::TrackSync {
+                    kind: TrackKind::Audio
+                }
+            ]
+        ));
         assert!(offers(video, &mp4).is_empty());
         assert!(offers(video, &matroska()).is_empty());
 
@@ -1891,6 +1922,50 @@ mod tests {
                 track: borrowed,
                 kind: TrackKind::Video,
             },])
+        );
+    }
+
+    #[test]
+    fn an_audio_encode_has_a_bitrate_exactly_when_it_is_lossy() {
+        let probe = matroska();
+        let audio = TrackRef::input(1);
+        let encoded = |codec, bitrate_kbps| {
+            let mut s = spec(&probe);
+            s.transforms.push(TrackTransform {
+                track: audio,
+                intents: Intents::Audio(AudioIntents {
+                    encode: Some(AudioEncode {
+                        codec,
+                        bitrate_kbps,
+                    }),
+                    ..AudioIntents::default()
+                }),
+            });
+            s.validate(from_ref(&probe))
+        };
+
+        assert_eq!(encoded(AudioCodec::Opus, Some(256)), Ok(()));
+        assert_eq!(encoded(AudioCodec::Flac, None), Ok(()));
+        let lossy = SpecError::EncodeNeedsBitrate {
+            track: audio,
+            codec: AudioCodec::Opus,
+        };
+        assert_eq!(encoded(AudioCodec::Opus, None), Err(vec![lossy.clone()]));
+        assert_eq!(
+            encoded(AudioCodec::Opus, Some(0)),
+            Err(vec![lossy.clone()]),
+            "0 kbps is no bitrate"
+        );
+        assert_eq!(
+            encoded(AudioCodec::Flac, Some(900)),
+            Err(vec![SpecError::EncodeBitrateLossless {
+                track: audio,
+                codec: AudioCodec::Flac,
+            }])
+        );
+        assert_eq!(
+            lossy.to_string(),
+            "track 1: Opus is lossy, so it needs a bitrate"
         );
     }
 }

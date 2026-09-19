@@ -1871,12 +1871,17 @@ mod tests {
         let mut b = dolby_vision_file();
         let offers = |id| remuxkit_core::spec::offers(input(id), &b.sources[0]);
         assert!(!offers(0).is_empty(), "the gear shows on the video");
-        assert_eq!(
-            offers(1),
-            [Offer::TrackSync {
-                kind: TrackKind::Audio
-            }],
-            "and on the audio for its sync alone"
+        assert!(
+            matches!(
+                offers(1)[..],
+                [
+                    Offer::AudioEncode { .. },
+                    Offer::TrackSync {
+                        kind: TrackKind::Audio
+                    }
+                ]
+            ),
+            "and on the audio for its encode and its sync"
         );
 
         b.send(Message::Processing(Some(Scope::Track(input(0)))));
@@ -1940,7 +1945,10 @@ mod tests {
             sync(TrackKind::Subtitle),
             "the gear shows on the subtitle"
         );
-        assert_eq!(offered(1), sync(TrackKind::Audio), "and on the audio");
+        assert!(
+            offered(1).ends_with(&sync(TrackKind::Audio)),
+            "and on the audio"
+        );
 
         b.send(Message::Processing(Some(Scope::Track(input(2)))));
         b.send(sync_switch(true));

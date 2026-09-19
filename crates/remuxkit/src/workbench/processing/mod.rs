@@ -236,6 +236,8 @@ fn widget<'a>(
             dolby_vision::view(track?, facts, intents)
         }
         Offer::Hdr10Plus => hdr10plus::view(track?, intents),
+        // the pane has no encode section yet
+        Offer::AudioEncode { .. } => return None,
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
                 .map(|&track| spec.transform(track).and_then(Intents::sync))
