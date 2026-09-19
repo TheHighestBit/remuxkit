@@ -1,3 +1,8 @@
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the encode step, still to come, runs it")
+)]
+pub mod ffmpeg;
 pub mod ffprobe;
 pub mod mediainfo;
 pub mod mkvextract;
@@ -9,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
+use tokio::io::AsyncBufReadExt as _;
+use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::job::{JobError, JobEvent, JobOutcome};
@@ -45,6 +52,84 @@ impl JobHandle {
             )))
         })
     }
+}
+
+/// A tool's exit code, `None` when a signal ended it, and the error
+/// events it reported
+pub(crate) type Exit = (Option<i32>, Vec<String>);
+
+/// Pumps `stdout` into `events`, each line through `parse`, until the
+/// tool exits. Cancel kills the tool and comes back `Cancelled`, even
+/// while the channel is full. `None` when the handle was dropped
+pub(crate) async fn pump(
+    child: &mut Child,
+    stdout: ChildStdout,
+    mut parse: impl FnMut(&str) -> Option<JobEvent>,
+    events: &mpsc::Sender<JobEvent>,
+    cancel: &Notify,
+    done: &mut oneshot::Sender<Result<JobOutcome, JobError>>,
+) -> Option<Result<Exit, JobError>> {
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let mut errors: Vec<String> = Vec::new();
+
+    loop {
+        tokio::select! {
+            _ = cancel.notified() => {
+                kill(child).await;
+                return Some(Err(JobError::Cancelled));
+            }
+            _ = done.closed() => {
+                kill(child).await;
+                return None;
+            }
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    let Some(event) = parse(&line) else { continue };
+                    if let JobEvent::Error(message) = &event {
+                        errors.push(message.clone());
+                    }
+
+                    tokio::select! {
+                        _ = events.send(event) => {}
+                        _ = cancel.notified() => {
+                            kill(child).await;
+                            return Some(Err(JobError::Cancelled));
+                        }
+                        _ = done.closed() => {
+                            kill(child).await;
+                            return None;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let status = child.wait().await.map_err(JobError::Io);
+                    return Some(status.map(|status| (status.code(), errors)));
+                }
+                Err(e) => {
+                    kill(child).await;
+                    return Some(Err(JobError::Io(e)));
+                }
+            }
+        }
+    }
+}
+
+async fn kill(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+/// A shell one-liner, for a test's fake of a tool
+#[cfg(test)]
+pub(crate) fn script(script: &str) -> tokio::process::Command {
+    #[cfg(windows)]
+    let (shell, flag) = ("cmd", "/C");
+    #[cfg(not(windows))]
+    let (shell, flag) = ("sh", "-c");
+
+    let mut cmd = command(Path::new(shell));
+    cmd.args([flag, script]);
+    cmd
 }
 
 /// Timeout for tools that would wedge the GUI if they never return

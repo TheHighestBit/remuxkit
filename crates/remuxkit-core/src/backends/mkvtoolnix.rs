@@ -2,11 +2,10 @@ use std::ffi::OsString;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use tokio::io::AsyncBufReadExt as _;
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use super::{Job, JobHandle};
+use super::{Job, JobHandle, pump};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 
@@ -53,15 +52,7 @@ pub(crate) fn spawn(
 /// A shell one-liner playing a tool
 #[cfg(test)]
 pub(crate) fn spawn_script(script: &str) -> Result<Job, Error> {
-    use std::path::Path;
-
-    #[cfg(windows)]
-    let (shell, flag) = ("cmd", "/C");
-    #[cfg(not(windows))]
-    let (shell, flag) = ("sh", "-c");
-
-    let mut cmd = super::command(Path::new(shell));
-    cmd.args([flag, script]);
+    let mut cmd = super::script(script);
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|source| Error::JobSpawn {
         tool: "script",
@@ -146,56 +137,11 @@ async fn drive(
     cancel: Arc<Notify>,
     mut done: oneshot::Sender<Result<JobOutcome, JobError>>,
 ) {
-    let mut lines = tokio::io::BufReader::new(stdout).lines();
-    let mut errors: Vec<String> = Vec::new();
-
-    let result = loop {
-        tokio::select! {
-            _ = cancel.notified() => {
-                kill(&mut child).await;
-                break Err(JobError::Cancelled);
-            }
-            _ = done.closed() => {
-                kill(&mut child).await;
-                return;
-            }
-            line = lines.next_line() => match line {
-                Ok(Some(line)) => {
-                    let Some(event) = event(&line) else { continue };
-                    if let JobEvent::Error(message) = &event {
-                        errors.push(message.clone());
-                    }
-
-                    tokio::select! {
-                        _ = events.send(event) => {}
-                        _ = cancel.notified() => {
-                            kill(&mut child).await;
-                            break Err(JobError::Cancelled);
-                        }
-                        _ = done.closed() => {
-                            kill(&mut child).await;
-                            return;
-                        }
-                    }
-                }
-                Ok(None) => match child.wait().await {
-                    Ok(status) => break outcome(status.code(), errors),
-                    Err(e) => break Err(JobError::Io(e)),
-                },
-                Err(e) => {
-                    kill(&mut child).await;
-                    break Err(JobError::Io(e));
-                }
-            }
-        }
+    let Some(ended) = pump(&mut child, stdout, event, &events, &cancel, &mut done).await else {
+        return;
     };
 
-    let _ = done.send(result);
-}
-
-async fn kill(child: &mut Child) {
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    let _ = done.send(ended.and_then(|(code, errors)| outcome(code, errors)));
 }
 
 /// Map one stdout line of the `--gui-mode` protocol to an event:
