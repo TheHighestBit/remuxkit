@@ -17,35 +17,23 @@ fn tool_path(name: &str) -> PathBuf {
     if file.is_file() { file } else { name.into() }
 }
 
-/// `None` (skip the test) when the external tools cannot be launched
-async fn available() -> Option<(Tools, PathBuf)> {
+/// `None` (skip the test) when the external tools cannot be launched.
+async fn available() -> Option<Tools> {
     let tools = Tools {
         ffprobe: tool_path("ffprobe"),
+        ffmpeg: tool_path("ffmpeg"),
         mkvmerge: tool_path("mkvmerge"),
         mkvpropedit: tool_path("mkvpropedit"),
         mkvextract: tool_path("mkvextract"),
         mediainfo: tool_path("mediainfo"),
     };
 
-    if tools.verify().await.is_err() {
-        eprintln!("skipping e2e test: probe tools unavailable");
+    if let Err(e) = tools.verify().await {
+        eprintln!("skipping e2e test: {e}");
         return None;
     }
 
-    let ffmpeg = tool_path("ffmpeg");
-    let ffmpeg_ok = tokio::process::Command::new(&ffmpeg)
-        .arg("-version")
-        .output()
-        .await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if !ffmpeg_ok {
-        eprintln!("skipping e2e test: ffmpeg unavailable");
-        return None;
-    }
-
-    Some((tools, ffmpeg))
+    Some(tools)
 }
 
 fn test_dir(name: &str) -> PathBuf {
@@ -128,11 +116,11 @@ fn steps_announced(events: &[JobEvent]) -> Vec<usize> {
 
 #[tokio::test]
 async fn extractions_land_beside_an_untouched_source() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("extract");
-    let input = synthesize_with_subtitle(&ffmpeg, &dir).await;
+    let input = synthesize_with_subtitle(&tools.ffmpeg, &dir).await;
     let before = std::fs::metadata(&input).unwrap().len();
 
     let info = probe::probe_with(&tools, &input).await.unwrap();
@@ -188,11 +176,11 @@ async fn extractions_land_beside_an_untouched_source() {
 
 #[tokio::test]
 async fn drop_and_keep_reads_once_and_remuxes_once() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("drop-and-keep");
-    let input = synthesize(&ffmpeg, &dir).await;
+    let input = synthesize(&tools.ffmpeg, &dir).await;
     let output = dir.join("out.mkv");
 
     // the German audio leaves the container and lands as a file
@@ -277,11 +265,11 @@ fn tracks_of(info: &probe::MediaInfo) -> Vec<(&'static str, Option<&str>)> {
 
 #[tokio::test]
 async fn remux_round_trips_through_verification() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("round-trip");
-    let input = synthesize(&ffmpeg, &dir).await;
+    let input = synthesize(&tools.ffmpeg, &dir).await;
     let output = dir.join("out.mkv");
 
     let info = probe::probe_with(&tools, &input).await.unwrap();
@@ -325,11 +313,11 @@ async fn remux_round_trips_through_verification() {
 
 #[tokio::test]
 async fn in_place_edit_round_trips_through_verification() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("in-place");
-    let input = synthesize(&ffmpeg, &dir).await;
+    let input = synthesize(&tools.ffmpeg, &dir).await;
 
     let info = probe::probe_with(&tools, &input).await.unwrap();
     let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), Destination::InPlace);
@@ -367,12 +355,12 @@ async fn in_place_edit_round_trips_through_verification() {
 
 #[tokio::test]
 async fn in_place_attachment_swap_round_trips() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("in-place-attach");
-    let input = synthesize(&ffmpeg, &dir).await;
-    let cover = synthesize_image(&ffmpeg, &dir, "art.png", "64x96").await;
+    let input = synthesize(&tools.ffmpeg, &dir).await;
+    let cover = synthesize_image(&tools.ffmpeg, &dir, "art.png", "64x96").await;
     let cover_bytes = std::fs::metadata(&cover).unwrap().len();
 
     // attach the cover under its reserved name
@@ -428,14 +416,14 @@ async fn synthesize_image(ffmpeg: &Path, dir: &Path, name: &str, size: &str) -> 
 
 #[tokio::test]
 async fn cover_names_follow_real_encoders_headers() {
-    let Some((_, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("cover-names");
 
-    let portrait = synthesize_image(&ffmpeg, &dir, "p.png", "64x96").await;
-    let landscape = synthesize_image(&ffmpeg, &dir, "l.jpg", "96x64").await;
-    let square = synthesize_image(&ffmpeg, &dir, "s.jpg", "64x64").await;
+    let portrait = synthesize_image(&tools.ffmpeg, &dir, "p.png", "64x96").await;
+    let landscape = synthesize_image(&tools.ffmpeg, &dir, "l.jpg", "96x64").await;
+    let square = synthesize_image(&tools.ffmpeg, &dir, "s.jpg", "64x64").await;
     assert_eq!(
         remuxkit_core::cover::cover_name(&portrait).unwrap(),
         "cover.png"
@@ -470,11 +458,11 @@ async fn apply(tools: &Tools, spec: &RemuxSpec) {
 
 #[tokio::test]
 async fn staging_named_input_is_rejected_and_untouched() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("staging-alias");
-    let input = synthesize(&ffmpeg, &dir).await;
+    let input = synthesize(&tools.ffmpeg, &dir).await;
     let tmp_named = dir.join("out.mkv.remuxkit-tmp");
     std::fs::rename(&input, &tmp_named).unwrap();
 
@@ -498,11 +486,11 @@ async fn staging_named_input_is_rejected_and_untouched() {
 
 #[tokio::test]
 async fn webm_output_enforces_webm_compliance() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("webm");
-    let input = synthesize(&ffmpeg, &dir).await;
+    let input = synthesize(&tools.ffmpeg, &dir).await;
 
     // H.264/AC-3 are not WebM codecs: mkvmerge must refuse loudly instead
     // of a silently mislabeled matroska file landing on a .webm path
@@ -525,11 +513,11 @@ async fn webm_output_enforces_webm_compliance() {
 
 #[tokio::test]
 async fn stale_spec_is_rejected_at_remux_time() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("stale");
-    let input = synthesize(&ffmpeg, &dir).await;
+    let input = synthesize(&tools.ffmpeg, &dir).await;
 
     let info = probe::probe_with(&tools, &input).await.unwrap();
     let mut spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("out.mkv"));
@@ -562,12 +550,12 @@ async fn stale_spec_is_rejected_at_remux_time() {
 
 #[tokio::test]
 async fn borrowed_tracks_round_trip_through_verification() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("extras");
-    let input = synthesize(&ffmpeg, &dir).await;
-    let (audio, subs) = synthesize_extras(&ffmpeg, &dir).await;
+    let input = synthesize(&tools.ffmpeg, &dir).await;
+    let (audio, subs) = synthesize_extras(&tools.ffmpeg, &dir).await;
     let output = dir.join("out.mkv");
 
     let probes = [
@@ -622,16 +610,16 @@ async fn borrowed_tracks_round_trip_through_verification() {
 
 #[tokio::test]
 async fn a_container_builds_from_bare_streams() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("from-scratch");
-    let source = synthesize(&ffmpeg, &dir).await;
-    let (audio, subs) = synthesize_extras(&ffmpeg, &dir).await;
+    let source = synthesize(&tools.ffmpeg, &dir).await;
+    let (audio, subs) = synthesize_extras(&tools.ffmpeg, &dir).await;
 
     // the video as a bare stream is the container-to-be
     let video = dir.join("video.h264");
-    let status = tokio::process::Command::new(&ffmpeg)
+    let status = tokio::process::Command::new(&tools.ffmpeg)
         .args(["-v", "error", "-y", "-i"])
         .arg(&source)
         .args(["-map", "0:v", "-c", "copy"])
@@ -696,12 +684,12 @@ async fn packet_starts(tools: &Tools, path: &Path, select: &str) -> Vec<(u32, f6
 
 #[tokio::test]
 async fn a_sync_moves_the_audio_and_the_cues_of_a_kept_and_a_borrowed_subtitle() {
-    let Some((tools, ffmpeg)) = available().await else {
+    let Some(tools) = available().await else {
         return;
     };
     let dir = test_dir("sync");
     // the input's subtitle has one cue, at 0.5 s
-    let input = synthesize_with_subtitle(&ffmpeg, &dir).await;
+    let input = synthesize_with_subtitle(&tools.ffmpeg, &dir).await;
     // a borrowed SRT, which no conversion could read, with two
     let subs = dir.join("extra.srt");
     std::fs::write(

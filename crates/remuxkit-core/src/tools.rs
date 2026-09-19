@@ -8,6 +8,7 @@ use crate::error::Error;
 #[derive(Debug, Clone)]
 pub struct Tools {
     pub ffprobe: PathBuf,
+    pub ffmpeg: PathBuf,
     pub mkvmerge: PathBuf,
     pub mkvpropedit: PathBuf,
     pub mkvextract: PathBuf,
@@ -19,6 +20,7 @@ impl Default for Tools {
     fn default() -> Self {
         Tools {
             ffprobe: "ffprobe".into(),
+            ffmpeg: "ffmpeg".into(),
             mkvmerge: "mkvmerge".into(),
             mkvpropedit: "mkvpropedit".into(),
             mkvextract: "mkvextract".into(),
@@ -36,6 +38,7 @@ impl Tools {
     pub fn discover() -> Tools {
         Tools {
             ffprobe: locate("ffprobe"),
+            ffmpeg: locate("ffmpeg"),
             mkvmerge: locate("mkvmerge"),
             mkvpropedit: locate("mkvpropedit"),
             mkvextract: locate("mkvextract"),
@@ -46,6 +49,7 @@ impl Tools {
     /// Check that every tool can actually be launched
     pub async fn verify(&self) -> Result<(), Error> {
         check(&self.ffprobe, "ffprobe", &["-version"]).await?;
+        check(&self.ffmpeg, "ffmpeg", &["-version"]).await?;
         check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
         check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         check(&self.mkvextract, "mkvextract", &["--version"]).await?;

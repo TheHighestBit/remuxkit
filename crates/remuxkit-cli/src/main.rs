@@ -93,6 +93,10 @@ struct ToolArgs {
     #[arg(long)]
     ffprobe: Option<PathBuf>,
 
+    /// The ffmpeg executable to use
+    #[arg(long)]
+    ffmpeg: Option<PathBuf>,
+
     /// The mkvmerge executable to use
     #[arg(long)]
     mkvmerge: Option<PathBuf>,
@@ -115,6 +119,9 @@ impl ToolArgs {
         let mut tools = Tools::discover();
         if let Some(p) = self.ffprobe {
             tools.ffprobe = p;
+        }
+        if let Some(p) = self.ffmpeg {
+            tools.ffmpeg = p;
         }
         if let Some(p) = self.mkvmerge {
             tools.mkvmerge = p;

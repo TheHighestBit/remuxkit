@@ -128,7 +128,7 @@ impl App {
     fn tools_footer(&self) -> Element<'_, Message> {
         let line = match &self.tools_check {
             None => "checking tools…".to_owned(),
-            Some(Ok(())) => "ffprobe · mkvmerge · mediainfo".to_owned(),
+            Some(Ok(())) => "ffprobe · ffmpeg · mkvmerge · mediainfo".to_owned(),
             Some(Err(e)) => return widgets::strip(describe(e), |t| t.warning),
         };
         mono(line)
