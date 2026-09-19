@@ -707,6 +707,22 @@ pub struct AudioTrack {
     pub spatial: SpatialAudio,   // from MediaInfo
 }
 
+impl AudioTrack {
+    /// Whether the codec keeps every sample, by ffprobe's codec name. DTS
+    /// is lossy but for its Master Audio extension, which only the profile
+    /// names. A codec not known here counts as lossy
+    pub fn is_lossless(&self) -> bool {
+        let codec = self.common.codec.as_str();
+        let master_audio = || (self.profile.as_deref()).is_some_and(|p| p.starts_with("DTS-HD MA"));
+
+        matches!(
+            codec,
+            "flac" | "alac" | "truehd" | "mlp" | "tta" | "ape" | "wavpack" | "s302m"
+        ) || codec.starts_with("pcm_")
+            || (codec == "dts" && master_audio())
+    }
+}
+
 /// Object-based audio format of an audio track
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum SpatialAudio {
@@ -959,6 +975,27 @@ mod tests {
             ..hdr10
         };
         assert_eq!(unmastered.level6(), None);
+    }
+
+    #[test]
+    fn lossless_audio_is_known_by_its_codec_and_dts_by_its_profile() {
+        let lossless = |name, id| {
+            let probe = crate::testing::fixture(name);
+            probe.audio(id).expect("an audio track").is_lossless()
+        };
+        assert!(lossless("green-mile", 1), "TrueHD");
+        assert!(lossless("expanse-s02e01", 1), "DTS-HD MA");
+        assert!(lossless("fireflies", 1), "FLAC");
+        assert!(!lossless("green-mile", 2), "AC-3");
+        assert!(!lossless("lantern", 1), "AAC");
+
+        let Track::Audio(mut audio) = crate::testing::audio(0) else {
+            unreachable!()
+        };
+        audio.common.codec = "pcm_s24le".to_owned();
+        assert!(audio.is_lossless());
+        audio.common.codec = "dts".to_owned();
+        assert!(!audio.is_lossless(), "the DTS core alone is lossy");
     }
 
     #[test]

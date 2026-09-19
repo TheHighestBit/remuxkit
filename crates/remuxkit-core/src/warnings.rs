@@ -2,8 +2,8 @@ use std::fmt;
 
 use crate::cover::is_cover_name;
 use crate::probe::display::format_duration;
-use crate::probe::{MediaInfo, TrackKind};
-use crate::spec::{RemuxSpec, TrackRef, attachment_name};
+use crate::probe::{MediaInfo, SpatialAudio, TrackKind};
+use crate::spec::{AudioCodec, AudioIntents, Intents, RemuxSpec, TrackRef, attachment_name};
 
 /// How far a borrowed track's length may stray from the input's before it
 /// looks like another cut, or the wrong file
@@ -25,13 +25,29 @@ pub enum Warning {
     /// Input has an attachment that is also being attached to the output
     /// under the same name
     NameClash { id: u64, filename: String },
+    /// A lossy audio track encoded to a lossy codec, which lowers its
+    /// quality further; `from` is its codec as ffprobe names it
+    LossyAgain {
+        track: TrackRef,
+        from: String,
+        to: AudioCodec,
+    },
+    /// An Atmos or DTS:X track encoded: ffmpeg decodes its channels and
+    /// leaves the objects behind
+    SpatialLost {
+        track: TrackRef,
+        spatial: SpatialAudio,
+        to: AudioCodec,
+    },
 }
 
 impl Warning {
     /// The track the warning is about
     pub fn track(&self) -> Option<TrackRef> {
         match self {
-            Warning::DurationGap { track, .. } => Some(*track),
+            Warning::DurationGap { track, .. }
+            | Warning::LossyAgain { track, .. }
+            | Warning::SpatialLost { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } => None,
         }
     }
@@ -39,7 +55,9 @@ impl Warning {
     /// The input attachment the warning is about
     pub fn attachment(&self) -> Option<u64> {
         match self {
-            Warning::DurationGap { .. } => None,
+            Warning::DurationGap { .. }
+            | Warning::LossyAgain { .. }
+            | Warning::SpatialLost { .. } => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
     }
@@ -61,6 +79,22 @@ impl Warning {
             Warning::NameClash { .. } => {
                 "attached again under this name: the output will carry both".to_owned()
             }
+            // both codecs in ffprobe's names
+            Warning::LossyAgain { from, to, .. } => format!(
+                "is already lossy {from}: encoding it to {} lowers its quality further",
+                to.probe_name()
+            ),
+            Warning::SpatialLost { spatial, to, .. } => {
+                let spatial = match spatial {
+                    SpatialAudio::Atmos { .. } => "Dolby Atmos",
+                    SpatialAudio::DtsX => "DTS:X",
+                    SpatialAudio::None => "spatial audio",
+                };
+                format!(
+                    "carries {spatial}: encoding it to {} keeps the channels, not the objects",
+                    to.probe_name()
+                )
+            }
         }
     }
 }
@@ -74,6 +108,9 @@ impl fmt::Display for Warning {
             Warning::CoverNaming { id, filename } | Warning::NameClash { id, filename } => {
                 write!(f, "attachment #{id} · {filename} {}", self.detail())
             }
+            Warning::LossyAgain { track, .. } | Warning::SpatialLost { track, .. } => {
+                write!(f, "{} #{track} {}", TrackKind::Audio, self.detail())
+            }
         }
     }
 }
@@ -81,6 +118,7 @@ impl fmt::Display for Warning {
 /// All the warnings a spec produces, given the probes of its sources.
 pub fn warnings(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = duration_gaps(spec, probes);
+    out.extend(encode_losses(spec, probes));
     // the attachment set only matters where a container is written
     if spec.destination.writes_container() {
         out.extend(cover_naming(spec, probes));
@@ -113,6 +151,41 @@ fn duration_gaps(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
             })
         })
         .collect()
+}
+
+/// What each audio encode loses: another generation of a lossy track, or
+/// the objects of a spatial one
+fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let mut out = Vec::new();
+    for t in &spec.transforms {
+        let Intents::Audio(AudioIntents {
+            encode: Some(encode),
+            ..
+        }) = t.intents
+        else {
+            continue;
+        };
+        let Some(audio) = probes.get(t.track.source).and_then(|p| p.audio(t.track.id)) else {
+            continue;
+        };
+
+        if !audio.is_lossless() && !encode.codec.is_lossless() {
+            out.push(Warning::LossyAgain {
+                track: t.track,
+                from: audio.common.codec.clone(),
+                to: encode.codec,
+            });
+        }
+        if audio.spatial != SpatialAudio::None {
+            out.push(Warning::SpatialLost {
+                track: t.track,
+                spatial: audio.spatial,
+                to: encode.codec,
+            });
+        }
+    }
+
+    out
 }
 
 /// Kept image attachments players will not find
@@ -220,6 +293,48 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         assert_eq!(spec.add_extra("x.ac3".into(), &bare), Some(1));
         assert_eq!(warnings(&spec, &[input, bare]).len(), 1);
+    }
+
+    #[test]
+    fn an_encode_is_warned_of_what_it_loses() {
+        use crate::spec::{AudioEncode, TrackTransform};
+        // TrueHD Atmos #1, then AC-3 #2 and #3, as recorded
+        let probe = crate::testing::fixture("green-mile");
+        let encode = |id, codec, bitrate_kbps| TrackTransform {
+            track: TrackRef::input(id),
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(AudioEncode {
+                    codec,
+                    bitrate_kbps,
+                }),
+                ..AudioIntents::default()
+            }),
+        };
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms = vec![
+            encode(1, AudioCodec::Eac3, Some(1024)),
+            encode(2, AudioCodec::Aac, Some(192)),
+            encode(3, AudioCodec::Flac, None),
+        ];
+
+        let found: Vec<Warning> = warnings(&spec, std::slice::from_ref(&probe))
+            .into_iter()
+            .filter(|w| matches!(w, Warning::LossyAgain { .. } | Warning::SpatialLost { .. }))
+            .collect();
+        let lines: Vec<String> = found.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "audio #1 carries Dolby Atmos: encoding it to eac3 keeps the channels, not the objects",
+                "audio #2 is already lossy ac3: encoding it to aac lowers its quality further",
+            ],
+            "TrueHD is lossless, and FLAC loses nothing more"
+        );
+        assert_eq!(
+            found[0].track(),
+            Some(TrackRef::input(1)),
+            "its row shows it"
+        );
     }
 
     fn named(id: u64, filename: &str, mimetype: &str) -> Attachment {
