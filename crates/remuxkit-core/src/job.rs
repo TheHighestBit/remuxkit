@@ -7,7 +7,7 @@ use crate::error::Error;
 use crate::ops::graph::{Graph, anchor};
 use crate::ops::{self, StepContext, compile};
 use crate::probe::{self, MediaInfo};
-use crate::spec::{Destination, RemuxSpec, SpecError, same_path};
+use crate::spec::{Destination, RemuxSpec, SpecError, read_hdr_metadata_files, same_path};
 use crate::tools::Tools;
 
 /// One parsed line of a running job's machine-readable output
@@ -241,7 +241,16 @@ async fn drive(
             for source in spec.sources() {
                 probes.push(probe::probe_with(tools, source).await?);
             }
-            spec.validate(&probes)
+            // what the HDR metadata files hold, read off the async threads.
+            // A read that panicked leaves its file unread, which `validate`
+            // reports
+            let files = tokio::task::spawn_blocking({
+                let spec = spec.clone();
+                move || read_hdr_metadata_files(&spec)
+            })
+            .await
+            .unwrap_or_default();
+            spec.validate(&probes, &files)
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
             (None, probes)

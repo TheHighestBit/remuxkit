@@ -624,6 +624,19 @@ impl Hdr10Info {
     }
 }
 
+impl VideoTrack {
+    /// The L6 values the track's HDR10 static metadata gives: the
+    /// container's record first, else the SEI of the frames
+    pub fn level6(&self) -> Option<Level6> {
+        let sei = self.bitstream.as_ref().and_then(|b| b.hdr10.as_ref());
+
+        self.hdr10
+            .as_ref()
+            .and_then(Hdr10Info::level6)
+            .or_else(|| sei.and_then(Hdr10Info::level6))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum DvProfile {
     P5,
@@ -679,16 +692,16 @@ pub enum Enhancement {
 
 /// What an RPU file or an HDR10+ JSON file holds
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MetadataFile {
+pub enum HdrMetadataFile {
     /// How many RPUs, and what the first one says
     Rpu { count: u64, first: RpuInfo },
     /// How many frames
     Hdr10Plus { count: u64 },
 }
 
-/// Why a metadata file cannot be used
+/// Why an HDR metadata file cannot be used
 #[derive(Debug, thiserror::Error)]
-pub enum MetadataFileError {
+pub enum HdrMetadataFileError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -1060,5 +1073,36 @@ mod tests {
                 (g, e) => assert_eq!(g.is_some(), e.is_some(), "input: {input:?}, got {g:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_track_takes_l6_from_its_record_before_its_frames() {
+        let Track::Video(mut video) = crate::testing::video(0) else {
+            unreachable!()
+        };
+        assert_eq!(video.level6(), None);
+        let sei = Hdr10Info {
+            max_cll: Some(1114),
+            max_fall: None,
+            min_luminance: Some(0.005),
+            max_luminance: Some(4000.0),
+        };
+        video.bitstream = Some(BitstreamInfo {
+            hdr10: Some(sei),
+            ..Default::default()
+        });
+        let peak = |video: &VideoTrack| video.level6().map(|l6| l6.max_display_mastering_luminance);
+        assert_eq!(peak(&video), Some(4000));
+        video.hdr10 = Some(Hdr10Info {
+            max_luminance: Some(1000.0),
+            ..sei
+        });
+        assert_eq!(peak(&video), Some(1000));
+        // a record without the display's range defers to the frames
+        video.hdr10 = Some(Hdr10Info {
+            max_luminance: None,
+            ..sei
+        });
+        assert_eq!(peak(&video), Some(4000));
     }
 }

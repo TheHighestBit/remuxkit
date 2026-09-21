@@ -6,7 +6,9 @@ use std::slice::from_ref;
 
 use remuxkit_core::changes::Change;
 use remuxkit_core::probe::{MediaInfo, TrackKind};
-use remuxkit_core::spec::{Destination, Edit, Extraction, RemuxSpec, SpecError, TrackRef};
+use remuxkit_core::spec::{
+    Destination, Edit, Extraction, HdrMetadataFiles, RemuxSpec, SpecError, TrackRef,
+};
 use remuxkit_core::testing::fixture;
 
 fn identity(name: &str) -> (MediaInfo, RemuxSpec) {
@@ -37,7 +39,7 @@ fn identity_plans_change_nothing() {
         "lantern",
     ] {
         let (info, spec) = identity(name);
-        let plan = remuxkit_core::plan::plan(&spec, from_ref(&info));
+        let plan = remuxkit_core::plan::plan(&spec, from_ref(&info), &HdrMetadataFiles::new());
 
         assert_eq!(plan.changes, Vec::new(), "fixture: {name}");
         assert_eq!(plan.errors, Vec::new(), "fixture: {name}");
@@ -75,7 +77,7 @@ fn green_mile_curated_plan() {
     spec.title = Edit::Set("The Green Mile (1999)".to_owned());
     spec.attachments.clear();
 
-    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info));
+    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info), &HdrMetadataFiles::new());
     assert_eq!(plan.errors, Vec::new());
     insta::assert_snapshot!("green-mile-curated-changes", lines(&plan.changes));
 
@@ -92,7 +94,7 @@ fn fireflies_audio_reversed_plan() {
     spec.tracks.reverse();
     spec.keep_chapters = false;
 
-    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info));
+    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info), &HdrMetadataFiles::new());
     assert_eq!(plan.errors, Vec::new());
     insta::assert_snapshot!("fireflies-audio-reversed-changes", lines(&plan.changes));
     assert_eq!(plan.estimate.output_bytes, Some(2_754_062_349));
@@ -104,7 +106,7 @@ fn an_invalid_spec_still_gets_a_plan() {
     spec.destination = Destination::new_file(spec.input.clone());
     spec.tracks.retain(|t| t.id != 3);
 
-    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info));
+    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info), &HdrMetadataFiles::new());
     assert!(
         matches!(plan.errors[..], [SpecError::OutputIsInput]),
         "got: {:?}",
@@ -133,7 +135,7 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
         TrackRef::input(3),
         "green-mile.commentary.ac3",
     ));
-    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info));
+    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info), &HdrMetadataFiles::new());
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
     assert_eq!(engines, ["mkvextract", "mkvmerge"]);
@@ -147,7 +149,7 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
     spec.tracks[4].forced = Some(true);
     spec.extracts
         .push(Extraction::track(TrackRef::input(4), "green-mile.eng.sup"));
-    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info));
+    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info), &HdrMetadataFiles::new());
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
     assert_eq!(engines, ["mkvextract", "mkvpropedit"]);
@@ -157,7 +159,7 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
     spec.destination = Destination::Untouched;
     spec.extracts
         .push(Extraction::track(TrackRef::input(4), "green-mile.eng.sup"));
-    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info));
+    let plan = remuxkit_core::plan::plan(&spec, from_ref(&info), &HdrMetadataFiles::new());
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
     assert_eq!(engines, ["mkvextract"]);

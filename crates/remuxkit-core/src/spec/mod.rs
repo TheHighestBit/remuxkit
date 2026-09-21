@@ -5,9 +5,10 @@ mod validate;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::probe::{MediaInfo, MetadataFile, Track, TrackKind};
+use crate::probe::{self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackKind};
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
+pub(crate) use transform::file_profile;
 pub use transform::{
     ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Hdr10Plus,
     Intents, Level6, Offer, PeakSource, Rational, RpuSource, SubtitleIntents, TrackSync,
@@ -15,8 +16,22 @@ pub use transform::{
 };
 pub use validate::SpecError;
 
-/// What the metadata files a spec names hold, by path
-pub type MetadataFiles = HashMap<PathBuf, MetadataFile>;
+/// What each HDR metadata file a spec names holds, by path
+pub type HdrMetadataFiles = HashMap<PathBuf, Result<HdrMetadataFile, HdrMetadataFileError>>;
+
+/// Every HDR metadata file `spec` names, read now. An RPU file is read as
+/// [`probe::rpu_file`] reads it and a JSON file as [`probe::hdr10plus_file`]
+/// does
+pub fn read_hdr_metadata_files(spec: &RemuxSpec) -> HdrMetadataFiles {
+    let rpus = spec.rpu_files().map(|path| (path, probe::rpu_file(path)));
+    let jsons = spec
+        .hdr10plus_files()
+        .map(|path| (path, probe::hdr10plus_file(path)));
+
+    rpus.chain(jsons)
+        .map(|(path, read)| (path.to_owned(), read))
+        .collect()
+}
 
 /// A declarative description of the desired output: what the plan
 /// compiles and the job realizes
@@ -217,6 +232,18 @@ impl std::fmt::Display for ExtractRef {
     }
 }
 
+impl ExtractRef {
+    /// The track the extraction reads. `None` for an attachment
+    pub fn track(self) -> Option<TrackRef> {
+        match self {
+            ExtractRef::Track(track) | ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
+                Some(track)
+            }
+            ExtractRef::Attachment(_) => None,
+        }
+    }
+}
+
 impl Extraction {
     pub fn track(track: TrackRef, path: impl Into<PathBuf>) -> Extraction {
         Extraction::Track {
@@ -255,8 +282,8 @@ impl Extraction {
         }
     }
 
-    /// Whether the file holds a track's metadata rather than its stream.
-    pub fn is_metadata(&self) -> bool {
+    /// Whether the file holds a track's HDR metadata rather than its stream.
+    pub fn is_hdr_metadata(&self) -> bool {
         matches!(self, Extraction::Rpu { .. } | Extraction::Hdr10Plus { .. })
     }
 
@@ -468,6 +495,34 @@ impl RemuxSpec {
             .map(|(_, path)| path)
     }
 
+    /// Whether an extraction reads `track`: its stream or its metadata
+    pub fn extracts_from(&self, track: TrackRef) -> bool {
+        self.extracts
+            .iter()
+            .any(|e| e.subject().track() == Some(track))
+    }
+
+    /// The RPU files the transforms read
+    pub fn rpu_files(&self) -> impl Iterator<Item = &Path> {
+        self.transforms
+            .iter()
+            .filter_map(|t| t.intents.video()?.rpu_file())
+    }
+
+    /// The HDR10+ JSON files the transforms read
+    pub fn hdr10plus_files(&self) -> impl Iterator<Item = &Path> {
+        self.transforms
+            .iter()
+            .filter_map(|t| t.intents.video())
+            .flat_map(|video| [video.generate_file(), video.hdr10plus_file()])
+            .flatten()
+    }
+
+    /// Every HDR metadata file the transforms read
+    pub fn hdr_metadata_files(&self) -> impl Iterator<Item = &Path> {
+        self.rpu_files().chain(self.hdr10plus_files())
+    }
+
     /// Whether a kept track or an extraction reads mkvmerge file `source`
     fn reads(&self, source: usize) -> bool {
         self.tracks.iter().any(|t| t.source == source)
@@ -653,7 +708,10 @@ mod tests {
         assert_eq!(spec.title, Edit::Keep);
         assert!(spec.keep_chapters);
         assert_eq!(spec.attachments, vec![AttachmentSelection::Keep(1)]);
-        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -951,7 +1009,10 @@ mod tests {
             "nothing to borrow"
         );
         assert_eq!(spec.extras.len(), 2, "and not registered");
-        assert_eq!(spec.validate(&[input, extra, subs]), Ok(()));
+        assert_eq!(
+            spec.validate(&[input, extra, subs], &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -959,5 +1020,44 @@ mod tests {
         assert!(same_path(Path::new(""), Path::new(".")));
         assert!(same_path(Path::new("a.srt"), Path::new("./a.srt")));
         assert!(!same_path(Path::new("a.srt"), Path::new("b/a.srt")));
+    }
+
+    #[test]
+    fn the_metadata_files_are_read_as_the_set_names_them() {
+        let video = TrackRef::input(0);
+        let probe = info(vec![crate::testing::hdr10(0)]);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track: video,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    source: RpuSource::Hdr10Plus {
+                        peak: PeakSource::Histogram,
+                        file: Some("scenes.json".into()),
+                    },
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: Some(Hdr10Plus::File("other.json".into())),
+            }),
+        });
+        assert_eq!(spec.rpu_files().count(), 0);
+        assert_eq!(
+            spec.hdr10plus_files().collect::<Vec<_>>(),
+            [Path::new("scenes.json"), Path::new("other.json")]
+        );
+
+        // neither exists, and each read says so under its path
+        let files = read_hdr_metadata_files(&spec);
+        assert_eq!(files.len(), 2);
+        assert!(
+            files
+                .values()
+                .all(|read| matches!(read, Err(HdrMetadataFileError::Io(_))))
+        );
+
+        spec.extracts.push(Extraction::rpu(video, "out.rpu.bin"));
+        assert!(spec.extracts_from(video));
+        assert!(!spec.extracts_from(TrackRef::input(1)));
+        assert_eq!(ExtractRef::Attachment(1).track(), None);
     }
 }

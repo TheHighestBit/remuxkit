@@ -1,12 +1,14 @@
 use crate::languages;
-use crate::probe::display::format_size;
+use crate::probe::display::{file_name, format_size};
 use crate::probe::{
-    DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack,
+    DvProfile, Enhancement, HdrFormat, HdrMetadataFile, Level6, MediaInfo, TrackCommon, TrackKind,
+    VideoTrack,
 };
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
-    AudioEncode, AudioIntents, Destination, DvTarget, Edit, Extraction, Intents, RemuxSpec,
-    TrackFlag, TrackRef, TrackSelection, TrackSync, VideoIntents, attachment_name,
+    self, AudioEncode, AudioIntents, Destination, Edit, Extraction, Hdr10Plus, HdrMetadataFiles,
+    Intents, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection, VideoIntents,
+    attachment_name, file_profile,
 };
 
 /// How the output differs from the source
@@ -99,6 +101,16 @@ pub enum Change {
         /// The attachment's size, when the probe knows it
         size: Option<u64>,
     },
+    /// A video track's RPUs written to a file of their own
+    ExtractRpu {
+        track: TrackRef,
+        path: std::path::PathBuf,
+    },
+    /// A video track's HDR10+ metadata written to a file of its own
+    ExtractHdr10Plus {
+        track: TrackRef,
+        path: std::path::PathBuf,
+    },
 }
 
 /// One thing a transform does to the track
@@ -106,12 +118,15 @@ pub enum Change {
 pub enum TransformChange {
     /// The profile, and the enhancement layer when the profile stays
     DolbyVision {
-        from: DvProfile,
+        /// `None` for a track without Dolby Vision
+        from: Option<DvProfile>,
         from_layer: Option<Enhancement>,
         /// `None` once the Dolby Vision is removed
         to: Option<DvProfile>,
         to_layer: Option<Enhancement>,
     },
+    /// Where the RPUs come from, when not the track
+    RpuSource(spec::RpuSource),
     /// The L5 offsets: left, right, top, bottom
     ActiveArea {
         from: Option<[u16; 4]>,
@@ -126,10 +141,10 @@ pub enum TransformChange {
         from: u8,
         to: u8,
     },
-    /// The ST 2094-40 SEI messages dropped
-    Hdr10Plus,
+    /// The ST 2094-40 SEI messages dropped, or taken from a file
+    Hdr10Plus(spec::Hdr10Plus),
     /// The timestamps stretched, then shifted, by the muxer
-    TrackSync(TrackSync),
+    TrackSync(spec::TrackSync),
     /// The track encoded anew; `from` is its codec as ffprobe names it
     AudioEncode {
         from: String,
@@ -161,7 +176,9 @@ impl Change {
             | Change::Extract { .. }
             | Change::DropAttachment { .. }
             | Change::Attach { .. }
-            | Change::ExtractAttachment { .. } => false,
+            | Change::ExtractAttachment { .. }
+            | Change::ExtractRpu { .. }
+            | Change::ExtractHdr10Plus { .. } => false,
         }
     }
 
@@ -169,7 +186,10 @@ impl Change {
     /// it as it is, and so does a transform it does not carry
     pub fn touches_container(&self) -> bool {
         match self {
-            Change::Extract { .. } | Change::ExtractAttachment { .. } => false,
+            Change::Extract { .. }
+            | Change::ExtractAttachment { .. }
+            | Change::ExtractRpu { .. }
+            | Change::ExtractHdr10Plus { .. } => false,
             Change::Transform { kept, .. } => *kept,
             _ => true,
         }
@@ -184,7 +204,9 @@ impl Change {
             | Change::Language { track, .. }
             | Change::Name { track, .. }
             | Change::Transform { track, .. }
-            | Change::Extract { track, .. } => Some(*track),
+            | Change::Extract { track, .. }
+            | Change::ExtractRpu { track, .. }
+            | Change::ExtractHdr10Plus { track, .. } => Some(*track),
             Change::Title { .. }
             | Change::Reorder
             | Change::Default { .. }
@@ -283,13 +305,29 @@ impl Change {
                         to_layer,
                     } => {
                         // the layers are named when they are what changes
-                        let layered = *to == Some(*from);
-                        let was = dolby_vision(*from, from_layer.filter(|_| layered));
+                        let layered = to == from;
+                        let was = from
+                            .map_or_else(none, |p| dolby_vision(p, from_layer.filter(|_| layered)));
                         let becomes =
                             to.map_or_else(none, |p| dolby_vision(p, to_layer.filter(|_| layered)));
                         line.verb("Dolby Vision")
                             .joiner(": ")
                             .span(Role::DolbyVision, format!("{was} → {becomes}"))
+                    }
+                    TransformChange::RpuSource(source) => {
+                        let line = line.verb("RPU").joiner(": ");
+                        match source {
+                            RpuSource::Track => line.text("the track's own"),
+                            RpuSource::File(path) => line.text(format!("from {}", file_name(path))),
+                            RpuSource::Hdr10Plus { peak, file } => {
+                                let from = file
+                                    .as_deref()
+                                    .map_or_else(|| "HDR10+".to_owned(), file_name);
+                                line.text(format!("from {from}"))
+                                    .joiner(" · ")
+                                    .quiet(peak.to_string())
+                            }
+                        }
                     }
                     TransformChange::ActiveArea { from, to } => line
                         .verb("active area")
@@ -306,9 +344,13 @@ impl Change {
                         .verb("CM")
                         .joiner(": ")
                         .text(format!("{} → {}", cm(*from), cm(*to))),
-                    TransformChange::Hdr10Plus => {
+                    TransformChange::Hdr10Plus(Hdr10Plus::Drop) => {
                         line.verb("HDR10+").joiner(": ").span(Role::Hdr, "dropped")
                     }
+                    TransformChange::Hdr10Plus(Hdr10Plus::File(path)) => line
+                        .verb("HDR10+")
+                        .joiner(": ")
+                        .text(format!("from {}", file_name(path))),
                     TransformChange::TrackSync(sync) => {
                         line.verb("sync").joiner(": ").text(sync.to_string())
                     }
@@ -331,17 +373,15 @@ impl Change {
                 kind,
                 path,
                 size,
-            } => {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                line.verb("extract")
-                    .joiner(" ")
-                    .subject(*kind, *track)
-                    .joiner(" · ")
-                    .text(name.to_string_lossy())
-                    .maybe(*size, |line, bytes| {
-                        line.joiner(" · ").quiet(format_size(bytes))
-                    })
-            }
+            } => line
+                .verb("extract")
+                .joiner(" ")
+                .subject(*kind, *track)
+                .joiner(" · ")
+                .text(file_name(path))
+                .maybe(*size, |line, bytes| {
+                    line.joiner(" · ").quiet(format_size(bytes))
+                }),
             Change::DropChapters => line.verb("drop").joiner(" ").text("chapters"),
             Change::DropAttachment { id, filename, size } => line
                 .verb("drop")
@@ -355,19 +395,33 @@ impl Change {
                 .maybe(*size, |line, bytes| {
                     line.joiner(" · ").quiet(format_size(bytes))
                 }),
-            Change::ExtractAttachment { id, path, size } => {
-                let name = path.file_name().unwrap_or(path.as_os_str());
-                line.verb("extract")
-                    .joiner(" ")
-                    .class(None)
-                    .joiner(" ")
-                    .push(Span::text(format!("#{id}")).in_part(Part::Subject))
-                    .joiner(" · ")
-                    .text(name.to_string_lossy())
-                    .maybe(*size, |line, bytes| {
-                        line.joiner(" · ").quiet(format_size(bytes))
-                    })
-            }
+            Change::ExtractAttachment { id, path, size } => line
+                .verb("extract")
+                .joiner(" ")
+                .class(None)
+                .joiner(" ")
+                .push(Span::text(format!("#{id}")).in_part(Part::Subject))
+                .joiner(" · ")
+                .text(file_name(path))
+                .maybe(*size, |line, bytes| {
+                    line.joiner(" · ").quiet(format_size(bytes))
+                }),
+            Change::ExtractRpu { track, path } => line
+                .verb("extract")
+                .joiner(" ")
+                .subject(TrackKind::Video, *track)
+                .joiner(" ")
+                .span(Role::DolbyVision, "RPU")
+                .joiner(" · ")
+                .text(file_name(path)),
+            Change::ExtractHdr10Plus { track, path } => line
+                .verb("extract")
+                .joiner(" ")
+                .subject(TrackKind::Video, *track)
+                .joiner(" ")
+                .span(Role::Hdr, "HDR10+")
+                .joiner(" · ")
+                .text(file_name(path)),
             Change::Attach { name, size, .. } => line
                 .verb("attach")
                 .joiner(" ")
@@ -488,6 +542,7 @@ fn transform_changes(
     extracted: bool,
     intents: &Intents,
     probe: &MediaInfo,
+    files: &HdrMetadataFiles,
 ) -> Vec<Change> {
     // an intent on a track of another kind is validate's to report
     if kind != intents.kind() {
@@ -498,20 +553,20 @@ fn transform_changes(
     if let Intents::Audio(AudioIntents {
         encode: Some(to), ..
     }) = intents
-        && let Some(found) = probe.audio(track.id)
+        && let Some(audio) = probe.audio(track.id)
     {
         changes.push(TransformChange::AudioEncode {
-            from: found.common.codec.clone(),
+            from: audio.common.codec.clone(),
             to: *to,
         });
     }
     if let Some(sync) = intents.sync().filter(|s| !s.asks_nothing()) {
         changes.push(TransformChange::TrackSync(sync));
     }
-    if let Some(video) = intents.video()
-        && let Some(found) = probe.video(track.id)
+    if let Some(set) = intents.video()
+        && let Some(video) = probe.video(track.id)
     {
-        changes.extend(video_changes(video, found));
+        changes.extend(video_changes(set, video, files));
     }
 
     changes
@@ -526,52 +581,83 @@ fn transform_changes(
         .collect()
 }
 
-/// What the video intents do to `found`, the track as the probe saw it
-fn video_changes(video: &VideoIntents, found: &VideoTrack) -> Vec<TransformChange> {
+/// What the set intents do to `video`, the track as the probe saw it.
+/// `files` holds what a picked RPU and/or HDR10+ file was read to hold
+fn video_changes(
+    set: &VideoIntents,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+) -> Vec<TransformChange> {
     let mut changes = Vec::new();
 
-    if let Some(dv) = &video.dolby_vision
-        && let HdrFormat::DolbyVision(from) = found.hdr
-    {
-        let rpu = found.rpu;
-        let from_layer = rpu.and_then(|r| r.enhancement);
-        if dv.target != DvTarget::Keep {
-            changes.push(TransformChange::DolbyVision {
-                from,
-                from_layer,
-                to: dv.target.profile(from),
-                to_layer: dv.target.enhancement(from_layer),
-            });
+    if let Some(dv) = &set.dolby_vision {
+        let from = match video.hdr {
+            HdrFormat::DolbyVision(profile) => Some(profile),
+            _ => None,
+        };
+
+        let (rpu, profile) = match &dv.source {
+            RpuSource::Track => (video.rpu, from),
+            RpuSource::File(path) => match files.get(path) {
+                Some(Ok(HdrMetadataFile::Rpu { first, .. })) => {
+                    (Some(*first), Some(file_profile(*first, video)))
+                }
+                // there is nothing true to print of a file that was not
+                // read, and `validate` reports why
+                _ => (None, None),
+            },
+            RpuSource::Hdr10Plus { .. } => (None, Some(DvProfile::P8 { compat_id: 1 })),
+        };
+
+        if let Some(profile) = profile {
+            let from_layer = video.rpu.and_then(|r| r.enhancement);
+            let to = dv.target.profile(profile);
+            let to_layer = dv.target.enhancement(rpu.and_then(|r| r.enhancement));
+            if (from, from_layer) != (to, to_layer) {
+                changes.push(TransformChange::DolbyVision {
+                    from,
+                    from_layer,
+                    to,
+                    to_layer,
+                });
+            }
         }
-        if let Some(area) = dv.active_area {
-            changes.push(TransformChange::ActiveArea {
-                from: rpu.and_then(|r| r.active_area),
-                to: area.offsets(),
-            });
+        if dv.source != RpuSource::Track {
+            changes.push(TransformChange::RpuSource(dv.source.clone()));
         }
-        if let Some(l6) = dv.level6 {
-            changes.push(TransformChange::Level6 {
-                from: rpu.and_then(|r| r.level6),
-                to: l6,
-            });
-        }
-        if dv.cm_version.is_some() {
-            changes.push(TransformChange::CmVersion {
-                from: rpu.map_or(1, |r| r.dm_version),
-                to: 1,
-            });
+        if profile.is_some() {
+            if let Some(area) = dv.active_area {
+                changes.push(TransformChange::ActiveArea {
+                    from: rpu.and_then(|r| r.active_area),
+                    to: area.offsets(),
+                });
+            }
+            if let Some(l6) = dv.level6 {
+                changes.push(TransformChange::Level6 {
+                    from: rpu.and_then(|r| r.level6),
+                    to: l6,
+                });
+            }
+            if dv.cm_version.is_some() {
+                // a generated RPU is CM v4.0
+                changes.push(TransformChange::CmVersion {
+                    from: rpu.map_or(2, |r| r.dm_version),
+                    to: 1,
+                });
+            }
         }
     }
-    if video.hdr10plus.is_some() {
-        changes.push(TransformChange::Hdr10Plus);
+    if let Some(hdr10plus) = &set.hdr10plus {
+        changes.push(TransformChange::Hdr10Plus(hdr10plus.clone()));
     }
 
     changes
 }
 
 /// Calculates the differences between the sources and the resulting
-/// file. `probes` holds one probe per source, the input's first
-pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
+/// file. `probes` holds one probe per source, the input's first, and
+/// `files` what the spec's metadata files were read to hold
+pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles) -> Vec<Change> {
     let mut out = Vec::new();
     let input = &probes[0];
 
@@ -629,18 +715,14 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
         if let Some(intents) = spec.transform(track) {
             let kept =
                 selected.is_some() && matches!(spec.destination, Destination::NewFile { .. });
-            let extracted = spec
-                .extracts
-                .iter()
-                .any(|e| matches!(e, Extraction::Track { track: t, .. } if *t == track));
-
             out.extend(transform_changes(
                 track,
                 kind,
                 kept,
-                extracted,
+                spec.extracts_from(track),
                 intents,
                 &probes[track.source],
+                files,
             ));
         }
 
@@ -657,6 +739,23 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Change> {
                 path: path.clone(),
                 size,
             });
+        }
+        for e in &spec.extracts {
+            match e {
+                Extraction::Rpu { track: t, path } if *t == track => {
+                    out.push(Change::ExtractRpu {
+                        track,
+                        path: path.clone(),
+                    });
+                }
+                Extraction::Hdr10Plus { track: t, path } if *t == track => {
+                    out.push(Change::ExtractHdr10Plus {
+                        track,
+                        path: path.clone(),
+                    });
+                }
+                _ => {}
+            }
         }
     }
 
@@ -816,12 +915,13 @@ fn present(value: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::Track;
+    use crate::probe::{RpuInfo, Track};
     use crate::spec::{
-        ActiveArea, AttachmentSelection, CmVersion, DolbyVision, Hdr10Plus, RpuSource,
-        SubtitleIntents, TrackSync, TrackTransform, VideoIntents,
+        ActiveArea, AttachmentSelection, CmVersion, DolbyVision, DvTarget, Hdr10Plus, PeakSource,
+        RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoIntents,
     };
-    use crate::testing::{attachment, audio, info, subtitle, video};
+    use crate::testing::{attachment, audio, hdr10, info, subtitle, video};
+    use std::path::PathBuf;
     use std::slice::from_ref;
 
     fn spec(probe: &MediaInfo) -> RemuxSpec {
@@ -851,7 +951,10 @@ mod tests {
     #[test]
     fn identity_changes_nothing() {
         let probe = sample();
-        assert_eq!(changes(&spec(&probe), from_ref(&probe)), Vec::new());
+        assert_eq!(
+            changes(&spec(&probe), from_ref(&probe), &HdrMetadataFiles::new()),
+            Vec::new()
+        );
     }
 
     #[test]
@@ -864,7 +967,10 @@ mod tests {
         s.tracks[1].forced = Some(false); // was not forced
         s.tracks[2].language = Some("de".to_owned()); // `ger` already
         s.tracks[2].name = Edit::Clear; // had no name
-        assert_eq!(changes(&s, from_ref(&probe)), Vec::new());
+        assert_eq!(
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            Vec::new()
+        );
     }
 
     #[test]
@@ -877,7 +983,7 @@ mod tests {
         s.tracks[2].forced = Some(true);
         s.tracks[2].name = Edit::Set("German".to_owned());
         assert_eq!(
-            changes(&s, from_ref(&probe)),
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
             vec![
                 Change::Title {
                     from: Some("Film".to_owned()),
@@ -917,7 +1023,7 @@ mod tests {
         let mut s = spec(&probe);
         s.make_default(TrackRef::input(2)).unwrap(); // promotes 2, demotes 1
         assert_eq!(
-            changes(&s, from_ref(&probe)),
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
             vec![Change::Default {
                 kind: TrackKind::Audio,
                 from: vec![TrackRef::input(1)],
@@ -931,7 +1037,7 @@ mod tests {
         let mut s = spec(&both);
         s.tracks[1].default = Some(false);
         assert_eq!(
-            changes(&s, from_ref(&both)),
+            changes(&s, from_ref(&both), &HdrMetadataFiles::new()),
             vec![Change::Default {
                 kind: TrackKind::Audio,
                 from: vec![TrackRef::input(1), TrackRef::input(2)],
@@ -943,7 +1049,7 @@ mod tests {
         let mut s = spec(&probe);
         s.select_tracks(&[0, 2, 3].map(TrackRef::input)).unwrap();
         assert_eq!(
-            changes(&s, from_ref(&probe)),
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
             vec![Change::Drop {
                 track: TrackRef::input(1),
                 kind: TrackKind::Audio,
@@ -964,7 +1070,7 @@ mod tests {
         s.keep_chapters = false;
         s.attachments.clear();
         assert_eq!(
-            changes(&s, from_ref(&probe)),
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
             vec![
                 Change::Drop {
                     track: TrackRef::input(2),
@@ -986,7 +1092,10 @@ mod tests {
         let mut s = spec(&probe);
         s.keep_chapters = false;
         s.attachments.clear();
-        assert_eq!(changes(&s, from_ref(&probe)), vec![Change::DropChapters]);
+        assert_eq!(
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            vec![Change::DropChapters]
+        );
     }
 
     #[test]
@@ -1006,7 +1115,7 @@ mod tests {
 
         // no files behind these paths: the sizes stay unknown
         assert_eq!(
-            changes(&s, from_ref(&probe)),
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
             vec![
                 Change::Attach {
                     path: "art/front.png".into(),
@@ -1112,7 +1221,7 @@ mod tests {
         // order, not a reorder; its file's default flag comes along, so the
         // output would carry two unless it is demoted
         assert_eq!(
-            changes(&s, &probes),
+            changes(&s, &probes, &HdrMetadataFiles::new()),
             vec![
                 Change::Add {
                     track: borrowed,
@@ -1128,7 +1237,7 @@ mod tests {
         );
 
         probes[0].container.format = Some("matroska,webm".to_owned());
-        assert!(!s.in_place_possible(&probes));
+        assert!(!s.in_place_possible(&probes, &HdrMetadataFiles::new()));
 
         // its edits diff against its own file; the class default reaches it
         let (probes, mut s) = with_extra();
@@ -1137,7 +1246,7 @@ mod tests {
         extra.forced = Some(true);
         s.make_default(borrowed).unwrap();
         assert_eq!(
-            changes(&s, &probes),
+            changes(&s, &probes, &HdrMetadataFiles::new()),
             vec![
                 Change::Add {
                     track: borrowed,
@@ -1163,7 +1272,7 @@ mod tests {
         let (probes, mut s) = with_extra();
         s.track_mut(borrowed).unwrap().default = Some(false);
         assert!(
-            !changes(&s, &probes)
+            !changes(&s, &probes, &HdrMetadataFiles::new())
                 .iter()
                 .any(|c| matches!(c, Change::Default { .. })),
             "a borrowed track's own flag is not a before"
@@ -1171,7 +1280,7 @@ mod tests {
 
         // ahead of an input track, it leaves source order
         s.tracks.swap(3, 4);
-        assert!(changes(&s, &probes).contains(&Change::Reorder));
+        assert!(changes(&s, &probes, &HdrMetadataFiles::new()).contains(&Change::Reorder));
     }
 
     #[test]
@@ -1193,23 +1302,27 @@ mod tests {
         );
         let probes = [input, extra];
         assert!(
-            !changes(&s, &probes)
+            !changes(&s, &probes, &HdrMetadataFiles::new())
                 .iter()
                 .any(|c| matches!(c, Change::Default { .. })),
             "got: {:?}",
-            changes(&s, &probes)
+            changes(&s, &probes, &HdrMetadataFiles::new())
         );
 
         // chosen outright, the line is back
         let borrowed = TrackRef { source: 1, id: 0 };
         s.track_mut(borrowed).unwrap().default = Some(true);
-        assert!(changes(&s, &probes).iter().any(|c| matches!(
-            c,
-            Change::Default {
-                kind: TrackKind::Subtitle,
-                ..
-            }
-        )));
+        assert!(
+            changes(&s, &probes, &HdrMetadataFiles::new())
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    Change::Default {
+                        kind: TrackKind::Subtitle,
+                        ..
+                    }
+                ))
+        );
     }
 
     #[test]
@@ -1225,7 +1338,7 @@ mod tests {
             Extraction::track(TrackRef::input(1), "in.eng.ac3"),
         ];
 
-        let out = changes(&s, from_ref(&probe));
+        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
         assert_eq!(
             out,
             vec![
@@ -1275,7 +1388,7 @@ mod tests {
         s.attachments.clear();
         s.extracts = vec![Extraction::attachment(1, "out/cover.jpg")];
 
-        let out = changes(&s, from_ref(&probe));
+        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
         assert_eq!(
             out,
             vec![
@@ -1386,7 +1499,7 @@ mod tests {
                     kept: true,
                     extracted: false,
                     change: TransformChange::DolbyVision {
-                        from: DvProfile::P7,
+                        from: Some(DvProfile::P7),
                         from_layer: Some(Enhancement::Fel),
                         to: Some(DvProfile::P8 { compat_id: 1 }),
                         to_layer: None,
@@ -1410,7 +1523,7 @@ mod tests {
         let lines = [
             (
                 TransformChange::DolbyVision {
-                    from: DvProfile::P7,
+                    from: Some(DvProfile::P7),
                     from_layer: Some(Enhancement::Fel),
                     to: Some(DvProfile::P7),
                     to_layer: Some(Enhancement::Mel),
@@ -1419,7 +1532,7 @@ mod tests {
             ),
             (
                 TransformChange::DolbyVision {
-                    from: DvProfile::P7,
+                    from: Some(DvProfile::P7),
                     from_layer: Some(Enhancement::Fel),
                     to: None,
                     to_layer: None,
@@ -1449,7 +1562,10 @@ mod tests {
                 TransformChange::CmVersion { from: 2, to: 1 },
                 "video #0 CM: v4.0 → v2.9",
             ),
-            (TransformChange::Hdr10Plus, "video #0 HDR10+: dropped"),
+            (
+                TransformChange::Hdr10Plus(Hdr10Plus::Drop),
+                "video #0 HDR10+: dropped",
+            ),
         ];
         for (change, expected) in lines {
             assert_eq!(transform(change).to_string(), expected);
@@ -1505,7 +1621,7 @@ mod tests {
             }),
         });
 
-        let lines: Vec<String> = changes(&s, from_ref(&probe))
+        let lines: Vec<String> = changes(&s, from_ref(&probe), &HdrMetadataFiles::new())
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -1528,7 +1644,7 @@ mod tests {
             hdr10plus: None,
         });
         assert_eq!(
-            changes(&s, from_ref(&probe))
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new())
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
@@ -1545,14 +1661,14 @@ mod tests {
         s.extracts.push(Extraction::track(video, "in.hevc"));
         s.transforms.push(to_dv81(video));
 
-        let out = changes(&s, from_ref(&probe));
+        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
         let converted = Change::Transform {
             track: video,
             kind: TrackKind::Video,
             kept: true,
             extracted: true,
             change: TransformChange::DolbyVision {
-                from: DvProfile::P7,
+                from: Some(DvProfile::P7),
                 from_layer: None,
                 to: Some(DvProfile::P8 { compat_id: 1 }),
                 to_layer: None,
@@ -1590,7 +1706,7 @@ mod tests {
         s.select_tracks(&[1, 2, 3].map(TrackRef::input)).unwrap();
         s.extracts.push(Extraction::track(video, "in.hevc"));
         s.transforms.push(to_dv81(video));
-        let out = changes(&s, from_ref(&probe));
+        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
         let transform = out
             .iter()
             .find(|c| matches!(c, Change::Transform { .. }))
@@ -1610,7 +1726,7 @@ mod tests {
         let mut s = spec(&probe);
         s.destination = Destination::InPlace;
         s.transforms.push(to_dv81(video));
-        let out = changes(&s, from_ref(&probe));
+        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
         assert!(matches!(
             out[..],
             [Change::Transform {
@@ -1621,7 +1737,7 @@ mod tests {
         ));
         assert!(out[0].needs_remux() && !out[0].touches_container());
         s.extracts.push(Extraction::track(video, "in.hevc"));
-        let out = changes(&s, from_ref(&probe));
+        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
         let transform = out
             .iter()
             .find(|c| matches!(c, Change::Transform { .. }))
@@ -1632,7 +1748,10 @@ mod tests {
         let plain = sample();
         let mut s = spec(&plain);
         s.transforms.push(to_dv81(video));
-        assert_eq!(changes(&s, from_ref(&plain)), Vec::new());
+        assert_eq!(
+            changes(&s, from_ref(&plain), &HdrMetadataFiles::new()),
+            Vec::new()
+        );
     }
 
     fn synced(track: TrackRef, shift_ms: i64, stretch: Option<&str>) -> TrackTransform {
@@ -1680,17 +1799,26 @@ mod tests {
                 stretch: None,
             }),
         };
-        assert_eq!(changes(&s, from_ref(&probe)), vec![synced_line.clone()]);
+        assert_eq!(
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            vec![synced_line.clone()]
+        );
         assert!(synced_line.needs_remux() && synced_line.touches_container());
         assert_eq!(synced_line.track(), Some(subtitle));
 
         // a sync that moves nothing has nothing true to print
         s.transforms = vec![synced(subtitle, 0, None)];
-        assert_eq!(changes(&s, from_ref(&probe)), Vec::new());
+        assert_eq!(
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            Vec::new()
+        );
 
         // nor has one on a track of another kind
         s.transforms = vec![synced(TrackRef::input(1), 250, None)];
-        assert_eq!(changes(&s, from_ref(&probe)), Vec::new());
+        assert_eq!(
+            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            Vec::new()
+        );
 
         // an audio track's own sync reads the same
         let audio = TrackRef::input(1);
@@ -1702,7 +1830,7 @@ mod tests {
             track: audio,
             intents: Intents::of(TrackKind::Audio).with_sync(Some(shift)),
         }];
-        let lines: Vec<String> = changes(&s, from_ref(&probe))
+        let lines: Vec<String> = changes(&s, from_ref(&probe), &HdrMetadataFiles::new())
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -1731,7 +1859,7 @@ mod tests {
             stretch: None,
         };
         s.transforms = vec![encoded(AudioCodec::Opus, Some(256), Some(shift))];
-        let lines: Vec<String> = changes(&s, from_ref(&probe))
+        let lines: Vec<String> = changes(&s, from_ref(&probe), &HdrMetadataFiles::new())
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -1744,7 +1872,7 @@ mod tests {
         );
 
         s.transforms = vec![encoded(AudioCodec::Flac, None, None)];
-        let out = changes(&s, from_ref(&probe));
+        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
         assert_eq!(out[0].to_string(), "audio #1 encode: truehd → flac");
         assert!(out[0].needs_remux() && out[0].touches_container());
         let strong: Vec<String> = (out[0].spans().into_iter())
@@ -1805,5 +1933,199 @@ mod tests {
                 Role::Track(TrackRef::input(3))
             ]
         );
+    }
+
+    /// The PQ HEVC track of `hdr10`, alone
+    fn pq() -> MediaInfo {
+        info(vec![hdr10(0)])
+    }
+
+    /// The lines of `video` on track 0 of `probe`
+    fn video_lines(
+        probe: &MediaInfo,
+        video: VideoIntents,
+        files: &HdrMetadataFiles,
+    ) -> Vec<String> {
+        let mut s = spec(probe);
+        s.transforms.push(TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(video),
+        });
+        changes(&s, from_ref(probe), files)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_file_or_a_generated_rpu_says_where_it_comes_from() {
+        let path = PathBuf::from("other.rpu.bin");
+        let holding = |profile, mapped| {
+            HdrMetadataFiles::from([(
+                path.clone(),
+                Ok(HdrMetadataFile::Rpu {
+                    count: 10,
+                    first: RpuInfo {
+                        profile,
+                        enhancement: None,
+                        dm_version: 2,
+                        active_area: Some([0, 0, 280, 280]),
+                        level6: None,
+                        mapped,
+                    },
+                }),
+            )])
+        };
+        let from_file = |target| DolbyVision {
+            source: RpuSource::File(path.clone()),
+            target,
+            ..DolbyVision::default()
+        };
+        let dv = |dolby_vision| VideoIntents {
+            dolby_vision: Some(dolby_vision),
+            hdr10plus: None,
+        };
+
+        // the file's first RPU is what the edits start from
+        let edited = DolbyVision {
+            active_area: Some(ActiveArea::Crop),
+            cm_version: Some(CmVersion::V29),
+            ..from_file(DvTarget::Profile81)
+        };
+        assert_eq!(
+            video_lines(&pq(), dv(edited.clone()), &holding(7, true)),
+            [
+                "video #0 Dolby Vision: none → P8.1",
+                "video #0 RPU: from other.rpu.bin",
+                "video #0 active area: 0/0/280/280 → 0/0/0/0",
+                "video #0 CM: v4.0 → v2.9",
+            ]
+        );
+        // a file that was not read leaves only the line naming it
+        assert_eq!(
+            video_lines(&pq(), dv(edited), &HdrMetadataFiles::new()),
+            ["video #0 RPU: from other.rpu.bin"]
+        );
+
+        // a profile 8 file is 8.4 on HLG and 8.1 elsewhere; kept on the
+        // 8.1 track it replaces, only the RPUs change
+        let mut hlg = pq();
+        let Track::Video(v) = &mut hlg.tracks[0] else {
+            unreachable!()
+        };
+        v.color.transfer = Some("arib-std-b67".to_owned());
+        assert_eq!(
+            video_lines(&hlg, dv(from_file(DvTarget::Keep)), &holding(8, false)),
+            [
+                "video #0 Dolby Vision: none → P8.4",
+                "video #0 RPU: from other.rpu.bin",
+            ]
+        );
+        let mut p81 = pq();
+        let Track::Video(v) = &mut p81.tracks[0] else {
+            unreachable!()
+        };
+        v.hdr = HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 });
+        v.rpu = Some(RpuInfo {
+            profile: 8,
+            enhancement: None,
+            dm_version: 2,
+            active_area: None,
+            level6: None,
+            mapped: false,
+        });
+        assert_eq!(
+            video_lines(&p81, dv(from_file(DvTarget::Keep)), &holding(8, false)),
+            ["video #0 RPU: from other.rpu.bin"]
+        );
+
+        // a generated RPU is 8.1 and CM v4.0, from the frames or a JSON
+        let generated = |file: Option<&str>| DolbyVision {
+            source: RpuSource::Hdr10Plus {
+                peak: PeakSource::MaxScl,
+                file: file.map(PathBuf::from),
+            },
+            cm_version: Some(CmVersion::V29),
+            ..DolbyVision::default()
+        };
+        assert_eq!(
+            video_lines(&pq(), dv(generated(None)), &HdrMetadataFiles::new()),
+            [
+                "video #0 Dolby Vision: none → P8.1",
+                "video #0 RPU: from HDR10+ · max-scl",
+                "video #0 CM: v4.0 → v2.9",
+            ]
+        );
+        let from_json = video_lines(
+            &pq(),
+            dv(generated(Some("scenes.json"))),
+            &HdrMetadataFiles::new(),
+        );
+        assert_eq!(from_json[1], "video #0 RPU: from scenes.json · max-scl");
+    }
+
+    #[test]
+    fn hdr10plus_from_a_file_and_the_metadata_extractions_have_lines() {
+        let probe = pq();
+        let video = TrackRef::input(0);
+        let mut s = spec(&probe);
+        s.transforms.push(TrackTransform {
+            track: video,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: None,
+                hdr10plus: Some(Hdr10Plus::File("other.hdr10plus.json".into())),
+            }),
+        });
+        s.extracts.push(Extraction::rpu(video, "out/Movie.rpu.bin"));
+        s.extracts
+            .push(Extraction::hdr10plus(video, "out/Movie.hdr10plus.json"));
+
+        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        assert_eq!(
+            out,
+            [
+                Change::Transform {
+                    track: video,
+                    kind: TrackKind::Video,
+                    kept: true,
+                    extracted: true,
+                    change: TransformChange::Hdr10Plus(Hdr10Plus::File(
+                        "other.hdr10plus.json".into()
+                    )),
+                },
+                Change::ExtractRpu {
+                    track: video,
+                    path: "out/Movie.rpu.bin".into(),
+                },
+                Change::ExtractHdr10Plus {
+                    track: video,
+                    path: "out/Movie.hdr10plus.json".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            out.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                "video #0 HDR10+: from other.hdr10plus.json",
+                "extract video #0 RPU · Movie.rpu.bin",
+                "extract video #0 HDR10+ · Movie.hdr10plus.json",
+            ]
+        );
+
+        // a metadata extraction leaves the container alone and carries
+        // the transform on its own
+        assert!(!out[1].needs_remux() && !out[1].touches_container());
+        assert_eq!(out[1].track(), Some(video));
+        s.destination = Destination::Untouched;
+        let alone = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        assert!(matches!(
+            alone[0],
+            Change::Transform {
+                kept: false,
+                extracted: true,
+                ..
+            }
+        ));
+        assert!(!alone[0].needs_remux());
     }
 }

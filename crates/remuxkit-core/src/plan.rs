@@ -3,7 +3,7 @@ use crate::estimate::{Estimate, estimate};
 use crate::ops::compile;
 use crate::ops::graph::anchor;
 use crate::probe::MediaInfo;
-use crate::spec::{RemuxSpec, SpecError};
+use crate::spec::{HdrMetadataFiles, RemuxSpec, SpecError};
 use crate::warnings::{Warning, warnings};
 
 /// What a spec will do and how, for a frontend to show before it runs
@@ -41,8 +41,8 @@ pub enum StepKind {
 
 /// Always produces a plan: an invalid spec still has changes worth showing
 /// beside its errors. `probes` holds one probe per source, the input's
-/// first
-pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo]) -> Plan {
+/// first, and `files` what the spec's metadata files were read to hold
+pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles) -> Plan {
     let graph = compile(spec, probes, anchor(spec));
     // Steps waiting on each other are a compiler bug.
     // Fail loudly in debug builds but for release builds let
@@ -53,10 +53,10 @@ pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo]) -> Plan {
     });
 
     Plan {
-        changes: changes(spec, probes),
+        changes: changes(spec, probes, files),
         steps: order.into_iter().map(|ix| graph[ix].info()).collect(),
         estimate: estimate(spec, probes),
-        errors: spec.validate(probes).err().unwrap_or_default(), // Note that this will stat the output path
+        errors: spec.validate(probes, files).err().unwrap_or_default(), // Note that this will stat the output path
         warnings: warnings(spec, probes),
     }
 }

@@ -64,7 +64,7 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
             .filter(|e| !matches!(e.subject(), ExtractRef::Track(t) if converted.contains(&t.id)))
             // TODO: the conversion writes the metadata files, and the
             // chain reports them
-            .filter(|e| !e.is_metadata())
+            .filter(|e| !e.is_hdr_metadata())
             .flat_map(|e| e.files(probes));
         graph.add(Node {
             step: Step::Extract { args },

@@ -247,7 +247,7 @@ mod tests {
 
     use super::super::{Conversion, StreamFormat, convert, rpu_info};
     use super::*;
-    use crate::probe::{MetadataFile, hdr10plus_file};
+    use crate::probe::{HdrMetadataFile, hdr10plus_file};
     use crate::spec::{DolbyVision, DvTarget};
     use crate::testing::{Unit, annex_b, hdr10plus_sei, matroska_hevc_timed, nals, rpu_nal};
 
@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(averages, [100, 300, 300]);
         assert_eq!(
             hdr10plus_file(&json).unwrap(),
-            MetadataFile::Hdr10Plus { count: 3 }
+            HdrMetadataFile::Hdr10Plus { count: 3 }
         );
 
         // a first frame without metadata has nothing to repeat

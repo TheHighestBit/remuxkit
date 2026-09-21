@@ -9,7 +9,7 @@ use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 
 use super::CHUNK;
 use super::rpu::describe;
-use crate::probe::{MetadataFile, MetadataFileError};
+use crate::probe::{HdrMetadataFile, HdrMetadataFileError};
 
 /// The most bytes kept of the first RPU. An RPU is a few kilobytes at most
 const FIRST_LIMIT: usize = 1 << 20;
@@ -17,7 +17,7 @@ const FIRST_LIMIT: usize = 1 << 20;
 /// An RPU file as `extract-rpu` writes it: every RPU behind a four-byte
 /// start code. The RPUs are counted by their start codes. Only the first
 /// is parsed
-pub fn rpu_file(path: &Path) -> Result<MetadataFile, MetadataFileError> {
+pub fn rpu_file(path: &Path) -> Result<HdrMetadataFile, HdrMetadataFileError> {
     let mut reader = BufReader::with_capacity(CHUNK, File::open(path)?);
     let mut chunk = vec![0; CHUNK];
     let mut count = 0;
@@ -51,7 +51,7 @@ pub fn rpu_file(path: &Path) -> Result<MetadataFile, MetadataFileError> {
     let rpu = DoviRpu::parse_unspec62_nalu(&first)
         .map_err(|e| invalid(&format!("the first RPU cannot be read: {e}")))?;
 
-    Ok(MetadataFile::Rpu {
+    Ok(HdrMetadataFile::Rpu {
         count,
         first: describe(&rpu),
     })
@@ -60,18 +60,18 @@ pub fn rpu_file(path: &Path) -> Result<MetadataFile, MetadataFileError> {
 /// A JSON file as hdr10plus_tool writes it. The file is read to the end
 /// without being kept in memory. `Count` checks the first frame and counts
 /// the rest
-pub fn hdr10plus_file(path: &Path) -> Result<MetadataFile, MetadataFileError> {
+pub fn hdr10plus_file(path: &Path) -> Result<HdrMetadataFile, HdrMetadataFileError> {
     let reader = BufReader::with_capacity(CHUNK, File::open(path)?);
     let json: Json<Count> = serde_json::from_reader(reader).map_err(|e| invalid(&e.to_string()))?;
 
     match json.frames.0 {
         0 => Err(invalid("the file holds no frames")),
-        count => Ok(MetadataFile::Hdr10Plus { count }),
+        count => Ok(HdrMetadataFile::Hdr10Plus { count }),
     }
 }
 
-fn invalid(reason: &str) -> MetadataFileError {
-    MetadataFileError::Invalid(reason.to_owned())
+fn invalid(reason: &str) -> HdrMetadataFileError {
+    HdrMetadataFileError::Invalid(reason.to_owned())
 }
 
 /// The top level of hdr10plus_tool's JSON, its frame list read as `F`.
@@ -144,7 +144,7 @@ mod tests {
         let file = write("in.bin", &annex_b(&[&fel[2..], &p8[2..], &fel[2..]]));
         assert_eq!(
             rpu_file(&file).unwrap(),
-            MetadataFile::Rpu {
+            HdrMetadataFile::Rpu {
                 count: 3,
                 first: rpu_info(&fel).unwrap(),
             }
@@ -156,7 +156,7 @@ mod tests {
         assert!(reason(&annex_b(&[&[0x19; 40][..]])).contains("first RPU"));
         assert!(matches!(
             rpu_file(&dir.path().join("none.bin")),
-            Err(MetadataFileError::Io(_))
+            Err(HdrMetadataFileError::Io(_))
         ));
     }
 
@@ -206,7 +206,7 @@ mod tests {
         );
         assert_eq!(
             hdr10plus_file(&write(three)).unwrap(),
-            MetadataFile::Hdr10Plus { count: 3 }
+            HdrMetadataFile::Hdr10Plus { count: 3 }
         );
 
         let reason = |text: String| hdr10plus_file(&write(text)).unwrap_err().to_string();

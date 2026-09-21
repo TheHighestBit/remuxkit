@@ -10,7 +10,7 @@ use remuxkit_core::job::JobCanceller;
 use remuxkit_core::job::JobReport;
 use remuxkit_core::plan::{Plan, StepInfo, plan};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
-use remuxkit_core::spec::{Destination, RemuxSpec, TrackRef, TrackSelection};
+use remuxkit_core::spec::{Destination, HdrMetadataFiles, RemuxSpec, TrackRef, TrackSelection};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
@@ -241,6 +241,8 @@ impl Probe {
 pub struct Session {
     /// The input's probe, then one per extra source
     sources: Vec<MediaInfo>,
+    /// What the HDR metadata files the spec names were read to hold
+    files: HdrMetadataFiles,
     edits: Edits,
     plan: Plan,
 }
@@ -248,15 +250,22 @@ pub struct Session {
 impl Session {
     pub fn new(info: MediaInfo, input: &Path) -> Session {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
+        // TODO: picked files go here
+        let files = HdrMetadataFiles::new();
         Session {
-            plan: plan(&spec, from_ref(&info)),
+            plan: plan(&spec, from_ref(&info), &files),
             sources: vec![info],
+            files,
             edits: Edits::new(spec),
         }
     }
 
     pub fn sources(&self) -> &[MediaInfo] {
         &self.sources
+    }
+
+    pub fn files(&self) -> &HdrMetadataFiles {
+        &self.files
     }
 
     pub fn edits(&self) -> &Edits {
@@ -277,12 +286,18 @@ impl Session {
     /// Recompute the plan; after a job its validation is stale, since the
     /// output now exists.
     pub fn refresh(&mut self) {
-        self.edits.sync_destination(&self.sources);
-        if self.edits.spec.in_place() && !self.edits.spec.in_place_possible(&self.sources) {
+        self.edits.sync_destination(&self.sources, &self.files);
+        let in_place = self.edits.spec.in_place();
+        if in_place
+            && !self
+                .edits
+                .spec
+                .in_place_possible(&self.sources, &self.files)
+        {
             self.edits.set_in_place(false);
         }
 
-        self.plan = plan(&self.edits.spec, &self.sources);
+        self.plan = plan(&self.edits.spec, &self.sources, &self.files);
     }
 }
 
@@ -317,8 +332,9 @@ impl Edits {
 
     /// `Untouched` while the spec extracts and changes nothing else,
     /// the actual destination when the spec does something to the container.
-    pub fn sync_destination(&mut self, sources: &[MediaInfo]) {
-        let extract_only = !self.spec.extracts.is_empty() && !self.touches_container(sources);
+    pub fn sync_destination(&mut self, sources: &[MediaInfo], files: &HdrMetadataFiles) {
+        let extract_only =
+            !self.spec.extracts.is_empty() && !self.touches_container(sources, files);
 
         if extract_only && self.spec.destination.writes_container() {
             let parked = std::mem::replace(&mut self.spec.destination, Destination::Untouched);
@@ -332,7 +348,7 @@ impl Edits {
     }
 
     /// Whether the edits change the output container.
-    fn touches_container(&self, sources: &[MediaInfo]) -> bool {
+    fn touches_container(&self, sources: &[MediaInfo], files: &HdrMetadataFiles) -> bool {
         let mut spec = self.spec.clone();
         if !spec.destination.writes_container() {
             spec.destination = self
@@ -341,7 +357,7 @@ impl Edits {
                 .unwrap_or_else(|| Destination::new_file(default_output(&spec.input)));
         }
 
-        changes(&spec, sources)
+        changes(&spec, sources, files)
             .iter()
             .any(Change::touches_container)
     }

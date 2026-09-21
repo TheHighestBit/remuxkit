@@ -883,6 +883,7 @@ fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
 mod tests {
     use remuxkit_core::changes;
     use remuxkit_core::job::JobOutcome;
+    use remuxkit_core::spec::HdrMetadataFiles;
     use remuxkit_core::testing::{audio, dolby_vision_7, info, png_header};
 
     use super::*;
@@ -936,7 +937,12 @@ mod tests {
                 .unwrap()
                 .forced = Some(true);
         });
-        assert!(session.edits().spec.in_place_possible(session.sources()));
+        assert!(
+            session
+                .edits()
+                .spec
+                .in_place_possible(session.sources(), session.files())
+        );
         assert!(!session.edits().spec.in_place());
     }
 
@@ -1269,7 +1275,11 @@ mod tests {
                 hdr10plus: None,
             }),
         });
-        let plan = plan::plan(&spec, std::slice::from_ref(&probe));
+        let plan = plan::plan(
+            &spec,
+            std::slice::from_ref(&probe),
+            &HdrMetadataFiles::new(),
+        );
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
         let steps: Vec<(&str, &str)> = plan
             .steps

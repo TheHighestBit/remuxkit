@@ -387,6 +387,12 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
         Change::ExtractAttachment { id, .. } => {
             drop_extraction(spec, ExtractRef::Attachment(*id));
         }
+        Change::ExtractRpu { track, .. } => {
+            drop_extraction(spec, ExtractRef::Rpu(*track));
+        }
+        Change::ExtractHdr10Plus { track, .. } => {
+            drop_extraction(spec, ExtractRef::Hdr10Plus(*track));
+        }
         Change::DropChapters => spec.keep_chapters = true,
         Change::DropAttachment { id, .. } => keep_attachment(spec, *id),
         Change::Attach { path, .. } => spec.attachments.retain(
@@ -649,7 +655,8 @@ mod tests {
     use remuxkit_core::changes::changes;
     use remuxkit_core::probe::Attachment;
     use remuxkit_core::spec::{
-        Destination, DolbyVision, DvTarget, Offer, SpecError, TrackSync, VideoIntents,
+        Destination, DolbyVision, DvTarget, HdrMetadataFiles, Offer, SpecError, TrackSync,
+        VideoIntents,
     };
     use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
 
@@ -1335,7 +1342,8 @@ mod tests {
 
         // reset all clears them and brings the container destination back
         b.send(Message::Extract(input(2)));
-        b.edits.sync_destination(&b.sources);
+        b.edits
+            .sync_destination(&b.sources, &HdrMetadataFiles::new());
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
         b.reset_all();
         assert!(b.edits.spec.extracts.is_empty());
@@ -1558,7 +1566,8 @@ mod tests {
         let mut b = extractable_file();
         b.edits.set_in_place(true);
         b.send(Message::Extract(input(1)));
-        b.edits.sync_destination(&b.sources);
+        b.edits
+            .sync_destination(&b.sources, &HdrMetadataFiles::new());
         assert_eq!(
             b.edits.spec.destination,
             Destination::Untouched,
@@ -1637,13 +1646,15 @@ mod tests {
         follow(&mut b.edits.spec, &b.edits.order);
         b.send(Message::Toggle(input(0)));
         assert!(
-            remuxkit_core::changes::changes(&b.edits.spec, &b.sources).contains(&Change::Reorder)
+            remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
+                .contains(&Change::Reorder)
         );
 
         b.reset(&Change::Reorder);
         assert_eq!(b.edits.order, [0, 1, 2].map(input));
         assert!(
-            !remuxkit_core::changes::changes(&b.edits.spec, &b.sources).contains(&Change::Reorder),
+            !remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
+                .contains(&Change::Reorder),
             "the line resets away"
         );
     }
@@ -1656,13 +1667,14 @@ mod tests {
         let extra = info(vec![audio(0, true)]);
         b.add(TrackKind::Audio, "x.ac3", extra);
 
-        let line = remuxkit_core::changes::changes(&b.edits.spec, &b.sources)
-            .into_iter()
-            .find(|c| matches!(c, Change::Default { .. }))
-            .expect("the borrowed flag makes a default line");
+        let line =
+            remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
+                .into_iter()
+                .find(|c| matches!(c, Change::Default { .. }))
+                .expect("the borrowed flag makes a default line");
         b.reset(&line);
         assert!(
-            remuxkit_core::changes::changes(&b.edits.spec, &b.sources)
+            remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
                 .iter()
                 .all(|c| !matches!(c, Change::Default { .. })),
             "the line resets away"
@@ -1749,7 +1761,8 @@ mod tests {
             "the file's rows sit in its own order"
         );
         assert!(
-            !remuxkit_core::changes::changes(&b.edits.spec, &b.sources).contains(&Change::Reorder),
+            !remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
+                .contains(&Change::Reorder),
             "two sections of one file are not a reorder"
         );
         assert_eq!(
@@ -1821,7 +1834,7 @@ mod tests {
 
         // the line's ↺ and reset all clear it as well
         b.send(set());
-        let line = changes(&b.edits.spec, &b.sources)
+        let line = changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
             .into_iter()
             .find(|c| matches!(c, Change::Transform { .. }))
             .expect("the transform has a line");
@@ -1836,16 +1849,19 @@ mod tests {
     fn a_conversion_of_a_kept_track_brings_the_destination_back() {
         let mut b = dolby_vision_file();
         b.send(Message::Extract(input(0)));
-        b.edits.sync_destination(&b.sources);
+        b.edits
+            .sync_destination(&b.sources, &HdrMetadataFiles::new());
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
 
         // the output carries the converted track, so the container changes
         b.send(convert(input(0), true));
-        b.edits.sync_destination(&b.sources);
+        b.edits
+            .sync_destination(&b.sources, &HdrMetadataFiles::new());
         assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
 
         b.send(convert(input(0), false));
-        b.edits.sync_destination(&b.sources);
+        b.edits
+            .sync_destination(&b.sources, &HdrMetadataFiles::new());
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
     }
 
@@ -1862,12 +1878,14 @@ mod tests {
         // container is left alone
         b.send(Message::Toggle(borrowed(0)));
         b.send(Message::Extract(borrowed(0)));
-        b.edits.sync_destination(&b.sources);
+        b.edits
+            .sync_destination(&b.sources, &HdrMetadataFiles::new());
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
 
         b.send(Message::Remove(borrowed(0)));
         assert!(b.edits.spec.transforms.is_empty());
-        b.edits.sync_destination(&b.sources);
+        b.edits
+            .sync_destination(&b.sources, &HdrMetadataFiles::new());
         assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
     }
 
@@ -1934,7 +1952,7 @@ mod tests {
     }
 
     fn errors(b: &Bench) -> Vec<SpecError> {
-        remuxkit_core::plan::plan(&b.edits.spec, &b.sources).errors
+        remuxkit_core::plan::plan(&b.edits.spec, &b.sources, &HdrMetadataFiles::new()).errors
     }
 
     #[test]
@@ -2069,7 +2087,7 @@ mod tests {
         b.send(draft(class, SyncField::Shift, "-"));
         let typed = |b: &Bench| b.state.pane().unwrap().drafts.shown(&Shared::of(&[])).0;
         assert_eq!(typed(&b), "-");
-        let line = changes(&b.edits.spec, &b.sources)
+        let line = changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
             .into_iter()
             .find(|c| c.track() == Some(input(2)))
             .unwrap();
@@ -2158,7 +2176,7 @@ mod tests {
 
         // the ↺ on the sync's line, then reset all
         b.send(typed(SyncField::Shift, "-25"));
-        let line = changes(&b.edits.spec, &b.sources)
+        let line = changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
             .into_iter()
             .find(|c| matches!(c, Change::Transform { .. }))
             .unwrap();
@@ -2186,7 +2204,7 @@ mod tests {
         assert_eq!(b.edits.spec.transform(input(0)), Some(&dv81()));
 
         // nothing carries the result until the row is extracted or back
-        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.sources);
+        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.sources, &HdrMetadataFiles::new());
         assert!(
             plan.errors
                 .iter()
@@ -2195,7 +2213,7 @@ mod tests {
             plan.errors
         );
         b.send(Message::Extract(input(0)));
-        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.sources);
+        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.sources, &HdrMetadataFiles::new());
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
     }
 

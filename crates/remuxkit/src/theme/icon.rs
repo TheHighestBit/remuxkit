@@ -43,6 +43,9 @@ pub fn verb(c: &Change) -> char {
         Change::Language { .. } => LANGUAGES,
         Change::Name { .. } => PENCIL,
         Change::Transform { .. } => WAND,
-        Change::Extract { .. } | Change::ExtractAttachment { .. } => FILE_OUT,
+        Change::Extract { .. }
+        | Change::ExtractAttachment { .. }
+        | Change::ExtractRpu { .. }
+        | Change::ExtractHdr10Plus { .. } => FILE_OUT,
     }
 }

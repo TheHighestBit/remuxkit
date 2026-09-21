@@ -1,16 +1,18 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use super::transform::track_targets;
+use super::transform::{file_targets, has_hdr10plus, is_hevc, is_hlg, is_pq, targets};
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
-    DolbyVision, DvTarget, ExtractRef, Intents, Rational, RemuxSpec, TrackRef, TrackSync,
-    same_path,
+    DolbyVision, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Rational, RemuxSpec,
+    RpuSource, TrackRef, TrackSync, carries_hdr10plus, carries_rpu, same_path,
 };
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
 use crate::ops;
-use crate::probe::{HdrFormat, MediaInfo, TrackCommon, TrackKind};
+use crate::probe::{
+    HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo, TrackCommon, TrackKind, VideoTrack,
+};
 
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
@@ -172,13 +174,59 @@ pub enum SpecError {
 
     #[error("track {track} declares Dolby Vision, but its RPUs could not be read")]
     DolbyVisionRpuUnread { track: TrackRef },
+
+    #[error("track {track}: `{}` cannot be used: {reason}", path.display())]
+    HdrMetadataFileUnreadable {
+        track: TrackRef,
+        path: PathBuf,
+        reason: String,
+    },
+
+    #[error("track {track} has {frames} frames, but the RPU file holds {rpus}")]
+    RpuFileCount {
+        track: TrackRef,
+        rpus: u64,
+        frames: u64,
+    },
+
+    #[error("track {track} has {frames} frames, but the HDR10+ file holds {entries}")]
+    Hdr10PlusFileCount {
+        track: TrackRef,
+        entries: u64,
+        frames: u64,
+    },
+
+    #[error("track {track}: the RPU file is profile {profile}, which no PQ or HLG picture carries")]
+    RpuFileProfile { track: TrackRef, profile: u8 },
+
+    #[error("track {track} is {codec}, not HEVC, so nothing can be written into its frames")]
+    NotHevc { track: TrackRef, codec: String },
+
+    #[error("track {track} is {found}: Dolby Vision can only be written onto a PQ or HLG picture")]
+    DolbyVisionNeedsHdr { track: TrackRef, found: HdrFormat },
+
+    #[error("track {track} is {found}: HDR10+ metadata can only be written onto a PQ picture")]
+    Hdr10PlusNeedsPq { track: TrackRef, found: HdrFormat },
+
+    #[error("track {track} carries no HDR10+ metadata to generate Dolby Vision from")]
+    NoHdr10PlusToGenerate { track: TrackRef },
+
+    #[error("track {track} has no HDR10 static metadata, so the generated RPU needs an L6 edit")]
+    GeneratedWithoutLevel6 { track: TrackRef },
+
+    #[error("{subject} cannot be extracted: the output carries none")]
+    NothingToExtract { subject: ExtractRef },
 }
 
 impl RemuxSpec {
     /// Check the spec against the probes of its sources (one per source,
     /// the input's first), collecting every problem rather than stopping
     /// at the first
-    pub fn validate(&self, probes: &[MediaInfo]) -> Result<(), Vec<SpecError>> {
+    pub fn validate(
+        &self,
+        probes: &[MediaInfo],
+        files: &HdrMetadataFiles,
+    ) -> Result<(), Vec<SpecError>> {
         let mut errors = Vec::new();
 
         if self.tracks.is_empty() {
@@ -187,16 +235,16 @@ impl RemuxSpec {
 
         match &self.destination {
             Destination::InPlace => {
-                errors.extend(in_place_blockers(self, probes));
+                errors.extend(in_place_blockers(self, probes, files));
             }
             Destination::NewFile { path } => {
-                if self.read_sources().any(|source| same_path(source, path)) {
+                if self.inputs().any(|source| same_path(source, path)) {
                     errors.push(SpecError::OutputIsInput);
                 } else if path.is_dir() {
                     errors.push(SpecError::OutputIsDirectory);
                 } else if path.exists() {
                     let aliased = self
-                        .read_sources()
+                        .inputs()
                         .any(|source| same_file::is_same_file(source, path).unwrap_or(false));
                     if aliased {
                         errors.push(SpecError::OutputIsInput);
@@ -214,7 +262,7 @@ impl RemuxSpec {
                 }
             }
             Destination::Untouched => {
-                let changes = changes(self, probes);
+                let changes = changes(self, probes, files);
                 if changes.iter().any(Change::touches_container) {
                     errors.push(SpecError::UntouchedWithEdits);
                 } else if self.extracts.is_empty() {
@@ -330,12 +378,32 @@ impl RemuxSpec {
                         errors.push(SpecError::ExtractNotMatroska { subject });
                     }
                 }
-                // TODO: the metadata extractions are checked here
-                ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
-                    if !known.contains_key(&track) {
-                        errors.push(SpecError::UnknownTrack { track });
+                ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => match known.get(&track) {
+                    None => errors.push(SpecError::UnknownTrack { track }),
+                    // the pass reads the metadata out of the stream, and
+                    // only these two containers hand it over
+                    Some(_)
+                        if !probes[track.source].container.is_matroska()
+                            && !probes[track.source].container.is_hevc_stream() =>
+                    {
+                        errors.push(SpecError::ExtractNotMatroska { subject });
                     }
-                }
+                    Some(_) => {
+                        let intents = self.transform(track).and_then(Intents::video);
+                        let rpu = matches!(subject, ExtractRef::Rpu(_));
+                        let carried = probes[track.source].video(track.id).is_some_and(|video| {
+                            if rpu {
+                                carries_rpu(video, intents)
+                            } else {
+                                carries_hdr10plus(video, intents)
+                            }
+                        });
+
+                        if !carried {
+                            errors.push(SpecError::NothingToExtract { subject });
+                        }
+                    }
+                },
             }
 
             // every file it writes, the twin included
@@ -345,10 +413,10 @@ impl RemuxSpec {
                     .iter()
                     .map(PathBuf::as_path)
                     .chain(output)
-                    .chain(self.read_sources())
+                    .chain(self.inputs())
                     .any(|p| same_path(p, &path));
                 let aliased = || {
-                    self.read_sources()
+                    self.inputs()
                         .any(|source| same_file::is_same_file(source, &path).unwrap_or(false))
                 };
 
@@ -390,7 +458,9 @@ impl RemuxSpec {
             // blockers ask for the remux
             let kept = matches!(self.destination, Destination::NewFile { .. })
                 && self.tracks.iter().any(|s| s.track_ref() == track);
-            if !kept && !self.in_place() && !extracted.contains(&ExtractRef::Track(track)) {
+            // an extraction of the track or of its metadata carries the
+            // transform as well
+            if !kept && !self.in_place() && !self.extracts_from(track) {
                 errors.push(SpecError::TransformUnused { track });
             }
             if *kind != t.intents.kind() {
@@ -402,7 +472,7 @@ impl RemuxSpec {
             }
             let probe = &probes[track.source];
             match &t.intents {
-                Intents::Video(video) => {
+                Intents::Video(set) => {
                     // the conversion reads the stream itself, and only
                     // these two containers hand it over
                     let container = &probe.container;
@@ -410,22 +480,31 @@ impl RemuxSpec {
                         errors.push(SpecError::TransformNotMatroska { track });
                         continue;
                     }
+                    let Some(video) = probe.video(track.id) else {
+                        continue;
+                    };
 
-                    if let Some(dv) = &video.dolby_vision {
-                        if dv.asks_nothing() && video.hdr10plus.is_none() {
+                    if let Some(dv) = &set.dolby_vision {
+                        if dv.asks_nothing() && set.hdr10plus.is_none() {
                             errors.push(SpecError::DolbyVisionChangesNothing { track });
                         }
-                        match dolby_vision_blocker(track, probe) {
-                            Some(blocker) => errors.push(blocker),
-                            None => errors.extend(dolby_vision_gates(track, dv, probe)),
+                        match rpu_source(track, dv, video, probe, files) {
+                            Err(blocker) => errors.push(blocker),
+                            Ok(rpu) => {
+                                errors.extend(dolby_vision_gates(track, dv, video, rpu, files));
+                            }
                         }
                     }
-                    let hdr10plus = probe
-                        .video(track.id)
-                        .and_then(|v| v.bitstream.as_ref())
-                        .is_some_and(|b| b.hdr10plus);
-                    if video.hdr10plus.is_some() && !hdr10plus {
-                        errors.push(SpecError::NoHdr10Plus { track });
+                    match &set.hdr10plus {
+                        Some(Hdr10Plus::Drop) if !has_hdr10plus(video) => {
+                            errors.push(SpecError::NoHdr10Plus { track });
+                        }
+                        Some(Hdr10Plus::File(path)) => {
+                            let checked = require_hevc(track, video)
+                                .and_then(|()| checked_json(track, path, video, files));
+                            errors.extend(checked.err());
+                        }
+                        Some(Hdr10Plus::Drop) | None => {}
                     }
                 }
                 Intents::Audio(_) | Intents::Subtitle(_) => {
@@ -480,21 +559,31 @@ impl RemuxSpec {
     /// Whether mkvpropedit can realize this spec against this source in
     /// place: a Matroska file, at least one change, and no change that needs
     /// a full remux
-    pub fn in_place_possible(&self, probes: &[MediaInfo]) -> bool {
-        in_place_blockers(self, probes).is_empty()
+    pub fn in_place_possible(&self, probes: &[MediaInfo], files: &HdrMetadataFiles) -> bool {
+        in_place_blockers(self, probes, files).is_empty()
+    }
+
+    /// Every file the job reads: the mkvmerge sources and the metadata
+    /// files
+    fn inputs(&self) -> impl Iterator<Item = &Path> {
+        self.read_sources().chain(self.hdr_metadata_files())
     }
 }
 
 /// Why this spec cannot run in place; empty = mkvpropedit can realize it
 /// against this source
-fn in_place_blockers(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<SpecError> {
+fn in_place_blockers(
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+    files: &HdrMetadataFiles,
+) -> Vec<SpecError> {
     let mut errors = Vec::new();
 
     if !probes[0].container.is_matroska() {
         errors.push(SpecError::InPlaceNotMatroska);
     }
 
-    let changes = changes(spec, probes);
+    let changes = changes(spec, probes, files);
     let remuxes: Vec<&Change> = changes.iter().filter(|c| c.needs_remux()).collect();
     if remuxes.is_empty() && !changes.iter().any(Change::touches_container) {
         errors.push(SpecError::InPlaceNothingToDo);
@@ -527,19 +616,18 @@ pub(super) fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option
     }
 }
 
-/// What the target and the edits of `dolby_vision` break, given the RPU
-/// of `track`
+/// What the target and the edits of `dolby_vision` break, given `rpu`,
+/// the RPU the pass starts from, and `video`, the track it is written into
 fn dolby_vision_gates(
     track: TrackRef,
     dolby_vision: &DolbyVision,
-    probe: &MediaInfo,
+    video: &VideoTrack,
+    rpu: Option<RpuInfo>,
+    files: &HdrMetadataFiles,
 ) -> Vec<SpecError> {
     let mut errors = Vec::new();
-    let Some(video) = probe.video(track.id) else {
-        return errors;
-    };
 
-    if !track_targets(video).contains(&dolby_vision.target) {
+    if !targets(video, &dolby_vision.source, files).contains(&dolby_vision.target) {
         errors.push(SpecError::DolbyVisionTargetUnavailable {
             track,
             target: dolby_vision.target,
@@ -559,22 +647,166 @@ fn dolby_vision_gates(
     {
         errors.push(SpecError::ActiveAreaExceedsFrame { track });
     }
-    if dolby_vision.cm_version.is_some() && video.rpu.is_some_and(|r| r.dm_version != 2) {
+    // a generated RPU is CM v4.0, so it has the blocks to remove
+    if dolby_vision.cm_version.is_some() && rpu.is_some_and(|r| r.dm_version != 2) {
         errors.push(SpecError::DolbyVisionCmAlready { track });
     }
 
     errors
 }
 
+/// The RPU the pass starts from: the track's own, the file's first, or
+/// `None` for a generated one.
+fn rpu_source(
+    track: TrackRef,
+    dolby_vision: &DolbyVision,
+    video: &VideoTrack,
+    probe: &MediaInfo,
+    files: &HdrMetadataFiles,
+) -> Result<Option<RpuInfo>, SpecError> {
+    match &dolby_vision.source {
+        RpuSource::Track => match dolby_vision_blocker(track, probe) {
+            Some(blocker) => Err(blocker),
+            None => Ok(video.rpu),
+        },
+        RpuSource::File(path) => {
+            require_hevc(track, video)?;
+            if video.rpu.is_none() && !is_pq(video) && !is_hlg(video) {
+                return Err(SpecError::DolbyVisionNeedsHdr {
+                    track,
+                    found: video.hdr,
+                });
+            }
+
+            checked_rpu_file(track, path, video, files).map(Some)
+        }
+        RpuSource::Hdr10Plus { file, .. } => {
+            require_hevc(track, video)?;
+            match file {
+                Some(path) => checked_json(track, path, video, files)?,
+                None if !has_hdr10plus(video) => {
+                    return Err(SpecError::NoHdr10PlusToGenerate { track });
+                }
+                None => {}
+            }
+            if dolby_vision.level6.is_none() && video.level6().is_none() {
+                return Err(SpecError::GeneratedWithoutLevel6 { track });
+            }
+
+            Ok(None)
+        }
+    }
+}
+
+/// Refuse `video` unless it is HEVC, since nothing can be written into
+/// the frames of another codec
+fn require_hevc(track: TrackRef, video: &VideoTrack) -> Result<(), SpecError> {
+    if is_hevc(video) {
+        Ok(())
+    } else {
+        Err(SpecError::NotHevc {
+            track,
+            codec: video.common.codec.clone(),
+        })
+    }
+}
+
+/// What the file at `path` was read to hold, or why it cannot be used
+fn read<'a>(
+    track: TrackRef,
+    path: &Path,
+    files: &'a HdrMetadataFiles,
+) -> Result<&'a HdrMetadataFile, SpecError> {
+    match files.get(path) {
+        Some(Ok(file)) => Ok(file),
+        Some(Err(error)) => Err(unreadable(track, path, error.to_string())),
+        None => Err(unreadable(track, path, "the file was not read".to_owned())),
+    }
+}
+
+fn unreadable(track: TrackRef, path: &Path, reason: String) -> SpecError {
+    SpecError::HdrMetadataFileUnreadable {
+        track,
+        path: path.to_owned(),
+        reason,
+    }
+}
+
+/// The first RPU of the file at `path`, once the file is read
+fn checked_rpu_file(
+    track: TrackRef,
+    path: &Path,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+) -> Result<RpuInfo, SpecError> {
+    let (count, first) = match read(track, path, files)? {
+        HdrMetadataFile::Rpu { count, first } => (*count, *first),
+        HdrMetadataFile::Hdr10Plus { .. } => {
+            let reason = "the file holds HDR10+ metadata, not RPUs".to_owned();
+            return Err(unreadable(track, path, reason));
+        }
+    };
+    // an unknown frame count is checked at the end of the pass
+    if let Some(frames) = video.common.frames.filter(|frames| *frames != count) {
+        return Err(SpecError::RpuFileCount {
+            track,
+            rpus: count,
+            frames,
+        });
+    }
+    if file_targets(video, first).is_empty() {
+        return Err(SpecError::RpuFileProfile {
+            track,
+            profile: first.profile,
+        });
+    }
+
+    Ok(first)
+}
+
+/// Whether the HDR10+ JSON at `path` can be written into `video`
+fn checked_json(
+    track: TrackRef,
+    path: &Path,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+) -> Result<(), SpecError> {
+    if !is_pq(video) {
+        return Err(SpecError::Hdr10PlusNeedsPq {
+            track,
+            found: video.hdr,
+        });
+    }
+    let count = match read(track, path, files)? {
+        HdrMetadataFile::Hdr10Plus { count } => *count,
+        HdrMetadataFile::Rpu { .. } => {
+            let reason = "the file holds RPUs, not HDR10+ metadata".to_owned();
+            return Err(unreadable(track, path, reason));
+        }
+    };
+    match video.common.frames {
+        Some(frames) if frames != count => Err(SpecError::Hdr10PlusFileCount {
+            track,
+            entries: count,
+            frames,
+        }),
+        // an unknown frame count is checked at the end of the pass
+        Some(_) | None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{BitstreamInfo, DoviInfo, DvProfile, Enhancement, RpuInfo, Track};
-    use crate::spec::{
-        CmVersion, DolbyVision, DvTarget, Extraction, Hdr10Plus, Offer, SubtitleIntents,
-        TrackSelection, TrackSync, TrackTransform, VideoIntents, offers,
+    use crate::probe::{
+        BitstreamInfo, DoviInfo, DvProfile, Enhancement, Hdr10Info, HdrMetadataFileError, Level6,
+        RpuInfo, Track,
     };
-    use crate::testing::{attachment, info, subtitle, video};
+    use crate::spec::{
+        CmVersion, DolbyVision, DvTarget, Extraction, Hdr10Plus, Offer, PeakSource,
+        SubtitleIntents, TrackSelection, TrackSync, TrackTransform, VideoIntents, offers,
+    };
+    use crate::testing::{attachment, hdr10, info, subtitle, video};
     use std::path::Path;
     use std::slice::from_ref;
 
@@ -604,7 +836,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            spec.validate(from_ref(&info)),
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![
                 SpecError::DuplicateAttachment { id: 1 },
                 SpecError::UnknownAttachment { id: 9 },
@@ -626,7 +858,7 @@ mod tests {
             ..spec.tracks[0].clone()
         });
         assert_eq!(
-            spec.validate(from_ref(&info)),
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![
                 SpecError::DuplicateTrack {
                     track: TrackRef::input(0)
@@ -640,7 +872,7 @@ mod tests {
         let mut empty = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
         empty.tracks.clear();
         assert_eq!(
-            empty.validate(from_ref(&info)),
+            empty.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![SpecError::NoTracksSelected])
         );
     }
@@ -650,7 +882,7 @@ mod tests {
         let info = info(vec![audio(0, None)]);
         let spec = RemuxSpec::keeping_all(&info, "movie.mkv", "movie.mkv");
         assert_eq!(
-            spec.validate(from_ref(&info)),
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![SpecError::OutputIsInput])
         );
 
@@ -658,7 +890,7 @@ mod tests {
         if cfg!(any(windows, target_os = "macos")) {
             let spec = RemuxSpec::keeping_all(&info, "Movie.MKV", "movie.mkv");
             assert_eq!(
-                spec.validate(from_ref(&info)),
+                spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
                 Err(vec![SpecError::OutputIsInput])
             );
         }
@@ -673,7 +905,7 @@ mod tests {
         // a directory is never a valid output
         let spec = RemuxSpec::keeping_all(&info, "in.mkv", &dir);
         assert_eq!(
-            spec.validate(from_ref(&info)),
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![SpecError::OutputIsDirectory])
         );
 
@@ -681,18 +913,24 @@ mod tests {
         let fresh = dir.join("fresh.mkv");
         let _ = std::fs::remove_file(&fresh);
         let spec = RemuxSpec::keeping_all(&info, "in.mkv", &fresh);
-        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // an existing file is refused unless overwrite is set
         let existing = dir.join("existing.mkv");
         std::fs::write(&existing, b"precious").unwrap();
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", &existing);
         assert_eq!(
-            spec.validate(from_ref(&info)),
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![SpecError::OutputExists])
         );
         spec.overwrite = true;
-        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -717,7 +955,7 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&info, &input, &alias);
         spec.overwrite = true; // even an explicit overwrite must not clobber the input
         assert_eq!(
-            spec.validate(from_ref(&info)),
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![SpecError::OutputIsInput])
         );
     }
@@ -728,21 +966,24 @@ mod tests {
 
         let spec = RemuxSpec::keeping_all(&info, "out.mkv.remuxkit-tmp", "out.mkv");
         assert_eq!(
-            spec.validate(from_ref(&info)),
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![SpecError::InputIsStaging])
         );
 
         if cfg!(any(windows, target_os = "macos")) {
             let spec = RemuxSpec::keeping_all(&info, "OUT.MKV.REMUXKIT-TMP", "out.mkv");
             assert_eq!(
-                spec.validate(from_ref(&info)),
+                spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
                 Err(vec![SpecError::InputIsStaging])
             );
         }
 
         // a same-named file elsewhere is fine
         let spec = RemuxSpec::keeping_all(&info, "elsewhere/out.mkv.remuxkit-tmp", "out.mkv");
-        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -755,7 +996,10 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&probe, "movie.mkv", "movie.mkv");
         spec.destination = Destination::InPlace;
         spec.tracks[1].forced = Some(true);
-        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -767,7 +1011,7 @@ mod tests {
         let mut idle = RemuxSpec::keeping_all(&probe, "movie.mkv", "out.mkv");
         idle.destination = Destination::InPlace;
         assert_eq!(
-            idle.validate(from_ref(&probe)),
+            idle.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::InPlaceNothingToDo])
         );
 
@@ -776,7 +1020,7 @@ mod tests {
         dropping.destination = Destination::InPlace;
         dropping.select_tracks(&[0].map(TrackRef::input)).unwrap();
         assert_eq!(
-            dropping.validate(from_ref(&probe)),
+            dropping.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::InPlaceNeedsRemux {
                 change: "drop audio #1".to_owned()
             }])
@@ -788,7 +1032,7 @@ mod tests {
         mixed.select_tracks(&[1, 0].map(TrackRef::input)).unwrap();
         mixed.tracks[0].forced = Some(true);
         assert_eq!(
-            mixed.validate(from_ref(&probe)),
+            mixed.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::InPlaceNeedsRemux {
                 change: "reorder tracks".to_owned()
             }])
@@ -804,7 +1048,7 @@ mod tests {
         spec.destination = Destination::InPlace;
         spec.tracks[1].forced = Some(true);
         assert_eq!(
-            spec.validate(from_ref(&mp4)),
+            spec.validate(from_ref(&mp4), &HdrMetadataFiles::new()),
             Err(vec![SpecError::InPlaceNotMatroska])
         );
     }
@@ -817,7 +1061,7 @@ mod tests {
         // the file changed: the probed UID no longer matches the spec's
         spec.tracks[1].uid = Some(8);
         assert_eq!(
-            spec.validate(from_ref(&info)),
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![SpecError::UidMismatch {
                 track: TrackRef::input(1),
                 spec: 8,
@@ -829,7 +1073,7 @@ mod tests {
         spec.tracks[1].uid = Some(7);
         spec.tracks[1].kind = TrackKind::Subtitle;
         assert_eq!(
-            spec.validate(from_ref(&info)),
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
             Err(vec![SpecError::KindMismatch {
                 track: TrackRef::input(1),
                 spec: TrackKind::Subtitle,
@@ -840,7 +1084,10 @@ mod tests {
         // a selection without a UID (non-Matroska source) is not stale
         spec.tracks[1].kind = TrackKind::Audio;
         spec.tracks[1].uid = None;
-        assert_eq!(spec.validate(from_ref(&info)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     /// The input (video 0, audio 1) with `extra.mkv` (audio 0 with UID 9,
@@ -862,7 +1109,11 @@ mod tests {
     #[test]
     fn tracks_are_addressed_per_source() {
         let (probes, spec) = with_extra();
-        assert_eq!(spec.validate(&probes), Ok(()), "1 and 1:1 differ");
+        assert_eq!(
+            spec.validate(&probes, &HdrMetadataFiles::new()),
+            Ok(()),
+            "1 and 1:1 differ"
+        );
         assert_eq!(
             spec.sources().collect::<Vec<_>>(),
             [Path::new("in.mkv"), Path::new("extra.mkv")]
@@ -890,7 +1141,7 @@ mod tests {
             ..spec.tracks[3].clone()
         });
         assert_eq!(
-            broken.validate(&probes),
+            broken.validate(&probes, &HdrMetadataFiles::new()),
             Err(vec![
                 SpecError::UidMismatch {
                     track: TrackRef { source: 1, id: 0 },
@@ -910,7 +1161,7 @@ mod tests {
         let mut clobbering = spec.clone();
         clobbering.destination = Destination::new_file("extra.mkv");
         assert_eq!(
-            clobbering.validate(&probes),
+            clobbering.validate(&probes, &HdrMetadataFiles::new()),
             Err(vec![SpecError::OutputIsInput])
         );
     }
@@ -922,12 +1173,15 @@ mod tests {
         let (probes, mut spec) = with_extra();
         spec.tracks.retain(|t| t.source == 0);
         spec.destination = Destination::new_file("extra.mkv");
-        assert_eq!(spec.validate(&probes), Ok(()));
+        assert_eq!(spec.validate(&probes, &HdrMetadataFiles::new()), Ok(()));
 
         // still borrowed, still blocked
         let (probes, mut spec) = with_extra();
         spec.destination = Destination::new_file("extra.mkv");
-        assert_eq!(spec.validate(&probes), Err(vec![SpecError::OutputIsInput]));
+        assert_eq!(
+            spec.validate(&probes, &HdrMetadataFiles::new()),
+            Err(vec![SpecError::OutputIsInput])
+        );
     }
 
     fn coded(mut track: Track, codec_id: &str) -> Track {
@@ -952,14 +1206,17 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
         spec.extracts
             .push(Extraction::track(TrackRef::input(1), "in.ac3"));
-        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
         assert!(!spec.destination.writes_container());
         assert_eq!(spec.target(), Path::new("in.mkv"));
 
         // an edit has nowhere to go
         spec.tracks[2].forced = Some(true);
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::UntouchedWithEdits])
         );
 
@@ -967,7 +1224,7 @@ mod tests {
         spec.tracks[2].forced = None;
         spec.extracts.clear();
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::UntouchedNothingToDo])
         );
     }
@@ -984,7 +1241,7 @@ mod tests {
             Extraction::track(TrackRef::input(3), "in.dvb"),
         ];
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![
                 SpecError::DuplicateExtraction {
                     subject: ExtractRef::Track(TrackRef::input(1))
@@ -1005,7 +1262,10 @@ mod tests {
         excluded
             .extracts
             .push(Extraction::track(TrackRef::input(1), "in.ac3"));
-        assert_eq!(excluded.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            excluded.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // mkvextract reads Matroska only
         let mp4 = info(vec![video(0), audio(1, None)]);
@@ -1013,7 +1273,7 @@ mod tests {
         spec.extracts
             .push(Extraction::track(TrackRef::input(1), "in.aac"));
         assert_eq!(
-            spec.validate(from_ref(&mp4)),
+            spec.validate(from_ref(&mp4), &HdrMetadataFiles::new()),
             Err(vec![SpecError::ExtractNotMatroska {
                 subject: ExtractRef::Track(TrackRef::input(1))
             }])
@@ -1031,7 +1291,7 @@ mod tests {
             Extraction::attachment(9, "nine.bin"),
         ];
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![
                 SpecError::DuplicateExtraction {
                     subject: ExtractRef::Attachment(1)
@@ -1041,12 +1301,15 @@ mod tests {
         );
 
         spec.extracts.truncate(1);
-        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
         assert_eq!(spec.extracts[0].source(), 0);
 
         probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::ExtractNotMatroska {
                 subject: ExtractRef::Attachment(1)
             }])
@@ -1065,7 +1328,7 @@ mod tests {
             Extraction::track(TrackRef::input(1), "in.mkv"),
         ];
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![
                 SpecError::ExtractPathClash {
                     path: "out.mkv".into()
@@ -1083,7 +1346,7 @@ mod tests {
             Extraction::track(TrackRef::input(2), "x.ac3"),
         ];
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::ExtractPathClash {
                 path: "x.ac3".into()
             }])
@@ -1103,7 +1366,7 @@ mod tests {
             [PathBuf::from("x.idx"), PathBuf::from("x.sub")]
         );
         assert_eq!(
-            spec.validate(from_ref(&vobsub)),
+            spec.validate(from_ref(&vobsub), &HdrMetadataFiles::new()),
             Err(vec![SpecError::ExtractPathClash {
                 path: "x.sub".into()
             }])
@@ -1112,7 +1375,10 @@ mod tests {
             Extraction::track(TrackRef::input(1), "x.idx"),
             Extraction::track(TrackRef::input(2), "x.sub"),
         ];
-        assert_eq!(spec.validate(from_ref(&vobsub)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&vobsub), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // what exists at the path is precious unless overwrite says otherwise
         let dir = std::env::temp_dir().join("remuxkit-spec-extract");
@@ -1123,18 +1389,21 @@ mod tests {
         spec.extracts
             .push(Extraction::track(TrackRef::input(1), &existing));
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::ExtractExists {
                 path: existing.clone()
             }])
         );
         spec.overwrite = true;
-        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // a directory is never a file to write, consent or not
         spec.extracts = vec![Extraction::track(TrackRef::input(1), &dir)];
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::ExtractIsDirectory { path: dir.clone() }])
         );
 
@@ -1145,7 +1414,7 @@ mod tests {
         spec.extracts
             .push(Extraction::track(TrackRef::input(3), dir.join("subs.idx")));
         assert_eq!(
-            spec.validate(from_ref(&vobsub)),
+            spec.validate(from_ref(&vobsub), &HdrMetadataFiles::new()),
             Err(vec![SpecError::ExtractExists { path: twin.clone() }])
         );
         let _ = std::fs::remove_file(twin);
@@ -1163,7 +1432,7 @@ mod tests {
         spec.extracts
             .push(Extraction::track(TrackRef::input(1), "in.ac3"));
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::OutputExists])
         );
     }
@@ -1186,7 +1455,10 @@ mod tests {
         let mut clobbering = spec.clone();
         clobbering.destination = Destination::new_file("extra.mkv");
         assert_eq!(
-            clobbering.validate(&[input.clone(), extra.clone(), extra.clone()]),
+            clobbering.validate(
+                &[input.clone(), extra.clone(), extra.clone()],
+                &HdrMetadataFiles::new()
+            ),
             Err(vec![SpecError::OutputIsInput])
         );
 
@@ -1204,7 +1476,10 @@ mod tests {
             spec.extracts,
             [Extraction::track(TrackRef { source: 1, id: 1 }, "more.ac3")]
         );
-        assert_eq!(spec.validate(&[input, extra]), Ok(()));
+        assert_eq!(
+            spec.validate(&[input, extra], &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     /// Video 0, audio 1 (default, `eng`/`en-US`, "Surround"), audio 2
@@ -1238,12 +1513,12 @@ mod tests {
         probe.attachments.push(attachment(1));
 
         // no changes: nothing to apply
-        assert!(!spec(&probe).in_place_possible(from_ref(&probe)));
+        assert!(!spec(&probe).in_place_possible(from_ref(&probe), &HdrMetadataFiles::new()));
 
         // a metadata edit qualifies
         let mut s = spec(&probe);
         s.tracks[1].forced = Some(true);
-        assert!(s.in_place_possible(from_ref(&probe)));
+        assert!(s.in_place_possible(from_ref(&probe), &HdrMetadataFiles::new()));
 
         // so does an attachment swap
         let mut s = spec(&probe);
@@ -1251,18 +1526,18 @@ mod tests {
             path: "cover.png".into(),
             name: None,
         }];
-        assert!(s.in_place_possible(from_ref(&probe)));
+        assert!(s.in_place_possible(from_ref(&probe), &HdrMetadataFiles::new()));
 
         // a drop alongside poisons the whole set
         s.select_tracks(&[0, 1, 3].map(TrackRef::input)).unwrap();
-        assert!(!s.in_place_possible(from_ref(&probe)));
+        assert!(!s.in_place_possible(from_ref(&probe), &HdrMetadataFiles::new()));
 
         // never for a non-Matroska source
         let mut mp4 = sample();
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         let mut s = spec(&mp4);
         s.tracks[1].forced = Some(true);
-        assert!(!s.in_place_possible(from_ref(&mp4)));
+        assert!(!s.in_place_possible(from_ref(&mp4), &HdrMetadataFiles::new()));
     }
 
     #[test]
@@ -1274,13 +1549,13 @@ mod tests {
         s.extracts
             .push(Extraction::track(TrackRef::input(1), "in.ac3"));
         assert_eq!(
-            in_place_blockers(&s, from_ref(&probe)),
+            in_place_blockers(&s, from_ref(&probe), &HdrMetadataFiles::new()),
             vec![SpecError::InPlaceNothingToDo]
         );
 
         // beside a metadata edit it is an ordinary two-step job
         s.tracks[1].forced = Some(true);
-        assert!(s.in_place_possible(from_ref(&probe)));
+        assert!(s.in_place_possible(from_ref(&probe), &HdrMetadataFiles::new()));
     }
 
     /// `matroska()` with its video declaring Dolby Vision `profile`, the
@@ -1346,24 +1621,36 @@ mod tests {
         // kept
         let mut kept = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         kept.transforms.push(to_dv81(video));
-        assert_eq!(kept.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            kept.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // kept and extracted
         kept.extracts.push(Extraction::track(video, "in.hevc"));
-        assert_eq!(kept.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            kept.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // extracted only, beside a container without it
         let mut extracted = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         extracted.select_tracks(&[TrackRef::input(1)]).unwrap();
         extracted.extracts.push(Extraction::track(video, "in.hevc"));
         extracted.transforms.push(to_dv81(video));
-        assert_eq!(extracted.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            extracted.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // extracted only, no container at all
         let mut untouched = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
         untouched.extracts.push(Extraction::track(video, "in.hevc"));
         untouched.transforms.push(to_dv81(video));
-        assert_eq!(untouched.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            untouched.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1376,19 +1663,25 @@ mod tests {
             change: "video #0 Dolby Vision: P7 → P8.1".to_owned(),
         };
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![needs_remux.clone()]),
             "the one blocker, not also nothing to do"
         );
-        assert!(!spec.in_place_possible(from_ref(&probe)));
+        assert!(!spec.in_place_possible(from_ref(&probe), &HdrMetadataFiles::new()));
 
         spec.tracks[1].forced = Some(true);
-        assert_eq!(spec.validate(from_ref(&probe)), Err(vec![needs_remux]));
+        assert_eq!(
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Err(vec![needs_remux])
+        );
 
         // its extraction carries the result beside the in-place edit
         spec.extracts.push(Extraction::track(video, "in.hevc"));
-        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
-        assert!(spec.in_place_possible(from_ref(&probe)));
+        assert_eq!(
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
+        assert!(spec.in_place_possible(from_ref(&probe), &HdrMetadataFiles::new()));
     }
 
     #[test]
@@ -1400,7 +1693,7 @@ mod tests {
         twice.transforms.push(to_dv81(video));
         twice.transforms.push(to_dv81(video));
         assert_eq!(
-            twice.validate(from_ref(&probe)),
+            twice.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::DuplicateTransform { track: video }])
         );
 
@@ -1410,7 +1703,7 @@ mod tests {
             intents: Intents::Video(VideoIntents::default()),
         });
         assert_eq!(
-            empty.validate(from_ref(&probe)),
+            empty.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::TransformEmpty { track: video }])
         );
     }
@@ -1425,7 +1718,7 @@ mod tests {
         unused.select_tracks(&[TrackRef::input(1)]).unwrap();
         unused.transforms.push(to_dv81(video));
         assert_eq!(
-            unused.validate(from_ref(&probe)),
+            unused.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::TransformUnused { track: video }])
         );
 
@@ -1433,7 +1726,7 @@ mod tests {
         let mut audio = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         audio.transforms.push(to_dv81(TrackRef::input(1)));
         assert_eq!(
-            audio.validate(from_ref(&probe)),
+            audio.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::TransformKind {
                 track: TrackRef::input(1),
                 kind: TrackKind::Video,
@@ -1447,7 +1740,7 @@ mod tests {
             .transforms
             .push(to_dv81(TrackRef { source: 1, id: 0 }));
         assert_eq!(
-            unknown.validate(from_ref(&probe)),
+            unknown.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![
                 SpecError::UnknownTrack {
                     track: TrackRef::input(9)
@@ -1465,7 +1758,7 @@ mod tests {
         let with_transform = |probe: &MediaInfo| {
             let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
             spec.transforms.push(to_dv81(video));
-            spec.validate(from_ref(probe))
+            spec.validate(from_ref(probe), &HdrMetadataFiles::new())
         };
 
         let mut mp4 = dolby_vision(DvProfile::P7);
@@ -1563,13 +1856,16 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&probe, "in.hevc", "out.mkv");
         spec.extracts.push(Extraction::track(track, "conv.hevc"));
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::ExtractNotMatroska {
                 subject: ExtractRef::Track(track),
             }])
         );
         spec.transforms.push(to_dv81(track));
-        assert_eq!(spec.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1586,7 +1882,7 @@ mod tests {
             video.rpu = profile.map(rpu);
             let mut spec = RemuxSpec::keeping_all(&probe, "in.hevc", "out.mkv");
             spec.transforms.push(to_dv81(track));
-            spec.validate(from_ref(&probe))
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new())
         };
 
         assert_eq!(bare(Some(DvProfile::P7)), Ok(()));
@@ -1613,7 +1909,7 @@ mod tests {
                     hdr10plus: None,
                 }),
             });
-            spec.validate(from_ref(&probe))
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new())
         };
         let target = |target| DolbyVision {
             target,
@@ -1688,7 +1984,7 @@ mod tests {
             }),
         });
         assert_eq!(
-            spec.validate(from_ref(&probe)),
+            spec.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::NoHdr10Plus { track: video }])
         );
         let mut plus = probe.clone();
@@ -1696,7 +1992,10 @@ mod tests {
             unreachable!("track 0 is the video");
         };
         v.bitstream.as_mut().unwrap().hdr10plus = true;
-        assert_eq!(spec.validate(from_ref(&plus)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&plus), &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     fn synced(track: TrackRef, sync: TrackSync) -> TrackTransform {
@@ -1721,12 +2020,18 @@ mod tests {
         // kept: the remux applies it as it writes the track
         let mut kept = spec(&probe);
         kept.transforms.push(synced(subtitle, shift(-1500)));
-        assert_eq!(kept.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            kept.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // extracted as well: the extraction carries the source's own
         // timestamps, but the output still carries the sync
         kept.extracts.push(Extraction::track(subtitle, "subs.srt"));
-        assert_eq!(kept.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            kept.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // extracted only: mkvextract copies the timestamps as they are,
         // so nothing would apply the shift
@@ -1737,7 +2042,7 @@ mod tests {
             .push(Extraction::track(subtitle, "subs.srt"));
         extracted.transforms.push(synced(subtitle, shift(250)));
         assert_eq!(
-            extracted.validate(from_ref(&probe)),
+            extracted.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::SyncNotCarried { track: subtitle }])
         );
 
@@ -1746,7 +2051,7 @@ mod tests {
         let mut in_place = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::InPlace);
         in_place.transforms.push(synced(subtitle, shift(250)));
         assert_eq!(
-            in_place.validate(from_ref(&probe)),
+            in_place.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![
                 SpecError::InPlaceNeedsRemux {
                     change: "subtitle #2 sync: +250 ms".to_owned(),
@@ -1767,7 +2072,7 @@ mod tests {
             .push(Extraction::track(from_extra, "subs.srt"));
         borrowed.transforms.push(synced(from_extra, shift(250)));
         assert_eq!(
-            borrowed.validate(&[probe.clone(), extra.clone()]),
+            borrowed.validate(&[probe.clone(), extra.clone()], &HdrMetadataFiles::new()),
             Err(vec![SpecError::SyncNotCarried { track: from_extra }])
         );
 
@@ -1778,7 +2083,10 @@ mod tests {
             .extracts
             .push(Extraction::track(from_extra, "subs.srt"));
         kept_extra.transforms.push(synced(from_extra, shift(250)));
-        assert_eq!(kept_extra.validate(&[probe, extra]), Ok(()));
+        assert_eq!(
+            kept_extra.validate(&[probe, extra], &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1792,7 +2100,7 @@ mod tests {
             .transforms
             .push(synced(subtitle, TrackSync::default()));
         assert_eq!(
-            nothing.validate(from_ref(&probe)),
+            nothing.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::SyncMovesNothing { track: subtitle }])
         );
 
@@ -1803,7 +2111,7 @@ mod tests {
             intents: Intents::Subtitle(SubtitleIntents::default()),
         });
         assert_eq!(
-            none.validate(from_ref(&probe)),
+            none.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::TransformEmpty { track: subtitle }])
         );
 
@@ -1816,7 +2124,10 @@ mod tests {
                 stretch: Some("25/23.976".parse().unwrap()),
             },
         ));
-        assert_eq!(stretched.validate(from_ref(&probe)), Ok(()));
+        assert_eq!(
+            stretched.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // a subtitle intent on the audio track
         let mut audio = spec(&probe);
@@ -1824,7 +2135,7 @@ mod tests {
             .transforms
             .push(synced(TrackRef::input(1), shift(250)));
         assert_eq!(
-            audio.validate(from_ref(&probe)),
+            audio.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::TransformKind {
                 track: TrackRef::input(1),
                 kind: TrackKind::Subtitle,
@@ -1843,7 +2154,7 @@ mod tests {
         let validated = |sync| {
             let mut s = spec(&probe);
             s.transforms.push(audio_sync(sync));
-            s.validate(from_ref(&probe))
+            s.validate(from_ref(&probe), &HdrMetadataFiles::new())
         };
 
         assert_eq!(validated(shift(-80)), Ok(()));
@@ -1874,7 +2185,7 @@ mod tests {
         dropped.extracts.push(Extraction::track(audio, "in.ac3"));
         dropped.transforms.push(audio_sync(shift(-80)));
         assert_eq!(
-            dropped.validate(from_ref(&probe)),
+            dropped.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::SyncNotCarried { track: audio }])
         );
     }
@@ -1895,7 +2206,7 @@ mod tests {
                 },
             ));
             assert_eq!(
-                s.validate(from_ref(&probe)),
+                s.validate(from_ref(&probe), &HdrMetadataFiles::new()),
                 Err(vec![SpecError::SyncStretchInvalid {
                     track: subtitle,
                     stretch,
@@ -1917,14 +2228,17 @@ mod tests {
         let source = s.add_extra("subs.srt".into(), &srt).unwrap();
         let borrowed = TrackRef { source, id: 0 };
         s.transforms.push(synced(borrowed, shift(-1500)));
-        assert_eq!(s.validate(&[probe.clone(), srt.clone()]), Ok(()));
+        assert_eq!(
+            s.validate(&[probe.clone(), srt.clone()], &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         // the same source still refuses a conversion
         let mut converted = spec(&probe);
         converted.add_extra("subs.srt".into(), &srt).unwrap();
         converted.transforms.push(to_dv81(borrowed));
         assert_eq!(
-            converted.validate(&[probe, srt]),
+            converted.validate(&[probe, srt], &HdrMetadataFiles::new()),
             Err(vec![SpecError::TransformKind {
                 track: borrowed,
                 kind: TrackKind::Video,
@@ -1948,7 +2262,7 @@ mod tests {
                     ..AudioIntents::default()
                 }),
             });
-            s.validate(from_ref(&probe))
+            s.validate(from_ref(&probe), &HdrMetadataFiles::new())
         };
 
         assert_eq!(encoded(AudioCodec::Opus, Some(256)), Ok(()));
@@ -1973,6 +2287,453 @@ mod tests {
         assert_eq!(
             lossy.to_string(),
             "track 1: Opus is lossy, so it needs a bitrate"
+        );
+    }
+
+    /// A Matroska file with the PQ HEVC track of `hdr10`, `frames` long
+    fn pq(frames: Option<u64>) -> MediaInfo {
+        let mut probe = info(vec![hdr10(0)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        probe.tracks[0].common_mut().unwrap().frames = frames;
+        probe
+    }
+
+    /// `probe` with its track 0 declared HLG rather than PQ
+    fn on_hlg(mut probe: MediaInfo) -> MediaInfo {
+        let Track::Video(v) = &mut probe.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        v.color.transfer = Some("arib-std-b67".to_owned());
+        v.hdr = HdrFormat::Sdr;
+        probe
+    }
+
+    /// `probe` with its track 0 coded as AV1
+    fn as_av1(mut probe: MediaInfo) -> MediaInfo {
+        let common = probe.tracks[0].common_mut().unwrap();
+        (common.codec, common.codec_id) = ("av1".to_owned(), None);
+        probe
+    }
+
+    /// `path` read as `file`
+    fn read(path: &str, file: Result<HdrMetadataFile, HdrMetadataFileError>) -> HdrMetadataFiles {
+        HdrMetadataFiles::from([(PathBuf::from(path), file)])
+    }
+
+    /// An RPU file of `count` RPUs whose first says `profile`, CM v4.0,
+    /// letterboxed
+    fn rpu_file(count: u64, profile: u8, mapped: bool) -> HdrMetadataFile {
+        HdrMetadataFile::Rpu {
+            count,
+            first: RpuInfo {
+                profile,
+                enhancement: None,
+                dm_version: 2,
+                active_area: Some([0, 0, 280, 280]),
+                level6: None,
+                mapped,
+            },
+        }
+    }
+
+    /// The spec keeping all of `probe`, with `video` on its track 0
+    fn with_video(
+        probe: &MediaInfo,
+        video: VideoIntents,
+        files: &HdrMetadataFiles,
+    ) -> Result<(), Vec<SpecError>> {
+        let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(video),
+        });
+        spec.validate(from_ref(probe), files)
+    }
+
+    /// The spec keeping all of `probe`, with `dolby_vision` on its track 0
+    fn with_dv(
+        probe: &MediaInfo,
+        dolby_vision: DolbyVision,
+        files: &HdrMetadataFiles,
+    ) -> Result<(), Vec<SpecError>> {
+        let video = VideoIntents {
+            dolby_vision: Some(dolby_vision),
+            hdr10plus: None,
+        };
+        with_video(probe, video, files)
+    }
+
+    #[test]
+    fn an_rpu_file_is_read_counted_and_fits_the_picture() {
+        let video = TrackRef::input(0);
+        let path = "other.rpu.bin";
+        let from_file = |target| DolbyVision {
+            source: RpuSource::File(path.into()),
+            target,
+            ..DolbyVision::default()
+        };
+        let to_81 = || from_file(DvTarget::Profile81);
+        let unreadable = |reason: &str| {
+            Err(vec![SpecError::HdrMetadataFileUnreadable {
+                track: video,
+                path: path.into(),
+                reason: reason.to_owned(),
+            }])
+        };
+        let probe = pq(Some(10));
+
+        // the file's first RPU says the profile, its count the frames
+        let p7 = read(path, Ok(rpu_file(10, 7, true)));
+        assert_eq!(with_dv(&probe, to_81(), &p7), Ok(()));
+        assert_eq!(
+            with_dv(&probe, to_81(), &HdrMetadataFiles::new()),
+            unreadable("the file was not read")
+        );
+        let invalid = HdrMetadataFileError::Invalid("the file holds no RPU".to_owned());
+        assert_eq!(
+            with_dv(&probe, to_81(), &read(path, Err(invalid))),
+            unreadable("the file holds no RPU")
+        );
+        let json = HdrMetadataFile::Hdr10Plus { count: 10 };
+        assert_eq!(
+            with_dv(&probe, to_81(), &read(path, Ok(json))),
+            unreadable("the file holds HDR10+ metadata, not RPUs")
+        );
+        let short = read(path, Ok(rpu_file(9, 7, true)));
+        assert_eq!(
+            with_dv(&probe, to_81(), &short),
+            Err(vec![SpecError::RpuFileCount {
+                track: video,
+                rpus: 9,
+                frames: 10,
+            }])
+        );
+        // a track without a frame count is counted by the pass
+        assert_eq!(with_dv(&pq(None), to_81(), &short), Ok(()));
+        assert_eq!(
+            with_dv(&probe, to_81(), &read(path, Ok(rpu_file(10, 5, false)))),
+            Err(vec![SpecError::RpuFileProfile {
+                track: video,
+                profile: 5,
+            }])
+        );
+
+        // the targets are the file's: a profile 8 file is kept, never made MEL
+        let p8 = read(path, Ok(rpu_file(10, 8, false)));
+        assert_eq!(with_dv(&probe, from_file(DvTarget::Keep), &p8), Ok(()));
+        assert_eq!(
+            with_dv(&probe, from_file(DvTarget::Mel), &p8),
+            Err(vec![SpecError::DolbyVisionTargetUnavailable {
+                track: video,
+                target: DvTarget::Mel,
+            }])
+        );
+        // CM v2.9 asks the file's RPU, which is v4.0 here
+        let v29 = DolbyVision {
+            cm_version: Some(CmVersion::V29),
+            ..from_file(DvTarget::Keep)
+        };
+        assert_eq!(with_dv(&probe, v29, &p8), Ok(()));
+
+        // the picture: HEVC, and PQ or HLG or one with Dolby Vision already
+        assert_eq!(
+            with_dv(&matroska(), to_81(), &p8),
+            Err(vec![SpecError::DolbyVisionNeedsHdr {
+                track: video,
+                found: HdrFormat::Sdr,
+            }])
+        );
+        assert_eq!(
+            with_dv(&as_av1(pq(Some(10))), to_81(), &p8),
+            Err(vec![SpecError::NotHevc {
+                track: video,
+                codec: "av1".to_owned(),
+            }])
+        );
+        assert_eq!(with_dv(&dolby_vision(DvProfile::P7), to_81(), &p7), Ok(()));
+    }
+
+    #[test]
+    fn dolby_vision_is_generated_from_the_tracks_hdr10plus_or_a_json() {
+        let video = TrackRef::input(0);
+        let generate = |file: Option<&str>| DolbyVision {
+            source: RpuSource::Hdr10Plus {
+                peak: PeakSource::Histogram,
+                file: file.map(PathBuf::from),
+            },
+            ..DolbyVision::default()
+        };
+        let none = HdrMetadataFiles::new();
+
+        // the frames carry no HDR10+, then no HDR10 static metadata for L6
+        assert_eq!(
+            with_dv(&pq(Some(10)), generate(None), &none),
+            Err(vec![SpecError::NoHdr10PlusToGenerate { track: video }])
+        );
+        let mut plus = pq(Some(10));
+        let Track::Video(v) = &mut plus.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        v.bitstream = Some(BitstreamInfo {
+            hdr10plus: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            with_dv(&plus, generate(None), &none),
+            Err(vec![SpecError::GeneratedWithoutLevel6 { track: video }])
+        );
+        let l6 = DolbyVision {
+            level6: Some(Level6::default()),
+            ..generate(None)
+        };
+        assert_eq!(with_dv(&plus, l6, &none), Ok(()));
+        let mut mastered = plus.clone();
+        let Track::Video(v) = &mut mastered.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        v.hdr10 = Some(Hdr10Info {
+            max_cll: Some(1000),
+            max_fall: Some(400),
+            min_luminance: Some(0.005),
+            max_luminance: Some(1000.0),
+        });
+        assert_eq!(with_dv(&mastered, generate(None), &none), Ok(()));
+
+        // a generated RPU is 8.1 and CM v4.0: nothing converts it, v2.9
+        // can be asked
+        let to_81 = DolbyVision {
+            target: DvTarget::Profile81,
+            ..generate(None)
+        };
+        assert_eq!(
+            with_dv(&mastered, to_81, &none),
+            Err(vec![SpecError::DolbyVisionTargetUnavailable {
+                track: video,
+                target: DvTarget::Profile81,
+            }])
+        );
+        let v29 = DolbyVision {
+            cm_version: Some(CmVersion::V29),
+            ..generate(None)
+        };
+        assert_eq!(with_dv(&mastered, v29, &none), Ok(()));
+
+        // from a JSON: read, one entry per frame, onto a PQ picture
+        let json = "scenes.hdr10plus.json";
+        let entries = |count| read(json, Ok(HdrMetadataFile::Hdr10Plus { count }));
+        assert_eq!(
+            with_dv(&mastered, generate(Some(json)), &none),
+            Err(vec![SpecError::HdrMetadataFileUnreadable {
+                track: video,
+                path: json.into(),
+                reason: "the file was not read".to_owned(),
+            }])
+        );
+        assert_eq!(
+            with_dv(&mastered, generate(Some(json)), &entries(12)),
+            Err(vec![SpecError::Hdr10PlusFileCount {
+                track: video,
+                entries: 12,
+                frames: 10,
+            }])
+        );
+        assert_eq!(
+            with_dv(&mastered, generate(Some(json)), &entries(10)),
+            Ok(())
+        );
+        // the JSON serves a track whose frames carry none
+        let mut plain = pq(Some(10));
+        let Track::Video(v) = &mut plain.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        v.hdr10 = Some(Hdr10Info {
+            min_luminance: Some(0.005),
+            max_luminance: Some(1000.0),
+            ..Hdr10Info::default()
+        });
+        assert_eq!(with_dv(&plain, generate(Some(json)), &entries(10)), Ok(()));
+        assert_eq!(
+            with_dv(&on_hlg(plain), generate(Some(json)), &entries(10)),
+            Err(vec![SpecError::Hdr10PlusNeedsPq {
+                track: video,
+                found: HdrFormat::Sdr,
+            }])
+        );
+    }
+
+    #[test]
+    fn hdr10plus_from_a_file_goes_onto_a_pq_picture_one_entry_per_frame() {
+        let video = TrackRef::input(0);
+        let json = "other.hdr10plus.json";
+        let from_file = || VideoIntents {
+            dolby_vision: None,
+            hdr10plus: Some(Hdr10Plus::File(json.into())),
+        };
+        let entries = |count| read(json, Ok(HdrMetadataFile::Hdr10Plus { count }));
+        let unreadable = |reason: &str| {
+            Err(vec![SpecError::HdrMetadataFileUnreadable {
+                track: video,
+                path: json.into(),
+                reason: reason.to_owned(),
+            }])
+        };
+
+        assert_eq!(with_video(&pq(Some(10)), from_file(), &entries(10)), Ok(()));
+        assert_eq!(
+            with_video(&pq(Some(10)), from_file(), &HdrMetadataFiles::new()),
+            unreadable("the file was not read")
+        );
+        let rpus = read(json, Ok(rpu_file(10, 8, false)));
+        assert_eq!(
+            with_video(&pq(Some(10)), from_file(), &rpus),
+            unreadable("the file holds RPUs, not HDR10+ metadata")
+        );
+        assert_eq!(
+            with_video(&pq(Some(10)), from_file(), &entries(3)),
+            Err(vec![SpecError::Hdr10PlusFileCount {
+                track: video,
+                entries: 3,
+                frames: 10,
+            }])
+        );
+        assert_eq!(with_video(&pq(None), from_file(), &entries(3)), Ok(()));
+
+        assert_eq!(
+            with_video(&on_hlg(pq(Some(10))), from_file(), &entries(10)),
+            Err(vec![SpecError::Hdr10PlusNeedsPq {
+                track: video,
+                found: HdrFormat::Sdr,
+            }])
+        );
+        assert_eq!(
+            with_video(&as_av1(pq(Some(10))), from_file(), &entries(10)),
+            Err(vec![SpecError::NotHevc {
+                track: video,
+                codec: "av1".to_owned(),
+            }])
+        );
+    }
+
+    #[test]
+    fn a_metadata_extraction_needs_the_output_to_carry_it() {
+        let video = TrackRef::input(0);
+        let none = HdrMetadataFiles::new();
+        let probe = pq(Some(10));
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.extracts.push(Extraction::rpu(video, "out.rpu.bin"));
+        spec.extracts
+            .push(Extraction::hdr10plus(video, "out.hdr10plus.json"));
+        assert_eq!(
+            spec.validate(from_ref(&probe), &none),
+            Err(vec![
+                SpecError::NothingToExtract {
+                    subject: ExtractRef::Rpu(video),
+                },
+                SpecError::NothingToExtract {
+                    subject: ExtractRef::Hdr10Plus(video),
+                },
+            ])
+        );
+
+        // the files a transform brings are what the extractions write
+        let (rpu, json) = ("other.rpu.bin", "other.hdr10plus.json");
+        let mut files = read(rpu, Ok(rpu_file(10, 7, true)));
+        files.extend(read(json, Ok(HdrMetadataFile::Hdr10Plus { count: 10 })));
+        spec.transforms.push(TrackTransform {
+            track: video,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    source: RpuSource::File(rpu.into()),
+                    target: DvTarget::Profile81,
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: Some(Hdr10Plus::File(json.into())),
+            }),
+        });
+        assert_eq!(spec.validate(from_ref(&probe), &files), Ok(()));
+        // and they carry the transform on their own
+        spec.destination = Destination::Untouched;
+        assert_eq!(spec.validate(from_ref(&probe), &files), Ok(()));
+        // a file the pass reads is not written over
+        spec.extracts[0] = Extraction::rpu(video, rpu);
+        assert_eq!(
+            spec.validate(from_ref(&probe), &files),
+            Err(vec![SpecError::ExtractPathClash { path: rpu.into() }])
+        );
+        spec.extracts[0] = Extraction::rpu(video, "out.rpu.bin");
+        spec.destination = Destination::new_file(json);
+        assert_eq!(
+            spec.validate(from_ref(&probe), &files),
+            Err(vec![SpecError::OutputIsInput])
+        );
+
+        // dropped metadata and removed RPUs leave nothing to extract
+        let mut plus = pq(Some(10));
+        let Track::Video(v) = &mut plus.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        v.bitstream = Some(BitstreamInfo {
+            hdr10plus: true,
+            ..Default::default()
+        });
+        let mut dropping = RemuxSpec::keeping_all(&plus, "in.mkv", "out.mkv");
+        dropping
+            .extracts
+            .push(Extraction::hdr10plus(video, "out.hdr10plus.json"));
+        dropping.transforms.push(TrackTransform {
+            track: video,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: None,
+                hdr10plus: Some(Hdr10Plus::Drop),
+            }),
+        });
+        assert_eq!(
+            dropping.validate(from_ref(&plus), &none),
+            Err(vec![SpecError::NothingToExtract {
+                subject: ExtractRef::Hdr10Plus(video),
+            }])
+        );
+        let fel = dolby_vision(DvProfile::P7);
+        let mut removing = RemuxSpec::keeping_all(&fel, "in.mkv", "out.mkv");
+        removing
+            .extracts
+            .push(Extraction::rpu(video, "out.rpu.bin"));
+        removing.transforms.push(TrackTransform {
+            track: video,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    target: DvTarget::Removed,
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
+            }),
+        });
+        assert_eq!(
+            removing.validate(from_ref(&fel), &none),
+            Err(vec![SpecError::NothingToExtract {
+                subject: ExtractRef::Rpu(video),
+            }])
+        );
+
+        // the container hands the stream over, and the track exists
+        let mut mp4 = pq(Some(10));
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let mut spec = RemuxSpec::keeping_all(&mp4, "in.mp4", "out.mkv");
+        spec.extracts.push(Extraction::rpu(video, "out.rpu.bin"));
+        assert_eq!(
+            spec.validate(from_ref(&mp4), &none),
+            Err(vec![SpecError::ExtractNotMatroska {
+                subject: ExtractRef::Rpu(video),
+            }])
+        );
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.extracts
+            .push(Extraction::rpu(TrackRef::input(9), "out.rpu.bin"));
+        assert_eq!(
+            spec.validate(from_ref(&probe), &none),
+            Err(vec![SpecError::UnknownTrack {
+                track: TrackRef::input(9),
+            }])
         );
     }
 }

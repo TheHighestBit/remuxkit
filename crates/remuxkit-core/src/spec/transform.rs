@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use super::{MetadataFiles, TrackRef, validate};
+use super::{HdrMetadataFiles, TrackRef, validate};
 use crate::probe::{
-    DvProfile, Enhancement, HdrFormat, MediaInfo, MetadataFile, RpuInfo, SpatialAudio, TrackKind,
-    VideoTrack,
+    DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo, SpatialAudio,
+    TrackKind, VideoTrack,
 };
 pub use crate::probe::{Level6, Rational};
 
@@ -222,6 +222,29 @@ pub struct VideoIntents {
     // TODO: encode, crop, scale
 }
 
+impl VideoIntents {
+    /// The RPU file the set reads
+    pub fn rpu_file(&self) -> Option<&Path> {
+        match &self.dolby_vision.as_ref()?.source {
+            RpuSource::File(path) => Some(path),
+            RpuSource::Track | RpuSource::Hdr10Plus { .. } => None,
+        }
+    }
+
+    /// The HDR10+ JSON the RPUs are generated from, when one is picked
+    pub fn generate_file(&self) -> Option<&Path> {
+        match &self.dolby_vision.as_ref()?.source {
+            RpuSource::Hdr10Plus { file, .. } => file.as_deref(),
+            RpuSource::Track | RpuSource::File(_) => None,
+        }
+    }
+
+    /// The HDR10+ JSON written in place of the track's metadata
+    pub fn hdr10plus_file(&self) -> Option<&Path> {
+        self.hdr10plus.as_ref().and_then(Hdr10Plus::file)
+    }
+}
+
 /// One pass over the RPUs. The source says where they come from and the
 /// target what the track becomes
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -278,7 +301,7 @@ pub enum RpuSource {
 }
 
 impl RpuSource {
-    /// The metadata file the RPUs are made from: an RPU file, or the
+    /// The HDR metadata file the RPUs are made from: an RPU file, or the
     /// HDR10+ JSON they are generated from
     pub fn file(&self) -> Option<&Path> {
         match self {
@@ -578,12 +601,12 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
 
 /// Whether the track is HEVC, the one codec the conversion reads.
 /// ffprobe's codec name answers, and so does the container's codec id
-fn is_hevc(video: &VideoTrack) -> bool {
+pub(super) fn is_hevc(video: &VideoTrack) -> bool {
     video.common.codec == "hevc" || video.common.codec_id.as_deref() == Some("V_MPEGH/ISO/HEVC")
 }
 
 /// Whether the frames of `video` carry ST 2094-40 metadata
-fn has_hdr10plus(video: &VideoTrack) -> bool {
+pub(super) fn has_hdr10plus(video: &VideoTrack) -> bool {
     video.bitstream.as_ref().is_some_and(|b| b.hdr10plus)
 }
 
@@ -610,13 +633,13 @@ pub fn carries_hdr10plus(video: &VideoTrack, intents: Option<&VideoIntents>) -> 
 /// The profiles `video` can be written as, `Keep` last, when its RPUs
 /// come from `source`. `files` holds what each picked file was probed to
 /// hold
-pub fn targets(video: &VideoTrack, source: &RpuSource, files: &MetadataFiles) -> Vec<DvTarget> {
+pub fn targets(video: &VideoTrack, source: &RpuSource, files: &HdrMetadataFiles) -> Vec<DvTarget> {
     match source {
         RpuSource::Track => track_targets(video),
         RpuSource::File(path) => match files.get(path) {
-            Some(MetadataFile::Rpu { first, .. }) => file_targets(video, *first),
-            // an unprobed file, or a JSON picked as an RPU file
-            Some(MetadataFile::Hdr10Plus { .. }) | None => Vec::new(),
+            Some(Ok(HdrMetadataFile::Rpu { first, .. })) => file_targets(video, *first),
+            // a file that could not be read, or a JSON picked as an RPU file
+            Some(Ok(HdrMetadataFile::Hdr10Plus { .. }) | Err(_)) | None => Vec::new(),
         },
         // generated RPUs are written at 8.1, so nothing converts them
         RpuSource::Hdr10Plus { .. } => vec![DvTarget::Keep],
@@ -627,7 +650,7 @@ pub fn targets(video: &VideoTrack, source: &RpuSource, files: &MetadataFiles) ->
 /// of `video`. A file brings no enhancement layer, so `Mel` is never
 /// among them. A file is picked to be written, so `Removed` is not
 /// either
-fn file_targets(video: &VideoTrack, first: RpuInfo) -> Vec<DvTarget> {
+pub(super) fn file_targets(video: &VideoTrack, first: RpuInfo) -> Vec<DvTarget> {
     match (first.profile, is_hlg(video)) {
         (7, false) => vec![DvTarget::Profile81, DvTarget::Profile81Mapped],
         (7, true) => vec![DvTarget::Profile84],
@@ -636,6 +659,22 @@ fn file_targets(video: &VideoTrack, first: RpuInfo) -> Vec<DvTarget> {
         (8, true) => vec![DvTarget::Profile84, DvTarget::Keep],
         // profile 5 describes an IPT picture, which no base layer here is
         _ => Vec::new(),
+    }
+}
+
+/// The profile of an RPU file's `first` RPU, as `video` carries it.
+/// The `.1` or `.4` of profile 8 is the compatibility id of the Dolby
+/// Vision configuration record. The container stores that record beside
+/// the track, and a naked RPU has no field for it. mkvmerge sets the id from
+/// the base layer's transfer when it writes the record: 4 on HLG, 1 on PQ
+pub(crate) fn file_profile(first: RpuInfo, video: &VideoTrack) -> DvProfile {
+    match first.profile {
+        5 => DvProfile::P5,
+        7 => DvProfile::P7,
+        8 => DvProfile::P8 {
+            compat_id: if is_hlg(video) { 4 } else { 1 },
+        },
+        other => DvProfile::Other(other),
     }
 }
 
@@ -665,13 +704,13 @@ pub(crate) fn track_targets(video: &VideoTrack) -> Vec<DvTarget> {
 }
 
 /// Whether the base layer's transfer is HLG
-fn is_hlg(video: &VideoTrack) -> bool {
+pub(super) fn is_hlg(video: &VideoTrack) -> bool {
     transfer_is(video, 18, "arib-std-b67")
 }
 
 /// Whether the base layer's transfer is PQ. HDR10, HDR10+ and Dolby
 /// Vision 8.1 are all carried on it
-fn is_pq(video: &VideoTrack) -> bool {
+pub(super) fn is_pq(video: &VideoTrack) -> bool {
     transfer_is(video, 16, "smpte2084")
 }
 
@@ -1102,10 +1141,10 @@ mod tests {
         hlg.color.transfer = Some("arib-std-b67".to_owned());
 
         let holding = |profile, mapped| {
-            let mut files = MetadataFiles::new();
+            let mut files = HdrMetadataFiles::new();
             files.insert(
                 path.clone(),
-                MetadataFile::Rpu {
+                Ok(HdrMetadataFile::Rpu {
                     count: 10,
                     first: RpuInfo {
                         profile,
@@ -1115,12 +1154,12 @@ mod tests {
                         level6: None,
                         mapped,
                     },
-                },
+                }),
             );
             files
         };
         let from_file =
-            |video, files: &MetadataFiles| targets(video, &RpuSource::File(path.clone()), files);
+            |video, files: &HdrMetadataFiles| targets(video, &RpuSource::File(path.clone()), files);
 
         assert_eq!(
             from_file(pq, &holding(7, true)),
@@ -1135,12 +1174,12 @@ mod tests {
             "profile 5 describes another picture"
         );
         assert!(
-            from_file(pq, &MetadataFiles::new()).is_empty(),
+            from_file(pq, &HdrMetadataFiles::new()).is_empty(),
             "a file nothing was read of allows nothing"
         );
 
         // the track's own RPUs and a generated one answer without a file
-        let none = MetadataFiles::new();
+        let none = HdrMetadataFiles::new();
         assert_eq!(targets(pq, &RpuSource::Track, &none), track_targets(pq));
         let generated = RpuSource::Hdr10Plus {
             peak: PeakSource::MaxScl,

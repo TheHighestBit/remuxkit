@@ -140,7 +140,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         None => preview(
             &edits.spec,
             plan,
-            edits.spec.in_place_possible(sources),
+            edits.spec.in_place_possible(sources, session.files()),
             file.picks.iter().any(|p| p.failure.is_none()),
         ),
     }

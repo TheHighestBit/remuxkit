@@ -8,7 +8,7 @@ use crate::changes::{Change, changes};
 use crate::cover::cover_mime;
 use crate::error::Error;
 use crate::probe::MediaInfo;
-use crate::spec::{RemuxSpec, TrackFlag, TrackRef};
+use crate::spec::{HdrMetadataFiles, RemuxSpec, TrackFlag, TrackRef};
 use crate::tools::Tools;
 
 /// Spawn mkvpropedit with `args` as a streaming job. Must be called from
@@ -31,7 +31,9 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
     // attachment actions stand on their own, after the `--edit` sections
     let mut attachments: Vec<OsString> = Vec::new();
 
-    for change in changes(spec, probes) {
+    // the lines mkvpropedit applies are the metadata edits, which never
+    // need anyhing from hdr metadata files
+    for change in changes(spec, probes, &HdrMetadataFiles::new()) {
         match change {
             Change::Title {
                 to: Some(title), ..
@@ -107,7 +109,9 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
             | Change::DropChapters
             | Change::Transform { .. }
             | Change::Extract { .. }
-            | Change::ExtractAttachment { .. } => {}
+            | Change::ExtractAttachment { .. }
+            | Change::ExtractRpu { .. }
+            | Change::ExtractHdr10Plus { .. } => {}
         }
     }
 

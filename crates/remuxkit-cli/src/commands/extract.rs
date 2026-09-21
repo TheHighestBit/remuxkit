@@ -211,7 +211,7 @@ mod tests {
     use crate::theme::Theme;
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::Track;
-    use remuxkit_core::spec::DvTarget;
+    use remuxkit_core::spec::{DvTarget, HdrMetadataFiles};
     use remuxkit_core::testing::{attachment, fixture, info, subtitle, video};
 
     fn extract_opts() -> ExtractOpts {
@@ -258,7 +258,10 @@ mod tests {
                 Path::new("movies/in.hevc")
             ]
         );
-        assert_eq!(spec.validate(from_ref(&green)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&green), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         opts.dir = Some("out".into());
         opts.overwrite = true;
@@ -337,7 +340,11 @@ mod tests {
         opts.items = vec![(track(2), Some("in.mkv".into()))];
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
 
-        let out = render_plan(&spec, &plan(&spec, from_ref(&green)), &Theme::plain());
+        let out = render_plan(
+            &spec,
+            &plan(&spec, from_ref(&green), &HdrMetadataFiles::new()),
+            &Theme::plain(),
+        );
         assert!(
             out.contains("Cannot run:\n  ! an extraction to `in.mkv` collides"),
             "got: {out}"
@@ -458,7 +465,10 @@ mod tests {
             paths(&spec),
             [Path::new("movies/lantern.ttf"), Path::new("art/front.jpg")]
         );
-        assert_eq!(spec.validate(from_ref(&lantern)), Ok(()));
+        assert_eq!(
+            spec.validate(from_ref(&lantern), &HdrMetadataFiles::new()),
+            Ok(())
+        );
 
         opts.dir = Some("out".into());
         opts.items = vec![(track(1), None)];
@@ -488,8 +498,15 @@ mod tests {
 
         let spec = build_spec(from_ref(&clip), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.en.hevc")]);
-        assert_eq!(spec.validate(from_ref(&clip)), Ok(()));
-        let rendered = render_plan(&spec, &plan(&spec, from_ref(&clip)), &Theme::plain());
+        assert_eq!(
+            spec.validate(from_ref(&clip), &HdrMetadataFiles::new()),
+            Ok(())
+        );
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, from_ref(&clip), &HdrMetadataFiles::new()),
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-transformers-extract-dolby-vision", rendered);
 
         // a listed item keeps its path
@@ -506,7 +523,11 @@ mod tests {
         opts.attachments = vec![(att(1), None)];
 
         let spec = build_spec(from_ref(&lantern), "in.mkv".into(), &opts).unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, from_ref(&lantern)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, from_ref(&lantern), &HdrMetadataFiles::new()),
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-lantern-extract-attachment", rendered);
     }
 
@@ -517,7 +538,11 @@ mod tests {
         opts.items = vec![(track(2), None), (track(4), Some("eng.sup".into()))];
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, from_ref(&green)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, from_ref(&green), &HdrMetadataFiles::new()),
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-extract", rendered);
     }
 
@@ -529,7 +554,11 @@ mod tests {
         opts.dir = Some("subs".into());
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
-        let rendered = render_plan(&spec, &plan(&spec, from_ref(&green)), &Theme::plain());
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, from_ref(&green), &HdrMetadataFiles::new()),
+            &Theme::plain(),
+        );
         insta::assert_snapshot!("dry-run-green-mile-extract-subtitles", rendered);
     }
 }

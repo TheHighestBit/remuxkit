@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::types::{DvProfile, HdrFormat, Mismatch, Rational};
 
 impl std::fmt::Display for HdrFormat {
@@ -76,6 +78,14 @@ pub fn format_duration(secs: f64) -> String {
 }
 
 /// "31.9 GiB", "4.2 MiB", "29 B"
+/// The file's name, or the whole path when it has none
+pub fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub fn format_size(bytes: u64) -> String {
     let b = bytes as f64;
     match b {
