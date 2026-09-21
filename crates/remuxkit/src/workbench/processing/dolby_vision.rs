@@ -2,11 +2,9 @@ use iced::widget::{button, column, pick_list, row, space, text, text_input};
 use iced::{Center, Fill, Right};
 use remuxkit_core::changes::{area, enhancement, level6, profile};
 use remuxkit_core::probe::{DvProfile, Enhancement};
-use remuxkit_core::spec::{
-    ActiveArea, CmVersion, DolbyVision, DvTarget, Intents, Level6, TrackRef,
-};
+use remuxkit_core::spec::{ActiveArea, DolbyVision, DvTarget, Intents, Level6, TrackRef};
 
-use super::Video;
+use super::{Luminance, Side, VideoEdit};
 
 use crate::theme::{self, Element};
 use crate::widgets::mono;
@@ -26,7 +24,7 @@ pub(super) struct Facts {
 
 /// The active area choice the picker shows
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Area {
+pub enum Area {
     Keep,
     Crop,
     Offsets,
@@ -62,17 +60,17 @@ pub(super) fn view<'a>(
     facts: Facts,
     intents: Option<&Intents>,
 ) -> Element<'a, Message> {
-    let video = Video::of(track, intents);
-    let on = video.dolby_vision().is_some();
-    let dv = video.dolby_vision().cloned().unwrap_or_default();
+    let video = intents.and_then(Intents::video);
+    let on = video.is_some_and(|v| v.dolby_vision.is_some());
+    let dv = video
+        .and_then(|v| v.dolby_vision.clone())
+        .unwrap_or_default();
+    let edit = move |edit| Message::VideoEdit(track, edit);
 
     let mut body = column![super::header(
         "Dolby Vision",
         on,
-        {
-            let (video, targets) = (video.clone(), facts.targets.clone());
-            move |on| video.set_dolby_vision(switched(&targets, on))
-        },
+        move |on| edit(VideoEdit::DolbyVision(on)),
         summary(on, &dv, &facts),
     )]
     .spacing(8);
@@ -80,9 +78,8 @@ pub(super) fn view<'a>(
         return super::section(body, on);
     }
 
-    let target = pick_list(facts.targets.clone(), Some(dv.target), {
-        let (video, current) = (video.clone(), dv.clone());
-        move |target| video.set_dolby_vision(Some(retargeted(&current, target)))
+    let target = pick_list(facts.targets.clone(), Some(dv.target), move |target| {
+        edit(VideoEdit::Target(target))
     });
     let mut line = row![super::picker(target)].spacing(8).align_y(Center);
     // none leaves nothing to edit
@@ -90,28 +87,20 @@ pub(super) fn view<'a>(
         return super::section(body.push(line), on);
     }
     if facts.cm_v40 {
-        let cm_version = dv.cm_version.is_none().then_some(CmVersion::V29);
         line = line.push(option(
             "CM v2.9",
             dv.cm_version.is_some(),
-            video.edit_dolby_vision(|dv| dv.cm_version = cm_version),
+            edit(VideoEdit::CmVersion(dv.cm_version.is_none())),
         ));
     }
     body = body.push(line);
 
     let current = facts.active_area;
-    let choice = pick_list(Area::ALL.to_vec(), Some(Area::of(dv.active_area)), {
-        let video = video.clone();
-        move |choice| {
-            video.edit_dolby_vision(|dv| {
-                dv.active_area = match choice {
-                    Area::Keep => None,
-                    Area::Crop => Some(ActiveArea::Crop),
-                    Area::Offsets => Some(offsets_of(current)),
-                };
-            })
-        }
-    });
+    let choice = pick_list(
+        Area::ALL.to_vec(),
+        Some(Area::of(dv.active_area)),
+        move |area| edit(VideoEdit::Area(area)),
+    );
     body = match dv.active_area {
         Some(ActiveArea::Offsets {
             left,
@@ -119,30 +108,13 @@ pub(super) fn view<'a>(
             top,
             bottom,
         }) => {
-            let offsets = |video: &Video, [left, right, top, bottom]: [u16; 4]| {
-                video.edit_dolby_vision(|dv| {
-                    dv.active_area = Some(ActiveArea::Offsets {
-                        left,
-                        right,
-                        top,
-                        bottom,
-                    });
-                })
-            };
-            let offset = |at: usize| {
-                let video = video.clone();
-                move |n| {
-                    let mut all = [left, right, top, bottom];
-                    all[at] = n;
-                    offsets(&video, all)
-                }
-            };
+            let offset = move |side| move |n| edit(VideoEdit::Offset(side, n));
             body.push(super::picker(choice)).push(
                 row![
-                    number("L", left, offset(0)),
-                    number("R", right, offset(1)),
-                    number("T", top, offset(2)),
-                    number("B", bottom, offset(3)),
+                    number("L", left, offset(Side::Left)),
+                    number("R", right, offset(Side::Right)),
+                    number("T", top, offset(Side::Top)),
+                    number("B", bottom, offset(Side::Bottom)),
                 ]
                 .spacing(8),
             )
@@ -157,44 +129,31 @@ pub(super) fn view<'a>(
         ),
     };
 
-    let fallback = facts.level6.unwrap_or_default();
-    let toggled = dv.level6.is_none().then_some(fallback);
     let l6_option = option(
         "L6",
         dv.level6.is_some(),
-        video.edit_dolby_vision(|dv| dv.level6 = toggled),
+        edit(VideoEdit::Level6(dv.level6.is_none())),
     );
     body = match dv.level6 {
         Some(l6) => {
-            let with = |at: fn(&mut Level6, u16)| {
-                let video = video.clone();
-                move |n| {
-                    let mut l6 = l6;
-                    at(&mut l6, n);
-                    video.edit_dolby_vision(|dv| dv.level6 = Some(l6))
-                }
-            };
+            let value = move |field| move |n| edit(VideoEdit::Luminance(field, n));
             body.push(l6_option).push(
                 row![
                     number(
                         "MAX",
                         l6.max_display_mastering_luminance,
-                        with(|l6, n| l6.max_display_mastering_luminance = n)
+                        value(Luminance::Max)
                     ),
                     number(
                         "MIN",
                         l6.min_display_mastering_luminance,
-                        with(|l6, n| l6.min_display_mastering_luminance = n)
+                        value(Luminance::Min)
                     ),
-                    number(
-                        "CLL",
-                        l6.max_content_light_level,
-                        with(|l6, n| l6.max_content_light_level = n)
-                    ),
+                    number("CLL", l6.max_content_light_level, value(Luminance::Cll)),
                     number(
                         "FALL",
                         l6.max_frame_average_light_level,
-                        with(|l6, n| l6.max_frame_average_light_level = n)
+                        value(Luminance::Fall)
                     ),
                 ]
                 .spacing(8),
@@ -219,35 +178,6 @@ pub(super) fn view<'a>(
     super::section(body, on)
 }
 
-/// The conversion on at the first target that is not `Removed`, or off.
-/// `Keep` is last, so a track with no conversion to offer starts there
-fn switched(targets: &[DvTarget], on: bool) -> Option<DolbyVision> {
-    on.then(|| DolbyVision {
-        target: targets
-            .iter()
-            .copied()
-            .find(|t| *t != DvTarget::Removed)
-            .unwrap_or_default(),
-        ..DolbyVision::default()
-    })
-}
-
-/// The set at `target`. `Removed` drops the RPU, so the edits go with it
-fn retargeted(dv: &DolbyVision, target: DvTarget) -> DolbyVision {
-    if target == DvTarget::Removed {
-        DolbyVision {
-            source: dv.source.clone(),
-            target,
-            ..DolbyVision::default()
-        }
-    } else {
-        DolbyVision {
-            target,
-            ..dv.clone()
-        }
-    }
-}
-
 /// The profile the track has, and the one it becomes while a target is
 /// set. A track without Dolby Vision reads `none`
 fn summary(on: bool, dv: &DolbyVision, facts: &Facts) -> String {
@@ -270,17 +200,6 @@ fn named(p: DvProfile, layer: Option<Enhancement>) -> String {
     match layer {
         Some(layer) => format!("{} {}", profile(p), enhancement(layer)),
         None => profile(p),
-    }
-}
-
-/// The offsets to start editing from: the track's own, else zeros
-fn offsets_of(current: Option<[u16; 4]>) -> ActiveArea {
-    let [left, right, top, bottom] = current.unwrap_or_default();
-    ActiveArea::Offsets {
-        left,
-        right,
-        top,
-        bottom,
     }
 }
 
@@ -352,41 +271,6 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_sets_the_first_target_and_clears_the_set() {
-        let on = switched(&facts().targets, true).unwrap();
-        assert_eq!(on.target, DvTarget::Profile81);
-        assert!(!on.has_edit());
-        assert_eq!(switched(&facts().targets, false), None);
-        assert_eq!(
-            switched(&[DvTarget::Removed, DvTarget::Keep], true)
-                .unwrap()
-                .target,
-            DvTarget::Keep,
-            "none is never the default"
-        );
-    }
-
-    #[test]
-    fn none_takes_the_edits_with_it() {
-        let edited = DolbyVision {
-            target: DvTarget::Profile81,
-            active_area: Some(ActiveArea::Crop),
-            cm_version: Some(CmVersion::V29),
-            ..DolbyVision::default()
-        };
-        assert_eq!(
-            retargeted(&edited, DvTarget::Mel),
-            DolbyVision {
-                target: DvTarget::Mel,
-                ..edited.clone()
-            }
-        );
-        let removed = retargeted(&edited, DvTarget::Removed);
-        assert_eq!(removed.target, DvTarget::Removed);
-        assert!(!removed.has_edit());
-    }
-
-    #[test]
     fn the_summary_names_what_the_track_is_and_becomes() {
         let target = |target| DolbyVision {
             target,
@@ -409,17 +293,16 @@ mod tests {
     }
 
     #[test]
-    fn the_offsets_start_from_the_tracks_own_and_a_field_reads_a_number() {
+    fn the_picker_reads_the_area_and_a_field_reads_a_number() {
         assert_eq!(
-            offsets_of(Some([0, 0, 280, 280])),
-            ActiveArea::Offsets {
+            Area::of(Some(ActiveArea::Offsets {
                 left: 0,
                 right: 0,
                 top: 280,
                 bottom: 280,
-            }
+            })),
+            Area::Offsets
         );
-        assert_eq!(offsets_of(None).offsets(), [0; 4]);
         assert_eq!(Area::of(Some(ActiveArea::Crop)), Area::Crop);
         assert_eq!(Area::of(None), Area::Keep);
         assert_eq!(parse("280"), Some(280));

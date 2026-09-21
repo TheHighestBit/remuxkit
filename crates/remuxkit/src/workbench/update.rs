@@ -15,7 +15,7 @@ use remuxkit_core::spec::{
     TrackSelection, TrackTransform, same_path,
 };
 
-use super::processing::{Pane, Scope};
+use super::processing::{self, Pane, Scope};
 use super::rows::name_id;
 use super::{Message, State, scroll};
 use crate::files::Edits;
@@ -153,10 +153,12 @@ pub fn update(
         Message::Flags(track) => {
             state.flags_open = (state.flags_open != Some(track)).then_some(track);
         }
-        Message::Intents(track, intents) => {
-            if order.contains(&track) {
-                set_intents(spec, track, intents);
-            }
+        Message::VideoEdit(track, edit) => {
+            let Some(probe) = sources.get(track.source).filter(|_| order.contains(&track)) else {
+                return Task::none();
+            };
+            let intents = processing::edited(spec.transform(track), track, probe, edit);
+            set_intents(spec, track, intents);
         }
         Message::Processing(track) => {
             // the open pane's gear opens it again, keeping what is typed
@@ -652,7 +654,7 @@ mod tests {
     use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
 
     use super::*;
-    use crate::workbench::processing::{Shared, SyncField};
+    use crate::workbench::processing::{Shared, SyncField, VideoEdit};
     use crate::workbench::{file_tags, languages};
 
     /// A file open in the workbench, driven as the app drives it
@@ -770,6 +772,12 @@ mod tests {
             }),
             hdr10plus: None,
         })
+    }
+
+    /// The Dolby Vision switch of `track`, which starts the conversion at
+    /// the first target the fixture offers: profile 8.1
+    fn convert(track: TrackRef, on: bool) -> Message {
+        Message::VideoEdit(track, VideoEdit::DolbyVision(on))
     }
 
     fn extracted(spec: &RemuxSpec) -> Vec<(TrackRef, &Path)> {
@@ -1800,15 +1808,12 @@ mod tests {
     #[test]
     fn intents_replace_the_entry_and_an_empty_set_takes_it_out() {
         let mut b = dolby_vision_file();
-        let set = || Message::Intents(input(0), dv81());
+        let set = || convert(input(0), true);
         b.send(set());
         assert_eq!(b.edits.spec.transform(input(0)), Some(&dv81()));
         b.send(set());
         assert_eq!(b.edits.spec.transforms.len(), 1, "one entry per track");
-        b.send(Message::Intents(
-            input(0),
-            Intents::Video(VideoIntents::default()),
-        ));
+        b.send(convert(input(0), false));
         assert!(
             b.edits.spec.transforms.is_empty(),
             "an empty set takes the entry out"
@@ -1835,14 +1840,11 @@ mod tests {
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
 
         // the output carries the converted track, so the container changes
-        b.send(Message::Intents(input(0), dv81()));
+        b.send(convert(input(0), true));
         b.edits.sync_destination(&b.sources);
         assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
 
-        b.send(Message::Intents(
-            input(0),
-            Intents::Video(VideoIntents::default()),
-        ));
+        b.send(convert(input(0), false));
         b.edits.sync_destination(&b.sources);
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
     }
@@ -1853,7 +1855,7 @@ mod tests {
         let mut extra = info(vec![dolby_vision_7(0)]);
         matroska(&mut extra);
         b.add(TrackKind::Video, "x.mkv", extra);
-        b.send(Message::Intents(borrowed(0), dv81()));
+        b.send(convert(borrowed(0), true));
         assert_eq!(b.edits.spec.transform(borrowed(0)), Some(&dv81()));
 
         // excluded, only its extraction carries the result, and the
@@ -1888,13 +1890,10 @@ mod tests {
         );
 
         b.send(Message::Processing(Some(Scope::Track(input(0)))));
-        b.send(Message::Intents(input(0), dv81()));
+        b.send(convert(input(0), true));
         assert_eq!(b.edits.spec.transform(input(0)), Some(&dv81()));
 
-        b.send(Message::Intents(
-            input(0),
-            Intents::Video(VideoIntents::default()),
-        ));
+        b.send(convert(input(0), false));
         assert!(
             b.edits.spec.transforms.is_empty(),
             "an empty set takes the entry out"
@@ -2182,7 +2181,7 @@ mod tests {
     #[test]
     fn an_excluded_row_keeps_its_transform_until_it_is_cleared() {
         let mut b = dolby_vision_file();
-        b.send(Message::Intents(input(0), dv81()));
+        b.send(convert(input(0), true));
         b.send(Message::Toggle(input(0)));
         assert_eq!(b.edits.spec.transform(input(0)), Some(&dv81()));
 

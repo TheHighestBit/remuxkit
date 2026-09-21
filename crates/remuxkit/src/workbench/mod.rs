@@ -6,7 +6,7 @@ use iced::widget::{column, combo_box, container, operation, responsive, space, t
 use iced::{Center, Event, Fill, Subscription, Task, event, keyboard, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
-use remuxkit_core::spec::{ExtractRef, Intents, TrackFlag, TrackRef, TrackSelection};
+use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection};
 
 use crate::covers::Covers;
 use crate::files::{self, FileEntry, FileId, JobState, Probe};
@@ -26,7 +26,7 @@ mod update;
 
 use header::header;
 pub use processing::processing;
-use processing::{Pane, Scope, SyncField};
+use processing::{Pane, Scope, SyncField, VideoEdit};
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
@@ -199,7 +199,8 @@ pub enum Message {
     /// Pick the extraction's path; the app runs the dialog
     ChooseExtract(ExtractRef),
     /// A track's intents as edited; an empty set takes the entry out
-    Intents(TrackRef, Intents),
+    /// One control of a video section says what it now holds
+    VideoEdit(TrackRef, VideoEdit),
     /// Show a track's or a class's PROCESSING view in the right pane.
     /// `None` returns to the job
     Processing(Option<Scope>),

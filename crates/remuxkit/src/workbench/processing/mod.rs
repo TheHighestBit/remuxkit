@@ -1,10 +1,11 @@
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, pick_list, row, space, text, toggler};
 use iced::{Center, Fill};
+use remuxkit_core::probe::RpuInfo;
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
-    DolbyVision, Hdr10Plus, Intents, Offer, RemuxSpec, TrackRef, TrackSelection, VideoIntents,
-    class_offers, offers,
+    ActiveArea, CmVersion, DolbyVision, DvTarget, Hdr10Plus, Intents, Offer, RemuxSpec, TrackRef,
+    TrackSelection, VideoIntents, class_offers, offers,
 };
 
 use super::Message;
@@ -16,66 +17,158 @@ mod dolby_vision;
 mod hdr10plus;
 mod sync;
 
+pub use dolby_vision::Area;
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
 pub use sync::SyncField;
 
-/// What a video section's messages are built from
-#[derive(Clone)]
-pub(super) struct Video {
-    track: TrackRef,
-    intents: VideoIntents,
+/// One control of a video section
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoEdit {
+    /// The Dolby Vision switch
+    DolbyVision(bool),
+    Target(DvTarget),
+    /// The active area picker
+    Area(Area),
+    /// One field of the active area
+    Offset(Side, u16),
+    /// The L6 button
+    Level6(bool),
+    /// One field of L6
+    Luminance(Luminance, u16),
+    /// The CM v2.9 button
+    CmVersion(bool),
+    /// The HDR10+ switch
+    Hdr10Plus(bool),
 }
 
-impl Video {
-    /// The video intents of `track`
-    fn of(track: TrackRef, intents: Option<&Intents>) -> Video {
-        Video {
-            track,
-            intents: intents
-                .and_then(Intents::video)
-                .cloned()
-                .unwrap_or_default(),
+/// The side of the frame an offset holds back
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// One of L6's four values
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Luminance {
+    /// The mastering display's peak
+    Max,
+    /// Its floor
+    Min,
+    /// MaxCLL
+    Cll,
+    /// MaxFALL
+    Fall,
+}
+
+/// The track's intents with `edit` applied to `current`
+pub(super) fn edited(
+    current: Option<&Intents>,
+    track: TrackRef,
+    probe: &MediaInfo,
+    edit: VideoEdit,
+) -> Intents {
+    let mut video = current
+        .and_then(Intents::video)
+        .cloned()
+        .unwrap_or_default();
+    let rpu = probe.video(track.id).and_then(|v| v.rpu);
+
+    match edit {
+        // the switch starts the conversion at the first target that is
+        // not `Removed`. `Keep` is last, so a track with no conversion
+        // to offer starts there
+        VideoEdit::DolbyVision(on) => {
+            video.dolby_vision = on.then(|| DolbyVision {
+                target: first_target(track, probe),
+                ..DolbyVision::default()
+            });
+        }
+        VideoEdit::Hdr10Plus(on) => video.hdr10plus = on.then_some(Hdr10Plus::Drop),
+        // `Removed` drops the RPU, so the edits go with it
+        VideoEdit::Target(target) => with_dolby_vision(&mut video, |dv| {
+            dv.target = target;
+            if target == DvTarget::Removed {
+                (dv.active_area, dv.level6, dv.cm_version) = (None, None, None);
+            }
+        }),
+        VideoEdit::Area(area) => with_dolby_vision(&mut video, |dv| {
+            dv.active_area = match area {
+                Area::Keep => None,
+                Area::Crop => Some(ActiveArea::Crop),
+                // the offsets start at the track's own
+                Area::Offsets => Some(offsets(area_of(dv, rpu))),
+            };
+        }),
+        VideoEdit::Offset(side, value) => with_dolby_vision(&mut video, |dv| {
+            let mut all = area_of(dv, rpu);
+            all[side as usize] = value;
+            dv.active_area = Some(offsets(all));
+        }),
+        // the L6 button starts at the track's own values
+        VideoEdit::Level6(on) => with_dolby_vision(&mut video, |dv| {
+            dv.level6 = on.then(|| rpu.and_then(|rpu| rpu.level6).unwrap_or_default());
+        }),
+        VideoEdit::Luminance(field, value) => with_dolby_vision(&mut video, |dv| {
+            let mut l6 = dv.level6.unwrap_or_default();
+            *match field {
+                Luminance::Max => &mut l6.max_display_mastering_luminance,
+                Luminance::Min => &mut l6.min_display_mastering_luminance,
+                Luminance::Cll => &mut l6.max_content_light_level,
+                Luminance::Fall => &mut l6.max_frame_average_light_level,
+            } = value;
+            dv.level6 = Some(l6);
+        }),
+        VideoEdit::CmVersion(on) => {
+            with_dolby_vision(&mut video, |dv| {
+                dv.cm_version = on.then_some(CmVersion::V29)
+            });
         }
     }
 
-    /// The Dolby Vision set, `None` while the section is off
-    fn dolby_vision(&self) -> Option<&DolbyVision> {
-        self.intents.dolby_vision.as_ref()
-    }
+    Intents::Video(video)
+}
 
-    /// The HDR10+ set, `None` while the section is off
-    fn hdr10plus(&self) -> Option<&Hdr10Plus> {
-        self.intents.hdr10plus.as_ref()
+/// Apply `edit` to the Dolby Vision set. A section that is off has none,
+/// and its controls are not drawn
+fn with_dolby_vision(video: &mut VideoIntents, edit: impl FnOnce(&mut DolbyVision)) {
+    if let Some(dv) = video.dolby_vision.as_mut() {
+        edit(dv);
     }
+}
 
-    /// The message that replaces the Dolby Vision set
-    fn set_dolby_vision(&self, dolby_vision: Option<DolbyVision>) -> Message {
-        self.message(VideoIntents {
-            dolby_vision,
-            ..self.intents.clone()
+/// The first target the track offers that is not `Removed`
+fn first_target(track: TrackRef, probe: &MediaInfo) -> DvTarget {
+    offers(track, probe)
+        .into_iter()
+        .find_map(|offer| match offer {
+            Offer::DolbyVision { targets, .. } => targets
+                .into_iter()
+                .find(|target| *target != DvTarget::Removed),
+            _ => None,
         })
-    }
+        .unwrap_or_default()
+}
 
-    /// The message that applies `edit` to the Dolby Vision set the
-    /// section shows
-    fn edit_dolby_vision(&self, edit: impl FnOnce(&mut DolbyVision)) -> Message {
-        let mut dv = self.intents.dolby_vision.clone().unwrap_or_default();
-        edit(&mut dv);
-        self.set_dolby_vision(Some(dv))
+/// The offsets an edit starts from: the set's own, else the RPU's, else
+/// zeros
+fn area_of(dv: &DolbyVision, rpu: Option<RpuInfo>) -> [u16; 4] {
+    match dv.active_area {
+        Some(area) => area.offsets(),
+        None => rpu.and_then(|rpu| rpu.active_area).unwrap_or_default(),
     }
+}
 
-    /// The message that replaces the HDR10+ set
-    fn set_hdr10plus(&self, hdr10plus: Option<Hdr10Plus>) -> Message {
-        self.message(VideoIntents {
-            hdr10plus,
-            ..self.intents.clone()
-        })
-    }
-
-    fn message(&self, intents: VideoIntents) -> Message {
-        Message::Intents(self.track, Intents::Video(intents))
+fn offsets([left, right, top, bottom]: [u16; 4]) -> ActiveArea {
+    ActiveArea::Offsets {
+        left,
+        right,
+        top,
+        bottom,
     }
 }
 
@@ -347,4 +440,146 @@ fn label<'a>(s: String) -> text::Text<'a, Theme> {
 
 fn dot<'a>() -> text::Text<'a, Theme> {
     text("·").size(theme::text::SMALL).style(theme::text::dim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remuxkit_core::probe::{Level6, Track};
+    use remuxkit_core::spec::{DolbyVision, VideoIntents};
+    use remuxkit_core::testing::{dolby_vision_7, info};
+
+    /// A Matroska file holding the profile 7 FEL track
+    fn probe() -> MediaInfo {
+        let mut probe = info(vec![dolby_vision_7(0)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        probe
+    }
+
+    fn track() -> TrackRef {
+        TrackRef::input(0)
+    }
+
+    /// The video set `edit` leaves behind, starting from `current`
+    fn apply(current: Option<VideoIntents>, edit: VideoEdit) -> VideoIntents {
+        let current = current.map(Intents::Video);
+        match edited(current.as_ref(), track(), &probe(), edit) {
+            Intents::Video(video) => video,
+            other => panic!("a video track keeps its kind: {other:?}"),
+        }
+    }
+
+    /// The Dolby Vision set `edits` leave behind, from the switch on
+    fn dolby_vision(edits: &[VideoEdit]) -> DolbyVision {
+        let mut video = apply(None, VideoEdit::DolbyVision(true));
+        for edit in edits {
+            video = apply(Some(video), *edit);
+        }
+        video.dolby_vision.expect("the section is on")
+    }
+
+    #[test]
+    fn the_switch_starts_at_the_first_target_the_track_offers() {
+        let on = dolby_vision(&[]);
+        assert_eq!(on.target, DvTarget::Profile81);
+        assert!(!on.has_edit(), "the edits start empty");
+
+        let off = apply(
+            Some(apply(None, VideoEdit::DolbyVision(true))),
+            VideoEdit::DolbyVision(false),
+        );
+        assert_eq!(off.dolby_vision, None);
+        assert!(
+            Intents::Video(off).is_empty(),
+            "an empty set takes the entry out"
+        );
+    }
+
+    #[test]
+    fn a_track_with_no_conversion_to_offer_starts_at_keep() {
+        let mut probe = probe();
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        let rpu = video.rpu.as_mut().unwrap();
+        (rpu.profile, rpu.enhancement, rpu.mapped) = (8, None, false);
+
+        let Intents::Video(set) = edited(None, track(), &probe, VideoEdit::DolbyVision(true))
+        else {
+            unreachable!()
+        };
+        assert_eq!(set.dolby_vision.unwrap().target, DvTarget::Keep);
+    }
+
+    #[test]
+    fn none_takes_the_edits_with_it() {
+        let edits = [
+            VideoEdit::Area(Area::Crop),
+            VideoEdit::CmVersion(true),
+            VideoEdit::Level6(true),
+        ];
+        let kept = dolby_vision(&[&edits[..], &[VideoEdit::Target(DvTarget::Mel)]].concat());
+        assert_eq!(kept.target, DvTarget::Mel);
+        assert!(kept.has_edit(), "another target keeps them");
+
+        let removed = dolby_vision(&[&edits[..], &[VideoEdit::Target(DvTarget::Removed)]].concat());
+        assert_eq!(removed.target, DvTarget::Removed);
+        assert!(!removed.has_edit());
+    }
+
+    #[test]
+    fn an_edit_starts_from_the_values_the_track_has() {
+        // the fixture's RPU: the offsets of its L5, the values of its L6
+        let area = dolby_vision(&[VideoEdit::Area(Area::Offsets)]);
+        assert_eq!(area.active_area.unwrap().offsets(), [0, 0, 280, 280]);
+        let moved = dolby_vision(&[
+            VideoEdit::Area(Area::Offsets),
+            VideoEdit::Offset(Side::Top, 40),
+        ]);
+        assert_eq!(moved.active_area.unwrap().offsets(), [0, 0, 40, 280]);
+        // a field typed before the picker was touched still starts there
+        let typed = dolby_vision(&[VideoEdit::Offset(Side::Left, 8)]);
+        assert_eq!(typed.active_area.unwrap().offsets(), [8, 0, 280, 280]);
+        assert_eq!(
+            dolby_vision(&[VideoEdit::Area(Area::Crop)]).active_area,
+            Some(ActiveArea::Crop)
+        );
+
+        let l6 = dolby_vision(&[VideoEdit::Level6(true)]).level6.unwrap();
+        assert_eq!(
+            l6,
+            Level6 {
+                max_display_mastering_luminance: 4000,
+                min_display_mastering_luminance: 50,
+                max_content_light_level: 5183,
+                max_frame_average_light_level: 1180,
+            }
+        );
+        let cll = dolby_vision(&[
+            VideoEdit::Level6(true),
+            VideoEdit::Luminance(Luminance::Cll, 900),
+        ]);
+        assert_eq!(cll.level6.unwrap().max_content_light_level, 900);
+        assert_eq!(dolby_vision(&[VideoEdit::Level6(false)]).level6, None);
+    }
+
+    #[test]
+    fn each_switch_leaves_the_other_sections_field_alone() {
+        let dv = apply(None, VideoEdit::DolbyVision(true));
+        let both = apply(Some(dv.clone()), VideoEdit::Hdr10Plus(true));
+        assert_eq!(both.dolby_vision, dv.dolby_vision);
+        assert_eq!(both.hdr10plus, Some(Hdr10Plus::Drop));
+
+        let plus = apply(Some(both), VideoEdit::DolbyVision(false));
+        assert_eq!(
+            (plus.dolby_vision, plus.hdr10plus),
+            (None, Some(Hdr10Plus::Drop))
+        );
+    }
+
+    #[test]
+    fn a_section_that_is_off_takes_no_edit() {
+        let off = apply(None, VideoEdit::Target(DvTarget::Mel));
+        assert_eq!(off, VideoIntents::default(), "no set to edit");
+    }
 }
