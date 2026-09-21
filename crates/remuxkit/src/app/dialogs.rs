@@ -84,6 +84,8 @@ pub(super) fn pick_extract(
     let title = match subject {
         spec::ExtractRef::Track(_) => "Save track as",
         spec::ExtractRef::Attachment(_) => "Save attachment as",
+        spec::ExtractRef::Rpu(_) => "Save RPU file as",
+        spec::ExtractRef::Hdr10Plus(_) => "Save HDR10+ file as",
     };
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title(title)

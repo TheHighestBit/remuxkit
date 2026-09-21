@@ -45,8 +45,8 @@ impl Pass {
                     return Vec::new();
                 }
                 vec![Pass::Dovi {
-                    dolby_vision: video.dolby_vision,
-                    hdr10plus: video.hdr10plus,
+                    dolby_vision: video.dolby_vision.clone(),
+                    hdr10plus: video.hdr10plus.clone(),
                 }]
             }
             // a sync is applied by the muxer, so the stream is untouched
@@ -73,8 +73,8 @@ impl Pass {
                 format,
                 track,
                 output: Some(output.to_owned()),
-                dolby_vision: *dolby_vision,
-                hdr10plus: *hdr10plus,
+                dolby_vision: dolby_vision.clone(),
+                hdr10plus: hdr10plus.clone(),
                 // TODO: the RPU and HDR10+ files, the extractions and generate are planned here
                 rpu_in: None,
                 hdr10plus_in: None,
@@ -571,7 +571,7 @@ mod tests {
             ..DolbyVision::default()
         };
         assert_eq!(
-            checked(edited, Some(fel)),
+            checked(edited.clone(), Some(fel)),
             [
                 "active area: expected 0/0/0/0, got 0/0/280/280",
                 "L6: expected 1000/1/900/300, got 4000/50/5183/1180",

@@ -166,9 +166,13 @@ pub(crate) fn convert(
         conversion.hdr10plus_out.clone(),
         conversion.generate.clone(),
     );
-    let pass = convert::Pass::new(out, conversion.dolby_vision.as_ref(), conversion.hdr10plus)
-        .extracting(extracts)
-        .injecting(injection);
+    let pass = convert::Pass::new(
+        out,
+        conversion.dolby_vision.as_ref(),
+        conversion.hdr10plus.as_ref(),
+    )
+    .extracting(extracts)
+    .injecting(injection);
     let summary = match conversion.format {
         StreamFormat::Raw => convert::stream(&conversion.input, pass, progress, cancel),
         StreamFormat::Matroska => {

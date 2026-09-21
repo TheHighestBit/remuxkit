@@ -1,6 +1,9 @@
-use super::{TrackRef, validate};
+use std::path::{Path, PathBuf};
+
+use super::{MetadataFiles, TrackRef, validate};
 use crate::probe::{
-    DvProfile, Enhancement, HdrFormat, MediaInfo, SpatialAudio, TrackKind, VideoTrack,
+    DvProfile, Enhancement, HdrFormat, MediaInfo, MetadataFile, RpuInfo, SpatialAudio, TrackKind,
+    VideoTrack,
 };
 pub use crate::probe::{Level6, Rational};
 
@@ -48,9 +51,9 @@ impl Intents {
     }
 
     /// The video set, when the track is a video track
-    pub fn video(&self) -> Option<VideoIntents> {
+    pub fn video(&self) -> Option<&VideoIntents> {
         match self {
-            Intents::Video(video) => Some(*video),
+            Intents::Video(video) => Some(video),
             Intents::Audio(_) | Intents::Subtitle(_) => None,
         }
     }
@@ -210,7 +213,7 @@ impl std::fmt::Display for TrackSync {
 }
 
 /// A set: each field is one intent, at most once, in no order
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VideoIntents {
     #[serde(default)]
     pub dolby_vision: Option<DolbyVision>,
@@ -219,10 +222,12 @@ pub struct VideoIntents {
     // TODO: encode, crop, scale
 }
 
-/// One pass over the RPUs. The target says what the track becomes. The
-/// other fields edit metadata on the way. A set, like the intents
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// One pass over the RPUs. The source says where they come from and the
+/// target what the track becomes
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DolbyVision {
+    #[serde(default)]
+    pub source: RpuSource,
     #[serde(default)]
     pub target: DvTarget,
     #[serde(default)]
@@ -234,9 +239,11 @@ pub struct DolbyVision {
 }
 
 impl DolbyVision {
-    /// Whether the pass would change nothing: `Keep` with no edit
+    /// Whether the pass would change nothing: the track's own RPUs kept
+    /// with no edit
     pub fn asks_nothing(&self) -> bool {
-        self.target == DvTarget::Keep
+        self.source == RpuSource::Track
+            && self.target == DvTarget::Keep
             && self.active_area.is_none()
             && self.level6.is_none()
             && self.cm_version.is_none()
@@ -245,6 +252,77 @@ impl DolbyVision {
     /// Whether a field besides the target is set
     pub fn has_edit(&self) -> bool {
         self.active_area.is_some() || self.level6.is_some() || self.cm_version.is_some()
+    }
+}
+
+/// Where the RPUs the pass writes come from. The target and the edits
+/// apply to them whichever it is
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpuSource {
+    /// The track's own
+    #[default]
+    Track,
+    /// One RPU per frame in display order. The track's own RPUs and
+    /// enhancement layer are dropped
+    File(PathBuf),
+    /// Generated from HDR10+ metadata, one shot per scene. The metadata
+    /// is the track's own, or `file` when one is given
+    #[serde(rename = "hdr10plus")]
+    Hdr10Plus {
+        #[serde(default)]
+        peak: PeakSource,
+        #[serde(default)]
+        file: Option<PathBuf>,
+    },
+}
+
+impl RpuSource {
+    /// The metadata file the RPUs are made from: an RPU file, or the
+    /// HDR10+ JSON they are generated from
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            RpuSource::Track => None,
+            RpuSource::File(path) => Some(path),
+            RpuSource::Hdr10Plus { file, .. } => file.as_deref(),
+        }
+    }
+}
+
+/// Which HDR10+ value gives a shot its maximum brightness. dovi_tool's
+/// `--hdr10plus-peak-source`
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeakSource {
+    /// The brightest measurement of the frame's brightness distribution
+    #[default]
+    Histogram,
+    /// The distribution's last measurement, usually its 99.98% percentile
+    Histogram99,
+    /// The brightest of the frame's three MaxSCL components
+    MaxScl,
+    /// The three MaxSCL components as one BT.2020 luminance
+    MaxSclLuminance,
+}
+
+impl PeakSource {
+    pub const ALL: [PeakSource; 4] = [
+        PeakSource::Histogram,
+        PeakSource::Histogram99,
+        PeakSource::MaxScl,
+        PeakSource::MaxSclLuminance,
+    ];
+}
+
+/// dovi_tool's own names for them
+impl std::fmt::Display for PeakSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PeakSource::Histogram => "histogram",
+            PeakSource::Histogram99 => "histogram99",
+            PeakSource::MaxScl => "max-scl",
+            PeakSource::MaxSclLuminance => "max-scl-luminance",
+        })
     }
 }
 
@@ -355,30 +433,48 @@ pub enum CmVersion {
     V29,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Hdr10Plus {
     /// The ST 2094-40 SEI messages dropped. dovi_tool `--drop-hdr10plus`
     Drop,
+    /// One metadata entry per frame in display order, as hdr10plus_tool
+    /// writes them. The track's own messages are removed
+    File(PathBuf),
+}
+
+impl Hdr10Plus {
+    /// The file the metadata is taken from, when it comes from one
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            Hdr10Plus::Drop => None,
+            Hdr10Plus::File(path) => Some(path),
+        }
+    }
 }
 
 /// A transform the probe allows for a track, with what it can produce
 #[derive(Debug, Clone, PartialEq)]
 pub enum Offer {
-    /// The track is Dolby Vision `from` and can become any of `targets`
+    /// The track can carry Dolby Vision
     DolbyVision {
-        from: DvProfile,
+        /// What the track is now; `None` without Dolby Vision
+        from: Option<DvProfile>,
         enhancement: Option<Enhancement>,
-        /// `Keep` last
+        /// The targets for the track's own RPUs
         targets: Vec<DvTarget>,
+        /// If the RPUs can be generated from already exisiting HDR10+
+        /// metadata or the video is PQ and a JSON can be picked
+        generate: bool,
         /// The L5 offsets of the first RPU
         active_area: Option<[u16; 4]>,
         level6: Option<Level6>,
         /// Whether the RPU is CM v4.0, so `CmVersion::V29` has blocks to remove
         cm_v40: bool,
     },
-    /// The frames carry ST 2094-40 metadata
-    Hdr10Plus,
+    /// The track can carry ST 2094-40 metadata. `present` says whether
+    /// its frames carry it now
+    Hdr10Plus { present: bool },
     /// A subtitle, which mkvmerge shifts and stretches as it writes it
     /// An audio or subtitle track, which mkvmerge shifts as it writes it,
     /// and stretches when it is a subtitle
@@ -446,32 +542,106 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
     if !container.is_matroska() && !container.is_hevc_stream() {
         return out;
     }
-    let Some(video) = probe.video(track.id) else {
+    let Some(video) = probe.video(track.id).filter(|v| is_hevc(v)) else {
         return out;
     };
 
-    if let HdrFormat::DolbyVision(from) = video.hdr
-        && let Some(rpu) = video.rpu
-        && validate::dolby_vision_blocker(track, probe).is_none()
-    {
+    // the track's own RPUs
+    let own = video
+        .rpu
+        .filter(|_| validate::dolby_vision_blocker(track, probe).is_none());
+    let hdr10plus = has_hdr10plus(video);
+    let (pq, hlg) = (is_pq(video), is_hlg(video));
+
+    // a file replaces the RPUs of any PQ or HLG picture
+    if own.is_some() || pq || hlg {
         out.push(Offer::DolbyVision {
-            from,
-            enhancement: rpu.enhancement,
-            targets: targets(video),
-            active_area: rpu.active_area,
-            level6: rpu.level6,
-            cm_v40: rpu.dm_version == 2,
+            from: match video.hdr {
+                HdrFormat::DolbyVision(profile) => Some(profile),
+                _ => None,
+            },
+            enhancement: own.and_then(|rpu| rpu.enhancement),
+            targets: own.map_or_else(Vec::new, |_| track_targets(video)),
+            // the frames' own metadata, or a JSON picked for it
+            generate: hdr10plus || pq,
+            active_area: own.and_then(|rpu| rpu.active_area),
+            level6: own.and_then(|rpu| rpu.level6),
+            cm_v40: own.is_some_and(|rpu| rpu.dm_version == 2),
         });
     }
-    if video.bitstream.as_ref().is_some_and(|b| b.hdr10plus) {
-        out.push(Offer::Hdr10Plus);
+    if pq || hdr10plus {
+        out.push(Offer::Hdr10Plus { present: hdr10plus });
     }
 
     out
 }
 
-/// The targets the track's RPU and transfer allow, `Keep` last
-pub(crate) fn targets(video: &VideoTrack) -> Vec<DvTarget> {
+/// Whether the track is HEVC, the one codec the conversion reads.
+/// ffprobe's codec name answers, and so does the container's codec id
+fn is_hevc(video: &VideoTrack) -> bool {
+    video.common.codec == "hevc" || video.common.codec_id.as_deref() == Some("V_MPEGH/ISO/HEVC")
+}
+
+/// Whether the frames of `video` carry ST 2094-40 metadata
+fn has_hdr10plus(video: &VideoTrack) -> bool {
+    video.bitstream.as_ref().is_some_and(|b| b.hdr10plus)
+}
+
+/// Whether the output's copy of `video` carries RPUs. The track already has
+/// RPUs or they get added via Intents.
+pub fn carries_rpu(video: &VideoTrack, intents: Option<&VideoIntents>) -> bool {
+    match intents.and_then(|v| v.dolby_vision.as_ref()) {
+        Some(dv) if dv.target == DvTarget::Removed => false,
+        Some(dv) if dv.source != RpuSource::Track => true,
+        _ => video.rpu.is_some(),
+    }
+}
+
+/// Whether the output's copy of `video` carries HDR10+ metadata. The track
+/// already has HDR10+ or it gets added via Intents.
+pub fn carries_hdr10plus(video: &VideoTrack, intents: Option<&VideoIntents>) -> bool {
+    match intents.and_then(|v| v.hdr10plus.as_ref()) {
+        Some(Hdr10Plus::Drop) => false,
+        Some(Hdr10Plus::File(_)) => true,
+        None => has_hdr10plus(video),
+    }
+}
+
+/// The profiles `video` can be written as, `Keep` last, when its RPUs
+/// come from `source`. `files` holds what each picked file was probed to
+/// hold
+pub fn targets(video: &VideoTrack, source: &RpuSource, files: &MetadataFiles) -> Vec<DvTarget> {
+    match source {
+        RpuSource::Track => track_targets(video),
+        RpuSource::File(path) => match files.get(path) {
+            Some(MetadataFile::Rpu { first, .. }) => file_targets(video, *first),
+            // an unprobed file, or a JSON picked as an RPU file
+            Some(MetadataFile::Hdr10Plus { .. }) | None => Vec::new(),
+        },
+        // generated RPUs are written at 8.1, so nothing converts them
+        RpuSource::Hdr10Plus { .. } => vec![DvTarget::Keep],
+    }
+}
+
+/// The profiles an RPU file allows, by its `first` RPU and the transfer
+/// of `video`. A file brings no enhancement layer, so `Mel` is never
+/// among them. A file is picked to be written, so `Removed` is not
+/// either
+fn file_targets(video: &VideoTrack, first: RpuInfo) -> Vec<DvTarget> {
+    match (first.profile, is_hlg(video)) {
+        (7, false) => vec![DvTarget::Profile81, DvTarget::Profile81Mapped],
+        (7, true) => vec![DvTarget::Profile84],
+        (8, false) if first.mapped => vec![DvTarget::Profile81Mapped, DvTarget::Keep],
+        (8, false) => vec![DvTarget::Keep],
+        (8, true) => vec![DvTarget::Profile84, DvTarget::Keep],
+        // profile 5 describes an IPT picture, which no base layer here is
+        _ => Vec::new(),
+    }
+}
+
+/// The profiles the track's own RPUs allow, by their profile, their
+/// enhancement layer and the transfer of `video`. `Keep` last
+pub(crate) fn track_targets(video: &VideoTrack) -> Vec<DvTarget> {
     let Some(rpu) = video.rpu else {
         return Vec::new();
     };
@@ -494,18 +664,31 @@ pub(crate) fn targets(video: &VideoTrack) -> Vec<DvTarget> {
     targets
 }
 
-/// Whether the base layer's transfer is HLG, by the header or the
-/// decoded frame
+/// Whether the base layer's transfer is HLG
 fn is_hlg(video: &VideoTrack) -> bool {
+    transfer_is(video, 18, "arib-std-b67")
+}
+
+/// Whether the base layer's transfer is PQ. HDR10, HDR10+ and Dolby
+/// Vision 8.1 are all carried on it
+fn is_pq(video: &VideoTrack) -> bool {
+    transfer_is(video, 16, "smpte2084")
+}
+
+/// Whether the track's transfer is the one `code` and `name` stand for.
+/// Three places can say so: the container's track header gives the
+/// number, the stream declaration and the decoded frame give the name.
+/// Any one of them is enough
+fn transfer_is(video: &VideoTrack, code: u64, name: &str) -> bool {
     let header = video
         .header
         .as_ref()
-        .is_some_and(|h| h.color_transfer_characteristics == Some(18));
-    let declared = video.color.transfer.as_deref() == Some("arib-std-b67");
+        .is_some_and(|h| h.color_transfer_characteristics == Some(code));
+    let declared = video.color.transfer.as_deref() == Some(name);
     let decoded = video
         .bitstream
         .as_ref()
-        .is_some_and(|b| b.color.transfer.as_deref() == Some("arib-std-b67"));
+        .is_some_and(|b| b.color.transfer.as_deref() == Some(name));
     header || declared || decoded
 }
 
@@ -690,6 +873,44 @@ mod tests {
         assert!(DolbyVision::default().asks_nothing());
         let plus: VideoIntents = serde_json::from_str(r#"{"hdr10plus": "drop"}"#).unwrap();
         assert_eq!(plus.hdr10plus, Some(Hdr10Plus::Drop));
+
+        // where the metadata comes from, by name
+        let from_file: DolbyVision =
+            serde_json::from_str(r#"{"source": {"file": "other.rpu.bin"}}"#).unwrap();
+        assert_eq!(from_file.source, RpuSource::File("other.rpu.bin".into()));
+        assert!(
+            !from_file.asks_nothing() && !from_file.has_edit(),
+            "a file replaces the RPUs without editing them"
+        );
+        let generated: DolbyVision = serde_json::from_str(
+            r#"{"source": {"hdr10plus": {"peak": "max_scl", "file": "other.json"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            generated.source,
+            RpuSource::Hdr10Plus {
+                peak: PeakSource::MaxScl,
+                file: Some("other.json".into()),
+            }
+        );
+        assert_eq!(generated.source.file(), Some(Path::new("other.json")));
+        assert_eq!(PeakSource::MaxScl.to_string(), "max-scl");
+
+        let own: DolbyVision = serde_json::from_str(r#"{"source": {"hdr10plus": {}}}"#).unwrap();
+        assert_eq!(
+            own.source,
+            RpuSource::Hdr10Plus {
+                peak: PeakSource::Histogram,
+                file: None,
+            },
+            "the track's own HDR10+ at dovi_tool's peak source"
+        );
+        let plus: VideoIntents =
+            serde_json::from_str(r#"{"hdr10plus": {"file": "other.json"}}"#).unwrap();
+        assert_eq!(
+            plus.hdr10plus.as_ref().and_then(Hdr10Plus::file),
+            Some(Path::new("other.json"))
+        );
     }
 
     #[test]
@@ -751,7 +972,7 @@ mod tests {
         assert!(matches!(
             offer,
             Offer::DolbyVision {
-                from: DvProfile::P7,
+                from: Some(DvProfile::P7),
                 enhancement: Some(Enhancement::Fel),
                 active_area: Some([0, 0, 280, 280]),
                 level6: Some(_),
@@ -790,16 +1011,183 @@ mod tests {
         );
 
         // HDR10+ is its own offer, Dolby Vision or not
-        let mut plus = info(vec![crate::testing::video(0)]);
-        plus.container.format = Some("matroska,webm".to_owned());
-        let Track::Video(video) = &mut plus.tracks[0] else {
+        let plus = hdr10plus_track(true);
+        assert_eq!(
+            offers(TrackRef::input(0), &plus).pop(),
+            Some(Offer::Hdr10Plus { present: true })
+        );
+        assert!(offers(TrackRef::input(1), &plus).is_empty());
+    }
+
+    /// A Matroska HDR10 file, its frames carrying HDR10+ or not
+    fn hdr10plus_track(present: bool) -> MediaInfo {
+        let mut probe = info(vec![crate::testing::hdr10(0)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        let Track::Video(video) = &mut probe.tracks[0] else {
             unreachable!()
         };
         video.bitstream = Some(crate::probe::BitstreamInfo {
-            hdr10plus: true,
+            hdr10plus: present,
             ..Default::default()
         });
-        assert_eq!(offers(TrackRef::input(0), &plus), [Offer::Hdr10Plus]);
-        assert!(offers(TrackRef::input(1), &plus).is_empty());
+        probe
+    }
+
+    #[test]
+    fn a_track_without_dolby_vision_is_offered_the_sources_that_bring_it() {
+        let offered = |probe: &MediaInfo| match offers(TrackRef::input(0), probe).remove(0) {
+            Offer::DolbyVision {
+                from,
+                targets,
+                generate,
+                ..
+            } => (from, targets, generate),
+            other => panic!("no Dolby Vision offer: {other:?}"),
+        };
+
+        // no RPUs to read, so no targets and no `Track` source: a file
+        // brings them, or the frames' own HDR10+ generates them
+        assert_eq!(offered(&hdr10plus_track(true)), (None, Vec::new(), true));
+        assert_eq!(
+            offers(TrackRef::input(0), &hdr10plus_track(false)),
+            [
+                Offer::DolbyVision {
+                    from: None,
+                    enhancement: None,
+                    targets: Vec::new(),
+                    generate: true,
+                    active_area: None,
+                    level6: None,
+                    cm_v40: false,
+                },
+                Offer::Hdr10Plus { present: false },
+            ],
+            "a PQ track takes a file, or a JSON to generate from"
+        );
+
+        // a Dolby Vision track takes a file in place of its own RPUs
+        let (from, targets, generate) = offered(&file(|_| {}));
+        assert_eq!((from, generate), (Some(DvProfile::P7), false));
+        assert_eq!(targets.first(), Some(&DvTarget::Profile81));
+
+        // neither transfer, no RPU, no offer at all
+        let mut sdr = hdr10plus_track(false);
+        let crate::probe::Track::Video(video) = &mut sdr.tracks[0] else {
+            unreachable!()
+        };
+        video.color.transfer = None;
+        video.hdr = HdrFormat::Sdr;
+        assert!(offers(TrackRef::input(0), &sdr).is_empty());
+
+        // and no HEVC, no offer either
+        let mut avc = hdr10plus_track(true);
+        let crate::probe::Track::Video(video) = &mut avc.tracks[0] else {
+            unreachable!()
+        };
+        video.common.codec = "h264".to_owned();
+        video.common.codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
+        assert!(offers(TrackRef::input(0), &avc).is_empty());
+    }
+
+    #[test]
+    fn an_rpu_files_targets_follow_its_first_rpu_and_the_transfer() {
+        use DvTarget::*;
+
+        let path = PathBuf::from("other.rpu.bin");
+        let probe = file(|_| {});
+        let Track::Video(pq) = &probe.tracks[0] else {
+            unreachable!()
+        };
+        let mut hlg = pq.clone();
+        hlg.color.transfer = Some("arib-std-b67".to_owned());
+
+        let holding = |profile, mapped| {
+            let mut files = MetadataFiles::new();
+            files.insert(
+                path.clone(),
+                MetadataFile::Rpu {
+                    count: 10,
+                    first: RpuInfo {
+                        profile,
+                        enhancement: None,
+                        dm_version: 2,
+                        active_area: None,
+                        level6: None,
+                        mapped,
+                    },
+                },
+            );
+            files
+        };
+        let from_file =
+            |video, files: &MetadataFiles| targets(video, &RpuSource::File(path.clone()), files);
+
+        assert_eq!(
+            from_file(pq, &holding(7, true)),
+            [Profile81, Profile81Mapped]
+        );
+        assert_eq!(from_file(&hlg, &holding(7, true)), [Profile84]);
+        assert_eq!(from_file(pq, &holding(8, true)), [Profile81Mapped, Keep]);
+        assert_eq!(from_file(pq, &holding(8, false)), [Keep]);
+        assert_eq!(from_file(&hlg, &holding(8, false)), [Profile84, Keep]);
+        assert!(
+            from_file(pq, &holding(5, false)).is_empty(),
+            "profile 5 describes another picture"
+        );
+        assert!(
+            from_file(pq, &MetadataFiles::new()).is_empty(),
+            "a file nothing was read of allows nothing"
+        );
+
+        // the track's own RPUs and a generated one answer without a file
+        let none = MetadataFiles::new();
+        assert_eq!(targets(pq, &RpuSource::Track, &none), track_targets(pq));
+        let generated = RpuSource::Hdr10Plus {
+            peak: PeakSource::MaxScl,
+            file: None,
+        };
+        assert_eq!(targets(pq, &generated, &none), [Keep]);
+    }
+
+    #[test]
+    fn the_output_carries_the_metadata_the_track_has_or_the_intents_bring() {
+        let probe = file(|_| {});
+        let Track::Video(dv) = &probe.tracks[0] else {
+            unreachable!()
+        };
+        let plus = hdr10plus_track(true);
+        let Track::Video(hdr10plus) = &plus.tracks[0] else {
+            unreachable!()
+        };
+        let set = |dolby_vision, hdr10plus| VideoIntents {
+            dolby_vision,
+            hdr10plus,
+        };
+
+        assert!(carries_rpu(dv, None));
+        assert!(!carries_rpu(hdr10plus, None));
+        let removed = set(
+            Some(DolbyVision {
+                target: DvTarget::Removed,
+                ..DolbyVision::default()
+            }),
+            None,
+        );
+        assert!(!carries_rpu(dv, Some(&removed)));
+        let from_file = set(
+            Some(DolbyVision {
+                source: RpuSource::File("other.rpu.bin".into()),
+                ..DolbyVision::default()
+            }),
+            None,
+        );
+        assert!(carries_rpu(hdr10plus, Some(&from_file)));
+
+        assert!(carries_hdr10plus(hdr10plus, None));
+        assert!(!carries_hdr10plus(dv, None));
+        let dropped = set(None, Some(Hdr10Plus::Drop));
+        assert!(!carries_hdr10plus(hdr10plus, Some(&dropped)));
+        let json = set(None, Some(Hdr10Plus::File("other.json".into())));
+        assert!(carries_hdr10plus(dv, Some(&json)));
     }
 }

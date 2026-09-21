@@ -2,17 +2,21 @@ mod track;
 mod transform;
 mod validate;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::probe::{MediaInfo, Track, TrackKind};
+use crate::probe::{MediaInfo, MetadataFile, Track, TrackKind};
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{
     ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Hdr10Plus,
-    Intents, Level6, Offer, Rational, SubtitleIntents, TrackSync, TrackTransform, VideoIntents,
-    class_offers, offers,
+    Intents, Level6, Offer, PeakSource, Rational, RpuSource, SubtitleIntents, TrackSync,
+    TrackTransform, VideoIntents, carries_hdr10plus, carries_rpu, class_offers, offers, targets,
 };
 pub use validate::SpecError;
+
+/// What the metadata files a spec names hold, by path
+pub type MetadataFiles = HashMap<PathBuf, MetadataFile>;
 
 /// A declarative description of the desired output: what the plan
 /// compiles and the job realizes
@@ -181,6 +185,16 @@ pub enum Extraction {
         id: u64,
         path: PathBuf,
     },
+    /// The RPUs of a video track
+    Rpu {
+        track: TrackRef,
+        path: PathBuf,
+    },
+    /// The HDR10+ metadata of a video track
+    Hdr10Plus {
+        track: TrackRef,
+        path: PathBuf,
+    },
 }
 
 /// What an extraction reads
@@ -188,6 +202,8 @@ pub enum Extraction {
 pub enum ExtractRef {
     Track(TrackRef),
     Attachment(u64),
+    Rpu(TrackRef),
+    Hdr10Plus(TrackRef),
 }
 
 impl std::fmt::Display for ExtractRef {
@@ -195,6 +211,8 @@ impl std::fmt::Display for ExtractRef {
         match self {
             ExtractRef::Track(track) => write!(f, "track {track}"),
             ExtractRef::Attachment(id) => write!(f, "attachment {id}"),
+            ExtractRef::Rpu(track) => write!(f, "the RPUs of track {track}"),
+            ExtractRef::Hdr10Plus(track) => write!(f, "the HDR10+ metadata of track {track}"),
         }
     }
 }
@@ -214,22 +232,49 @@ impl Extraction {
         }
     }
 
+    pub fn rpu(track: TrackRef, path: impl Into<PathBuf>) -> Extraction {
+        Extraction::Rpu {
+            track,
+            path: path.into(),
+        }
+    }
+
+    pub fn hdr10plus(track: TrackRef, path: impl Into<PathBuf>) -> Extraction {
+        Extraction::Hdr10Plus {
+            track,
+            path: path.into(),
+        }
+    }
+
     pub fn subject(&self) -> ExtractRef {
         match self {
             Extraction::Track { track, .. } => ExtractRef::Track(*track),
             Extraction::Attachment { id, .. } => ExtractRef::Attachment(*id),
+            Extraction::Rpu { track, .. } => ExtractRef::Rpu(*track),
+            Extraction::Hdr10Plus { track, .. } => ExtractRef::Hdr10Plus(*track),
         }
+    }
+
+    /// Whether the file holds a track's metadata rather than its stream.
+    pub fn is_metadata(&self) -> bool {
+        matches!(self, Extraction::Rpu { .. } | Extraction::Hdr10Plus { .. })
     }
 
     pub fn path(&self) -> &Path {
         match self {
-            Extraction::Track { path, .. } | Extraction::Attachment { path, .. } => path,
+            Extraction::Track { path, .. }
+            | Extraction::Attachment { path, .. }
+            | Extraction::Rpu { path, .. }
+            | Extraction::Hdr10Plus { path, .. } => path,
         }
     }
 
     pub fn path_mut(&mut self) -> &mut PathBuf {
         match self {
-            Extraction::Track { path, .. } | Extraction::Attachment { path, .. } => path,
+            Extraction::Track { path, .. }
+            | Extraction::Attachment { path, .. }
+            | Extraction::Rpu { path, .. }
+            | Extraction::Hdr10Plus { path, .. } => path,
         }
     }
 
@@ -250,7 +295,9 @@ impl Extraction {
     /// The mkvmerge file id the extraction reads
     pub fn source(&self) -> usize {
         match self {
-            Extraction::Track { track, .. } => track.source,
+            Extraction::Track { track, .. }
+            | Extraction::Rpu { track, .. }
+            | Extraction::Hdr10Plus { track, .. } => track.source,
             Extraction::Attachment { .. } => 0,
         }
     }
@@ -375,7 +422,10 @@ impl RemuxSpec {
             renumber(&mut t.source);
         }
         for e in &mut self.extracts {
-            if let Extraction::Track { track, .. } = e {
+            if let Extraction::Track { track, .. }
+            | Extraction::Rpu { track, .. }
+            | Extraction::Hdr10Plus { track, .. } = e
+            {
                 renumber(&mut track.source);
             }
         }

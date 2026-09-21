@@ -105,11 +105,16 @@ pub(super) fn add_extractions(
             ExtractRef::Attachment(id) => {
                 attachment_path(spec, &dir, attachment(spec, probes, id)?)
             }
+            // TODO: --extract-rpu and --extract-hdr10plus derive
+            // `<stem>.rpu.bin` and `<stem>.hdr10plus.json` here
+            ExtractRef::Rpu(_) | ExtractRef::Hdr10Plus(_) => continue,
         };
         let path = path.clone().unwrap_or(derived);
         let mut extraction = match *subject {
             ExtractRef::Track(track) => Extraction::track(track, path),
             ExtractRef::Attachment(id) => Extraction::attachment(id, path),
+            ExtractRef::Rpu(track) => Extraction::rpu(track, path),
+            ExtractRef::Hdr10Plus(track) => Extraction::hdr10plus(track, path),
         };
         extraction.normalise_path(probes);
         spec.extracts.push(extraction);

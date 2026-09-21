@@ -269,12 +269,13 @@ pub fn update(
                 .collect();
             spec.extracts.retain(|e| match e.subject() {
                 ExtractRef::Track(track) => !of_kind.contains(&track),
-                ExtractRef::Attachment(_) => true,
+                // a metadata file has its own pill
+                ExtractRef::Attachment(_) | ExtractRef::Rpu(_) | ExtractRef::Hdr10Plus(_) => true,
             });
         }
         Message::ExtractNoneAttachments => {
             spec.extracts
-                .retain(|e| matches!(e.subject(), ExtractRef::Track(_)));
+                .retain(|e| !matches!(e.subject(), ExtractRef::Attachment(_)));
         }
         Message::Title(title) => spec.title = edit(title, sources[0].container.title.as_deref()),
         Message::EditName(track) => {
@@ -776,7 +777,9 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 Extraction::Track { track, path } => Some((*track, path.as_path())),
-                Extraction::Attachment { .. } => None,
+                Extraction::Attachment { .. }
+                | Extraction::Rpu { .. }
+                | Extraction::Hdr10Plus { .. } => None,
             })
             .collect()
     }

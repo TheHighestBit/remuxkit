@@ -1,7 +1,7 @@
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
-    ActiveArea, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec, TrackRef, TrackSync,
-    TrackTransform, VideoIntents,
+    ActiveArea, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec, RpuSource, TrackRef,
+    TrackSync, TrackTransform, VideoIntents,
 };
 
 use crate::DolbyVisionOpts;
@@ -53,7 +53,9 @@ pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Resul
             })
         };
         let edited = target.is_some() || active_area.is_some() || level6.is_some() || cm29;
+        // TODO: --dv-rpu, --dv-generate and --dv-peak set the source
         let dolby_vision = edited.then(|| DolbyVision {
+            source: RpuSource::Track,
             target: target.unwrap_or_default(),
             active_area,
             level6,

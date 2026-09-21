@@ -81,6 +81,19 @@ pub fn dolby_vision_7(index: u32) -> Track {
     track
 }
 
+/// An HEVC video track with a PQ transfer and no Dolby Vision: the
+/// picture HDR10 and HDR10+ are carried on
+pub fn hdr10(index: u32) -> Track {
+    let mut track = video(index);
+    if let Track::Video(v) = &mut track {
+        v.common.codec = "hevc".to_owned();
+        v.common.codec_id = Some("V_MPEGH/ISO/HEVC".to_owned());
+        v.hdr = HdrFormat::Hdr10;
+        v.color.transfer = Some("smpte2084".to_owned());
+    }
+    track
+}
+
 pub fn audio(index: u32) -> Track {
     Track::Audio(AudioTrack {
         common: common(index),

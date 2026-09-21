@@ -511,7 +511,7 @@ fn transform_changes(
     if let Some(video) = intents.video()
         && let Some(found) = probe.video(track.id)
     {
-        changes.extend(video_changes(&video, found));
+        changes.extend(video_changes(video, found));
     }
 
     changes
@@ -818,8 +818,8 @@ mod tests {
     use super::*;
     use crate::probe::Track;
     use crate::spec::{
-        ActiveArea, AttachmentSelection, CmVersion, DolbyVision, Hdr10Plus, SubtitleIntents,
-        TrackSync, TrackTransform, VideoIntents,
+        ActiveArea, AttachmentSelection, CmVersion, DolbyVision, Hdr10Plus, RpuSource,
+        SubtitleIntents, TrackSync, TrackTransform, VideoIntents,
     };
     use crate::testing::{attachment, audio, info, subtitle, video};
     use std::slice::from_ref;
@@ -1495,6 +1495,7 @@ mod tests {
             track: video,
             intents: Intents::Video(VideoIntents {
                 dolby_vision: Some(DolbyVision {
+                    source: RpuSource::Track,
                     target: DvTarget::Mel,
                     active_area: Some(ActiveArea::Crop),
                     level6: None,

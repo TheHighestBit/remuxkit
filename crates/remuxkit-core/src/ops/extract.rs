@@ -33,7 +33,9 @@ pub(crate) fn files(e: &Extraction, probes: &[MediaInfo]) -> Vec<PathBuf> {
         Extraction::Track { track, path } => {
             mkvextract::files_written(path, codec_id(probes, *track))
         }
-        Extraction::Attachment { path, .. } => vec![path.clone()],
+        Extraction::Attachment { path, .. }
+        | Extraction::Rpu { path, .. }
+        | Extraction::Hdr10Plus { path, .. } => vec![path.clone()],
     }
 }
 
@@ -238,6 +240,8 @@ pub(crate) async fn verify(
 
         let track = match e.subject() {
             ExtractRef::Track(track) => track,
+            // TODO: the metadata files are checked in the verify step
+            ExtractRef::Rpu(_) | ExtractRef::Hdr10Plus(_) => continue,
             ExtractRef::Attachment(id) => {
                 let expected = probes[0]
                     .attachments

@@ -3,8 +3,10 @@ use iced::{Center, Fill, Right};
 use remuxkit_core::changes::{area, enhancement, level6, profile};
 use remuxkit_core::probe::{DvProfile, Enhancement};
 use remuxkit_core::spec::{
-    ActiveArea, CmVersion, DolbyVision, DvTarget, Intents, Level6, TrackRef, VideoIntents,
+    ActiveArea, CmVersion, DolbyVision, DvTarget, Intents, Level6, TrackRef,
 };
+
+use super::Video;
 
 use crate::theme::{self, Element};
 use crate::widgets::mono;
@@ -12,7 +14,8 @@ use crate::workbench::Message;
 
 /// What the offer says of the track
 pub(super) struct Facts {
-    pub from: DvProfile,
+    /// `None` for a track without Dolby Vision
+    pub from: Option<DvProfile>,
     pub enhancement: Option<Enhancement>,
     /// `Keep` last
     pub targets: Vec<DvTarget>,
@@ -59,24 +62,17 @@ pub(super) fn view<'a>(
     facts: Facts,
     intents: Option<&Intents>,
 ) -> Element<'a, Message> {
-    let video = intents.and_then(Intents::video).unwrap_or_default();
-    let on = video.dolby_vision.is_some();
-    let dv = video.dolby_vision.unwrap_or_default();
-    let set = move |dolby_vision: Option<DolbyVision>| {
-        Message::Intents(
-            track,
-            Intents::Video(VideoIntents {
-                dolby_vision,
-                ..video
-            }),
-        )
-    };
+    let video = Video::of(track, intents);
+    let on = video.dolby_vision().is_some();
+    let dv = video.dolby_vision().cloned().unwrap_or_default();
 
-    let targets = facts.targets.clone();
     let mut body = column![super::header(
         "Dolby Vision",
         on,
-        move |on| set(switched(&targets, on)),
+        {
+            let (video, targets) = (video.clone(), facts.targets.clone());
+            move |on| video.set_dolby_vision(switched(&targets, on))
+        },
         summary(on, &dv, &facts),
     )]
     .spacing(8);
@@ -84,8 +80,9 @@ pub(super) fn view<'a>(
         return super::section(body, on);
     }
 
-    let target = pick_list(facts.targets.clone(), Some(dv.target), move |target| {
-        set(Some(retargeted(dv, target)))
+    let target = pick_list(facts.targets.clone(), Some(dv.target), {
+        let (video, current) = (video.clone(), dv.clone());
+        move |target| video.set_dolby_vision(Some(retargeted(&current, target)))
     });
     let mut line = row![super::picker(target)].spacing(8).align_y(Center);
     // none leaves nothing to edit
@@ -97,24 +94,24 @@ pub(super) fn view<'a>(
         line = line.push(option(
             "CM v2.9",
             dv.cm_version.is_some(),
-            set(Some(DolbyVision { cm_version, ..dv })),
+            video.edit_dolby_vision(|dv| dv.cm_version = cm_version),
         ));
     }
     body = body.push(line);
 
     let current = facts.active_area;
-    let choice = pick_list(
-        Area::ALL.to_vec(),
-        Some(Area::of(dv.active_area)),
+    let choice = pick_list(Area::ALL.to_vec(), Some(Area::of(dv.active_area)), {
+        let video = video.clone();
         move |choice| {
-            let active_area = match choice {
-                Area::Keep => None,
-                Area::Crop => Some(ActiveArea::Crop),
-                Area::Offsets => Some(offsets_of(current)),
-            };
-            set(Some(DolbyVision { active_area, ..dv }))
-        },
-    );
+            video.edit_dolby_vision(|dv| {
+                dv.active_area = match choice {
+                    Area::Keep => None,
+                    Area::Crop => Some(ActiveArea::Crop),
+                    Area::Offsets => Some(offsets_of(current)),
+                };
+            })
+        }
+    });
     body = match dv.active_area {
         Some(ActiveArea::Offsets {
             left,
@@ -122,23 +119,30 @@ pub(super) fn view<'a>(
             top,
             bottom,
         }) => {
-            let offsets = move |left, right, top, bottom| {
-                set(Some(DolbyVision {
-                    active_area: Some(ActiveArea::Offsets {
+            let offsets = |video: &Video, [left, right, top, bottom]: [u16; 4]| {
+                video.edit_dolby_vision(|dv| {
+                    dv.active_area = Some(ActiveArea::Offsets {
                         left,
                         right,
                         top,
                         bottom,
-                    }),
-                    ..dv
-                }))
+                    });
+                })
+            };
+            let offset = |at: usize| {
+                let video = video.clone();
+                move |n| {
+                    let mut all = [left, right, top, bottom];
+                    all[at] = n;
+                    offsets(&video, all)
+                }
             };
             body.push(super::picker(choice)).push(
                 row![
-                    number("L", left, move |n| offsets(n, right, top, bottom)),
-                    number("R", right, move |n| offsets(left, n, top, bottom)),
-                    number("T", top, move |n| offsets(left, right, n, bottom)),
-                    number("B", bottom, move |n| offsets(left, right, top, n)),
+                    number("L", left, offset(0)),
+                    number("R", right, offset(1)),
+                    number("T", top, offset(2)),
+                    number("B", bottom, offset(3)),
                 ]
                 .spacing(8),
             )
@@ -154,48 +158,44 @@ pub(super) fn view<'a>(
     };
 
     let fallback = facts.level6.unwrap_or_default();
+    let toggled = dv.level6.is_none().then_some(fallback);
     let l6_option = option(
         "L6",
         dv.level6.is_some(),
-        set(Some(DolbyVision {
-            level6: dv.level6.is_none().then_some(fallback),
-            ..dv
-        })),
+        video.edit_dolby_vision(|dv| dv.level6 = toggled),
     );
     body = match dv.level6 {
         Some(l6) => {
-            let with = move |l6: Level6| {
-                set(Some(DolbyVision {
-                    level6: Some(l6),
-                    ..dv
-                }))
+            let with = |at: fn(&mut Level6, u16)| {
+                let video = video.clone();
+                move |n| {
+                    let mut l6 = l6;
+                    at(&mut l6, n);
+                    video.edit_dolby_vision(|dv| dv.level6 = Some(l6))
+                }
             };
             body.push(l6_option).push(
                 row![
-                    number("MAX", l6.max_display_mastering_luminance, move |n| {
-                        with(Level6 {
-                            max_display_mastering_luminance: n,
-                            ..l6
-                        })
-                    }),
-                    number("MIN", l6.min_display_mastering_luminance, move |n| {
-                        with(Level6 {
-                            min_display_mastering_luminance: n,
-                            ..l6
-                        })
-                    }),
-                    number("CLL", l6.max_content_light_level, move |n| {
-                        with(Level6 {
-                            max_content_light_level: n,
-                            ..l6
-                        })
-                    }),
-                    number("FALL", l6.max_frame_average_light_level, move |n| {
-                        with(Level6 {
-                            max_frame_average_light_level: n,
-                            ..l6
-                        })
-                    }),
+                    number(
+                        "MAX",
+                        l6.max_display_mastering_luminance,
+                        with(|l6, n| l6.max_display_mastering_luminance = n)
+                    ),
+                    number(
+                        "MIN",
+                        l6.min_display_mastering_luminance,
+                        with(|l6, n| l6.min_display_mastering_luminance = n)
+                    ),
+                    number(
+                        "CLL",
+                        l6.max_content_light_level,
+                        with(|l6, n| l6.max_content_light_level = n)
+                    ),
+                    number(
+                        "FALL",
+                        l6.max_frame_average_light_level,
+                        with(|l6, n| l6.max_frame_average_light_level = n)
+                    ),
                 ]
                 .spacing(8),
             )
@@ -233,27 +233,35 @@ fn switched(targets: &[DvTarget], on: bool) -> Option<DolbyVision> {
 }
 
 /// The set at `target`. `Removed` drops the RPU, so the edits go with it
-fn retargeted(dv: DolbyVision, target: DvTarget) -> DolbyVision {
+fn retargeted(dv: &DolbyVision, target: DvTarget) -> DolbyVision {
     if target == DvTarget::Removed {
         DolbyVision {
+            source: dv.source.clone(),
             target,
             ..DolbyVision::default()
         }
     } else {
-        DolbyVision { target, ..dv }
+        DolbyVision {
+            target,
+            ..dv.clone()
+        }
     }
 }
 
-/// The profile the track has, and the one it becomes while a target is set
+/// The profile the track has, and the one it becomes while a target is
+/// set. A track without Dolby Vision reads `none`
 fn summary(on: bool, dv: &DolbyVision, facts: &Facts) -> String {
-    let was = named(facts.from, facts.enhancement);
+    let none = || "none".to_owned();
+    let was = facts
+        .from
+        .map_or_else(none, |p| named(p, facts.enhancement));
     if !on || dv.target == DvTarget::Keep {
         return was;
     }
-    let becomes = dv.target.profile(facts.from).map_or_else(
-        || "none".to_owned(),
-        |p| named(p, dv.target.enhancement(facts.enhancement)),
-    );
+    let becomes = facts
+        .from
+        .and_then(|from| dv.target.profile(from))
+        .map_or_else(none, |p| named(p, dv.target.enhancement(facts.enhancement)));
     format!("{was} → {becomes}")
 }
 
@@ -334,7 +342,7 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
-            from: DvProfile::P7,
+            from: Some(DvProfile::P7),
             enhancement: Some(Enhancement::Fel),
             targets: vec![DvTarget::Profile81, DvTarget::Mel, DvTarget::Keep],
             active_area: Some([0, 0, 280, 280]),
@@ -367,13 +375,13 @@ mod tests {
             ..DolbyVision::default()
         };
         assert_eq!(
-            retargeted(edited, DvTarget::Mel),
+            retargeted(&edited, DvTarget::Mel),
             DolbyVision {
                 target: DvTarget::Mel,
-                ..edited
+                ..edited.clone()
             }
         );
-        let removed = retargeted(edited, DvTarget::Removed);
+        let removed = retargeted(&edited, DvTarget::Removed);
         assert_eq!(removed.target, DvTarget::Removed);
         assert!(!removed.has_edit());
     }

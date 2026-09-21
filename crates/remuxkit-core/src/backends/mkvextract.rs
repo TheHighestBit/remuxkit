@@ -24,7 +24,10 @@ pub fn args(spec: &RemuxSpec, source: usize, converted: &[u64]) -> Vec<OsString>
             Extraction::Attachment { id, path } if source == 0 => {
                 attachments.push(item(*id, path));
             }
-            Extraction::Track { .. } | Extraction::Attachment { .. } => {}
+            Extraction::Track { .. }
+            | Extraction::Attachment { .. }
+            | Extraction::Rpu { .. }
+            | Extraction::Hdr10Plus { .. } => {}
         }
     }
 

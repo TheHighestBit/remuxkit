@@ -62,6 +62,9 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
             .iter()
             .filter(|e| e.source() == source)
             .filter(|e| !matches!(e.subject(), ExtractRef::Track(t) if converted.contains(&t.id)))
+            // TODO: the conversion writes the metadata files, and the
+            // chain reports them
+            .filter(|e| !e.is_metadata())
             .flat_map(|e| e.files(probes));
         graph.add(Node {
             step: Step::Extract { args },
@@ -472,8 +475,8 @@ mod tests {
                     c.output
                         .as_ref()
                         .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()),
-                    c.dolby_vision.map(|dv| dv.target),
-                    c.hdr10plus
+                    c.dolby_vision.as_ref().map(|dv| dv.target),
+                    c.hdr10plus.as_ref()
                 ),
                 Step::Script { .. } => unreachable!(),
             };

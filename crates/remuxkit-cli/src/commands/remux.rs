@@ -1036,7 +1036,7 @@ mod tests {
         let dolby_vision = spec
             .transform(TrackRef::input(0))
             .and_then(Intents::video)
-            .and_then(|v| v.dolby_vision);
+            .and_then(|v| v.dolby_vision.clone());
         assert_eq!(
             dolby_vision,
             Some(DolbyVision {

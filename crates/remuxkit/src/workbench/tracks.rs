@@ -66,7 +66,9 @@ pub(super) fn tracks<'a>(
             let track = selection.track_ref();
             row.kind = Some(selection.kind);
             row.extractable = extractable(sources, selection);
-            row.transformable = !offers(track, &sources[source]).is_empty();
+            row.transformable = offers(track, &sources[source])
+                .iter()
+                .any(super::processing::drawable);
             row.transformed = edits.spec.transform(track).is_some();
             row.extract = edits
                 .spec

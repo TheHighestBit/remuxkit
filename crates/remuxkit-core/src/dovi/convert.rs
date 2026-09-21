@@ -61,7 +61,7 @@ impl<W: Write> Pass<W> {
     pub(crate) fn new(
         out: W,
         dolby_vision: Option<&DolbyVision>,
-        hdr10plus: Option<Hdr10Plus>,
+        hdr10plus: Option<&Hdr10Plus>,
     ) -> Pass<W> {
         Pass {
             out,
@@ -69,7 +69,7 @@ impl<W: Write> Pass<W> {
             drop_rpu: dolby_vision.is_some_and(|dv| dv.target == DvTarget::Removed),
             keep_el: dolby_vision
                 .is_none_or(|dv| matches!(dv.target, DvTarget::Keep | DvTarget::Mel)),
-            drop_hdr10plus: hdr10plus == Some(Hdr10Plus::Drop),
+            drop_hdr10plus: hdr10plus == Some(&Hdr10Plus::Drop),
             rpu_pending: false,
             rpus: 0,
             duplicates: 0,
@@ -455,7 +455,7 @@ mod tests {
         hdr10plus: Option<Hdr10Plus>,
     ) -> (StreamBuf, Summary) {
         let mut out = Vec::new();
-        let mut pass = Pass::new(&mut out, dolby_vision.as_ref(), hdr10plus);
+        let mut pass = Pass::new(&mut out, dolby_vision.as_ref(), hdr10plus.as_ref());
         for nal in nals(stream) {
             pass.nal(nal).unwrap();
         }

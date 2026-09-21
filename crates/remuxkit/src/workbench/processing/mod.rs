@@ -3,7 +3,8 @@ use iced::widget::{button, column, container, pick_list, row, space, text, toggl
 use iced::{Center, Fill};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
-    Intents, Offer, RemuxSpec, TrackRef, TrackSelection, class_offers, offers,
+    DolbyVision, Hdr10Plus, Intents, Offer, RemuxSpec, TrackRef, TrackSelection, VideoIntents,
+    class_offers, offers,
 };
 
 use super::Message;
@@ -19,6 +20,64 @@ use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
 pub use sync::SyncField;
+
+/// What a video section's messages are built from
+#[derive(Clone)]
+pub(super) struct Video {
+    track: TrackRef,
+    intents: VideoIntents,
+}
+
+impl Video {
+    /// The video intents of `track`
+    fn of(track: TrackRef, intents: Option<&Intents>) -> Video {
+        Video {
+            track,
+            intents: intents
+                .and_then(Intents::video)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The Dolby Vision set, `None` while the section is off
+    fn dolby_vision(&self) -> Option<&DolbyVision> {
+        self.intents.dolby_vision.as_ref()
+    }
+
+    /// The HDR10+ set, `None` while the section is off
+    fn hdr10plus(&self) -> Option<&Hdr10Plus> {
+        self.intents.hdr10plus.as_ref()
+    }
+
+    /// The message that replaces the Dolby Vision set
+    fn set_dolby_vision(&self, dolby_vision: Option<DolbyVision>) -> Message {
+        self.message(VideoIntents {
+            dolby_vision,
+            ..self.intents.clone()
+        })
+    }
+
+    /// The message that applies `edit` to the Dolby Vision set the
+    /// section shows
+    fn edit_dolby_vision(&self, edit: impl FnOnce(&mut DolbyVision)) -> Message {
+        let mut dv = self.intents.dolby_vision.clone().unwrap_or_default();
+        edit(&mut dv);
+        self.set_dolby_vision(Some(dv))
+    }
+
+    /// The message that replaces the HDR10+ set
+    fn set_hdr10plus(&self, hdr10plus: Option<Hdr10Plus>) -> Message {
+        self.message(VideoIntents {
+            hdr10plus,
+            ..self.intents.clone()
+        })
+    }
+
+    fn message(&self, intents: VideoIntents) -> Message {
+        Message::Intents(self.track, Intents::Video(intents))
+    }
+}
 
 /// What an edit in the PROCESSING pane reaches
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +183,7 @@ pub fn processing<'a>(
 
     let mut sections: Vec<Element<'_, Message>> = offered
         .into_iter()
+        .filter(drawable)
         .filter_map(|offer| widget(pane, offer, spec, &tracks))
         .flat_map(|widget| [widget, hairline(|t| t.border)])
         .collect();
@@ -137,6 +197,17 @@ pub fn processing<'a>(
     ]
     .spacing(12)
     .into()
+}
+
+/// Whether the pane draws the offer yet: a section still needs the
+/// track's own metadata to work on
+// TODO: the source picker and the metadata file pickers draw the rest
+pub(in crate::workbench) fn drawable(offer: &Offer) -> bool {
+    match offer {
+        Offer::DolbyVision { targets, .. } => !targets.is_empty(),
+        Offer::Hdr10Plus { present } => *present,
+        Offer::AudioEncode { .. } | Offer::TrackSync { .. } => true,
+    }
 }
 
 /// A transform's first line: its switch, its name and its summary
@@ -221,6 +292,8 @@ fn widget<'a>(
             from,
             enhancement,
             targets,
+            // TODO: the source picker draws it, with the file dialog
+            generate: _,
             active_area,
             level6,
             cm_v40,
@@ -235,7 +308,8 @@ fn widget<'a>(
             };
             dolby_vision::view(track?, facts, intents)
         }
-        Offer::Hdr10Plus => hdr10plus::view(track?, intents),
+        // TODO: the picker and the file follow the offer's `present`
+        Offer::Hdr10Plus { .. } => hdr10plus::view(track?, intents),
         // the pane has no encode section yet
         Offer::AudioEncode { .. } => return None,
         Offer::TrackSync { kind } => {

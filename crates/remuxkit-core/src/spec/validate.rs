@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::transform::targets;
+use super::transform::track_targets;
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
     DolbyVision, DvTarget, ExtractRef, Intents, Rational, RemuxSpec, TrackRef, TrackSync,
@@ -330,6 +330,12 @@ impl RemuxSpec {
                         errors.push(SpecError::ExtractNotMatroska { subject });
                     }
                 }
+                // TODO: the metadata extractions are checked here
+                ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
+                    if !known.contains_key(&track) {
+                        errors.push(SpecError::UnknownTrack { track });
+                    }
+                }
             }
 
             // every file it writes, the twin included
@@ -533,7 +539,7 @@ fn dolby_vision_gates(
         return errors;
     };
 
-    if !targets(video).contains(&dolby_vision.target) {
+    if !track_targets(video).contains(&dolby_vision.target) {
         errors.push(SpecError::DolbyVisionTargetUnavailable {
             track,
             target: dolby_vision.target,
@@ -1474,7 +1480,7 @@ mod tests {
         assert_eq!(
             offers(video, &p7),
             [Offer::DolbyVision {
-                from: DvProfile::P7,
+                from: Some(DvProfile::P7),
                 enhancement: Some(Enhancement::Mel),
                 targets: vec![
                     DvTarget::Profile81,
@@ -1482,6 +1488,7 @@ mod tests {
                     DvTarget::Removed,
                     DvTarget::Keep
                 ],
+                generate: false,
                 active_area: None,
                 level6: None,
                 cm_v40: false,
