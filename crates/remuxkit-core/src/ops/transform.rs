@@ -1,28 +1,45 @@
 use std::path::{Path, PathBuf};
 
 use super::Step;
-use super::graph::Node;
+use super::graph::{Graph, Node};
 use crate::changes;
-use crate::dovi::{Conversion, StreamFormat};
+use crate::dovi::{Conversion, Generate, StreamFormat};
 use crate::job::Divergence;
 use crate::probe::{
-    ContainerInfo, DoviInfo, DvProfile, Enhancement, HdrFormat, MediaInfo, Track, TrackCommon,
-    VideoTrack,
+    ContainerInfo, DoviInfo, DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, RpuInfo, Track,
+    TrackCommon, VideoTrack,
 };
 use crate::spec::{
-    DolbyVision, DvTarget, Edit, Extraction, Hdr10Plus, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, VideoIntents,
+    CmVersion, DolbyVision, DvTarget, Edit, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
+    PeakSource, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection, VideoIntents,
+    starting_rpu,
 };
 
 /// One track's conversion: the passes that make its stream what the spec
 /// asks for. Each pass reads the previous pass's output
 pub(crate) struct Chain {
     pub(crate) track: TrackRef,
+    /// Where the RPUs come from when the Dolby Vision pass takes them from
+    /// HDR10+ metadata. A step before the passes writes them to a file, and
+    /// the pass reads that file
+    pub(crate) generate: Option<Generated>,
     /// In the order the stream goes through them; never empty
     pub(crate) passes: Vec<Pass>,
-    /// The track's own extraction, if the spec has one. The last pass
-    /// writes that file
+    /// The track's own extraction, when the passes change the stream. The
+    /// last pass writes that file
     pub(crate) extraction: Option<PathBuf>,
+    /// The track's RPU extraction. The last pass writes it
+    pub(crate) rpu_out: Option<PathBuf>,
+    /// The track's HDR10+ extraction. The last pass writes it
+    pub(crate) hdr10plus_out: Option<PathBuf>,
+}
+
+/// RPUs generated from HDR10+ metadata: the track's own, or `file`
+pub(crate) struct Generated {
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) peak: PeakSource,
+    pub(crate) level6: Level6,
+    pub(crate) cm_version: Option<CmVersion>,
 }
 
 /// One pass over the stream
@@ -36,23 +53,16 @@ pub(crate) enum Pass {
 }
 
 impl Pass {
-    /// The passes `intents` need, in the order the stream goes through
-    /// them
-    fn all(intents: &Intents) -> Vec<Pass> {
-        match intents {
-            Intents::Video(video) => {
-                if video.dolby_vision.is_none() && video.hdr10plus.is_none() {
-                    return Vec::new();
-                }
-                vec![Pass::Dovi {
-                    dolby_vision: video.dolby_vision.clone(),
-                    hdr10plus: video.hdr10plus.clone(),
-                }]
-            }
-            // a sync is applied by the muxer, so the stream is untouched
-            // and no pass reads it
-            Intents::Audio(_) | Intents::Subtitle(_) => Vec::new(),
+    /// The passes `set` needs, in the order the stream goes through them
+    fn all(set: &VideoIntents) -> Vec<Pass> {
+        if set.dolby_vision.is_none() && set.hdr10plus.is_none() {
+            return Vec::new();
         }
+
+        vec![Pass::Dovi {
+            dolby_vision: set.dolby_vision.clone(),
+            hdr10plus: set.hdr10plus.clone(),
+        }]
     }
 
     /// The extension of the stream the pass writes. No pass changes the
@@ -63,73 +73,228 @@ impl Pass {
         }
     }
 
-    fn step(&self, input: &Path, output: &Path, format: StreamFormat, track: Option<u64>) -> Step {
+    /// The pass from `input` to `output`, with the metadata files it reads.
+    /// `generated` is the RPU file made before the passes
+    fn conversion(
+        &self,
+        input: PathBuf,
+        format: StreamFormat,
+        track: Option<u64>,
+        output: Option<PathBuf>,
+        generated: Option<&Path>,
+    ) -> Conversion {
         match self {
             Pass::Dovi {
                 dolby_vision,
                 hdr10plus,
-            } => Step::Convert(Box::new(Conversion {
-                input: input.to_owned(),
+            } => Conversion {
+                input,
                 format,
                 track,
-                output: Some(output.to_owned()),
+                output,
                 dolby_vision: dolby_vision.clone(),
                 hdr10plus: hdr10plus.clone(),
-                // TODO: the RPU and HDR10+ files, the extractions and generate are planned here
-                rpu_in: None,
-                hdr10plus_in: None,
+                rpu_in: dolby_vision.as_ref().and_then(|dv| match &dv.source {
+                    RpuSource::Track => None,
+                    RpuSource::File(path) => Some(path.clone()),
+                    RpuSource::Hdr10Plus { .. } => generated.map(Path::to_owned),
+                }),
+                hdr10plus_in: hdr10plus
+                    .as_ref()
+                    .and_then(Hdr10Plus::file)
+                    .map(Path::to_owned),
                 rpu_out: None,
                 hdr10plus_out: None,
                 generate: None,
-            })),
+            },
         }
     }
 }
 
-/// The chains `spec` asks for
+/// The chains `spec` asks for: one per video track it transforms or
+/// extracts HDR metadata from
 pub(crate) fn chains(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Chain> {
-    spec.transforms
-        .iter()
-        .filter_map(|t| {
-            let kind = t.intents.kind();
-            let probe = probes.get(t.track.source)?;
-            let (found, _) = probe.track(t.track.id)?;
-            if found != kind {
-                return None;
-            }
-            let passes = Pass::all(&t.intents);
-            passes.first()?;
-            let extraction = spec.extracts.iter().find_map(|e| match e {
-                Extraction::Track { track, path } if *track == t.track => Some(path.clone()),
-                _ => None,
-            });
+    let transformed = spec.transforms.iter().map(|t| t.track);
+    let extracted = spec.extracts.iter().filter_map(|e| match e.subject() {
+        ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => Some(track),
+        ExtractRef::Track(_) | ExtractRef::Attachment(_) => None,
+    });
+    let mut tracks: Vec<TrackRef> = Vec::new();
+    for track in transformed.chain(extracted) {
+        if !tracks.contains(&track) {
+            tracks.push(track);
+        }
+    }
 
-            Some(Chain {
-                track: t.track,
-                passes,
-                extraction,
-            })
-        })
+    tracks
+        .into_iter()
+        .filter_map(|track| chain(spec, probes, track))
         .collect()
 }
 
+/// The chain of `track`. A track whose metadata is extracted but whose
+/// stream stays as it is gets a pass that only reads
+fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chain> {
+    // TODO: the passes of audio and subtitle transforms, an audio encode first
+    let video = probes.get(track.source)?.video(track.id)?;
+    let set = match spec.transform(track) {
+        Some(Intents::Video(set)) => Some(set),
+        Some(Intents::Audio(_) | Intents::Subtitle(_)) => return None,
+        None => None,
+    };
+    let extracted = |subject: ExtractRef| {
+        spec.extracts
+            .iter()
+            .find(|e| e.subject() == subject)
+            .map(|e| e.path().to_owned())
+    };
+    let rpu_out = extracted(ExtractRef::Rpu(track));
+    let hdr10plus_out = extracted(ExtractRef::Hdr10Plus(track));
+
+    let mut passes = set.map(Pass::all).unwrap_or_default();
+    let extraction = if passes.is_empty() {
+        if rpu_out.is_none() && hdr10plus_out.is_none() {
+            return None;
+        }
+
+        passes.push(Pass::Dovi {
+            dolby_vision: None,
+            hdr10plus: None,
+        });
+        // mkvextract writes the track's own extraction
+        None
+    } else {
+        extracted(ExtractRef::Track(track))
+    };
+
+    let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
+    let generate = dolby_vision.and_then(|dv| match &dv.source {
+        RpuSource::Hdr10Plus { peak, file } => Some(Generated {
+            file: file.clone(),
+            peak: *peak,
+            // validate refuses a generated RPU without L6 values, so such a
+            // spec is planned but never run
+            level6: dv.level6.or_else(|| video.level6()).unwrap_or_default(),
+            cm_version: dv.cm_version,
+        }),
+        RpuSource::Track | RpuSource::File(_) => None,
+    });
+
+    Some(Chain {
+        track,
+        generate,
+        passes,
+        extraction,
+        rpu_out,
+        hdr10plus_out,
+    })
+}
+
 impl Chain {
-    /// The node of one of the passes, `input` to `output`. `format` and
-    /// `track` say where the input's stream is
-    pub(crate) fn node(
+    /// Adds the chain's steps to `graph` and returns the stream the last
+    /// pass writes. The first pass reads the track out of `source`, whose
+    /// `format` numbers the track `number`. The last pass writes the
+    /// track's own extraction, scratch for the remux when the container
+    /// keeps the track, and no stream otherwise. It also writes the
+    /// metadata extractions
+    pub(crate) fn add(
         &self,
-        pass: &Pass,
-        input: PathBuf,
-        output: PathBuf,
+        graph: &mut Graph,
+        source: &Path,
         format: StreamFormat,
-        track: Option<u64>,
-    ) -> Node {
+        number: Option<u64>,
+        kept: bool,
+    ) -> Option<PathBuf> {
+        let generated = self.generate.as_ref().map(|generated| {
+            let path = graph.scratch_path("rpu.bin");
+            graph.add(generated.node(source, format, number, path.clone()));
+            path
+        });
+
+        let (mut input, mut format, mut number) = (source.to_owned(), format, number);
+        let mut output = None;
+        for (i, pass) in self.passes.iter().enumerate() {
+            let last = i + 1 == self.passes.len();
+            output = match &self.extraction {
+                Some(extraction) if last => Some(extraction.clone()),
+                None if last && !kept => None,
+                _ => Some(graph.scratch_path(pass.extension())),
+            };
+            let mut conversion =
+                pass.conversion(input, format, number, output.clone(), generated.as_deref());
+            if last {
+                conversion.rpu_out = self.rpu_out.clone();
+                conversion.hdr10plus_out = self.hdr10plus_out.clone();
+            }
+            graph.add(converting(conversion));
+
+            // a later pass reads the bare stream the one before wrote. Only
+            // the last pass may write none
+            let Some(written) = &output else {
+                break;
+            };
+            (input, format, number) = (written.clone(), StreamFormat::Raw, None);
+        }
+
+        output
+    }
+}
+
+impl Generated {
+    /// The step that writes the RPU file `path`. It reads the HDR10+
+    /// metadata of the track numbered `track` in `source`, or the picked
+    /// file
+    fn node(&self, source: &Path, format: StreamFormat, track: Option<u64>, path: PathBuf) -> Node {
+        let generate = Generate::new(path.clone(), self.peak, self.level6, self.cm_version);
+        let Some(json) = &self.file else {
+            return converting(Conversion {
+                input: source.to_owned(),
+                format,
+                track,
+                output: None,
+                dolby_vision: None,
+                hdr10plus: None,
+                rpu_in: None,
+                hdr10plus_in: None,
+                rpu_out: None,
+                hdr10plus_out: None,
+                generate: Some(generate),
+            });
+        };
+
         Node {
-            step: pass.step(&input, &output, format, track),
-            reads: vec![input],
-            writes: vec![output],
+            step: Step::Generate {
+                json: json.clone(),
+                generate,
+            },
+            reads: vec![json.clone()],
+            writes: vec![path],
             rewrites: None,
         }
+    }
+}
+
+/// The node of `conversion`: it reads its input and the metadata files it
+/// takes, and writes its output and the files it makes
+fn converting(conversion: Conversion) -> Node {
+    let reads = [
+        Some(&conversion.input),
+        conversion.rpu_in.as_ref(),
+        conversion.hdr10plus_in.as_ref(),
+    ];
+    let generated = conversion.generate.as_ref().map(|g| &g.path);
+    let writes = [
+        conversion.output.as_ref(),
+        conversion.rpu_out.as_ref(),
+        conversion.hdr10plus_out.as_ref(),
+        generated,
+    ];
+
+    Node {
+        reads: reads.into_iter().flatten().cloned().collect(),
+        writes: writes.into_iter().flatten().cloned().collect(),
+        step: Step::Convert(Box::new(conversion)),
+        rewrites: None,
     }
 }
 
@@ -197,12 +362,13 @@ pub(crate) fn resolve(selection: &mut TrackSelection, source: &TrackCommon) {
 /// The disagreements between `video`, a track a conversion wrote, and
 /// what `intents` asked of `source`. `container` is the file the track
 /// is in. A bare stream has no configuration record, so there only the
-/// RPU speaks
+/// RPU speaks. `files` holds what the intents' metadata files hold
 pub(crate) fn check(
     intents: &Intents,
     source: &VideoTrack,
     video: &VideoTrack,
     container: &ContainerInfo,
+    files: &HdrMetadataFiles,
 ) -> Vec<Divergence> {
     let Intents::Video(VideoIntents {
         dolby_vision,
@@ -213,21 +379,10 @@ pub(crate) fn check(
         return Vec::new();
     };
     let mut out = Vec::new();
-    let diverged = |field: &str, expected: String, actual: String| Divergence {
-        track: None,
-        field: field.to_owned(),
-        expected,
-        actual,
-    };
-    let none = || "(none)".to_owned();
 
     if let Some(dv) = dolby_vision {
-        let from = match source.hdr {
-            HdrFormat::DolbyVision(p) => Some(p),
-            _ => None,
-        };
+        let (start, from) = starting_rpu(dv, source, files);
         let expected = from.and_then(|p| dv.target.profile(p));
-        let rpu = video.rpu;
 
         if !container.is_hevc_stream() {
             let actual = match video.hdr {
@@ -241,7 +396,7 @@ pub(crate) fn check(
                 Some(_) => {
                     let layered = dv
                         .target
-                        .enhancement(source.rpu.and_then(|r| r.enhancement))
+                        .enhancement(start.and_then(|r| r.enhancement))
                         .is_some();
                     if let Some(d) = &video.dovi
                         && (!d.rpu_present || d.el_present != layered)
@@ -261,63 +416,113 @@ pub(crate) fn check(
             }
         }
 
-        match dv.target {
-            DvTarget::Removed => {
-                if rpu.is_some() {
-                    out.push(diverged("RPU", none(), "present".to_owned()));
-                }
-            }
-            target => {
-                let number = expected.map(|p| match p {
-                    DvProfile::P5 => 5,
-                    DvProfile::P7 => 7,
-                    DvProfile::P8 { .. } => 8,
-                    DvProfile::Other(n) => n,
-                });
-                if let Some(number) = number
-                    && rpu.map(|r| r.profile) != Some(number)
-                {
-                    let actual = rpu.map_or_else(none, |r| r.profile.to_string());
-                    out.push(diverged("RPU profile", number.to_string(), actual));
-                }
-                let layer = rpu.and_then(|r| r.enhancement);
-                if target == DvTarget::Mel && layer != Some(Enhancement::Mel) {
-                    let actual = layer.map_or_else(none, |l| changes::enhancement(l).to_owned());
-                    out.push(diverged("enhancement layer", "MEL".to_owned(), actual));
-                }
-                if let Some(area) = dv.active_area
-                    && rpu.and_then(|r| r.active_area) != Some(area.offsets())
-                {
-                    let actual = rpu
-                        .and_then(|r| r.active_area)
-                        .map_or_else(none, changes::area);
-                    out.push(diverged(
-                        "active area",
-                        changes::area(area.offsets()),
-                        actual,
-                    ));
-                }
-                if let Some(l6) = dv.level6
-                    && rpu.and_then(|r| r.level6) != Some(l6)
-                {
-                    let actual = rpu
-                        .and_then(|r| r.level6)
-                        .map_or_else(none, |l| changes::level6(&l));
-                    out.push(diverged("L6", changes::level6(&l6), actual));
-                }
-                if dv.cm_version.is_some() && rpu.map(|r| r.dm_version) != Some(1) {
-                    let actual = rpu.map_or_else(none, |r| changes::cm(r.dm_version));
-                    out.push(diverged("CM version", changes::cm(1), actual));
-                }
-            }
-        }
+        out.extend(rpu_check(dv, expected, video.rpu));
     }
 
-    if hdr10plus.is_some() && video.bitstream.as_ref().is_some_and(|b| b.hdr10plus) {
-        out.push(diverged("HDR10+", none(), "present".to_owned()));
+    let carried = video.bitstream.as_ref().map(|b| b.hdr10plus);
+    match hdr10plus {
+        Some(Hdr10Plus::Drop) if carried == Some(true) => {
+            out.push(diverged("HDR10+", none(), "present".to_owned()));
+        }
+        Some(Hdr10Plus::File(_)) if carried == Some(false) => {
+            out.push(diverged("HDR10+", "present".to_owned(), none()));
+        }
+        Some(Hdr10Plus::Drop | Hdr10Plus::File(_)) | None => {}
     }
 
     out
+}
+
+/// The disagreements between `first`, the first RPU of an RPU file a
+/// conversion wrote, and what `intents` asked of `source`
+pub(crate) fn check_rpu_file(
+    intents: &Intents,
+    source: &VideoTrack,
+    first: RpuInfo,
+    files: &HdrMetadataFiles,
+) -> Vec<Divergence> {
+    let Some(dv) = intents.video().and_then(|set| set.dolby_vision.as_ref()) else {
+        return Vec::new();
+    };
+    let (_, from) = starting_rpu(dv, source, files);
+
+    rpu_check(dv, from.and_then(|p| dv.target.profile(p)), Some(first))
+}
+
+/// The disagreements between `rpu`, the first RPU a conversion wrote, and
+/// what `dolby_vision` asked: the `expected` profile, the layer and the
+/// edits
+fn rpu_check(
+    dolby_vision: &DolbyVision,
+    expected: Option<DvProfile>,
+    rpu: Option<RpuInfo>,
+) -> Vec<Divergence> {
+    let mut out = Vec::new();
+    if dolby_vision.target == DvTarget::Removed {
+        if rpu.is_some() {
+            out.push(diverged("RPU", none(), "present".to_owned()));
+        }
+
+        return out;
+    }
+
+    let number = expected.map(|p| match p {
+        DvProfile::P5 => 5,
+        DvProfile::P7 => 7,
+        DvProfile::P8 { .. } => 8,
+        DvProfile::Other(n) => n,
+    });
+    if let Some(number) = number
+        && rpu.map(|r| r.profile) != Some(number)
+    {
+        let actual = rpu.map_or_else(none, |r| r.profile.to_string());
+        out.push(diverged("RPU profile", number.to_string(), actual));
+    }
+    let layer = rpu.and_then(|r| r.enhancement);
+    if dolby_vision.target == DvTarget::Mel && layer != Some(Enhancement::Mel) {
+        let actual = layer.map_or_else(none, |l| changes::enhancement(l).to_owned());
+        out.push(diverged("enhancement layer", "MEL".to_owned(), actual));
+    }
+    if let Some(area) = dolby_vision.active_area
+        && rpu.and_then(|r| r.active_area) != Some(area.offsets())
+    {
+        let actual = rpu
+            .and_then(|r| r.active_area)
+            .map_or_else(none, changes::area);
+        out.push(diverged(
+            "active area",
+            changes::area(area.offsets()),
+            actual,
+        ));
+    }
+    if let Some(l6) = dolby_vision.level6
+        && rpu.and_then(|r| r.level6) != Some(l6)
+    {
+        let actual = rpu
+            .and_then(|r| r.level6)
+            .map_or_else(none, |l| changes::level6(&l));
+        out.push(diverged("L6", changes::level6(&l6), actual));
+    }
+    if dolby_vision.cm_version.is_some() && rpu.map(|r| r.dm_version) != Some(1) {
+        let actual = rpu.map_or_else(none, |r| changes::cm(r.dm_version));
+        out.push(diverged("CM version", changes::cm(1), actual));
+    }
+
+    out
+}
+
+/// A container-level disagreement
+fn diverged(field: &str, expected: String, actual: String) -> Divergence {
+    Divergence {
+        track: None,
+        field: field.to_owned(),
+        expected,
+        actual,
+    }
+}
+
+fn none() -> String {
+    "(none)".to_owned()
 }
 
 /// `BL+EL+RPU`: the layers the configuration record says are there
@@ -343,9 +548,9 @@ mod tests {
 
     use super::*;
     use crate::backends::mkvmerge;
-    use crate::probe::{Level6, RpuInfo, TrackHeader};
-    use crate::spec::{ActiveArea, CmVersion, TrackTransform};
-    use crate::testing::{audio, dolby_vision_7, info, video};
+    use crate::probe::{BitstreamInfo, HdrMetadataFile, TrackHeader};
+    use crate::spec::{ActiveArea, Extraction, TrackTransform};
+    use crate::testing::{audio, dolby_vision_7, hdr10, info, video};
 
     fn dolby_vision(track: TrackRef, dolby_vision: Option<DolbyVision>) -> TrackTransform {
         TrackTransform {
@@ -503,7 +708,7 @@ mod tests {
             dolby_vision: Some(dv),
             hdr10plus: None,
         });
-        check(&intents, &source, &written, &bare)
+        check(&intents, &source, &written, &bare, &HdrMetadataFiles::new())
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -585,5 +790,93 @@ mod tests {
             ..fel
         };
         assert_eq!(checked(edited, Some(applied)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_file_or_a_generated_rpu_is_checked_against_the_profile_it_brings() {
+        let Track::Video(source) = hdr10(0) else {
+            unreachable!()
+        };
+        let first = RpuInfo {
+            profile: 8,
+            enhancement: None,
+            dm_version: 2,
+            active_area: None,
+            level6: None,
+            mapped: false,
+        };
+        let mut files = HdrMetadataFiles::new();
+        files.insert(
+            PathBuf::from("other.rpu.bin"),
+            Ok(HdrMetadataFile::Rpu { count: 10, first }),
+        );
+        let matroska = ContainerInfo {
+            format: Some("matroska,webm".to_owned()),
+            ..ContainerInfo::default()
+        };
+        let lines = |set: VideoIntents, video: &VideoTrack| -> Vec<String> {
+            check(&Intents::Video(set), &source, video, &matroska, &files)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let from = |source: RpuSource| VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                source,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
+        };
+        let file = from(RpuSource::File("other.rpu.bin".into()));
+        let generated = from(RpuSource::Hdr10Plus {
+            peak: PeakSource::Histogram,
+            file: None,
+        });
+
+        // the HDR10 track comes out 8.1 either way
+        let mut written = (*source).clone();
+        written.hdr = HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 });
+        written.dovi = Some(DoviInfo {
+            profile: 8,
+            level: 6,
+            rpu_present: true,
+            el_present: false,
+            bl_present: true,
+            compat_id: 1,
+        });
+        written.rpu = Some(first);
+        assert_eq!(lines(file.clone(), &written), Vec::<String>::new());
+        assert_eq!(lines(generated, &written), Vec::<String>::new());
+        assert_eq!(
+            lines(file, &source),
+            [
+                "Dolby Vision: expected P8.1, got HDR10",
+                "RPU profile: expected 8, got (none)"
+            ]
+        );
+
+        // HDR10+ from a file must be there, a dropped one gone
+        let hdr10plus = |hdr10plus| VideoIntents {
+            dolby_vision: None,
+            hdr10plus: Some(hdr10plus),
+        };
+        let carrying = |carries: bool| VideoTrack {
+            bitstream: Some(BitstreamInfo {
+                hdr10plus: carries,
+                ..BitstreamInfo::default()
+            }),
+            ..(*source).clone()
+        };
+        let picked = || hdr10plus(Hdr10Plus::File("other.json".into()));
+        assert_eq!(lines(picked(), &carrying(true)), Vec::<String>::new());
+        assert_eq!(
+            lines(picked(), &carrying(false)),
+            ["HDR10+: expected present, got (none)"]
+        );
+        assert_eq!(
+            lines(hdr10plus(Hdr10Plus::Drop), &carrying(true)),
+            ["HDR10+: expected (none), got present"]
+        );
+        assert_eq!(lines(picked(), &source), Vec::<String>::new(), "not probed");
     }
 }

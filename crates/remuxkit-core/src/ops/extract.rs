@@ -4,10 +4,12 @@ use super::{STAGING_SUFFIX, transform};
 use crate::backends::mkvextract;
 use crate::job::{Divergence, Extracted};
 use crate::languages;
-use crate::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind, VideoTrack};
+use crate::probe::{
+    self, Attachment, HdrMetadataFile, MediaInfo, TrackCommon, TrackKind, VideoTrack,
+};
 use crate::spec::{
-    Destination, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef, TrackSelection,
-    same_path,
+    Destination, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec, TrackFlag, TrackRef,
+    TrackSelection, same_path,
 };
 use crate::tools::Tools;
 
@@ -206,17 +208,19 @@ fn language<'a>(track: &'a TrackCommon, selection: &'a TrackSelection) -> Option
 }
 
 /// Every extraction as found on disk, with whatever disagrees with the
-/// track or attachment it came from
+/// track or attachment it came from. `files` holds what the metadata files
+/// the transforms read hold
 pub(crate) async fn verify(
     tools: &Tools,
     spec: &RemuxSpec,
     probes: &[MediaInfo],
+    files: &HdrMetadataFiles,
 ) -> (Vec<Extracted>, Vec<Divergence>) {
     let mut extracted = Vec::with_capacity(spec.extracts.len());
     let mut divergences = Vec::new();
     for e in &spec.extracts {
-        let files = e.files(probes);
-        let Some((path, twins)) = files.split_first() else {
+        let written = e.files(probes);
+        let Some((path, twins)) = written.split_first() else {
             continue;
         };
         let size = tokio::fs::metadata(path).await.ok().map(|m| m.len());
@@ -240,8 +244,36 @@ pub(crate) async fn verify(
 
         let track = match e.subject() {
             ExtractRef::Track(track) => track,
-            // TODO: the metadata files are checked in the verify step
-            ExtractRef::Rpu(_) | ExtractRef::Hdr10Plus(_) => continue,
+            ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
+                let read = match size {
+                    None => Err("(missing)"),
+                    Some(0) => Err("(empty)"),
+                    // the reads block, so they run off the async threads
+                    Some(_) => {
+                        let (path, rpus) = (path.clone(), matches!(e, Extraction::Rpu { .. }));
+                        let read = tokio::task::spawn_blocking(move || {
+                            if rpus {
+                                probe::rpu_file(&path)
+                            } else {
+                                probe::hdr10plus_file(&path)
+                            }
+                        });
+                        match read.await {
+                            Ok(Ok(file)) => Ok(file),
+                            Ok(Err(_)) | Err(_) => Err("(unreadable)"),
+                        }
+                    }
+                };
+                let source = probes.get(track.source).and_then(|p| p.video(track.id));
+                divergences.extend(metadata_check(
+                    &name,
+                    read,
+                    source,
+                    spec.transform(track),
+                    files,
+                ));
+                continue;
+            }
             ExtractRef::Attachment(id) => {
                 let expected = probes[0]
                     .attachments
@@ -274,6 +306,7 @@ pub(crate) async fn verify(
             codec,
             spec.transform(track).zip(source),
             found,
+            files,
         ));
     }
 
@@ -304,6 +337,7 @@ fn track_check(
     codec: &str,
     converted: Option<(&Intents, &VideoTrack)>,
     found: Found,
+    files: &HdrMetadataFiles,
 ) -> Option<Divergence> {
     let actual = match found {
         Found::Missing => "(missing)".to_owned(),
@@ -317,7 +351,7 @@ fn track_check(
                     return converted
                         .zip(video)
                         .and_then(|((intents, source), video)| {
-                            transform::check(intents, source, video, &file.container)
+                            transform::check(intents, source, video, &file.container, files)
                                 .into_iter()
                                 .next()
                         })
@@ -339,6 +373,51 @@ fn track_check(
         expected: format!("{kind} ({codec})"),
         actual,
     })
+}
+
+/// An extracted RPU or HDR10+ file against `source`, the video track it
+/// came from. `read` is what the file holds, or what stands in for it when
+/// it could not be read. The file must hold one entry per frame where the
+/// track's frame count is known. An RPU file's first RPU is checked as the
+/// output track's would be, against the track's `intents`
+fn metadata_check(
+    name: &str,
+    read: Result<HdrMetadataFile, &str>,
+    source: Option<&VideoTrack>,
+    intents: Option<&Intents>,
+    files: &HdrMetadataFiles,
+) -> Vec<Divergence> {
+    let diverged = |field: String, expected: String, actual: String| Divergence {
+        track: None,
+        field,
+        expected,
+        actual,
+    };
+    let (count, first, entries) = match read {
+        Ok(HdrMetadataFile::Rpu { count, first }) => (count, Some(first), "RPUs"),
+        Ok(HdrMetadataFile::Hdr10Plus { count }) => (count, None, "entries"),
+        Err(actual) => {
+            let field = format!("extracted {name}");
+            return vec![diverged(field, "a file".to_owned(), actual.to_owned())];
+        }
+    };
+
+    let mut out = Vec::new();
+    if let Some(frames) = source.and_then(|v| v.common.frames)
+        && count != frames
+    {
+        let field = format!("extracted {name} {entries}");
+        out.push(diverged(field, frames.to_string(), count.to_string()));
+    }
+    if let (Some(first), Some(intents), Some(source)) = (first, intents, source) {
+        let short = transform::check_rpu_file(intents, source, first, files);
+        out.extend(short.into_iter().map(|d| Divergence {
+            field: format!("extracted {name} {}", d.field),
+            ..d
+        }));
+    }
+
+    out
 }
 
 /// ffprobe's name for the stream in Matroska against its name in the
@@ -379,8 +458,8 @@ fn attachment_check(name: &str, expected: Option<u64>, size: Option<u64>) -> Opt
 mod tests {
     use super::*;
     use crate::probe::{RpuInfo, Track};
-    use crate::spec::{DolbyVision, VideoIntents};
-    use crate::testing::{attachment, common, info, subtitle, video};
+    use crate::spec::{DolbyVision, DvTarget, VideoIntents};
+    use crate::testing::{attachment, common, dolby_vision_7, info, subtitle, video};
 
     fn probed(codec_id: &str) -> (TrackCommon, TrackSelection) {
         let mut track = common(4);
@@ -624,8 +703,15 @@ mod tests {
             track
         };
         let check = |found: Found| {
-            track_check("clip.eng.srt", TrackKind::Subtitle, "subrip", None, found)
-                .map(|d| d.to_string())
+            track_check(
+                "clip.eng.srt",
+                TrackKind::Subtitle,
+                "subrip",
+                None,
+                found,
+                &HdrMetadataFiles::new(),
+            )
+            .map(|d| d.to_string())
         };
         let diverged = |got: &str| {
             Some(format!(
@@ -646,7 +732,8 @@ mod tests {
                 TrackKind::Subtitle,
                 "text",
                 None,
-                Found::Probed(info(vec![coded(subtitle(0), "subrip")]))
+                Found::Probed(info(vec![coded(subtitle(0), "subrip")])),
+                &HdrMetadataFiles::new()
             ),
             None,
             "S_TEXT/ASCII probes as text in Matroska, subrip on its own"
@@ -657,7 +744,8 @@ mod tests {
                 TrackKind::Audio,
                 "pcm_s16be",
                 None,
-                Found::Probed(info(vec![coded(audio(common(0)), "pcm_s16le")]))
+                Found::Probed(info(vec![coded(audio(common(0)), "pcm_s16le")])),
+                &HdrMetadataFiles::new()
             ),
             None
         );
@@ -720,8 +808,15 @@ mod tests {
         };
         let check = |intents: Option<&Intents>, found: Found| {
             let converted = intents.map(|i| (i, &*source));
-            track_check("clip.hevc", TrackKind::Video, "hevc", converted, found)
-                .map(|d| d.to_string())
+            track_check(
+                "clip.hevc",
+                TrackKind::Video,
+                "hevc",
+                converted,
+                found,
+                &HdrMetadataFiles::new(),
+            )
+            .map(|d| d.to_string())
         };
 
         assert_eq!(check(Some(&intents), stream(Some(8))), None);
@@ -756,5 +851,52 @@ mod tests {
             Some("extracted cover.jpg: expected a file, got (empty)")
         );
         assert_eq!(check(None, Some(1)), None, "any size when none is known");
+    }
+
+    #[test]
+    fn an_extracted_metadata_file_holds_one_entry_per_frame() {
+        let Track::Video(mut source) = dolby_vision_7(0) else {
+            unreachable!()
+        };
+        source.common.frames = Some(100);
+        let first = source.rpu.unwrap();
+        let rpus = |count| Ok(HdrMetadataFile::Rpu { count, first });
+        let check = |name: &str, read, intents: Option<&Intents>| -> Vec<String> {
+            metadata_check(name, read, Some(&source), intents, &HdrMetadataFiles::new())
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+
+        assert_eq!(check("in.rpu.bin", rpus(100), None), Vec::<String>::new());
+        assert_eq!(
+            check("in.rpu.bin", rpus(98), None),
+            ["extracted in.rpu.bin RPUs: expected 100, got 98"]
+        );
+        assert_eq!(
+            check(
+                "in.json",
+                Ok(HdrMetadataFile::Hdr10Plus { count: 101 }),
+                None
+            ),
+            ["extracted in.json entries: expected 100, got 101"]
+        );
+        assert_eq!(
+            check("in.json", Err("(missing)"), None),
+            ["extracted in.json: expected a file, got (missing)"]
+        );
+
+        // the first RPU is the converted track's
+        let to81 = Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
+        });
+        assert_eq!(
+            check("in.rpu.bin", rpus(100), Some(&to81)),
+            ["extracted in.rpu.bin RPU profile: expected 8, got 7"]
+        );
     }
 }

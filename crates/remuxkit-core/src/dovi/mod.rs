@@ -11,10 +11,11 @@ mod sei;
 
 use std::fs::File;
 use std::io::{self, BufWriter};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 pub use files::{hdr10plus_file, rpu_file};
+pub(crate) use generate::Generate;
 pub(crate) use probe::first_rpu;
 pub(crate) use rpu::rpu_info;
 
@@ -97,7 +98,7 @@ pub(crate) struct Conversion {
     pub(crate) hdr10plus_out: Option<PathBuf>,
     /// The RPU file made from the HDR10+ metadata, for the pass that reads
     /// it as `rpu_in`
-    pub(crate) generate: Option<generate::Generate>,
+    pub(crate) generate: Option<Generate>,
 }
 
 /// Why a pass stopped short
@@ -214,13 +215,33 @@ pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, Jo
 
             Ok(outcome)
         }
-        Err(Failure::Cancelled) => Err(JobError::Cancelled),
-        Err(Failure::Io(error)) => Err(JobError::Io(error)),
-        Err(Failure::Stream(message)) => {
+        Err(failure) => Err(failed(failure, sink)),
+    }
+}
+
+/// `Generate::write_from_json` as a job's work
+pub(crate) fn run_generate(
+    json: &Path,
+    generate: &Generate,
+    sink: &Sink,
+) -> Result<JobOutcome, JobError> {
+    match generate.write_from_json(json, &mut |p| sink.progress(p), sink.cancel()) {
+        Ok(()) => Ok(JobOutcome::Success),
+        Err(failure) => Err(failed(failure, sink)),
+    }
+}
+
+/// The job error of `failure`. A stream failure is also reported as the
+/// job's error event
+fn failed(failure: Failure, sink: &Sink) -> JobError {
+    match failure {
+        Failure::Cancelled => JobError::Cancelled,
+        Failure::Io(error) => JobError::Io(error),
+        Failure::Stream(message) => {
             sink.error(message.clone());
-            Err(JobError::Conversion {
+            JobError::Conversion {
                 errors: vec![message],
-            })
+            }
         }
     }
 }

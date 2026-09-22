@@ -30,6 +30,11 @@ pub(crate) enum Step {
     Extract { args: Vec<OsString> },
     /// One pass of the in-process converter over a track's stream
     Convert(Box<dovi::Conversion>),
+    /// An RPU file generated from an HDR10+ JSON
+    Generate {
+        json: PathBuf,
+        generate: dovi::Generate,
+    },
     /// Writes the new container
     Remux { args: Vec<OsString> },
     /// Edits the source file itself
@@ -44,12 +49,13 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
     let mut graph = Graph::new(anchor);
     let chains = transform::chains(spec, probes);
 
-    // the extractions first: a cancel during the long read is a clean
-    // cancel even when the container step cannot be interrupted
+    // mkvextract's extractions first: a cancel during the long read is a clean
+    // cancel even when the container step cannot be interrupted. A chain
+    // that changes the stream writes the track's extraction itself
     for source in 0..=spec.extras.len() {
         let converted: Vec<u64> = chains
             .iter()
-            .filter(|c| c.track.source == source)
+            .filter(|c| c.track.source == source && c.extraction.is_some())
             .map(|c| c.track.id)
             .collect();
         let args = mkvextract::args(spec, source, &converted);
@@ -62,8 +68,6 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
             .iter()
             .filter(|e| e.source() == source)
             .filter(|e| !matches!(e.subject(), ExtractRef::Track(t) if converted.contains(&t.id)))
-            // TODO: the conversion writes the metadata files, and the
-            // chain reports them
             .filter(|e| !e.is_hdr_metadata())
             .flat_map(|e| e.files(probes));
         graph.add(Node {
@@ -78,32 +82,25 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
         });
     }
 
-    // the chains' passes. The first reads the track out of the source
-    // file. The last writes the track's own extraction when the spec has
-    // one, otherwise scratch for the remux
+    // the chains' steps, each reading the track out of its source file
     let mut converted: Vec<(TrackRef, PathBuf)> = Vec::new();
     for c in &chains {
         let Some(probe) = probes.get(c.track.source) else {
             continue;
         };
-        let Some(mut input) = spec.source_path(c.track.source).map(Path::to_owned) else {
+        let Some(source) = spec.source_path(c.track.source) else {
             continue;
         };
-        let mut format = StreamFormat::of(&probe.container).unwrap_or(StreamFormat::Raw);
-        let mut number = probe.video(c.track.id).and_then(|v| v.common.number);
-        for (i, pass) in c.passes.iter().enumerate() {
-            let output = match &c.extraction {
-                Some(extraction) if i + 1 == c.passes.len() => extraction.clone(),
-                _ => graph.scratch_path(pass.extension()),
-            };
-            graph.add(c.node(pass, input, output.clone(), format, number));
-            // a later pass reads the bare stream the one before wrote
-            input = output;
-            format = StreamFormat::Raw;
-            number = None;
-        }
-        if spec.tracks.iter().any(|t| t.track_ref() == c.track) {
-            converted.push((c.track, input));
+        let format = StreamFormat::of(&probe.container).unwrap_or(StreamFormat::Raw);
+        let number = probe.video(c.track.id).and_then(|v| v.common.number);
+
+        // only a container written anew carries the converted stream
+        let kept = matches!(spec.destination, Destination::NewFile { .. })
+            && spec.tracks.iter().any(|t| t.track_ref() == c.track);
+        if let Some(stream) = c.add(&mut graph, source, format, number, kept)
+            && kept
+        {
+            converted.push((c.track, stream));
         }
     }
 
@@ -150,7 +147,13 @@ impl Step {
     pub(crate) fn info(&self) -> StepInfo {
         let (title, engine, kind) = match self {
             Step::Extract { .. } => ("extract", "mkvextract", StepKind::Extract),
+            Step::Convert(c) if c.generate.is_some() => {
+                ("generate", dovi::ENGINE, StepKind::Transform)
+            }
+            // a pass that writes no stream only writes the metadata files
+            Step::Convert(c) if c.output.is_none() => ("extract", dovi::ENGINE, StepKind::Extract),
             Step::Convert(_) => ("convert", dovi::ENGINE, StepKind::Transform),
+            Step::Generate { .. } => ("generate", dovi::ENGINE, StepKind::Transform),
             Step::Remux { .. } => ("remux", "mkvmerge", StepKind::Remux),
             Step::EditInPlace { .. } => ("edit in place", "mkvpropedit", StepKind::EditInPlace),
             #[cfg(test)]
@@ -235,6 +238,12 @@ impl Step {
                 let conversion = conversion.clone();
                 Ok(local::spawn(move |sink| dovi::run(&conversion, sink)))
             }
+            Step::Generate { json, generate } => {
+                let (json, generate) = (json.clone(), generate.clone());
+                Ok(local::spawn(move |sink| {
+                    dovi::run_generate(&json, &generate, sink)
+                }))
+            }
             Step::Remux { args } => mkvmerge::spawn(tools, args),
             Step::EditInPlace { args } => mkvpropedit::spawn(tools, args),
             #[cfg(test)]
@@ -258,10 +267,10 @@ mod tests {
 
     use super::*;
     use crate::spec::{
-        AttachmentSelection, DolbyVision, DvTarget, Edit, Extraction, Intents, TrackRef,
-        TrackTransform, VideoIntents,
+        AttachmentSelection, DolbyVision, DvTarget, Edit, Extraction, Hdr10Plus, Intents,
+        PeakSource, RpuSource, TrackRef, TrackTransform, VideoIntents,
     };
-    use crate::testing::{info, video};
+    use crate::testing::{audio, hdr10, info, video};
 
     struct TestCtx {
         tools: Tools,
@@ -455,7 +464,8 @@ mod tests {
     }
 
     /// The steps in order with their arguments. A conversion reads as its
-    /// input, its track and its output
+    /// input, its track and its output, then the metadata files it reads
+    /// and writes
     fn render(graph: &Graph) -> String {
         let mut out = String::new();
         for ix in graph.order().unwrap() {
@@ -467,17 +477,35 @@ mod tests {
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join(" "),
-                Step::Convert(c) => format!(
-                    "{} {:?} track {:?} -> {} {:?} {:?}",
-                    c.input.display(),
-                    c.format,
-                    c.track,
-                    c.output
-                        .as_ref()
-                        .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()),
-                    c.dolby_vision.as_ref().map(|dv| dv.target),
-                    c.hdr10plus.as_ref()
-                ),
+                Step::Convert(c) => {
+                    let mut line = format!(
+                        "{} {:?} track {:?} -> {} {:?} {:?}",
+                        c.input.display(),
+                        c.format,
+                        c.track,
+                        c.output
+                            .as_ref()
+                            .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()),
+                        c.dolby_vision.as_ref().map(|dv| dv.target),
+                        c.hdr10plus.as_ref()
+                    );
+                    let files = [
+                        ("rpu in", c.rpu_in.as_ref()),
+                        ("hdr10+ in", c.hdr10plus_in.as_ref()),
+                        ("rpu out", c.rpu_out.as_ref()),
+                        ("hdr10+ out", c.hdr10plus_out.as_ref()),
+                        ("generated", c.generate.as_ref().map(|g| &g.path)),
+                    ];
+                    for (what, path) in files {
+                        if let Some(path) = path {
+                            line.push_str(&format!(" · {what} {}", path.display()));
+                        }
+                    }
+                    line
+                }
+                Step::Generate { json, generate } => {
+                    format!("{} -> {}", json.display(), generate.path.display())
+                }
                 Step::Script { .. } => unreachable!(),
             };
             out.push_str(&format!("{} ({}): {}\n", info.title, info.engine, args));
@@ -530,6 +558,131 @@ mod tests {
 
         assert_eq!(graph.order().unwrap().len(), 1);
         insta::assert_snapshot!("chain-extracted-only", render(&graph));
+    }
+
+    #[test]
+    fn a_conversion_reads_the_picked_files_and_writes_the_metadata_extractions() {
+        let probe = info(vec![hdr10(0)]);
+        let track = TrackRef::input(0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    source: RpuSource::File("other.rpu.bin".into()),
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: Some(Hdr10Plus::File("other.json".into())),
+            }),
+        });
+        spec.extracts.push(Extraction::rpu(track, "in.rpu.bin"));
+        spec.extracts
+            .push(Extraction::hdr10plus(track, "in.hdr10plus.json"));
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        let &[convert, _] = order.as_slice() else {
+            panic!("two steps, got {}", order.len());
+        };
+
+        // no mkvextract step: the conversion writes both files
+        assert_eq!(
+            graph[convert].reads,
+            paths(&["in.mkv", "other.rpu.bin", "other.json"])
+        );
+        assert_eq!(
+            graph[convert].writes,
+            paths(&[
+                "out.mkv.remuxkit-tmp.0.hevc",
+                "in.rpu.bin",
+                "in.hdr10plus.json"
+            ])
+        );
+        insta::assert_snapshot!("chain-metadata-files", render(&graph));
+    }
+
+    #[test]
+    fn generated_rpus_are_scratch_the_dolby_vision_pass_reads() {
+        let probe = info(vec![hdr10(0)]);
+        let track = TrackRef::input(0);
+        let generating = |file: Option<&str>| TrackTransform {
+            track,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    source: RpuSource::Hdr10Plus {
+                        peak: PeakSource::MaxScl,
+                        file: file.map(PathBuf::from),
+                    },
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
+            }),
+        };
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms.push(generating(None));
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        let &[generate, convert, _] = order.as_slice() else {
+            panic!("three steps, got {}", order.len());
+        };
+
+        // the track is read twice: once for its HDR10+, once to convert
+        let rpus = PathBuf::from("out.mkv.remuxkit-tmp.0.rpu.bin");
+        assert_eq!(graph[generate].reads, paths(&["in.mkv"]));
+        assert_eq!(graph[generate].writes, from_ref(&rpus));
+        assert_eq!(
+            graph[convert].reads,
+            [PathBuf::from("in.mkv"), rpus.clone()]
+        );
+        assert_eq!(graph.freed_by(&order, 1), [rpus.as_path()]);
+        insta::assert_snapshot!("chain-generated", render(&graph));
+
+        // a picked JSON is read in place of the track
+        spec.transforms = vec![generating(Some("scenes.json"))];
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        assert!(matches!(graph[order[0]].step, Step::Generate { .. }));
+        assert_eq!(graph[order[0]].reads, paths(&["scenes.json"]));
+        insta::assert_snapshot!("chain-generated-from-json", render(&graph));
+    }
+
+    #[test]
+    fn a_pass_writes_no_stream_where_nothing_takes_it() {
+        // the track's metadata extracted and its stream left as it is: a
+        // read, beside mkvextract's extraction of the track
+        let probe = info(vec![hdr10(0), audio(1)]);
+        let track = TrackRef::input(0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.destination = Destination::Untouched;
+        spec.tracks.clear();
+        spec.extracts = vec![
+            Extraction::track(track, "in.hevc"),
+            Extraction::rpu(track, "in.rpu.bin"),
+            Extraction::hdr10plus(track, "in.hdr10plus.json"),
+        ];
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        let &[extract, read] = order.as_slice() else {
+            panic!("two steps, got {}", order.len());
+        };
+
+        assert_eq!(graph[extract].writes, paths(&["in.hevc"]));
+        assert_eq!(
+            graph[read].writes,
+            paths(&["in.rpu.bin", "in.hdr10plus.json"])
+        );
+        assert_eq!(graph[read].info().kind, StepKind::Extract);
+        insta::assert_snapshot!("chain-metadata-only", render(&graph));
+
+        // a converted track the output drops leaves only its RPUs
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.select_tracks(&[TrackRef::input(1)]).unwrap();
+        spec.transforms.push(profile81(track));
+        spec.extracts = vec![Extraction::rpu(track, "in.rpu.bin")];
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        assert_eq!(order.len(), 2);
+        assert_eq!(graph[order[0]].writes, paths(&["in.rpu.bin"]));
+        assert!(graph.scratch().is_empty());
     }
 
     #[test]

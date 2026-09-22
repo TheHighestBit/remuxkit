@@ -678,6 +678,33 @@ pub(crate) fn file_profile(first: RpuInfo, video: &VideoTrack) -> DvProfile {
     }
 }
 
+/// The RPU a Dolby Vision pass on `video` starts from, and its profile.
+/// It is the track's own, an RPU file's first, or a generated one. A
+/// generated RPU is 8.1, and there is none to read before the job runs. A
+/// file that was not read gives neither
+pub(crate) fn starting_rpu(
+    dolby_vision: &DolbyVision,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+) -> (Option<RpuInfo>, Option<DvProfile>) {
+    match &dolby_vision.source {
+        RpuSource::Track => {
+            let profile = match video.hdr {
+                HdrFormat::DolbyVision(profile) => Some(profile),
+                _ => None,
+            };
+            (video.rpu, profile)
+        }
+        RpuSource::File(path) => match files.get(path) {
+            Some(Ok(HdrMetadataFile::Rpu { first, .. })) => {
+                (Some(*first), Some(file_profile(*first, video)))
+            }
+            _ => (None, None),
+        },
+        RpuSource::Hdr10Plus { .. } => (None, Some(DvProfile::P8 { compat_id: 1 })),
+    }
+}
+
 /// The profiles the track's own RPUs allow, by their profile, their
 /// enhancement layer and the transfer of `video`. `Keep` last
 pub(crate) fn track_targets(video: &VideoTrack) -> Vec<DvTarget> {

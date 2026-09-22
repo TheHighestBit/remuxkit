@@ -7,7 +7,9 @@ use crate::error::Error;
 use crate::ops::graph::{Graph, anchor};
 use crate::ops::{self, StepContext, compile};
 use crate::probe::{self, MediaInfo};
-use crate::spec::{Destination, RemuxSpec, SpecError, read_hdr_metadata_files, same_path};
+use crate::spec::{
+    Destination, HdrMetadataFiles, RemuxSpec, SpecError, read_hdr_metadata_files, same_path,
+};
 use crate::tools::Tools;
 
 /// One parsed line of a running job's machine-readable output
@@ -232,8 +234,8 @@ async fn drive(
     cancel: &Notify,
 ) -> Result<JobReport, Error> {
     // 0. injected steps for testing, skipping probe + validate + compile
-    let (injected, probes) = match injected {
-        Some((graph, input)) => (Some(graph), vec![input]),
+    let (injected, probes, files) = match injected {
+        Some((graph, input)) => (Some(graph), vec![input], HdrMetadataFiles::new()),
         None => {
             // 1. the staleness check: every source must still match the
             // spec. A cancel during the probes takes effect once they return
@@ -253,12 +255,12 @@ async fn drive(
             spec.validate(&probes, &files)
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
-            (None, probes)
+            (None, probes, files)
         }
     };
     // 2. compile, against the staging names; the probes name VobSub's
     // pair here and are needed again for verification
-    let (staged, files) = stage(spec, &probes);
+    let (staged, staging) = stage(spec, &probes);
     let graph = injected.unwrap_or_else(|| compile(&staged, &probes, anchor(spec)));
     let order = graph.order()?;
     // `validate` refuses the container's staging path as a source and
@@ -277,7 +279,7 @@ async fn drive(
 
     // 3. the steps, in order; a staging file that sat there before the
     // job is not the job's to delete
-    let owned: Vec<&Staged> = files.iter().filter(|f| !f.tmp.exists()).collect();
+    let owned: Vec<&Staged> = staging.iter().filter(|f| !f.tmp.exists()).collect();
     let ctx = StepContext {
         tools,
         events,
@@ -328,7 +330,7 @@ async fn drive(
     // rename that fails stops nothing else: the finished file stays under
     // its staging name for the user, and the error says where
     let mut failed = Vec::new();
-    for f in files {
+    for f in staging {
         if let Err(source) = tokio::fs::rename(&f.tmp, &f.target).await {
             failed.push((f.tmp, source));
         }
@@ -343,7 +345,7 @@ async fn drive(
     // checked against the spec when one was written. The event is a
     // courtesy to the frontends, never worth waiting on
     let _ = events.try_send(JobEvent::Verifying);
-    let (extracted, mut divergences) = ops::extract::verify(tools, spec, &probes).await;
+    let (extracted, mut divergences) = ops::extract::verify(tools, spec, &probes, &files).await;
     if !spec.destination.writes_container() {
         return Ok(JobReport {
             outcome,
@@ -355,7 +357,7 @@ async fn drive(
 
     let (verification, output) = match probe::probe_with(tools, spec.target()).await {
         Ok(output) => {
-            let mut container = ops::remux::verify(spec, &probes, &output);
+            let mut container = ops::remux::verify(spec, &probes, &output, &files);
             container.append(&mut divergences);
             (verdict(container), Some(output))
         }

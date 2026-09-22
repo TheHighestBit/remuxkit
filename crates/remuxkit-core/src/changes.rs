@@ -1,14 +1,13 @@
 use crate::languages;
 use crate::probe::display::{file_name, format_size};
 use crate::probe::{
-    DvProfile, Enhancement, HdrFormat, HdrMetadataFile, Level6, MediaInfo, TrackCommon, TrackKind,
-    VideoTrack,
+    DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack,
 };
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     self, AudioEncode, AudioIntents, Destination, Edit, Extraction, Hdr10Plus, HdrMetadataFiles,
     Intents, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection, VideoIntents,
-    attachment_name, file_profile,
+    attachment_name, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -596,18 +595,9 @@ fn video_changes(
             _ => None,
         };
 
-        let (rpu, profile) = match &dv.source {
-            RpuSource::Track => (video.rpu, from),
-            RpuSource::File(path) => match files.get(path) {
-                Some(Ok(HdrMetadataFile::Rpu { first, .. })) => {
-                    (Some(*first), Some(file_profile(*first, video)))
-                }
-                // there is nothing true to print of a file that was not
-                // read, and `validate` reports why
-                _ => (None, None),
-            },
-            RpuSource::Hdr10Plus { .. } => (None, Some(DvProfile::P8 { compat_id: 1 })),
-        };
+        // there is nothing true to print of a file that was not read, and
+        // `validate` reports why
+        let (rpu, profile) = starting_rpu(dv, video, files);
 
         if let Some(profile) = profile {
             let from_layer = video.rpu.and_then(|r| r.enhancement);
@@ -915,7 +905,7 @@ fn present(value: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{RpuInfo, Track};
+    use crate::probe::{HdrMetadataFile, RpuInfo, Track};
     use crate::spec::{
         ActiveArea, AttachmentSelection, CmVersion, DolbyVision, DvTarget, Hdr10Plus, PeakSource,
         RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoIntents,

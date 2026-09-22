@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
 
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use dolby_vision::rpu::extension_metadata::blocks::{
@@ -12,11 +14,14 @@ use dolby_vision::rpu::generate::GenerateConfig;
 use dolby_vision::rpu::vdr_dm_data::CmVersion;
 use dolby_vision::utils::nits_to_pq_12_bit;
 use hdr10plus::metadata::{Hdr10PlusMetadata, PeakBrightnessSource, VariablePeakBrightness};
+use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, SceneInfoSummary};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::convert::START_CODE;
 use super::extract::hdr10plus_metadata;
-use super::{CHUNK, Failure, NalBuf, Payload};
+use super::{CHUNK, Failure, NalBuf, Payload, Progress};
 use crate::probe::Level6;
+use crate::spec::{self, PeakSource};
 
 /// An RPU file made from a track's HDR10+ metadata, as dovi_tool's
 /// `generate --hdr10plus-json` makes it. The RPUs are profile 8.1, with one
@@ -37,14 +42,91 @@ struct Shot {
 }
 
 impl Generate {
+    /// The RPU file at `path`, with the libraries' names for the spec's
+    /// peak source. The RPUs are CM v4.0 unless `cm_version` asks for v2.9
+    pub(crate) fn new(
+        path: PathBuf,
+        peak: PeakSource,
+        level6: Level6,
+        cm_version: Option<spec::CmVersion>,
+    ) -> Generate {
+        Generate {
+            path,
+            peak: match peak {
+                PeakSource::Histogram => PeakBrightnessSource::Histogram,
+                PeakSource::Histogram99 => PeakBrightnessSource::Histogram99,
+                PeakSource::MaxScl => PeakBrightnessSource::MaxScl,
+                PeakSource::MaxSclLuminance => PeakBrightnessSource::MaxSclLuminance,
+            },
+            level6,
+            cm_version: match cm_version {
+                Some(spec::CmVersion::V29) => CmVersion::V29,
+                None => CmVersion::V40,
+            },
+        }
+    }
+
     /// Writes the RPU file for `frames`, the HDR10+ payload of each frame in
     /// display order
     pub(super) fn write(&self, frames: &[Payload]) -> Result<(), Failure> {
-        let shots = self.shots(frames)?;
+        self.write_shots(&self.shots(frames)?)
+    }
+
+    /// Writes the RPU file for the HDR10+ JSON at `json`. Each scene of the file's
+    /// summary is a shot, with the L1 block of the scene's first frame. `cancel`
+    /// is read once per chunk
+    pub(crate) fn write_from_json(
+        &self,
+        json: &Path,
+        progress: &mut dyn FnMut(f32),
+        cancel: &AtomicBool,
+    ) -> Result<(), Failure> {
+        let file = File::open(json)?;
+        let len = file.metadata()?.len();
+        let watched = Watched {
+            inner: file,
+            read: 0,
+            progress: Progress::new(len, progress),
+            cancel,
+        };
+        let reader = BufReader::with_capacity(CHUNK, watched);
+        let mut deserializer = serde_json::Deserializer::from_reader(reader);
+        let read = ScenesSeed(self.peak)
+            .deserialize(&mut deserializer)
+            .and_then(|scenes| deserializer.end().map(|()| scenes));
+        if cancel.load(Relaxed) {
+            return Err(Failure::Cancelled);
+        }
+        let Scenes { frames, summary } =
+            read.map_err(|e| failed(format!("the HDR10+ file cannot be read: {e}")))?;
+
+        if frames.is_empty() {
+            return Err(failed("the HDR10+ file holds no frames"));
+        }
+        let Some(scenes) = scenes(&summary, frames.len()) else {
+            return Err(failed(
+                "the HDR10+ file's scene summary does not cover its frames in order",
+            ));
+        };
+
+        let shots = scenes
+            .iter()
+            .map(|&(first, length)| {
+                Ok(Shot {
+                    frames: length,
+                    level1: self.level1(frames[first], first)?,
+                })
+            })
+            .collect::<Result<Vec<Shot>, Failure>>()?;
+        self.write_shots(&shots)
+    }
+
+    /// Writes the RPU file, shot by shot
+    fn write_shots(&self, shots: &[Shot]) -> Result<(), Failure> {
         let l6 = self.level6;
         let config = GenerateConfig {
             cm_version: self.cm_version,
-            length: frames.len(),
+            length: shots.iter().map(|shot| shot.frames).sum(),
             l1_avg_pq_cm_version: Some(self.cm_version),
             level6: Some(ExtMetadataBlockLevel6 {
                 max_display_mastering_luminance: l6.max_display_mastering_luminance,
@@ -57,7 +139,7 @@ impl Generate {
         let base = DoviRpu::profile81_config(&config).map_err(failed)?;
 
         let mut out = BufWriter::with_capacity(CHUNK, File::create(&self.path)?);
-        for shot in &shots {
+        for shot in shots {
             // a shot's frames differ only in the first one's scene cut
             let first = encode(&base, &shot.level1, true)?;
             let rest = encode(&base, &shot.level1, false)?;
@@ -98,10 +180,16 @@ impl Generate {
                 (Some(before), Some(shot)) if same_scene(before, &frame, curves) => {
                     shot.frames += 1;
                 }
-                _ => shots.push(Shot {
-                    frames: 1,
-                    level1: self.level1(&frame, display)?,
-                }),
+                _ => {
+                    let stats = Level1Stats {
+                        average: frame.average_maxrgb,
+                        peak: frame.peak_brightness_nits(self.peak),
+                    };
+                    shots.push(Shot {
+                        frames: 1,
+                        level1: self.level1(stats, display)?,
+                    });
+                }
             }
 
             before = Some(frame);
@@ -110,19 +198,19 @@ impl Generate {
         Ok(shots)
     }
 
-    /// A shot's L1 block from its first frame, as dovi_tool reads it: the
-    /// average and the peak in whole nits, the minimum 0
+    /// A shot's L1 block from `stats`, its first frame's, as dovi_tool
+    /// reads it: the average and the peak in whole nits, the minimum 0
     fn level1(
         &self,
-        frame: &Hdr10PlusMetadata,
+        stats: Level1Stats,
         display: usize,
     ) -> Result<ExtMetadataBlockLevel1, Failure> {
-        let peak = frame.peak_brightness_nits(self.peak).ok_or_else(|| {
+        let peak = stats.peak.ok_or_else(|| {
             failed(format!(
                 "frame {display}: the HDR10+ metadata has no brightness distribution"
             ))
         })?;
-        let average = f64::from(frame.average_maxrgb) / 10.0;
+        let average = f64::from(stats.average) / 10.0;
 
         Ok(ExtMetadataBlockLevel1::from_stats_cm_version(
             0,
@@ -130,6 +218,141 @@ impl Generate {
             nits_to_pq_12_bit(average.round()),
             self.cm_version,
         ))
+    }
+}
+
+/// What a frame's L1 block is made from
+#[derive(Clone, Copy)]
+struct Level1Stats {
+    /// The average maxRGB in tenths of a nit
+    average: u32,
+    /// In nits, by the peak source. `None` when the frame has no value for it
+    peak: Option<f64>,
+}
+
+/// What generating reads of an HDR10+ JSON
+struct Scenes {
+    frames: Vec<Level1Stats>,
+    summary: SceneInfoSummary,
+}
+
+/// Reads `Scenes`, each frame's peak by the peak source
+struct ScenesSeed(PeakBrightnessSource);
+
+impl<'de> DeserializeSeed<'de> for ScenesSeed {
+    type Value = Scenes;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Scenes, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ScenesSeed {
+    type Value = Scenes;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("hdr10plus_tool's JSON")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Scenes, A::Error> {
+        let (mut frames, mut summary) = (None, None);
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "SceneInfo" => frames = Some(map.next_value_seed(FramesSeed(self.0))?),
+                "SceneInfoSummary" => summary = Some(map.next_value()?),
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+
+        Ok(Scenes {
+            frames: frames.ok_or_else(|| de::Error::missing_field("SceneInfo"))?,
+            summary: summary.ok_or_else(|| de::Error::missing_field("SceneInfoSummary"))?,
+        })
+    }
+}
+
+/// Reads the frame list as each frame's `Level1Stats`, the peak by the
+/// peak source
+struct FramesSeed(PeakBrightnessSource);
+
+impl<'de> DeserializeSeed<'de> for FramesSeed {
+    type Value = Vec<Level1Stats>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Vec<Level1Stats>, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FramesSeed {
+    type Value = Vec<Level1Stats>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list of frames")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Level1Stats>, A::Error> {
+        let mut frames = Vec::new();
+        while let Some(frame) = seq.next_element::<Hdr10PlusJsonMetadata>()? {
+            frames.push(Level1Stats {
+                average: frame.luminance_parameters.average_rgb,
+                peak: frame.peak_brightness_nits(self.0),
+            });
+        }
+
+        Ok(frames)
+    }
+}
+
+/// The scenes `summary` names in a list of `frames`: each one's first frame
+/// and length. dovi_tool lays its shots end to end by their lengths, so
+/// this is `None` unless each scene starts where the one before ends and
+/// the last ends with the last frame
+fn scenes(summary: &SceneInfoSummary, frames: usize) -> Option<Vec<(usize, usize)>> {
+    let firsts = &summary.scene_first_frame_index;
+    let lengths = &summary.scene_frame_numbers;
+    let start = *firsts.first()?;
+    if firsts.len() != lengths.len() {
+        return None;
+    }
+
+    let mut next = 0;
+    let mut scenes = Vec::with_capacity(firsts.len());
+    for (&first, &length) in firsts.iter().zip(lengths) {
+        if first.checked_sub(start)? != next || length == 0 {
+            return None;
+        }
+
+        scenes.push((next, length));
+        next = next.checked_add(length)?;
+    }
+
+    (next == frames).then_some(scenes)
+}
+
+/// A file reader that reports how far it has read, and fails once `cancel`
+/// is set
+struct Watched<'a, R> {
+    inner: R,
+    read: u64,
+    progress: Progress<'a>,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read> Read for Watched<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Relaxed) {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        self.progress.at(self.read);
+
+        Ok(n)
     }
 }
 
@@ -327,9 +550,83 @@ mod tests {
         );
     }
 
+    /// hdr10plus_tool's JSON of frames with these averages. Every frame says
+    /// it opens a scene. The summary names the scenes `firsts`, `lengths`
+    /// long
+    fn scenes_json(averages: &[u32], firsts: &[usize], lengths: &[usize]) -> String {
+        let frames: Vec<String> = averages.iter().map(|&a| hdr10plus_frame(a)).collect();
+        let summary = serde_json::json!({
+            "SceneFirstFrameIndex": firsts,
+            "SceneFrameNumbers": lengths,
+        });
+
+        format!(
+            r#"{{
+                "JSONInfo": {{"HDR10plusProfile": "A", "Version": "1.0"}},
+                "SceneInfo": [{}],
+                "SceneInfoSummary": {summary},
+                "ToolInfo": {{"Tool": "test", "Version": "0"}}
+            }}"#,
+            frames.join(", ")
+        )
+    }
+
+    #[test]
+    fn a_json_is_generated_by_the_scenes_its_summary_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("scenes.json");
+        let generate = Generate::new(
+            dir.path().join("out.bin"),
+            PeakSource::Histogram,
+            LEVEL6,
+            None,
+        );
+        let write = |text: String| {
+            std::fs::write(&json, text).unwrap();
+            generate.write_from_json(&json, &mut |_| {}, &AtomicBool::new(false))
+        };
+
+        // the summary alone makes the scenes: the second frame differs from
+        // the first, and both say they open a scene
+        let averages = [100, 300, 300];
+        write(scenes_json(&averages, &[0, 2], &[2, 1])).unwrap();
+        let shots: Vec<_> = rpus(&generate.path).iter().map(|nal| shot(nal)).collect();
+        let cuts: Vec<bool> = shots.iter().map(|s| s.0).collect();
+        assert_eq!(cuts, [true, false, true]);
+        let level1 = |shot: (bool, u16, u16)| (shot.1, shot.2);
+        assert_eq!(
+            level1(shots[0]),
+            level1(shots[1]),
+            "a shot takes its first frame's L1"
+        );
+        assert!(shots[2].2 > shots[0].2);
+
+        // dovi_tool counts the summary from its first frame
+        write(scenes_json(&averages, &[10, 12], &[2, 1])).unwrap();
+        assert_eq!(rpus(&generate.path).len(), 3);
+
+        let broken = [
+            // the scenes end past the last frame
+            scenes_json(&averages, &[0, 2], &[2, 2]),
+            // the first scene ends before the second starts
+            scenes_json(&averages, &[0, 2], &[1, 1]),
+            // out of order
+            scenes_json(&averages, &[2, 0], &[1, 2]),
+            scenes_json(&averages, &[], &[]),
+        ];
+        for text in broken {
+            let failed = write(text);
+            assert!(
+                matches!(failed, Err(Failure::Stream(ref m)) if m.contains("scene summary")),
+                "got: {failed:?}"
+            );
+        }
+    }
+
     /// Set `REMUXKIT_DV_HDR10PLUS_CLIP` to a Matroska file with HDR10+ to
     /// compare the RPU files with the ones `dovi_tool generate` in `tools/`
-    /// makes from the JSON the pass extracts, for each peak source
+    /// makes from the JSON the pass extracts, for each peak source. The JSON
+    /// is also generated from as a picked file
     #[test]
     fn the_rpu_files_are_the_bytes_dovi_tool_generate_writes() {
         let Ok(clip) = std::env::var("REMUXKIT_DV_HDR10PLUS_CLIP") else {
@@ -408,6 +705,19 @@ mod tests {
                 "{name} {version}: the lengths differ"
             );
             assert!(ours == theirs, "{name} {version}: the bytes differ");
+
+            let picked = Generate {
+                path: path("picked.bin"),
+                ..generate
+            };
+            picked
+                .write_from_json(&json, &mut |_| {}, &AtomicBool::new(false))
+                .unwrap();
+            let ours = std::fs::read(&picked.path).unwrap();
+            assert!(
+                ours == theirs,
+                "{name} {version}: the bytes from the JSON differ"
+            );
         }
     }
 }
