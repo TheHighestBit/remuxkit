@@ -461,8 +461,8 @@ pub enum CmVersion {
 pub enum Hdr10Plus {
     /// The ST 2094-40 SEI messages dropped. dovi_tool `--drop-hdr10plus`
     Drop,
-    /// One metadata entry per frame in display order, as hdr10plus_tool
-    /// writes them. The track's own messages are removed
+    /// One metadata entry per frame in display order. The track's own
+    /// messages are removed
     File(PathBuf),
 }
 

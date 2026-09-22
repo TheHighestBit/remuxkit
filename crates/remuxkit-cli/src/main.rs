@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{DvTarget, ExtractRef, Level6, Rational, TrackRef, TrackSync};
+use remuxkit_core::spec::{
+    DvTarget, ExtractRef, Level6, PeakSource, Rational, TrackRef, TrackSync,
+};
 use remuxkit_core::tools::Tools;
 
 #[derive(Parser)]
@@ -249,6 +251,18 @@ struct RemuxOpts {
     #[arg(long = "extract-attachment", value_parser = parse_attachment_item, value_name = "ID[:PATH]")]
     extract_attachments: Vec<ExtractItem>,
 
+    /// Also write a video track's RPUs to a file, as the output carries
+    /// them, as `ID` or `ID:PATH`; without a path it is `<input>.rpu.bin`
+    /// beside the input (repeatable)
+    #[arg(long = "extract-rpu", value_parser = parse_rpu_item, value_name = "ID[:PATH]")]
+    extract_rpus: Vec<ExtractItem>,
+
+    /// Also write a video track's HDR10+ metadata to a JSON, as the output
+    /// carries it, as `ID` or `ID:PATH`; without a path it is
+    /// `<input>.hdr10plus.json` beside the input (repeatable)
+    #[arg(long = "extract-hdr10plus", value_parser = parse_hdr10plus_item, value_name = "ID[:PATH]")]
+    extract_hdr10plus: Vec<ExtractItem>,
+
     /// Where the extractions named after their source go
     #[arg(long, value_name = "DIR")]
     extract_dir: Option<PathBuf>,
@@ -271,14 +285,16 @@ struct RemuxOpts {
 /// extract command
 #[derive(clap::Args)]
 struct ExtractOpts {
-    /// Tracks to write, as `ID` or `ID:PATH`; `--kind`, `--attachment` or
-    /// a conversion flag may stand in for the list
+    /// Tracks to write, as `ID` or `ID:PATH`; `--kind`, `--attachment`,
+    /// `--extract-rpu`, `--extract-hdr10plus` or a conversion flag may stand
+    /// in for the list
     #[arg(
         value_name = "ID[:PATH]",
         value_parser = parse_extract_item,
         required_unless_present_any = [
-            "kind", "attachments", "dolby_vision", "dv_crop", "dv_active_area",
-            "dv_level6", "dv_cm29", "drop_hdr10plus"
+            "kind", "attachments", "extract_rpus", "extract_hdr10plus", "dolby_vision",
+            "dv_rpu", "dv_generate", "dv_crop", "dv_active_area", "dv_level6", "dv_cm29",
+            "drop_hdr10plus", "hdr10plus_json"
         ]
     )]
     items: Vec<ExtractItem>,
@@ -292,7 +308,21 @@ struct ExtractOpts {
     #[arg(long = "attachment", value_parser = parse_attachment_item, value_name = "ID[:PATH]")]
     attachments: Vec<ExtractItem>,
 
-    /// The converted stream is written; the track need not be listed
+    /// A video track's RPUs, as the conversion leaves them, as `ID` or
+    /// `ID:PATH`; without a path the file is `<input>.rpu.bin` (repeatable)
+    #[arg(long = "extract-rpu", value_parser = parse_rpu_item, value_name = "ID[:PATH]")]
+    extract_rpus: Vec<ExtractItem>,
+
+    /// A video track's HDR10+ metadata, as the conversion leaves it, as
+    /// `ID` or `ID:PATH`; without a path the file is
+    /// `<input>.hdr10plus.json` (repeatable)
+    #[arg(long = "extract-hdr10plus", value_parser = parse_hdr10plus_item, value_name = "ID[:PATH]")]
+    extract_hdr10plus: Vec<ExtractItem>,
+
+    /// A conversion flag writes the converted stream, so its track need not
+    /// be listed. When the track's RPUs or HDR10+ metadata are extracted,
+    /// those files are written instead. Listing the track writes the stream
+    /// as well
     #[command(flatten)]
     dolby_vision: DolbyVisionOpts,
 
@@ -312,8 +342,9 @@ struct ExtractOpts {
 /// A track or attachment and where it goes; `None` = the derived name
 type ExtractItem = (ExtractRef, Option<PathBuf>);
 
-/// The flags of the one pass over a video track's stream: the Dolby
-/// Vision target, the RPU edits and the HDR10+ drop
+/// The flags of the one pass over a video track's stream: where the RPUs
+/// come from, the Dolby Vision target, the RPU edits, and the HDR10+ drop
+/// or replacement
 #[derive(Debug, Default, clap::Args)]
 struct DolbyVisionOpts {
     /// Convert a Dolby Vision track, as `ID:TARGET`: `8.1` (profile 7
@@ -323,6 +354,22 @@ struct DolbyVisionOpts {
     /// target; without one the profile stays (repeatable)
     #[arg(long = "dolby-vision", value_parser = parse_dolby_vision, value_name = "ID:TARGET")]
     dolby_vision: Vec<(TrackRef, DvTarget)>,
+
+    /// Take a track's RPUs from a file, one per frame in display order.
+    /// The track's own RPUs and enhancement layer are dropped (repeatable)
+    #[arg(long = "dv-rpu", value_parser = parse_ref_path, value_name = "ID:PATH")]
+    dv_rpu: Vec<(TrackRef, PathBuf)>,
+
+    /// Generate profile 8.1 Dolby Vision from HDR10+ metadata, one shot per
+    /// scene: the track's own, or the JSON at PATH (repeatable)
+    #[arg(long = "dv-generate", value_parser = parse_optional_path, value_name = "ID[:PATH]")]
+    dv_generate: Vec<(TrackRef, Option<PathBuf>)>,
+
+    /// Which HDR10+ value gives a generated shot its peak: `histogram`,
+    /// the default, `histogram99`, `max-scl` or `max-scl-luminance`
+    /// (repeatable)
+    #[arg(long = "dv-peak", value_parser = parse_peak, value_name = "ID:SOURCE")]
+    dv_peak: Vec<(TrackRef, PeakSource)>,
 
     /// Zero the active area offsets of a Dolby Vision track, so the
     /// picture fills the frame (repeatable)
@@ -347,6 +394,11 @@ struct DolbyVisionOpts {
     /// Drop the HDR10+ metadata of a video track (repeatable)
     #[arg(long = "drop-hdr10plus", value_name = "ID")]
     drop_hdr10plus: Vec<TrackRef>,
+
+    /// Take a video track's HDR10+ metadata from a JSON, one entry per
+    /// frame in display order. The track's own is removed (repeatable)
+    #[arg(long = "hdr10plus-json", value_parser = parse_ref_path, value_name = "ID:PATH")]
+    hdr10plus_json: Vec<(TrackRef, PathBuf)>,
 }
 
 impl DolbyVisionOpts {
@@ -354,10 +406,17 @@ impl DolbyVisionOpts {
     fn named(&self) -> impl Iterator<Item = (&'static str, TrackRef)> + '_ {
         let with = |flag: &'static str| move |track: TrackRef| (flag, track);
         let targets = self.dolby_vision.iter().map(|(t, _)| *t);
+        let files = self.dv_rpu.iter().map(|(t, _)| *t);
+        let generated = self.dv_generate.iter().map(|(t, _)| *t);
+        let peaks = self.dv_peak.iter().map(|(t, _)| *t);
         let areas = self.dv_active_area.iter().map(|(t, _)| *t);
         let level6 = self.dv_level6.iter().map(|(t, _)| *t);
+        let jsons = self.hdr10plus_json.iter().map(|(t, _)| *t);
         targets
             .map(with("--dolby-vision"))
+            .chain(files.map(with("--dv-rpu")))
+            .chain(generated.map(with("--dv-generate")))
+            .chain(peaks.map(with("--dv-peak")))
             .chain(self.dv_crop.iter().copied().map(with("--dv-crop")))
             .chain(areas.map(with("--dv-active-area")))
             .chain(level6.map(with("--dv-level6")))
@@ -368,6 +427,7 @@ impl DolbyVisionOpts {
                     .copied()
                     .map(with("--drop-hdr10plus")),
             )
+            .chain(jsons.map(with("--hdr10plus-json")))
     }
 
     /// The first flag that names `track`
@@ -437,7 +497,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --dolby-vision 0:8.1
 
   Keep the Dolby Vision but zero its letterbox offsets:
-      remuxkit-cli remux in.mkv -o out.mkv --dv-crop 0";
+      remuxkit-cli remux in.mkv -o out.mkv --dv-crop 0
+
+  Make Dolby Vision profile 8.1 from the video's HDR10+ metadata:
+      remuxkit-cli remux in.mkv -o out.mkv --dv-generate 0";
 
 const EXTRACT_EXAMPLES: &str = "Examples:
   Write the English SDH subtitles beside the input, as in.en.sdh.sup:
@@ -450,7 +513,10 @@ const EXTRACT_EXAMPLES: &str = "Examples:
       remuxkit-cli extract in.mkv --kind subtitle --dir subs
 
   The video converted to Dolby Vision profile 8.1, as a bare stream beside the input:
-      remuxkit-cli extract in.mkv --dolby-vision 0:8.1";
+      remuxkit-cli extract in.mkv --dolby-vision 0:8.1
+
+  The video's RPUs converted to profile 8.1, as in.rpu.bin, without the stream:
+      remuxkit-cli extract in.mkv --dolby-vision 0:8.1 --extract-rpu 0";
 
 /// "3:eng" -> (3, "eng"), "A0:en" -> (A0, "en"); the value may be empty
 /// ("3:") and may itself contain colons
@@ -465,9 +531,18 @@ fn parse_ref_value(s: &str) -> Result<(TrackRef, String), String> {
 
 /// "4" -> (4, None), "4:subs.srt" -> (4, Some("subs.srt"))
 fn parse_extract_item(s: &str) -> Result<ExtractItem, String> {
-    let (id, path) = split_item(s)?;
-    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
-    Ok((ExtractRef::Track(id), path))
+    let (track, path) = parse_optional_path(s)?;
+    Ok((ExtractRef::Track(track), path))
+}
+
+fn parse_rpu_item(s: &str) -> Result<ExtractItem, String> {
+    let (track, path) = parse_optional_path(s)?;
+    Ok((ExtractRef::Rpu(track), path))
+}
+
+fn parse_hdr10plus_item(s: &str) -> Result<ExtractItem, String> {
+    let (track, path) = parse_optional_path(s)?;
+    Ok((ExtractRef::Hdr10Plus(track), path))
 }
 
 fn parse_attachment_item(s: &str) -> Result<ExtractItem, String> {
@@ -498,6 +573,39 @@ fn parse_dolby_vision(s: &str) -> Result<(TrackRef, DvTarget), String> {
         }
     };
     Ok((id, target))
+}
+
+/// "0:other.rpu.bin" -> (0, "other.rpu.bin"); the path is required
+fn parse_ref_path(s: &str) -> Result<(TrackRef, PathBuf), String> {
+    match parse_optional_path(s)? {
+        (track, Some(path)) => Ok((track, path)),
+        (_, None) => Err(format!("expected ID:PATH, got `{s}`")),
+    }
+}
+
+/// "0" -> (0, None), "0:scenes.json" -> (0, Some("scenes.json"))
+fn parse_optional_path(s: &str) -> Result<(TrackRef, Option<PathBuf>), String> {
+    let (id, path) = split_item(s)?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+    Ok((id, path))
+}
+
+/// "0:max-scl" -> (0, MaxScl), by dovi_tool's names
+fn parse_peak(s: &str) -> Result<(TrackRef, PeakSource), String> {
+    let (id, name) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected ID:SOURCE, got `{s}`"))?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+    let peak = PeakSource::ALL
+        .into_iter()
+        .find(|p| p.to_string() == name)
+        .ok_or_else(|| {
+            format!(
+                "`{name}` is not a peak source; the sources are histogram, histogram99, max-scl and max-scl-luminance"
+            )
+        })?;
+
+    Ok((id, peak))
 }
 
 /// "0:1,2,3,4" -> (0, [1, 2, 3, 4]): the four numbers are one value
@@ -962,5 +1070,64 @@ mod tests {
             [(ExtractRef::Attachment(2), None)]
         );
         assert_eq!(opts.extract_dir, Some(PathBuf::from("x")));
+    }
+
+    #[test]
+    fn parses_the_source_and_metadata_flags() {
+        assert_eq!(
+            parse_peak("0:max-scl"),
+            Ok((TrackRef::input(0), PeakSource::MaxScl))
+        );
+        assert!(parse_peak("0:max").is_err());
+        assert!(parse_ref_path("0").is_err(), "the path is required");
+
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+        let Ok(Cli::Extract { opts, .. }) = parse(&[
+            "extract",
+            "in.mkv",
+            "--extract-rpu",
+            "0",
+            "--extract-hdr10plus",
+            "0:out.json",
+        ]) else {
+            panic!("the metadata alone names what to write");
+        };
+        assert_eq!(
+            opts.extract_rpus,
+            [(ExtractRef::Rpu(TrackRef::input(0)), None)]
+        );
+        assert_eq!(
+            opts.extract_hdr10plus,
+            [(
+                ExtractRef::Hdr10Plus(TrackRef::input(0)),
+                Some(PathBuf::from("out.json"))
+            )]
+        );
+
+        let Ok(Cli::Remux { opts, .. }) = parse(&[
+            "remux",
+            "in.mkv",
+            "-o",
+            "out.mkv",
+            "--dv-generate",
+            "0:scenes.json",
+            "--dv-peak",
+            "0:histogram99",
+            "--hdr10plus-json",
+            "1:other.json",
+            "--dv-rpu",
+            "2:other.rpu.bin",
+        ]) else {
+            panic!("the source flags parse");
+        };
+        assert_eq!(
+            opts.dolby_vision.dv_generate,
+            [(TrackRef::input(0), Some(PathBuf::from("scenes.json")))]
+        );
+        assert_eq!(
+            opts.dolby_vision.tracks(),
+            [TrackRef::input(2), TrackRef::input(0), TrackRef::input(1)]
+        );
+        assert!(parse(&["extract", "in.mkv", "--dv-generate", "0"]).is_ok());
     }
 }

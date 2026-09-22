@@ -10,6 +10,9 @@ use crate::DolbyVisionOpts;
 /// its one set
 pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Result<()> {
     twice("--dolby-vision", opts.dolby_vision.iter().map(|(t, _)| *t))?;
+    twice("--dv-rpu", opts.dv_rpu.iter().map(|(t, _)| *t))?;
+    twice("--dv-generate", opts.dv_generate.iter().map(|(t, _)| *t))?;
+    twice("--dv-peak", opts.dv_peak.iter().map(|(t, _)| *t))?;
     twice("--dv-crop", opts.dv_crop.iter().copied())?;
     twice(
         "--dv-active-area",
@@ -18,29 +21,38 @@ pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Resul
     twice("--dv-level6", opts.dv_level6.iter().map(|(t, _)| *t))?;
     twice("--dv-cm29", opts.dv_cm29.iter().copied())?;
     twice("--drop-hdr10plus", opts.drop_hdr10plus.iter().copied())?;
+    twice(
+        "--hdr10plus-json",
+        opts.hdr10plus_json.iter().map(|(t, _)| *t),
+    )?;
 
     for track in opts.tracks() {
-        let target = opts
-            .dolby_vision
-            .iter()
-            .find(|(t, _)| *t == track)
-            .map(|(_, target)| *target);
+        let target = of(&opts.dolby_vision, track);
+        let rpu_file = of(&opts.dv_rpu, track);
+        let generate = of(&opts.dv_generate, track);
+        let peak = of(&opts.dv_peak, track);
+        anyhow::ensure!(
+            !(rpu_file.is_some() && generate.is_some()),
+            "--dv-rpu: track {track} also has --dv-generate"
+        );
+        anyhow::ensure!(
+            peak.is_none() || generate.is_some(),
+            "--dv-peak: track {track} has no --dv-generate"
+        );
         let crop = opts.dv_crop.contains(&track);
-        let offsets = opts
-            .dv_active_area
-            .iter()
-            .find(|(t, _)| *t == track)
-            .map(|(_, offsets)| *offsets);
+        let offsets = of(&opts.dv_active_area, track);
         anyhow::ensure!(
             !(crop && offsets.is_some()),
             "--dv-crop: track {track} also has --dv-active-area"
         );
-        let level6 = opts
-            .dv_level6
-            .iter()
-            .find(|(t, _)| *t == track)
-            .map(|(_, l6)| *l6);
+        let level6 = of(&opts.dv_level6, track);
         let cm29 = opts.dv_cm29.contains(&track);
+        let json = of(&opts.hdr10plus_json, track);
+        let drop = opts.drop_hdr10plus.contains(&track);
+        anyhow::ensure!(
+            !(json.is_some() && drop),
+            "--hdr10plus-json: track {track} also has --drop-hdr10plus"
+        );
 
         let active_area = if crop {
             Some(ActiveArea::Crop)
@@ -52,19 +64,30 @@ pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Resul
                 bottom,
             })
         };
-        let edited = target.is_some() || active_area.is_some() || level6.is_some() || cm29;
-        // TODO: --dv-rpu, --dv-generate and --dv-peak set the source
+        let source = match (rpu_file, generate) {
+            (Some(path), _) => RpuSource::File(path),
+            (None, Some(file)) => RpuSource::Hdr10Plus {
+                peak: peak.unwrap_or_default(),
+                file,
+            },
+            (None, None) => RpuSource::Track,
+        };
+        let edited = source != RpuSource::Track
+            || target.is_some()
+            || active_area.is_some()
+            || level6.is_some()
+            || cm29;
         let dolby_vision = edited.then(|| DolbyVision {
-            source: RpuSource::Track,
+            source,
             target: target.unwrap_or_default(),
             active_area,
             level6,
             cm_version: cm29.then_some(CmVersion::V29),
         });
-        let hdr10plus = opts
-            .drop_hdr10plus
-            .contains(&track)
-            .then_some(Hdr10Plus::Drop);
+        let hdr10plus = match json {
+            Some(path) => Some(Hdr10Plus::File(path)),
+            None => drop.then_some(Hdr10Plus::Drop),
+        };
 
         spec.transforms.push(TrackTransform {
             track,
@@ -107,6 +130,15 @@ pub(super) fn add_syncs(
     }
 
     Ok(())
+}
+
+/// The value `track` was given among `pairs`, the `ID:VALUE` pairs of a
+/// repeatable option
+fn of<T: Clone>(pairs: &[(TrackRef, T)], track: TrackRef) -> Option<T> {
+    pairs
+        .iter()
+        .find(|(t, _)| *t == track)
+        .map(|(_, value)| value.clone())
 }
 
 /// A track named twice by one flag

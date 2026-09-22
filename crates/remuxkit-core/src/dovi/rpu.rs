@@ -58,8 +58,7 @@ pub(crate) fn describe(rpu: &DoviRpu) -> RpuInfo {
 }
 
 /// Whether the mapping curves change the picture. Profile 8.1 carries the
-/// identity curve dovi_tool writes: one piece, first order, coefficients
-/// 0 and 1
+/// identity curve: one piece, first order, coefficients 0 and 1
 fn mapped(mapping: &RpuDataMapping) -> bool {
     mapping.curves.iter().any(|curve| {
         let identity = curve.polynomial.as_ref().is_some_and(|p| {

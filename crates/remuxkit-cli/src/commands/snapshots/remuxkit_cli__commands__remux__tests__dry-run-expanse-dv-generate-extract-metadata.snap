@@ -1,0 +1,16 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  video #0 Dolby Vision: none → P8.1
+  video #0 RPU: from HDR10+ · max-scl
+  extract video #0 RPU · in.rpu.bin
+  extract video #0 HDR10+ · in.hdr10plus.json
+
+Steps:
+  1. generate (dolby_vision)
+  2. convert (dolby_vision)
+  3. remux (mkvmerge)
+
+Estimate: 5.2 GiB → 5.2 GiB

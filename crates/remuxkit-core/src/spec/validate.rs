@@ -211,7 +211,9 @@ pub enum SpecError {
     #[error("track {track} carries no HDR10+ metadata to generate Dolby Vision from")]
     NoHdr10PlusToGenerate { track: TrackRef },
 
-    #[error("track {track} has no HDR10 static metadata, so the generated RPU needs an L6 edit")]
+    #[error(
+        "track {track} has no mastering display luminance, so the generated RPU needs an L6 edit"
+    )]
     GeneratedWithoutLevel6 { track: TrackRef },
 
     #[error("{subject} cannot be extracted: the output carries none")]

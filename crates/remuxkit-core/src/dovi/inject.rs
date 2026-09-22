@@ -70,9 +70,9 @@ impl FileNals {
     }
 }
 
-/// An RPU file as `extract-rpu` writes it, read whole. Each RPU runs from
-/// behind its start code to the next start code, and gets its NAL header
-/// back. The zeros in front of a start code belong to the code
+/// An RPU file, read whole. Each RPU runs from behind its start code to
+/// the next start code, and gets its NAL header back. The zeros in front of
+/// a start code belong to the code
 fn read_rpus(path: &Path) -> Result<FileNals, Failure> {
     let bytes = std::fs::read(path)?;
     let mut ranges: Vec<Range<usize>> = Vec::new();
@@ -108,8 +108,8 @@ fn read_rpus(path: &Path) -> Result<FileNals, Failure> {
     Ok(rpus)
 }
 
-/// A JSON file as hdr10plus_tool writes it. Each frame is encoded as an SEI
-/// prefix NAL while the file is read, so the JSON is never held whole
+/// An HDR10+ JSON file. Each frame is encoded as an SEI prefix NAL while
+/// the file is read, so the JSON is never held whole
 fn read_hdr10plus(path: &Path) -> Result<FileNals, Failure> {
     let reader = BufReader::with_capacity(CHUNK, File::open(path)?);
     let json: Json<Encoded> = serde_json::from_reader(reader)
@@ -122,8 +122,7 @@ fn read_hdr10plus(path: &Path) -> Result<FileNals, Failure> {
     Ok(file)
 }
 
-/// The frame list of an HDR10+ file, each frame as the SEI prefix NAL
-/// hdr10plus_tool's inject writes for it
+/// The frame list of an HDR10+ file, each frame as an SEI prefix NAL
 struct Encoded(FileNals);
 
 impl<'de> Deserialize<'de> for Encoded {

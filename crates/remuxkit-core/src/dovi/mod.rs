@@ -27,7 +27,7 @@ use crate::spec::{DolbyVision, Hdr10Plus};
 /// The engine word on the step and the rail
 pub(crate) const ENGINE: &str = "dolby_vision";
 
-/// Bytes per read and per write, as dovi_tool reads and writes
+/// Bytes per read and per write
 const CHUNK: usize = 100_000;
 
 /// The bytes of one NAL unit, without a start code or length
@@ -86,15 +86,12 @@ pub(crate) struct Conversion {
     pub(crate) output: Option<PathBuf>,
     pub(crate) dolby_vision: Option<DolbyVision>,
     pub(crate) hdr10plus: Option<Hdr10Plus>,
-    /// The RPUs written in place of the track's, as `extract-rpu` writes
-    /// them. The track's enhancement layer is dropped too
+    /// The RPU file written in place of the track's RPUs. The track's
+    /// enhancement layer is dropped too
     pub(crate) rpu_in: Option<PathBuf>,
-    /// The HDR10+ metadata written in place of the track's, as
-    /// hdr10plus_tool writes it
+    /// The HDR10+ JSON written in place of the track's metadata
     pub(crate) hdr10plus_in: Option<PathBuf>,
-    /// Where the RPUs go, as `extract-rpu` writes them
     pub(crate) rpu_out: Option<PathBuf>,
-    /// Where the HDR10+ metadata goes, as hdr10plus_tool writes it
     pub(crate) hdr10plus_out: Option<PathBuf>,
     /// The RPU file made from the HDR10+ metadata, for the pass that reads
     /// it as `rpu_in`

@@ -14,9 +14,8 @@ use crate::probe::{HdrMetadataFile, HdrMetadataFileError};
 /// The most bytes kept of the first RPU. An RPU is a few kilobytes at most
 const FIRST_LIMIT: usize = 1 << 20;
 
-/// An RPU file as `extract-rpu` writes it: every RPU behind a four-byte
-/// start code. The RPUs are counted by their start codes. Only the first
-/// is parsed
+/// An RPU file: every RPU behind a four-byte start code. The RPUs are
+/// counted by their start codes. Only the first is parsed
 pub fn rpu_file(path: &Path) -> Result<HdrMetadataFile, HdrMetadataFileError> {
     let mut reader = BufReader::with_capacity(CHUNK, File::open(path)?);
     let mut chunk = vec![0; CHUNK];
@@ -57,9 +56,8 @@ pub fn rpu_file(path: &Path) -> Result<HdrMetadataFile, HdrMetadataFileError> {
     })
 }
 
-/// A JSON file as hdr10plus_tool writes it. The file is read to the end
-/// without being kept in memory. `Count` checks the first frame and counts
-/// the rest
+/// An HDR10+ JSON file. The file is read to the end without being kept in
+/// memory. `Count` checks the first frame and counts the rest
 pub fn hdr10plus_file(path: &Path) -> Result<HdrMetadataFile, HdrMetadataFileError> {
     let reader = BufReader::with_capacity(CHUNK, File::open(path)?);
     let json: Json<Count> = serde_json::from_reader(reader).map_err(|e| invalid(&e.to_string()))?;

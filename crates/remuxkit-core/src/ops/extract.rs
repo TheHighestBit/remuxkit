@@ -165,6 +165,23 @@ pub fn attachment_path(spec: &RemuxSpec, dir: &Path, a: &Attachment) -> PathBuf 
     dir.join(attachment_file_name(a, &taken(spec, dir)))
 }
 
+/// Where an RPU or HDR10+ extraction into `dir` goes when it doesn't get
+/// an explicit path in `spec`: `<stem>.rpu.bin` or `<stem>.hdr10plus.json`,
+/// after the track's source file. When the name is taken, the track's ref
+/// goes before `.rpu.bin` or `.hdr10plus.json`. `None` for another subject,
+/// or a track of no source
+pub fn metadata_path(spec: &RemuxSpec, dir: &Path, subject: ExtractRef) -> Option<PathBuf> {
+    let (track, ext) = match subject {
+        ExtractRef::Rpu(track) => (track, "rpu.bin"),
+        ExtractRef::Hdr10Plus(track) => (track, "hdr10plus.json"),
+        ExtractRef::Track(_) | ExtractRef::Attachment(_) => return None,
+    };
+    let source = spec.source_path(track.source)?;
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+
+    Some(dir.join(free_name(&stem, ext, &track.to_string(), &taken(spec, dir))))
+}
+
 /// The names the job already writes or reads in `dir`: its extractions,
 /// its output and every source it reads
 fn taken(spec: &RemuxSpec, dir: &Path) -> Vec<String> {
@@ -494,6 +511,35 @@ mod tests {
         spec.extracts
             .push(Extraction::track(selection.track_ref(), "subs/in.srt"));
         assert_eq!(shared_folder(&spec), None, "spread over two folders");
+    }
+
+    #[test]
+    fn metadata_files_are_named_after_their_source() {
+        let mut spec = RemuxSpec::keeping_all(&info(vec![video(0)]), "movies/in.mkv", "out.mkv");
+        let dir = Path::new("movies");
+        let rpu = ExtractRef::Rpu(TrackRef::input(0));
+        let json = ExtractRef::Hdr10Plus(TrackRef::input(0));
+
+        assert_eq!(
+            metadata_path(&spec, dir, rpu),
+            Some(PathBuf::from("movies/in.rpu.bin"))
+        );
+        assert_eq!(
+            metadata_path(&spec, dir, json),
+            Some(PathBuf::from("movies/in.hdr10plus.json"))
+        );
+        spec.extracts
+            .push(Extraction::rpu(TrackRef::input(1), "movies/in.rpu.bin"));
+        assert_eq!(
+            metadata_path(&spec, dir, rpu),
+            Some(PathBuf::from("movies/in.0.rpu.bin")),
+            "the name is taken"
+        );
+        assert_eq!(
+            metadata_path(&spec, dir, ExtractRef::Rpu(TrackRef { source: 1, id: 0 })),
+            None
+        );
+        assert_eq!(metadata_path(&spec, dir, ExtractRef::Attachment(1)), None);
     }
 
     #[test]

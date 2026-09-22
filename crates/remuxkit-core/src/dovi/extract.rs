@@ -14,9 +14,8 @@ use super::{CHUNK, Failure, Nal, Payload, PayloadBuf};
 /// The metadata a pass keeps for its files, and where each access unit is
 /// shown
 pub(crate) struct Extracts {
-    /// Where the RPUs go, as `extract-rpu` writes them
     rpu_file: Option<PathBuf>,
-    /// Where the HDR10+ metadata goes, as hdr10plus_tool writes it
+    /// Where the HDR10+ metadata goes
     json: Option<PathBuf>,
     /// The RPU file made from the HDR10+ metadata
     generate: Option<Generate>,
@@ -191,8 +190,7 @@ fn fill<'a>(
     Ok((shown, repeated))
 }
 
-/// The RPUs as `extract-rpu` writes them: each behind a four-byte start
-/// code
+/// The RPUs, each behind a four-byte start code
 fn write_rpus(path: &Path, rpus: &[Payload]) -> Result<(), Failure> {
     let mut out = BufWriter::with_capacity(CHUNK, File::create(path)?);
     for rpu in rpus {
@@ -204,7 +202,6 @@ fn write_rpus(path: &Path, rpus: &[Payload]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The metadata as hdr10plus_tool writes it
 fn write_hdr10plus(path: &Path, frames: &[Payload]) -> Result<(), Failure> {
     let metadata = frames
         .iter()

@@ -23,9 +23,8 @@ use super::{CHUNK, Failure, NalBuf, Payload, Progress};
 use crate::probe::Level6;
 use crate::spec::{self, PeakSource};
 
-/// An RPU file made from a track's HDR10+ metadata, as dovi_tool's
-/// `generate --hdr10plus-json` makes it. The RPUs are profile 8.1, with one
-/// shot per HDR10+ scene
+/// An RPU file made from a track's HDR10+ metadata. The RPUs are profile
+/// 8.1, with one shot per HDR10+ scene
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Generate {
     pub(crate) path: PathBuf,

@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use remuxkit_core::backends::mkvextract::extension;
-use remuxkit_core::ops::extract::{attachment_path, derived_path, effective_codec_id};
+use remuxkit_core::ops::extract::{
+    attachment_path, derived_path, effective_codec_id, metadata_path,
+};
 use remuxkit_core::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
     Destination, ExtractRef, Extraction, RemuxSpec, TrackRef, TrackSelection,
@@ -10,7 +12,7 @@ use remuxkit_core::spec::{
 use remuxkit_core::tools::Tools;
 
 use super::remux::finish;
-use crate::{ExtractOpts, progress};
+use crate::{ExtractItem, ExtractOpts, progress};
 
 /// Probe, build the extract-only spec, and run it
 pub(crate) async fn run(tools: &Tools, path: PathBuf, opts: &ExtractOpts) -> anyhow::Result<()> {
@@ -29,9 +31,14 @@ fn build_spec(
     input: PathBuf,
     opts: &ExtractOpts,
 ) -> anyhow::Result<RemuxSpec> {
-    // a bare HEVC stream can also be extracted if a conversion is requested
-    let converted_stream =
-        probes[0].container.is_hevc_stream() && !opts.dolby_vision.tracks().is_empty();
+    let metadata: Vec<ExtractItem> = opts
+        .extract_rpus
+        .iter()
+        .chain(&opts.extract_hdr10plus)
+        .cloned()
+        .collect();
+    let converted_stream = probes[0].container.is_hevc_stream()
+        && (!opts.dolby_vision.tracks().is_empty() || !metadata.is_empty());
     anyhow::ensure!(
         probes[0].container.is_matroska() || converted_stream,
         "`{}` is not a Matroska file",
@@ -66,16 +73,20 @@ fn build_spec(
         );
     }
     super::transform::add(&mut spec, &opts.dolby_vision)?;
-    // the converted stream is the file, so the flag alone names an item
+
     for track in opts.dolby_vision.tracks() {
         let flag = opts.dolby_vision.flag(track);
         extractable(&spec, probes, track).map_err(|e| anyhow::anyhow!("{flag}: {e}"))?;
         let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(track));
-        if !listed {
+        let metadata = metadata.iter().any(|(subject, _)| {
+            matches!(subject, ExtractRef::Rpu(t) | ExtractRef::Hdr10Plus(t) if *t == track)
+        });
+        if !listed && !metadata {
             items.push((ExtractRef::Track(track), None));
         }
     }
     items.extend(opts.attachments.iter().cloned());
+    items.extend(metadata);
     add_extractions(&mut spec, probes, &items, opts.dir.as_deref())?;
 
     Ok(spec)
@@ -105,9 +116,14 @@ pub(super) fn add_extractions(
             ExtractRef::Attachment(id) => {
                 attachment_path(spec, &dir, attachment(spec, probes, id)?)
             }
-            // TODO: --extract-rpu and --extract-hdr10plus derive
-            // `<stem>.rpu.bin` and `<stem>.hdr10plus.json` here
-            ExtractRef::Rpu(_) | ExtractRef::Hdr10Plus(_) => continue,
+            ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
+                metadata_path(spec, &dir, *subject).with_context(|| {
+                    format!(
+                        "track {track}: there is no added file {}",
+                        TrackRef::source_label(track.source)
+                    )
+                })?
+            }
         };
         let path = path.clone().unwrap_or(derived);
         let mut extraction = match *subject {
@@ -219,6 +235,8 @@ mod tests {
             items: Vec::new(),
             kind: Vec::new(),
             attachments: Vec::new(),
+            extract_rpus: Vec::new(),
+            extract_hdr10plus: Vec::new(),
             dolby_vision: crate::DolbyVisionOpts::default(),
             dir: None,
             overwrite: false,
@@ -514,6 +532,16 @@ mod tests {
         let spec = build_spec(from_ref(&clip), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("video.hevc")]);
         assert_eq!(spec.transforms.len(), 1);
+
+        // the converted RPUs alone: the stream is not written
+        opts.items.clear();
+        opts.extract_rpus = vec![(ExtractRef::Rpu(TrackRef::input(0)), None)];
+        let spec = build_spec(from_ref(&clip), "movies/in.mkv".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("movies/in.rpu.bin")]);
+        assert_eq!(
+            spec.validate(from_ref(&clip), &HdrMetadataFiles::new()),
+            Ok(())
+        );
     }
 
     #[test]

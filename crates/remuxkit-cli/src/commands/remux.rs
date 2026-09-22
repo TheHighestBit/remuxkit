@@ -268,20 +268,16 @@ fn build_spec(
         });
     }
 
-    super::extract::add_extractions(
-        &mut spec,
-        probes,
-        &opts.extract,
-        opts.extract_dir.as_deref(),
-    )
-    .map_err(|e| anyhow::anyhow!("--extract: {e}"))?;
-    super::extract::add_extractions(
-        &mut spec,
-        probes,
-        &opts.extract_attachments,
-        opts.extract_dir.as_deref(),
-    )
-    .map_err(|e| anyhow::anyhow!("--extract-attachment: {e}"))?;
+    let items = [
+        ("--extract", &opts.extract),
+        ("--extract-attachment", &opts.extract_attachments),
+        ("--extract-rpu", &opts.extract_rpus),
+        ("--extract-hdr10plus", &opts.extract_hdr10plus),
+    ];
+    for (flag, items) in items {
+        super::extract::add_extractions(&mut spec, probes, items, opts.extract_dir.as_deref())
+            .map_err(|e| anyhow::anyhow!("{flag}: {e}"))?;
+    }
     super::transform::add(&mut spec, &opts.dolby_vision)?;
     super::transform::add_syncs(&mut spec, probes, &opts.sync)?;
 
@@ -491,8 +487,8 @@ mod tests {
     use super::*;
     use remuxkit_core::probe::TrackKind;
     use remuxkit_core::spec::{
-        ActiveArea, DolbyVision, DvTarget, ExtractRef, Extraction, HdrMetadataFiles, Intents,
-        TrackSync,
+        ActiveArea, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus, HdrMetadataFiles,
+        Intents, PeakSource, RpuSource, TrackSync,
     };
     use remuxkit_core::testing::{fixture, jpeg_file, png_file};
 
@@ -519,6 +515,8 @@ mod tests {
             sync: Vec::new(),
             extract: Vec::new(),
             extract_attachments: Vec::new(),
+            extract_rpus: Vec::new(),
+            extract_hdr10plus: Vec::new(),
             extract_dir: None,
             overwrite: false,
             in_place: false,
@@ -1363,5 +1361,77 @@ mod tests {
             err.to_string().starts_with("--extract: track 99"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn dry_run_renders_rpus_generated_and_the_metadata_extracted() {
+        let info = fixture("expanse-s02e01");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.dolby_vision.dv_generate = vec![(video, None)];
+        opts.dolby_vision.dv_peak = vec![(video, PeakSource::MaxScl)];
+        opts.extract_rpus = vec![(ExtractRef::Rpu(video), None)];
+        opts.extract_hdr10plus = vec![(ExtractRef::Hdr10Plus(video), None)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
+            Ok(())
+        );
+        let rendered = render_plan(
+            &spec,
+            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
+            &Theme::plain(),
+        );
+        insta::assert_snapshot!("dry-run-expanse-dv-generate-extract-metadata", rendered);
+    }
+
+    #[test]
+    fn the_rpu_and_hdr10plus_sources_exclude_each_other() {
+        let info = fixture("transformers");
+        let video = TrackRef::input(0);
+        let built = |opts: &RemuxOpts| {
+            build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            )
+        };
+
+        let mut opts = remux_opts();
+        opts.dolby_vision.dv_rpu = vec![(video, "other.rpu.bin".into())];
+        opts.dolby_vision.hdr10plus_json = vec![(video, "other.json".into())];
+        let set = built(&opts)
+            .unwrap()
+            .transform(video)
+            .and_then(Intents::video)
+            .cloned();
+        assert_eq!(
+            set.map(|set| (set.dolby_vision.map(|dv| dv.source), set.hdr10plus)),
+            Some((
+                Some(RpuSource::File("other.rpu.bin".into())),
+                Some(Hdr10Plus::File("other.json".into()))
+            ))
+        );
+
+        let refused = |opts: &RemuxOpts| built(opts).unwrap_err().to_string();
+        opts.dolby_vision.dv_generate = vec![(video, None)];
+        assert_eq!(refused(&opts), "--dv-rpu: track 0 also has --dv-generate");
+        opts.dolby_vision.dv_rpu.clear();
+        opts.dolby_vision.drop_hdr10plus = vec![video];
+        assert_eq!(
+            refused(&opts),
+            "--hdr10plus-json: track 0 also has --drop-hdr10plus"
+        );
+        opts = remux_opts();
+        opts.dolby_vision.dv_peak = vec![(video, PeakSource::Histogram99)];
+        assert_eq!(refused(&opts), "--dv-peak: track 0 has no --dv-generate");
     }
 }
