@@ -75,8 +75,8 @@ fn build_spec(
     super::transform::add(&mut spec, &opts.dolby_vision)?;
 
     for track in opts.dolby_vision.tracks() {
-        let flag = opts.dolby_vision.flag(track);
-        extractable(&spec, probes, track).map_err(|e| anyhow::anyhow!("{flag}: {e}"))?;
+        let cli_option = opts.dolby_vision.cli_option(track);
+        extractable(&spec, probes, track).map_err(|e| anyhow::anyhow!("{cli_option}: {e}"))?;
         let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(track));
         let metadata = metadata.iter().any(|(subject, _)| {
             matches!(subject, ExtractRef::Rpu(t) | ExtractRef::Hdr10Plus(t) if *t == track)
@@ -430,7 +430,7 @@ mod tests {
             "got: {err}"
         );
 
-        // the conversion's id, named by its flag
+        // the conversion's id, named by its CLI option
         opts.kind.clear();
         opts.dolby_vision.dolby_vision = vec![(TrackRef::input(99), DvTarget::Profile81)];
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
@@ -439,7 +439,7 @@ mod tests {
                 .starts_with("--dolby-vision: track 99 does not exist"),
             "got: {err}"
         );
-        // named by an edit alone, the error carries that flag
+        // named by an edit alone, the error carries that CLI option
         opts.dolby_vision.dolby_vision.clear();
         opts.dolby_vision.dv_crop = vec![TrackRef::input(99)];
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
@@ -509,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn the_flag_alone_converts_and_writes() {
+    fn the_cli_option_alone_converts_and_writes() {
         let clip = fixture("transformers");
         let mut opts = extract_opts();
         opts.dolby_vision.dolby_vision = vec![(TrackRef::input(0), DvTarget::Profile81)];

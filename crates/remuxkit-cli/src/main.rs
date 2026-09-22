@@ -38,7 +38,7 @@ enum Cli {
     /// file's tracks carry its letter, `A0` being the first `--add`'s
     /// track 0 and `B0` the second's. Attachments have ids of their own,
     /// listed by `probe` after the tracks. Id lists are comma-separated
-    /// (`--keep 0,1,A0`); list flags may also be repeated.
+    /// (`--keep 0,1,A0`); list CLI options may also be repeated.
     #[command(after_help = REMUX_EXAMPLES)]
     Remux {
         /// The media file to remux
@@ -281,13 +281,13 @@ struct RemuxOpts {
     dry_run: bool,
 }
 
-/// The extraction flags, mapped onto an extract-only `RemuxSpec` by the
+/// The extraction CLI options, mapped onto an extract-only `RemuxSpec` by the
 /// extract command
 #[derive(clap::Args)]
 struct ExtractOpts {
     /// Tracks to write, as `ID` or `ID:PATH`; `--kind`, `--attachment`,
-    /// `--extract-rpu`, `--extract-hdr10plus` or a conversion flag may stand
-    /// in for the list
+    /// `--extract-rpu`, `--extract-hdr10plus` or a conversion CLI option may
+    /// stand in for the list
     #[arg(
         value_name = "ID[:PATH]",
         value_parser = parse_extract_item,
@@ -319,8 +319,8 @@ struct ExtractOpts {
     #[arg(long = "extract-hdr10plus", value_parser = parse_hdr10plus_item, value_name = "ID[:PATH]")]
     extract_hdr10plus: Vec<ExtractItem>,
 
-    /// A conversion flag writes the converted stream, so its track need not
-    /// be listed. When the track's RPUs or HDR10+ metadata are extracted,
+    /// A conversion CLI option writes the converted stream, so its track
+    /// need not be listed. When the track's RPUs or HDR10+ metadata are extracted,
     /// those files are written instead. Listing the track writes the stream
     /// as well
     #[command(flatten)]
@@ -342,7 +342,7 @@ struct ExtractOpts {
 /// A track or attachment and where it goes; `None` = the derived name
 type ExtractItem = (ExtractRef, Option<PathBuf>);
 
-/// The flags of the one pass over a video track's stream: where the RPUs
+/// The CLI options of the one pass over a video track's stream: where the RPUs
 /// come from, the Dolby Vision target, the RPU edits, and the HDR10+ drop
 /// or replacement
 #[derive(Debug, Default, clap::Args)]
@@ -402,9 +402,9 @@ struct DolbyVisionOpts {
 }
 
 impl DolbyVisionOpts {
-    /// Every track each flag names, flag by flag
+    /// Every track each CLI option names, one CLI option after another
     fn named(&self) -> impl Iterator<Item = (&'static str, TrackRef)> + '_ {
-        let with = |flag: &'static str| move |track: TrackRef| (flag, track);
+        let with = |cli_option: &'static str| move |track: TrackRef| (cli_option, track);
         let targets = self.dolby_vision.iter().map(|(t, _)| *t);
         let files = self.dv_rpu.iter().map(|(t, _)| *t);
         let generated = self.dv_generate.iter().map(|(t, _)| *t);
@@ -430,14 +430,14 @@ impl DolbyVisionOpts {
             .chain(jsons.map(with("--hdr10plus-json")))
     }
 
-    /// The first flag that names `track`
-    fn flag(&self, track: TrackRef) -> &'static str {
+    /// The first CLI option that names `track`
+    fn cli_option(&self, track: TrackRef) -> &'static str {
         self.named()
             .find(|(_, t)| *t == track)
-            .map_or("--dolby-vision", |(flag, _)| flag)
+            .map_or("--dolby-vision", |(cli_option, _)| cli_option)
     }
 
-    /// Every track a flag names, once each, in the order first named
+    /// Every track a CLI option names, once each, in the order first named
     fn tracks(&self) -> Vec<TrackRef> {
         let mut out: Vec<TrackRef> = Vec::new();
         for (_, track) in self.named() {
@@ -779,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn attachment_flags_parse_and_apply_in_place() {
+    fn attachment_cli_options_parse_and_apply_in_place() {
         let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
 
         let Ok(Cli::Remux { opts, .. }) = parse(&[
@@ -796,7 +796,7 @@ mod tests {
             "--cover",
             "c.png",
         ]) else {
-            panic!("the attachment flags parse");
+            panic!("the attachment CLI options parse");
         };
         assert_eq!(opts.drop_attachments, [1, 2]);
         assert_eq!(opts.attach, [PathBuf::from("a.ttf"), "b.ttf".into()]);
@@ -869,10 +869,10 @@ mod tests {
     }
 
     #[test]
-    fn a_sync_is_a_remux_flag() {
+    fn a_sync_is_a_remux_cli_option() {
         let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
 
-        // a negative shift after the colon is a value, not a flag
+        // a negative shift after the colon is a value, not a CLI option
         let Ok(Cli::Remux { opts, .. }) = parse(&[
             "remux",
             "in.mkv",
@@ -883,7 +883,7 @@ mod tests {
             "--sync",
             "5:0,25/24",
         ]) else {
-            panic!("the sync flags parse");
+            panic!("the sync CLI options parse");
         };
         assert_eq!(opts.sync.len(), 2);
         assert_eq!(opts.sync[0].1.shift_ms, -1500);
@@ -952,7 +952,7 @@ mod tests {
         }
         assert!(
             parse_dolby_vision("0:keep").is_err(),
-            "the edit flags alone keep the profile"
+            "the edit CLI options alone keep the profile"
         );
         assert!(parse_dolby_vision("0").is_err(), "the target is required");
         assert!(parse_dolby_vision("0:8").is_err());
@@ -960,12 +960,12 @@ mod tests {
         assert!(parse_dolby_vision("x:8.1").is_err());
         assert!(
             parse_dolby_vision("0:8.1,1:8.1").is_err(),
-            "the flag repeats, it takes no list"
+            "the CLI option repeats, it takes no list"
         );
     }
 
     #[test]
-    fn parses_the_edit_flags() {
+    fn parses_the_edit_cli_options() {
         assert_eq!(
             parse_active_area("0:0,0,280,280"),
             Ok((TrackRef::input(0), [0, 0, 280, 280]))
@@ -1000,7 +1000,7 @@ mod tests {
             "--drop-hdr10plus",
             "1",
         ]) else {
-            panic!("the flags parse");
+            panic!("the CLI options parse");
         };
         assert_eq!(
             opts.dolby_vision.tracks(),
@@ -1053,7 +1053,7 @@ mod tests {
             "--extract-dir",
             "x",
         ]) else {
-            panic!("the remux flags parse");
+            panic!("the remux CLI options parse");
         };
         assert_eq!(
             opts.extract,
@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_source_and_metadata_flags() {
+    fn parses_the_source_and_metadata_cli_options() {
         assert_eq!(
             parse_peak("0:max-scl"),
             Ok((TrackRef::input(0), PeakSource::MaxScl))
@@ -1118,7 +1118,7 @@ mod tests {
             "--dv-rpu",
             "2:other.rpu.bin",
         ]) else {
-            panic!("the source flags parse");
+            panic!("the source CLI options parse");
         };
         assert_eq!(
             opts.dolby_vision.dv_generate,

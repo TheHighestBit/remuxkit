@@ -17,7 +17,7 @@ use remuxkit_core::tools::Tools;
 use crate::theme::{DIM, Theme, WARN};
 use crate::{RemuxOpts, progress};
 
-/// Probe, build the spec from the flags, and run the remux with a
+/// Probe, build the spec from the CLI options, and run the remux with a
 /// `\r`-updating status line; Ctrl+C cancels
 pub(crate) async fn run(
     tools: &Tools,
@@ -148,7 +148,7 @@ fn label(th: &Theme, name: &str) -> String {
     format!("{}\n", th.paint(DIM, format!("{name}:")))
 }
 
-/// Map the CLI flags onto a spec, starting from the identity remux of
+/// Map the CLI options onto a spec, starting from the identity remux of
 /// the input and every added file. `probes` holds one probe per file,
 /// the input's first
 fn build_spec(
@@ -190,7 +190,7 @@ fn build_spec(
             .map_err(|e| anyhow::anyhow!("--default: {e}"))?;
     }
 
-    for (ids, flag, option) in [
+    for (ids, flag, cli_option) in [
         (&opts.forced, TrackFlag::Forced, "--forced"),
         (&opts.sdh, TrackFlag::HearingImpaired, "--sdh"),
         (
@@ -207,7 +207,7 @@ fn build_spec(
         ),
     ] {
         for track in ids {
-            *kept(&mut spec, *track, option)?.flag_mut(flag) = Some(true);
+            *kept(&mut spec, *track, cli_option)?.flag_mut(flag) = Some(true);
         }
     }
 
@@ -274,9 +274,9 @@ fn build_spec(
         ("--extract-rpu", &opts.extract_rpus),
         ("--extract-hdr10plus", &opts.extract_hdr10plus),
     ];
-    for (flag, items) in items {
+    for (cli_option, items) in items {
         super::extract::add_extractions(&mut spec, probes, items, opts.extract_dir.as_deref())
-            .map_err(|e| anyhow::anyhow!("{flag}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("{cli_option}: {e}"))?;
     }
     super::transform::add(&mut spec, &opts.dolby_vision)?;
     super::transform::add_syncs(&mut spec, probes, &opts.sync)?;
@@ -315,10 +315,10 @@ fn unique_files(paths: &[PathBuf]) -> Vec<PathBuf> {
 fn kept<'a>(
     spec: &'a mut RemuxSpec,
     track: TrackRef,
-    flag: &str,
+    cli_option: &str,
 ) -> anyhow::Result<&'a mut TrackSelection> {
     spec.track_mut(track)
-        .with_context(|| format!("{flag}: track {track} is not among the kept tracks"))
+        .with_context(|| format!("{cli_option}: track {track} is not among the kept tracks"))
 }
 
 /// Run the plan with a bar per step, then print the report
@@ -525,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_spec_from_flags() {
+    fn builds_spec_from_cli_options() {
         let info = fixture("green-mile");
         let mut opts = remux_opts();
         opts.keep = Some([0, 1, 2, 4].map(TrackRef::input).to_vec());
@@ -592,8 +592,8 @@ mod tests {
     }
 
     #[test]
-    fn attachment_flags_shape_the_list() {
-        let dir = test_dir("attachment-flags");
+    fn attachment_cli_options_shape_the_list() {
+        let dir = test_dir("attachment-cli-options");
         let tall = png_file(&dir, "tall.png", 600, 900);
         let mut opts = remux_opts();
         opts.drop_attachments = vec![1];
@@ -626,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn attachment_flags_are_checked() {
+    fn attachment_cli_options_are_checked() {
         let dir = test_dir("attachment-checks");
 
         let mut opts = remux_opts();
@@ -1067,7 +1067,7 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_flag_needs_no_target() {
+    fn an_edit_cli_option_needs_no_target() {
         // without --dolby-vision the profile stays and the edit applies
         let info = fixture("green-mile");
         let mut opts = remux_opts();

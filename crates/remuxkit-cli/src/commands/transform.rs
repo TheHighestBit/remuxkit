@@ -6,8 +6,8 @@ use remuxkit_core::spec::{
 
 use crate::DolbyVisionOpts;
 
-/// One transform per track the flags name, every flag of the track in
-/// its one set
+/// One transform per track the CLI options name, every CLI option of the
+/// track in its one set
 pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Result<()> {
     twice("--dolby-vision", opts.dolby_vision.iter().map(|(t, _)| *t))?;
     twice("--dv-rpu", opts.dv_rpu.iter().map(|(t, _)| *t))?;
@@ -141,13 +141,13 @@ fn of<T: Clone>(pairs: &[(TrackRef, T)], track: TrackRef) -> Option<T> {
         .map(|(_, value)| value.clone())
 }
 
-/// A track named twice by one flag
-fn twice(flag: &str, tracks: impl Iterator<Item = TrackRef>) -> anyhow::Result<()> {
+/// A track named twice by one CLI option
+fn twice(cli_option: &str, tracks: impl Iterator<Item = TrackRef>) -> anyhow::Result<()> {
     let mut seen = Vec::new();
     for track in tracks {
         anyhow::ensure!(
             !seen.contains(&track),
-            "{flag}: track {track} is listed twice"
+            "{cli_option}: track {track} is listed twice"
         );
         seen.push(track);
     }
