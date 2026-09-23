@@ -4,7 +4,7 @@ expression: rendered
 ---
 Changes:
   video #0 Dolby Vision: P7 → P8.1
-  extract video #0 · in.en.hevc · 72.8 GiB
+  extract video #0 · in.en.hevc
 
 Steps:
   1. convert (dolby_vision)

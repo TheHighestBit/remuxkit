@@ -7,25 +7,28 @@ use remuxkit_core::spec::{
     TrackRef,
 };
 
-use super::{HdrFile, Luminance, Side, VideoEdit};
+use super::{HdrFilePurpose, Luminance, Side, VideoEdit};
 
 use crate::theme::{self, Element};
 use crate::widgets::mono;
 use crate::workbench::Message;
 
-/// What the track is, and what the RPUs the pass starts from are
+/// What the section shows and offers: the track's profile now, the RPU
+/// sources and targets it can pick, and the RPU the pass starts from
 pub(super) struct Facts {
     /// `None` for a track without Dolby Vision
     pub from: Option<DvProfile>,
     pub enhancement: Option<Enhancement>,
-    /// The sources the picker offers
-    pub sources: Vec<Source>,
+    /// The RPU sources the picker offers
+    pub rpu_sources: Vec<RpuSourceChoice>,
     /// The targets of the set's source, `Keep` last
     pub targets: Vec<DvTarget>,
-    /// The profile the pass starts from. `None` for a file that could not
-    /// be read
-    pub start: Option<DvProfile>,
-    pub start_layer: Option<Enhancement>,
+    /// The profile the pass starts from. `None` while no RPU is known: a
+    /// file that is being read or could not be read, or a track without
+    /// RPUs of its own
+    pub start_profile: Option<DvProfile>,
+    /// The enhancement layer of the RPU the pass starts from
+    pub start_enhancement: Option<Enhancement>,
     pub active_area: Option<[u16; 4]>,
     pub level6: Option<Level6>,
     pub cm_v40: bool,
@@ -33,7 +36,7 @@ pub(super) struct Facts {
 
 /// Where the RPUs come from, as the source picker offers it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
+pub enum RpuSourceChoice {
     Track,
     File,
     /// Generated from the track's own HDR10+
@@ -42,35 +45,35 @@ pub enum Source {
     GeneratedFile,
 }
 
-impl Source {
-    fn of(source: &RpuSource) -> Source {
+impl RpuSourceChoice {
+    fn of(source: &RpuSource) -> RpuSourceChoice {
         match source {
-            RpuSource::Track => Source::Track,
-            RpuSource::File(_) => Source::File,
-            RpuSource::Hdr10Plus { file: None, .. } => Source::Generated,
-            RpuSource::Hdr10Plus { file: Some(_), .. } => Source::GeneratedFile,
+            RpuSource::Track => RpuSourceChoice::Track,
+            RpuSource::File(_) => RpuSourceChoice::File,
+            RpuSource::Hdr10Plus { file: None, .. } => RpuSourceChoice::Generated,
+            RpuSource::Hdr10Plus { file: Some(_), .. } => RpuSourceChoice::GeneratedFile,
         }
     }
 
-    /// The file the choice needs, which the dialog picks
-    fn file(self) -> Option<HdrFile> {
+    /// What the choice needs a file for. `None` when it needs no file
+    fn file_purpose(self) -> Option<HdrFilePurpose> {
         match self {
-            Source::Track | Source::Generated => None,
-            Source::File => Some(HdrFile::Rpu),
-            Source::GeneratedFile => Some(HdrFile::Generate),
+            RpuSourceChoice::Track | RpuSourceChoice::Generated => None,
+            RpuSourceChoice::File => Some(HdrFilePurpose::Rpu),
+            RpuSourceChoice::GeneratedFile => Some(HdrFilePurpose::Generate),
         }
     }
 }
 
 /// The picker has no label beside it, so each choice names the RPUs. A
 /// choice with `…` opens a file dialog
-impl std::fmt::Display for Source {
+impl std::fmt::Display for RpuSourceChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Source::Track => "RPU · track",
-            Source::File => "RPU · file…",
-            Source::Generated => "RPU · from HDR10+",
-            Source::GeneratedFile => "RPU · from HDR10+ file…",
+            RpuSourceChoice::Track => "RPU · track",
+            RpuSourceChoice::File => "RPU · file…",
+            RpuSourceChoice::Generated => "RPU · from HDR10+",
+            RpuSourceChoice::GeneratedFile => "RPU · from HDR10+ file…",
         })
     }
 }
@@ -146,18 +149,20 @@ pub(super) fn view<'a>(
 
     // a track with neither RPUs nor HDR10+ of its own starts with none
     // chosen
-    let chosen = Some(Source::of(&dv.source)).filter(|s| facts.sources.contains(s));
-    let source = pick_list(facts.sources.clone(), chosen, move |source| {
-        match source.file() {
-            Some(file) => Message::PickFile(track, file),
-            None => edit(VideoEdit::Source(source)),
-        }
-    })
+    let chosen = Some(RpuSourceChoice::of(&dv.source)).filter(|s| facts.rpu_sources.contains(s));
+    let source = pick_list(
+        facts.rpu_sources.clone(),
+        chosen,
+        move |source| match source.file_purpose() {
+            Some(purpose) => Message::PickFile(track, purpose),
+            None => edit(VideoEdit::RpuSource(source)),
+        },
+    )
     .placeholder("RPU · source");
     let mut line = row![super::picker(source)].spacing(8).align_y(Center);
     let mut failure = None;
     if let Some(path) = dv.source.file() {
-        let (name, failed) = super::picked(path, files);
+        let (name, failed) = super::picked_file(path, files);
         line = line.push(name);
         failure = failed;
     }
@@ -277,11 +282,11 @@ fn summary(on: bool, dv: &DolbyVision, facts: &Facts) -> String {
     let was = facts
         .from
         .map_or_else(none, |p| named(p, facts.enhancement));
-    let Some(start) = facts.start.filter(|_| on) else {
+    let Some(start) = facts.start_profile.filter(|_| on) else {
         return was;
     };
     let to = dv.target.profile(start);
-    let to_layer = dv.target.enhancement(facts.start_layer);
+    let to_layer = dv.target.enhancement(facts.start_enhancement);
     if (to, to_layer) == (facts.from, facts.enhancement) {
         return was;
     }
@@ -358,10 +363,10 @@ mod tests {
         Facts {
             from: Some(DvProfile::P7),
             enhancement: Some(Enhancement::Fel),
-            sources: vec![Source::Track, Source::File],
+            rpu_sources: vec![RpuSourceChoice::Track, RpuSourceChoice::File],
             targets: vec![DvTarget::Profile81, DvTarget::Mel, DvTarget::Keep],
-            start: Some(DvProfile::P7),
-            start_layer: Some(Enhancement::Fel),
+            start_profile: Some(DvProfile::P7),
+            start_enhancement: Some(Enhancement::Fel),
             active_area: Some([0, 0, 280, 280]),
             level6: None,
             cm_v40: true,
@@ -393,8 +398,8 @@ mod tests {
         let hdr10 = Facts {
             from: None,
             enhancement: None,
-            start: Some(DvProfile::P8 { compat_id: 1 }),
-            start_layer: None,
+            start_profile: Some(DvProfile::P8 { compat_id: 1 }),
+            start_enhancement: None,
             ..facts()
         };
         assert_eq!(summary(false, &target(DvTarget::Keep), &hdr10), "none");
@@ -403,7 +408,7 @@ mod tests {
             "none → P8.1"
         );
         let unread = Facts {
-            start: None,
+            start_profile: None,
             ..hdr10
         };
         assert_eq!(summary(true, &target(DvTarget::Keep), &unread), "none");

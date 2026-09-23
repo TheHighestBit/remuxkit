@@ -20,7 +20,7 @@ mod dolby_vision;
 mod hdr10plus;
 mod sync;
 
-pub use dolby_vision::{Area, Source};
+pub use dolby_vision::{Area, RpuSourceChoice};
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
@@ -31,9 +31,9 @@ pub use sync::SyncField;
 pub enum VideoEdit {
     /// The Dolby Vision switch
     DolbyVision(bool),
-    /// The source picker. A choice with a file comes as `File` once the
-    /// file is picked
-    Source(Source),
+    /// The RPU source picker. A choice that needs a file comes as
+    /// `FilePicked` once the file is picked
+    RpuSource(RpuSourceChoice),
     /// The peak picker of generated RPUs
     Peak(PeakSource),
     Target(DvTarget),
@@ -49,16 +49,16 @@ pub enum VideoEdit {
     CmVersion(bool),
     /// The HDR10+ switch, and its picker's `drop`
     Hdr10Plus(bool),
-    /// A file picked for a section. It is read after
-    File(HdrFile, PathBuf),
+    /// A file picked for a section, before it is read
+    FilePicked(HdrFilePurpose, PathBuf),
     /// A picked file was read. A set whose source is that file moves to
     /// the file's targets
-    Read(PathBuf),
+    FileRead(PathBuf),
 }
 
 /// What a video section picks a file for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HdrFile {
+pub enum HdrFilePurpose {
     /// The RPUs written in place of the track's
     Rpu,
     /// The HDR10+ JSON the RPUs are generated from
@@ -107,11 +107,12 @@ pub(super) fn edited(
     };
 
     match edit {
-        // the switch starts at the track's own RPUs, else at RPUs
-        // generated from its own HDR10+. A track with neither starts at
-        // its own, which validation holds back until a file is picked.
-        // The target is the source's first that is not `Removed`. `Keep`
-        // is last, so a source with no conversion to offer starts there
+        // The switch takes the track's own RPUs when it has them, else RPUs
+        // generated from its own HDR10+. A track with neither is set to its
+        // own RPUs anyway. It has none, so validation refuses the set until
+        // a file is picked. The target is the source's first that is not
+        // `Removed`. `Keep` is last, so a source with nothing to convert
+        // starts at `Keep`
         VideoEdit::DolbyVision(on) => {
             video.dolby_vision = on.then(|| {
                 let own = targets(probed, &RpuSource::Track, files);
@@ -130,32 +131,34 @@ pub(super) fn edited(
                 }
             });
         }
-        VideoEdit::Source(source) => with_dolby_vision(&mut video, |dv| {
+        VideoEdit::RpuSource(source) => with_dolby_vision(&mut video, |dv| {
             dv.source = match source {
-                Source::Track => RpuSource::Track,
-                Source::Generated => RpuSource::Hdr10Plus {
+                RpuSourceChoice::Track => RpuSource::Track,
+                RpuSourceChoice::Generated => RpuSource::Hdr10Plus {
                     peak: peak_of(&dv.source),
                     file: None,
                 },
-                Source::File | Source::GeneratedFile => return,
+                RpuSourceChoice::File | RpuSourceChoice::GeneratedFile => return,
             };
             match_target_to_source(dv, probed, files);
         }),
-        VideoEdit::File(HdrFile::Rpu, path) => with_dolby_vision(&mut video, |dv| {
+        VideoEdit::FilePicked(HdrFilePurpose::Rpu, path) => with_dolby_vision(&mut video, |dv| {
             dv.source = RpuSource::File(path);
             match_target_to_source(dv, probed, files);
         }),
-        VideoEdit::File(HdrFile::Generate, path) => with_dolby_vision(&mut video, |dv| {
-            dv.source = RpuSource::Hdr10Plus {
-                peak: peak_of(&dv.source),
-                file: Some(path),
-            };
-            match_target_to_source(dv, probed, files);
-        }),
-        VideoEdit::File(HdrFile::Hdr10Plus, path) => {
+        VideoEdit::FilePicked(HdrFilePurpose::Generate, path) => {
+            with_dolby_vision(&mut video, |dv| {
+                dv.source = RpuSource::Hdr10Plus {
+                    peak: peak_of(&dv.source),
+                    file: Some(path),
+                };
+                match_target_to_source(dv, probed, files);
+            })
+        }
+        VideoEdit::FilePicked(HdrFilePurpose::Hdr10Plus, path) => {
             video.hdr10plus = Some(Hdr10Plus::File(path));
         }
-        VideoEdit::Read(path) => with_dolby_vision(&mut video, |dv| {
+        VideoEdit::FileRead(path) => with_dolby_vision(&mut video, |dv| {
             if dv.source.file() == Some(path.as_path()) {
                 match_target_to_source(dv, probed, files);
             }
@@ -236,6 +239,8 @@ fn match_target_to_source(dv: &mut DolbyVision, video: &VideoTrack, files: &HdrM
     }
 }
 
+/// The peak source of generated RPUs, so it stays when the section moves
+/// between the track's HDR10+ and a JSON. Other sources give the default
 fn peak_of(source: &RpuSource) -> PeakSource {
     match source {
         RpuSource::Hdr10Plus { peak, .. } => *peak,
@@ -431,7 +436,7 @@ fn header<'a>(
 /// The header's extract pill for the track's `subject`, in the video
 /// class's colour. It is offered while the output carries the metadata,
 /// and stays while set so it can be cleared
-fn extract<'a>(
+fn metadata_pill<'a>(
     spec: &RemuxSpec,
     subject: ExtractRef,
     carried: bool,
@@ -444,7 +449,7 @@ fn extract<'a>(
 /// A picked file's name, for the right of its picker, and a strip with
 /// the reason when the file could not be read. A file that `files` does
 /// not hold yet is being read.
-fn picked<'a>(
+fn picked_file<'a>(
     path: &Path,
     files: &HdrMetadataFiles,
 ) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
@@ -538,28 +543,28 @@ fn widget<'a>(
             let (probe, probed) = probed(track)?;
             let set = video.and_then(|v| v.dolby_vision.clone());
             let set = set.unwrap_or_default();
-            let (rpu, start) = starting_rpu(&set, probed, files);
-            let sources = [
-                (Source::Track, !own.is_empty()),
-                (Source::File, true),
-                (Source::Generated, hdr10plus_present(track, probe)),
-                (Source::GeneratedFile, generate),
+            let (rpu, start_profile) = starting_rpu(&set, probed, files);
+            let rpu_sources = [
+                (RpuSourceChoice::Track, !own.is_empty()),
+                (RpuSourceChoice::File, true),
+                (RpuSourceChoice::Generated, hdr10plus_present(track, probe)),
+                (RpuSourceChoice::GeneratedFile, generate),
             ];
             let facts = dolby_vision::Facts {
                 from,
                 enhancement,
-                sources: (sources.into_iter())
+                rpu_sources: (rpu_sources.into_iter())
                     .filter_map(|(source, offered)| offered.then_some(source))
                     .collect(),
                 targets: targets(probed, &set.source, files),
-                start,
-                start_layer: rpu.and_then(|rpu| rpu.enhancement),
+                start_profile,
+                start_enhancement: rpu.and_then(|rpu| rpu.enhancement),
                 active_area: rpu.and_then(|rpu| rpu.active_area),
                 level6: level6_of(&set, probed, files),
                 // a generated RPU is CM v4.0
-                cm_v40: rpu.map_or(start.is_some(), |rpu| rpu.dm_version == 2),
+                cm_v40: rpu.map_or(start_profile.is_some(), |rpu| rpu.dm_version == 2),
             };
-            let pill = extract(
+            let pill = metadata_pill(
                 spec,
                 ExtractRef::Rpu(track),
                 carries_rpu(probed, video),
@@ -570,7 +575,7 @@ fn widget<'a>(
         Offer::Hdr10Plus { present } => {
             let track = track?;
             let (_, probed) = probed(track)?;
-            let pill = extract(
+            let pill = metadata_pill(
                 spec,
                 ExtractRef::Hdr10Plus(track),
                 carries_hdr10plus(probed, video),
@@ -757,7 +762,7 @@ mod tests {
             let file = Ok(HdrMetadataFile::Rpu { count: 10, first });
             HdrMetadataFiles::from([(path.clone(), file)])
         };
-        let file = VideoEdit::File(HdrFile::Rpu, path.clone());
+        let file = VideoEdit::FilePicked(HdrFilePurpose::Rpu, path.clone());
 
         // the track's profile 7 is at 8.1, which a profile 8 file cannot
         // convert to, so the target moves to keep
@@ -786,10 +791,13 @@ mod tests {
             video.dolby_vision.map(|dv| dv.target)
         };
         assert_eq!(
-            target(VideoEdit::Read("another.rpu.bin".into())),
+            target(VideoEdit::FileRead("another.rpu.bin".into())),
             Some(DvTarget::Profile81)
         );
-        assert_eq!(target(VideoEdit::Read(path.clone())), Some(DvTarget::Keep));
+        assert_eq!(
+            target(VideoEdit::FileRead(path.clone())),
+            Some(DvTarget::Keep)
+        );
         // a profile 7 file converts to 8.1 as well
         let p7 = read(7, None);
         assert_eq!(
@@ -798,7 +806,11 @@ mod tests {
         );
 
         // back on the track's own RPUs, which keep allows as well
-        let own = switched_on(&probe(), &p8, &[file, VideoEdit::Source(Source::Track)]);
+        let own = switched_on(
+            &probe(),
+            &p8,
+            &[file, VideoEdit::RpuSource(RpuSourceChoice::Track)],
+        );
         assert_eq!((own.source, own.target), (RpuSource::Track, DvTarget::Keep));
     }
 

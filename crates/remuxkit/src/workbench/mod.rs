@@ -25,7 +25,7 @@ mod tracks;
 mod update;
 
 use header::header;
-pub use processing::{HdrFile, VideoEdit, processing};
+pub use processing::{HdrFilePurpose, VideoEdit, processing};
 use processing::{Pane, Scope, SyncField};
 use skeleton::skeleton;
 use tracks::tracks;
@@ -205,7 +205,7 @@ pub enum Message {
     /// Pick the extraction's path; the app runs the dialog
     ChooseExtract(ExtractRef),
     /// Pick a hdr metadata file for a video section
-    PickFile(TrackRef, HdrFile),
+    PickFile(TrackRef, HdrFilePurpose),
     /// A track's intents as edited; an empty set takes the entry out
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),

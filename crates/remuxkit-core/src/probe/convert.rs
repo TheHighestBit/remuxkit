@@ -337,12 +337,52 @@ fn tag(raw: &RawStream, key: &str) -> Option<String> {
     raw.tags.get(key).cloned().or_else(|| {
         raw.tags
             .iter()
-            .find(|(k, _)| {
-                k.strip_prefix(key)
-                    .is_some_and(|rest| rest.starts_with('-'))
-            })
+            .find(|(k, _)| is_tag(k, key))
             .map(|(_, v)| v.clone())
     })
+}
+
+/// Whether `key` is the tag `name`, bare or with a language suffix like
+/// `-eng`
+fn is_tag(key: &str, name: &str) -> bool {
+    key.strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+/// Whether the tracks' statistics tags are valid for the file. They are
+/// when every track's `_STATISTICS_WRITING_APP` is the file's
+/// `writing_app`. Otherwise they are valid only when the tracks'
+/// `NUMBER_OF_BYTES` add up to no more than the file's `size`
+pub(crate) fn statistics_valid(
+    streams: &[RawStream],
+    size: Option<u64>,
+    writing_app: Option<&str>,
+) -> bool {
+    let same_app = streams
+        .iter()
+        .filter_map(|s| tag(s, "_STATISTICS_WRITING_APP"))
+        .all(|app| Some(app.as_str()) == writing_app);
+    if same_app {
+        return true;
+    }
+
+    let bytes: u64 = streams
+        .iter()
+        .filter_map(|s| tag(s, "NUMBER_OF_BYTES")?.parse::<u64>().ok())
+        .sum();
+    size.is_some_and(|size| bytes <= size)
+}
+
+/// Take the bit rate, byte count and frame count tags out of `raw`, so
+/// those values are unknown. `DURATION` is a statistics tag too, but it
+/// stays: ffmpeg copies the others from its source and writes its own
+/// `DURATION`
+pub(crate) fn drop_statistics(raw: &mut RawStream) {
+    raw.tags.retain(|key, _| {
+        !["BPS", "NUMBER_OF_BYTES", "NUMBER_OF_FRAMES"]
+            .iter()
+            .any(|name| is_tag(key, name))
+    });
 }
 
 fn other(raw: RawStream) -> Track {
@@ -561,6 +601,53 @@ mod tests {
         let mut r = raw("audio");
         r.tags.insert("NUMBER_OF_BYTES".into(), "lots".into());
         assert_eq!(common(&r).size_bytes, None, "junk is ignored");
+    }
+
+    #[test]
+    fn statistics_are_valid_when_the_apps_match_or_the_bytes_fit() {
+        let stats = |app: &str, bytes: &str| {
+            let mut r = raw("video");
+            let tags = [
+                ("_STATISTICS_WRITING_APP-eng", app),
+                ("NUMBER_OF_BYTES-eng", bytes),
+                ("NUMBER_OF_FRAMES-eng", "170000"),
+                ("BPS-eng", "20000000"),
+                ("DURATION-eng", "00:00:10.000000000"),
+            ];
+            r.tags
+                .extend(tags.map(|(key, value)| (key.to_owned(), value.to_owned())));
+            r
+        };
+        let film = "17000000000";
+        let clip = Some(20_000_000);
+
+        let mkvmerge = stats("mkvmerge v101.0", film);
+        assert!(statistics_valid(
+            std::slice::from_ref(&mkvmerge),
+            Some(17_100_000_000),
+            Some("mkvmerge v101.0")
+        ));
+        let mkvpropedit = stats("mkvpropedit v100.0", "19000000");
+        assert!(
+            statistics_valid(&[mkvpropedit], clip, Some("Lavf62.12.102")),
+            "mkvpropedit's tags fit the file"
+        );
+
+        // ffmpeg cut the clip from the film, and kept the film's tags
+        let mut cut = mkvmerge;
+        assert!(!statistics_valid(
+            std::slice::from_ref(&cut),
+            clip,
+            Some("Lavf62.12.102")
+        ));
+        drop_statistics(&mut cut);
+        let c = common(&cut);
+        assert_eq!((c.bit_rate, c.size_bytes, c.frames), (None, None, None));
+        assert_eq!(
+            c.duration_secs,
+            Some(10.0),
+            "ffmpeg writes its own DURATION"
+        );
     }
 
     fn frame(side_data: &[&str]) -> RawFrame {

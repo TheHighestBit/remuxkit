@@ -223,9 +223,24 @@ pub struct RawFrameSideData {
 pub struct RawMkvIdent {
     pub identification_format_version: Option<u32>, // 20
     #[serde(default)]
+    pub container: RawMkvContainer,
+    #[serde(default)]
     pub tracks: Vec<RawMkvTrack>,
     #[serde(default)]
     pub attachments: Vec<RawMkvAttachment>,
+}
+
+/// The container element of `mkvmerge -J` output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMkvContainer {
+    #[serde(default)]
+    pub properties: RawMkvContainerProperties,
+}
+
+/// Container properties from `mkvmerge -J` output
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RawMkvContainerProperties {
+    pub writing_application: Option<String>, // "mkvmerge v100.0 ('Do Hot Girls Like Chords') 64-bit"
 }
 
 /// One track element from `mkvmerge -J` output

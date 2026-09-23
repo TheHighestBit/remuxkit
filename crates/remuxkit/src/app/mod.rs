@@ -89,7 +89,12 @@ pub enum Message {
     /// A strip's save dialog closed with the extraction's new path, or none
     ExtractPathChosen(FileId, spec::ExtractRef, Option<PathBuf>),
     /// A video section's file dialog closed with this file, or none
-    HdrFilePicked(FileId, spec::TrackRef, workbench::HdrFile, Option<PathBuf>),
+    HdrFilePicked(
+        FileId,
+        spec::TrackRef,
+        workbench::HdrFilePurpose,
+        Option<PathBuf>,
+    ),
     /// What the picked file was read to hold
     HdrFileRead(
         FileId,

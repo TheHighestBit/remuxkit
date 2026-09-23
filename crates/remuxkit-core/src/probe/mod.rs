@@ -55,20 +55,15 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     );
 
     let metadata = metadata.map_err(|e| e.at(input))?;
-    let mut info = parse(&metadata).map_err(|e| e.at(input))?;
+    let ident = mkv.ok().flatten().as_deref().and_then(parse_mkv_ident);
+    let mut info = parse(&metadata, writing_app(ident.as_ref())).map_err(|e| e.at(input))?;
     let mut frames = vec![frame];
     for nth in 1..video_tracks(&info.tracks) {
         frames.push(frame_probe(tools, input, nth).await);
     }
     let frames: Vec<Option<&[u8]>> = frames.iter().map(Option::as_deref).collect();
 
-    enrich(
-        &mut info,
-        &frames,
-        mkv.ok().flatten().as_deref(),
-        mi.ok().flatten().as_deref(),
-        &[],
-    );
+    enrich(&mut info, &frames, ident, mi.ok().flatten().as_deref(), &[]);
     attach_rpus(input, &mut info).await;
 
     Ok(info)
@@ -142,15 +137,16 @@ pub fn assemble(
     mediainfo: Option<&[u8]>,
     rpus: &[Option<&[u8]>],
 ) -> Result<MediaInfo, ProbeError> {
-    let mut info = parse(metadata)?;
-    enrich(&mut info, frames, mkvmerge, mediainfo, rpus);
+    let ident = mkvmerge.and_then(parse_mkv_ident);
+    let mut info = parse(metadata, writing_app(ident.as_ref()))?;
+    enrich(&mut info, frames, ident, mediainfo, rpus);
     Ok(info)
 }
 
 fn enrich(
     info: &mut MediaInfo,
     frames: &[Option<&[u8]>],
-    mkvmerge: Option<&[u8]>,
+    ident: Option<RawMkvIdent>,
     mediainfo: Option<&[u8]>,
     rpus: &[Option<&[u8]>],
 ) {
@@ -159,7 +155,7 @@ fn enrich(
             convert::attach_bitstream(&mut info.tracks, nth, frame);
         }
     }
-    if let Some(ident) = mkvmerge.and_then(parse_mkv_ident) {
+    if let Some(ident) = ident {
         convert::attach_mkv_ident(info, ident);
     }
     if let Some(raw) = mediainfo.and_then(parse_mediainfo) {
@@ -180,6 +176,11 @@ fn parse_mkv_ident(json: &[u8]) -> Option<RawMkvIdent> {
     serde_json::from_slice(json).ok()
 }
 
+/// The Matroska file's writing application, as `mkvmerge -J` reports it
+fn writing_app(ident: Option<&RawMkvIdent>) -> Option<&str> {
+    ident?.container.properties.writing_application.as_deref()
+}
+
 fn parse_first_frame(json: &[u8]) -> Option<RawFrame> {
     #[derive(serde::Deserialize)]
     struct Doc {
@@ -194,10 +195,16 @@ fn parse_first_frame(json: &[u8]) -> Option<RawFrame> {
         .next()
 }
 
-fn parse(json: &[u8]) -> Result<MediaInfo, ProbeError> {
+/// The streams and the format of ffprobe's `json`. `writing_app` is the
+/// file's writing application, which the statistics tags are checked
+/// against
+fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError> {
     let mut de = serde_json::Deserializer::from_slice(json);
-    let raw: RawProbeOutput =
+    let mut raw: RawProbeOutput =
         serde_path_to_error::deserialize(&mut de).map_err(ProbeError::Parse)?;
+    if !convert::statistics_valid(&raw.streams, raw.format.size, writing_app) {
+        raw.streams.iter_mut().for_each(convert::drop_statistics);
+    }
 
     Ok(MediaInfo {
         container: raw.format.into(),
@@ -239,7 +246,7 @@ mod tests {
             }
         }"#;
 
-        let info = parse(json.as_bytes()).unwrap();
+        let info = parse(json.as_bytes(), None).unwrap();
         assert_eq!(info.tracks.len(), 2);
         assert!(matches!(&info.tracks[1], Track::Audio(a) if a.channels == Some(6)));
 
@@ -263,7 +270,7 @@ mod tests {
 
     #[test]
     fn parses_document_without_format() {
-        let info = parse(br#"{"streams": []}"#).unwrap();
+        let info = parse(br#"{"streams": []}"#, None).unwrap();
         assert!(info.tracks.is_empty());
         assert_eq!(info.container.format, None);
         assert_eq!(info.container.duration_secs, None);
@@ -370,7 +377,7 @@ mod tests {
              "disposition": {"attached_pic": 1}}
         ]}"#;
 
-        let info = parse(json).unwrap();
+        let info = parse(json, None).unwrap();
         assert_eq!(info.tracks.len(), 1);
         assert!(matches!(&info.tracks[0], Track::Video(_)));
         assert!(
@@ -457,7 +464,7 @@ mod tests {
     fn parse_error_reports_json_path() {
         let json = r#"{"streams": [{"index": 0, "codec_type": "video", "width": "huge"}]}"#;
 
-        match parse(json.as_bytes()) {
+        match parse(json.as_bytes(), None) {
             Err(ProbeError::Parse(e)) => {
                 assert_eq!(e.path().to_string(), "streams[0].width")
             }

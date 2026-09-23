@@ -155,7 +155,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Workbench(workbench::Message::PickFile(track, file)) => {
+            Message::Workbench(workbench::Message::PickFile(track, purpose)) => {
                 if editing(&mut self.files, self.active).is_none() {
                     return Task::none();
                 }
@@ -164,11 +164,11 @@ impl App {
                 };
 
                 self.dialog(
-                    move |parent| pick_hdr_file(parent, file),
-                    move |path| Message::HdrFilePicked(id, track, file, path),
+                    move |parent| pick_hdr_file(parent, purpose),
+                    move |path| Message::HdrFilePicked(id, track, purpose, path),
                 )
             }
-            Message::HdrFilePicked(id, track, file, path) => {
+            Message::HdrFilePicked(id, track, purpose, path) => {
                 self.dialog_open = false;
                 let Some(path) = path else {
                     return Task::none();
@@ -180,11 +180,11 @@ impl App {
                 let picked = session.edit(|sources, files, edits| {
                     // a file picked again is read again
                     files.remove(&path);
-                    let edit = workbench::VideoEdit::File(file, path.clone());
+                    let edit = workbench::VideoEdit::FilePicked(purpose, path.clone());
                     let message = workbench::Message::VideoEdit(track, edit);
                     workbench::update(&mut self.workbench, edits, sources, files, message)
                 });
-                let read = Task::perform(read_hdr_file(file, path.clone()), move |read| {
+                let read = Task::perform(read_hdr_file(purpose, path.clone()), move |read| {
                     Message::HdrFileRead(id, track, path.clone(), read)
                 });
 
@@ -195,7 +195,7 @@ impl App {
                     Some(session) => session
                         .edit(|sources, files, edits| {
                             files.insert(path.clone(), read);
-                            let edit = workbench::VideoEdit::Read(path);
+                            let edit = workbench::VideoEdit::FileRead(path);
                             let message = workbench::Message::VideoEdit(track, edit);
                             workbench::update(&mut self.workbench, edits, sources, files, message)
                         })
@@ -910,15 +910,15 @@ fn run_job(tools: Tools, spec: spec::RemuxSpec, id: FileId) -> Task<Message> {
     }))
 }
 
-/// What a video section's `file` at `path` holds, read on a blocking
-/// thread: an RPU file, or an HDR10+ JSON
+/// What the file at `path` holds, read on a blocking thread: an RPU file,
+/// or an HDR10+ JSON, by the `purpose` it was picked for
 async fn read_hdr_file(
-    file: workbench::HdrFile,
+    purpose: workbench::HdrFilePurpose,
     path: PathBuf,
 ) -> Result<probe::HdrMetadataFile, probe::HdrMetadataFileError> {
-    tokio::task::spawn_blocking(move || match file {
-        workbench::HdrFile::Rpu => probe::rpu_file(&path),
-        workbench::HdrFile::Generate | workbench::HdrFile::Hdr10Plus => {
+    tokio::task::spawn_blocking(move || match purpose {
+        workbench::HdrFilePurpose::Rpu => probe::rpu_file(&path),
+        workbench::HdrFilePurpose::Generate | workbench::HdrFilePurpose::Hdr10Plus => {
             probe::hdr10plus_file(&path)
         }
     })

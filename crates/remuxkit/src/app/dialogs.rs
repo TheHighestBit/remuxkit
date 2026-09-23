@@ -5,7 +5,7 @@ use remuxkit_core::{probe, spec};
 use rfd::FileHandle;
 
 use crate::files;
-use crate::workbench::HdrFile;
+use crate::workbench::HdrFilePurpose;
 
 /// The add-files dialog, owned by `parent`
 pub(super) fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
@@ -54,12 +54,12 @@ pub(super) fn pick_attachments(
 /// A video section's file dialog, owned by `parent`
 pub(super) fn pick_hdr_file(
     parent: &dyn Window,
-    file: HdrFile,
+    purpose: HdrFilePurpose,
 ) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
-    let (title, filter, extension) = match file {
-        HdrFile::Rpu => ("Take RPUs from", "RPU files", "bin"),
-        HdrFile::Generate => ("Generate RPUs from", "HDR10+ JSON", "json"),
-        HdrFile::Hdr10Plus => ("Take HDR10+ from", "HDR10+ JSON", "json"),
+    let (title, filter, extension) = match purpose {
+        HdrFilePurpose::Rpu => ("Take RPUs from", "RPU files", "bin"),
+        HdrFilePurpose::Generate => ("Generate RPUs from", "HDR10+ JSON", "json"),
+        HdrFilePurpose::Hdr10Plus => ("Take HDR10+ from", "HDR10+ JSON", "json"),
     };
     let picked = rfd::AsyncFileDialog::new()
         .set_title(title)

@@ -2,28 +2,28 @@ use iced::widget::{button, column, pick_list, row, space, text};
 use iced::{Center, Fill};
 use remuxkit_core::spec::{Hdr10Plus, HdrMetadataFiles, Intents, TrackRef};
 
-use super::{HdrFile, VideoEdit};
+use super::{HdrFilePurpose, VideoEdit};
 use crate::theme::{self, Element};
 use crate::workbench::Message;
 
 /// What the picker offers on a track whose frames carry the metadata
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Choice {
+enum Hdr10PlusChoice {
     Drop,
     File,
 }
 
-impl Choice {
-    const ALL: [Choice; 2] = [Choice::Drop, Choice::File];
+impl Hdr10PlusChoice {
+    const ALL: [Hdr10PlusChoice; 2] = [Hdr10PlusChoice::Drop, Hdr10PlusChoice::File];
 }
 
 /// The picker has no label beside it, so each choice names the metadata.
 /// `file…` opens a file dialog
-impl std::fmt::Display for Choice {
+impl std::fmt::Display for Hdr10PlusChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Choice::Drop => "HDR10+ · drop",
-            Choice::File => "HDR10+ · file…",
+            Hdr10PlusChoice::Drop => "HDR10+ · drop",
+            Hdr10PlusChoice::File => "HDR10+ · file…",
         })
     }
 }
@@ -43,7 +43,7 @@ pub(super) fn view<'a>(
         .and_then(Intents::video)
         .and_then(|video| video.hdr10plus.clone());
     let on = set.is_some();
-    let pick = Message::PickFile(track, HdrFile::Hdr10Plus);
+    let pick = Message::PickFile(track, HdrFilePurpose::Hdr10Plus);
     let summary = match (&set, present) {
         (None, true) => "kept",
         (None, false) => "none",
@@ -74,22 +74,23 @@ pub(super) fn view<'a>(
     let mut line = row![].spacing(8).align_y(Center);
     if present {
         let chosen = match set {
-            Hdr10Plus::Drop => Choice::Drop,
-            Hdr10Plus::File(_) => Choice::File,
+            Hdr10Plus::Drop => Hdr10PlusChoice::Drop,
+            Hdr10Plus::File(_) => Hdr10PlusChoice::File,
         };
-        let choice = pick_list(
-            Choice::ALL.to_vec(),
-            Some(chosen),
-            move |choice| match choice {
-                Choice::Drop => Message::VideoEdit(track, VideoEdit::Hdr10Plus(true)),
-                Choice::File => Message::PickFile(track, HdrFile::Hdr10Plus),
-            },
-        );
+        let choice =
+            pick_list(
+                Hdr10PlusChoice::ALL.to_vec(),
+                Some(chosen),
+                move |choice| match choice {
+                    Hdr10PlusChoice::Drop => Message::VideoEdit(track, VideoEdit::Hdr10Plus(true)),
+                    Hdr10PlusChoice::File => Message::PickFile(track, HdrFilePurpose::Hdr10Plus),
+                },
+            );
         line = line.push(super::picker(choice));
     }
     let mut failure = None;
     if let Some(path) = set.file() {
-        let (name, failed) = super::picked(path, files);
+        let (name, failed) = super::picked_file(path, files);
         line = line.push(name);
         failure = failed;
     }
