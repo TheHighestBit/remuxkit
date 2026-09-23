@@ -682,7 +682,7 @@ pub(crate) fn file_profile(first: RpuInfo, video: &VideoTrack) -> DvProfile {
 /// It is the track's own, an RPU file's first, or a generated one. A
 /// generated RPU is 8.1, and there is none to read before the job runs. A
 /// file that was not read gives neither
-pub(crate) fn starting_rpu(
+pub fn starting_rpu(
     dolby_vision: &DolbyVision,
     video: &VideoTrack,
     files: &HdrMetadataFiles,

@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use crate::probe::{self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackKind};
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
-pub(crate) use transform::starting_rpu;
 pub use transform::{
     ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Hdr10Plus,
     Intents, Level6, Offer, PeakSource, Rational, RpuSource, SubtitleIntents, TrackSync,
-    TrackTransform, VideoIntents, carries_hdr10plus, carries_rpu, class_offers, offers, targets,
+    TrackTransform, VideoIntents, carries_hdr10plus, carries_rpu, class_offers, offers,
+    starting_rpu, targets,
 };
 pub use validate::SpecError;
 

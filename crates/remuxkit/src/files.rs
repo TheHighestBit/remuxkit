@@ -250,7 +250,6 @@ pub struct Session {
 impl Session {
     pub fn new(info: MediaInfo, input: &Path) -> Session {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
-        // TODO: picked files go here
         let files = HdrMetadataFiles::new();
         Session {
             plan: plan(&spec, from_ref(&info), &files),
@@ -276,9 +275,12 @@ impl Session {
         &self.plan
     }
 
-    /// Change the sources or the edits, then replan
-    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut Vec<MediaInfo>, &mut Edits) -> R) -> R {
-        let result = edit(&mut self.sources, &mut self.edits);
+    /// Change the sources, the files or the edits, then replan
+    pub fn edit<R>(
+        &mut self,
+        edit: impl FnOnce(&mut Vec<MediaInfo>, &mut HdrMetadataFiles, &mut Edits) -> R,
+    ) -> R {
+        let result = edit(&mut self.sources, &mut self.files, &mut self.edits);
         self.refresh();
         result
     }
@@ -542,7 +544,7 @@ mod tests {
         let mut probe = info(vec![dolby_vision_7(0), audio(1)]);
         probe.container.format = Some("matroska,webm".to_owned());
         let mut session = Session::new(probe, Path::new("in.mkv"));
-        session.edit(|_, edits| {
+        session.edit(|_, _, edits| {
             edits.spec.title = Edit::Set("Retitled".to_owned());
             edits.set_in_place(true);
         });
@@ -550,7 +552,7 @@ mod tests {
 
         // in place the file keeps its own track, so the conversion needs
         // the remux: the consent ends and the output comes back
-        session.edit(|_, edits| {
+        session.edit(|_, _, edits| {
             edits.spec.transforms.push(TrackTransform {
                 track: TrackRef::input(0),
                 intents: Intents::Video(VideoIntents {

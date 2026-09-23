@@ -5,6 +5,7 @@ use remuxkit_core::{probe, spec};
 use rfd::FileHandle;
 
 use crate::files;
+use crate::workbench::HdrFile;
 
 /// The add-files dialog, owned by `parent`
 pub(super) fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
@@ -48,6 +49,26 @@ pub(super) fn pick_attachments(
         .pick_files();
 
     paths(picked)
+}
+
+/// A video section's file dialog, owned by `parent`
+pub(super) fn pick_hdr_file(
+    parent: &dyn Window,
+    file: HdrFile,
+) -> impl Future<Output = Option<PathBuf>> + Send + use<> {
+    let (title, filter, extension) = match file {
+        HdrFile::Rpu => ("Take RPUs from", "RPU files", "bin"),
+        HdrFile::Generate => ("Generate RPUs from", "HDR10+ JSON", "json"),
+        HdrFile::Hdr10Plus => ("Take HDR10+ from", "HDR10+ JSON", "json"),
+    };
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .add_filter(filter, &[extension])
+        .add_filter("All files", &["*"])
+        .set_parent(parent)
+        .pick_file();
+
+    async move { picked.await.map(|h| h.path().to_owned()) }
 }
 
 /// The picked files' paths; none when the dialog was cancelled

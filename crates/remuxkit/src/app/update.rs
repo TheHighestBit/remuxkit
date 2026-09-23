@@ -13,7 +13,9 @@ use remuxkit_core::tools::Tools;
 use remuxkit_core::{plan, spec};
 use tokio::sync::mpsc;
 
-use super::dialogs::{pick_attachments, pick_extra, pick_extract, pick_files, pick_output};
+use super::dialogs::{
+    pick_attachments, pick_extra, pick_extract, pick_files, pick_hdr_file, pick_output,
+};
 use super::{App, JobUpdate, Message};
 use crate::covers::{self, CoverKey};
 use crate::files::{
@@ -137,7 +139,7 @@ impl App {
                 if let Some(path) = path
                     && let Some(session) = editing(&mut self.files, Some(id))
                 {
-                    session.edit(|sources, edits| {
+                    session.edit(|sources, _, edits| {
                         let mut matched = false;
                         for e in &mut edits.spec.extracts {
                             if e.subject() == subject {
@@ -153,10 +155,58 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Workbench(workbench::Message::PickFile(track, file)) => {
+                if editing(&mut self.files, self.active).is_none() {
+                    return Task::none();
+                }
+                let Some(id) = self.active else {
+                    return Task::none();
+                };
+
+                self.dialog(
+                    move |parent| pick_hdr_file(parent, file),
+                    move |path| Message::HdrFilePicked(id, track, file, path),
+                )
+            }
+            Message::HdrFilePicked(id, track, file, path) => {
+                self.dialog_open = false;
+                let Some(path) = path else {
+                    return Task::none();
+                };
+                let Some(session) = editing(&mut self.files, Some(id)) else {
+                    return Task::none();
+                };
+
+                let picked = session.edit(|sources, files, edits| {
+                    // a file picked again is read again
+                    files.remove(&path);
+                    let edit = workbench::VideoEdit::File(file, path.clone());
+                    let message = workbench::Message::VideoEdit(track, edit);
+                    workbench::update(&mut self.workbench, edits, sources, files, message)
+                });
+                let read = Task::perform(read_hdr_file(file, path.clone()), move |read| {
+                    Message::HdrFileRead(id, track, path.clone(), read)
+                });
+
+                Task::batch([picked.map(Message::Workbench), read])
+            }
+            Message::HdrFileRead(id, track, path, read) => {
+                match editing(&mut self.files, Some(id)) {
+                    Some(session) => session
+                        .edit(|sources, files, edits| {
+                            files.insert(path.clone(), read);
+                            let edit = workbench::VideoEdit::Read(path);
+                            let message = workbench::Message::VideoEdit(track, edit);
+                            workbench::update(&mut self.workbench, edits, sources, files, message)
+                        })
+                        .map(Message::Workbench),
+                    None => Task::none(),
+                }
+            }
             Message::AttachmentsPicked(id, paths) => {
                 self.dialog_open = false;
                 if let Some(session) = editing(&mut self.files, Some(id)) {
-                    session.edit(|sources, edits| {
+                    session.edit(|sources, _, edits| {
                         for path in paths {
                             workbench::attach(edits, sources, path);
                         }
@@ -179,7 +229,7 @@ impl App {
                 let mut unknown = Vec::new();
                 let mut refused = Vec::new();
                 let mut borrowed = Vec::new();
-                session.edit(|sources, edits| {
+                session.edit(|sources, _, edits| {
                     for path in paths {
                         let known = edits.spec.sources().position(|p| spec::same_path(p, &path));
                         match known {
@@ -242,9 +292,9 @@ impl App {
                     // pending picks, and `+` is refused under a job
                     return Task::none();
                 };
-                if session
-                    .edit(|sources, edits| workbench::add(edits, sources, kind, path.clone(), info))
-                {
+                if session.edit(|sources, _, edits| {
+                    workbench::add(edits, sources, kind, path.clone(), info)
+                }) {
                     return Task::none();
                 }
 
@@ -266,8 +316,8 @@ impl App {
             }
             Message::Workbench(message) => match editing(&mut self.files, self.active) {
                 Some(session) => session
-                    .edit(|sources, edits| {
-                        workbench::update(&mut self.workbench, edits, sources, message)
+                    .edit(|sources, files, edits| {
+                        workbench::update(&mut self.workbench, edits, sources, files, message)
                     })
                     .map(Message::Workbench),
                 None => match message {
@@ -295,7 +345,7 @@ impl App {
                 if let Some(path) = path
                     && let Some(session) = editing(&mut self.files, Some(id))
                 {
-                    session.edit(|_, edits| {
+                    session.edit(|_, _, edits| {
                         edits.spec.overwrite |= path.exists();
                         edits.spec.destination = spec::Destination::new_file(path);
                     });
@@ -304,7 +354,7 @@ impl App {
             }
             Message::Jobs(jobs::Message::Reset(change)) => {
                 if let Some(session) = editing(&mut self.files, self.active) {
-                    session.edit(|sources, edits| {
+                    session.edit(|sources, _, edits| {
                         workbench::reset(&mut self.workbench, edits, sources, &change)
                     });
                 }
@@ -313,7 +363,7 @@ impl App {
             }
             Message::Jobs(jobs::Message::ResetAll) => {
                 if let Some(session) = editing(&mut self.files, self.active) {
-                    session.edit(|sources, edits| {
+                    session.edit(|sources, _, edits| {
                         workbench::reset_all(&mut self.workbench, edits, sources)
                     });
                 }
@@ -325,14 +375,14 @@ impl App {
             }
             Message::Jobs(jobs::Message::Overwrite(set)) => {
                 if let Some(session) = editing(&mut self.files, self.active) {
-                    session.edit(|_, edits| edits.spec.overwrite = set);
+                    session.edit(|_, _, edits| edits.spec.overwrite = set);
                 }
 
                 Task::none()
             }
             Message::Jobs(jobs::Message::InPlace(set)) => {
                 if let Some(session) = editing(&mut self.files, self.active) {
-                    session.edit(|_, edits| edits.set_in_place(set));
+                    session.edit(|_, _, edits| edits.set_in_place(set));
                 }
 
                 Task::none()
@@ -860,6 +910,22 @@ fn run_job(tools: Tools, spec: spec::RemuxSpec, id: FileId) -> Task<Message> {
     }))
 }
 
+/// What a video section's `file` at `path` holds, read on a blocking
+/// thread: an RPU file, or an HDR10+ JSON
+async fn read_hdr_file(
+    file: workbench::HdrFile,
+    path: PathBuf,
+) -> Result<probe::HdrMetadataFile, probe::HdrMetadataFileError> {
+    tokio::task::spawn_blocking(move || match file {
+        workbench::HdrFile::Rpu => probe::rpu_file(&path),
+        workbench::HdrFile::Generate | workbench::HdrFile::Hdr10Plus => {
+            probe::hdr10plus_file(&path)
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(probe::HdrMetadataFileError::Invalid(e.to_string())))
+}
+
 /// Walk `dirs` on a blocking thread, streaming each directory's videos as
 /// they are found. Dropping the stream (e.g. the app exiting) ends the
 /// walk at the next directory
@@ -896,7 +962,7 @@ mod tests {
         let mut session = Session::new(probe, Path::new("in.mkv"));
 
         // consent with a qualifying edit stands
-        session.edit(|_, edits| {
+        session.edit(|_, _, edits| {
             edits
                 .spec
                 .track_mut(spec::TrackRef::input(1))
@@ -913,7 +979,7 @@ mod tests {
 
         // dropping a track disqualifies: consent is withdrawn and the
         // plan falls back to a staged remux
-        session.edit(|_, edits| {
+        session.edit(|_, _, edits| {
             edits
                 .spec
                 .select_tracks(&[spec::TrackRef::input(0)])
@@ -928,7 +994,7 @@ mod tests {
         );
 
         // qualifying again does not silently re-enable consent
-        session.edit(|sources, edits| {
+        session.edit(|sources, _, edits| {
             edits.spec.tracks =
                 spec::RemuxSpec::keeping_all(&sources[0], "in.mkv", "out.mkv").tracks;
             edits
@@ -965,7 +1031,7 @@ mod tests {
         let extraction = || spec::Extraction::track(track, "in.ac3");
 
         // an extraction alone: the new-file destination waits in its slot
-        session.edit(|_, edits| edits.spec.extracts.push(extraction()));
+        session.edit(|_, _, edits| edits.spec.extracts.push(extraction()));
         assert_eq!(
             session.edits().spec.destination,
             spec::Destination::Untouched
@@ -979,20 +1045,20 @@ mod tests {
 
         // a container edit brings it back; its end parks it again, and so
         // does the last extraction going
-        session.edit(|_, edits| edits.spec.title = spec::Edit::Set("Mile".to_owned()));
+        session.edit(|_, _, edits| edits.spec.title = spec::Edit::Set("Mile".to_owned()));
         assert_eq!(session.edits().spec.target(), Path::new("in.remux.mkv"));
         assert_eq!(session.plan().steps.len(), 2);
-        session.edit(|_, edits| edits.spec.title = spec::Edit::Keep);
+        session.edit(|_, _, edits| edits.spec.title = spec::Edit::Keep);
         assert_eq!(
             session.edits().spec.destination,
             spec::Destination::Untouched
         );
-        session.edit(|_, edits| edits.spec.extracts.clear());
+        session.edit(|_, _, edits| edits.spec.extracts.clear());
         assert_eq!(session.edits().spec.target(), Path::new("in.remux.mkv"));
 
         // in-place consent waits in the slot too, and is checked again on
         // its way back
-        session.edit(|_, edits| {
+        session.edit(|_, _, edits| {
             edits.spec.track_mut(track).unwrap().forced = Some(true);
             edits.set_in_place(true);
             edits.spec.extracts.push(extraction());
@@ -1001,17 +1067,17 @@ mod tests {
             session.edits().spec.in_place(),
             "an edit beside the extraction"
         );
-        session.edit(|_, edits| edits.spec.track_mut(track).unwrap().forced = None);
+        session.edit(|_, _, edits| edits.spec.track_mut(track).unwrap().forced = None);
         assert_eq!(
             session.edits().spec.destination,
             spec::Destination::Untouched
         );
-        session.edit(|_, edits| edits.spec.track_mut(track).unwrap().forced = Some(true));
+        session.edit(|_, _, edits| edits.spec.track_mut(track).unwrap().forced = Some(true));
         assert!(
             session.edits().spec.in_place(),
             "consent survived the parking"
         );
-        session.edit(|_, edits| edits.spec.select_tracks(&[track]).unwrap());
+        session.edit(|_, _, edits| edits.spec.select_tracks(&[track]).unwrap());
         assert_eq!(
             session.edits().spec.target(),
             Path::new("in.remux.mkv"),

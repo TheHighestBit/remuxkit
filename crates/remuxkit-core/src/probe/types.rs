@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::Deserialize;
 
 /// Represents one stream element from the ffprobe output
@@ -700,12 +702,19 @@ pub enum HdrMetadataFile {
 }
 
 /// Why an HDR metadata file cannot be used
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum HdrMetadataFileError {
+    /// Shared, since `io::Error` cannot be cloned
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(Arc<std::io::Error>),
     #[error("{0}")]
     Invalid(String),
+}
+
+impl From<std::io::Error> for HdrMetadataFileError {
+    fn from(error: std::io::Error) -> Self {
+        HdrMetadataFileError::Io(Arc::new(error))
+    }
 }
 
 /// Stream element classified as an audio track

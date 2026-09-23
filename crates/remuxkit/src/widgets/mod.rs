@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{Button, button, container, row, space, text, tooltip};
-use iced::{Color, Fill, Padding};
+use iced::{Color, Fill, Padding, Shrink};
 
 pub use cover::cover;
 pub use lead::lead;
@@ -112,16 +112,19 @@ pub fn strip_with<'a, Message: 'a>(
     color: fn(&Theme) -> Color,
     padding: impl Into<Padding>,
 ) -> Element<'a, Message> {
-    container(row![
+    let strip = row![
         container(space())
             .width(2)
             .height(Fill)
             .style(theme::container::rule(color)),
         container(content).width(Fill).padding(padding),
-    ])
-    .width(Fill)
-    .style(theme::container::tint(color))
-    .into()
+    ]
+    .height(Shrink);
+
+    container(strip)
+        .width(Fill)
+        .style(theme::container::tint(color))
+        .into()
 }
 
 /// The line between rows

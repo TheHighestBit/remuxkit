@@ -25,8 +25,8 @@ mod tracks;
 mod update;
 
 use header::header;
-pub use processing::processing;
-use processing::{Pane, Scope, SyncField, VideoEdit};
+pub use processing::{HdrFile, VideoEdit, processing};
+use processing::{Pane, Scope, SyncField};
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
@@ -196,8 +196,16 @@ pub enum Message {
     /// Clear the pill on every row of the class
     ExtractNone(TrackKind),
     ExtractNoneAttachments,
+    /// Write the track's RPUs to a file of their own; again to clear the
+    /// extraction
+    ExtractRpu(TrackRef),
+    /// Write the track's HDR10+ metadata to a JSON file of its own; again
+    /// to clear the extraction
+    ExtractHdr10Plus(TrackRef),
     /// Pick the extraction's path; the app runs the dialog
     ChooseExtract(ExtractRef),
+    /// Pick a hdr metadata file for a video section
+    PickFile(TrackRef, HdrFile),
     /// A track's intents as edited; an empty set takes the entry out
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),

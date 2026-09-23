@@ -2,24 +2,87 @@ use iced::widget::{button, column, pick_list, row, space, text, text_input};
 use iced::{Center, Fill, Right};
 use remuxkit_core::changes::{area, enhancement, level6, profile};
 use remuxkit_core::probe::{DvProfile, Enhancement};
-use remuxkit_core::spec::{ActiveArea, DolbyVision, DvTarget, Intents, Level6, TrackRef};
+use remuxkit_core::spec::{
+    ActiveArea, DolbyVision, DvTarget, HdrMetadataFiles, Intents, Level6, PeakSource, RpuSource,
+    TrackRef,
+};
 
-use super::{Luminance, Side, VideoEdit};
+use super::{HdrFile, Luminance, Side, VideoEdit};
 
 use crate::theme::{self, Element};
 use crate::widgets::mono;
 use crate::workbench::Message;
 
-/// What the offer says of the track
+/// What the track is, and what the RPUs the pass starts from are
 pub(super) struct Facts {
     /// `None` for a track without Dolby Vision
     pub from: Option<DvProfile>,
     pub enhancement: Option<Enhancement>,
-    /// `Keep` last
+    /// The sources the picker offers
+    pub sources: Vec<Source>,
+    /// The targets of the set's source, `Keep` last
     pub targets: Vec<DvTarget>,
+    /// The profile the pass starts from. `None` for a file that could not
+    /// be read
+    pub start: Option<DvProfile>,
+    pub start_layer: Option<Enhancement>,
     pub active_area: Option<[u16; 4]>,
     pub level6: Option<Level6>,
     pub cm_v40: bool,
+}
+
+/// Where the RPUs come from, as the source picker offers it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Track,
+    File,
+    /// Generated from the track's own HDR10+
+    Generated,
+    /// Generated from a picked HDR10+ JSON
+    GeneratedFile,
+}
+
+impl Source {
+    fn of(source: &RpuSource) -> Source {
+        match source {
+            RpuSource::Track => Source::Track,
+            RpuSource::File(_) => Source::File,
+            RpuSource::Hdr10Plus { file: None, .. } => Source::Generated,
+            RpuSource::Hdr10Plus { file: Some(_), .. } => Source::GeneratedFile,
+        }
+    }
+
+    /// The file the choice needs, which the dialog picks
+    fn file(self) -> Option<HdrFile> {
+        match self {
+            Source::Track | Source::Generated => None,
+            Source::File => Some(HdrFile::Rpu),
+            Source::GeneratedFile => Some(HdrFile::Generate),
+        }
+    }
+}
+
+/// The picker has no label beside it, so each choice names the RPUs. A
+/// choice with `…` opens a file dialog
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Source::Track => "RPU · track",
+            Source::File => "RPU · file…",
+            Source::Generated => "RPU · from HDR10+",
+            Source::GeneratedFile => "RPU · from HDR10+ file…",
+        })
+    }
+}
+
+/// A peak source as its picker shows it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Peak(PeakSource);
+
+impl std::fmt::Display for Peak {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "peak · {}", self.0)
+    }
 }
 
 /// The active area choice the picker shows
@@ -53,12 +116,14 @@ impl std::fmt::Display for Area {
     }
 }
 
-/// The Dolby Vision section: the switch, the name and the profile the
-/// track has or becomes. While on, the target and the edits follow
+/// The Dolby Vision section: the switch, the name, the profile the track
+/// has or becomes, and the RPU extraction.
 pub(super) fn view<'a>(
     track: TrackRef,
     facts: Facts,
     intents: Option<&Intents>,
+    files: &HdrMetadataFiles,
+    extract: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let video = intents.and_then(Intents::video);
     let on = video.is_some_and(|v| v.dolby_vision.is_some());
@@ -72,10 +137,37 @@ pub(super) fn view<'a>(
         on,
         move |on| edit(VideoEdit::DolbyVision(on)),
         summary(on, &dv, &facts),
+        extract,
     )]
     .spacing(8);
     if !on {
         return super::section(body, on);
+    }
+
+    // a track with neither RPUs nor HDR10+ of its own starts with none
+    // chosen
+    let chosen = Some(Source::of(&dv.source)).filter(|s| facts.sources.contains(s));
+    let source = pick_list(facts.sources.clone(), chosen, move |source| {
+        match source.file() {
+            Some(file) => Message::PickFile(track, file),
+            None => edit(VideoEdit::Source(source)),
+        }
+    })
+    .placeholder("RPU · source");
+    let mut line = row![super::picker(source)].spacing(8).align_y(Center);
+    let mut failure = None;
+    if let Some(path) = dv.source.file() {
+        let (name, failed) = super::picked(path, files);
+        line = line.push(name);
+        failure = failed;
+    }
+    body = body.push(line).extend(failure);
+    if let RpuSource::Hdr10Plus { peak, .. } = dv.source {
+        let peaks = PeakSource::ALL.map(Peak).to_vec();
+        let peak = pick_list(peaks, Some(Peak(peak)), move |Peak(peak)| {
+            edit(VideoEdit::Peak(peak))
+        });
+        body = body.push(super::picker(peak));
     }
 
     let target = pick_list(facts.targets.clone(), Some(dv.target), move |target| {
@@ -178,20 +270,23 @@ pub(super) fn view<'a>(
     super::section(body, on)
 }
 
-/// The profile the track has, and the one it becomes while a target is
-/// set. A track without Dolby Vision reads `none`
+/// The profile the track has, and the one it becomes while the section
+/// changes it. A track without Dolby Vision reads `none`
 fn summary(on: bool, dv: &DolbyVision, facts: &Facts) -> String {
     let none = || "none".to_owned();
     let was = facts
         .from
         .map_or_else(none, |p| named(p, facts.enhancement));
-    if !on || dv.target == DvTarget::Keep {
+    let Some(start) = facts.start.filter(|_| on) else {
+        return was;
+    };
+    let to = dv.target.profile(start);
+    let to_layer = dv.target.enhancement(facts.start_layer);
+    if (to, to_layer) == (facts.from, facts.enhancement) {
         return was;
     }
-    let becomes = facts
-        .from
-        .and_then(|from| dv.target.profile(from))
-        .map_or_else(none, |p| named(p, dv.target.enhancement(facts.enhancement)));
+
+    let becomes = to.map_or_else(none, |p| named(p, to_layer));
     format!("{was} → {becomes}")
 }
 
@@ -263,7 +358,10 @@ mod tests {
         Facts {
             from: Some(DvProfile::P7),
             enhancement: Some(Enhancement::Fel),
+            sources: vec![Source::Track, Source::File],
             targets: vec![DvTarget::Profile81, DvTarget::Mel, DvTarget::Keep],
+            start: Some(DvProfile::P7),
+            start_layer: Some(Enhancement::Fel),
             active_area: Some([0, 0, 280, 280]),
             level6: None,
             cm_v40: true,
@@ -290,6 +388,25 @@ mod tests {
             summary(true, &target(DvTarget::Removed), &facts()),
             "P7 FEL → none"
         );
+
+        // RPUs generated for a track without Dolby Vision
+        let hdr10 = Facts {
+            from: None,
+            enhancement: None,
+            start: Some(DvProfile::P8 { compat_id: 1 }),
+            start_layer: None,
+            ..facts()
+        };
+        assert_eq!(summary(false, &target(DvTarget::Keep), &hdr10), "none");
+        assert_eq!(
+            summary(true, &target(DvTarget::Keep), &hdr10),
+            "none → P8.1"
+        );
+        let unread = Facts {
+            start: None,
+            ..hdr10
+        };
+        assert_eq!(summary(true, &target(DvTarget::Keep), &unread), "none");
     }
 
     #[test]

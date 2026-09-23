@@ -7,12 +7,12 @@ use remuxkit_core::changes::Change;
 use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::ops::extract::{
-    attachment_path, derived_path, effective_codec_id, shared_folder,
+    attachment_path, derived_path, effective_codec_id, metadata_path, shared_folder,
 };
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
-    AttachmentSelection, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, TrackTransform, same_path,
+    AttachmentSelection, Edit, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec,
+    TrackFlag, TrackRef, TrackSelection, TrackTransform, same_path,
 };
 
 use super::processing::{self, Pane, Scope};
@@ -24,6 +24,7 @@ pub fn update(
     state: &mut State,
     edits: &mut Edits,
     sources: &[MediaInfo],
+    files: &HdrMetadataFiles,
     message: Message,
 ) -> Task<Message> {
     let Edits {
@@ -128,7 +129,8 @@ pub fn update(
         Message::Add(_)
         | Message::AddAttachment
         | Message::Dismiss(..)
-        | Message::ChooseExtract(_) => {}
+        | Message::ChooseExtract(_)
+        | Message::PickFile(..) => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
             state.close_missing(order);
@@ -157,7 +159,7 @@ pub fn update(
             let Some(probe) = sources.get(track.source).filter(|_| order.contains(&track)) else {
                 return Task::none();
             };
-            let intents = processing::edited(spec.transform(track), track, probe, edit);
+            let intents = processing::edited(spec.transform(track), track, probe, files, edit);
             set_intents(spec, track, intents);
         }
         Message::Processing(track) => {
@@ -279,6 +281,8 @@ pub fn update(
             spec.extracts
                 .retain(|e| !matches!(e.subject(), ExtractRef::Attachment(_)));
         }
+        Message::ExtractRpu(track) => extract_metadata(spec, ExtractRef::Rpu(track)),
+        Message::ExtractHdr10Plus(track) => extract_metadata(spec, ExtractRef::Hdr10Plus(track)),
         Message::Title(title) => spec.title = edit(title, sources[0].container.title.as_deref()),
         Message::EditName(track) => {
             state.naming = Some(track);
@@ -524,7 +528,8 @@ fn remove(
     spec.tracks.retain(|t| t.track_ref() != track);
     parked.retain(|t| t.track_ref() != track);
     order.retain(|r| *r != track);
-    drop_extraction(spec, ExtractRef::Track(track));
+    // the track's stream, RPUs and HDR10+
+    spec.extracts.retain(|e| e.subject().track() != Some(track));
     spec.transforms.retain(|t| t.track != track);
 }
 
@@ -534,6 +539,23 @@ fn drop_extraction(spec: &mut RemuxSpec, subject: ExtractRef) -> bool {
     spec.extracts.retain(|e| e.subject() != subject);
 
     spec.extracts.len() < before
+}
+
+/// Clear the RPU or HDR10+ extraction of `subject`, or set it at its
+/// derived path
+fn extract_metadata(spec: &mut RemuxSpec, subject: ExtractRef) {
+    if drop_extraction(spec, subject) {
+        return;
+    }
+    let Some(path) = metadata_path(spec, &extract_folder(spec), subject) else {
+        return;
+    };
+
+    spec.extracts.push(match subject {
+        ExtractRef::Rpu(track) => Extraction::rpu(track, path),
+        ExtractRef::Hdr10Plus(track) => Extraction::hdr10plus(track, path),
+        ExtractRef::Track(_) | ExtractRef::Attachment(_) => return,
+    });
 }
 
 /// Replace the track's intents, in place. An empty set takes the entry
@@ -668,6 +690,7 @@ mod tests {
     struct Bench {
         state: State,
         sources: Vec<MediaInfo>,
+        files: HdrMetadataFiles,
         edits: Edits,
     }
 
@@ -677,12 +700,19 @@ mod tests {
                 state: State::default(),
                 edits: Edits::new(RemuxSpec::keeping_all(&sources[0], "in.mkv", "out.mkv")),
                 sources,
+                files: HdrMetadataFiles::new(),
             }
         }
 
         /// `update`, dropping the task as to not trigger `must_use` lints
         fn send(&mut self, message: Message) {
-            let _ = update(&mut self.state, &mut self.edits, &self.sources, message);
+            let _ = update(
+                &mut self.state,
+                &mut self.edits,
+                &self.sources,
+                &self.files,
+                message,
+            );
         }
 
         fn reset(&mut self, change: &Change) {
@@ -1920,6 +1950,27 @@ mod tests {
             b.state.processing(),
             Some(Scope::Track(input(0))),
             "the pane stays open"
+        );
+    }
+
+    #[test]
+    fn the_metadata_pills_extract_beside_the_input() {
+        let mut b = dolby_vision_file();
+        b.send(Message::ExtractRpu(input(0)));
+        b.send(Message::ExtractHdr10Plus(input(0)));
+        assert_eq!(
+            b.edits.spec.extracts,
+            [
+                Extraction::rpu(input(0), "in.rpu.bin"),
+                Extraction::hdr10plus(input(0), "in.hdr10plus.json")
+            ]
+        );
+
+        b.send(Message::ExtractRpu(input(0)));
+        assert_eq!(
+            b.edits.spec.extracts,
+            [Extraction::hdr10plus(input(0), "in.hdr10plus.json")],
+            "a second press clears it"
         );
     }
 

@@ -88,6 +88,15 @@ pub enum Message {
     AttachmentsPicked(FileId, Vec<PathBuf>),
     /// A strip's save dialog closed with the extraction's new path, or none
     ExtractPathChosen(FileId, spec::ExtractRef, Option<PathBuf>),
+    /// A video section's file dialog closed with this file, or none
+    HdrFilePicked(FileId, spec::TrackRef, workbench::HdrFile, Option<PathBuf>),
+    /// What the picked file was read to hold
+    HdrFileRead(
+        FileId,
+        spec::TrackRef,
+        PathBuf,
+        Result<probe::HdrMetadataFile, probe::HdrMetadataFileError>,
+    ),
     /// Shown as a thumbnail on the attachment row
     CoverLoaded(CoverKey, Option<Cover>),
     Select(FileId),
@@ -255,7 +264,7 @@ impl App {
         let file = self.active_file();
         let content = match (self.workbench.pane(), file.map(|f| &f.probe)) {
             (Some(pane), Some(Probe::Ready(session))) => {
-                workbench::processing(pane, session.sources(), session.edits())
+                workbench::processing(pane, session.sources(), session.files(), session.edits())
                     .map(Message::Workbench)
             }
             _ => jobs::view(file, &self.theme).map(Message::Jobs),

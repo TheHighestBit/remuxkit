@@ -188,6 +188,7 @@ pub(super) fn view<'a>(
         shared.on,
         move |on| Message::SyncSwitch(scope, on),
         shared.summary(),
+        None,
     );
     if !shared.on {
         return super::section(header, false);
