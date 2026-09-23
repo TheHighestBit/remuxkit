@@ -74,6 +74,10 @@ pub(super) fn tracks<'a>(
                 .iter()
                 .find(|e| e.subject() == ExtractRef::Track(selection.track_ref()))
                 .map(Extraction::path);
+            row.hdr_metadata_extracts = (edits.spec.extracts.iter())
+                .filter(|e| e.is_hdr_metadata() && e.subject().track() == Some(track))
+                .map(|e| (e.subject(), e.path()))
+                .collect();
         }
         if let Some(r) = r {
             row.warnings.extend(

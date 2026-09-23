@@ -72,6 +72,9 @@ pub(super) struct TrackRow<'a> {
     pub(super) extractable: bool,
     /// The file the track goes to while the pill is set
     pub(super) extract: Option<&'a Path>,
+    /// The files the track's RPUs and HDR10+ metadata go to while the
+    /// pills in its PROCESSING sections are set
+    pub(super) hdr_metadata_extracts: Vec<(ExtractRef, &'a Path)>,
     /// A transform applies to the track, so the row offers the gear
     pub(super) transformable: bool,
     /// An intent is set on the track
@@ -203,6 +206,7 @@ pub(super) fn track_row<'a>(
         source,
         extractable,
         extract,
+        hdr_metadata_extracts,
         transformable,
         transformed,
         language,
@@ -370,6 +374,10 @@ pub(super) fn track_row<'a>(
     let strips = extract
         .map(|path| extract_strip(path, id.map(ExtractRef::Track), borrowed))
         .into_iter()
+        .chain(
+            (hdr_metadata_extracts.into_iter())
+                .map(|(subject, path)| extract_strip(path, Some(subject), borrowed)),
+        )
         .chain(
             warnings
                 .into_iter()
