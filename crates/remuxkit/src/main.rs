@@ -32,9 +32,24 @@ fn main() -> iced::Result {
             min_size: Some(app::MIN_WINDOW_SIZE),
             // need to clean up any running jobs before we exit
             exit_on_close_request: false,
+            icon: Some(icon()),
+            // Wayland has no window icons. The compositor takes the icon of
+            // the desktop entry named after this id
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "remuxkit".to_owned(),
+                ..Default::default()
+            },
             ..window::Settings::default()
         })
         .theme(App::theme)
         .subscription(App::subscription)
         .run()
+}
+
+/// The icon of the title bar, the taskbar button and the task switcher.
+fn icon() -> window::Icon {
+    let rgba = include_bytes!("../assets/remuxkit-256.rgba");
+
+    window::icon::from_rgba(rgba.to_vec(), 256, 256).expect("the icon is 256×256 RGBA")
 }
