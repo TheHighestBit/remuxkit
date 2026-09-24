@@ -54,6 +54,10 @@ pub enum JobError {
         errors: Vec<String>,
     },
 
+    /// A pass in process could not read or write one of its files
+    #[error("the conversion could not read or write a file")]
+    ConversionIo(#[source] std::io::Error),
+
     #[error("failed to read the tool's output")]
     Io(#[from] std::io::Error),
 }

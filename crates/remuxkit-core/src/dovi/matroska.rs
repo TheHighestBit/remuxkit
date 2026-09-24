@@ -1,8 +1,8 @@
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use hevc_parser::hevc::{NAL_AUD, NAL_PPS, NAL_SPS, NAL_VPS};
 use matroska_demuxer::{DemuxError, Frame, MatroskaFile, TrackEntry, TrackType};
@@ -34,22 +34,28 @@ struct Lazy<R> {
     len: u64,
     /// `position` as of the last read, for the progress
     shared: Arc<AtomicU64>,
+    /// The last read that failed
+    read_error: Arc<Mutex<Option<io::Error>>>,
 }
 
 impl<R: Read + Seek> Lazy<R> {
-    fn new(inner: R, len: u64, shared: Arc<AtomicU64>) -> Lazy<R> {
+    fn new(
+        inner: R,
+        len: u64,
+        shared: Arc<AtomicU64>,
+        read_error: Arc<Mutex<Option<io::Error>>>,
+    ) -> Lazy<R> {
         Lazy {
             inner: BufReader::with_capacity(BUFFER, inner),
             position: 0,
             buffered: 0,
             len,
             shared,
+            read_error,
         }
     }
-}
 
-impl<R: Read + Seek> Read for Lazy<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_at_position(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.position != self.buffered {
             // the wrapped difference is the signed distance, back or ahead
             let distance = self.position.wrapping_sub(self.buffered) as i64;
@@ -62,6 +68,20 @@ impl<R: Read + Seek> Read for Lazy<R> {
         self.shared.store(self.position, Relaxed);
 
         Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Read for Lazy<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.read_at_position(buf);
+        // `read_exact` retries an interrupted read
+        if let Err(e) = &read
+            && e.kind() != io::ErrorKind::Interrupted
+        {
+            *self.read_error.lock().unwrap() = Some(io::Error::new(e.kind(), e.to_string()));
+        }
+
+        read
     }
 }
 
@@ -93,6 +113,7 @@ pub(crate) struct Source {
     /// The file again, for its length when the demuxer fails
     handle: File,
     position: Arc<AtomicU64>,
+    read_error: Arc<Mutex<Option<io::Error>>>,
     len: u64,
     number: u64,
     record: Record,
@@ -112,7 +133,8 @@ impl Source {
         let len = file.metadata()?.len();
         let handle = file.try_clone()?;
         let position = Arc::new(AtomicU64::new(0));
-        let reader = Lazy::new(file, len, Arc::clone(&position));
+        let read_error = Arc::default();
+        let reader = Lazy::new(file, len, Arc::clone(&position), Arc::clone(&read_error));
         let file = MatroskaFile::open(reader).map_err(|e| demux(e, &handle, len))?;
 
         let entry =
@@ -142,6 +164,7 @@ impl Source {
             file,
             handle,
             position,
+            read_error,
             len,
             number,
             record,
@@ -157,7 +180,11 @@ impl Source {
                 .next_frame(&mut self.frame)
                 .map_err(|e| demux(e, &self.handle, self.len))?;
             if !more {
-                return Ok(None);
+                // the demuxer ends at a failed read as it does at the end
+                return match self.read_error.lock().unwrap().take() {
+                    Some(error) => Err(Failure::Io(error)),
+                    None => Ok(None),
+                };
             }
             if self.frame.track == self.number {
                 return Ok(Some(Block {
@@ -312,6 +339,7 @@ pub(crate) fn matroska<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dovi::Unit;
     use crate::testing::matroska_hevc;
 
     #[test]
@@ -414,7 +442,7 @@ mod tests {
             inner: io::Cursor::new(bytes.clone()),
             reads: 0,
         };
-        let mut lazy = Lazy::new(counting, len, Arc::default());
+        let mut lazy = Lazy::new(counting, len, Arc::default(), Arc::default());
         assert_eq!(take(&mut lazy, 10), bytes[..10]);
         assert_eq!(lazy.inner.get_ref().reads, 1);
 
@@ -453,5 +481,72 @@ mod tests {
             len,
             "a failed seek stays put"
         );
+    }
+
+    /// A reader whose one read from `at` fails. A read across `at` stops
+    /// there
+    struct FailingOnce {
+        inner: io::Cursor<Vec<u8>>,
+        at: u64,
+        failed: bool,
+    }
+
+    impl Read for FailingOnce {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let from = self.inner.position();
+            if self.failed || from > self.at {
+                return self.inner.read(buf);
+            }
+            if from == self.at {
+                self.failed = true;
+                return Err(io::Error::other("the drive did not answer"));
+            }
+            let before = buf.len().min((self.at - from) as usize);
+            self.inner.read(&mut buf[..before])
+        }
+    }
+
+    impl Seek for FailingOnce {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn the_demuxer_ends_at_a_failed_read_which_the_reader_keeps() {
+        let block: Unit = &[&[0x26, 0x01]];
+        let two = matroska_hevc(&[], &[block, block]);
+        // the cluster ends the file, so a file of one block ends where the
+        // second block starts
+        let second = matroska_hevc(&[], &[block]).len() as u64;
+        let demux = |at| {
+            let reader = FailingOnce {
+                inner: io::Cursor::new(two.clone()),
+                at,
+                failed: false,
+            };
+            let read_error = Arc::default();
+            let len = two.len() as u64;
+            let lazy = Lazy::new(reader, len, Arc::default(), Arc::clone(&read_error));
+            let mut file = MatroskaFile::open(lazy).unwrap();
+            let mut frame = Frame::default();
+            let mut blocks = 0;
+            while file.next_frame(&mut frame).unwrap() {
+                blocks += 1;
+            }
+            let read_error = read_error.lock().unwrap().take();
+            (blocks, read_error)
+        };
+
+        let (blocks, read_error) = demux(second);
+        assert_eq!(blocks, 1, "the failed read ended the demuxer");
+        assert_eq!(
+            read_error.map(|e| e.to_string()).as_deref(),
+            Some("the drive did not answer")
+        );
+
+        let (blocks, read_error) = demux(u64::MAX);
+        assert_eq!(blocks, 2);
+        assert!(read_error.is_none(), "the end is not a failed read");
     }
 }

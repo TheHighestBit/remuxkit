@@ -233,7 +233,7 @@ pub(crate) fn run_generate(
 fn failed(failure: Failure, sink: &Sink) -> JobError {
     match failure {
         Failure::Cancelled => JobError::Cancelled,
-        Failure::Io(error) => JobError::Io(error),
+        Failure::Io(error) => JobError::ConversionIo(error),
         Failure::Stream(message) => {
             sink.error(message.clone());
             JobError::Conversion {
