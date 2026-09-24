@@ -629,15 +629,24 @@ impl Hdr10Info {
     /// the mastering display's range. A missing MaxCLL or MaxFALL is 0, the
     /// value for unknown
     pub fn level6(&self) -> Option<Level6> {
-        let whole = |value: f64| value.round().clamp(0.0, f64::from(u16::MAX)) as u16;
+        let mastered = self.max_luminance.is_some() && self.min_luminance.is_some();
+
+        mastered.then(|| self.partial_level6())
+    }
+
+    /// The L6 values of these. A missing value is 0, the value for unknown
+    pub fn partial_level6(&self) -> Level6 {
+        let whole = |value: Option<f64>| {
+            value.map_or(0, |v| v.round().clamp(0.0, f64::from(u16::MAX)) as u16)
+        };
         let light = |value: Option<u32>| value.map_or(0, |v| v.min(u16::MAX.into()) as u16);
 
-        Some(Level6 {
-            max_display_mastering_luminance: whole(self.max_luminance?),
-            min_display_mastering_luminance: whole(self.min_luminance? * 10_000.0),
+        Level6 {
+            max_display_mastering_luminance: whole(self.max_luminance),
+            min_display_mastering_luminance: whole(self.min_luminance.map(|min| min * 10_000.0)),
             max_content_light_level: light(self.max_cll),
             max_frame_average_light_level: light(self.max_fall),
-        })
+        }
     }
 }
 
@@ -651,6 +660,28 @@ impl VideoTrack {
             .as_ref()
             .and_then(Hdr10Info::level6)
             .or_else(|| sei.and_then(Hdr10Info::level6))
+    }
+
+    /// Every L6 value the track's HDR10 static metadata gives, 0 for the
+    /// rest. These are `level6`'s values when it has them. Otherwise each
+    /// value comes from the container's record, else from the SEI of the
+    /// frames
+    pub fn partial_level6(&self) -> Level6 {
+        if let Some(level6) = self.level6() {
+            return level6;
+        }
+        let record = self.hdr10.unwrap_or_default();
+        let sei = (self.bitstream.as_ref())
+            .and_then(|b| b.hdr10)
+            .unwrap_or_default();
+
+        Hdr10Info {
+            max_cll: record.max_cll.or(sei.max_cll),
+            max_fall: record.max_fall.or(sei.max_fall),
+            min_luminance: record.min_luminance.or(sei.min_luminance),
+            max_luminance: record.max_luminance.or(sei.max_luminance),
+        }
+        .partial_level6()
     }
 }
 
@@ -1012,6 +1043,16 @@ mod tests {
             ..hdr10
         };
         assert_eq!(unmastered.level6(), None);
+        assert_eq!(
+            unmastered.partial_level6(),
+            Level6 {
+                max_display_mastering_luminance: 0,
+                min_display_mastering_luminance: 50,
+                max_content_light_level: 1114,
+                max_frame_average_light_level: 0,
+            },
+            "what is known stays"
+        );
     }
 
     #[test]
@@ -1128,5 +1169,31 @@ mod tests {
             ..sei
         });
         assert_eq!(peak(&video), Some(4000));
+        assert_eq!(video.partial_level6(), video.level6().unwrap());
+
+        // neither has the range: each known value comes from either
+        video.hdr10 = Some(Hdr10Info {
+            max_cll: None,
+            max_fall: Some(400),
+            min_luminance: None,
+            max_luminance: None,
+        });
+        video.bitstream = Some(BitstreamInfo {
+            hdr10: Some(Hdr10Info {
+                max_luminance: None,
+                ..sei
+            }),
+            ..Default::default()
+        });
+        assert_eq!(video.level6(), None);
+        assert_eq!(
+            video.partial_level6(),
+            Level6 {
+                max_display_mastering_luminance: 0,
+                min_display_mastering_luminance: 50,
+                max_content_light_level: 1114,
+                max_frame_average_light_level: 400,
+            }
+        );
     }
 }

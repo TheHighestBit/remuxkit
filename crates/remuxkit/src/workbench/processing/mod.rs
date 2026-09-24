@@ -189,9 +189,11 @@ pub(super) fn edited(
             all[side as usize] = value;
             dv.active_area = Some(offsets(all));
         }),
-        // the L6 button starts at the values the RPUs carry
+        // the L6 button starts at the values the RPUs carry, else at those
+        // the track's HDR10 metadata gives
         VideoEdit::Level6(on) => with_dolby_vision(&mut video, |dv| {
-            dv.level6 = on.then(|| level6_of(dv, probed, files).unwrap_or_default());
+            dv.level6 =
+                on.then(|| level6_of(dv, probed, files).unwrap_or_else(|| probed.partial_level6()));
         }),
         VideoEdit::Luminance(field, value) => with_dolby_vision(&mut video, |dv| {
             let mut l6 = dv.level6.unwrap_or_default();
@@ -734,6 +736,30 @@ mod tests {
                 max_frame_average_light_level: 300,
             }),
             "the L6 button starts at the track's HDR10 metadata"
+        );
+
+        // without the mastering display's range, the light levels still carry over
+        let mut unmastered = hdr10_probe(true);
+        let Track::Video(video) = &mut unmastered.tracks[0] else {
+            unreachable!()
+        };
+        if let Some(bitstream) = video.bitstream.as_mut() {
+            bitstream.hdr10 = Some(Hdr10Info {
+                max_cll: Some(900),
+                max_fall: Some(300),
+                min_luminance: None,
+                max_luminance: None,
+            });
+        }
+        let edited = switched_on(&unmastered, &none, &[VideoEdit::Level6(true)]);
+        assert_eq!(
+            edited.level6,
+            Some(Level6 {
+                max_display_mastering_luminance: 0,
+                min_display_mastering_luminance: 0,
+                max_content_light_level: 900,
+                max_frame_average_light_level: 300,
+            })
         );
 
         // with neither, no source is chosen until a file is picked

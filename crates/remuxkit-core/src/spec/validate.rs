@@ -216,6 +216,9 @@ pub enum SpecError {
     )]
     GeneratedWithoutLevel6 { track: TrackRef },
 
+    #[error("track {track}: a generated RPU needs an L6 mastering display peak above 0 nits")]
+    GeneratedLevel6WithoutPeak { track: TrackRef },
+
     #[error("{subject} cannot be extracted: the output carries none")]
     NothingToExtract { subject: ExtractRef },
 }
@@ -691,8 +694,12 @@ fn rpu_source(
                 }
                 None => {}
             }
-            if dolby_vision.level6.is_none() && video.level6().is_none() {
-                return Err(SpecError::GeneratedWithoutLevel6 { track });
+            match dolby_vision.level6.or_else(|| video.level6()) {
+                None => return Err(SpecError::GeneratedWithoutLevel6 { track }),
+                Some(l6) if l6.max_display_mastering_luminance == 0 => {
+                    return Err(SpecError::GeneratedLevel6WithoutPeak { track });
+                }
+                Some(_) => {}
             }
 
             Ok(None)
@@ -2484,11 +2491,19 @@ mod tests {
             with_dv(&plus, generate(None), &none),
             Err(vec![SpecError::GeneratedWithoutLevel6 { track: video }])
         );
-        let l6 = DolbyVision {
-            level6: Some(Level6::default()),
+        // an L6 edit without a mastering peak is no better
+        let l6 = |max_display_mastering_luminance| DolbyVision {
+            level6: Some(Level6 {
+                max_display_mastering_luminance,
+                ..Level6::default()
+            }),
             ..generate(None)
         };
-        assert_eq!(with_dv(&plus, l6, &none), Ok(()));
+        assert_eq!(
+            with_dv(&plus, l6(0), &none),
+            Err(vec![SpecError::GeneratedLevel6WithoutPeak { track: video }])
+        );
+        assert_eq!(with_dv(&plus, l6(1000), &none), Ok(()));
         let mut mastered = plus.clone();
         let Track::Video(v) = &mut mastered.tracks[0] else {
             unreachable!("track 0 is the video");
