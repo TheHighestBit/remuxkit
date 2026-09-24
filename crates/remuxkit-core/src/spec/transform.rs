@@ -647,16 +647,20 @@ pub fn targets(video: &VideoTrack, source: &RpuSource, files: &HdrMetadataFiles)
 }
 
 /// The profiles an RPU file allows, by its `first` RPU and the transfer
-/// of `video`. A file brings no enhancement layer, so `Mel` is never
-/// among them. A file is picked to be written, so `Removed` is not
-/// either
+/// of `video`. 8.1 is written onto a PQ picture and 8.4 onto an HLG one.
+/// A file brings no enhancement layer, so `Mel` is never among them. A
+/// file is picked to be written, so `Removed` is not either
 pub(super) fn file_targets(video: &VideoTrack, first: RpuInfo) -> Vec<DvTarget> {
-    match (first.profile, is_hlg(video)) {
-        (7, false) => vec![DvTarget::Profile81, DvTarget::Profile81Mapped],
-        (7, true) => vec![DvTarget::Profile84],
-        (8, false) if first.mapped => vec![DvTarget::Profile81Mapped, DvTarget::Keep],
-        (8, false) => vec![DvTarget::Keep],
-        (8, true) => vec![DvTarget::Profile84, DvTarget::Keep],
+    let (pq, hlg) = (is_pq(video), is_hlg(video));
+    match first.profile {
+        7 if hlg => vec![DvTarget::Profile84],
+        7 if pq => vec![DvTarget::Profile81, DvTarget::Profile81Mapped],
+        8 if hlg && first.mapped => vec![DvTarget::Profile84, DvTarget::Keep],
+        // an identity mapping would read the HLG picture as PQ, so the file
+        // is converted, which puts the HLG curve in
+        8 if hlg => vec![DvTarget::Profile84],
+        8 if pq && first.mapped => vec![DvTarget::Profile81Mapped, DvTarget::Keep],
+        8 if pq => vec![DvTarget::Keep],
         // profile 5 describes an IPT picture, which no base layer here is
         _ => Vec::new(),
     }
@@ -1161,9 +1165,12 @@ mod tests {
 
         let path = PathBuf::from("other.rpu.bin");
         let probe = file(|_| {});
-        let Track::Video(pq) = &probe.tracks[0] else {
+        let Track::Video(dv) = &probe.tracks[0] else {
             unreachable!()
         };
+        let mut pq = dv.clone();
+        pq.color.transfer = Some("smpte2084".to_owned());
+        let pq = &pq;
         let mut hlg = pq.clone();
         hlg.color.transfer = Some("arib-std-b67".to_owned());
 
@@ -1195,7 +1202,16 @@ mod tests {
         assert_eq!(from_file(&hlg, &holding(7, true)), [Profile84]);
         assert_eq!(from_file(pq, &holding(8, true)), [Profile81Mapped, Keep]);
         assert_eq!(from_file(pq, &holding(8, false)), [Keep]);
-        assert_eq!(from_file(&hlg, &holding(8, false)), [Profile84, Keep]);
+        assert_eq!(
+            from_file(&hlg, &holding(8, false)),
+            [Profile84],
+            "an identity mapping would read the HLG picture as PQ"
+        );
+        assert_eq!(from_file(&hlg, &holding(8, true)), [Profile84, Keep]);
+        assert!(
+            from_file(dv, &holding(8, false)).is_empty(),
+            "a picture neither PQ nor HLG takes no file"
+        );
         assert!(
             from_file(pq, &holding(5, false)).is_empty(),
             "profile 5 describes another picture"

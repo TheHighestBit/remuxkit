@@ -1997,15 +1997,15 @@ mod tests {
             ["video #0 RPU: from other.rpu.bin"]
         );
 
-        // a profile 8 file is 8.4 on HLG and 8.1 elsewhere; kept on the
-        // 8.1 track it replaces, only the RPUs change
+        // a profile 8 file with its mapping is 8.4 on HLG and 8.1 elsewhere;
+        // kept on the 8.1 track it replaces, only the RPUs change
         let mut hlg = pq();
         let Track::Video(v) = &mut hlg.tracks[0] else {
             unreachable!()
         };
         v.color.transfer = Some("arib-std-b67".to_owned());
         assert_eq!(
-            video_lines(&hlg, dv(from_file(DvTarget::Keep)), &holding(8, false)),
+            video_lines(&hlg, dv(from_file(DvTarget::Keep)), &holding(8, true)),
             [
                 "video #0 Dolby Vision: none → P8.4",
                 "video #0 RPU: from other.rpu.bin",

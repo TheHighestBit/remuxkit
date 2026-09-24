@@ -676,7 +676,7 @@ fn rpu_source(
         },
         RpuSource::File(path) => {
             require_hevc(track, video)?;
-            if video.rpu.is_none() && !is_pq(video) && !is_hlg(video) {
+            if !is_pq(video) && !is_hlg(video) {
                 return Err(SpecError::DolbyVisionNeedsHdr {
                     track,
                     found: video.hdr,
@@ -2444,7 +2444,7 @@ mod tests {
         };
         assert_eq!(with_dv(&probe, v29, &p8), Ok(()));
 
-        // the picture: HEVC, and PQ or HLG or one with Dolby Vision already
+        // the picture: HEVC, and PQ or HLG
         assert_eq!(
             with_dv(&matroska(), to_81(), &p8),
             Err(vec![SpecError::DolbyVisionNeedsHdr {
@@ -2459,7 +2459,21 @@ mod tests {
                 codec: "av1".to_owned(),
             }])
         );
-        assert_eq!(with_dv(&dolby_vision(DvProfile::P7), to_81(), &p7), Ok(()));
+        // Dolby Vision of the track's own changes nothing: profile 7 has a PQ
+        // picture, while profile 5's picture is neither PQ nor HLG
+        let mut p7_track = dolby_vision(DvProfile::P7);
+        let Track::Video(v) = &mut p7_track.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        v.color.transfer = Some("smpte2084".to_owned());
+        assert_eq!(with_dv(&p7_track, to_81(), &p7), Ok(()));
+        assert_eq!(
+            with_dv(&dolby_vision(DvProfile::P5), to_81(), &p7),
+            Err(vec![SpecError::DolbyVisionNeedsHdr {
+                track: video,
+                found: HdrFormat::DolbyVision(DvProfile::P5),
+            }])
+        );
     }
 
     #[test]

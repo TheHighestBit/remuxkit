@@ -789,11 +789,17 @@ mod tests {
             HdrMetadataFiles::from([(path.clone(), file)])
         };
         let file = VideoEdit::FilePicked(HdrFilePurpose::Rpu, path.clone());
+        // the track's profile 7 has a PQ picture, which 8.1 is written onto
+        let mut pq = probe();
+        let Track::Video(video) = &mut pq.tracks[0] else {
+            unreachable!()
+        };
+        video.color.transfer = Some("smpte2084".to_owned());
 
         // the track's profile 7 is at 8.1, which a profile 8 file cannot
         // convert to, so the target moves to keep
         let p8 = read(8, Some(level6));
-        let taken = switched_on(&probe(), &p8, &[file.clone(), VideoEdit::Level6(true)]);
+        let taken = switched_on(&pq, &p8, &[file.clone(), VideoEdit::Level6(true)]);
         assert_eq!(
             (&taken.source, taken.target),
             (&RpuSource::File(path.clone()), DvTarget::Keep)
@@ -806,14 +812,14 @@ mod tests {
         // a file is picked before it is read, and the target waits for
         // the read of that file
         let none = HdrMetadataFiles::new();
-        let picked = switched_on(&probe(), &none, std::slice::from_ref(&file));
+        let picked = switched_on(&pq, &none, std::slice::from_ref(&file));
         assert_eq!(picked.target, DvTarget::Profile81);
         let video = VideoIntents {
             dolby_vision: Some(picked),
             hdr10plus: None,
         };
         let target = |edit| {
-            let video = apply_to(&probe(), &p8, Some(video.clone()), edit);
+            let video = apply_to(&pq, &p8, Some(video.clone()), edit);
             video.dolby_vision.map(|dv| dv.target)
         };
         assert_eq!(
@@ -827,17 +833,26 @@ mod tests {
         // a profile 7 file converts to 8.1 as well
         let p7 = read(7, None);
         assert_eq!(
-            switched_on(&probe(), &p7, std::slice::from_ref(&file)).target,
+            switched_on(&pq, &p7, std::slice::from_ref(&file)).target,
             DvTarget::Profile81
         );
 
         // back on the track's own RPUs, which keep allows as well
         let own = switched_on(
-            &probe(),
+            &pq,
             &p8,
-            &[file, VideoEdit::RpuSource(RpuSourceChoice::Track)],
+            &[file.clone(), VideoEdit::RpuSource(RpuSourceChoice::Track)],
         );
         assert_eq!((own.source, own.target), (RpuSource::Track, DvTarget::Keep));
+
+        // on HLG a file without a mapping is converted to 8.4
+        let mut hlg = pq.clone();
+        let Track::Video(video) = &mut hlg.tracks[0] else {
+            unreachable!()
+        };
+        video.color.transfer = Some("arib-std-b67".to_owned());
+        let converted = switched_on(&hlg, &p8, std::slice::from_ref(&file));
+        assert_eq!(converted.target, DvTarget::Profile84);
     }
 
     #[test]
