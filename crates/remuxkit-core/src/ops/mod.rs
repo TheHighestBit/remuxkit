@@ -143,6 +143,10 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
         Destination::Untouched => {}
     }
 
+    // `cfg!` would still compile the call, and release builds have no `dot`
+    #[cfg(debug_assertions)]
+    println!("\nDEBUG ONLY INFO:\n\n{graph}{}", graph.dot());
+
     graph
 }
 
@@ -481,7 +485,7 @@ mod tests {
         let mut out = String::new();
         for ix in graph.order().unwrap() {
             let node = &graph[ix];
-            let info = node.info();
+            let info = node.step.info();
             let args = match &node.step {
                 Step::Extract { args } | Step::Remux { args } | Step::EditInPlace { args } => args
                     .iter()
@@ -681,7 +685,7 @@ mod tests {
             graph[read].writes,
             paths(&["in.rpu.bin", "in.hdr10plus.json"])
         );
-        assert_eq!(graph[read].info().kind, StepKind::Extract);
+        assert_eq!(graph[read].step.info().kind, StepKind::Extract);
         insta::assert_snapshot!("chain-metadata-only", render(&graph));
 
         // a converted track the output drops leaves only its RPUs
@@ -716,7 +720,7 @@ mod tests {
             graph[read].writes,
             paths(&["in.rpu.bin", "in.hdr10plus.json"])
         );
-        assert_eq!(graph[read].info().kind, StepKind::Extract);
+        assert_eq!(graph[read].step.info().kind, StepKind::Extract);
         assert!(matches!(graph[remux].step, Step::Remux { .. }));
         assert_eq!(graph[remux].reads, paths(&["in.mkv"]));
         assert!(graph.scratch().is_empty());

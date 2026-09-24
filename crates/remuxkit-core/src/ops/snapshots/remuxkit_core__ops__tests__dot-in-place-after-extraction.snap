@@ -3,8 +3,8 @@ source: crates/remuxkit-core/src/ops/mod.rs
 expression: graph.dot()
 ---
 digraph {
-    0 [ label = "extract" ]
-    1 [ label = "extract" ]
-    2 [ label = "edit in place" ]
+    0 [ label = "#0 extract" ]
+    1 [ label = "#1 extract" ]
+    2 [ label = "#2 edit in place" ]
     0 -> 2 [ label = "in.mkv" ]
 }

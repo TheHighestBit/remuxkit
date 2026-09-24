@@ -267,7 +267,7 @@ pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles) ->
 
     Plan {
         changes: changes(spec, probes, files),
-        steps: order.into_iter().map(|ix| graph[ix].info()).collect(),
+        steps: order.into_iter().map(|ix| graph[ix].step.info()).collect(),
         estimate: estimate(spec, probes),
         errors,
         warnings: warnings(spec, probes),

@@ -1,15 +1,16 @@
+#[cfg(any(test, debug_assertions))]
+mod debug;
+
 use std::collections::BTreeSet;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 
 use petgraph::Direction;
-use petgraph::dot::Dot;
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::visit::EdgeRef;
 
 use super::{STAGING_SUFFIX, Step};
 use crate::error::Error;
-use crate::plan::StepInfo;
 use crate::spec::{Destination, Extraction, RemuxSpec};
 
 /// One processing step with the files it touches
@@ -21,12 +22,6 @@ pub(crate) struct Node {
     pub(crate) writes: Vec<PathBuf>,
     /// The source the tool edits in place
     pub(crate) rewrites: Option<PathBuf>,
-}
-
-impl Node {
-    pub(crate) fn info(&self) -> StepInfo {
-        self.step.info()
-    }
 }
 
 /// The steps of a job by their data flow. An edge runs from the writer
@@ -204,24 +199,6 @@ impl Graph {
                 .collect();
             Err(Cycle { stuck })
         }
-    }
-
-    /// Graphviz, the step titles on the nodes and the file names on
-    /// the edges
-    // TODO: `--dot` on the dry run
-    #[allow(dead_code)]
-    pub(crate) fn dot(&self) -> String {
-        let named = self.inner.map(
-            |_, node| node.info().title,
-            |_, path| {
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            },
-        );
-
-        Dot::new(&named).to_string()
     }
 }
 

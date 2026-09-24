@@ -1,0 +1,193 @@
+use std::ffi::OsString;
+use std::fmt;
+
+use petgraph::dot::Dot;
+
+use super::{Graph, Node};
+use crate::dovi::Generate;
+use crate::ops::Step;
+use crate::probe::Level6;
+use crate::spec::{DolbyVision, Hdr10Plus, RpuSource};
+
+/// Verbose Node representation for debugging purposes.
+impl fmt::Display for Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let info = self.step.info();
+        write!(f, "{} ({})", info.title, info.engine)?;
+        field(f, "reads", self.reads.iter().map(|p| p.display()))?;
+        field(f, "writes", self.writes.iter().map(|p| p.display()))?;
+        field(f, "rewrites", self.rewrites.iter().map(|p| p.display()))?;
+
+        match &self.step {
+            Step::Extract { args } | Step::Remux { args } | Step::EditInPlace { args } => {
+                field(f, "args", self.arg_lines(args))
+            }
+            Step::Convert(c) => {
+                let track = c.track.map(|n| format!(", track {n}"));
+                field(
+                    f,
+                    "stream",
+                    [format!("{:?}{}", c.format, track.unwrap_or_default())],
+                )?;
+                if let Some(dolby_vision) = &c.dolby_vision {
+                    field(f, "dolby vision", dolby_vision_lines(dolby_vision))?;
+                }
+                if let Some(hdr10plus) = &c.hdr10plus {
+                    let line = match hdr10plus {
+                        Hdr10Plus::Drop => "drop".to_owned(),
+                        Hdr10Plus::File(path) => format!("from {}", path.display()),
+                    };
+                    field(f, "hdr10+", [line])?;
+                }
+                match &c.generate {
+                    Some(generate) => field(f, "generate", generate_lines(generate)),
+                    None => Ok(()),
+                }
+            }
+            Step::Generate { generate, .. } => field(f, "generate", generate_lines(generate)),
+            #[cfg(test)]
+            Step::Script { script } => field(f, "script", [script]),
+        }
+    }
+}
+
+impl Node {
+    /// The arguments with a line for each option and its values. A file
+    /// the tool reads gets its own line unless it is an option's value.
+    /// The `--no-` options take no value
+    fn arg_lines(&self, args: &[OsString]) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let (mut starts_line, mut takes_value) = (true, false);
+        for arg in args {
+            let text = self.named(arg);
+            let option = text.starts_with("--");
+            let file = !takes_value
+                && self
+                    .reads
+                    .iter()
+                    .chain(&self.rewrites)
+                    .any(|p| p.as_os_str() == arg);
+
+            match lines.last_mut() {
+                Some(line) if !starts_line && !option && !file => {
+                    line.push(' ');
+                    line.push_str(&text);
+                }
+                _ => lines.push(text),
+            }
+            starts_line = file;
+            takes_value = option && !arg.to_string_lossy().starts_with("--no-");
+        }
+
+        lines
+    }
+
+    /// `arg` with a path the step touches cut to the file's name. The
+    /// path may follow an `id:` prefix. The fields above list it whole
+    fn named(&self, arg: &OsString) -> String {
+        let text = arg.to_string_lossy();
+        let touched = self.reads.iter().chain(&self.writes).chain(&self.rewrites);
+        for path in touched {
+            if let Some(prefix) = text.strip_suffix(path.to_string_lossy().as_ref())
+                && (prefix.is_empty() || prefix.ends_with(':'))
+            {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                return format!("{prefix}{name}");
+            }
+        }
+
+        text.into_owned()
+    }
+}
+
+/// Writes `label` with the first value on a new indented line. Each value
+/// after the first goes on a line of its own, lined up under the first
+fn field<T: fmt::Display>(
+    f: &mut fmt::Formatter<'_>,
+    label: &str,
+    values: impl IntoIterator<Item = T>,
+) -> fmt::Result {
+    for (i, value) in values.into_iter().enumerate() {
+        let label = if i == 0 { label } else { "" };
+        write!(f, "\n    {label:<14}{value}")?;
+    }
+
+    Ok(())
+}
+
+fn dolby_vision_lines(dolby_vision: &DolbyVision) -> Vec<String> {
+    let source = match &dolby_vision.source {
+        RpuSource::Track => "track".to_owned(),
+        RpuSource::File(path) => format!("file {}", path.display()),
+        RpuSource::Hdr10Plus { peak, file } => match file {
+            Some(path) => format!("hdr10+ from {}, peak {peak:?}", path.display()),
+            None => format!("hdr10+, peak {peak:?}"),
+        },
+    };
+
+    let mut lines = vec![
+        format!("source {source}"),
+        format!("target {:?}", dolby_vision.target),
+    ];
+    lines.extend(
+        dolby_vision
+            .active_area
+            .as_ref()
+            .map(|area| format!("active area {area:?}")),
+    );
+    lines.extend(dolby_vision.level6.as_ref().map(level6_line));
+    lines.extend(
+        dolby_vision
+            .cm_version
+            .map(|version| format!("cm version {version:?}")),
+    );
+    lines
+}
+
+fn generate_lines(generate: &Generate) -> [String; 3] {
+    [
+        format!("peak {:?}", generate.peak),
+        level6_line(&generate.level6),
+        format!("cm version {:?}", generate.cm_version),
+    ]
+}
+
+fn level6_line(level6: &Level6) -> String {
+    format!(
+        "level6 MaxDML {}, MinDML {}, MaxCLL {}, MaxFALL {}",
+        level6.max_display_mastering_luminance,
+        level6.min_display_mastering_luminance,
+        level6.max_content_light_level,
+        level6.max_frame_average_light_level
+    )
+}
+
+impl Graph {
+    /// Debug only Graphviz of the steps alone. A step shows its index and
+    /// title. The index is the `k` of its scratch names and of its block
+    /// in the graph's text. An edge carries its file's name
+    pub(crate) fn dot(&self) -> String {
+        let named = self.inner.map(
+            |ix, node| format!("#{} {}", ix.index(), node.step.info().title),
+            |_, path| {
+                path.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            },
+        );
+
+        Dot::new(&named).to_string()
+    }
+}
+
+/// Each step's index and node, in the order they were added
+impl fmt::Display for Graph {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for ix in self.inner.node_indices() {
+            writeln!(f, "#{} {}\n", ix.index(), self.inner[ix])?;
+        }
+
+        Ok(())
+    }
+}

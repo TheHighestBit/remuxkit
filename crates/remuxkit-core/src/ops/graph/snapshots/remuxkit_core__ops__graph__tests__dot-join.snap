@@ -1,0 +1,11 @@
+---
+source: crates/remuxkit-core/src/ops/graph/mod.rs
+expression: g.dot()
+---
+digraph {
+    0 [ label = "#0 script" ]
+    1 [ label = "#1 script" ]
+    2 [ label = "#2 script" ]
+    0 -> 2 [ label = "a.tmp" ]
+    1 -> 2 [ label = "b.tmp" ]
+}
