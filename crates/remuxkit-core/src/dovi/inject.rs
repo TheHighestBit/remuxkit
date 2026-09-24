@@ -1,22 +1,14 @@
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::BufReader;
-use std::ops::Range;
 use std::path::Path;
 
 use hdr10plus::hevc::encode_hevc_from_json;
-use hdr10plus::metadata_json::Hdr10PlusJsonMetadata;
 use hevc_parser::hevc::NALUnit;
-use serde::Deserialize;
-use serde::de::{self, SeqAccess, Visitor};
 
 use super::convert::START_CODE;
 use super::display_order::Placed;
-use super::files::Json;
-use super::{CHUNK, Failure, Nal, NalBuf, StreamBuf};
-
-/// The NAL header of an RPU, which an RPU file leaves out
-const RPU_HEADER: [u8; 2] = [0x7C, 0x01];
+use super::files::{RpuFileError, read_hdr10plus_json, read_rpu_file};
+use super::{Failure, Nal, NalBuf, StreamBuf};
 
 /// A metadata file held in memory, one NAL unit per frame in display order
 struct FileNals {
@@ -70,88 +62,33 @@ impl FileNals {
     }
 }
 
-/// An RPU file, read whole. Each RPU runs from behind its start code to
-/// the next start code, and gets its NAL header back. The zeros in front of
-/// a start code belong to the code
+/// An RPU file, read whole, each RPU a NAL unit. Every RPU is parsed here,
+/// so a bad one fails the pass before its output is created
 fn read_rpus(path: &Path) -> Result<FileNals, Failure> {
-    let bytes = std::fs::read(path)?;
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    let mut zeros = 0;
-    for (at, &byte) in bytes.iter().enumerate() {
-        if byte == 1 && zeros >= 3 {
-            if let Some(last) = ranges.last_mut() {
-                last.end = at - zeros;
-            }
-            ranges.push(at + 1..bytes.len());
-        } else if ranges.is_empty() && byte != 0 {
-            return Err(failed("the RPU file does not start with a start code"));
-        }
-
-        zeros = if byte == 0 { zeros + 1 } else { 0 };
-    }
-    if let Some(last) = ranges.last_mut() {
-        last.end = bytes.len() - zeros;
-    }
-
-    if ranges.is_empty() {
-        return Err(failed("the RPU file holds no RPU"));
-    }
-    if let Some(empty) = ranges.iter().position(Range::is_empty) {
-        return Err(failed(&format!("RPU {empty} of the RPU file is empty")));
-    }
-
     let mut rpus = FileNals::new("the RPU file", ("RPU", "RPUs"));
-    rpus.nals = ranges
-        .into_iter()
-        .map(|range| [&RPU_HEADER[..], &bytes[range]].concat())
-        .collect();
+    read_rpu_file(File::open(path)?, |nal, _| rpus.nals.push(nal)).map_err(|e| match e {
+        RpuFileError::Io(error) => Failure::Io(error),
+        RpuFileError::Invalid(reason) => failed(&format!("the RPU file cannot be used: {reason}")),
+    })?;
+
     Ok(rpus)
 }
 
 /// An HDR10+ JSON file. Each frame is encoded as an SEI prefix NAL while
 /// the file is read, so the JSON is never held whole
 fn read_hdr10plus(path: &Path) -> Result<FileNals, Failure> {
-    let reader = BufReader::with_capacity(CHUNK, File::open(path)?);
-    let json: Json<Encoded> = serde_json::from_reader(reader)
-        .map_err(|e| failed(&format!("the HDR10+ file cannot be read: {e}")))?;
-    let file = json.frames.0;
+    let mut file = FileNals::new("the HDR10+ file", ("entry", "entries"));
+    read_hdr10plus_json(File::open(path)?, |index, frame| {
+        let nal = encode_hevc_from_json(&frame, true).map_err(|e| format!("frame {index}: {e}"))?;
+        file.nals.push(nal);
+        Ok(())
+    })
+    .map_err(|e| failed(&format!("the HDR10+ file cannot be read: {e}")))?;
     if file.nals.is_empty() {
         return Err(failed("the HDR10+ file holds no frames"));
     }
 
     Ok(file)
-}
-
-/// The frame list of an HDR10+ file, each frame as an SEI prefix NAL
-struct Encoded(FileNals);
-
-impl<'de> Deserialize<'de> for Encoded {
-    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Encoded, D::Error> {
-        struct Frames;
-
-        impl<'de> Visitor<'de> for Frames {
-            type Value = Encoded;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a list of frames")
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Encoded, A::Error> {
-                let mut file = FileNals::new("the HDR10+ file", ("entry", "entries"));
-                while let Some(frame) = seq.next_element::<Hdr10PlusJsonMetadata>()? {
-                    // validated, as hdr10plus_tool validates by default
-                    let nal = encode_hevc_from_json(&frame, true).map_err(|e| {
-                        de::Error::custom(format!("frame {}: {e}", file.nals.len()))
-                    })?;
-                    file.nals.push(nal);
-                }
-
-                Ok(Encoded(file))
-            }
-        }
-
-        deserializer.deserialize_seq(Frames)
-    }
 }
 
 /// The metadata files the pass writes in place of the track's, and the
@@ -333,14 +270,14 @@ fn plural(count: u64, (one, many): (&str, &str)) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufWriter, Write};
+    use std::io::{BufRead, BufReader, BufWriter, Write};
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicBool;
 
     use hdr10plus::metadata_json::MetadataJsonRoot;
 
-    use super::super::{Conversion, StreamFormat, convert, rpu_info};
+    use super::super::{CHUNK, Conversion, StreamFormat, convert, rpu_info};
     use super::*;
     use crate::spec::{DolbyVision, DvTarget};
     use crate::testing::{
@@ -404,6 +341,13 @@ mod tests {
         assert!(reason(b"").contains("no RPU"));
         assert!(reason(b"not an rpu file").contains("start code"));
         assert!(reason(&annex_b(&[&fel[2..], &[], &p8[2..]])).contains("RPU 1"));
+
+        // an RPU past the first is read too: a changed byte breaks its CRC
+        let mut broken = p8[2..].to_vec();
+        broken[20] ^= 0xFF;
+        let bad = reason(&annex_b(&[&fel[2..], &broken, &p8[2..]]));
+        assert!(bad.contains("RPU 1 cannot be read"), "got: {bad}");
+        assert!(reason(&annex_b(&[&fel, &p8])).contains("NAL header"));
         assert!(matches!(
             read_rpus(&dir.path().join("none.bin")),
             Err(Failure::Io(_))

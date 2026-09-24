@@ -508,7 +508,7 @@ impl RemuxSpec {
                         }
                         Some(Hdr10Plus::File(path)) => {
                             let checked = require_hevc(track, video)
-                                .and_then(|()| checked_json(track, path, video, files));
+                                .and_then(|()| checked_json(track, path, video, files, false));
                             errors.extend(checked.err());
                         }
                         Some(Hdr10Plus::Drop) | None => {}
@@ -690,7 +690,7 @@ fn rpu_source(
         RpuSource::Hdr10Plus { file, .. } => {
             require_hevc(track, video)?;
             match file {
-                Some(path) => checked_json(track, path, video, files)?,
+                Some(path) => checked_json(track, path, video, files, true)?,
                 None if !has_hdr10plus(video) => {
                     return Err(SpecError::NoHdr10PlusToGenerate { track });
                 }
@@ -775,12 +775,15 @@ fn checked_rpu_file(
     Ok(first)
 }
 
-/// Whether the HDR10+ JSON at `path` can be written into `video`
+/// Whether the HDR10+ JSON at `path` can be written into `video`, or
+/// generate its RPUs when `generating`. Generating lays its shots out by
+/// the scene summary, so the summary must cover the frames
 fn checked_json(
     track: TrackRef,
     path: &Path,
     video: &VideoTrack,
     files: &HdrMetadataFiles,
+    generating: bool,
 ) -> Result<(), SpecError> {
     if !is_pq(video) {
         return Err(SpecError::Hdr10PlusNeedsPq {
@@ -788,13 +791,21 @@ fn checked_json(
             found: video.hdr,
         });
     }
-    let count = match read(track, path, files)? {
-        HdrMetadataFile::Hdr10Plus { count } => *count,
+    let (count, scenes_cover_frames) = match read(track, path, files)? {
+        HdrMetadataFile::Hdr10Plus {
+            count,
+            scenes_cover_frames,
+        } => (*count, *scenes_cover_frames),
         HdrMetadataFile::Rpu { .. } => {
             let reason = "the file holds RPUs, not HDR10+ metadata".to_owned();
             return Err(unreadable(track, path, reason));
         }
     };
+    if generating && !scenes_cover_frames {
+        let reason = "its scene summary does not cover its frames in order, which generating needs"
+            .to_owned();
+        return Err(unreadable(track, path, reason));
+    }
     match video.common.frames {
         Some(frames) if frames != count => Err(SpecError::Hdr10PlusFileCount {
             track,
@@ -2422,7 +2433,10 @@ mod tests {
             with_dv(&probe, to_81(), &read(path, Err(invalid))),
             unreadable("the file holds no RPU")
         );
-        let json = HdrMetadataFile::Hdr10Plus { count: 10 };
+        let json = HdrMetadataFile::Hdr10Plus {
+            count: 10,
+            scenes_cover_frames: true,
+        };
         assert_eq!(
             with_dv(&probe, to_81(), &read(path, Ok(json))),
             unreadable("the file holds HDR10+ metadata, not RPUs")
@@ -2570,7 +2584,13 @@ mod tests {
 
         // from a JSON: read, one entry per frame, onto a PQ picture
         let json = "scenes.hdr10plus.json";
-        let entries = |count| read(json, Ok(HdrMetadataFile::Hdr10Plus { count }));
+        let entries = |count| {
+            let file = HdrMetadataFile::Hdr10Plus {
+                count,
+                scenes_cover_frames: true,
+            };
+            read(json, Ok(file))
+        };
         assert_eq!(
             with_dv(&mastered, generate(Some(json)), &none),
             Err(vec![SpecError::HdrMetadataFileUnreadable {
@@ -2590,6 +2610,21 @@ mod tests {
         assert_eq!(
             with_dv(&mastered, generate(Some(json)), &entries(10)),
             Ok(())
+        );
+        // generating lays its shots out by the summary
+        let unsummed = HdrMetadataFile::Hdr10Plus {
+            count: 10,
+            scenes_cover_frames: false,
+        };
+        assert_eq!(
+            with_dv(&mastered, generate(Some(json)), &read(json, Ok(unsummed))),
+            Err(vec![SpecError::HdrMetadataFileUnreadable {
+                track: video,
+                path: json.into(),
+                reason:
+                    "its scene summary does not cover its frames in order, which generating needs"
+                        .to_owned(),
+            }])
         );
         // the JSON serves a track whose frames carry none
         let mut plain = pq(Some(10));
@@ -2619,7 +2654,14 @@ mod tests {
             dolby_vision: None,
             hdr10plus: Some(Hdr10Plus::File(json.into())),
         };
-        let entries = |count| read(json, Ok(HdrMetadataFile::Hdr10Plus { count }));
+        // injecting does not read the scene summary
+        let entries = |count| {
+            let file = HdrMetadataFile::Hdr10Plus {
+                count,
+                scenes_cover_frames: false,
+            };
+            read(json, Ok(file))
+        };
         let unreadable = |reason: &str| {
             Err(vec![SpecError::HdrMetadataFileUnreadable {
                 track: video,
@@ -2688,7 +2730,11 @@ mod tests {
         // the files a transform brings are what the extractions write
         let (rpu, json) = ("other.rpu.bin", "other.hdr10plus.json");
         let mut files = read(rpu, Ok(rpu_file(10, 7, true)));
-        files.extend(read(json, Ok(HdrMetadataFile::Hdr10Plus { count: 10 })));
+        let file = HdrMetadataFile::Hdr10Plus {
+            count: 10,
+            scenes_cover_frames: true,
+        };
+        files.extend(read(json, Ok(file)));
         spec.transforms.push(TrackTransform {
             track: video,
             intents: Intents::Video(VideoIntents {

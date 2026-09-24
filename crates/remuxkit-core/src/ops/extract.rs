@@ -414,7 +414,7 @@ fn metadata_check(
     };
     let (count, first, entries) = match read {
         Ok(HdrMetadataFile::Rpu { count, first }) => (count, Some(first), "RPUs"),
-        Ok(HdrMetadataFile::Hdr10Plus { count }) => (count, None, "entries"),
+        Ok(HdrMetadataFile::Hdr10Plus { count, .. }) => (count, None, "entries"),
         Err(actual) => {
             let field = format!("extracted {name}");
             return vec![diverged(field, "a file".to_owned(), actual.to_owned())];
@@ -943,7 +943,10 @@ mod tests {
         assert_eq!(
             check(
                 "in.json",
-                Ok(HdrMetadataFile::Hdr10Plus { count: 101 }),
+                Ok(HdrMetadataFile::Hdr10Plus {
+                    count: 101,
+                    scenes_cover_frames: true,
+                }),
                 None
             ),
             ["extracted in.json entries: expected 100, got 101"]

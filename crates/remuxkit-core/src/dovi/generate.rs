@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fmt::Display;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
@@ -14,11 +14,10 @@ use dolby_vision::rpu::generate::GenerateConfig;
 use dolby_vision::rpu::vdr_dm_data::CmVersion;
 use dolby_vision::utils::nits_to_pq_12_bit;
 use hdr10plus::metadata::{Hdr10PlusMetadata, PeakBrightnessSource, VariablePeakBrightness};
-use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, SceneInfoSummary};
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::convert::START_CODE;
 use super::extract::hdr10plus_metadata;
+use super::files::{read_hdr10plus_json, scenes};
 use super::{CHUNK, Failure, NalBuf, Payload, Progress};
 use crate::probe::Level6;
 use crate::spec::{self, PeakSource};
@@ -88,16 +87,18 @@ impl Generate {
             progress: Progress::new(len, progress),
             cancel,
         };
-        let reader = BufReader::with_capacity(CHUNK, watched);
-        let mut deserializer = serde_json::Deserializer::from_reader(reader);
-        let read = ScenesSeed(self.peak)
-            .deserialize(&mut deserializer)
-            .and_then(|scenes| deserializer.end().map(|()| scenes));
+        let mut frames = Vec::new();
+        let read = read_hdr10plus_json(watched, |_, frame| {
+            frames.push(Level1Stats {
+                average: frame.luminance_parameters.average_rgb,
+                peak: frame.peak_brightness_nits(self.peak),
+            });
+            Ok(())
+        });
         if cancel.load(Relaxed) {
             return Err(Failure::Cancelled);
         }
-        let Scenes { frames, summary } =
-            read.map_err(|e| failed(format!("the HDR10+ file cannot be read: {e}")))?;
+        let summary = read.map_err(|e| failed(format!("the HDR10+ file cannot be read: {e}")))?;
 
         if frames.is_empty() {
             return Err(failed("the HDR10+ file holds no frames"));
@@ -227,110 +228,6 @@ struct Level1Stats {
     average: u32,
     /// In nits, by the peak source. `None` when the frame has no value for it
     peak: Option<f64>,
-}
-
-/// What generating reads of an HDR10+ JSON
-struct Scenes {
-    frames: Vec<Level1Stats>,
-    summary: SceneInfoSummary,
-}
-
-/// Reads `Scenes`, each frame's peak by the peak source
-struct ScenesSeed(PeakBrightnessSource);
-
-impl<'de> DeserializeSeed<'de> for ScenesSeed {
-    type Value = Scenes;
-
-    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Scenes, D::Error> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for ScenesSeed {
-    type Value = Scenes;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("hdr10plus_tool's JSON")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Scenes, A::Error> {
-        let (mut frames, mut summary) = (None, None);
-        while let Some(key) = map.next_key::<String>()? {
-            match key.as_str() {
-                "SceneInfo" => frames = Some(map.next_value_seed(FramesSeed(self.0))?),
-                "SceneInfoSummary" => summary = Some(map.next_value()?),
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-
-        Ok(Scenes {
-            frames: frames.ok_or_else(|| de::Error::missing_field("SceneInfo"))?,
-            summary: summary.ok_or_else(|| de::Error::missing_field("SceneInfoSummary"))?,
-        })
-    }
-}
-
-/// Reads the frame list as each frame's `Level1Stats`, the peak by the
-/// peak source
-struct FramesSeed(PeakBrightnessSource);
-
-impl<'de> DeserializeSeed<'de> for FramesSeed {
-    type Value = Vec<Level1Stats>;
-
-    fn deserialize<D: de::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Vec<Level1Stats>, D::Error> {
-        deserializer.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for FramesSeed {
-    type Value = Vec<Level1Stats>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a list of frames")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Level1Stats>, A::Error> {
-        let mut frames = Vec::new();
-        while let Some(frame) = seq.next_element::<Hdr10PlusJsonMetadata>()? {
-            frames.push(Level1Stats {
-                average: frame.luminance_parameters.average_rgb,
-                peak: frame.peak_brightness_nits(self.0),
-            });
-        }
-
-        Ok(frames)
-    }
-}
-
-/// The scenes `summary` names in a list of `frames`: each one's first frame
-/// and length. dovi_tool lays its shots end to end by their lengths, so
-/// this is `None` unless each scene starts where the one before ends and
-/// the last ends with the last frame
-fn scenes(summary: &SceneInfoSummary, frames: usize) -> Option<Vec<(usize, usize)>> {
-    let firsts = &summary.scene_first_frame_index;
-    let lengths = &summary.scene_frame_numbers;
-    let start = *firsts.first()?;
-    if firsts.len() != lengths.len() {
-        return None;
-    }
-
-    let mut next = 0;
-    let mut scenes = Vec::with_capacity(firsts.len());
-    for (&first, &length) in firsts.iter().zip(lengths) {
-        if first.checked_sub(start)? != next || length == 0 {
-            return None;
-        }
-
-        scenes.push((next, length));
-        next = next.checked_add(length)?;
-    }
-
-    (next == frames).then_some(scenes)
 }
 
 /// A file reader that reports how far it has read, and fails once `cancel`

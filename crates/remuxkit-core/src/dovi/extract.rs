@@ -373,7 +373,10 @@ mod tests {
         assert_eq!(averages, [100, 300, 300]);
         assert_eq!(
             hdr10plus_file(&json).unwrap(),
-            HdrMetadataFile::Hdr10Plus { count: 3 }
+            HdrMetadataFile::Hdr10Plus {
+                count: 3,
+                scenes_cover_frames: true,
+            }
         );
 
         // a first frame without metadata has nothing to repeat

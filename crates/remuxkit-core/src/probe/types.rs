@@ -743,8 +743,12 @@ pub enum Enhancement {
 pub enum HdrMetadataFile {
     /// How many RPUs, and what the first one says
     Rpu { count: u64, first: RpuInfo },
-    /// How many frames
-    Hdr10Plus { count: u64 },
+    /// How many frames, and whether the scene summary covers them in
+    /// order. Generating Dolby Vision needs the summary, injecting does not
+    Hdr10Plus {
+        count: u64,
+        scenes_cover_frames: bool,
+    },
 }
 
 /// Why an HDR metadata file cannot be used
