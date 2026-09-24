@@ -28,6 +28,8 @@ pub struct Plan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepInfo {
     pub title: String,
+    /// What the step does while it runs, in lower case: `generating`
+    pub verb: &'static str,
     /// The tool or library doing the work
     pub engine: &'static str,
     pub kind: StepKind,
@@ -42,18 +44,6 @@ pub enum StepKind {
     Transform,
     Remux,
     EditInPlace,
-}
-
-impl StepKind {
-    /// What a step of this kind does while it runs, in lower case
-    pub fn verb(self) -> &'static str {
-        match self {
-            StepKind::Extract => "extracting",
-            StepKind::Transform => "converting",
-            StepKind::Remux => "remuxing",
-            StepKind::EditInPlace => "editing",
-        }
-    }
 }
 
 /// Where a step of a job is. A step the job never reached is `Pending`
@@ -290,6 +280,7 @@ mod tests {
     fn two_steps() -> JobSteps {
         let step = |title: &str, kind| StepInfo {
             title: title.to_owned(),
+            verb: "working",
             engine: "tool",
             kind,
             interruptible: true,

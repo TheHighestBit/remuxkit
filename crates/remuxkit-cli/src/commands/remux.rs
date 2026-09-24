@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use indicatif::ProgressBar;
 use remuxkit_core::cover::{cover_name, cover_slot};
-use remuxkit_core::job::{self, JobEvent, JobOutcome, Verification};
+use remuxkit_core::error::Error;
+use remuxkit_core::job::{self, JobError, JobEvent, JobOutcome, JobReport, Verification};
 use remuxkit_core::plan::{JobSteps, Plan, StepInfo, StepState, plan};
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
@@ -65,7 +66,7 @@ pub(super) async fn finish(
         anstream::println!("{}", th.paint(WARN, format!("! {w}")));
     }
 
-    execute(tools, spec, &plan, &th).await
+    execute(tools, spec, &probes[0], &plan, &th).await
 }
 
 pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
@@ -323,7 +324,13 @@ fn kept<'a>(
 }
 
 /// Run the plan with a bar per step, then print the report
-async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> anyhow::Result<()> {
+async fn execute(
+    tools: &Tools,
+    spec: &RemuxSpec,
+    input: &MediaInfo,
+    plan: &Plan,
+    th: &Theme,
+) -> anyhow::Result<()> {
     let (noun, failed, done) = match spec.destination {
         Destination::NewFile { .. } => ("remux", "remux failed", "Remux complete"),
         Destination::InPlace => ("edit", "in-place edit failed", "Edited in place"),
@@ -340,6 +347,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
     let mut status = progress::spinner("Validating input…");
     let mut step: Option<ProgressBar> = None;
     let mut steps = JobSteps::new(plan.steps.clone());
+    let started = Instant::now();
     let mut running = job::run(tools, spec);
 
     // one long-lived listener for the whole run
@@ -409,51 +417,28 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
     }
 
     steps.end(result.as_ref(), Instant::now());
-    // the bars list the steps on a terminal. Elsewhere they are hidden, so
-    // the steps are printed once the job has ended
-    if !std::io::stderr().is_terminal() {
-        anstream::println!("{}", render_steps(&steps, th));
-    }
-
-    let report = result.context(failed)?;
-
-    // the bars sit above the report on a terminal
-    if std::io::stderr().is_terminal() {
+    let took = started.elapsed();
+    // the report goes below the bars, which stay on a terminal
+    let cancelled = matches!(result, Err(Error::Job(JobError::Cancelled)));
+    if !cancelled && std::io::stderr().is_terminal() {
         anstream::println!();
     }
-    match report.outcome {
-        JobOutcome::Success => anstream::println!("{done}."),
-        JobOutcome::SuccessWithWarnings => {
-            anstream::println!("{}", th.paint(WARN, format!("{done}, with warnings.")));
+    let report = match result {
+        Ok(report) => report,
+        // a cancel was asked for, so it gets no report
+        Err(e) if cancelled => return Err(e).context(failed),
+        // the error follows the steps
+        Err(e) => {
+            anstream::print!("{}", render_steps(&steps, None, th));
+            return Err(e).context(failed);
         }
-    }
-    // what landed; a missing file is a divergence below
-    let landed: Vec<u64> = report.extracted.iter().filter_map(|e| e.size).collect();
-    if !landed.is_empty() {
-        let files = match landed.len() {
-            1 => "1 file".to_owned(),
-            n => format!("{n} files"),
-        };
+    };
 
-        anstream::println!(
-            "Extracted {files} · {}.",
-            format_size(landed.iter().sum::<u64>())
-        );
-    }
-
+    anstream::print!("{}", render_result(done, spec, input, &report, took, th));
+    anstream::println!();
+    anstream::print!("{}", render_steps(&steps, Some(&report.verification), th));
     match report.verification {
-        Verification::Clean => {
-            let what = if spec.destination.writes_container() {
-                "Output"
-            } else {
-                "Extractions"
-            };
-
-            anstream::println!(
-                "{}",
-                th.paint(DIM, format!("{what} verified against the spec."))
-            );
-        }
+        Verification::Clean => {}
         Verification::Diverged(divergences) => {
             anstream::println!();
             anstream::println!(
@@ -477,19 +462,69 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
 
 /// The bar's verb while a step runs
 fn step_verb(step: &StepInfo) -> String {
-    let mut letters = step.kind.verb().chars();
+    let mut letters = step.verb.chars();
     let first = letters.next().map(|c| c.to_ascii_uppercase());
 
     first.into_iter().chain(letters).collect()
 }
 
-/// Every step and the verify
-fn render_steps(steps: &JobSteps, th: &Theme) -> String {
-    let describe = |state: StepState, took: Option<Duration>| {
+/// Final job report
+fn render_result(
+    done: &str,
+    spec: &RemuxSpec,
+    input: &MediaInfo,
+    report: &JobReport,
+    took: Duration,
+    th: &Theme,
+) -> String {
+    let mut out = match report.outcome {
+        JobOutcome::Success => format!("{done}.\n"),
+        JobOutcome::SuccessWithWarnings => {
+            format!("{}\n", th.paint(WARN, format!("{done}, with warnings.")))
+        }
+    };
+    if spec.destination.writes_container() {
+        let size = report.output.as_ref().and_then(|o| o.container.size_bytes);
+        let mut line = spec.target().display().to_string();
+        if let Some(size) = size {
+            line.push_str(&format!(" · {}", format_size(size)));
+        }
+        // an edit in place has no other file to compare with
+        let saved = match (input.container.size_bytes, size) {
+            (Some(input), Some(output)) if input > output && !spec.in_place() => {
+                Some(input - output)
+            }
+            _ => None,
+        };
+        if let Some(saved) = saved {
+            line.push_str(&format!(", saved {}", format_size(saved)));
+        }
+
+        out.push_str(&format!("  {line}\n"));
+    }
+
+    let landed: Vec<u64> = report.extracted.iter().filter_map(|e| e.size).collect();
+    if !landed.is_empty() {
+        let files = match landed.len() {
+            1 => "1 file".to_owned(),
+            n => format!("{n} files"),
+        };
+        let size = format_size(landed.iter().sum::<u64>());
+        out.push_str(&format!("  extracted {files} · {size}\n"));
+    }
+    out.push_str(&format!("  took {}\n", format_duration(took.as_secs_f64())));
+
+    out
+}
+
+/// Every step and the verify. `verification` is what the verify found,
+/// once it has run
+fn render_steps(steps: &JobSteps, verification: Option<&Verification>, th: &Theme) -> String {
+    let describe = |state: StepState, took: Option<Duration>, done: String| {
         let took = took.map(|d| format_duration(d.as_secs_f64()));
         match (state, took) {
-            (StepState::Done, Some(took)) => format!("done in {took}"),
-            (StepState::Done, None) => "done".to_owned(),
+            (StepState::Done, Some(took)) => format!("{done} in {took}"),
+            (StepState::Done, None) => done,
             (StepState::Failed, Some(took)) => th.paint(WARN, format!("failed after {took}")),
             (StepState::Failed, None) => th.paint(WARN, "failed"),
             (StepState::Running, _) => "running".to_owned(),
@@ -499,10 +534,22 @@ fn render_steps(steps: &JobSteps, th: &Theme) -> String {
     let mut out = label(th, "Steps");
     for (i, s) in steps.steps().iter().enumerate() {
         let engine = th.paint(DIM, format!("({})", s.engine));
-        let state = describe(steps.state(i), steps.took(i));
+        let state = describe(steps.state(i), steps.took(i), "done".to_owned());
         out.push_str(&format!("  {}. {} {engine} · {state}\n", i + 1, s.title));
     }
-    let verify = describe(steps.verify_state(), steps.verify_took());
+    let found = match verification {
+        Some(Verification::Clean) => "clean".to_owned(),
+        Some(Verification::Diverged(d)) => th.paint(
+            WARN,
+            match d.len() {
+                1 => "1 divergence".to_owned(),
+                n => format!("{n} divergences"),
+            },
+        ),
+        // a failed verify reads as failed, one that never ran as not run
+        Some(Verification::Failed(_)) | None => "done".to_owned(),
+    };
+    let verify = describe(steps.verify_state(), steps.verify_took(), found);
     out.push_str(&format!("  verify · {verify}\n"));
 
     out

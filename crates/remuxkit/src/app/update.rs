@@ -1248,8 +1248,9 @@ mod tests {
         let mut app = App::new(Tools::default());
         let (id, _) = app.files.open("a.mkv".into());
         let probe = info(vec![audio(0)]);
-        let step = |title: &str, engine, kind, interruptible| plan::StepInfo {
+        let step = |title: &str, verb, engine, kind, interruptible| plan::StepInfo {
             title: title.to_owned(),
+            verb,
             engine,
             kind,
             interruptible,
@@ -1259,9 +1260,16 @@ mod tests {
                 spec: spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
                 steps: plan::JobSteps::new(vec![
-                    step("extract", "mkvextract", plan::StepKind::Extract, true),
+                    step(
+                        "extract",
+                        "extracting",
+                        "mkvextract",
+                        plan::StepKind::Extract,
+                        true,
+                    ),
                     step(
                         "edit in place",
+                        "editing",
                         "mkvpropedit",
                         plan::StepKind::EditInPlace,
                         false,
@@ -1370,8 +1378,9 @@ mod tests {
 
     #[test]
     fn a_failure_before_the_in_place_step_keeps_the_edits() {
-        let step = |title: &str, engine, kind, interruptible| plan::StepInfo {
+        let step = |title: &str, verb, engine, kind, interruptible| plan::StepInfo {
             title: title.to_owned(),
+            verb,
             engine,
             kind,
             interruptible,
@@ -1393,9 +1402,16 @@ mod tests {
             let file = app.files.get_mut(id).unwrap();
             file.probe = Probe::ready(probe, Path::new("a.mkv"));
             let mut steps = plan::JobSteps::new(vec![
-                step("extract", "mkvextract", plan::StepKind::Extract, true),
+                step(
+                    "extract",
+                    "extracting",
+                    "mkvextract",
+                    plan::StepKind::Extract,
+                    true,
+                ),
                 step(
                     "edit in place",
+                    "editing",
                     "mkvpropedit",
                     plan::StepKind::EditInPlace,
                     false,

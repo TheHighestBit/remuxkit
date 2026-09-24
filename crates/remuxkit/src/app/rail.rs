@@ -148,19 +148,15 @@ pub(super) fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) 
         } => ("cancelling…".to_owned(), theme::text::dim),
         JobState::Running { run, .. } => {
             let steps = &run.steps;
-            let kind = steps.running().map(|(_, step)| step.kind);
-            let line = match steps.progress() {
+            let running = steps.running().map(|(_, step)| step);
+            let line = match (steps.progress(), running) {
                 _ if steps.verifying() => "verifying…".to_owned(),
+                (Some(p), Some(step)) => format!("{} · {:.0}%", step.verb, p * 100.0),
                 // mkvpropedit reports no progress
-                None => match kind {
-                    Some(kind @ StepKind::EditInPlace) => format!("{}…", kind.verb()),
-                    _ => "starting…".to_owned(),
-                },
-                Some(p) => format!(
-                    "{} · {:.0}%",
-                    kind.unwrap_or(StepKind::Remux).verb(),
-                    p * 100.0
-                ),
+                (None, Some(step)) if step.kind == StepKind::EditInPlace => {
+                    format!("{}…", step.verb)
+                }
+                _ => "starting…".to_owned(),
             };
             let line = match jobs::step_count(steps) {
                 Some(count) => format!("{count} · {line}"),

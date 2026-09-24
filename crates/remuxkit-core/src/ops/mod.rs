@@ -148,23 +148,31 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
 
 impl Step {
     pub(crate) fn info(&self) -> StepInfo {
-        let (title, engine, kind) = match self {
-            Step::Extract { .. } => ("extract", "mkvextract", StepKind::Extract),
+        let (title, verb, engine, kind) = match self {
+            Step::Extract { .. } => ("extract", "extracting", "mkvextract", StepKind::Extract),
             Step::Convert(c) if c.generate.is_some() => {
-                ("generate", dovi::ENGINE, StepKind::Transform)
+                ("generate", "generating", dovi::ENGINE, StepKind::Transform)
             }
             // a pass that writes no stream only writes the metadata files
-            Step::Convert(c) if c.output.is_none() => ("extract", dovi::ENGINE, StepKind::Extract),
-            Step::Convert(_) => ("convert", dovi::ENGINE, StepKind::Transform),
-            Step::Generate { .. } => ("generate", dovi::ENGINE, StepKind::Transform),
-            Step::Remux { .. } => ("remux", "mkvmerge", StepKind::Remux),
-            Step::EditInPlace { .. } => ("edit in place", "mkvpropedit", StepKind::EditInPlace),
+            Step::Convert(c) if c.output.is_none() => {
+                ("extract", "extracting", dovi::ENGINE, StepKind::Extract)
+            }
+            Step::Convert(_) => ("convert", "converting", dovi::ENGINE, StepKind::Transform),
+            Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
+            Step::Remux { .. } => ("remux", "remuxing", "mkvmerge", StepKind::Remux),
+            Step::EditInPlace { .. } => (
+                "edit in place",
+                "editing",
+                "mkvpropedit",
+                StepKind::EditInPlace,
+            ),
             #[cfg(test)]
-            Step::Script { .. } => ("script", "script", StepKind::Remux),
+            Step::Script { .. } => ("script", "running", "script", StepKind::Remux),
         };
 
         StepInfo {
             title: title.to_owned(),
+            verb,
             engine,
             kind,
             interruptible: self.interruptible(),

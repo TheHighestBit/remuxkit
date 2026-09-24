@@ -512,10 +512,10 @@ fn middle<'a>(details: Vec<Element<'a, Message>>) -> Element<'a, Message> {
 fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
     let steps = &run.steps;
     let now = Instant::now();
-    let kind = steps.running().map(|(_, step)| step.kind);
-    let heading = match kind {
+    let running = steps.running().map(|(_, step)| step);
+    let heading = match running {
         _ if steps.verifying() => "VERIFYING".to_owned(),
-        Some(kind) => kind.verb().to_uppercase(),
+        Some(step) => step.verb.to_uppercase(),
         // the driver probes and validates the sources first
         None => "STARTING".to_owned(),
     };
@@ -526,8 +526,8 @@ fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
     let status = match steps.progress() {
         _ if steps.verifying() => format!("{elapsed} elapsed"),
         // mkvpropedit reports no progress since it is instant
-        None => match kind {
-            Some(kind @ StepKind::EditInPlace) => format!("{}…", kind.verb()),
+        None => match running {
+            Some(step) if step.kind == StepKind::EditInPlace => format!("{}…", step.verb),
             _ => "starting…".to_owned(),
         },
         Some(p) => {
