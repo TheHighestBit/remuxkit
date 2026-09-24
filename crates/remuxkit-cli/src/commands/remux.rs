@@ -1,12 +1,13 @@
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use indicatif::ProgressBar;
 use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::job::{self, JobEvent, JobOutcome, Verification};
-use remuxkit_core::plan::{Plan, StepInfo, StepKind, plan};
-use remuxkit_core::probe::display::format_size;
+use remuxkit_core::plan::{JobSteps, Plan, StepInfo, StepState, plan};
+use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec::{
     AttachmentSelection, Destination, Edit, RemuxSpec, SpecError, TrackFlag, TrackRef,
@@ -338,23 +339,22 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
     // the driver's first phase re-probes the input for the staleness check
     let mut status = progress::spinner("Validating input…");
     let mut step: Option<ProgressBar> = None;
-    let mut verifying = false;
+    let mut steps = JobSteps::new(plan.steps.clone());
     let mut running = job::run(tools, spec);
 
     // one long-lived listener for the whole run
     let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
     let mut cancelling = false;
-    let mut current: Option<usize> = None;
     loop {
         tokio::select! {
-            event = running.events.recv() => match event {
+            event = running.events.recv() => match event.inspect(|e| steps.event(e, Instant::now())) {
                 Some(JobEvent::Step(i)) => {
-                    current = Some(i);
                     status.finish_and_clear();
                     if let Some(bar) = step.take() {
                         progress::done(&bar);
                     }
-                    step = Some(progress::bar(plan.steps.get(i).map_or("Working", step_verb)));
+                    let verb = plan.steps.get(i).map_or_else(|| "Working".to_owned(), step_verb);
+                    step = Some(progress::bar(verb));
                 }
                 Some(JobEvent::Progress(p)) => {
                     if let Some(bar) = &step {
@@ -372,12 +372,11 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
                         progress::done(&bar);
                     }
                     status = progress::spinner(verify_line);
-                    verifying = true;
                 }
                 None => break,
             },
             _ = &mut interrupt, if !cancelling => {
-                if verifying {
+                if steps.verifying() {
                     status.finish_and_clear();
                     anstream::println!("The {noun} itself is complete; only verification was skipped.");
                     anyhow::bail!("interrupted while verifying the {what}");
@@ -387,9 +386,7 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
                 running.cancel();
                 // the driver never kills mkvpropedit: while that step runs
                 // a cancel only takes effect once it is done
-                let killable = current
-                    .and_then(|i| plan.steps.get(i))
-                    .is_none_or(|s| s.interruptible);
+                let killable = steps.running().is_none_or(|(_, s)| s.interruptible);
                 let line = if killable {
                     "cancelling…"
                 } else {
@@ -410,6 +407,14 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
             progress::stop(&bar);
         }
     }
+
+    steps.end(result.as_ref(), Instant::now());
+    // the bars list the steps on a terminal. Elsewhere they are hidden, so
+    // the steps are printed once the job has ended
+    if !std::io::stderr().is_terminal() {
+        anstream::println!("{}", render_steps(&steps, th));
+    }
+
     let report = result.context(failed)?;
 
     // the bars sit above the report on a terminal
@@ -471,13 +476,36 @@ async fn execute(tools: &Tools, spec: &RemuxSpec, plan: &Plan, th: &Theme) -> an
 }
 
 /// The bar's verb while a step runs
-fn step_verb(step: &StepInfo) -> &'static str {
-    match step.kind {
-        StepKind::Extract => "Extracting",
-        StepKind::Transform => "Converting",
-        StepKind::EditInPlace => "Editing",
-        StepKind::Remux => "Remuxing",
+fn step_verb(step: &StepInfo) -> String {
+    let mut letters = step.kind.verb().chars();
+    let first = letters.next().map(|c| c.to_ascii_uppercase());
+
+    first.into_iter().chain(letters).collect()
+}
+
+/// Every step and the verify
+fn render_steps(steps: &JobSteps, th: &Theme) -> String {
+    let describe = |state: StepState, took: Option<Duration>| {
+        let took = took.map(|d| format_duration(d.as_secs_f64()));
+        match (state, took) {
+            (StepState::Done, Some(took)) => format!("done in {took}"),
+            (StepState::Done, None) => "done".to_owned(),
+            (StepState::Failed, Some(took)) => th.paint(WARN, format!("failed after {took}")),
+            (StepState::Failed, None) => th.paint(WARN, "failed"),
+            (StepState::Running, _) => "running".to_owned(),
+            (StepState::Pending, _) => th.paint(DIM, "not run"),
+        }
+    };
+    let mut out = label(th, "Steps");
+    for (i, s) in steps.steps().iter().enumerate() {
+        let engine = th.paint(DIM, format!("({})", s.engine));
+        let state = describe(steps.state(i), steps.took(i));
+        out.push_str(&format!("  {}. {} {engine} · {state}\n", i + 1, s.title));
     }
+    let verify = describe(steps.verify_state(), steps.verify_took());
+    out.push_str(&format!("  verify · {verify}\n"));
+
+    out
 }
 
 #[cfg(test)]

@@ -94,9 +94,12 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
         let format = StreamFormat::of(&probe.container).unwrap_or(StreamFormat::Raw);
         let number = probe.video(c.track.id).and_then(|v| v.common.number);
 
-        // only a container written anew carries the converted stream
+        // only a container written anew carries the converted stream. A
+        // chain that only reads converts nothing, so the container takes
+        // the track from its source
         let kept = matches!(spec.destination, Destination::NewFile { .. })
-            && spec.tracks.iter().any(|t| t.track_ref() == c.track);
+            && spec.tracks.iter().any(|t| t.track_ref() == c.track)
+            && c.changes_stream();
         if let Some(stream) = c.add(&mut graph, source, format, number, kept)
             && kept
         {
@@ -682,6 +685,32 @@ mod tests {
         let order = graph.order().unwrap();
         assert_eq!(order.len(), 2);
         assert_eq!(graph[order[0]].writes, paths(&["in.rpu.bin"]));
+        assert!(graph.scratch().is_empty());
+    }
+
+    #[test]
+    fn a_kept_track_whose_metadata_alone_is_extracted_is_remuxed_from_its_source() {
+        let probe = info(vec![hdr10(0), audio(1)]);
+        let track = TrackRef::input(0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.extracts = vec![
+            Extraction::rpu(track, "in.rpu.bin"),
+            Extraction::hdr10plus(track, "in.hdr10plus.json"),
+        ];
+        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        let &[read, remux] = order.as_slice() else {
+            panic!("two steps, got {}", order.len());
+        };
+
+        // the read writes no stream, so the remux reads the track from the input
+        assert_eq!(
+            graph[read].writes,
+            paths(&["in.rpu.bin", "in.hdr10plus.json"])
+        );
+        assert_eq!(graph[read].info().kind, StepKind::Extract);
+        assert!(matches!(graph[remux].step, Step::Remux { .. }));
+        assert_eq!(graph[remux].reads, paths(&["in.mkv"]));
         assert!(graph.scratch().is_empty());
     }
 

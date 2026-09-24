@@ -473,9 +473,13 @@ impl App {
                                 cancel(file);
                             }
                         }
-                        JobUpdate::Event(JobEvent::Progress(p)) => {
-                            if let Some(JobState::Running { progress, .. }) = &mut file.job {
-                                *progress = Some(p);
+                        JobUpdate::Event(
+                            event @ (JobEvent::Step(_)
+                            | JobEvent::Verifying
+                            | JobEvent::Progress(_)),
+                        ) => {
+                            if let Some(JobState::Running { run, .. }) = &mut file.job {
+                                run.steps.event(&event, Instant::now());
                             }
                         }
                         JobUpdate::Event(JobEvent::Warning(w)) => {
@@ -485,28 +489,9 @@ impl App {
                         }
                         // error lines reappear in the final failure report
                         JobUpdate::Event(JobEvent::Error(_)) => {}
-                        // progress starts over with each step
-                        JobUpdate::Event(JobEvent::Step(i)) => {
-                            if let Some(JobState::Running {
-                                step,
-                                step_started,
-                                progress,
-                                ..
-                            }) = &mut file.job
-                            {
-                                *step = Some(i);
-                                *step_started = Instant::now();
-                                *progress = None;
-                            }
-                        }
-                        JobUpdate::Event(JobEvent::Verifying) => {
-                            if let Some(JobState::Running { verifying, .. }) = &mut file.job {
-                                *verifying = true;
-                            }
-                        }
                         // the slot is free: the queue's head can start
                         JobUpdate::Finished(report) => {
-                            let Some((run, took, _)) = end_run(file) else {
+                            let Some((run, took)) = end_run(file, Ok(&report)) else {
                                 return Task::none();
                             };
                             // an in-place job rewrote the source: what the
@@ -517,7 +502,7 @@ impl App {
                             return self.settle(id, reprobe);
                         }
                         JobUpdate::Failed(e) => {
-                            let Some((run, took, step)) = end_run(file) else {
+                            let Some((run, took)) = end_run(file, Err(&e)) else {
                                 return Task::none();
                             };
                             // a failed mkvpropedit may have half-written the
@@ -528,8 +513,9 @@ impl App {
                             );
                             let reprobe = ran
                                 && run
-                                    .step(step)
-                                    .is_none_or(|s| s.kind == plan::StepKind::EditInPlace);
+                                    .steps
+                                    .failed()
+                                    .is_none_or(|(_, s)| s.kind == plan::StepKind::EditInPlace);
                             file.job = match e.as_ref() {
                                 Error::Job(JobError::Cancelled) => None,
                                 _ => Some(JobState::Failed {
@@ -714,18 +700,14 @@ impl App {
                 && let Probe::Ready(session) = &file.probe
             {
                 let spec = session.edits().spec.clone();
-                let steps = session.plan().steps.clone();
+                let steps = plan::JobSteps::new(session.plan().steps.clone());
                 file.job = Some(JobState::Running {
                     run: Run {
                         spec: spec.clone(),
                         warnings: Vec::new(),
                         steps,
                     },
-                    progress: None,
-                    step: None,
-                    verifying: false,
                     started: Instant::now(),
-                    step_started: Instant::now(),
                     canceller: None,
                     cancelling: false,
                 });
@@ -792,14 +774,21 @@ impl App {
     }
 }
 
-/// Take a running job's `Run` out of the file for its report, with how
-/// long it ran
-/// The run, how long it took, and the step the driver had reached
-fn end_run(file: &mut FileEntry) -> Option<(Run, Duration, Option<usize>)> {
+/// Takes the job that just finished out of `file`, for its report.
+/// `result` is how the job ended. The run's steps record it.
+/// Returns the run and how long the job took. `None` when no job was
+/// running in `file`
+fn end_run(
+    file: &mut FileEntry,
+    result: Result<&job::JobReport, &Error>,
+) -> Option<(Run, Duration)> {
     match file.job.take() {
         Some(JobState::Running {
-            run, started, step, ..
-        }) => Some((run, started.elapsed(), step)),
+            mut run, started, ..
+        }) => {
+            run.steps.end(result, Instant::now());
+            Some((run, started.elapsed()))
+        }
         other => {
             file.job = other;
             None
@@ -1199,13 +1188,9 @@ mod tests {
             run: Run {
                 spec: spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
-                steps: Vec::new(),
+                steps: plan::JobSteps::new(Vec::new()),
             },
-            progress: None,
-            step: None,
-            verifying: false,
             started: Instant::now(),
-            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });
@@ -1247,13 +1232,9 @@ mod tests {
             run: Run {
                 spec: spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
-                steps: Vec::new(),
+                steps: plan::JobSteps::new(Vec::new()),
             },
-            progress: None,
-            step: None,
-            verifying: false,
             started: Instant::now(),
-            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });
@@ -1277,7 +1258,7 @@ mod tests {
             run: Run {
                 spec: spec::RemuxSpec::keeping_all(&probe, "a.mkv", "out.mkv"),
                 warnings: Vec::new(),
-                steps: vec![
+                steps: plan::JobSteps::new(vec![
                     step("extract", "mkvextract", plan::StepKind::Extract, true),
                     step(
                         "edit in place",
@@ -1285,13 +1266,9 @@ mod tests {
                         plan::StepKind::EditInPlace,
                         false,
                     ),
-                ],
+                ]),
             },
-            progress: None,
-            step: None,
-            verifying: false,
             started: Instant::now(),
-            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });
@@ -1301,28 +1278,31 @@ mod tests {
         };
         let event = |e| Message::Job(id, JobUpdate::Event(e));
 
+        // no step runs while the sources are validated
         assert_eq!(status(&app), "starting…");
         let _ = app.handle(event(JobEvent::Step(0)));
         let _ = app.handle(event(JobEvent::Progress(0.5)));
-        assert_eq!(status(&app), "extracting · 50%");
+        assert_eq!(status(&app), "1/2 · extracting · 50%");
 
         // the next step starts over, and mkvpropedit reports no progress
         let _ = app.handle(event(JobEvent::Step(1)));
-        assert_eq!(status(&app), "applying…");
-        let Some(JobState::Running {
-            run,
-            step,
-            progress,
-            ..
-        }) = &app.files.get(id).unwrap().job
-        else {
-            unreachable!()
+        assert_eq!(status(&app), "2/2 · editing…");
+        let steps = |app: &App| match &app.files.get(id).unwrap().job {
+            Some(JobState::Running { run, .. }) => run.steps.clone(),
+            _ => unreachable!(),
         };
-        assert_eq!((*step, *progress), (Some(1), None));
+        let now = steps(&app);
+        assert!(now.took(0).is_some(), "the extract step took its time");
+        let (at, running) = now.running().unwrap();
+        assert_eq!((at, now.progress()), (1, None));
+        assert!(!running.interruptible, "no cancel once mkvpropedit runs");
+
+        let _ = app.handle(event(JobEvent::Verifying));
         assert!(
-            !run.step(*step).unwrap().interruptible,
-            "no cancel once mkvpropedit runs"
+            steps(&app).took(1).is_some(),
+            "the verify ends the last step"
         );
+        assert_eq!(status(&app), "verifying…");
     }
 
     #[test]
@@ -1358,13 +1338,9 @@ mod tests {
             run: Run {
                 spec,
                 warnings: Vec::new(),
-                steps: plan.steps,
+                steps: plan::JobSteps::new(plan.steps),
             },
-            progress: None,
-            step: None,
-            verifying: false,
             started: Instant::now(),
-            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });
@@ -1373,11 +1349,14 @@ mod tests {
         let _ = app.handle(event(JobEvent::Progress(0.45)));
 
         let job = app.files.get(id).unwrap().job.as_ref().unwrap();
-        assert_eq!(crate::app::rail::job_status(job).0, "converting · 45%");
-        let JobState::Running { run, step, .. } = job else {
+        assert_eq!(
+            crate::app::rail::job_status(job).0,
+            "1/2 · converting · 45%"
+        );
+        let JobState::Running { run, .. } = job else {
             unreachable!()
         };
-        let current = run.step(*step).unwrap();
+        let (_, current) = run.steps.running().unwrap();
         assert_eq!(
             current.kind,
             plan::StepKind::Transform,
@@ -1413,25 +1392,25 @@ mod tests {
             spec.destination = spec::Destination::InPlace;
             let file = app.files.get_mut(id).unwrap();
             file.probe = Probe::ready(probe, Path::new("a.mkv"));
+            let mut steps = plan::JobSteps::new(vec![
+                step("extract", "mkvextract", plan::StepKind::Extract, true),
+                step(
+                    "edit in place",
+                    "mkvpropedit",
+                    plan::StepKind::EditInPlace,
+                    false,
+                ),
+            ]);
+            if let Some(at) = at {
+                steps.event(&JobEvent::Step(at), Instant::now());
+            }
             file.job = Some(JobState::Running {
                 run: Run {
                     spec,
                     warnings: Vec::new(),
-                    steps: vec![
-                        step("extract", "mkvextract", plan::StepKind::Extract, true),
-                        step(
-                            "edit in place",
-                            "mkvpropedit",
-                            plan::StepKind::EditInPlace,
-                            false,
-                        ),
-                    ],
+                    steps,
                 },
-                progress: None,
-                step: at,
-                verifying: false,
                 started: Instant::now(),
-                step_started: Instant::now(),
                 canceller: None,
                 cancelling: false,
             });
@@ -1460,7 +1439,7 @@ mod tests {
         let run = |spec: &spec::RemuxSpec| Run {
             spec: spec.clone(),
             warnings: Vec::new(),
-            steps: Vec::new(),
+            steps: plan::JobSteps::new(Vec::new()),
         };
         assert_eq!(open_target(&run(&spec)), Path::new("out.mkv"));
 
@@ -1546,13 +1525,9 @@ mod tests {
             run: Run {
                 spec: spec.clone(),
                 warnings: Vec::new(),
-                steps: Vec::new(),
+                steps: plan::JobSteps::new(Vec::new()),
             },
-            progress: None,
-            step: None,
-            verifying: false,
             started: Instant::now(),
-            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });
@@ -1598,13 +1573,9 @@ mod tests {
             run: Run {
                 spec,
                 warnings: vec!["boo".to_owned()],
-                steps: Vec::new(),
+                steps: plan::JobSteps::new(Vec::new()),
             },
-            progress: None,
-            step: None,
-            verifying: false,
             started: Instant::now(),
-            step_started: Instant::now(),
             canceller: None,
             cancelling: false,
         });

@@ -73,6 +73,17 @@ impl Pass {
         }
     }
 
+    /// Whether the pass rewrites the stream. The pass of a metadata
+    /// extraction alone only reads it
+    fn changes_stream(&self) -> bool {
+        match self {
+            Pass::Dovi {
+                dolby_vision,
+                hdr10plus,
+            } => dolby_vision.is_some() || hdr10plus.is_some(),
+        }
+    }
+
     /// The pass from `input` to `output`, with the metadata files it reads.
     /// `generated` is the RPU file made before the passes
     fn conversion(
@@ -191,6 +202,12 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
 }
 
 impl Chain {
+    /// Whether a pass rewrites the stream. A chain that only reads leaves
+    /// the track as its source has it
+    pub(crate) fn changes_stream(&self) -> bool {
+        self.passes.iter().any(Pass::changes_stream)
+    }
+
     /// Adds the chain's steps to `graph` and returns the stream the last
     /// pass writes. The first pass reads the track out of `source`, whose
     /// `format` numbers the track `number`. The last pass writes the

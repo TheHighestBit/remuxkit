@@ -293,8 +293,20 @@ pub fn view<'a>(
             let locked = file.job.is_some();
             let header = container(header(file, &sources[0], &edits.spec, locked))
                 .padding(padding::bottom(14).left(SIDE).right(SIDE));
+            let table = responsive(move |size| {
+                tracks(
+                    sources,
+                    edits,
+                    &file.picks,
+                    &plan.warnings,
+                    state,
+                    covers,
+                    size.width,
+                )
+            });
 
-            // the covered pane keeps its header and shows nothing else
+            // while a job holds the file, its tracks show through the cover
+            // and only scroll
             if let Some(job) = &file.job {
                 let line = match job {
                     JobState::Queued => "Tracks are locked while the job is queued",
@@ -304,27 +316,10 @@ pub fn view<'a>(
                     }
                 };
 
-                return column![
-                    header,
-                    widgets::hairline(|t| t.border),
-                    widgets::cover(line)
-                ]
-                .into();
+                return column![header, widgets::cover(line, widgets::inert(table))].into();
             }
 
-            column![
-                header,
-                responsive(move |size| tracks(
-                    sources,
-                    edits,
-                    &file.picks,
-                    &plan.warnings,
-                    state,
-                    covers,
-                    size.width
-                ))
-            ]
-            .into()
+            column![header, table].into()
         }
     }
 }

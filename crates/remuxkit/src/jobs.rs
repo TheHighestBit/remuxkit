@@ -11,7 +11,7 @@ use remuxkit_core::changes::Change;
 use remuxkit_core::error::Error;
 use remuxkit_core::estimate::Estimate;
 use remuxkit_core::job::{Extracted, JobReport, Verification};
-use remuxkit_core::plan::{Plan, StepInfo, StepKind};
+use remuxkit_core::plan::{JobSteps, Plan, StepInfo, StepKind, StepState};
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::span::{Part, Role};
@@ -86,11 +86,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
     match &file.job {
         Some(JobState::Running {
             run,
-            progress,
-            step,
-            verifying,
             started,
-            step_started,
             canceller,
             cancelling,
         }) => {
@@ -102,15 +98,10 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
 
             column![
                 output_section(&run.spec, false, false),
-                progress_section(
-                    run,
-                    *progress,
-                    (*step, *verifying),
-                    (*started, *step_started)
-                ),
+                progress_section(run, *started),
                 middle(details),
                 cancel_section(
-                    run.step(*step).is_none_or(|s| s.interruptible),
+                    run.steps.running().is_none_or(|(_, s)| s.interruptible),
                     canceller.is_some() && !cancelling,
                     *cancelling
                 ),
@@ -219,9 +210,12 @@ fn queue_row<'a>(file: &'a FileEntry, active: bool, palette: &Theme) -> Element<
         Some(JobState::Running {
             cancelling: true, ..
         }) => Some("cancelling…".to_owned()),
-        Some(JobState::Running {
-            progress: Some(p), ..
-        }) => Some(format!("{:.0}%", p * 100.0)),
+        Some(JobState::Running { run, .. }) => {
+            run.steps.progress().map(|p| match step_count(&run.steps) {
+                Some(count) => format!("{count} · {:.0}%", p * 100.0),
+                None => format!("{:.0}%", p * 100.0),
+            })
+        }
         _ => None,
     };
 
@@ -342,7 +336,7 @@ fn finished<'a>(
         Err(_) => ("Failed", palette.danger_text),
     };
 
-    let headline = row![
+    let mut headline = row![
         container(space())
             .width(9)
             .height(9)
@@ -354,17 +348,12 @@ fn finished<'a>(
     ]
     .spacing(8)
     .align_y(Center);
-
-    let mut notes = Vec::new();
-    if let Ok(report) = result {
-        match &report.verification {
-            Verification::Clean => notes.push("verified clean".to_owned()),
-            Verification::Diverged(d) => notes.push(plural(d.len(), "divergence")),
-            Verification::Failed(_) => notes.push("verification failed".to_owned()),
-        }
-    }
-    if !run.warnings.is_empty() {
-        notes.push(plural(run.warnings.len(), "warning"));
+    // a run that never got going has no useful time
+    if took.as_secs() > 0 {
+        let took = mono(format_duration(took.as_secs_f64()))
+            .size(theme::text::SMALL)
+            .style(theme::text::soft);
+        headline = headline.push(space().width(Fill)).push(took);
     }
 
     let mut facts: Vec<Fact> = Vec::new();
@@ -393,20 +382,13 @@ fn finished<'a>(
         }
     }
 
-    // a run that never got going has no useful time
-    if took.as_secs() > 0 {
-        facts.push(("took", format_duration(took.as_secs_f64()), |t| t.text_soft));
-    }
-
-    let mut result_section = column![title("RESULT".to_owned()), headline].spacing(8);
-    if !notes.is_empty() {
-        result_section = result_section.push(
-            mono(notes.join(" · "))
-                .size(theme::text::SMALL)
-                .style(theme::text::dim),
-        );
-    }
-    result_section = result_section.push(facts_grid(facts));
+    let result_section = column![
+        title("RESULT".to_owned()),
+        headline,
+        facts_grid(facts),
+        column![title("STEPS".to_owned()), finished_steps(run, result)].spacing(6),
+    ]
+    .spacing(8);
 
     let mut details: Vec<Element<'a, Message>> = Vec::new();
     match result {
@@ -486,13 +468,21 @@ fn extracted_summary(extracted: &[Extracted]) -> Option<String> {
     ))
 }
 
-/// The rail's verb while a step of this kind runs
-pub fn step_verb(kind: StepKind) -> &'static str {
-    match kind {
-        StepKind::Extract => "extracting",
-        StepKind::Transform => "converting",
-        StepKind::Remux => "remuxing",
-        StepKind::EditInPlace => "applying",
+/// Which step of the plan is running, `1/2` for the first of two. `None`
+/// for a plan of one step, and while no step runs
+pub fn step_count(steps: &JobSteps) -> Option<String> {
+    let total = steps.steps().len();
+    let (at, _) = steps.running()?;
+
+    (total > 1).then(|| format!("{}/{total}", at + 1))
+}
+
+/// How full a running job's bar is: the running step's share. The bar is
+/// full while the verify runs, since every step is done by then
+pub fn bar_share(steps: &JobSteps) -> f32 {
+    match steps.progress() {
+        _ if steps.verifying() => 1.0,
+        progress => progress.unwrap_or(0.0),
     }
 }
 
@@ -517,36 +507,36 @@ fn middle<'a>(details: Vec<Element<'a, Message>>) -> Element<'a, Message> {
         .into()
 }
 
-/// The bar, the status line and what the driver has said about its steps
-fn progress_section<'a>(
-    run: &'a Run,
-    progress: Option<f32>,
-    (step, verifying): (Option<usize>, bool),
-    (started, step_started): (Instant, Instant),
-) -> Element<'a, Message> {
-    let kind = run.step(step).map(|s| s.kind);
-    let heading = title(
-        match kind {
-            Some(StepKind::Extract) => "EXTRACTING",
-            Some(StepKind::Transform) => "CONVERTING",
-            Some(StepKind::EditInPlace) => "EDITING IN PLACE",
-            Some(StepKind::Remux) | None => "REMUXING",
-        }
-        .to_owned(),
-    )
-    .style(theme::text::color(|t| t.running));
-    let bar = progress_bar(0.0..=1.0, progress.unwrap_or(0.0)).girth(6);
+/// The bar, the status line, and every step with the running one
+/// highlighted
+fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
+    let steps = &run.steps;
+    let now = Instant::now();
+    let kind = steps.running().map(|(_, step)| step.kind);
+    let heading = match kind {
+        _ if steps.verifying() => "VERIFYING".to_owned(),
+        Some(kind) => kind.verb().to_uppercase(),
+        // the driver probes and validates the sources first
+        None => "STARTING".to_owned(),
+    };
+    let heading = title(heading).style(theme::text::color(|t| t.running));
+    let bar = progress_bar(0.0..=1.0, bar_share(steps)).girth(6);
 
-    let status = match progress {
+    let elapsed = format_duration(now.duration_since(started).as_secs_f64());
+    let status = match steps.progress() {
+        _ if steps.verifying() => format!("{elapsed} elapsed"),
         // mkvpropedit reports no progress since it is instant
-        None if kind == Some(StepKind::EditInPlace) => "applying…".to_owned(),
-        None => "starting…".to_owned(),
+        None => match kind {
+            Some(kind @ StepKind::EditInPlace) => format!("{}…", kind.verb()),
+            _ => "starting…".to_owned(),
+        },
         Some(p) => {
-            let elapsed = started.elapsed().as_secs_f64();
-            let mut s = format!("{:.0}% · {} elapsed", p * 100.0, format_duration(elapsed));
-            if p > 0.01 {
+            let mut s = format!("{:.0}% · {elapsed} elapsed", p * 100.0);
+            if p > 0.01
+                && let Some(in_step) = steps.running_for(now)
+            {
                 // linear within the step, whose progress runs 0 to 1 on its own
-                let in_step = step_started.elapsed().as_secs_f64();
+                let in_step = in_step.as_secs_f64();
                 let left = in_step * (1.0 - f64::from(p)) / f64::from(p);
                 s.push_str(&format!(" · about {} left", format_duration(left)));
             }
@@ -554,36 +544,99 @@ fn progress_section<'a>(
         }
     };
 
-    let mut facts: Vec<Fact> = Vec::new();
-    match (
-        verifying,
-        step.and_then(|i| run.steps.get(i).map(|s| (i, s))),
-    ) {
-        (true, _) => facts.push(("step", "verifying".to_owned(), |t| t.text_soft)),
-        (false, Some((i, s))) => facts.push((
-            "step",
-            format!(
-                "{} of {} · {} · {}",
-                i + 1,
-                run.steps.len(),
-                s.title,
-                s.engine
-            ),
-            |t| t.text_soft,
-        )),
-        (false, None) => {}
-    }
-
     column![
         heading,
         bar,
         mono(status)
             .size(theme::text::SMALL)
             .style(theme::text::soft),
-        facts_grid(facts)
+        step_list(steps, "verify".to_owned(), now),
     ]
     .spacing(8)
     .into()
+}
+
+/// Every step of the plan in order, then the verify. A finished step shows how
+/// long it took. The one that runs shows its progress and how long it has run
+/// at `now`.
+fn step_list(steps: &JobSteps, verify: String, now: Instant) -> Element<'_, Message> {
+    let time = |state: StepState, took: Option<Duration>| {
+        let took = match state {
+            StepState::Running => steps.running_for(now),
+            StepState::Done | StepState::Failed | StepState::Pending => took,
+        };
+        let took = format_duration(took?.as_secs_f64());
+
+        match (state, steps.progress()) {
+            (StepState::Running, Some(p)) => Some(format!("{:.0}% · {took}", p * 100.0)),
+            _ => Some(took),
+        }
+    };
+    let rows = steps.steps().iter().enumerate().map(|(i, s)| {
+        let state = steps.state(i);
+        let label = format!("{}  {} · {}", i + 1, s.title, s.engine);
+        step_row(label, state, time(state, steps.took(i)))
+    });
+    let state = steps.verify_state();
+    let verify = step_row(verify, state, time(state, steps.verify_took()));
+
+    column(rows.chain([verify])).spacing(2).into()
+}
+
+/// Every step of a finished job with how long it took, then the verify and
+/// what it found
+fn finished_steps<'a>(
+    run: &'a Run,
+    result: Result<&'a JobReport, &'a Error>,
+) -> Element<'a, Message> {
+    let verify = match result.map(|report| &report.verification) {
+        Ok(Verification::Clean) => "verify · clean".to_owned(),
+        Ok(Verification::Diverged(d)) => format!("verify · {}", plural(d.len(), "divergence")),
+        Ok(Verification::Failed(_)) => "verify · failed".to_owned(),
+        Err(_) => "verify".to_owned(),
+    };
+
+    // no step runs once the job has ended, so the moment is only a formality
+    step_list(&run.steps, verify, Instant::now())
+}
+
+/// One step of a job, with its glyph, title, engine, and how long it has run or took
+fn step_row<'a>(label: String, state: StepState, time: Option<String>) -> Element<'a, Message> {
+    let marker: Element<'a, Message> = match state {
+        StepState::Done => theme::icon::glyph(theme::icon::CHECK)
+            .size(theme::text::SMALL)
+            .style(theme::text::dim)
+            .into(),
+        StepState::Running => widgets::spinner(10.0, true),
+        StepState::Failed => theme::icon::glyph(theme::icon::CLOSE)
+            .size(theme::text::SMALL)
+            .style(theme::text::danger)
+            .into(),
+        StepState::Pending => space().into(),
+    };
+    let ink = match state {
+        StepState::Done => theme::text::dim,
+        StepState::Running => theme::text::soft,
+        StepState::Failed => theme::text::danger,
+        StepState::Pending => theme::text::faint,
+    };
+    let mut line = row![
+        container(marker).width(12).center_x(12),
+        mono(label).size(theme::text::SMALL).style(ink),
+    ]
+    .spacing(8)
+    .align_y(Center);
+
+    if let Some(time) = time {
+        let time = mono(time).size(theme::text::SMALL).style(ink);
+        line = line.push(space().width(Fill)).push(time);
+    }
+    match state {
+        StepState::Running => widgets::strip_with(line.into(), |t| t.running, [4, 8]),
+        StepState::Failed => widgets::strip_with(line.into(), |t| t.danger, [4, 8]),
+        // the strip's rule is 2px wide, so the rows line up
+        StepState::Done | StepState::Pending => container(line).padding([4, 10]).into(),
+    }
 }
 
 /// Cancel and its one-line caption; a step that cannot be killed shows

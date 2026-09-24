@@ -1,4 +1,5 @@
 mod cover;
+mod inert;
 mod lead;
 pub mod sortable;
 mod spinner;
@@ -10,6 +11,7 @@ use iced::widget::{Button, button, container, row, space, text, tooltip};
 use iced::{Color, Fill, Padding, Shrink};
 
 pub use cover::cover;
+pub use inert::inert;
 pub use lead::lead;
 pub use spinner::{Clock, spinner};
 

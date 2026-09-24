@@ -84,6 +84,11 @@ pub fn slot(theme: &Theme) -> Style {
     Style::default().border(border::rounded(3).width(1).color(theme.border))
 }
 
+/// Dims the workbench while a job is running
+pub fn dim(theme: &Theme) -> Style {
+    Style::default().background(Color { a: 0.6, ..theme.bg })
+}
+
 /// The one text line on a covered pane
 pub fn cover_panel_text(theme: &Theme) -> Style {
     Style::default()

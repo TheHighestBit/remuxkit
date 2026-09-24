@@ -101,9 +101,9 @@ impl App {
 
         let mut body = column![name, status].spacing(4);
 
-        if let Some(JobState::Running { progress, .. }) = &file.job {
+        if let Some(JobState::Running { run, .. }) = &file.job {
             body = body.push(
-                progress_bar(0.0..=1.0, progress.unwrap_or(0.0))
+                progress_bar(0.0..=1.0, jobs::bar_share(&run.steps))
                     .girth(3)
                     .length(Fill),
             );
@@ -146,22 +146,25 @@ pub(super) fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) 
         JobState::Running {
             cancelling: true, ..
         } => ("cancelling…".to_owned(), theme::text::dim),
-        JobState::Running {
-            run,
-            progress,
-            step,
-            ..
-        } => {
-            let kind = run.step(*step).map(|s| s.kind);
-            let line = match progress {
+        JobState::Running { run, .. } => {
+            let steps = &run.steps;
+            let kind = steps.running().map(|(_, step)| step.kind);
+            let line = match steps.progress() {
+                _ if steps.verifying() => "verifying…".to_owned(),
                 // mkvpropedit reports no progress
-                None if kind == Some(StepKind::EditInPlace) => "applying…".to_owned(),
-                None => "starting…".to_owned(),
+                None => match kind {
+                    Some(kind @ StepKind::EditInPlace) => format!("{}…", kind.verb()),
+                    _ => "starting…".to_owned(),
+                },
                 Some(p) => format!(
                     "{} · {:.0}%",
-                    kind.map_or("remuxing", jobs::step_verb),
+                    kind.unwrap_or(StepKind::Remux).verb(),
                     p * 100.0
                 ),
+            };
+            let line = match jobs::step_count(steps) {
+                Some(count) => format!("{count} · {line}"),
+                None => line,
             };
             (line, |t: &Theme| text::Style {
                 color: Some(t.running),

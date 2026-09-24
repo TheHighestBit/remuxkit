@@ -8,7 +8,7 @@ use remuxkit_core::changes::{Change, changes};
 use remuxkit_core::error::{AvError, Error};
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::job::JobReport;
-use remuxkit_core::plan::{Plan, StepInfo, plan};
+use remuxkit_core::plan::{JobSteps, Plan, plan};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{Destination, HdrMetadataFiles, RemuxSpec, TrackRef, TrackSelection};
 
@@ -175,15 +175,8 @@ pub struct Run {
     /// The spec as it was when the run started
     pub spec: RemuxSpec,
     pub warnings: Vec<String>,
-    /// The plan's steps as compiled
-    pub steps: Vec<StepInfo>,
-}
-
-impl Run {
-    /// The step the driver is on, the first before it has sent any
-    pub fn step(&self, index: Option<usize>) -> Option<&StepInfo> {
-        self.steps.get(index.unwrap_or(0))
-    }
+    /// The plan's steps as compiled, and how far the job got in them
+    pub steps: JobSteps,
 }
 
 #[derive(Debug)]
@@ -192,14 +185,7 @@ pub enum JobState {
     Queued,
     Running {
         run: Run,
-        /// `None` until the first progress event
-        progress: Option<f32>,
-        /// The plan step current running, 1-based
-        step: Option<usize>,
-        verifying: bool,
         started: Instant,
-        /// When the current step began
-        step_started: Instant,
         /// `None` until the driver hands one back
         canceller: Option<JobCanceller>,
         /// Cancel was pressed; the driver is stopping

@@ -19,7 +19,7 @@ pub(crate) fn spinner(message: &'static str) -> ProgressBar {
 const SCALE: u64 = 1000;
 
 /// One plan step's bar; it stays on screen once finished, with its time
-pub(crate) fn bar(verb: &'static str) -> ProgressBar {
+pub(crate) fn bar(verb: String) -> ProgressBar {
     let pb = ProgressBar::new(SCALE).with_message(verb);
     pb.set_style(style("{eta_precise} left"));
     // the time keeps moving between progress lines
