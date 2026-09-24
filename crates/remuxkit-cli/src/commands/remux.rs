@@ -270,6 +270,10 @@ fn build_spec(
         });
     }
 
+    // the transforms name the metadata files they read, so extraction
+    // names don't clash with them
+    super::transform::add(&mut spec, &opts.dolby_vision)?;
+    super::transform::add_syncs(&mut spec, probes, &opts.sync)?;
     let items = [
         ("--extract", &opts.extract),
         ("--extract-attachment", &opts.extract_attachments),
@@ -280,8 +284,6 @@ fn build_spec(
         super::extract::add_extractions(&mut spec, probes, items, opts.extract_dir.as_deref())
             .map_err(|e| anyhow::anyhow!("{cli_option}: {e}"))?;
     }
-    super::transform::add(&mut spec, &opts.dolby_vision)?;
-    super::transform::add_syncs(&mut spec, probes, &opts.sync)?;
 
     Ok(spec)
 }

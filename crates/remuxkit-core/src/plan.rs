@@ -253,11 +253,15 @@ impl JobSteps {
 /// first, and `files` what the spec's metadata files were read to hold
 pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles) -> Plan {
     let graph = compile(spec, probes, anchor(spec));
-    // Steps waiting on each other are a compiler bug.
+    // Note that this will stat the output path
+    let errors = spec.validate(probes, files).err().unwrap_or_default();
+    // Steps waiting on each other in a valid spec are a compiler bug.
     // Fail loudly in debug builds but for release builds let
-    // the actual run fail later with a more useful error message
+    // the actual run fail later with a more useful error message.
+    // An invalid spec makes them when a job writes a file it also reads,
+    // and validate reports that
     let order = graph.order().unwrap_or_else(|cycle| {
-        debug_assert!(false, "{cycle}");
+        debug_assert!(!errors.is_empty(), "{cycle}");
         graph.indices().collect()
     });
 
@@ -265,7 +269,7 @@ pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles) ->
         changes: changes(spec, probes, files),
         steps: order.into_iter().map(|ix| graph[ix].info()).collect(),
         estimate: estimate(spec, probes),
-        errors: spec.validate(probes, files).err().unwrap_or_default(), // Note that this will stat the output path
+        errors,
         warnings: warnings(spec, probes),
     }
 }
@@ -273,9 +277,47 @@ pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles) ->
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::slice::from_ref;
 
     use super::*;
     use crate::job::{JobError, JobOutcome};
+    use crate::spec::{
+        DolbyVision, Extraction, Intents, PeakSource, RpuSource, TrackRef, TrackTransform,
+        VideoIntents,
+    };
+    use crate::testing::{hdr10, info};
+
+    #[test]
+    fn a_job_that_writes_a_file_it_reads_is_planned_with_the_clash() {
+        // generate reads the picked JSON and the conversion extracts HDR10+
+        // to it, so each step waits on the other
+        let mut probe = info(vec![hdr10(0)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        let track = TrackRef::input(0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    source: RpuSource::Hdr10Plus {
+                        peak: PeakSource::Histogram,
+                        file: Some("in.hdr10plus.json".into()),
+                    },
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
+            }),
+        });
+        spec.extracts
+            .push(Extraction::hdr10plus(track, "in.hdr10plus.json"));
+
+        let planned = plan(&spec, from_ref(&probe), &HdrMetadataFiles::new());
+        let clash = SpecError::ExtractPathClash {
+            path: "in.hdr10plus.json".into(),
+        };
+        assert!(planned.errors.contains(&clash), "got: {:?}", planned.errors);
+        assert_eq!(planned.steps.len(), 3, "every step is still listed");
+    }
 
     fn two_steps() -> JobSteps {
         let step = |title: &str, kind| StepInfo {

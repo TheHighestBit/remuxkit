@@ -183,7 +183,8 @@ pub fn metadata_path(spec: &RemuxSpec, dir: &Path, subject: ExtractRef) -> Optio
 }
 
 /// The names the job already writes or reads in `dir`: its extractions,
-/// its output and every source it reads
+/// its output, every source it reads and the metadata files its
+/// transforms read
 fn taken(spec: &RemuxSpec, dir: &Path) -> Vec<String> {
     let output = match &spec.destination {
         Destination::NewFile { path } => Some(path.as_path()),
@@ -195,6 +196,7 @@ fn taken(spec: &RemuxSpec, dir: &Path) -> Vec<String> {
         .map(Extraction::path)
         .chain(output)
         .chain(spec.read_sources())
+        .chain(spec.hdr_metadata_files())
         .filter(|path| same_path(path.parent().unwrap_or(Path::new("")), dir))
         .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
         .collect()
@@ -475,7 +477,7 @@ fn attachment_check(name: &str, expected: Option<u64>, size: Option<u64>) -> Opt
 mod tests {
     use super::*;
     use crate::probe::{RpuInfo, Track};
-    use crate::spec::{DolbyVision, DvTarget, VideoIntents};
+    use crate::spec::{DolbyVision, DvTarget, PeakSource, RpuSource, TrackTransform, VideoIntents};
     use crate::testing::{attachment, common, dolby_vision_7, info, subtitle, video};
 
     fn probed(codec_id: &str) -> (TrackCommon, TrackSelection) {
@@ -540,6 +542,25 @@ mod tests {
             None
         );
         assert_eq!(metadata_path(&spec, dir, ExtractRef::Attachment(1)), None);
+
+        // a picked file keeps its name, likely an earlier extraction's
+        spec.transforms.push(TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    source: RpuSource::Hdr10Plus {
+                        peak: PeakSource::Histogram,
+                        file: Some("movies/in.hdr10plus.json".into()),
+                    },
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
+            }),
+        });
+        assert_eq!(
+            metadata_path(&spec, dir, json),
+            Some(PathBuf::from("movies/in.0.hdr10plus.json"))
+        );
     }
 
     #[test]
