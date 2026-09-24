@@ -495,11 +495,27 @@ impl RemuxSpec {
             .map(|(_, path)| path)
     }
 
-    /// Whether an extraction reads `track`: its stream or its metadata
-    pub fn extracts_from(&self, track: TrackRef) -> bool {
-        self.extracts
-            .iter()
-            .any(|e| e.subject().track() == Some(track))
+    /// Whether an extraction carries a change to `track`
+    pub fn extraction_carries(&self, track: TrackRef, metadata: Option<ExtractRef>) -> bool {
+        self.extracts.iter().any(|e| {
+            let subject = e.subject();
+            subject == ExtractRef::Track(track) || Some(subject) == metadata
+        })
+    }
+
+    /// Whether the extractions carry every intent of `intents`
+    pub fn extractions_carry(&self, track: TrackRef, intents: &Intents) -> bool {
+        match intents {
+            Intents::Video(set) => {
+                let dolby_vision = set.dolby_vision.is_none()
+                    || self.extraction_carries(track, Some(ExtractRef::Rpu(track)));
+                let hdr10plus = set.hdr10plus.is_none()
+                    || self.extraction_carries(track, Some(ExtractRef::Hdr10Plus(track)));
+
+                dolby_vision && hdr10plus
+            }
+            Intents::Audio(_) | Intents::Subtitle(_) => self.extraction_carries(track, None),
+        }
     }
 
     /// The RPU files the transforms read
@@ -1055,9 +1071,13 @@ mod tests {
                 .all(|read| matches!(read, Err(HdrMetadataFileError::Io(_))))
         );
 
+        let intents = spec.transform(video).cloned().unwrap();
         spec.extracts.push(Extraction::rpu(video, "out.rpu.bin"));
-        assert!(spec.extracts_from(video));
-        assert!(!spec.extracts_from(TrackRef::input(1)));
+        assert!(!spec.extractions_carry(video, &intents));
+        spec.extracts
+            .push(Extraction::hdr10plus(video, "out.hdr10plus.json"));
+        assert!(spec.extractions_carry(video, &intents));
+        assert!(!spec.extractions_carry(TrackRef::input(1), &intents));
         assert_eq!(ExtractRef::Attachment(1).track(), None);
     }
 }

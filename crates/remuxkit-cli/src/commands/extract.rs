@@ -73,20 +73,22 @@ fn build_spec(
         );
     }
     super::transform::add(&mut spec, &opts.dolby_vision)?;
+    // the metadata files first, since they may carry the conversions
+    add_extractions(&mut spec, probes, &metadata, opts.dir.as_deref())?;
 
     for track in opts.dolby_vision.tracks() {
         let cli_option = opts.dolby_vision.cli_option(track);
         extractable(&spec, probes, track).map_err(|e| anyhow::anyhow!("{cli_option}: {e}"))?;
         let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(track));
-        let metadata = metadata.iter().any(|(subject, _)| {
-            matches!(subject, ExtractRef::Rpu(t) | ExtractRef::Hdr10Plus(t) if *t == track)
-        });
-        if !listed && !metadata {
+
+        let carried = spec
+            .transform(track)
+            .is_some_and(|intents| spec.extractions_carry(track, intents));
+        if !listed && !carried {
             items.push((ExtractRef::Track(track), None));
         }
     }
     items.extend(opts.attachments.iter().cloned());
-    items.extend(metadata);
     add_extractions(&mut spec, probes, &items, opts.dir.as_deref())?;
 
     Ok(spec)
@@ -541,6 +543,19 @@ mod tests {
         assert_eq!(
             spec.validate(from_ref(&clip), &HdrMetadataFiles::new()),
             Ok(())
+        );
+
+        // the HDR10+ file carries no Dolby Vision option, so the stream is
+        // written beside it
+        opts.extract_rpus.clear();
+        opts.extract_hdr10plus = vec![(ExtractRef::Hdr10Plus(TrackRef::input(0)), None)];
+        let spec = build_spec(from_ref(&clip), "movies/in.mkv".into(), &opts).unwrap();
+        assert_eq!(
+            paths(&spec),
+            [
+                Path::new("movies/in.hdr10plus.json"),
+                Path::new("movies/in.en.hevc")
+            ]
         );
     }
 

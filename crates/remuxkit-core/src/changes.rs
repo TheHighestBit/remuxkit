@@ -5,9 +5,9 @@ use crate::probe::{
 };
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
-    self, AudioEncode, AudioIntents, Destination, Edit, Extraction, Hdr10Plus, HdrMetadataFiles,
-    Intents, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection, VideoIntents,
-    attachment_name, starting_rpu,
+    self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
+    HdrMetadataFiles, Intents, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
+    VideoIntents, attachment_name, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -150,6 +150,23 @@ pub enum TransformChange {
         to: AudioEncode,
     },
     // TODO: the other video intents
+}
+
+impl TransformChange {
+    /// The metadata extraction of `track` the change shows in: its RPUs for
+    /// a Dolby Vision change, its HDR10+ metadata for an HDR10+ one. `None`
+    /// for a change only the stream shows
+    fn shown_in(&self, track: TrackRef) -> Option<ExtractRef> {
+        match self {
+            TransformChange::DolbyVision { .. }
+            | TransformChange::RpuSource(_)
+            | TransformChange::ActiveArea { .. }
+            | TransformChange::Level6 { .. }
+            | TransformChange::CmVersion { .. } => Some(ExtractRef::Rpu(track)),
+            TransformChange::Hdr10Plus(_) => Some(ExtractRef::Hdr10Plus(track)),
+            TransformChange::TrackSync(_) | TransformChange::AudioEncode { .. } => None,
+        }
+    }
 }
 
 impl Change {
@@ -538,7 +555,7 @@ fn transform_changes(
     track: TrackRef,
     kind: TrackKind,
     kept: bool,
-    extracted: bool,
+    spec: &RemuxSpec,
     intents: &Intents,
     probe: &MediaInfo,
     files: &HdrMetadataFiles,
@@ -574,7 +591,7 @@ fn transform_changes(
             track,
             kind,
             kept,
-            extracted,
+            extracted: spec.extraction_carries(track, change.shown_in(track)),
             change,
         })
         .collect()
@@ -709,7 +726,7 @@ pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles)
                 track,
                 kind,
                 kept,
-                spec.extracts_from(track),
+                spec,
                 intents,
                 &probes[track.source],
                 files,
@@ -1710,6 +1727,23 @@ mod tests {
             }
         ));
         assert!(!transform.needs_remux() && !transform.touches_container());
+
+        // an HDR10+ file does not show a Dolby Vision change, so the change
+        // still asks for the stream
+        s.extracts = vec![Extraction::hdr10plus(video, "in.hdr10plus.json")];
+        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let transform = out
+            .iter()
+            .find(|c| matches!(c, Change::Transform { .. }))
+            .unwrap();
+        assert!(matches!(
+            transform,
+            Change::Transform {
+                extracted: false,
+                ..
+            }
+        ));
+        assert!(transform.needs_remux());
 
         // in place the container keeps its own track, so a transform
         // nothing else carries asks for the remux

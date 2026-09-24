@@ -320,9 +320,10 @@ struct ExtractOpts {
     extract_hdr10plus: Vec<ExtractItem>,
 
     /// A conversion CLI option writes the converted stream, so its track
-    /// need not be listed. When the track's RPUs or HDR10+ metadata are extracted,
-    /// those files are written instead. Listing the track writes the stream
-    /// as well
+    /// need not be listed. When the track's metadata files carry every
+    /// option, only those files are written: the RPUs carry the Dolby Vision
+    /// options, the HDR10+ metadata the HDR10+ ones. Listing the track writes
+    /// the stream as well
     #[command(flatten)]
     dolby_vision: DolbyVisionOpts,
 

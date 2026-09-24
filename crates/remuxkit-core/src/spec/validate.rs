@@ -117,7 +117,9 @@ pub enum SpecError {
     #[error("track {track} is not a {kind} track")]
     TransformKind { track: TrackRef, kind: TrackKind },
 
-    #[error("track {track} is transformed, but it is not in the output and not extracted")]
+    #[error(
+        "track {track} is transformed, but it is not in the output and no extraction carries its transform"
+    )]
     TransformUnused { track: TrackRef },
 
     #[error(
@@ -463,9 +465,9 @@ impl RemuxSpec {
             // blockers ask for the remux
             let kept = matches!(self.destination, Destination::NewFile { .. })
                 && self.tracks.iter().any(|s| s.track_ref() == track);
-            // an extraction of the track or of its metadata carries the
-            // transform as well
-            if !kept && !self.in_place() && !self.extracts_from(track) {
+            // an extraction of the track carries the transform as well, and
+            // a metadata extraction the intents that show in it
+            if !kept && !self.in_place() && !self.extractions_carry(track, &t.intents) {
                 errors.push(SpecError::TransformUnused { track });
             }
             if *kind != t.intents.kind() {
@@ -1729,6 +1731,23 @@ mod tests {
         assert_eq!(
             unused.validate(from_ref(&probe), &HdrMetadataFiles::new()),
             Err(vec![SpecError::TransformUnused { track: video }])
+        );
+
+        // an RPU extraction carries the Dolby Vision intent. An HDR10+
+        // extraction does not
+        let mut carried = unused.clone();
+        carried.extracts = vec![Extraction::rpu(video, "in.rpu.bin")];
+        assert_eq!(
+            carried.validate(from_ref(&probe), &HdrMetadataFiles::new()),
+            Ok(())
+        );
+        carried.extracts = vec![Extraction::hdr10plus(video, "in.hdr10plus.json")];
+        let errors = carried
+            .validate(from_ref(&probe), &HdrMetadataFiles::new())
+            .unwrap_err();
+        assert!(
+            errors.contains(&SpecError::TransformUnused { track: video }),
+            "got: {errors:?}"
         );
 
         // a video intent on the audio track
