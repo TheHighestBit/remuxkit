@@ -1,7 +1,7 @@
 use hevc_parser::HevcParser;
 use hevc_parser::hevc::{NAL_BLA_W_LP, NAL_CRA_NUT};
 
-use super::Unit;
+use super::{Failure, Unit};
 
 /// An access unit's number in decode order and in display order, both
 /// counted from 0
@@ -70,16 +70,32 @@ pub(crate) fn is_irap(nals: Unit) -> bool {
 /// call. `seen` counts the frames returned before.
 ///
 /// The parser numbers a segment at each IRAP slice, and the last segment
-/// when the stream is finished. It does so only with `parse_nals` enabled
-pub(crate) fn presented(parser: &HevcParser, seen: &mut usize) -> Vec<Placed> {
+/// when the stream is finished. It does so only with `parse_nals` enabled.
+///
+/// The parser keeps a picture order count unsigned. A count below zero
+/// wraps to a huge number and sorts its frame last, so such a frame fails
+/// the pass. Leading pictures before an IDR have one, and so does a stream
+/// cut at a CRA
+pub(crate) fn presented(parser: &HevcParser, seen: &mut usize) -> Result<Vec<Placed>, Failure> {
     let frames = &parser.ordered_frames()[*seen..];
     *seen += frames.len();
 
     frames
         .iter()
-        .map(|frame| Placed {
-            decoded: frame.decoded_number,
-            display: frame.presentation_number,
+        .map(|frame| {
+            if frame.first_slice.output_picture_number > i64::MAX as u64 {
+                return Err(Failure::Stream(format!(
+                    "frame {} in stream order has a picture order count below zero, which the \
+                     HEVC parser cannot put in display order. Mux the stream into Matroska \
+                     first, whose timestamps give the order",
+                    frame.decoded_number
+                )));
+            }
+
+            Ok(Placed {
+                decoded: frame.decoded_number,
+                display: frame.presentation_number,
+            })
         })
         .collect()
 }
@@ -229,12 +245,14 @@ mod tests {
             _nals: &[NALUnit],
             _chunk: &[u8],
         ) -> anyhow::Result<()> {
-            self.placed.extend(presented(parser, &mut self.seen));
+            let placed = presented(parser, &mut self.seen).map_err(|f| anyhow::anyhow!("{f:?}"))?;
+            self.placed.extend(placed);
             Ok(())
         }
 
         fn finalize(&mut self, parser: &HevcParser) -> anyhow::Result<()> {
-            self.placed.extend(presented(parser, &mut self.seen));
+            let placed = presented(parser, &mut self.seen).map_err(|f| anyhow::anyhow!("{f:?}"))?;
+            self.placed.extend(placed);
             Ok(())
         }
     }

@@ -332,7 +332,7 @@ impl<W: Write> IoProcessor for Driver<'_, W> {
             let written = self.pass.nal(&chunk[nal.start..nal.end]);
             self.checked(written)?;
         }
-        let placed = self.pass.placed(presented(parser, &mut self.seen));
+        let placed = presented(parser, &mut self.seen).and_then(|placed| self.pass.placed(placed));
         self.checked(placed)?;
         self.progress.at(self.reading.bytes.load(Relaxed));
 
@@ -340,7 +340,7 @@ impl<W: Write> IoProcessor for Driver<'_, W> {
     }
 
     fn finalize(&mut self, parser: &HevcParser) -> anyhow::Result<()> {
-        let placed = self.pass.placed(presented(parser, &mut self.seen));
+        let placed = presented(parser, &mut self.seen).and_then(|placed| self.pass.placed(placed));
 
         self.checked(placed)
     }

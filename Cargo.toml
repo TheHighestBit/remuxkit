@@ -1,3 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+
+# hevc_parser keeps a picture order count unsigned, so a count below zero
+# overflows. That panics in a debug build and wraps in a release build.
+# Debug builds wrap too, so both reach the check in
+# `dovi::display_order::presented`
+[profile.dev.package.hevc_parser]
+overflow-checks = false
