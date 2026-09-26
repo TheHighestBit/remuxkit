@@ -499,7 +499,8 @@ impl App {
                             let reprobe = run.spec.in_place();
                             file.job = Some(JobState::Done { run, report, took });
 
-                            return self.settle(id, reprobe);
+                            let settled = self.settle(id, reprobe);
+                            return Task::batch([settled, self.request_attention()]);
                         }
                         JobUpdate::Failed(e) => {
                             let Some((run, took)) = end_run(file, Err(&e)) else {
@@ -516,16 +517,18 @@ impl App {
                                     .steps
                                     .failed()
                                     .is_none_or(|(_, s)| s.kind == plan::StepKind::EditInPlace);
-                            file.job = match e.as_ref() {
-                                Error::Job(JobError::Cancelled) => None,
-                                _ => Some(JobState::Failed {
-                                    run,
-                                    error: e,
-                                    took,
-                                }),
-                            };
+                            let cancelled = matches!(e.as_ref(), Error::Job(JobError::Cancelled));
+                            file.job = (!cancelled).then_some(JobState::Failed {
+                                run,
+                                error: e,
+                                took,
+                            });
 
-                            return self.settle(id, reprobe);
+                            let settled = self.settle(id, reprobe);
+                            if cancelled {
+                                return settled;
+                            }
+                            return Task::batch([settled, self.request_attention()]);
                         }
                     }
                 }
@@ -533,6 +536,10 @@ impl App {
                 Task::none()
             }
             Message::Tick => Task::none(),
+            // X11 keeps an attention request until it is taken back
+            Message::Focused => {
+                window::latest().and_then(|id| window::request_user_attention(id, None))
+            }
             Message::CloseRequested => {
                 self.closing = true;
                 self.queue.clear();
@@ -653,6 +660,18 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Flashes the taskbar button or bounces the dock icon once no job
+    /// runs. A focused window ignores it
+    fn request_attention(&self) -> Task<Message> {
+        if self.job_running() {
+            return Task::none();
+        }
+
+        window::latest().and_then(|id| {
+            window::request_user_attention(id, Some(window::UserAttention::Informational))
+        })
+    }
+
     /// After a job: the source is probed afresh when the job may have
     /// rewritten it, else the plan is refreshed, since the output now
     /// exists; then the queue moves on
@@ -678,11 +697,7 @@ impl App {
     /// Start the queue's head once the single job slot is free; with the
     /// window closed, a free slot means there is nothing left to wait for
     fn pump(&mut self) -> Task<Message> {
-        let busy = self
-            .files
-            .iter()
-            .any(|f| matches!(f.job, Some(JobState::Running { .. })));
-        if busy {
+        if self.job_running() {
             return Task::none();
         }
 

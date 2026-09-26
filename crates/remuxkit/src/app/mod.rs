@@ -117,6 +117,8 @@ pub enum Message {
     Tick,
     /// The window's close button
     CloseRequested,
+    /// The window came to the front
+    Focused,
 }
 
 #[derive(Debug, Clone)]
@@ -201,14 +203,11 @@ impl App {
                 Some(Message::WindowResized(size.width))
             }
             Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
+            Event::Window(window::Event::Focused) => Some(Message::Focused),
             _ => None,
         });
 
-        let running = self
-            .files
-            .iter()
-            .any(|f| matches!(f.job, Some(JobState::Running { .. })));
-        let tick = if running {
+        let tick = if self.job_running() {
             iced::time::every(Duration::from_millis(500)).map(|_| Message::Tick)
         } else {
             Subscription::none()
@@ -226,6 +225,13 @@ impl App {
 
     fn active_file(&self) -> Option<&FileEntry> {
         self.files.get(self.active?)
+    }
+
+    /// Whether the single job slot is taken
+    fn job_running(&self) -> bool {
+        self.files
+            .iter()
+            .any(|f| matches!(f.job, Some(JobState::Running { .. })))
     }
 
     /// The running job on top, then the queued jobs in order, then the rest
