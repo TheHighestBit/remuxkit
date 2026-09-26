@@ -203,7 +203,7 @@ pub(crate) fn write_uint_like(out: &mut Vec<u8>, child: &Child, value: u64) {
 }
 
 /// The bytes a CRC-32 element takes
-pub(crate) const CRC_LENGTH: usize = 6;
+const CRC_LENGTH: usize = 6;
 
 /// The master `header` names, resized to hold `data`. With `crc`, a
 /// CRC-32 of `data` comes first, as the master's first child
@@ -212,31 +212,46 @@ pub(crate) fn write_master(out: &mut Vec<u8>, header: Header, crc: bool, data: &
     header.resized(size as u64).write(out);
 
     if crc {
-        write_element(out, id::CRC_32, &crc32fast::hash(data).to_le_bytes());
+        write_crc(out, data);
     }
     out.extend_from_slice(data);
 }
 
-/// The master `header` names, rebuilt from its `data` child by child:
-/// `write` is given each child but a CRC-32. Where the master had a CRC-32,
-/// a new one covers what `write` wrote
+/// The master `header` names, rebuilt from its `data` child by child.
+/// `write` is given each child but a CRC-32, and the master's data so far.
+/// A CRC-32 first child keeps its place, computed anew over the rest. One
+/// anywhere else is left out, since it may only come first
 pub(crate) fn rebuild<'a>(
     out: &mut Vec<u8>,
     header: Header,
     data: &'a [u8],
     mut write: impl FnMut(&mut Vec<u8>, Child<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let elements = children(data)?;
+    let crc = elements.first().is_some_and(|c| c.header.id == id::CRC_32);
     let mut body = Vec::with_capacity(data.len());
-    let mut crc = false;
-    for child in children(data)? {
-        match child.header.id {
-            id::CRC_32 => crc = true,
-            _ => write(&mut body, child)?,
+    if crc {
+        body.resize(CRC_LENGTH, 0);
+    }
+    for child in elements {
+        if child.header.id != id::CRC_32 {
+            write(&mut body, child)?;
         }
     }
+    if crc {
+        let mut element = Vec::with_capacity(CRC_LENGTH);
+        write_crc(&mut element, &body[CRC_LENGTH..]);
+        body[..CRC_LENGTH].copy_from_slice(&element);
+    }
 
-    write_master(out, header, crc, &body);
+    header.resized(body.len() as u64).write(out);
+    out.extend(body);
     Ok(())
+}
+
+/// A CRC-32 element over `data`
+fn write_crc(out: &mut Vec<u8>, data: &[u8]) {
+    write_element(out, id::CRC_32, &crc32fast::hash(data).to_le_bytes());
 }
 
 /// A Void of exactly `length` bytes, its header included. No element takes

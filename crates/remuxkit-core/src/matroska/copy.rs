@@ -4,8 +4,8 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::ebml::{
-    CRC_LENGTH, Child, Header, child, children, read_uint, read_vint, rebuild, vint_length,
-    write_master, write_uint, write_uint_like, write_vint, write_void,
+    Child, Header, child, children, read_uint, read_vint, rebuild, vint_length, write_uint,
+    write_uint_like, write_vint, write_void,
 };
 use super::id::{self, Id};
 use super::index::{CuedBlock, Cues, Found, SEEK_HEAD_SPAN, listed, seek_entries, write_seek_head};
@@ -648,23 +648,21 @@ impl Copier {
     fn write_cluster(&mut self, cluster: Cluster) -> Result<(), Error> {
         let position = self.written - self.segment_data;
         let cued = self.cues.names(cluster.source);
-        let mut body = Vec::with_capacity(cluster.data.len());
-        let mut crc = false;
+        let prev_size = self.prev_size;
         let mut number = 0;
 
-        // each cued block, and where it went with `relative` counted in
-        // `body`
+        // each cued block, and where it went
         let mut found = Vec::new();
         let mut ranks: HashMap<(u64, u64), usize> = HashMap::new();
-        for child in children(&cluster.data)? {
-            match (child.header.id, self.prev_size) {
-                (id::CRC_32, _) => crc = true,
-                (id::POSITION, _) => write_uint_like(&mut body, &child, position),
-                (id::PREV_SIZE, Some(size)) => write_uint_like(&mut body, &child, size),
+        let mut element = Vec::with_capacity(cluster.data.len() + 16);
+        rebuild(&mut element, cluster.header, &cluster.data, |out, child| {
+            match (child.header.id, prev_size) {
+                (id::POSITION, _) => write_uint_like(out, &child, position),
+                (id::PREV_SIZE, Some(size)) => write_uint_like(out, &child, size),
                 (id::SIMPLE_BLOCK | id::BLOCK_GROUP, _) => {
                     let head = block_head(block_data(&child)?)?;
                     let Some(track) = self.tracks.output(head.track) else {
-                        continue;
+                        return Ok(());
                     };
                     number += 1;
                     if cued {
@@ -680,38 +678,33 @@ impl Copier {
                             rank: *rank,
                         };
                         *rank += 1;
+                        // from the cluster's data, its CRC-32 included
                         let at = Found {
                             cluster: position,
-                            relative: body.len() as u64,
+                            relative: out.len() as u64,
                             number,
                             track,
                         };
                         found.push((block, at));
                     }
                     match cluster.frames.get(&child.at) {
-                        None if track == head.track => body.extend_from_slice(child.bytes),
-                        frame => write_block(&mut body, &child, track, frame.map(Vec::as_slice))?,
+                        None if track == head.track => out.extend_from_slice(child.bytes),
+                        frame => write_block(out, &child, track, frame.map(Vec::as_slice))?,
                     }
                 }
-                _ => body.extend_from_slice(child.bytes),
+                _ => out.extend_from_slice(child.bytes),
             }
-        }
+            Ok(())
+        })?;
         if number == 0 {
             return Ok(());
         }
 
-        // a relative position counts from the cluster's data, its CRC-32
-        // included
-        let before = if crc { CRC_LENGTH as u64 } else { 0 };
         for (block, at) in found {
-            let relative = before + at.relative;
-            self.cues.found(block, Found { relative, ..at });
+            self.cues.found(block, at);
         }
-
-        let mut out = Vec::with_capacity(body.len() + 16);
-        write_master(&mut out, cluster.header, crc, &body);
-        self.prev_size = Some(out.len() as u64);
-        self.write(&out)
+        self.prev_size = Some(element.len() as u64);
+        self.write(&element)
     }
 
     /// `header`'s element, with the track set's changes to Tracks and
@@ -752,40 +745,38 @@ fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
 
 /// The EBML header, with DocTypeVersion at least 4 and EBMLMaxSizeLength
 /// at least 8: BlockAdditionMapping is a version 4 element, and the
-/// Segment's size takes eight bytes
+/// Segment's size takes eight bytes. A missing DocTypeVersion is added
+/// after DocType
 fn write_ebml_header(out: &mut Vec<u8>, header: Header, data: &[u8]) -> Result<(), Error> {
-    let mut body = Vec::new();
-    let mut crc = false;
-    let mut versioned = false;
-    for child in children(data)? {
+    let fields = children(data)?;
+    let doc_type = (fields.iter())
+        .find(|c| c.header.id == id::DOC_TYPE)
+        .ok_or_else(|| Error::Format("the EBML header has no DocType".to_owned()))?;
+    let doc_type = String::from_utf8_lossy(doc_type.data);
+    let doc_type = doc_type.trim_end_matches('\0');
+    if doc_type != "matroska" {
+        return Err(Error::Format(format!(
+            "the input is {doc_type:?}, not matroska"
+        )));
+    }
+    let versioned = fields.iter().any(|c| c.header.id == id::DOC_TYPE_VERSION);
+
+    rebuild(out, header, data, |out, child| {
         match child.header.id {
-            id::CRC_32 => crc = true,
-            id::DOC_TYPE => {
-                let doc_type = String::from_utf8_lossy(child.data);
-                let doc_type = doc_type.trim_end_matches('\0');
-                if doc_type != "matroska" {
-                    return Err(Error::Format(format!(
-                        "the input is {doc_type:?}, not matroska"
-                    )));
-                }
-                body.extend_from_slice(child.bytes);
+            id::DOC_TYPE if !versioned => {
+                out.extend_from_slice(child.bytes);
+                write_uint(out, id::DOC_TYPE_VERSION, 4);
             }
             id::DOC_TYPE_VERSION => {
-                versioned = true;
-                write_uint_like(&mut body, &child, read_uint(child.data)?.max(4));
+                write_uint_like(out, &child, read_uint(child.data)?.max(4));
             }
             id::EBML_MAX_SIZE_LENGTH => {
-                write_uint_like(&mut body, &child, read_uint(child.data)?.max(8));
+                write_uint_like(out, &child, read_uint(child.data)?.max(8));
             }
-            _ => body.extend_from_slice(child.bytes),
+            _ => out.extend_from_slice(child.bytes),
         }
-    }
-    if !versioned {
-        write_uint(&mut body, id::DOC_TYPE_VERSION, 4);
-    }
-
-    write_master(out, header, crc, &body);
-    Ok(())
+        Ok(())
+    })
 }
 
 /// `element`, a SimpleBlock or a BlockGroup, as a block of `track`, with
@@ -927,7 +918,7 @@ mod tests {
 
     use super::*;
     use crate::matroska::check::{Checked, check};
-    use crate::matroska::ebml::uint_child;
+    use crate::matroska::ebml::{uint_child, write_master};
     use crate::testing::{
         Element, block, block_group, cluster, cue_point, ebml_header, matroska, seek_head,
         simple_block, track_entry,

@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::Error;
 use super::ebml::{
-    Child, Header, children, read_uint, write_element, write_master, write_uint, write_void,
+    Child, Header, children, read_uint, rebuild, write_element, write_master, write_uint,
+    write_void,
 };
 use super::id::{self, Id};
 
@@ -230,23 +231,24 @@ impl Cues {
         let mut k = 0;
         for point in &self.points {
             let point_header = Header::parse(point)?;
-            let mut body = Vec::new();
-            let (mut crc, mut kept) = (false, false);
-            for child in children(&point[point_header.len()..])? {
+            let point_data = &point[point_header.len()..];
+            let mut written = Vec::new();
+            let mut kept = false;
+            rebuild(&mut written, point_header, point_data, |out, child| {
                 match child.header.id {
-                    id::CRC_32 => crc = true,
                     id::CUE_TRACK_POSITIONS => {
                         if let (.., Some(found)) = self.positions[k] {
-                            write_positions(&mut body, &child, found)?;
+                            write_positions(out, &child, found)?;
                             kept = true;
                         }
                         k += 1;
                     }
-                    _ => body.extend_from_slice(child.bytes),
+                    _ => out.extend_from_slice(child.bytes),
                 }
-            }
+                Ok(())
+            })?;
             if kept {
-                write_master(&mut data, point_header, crc, &body);
+                data.extend(written);
             }
         }
         if data.is_empty() {
@@ -258,30 +260,30 @@ impl Cues {
     }
 }
 
-/// `positions` pointing at `found`. CueCodecState becomes 0, and
-/// CueReference is left out
+/// `positions` pointing at `found`. A missing CueRelativePosition is added
+/// after CueClusterPosition. CueCodecState becomes 0, and CueReference is
+/// left out
 fn write_positions(out: &mut Vec<u8>, positions: &Child, found: Found) -> Result<(), Error> {
-    let mut body = Vec::new();
-    let (mut crc, mut relative) = (false, false);
-    for field in children(positions.data)? {
-        match field.header.id {
-            id::CRC_32 => crc = true,
-            id::CUE_TRACK => write_uint(&mut body, field.header.id, found.track),
-            id::CUE_CLUSTER_POSITION => write_uint(&mut body, field.header.id, found.cluster),
-            id::CUE_RELATIVE_POSITION => {
-                relative = true;
-                write_uint(&mut body, field.header.id, found.relative);
-            }
-            id::CUE_BLOCK_NUMBER => write_uint(&mut body, field.header.id, found.number),
-            id::CUE_CODEC_STATE => write_uint(&mut body, field.header.id, 0),
-            id::CUE_REFERENCE => {}
-            _ => body.extend_from_slice(field.bytes),
-        }
-    }
-    if !relative {
-        write_uint(&mut body, id::CUE_RELATIVE_POSITION, found.relative);
-    }
+    let fields = children(positions.data)?;
+    let relative = fields
+        .iter()
+        .any(|f| f.header.id == id::CUE_RELATIVE_POSITION);
 
-    write_master(out, positions.header, crc, &body);
-    Ok(())
+    rebuild(out, positions.header, positions.data, |out, field| {
+        match field.header.id {
+            id::CUE_TRACK => write_uint(out, field.header.id, found.track),
+            id::CUE_CLUSTER_POSITION => {
+                write_uint(out, field.header.id, found.cluster);
+                if !relative {
+                    write_uint(out, id::CUE_RELATIVE_POSITION, found.relative);
+                }
+            }
+            id::CUE_RELATIVE_POSITION => write_uint(out, field.header.id, found.relative),
+            id::CUE_BLOCK_NUMBER => write_uint(out, field.header.id, found.number),
+            id::CUE_CODEC_STATE => write_uint(out, field.header.id, 0),
+            id::CUE_REFERENCE => {}
+            _ => out.extend_from_slice(field.bytes),
+        }
+        Ok(())
+    })
 }
