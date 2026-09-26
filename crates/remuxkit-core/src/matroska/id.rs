@@ -2,9 +2,13 @@
 pub(crate) type Id = u32;
 
 pub(crate) const EBML: Id = 0x1A45DFA3;
+pub(crate) const EBML_VERSION: Id = 0x4286;
+pub(crate) const EBML_READ_VERSION: Id = 0x42F7;
+pub(crate) const EBML_MAX_ID_LENGTH: Id = 0x42F2;
 pub(crate) const EBML_MAX_SIZE_LENGTH: Id = 0x42F3;
 pub(crate) const DOC_TYPE: Id = 0x4282;
 pub(crate) const DOC_TYPE_VERSION: Id = 0x4287;
+pub(crate) const DOC_TYPE_READ_VERSION: Id = 0x4285;
 
 pub(crate) const VOID: Id = 0xEC;
 pub(crate) const CRC_32: Id = 0xBF;

@@ -135,7 +135,7 @@ pub(crate) fn children(data: &[u8]) -> Result<Vec<Child<'_>>, Error> {
 }
 
 /// The child at `at` in `data`
-fn child(data: &[u8], at: usize) -> Result<Child<'_>, Error> {
+pub(crate) fn child(data: &[u8], at: usize) -> Result<Child<'_>, Error> {
     let header = Header::parse(&data[at..])?;
     let Some(size) = header.size else {
         let id = header.id;
