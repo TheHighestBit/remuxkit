@@ -13,6 +13,10 @@ const BUFFER: usize = 1 << 20;
 /// An element read whole past this size is taken for a damaged size
 const MAX_READ: u64 = 1 << 28;
 
+/// Holding more than this for frames still to come fails the copy
+/// since it indicates a malformed file with keyframes too far apart.
+const MAX_HELD: u64 = 1 << 30;
+
 /// What the copy changes besides the frames
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CopyEdits {
@@ -32,24 +36,44 @@ pub(crate) struct Block<'a> {
     pub(crate) frame: Frame<'a>,
 }
 
-/// A block handed out and not replaced yet
+/// Where a block handed out and not replaced yet is
 #[derive(Debug, Clone, Copy)]
 struct Handed {
-    track: u64,
-    decoded: u64,
+    /// The number of its held cluster
+    cluster: u64,
     /// Where its SimpleBlock or BlockGroup starts in the cluster's data
     at: usize,
 }
 
-/// The cluster being walked
+/// A cluster read and not written yet
 struct Cluster {
+    /// Counted from 0 in file order
+    number: u64,
     header: Header,
     data: Vec<u8>,
     timestamp: u64,
     /// Where the rewritten tracks' blocks still to hand out start in `data`
     blocks: VecDeque<usize>,
+    /// Blocks handed out whose frames have not come back
+    waiting: usize,
     /// The new frames, by where their block starts in `data`
     frames: HashMap<usize, FrameBuf>,
+}
+
+/// What waits to be written, in file order
+enum Held {
+    Cluster(Cluster),
+    /// A top-level element behind a cluster that waits, and its data
+    Element(Header, Vec<u8>),
+}
+
+impl Held {
+    fn len(&self) -> u64 {
+        match self {
+            Held::Cluster(cluster) => cluster.data.len() as u64,
+            Held::Element(header, data) => (header.len() + data.len()) as u64,
+        }
+    }
 }
 
 /// A Matroska file copied element by element. The blocks of the rewritten
@@ -68,8 +92,14 @@ pub(crate) struct Copier {
     edits: CopyEdits,
     /// The header that ended a cluster of unknown size
     pending: Option<Header>,
-    cluster: Option<Cluster>,
-    handed: Option<Handed>,
+    held: VecDeque<Held>,
+    held_bytes: u64,
+    max_held: u64,
+    clusters: u64,
+    /// Info's, for the seconds a failure names
+    timestamp_scale: u64,
+    /// By track and decode number
+    handed: HashMap<(u64, u64), Handed>,
     /// Blocks handed out so far, by track
     decoded: HashMap<u64, u64>,
     /// The last cluster written, header included, for the next PrevSize
@@ -106,36 +136,39 @@ impl Copier {
             ended: false,
             edits,
             pending: None,
-            cluster: None,
-            handed: None,
+            held: VecDeque::new(),
+            held_bytes: 0,
+            max_held: MAX_HELD,
+            clusters: 0,
+            timestamp_scale: 1_000_000,
+            handed: HashMap::new(),
             decoded: HashMap::new(),
             prev_size: None,
         })
     }
 
-    /// The next block of a rewritten track. `None` at the end of the input
+    /// The next block of a rewritten track. `None` at the end of the input.
+    /// A frame may come back after later blocks are handed out so we need to
+    /// hold the clusters in file order until all their blocks are handed out.
     pub(crate) fn next(&mut self) -> Result<Option<Block<'_>>, Error> {
-        // TODO: hold the cluster for a frame that comes late
-        if let Some(Handed { track, decoded, .. }) = self.handed {
-            return Err(Error::Format(format!(
-                "block {decoded} of track {track} was not replaced before the next was asked for"
-            )));
-        }
-
-        while !self.cluster.as_ref().is_some_and(|c| !c.blocks.is_empty()) {
-            if let Some(cluster) = self.cluster.take() {
-                self.write_cluster(cluster)?;
+        loop {
+            self.flush()?;
+            if matches!(self.held.back(), Some(Held::Cluster(c)) if !c.blocks.is_empty()) {
+                break;
             }
             if !self.read_to_cluster()? {
                 return Ok(None);
             }
         }
 
-        let cluster = self.cluster.as_mut().expect("the walk stops at a block");
+        let Some(Held::Cluster(cluster)) = self.held.back_mut() else {
+            unreachable!("the walk stops at a cluster with a block");
+        };
         let at = cluster
             .blocks
             .pop_front()
-            .expect("the walk stops at a block");
+            .expect("the walk stops at a cluster with a block");
+        cluster.waiting += 1;
         let data = block_data(&child(&cluster.data, at)?)?;
         let head = block_head(data)?;
         let decoded = self.decoded.entry(head.track).or_default();
@@ -148,11 +181,11 @@ impl Copier {
             frame: &data[head.length..],
         };
         *decoded += 1;
-        self.handed = Some(Handed {
-            track: block.track,
-            decoded: block.decoded,
+        let handed = Handed {
+            cluster: cluster.number,
             at,
-        });
+        };
+        self.handed.insert((block.track, block.decoded), handed);
 
         Ok(Some(block))
     }
@@ -165,27 +198,29 @@ impl Copier {
         decoded: u64,
         frame: FrameBuf,
     ) -> Result<(), Error> {
-        let Some(handed) = self
-            .handed
-            .take_if(|h| h.track == track && h.decoded == decoded)
-        else {
+        let Some(handed) = self.handed.remove(&(track, decoded)) else {
             return Err(Error::Format(format!(
                 "block {decoded} of track {track} was not handed out, or was replaced already"
             )));
         };
 
         let cluster = self
-            .cluster
-            .as_mut()
-            .expect("a block handed out is in the cluster walked");
+            .held
+            .iter_mut()
+            .find_map(|held| match held {
+                Held::Cluster(cluster) if cluster.number == handed.cluster => Some(cluster),
+                _ => None,
+            })
+            .expect("a block handed out waits in its cluster");
         cluster.frames.insert(handed.at, frame);
+        cluster.waiting -= 1;
         Ok(())
     }
 
     /// Copies what is left, then writes the Segment's size. A block handed
     /// out and not replaced, or one never handed out, fails
     pub(crate) fn finish(mut self) -> Result<(), Error> {
-        if let Some(Handed { track, decoded, .. }) = self.handed {
+        if let Some((track, decoded)) = self.handed.keys().min() {
             return Err(Error::Format(format!(
                 "block {decoded} of track {track} was never replaced"
             )));
@@ -195,6 +230,7 @@ impl Copier {
                 "block {decoded} of track {track} was never handed out"
             )));
         }
+        self.flush()?;
 
         let mut header = Vec::new();
         let size = self.written - self.segment_data;
@@ -208,23 +244,87 @@ impl Copier {
         Ok(())
     }
 
-    /// Copies top-level elements until a cluster is read. `false` at the end
-    /// of the Segment
+    /// Copies top-level elements until a cluster is read and held. `false`
+    /// at the end of the Segment
     fn read_to_cluster(&mut self) -> Result<bool, Error> {
         while let Some(header) = self.next_header()? {
             match header.id {
                 id::CLUSTER => {
-                    self.cluster = Some(self.read_cluster(header)?);
+                    let cluster = self.read_cluster(header)?;
+                    self.hold(Held::Cluster(cluster))?;
                     return Ok(true);
                 }
                 id::SEGMENT => {
                     return Err(Error::Format("the file has a second Segment".to_owned()));
                 }
-                _ => self.copy_element(header)?,
+                _ => self.pass_element(header)?,
             }
         }
 
         Ok(false)
+    }
+
+    /// Copies `header`'s element, or holds it when a cluster before it waits
+    fn pass_element(&mut self, header: Header) -> Result<(), Error> {
+        if header.id != id::INFO && self.held.is_empty() {
+            return self.copy_element(header);
+        }
+
+        let data = read_data(&mut self.input, header)?;
+        if header.id == id::INFO {
+            self.timestamp_scale = timestamp_scale(&data)?;
+        }
+        match self.held.is_empty() {
+            true => self.write_element(header, &data),
+            false => self.hold(Held::Element(header, data)),
+        }
+    }
+
+    /// Queues `held` to be written in file order. Past `max_held` the copy
+    /// fails
+    fn hold(&mut self, held: Held) -> Result<(), Error> {
+        self.held_bytes += held.len();
+        self.held.push_back(held);
+        if self.held_bytes <= self.max_held {
+            return Ok(());
+        }
+
+        let mut timestamps = self.held.iter().filter_map(|held| match held {
+            Held::Cluster(cluster) => Some(cluster.timestamp),
+            Held::Element(..) => None,
+        });
+        let first = timestamps.next().unwrap_or_default();
+        let span = timestamps
+            .next_back()
+            .unwrap_or(first)
+            .saturating_sub(first);
+        let secs = span as f64 * self.timestamp_scale as f64 / 1e9;
+        Err(Error::Format(format!(
+            "frames {secs:.1} s back are still to come, with over {} MB of the file held: \
+             the track's keyframes are too far apart",
+            self.max_held >> 20
+        )))
+    }
+
+    /// Writes what is held from the front, up to the first cluster with a
+    /// block still to hand out or a frame still to come back
+    fn flush(&mut self) -> Result<(), Error> {
+        while let Some(front) = self.held.front() {
+            if let Held::Cluster(cluster) = front
+                && (!cluster.blocks.is_empty() || cluster.waiting > 0)
+            {
+                break;
+            }
+
+            let held = self.held.pop_front().expect("the front is there");
+            self.held_bytes -= held.len();
+            match held {
+                Held::Cluster(cluster) => self.write_cluster(cluster)?,
+                Held::Element(header, data) => self.write_element(header, &data)?,
+            }
+        }
+
+        Ok(())
     }
 
     /// The next header inside the Segment. `None` once it ends
@@ -327,12 +427,16 @@ impl Copier {
             }
         }
 
+        let number = self.clusters;
+        self.clusters += 1;
         Ok(Cluster {
+            number,
             header,
             timestamp: timestamp
                 .ok_or_else(|| Error::Format("a cluster has no Timestamp".to_owned()))?,
             data,
             blocks,
+            waiting: 0,
             frames: HashMap::new(),
         })
     }
@@ -379,10 +483,28 @@ impl Copier {
         self.write(&out)
     }
 
+    fn write_element(&mut self, header: Header, data: &[u8]) -> Result<(), Error> {
+        let mut bytes = Vec::with_capacity(header.len());
+        header.write(&mut bytes);
+        self.write(&bytes)?;
+        self.write(data)
+    }
+
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.output.write_all(bytes)?;
         self.written += bytes.len() as u64;
         Ok(())
+    }
+}
+
+/// Info's TimestampScale, nanoseconds per tick
+fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
+    match children(info)?
+        .into_iter()
+        .find(|c| c.header.id == id::TIMESTAMP_SCALE)
+    {
+        Some(scale) => read_uint(scale.data),
+        None => Ok(1_000_000),
     }
 }
 
@@ -561,6 +683,17 @@ mod tests {
     fn copy(
         input: &[u8],
         rewritten: &[u64],
+        rewrite: impl FnMut(Block) -> FrameBuf,
+    ) -> Result<Vec<u8>, Error> {
+        copy_late(input, rewritten, |_| 0, rewrite)
+    }
+
+    /// `copy` with each frame given back `late(track)` blocks of its track
+    /// after its own, the last ones at the end, as one pass per track would
+    fn copy_late(
+        input: &[u8],
+        rewritten: &[u64],
+        late: impl Fn(u64) -> usize,
         mut rewrite: impl FnMut(Block) -> FrameBuf,
     ) -> Result<Vec<u8>, Error> {
         let dir = tempfile::tempdir().unwrap();
@@ -571,14 +704,37 @@ mod tests {
             rewritten: rewritten.to_vec(),
         };
         let mut copier = Copier::open(&from, &to, edits)?;
+        let mut waiting: HashMap<u64, VecDeque<(u64, FrameBuf)>> = HashMap::new();
         while let Some(block) = copier.next()? {
-            let (track, decoded) = (block.track, block.decoded);
-            let frame = rewrite(block);
-            copier.replace(track, decoded, frame)?;
+            let track = block.track;
+            let queue = waiting.entry(track).or_default();
+            queue.push_back((block.decoded, rewrite(block)));
+            if queue.len() > late(track) {
+                let (decoded, frame) = queue.pop_front().expect("one is queued");
+                copier.replace(track, decoded, frame)?;
+            }
+        }
+        for (track, queue) in waiting {
+            for (decoded, frame) in queue {
+                copier.replace(track, decoded, frame)?;
+            }
         }
         copier.finish()?;
 
         Ok(fs::read(&to).unwrap())
+    }
+
+    /// A copier of `input`, beside the directory that holds its files
+    fn open(input: &[u8], rewritten: &[u64]) -> (tempfile::TempDir, Copier) {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
+        fs::write(&from, input).unwrap();
+        let edits = CopyEdits {
+            rewritten: rewritten.to_vec(),
+        };
+
+        let copier = Copier::open(&from, &to, edits).unwrap();
+        (dir, copier)
     }
 
     fn refused(result: Result<(), Error>, reason: &str) -> bool {
@@ -590,7 +746,7 @@ mod tests {
     }
 
     /// Track 1 in SimpleBlocks and a BlockGroup, track 2 between them, over
-    /// two clusters, with elements the copy passes through
+    /// two clusters, with elements the copy passes through, Tags last
     fn film(one: &[u8], two: &[u8]) -> Vec<u8> {
         matroska(vec![
             Element::Master(
@@ -612,6 +768,7 @@ mod tests {
                 80,
                 vec![simple_block(2, -5, b"audio"), simple_block(1, 0, b"three")],
             ),
+            Element::Master(id::TAGS, vec![Element::Data(id::TAG, b"tag".to_vec())]),
         ])
     }
 
@@ -707,33 +864,95 @@ mod tests {
 
     #[test]
     fn every_block_handed_out_is_replaced_exactly_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
-        fs::write(&from, film(b"one", b"two")).unwrap();
-        let open = || {
-            let edits = CopyEdits { rewritten: vec![1] };
-            Copier::open(&from, &to, edits).unwrap()
-        };
-
-        let mut copier = open();
+        let input = film(b"one", b"two");
+        let (_dir, mut copier) = open(&input, &[1]);
         copier.next().unwrap();
-        let next = copier.next().map(|_| ());
-        assert!(refused(next, "not replaced before the next"));
-
-        let mut copier = open();
         copier.next().unwrap();
-        assert!(refused(copier.replace(1, 1, Vec::new()), "not handed out"));
+        assert!(refused(copier.replace(1, 2, Vec::new()), "not handed out"));
         copier.replace(1, 0, Vec::new()).unwrap();
         assert!(refused(
             copier.replace(1, 0, Vec::new()),
             "replaced already"
         ));
+        assert!(refused(
+            copier.finish(),
+            "block 1 of track 1 was never replaced"
+        ));
 
-        let mut copier = open();
+        let (_dir, copier) = open(&input, &[1]);
+        assert!(refused(copier.finish(), "never handed out"));
+    }
+
+    #[test]
+    fn a_frame_replaced_three_blocks_late_holds_what_follows_it() {
+        let grown = vec![7; 300];
+        // track 1 has three blocks: three late, all come back at the end,
+        // and the Tags after the clusters wait for them
+        for late in 0..=3 {
+            let output = copy_late(
+                &film(b"one", b"two"),
+                &[1],
+                |_| late,
+                |block| match block.decoded {
+                    0 => grown.clone(),
+                    1 => b"2".to_vec(),
+                    _ => block.frame.to_vec(),
+                },
+            );
+            assert_eq!(output.unwrap(), film(&grown, b"2"), "{late} late");
+        }
+    }
+
+    #[test]
+    fn two_rewritten_tracks_one_ending_before_the_other() {
+        let input = |marked: &[u8]| {
+            let frame = |name: &[u8]| [name, marked].concat();
+            matroska(vec![
+                cluster(
+                    0,
+                    vec![
+                        simple_block(1, 0, &frame(b"a0")),
+                        simple_block(2, 0, &frame(b"b0")),
+                        simple_block(1, 40, &frame(b"a1")),
+                        simple_block(2, 40, &frame(b"b1")),
+                    ],
+                ),
+                cluster(80, vec![simple_block(1, 0, &frame(b"a2"))]),
+                cluster(
+                    120,
+                    vec![simple_block(1, 0, &frame(b"a3")), simple_block(3, 0, b"c0")],
+                ),
+            ])
+        };
+
+        // track 2's frames come back at the end, track 1's a block late
+        let late = |track| if track == 2 { 9 } else { 1 };
+        let output = copy_late(&input(b""), &[1, 2], late, |block| {
+            [block.frame, b"!"].concat()
+        });
+        assert_eq!(output.unwrap(), input(b"!"));
+    }
+
+    #[test]
+    fn holding_past_the_bound_fails_naming_the_seconds() {
+        let second = |at| cluster(at, vec![simple_block(1, 0, &[0; 100])]);
+        let input = matroska(vec![
+            Element::Master(
+                id::INFO,
+                vec![Element::uint(id::TIMESTAMP_SCALE, 1_000_000)],
+            ),
+            second(0),
+            second(1000),
+            second(2000),
+        ]);
+        let (_dir, mut copier) = open(&input, &[1]);
+        copier.max_held = 250;
+
+        // the first frame never comes back
         copier.next().unwrap();
-        assert!(refused(copier.finish(), "never replaced"));
-
-        assert!(refused(open().finish(), "never handed out"));
+        copier.next().unwrap();
+        let third = copier.next().map(|_| ());
+        assert!(refused(third, "frames 2.0 s back are still to come"));
     }
 
     #[test]
@@ -775,7 +994,8 @@ mod tests {
     }
 
     /// Set `REMUXKIT_DV_CLIP` to a Matroska file that allows eight-byte sizes
-    /// to copy it with its track 1 handed out and given back as it was
+    /// to copy it with its track 1 handed out and given back as it was, 48
+    /// blocks late
     #[test]
     fn a_file_given_its_own_frames_back_is_the_same_file() {
         let Ok(clip) = std::env::var("REMUXKIT_DV_CLIP") else {
@@ -785,14 +1005,21 @@ mod tests {
         let copied = dir.path().join("copy.mkv");
         let edits = CopyEdits { rewritten: vec![1] };
         let mut copier = Copier::open(clip.as_ref(), &copied, edits).unwrap();
+        let mut waiting = VecDeque::new();
         let mut blocks = 0;
         while let Some(block) = copier.next().unwrap() {
-            let (track, decoded, frame) = (block.track, block.decoded, block.frame.to_vec());
-            copier.replace(track, decoded, frame).unwrap();
+            waiting.push_back((block.decoded, block.frame.to_vec()));
+            if waiting.len() > 48 {
+                let (decoded, frame) = waiting.pop_front().unwrap();
+                copier.replace(1, decoded, frame).unwrap();
+            }
             blocks += 1;
         }
+        for (decoded, frame) in waiting {
+            copier.replace(1, decoded, frame).unwrap();
+        }
         copier.finish().unwrap();
-        assert!(blocks > 0);
+        assert!(blocks > 48);
 
         let mut a = io::BufReader::new(File::open(&clip).unwrap());
         let mut b = io::BufReader::new(File::open(&copied).unwrap());
