@@ -40,7 +40,10 @@ pub(crate) const BLOCK_ADD_ID_NAME: Id = 0x41A4;
 pub(crate) const BLOCK_ADD_ID_TYPE: Id = 0x41E7;
 pub(crate) const BLOCK_ADD_ID_EXTRA_DATA: Id = 0x41ED;
 pub(crate) const TRACK_OPERATION: Id = 0xE2;
+pub(crate) const TRACK_COMBINE_PLANES: Id = 0xE3;
+pub(crate) const TRACK_PLANE: Id = 0xE4;
 pub(crate) const TRACK_PLANE_UID: Id = 0xE5;
+pub(crate) const TRACK_JOIN_BLOCKS: Id = 0xE9;
 pub(crate) const TRACK_JOIN_UID: Id = 0xED;
 pub(crate) const CONTENT_ENCODINGS: Id = 0x6D80;
 

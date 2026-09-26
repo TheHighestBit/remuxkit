@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::Error;
 use super::copy::{block_head, read_data};
-use super::ebml::{Child, Header, children, read_uint};
+use super::ebml::{Header, children, read_uint, uint_child};
 use super::id::{self, Id};
 use super::index::seek_entries;
 
@@ -93,7 +93,7 @@ pub(crate) fn check(path: &Path) -> Result<Checked, Error> {
                 continue;
             }
             let fields = children(point.data)?;
-            let time = field(&fields, id::CUE_TIME)?;
+            let time = uint_child(&fields, id::CUE_TIME)?;
             for positions in fields
                 .iter()
                 .filter(|f| f.header.id == id::CUE_TRACK_POSITIONS)
@@ -101,8 +101,8 @@ pub(crate) fn check(path: &Path) -> Result<Checked, Error> {
                 let fields = children(positions.data)?;
                 let (Some(time), Some(track), Some(at)) = (
                     time,
-                    field(&fields, id::CUE_TRACK)?,
-                    field(&fields, id::CUE_CLUSTER_POSITION)?,
+                    uint_child(&fields, id::CUE_TRACK)?,
+                    uint_child(&fields, id::CUE_CLUSTER_POSITION)?,
                 ) else {
                     return Err(Error::Format(
                         "a cue lacks one of CueTime, CueTrack and CueClusterPosition".to_owned(),
@@ -113,7 +113,7 @@ pub(crate) fn check(path: &Path) -> Result<Checked, Error> {
                         "a cue puts a Cluster at {at}, where none is"
                     )));
                 }
-                if let Some(relative) = field(&fields, id::CUE_RELATIVE_POSITION)? {
+                if let Some(relative) = uint_child(&fields, id::CUE_RELATIVE_POSITION)? {
                     cluster.read(&mut input, start + at)?;
                     let block = cluster.block(&mut input, relative)?;
                     if block != (track, time) {
@@ -184,7 +184,9 @@ impl Cluster {
             _ => return Err(none()),
         };
         let mut head = Vec::new();
-        input.take(size.min(MAX_BLOCK_HEAD)).read_to_end(&mut head)?;
+        input
+            .take(size.min(MAX_BLOCK_HEAD))
+            .read_to_end(&mut head)?;
         let head = block_head(&head)?;
 
         Ok((
@@ -224,14 +226,6 @@ fn expect(header: Option<Header>, id: Id) -> Result<Header, Error> {
     header
         .filter(|h| h.id == id)
         .ok_or_else(|| Error::Format(format!("element {id:#x} is not where it belongs")))
-}
-
-/// The value of the unsigned integer `id` among `fields`
-fn field(fields: &[Child], id: Id) -> Result<Option<u64>, Error> {
-    match fields.iter().find(|f| f.header.id == id) {
-        Some(field) => read_uint(field.data).map(Some),
-        None => Ok(None),
-    }
 }
 
 #[cfg(test)]

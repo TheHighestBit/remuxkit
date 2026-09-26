@@ -101,6 +101,8 @@ pub(super) struct Found {
     pub(super) relative: u64,
     /// Among the cluster's blocks, from 1
     pub(super) number: u64,
+    /// The block's track, by its output number
+    pub(super) track: u64,
 }
 
 /// A block of a source cluster
@@ -264,6 +266,7 @@ fn write_positions(out: &mut Vec<u8>, positions: &Child, found: Found) -> Result
     for field in children(positions.data)? {
         match field.header.id {
             id::CRC_32 => crc = true,
+            id::CUE_TRACK => write_uint(&mut body, field.header.id, found.track),
             id::CUE_CLUSTER_POSITION => write_uint(&mut body, field.header.id, found.cluster),
             id::CUE_RELATIVE_POSITION => {
                 relative = true;

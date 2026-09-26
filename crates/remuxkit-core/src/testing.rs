@@ -467,6 +467,16 @@ pub fn matroska(segment: Vec<Element>) -> Vec<u8> {
     .collect()
 }
 
+/// A TrackEntry of track `number` with `uid`, then `rest`
+pub fn track_entry(number: u64, uid: u64, rest: Vec<Element>) -> Element {
+    let mut children = vec![
+        Element::uint(id::TRACK_NUMBER, number),
+        Element::uint(id::TRACK_UID, uid),
+    ];
+    children.extend(rest);
+    Element::Master(id::TRACK_ENTRY, children)
+}
+
 /// A cluster at `timestamp`, `blocks` after its Timestamp
 pub fn cluster(timestamp: u64, blocks: Vec<Element>) -> Element {
     let mut children = vec![Element::uint(id::TIMESTAMP, timestamp)];

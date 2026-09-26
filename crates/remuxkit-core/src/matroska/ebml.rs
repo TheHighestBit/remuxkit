@@ -170,6 +170,14 @@ pub(crate) fn read_uint(data: &[u8]) -> Result<u64, Error> {
     Ok(data.iter().fold(0, |value, b| value << 8 | u64::from(*b)))
 }
 
+/// The value of the first unsigned integer `id` among `children`
+pub(crate) fn uint_child(children: &[Child], id: Id) -> Result<Option<u64>, Error> {
+    match children.iter().find(|c| c.header.id == id) {
+        Some(child) => read_uint(child.data).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Element `id` holding `data`
 pub(crate) fn write_element(out: &mut Vec<u8>, id: Id, data: &[u8]) {
     Header::new(id, data.len() as u64).write(out);
@@ -180,6 +188,18 @@ pub(crate) fn write_element(out: &mut Vec<u8>, id: Id, data: &[u8]) {
 pub(crate) fn write_uint(out: &mut Vec<u8>, id: Id, value: u64) {
     let zeros = (value.leading_zeros() / 8).min(7) as usize;
     write_element(out, id, &value.to_be_bytes()[zeros..]);
+}
+
+/// `child` with `value`, in as many bytes as its old value took where it
+/// fits, so an unchanged value is the same bytes
+pub(crate) fn write_uint_like(out: &mut Vec<u8>, child: &Child, value: u64) {
+    let length = child.data.len();
+    if length > 8 || (length < 8 && value >> (8 * length) != 0) {
+        return write_uint(out, child.header.id, value);
+    }
+
+    child.header.resized(length as u64).write(out);
+    out.extend_from_slice(&value.to_be_bytes()[8 - length..]);
 }
 
 /// The bytes a CRC-32 element takes
@@ -195,6 +215,28 @@ pub(crate) fn write_master(out: &mut Vec<u8>, header: Header, crc: bool, data: &
         write_element(out, id::CRC_32, &crc32fast::hash(data).to_le_bytes());
     }
     out.extend_from_slice(data);
+}
+
+/// The master `header` names, rebuilt from its `data` child by child:
+/// `write` is given each child but a CRC-32. Where the master had a CRC-32,
+/// a new one covers what `write` wrote
+pub(crate) fn rebuild<'a>(
+    out: &mut Vec<u8>,
+    header: Header,
+    data: &'a [u8],
+    mut write: impl FnMut(&mut Vec<u8>, Child<'a>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut body = Vec::with_capacity(data.len());
+    let mut crc = false;
+    for child in children(data)? {
+        match child.header.id {
+            id::CRC_32 => crc = true,
+            _ => write(&mut body, child)?,
+        }
+    }
+
+    write_master(out, header, crc, &body);
+    Ok(())
 }
 
 /// A Void of exactly `length` bytes, its header included. No element takes
