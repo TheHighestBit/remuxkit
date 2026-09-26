@@ -1,0 +1,82 @@
+/// An element ID as the specification writes it, its marker bits included
+pub(crate) type Id = u32;
+
+pub(crate) const EBML: Id = 0x1A45DFA3;
+pub(crate) const EBML_MAX_SIZE_LENGTH: Id = 0x42F3;
+pub(crate) const DOC_TYPE: Id = 0x4282;
+pub(crate) const DOC_TYPE_VERSION: Id = 0x4287;
+
+pub(crate) const VOID: Id = 0xEC;
+pub(crate) const CRC_32: Id = 0xBF;
+
+pub(crate) const SEGMENT: Id = 0x18538067;
+
+pub(crate) const SEEK_HEAD: Id = 0x114D9B74;
+pub(crate) const SEEK: Id = 0x4DBB;
+pub(crate) const SEEK_ID: Id = 0x53AB;
+pub(crate) const SEEK_POSITION: Id = 0x53AC;
+
+pub(crate) const INFO: Id = 0x1549A966;
+pub(crate) const SEGMENT_UUID: Id = 0x73A4;
+pub(crate) const TIMESTAMP_SCALE: Id = 0x2AD7B1;
+pub(crate) const MUXING_APP: Id = 0x4D80;
+pub(crate) const WRITING_APP: Id = 0x5741;
+pub(crate) const DATE_UTC: Id = 0x4461;
+
+pub(crate) const TRACKS: Id = 0x1654AE6B;
+pub(crate) const TRACK_ENTRY: Id = 0xAE;
+pub(crate) const TRACK_NUMBER: Id = 0xD7;
+pub(crate) const TRACK_UID: Id = 0x73C5;
+pub(crate) const DEFAULT_DURATION: Id = 0x23E383;
+pub(crate) const CODEC_PRIVATE: Id = 0x63A2;
+pub(crate) const MAX_BLOCK_ADDITION_ID: Id = 0x55EE;
+pub(crate) const BLOCK_ADDITION_MAPPING: Id = 0x41E4;
+pub(crate) const BLOCK_ADD_ID_VALUE: Id = 0x41F0;
+pub(crate) const BLOCK_ADD_ID_NAME: Id = 0x41A4;
+pub(crate) const BLOCK_ADD_ID_TYPE: Id = 0x41E7;
+pub(crate) const BLOCK_ADD_ID_EXTRA_DATA: Id = 0x41ED;
+pub(crate) const TRACK_OPERATION: Id = 0xE2;
+pub(crate) const TRACK_PLANE_UID: Id = 0xE5;
+pub(crate) const TRACK_JOIN_UID: Id = 0xED;
+pub(crate) const CONTENT_ENCODINGS: Id = 0x6D80;
+
+pub(crate) const CHAPTERS: Id = 0x1043A770;
+pub(crate) const EDITION_ENTRY: Id = 0x45B9;
+pub(crate) const CHAPTER_ATOM: Id = 0xB6;
+pub(crate) const CHAPTER_TRACK: Id = 0x8F;
+pub(crate) const CHAPTER_TRACK_UID: Id = 0x89;
+
+pub(crate) const CLUSTER: Id = 0x1F43B675;
+pub(crate) const TIMESTAMP: Id = 0xE7;
+pub(crate) const POSITION: Id = 0xA7;
+pub(crate) const PREV_SIZE: Id = 0xAB;
+pub(crate) const SIMPLE_BLOCK: Id = 0xA3;
+pub(crate) const BLOCK_GROUP: Id = 0xA0;
+pub(crate) const BLOCK: Id = 0xA1;
+pub(crate) const BLOCK_DURATION: Id = 0x9B;
+pub(crate) const BLOCK_ADDITIONS: Id = 0x75A1;
+pub(crate) const BLOCK_MORE: Id = 0xA6;
+pub(crate) const BLOCK_ADD_ID: Id = 0xEE;
+
+pub(crate) const CUES: Id = 0x1C53BB6B;
+pub(crate) const CUE_POINT: Id = 0xBB;
+pub(crate) const CUE_TIME: Id = 0xB3;
+pub(crate) const CUE_TRACK_POSITIONS: Id = 0xB7;
+pub(crate) const CUE_TRACK: Id = 0xF7;
+pub(crate) const CUE_CLUSTER_POSITION: Id = 0xF1;
+pub(crate) const CUE_RELATIVE_POSITION: Id = 0xF0;
+pub(crate) const CUE_BLOCK_NUMBER: Id = 0x5378;
+pub(crate) const CUE_CODEC_STATE: Id = 0xEA;
+pub(crate) const CUE_REFERENCE: Id = 0xDB;
+
+pub(crate) const ATTACHMENTS: Id = 0x1941A469;
+
+pub(crate) const TAGS: Id = 0x1254C367;
+pub(crate) const TAG: Id = 0x7373;
+pub(crate) const TARGETS: Id = 0x63C0;
+pub(crate) const TAG_TRACK_UID: Id = 0x63C5;
+pub(crate) const TAG_EDITION_UID: Id = 0x63C9;
+pub(crate) const TAG_CHAPTER_UID: Id = 0x63C4;
+pub(crate) const SIMPLE_TAG: Id = 0x67C8;
+pub(crate) const TAG_NAME: Id = 0x45A3;
+pub(crate) const TAG_STRING: Id = 0x4487;
