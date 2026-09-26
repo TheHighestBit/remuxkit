@@ -182,10 +182,12 @@ pub(crate) fn write_uint(out: &mut Vec<u8>, id: Id, value: u64) {
     write_element(out, id, &value.to_be_bytes()[zeros..]);
 }
 
+/// The bytes a CRC-32 element takes
+pub(crate) const CRC_LENGTH: usize = 6;
+
 /// The master `header` names, resized to hold `data`. With `crc`, a
 /// CRC-32 of `data` comes first, as the master's first child
 pub(crate) fn write_master(out: &mut Vec<u8>, header: Header, crc: bool, data: &[u8]) {
-    const CRC_LENGTH: usize = 6;
     let size = data.len() + if crc { CRC_LENGTH } else { 0 };
     header.resized(size as u64).write(out);
 
@@ -193,6 +195,22 @@ pub(crate) fn write_master(out: &mut Vec<u8>, header: Header, crc: bool, data: &
         write_element(out, id::CRC_32, &crc32fast::hash(data).to_le_bytes());
     }
     out.extend_from_slice(data);
+}
+
+/// A Void of exactly `length` bytes, its header included. No element takes
+/// one byte, so `length` is 2 at least
+pub(crate) fn write_void(out: &mut Vec<u8>, length: usize) {
+    debug_assert!(length >= 2, "a Void of {length} bytes");
+    // a one-byte size holds up to 126, so longer Voids take eight
+    let size_length = if length <= 128 { 1 } else { 8 };
+    let size = length - 1 - size_length;
+    Header {
+        id: id::VOID,
+        size: Some(size as u64),
+        size_length: size_length as u8,
+    }
+    .write(out);
+    out.resize(out.len() + size, 0);
 }
 
 /// The vint at the start of `bytes`: its value without the marker bit, and
@@ -475,5 +493,18 @@ mod tests {
         write_uint(&mut out, id::TRACK_NUMBER, 0);
         write_uint(&mut out, id::TRACK_NUMBER, 256);
         assert_eq!(out, [0xD7, 0x81, 0, 0xD7, 0x82, 1, 0]);
+    }
+
+    #[test]
+    fn a_void_takes_exactly_its_length() {
+        for length in [2, 128, 129, 136, 5000] {
+            let mut out = Vec::new();
+            write_void(&mut out, length);
+            assert_eq!(out.len(), length);
+
+            let header = Header::parse(&out).unwrap();
+            assert_eq!(header.id, id::VOID);
+            assert_eq!(header.len() + header.size.unwrap() as usize, length);
+        }
     }
 }

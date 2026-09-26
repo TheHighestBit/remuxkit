@@ -393,6 +393,16 @@ pub enum Element {
 }
 
 impl Element {
+    pub fn id(&self) -> u32 {
+        match self {
+            Element::Data(id, _)
+            | Element::Master(id, _)
+            | Element::Unsized(id, _)
+            | Element::Checked(id, _)
+            | Element::Wide(id, _) => *id,
+        }
+    }
+
     pub fn uint(id: u32, value: u64) -> Element {
         let zeros = (value.leading_zeros() / 8).min(7) as usize;
         Element::Data(id, value.to_be_bytes()[zeros..].to_vec())
@@ -484,4 +494,41 @@ pub fn block(track: u64, timecode: i16, flags: u8, frame: &[u8]) -> Vec<u8> {
     out.push(flags);
     out.extend_from_slice(frame);
     out
+}
+
+/// A SeekHead listing `entries`, each position in eight bytes
+pub fn seek_head(entries: &[(u32, u64)]) -> Element {
+    let seeks = entries.iter().map(|(target, position)| {
+        Element::Master(
+            id::SEEK,
+            vec![
+                Element::Data(id::SEEK_ID, target.to_be_bytes().to_vec()),
+                Element::Data(id::SEEK_POSITION, position.to_be_bytes().to_vec()),
+            ],
+        )
+    });
+    Element::Master(id::SEEK_HEAD, seeks.collect())
+}
+
+/// A CuePoint at `time` naming a block of `track` in the cluster at
+/// `cluster`, `relative` into its data when given. Positions take eight
+/// bytes
+pub fn cue_point(time: u64, track: u64, cluster: u64, relative: Option<u64>) -> Element {
+    let mut positions = vec![
+        Element::uint(id::CUE_TRACK, track),
+        Element::Data(id::CUE_CLUSTER_POSITION, cluster.to_be_bytes().to_vec()),
+    ];
+    if let Some(relative) = relative {
+        positions.push(Element::Data(
+            id::CUE_RELATIVE_POSITION,
+            relative.to_be_bytes().to_vec(),
+        ));
+    }
+    Element::Master(
+        id::CUE_POINT,
+        vec![
+            Element::uint(id::CUE_TIME, time),
+            Element::Master(id::CUE_TRACK_POSITIONS, positions),
+        ],
+    )
 }

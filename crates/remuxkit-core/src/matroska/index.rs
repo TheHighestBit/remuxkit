@@ -1,0 +1,284 @@
+use std::collections::{HashMap, HashSet};
+
+use super::Error;
+use super::ebml::{
+    Child, Header, children, read_uint, write_element, write_master, write_uint, write_void,
+};
+use super::id::{self, Id};
+
+/// The most entries the output's SeekHead holds
+const SEEK_ENTRIES: usize = 12;
+
+/// A Seek with an eight-byte position: its own header, the SeekID and the
+/// SeekPosition
+const SEEK_LENGTH: usize = 3 + 7 + 11;
+
+/// The span kept at the Segment's start for the SeekHead: its header with a
+/// two-byte size, a CRC-32 and twelve Seeks. Every Seek takes the same
+/// length, so what the SeekHead leaves is never a single byte.
+pub(super) const SEEK_HEAD_SPAN: usize = 6 + 6 + SEEK_ENTRIES * SEEK_LENGTH;
+
+/// The top-level elements a SeekHead lists
+pub(super) fn listed(id: Id) -> bool {
+    matches!(
+        id,
+        id::INFO | id::TRACKS | id::CHAPTERS | id::CUES | id::ATTACHMENTS | id::TAGS
+    )
+}
+
+/// A SeekHead's entries: each element's ID and its position in the Segment
+pub(super) fn seek_entries(data: &[u8]) -> Result<Vec<(Id, u64)>, Error> {
+    let mut entries = Vec::new();
+    for seek in children(data)? {
+        if seek.header.id != id::SEEK {
+            continue;
+        }
+
+        let (mut target, mut position) = (None, None);
+        for field in children(seek.data)? {
+            match field.header.id {
+                id::SEEK_ID if field.data.len() <= 4 => {
+                    target = Some(read_uint(field.data)? as Id);
+                }
+                id::SEEK_POSITION => position = Some(read_uint(field.data)?),
+                _ => {}
+            }
+        }
+        if let (Some(target), Some(position)) = (target, position) {
+            entries.push((target, position));
+        }
+    }
+
+    Ok(entries)
+}
+
+/// The SeekHead listing `entries`, and a Void after it, in exactly
+/// `SEEK_HEAD_SPAN` bytes
+pub(super) fn write_seek_head(
+    out: &mut Vec<u8>,
+    entries: &[(Id, u64)],
+    crc: bool,
+) -> Result<(), Error> {
+    if entries.len() > SEEK_ENTRIES {
+        return Err(Error::Format(format!(
+            "the output has {} elements to list, more than a SeekHead of {SEEK_ENTRIES}",
+            entries.len()
+        )));
+    }
+    if entries.is_empty() {
+        write_void(out, SEEK_HEAD_SPAN);
+        return Ok(());
+    }
+
+    let mut data = Vec::with_capacity(entries.len() * SEEK_LENGTH);
+    for (target, position) in entries {
+        let mut seek = Vec::with_capacity(SEEK_LENGTH);
+        write_element(&mut seek, id::SEEK_ID, &target.to_be_bytes());
+        write_element(&mut seek, id::SEEK_POSITION, &position.to_be_bytes());
+        write_master(&mut data, Header::new(id::SEEK, 0), false, &seek);
+    }
+    let start = out.len();
+    let header = Header {
+        id: id::SEEK_HEAD,
+        size: Some(0),
+        size_length: 2,
+    };
+    write_master(out, header, crc, &data);
+
+    let rest = SEEK_HEAD_SPAN - (out.len() - start);
+    if rest > 0 {
+        write_void(out, rest);
+    }
+    Ok(())
+}
+
+/// Where the output has a cued block
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Found {
+    /// The cluster's position in the Segment
+    pub(super) cluster: u64,
+    /// From the first byte of the cluster's data to the block's element
+    pub(super) relative: u64,
+    /// Among the cluster's blocks, from 1
+    pub(super) number: u64,
+}
+
+/// A block of a source cluster
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CuedBlock {
+    /// The cluster's position in the source's Segment
+    pub(super) cluster: u64,
+    pub(super) relative: u64,
+    pub(super) track: u64,
+    pub(super) time: u64,
+    /// Among the cluster's blocks of its track and time, from 0
+    pub(super) rank: usize,
+}
+
+/// The source's Cues, and where the output has each cued block
+#[derive(Debug, Default)]
+pub(super) struct Cues {
+    /// The first Cues element's header, and whether it has a CRC-32
+    header: Option<Header>,
+    crc: bool,
+    /// Each CuePoint as the source has it
+    points: Vec<Vec<u8>>,
+    /// For each CueTrackPositions in turn: its track and time, and where
+    /// its block went
+    positions: Vec<(Option<u64>, Option<u64>, Option<Found>)>,
+    by_position: HashMap<(u64, u64), Vec<usize>>,
+    /// Those without a CueRelativePosition, by cluster, track, time and
+    /// rank among the cues of that cluster, track and time
+    by_rank: HashMap<(u64, u64, u64, usize), Vec<usize>>,
+    ranks: HashMap<(u64, u64, u64), usize>,
+    /// The source clusters any cue names
+    clusters: HashSet<u64>,
+}
+
+impl Cues {
+    /// Adds the CuePoints of a Cues element of the source
+    pub(super) fn read(&mut self, header: Header, data: &[u8]) -> Result<(), Error> {
+        let elements = children(data)?;
+        if self.header.is_none() {
+            self.header = Some(header);
+            self.crc = elements.first().is_some_and(|c| c.header.id == id::CRC_32);
+        }
+
+        for point in elements.iter().filter(|c| c.header.id == id::CUE_POINT) {
+            let fields = children(point.data)?;
+            let time = match fields.iter().find(|f| f.header.id == id::CUE_TIME) {
+                Some(time) => Some(read_uint(time.data)?),
+                None => None,
+            };
+            for positions in fields
+                .iter()
+                .filter(|f| f.header.id == id::CUE_TRACK_POSITIONS)
+            {
+                self.name(time, positions.data)?;
+            }
+            self.points.push(point.bytes.to_vec());
+        }
+
+        Ok(())
+    }
+
+    /// Files the next CueTrackPositions under the block it names. One
+    /// without a time, track or cluster names no block
+    fn name(&mut self, time: Option<u64>, data: &[u8]) -> Result<(), Error> {
+        let (mut track, mut cluster, mut relative) = (None, None, None);
+        for field in children(data)? {
+            match field.header.id {
+                id::CUE_TRACK => track = Some(read_uint(field.data)?),
+                id::CUE_CLUSTER_POSITION => cluster = Some(read_uint(field.data)?),
+                id::CUE_RELATIVE_POSITION => relative = Some(read_uint(field.data)?),
+                _ => {}
+            }
+        }
+        let k = self.positions.len();
+        self.positions.push((track, time, None));
+        let (Some(time), Some(track), Some(cluster)) = (time, track, cluster) else {
+            return Ok(());
+        };
+
+        self.clusters.insert(cluster);
+        match relative {
+            Some(relative) => self
+                .by_position
+                .entry((cluster, relative))
+                .or_default()
+                .push(k),
+            None => {
+                let rank = self.ranks.entry((cluster, track, time)).or_default();
+                let key = (cluster, track, time, *rank);
+                self.by_rank.entry(key).or_default().push(k);
+                *rank += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a cue names a block of the source cluster at `cluster`
+    pub(super) fn names(&self, cluster: u64) -> bool {
+        self.clusters.contains(&cluster)
+    }
+
+    /// `block` went where `found` says. A cue naming it at another track or
+    /// time is left out
+    pub(super) fn found(&mut self, block: CuedBlock, found: Found) {
+        let by_position = self.by_position.get(&(block.cluster, block.relative));
+        let key = (block.cluster, block.track, block.time, block.rank);
+        let by_rank = self.by_rank.get(&key);
+
+        for &k in by_position.into_iter().chain(by_rank).flatten() {
+            let (track, time, at) = &mut self.positions[k];
+            if *track == Some(block.track) && *time == Some(block.time) {
+                *at = Some(found);
+            }
+        }
+    }
+
+    /// The cues whose blocks the output has. `false` when none has, and
+    /// nothing is written
+    pub(super) fn write(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
+        let Some(header) = self.header else {
+            return Ok(false);
+        };
+
+        let mut data = Vec::new();
+        let mut k = 0;
+        for point in &self.points {
+            let point_header = Header::parse(point)?;
+            let mut body = Vec::new();
+            let (mut crc, mut kept) = (false, false);
+            for child in children(&point[point_header.len()..])? {
+                match child.header.id {
+                    id::CRC_32 => crc = true,
+                    id::CUE_TRACK_POSITIONS => {
+                        if let (.., Some(found)) = self.positions[k] {
+                            write_positions(&mut body, &child, found)?;
+                            kept = true;
+                        }
+                        k += 1;
+                    }
+                    _ => body.extend_from_slice(child.bytes),
+                }
+            }
+            if kept {
+                write_master(&mut data, point_header, crc, &body);
+            }
+        }
+        if data.is_empty() {
+            return Ok(false);
+        }
+
+        write_master(out, header, self.crc, &data);
+        Ok(true)
+    }
+}
+
+/// `positions` pointing at `found`. CueCodecState becomes 0, and
+/// CueReference is left out
+fn write_positions(out: &mut Vec<u8>, positions: &Child, found: Found) -> Result<(), Error> {
+    let mut body = Vec::new();
+    let (mut crc, mut relative) = (false, false);
+    for field in children(positions.data)? {
+        match field.header.id {
+            id::CRC_32 => crc = true,
+            id::CUE_CLUSTER_POSITION => write_uint(&mut body, field.header.id, found.cluster),
+            id::CUE_RELATIVE_POSITION => {
+                relative = true;
+                write_uint(&mut body, field.header.id, found.relative);
+            }
+            id::CUE_BLOCK_NUMBER => write_uint(&mut body, field.header.id, found.number),
+            id::CUE_CODEC_STATE => write_uint(&mut body, field.header.id, 0),
+            id::CUE_REFERENCE => {}
+            _ => body.extend_from_slice(field.bytes),
+        }
+    }
+    if !relative {
+        write_uint(&mut body, id::CUE_RELATIVE_POSITION, found.relative);
+    }
+
+    write_master(out, positions.header, crc, &body);
+    Ok(())
+}

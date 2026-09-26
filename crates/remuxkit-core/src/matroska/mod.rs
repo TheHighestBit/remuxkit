@@ -1,9 +1,12 @@
+mod check;
 mod copy;
 pub(crate) mod ebml;
 pub(crate) mod id;
+mod index;
 
 use std::io;
 
+pub(crate) use check::{Checked, check};
 pub(crate) use copy::{Block, Copier, CopyEdits};
 
 /// The data of one block: one frame as a Matroska block stores it
