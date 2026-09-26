@@ -51,7 +51,9 @@ impl App {
             (Probe::Waiting, _) => ("waiting…".to_owned(), theme::text::dim),
             (Probe::Pending, _) => ("probing…".to_owned(), theme::text::dim),
             (Probe::Failed(e), _) => (describe(e.as_ref()), theme::text::danger),
-            (Probe::Ready(session), None) => (summary(&session.sources()[0]), theme::text::dim),
+            (Probe::Ready(session), None) => {
+                (summary(&session.context().sources[0]), theme::text::dim)
+            }
             (_, Some(job)) => job_status(job),
         };
 

@@ -15,8 +15,7 @@ use crate::dovi::{self, StreamFormat};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
-use crate::plan::{StepInfo, StepKind};
-use crate::probe::MediaInfo;
+use crate::plan::{PlanContext, StepInfo, StepKind};
 use crate::spec::{Destination, ExtractRef, RemuxSpec, TrackRef};
 use crate::tools::Tools;
 use graph::{Graph, Node};
@@ -45,7 +44,8 @@ pub(crate) enum Step {
 }
 
 /// The steps that realize `spec`, with the files each touches
-pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> Graph {
+pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) -> Graph {
+    let probes = &context.sources;
     let mut graph = Graph::new(anchor);
     let chains = transform::chains(spec, probes);
 
@@ -133,7 +133,7 @@ pub(crate) fn compile(spec: &RemuxSpec, probes: &[MediaInfo], anchor: &Path) -> 
         Destination::InPlace => {
             graph.add(Node {
                 step: Step::EditInPlace {
-                    args: mkvpropedit::args(spec, probes),
+                    args: mkvpropedit::args(spec, context),
                 },
                 reads: attached.collect(),
                 writes: Vec::new(),
@@ -285,7 +285,7 @@ mod tests {
         AttachmentSelection, DolbyVision, DvTarget, Edit, Extraction, Hdr10Plus, Intents,
         PeakSource, RpuSource, TrackRef, TrackTransform, VideoIntents,
     };
-    use crate::testing::{audio, hdr10, info, video};
+    use crate::testing::{audio, hdr10, info, plan_context, video};
 
     struct TestCtx {
         tools: Tools,
@@ -409,7 +409,11 @@ mod tests {
 
     fn compiled(destination: Destination) -> Graph {
         let spec = spec(destination);
-        compile(&spec, &[info(vec![video(0)])], graph::anchor(&spec))
+        compile(
+            &spec,
+            &plan_context(&info(vec![video(0)])),
+            graph::anchor(&spec),
+        )
     }
 
     #[test]
@@ -534,7 +538,7 @@ mod tests {
         let probe = info(vec![video(0)]);
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.transforms.push(profile81(TrackRef::input(0)));
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
         let &[convert, remux] = order.as_slice() else {
             panic!("two steps, got {}", order.len());
@@ -557,7 +561,7 @@ mod tests {
         spec.extracts
             .push(Extraction::track(TrackRef::input(0), "video.hevc"));
         spec.transforms.push(profile81(TrackRef::input(0)));
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
 
         assert_eq!(order.len(), 2);
@@ -569,7 +573,7 @@ mod tests {
         // extracted alone, the container untouched: the converter is the job
         spec.destination = Destination::Untouched;
         spec.tracks.clear();
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
 
         assert_eq!(graph.order().unwrap().len(), 1);
         insta::assert_snapshot!("chain-extracted-only", render(&graph));
@@ -593,7 +597,7 @@ mod tests {
         spec.extracts.push(Extraction::rpu(track, "in.rpu.bin"));
         spec.extracts
             .push(Extraction::hdr10plus(track, "in.hdr10plus.json"));
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
         let &[convert, _] = order.as_slice() else {
             panic!("two steps, got {}", order.len());
@@ -634,7 +638,7 @@ mod tests {
         };
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.transforms.push(generating(None));
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
         let &[generate, convert, _] = order.as_slice() else {
             panic!("three steps, got {}", order.len());
@@ -653,7 +657,7 @@ mod tests {
 
         // a picked JSON is read in place of the track
         spec.transforms = vec![generating(Some("scenes.json"))];
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
         assert!(matches!(graph[order[0]].step, Step::Generate { .. }));
         assert_eq!(graph[order[0]].reads, paths(&["scenes.json"]));
@@ -674,7 +678,7 @@ mod tests {
             Extraction::rpu(track, "in.rpu.bin"),
             Extraction::hdr10plus(track, "in.hdr10plus.json"),
         ];
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
         let &[extract, read] = order.as_slice() else {
             panic!("two steps, got {}", order.len());
@@ -693,7 +697,7 @@ mod tests {
         spec.select_tracks(&[TrackRef::input(1)]).unwrap();
         spec.transforms.push(profile81(track));
         spec.extracts = vec![Extraction::rpu(track, "in.rpu.bin")];
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
         assert_eq!(order.len(), 2);
         assert_eq!(graph[order[0]].writes, paths(&["in.rpu.bin"]));
@@ -709,7 +713,7 @@ mod tests {
             Extraction::rpu(track, "in.rpu.bin"),
             Extraction::hdr10plus(track, "in.hdr10plus.json"),
         ];
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
         let &[read, remux] = order.as_slice() else {
             panic!("two steps, got {}", order.len());
@@ -737,7 +741,7 @@ mod tests {
         spec.extracts
             .push(Extraction::track(TrackRef::input(0), "first.hevc"));
         spec.transforms.push(profile81(TrackRef::input(1)));
-        let graph = compile(&spec, from_ref(&probe), graph::anchor(&spec));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
         let order = graph.order().unwrap();
         let &[extract, convert, remux] = order.as_slice() else {
             panic!("three steps, got {}", order.len());

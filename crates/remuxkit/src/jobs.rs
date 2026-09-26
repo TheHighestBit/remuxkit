@@ -81,7 +81,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         Probe::Failed(_) => return empty("nothing to run: the probe failed".to_owned()),
         Probe::Ready(session) => session,
     };
-    let (sources, edits, plan) = (session.sources(), session.edits(), session.plan());
+    let (sources, edits, plan) = (&session.context().sources, session.edits(), session.plan());
 
     match &file.job {
         Some(JobState::Running {
@@ -131,7 +131,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         None => preview(
             &edits.spec,
             plan,
-            edits.spec.in_place_possible(sources, session.files()),
+            edits.spec.in_place_possible(session.context()),
             file.picks.iter().any(|p| p.failure.is_none()),
         ),
     }
@@ -557,20 +557,15 @@ fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
 }
 
 /// Every step of the plan in order, then the verify. A finished step shows how
-/// long it took. The one that runs shows its progress and how long it has run
-/// at `now`.
+/// long it took. The one that runs shows how long it has run at `now`.
 fn step_list(steps: &JobSteps, verify: String, now: Instant) -> Element<'_, Message> {
     let time = |state: StepState, took: Option<Duration>| {
         let took = match state {
             StepState::Running => steps.running_for(now),
             StepState::Done | StepState::Failed | StepState::Pending => took,
         };
-        let took = format_duration(took?.as_secs_f64());
 
-        match (state, steps.progress()) {
-            (StepState::Running, Some(p)) => Some(format!("{:.0}% · {took}", p * 100.0)),
-            _ => Some(took),
-        }
+        Some(format_duration(took?.as_secs_f64()))
     };
     let rows = steps.steps().iter().enumerate().map(|(i, s)| {
         let state = steps.state(i);

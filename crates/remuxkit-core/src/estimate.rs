@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
 use crate::spec::{AudioIntents, Destination, Intents, RemuxSpec, TrackRef};
 
@@ -22,7 +23,7 @@ impl Estimate {
 ///
 /// Only a new file has a size to estimate: in place and untouched leave
 /// it empty and the frontends have nothing to show
-pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
+pub fn estimate(spec: &RemuxSpec, context: &PlanContext) -> Estimate {
     if !matches!(spec.destination, Destination::NewFile { .. }) {
         return Estimate {
             input_bytes: None,
@@ -30,6 +31,7 @@ pub fn estimate(spec: &RemuxSpec, probes: &[MediaInfo]) -> Estimate {
         };
     }
 
+    let probes = &context.sources;
     let input_bytes = probes[0].container.size_bytes;
     let (before, after): (Vec<_>, Vec<_>) = encoded(spec, probes).unzip();
 
@@ -118,8 +120,7 @@ fn sizes<'a>(
 mod tests {
     use super::*;
     use crate::spec::{AttachmentSelection, Destination, TrackSelection};
-    use crate::testing::{attachment, audio, info, subtitle, video};
-    use std::slice::from_ref;
+    use crate::testing::{attachment, audio, info, plan_context, subtitle, video};
 
     /// Video 0 (2 GB), audio 1 (100 MB), audio 2 (unknown), an attachment
     fn probe() -> MediaInfo {
@@ -141,7 +142,7 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.destination = Destination::InPlace;
         assert_eq!(
-            estimate(&spec, from_ref(&probe)),
+            estimate(&spec, &plan_context(&probe)),
             Estimate {
                 input_bytes: None,
                 output_bytes: None
@@ -153,7 +154,7 @@ mod tests {
     fn keeping_everything_costs_the_input() {
         let probe = probe();
         let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
-        let e = estimate(&spec, from_ref(&probe));
+        let e = estimate(&spec, &plan_context(&probe));
         assert_eq!(e.input_bytes, Some(2_150_000_000));
         assert_eq!(e.output_bytes, Some(2_150_000_000));
         assert_eq!(e.saves(), Some(0));
@@ -164,7 +165,7 @@ mod tests {
         let probe = probe();
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.select_tracks(&[0, 2].map(TrackRef::input)).unwrap();
-        let e = estimate(&spec, from_ref(&probe));
+        let e = estimate(&spec, &plan_context(&probe));
         assert_eq!(e.output_bytes, Some(2_050_000_000));
         assert_eq!(e.saves(), Some(100_000_000));
     }
@@ -174,7 +175,7 @@ mod tests {
         let probe = probe();
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.attachments.clear();
-        let e = estimate(&spec, from_ref(&probe));
+        let e = estimate(&spec, &plan_context(&probe));
         assert_eq!(e.output_bytes, Some(2_100_000_000));
         assert_eq!(e.saves(), Some(50_000_000));
 
@@ -188,7 +189,7 @@ mod tests {
             name: None,
         });
         assert_eq!(
-            estimate(&spec, from_ref(&probe)).output_bytes,
+            estimate(&spec, &plan_context(&probe)).output_bytes,
             Some(2_100_004_000)
         );
 
@@ -197,14 +198,14 @@ mod tests {
             path: dir.join("missing.png"),
             name: None,
         });
-        assert_eq!(estimate(&spec, from_ref(&probe)).output_bytes, None);
+        assert_eq!(estimate(&spec, &plan_context(&probe)).output_bytes, None);
 
         // so does dropping an attachment of unknown size
         let mut blind = probe;
         blind.attachments.push(attachment(2));
         let mut spec = RemuxSpec::keeping_all(&blind, "in.mkv", "out.mkv");
         spec.attachments.clear();
-        assert_eq!(estimate(&spec, from_ref(&blind)).output_bytes, None);
+        assert_eq!(estimate(&spec, &plan_context(&blind)).output_bytes, None);
     }
 
     #[test]
@@ -212,7 +213,7 @@ mod tests {
         let probe = probe();
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.select_tracks(&[0, 1].map(TrackRef::input)).unwrap();
-        let e = estimate(&spec, from_ref(&probe));
+        let e = estimate(&spec, &plan_context(&probe));
         assert_eq!(e.input_bytes, Some(2_150_000_000));
         assert_eq!(e.output_bytes, None);
         assert_eq!(e.saves(), None);
@@ -221,7 +222,7 @@ mod tests {
         blind.container.size_bytes = None;
         let spec = RemuxSpec::keeping_all(&blind, "in.mkv", "out.mkv");
         assert_eq!(
-            estimate(&spec, from_ref(&blind)),
+            estimate(&spec, &plan_context(&blind)),
             Estimate {
                 input_bytes: None,
                 output_bytes: None
@@ -234,26 +235,29 @@ mod tests {
         // extra.mkv: audio 0 (300 MB), subtitle 1 (unknown)
         let mut a0 = audio(0);
         a0.common_mut().unwrap().size_bytes = Some(300_000_000);
-        let probes = vec![probe(), info(vec![a0, subtitle(1)])];
-        let mut spec = RemuxSpec::keeping_all(&probes[0], "in.mkv", "out.mkv");
+        let context = PlanContext {
+            sources: vec![probe(), info(vec![a0, subtitle(1)])],
+            ..PlanContext::default()
+        };
+        let mut spec = RemuxSpec::keeping_all(&context.sources[0], "in.mkv", "out.mkv");
         spec.extras.push("extra.mkv".into());
         spec.tracks
-            .push(TrackSelection::keeping_from(1, &probes[1].tracks[0]).unwrap());
+            .push(TrackSelection::keeping_from(1, &context.sources[1].tracks[0]).unwrap());
         spec.select_tracks(&[
             TrackRef::input(0),
             TrackRef::input(2),
             TrackRef { source: 1, id: 0 },
         ])
         .unwrap();
-        let e = estimate(&spec, &probes);
+        let e = estimate(&spec, &context);
         assert_eq!(e.input_bytes, Some(2_150_000_000));
         assert_eq!(e.output_bytes, Some(2_350_000_000));
         assert_eq!(e.saves(), Some(0));
 
         // borrowing a track of unknown size makes the output unknown
         spec.tracks
-            .push(TrackSelection::keeping_from(1, &probes[1].tracks[1]).unwrap());
-        assert_eq!(estimate(&spec, &probes).output_bytes, None);
+            .push(TrackSelection::keeping_from(1, &context.sources[1].tracks[1]).unwrap());
+        assert_eq!(estimate(&spec, &context).output_bytes, None);
     }
 
     #[test]
@@ -279,27 +283,30 @@ mod tests {
         input.tracks[1] = lasting(input.tracks[1].clone(), Some(1000.0));
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         spec.transforms = vec![encode(TrackRef::input(1), AudioCodec::Opus, Some(256))];
-        let e = estimate(&spec, from_ref(&input));
+        let e = estimate(&spec, &plan_context(&input));
         assert_eq!(e.output_bytes, Some(2_082_000_000));
         assert_eq!(e.saves(), Some(68_000_000));
 
         // lossless, or of unknown length, it has no size yet
         spec.transforms = vec![encode(TrackRef::input(1), AudioCodec::Flac, None)];
-        assert_eq!(estimate(&spec, from_ref(&input)).output_bytes, None);
+        assert_eq!(estimate(&spec, &plan_context(&input)).output_bytes, None);
         input.tracks[1] = lasting(input.tracks[1].clone(), None);
         spec.transforms = vec![encode(TrackRef::input(1), AudioCodec::Opus, Some(256))];
-        assert_eq!(estimate(&spec, from_ref(&input)).output_bytes, None);
+        assert_eq!(estimate(&spec, &plan_context(&input)).output_bytes, None);
 
         // a borrowed track comes in at its encoded size, however big it was
         let mut big = lasting(audio(0), Some(1000.0));
         big.common_mut().unwrap().size_bytes = Some(3_000_000_000);
-        let probes = vec![probe(), info(vec![big])];
-        let mut spec = RemuxSpec::keeping_all(&probes[0], "in.mkv", "out.mkv");
-        spec.add_extra("extra.mkv".into(), &probes[1]);
+        let context = PlanContext {
+            sources: vec![probe(), info(vec![big])],
+            ..PlanContext::default()
+        };
+        let mut spec = RemuxSpec::keeping_all(&context.sources[0], "in.mkv", "out.mkv");
+        spec.add_extra("extra.mkv".into(), &context.sources[1]);
         let borrowed = TrackRef { source: 1, id: 0 };
         spec.transforms = vec![encode(borrowed, AudioCodec::Ac3, Some(640))];
         assert_eq!(
-            estimate(&spec, &probes).output_bytes,
+            estimate(&spec, &context).output_bytes,
             Some(2_150_000_000 + 80_000_000)
         );
     }
@@ -308,9 +315,12 @@ mod tests {
     fn a_bare_stream_is_as_big_as_its_file() {
         let mut srt = info(vec![subtitle(0)]);
         srt.container.size_bytes = Some(40_000);
-        let probes = vec![probe(), srt];
-        let mut spec = RemuxSpec::keeping_all(&probes[0], "in.mkv", "out.mkv");
-        spec.add_extra("subs.srt".into(), &probes[1]);
-        assert_eq!(estimate(&spec, &probes).output_bytes, Some(2_150_040_000));
+        let context = PlanContext {
+            sources: vec![probe(), srt],
+            ..PlanContext::default()
+        };
+        let mut spec = RemuxSpec::keeping_all(&context.sources[0], "in.mkv", "out.mkv");
+        spec.add_extra("subs.srt".into(), &context.sources[1]);
+        assert_eq!(estimate(&spec, &context).output_bytes, Some(2_150_040_000));
     }
 }

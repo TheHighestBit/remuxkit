@@ -184,7 +184,7 @@ impl App {
         self.sync_queue_pane();
         // the language picker offers the active file's own tags
         let tags = match self.active_file().map(|f| &f.probe) {
-            Some(Probe::Ready(session)) => workbench::file_tags(session.sources()),
+            Some(Probe::Ready(session)) => workbench::file_tags(&session.context().sources),
             _ => Vec::new(),
         };
         let editing = self.active_file().is_some_and(|f| f.job.is_none());
@@ -269,7 +269,7 @@ impl App {
         let file = self.active_file();
         let content = match (self.workbench.pane(), file.map(|f| &f.probe)) {
             (Some(pane), Some(Probe::Ready(session))) => {
-                workbench::processing(pane, session.sources(), session.files(), session.edits())
+                workbench::processing(pane, session.context(), session.edits())
                     .map(Message::Workbench)
             }
             _ => jobs::view(file, &self.theme).map(Message::Jobs),

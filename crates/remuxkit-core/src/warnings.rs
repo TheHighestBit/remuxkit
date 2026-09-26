@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::cover::is_cover_name;
+use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
 use crate::probe::{MediaInfo, SpatialAudio, TrackKind};
 use crate::spec::{AudioCodec, AudioIntents, Intents, RemuxSpec, TrackRef, attachment_name};
@@ -131,8 +132,9 @@ impl fmt::Display for Warning {
     }
 }
 
-/// All the warnings a spec produces, given the probes of its sources.
-pub fn warnings(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+/// All the warnings a spec produces
+pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
+    let probes = &context.sources;
     let mut out = duration_gaps(spec, probes);
     out.extend(encode_losses(spec, probes));
     // the attachment set only matters where a container is written
@@ -258,7 +260,7 @@ mod tests {
     use super::*;
     use crate::probe::{Attachment, Track};
     use crate::spec::AttachmentSelection;
-    use crate::testing::{attachment, audio, info, subtitle, video};
+    use crate::testing::{attachment, audio, info, plan_context, subtitle, video};
 
     fn lasting(track: Track, secs: f64) -> Track {
         match track {
@@ -286,7 +288,13 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         assert_eq!(spec.add_extra("other.mkv".into(), &extra), Some(1));
 
-        let found = warnings(&spec, &[input.clone(), extra.clone()]);
+        let found = warnings(
+            &spec,
+            &PlanContext {
+                sources: vec![input.clone(), extra.clone()],
+                ..PlanContext::default()
+            },
+        );
         assert_eq!(
             found,
             [Warning::DurationGap {
@@ -306,7 +314,14 @@ mod tests {
         let mut unknown = input.clone();
         unknown.container.duration_secs = None;
         assert!(
-            warnings(&spec, &[unknown, extra]).is_empty(),
+            warnings(
+                &spec,
+                &PlanContext {
+                    sources: vec![unknown, extra],
+                    ..PlanContext::default()
+                }
+            )
+            .is_empty(),
             "nothing to compare against"
         );
 
@@ -315,7 +330,17 @@ mod tests {
         bare.container.duration_secs = Some(3600.0);
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         assert_eq!(spec.add_extra("x.ac3".into(), &bare), Some(1));
-        assert_eq!(warnings(&spec, &[input, bare]).len(), 1);
+        assert_eq!(
+            warnings(
+                &spec,
+                &PlanContext {
+                    sources: vec![input, bare],
+                    ..PlanContext::default()
+                }
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]
@@ -341,7 +366,7 @@ mod tests {
         ];
 
         let found = |spec: &RemuxSpec| -> Vec<Warning> {
-            warnings(spec, std::slice::from_ref(&probe))
+            warnings(spec, &plan_context(&probe))
                 .into_iter()
                 .filter(|w| w.track().is_some_and(|t| t.source == 0))
                 .collect()
@@ -388,7 +413,7 @@ mod tests {
         ];
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
 
-        let found = warnings(&spec, std::slice::from_ref(&input));
+        let found = warnings(&spec, &plan_context(&input));
         assert_eq!(
             found,
             [Warning::CoverNaming {
@@ -407,12 +432,12 @@ mod tests {
         // a job that leaves the container alone carries no cover art
         let mut alone = spec.clone();
         alone.destination = crate::spec::Destination::Untouched;
-        assert!(warnings(&alone, std::slice::from_ref(&input)).is_empty());
+        assert!(warnings(&alone, &plan_context(&input)).is_empty());
 
         // dropping it settles the matter
         spec.attachments
             .retain(|a| !matches!(a, AttachmentSelection::Keep(1)));
-        assert!(warnings(&spec, std::slice::from_ref(&input)).is_empty());
+        assert!(warnings(&spec, &plan_context(&input)).is_empty());
     }
 
     #[test]
@@ -434,7 +459,7 @@ mod tests {
             },
         ]);
 
-        let found = warnings(&spec, std::slice::from_ref(&input));
+        let found = warnings(&spec, &plan_context(&input));
         assert_eq!(
             found,
             [
@@ -458,6 +483,6 @@ mod tests {
         // excluding the input's copy settles it
         spec.attachments
             .retain(|a| !matches!(a, AttachmentSelection::Keep(_)));
-        assert!(warnings(&spec, std::slice::from_ref(&input)).is_empty());
+        assert!(warnings(&spec, &plan_context(&input)).is_empty());
     }
 }

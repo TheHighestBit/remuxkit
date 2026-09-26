@@ -7,8 +7,9 @@ use super::{Job, command};
 use crate::changes::{Change, changes};
 use crate::cover::cover_mime;
 use crate::error::Error;
+use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
-use crate::spec::{HdrMetadataFiles, RemuxSpec, TrackFlag, TrackRef};
+use crate::spec::{RemuxSpec, TrackFlag, TrackRef};
 use crate::tools::Tools;
 
 /// Spawn mkvpropedit with `args` as a streaming job. Must be called from
@@ -24,16 +25,15 @@ pub(crate) fn spawn(tools: &Tools, args: &[OsString]) -> Result<Job, Error> {
 
 /// Compile the metadata and attachment edits of an in-place [`RemuxSpec`]
 /// into the mkvpropedit argument vector applying them to the source file
-pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
+pub fn args(spec: &RemuxSpec, context: &PlanContext) -> Vec<OsString> {
+    let probes = &context.sources;
     let mut args = vec![safe_path(&spec.input)];
     // each track's `--set`/`--delete` ops, keyed and emitted in source order
     let mut tracks: BTreeMap<TrackRef, Vec<OsString>> = BTreeMap::new();
     // attachment actions stand on their own, after the `--edit` sections
     let mut attachments: Vec<OsString> = Vec::new();
 
-    // the lines mkvpropedit applies are the metadata edits, which never
-    // need anyhing from hdr metadata files
-    for change in changes(spec, probes, &HdrMetadataFiles::new()) {
+    for change in changes(spec, context) {
         match change {
             Change::Title {
                 to: Some(title), ..
@@ -179,8 +179,7 @@ mod tests {
     use super::args as compile;
     use super::*;
     use crate::spec::{AttachmentSelection, Edit, TrackSelection};
-    use crate::testing::{attachment, audio, info, subtitle, video};
-    use std::slice::from_ref;
+    use crate::testing::{attachment, audio, info, plan_context, subtitle, video};
 
     /// Video 0, audio 1 (default, `eng`/`en-US`, "Surround", UID 71),
     /// audio 2 (`ger`), subtitle 3; titled "Film"
@@ -212,7 +211,10 @@ mod tests {
     #[test]
     fn identity_emits_only_the_input() {
         let probe = sample();
-        assert_eq!(strs(&compile(&spec(&probe), from_ref(&probe))), ["in.mkv"]);
+        assert_eq!(
+            strs(&compile(&spec(&probe), &plan_context(&probe))),
+            ["in.mkv"]
+        );
     }
 
     #[test]
@@ -226,7 +228,7 @@ mod tests {
         s.tracks[1].forced = Some(false); // was not forced
         s.tracks[2].language = Some("de".to_owned()); // `ger` already
         s.tracks[2].name = Edit::Clear; // had no name
-        assert_eq!(strs(&compile(&s, from_ref(&probe))), ["in.mkv"]);
+        assert_eq!(strs(&compile(&s, &plan_context(&probe))), ["in.mkv"]);
     }
 
     #[test]
@@ -241,7 +243,7 @@ mod tests {
         s.tracks[2].name = Edit::Set("German".to_owned());
 
         assert_eq!(
-            strs(&compile(&s, from_ref(&probe))),
+            strs(&compile(&s, &plan_context(&probe))),
             [
                 "in.mkv",
                 "--edit",
@@ -280,7 +282,7 @@ mod tests {
         s.tracks[3].text_descriptions = Some(true);
 
         assert_eq!(
-            strs(&compile(&s, from_ref(&probe))),
+            strs(&compile(&s, &plan_context(&probe))),
             [
                 "in.mkv",
                 "--edit",
@@ -311,16 +313,19 @@ mod tests {
         let mut s = spec(&probe);
         s.select_tracks(&[3, 0].map(TrackRef::input)).unwrap(); // drops both audios, reorders
         s.keep_chapters = false;
-        assert_eq!(strs(&compile(&s, from_ref(&probe))), ["in.mkv"]);
+        assert_eq!(strs(&compile(&s, &plan_context(&probe))), ["in.mkv"]);
 
         // a borrowed track's edits have no in-place form either
-        let probes = vec![sample(), info(vec![audio(0)])];
-        let mut s = spec(&probes[0]);
+        let context = PlanContext {
+            sources: vec![sample(), info(vec![audio(0)])],
+            ..PlanContext::default()
+        };
+        let mut s = spec(&context.sources[0]);
         s.extras.push("extra.mkv".into());
-        let mut borrowed = TrackSelection::keeping_from(1, &probes[1].tracks[0]).unwrap();
+        let mut borrowed = TrackSelection::keeping_from(1, &context.sources[1].tracks[0]).unwrap();
         borrowed.forced = Some(true);
         s.tracks.push(borrowed);
-        assert_eq!(strs(&compile(&s, &probes)), ["in.mkv"]);
+        assert_eq!(strs(&compile(&s, &context)), ["in.mkv"]);
     }
 
     #[test]
@@ -343,7 +348,7 @@ mod tests {
         ]; // drops 1 (pinned by UID) and 2 (by id: the probe knows no UID)
 
         assert_eq!(
-            strs(&compile(&s, from_ref(&probe))),
+            strs(&compile(&s, &plan_context(&probe))),
             [
                 "in.mkv",
                 "--edit",
@@ -378,7 +383,7 @@ mod tests {
             name: None,
         });
 
-        let args = compile(&s, from_ref(&probe));
+        let args = compile(&s, &plan_context(&probe));
         for (arg, name) in [(&args[0], "-weird.mkv"), (&args[4], "=cover.png")] {
             let path = std::path::Path::new(arg);
             assert!(path.is_absolute() && path.ends_with(name), "got: {path:?}");

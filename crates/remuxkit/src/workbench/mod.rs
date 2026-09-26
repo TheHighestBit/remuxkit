@@ -289,7 +289,8 @@ pub fn view<'a>(
         .padding([0.0, SIDE])
         .into(),
         Probe::Ready(session) => {
-            let (sources, edits, plan) = (session.sources(), session.edits(), session.plan());
+            let (sources, edits, plan) =
+                (&session.context().sources, session.edits(), session.plan());
             let locked = file.job.is_some();
             let header = container(header(file, &sources[0], &edits.spec, locked))
                 .padding(padding::bottom(14).left(SIDE).right(SIDE));

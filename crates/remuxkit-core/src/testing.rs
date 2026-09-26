@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 
+use crate::plan::PlanContext;
 use crate::probe::{
     self, Attachment, AudioTrack, ColorInfo, ContainerInfo, DoviInfo, DvProfile, Enhancement,
     HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track,
     TrackCommon, VideoTrack,
 };
+use crate::spec::HdrMetadataFiles;
 
 pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
 
@@ -129,6 +131,14 @@ pub fn info(tracks: Vec<Track>) -> MediaInfo {
         container: ContainerInfo::default(),
         tracks,
         attachments: Vec::new(),
+    }
+}
+
+/// A job on `input` alone, with no metadata files
+pub fn plan_context(input: &MediaInfo) -> PlanContext {
+    PlanContext {
+        sources: vec![input.clone()],
+        files: HdrMetadataFiles::new(),
     }
 }
 

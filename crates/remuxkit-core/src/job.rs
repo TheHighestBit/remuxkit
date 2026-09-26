@@ -6,10 +6,9 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use crate::error::Error;
 use crate::ops::graph::{Graph, anchor};
 use crate::ops::{self, StepContext, compile};
+use crate::plan::PlanContext;
 use crate::probe::{self, MediaInfo};
-use crate::spec::{
-    Destination, HdrMetadataFiles, RemuxSpec, SpecError, read_hdr_metadata_files, same_path,
-};
+use crate::spec::{Destination, HdrMetadataFiles, RemuxSpec, SpecError, same_path};
 use crate::tools::Tools;
 
 /// One parsed line of a running job's machine-readable output
@@ -238,34 +237,28 @@ async fn drive(
     cancel: &Notify,
 ) -> Result<JobReport, Error> {
     // 0. injected steps for testing, skipping probe + validate + compile
-    let (injected, probes, files) = match injected {
-        Some((graph, input)) => (Some(graph), vec![input], HdrMetadataFiles::new()),
+    let (injected, context) = match injected {
+        Some((graph, input)) => {
+            let context = PlanContext {
+                sources: vec![input],
+                files: HdrMetadataFiles::new(),
+            };
+            (Some(graph), context)
+        }
         None => {
             // 1. the staleness check: every source must still match the
             // spec. A cancel during the probes takes effect once they return
-            let mut probes = Vec::new();
-            for source in spec.sources() {
-                probes.push(probe::probe_with(tools, source).await?);
-            }
-            // what the HDR metadata files hold, read off the async threads.
-            // A read that panicked leaves its file unread, which `validate`
-            // reports
-            let files = tokio::task::spawn_blocking({
-                let spec = spec.clone();
-                move || read_hdr_metadata_files(&spec)
-            })
-            .await
-            .unwrap_or_default();
-            spec.validate(&probes, &files)
+            let context = PlanContext::read(tools, spec).await?;
+            spec.validate(&context)
                 .map_err(|errors| Error::InvalidSpec { errors })?;
 
-            (None, probes, files)
+            (None, context)
         }
     };
     // 2. compile, against the staging names; the probes name VobSub's
     // pair here and are needed again for verification
-    let (staged, staging) = stage(spec, &probes);
-    let graph = injected.unwrap_or_else(|| compile(&staged, &probes, anchor(spec)));
+    let (staged, staging) = stage(spec, &context.sources);
+    let graph = injected.unwrap_or_else(|| compile(&staged, &context, anchor(spec)));
     let order = graph.order()?;
     // `validate` refuses the container's staging path as a source and
     // cannot name the scratch paths, so those are refused here
@@ -349,7 +342,7 @@ async fn drive(
     // checked against the spec when one was written. The event is a
     // courtesy to the frontends, never worth waiting on
     let _ = events.try_send(JobEvent::Verifying);
-    let (extracted, mut divergences) = ops::extract::verify(tools, spec, &probes, &files).await;
+    let (extracted, mut divergences) = ops::extract::verify(tools, spec, &context).await;
     if !spec.destination.writes_container() {
         return Ok(JobReport {
             outcome,
@@ -361,7 +354,7 @@ async fn drive(
 
     let (verification, output) = match probe::probe_with(tools, spec.target()).await {
         Ok(output) => {
-            let mut container = ops::remux::verify(spec, &probes, &output, &files);
+            let mut container = ops::remux::verify(spec, &context, &output);
             container.append(&mut divergences);
             (verdict(container), Some(output))
         }

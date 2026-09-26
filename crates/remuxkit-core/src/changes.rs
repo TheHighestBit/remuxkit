@@ -1,4 +1,5 @@
 use crate::languages;
+use crate::plan::PlanContext;
 use crate::probe::display::{file_name, format_size};
 use crate::probe::{
     DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack,
@@ -662,9 +663,12 @@ fn video_changes(
 }
 
 /// Calculates the differences between the sources and the resulting
-/// file. `probes` holds one probe per source, the input's first, and
-/// `files` what the spec's metadata files were read to hold
-pub fn changes(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles) -> Vec<Change> {
+/// file
+pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
+    let PlanContext {
+        sources: probes,
+        files,
+    } = context;
     let mut out = Vec::new();
     let input = &probes[0];
 
@@ -927,9 +931,8 @@ mod tests {
         ActiveArea, AttachmentSelection, CmVersion, DolbyVision, DvTarget, Hdr10Plus, PeakSource,
         RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoIntents,
     };
-    use crate::testing::{attachment, audio, hdr10, info, subtitle, video};
+    use crate::testing::{attachment, audio, hdr10, info, plan_context, subtitle, video};
     use std::path::PathBuf;
-    use std::slice::from_ref;
 
     fn spec(probe: &MediaInfo) -> RemuxSpec {
         RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv")
@@ -958,10 +961,7 @@ mod tests {
     #[test]
     fn identity_changes_nothing() {
         let probe = sample();
-        assert_eq!(
-            changes(&spec(&probe), from_ref(&probe), &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(changes(&spec(&probe), &plan_context(&probe)), Vec::new());
     }
 
     #[test]
@@ -974,10 +974,7 @@ mod tests {
         s.tracks[1].forced = Some(false); // was not forced
         s.tracks[2].language = Some("de".to_owned()); // `ger` already
         s.tracks[2].name = Edit::Clear; // had no name
-        assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(changes(&s, &plan_context(&probe)), Vec::new());
     }
 
     #[test]
@@ -990,7 +987,7 @@ mod tests {
         s.tracks[2].forced = Some(true);
         s.tracks[2].name = Edit::Set("German".to_owned());
         assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            changes(&s, &plan_context(&probe)),
             vec![
                 Change::Title {
                     from: Some("Film".to_owned()),
@@ -1030,7 +1027,7 @@ mod tests {
         let mut s = spec(&probe);
         s.make_default(TrackRef::input(2)).unwrap(); // promotes 2, demotes 1
         assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            changes(&s, &plan_context(&probe)),
             vec![Change::Default {
                 kind: TrackKind::Audio,
                 from: vec![TrackRef::input(1)],
@@ -1044,7 +1041,7 @@ mod tests {
         let mut s = spec(&both);
         s.tracks[1].default = Some(false);
         assert_eq!(
-            changes(&s, from_ref(&both), &HdrMetadataFiles::new()),
+            changes(&s, &plan_context(&both)),
             vec![Change::Default {
                 kind: TrackKind::Audio,
                 from: vec![TrackRef::input(1), TrackRef::input(2)],
@@ -1056,7 +1053,7 @@ mod tests {
         let mut s = spec(&probe);
         s.select_tracks(&[0, 2, 3].map(TrackRef::input)).unwrap();
         assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            changes(&s, &plan_context(&probe)),
             vec![Change::Drop {
                 track: TrackRef::input(1),
                 kind: TrackKind::Audio,
@@ -1077,7 +1074,7 @@ mod tests {
         s.keep_chapters = false;
         s.attachments.clear();
         assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            changes(&s, &plan_context(&probe)),
             vec![
                 Change::Drop {
                     track: TrackRef::input(2),
@@ -1100,7 +1097,7 @@ mod tests {
         s.keep_chapters = false;
         s.attachments.clear();
         assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            changes(&s, &plan_context(&probe)),
             vec![Change::DropChapters]
         );
     }
@@ -1122,7 +1119,7 @@ mod tests {
 
         // no files behind these paths: the sizes stay unknown
         assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            changes(&s, &plan_context(&probe)),
             vec![
                 Change::Attach {
                     path: "art/front.png".into(),
@@ -1204,7 +1201,7 @@ mod tests {
 
     /// `sample()` with `extra.mkv`: audio 0 (default, 2 MB, "Commentary")
     /// and subtitle 1, its audio borrowed
-    fn with_extra() -> (Vec<MediaInfo>, RemuxSpec) {
+    fn with_extra() -> (PlanContext, RemuxSpec) {
         let mut a0 = audio(0);
         {
             let c = a0.common_mut().unwrap();
@@ -1217,18 +1214,22 @@ mod tests {
         s.extras.push("extra.mkv".into());
         s.tracks
             .push(TrackSelection::keeping_from(1, &probes[1].tracks[0]).unwrap());
-        (probes, s)
+        let context = PlanContext {
+            sources: probes,
+            ..PlanContext::default()
+        };
+        (context, s)
     }
 
     #[test]
     fn a_borrowed_track_is_an_add() {
-        let (mut probes, s) = with_extra();
+        let (mut context, s) = with_extra();
         let borrowed = TrackRef { source: 1, id: 0 };
         // the extra's subtitle stays home unmentioned; appended is source
         // order, not a reorder; its file's default flag comes along, so the
         // output would carry two unless it is demoted
         assert_eq!(
-            changes(&s, &probes, &HdrMetadataFiles::new()),
+            changes(&s, &context),
             vec![
                 Change::Add {
                     track: borrowed,
@@ -1243,17 +1244,17 @@ mod tests {
             ]
         );
 
-        probes[0].container.format = Some("matroska,webm".to_owned());
-        assert!(!s.in_place_possible(&probes, &HdrMetadataFiles::new()));
+        context.sources[0].container.format = Some("matroska,webm".to_owned());
+        assert!(!s.in_place_possible(&context));
 
         // its edits diff against its own file; the class default reaches it
-        let (probes, mut s) = with_extra();
+        let (context, mut s) = with_extra();
         let extra = s.track_mut(borrowed).unwrap();
         extra.name = Edit::Set("Commentary".to_owned());
         extra.forced = Some(true);
         s.make_default(borrowed).unwrap();
         assert_eq!(
-            changes(&s, &probes, &HdrMetadataFiles::new()),
+            changes(&s, &context),
             vec![
                 Change::Add {
                     track: borrowed,
@@ -1276,10 +1277,10 @@ mod tests {
 
         // demoted on the way in: the output's default is
         // still the input's, so there is nothing to report
-        let (probes, mut s) = with_extra();
+        let (context, mut s) = with_extra();
         s.track_mut(borrowed).unwrap().default = Some(false);
         assert!(
-            !changes(&s, &probes, &HdrMetadataFiles::new())
+            !changes(&s, &context)
                 .iter()
                 .any(|c| matches!(c, Change::Default { .. })),
             "a borrowed track's own flag is not a before"
@@ -1287,7 +1288,7 @@ mod tests {
 
         // ahead of an input track, it leaves source order
         s.tracks.swap(3, 4);
-        assert!(changes(&s, &probes, &HdrMetadataFiles::new()).contains(&Change::Reorder));
+        assert!(changes(&s, &context).contains(&Change::Reorder));
     }
 
     #[test]
@@ -1307,29 +1308,28 @@ mod tests {
                 .iter()
                 .filter_map(|t| TrackSelection::keeping_from(1, t)),
         );
-        let probes = [input, extra];
+        let context = PlanContext {
+            sources: vec![input, extra],
+            ..PlanContext::default()
+        };
         assert!(
-            !changes(&s, &probes, &HdrMetadataFiles::new())
+            !changes(&s, &context)
                 .iter()
                 .any(|c| matches!(c, Change::Default { .. })),
             "got: {:?}",
-            changes(&s, &probes, &HdrMetadataFiles::new())
+            changes(&s, &context)
         );
 
         // chosen outright, the line is back
         let borrowed = TrackRef { source: 1, id: 0 };
         s.track_mut(borrowed).unwrap().default = Some(true);
-        assert!(
-            changes(&s, &probes, &HdrMetadataFiles::new())
-                .iter()
-                .any(|c| matches!(
-                    c,
-                    Change::Default {
-                        kind: TrackKind::Subtitle,
-                        ..
-                    }
-                ))
-        );
+        assert!(changes(&s, &context).iter().any(|c| matches!(
+            c,
+            Change::Default {
+                kind: TrackKind::Subtitle,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -1345,7 +1345,7 @@ mod tests {
             Extraction::track(TrackRef::input(1), "in.eng.ac3"),
         ];
 
-        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let out = changes(&s, &plan_context(&probe));
         assert_eq!(
             out,
             vec![
@@ -1395,7 +1395,7 @@ mod tests {
         s.attachments.clear();
         s.extracts = vec![Extraction::attachment(1, "out/cover.jpg")];
 
-        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let out = changes(&s, &plan_context(&probe));
         assert_eq!(
             out,
             vec![
@@ -1628,7 +1628,7 @@ mod tests {
             }),
         });
 
-        let lines: Vec<String> = changes(&s, from_ref(&probe), &HdrMetadataFiles::new())
+        let lines: Vec<String> = changes(&s, &plan_context(&probe))
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -1651,7 +1651,7 @@ mod tests {
             hdr10plus: None,
         });
         assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new())
+            changes(&s, &plan_context(&probe))
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
@@ -1668,7 +1668,7 @@ mod tests {
         s.extracts.push(Extraction::track(video, "in.hevc"));
         s.transforms.push(to_dv81(video));
 
-        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let out = changes(&s, &plan_context(&probe));
         let converted = Change::Transform {
             track: video,
             kind: TrackKind::Video,
@@ -1713,7 +1713,7 @@ mod tests {
         s.select_tracks(&[1, 2, 3].map(TrackRef::input)).unwrap();
         s.extracts.push(Extraction::track(video, "in.hevc"));
         s.transforms.push(to_dv81(video));
-        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let out = changes(&s, &plan_context(&probe));
         let transform = out
             .iter()
             .find(|c| matches!(c, Change::Transform { .. }))
@@ -1731,7 +1731,7 @@ mod tests {
         // an HDR10+ file does not show a Dolby Vision change, so the change
         // still asks for the stream
         s.extracts = vec![Extraction::hdr10plus(video, "in.hdr10plus.json")];
-        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let out = changes(&s, &plan_context(&probe));
         let transform = out
             .iter()
             .find(|c| matches!(c, Change::Transform { .. }))
@@ -1750,7 +1750,7 @@ mod tests {
         let mut s = spec(&probe);
         s.destination = Destination::InPlace;
         s.transforms.push(to_dv81(video));
-        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let out = changes(&s, &plan_context(&probe));
         assert!(matches!(
             out[..],
             [Change::Transform {
@@ -1761,7 +1761,7 @@ mod tests {
         ));
         assert!(out[0].needs_remux() && !out[0].touches_container());
         s.extracts.push(Extraction::track(video, "in.hevc"));
-        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let out = changes(&s, &plan_context(&probe));
         let transform = out
             .iter()
             .find(|c| matches!(c, Change::Transform { .. }))
@@ -1772,10 +1772,7 @@ mod tests {
         let plain = sample();
         let mut s = spec(&plain);
         s.transforms.push(to_dv81(video));
-        assert_eq!(
-            changes(&s, from_ref(&plain), &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(changes(&s, &plan_context(&plain)), Vec::new());
     }
 
     fn synced(track: TrackRef, shift_ms: i64, stretch: Option<&str>) -> TrackTransform {
@@ -1824,7 +1821,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
+            changes(&s, &plan_context(&probe)),
             vec![synced_line.clone()]
         );
         assert!(synced_line.needs_remux() && synced_line.touches_container());
@@ -1832,17 +1829,11 @@ mod tests {
 
         // a sync that moves nothing has nothing true to print
         s.transforms = vec![synced(subtitle, 0, None)];
-        assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(changes(&s, &plan_context(&probe)), Vec::new());
 
         // nor has one on a track of another kind
         s.transforms = vec![synced(TrackRef::input(1), 250, None)];
-        assert_eq!(
-            changes(&s, from_ref(&probe), &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(changes(&s, &plan_context(&probe)), Vec::new());
 
         // an audio track's own sync reads the same
         let audio = TrackRef::input(1);
@@ -1854,7 +1845,7 @@ mod tests {
             track: audio,
             intents: Intents::of(TrackKind::Audio).with_sync(Some(shift)),
         }];
-        let lines: Vec<String> = changes(&s, from_ref(&probe), &HdrMetadataFiles::new())
+        let lines: Vec<String> = changes(&s, &plan_context(&probe))
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -1883,7 +1874,7 @@ mod tests {
             stretch: None,
         };
         s.transforms = vec![encoded(AudioCodec::Opus, Some(256), Some(shift))];
-        let lines: Vec<String> = changes(&s, from_ref(&probe), &HdrMetadataFiles::new())
+        let lines: Vec<String> = changes(&s, &plan_context(&probe))
             .iter()
             .map(ToString::to_string)
             .collect();
@@ -1896,7 +1887,7 @@ mod tests {
         );
 
         s.transforms = vec![encoded(AudioCodec::Flac, None, None)];
-        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let out = changes(&s, &plan_context(&probe));
         assert_eq!(out[0].to_string(), "audio #1 encode: truehd → flac");
         assert!(out[0].needs_remux() && out[0].touches_container());
         let strong: Vec<String> = (out[0].spans().into_iter())
@@ -1975,7 +1966,11 @@ mod tests {
             track: TrackRef::input(0),
             intents: Intents::Video(video),
         });
-        changes(&s, from_ref(probe), files)
+        let context = PlanContext {
+            sources: vec![probe.clone()],
+            files: files.clone(),
+        };
+        changes(&s, &context)
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -2104,7 +2099,7 @@ mod tests {
         s.extracts
             .push(Extraction::hdr10plus(video, "out/Movie.hdr10plus.json"));
 
-        let out = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let out = changes(&s, &plan_context(&probe));
         assert_eq!(
             out,
             [
@@ -2141,7 +2136,7 @@ mod tests {
         assert!(!out[1].needs_remux() && !out[1].touches_container());
         assert_eq!(out[1].track(), Some(video));
         s.destination = Destination::Untouched;
-        let alone = changes(&s, from_ref(&probe), &HdrMetadataFiles::new());
+        let alone = changes(&s, &plan_context(&probe));
         assert!(matches!(
             alone[0],
             Change::Transform {

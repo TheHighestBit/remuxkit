@@ -4,6 +4,7 @@ use super::{STAGING_SUFFIX, transform};
 use crate::backends::mkvextract;
 use crate::job::{Divergence, Extracted};
 use crate::languages;
+use crate::plan::PlanContext;
 use crate::probe::{
     self, Attachment, HdrMetadataFile, MediaInfo, TrackCommon, TrackKind, VideoTrack,
 };
@@ -227,14 +228,16 @@ fn language<'a>(track: &'a TrackCommon, selection: &'a TrackSelection) -> Option
 }
 
 /// Every extraction as found on disk, with whatever disagrees with the
-/// track or attachment it came from. `files` holds what the metadata files
-/// the transforms read hold
+/// track or attachment it came from
 pub(crate) async fn verify(
     tools: &Tools,
     spec: &RemuxSpec,
-    probes: &[MediaInfo],
-    files: &HdrMetadataFiles,
+    context: &PlanContext,
 ) -> (Vec<Extracted>, Vec<Divergence>) {
+    let PlanContext {
+        sources: probes,
+        files,
+    } = context;
     let mut extracted = Vec::with_capacity(spec.extracts.len());
     let mut divergences = Vec::new();
     for e in &spec.extracts {

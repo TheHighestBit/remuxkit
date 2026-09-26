@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, pick_list, row, space, text, toggler};
 use iced::{Center, Fill};
+use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{Level6, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
@@ -346,14 +347,13 @@ impl Pane {
 
 /// The right pane while a track or a class is being edited: `‹ back · #0
 /// VIDEO · PROCESSING` or `‹ back · all SUBTITLES · PROCESSING`, then
-/// every transform it is offered, in one frame. `files` holds what each
-/// picked file was read to hold
+/// every transform it is offered, in one frame
 pub fn processing<'a>(
     pane: &Pane,
-    sources: &'a [MediaInfo],
-    files: &'a HdrMetadataFiles,
+    context: &'a PlanContext,
     edits: &'a Edits,
 ) -> Element<'a, Message> {
+    let PlanContext { sources, files } = context;
     let spec = &edits.spec;
     let tracks = pane.scope.tracks(spec);
     let (subject, name, kind, offered) = match pane.scope {

@@ -7,9 +7,40 @@ use crate::estimate::{Estimate, estimate};
 use crate::job::{JobEvent, JobReport, Verification};
 use crate::ops::compile;
 use crate::ops::graph::anchor;
-use crate::probe::MediaInfo;
-use crate::spec::{HdrMetadataFiles, RemuxSpec, SpecError};
+use crate::probe::{self, MediaInfo};
+use crate::spec::{HdrMetadataFiles, RemuxSpec, SpecError, read_hdr_metadata_files};
+use crate::tools::Tools;
 use crate::warnings::{Warning, warnings};
+
+/// What planning needs besides the spec. `StepContext` is what a running
+/// step needs
+#[derive(Debug, Clone, Default)]
+pub struct PlanContext {
+    /// One probe per source, the input's first
+    pub sources: Vec<MediaInfo>,
+    /// What each HDR metadata file the spec names holds
+    pub files: HdrMetadataFiles,
+}
+
+impl PlanContext {
+    /// Every source of `spec` probed, and every metadata file it names read
+    pub async fn read(tools: &Tools, spec: &RemuxSpec) -> Result<PlanContext, Error> {
+        let mut sources = Vec::new();
+        for source in spec.sources() {
+            sources.push(probe::probe_with(tools, source).await?);
+        }
+        // a read that panicked leaves its file unread, which `validate`
+        // reports
+        let files = tokio::task::spawn_blocking({
+            let spec = spec.clone();
+            move || read_hdr_metadata_files(&spec)
+        })
+        .await
+        .unwrap_or_default();
+
+        Ok(PlanContext { sources, files })
+    }
+}
 
 /// What a spec will do and how, for a frontend to show before it runs
 #[derive(Debug, Clone, PartialEq)]
@@ -249,12 +280,11 @@ impl JobSteps {
 }
 
 /// Always produces a plan: an invalid spec still has changes worth showing
-/// beside its errors. `probes` holds one probe per source, the input's
-/// first, and `files` what the spec's metadata files were read to hold
-pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles) -> Plan {
-    let graph = compile(spec, probes, anchor(spec));
+/// beside its errors
+pub fn plan(spec: &RemuxSpec, context: &PlanContext) -> Plan {
+    let graph = compile(spec, context, anchor(spec));
     // Note that this will stat the output path
-    let errors = spec.validate(probes, files).err().unwrap_or_default();
+    let errors = spec.validate(context).err().unwrap_or_default();
     // Steps waiting on each other in a valid spec are a compiler bug.
     // Fail loudly in debug builds but for release builds let
     // the actual run fail later with a more useful error message.
@@ -266,18 +296,17 @@ pub fn plan(spec: &RemuxSpec, probes: &[MediaInfo], files: &HdrMetadataFiles) ->
     });
 
     Plan {
-        changes: changes(spec, probes, files),
+        changes: changes(spec, context),
         steps: order.into_iter().map(|ix| graph[ix].step.info()).collect(),
-        estimate: estimate(spec, probes),
+        estimate: estimate(spec, context),
         errors,
-        warnings: warnings(spec, probes),
+        warnings: warnings(spec, context),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::slice::from_ref;
 
     use super::*;
     use crate::job::{JobError, JobOutcome};
@@ -285,7 +314,7 @@ mod tests {
         DolbyVision, Extraction, Intents, PeakSource, RpuSource, TrackRef, TrackTransform,
         VideoIntents,
     };
-    use crate::testing::{hdr10, info};
+    use crate::testing::{hdr10, info, plan_context};
 
     #[test]
     fn a_job_that_writes_a_file_it_reads_is_planned_with_the_clash() {
@@ -311,7 +340,7 @@ mod tests {
         spec.extracts
             .push(Extraction::hdr10plus(track, "in.hdr10plus.json"));
 
-        let planned = plan(&spec, from_ref(&probe), &HdrMetadataFiles::new());
+        let planned = plan(&spec, &plan_context(&probe));
         let clash = SpecError::ExtractPathClash {
             path: "in.hdr10plus.json".into(),
         };

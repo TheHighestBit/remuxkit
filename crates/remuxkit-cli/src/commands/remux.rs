@@ -7,7 +7,7 @@ use indicatif::ProgressBar;
 use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobError, JobEvent, JobOutcome, JobReport, Verification};
-use remuxkit_core::plan::{JobSteps, Plan, StepInfo, StepState, plan};
+use remuxkit_core::plan::{JobSteps, Plan, PlanContext, StepInfo, StepState, plan};
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec::{
@@ -39,18 +39,22 @@ pub(crate) async fn run(
     probing.finish_and_clear();
 
     let spec = build_spec(&probes, path, output, opts)?;
-    finish(tools, &spec, &probes, opts.dry_run).await
+    finish(tools, &spec, probes, opts.dry_run).await
 }
 
-/// Print the plan, or run it
+/// Print the plan, or run it. `sources` holds one probe per source, the
+/// input's first
 pub(super) async fn finish(
     tools: &Tools,
     spec: &RemuxSpec,
-    probes: &[MediaInfo],
+    sources: Vec<MediaInfo>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    let files = read_hdr_metadata_files(spec);
-    let plan = plan(spec, probes, &files);
+    let context = PlanContext {
+        files: read_hdr_metadata_files(spec),
+        sources,
+    };
+    let plan = plan(spec, &context);
     let th = Theme::detect();
     if dry_run {
         anstream::print!("{}", render_plan(spec, &plan, &th));
@@ -66,7 +70,7 @@ pub(super) async fn finish(
         anstream::println!("{}", th.paint(WARN, format!("! {w}")));
     }
 
-    execute(tools, spec, &probes[0], &plan, &th).await
+    execute(tools, spec, &context.sources[0], &plan, &th).await
 }
 
 pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
@@ -564,10 +568,10 @@ mod tests {
     use super::*;
     use remuxkit_core::probe::TrackKind;
     use remuxkit_core::spec::{
-        ActiveArea, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus, HdrMetadataFiles,
-        Intents, PeakSource, RpuSource, TrackSync,
+        ActiveArea, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, PeakSource,
+        RpuSource, TrackSync,
     };
-    use remuxkit_core::testing::{fixture, jpeg_file, png_file};
+    use remuxkit_core::testing::{fixture, jpeg_file, plan_context, png_file};
 
     fn remux_opts() -> RemuxOpts {
         RemuxOpts {
@@ -636,10 +640,7 @@ mod tests {
         assert!(spec.keep_chapters);
         assert!(spec.attachments.is_empty());
 
-        assert_eq!(
-            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
 
         // a file with attachments keeps them until --no-attachments
         let lantern = fixture("lantern");
@@ -688,10 +689,7 @@ mod tests {
             ],
             "a repeated --attach is one file; the cover is named by its shape"
         );
-        assert_eq!(
-            spec.validate(from_ref(&fixture("lantern")), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&fixture("lantern"))), Ok(()));
 
         // --no-attachments alongside: the input's all go, the adds stay
         opts.no_attachments = true;
@@ -746,17 +744,13 @@ mod tests {
         opts.cover = vec![png_file(&dir, "art.png", 600, 900)];
 
         let spec = lantern_spec(&opts).unwrap();
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-lantern-cover-swap", rendered);
 
         // the same swap applies in place
         opts.in_place = true;
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
-        let p = plan(&spec, from_ref(&info), &HdrMetadataFiles::new());
+        let p = plan(&spec, &plan_context(&info));
         assert_eq!(p.errors, Vec::new());
         assert_eq!(p.steps[0].engine, "mkvpropedit");
 
@@ -797,11 +791,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile", rendered);
     }
 
@@ -853,11 +843,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         assert!(out.starts_with("No changes"), "got: {out}");
         assert!(out.contains("Cannot run:\n  ! "), "got: {out}");
     }
@@ -873,10 +859,7 @@ mod tests {
         assert!(spec.in_place());
         assert_eq!(spec.destination, Destination::InPlace);
         assert_eq!(spec.target(), std::path::Path::new("in.mkv"));
-        assert_eq!(
-            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
     }
 
     #[test]
@@ -889,11 +872,7 @@ mod tests {
         opts.names = vec![(TrackRef::input(2), "Kommentar".to_owned())];
 
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-in-place", rendered);
     }
 
@@ -905,11 +884,7 @@ mod tests {
         opts.keep = Some([0, 1].map(TrackRef::input).to_vec());
 
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
-        let out = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         assert!(out.contains("needs a full remux"), "got: {out}");
         assert!(
             !out.contains("Estimate"),
@@ -989,7 +964,13 @@ mod tests {
         assert_eq!(t.commentary, Some(true));
         assert_eq!(t.language.as_deref(), Some("en"));
         assert_eq!(t.name, Edit::Set("Pianist".to_owned()));
-        assert_eq!(spec.validate(&probes, &HdrMetadataFiles::new()), Ok(()));
+        assert_eq!(
+            spec.validate(&PlanContext {
+                sources: probes,
+                ..PlanContext::default()
+            }),
+            Ok(())
+        );
 
         // an added file's track that is not kept is refused like any other
         let (probes, mut opts) = with_extra();
@@ -1024,7 +1005,13 @@ mod tests {
 
         let spec = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
         assert_eq!(spec.extras, [PathBuf::from("pianist.mkv")]);
-        assert_eq!(spec.validate(&probes, &HdrMetadataFiles::new()), Ok(()));
+        assert_eq!(
+            spec.validate(&PlanContext {
+                sources: probes,
+                ..PlanContext::default()
+            }),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1049,7 +1036,13 @@ mod tests {
         let spec = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
         let rendered = render_plan(
             &spec,
-            &plan(&spec, &probes, &HdrMetadataFiles::new()),
+            &plan(
+                &spec,
+                &PlanContext {
+                    sources: probes,
+                    ..PlanContext::default()
+                },
+            ),
             &Theme::plain(),
         );
         insta::assert_snapshot!("dry-run-green-mile-with-extra", rendered);
@@ -1074,11 +1067,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-extract-dropped", rendered);
     }
 
@@ -1095,15 +1084,8 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert_eq!(
-            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-            Ok(())
-        );
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-transformers-dolby-vision", rendered);
     }
 
@@ -1120,11 +1102,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        let out = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         assert!(
             out.contains("Cannot run:\n  ! track 0 cannot become Dolby Vision P8.1"),
             "got: {out}"
@@ -1157,10 +1135,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert_eq!(
-            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
         let dolby_vision = spec
             .transform(TrackRef::input(0))
             .and_then(Intents::video)
@@ -1203,10 +1178,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert_eq!(
-            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
         let synced: Vec<_> = spec
             .transforms
             .iter()
@@ -1220,11 +1192,7 @@ mod tests {
             ]
         );
 
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-sync", rendered);
     }
 
@@ -1241,19 +1209,12 @@ mod tests {
                 &opts,
             )
             .unwrap();
-            let rendered = render_plan(
-                &spec,
-                &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-                &Theme::plain(),
-            );
+            let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
             (spec, rendered)
         };
 
         let (spec, rendered) = plan_of(shift(-80));
-        assert_eq!(
-            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
         assert_eq!(
             spec.transform(TrackRef::input(1)),
             Some(&Intents::of(TrackKind::Audio).with_sync(Some(shift(-80))))
@@ -1288,11 +1249,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        let out = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         assert!(
             out.contains(
                 "Cannot run:\n  ! track 4: the sync is 0 ms with no stretch, so it moves nothing"
@@ -1357,7 +1314,7 @@ mod tests {
             spec.extracts,
             [Extraction::attachment(2, "fonts/lantern.ttf")]
         );
-        let engines: Vec<_> = plan(&spec, from_ref(&lantern), &HdrMetadataFiles::new())
+        let engines: Vec<_> = plan(&spec, &plan_context(&lantern))
             .steps
             .iter()
             .map(|s| s.engine)
@@ -1381,11 +1338,7 @@ mod tests {
         opts.extract = vec![(ExtractRef::Track(TrackRef::input(2)), None)];
 
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
-        let out = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         assert!(
             out.contains(
                 "! no changes to apply in place\n  the extractions alone are the `extract` command"
@@ -1427,7 +1380,7 @@ mod tests {
         )];
 
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
-        let p = plan(&spec, from_ref(&info), &HdrMetadataFiles::new());
+        let p = plan(&spec, &plan_context(&info));
         assert_eq!(p.errors, Vec::new());
         let engines: Vec<&str> = p.steps.iter().map(|s| s.engine).collect();
         assert_eq!(engines, ["mkvextract", "mkvpropedit"]);
@@ -1457,15 +1410,8 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert_eq!(
-            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-            Ok(())
-        );
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&info), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-expanse-dv-generate-extract-metadata", rendered);
     }
 

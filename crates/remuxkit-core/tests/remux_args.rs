@@ -6,10 +6,8 @@ use std::slice::from_ref;
 
 use remuxkit_core::backends::{mkvextract, mkvmerge};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
-use remuxkit_core::spec::{
-    AttachmentSelection, Edit, Extraction, HdrMetadataFiles, RemuxSpec, SpecError, TrackRef,
-};
-use remuxkit_core::testing::fixture;
+use remuxkit_core::spec::{AttachmentSelection, Edit, Extraction, RemuxSpec, SpecError, TrackRef};
+use remuxkit_core::testing::{fixture, plan_context};
 
 fn identity(name: &str) -> (MediaInfo, RemuxSpec) {
     let info = fixture(name);
@@ -36,7 +34,7 @@ fn identity_specs_validate() {
     ] {
         let (info, spec) = identity(name);
         assert_eq!(
-            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
+            spec.validate(&plan_context(&info)),
             Ok(()),
             "fixture: {name}"
         );
@@ -51,10 +49,7 @@ fn identity_specs_validate() {
 #[test]
 fn green_mile_identity_args() {
     let (info, spec) = identity("green-mile");
-    assert_eq!(
-        spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-        Ok(())
-    );
+    assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
     insta::assert_snapshot!("green-mile-identity", rendered_args(&spec, &info));
 }
 
@@ -64,10 +59,7 @@ fn green_mile_extract_args() {
     spec.extracts = [(2, "green-mile.eng.ac3"), (4, "green-mile.eng.sup")]
         .map(|(id, name)| Extraction::track(TrackRef::input(id), name))
         .to_vec();
-    assert_eq!(
-        spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-        Ok(())
-    );
+    assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
 
     let rendered = mkvextract::args(&spec, 0, &[])
         .iter()
@@ -101,10 +93,7 @@ fn green_mile_drop_commentary_truehd_default() {
     spec.title = Edit::Set("The Green Mile (1999)".to_owned());
     spec.attachments.clear();
 
-    assert_eq!(
-        spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-        Ok(())
-    );
+    assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
     insta::assert_snapshot!("green-mile-curated", rendered_args(&spec, &info));
 }
 
@@ -118,10 +107,7 @@ fn fireflies_audio_only_reorder_args() {
     spec.tracks.reverse();
     spec.keep_chapters = false;
 
-    assert_eq!(
-        spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-        Ok(())
-    );
+    assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
     insta::assert_snapshot!("fireflies-audio-reversed", rendered_args(&spec, &info));
 }
 
@@ -139,10 +125,7 @@ fn lantern_cover_swap_args() {
         },
     ];
 
-    assert_eq!(
-        spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-        Ok(())
-    );
+    assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
     insta::assert_snapshot!("lantern-cover-swap", rendered_args(&spec, &info));
 }
 
@@ -154,9 +137,7 @@ fn stale_or_broken_specs_are_rejected() {
     let mut stale = fresh.clone();
     let real_uid = stale.tracks[1].uid.expect("fixture carries UIDs");
     stale.tracks[1].uid = Some(real_uid.wrapping_add(1));
-    let errors = stale
-        .validate(from_ref(&info), &HdrMetadataFiles::new())
-        .unwrap_err();
+    let errors = stale.validate(&plan_context(&info)).unwrap_err();
     assert!(
         matches!(
             errors[..],
@@ -171,9 +152,7 @@ fn stale_or_broken_specs_are_rejected() {
     // an id beyond the source's tracks
     let mut unknown = fresh.clone();
     unknown.tracks[0].id = 99;
-    let errors = unknown
-        .validate(from_ref(&info), &HdrMetadataFiles::new())
-        .unwrap_err();
+    let errors = unknown.validate(&plan_context(&info)).unwrap_err();
     assert!(
         matches!(
             errors[..],

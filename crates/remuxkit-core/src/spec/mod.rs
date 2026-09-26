@@ -687,8 +687,8 @@ fn yes() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{attachment, info, subtitle, video};
-    use std::slice::from_ref;
+    use crate::plan::PlanContext;
+    use crate::testing::{attachment, info, plan_context, subtitle, video};
 
     fn audio(index: u32, uid: Option<u64>) -> Track {
         let mut track = crate::testing::audio(index);
@@ -724,10 +724,7 @@ mod tests {
         assert_eq!(spec.title, Edit::Keep);
         assert!(spec.keep_chapters);
         assert_eq!(spec.attachments, vec![AttachmentSelection::Keep(1)]);
-        assert_eq!(
-            spec.validate(from_ref(&info), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
     }
 
     #[test]
@@ -1026,7 +1023,10 @@ mod tests {
         );
         assert_eq!(spec.extras.len(), 2, "and not registered");
         assert_eq!(
-            spec.validate(&[input, extra, subs], &HdrMetadataFiles::new()),
+            spec.validate(&PlanContext {
+                sources: vec![input, extra, subs],
+                ..PlanContext::default()
+            }),
             Ok(())
         );
     }

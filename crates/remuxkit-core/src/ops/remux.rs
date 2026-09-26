@@ -4,8 +4,9 @@ use super::{STAGING_SUFFIX, transform};
 use crate::backends::mkvmerge;
 use crate::job::Divergence;
 use crate::languages;
+use crate::plan::PlanContext;
 use crate::probe::{Attachment, MediaInfo};
-use crate::spec::{Edit, HdrMetadataFiles, RemuxSpec, TrackFlag, attachment_name};
+use crate::spec::{Edit, RemuxSpec, TrackFlag, attachment_name};
 
 /// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
 pub(crate) fn staging_path(output: &Path) -> PathBuf {
@@ -16,14 +17,17 @@ pub(crate) fn staging_path(output: &Path) -> PathBuf {
 
 /// Check a probe of the produced output against the spec that produced
 /// it: track count, order, kinds, every explicitly requested edit, and the
-/// attachment set item by item. `probes` are the sources as probed
-/// before the job ran
+/// attachment set item by item. `context` is what the job read before it
+/// ran
 pub(crate) fn verify(
     spec: &RemuxSpec,
-    probes: &[MediaInfo],
+    context: &PlanContext,
     output: &MediaInfo,
-    files: &HdrMetadataFiles,
 ) -> Vec<Divergence> {
+    let PlanContext {
+        sources: probes,
+        files,
+    } = context;
     let mut out = Vec::new();
 
     match &spec.title {
@@ -297,8 +301,6 @@ fn show(value: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::slice::from_ref;
-
     use super::*;
     use crate::probe::{
         DoviInfo, DvProfile, Enhancement, HdrFormat, RpuInfo, Track, TrackCommon, TrackHeader,
@@ -307,7 +309,7 @@ mod tests {
     use crate::spec::{
         AttachmentSelection, DolbyVision, DvTarget, Intents, TrackRef, TrackTransform, VideoIntents,
     };
-    use crate::testing::{common, info, subtitle, video};
+    use crate::testing::{common, info, plan_context, subtitle, video};
 
     #[test]
     fn staging_path_is_a_sibling() {
@@ -342,10 +344,7 @@ mod tests {
     fn identity_is_clean() {
         let output = info(vec![video(0), audio(common(1)), subtitle(2)]);
         let spec = RemuxSpec::keeping_all(&output, "in.mkv", "out.mkv");
-        assert_eq!(
-            verify(&spec, from_ref(&output), &output, &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(verify(&spec, &plan_context(&output), &output), Vec::new());
     }
 
     #[test]
@@ -362,22 +361,14 @@ mod tests {
         done.title = Some("Main".to_owned());
         let mut output = info(vec![video(0), audio(done)]);
         output.container.title = Some("New Title".to_owned());
-        assert_eq!(
-            verify(&spec, from_ref(&source), &output, &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(verify(&spec, &plan_context(&source), &output), Vec::new());
 
         // ...and one where nothing was applied
         let untouched = info(vec![video(0), audio(common(1))]);
-        let fields: Vec<String> = verify(
-            &spec,
-            from_ref(&source),
-            &untouched,
-            &HdrMetadataFiles::new(),
-        )
-        .into_iter()
-        .map(|d| d.field)
-        .collect();
+        let fields: Vec<String> = verify(&spec, &plan_context(&source), &untouched)
+            .into_iter()
+            .map(|d| d.field)
+            .collect();
         assert_eq!(fields, ["title", "default flag", "name"]);
     }
 
@@ -387,7 +378,7 @@ mod tests {
         let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
 
         let short = info(vec![video(0)]);
-        let divergences = verify(&spec, from_ref(&source), &short, &HdrMetadataFiles::new());
+        let divergences = verify(&spec, &plan_context(&source), &short);
         assert_eq!(divergences.len(), 1);
         assert_eq!(
             divergences[0],
@@ -400,7 +391,7 @@ mod tests {
         );
 
         let swapped = info(vec![video(0), subtitle(1)]);
-        let divergences = verify(&spec, from_ref(&source), &swapped, &HdrMetadataFiles::new());
+        let divergences = verify(&spec, &plan_context(&source), &swapped);
         assert_eq!(divergences.len(), 1);
         assert_eq!(divergences[0].field, "kind");
         assert_eq!(
@@ -421,19 +412,15 @@ mod tests {
         let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
 
         // the same tracks in the same order verify clean
-        assert_eq!(
-            verify(&spec, from_ref(&source), &source, &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(verify(&spec, &plan_context(&source), &source), Vec::new());
 
         // ...but swapped within the class, every per-field check would
         // pass; only the UID identity betrays the wrong order
         let swapped = info(vec![audio(with_uid(0, 222)), audio(with_uid(1, 111))]);
-        let fields: Vec<String> =
-            verify(&spec, from_ref(&source), &swapped, &HdrMetadataFiles::new())
-                .into_iter()
-                .map(|d| d.field)
-                .collect();
+        let fields: Vec<String> = verify(&spec, &plan_context(&source), &swapped)
+            .into_iter()
+            .map(|d| d.field)
+            .collect();
         assert_eq!(fields, ["uid", "uid"]);
     }
 
@@ -450,9 +437,8 @@ mod tests {
         assert_eq!(
             verify(
                 &spec,
-                from_ref(&source),
-                &info(vec![audio(normalized)]),
-                &HdrMetadataFiles::new()
+                &plan_context(&source),
+                &info(vec![audio(normalized)])
             ),
             Vec::new()
         );
@@ -466,9 +452,8 @@ mod tests {
         assert_eq!(
             verify(
                 &cased,
-                from_ref(&source),
-                &info(vec![audio(canonical)]),
-                &HdrMetadataFiles::new()
+                &plan_context(&source),
+                &info(vec![audio(canonical)])
             ),
             Vec::new()
         );
@@ -479,24 +464,14 @@ mod tests {
         let mut legacy = common(0);
         legacy.language = Some("ger".to_owned());
         assert_eq!(
-            verify(
-                &german,
-                from_ref(&source),
-                &info(vec![audio(legacy)]),
-                &HdrMetadataFiles::new()
-            ),
+            verify(&german, &plan_context(&source), &info(vec![audio(legacy)])),
             Vec::new()
         );
 
         let mut wrong = common(0);
         wrong.language = Some("ger".to_owned());
         wrong.language_ietf = Some("de".to_owned());
-        let divergences = verify(
-            &spec,
-            from_ref(&source),
-            &info(vec![audio(wrong)]),
-            &HdrMetadataFiles::new(),
-        );
+        let divergences = verify(&spec, &plan_context(&source), &info(vec![audio(wrong)]));
         assert_eq!(divergences.len(), 1);
         assert_eq!(
             divergences[0].to_string(),
@@ -514,20 +489,16 @@ mod tests {
         let mut empty = common(0);
         empty.title = Some(String::new());
         let output = info(vec![audio(empty)]);
-        assert_eq!(
-            verify(&spec, from_ref(&source), &output, &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(verify(&spec, &plan_context(&source), &output), Vec::new());
 
         let mut kept = common(0);
         kept.title = Some("still here".to_owned());
         let mut output = info(vec![audio(kept)]);
         output.container.title = Some("still titled".to_owned());
-        let fields: Vec<String> =
-            verify(&spec, from_ref(&source), &output, &HdrMetadataFiles::new())
-                .into_iter()
-                .map(|d| d.field)
-                .collect();
+        let fields: Vec<String> = verify(&spec, &plan_context(&source), &output)
+            .into_iter()
+            .map(|d| d.field)
+            .collect();
         assert_eq!(fields, ["title", "name"]);
     }
 
@@ -549,22 +520,14 @@ mod tests {
             att(2, "a.ttf", 50),
             att(3, "cover.jpg", 100),
         ];
-        assert_eq!(
-            verify(&spec, from_ref(&source), &output, &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(verify(&spec, &plan_context(&source), &output), Vec::new());
 
         let mut one_twin = spec.clone();
         one_twin
             .attachments
             .retain(|a| !matches!(a, AttachmentSelection::Keep(3)));
         assert_eq!(
-            lines(&verify(
-                &one_twin,
-                from_ref(&source),
-                &output,
-                &HdrMetadataFiles::new()
-            )),
+            lines(&verify(&one_twin, &plan_context(&source), &output)),
             ["dropped attachment: expected (none), got \"a.ttf\" (50 bytes)"]
         );
     }
@@ -586,21 +549,13 @@ mod tests {
         // no file behind art/new.png, so its size is unknown and uncompared
         let mut output = info(vec![video(0)]);
         output.attachments = vec![att(1, "a.ttf", 50), att(2, "cover.png", 200)];
-        assert_eq!(
-            verify(&spec, from_ref(&source), &output, &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(verify(&spec, &plan_context(&source), &output), Vec::new());
 
         // the font shrank, the cover never arrived
         let mut output = info(vec![video(0)]);
         output.attachments = vec![att(1, "a.ttf", 49)];
         assert_eq!(
-            lines(&verify(
-                &spec,
-                from_ref(&source),
-                &output,
-                &HdrMetadataFiles::new()
-            )),
+            lines(&verify(&spec, &plan_context(&source), &output)),
             [
                 "kept attachment: expected \"a.ttf\" (50 bytes), got (missing)",
                 "added attachment: expected \"cover.png\", got (missing)",
@@ -617,20 +572,12 @@ mod tests {
         spec.attachments.clear();
 
         assert_eq!(
-            lines(&verify(
-                &spec,
-                from_ref(&source),
-                &source,
-                &HdrMetadataFiles::new()
-            )),
+            lines(&verify(&spec, &plan_context(&source), &source)),
             ["dropped attachment: expected (none), got \"font.ttf\" (50 bytes)"]
         );
 
         let clean = info(vec![video(0), audio(common(1))]);
-        assert_eq!(
-            verify(&spec, from_ref(&source), &clean, &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(verify(&spec, &plan_context(&source), &clean), Vec::new());
     }
 
     #[test]
@@ -690,19 +637,11 @@ mod tests {
             v.dovi = Some(dovi(8, false));
             v.rpu = Some(rpu(8));
         });
-        assert_eq!(
-            verify(&spec, from_ref(&source), &done, &HdrMetadataFiles::new()),
-            Vec::new()
-        );
+        assert_eq!(verify(&spec, &plan_context(&source), &done), Vec::new());
 
         // the stream as it was: the record and the RPU both say so
         assert_eq!(
-            lines(&verify(
-                &spec,
-                from_ref(&source),
-                &source,
-                &HdrMetadataFiles::new()
-            )),
+            lines(&verify(&spec, &plan_context(&source), &source)),
             [
                 "track 0 Dolby Vision: expected P8.1, got P7",
                 "track 0 RPU profile: expected 8, got 7",
@@ -712,24 +651,14 @@ mod tests {
         let mut layered = done.clone();
         set(&mut layered, &|v| v.dovi = Some(dovi(8, true)));
         assert_eq!(
-            lines(&verify(
-                &spec,
-                from_ref(&source),
-                &layered,
-                &HdrMetadataFiles::new()
-            )),
+            lines(&verify(&spec, &plan_context(&source), &layered)),
             ["track 0 Dolby Vision layers: expected BL+RPU, got BL+EL+RPU"]
         );
 
         let mut no_rpu = done.clone();
         set(&mut no_rpu, &|v| v.rpu = None);
         assert_eq!(
-            lines(&verify(
-                &spec,
-                from_ref(&source),
-                &no_rpu,
-                &HdrMetadataFiles::new()
-            )),
+            lines(&verify(&spec, &plan_context(&source), &no_rpu)),
             ["track 0 RPU profile: expected 8, got (none)"]
         );
 
@@ -740,12 +669,7 @@ mod tests {
             v.header = Some(TrackHeader::default());
         });
         assert_eq!(
-            lines(&verify(
-                &spec,
-                from_ref(&source),
-                &stripped,
-                &HdrMetadataFiles::new()
-            )),
+            lines(&verify(&spec, &plan_context(&source), &stripped)),
             [
                 "track 0 language: expected \"eng\", got (none)",
                 "track 0 colour primaries: expected 9, got (none)",

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,7 +7,7 @@ use remuxkit_core::changes::{Change, changes};
 use remuxkit_core::error::{AvError, Error};
 use remuxkit_core::job::JobCanceller;
 use remuxkit_core::job::JobReport;
-use remuxkit_core::plan::{JobSteps, Plan, plan};
+use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{Destination, HdrMetadataFiles, RemuxSpec, TrackRef, TrackSelection};
 
@@ -225,10 +224,7 @@ impl Probe {
 /// change goes through [`Session::edit`], so the plan is never stale
 #[derive(Debug)]
 pub struct Session {
-    /// The input's probe, then one per extra source
-    sources: Vec<MediaInfo>,
-    /// What the HDR metadata files the spec names were read to hold
-    files: HdrMetadataFiles,
+    context: PlanContext,
     edits: Edits,
     plan: Plan,
 }
@@ -236,21 +232,19 @@ pub struct Session {
 impl Session {
     pub fn new(info: MediaInfo, input: &Path) -> Session {
         let spec = RemuxSpec::keeping_all(&info, input, default_output(input));
-        let files = HdrMetadataFiles::new();
-        Session {
-            plan: plan(&spec, from_ref(&info), &files),
+        let context = PlanContext {
             sources: vec![info],
-            files,
+            files: HdrMetadataFiles::new(),
+        };
+        Session {
+            plan: plan(&spec, &context),
+            context,
             edits: Edits::new(spec),
         }
     }
 
-    pub fn sources(&self) -> &[MediaInfo] {
-        &self.sources
-    }
-
-    pub fn files(&self) -> &HdrMetadataFiles {
-        &self.files
+    pub fn context(&self) -> &PlanContext {
+        &self.context
     }
 
     pub fn edits(&self) -> &Edits {
@@ -262,11 +256,8 @@ impl Session {
     }
 
     /// Change the sources, the files or the edits, then replan
-    pub fn edit<R>(
-        &mut self,
-        edit: impl FnOnce(&mut Vec<MediaInfo>, &mut HdrMetadataFiles, &mut Edits) -> R,
-    ) -> R {
-        let result = edit(&mut self.sources, &mut self.files, &mut self.edits);
+    pub fn edit<R>(&mut self, edit: impl FnOnce(&mut PlanContext, &mut Edits) -> R) -> R {
+        let result = edit(&mut self.context, &mut self.edits);
         self.refresh();
         result
     }
@@ -274,18 +265,13 @@ impl Session {
     /// Recompute the plan; after a job its validation is stale, since the
     /// output now exists.
     pub fn refresh(&mut self) {
-        self.edits.sync_destination(&self.sources, &self.files);
+        self.edits.sync_destination(&self.context);
         let in_place = self.edits.spec.in_place();
-        if in_place
-            && !self
-                .edits
-                .spec
-                .in_place_possible(&self.sources, &self.files)
-        {
+        if in_place && !self.edits.spec.in_place_possible(&self.context) {
             self.edits.set_in_place(false);
         }
 
-        self.plan = plan(&self.edits.spec, &self.sources, &self.files);
+        self.plan = plan(&self.edits.spec, &self.context);
     }
 }
 
@@ -320,9 +306,8 @@ impl Edits {
 
     /// `Untouched` while the spec extracts and changes nothing else,
     /// the actual destination when the spec does something to the container.
-    pub fn sync_destination(&mut self, sources: &[MediaInfo], files: &HdrMetadataFiles) {
-        let extract_only =
-            !self.spec.extracts.is_empty() && !self.touches_container(sources, files);
+    pub fn sync_destination(&mut self, context: &PlanContext) {
+        let extract_only = !self.spec.extracts.is_empty() && !self.touches_container(context);
 
         if extract_only && self.spec.destination.writes_container() {
             let parked = std::mem::replace(&mut self.spec.destination, Destination::Untouched);
@@ -336,7 +321,7 @@ impl Edits {
     }
 
     /// Whether the edits change the output container.
-    fn touches_container(&self, sources: &[MediaInfo], files: &HdrMetadataFiles) -> bool {
+    fn touches_container(&self, context: &PlanContext) -> bool {
         let mut spec = self.spec.clone();
         if !spec.destination.writes_container() {
             spec.destination = self
@@ -345,7 +330,7 @@ impl Edits {
                 .unwrap_or_else(|| Destination::new_file(default_output(&spec.input)));
         }
 
-        changes(&spec, sources, files)
+        changes(&spec, context)
             .iter()
             .any(Change::touches_container)
     }
@@ -530,7 +515,7 @@ mod tests {
         let mut probe = info(vec![dolby_vision_7(0), audio(1)]);
         probe.container.format = Some("matroska,webm".to_owned());
         let mut session = Session::new(probe, Path::new("in.mkv"));
-        session.edit(|_, _, edits| {
+        session.edit(|_, edits| {
             edits.spec.title = Edit::Set("Retitled".to_owned());
             edits.set_in_place(true);
         });
@@ -538,7 +523,7 @@ mod tests {
 
         // in place the file keeps its own track, so the conversion needs
         // the remux: the consent ends and the output comes back
-        session.edit(|_, _, edits| {
+        session.edit(|_, edits| {
             edits.spec.transforms.push(TrackTransform {
                 track: TrackRef::input(0),
                 intents: Intents::Video(VideoIntents {

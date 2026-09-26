@@ -17,11 +17,11 @@ use crate::{ExtractItem, ExtractOpts, progress};
 /// Probe, build the extract-only spec, and run it
 pub(crate) async fn run(tools: &Tools, path: PathBuf, opts: &ExtractOpts) -> anyhow::Result<()> {
     let probing = progress::spinner("Probing input…");
-    let probes = [probe::probe_with(tools, &path).await?];
+    let probes = vec![probe::probe_with(tools, &path).await?];
     probing.finish_and_clear();
     let spec = build_spec(&probes, path, opts)?;
 
-    finish(tools, &spec, &probes, opts.dry_run).await
+    finish(tools, &spec, probes, opts.dry_run).await
 }
 
 /// The input left alone, every item and every extractable track of a
@@ -229,8 +229,8 @@ mod tests {
     use crate::theme::Theme;
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::Track;
-    use remuxkit_core::spec::{DvTarget, HdrMetadataFiles};
-    use remuxkit_core::testing::{attachment, fixture, info, subtitle, video};
+    use remuxkit_core::spec::DvTarget;
+    use remuxkit_core::testing::{attachment, fixture, info, plan_context, subtitle, video};
 
     fn extract_opts() -> ExtractOpts {
         ExtractOpts {
@@ -278,10 +278,7 @@ mod tests {
                 Path::new("movies/in.hevc")
             ]
         );
-        assert_eq!(
-            spec.validate(from_ref(&green), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&green)), Ok(()));
 
         opts.dir = Some("out".into());
         opts.overwrite = true;
@@ -360,11 +357,7 @@ mod tests {
         opts.items = vec![(track(2), Some("in.mkv".into()))];
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
 
-        let out = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&green), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let out = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
         assert!(
             out.contains("Cannot run:\n  ! an extraction to `in.mkv` collides"),
             "got: {out}"
@@ -485,10 +478,7 @@ mod tests {
             paths(&spec),
             [Path::new("movies/lantern.ttf"), Path::new("art/front.jpg")]
         );
-        assert_eq!(
-            spec.validate(from_ref(&lantern), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&lantern)), Ok(()));
 
         opts.dir = Some("out".into());
         opts.items = vec![(track(1), None)];
@@ -518,15 +508,8 @@ mod tests {
 
         let spec = build_spec(from_ref(&clip), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.en.hevc")]);
-        assert_eq!(
-            spec.validate(from_ref(&clip), &HdrMetadataFiles::new()),
-            Ok(())
-        );
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&clip), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        assert_eq!(spec.validate(&plan_context(&clip)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&clip)), &Theme::plain());
         insta::assert_snapshot!("dry-run-transformers-extract-dolby-vision", rendered);
 
         // a listed item keeps its path
@@ -540,10 +523,7 @@ mod tests {
         opts.extract_rpus = vec![(ExtractRef::Rpu(TrackRef::input(0)), None)];
         let spec = build_spec(from_ref(&clip), "movies/in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("movies/in.rpu.bin")]);
-        assert_eq!(
-            spec.validate(from_ref(&clip), &HdrMetadataFiles::new()),
-            Ok(())
-        );
+        assert_eq!(spec.validate(&plan_context(&clip)), Ok(()));
 
         // the HDR10+ file carries no Dolby Vision option, so the stream is
         // written beside it
@@ -568,7 +548,7 @@ mod tests {
         let spec = build_spec(from_ref(&lantern), "in.mkv".into(), &opts).unwrap();
         let rendered = render_plan(
             &spec,
-            &plan(&spec, from_ref(&lantern), &HdrMetadataFiles::new()),
+            &plan(&spec, &plan_context(&lantern)),
             &Theme::plain(),
         );
         insta::assert_snapshot!("dry-run-lantern-extract-attachment", rendered);
@@ -581,11 +561,7 @@ mod tests {
         opts.items = vec![(track(2), None), (track(4), Some("eng.sup".into()))];
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&green), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-extract", rendered);
     }
 
@@ -597,11 +573,7 @@ mod tests {
         opts.dir = Some("subs".into());
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
-        let rendered = render_plan(
-            &spec,
-            &plan(&spec, from_ref(&green), &HdrMetadataFiles::new()),
-            &Theme::plain(),
-        );
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-extract-subtitles", rendered);
     }
 }

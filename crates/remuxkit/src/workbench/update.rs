@@ -9,10 +9,11 @@ use remuxkit_core::languages::tag_for;
 use remuxkit_core::ops::extract::{
     attachment_path, derived_path, effective_codec_id, metadata_path, shared_folder,
 };
+use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
-    AttachmentSelection, Edit, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec,
-    TrackFlag, TrackRef, TrackSelection, TrackTransform, same_path,
+    AttachmentSelection, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
+    TrackSelection, TrackTransform, same_path,
 };
 
 use super::processing::{self, Pane, Scope};
@@ -23,10 +24,10 @@ use crate::files::Edits;
 pub fn update(
     state: &mut State,
     edits: &mut Edits,
-    sources: &[MediaInfo],
-    files: &HdrMetadataFiles,
+    context: &PlanContext,
     message: Message,
 ) -> Task<Message> {
+    let PlanContext { sources, files } = context;
     let Edits {
         spec,
         parked,
@@ -677,8 +678,7 @@ mod tests {
     use remuxkit_core::changes::changes;
     use remuxkit_core::probe::Attachment;
     use remuxkit_core::spec::{
-        Destination, DolbyVision, DvTarget, HdrMetadataFiles, Offer, SpecError, TrackSync,
-        VideoIntents,
+        Destination, DolbyVision, DvTarget, Offer, SpecError, TrackSync, VideoIntents,
     };
     use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
 
@@ -689,8 +689,7 @@ mod tests {
     /// A file open in the workbench, driven as the app drives it
     struct Bench {
         state: State,
-        sources: Vec<MediaInfo>,
-        files: HdrMetadataFiles,
+        context: PlanContext,
         edits: Edits,
     }
 
@@ -699,36 +698,43 @@ mod tests {
             Bench {
                 state: State::default(),
                 edits: Edits::new(RemuxSpec::keeping_all(&sources[0], "in.mkv", "out.mkv")),
-                sources,
-                files: HdrMetadataFiles::new(),
+                context: PlanContext {
+                    sources,
+                    ..PlanContext::default()
+                },
             }
         }
 
         /// `update`, dropping the task as to not trigger `must_use` lints
         fn send(&mut self, message: Message) {
-            let _ = update(
-                &mut self.state,
-                &mut self.edits,
-                &self.sources,
-                &self.files,
-                message,
-            );
+            let _ = update(&mut self.state, &mut self.edits, &self.context, message);
         }
 
         fn reset(&mut self, change: &Change) {
-            reset(&mut self.state, &mut self.edits, &self.sources, change);
+            reset(
+                &mut self.state,
+                &mut self.edits,
+                &self.context.sources,
+                change,
+            );
         }
 
         fn reset_all(&mut self) {
-            reset_all(&mut self.state, &mut self.edits, &mut self.sources);
+            reset_all(&mut self.state, &mut self.edits, &mut self.context.sources);
         }
 
         fn add(&mut self, kind: TrackKind, path: &str, info: MediaInfo) -> bool {
-            add(&mut self.edits, &mut self.sources, kind, path.into(), info)
+            add(
+                &mut self.edits,
+                &mut self.context.sources,
+                kind,
+                path.into(),
+                info,
+            )
         }
 
         fn attach(&mut self, path: PathBuf) {
-            attach(&mut self.edits, &self.sources, path);
+            attach(&mut self.edits, &self.context.sources, path);
         }
     }
 
@@ -781,7 +787,7 @@ mod tests {
     /// `file()` as a Matroska file whose tracks mkvextract can write
     fn extractable_file() -> Bench {
         let mut b = file();
-        matroska(&mut b.sources[0]);
+        matroska(&mut b.context.sources[0]);
         b
     }
 
@@ -797,7 +803,7 @@ mod tests {
     /// A Matroska file whose video is profile 7, the transform's subject
     fn dolby_vision_file() -> Bench {
         let mut b = Bench::new(vec![info(vec![dolby_vision_7(0), audio(1, true)])]);
-        matroska(&mut b.sources[0]);
+        matroska(&mut b.context.sources[0]);
         b
     }
 
@@ -832,12 +838,16 @@ mod tests {
     /// `file()` with a cover and two fonts attached
     fn file_with_attachments() -> Bench {
         let mut b = file();
-        b.sources[0].attachments = vec![
+        b.context.sources[0].attachments = vec![
             attached(1, "cover.jpg", "image/jpeg"),
             attached(2, "a.ttf", "font/ttf"),
             attached(3, "b.ttf", "font/ttf"),
         ];
-        b.edits = Edits::new(RemuxSpec::keeping_all(&b.sources[0], "in.mkv", "out.mkv"));
+        b.edits = Edits::new(RemuxSpec::keeping_all(
+            &b.context.sources[0],
+            "in.mkv",
+            "out.mkv",
+        ));
         b
     }
 
@@ -882,7 +892,7 @@ mod tests {
     #[test]
     fn typed_text_becomes_the_smallest_edit() {
         let mut b = file();
-        assert_eq!(b.sources[0].container.title, None);
+        assert_eq!(b.context.sources[0].container.title, None);
 
         b.send(Message::Title("Mile".to_owned()));
         assert_eq!(b.edits.spec.title, Edit::Set("Mile".to_owned()));
@@ -1100,10 +1110,14 @@ mod tests {
         let dir = std::env::temp_dir().join("remuxkit-workbench-attach");
         std::fs::create_dir_all(&dir).unwrap();
         let mut b = file_with_attachments();
-        b.sources[0]
+        b.context.sources[0]
             .attachments
             .push(attached(4, "poster.jpg", "image/jpeg"));
-        b.edits = Edits::new(RemuxSpec::keeping_all(&b.sources[0], "in.mkv", "out.mkv"));
+        b.edits = Edits::new(RemuxSpec::keeping_all(
+            &b.context.sources[0],
+            "in.mkv",
+            "out.mkv",
+        ));
 
         let portrait = png_file(&dir, "p.png", 64, 96);
         b.attach(portrait.clone());
@@ -1268,7 +1282,7 @@ mod tests {
         let mut b = file_with_attachments();
         b.send(Message::ExtractAllAttachments);
         assert!(b.edits.spec.extracts.is_empty(), "not Matroska");
-        matroska(&mut b.sources[0]);
+        matroska(&mut b.context.sources[0]);
         b.send(Message::ExtractAttachment(2));
         b.send(Message::ExtractAllAttachments);
         assert_eq!(
@@ -1295,7 +1309,7 @@ mod tests {
     #[test]
     fn extract_on_an_attachment_row_keeps_its_own_name() {
         let mut b = file_with_attachments();
-        matroska(&mut b.sources[0]);
+        matroska(&mut b.context.sources[0]);
         b.send(Message::ExtractAttachment(1));
         b.send(Message::ExtractAttachment(2));
         assert_eq!(
@@ -1313,7 +1327,7 @@ mod tests {
         );
 
         // a name another extraction holds steps aside, in the shared folder
-        b.sources[0].attachments[2].filename = Some("a.ttf".to_owned());
+        b.context.sources[0].attachments[2].filename = Some("a.ttf".to_owned());
         b.edits.spec.extracts = vec![Extraction::attachment(2, "fonts/a.ttf")];
         b.send(Message::ExtractAttachment(3));
         assert_eq!(
@@ -1348,10 +1362,10 @@ mod tests {
         assert!(b.edits.spec.extracts.is_empty(), "no codec id");
 
         let mut b = extractable_file();
-        b.sources[0].container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        b.context.sources[0].container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         b.send(Message::Extract(input(2)));
         assert!(b.edits.spec.extracts.is_empty(), "not Matroska");
-        assert!(!extractable(&b.sources, &b.edits.spec.tracks[1]));
+        assert!(!extractable(&b.context.sources, &b.edits.spec.tracks[1]));
     }
 
     #[test]
@@ -1372,8 +1386,7 @@ mod tests {
 
         // reset all clears them and brings the container destination back
         b.send(Message::Extract(input(2)));
-        b.edits
-            .sync_destination(&b.sources, &HdrMetadataFiles::new());
+        b.edits.sync_destination(&b.context);
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
         b.reset_all();
         assert!(b.edits.spec.extracts.is_empty());
@@ -1531,7 +1544,7 @@ mod tests {
         b.reset_all();
         assert_eq!(
             b.edits.spec,
-            RemuxSpec::keeping_all(&b.sources[0], "in.mkv", "picked.mkv"),
+            RemuxSpec::keeping_all(&b.context.sources[0], "in.mkv", "picked.mkv"),
             "identity again, with the chosen output"
         );
         assert!(b.edits.parked.is_empty(), "parked edits do not survive");
@@ -1554,13 +1567,13 @@ mod tests {
         if let Track::Audio(a) = &mut extra {
             a.common.language_ietf = Some("et".to_owned());
         }
-        b.sources.push(info(vec![extra]));
+        b.context.sources.push(info(vec![extra]));
         let borrowed = TrackRef { source: 1, id: 0 };
         let mut spec = b.edits.spec.clone();
-        spec.add_extra("commentary.ac3".into(), &b.sources[1]);
+        spec.add_extra("commentary.ac3".into(), &b.context.sources[1]);
         b.edits = Edits::new(spec);
         assert_eq!(b.edits.order, [input(1), input(2), input(3), borrowed]);
-        assert_eq!(file_tags(&b.sources), ["en", "et"]);
+        assert_eq!(file_tags(&b.context.sources), ["en", "et"]);
 
         b.send(Message::Name(borrowed, "Cast".to_owned()));
         b.send(Message::Flag(borrowed, TrackFlag::Default));
@@ -1576,7 +1589,7 @@ mod tests {
         assert_eq!(b.edits.order, [borrowed, input(1), input(2), input(3)]);
         assert_eq!(ids(&b.edits.spec), [0, 1, 2, 3]);
 
-        matroska(&mut b.sources[1]);
+        matroska(&mut b.context.sources[1]);
         b.send(Message::Extract(borrowed));
         assert_eq!(extracted(&b.edits.spec).len(), 1);
 
@@ -1596,8 +1609,7 @@ mod tests {
         let mut b = extractable_file();
         b.edits.set_in_place(true);
         b.send(Message::Extract(input(1)));
-        b.edits
-            .sync_destination(&b.sources, &HdrMetadataFiles::new());
+        b.edits.sync_destination(&b.context);
         assert_eq!(
             b.edits.spec.destination,
             Destination::Untouched,
@@ -1614,7 +1626,7 @@ mod tests {
         let mut b = file();
         let probe = info(vec![subtitle(0)]);
         assert!(!b.add(TrackKind::Audio, "x.mks", probe));
-        assert_eq!(b.sources.len(), 1);
+        assert_eq!(b.context.sources.len(), 1);
         assert!(b.edits.spec.extras.is_empty());
     }
 
@@ -1676,15 +1688,13 @@ mod tests {
         follow(&mut b.edits.spec, &b.edits.order);
         b.send(Message::Toggle(input(0)));
         assert!(
-            remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
-                .contains(&Change::Reorder)
+            remuxkit_core::changes::changes(&b.edits.spec, &b.context).contains(&Change::Reorder)
         );
 
         b.reset(&Change::Reorder);
         assert_eq!(b.edits.order, [0, 1, 2].map(input));
         assert!(
-            !remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
-                .contains(&Change::Reorder),
+            !remuxkit_core::changes::changes(&b.edits.spec, &b.context).contains(&Change::Reorder),
             "the line resets away"
         );
     }
@@ -1697,14 +1707,13 @@ mod tests {
         let extra = info(vec![audio(0, true)]);
         b.add(TrackKind::Audio, "x.ac3", extra);
 
-        let line =
-            remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
-                .into_iter()
-                .find(|c| matches!(c, Change::Default { .. }))
-                .expect("the borrowed flag makes a default line");
+        let line = remuxkit_core::changes::changes(&b.edits.spec, &b.context)
+            .into_iter()
+            .find(|c| matches!(c, Change::Default { .. }))
+            .expect("the borrowed flag makes a default line");
         b.reset(&line);
         assert!(
-            remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
+            remuxkit_core::changes::changes(&b.edits.spec, &b.context)
                 .iter()
                 .all(|c| !matches!(c, Change::Default { .. })),
             "the line resets away"
@@ -1768,7 +1777,7 @@ mod tests {
         b.add(TrackKind::Subtitle, "x.mkv", extra());
         b.add(TrackKind::Audio, "X.MKV", extra());
         assert_eq!(b.edits.spec.extras, [PathBuf::from("x.mkv")]);
-        assert_eq!(b.sources.len(), 2, "one probe for one file");
+        assert_eq!(b.context.sources.len(), 2, "one probe for one file");
     }
 
     #[test]
@@ -1778,21 +1787,20 @@ mod tests {
 
         b.add(TrackKind::Subtitle, "x.mkv", extra());
         assert_eq!(b.edits.spec.extras, [PathBuf::from("x.mkv")]);
-        assert_eq!(b.sources.len(), 2);
+        assert_eq!(b.context.sources.len(), 2);
         assert_eq!(b.edits.order, [input(1), input(2), input(3), borrowed(1)]);
         assert_eq!(refs(&b.edits.spec), b.edits.order, "kept, at the end");
 
         // the same file for another class: no new probe, its audio joins
         b.add(TrackKind::Audio, "x.mkv", extra());
-        assert_eq!(b.sources.len(), 2);
+        assert_eq!(b.context.sources.len(), 2);
         assert_eq!(
             b.edits.order,
             [input(1), input(2), input(3), borrowed(0), borrowed(1)],
             "the file's rows sit in its own order"
         );
         assert!(
-            !remuxkit_core::changes::changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
-                .contains(&Change::Reorder),
+            !remuxkit_core::changes::changes(&b.edits.spec, &b.context).contains(&Change::Reorder),
             "two sections of one file are not a reorder"
         );
         assert_eq!(
@@ -1844,7 +1852,7 @@ mod tests {
         );
 
         b.reset_all();
-        assert_eq!(b.sources.len(), 1);
+        assert_eq!(b.context.sources.len(), 1);
         assert!(b.edits.spec.extras.is_empty());
     }
 
@@ -1864,7 +1872,7 @@ mod tests {
 
         // the line's ↺ and reset all clear it as well
         b.send(set());
-        let line = changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
+        let line = changes(&b.edits.spec, &b.context)
             .into_iter()
             .find(|c| matches!(c, Change::Transform { .. }))
             .expect("the transform has a line");
@@ -1879,19 +1887,16 @@ mod tests {
     fn a_conversion_of_a_kept_track_brings_the_destination_back() {
         let mut b = dolby_vision_file();
         b.send(Message::Extract(input(0)));
-        b.edits
-            .sync_destination(&b.sources, &HdrMetadataFiles::new());
+        b.edits.sync_destination(&b.context);
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
 
         // the output carries the converted track, so the container changes
         b.send(convert(input(0), true));
-        b.edits
-            .sync_destination(&b.sources, &HdrMetadataFiles::new());
+        b.edits.sync_destination(&b.context);
         assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
 
         b.send(convert(input(0), false));
-        b.edits
-            .sync_destination(&b.sources, &HdrMetadataFiles::new());
+        b.edits.sync_destination(&b.context);
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
     }
 
@@ -1908,21 +1913,19 @@ mod tests {
         // container is left alone
         b.send(Message::Toggle(borrowed(0)));
         b.send(Message::Extract(borrowed(0)));
-        b.edits
-            .sync_destination(&b.sources, &HdrMetadataFiles::new());
+        b.edits.sync_destination(&b.context);
         assert_eq!(b.edits.spec.destination, Destination::Untouched);
 
         b.send(Message::Remove(borrowed(0)));
         assert!(b.edits.spec.transforms.is_empty());
-        b.edits
-            .sync_destination(&b.sources, &HdrMetadataFiles::new());
+        b.edits.sync_destination(&b.context);
         assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
     }
 
     #[test]
     fn a_transform_is_set_and_cleared_on_a_row_with_an_offer() {
         let mut b = dolby_vision_file();
-        let offers = |id| remuxkit_core::spec::offers(input(id), &b.sources[0]);
+        let offers = |id| remuxkit_core::spec::offers(input(id), &b.context.sources[0]);
         assert!(!offers(0).is_empty(), "the gear shows on the video");
         assert!(
             matches!(
@@ -1978,7 +1981,7 @@ mod tests {
     fn subtitle_file() -> Bench {
         let tracks = vec![dolby_vision_7(0), audio(1, true), subtitle(2)];
         let mut b = Bench::new(vec![info(tracks)]);
-        matroska(&mut b.sources[0]);
+        matroska(&mut b.context.sources[0]);
         b
     }
 
@@ -2003,13 +2006,13 @@ mod tests {
     }
 
     fn errors(b: &Bench) -> Vec<SpecError> {
-        remuxkit_core::plan::plan(&b.edits.spec, &b.sources, &HdrMetadataFiles::new()).errors
+        remuxkit_core::plan::plan(&b.edits.spec, &b.context).errors
     }
 
     #[test]
     fn a_subtitle_row_switches_its_sync_on_at_no_shift() {
         let mut b = subtitle_file();
-        let offered = |id| remuxkit_core::spec::offers(input(id), &b.sources[0]);
+        let offered = |id| remuxkit_core::spec::offers(input(id), &b.context.sources[0]);
         let sync = |kind| [Offer::TrackSync { kind }];
         assert_eq!(
             offered(2),
@@ -2072,7 +2075,7 @@ mod tests {
             subtitle(4),
         ];
         let mut b = Bench::new(vec![info(tracks)]);
-        matroska(&mut b.sources[0]);
+        matroska(&mut b.context.sources[0]);
         b.send(Message::Toggle(input(4)));
         b
     }
@@ -2085,7 +2088,7 @@ mod tests {
     fn a_class_gear_shows_where_one_edit_reaches_every_kept_track() {
         let mut b = subtitles_file();
         let gear = |b: &Bench, kind| {
-            crate::workbench::processing::class_wide(&b.edits.spec, &b.sources, kind)
+            crate::workbench::processing::class_wide(&b.edits.spec, &b.context.sources, kind)
         };
 
         assert!(gear(&b, TrackKind::Subtitle), "two kept subtitles");
@@ -2138,7 +2141,7 @@ mod tests {
         b.send(draft(class, SyncField::Shift, "-"));
         let typed = |b: &Bench| b.state.pane().unwrap().drafts.shown(&Shared::of(&[])).0;
         assert_eq!(typed(&b), "-");
-        let line = changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
+        let line = changes(&b.edits.spec, &b.context)
             .into_iter()
             .find(|c| c.track() == Some(input(2)))
             .unwrap();
@@ -2227,7 +2230,7 @@ mod tests {
 
         // the ↺ on the sync's line, then reset all
         b.send(typed(SyncField::Shift, "-25"));
-        let line = changes(&b.edits.spec, &b.sources, &HdrMetadataFiles::new())
+        let line = changes(&b.edits.spec, &b.context)
             .into_iter()
             .find(|c| matches!(c, Change::Transform { .. }))
             .unwrap();
@@ -2255,7 +2258,7 @@ mod tests {
         assert_eq!(b.edits.spec.transform(input(0)), Some(&dv81()));
 
         // nothing carries the result until the row is extracted or back
-        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.sources, &HdrMetadataFiles::new());
+        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.context);
         assert!(
             plan.errors
                 .iter()
@@ -2264,7 +2267,7 @@ mod tests {
             plan.errors
         );
         b.send(Message::Extract(input(0)));
-        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.sources, &HdrMetadataFiles::new());
+        let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.context);
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
     }
 
