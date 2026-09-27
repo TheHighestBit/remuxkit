@@ -113,6 +113,7 @@ mod tests {
     use super::super::CHUNK;
     use super::super::convert::{self, Pass};
     use super::super::matroska::{self, Source};
+    use super::super::writer::AnnexBWriter;
     use super::*;
     use crate::testing::{Nal, Unit, matroska_hevc_timed};
 
@@ -267,9 +268,11 @@ mod tests {
         let clip = PathBuf::from(clip);
         let dir = tempfile::tempdir().unwrap();
         let bare = dir.path().join("bare.hevc");
-        let out = BufWriter::new(File::create(&bare).unwrap());
+        let out = AnnexBWriter(BufWriter::new(File::create(&bare).unwrap()));
         let pass = Pass::new(out, None, None);
-        matroska::matroska(&clip, None, pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let (_, out) =
+            matroska::matroska(&clip, None, pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        out.finish().unwrap();
 
         let mut parsed = Parsed {
             input: bare.clone(),

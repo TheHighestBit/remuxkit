@@ -1,0 +1,246 @@
+use std::collections::VecDeque;
+use std::io::{self, Write};
+
+use super::{Failure, Nal};
+use crate::matroska::FrameBuf;
+
+/// The four-byte start code every NAL unit of a bare stream goes out with
+pub(super) const START_CODE: [u8; 4] = [0, 0, 0, 1];
+
+/// Where a pass writes the NAL units it keeps. Each access unit is begun
+/// and ended exactly once, in decode order
+pub(crate) trait NalWriter {
+    fn begin_unit(&mut self, decoded: u64) -> Result<(), Failure>;
+    fn nal(&mut self, data: Nal) -> Result<(), Failure>;
+    /// The unit begun last is complete
+    fn end_unit(&mut self) -> Result<(), Failure>;
+}
+
+/// A bare stream: each NAL unit behind a four-byte start code
+#[derive(Debug)]
+pub(crate) struct AnnexBWriter<W: Write>(pub(crate) W);
+
+impl<W: Write> AnnexBWriter<W> {
+    /// The stream, flushed
+    pub(crate) fn finish(mut self) -> io::Result<W> {
+        self.0.flush()?;
+        Ok(self.0)
+    }
+}
+
+impl<W: Write> NalWriter for AnnexBWriter<W> {
+    fn begin_unit(&mut self, _decoded: u64) -> Result<(), Failure> {
+        Ok(())
+    }
+
+    fn nal(&mut self, data: Nal) -> Result<(), Failure> {
+        self.0.write_all(&START_CODE)?;
+        self.0.write_all(data)?;
+        Ok(())
+    }
+
+    fn end_unit(&mut self) -> Result<(), Failure> {
+        Ok(())
+    }
+}
+
+/// Frames for the Matroska copy: each NAL unit behind its length, one frame
+/// per access unit.
+// TODO: drop both allows once the rewrite pass writes into it
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct FrameWriter {
+    /// Bytes in front of every NAL unit, as the track's record says
+    length_size: usize,
+    /// The unit begun and not ended yet, and its frame so far
+    open: Option<(u64, FrameBuf)>,
+    /// The decode number the next unit has
+    next: u64,
+    /// Finished frames by decode number, for the driver to take
+    done: VecDeque<(u64, FrameBuf)>,
+}
+
+#[allow(dead_code)]
+impl FrameWriter {
+    pub(crate) fn new(length_size: usize) -> FrameWriter {
+        FrameWriter {
+            length_size,
+            open: None,
+            next: 0,
+            done: VecDeque::new(),
+        }
+    }
+
+    /// The frames ended since the last call, in decode order
+    pub(crate) fn take(&mut self) -> impl Iterator<Item = (u64, FrameBuf)> + '_ {
+        self.done.drain(..)
+    }
+}
+
+impl NalWriter for FrameWriter {
+    fn begin_unit(&mut self, decoded: u64) -> Result<(), Failure> {
+        if let Some((open, _)) = &self.open {
+            return Err(Failure::Stream(format!(
+                "access unit {decoded} began before unit {open} ended"
+            )));
+        }
+
+        if decoded != self.next {
+            return Err(Failure::Stream(format!(
+                "access unit {decoded} began where unit {} was next",
+                self.next
+            )));
+        }
+
+        self.open = Some((decoded, FrameBuf::new()));
+        self.next += 1;
+        Ok(())
+    }
+
+    fn nal(&mut self, data: Nal) -> Result<(), Failure> {
+        let Some((decoded, frame)) = &mut self.open else {
+            return Err(Failure::Stream(
+                "a NAL unit came outside an access unit".to_owned(),
+            ));
+        };
+        let length = data.len() as u64;
+        if length >> (8 * self.length_size) != 0 {
+            return Err(Failure::Stream(format!(
+                "a NAL unit of access unit {decoded} takes {length} bytes, too many for a \
+                 {}-byte length",
+                self.length_size
+            )));
+        }
+
+        frame.extend_from_slice(&length.to_be_bytes()[8 - self.length_size..]);
+        frame.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn end_unit(&mut self) -> Result<(), Failure> {
+        let Some((decoded, frame)) = self.open.take() else {
+            return Err(Failure::Stream(
+                "an access unit ended before it began".to_owned(),
+            ));
+        };
+        if frame.is_empty() {
+            return Err(Failure::Stream(format!(
+                "access unit {decoded} has no NAL unit left"
+            )));
+        }
+
+        self.done.push_back((decoded, frame));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+
+    use super::super::StreamBuf;
+    use super::super::convert::Pass;
+    use super::super::inject::Injection;
+    use super::super::matroska::{matroska, units};
+    use super::*;
+    use crate::spec::{DolbyVision, DvTarget};
+    use crate::testing::{Unit, annex_b, matroska_hevc_timed, rpu_nal};
+
+    const AUD: Nal = &[0x46, 0x01, 0x50];
+    const IDR: Nal = &[0x26, 0x01, 0xAF];
+    const TRAIL: Nal = &[0x02, 0x01, 0xD0];
+    const EL: Nal = &[0x7E, 0x01, 0xAA];
+
+    fn refused(result: Result<(), Failure>, reason: &str) -> bool {
+        matches!(result, Err(Failure::Stream(r)) if r.contains(reason))
+    }
+
+    #[test]
+    fn a_frame_holds_each_nal_unit_behind_its_length() {
+        let mut writer = FrameWriter::new(2);
+        for (decoded, nals) in [(0, [AUD, IDR]), (1, [AUD, TRAIL])] {
+            writer.begin_unit(decoded).unwrap();
+            for nal in nals {
+                writer.nal(nal).unwrap();
+            }
+            writer.end_unit().unwrap();
+        }
+
+        let frames: Vec<_> = writer.take().collect();
+        let framed = |nals: [Nal; 2]| [&[0, 3], nals[0], &[0, 3], nals[1]].concat();
+        assert_eq!(frames, [(0, framed([AUD, IDR])), (1, framed([AUD, TRAIL]))]);
+        assert_eq!(writer.take().count(), 0, "each frame is taken once");
+    }
+
+    #[test]
+    fn a_unit_out_of_sequence_or_empty_fails() {
+        let mut writer = FrameWriter::new(1);
+        assert!(refused(
+            writer.begin_unit(1),
+            "unit 1 began where unit 0 was next"
+        ));
+        assert!(refused(writer.nal(IDR), "outside an access unit"));
+        assert!(refused(writer.end_unit(), "ended before it began"));
+
+        writer.begin_unit(0).unwrap();
+        assert!(refused(
+            writer.begin_unit(1),
+            "unit 1 began before unit 0 ended"
+        ));
+        assert!(refused(
+            writer.nal(&[0; 256]),
+            "takes 256 bytes, too many for a 1-byte length"
+        ));
+        assert!(refused(writer.end_unit(), "unit 0 has no NAL unit left"));
+    }
+
+    /// The frames of a pass at 8.1 over the Matroska file `input`, with the
+    /// RPU file `rpus`, and the stream the same pass writes bare
+    fn written(input: &Path, rpus: Option<&Path>) -> (Vec<(u64, FrameBuf)>, StreamBuf) {
+        fn pass<W: NalWriter>(out: W, rpus: Option<&Path>) -> Pass<W> {
+            let profile_81 = DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            };
+            let injection = Injection::read(rpus, None).unwrap();
+            Pass::new(out, Some(&profile_81), None).injecting(injection)
+        }
+        let cancel = AtomicBool::new(false);
+        let frames = pass(FrameWriter::new(4), rpus);
+        let (_, mut frames) = matroska(input, None, frames, &mut |_| {}, &cancel).unwrap();
+        let bare = pass(AnnexBWriter(Vec::new()), rpus);
+        let (_, bare) = matroska(input, None, bare, &mut |_| {}, &cancel).unwrap();
+
+        (frames.take().collect(), bare.0)
+    }
+
+    #[test]
+    fn a_pass_writes_one_frame_per_unit_with_or_without_an_rpu_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fel = rpu_nal("transformers");
+        let p8 = rpu_nal("pianist");
+        let input = dir.path().join("in.mkv");
+        // shown as 0, 2, 1, 3
+        let blocks: &[(i16, Unit)] = &[
+            (0, &[AUD, IDR, &fel, EL]),
+            (80, &[AUD, TRAIL, &fel, EL]),
+            (40, &[AUD, TRAIL, &fel, EL]),
+            (120, &[AUD, IDR, &fel, EL]),
+        ];
+        std::fs::write(&input, matroska_hevc_timed(&[], blocks)).unwrap();
+        let rpus = dir.path().join("in.bin");
+        std::fs::write(&rpus, annex_b(&[&p8[2..], &p8[2..], &fel[2..], &p8[2..]])).unwrap();
+
+        // with the file, the last units go out only once the pass finishes
+        for rpus in [None, Some(rpus.as_path())] {
+            let (frames, bare) = written(&input, rpus);
+            let decoded: Vec<u64> = frames.iter().map(|(decoded, _)| *decoded).collect();
+            assert_eq!(decoded, [0, 1, 2, 3], "{rpus:?}");
+            let unframed: StreamBuf = (frames.iter())
+                .flat_map(|(_, frame)| annex_b(&units(frame, 4)))
+                .collect();
+            assert_eq!(unframed, bare, "{rpus:?}: the NAL units of the bare stream");
+        }
+    }
+}

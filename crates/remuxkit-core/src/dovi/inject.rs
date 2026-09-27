@@ -5,10 +5,9 @@ use std::path::Path;
 use hdr10plus::hevc::encode_hevc_from_json;
 use hevc_parser::hevc::NALUnit;
 
-use super::convert::START_CODE;
 use super::display_order::Placed;
 use super::files::{RpuFileError, read_hdr10plus_json, read_rpu_file};
-use super::{Failure, Nal, NalBuf, StreamBuf};
+use super::{Failure, Nal, NalBuf};
 
 /// A metadata file held in memory, one NAL unit per frame in display order
 struct FileNals {
@@ -110,9 +109,8 @@ pub(crate) struct Injection {
 /// One access unit as it will go out, before its metadata
 #[derive(Default)]
 struct Waiting {
-    /// Its NAL units
-    stream: StreamBuf,
-    /// Where its first slice starts in `stream`
+    nals: Vec<NalBuf>,
+    /// Its first slice's place in `nals`
     slice: Option<usize>,
     display: Option<u64>,
 }
@@ -121,9 +119,8 @@ struct Waiting {
 pub(crate) struct Ready {
     pub(crate) decoded: u64,
     pub(crate) display: u64,
-    /// Its NAL units
-    pub(crate) stream: StreamBuf,
-    /// Where its first slice starts in `stream`, the end without one
+    pub(crate) nals: Vec<NalBuf>,
+    /// Its first slice's place in `nals`, the end without one
     pub(crate) slice: usize,
     /// The RPU file's RPU for it
     pub(crate) rpu: Option<NalBuf>,
@@ -164,11 +161,9 @@ impl Injection {
         let unit = self.slot(decoded)?;
         let slice = data.first().is_some_and(|b| NALUnit::is_type_slice(b >> 1));
         if slice && unit.slice.is_none() {
-            unit.slice = Some(unit.stream.len());
+            unit.slice = Some(unit.nals.len());
         }
-
-        unit.stream.extend_from_slice(&START_CODE);
-        unit.stream.extend_from_slice(data);
+        unit.nals.push(data.to_vec());
 
         Ok(())
     }
@@ -216,18 +211,18 @@ impl Injection {
         Ok(Some(Ready {
             decoded,
             display,
-            slice: unit.slice.unwrap_or(unit.stream.len()),
-            stream: unit.stream,
+            slice: unit.slice.unwrap_or(unit.nals.len()),
+            nals: unit.nals,
             rpu,
             hdr10plus,
         }))
     }
 
-    /// The access units still waiting once the stream has ended. The parser
-    /// numbers only units with a picture, so these hold none, like a
-    /// delimiter at the very end. Fails when a file and the frames differ
-    /// in count
-    pub(crate) fn finish(&mut self) -> Result<StreamBuf, Failure> {
+    /// The access units still waiting once the stream has ended, by decode
+    /// number. The parser numbers only units with a picture, so these hold
+    /// none, like a delimiter at the very end. Fails when a file and the
+    /// frames differ in count
+    pub(crate) fn finish(&mut self) -> Result<Vec<(u64, Vec<NalBuf>)>, Failure> {
         if self.waiting.iter().any(|unit| unit.display.is_some()) {
             return Err(failed("the frames could not be put in display order"));
         }
@@ -235,11 +230,8 @@ impl Injection {
             file.check(self.frames)?;
         }
 
-        Ok(self
-            .waiting
-            .drain(..)
-            .flat_map(|unit| unit.stream)
-            .collect())
+        let units = self.waiting.drain(..).zip(self.first..);
+        Ok(units.map(|(unit, decoded)| (decoded, unit.nals)).collect())
     }
 
     /// The waiting unit `decoded`, added when it is new

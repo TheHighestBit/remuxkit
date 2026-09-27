@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,7 @@ use matroska_demuxer::{DemuxError, Frame, MatroskaFile, TrackEntry, TrackType};
 
 use super::convert::{Pass, Summary};
 use super::display_order::{Timestamps, is_irap};
+use super::writer::NalWriter;
 use super::{Failure, Nal, NalBuf, Progress};
 
 const HEVC: &str = "V_MPEGH/ISO/HEVC";
@@ -259,7 +260,7 @@ impl Record {
 
 /// The length-prefixed NAL units of a block. An empty unit is skipped,
 /// a unit past the end of the block is left out
-fn units(data: &[u8], length_size: usize) -> Vec<Nal<'_>> {
+pub(super) fn units(data: &[u8], length_size: usize) -> Vec<Nal<'_>> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(prefix) = data.get(at..at + length_size) {
@@ -290,14 +291,15 @@ fn is_aud(nal: Nal) -> bool {
 
 /// One pass over the HEVC track `track` of the Matroska file `input`.
 /// When the first block carries no parameter sets, the record's go out
-/// in front of it, behind its access unit delimiter if it opens with one
-pub(crate) fn matroska<W: Write>(
+/// in front of it, behind its access unit delimiter if it opens with one.
+/// Each block is one access unit
+pub(crate) fn matroska<W: NalWriter>(
     input: &Path,
     track: Option<u64>,
     mut pass: Pass<W>,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
-) -> Result<Summary, Failure> {
+) -> Result<(Summary, W), Failure> {
     let mut source = Source::open(input, track)?;
     let mut progress = Progress::new(source.len, progress);
     let parameter_sets = source.record.parameter_sets.clone();
@@ -309,7 +311,7 @@ pub(crate) fn matroska<W: Write>(
             return Err(Failure::Cancelled);
         }
         pass.placed(timestamps.push(timestamp, is_irap(&nals)))?;
-        pass.unit(decoded);
+        pass.begin_unit(decoded)?;
 
         let mut nals = nals.as_slice();
         if decoded == 0 && !nals.iter().any(|n| is_parameter_set(n)) {
@@ -326,6 +328,7 @@ pub(crate) fn matroska<W: Write>(
         for nal in nals {
             pass.nal(nal)?;
         }
+        pass.end_unit()?;
 
         decoded += 1;
         progress.at(source.position.load(Relaxed));

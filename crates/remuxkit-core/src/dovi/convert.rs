@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -15,15 +15,13 @@ use super::extract::{Extracts, Repeated};
 use super::inject::Injection;
 use super::rpu::Edits;
 use super::sei::{self, Sei};
+use super::writer::NalWriter;
 use super::{CHUNK, Failure, Nal, Progress};
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus};
 
-/// The four-byte start code every NAL goes out with
-pub(super) const START_CODE: [u8; 4] = [0, 0, 0, 1];
-
 /// One pass over the NAL units of a stream, writing what the intents
 /// make of each
-pub(crate) struct Pass<W: Write> {
+pub(crate) struct Pass<W: NalWriter> {
     out: W,
     /// The RPU edits. `None` copies the RPU as it is
     edits: Option<Edits>,
@@ -57,7 +55,7 @@ pub(crate) struct Summary {
     pub(crate) repeated: Repeated,
 }
 
-impl<W: Write> Pass<W> {
+impl<W: NalWriter> Pass<W> {
     pub(crate) fn new(
         out: W,
         dolby_vision: Option<&DolbyVision>,
@@ -112,9 +110,23 @@ impl<W: Write> Pass<W> {
         self.extracts.is_some() || self.injection.is_some()
     }
 
-    /// The access unit the next NAL units belong to, by decode number
-    pub(crate) fn unit(&mut self, decoded: u64) {
+    /// Starts access unit `decoded`: the NAL units that follow belong to it.
+    /// While metadata files are written, the unit waits for its metadata and
+    /// goes to the writer once that is known
+    pub(crate) fn begin_unit(&mut self, decoded: u64) -> Result<(), Failure> {
         self.decoded = decoded;
+        match self.injection {
+            Some(_) => Ok(()),
+            None => self.out.begin_unit(decoded),
+        }
+    }
+
+    /// The access unit begun last has all its NAL units
+    pub(crate) fn end_unit(&mut self) -> Result<(), Failure> {
+        match self.injection {
+            Some(_) => Ok(()),
+            None => self.out.end_unit(),
+        }
     }
 
     /// Where access units are shown, as the driver learns it. The units
@@ -185,9 +197,7 @@ impl<W: Write> Pass<W> {
             return injection.nal(self.decoded, data);
         }
 
-        self.out.write_all(&START_CODE)?;
-        self.out.write_all(data)?;
-        Ok(())
+        self.out.nal(data)
     }
 
     /// Writes the access units whose metadata from the files is known. The
@@ -207,50 +217,63 @@ impl<W: Write> Pass<W> {
             };
 
             let rpu = rewritten.as_deref().or(ready.rpu.as_deref());
-            let (head, tail) = ready.stream.split_at(ready.slice);
-            self.out.write_all(head)?;
+            let (head, tail) = ready.nals.split_at(ready.slice);
+            self.out.begin_unit(ready.decoded)?;
+            for nal in head {
+                self.out.nal(nal)?;
+            }
+
             if let Some(sei) = &ready.hdr10plus {
                 if let Some(extracts) = &mut self.extracts {
                     extracts.sei(ready.decoded, sei)?;
                 }
 
-                self.out.write_all(&START_CODE)?;
-                self.out.write_all(sei)?;
+                self.out.nal(sei)?;
             }
 
-            self.out.write_all(tail)?;
+            for nal in tail {
+                self.out.nal(nal)?;
+            }
+
             if let Some(rpu) = rpu {
                 if let Some(extracts) = &mut self.extracts {
                     extracts.rpu(ready.decoded, rpu);
                 }
 
-                self.out.write_all(&START_CODE)?;
-                self.out.write_all(rpu)?;
+                self.out.nal(rpu)?;
             }
+
+            self.out.end_unit()?;
         }
 
         Ok(())
     }
 
-    /// Writes the rest of the stream and flushes it, then writes the
-    /// metadata files
-    pub(crate) fn finish(mut self) -> Result<Summary, Failure> {
+    /// Writes the access units still waiting, then the metadata files. Returns
+    /// the Writer so it isn't dropped before all data is written.
+    pub(crate) fn finish(mut self) -> Result<(Summary, W), Failure> {
         if let Some(injection) = &mut self.injection {
-            let rest = injection.finish()?;
-            self.out.write_all(&rest)?;
+            for (decoded, nals) in injection.finish()? {
+                self.out.begin_unit(decoded)?;
+                for nal in &nals {
+                    self.out.nal(nal)?;
+                }
+
+                self.out.end_unit()?;
+            }
         }
-        self.out.flush()?;
         let repeated = match &self.extracts {
             Some(extracts) => extracts.write()?,
             None => Repeated::default(),
         };
 
-        Ok(Summary {
+        let summary = Summary {
             rpus: self.rpus,
             duplicates: self.duplicates,
             unread_seis: self.unread_seis,
             repeated,
-        })
+        };
+        Ok((summary, self.out))
     }
 }
 
@@ -298,9 +321,11 @@ impl<R: Read> Read for Counted<R> {
 }
 
 /// The pass as hevc_parser's callback over a bare stream
-struct Driver<'a, W: Write> {
+struct Driver<'a, W: NalWriter> {
     input: PathBuf,
     pass: Pass<W>,
+    /// The access unit begun last
+    unit: Option<u64>,
     reading: Arc<Reading>,
     progress: Progress<'a>,
     cancel: &'a AtomicBool,
@@ -310,7 +335,7 @@ struct Driver<'a, W: Write> {
     seen: usize,
 }
 
-impl<W: Write> IoProcessor for Driver<'_, W> {
+impl<W: NalWriter> IoProcessor for Driver<'_, W> {
     fn input(&self) -> &PathBuf {
         &self.input
     }
@@ -328,8 +353,7 @@ impl<W: Write> IoProcessor for Driver<'_, W> {
             anyhow::bail!("cancelled");
         }
         for nal in nals {
-            self.pass.unit(nal.decoded_frame_index);
-            let written = self.pass.nal(&chunk[nal.start..nal.end]);
+            let written = self.nal(nal.decoded_frame_index, &chunk[nal.start..nal.end]);
             self.checked(written)?;
         }
         let placed = presented(parser, &mut self.seen).and_then(|placed| self.pass.placed(placed));
@@ -340,13 +364,33 @@ impl<W: Write> IoProcessor for Driver<'_, W> {
     }
 
     fn finalize(&mut self, parser: &HevcParser) -> anyhow::Result<()> {
+        let ended = match self.unit {
+            Some(_) => self.pass.end_unit(),
+            None => Ok(()),
+        };
+        self.checked(ended)?;
         let placed = presented(parser, &mut self.seen).and_then(|placed| self.pass.placed(placed));
 
         self.checked(placed)
     }
 }
 
-impl<W: Write> Driver<'_, W> {
+impl<W: NalWriter> Driver<'_, W> {
+    /// Hands `data` to the pass, first beginning its access unit `decoded`
+    /// when that is a new one.
+    fn nal(&mut self, decoded: u64, data: Nal) -> Result<(), Failure> {
+        if self.unit != Some(decoded) {
+            if self.unit.is_some() {
+                self.pass.end_unit()?;
+            }
+
+            self.pass.begin_unit(decoded)?;
+            self.unit = Some(decoded);
+        }
+
+        self.pass.nal(data)
+    }
+
     /// Keeps a failure of the pass for `stream`, and stops the parser on it
     fn checked(&mut self, result: Result<(), Failure>) -> anyhow::Result<()> {
         if let Err(failure) = result {
@@ -388,12 +432,12 @@ pub(super) fn split(
 /// One pass over the bare stream `input`. The parser numbers the frames
 /// only when the pass needs their display order, since it keeps a record
 /// of every NAL unit to do so
-pub(crate) fn stream<W: Write>(
+pub(crate) fn stream<W: NalWriter>(
     input: &Path,
     pass: Pass<W>,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
-) -> Result<Summary, Failure> {
+) -> Result<(Summary, W), Failure> {
     let file = File::open(input)?;
     let len = file.metadata()?.len();
     let mut reader = Counted::new(BufReader::with_capacity(CHUNK, file));
@@ -402,6 +446,7 @@ pub(crate) fn stream<W: Write>(
     let mut driver = Driver {
         input: input.to_owned(),
         pass,
+        unit: None,
         reading: Arc::clone(&reading),
         progress: Progress::new(len, progress),
         cancel,
@@ -429,6 +474,7 @@ pub(crate) fn stream<W: Write>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::writer::{AnnexBWriter, START_CODE};
     use super::super::{NalBuf, Stream, StreamBuf};
     use super::*;
     use crate::probe::Enhancement;
@@ -455,11 +501,12 @@ mod tests {
         hdr10plus: Option<Hdr10Plus>,
     ) -> (StreamBuf, Summary) {
         let mut out = Vec::new();
-        let mut pass = Pass::new(&mut out, dolby_vision.as_ref(), hdr10plus.as_ref());
+        let writer = AnnexBWriter(&mut out);
+        let mut pass = Pass::new(writer, dolby_vision.as_ref(), hdr10plus.as_ref());
         for nal in nals(stream) {
             pass.nal(nal).unwrap();
         }
-        let summary = pass.finish().unwrap();
+        let (summary, _) = pass.finish().unwrap();
         (out, summary)
     }
 
@@ -579,7 +626,7 @@ mod tests {
             std::fs::write(&input, written).unwrap();
             stream(
                 &input,
-                Pass::new(Vec::new(), None, None),
+                Pass::new(AnnexBWriter(Vec::new()), None, None),
                 &mut |_| {},
                 &AtomicBool::new(false),
             )
@@ -613,8 +660,10 @@ mod tests {
 
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        let pass = Pass::new(&mut out, target(DvTarget::Profile81).as_ref(), None);
-        let summary = stream(&input, pass, &mut |p| seen.push(p), &AtomicBool::new(false)).unwrap();
+        let writer = AnnexBWriter(&mut out);
+        let pass = Pass::new(writer, target(DvTarget::Profile81).as_ref(), None);
+        let (summary, _) =
+            stream(&input, pass, &mut |p| seen.push(p), &AtomicBool::new(false)).unwrap();
         assert_eq!(
             summary,
             Summary {
@@ -631,14 +680,14 @@ mod tests {
 
         // a cancel is read on the first chunk
         let mut out = Vec::new();
-        let pass = Pass::new(&mut out, None, None);
+        let pass = Pass::new(AnnexBWriter(&mut out), None, None);
         let cancelled = stream(&input, pass, &mut |_| {}, &AtomicBool::new(true));
         assert!(matches!(cancelled, Err(Failure::Cancelled)));
         assert!(out.is_empty());
 
         let missing = stream(
             &dir.path().join("none.hevc"),
-            Pass::new(Vec::new(), None, None),
+            Pass::new(AnnexBWriter(Vec::new()), None, None),
             &mut |_| {},
             &AtomicBool::new(false),
         );

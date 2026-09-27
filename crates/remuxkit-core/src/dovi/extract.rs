@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use hdr10plus::metadata::Hdr10PlusMetadata;
 use hdr10plus::metadata_json::generate_json;
 
-use super::convert::START_CODE;
 use super::display_order::Placed;
 use super::generate::Generate;
 use super::sei;
+use super::writer::START_CODE;
 use super::{CHUNK, Failure, Nal, Payload, PayloadBuf};
 
 /// The metadata a pass keeps for its files, and where each access unit is

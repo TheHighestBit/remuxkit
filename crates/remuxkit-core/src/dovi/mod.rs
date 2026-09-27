@@ -8,6 +8,7 @@ mod matroska;
 mod probe;
 mod rpu;
 mod sei;
+mod writer;
 
 use std::fs::File;
 use std::io::{self, BufWriter};
@@ -18,6 +19,7 @@ pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::Generate;
 pub(crate) use probe::first_rpu;
 pub(crate) use rpu::rpu_info;
+use writer::AnnexBWriter;
 
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
@@ -45,6 +47,8 @@ pub type Unit<'a> = &'a [Nal<'a>];
 pub type Stream<'a> = &'a [u8];
 
 /// A `Stream` held on its own
+// only the tests use it at the moment
+#[allow(dead_code)]
 pub type StreamBuf = Vec<u8>;
 
 /// The body of one frame's metadata: an RPU after its NAL header, as RPU
@@ -165,18 +169,19 @@ pub(crate) fn convert(
         conversion.generate.clone(),
     );
     let pass = convert::Pass::new(
-        out,
+        AnnexBWriter(out),
         conversion.dolby_vision.as_ref(),
         conversion.hdr10plus.as_ref(),
     )
     .extracting(extracts)
     .injecting(injection);
-    let summary = match conversion.format {
+    let (summary, out) = match conversion.format {
         StreamFormat::Raw => convert::stream(&conversion.input, pass, progress, cancel),
         StreamFormat::Matroska => {
             matroska::matroska(&conversion.input, conversion.track, pass, progress, cancel)
         }
     }?;
+    out.finish()?;
     if conversion.dolby_vision.is_some() && conversion.rpu_in.is_none() && summary.rpus == 0 {
         return Err(Failure::Stream("the stream carries no RPU".to_owned()));
     }
