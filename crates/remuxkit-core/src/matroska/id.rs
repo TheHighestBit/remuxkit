@@ -85,6 +85,7 @@ pub(crate) const TARGETS: Id = 0x63C0;
 pub(crate) const TAG_TRACK_UID: Id = 0x63C5;
 pub(crate) const TAG_EDITION_UID: Id = 0x63C9;
 pub(crate) const TAG_CHAPTER_UID: Id = 0x63C4;
+pub(crate) const TAG_ATTACHMENT_UID: Id = 0x63C6;
 pub(crate) const SIMPLE_TAG: Id = 0x67C8;
 pub(crate) const TAG_NAME: Id = 0x45A3;
 pub(crate) const TAG_STRING: Id = 0x4487;

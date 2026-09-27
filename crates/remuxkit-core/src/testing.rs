@@ -477,6 +477,24 @@ pub fn track_entry(number: u64, uid: u64, rest: Vec<Element>) -> Element {
     Element::Master(id::TRACK_ENTRY, children)
 }
 
+/// A Tag with Targets holding `targets`, then a SimpleTag for each name
+/// and value
+pub fn tag(targets: Vec<Element>, simple: &[(&str, &str)]) -> Element {
+    let mut children = vec![Element::Master(id::TARGETS, targets)];
+    children.extend(simple.iter().map(|(name, value)| simple_tag(name, value)));
+    Element::Master(id::TAG, children)
+}
+
+pub fn simple_tag(name: &str, value: &str) -> Element {
+    Element::Master(
+        id::SIMPLE_TAG,
+        vec![
+            Element::Data(id::TAG_NAME, name.as_bytes().to_vec()),
+            Element::Data(id::TAG_STRING, value.as_bytes().to_vec()),
+        ],
+    )
+}
+
 /// A cluster at `timestamp`, `blocks` after its Timestamp
 pub fn cluster(timestamp: u64, blocks: Vec<Element>) -> Element {
     let mut children = vec![Element::uint(id::TIMESTAMP, timestamp)];

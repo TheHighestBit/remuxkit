@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use super::Error;
 use super::ebml::{
@@ -61,6 +62,8 @@ pub(super) struct TrackSet {
     /// The BlockAddIDs of the removed mappings, once Tracks is
     /// read
     removed_additions: HashMap<u64, HashSet<u64>>,
+    /// The rewritten tracks' DefaultDurations, once Tracks is read
+    default_durations: HashMap<u64, Duration>,
 }
 
 impl TrackSet {
@@ -81,7 +84,18 @@ impl TrackSet {
             places,
             uids,
             removed_additions: HashMap::new(),
+            default_durations: HashMap::new(),
         })
+    }
+
+    /// The UIDs of the kept tracks
+    pub(super) fn uids(&self) -> &HashSet<u64> {
+        &self.uids
+    }
+
+    /// The UID of source track `number`. `None` when it is dropped
+    pub(super) fn uid(&self, number: u64) -> Option<u64> {
+        self.places.get(&number).map(|place| self.kept[*place].uid)
     }
 
     /// The output number of source track `number`. `None` when it is
@@ -101,13 +115,30 @@ impl TrackSet {
         self.removed_additions.get(&number)
     }
 
-    /// Checks Tracks' `data` against the plan, and notes the BlockAddIDs of
-    /// the mappings to remove
+    /// Rewritten track `number`'s DefaultDuration. Zero when it has none
+    pub(super) fn default_duration(&self, number: u64) -> Duration {
+        self.default_durations
+            .get(&number)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Checks Tracks' `data` against the plan, and notes the rewritten
+    /// tracks' DefaultDurations and the BlockAddIDs of the mappings to
+    /// remove
     pub(super) fn read_tracks(&mut self, data: &[u8]) -> Result<(), Error> {
         let entries = self.entries(data)?;
         for track in &self.kept {
+            let fields = children(entries[&track.number].data)?;
+            if track.rewritten
+                && let Some(nanoseconds) = uint_child(&fields, id::DEFAULT_DURATION)?
+            {
+                let duration = Duration::from_nanos(nanoseconds);
+                self.default_durations.insert(track.number, duration);
+            }
+
             let mut ids = HashSet::new();
-            for mapping in children(entries[&track.number].data)? {
+            for mapping in fields {
                 if mapping.header.id != id::BLOCK_ADDITION_MAPPING
                     || !track.mappings.remove.contains(&mapping_type(mapping.data)?)
                 {

@@ -4,6 +4,7 @@ pub(crate) mod ebml;
 pub(crate) mod id;
 mod index;
 mod info;
+mod tags;
 mod tracks;
 
 use std::io;
