@@ -64,6 +64,7 @@ pub(crate) const BLOCK_DURATION: Id = 0x9B;
 pub(crate) const BLOCK_ADDITIONS: Id = 0x75A1;
 pub(crate) const BLOCK_MORE: Id = 0xA6;
 pub(crate) const BLOCK_ADD_ID: Id = 0xEE;
+pub(crate) const BLOCK_ADDITIONAL: Id = 0xA5;
 
 pub(crate) const CUES: Id = 0x1C53BB6B;
 pub(crate) const CUE_POINT: Id = 0xBB;

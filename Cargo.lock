@@ -2937,6 +2937,7 @@ dependencies = [
  "anyhow",
  "crc32fast",
  "dolby_vision",
+ "getrandom 0.4.3",
  "hdr10plus",
  "hevc_parser",
  "imagesize",

@@ -1,11 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use super::Error;
-use super::ebml::{Child, Header, children, read_uint, rebuild, uint_child, write_uint_like};
+use super::ebml::{
+    Child, Header, children, read_uint, rebuild, uint_child, write_element, write_uint,
+    write_uint_like,
+};
 use super::id;
 
 /// A track the copy keeps
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeptTrack {
     /// Its number in the source
     pub(crate) number: u64,
@@ -13,7 +16,37 @@ pub(crate) struct KeptTrack {
     pub(crate) uid: u64,
     /// Its blocks are handed out and their frames replaced
     pub(crate) rewritten: bool,
-    // TODO: the mapping edits
+    pub(crate) mappings: MappingEdits,
+}
+
+/// What the copy changes of a track's block addition mappings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MappingEdits {
+    /// The mappings of these BlockAddIDTypes are removed, with their
+    /// BlockAdditions
+    pub(crate) remove: Vec<u64>,
+    /// Added after the entry's last field
+    pub(crate) add: Vec<BlockAdditionMapping>,
+    pub(crate) max_block_addition_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockAdditionMapping {
+    pub(crate) name: Option<String>,
+    pub(crate) id_type: u64,
+    pub(crate) extra_data: Vec<u8>,
+}
+
+impl BlockAdditionMapping {
+    fn write(&self, out: &mut Vec<u8>) {
+        let mut data = Vec::new();
+        if let Some(name) = &self.name {
+            write_element(&mut data, id::BLOCK_ADD_ID_NAME, name.as_bytes());
+        }
+        write_uint(&mut data, id::BLOCK_ADD_ID_TYPE, self.id_type);
+        write_element(&mut data, id::BLOCK_ADD_ID_EXTRA_DATA, &self.extra_data);
+        write_element(out, id::BLOCK_ADDITION_MAPPING, &data);
+    }
 }
 
 /// The kept tracks, and what the copy makes of the others
@@ -25,6 +58,9 @@ pub(super) struct TrackSet {
     /// Each kept track's place in `kept`, by its number in the source
     places: HashMap<u64, usize>,
     uids: HashSet<u64>,
+    /// The BlockAddIDs of the removed mappings, once Tracks is
+    /// read
+    removed_additions: HashMap<u64, HashSet<u64>>,
 }
 
 impl TrackSet {
@@ -40,7 +76,12 @@ impl TrackSet {
         }
         let uids = kept.iter().map(|track| track.uid).collect();
 
-        Ok(TrackSet { kept, places, uids })
+        Ok(TrackSet {
+            kept,
+            places,
+            uids,
+            removed_additions: HashMap::new(),
+        })
     }
 
     /// The output number of source track `number`. `None` when it is
@@ -53,6 +94,34 @@ impl TrackSet {
         self.places
             .get(&number)
             .is_some_and(|place| self.kept[*place].rewritten)
+    }
+
+    /// The BlockAddIDs whose BlockMores source track `number` loses.
+    pub(super) fn removed_additions(&self, number: u64) -> Option<&HashSet<u64>> {
+        self.removed_additions.get(&number)
+    }
+
+    /// Checks Tracks' `data` against the plan, and notes the BlockAddIDs of
+    /// the mappings to remove
+    pub(super) fn read_tracks(&mut self, data: &[u8]) -> Result<(), Error> {
+        let entries = self.entries(data)?;
+        for track in &self.kept {
+            let mut ids = HashSet::new();
+            for mapping in children(entries[&track.number].data)? {
+                if mapping.header.id != id::BLOCK_ADDITION_MAPPING
+                    || !track.mappings.remove.contains(&mapping_type(mapping.data)?)
+                {
+                    continue;
+                }
+                let fields = children(mapping.data)?;
+                ids.extend(uint_child(&fields, id::BLOCK_ADD_ID_VALUE)?);
+            }
+            if !ids.is_empty() {
+                self.removed_additions.insert(track.number, ids);
+            }
+        }
+
+        Ok(())
     }
 
     /// Tracks with the kept entries in output order, where the first entry
@@ -70,7 +139,8 @@ impl TrackSet {
                 id::TRACK_ENTRY if first => {
                     first = false;
                     for (place, track) in self.kept.iter().enumerate() {
-                        self.write_entry(out, &entries[&track.number], place as u64 + 1)?;
+                        let entry = &entries[&track.number];
+                        self.write_entry(out, entry, place as u64 + 1, &track.mappings)?;
                     }
                 }
                 id::TRACK_ENTRY => {}
@@ -120,14 +190,35 @@ impl TrackSet {
         Ok(entries)
     }
 
-    /// `entry` with its output number. A TrackOperation that names a
-    /// dropped track is left out
-    fn write_entry(&self, out: &mut Vec<u8>, entry: &Child, number: u64) -> Result<(), Error> {
+    /// `entry` with its output number, `mappings` applied. A TrackOperation
+    /// that names a dropped track is left out
+    fn write_entry(
+        &self,
+        out: &mut Vec<u8>,
+        entry: &Child,
+        number: u64,
+        mappings: &MappingEdits,
+    ) -> Result<(), Error> {
+        let fields = children(entry.data)?;
+        let has_max = (fields.iter()).any(|f| f.header.id == id::MAX_BLOCK_ADDITION_ID);
+
         rebuild(out, entry.header, entry.data, |out, field| {
-            match field.header.id {
-                id::TRACK_NUMBER => write_uint_like(out, &field, number),
-                id::TRACK_OPERATION if !self.names_kept(field.data)? => {}
+            match (field.header.id, mappings.max_block_addition_id) {
+                (id::TRACK_NUMBER, _) => write_uint_like(out, &field, number),
+                (id::TRACK_OPERATION, _) if !self.names_kept(field.data)? => {}
+                (id::MAX_BLOCK_ADDITION_ID, Some(max)) => write_uint_like(out, &field, max),
+                (id::BLOCK_ADDITION_MAPPING, _)
+                    if mappings.remove.contains(&mapping_type(field.data)?) => {}
                 _ => out.extend_from_slice(field.bytes),
+            }
+            // after the last field
+            if field.at + field.bytes.len() == entry.data.len() {
+                if let (false, Some(max)) = (has_max, mappings.max_block_addition_id) {
+                    write_uint(out, id::MAX_BLOCK_ADDITION_ID, max);
+                }
+                for mapping in &mappings.add {
+                    mapping.write(out);
+                }
             }
             Ok(())
         })
@@ -199,18 +290,28 @@ impl TrackSet {
     }
 }
 
+/// The BlockAddIDType of a BlockAdditionMapping's `data`
+fn mapping_type(data: &[u8]) -> Result<u64, Error> {
+    Ok(uint_child(&children(data)?, id::BLOCK_ADD_ID_TYPE)?.unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{Element, track_entry};
 
     fn kept(order: &[u64]) -> TrackSet {
-        let tracks = order.iter().map(|&number| KeptTrack {
+        TrackSet::new(order.iter().map(|&number| track(number)).collect()).unwrap()
+    }
+
+    /// Track `number` kept as it is
+    fn track(number: u64) -> KeptTrack {
+        KeptTrack {
             number,
             uid: uid(number),
             rewritten: false,
-        });
-        TrackSet::new(tracks.collect()).unwrap()
+            mappings: MappingEdits::default(),
+        }
     }
 
     fn uid(number: u64) -> u64 {
@@ -286,15 +387,95 @@ mod tests {
             "the entry of track 2 does not have UID 102"
         ));
         assert!(refused(&[1, 3], "the source has no track 3"));
-        let twice = KeptTrack {
-            number: 1,
-            uid: uid(1),
-            rewritten: false,
-        };
         assert!(matches!(
-            TrackSet::new(vec![twice; 2]),
+            TrackSet::new(vec![track(1); 2]),
             Err(Error::Format(_))
         ));
+    }
+
+    #[test]
+    fn a_track_loses_and_gains_mappings() {
+        const DVCC: u64 = 0x6476_6343;
+        const DVVC: u64 = 0x6476_7643;
+        const T35: u64 = 4;
+        let mapping = |id_type, value: Option<u64>| {
+            let value = value.map(|v| Element::uint(id::BLOCK_ADD_ID_VALUE, v));
+            let fields = value.into_iter().chain([
+                Element::uint(id::BLOCK_ADD_ID_TYPE, id_type),
+                Element::Data(id::BLOCK_ADD_ID_EXTRA_DATA, vec![1, 2]),
+            ]);
+            Element::Master(id::BLOCK_ADDITION_MAPPING, fields.collect())
+        };
+        let private = || Element::Data(id::CODEC_PRIVATE, vec![1, 2]);
+        let input = Element::Master(
+            id::TRACKS,
+            vec![
+                track_entry(
+                    1,
+                    uid(1),
+                    vec![
+                        Element::uint(id::MAX_BLOCK_ADDITION_ID, 4),
+                        mapping(DVCC, None),
+                        mapping(T35, Some(4)),
+                        private(),
+                    ],
+                ),
+                track_entry(2, uid(2), vec![mapping(DVCC, None)]),
+            ],
+        );
+
+        let dolby_vision = BlockAdditionMapping {
+            name: Some("Dolby Vision configuration".to_owned()),
+            id_type: DVVC,
+            extra_data: vec![3],
+        };
+        let one = KeptTrack {
+            mappings: MappingEdits {
+                remove: vec![DVCC, DVVC, T35],
+                add: vec![dolby_vision.clone()],
+                max_block_addition_id: Some(1),
+            },
+            ..track(1)
+        };
+        // track 2 keeps its mapping, and gets its MaxBlockAdditionID last
+        let two = KeptTrack {
+            mappings: MappingEdits {
+                add: vec![dolby_vision],
+                max_block_addition_id: Some(1),
+                ..MappingEdits::default()
+            },
+            ..track(2)
+        };
+        let mut tracks = TrackSet::new(vec![one, two]).unwrap();
+        let output = written(|o, h, d| tracks.write_tracks(o, h, d), &input);
+
+        let added = Element::Master(
+            id::BLOCK_ADDITION_MAPPING,
+            vec![
+                Element::Data(
+                    id::BLOCK_ADD_ID_NAME,
+                    b"Dolby Vision configuration".to_vec(),
+                ),
+                Element::uint(id::BLOCK_ADD_ID_TYPE, DVVC),
+                Element::Data(id::BLOCK_ADD_ID_EXTRA_DATA, vec![3]),
+            ],
+        );
+        let max = Element::uint(id::MAX_BLOCK_ADDITION_ID, 1);
+        let expected = Element::Master(
+            id::TRACKS,
+            vec![
+                track_entry(1, uid(1), vec![max.clone(), private(), added.clone()]),
+                track_entry(2, uid(2), vec![mapping(DVCC, None), max, added]),
+            ],
+        );
+        assert_eq!(output.unwrap(), expected.bytes());
+
+        // the BlockMores of track 1's T.35 mapping go with it
+        let bytes = input.bytes();
+        let data = &bytes[Header::parse(&bytes).unwrap().len()..];
+        tracks.read_tracks(data).unwrap();
+        assert_eq!(tracks.removed_additions(1), Some(&HashSet::from([4])));
+        assert_eq!(tracks.removed_additions(2), None);
     }
 
     #[test]

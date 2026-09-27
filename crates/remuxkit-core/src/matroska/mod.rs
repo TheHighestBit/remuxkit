@@ -3,13 +3,14 @@ mod copy;
 pub(crate) mod ebml;
 pub(crate) mod id;
 mod index;
+mod info;
 mod tracks;
 
 use std::io;
 
 pub(crate) use check::{Checked, check};
 pub(crate) use copy::{Block, Copier, CopyEdits};
-pub(crate) use tracks::KeptTrack;
+pub(crate) use tracks::{BlockAdditionMapping, KeptTrack, MappingEdits};
 
 /// The data of one block: one frame as a Matroska block stores it
 pub(crate) type Frame<'a> = &'a [u8];

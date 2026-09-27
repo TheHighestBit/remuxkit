@@ -22,6 +22,7 @@ hevc_parser = { version = "0.6.12", features = ["hevc_io"] }
 hdr10plus = { version = "2.1.5", features = ["hevc", "json"] }
 matroska-demuxer = "0.8.1"
 crc32fast = "1.5.1"
+getrandom = { version = "0.4", features = ["std"] }
 anyhow = "1"
 
 [features]

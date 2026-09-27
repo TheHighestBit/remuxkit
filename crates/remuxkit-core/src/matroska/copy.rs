@@ -1,19 +1,24 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::ebml::{
-    Child, Header, child, children, read_uint, read_vint, rebuild, vint_length, write_uint,
-    write_uint_like, write_vint, write_void,
+    Child, Header, child, children, read_uint, read_vint, rebuild, uint_child, vint_length,
+    write_uint, write_uint_like, write_vint, write_void,
 };
 use super::id::{self, Id};
 use super::index::{CuedBlock, Cues, Found, SEEK_HEAD_SPAN, listed, seek_entries, write_seek_head};
+use super::info::InfoFields;
 use super::tracks::{KeptTrack, TrackSet};
 use super::{Error, Frame, FrameBuf};
 
 /// The input is read and the output written through buffers this big
 const BUFFER: usize = 1 << 20;
+
+/// Info and Tracks are each followed by a Void of at least this many bytes,
+/// so that mkvpropedit has room to change them in place.
+const ROOM: u64 = 1024;
 
 /// An element read whole past this size is taken for a damaged size
 const MAX_READ: u64 = 1 << 28;
@@ -104,6 +109,7 @@ pub(crate) struct Copier {
     /// of the file
     segment_end: Option<u64>,
     ended: bool,
+    info: InfoFields,
     tracks: TrackSet,
     drop_chapters: bool,
     /// Info, Tracks and Chapters met so far. A later copy is left out
@@ -173,6 +179,7 @@ impl Copier {
             segment_start,
             segment_end: segment.size.map(|size| segment_start + size),
             ended: false,
+            info: InfoFields::new()?,
             tracks,
             drop_chapters: edits.drop_chapters,
             met: Vec::new(),
@@ -441,7 +448,7 @@ impl Copier {
 
     /// Copies `header`'s element, or holds it when a cluster before it waits.
     /// A later Info, Tracks or Chapters is left out, and so are dropped
-    /// chapters
+    /// chapters. Info and Tracks get room after them
     fn pass_element(&mut self, header: Header) -> Result<(), Error> {
         if matches!(header.id, id::INFO | id::TRACKS | id::CHAPTERS) {
             if self.met.contains(&header.id) || (header.id == id::CHAPTERS && self.drop_chapters) {
@@ -453,13 +460,44 @@ impl Copier {
         }
 
         let data = read_data(&mut self.input, header)?;
-        if header.id == id::INFO {
-            self.timestamp_scale = timestamp_scale(&data)?;
+        match header.id {
+            id::INFO => self.timestamp_scale = timestamp_scale(&data)?,
+            id::TRACKS => self.tracks.read_tracks(&data)?,
+            _ => {}
         }
+        self.place(header, data)?;
+        match header.id {
+            id::INFO | id::TRACKS => self.room(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes `header`'s element, or holds it when a cluster before it waits
+    fn place(&mut self, header: Header, data: Vec<u8>) -> Result<(), Error> {
         match self.held.is_empty() {
             true => self.write_element(header, &data),
             false => self.hold(Held::Element(header, data)),
         }
+    }
+
+    /// A Void of `ROOM` bytes. If a source already has enough room,
+    /// it is left in place.
+    fn room(&mut self) -> Result<(), Error> {
+        if let Some((header, at)) = self.next_header()? {
+            let length = header.size.map(|size| header.len() as u64 + size);
+            match (header.id, length) {
+                (id::VOID, Some(length)) if length >= ROOM => {
+                    self.pending = Some((header, at));
+                    return Ok(());
+                }
+                (id::VOID, Some(_)) => self.skip(header)?,
+                _ => self.pending = Some((header, at)),
+            }
+        }
+
+        // its header takes three bytes
+        let void = Header::new(id::VOID, ROOM - 3);
+        self.place(void, vec![0; ROOM as usize - 3])
     }
 
     /// Queues `held` to be written in file order. Past `max_held` the copy
@@ -687,9 +725,15 @@ impl Copier {
                         };
                         found.push((block, at));
                     }
+                    let removed = self.tracks.removed_additions(head.track);
                     match cluster.frames.get(&child.at) {
-                        None if track == head.track => out.extend_from_slice(child.bytes),
-                        frame => write_block(out, &child, track, frame.map(Vec::as_slice))?,
+                        None if track == head.track && removed.is_none() => {
+                            out.extend_from_slice(child.bytes);
+                        }
+                        frame => {
+                            let frame = frame.map(Vec::as_slice);
+                            write_block(out, &child, track, frame, removed)?;
+                        }
                     }
                 }
                 _ => out.extend_from_slice(child.bytes),
@@ -707,12 +751,13 @@ impl Copier {
         self.write(&element)
     }
 
-    /// `header`'s element, with the track set's changes to Tracks and
-    /// Chapters
+    /// `header`'s element, with the copy's Info fields and the track set's
+    /// changes to Tracks and Chapters
     fn write_element(&mut self, header: Header, data: &[u8]) -> Result<(), Error> {
         self.note(header.id);
         let mut bytes = Vec::new();
         match header.id {
+            id::INFO => self.info.write(&mut bytes, header, data)?,
             id::TRACKS => self.tracks.write_tracks(&mut bytes, header, data)?,
             id::CHAPTERS => self.tracks.write_chapters(&mut bytes, header, data)?,
             _ => {
@@ -780,24 +825,55 @@ fn write_ebml_header(out: &mut Vec<u8>, header: Header, data: &[u8]) -> Result<(
 }
 
 /// `element`, a SimpleBlock or a BlockGroup, as a block of `track`, with
-/// `frame` in place of its own where given
+/// `frame` in place of its own where given, and without the BlockMores
+/// whose BlockAddIDs `removed` holds
 fn write_block(
     out: &mut Vec<u8>,
     element: &Child,
     track: u64,
     frame: Option<Frame>,
+    removed: Option<&HashSet<u64>>,
 ) -> Result<(), Error> {
     if element.header.id == id::SIMPLE_BLOCK {
         return write_frame(out, element, track, frame);
     }
 
     rebuild(out, element.header, element.data, |out, child| {
-        match child.header.id {
-            id::BLOCK => write_frame(out, &child, track, frame)?,
+        match (child.header.id, removed) {
+            (id::BLOCK, _) => write_frame(out, &child, track, frame)?,
+            (id::BLOCK_ADDITIONS, Some(removed)) => write_additions(out, &child, removed)?,
             _ => out.extend_from_slice(child.bytes),
         }
         Ok(())
     })
+}
+
+/// `element`, a BlockAdditions, without the BlockMores whose BlockAddIDs
+/// `removed` holds. Left out when none remains
+fn write_additions(
+    out: &mut Vec<u8>,
+    element: &Child,
+    removed: &HashSet<u64>,
+) -> Result<(), Error> {
+    let mut written = Vec::new();
+    let mut kept = false;
+    rebuild(&mut written, element.header, element.data, |out, more| {
+        if more.header.id == id::BLOCK_MORE {
+            let fields = children(more.data)?;
+            // a BlockMore without a BlockAddID has 1
+            if removed.contains(&uint_child(&fields, id::BLOCK_ADD_ID)?.unwrap_or(1)) {
+                return Ok(());
+            }
+            kept = true;
+        }
+        out.extend_from_slice(more.bytes);
+        Ok(())
+    })?;
+    if kept {
+        out.extend(written);
+    }
+
+    Ok(())
 }
 
 /// `block`, a Block or a SimpleBlock, as a block of `track`, with `frame`
@@ -918,7 +994,9 @@ mod tests {
 
     use super::*;
     use crate::matroska::check::{Checked, check};
-    use crate::matroska::ebml::{uint_child, write_master};
+    use crate::matroska::ebml::write_master;
+    use crate::matroska::info::APP;
+    use crate::matroska::tracks::MappingEdits;
     use crate::testing::{
         Element, block, block_group, cluster, cue_point, ebml_header, matroska, seek_head,
         simple_block, track_entry,
@@ -927,6 +1005,12 @@ mod tests {
     /// The tracks the builder files have. Most of the files have no Tracks,
     /// so the UIDs go unchecked
     const ALL: [u64; 3] = [1, 2, 3];
+
+    /// What the copies in these tests write into Info
+    const INFO: InfoFields = InfoFields {
+        segment_uuid: [7; 16],
+        date: 1 << 60,
+    };
 
     /// A copy made in a test, and what the checker confirmed of it
     struct Copied {
@@ -971,6 +1055,7 @@ mod tests {
         fs::write(&from, input).unwrap();
 
         let mut copier = Copier::open(&from, &to, edits)?;
+        copier.info = INFO;
         let mut waiting: HashMap<u64, VecDeque<(u64, FrameBuf)>> = HashMap::new();
         while let Some(block) = copier.next()? {
             let track = block.track;
@@ -1019,6 +1104,7 @@ mod tests {
             number,
             uid: uid(number),
             rewritten: rewritten.contains(&number),
+            mappings: MappingEdits::default(),
         });
         CopyEdits {
             tracks: tracks.collect(),
@@ -1215,7 +1301,7 @@ mod tests {
     fn film(one: &[u8], two: &[u8]) -> Vec<u8> {
         matroska(vec![
             info(),
-            Element::Data(id::VOID, vec![0; 8]),
+            room(),
             cluster(
                 0,
                 vec![
@@ -1234,11 +1320,24 @@ mod tests {
         ])
     }
 
+    /// Info as the copy writes it
     fn info() -> Element {
+        let app = |id| Element::Data(id, APP.as_bytes().to_vec());
         Element::Master(
             id::INFO,
-            vec![Element::uint(id::TIMESTAMP_SCALE, 1_000_000)],
+            vec![
+                Element::uint(id::TIMESTAMP_SCALE, 1_000_000),
+                Element::Data(id::SEGMENT_UUID, INFO.segment_uuid.to_vec()),
+                Element::Data(id::DATE_UTC, INFO.date.to_be_bytes().to_vec()),
+                app(id::MUXING_APP),
+                app(id::WRITING_APP),
+            ],
         )
+    }
+
+    /// The Void the copy leaves after Info and Tracks
+    fn room() -> Element {
+        Element::Data(id::VOID, vec![0; ROOM as usize - 3])
     }
 
     fn tags() -> Element {
@@ -1699,6 +1798,7 @@ mod tests {
                     .map(|(n, place)| track_entry(place, uid(*n), Vec::new()))
                     .collect(),
             ),
+            room(),
             cluster(
                 0,
                 sources
@@ -1726,7 +1826,14 @@ mod tests {
             top_level(&copied.unwrap().bytes)
         };
 
-        let once = [id::SEEK_HEAD, id::VOID, id::INFO, id::TRACKS];
+        let once = [
+            id::SEEK_HEAD,
+            id::VOID,
+            id::INFO,
+            id::VOID,
+            id::TRACKS,
+            id::VOID,
+        ];
         assert_eq!(
             copied(kept(&[1], &[])),
             [&once[..], &[id::CHAPTERS, id::CLUSTER]].concat()
@@ -1736,6 +1843,94 @@ mod tests {
             ..kept(&[1], &[])
         };
         assert_eq!(copied(dropped), [&once[..], &[id::CLUSTER]].concat());
+    }
+
+    #[test]
+    fn info_and_tracks_are_followed_by_room() {
+        let scale = Element::uint(id::TIMESTAMP_SCALE, 1_000_000);
+        let source_info = Element::Master(id::INFO, vec![scale]);
+        let tracks = three_tracks();
+        let one = cluster(0, vec![simple_block(1, 0, b"one")]);
+        // a Void of 100 bytes and one of 2000
+        let small = Element::Data(id::VOID, vec![0; 98]);
+        let large = Element::Data(id::VOID, vec![0; 1997]);
+
+        let cases = [
+            (
+                vec![source_info.clone(), small, tracks.clone(), one.clone()],
+                vec![info(), room(), tracks.clone(), room(), one.clone()],
+            ),
+            (
+                vec![source_info, tracks.clone(), large.clone(), one.clone()],
+                vec![info(), room(), tracks, large, one],
+            ),
+        ];
+        for (input, expected) in cases {
+            let copied = copy(&matroska(input), &[], |_| {
+                unreachable!("nothing is rewritten")
+            });
+            assert_eq!(unindexed(&copied.unwrap()), matroska(expected));
+        }
+    }
+
+    #[test]
+    fn a_removed_mapping_takes_its_block_additions() {
+        // BlockAddID 4 is the T.35 mapping's. A BlockMore without one has 1
+        let more = |add_id: Option<u64>, data: &[u8]| {
+            let add_id = add_id.map(|id| Element::uint(id::BLOCK_ADD_ID, id));
+            let additional = Element::Data(id::BLOCK_ADDITIONAL, data.to_vec());
+            Element::Master(
+                id::BLOCK_MORE,
+                add_id.into_iter().chain([additional]).collect(),
+            )
+        };
+        let additions = |mores| Element::Master(id::BLOCK_ADDITIONS, mores);
+        let duration = Element::uint(id::BLOCK_DURATION, 40);
+        let t35 = Element::Master(
+            id::BLOCK_ADDITION_MAPPING,
+            vec![
+                Element::uint(id::BLOCK_ADD_ID_VALUE, 4),
+                Element::uint(id::BLOCK_ADD_ID_TYPE, 4),
+            ],
+        );
+        let file = |mapping: Vec<Element>, first: Vec<Element>, second: Vec<Element>| {
+            let entries = vec![
+                track_entry(1, uid(1), mapping),
+                track_entry(2, uid(2), Vec::new()),
+            ];
+            matroska(vec![
+                Element::Master(id::TRACKS, entries),
+                room(),
+                cluster(
+                    0,
+                    vec![
+                        block_group(1, 0, b"one", first),
+                        block_group(1, 40, b"two", second),
+                        simple_block(2, 0, b"audio"),
+                    ],
+                ),
+            ])
+        };
+        let input = file(
+            vec![t35],
+            vec![additions(vec![more(Some(4), b"t35"), more(None, b"codec")])],
+            vec![additions(vec![more(Some(4), b"t35")]), duration.clone()],
+        );
+
+        let mut edits = kept(&[1, 2], &[]);
+        edits.tracks[0].mappings.remove = vec![4];
+        let copied = copied(
+            &input,
+            edits,
+            |_| 0,
+            |_| unreachable!("nothing is rewritten"),
+        );
+        let expected = file(
+            Vec::new(),
+            vec![additions(vec![more(None, b"codec")])],
+            vec![duration],
+        );
+        assert_eq!(unindexed(&copied.unwrap().bytes), expected);
     }
 
     #[test]
@@ -1777,7 +1972,7 @@ mod tests {
     }
 
     /// A file's top-level elements, but for the SeekHeads, Voids and Cues a
-    /// copy writes anew
+    /// copy writes anew. Info comes without the fields the copy writes
     struct Elements {
         input: BufReader<File>,
         end: u64,
@@ -1803,11 +1998,41 @@ mod tests {
             while self.input.stream_position().unwrap() < self.end {
                 let header = Header::read(&mut self.input).unwrap()?;
                 let data = read_data(&mut self.input, header).unwrap();
-                if !matches!(header.id, id::SEEK_HEAD | id::VOID | id::CUES) {
-                    return Some((header.id, data));
+                match header.id {
+                    id::SEEK_HEAD | id::VOID | id::CUES => {}
+                    id::INFO => {
+                        let written = [
+                            id::CRC_32,
+                            id::SEGMENT_UUID,
+                            id::DATE_UTC,
+                            id::MUXING_APP,
+                            id::WRITING_APP,
+                        ];
+                        let fields = children(&data).unwrap().into_iter();
+                        let rest = fields.filter(|f| !written.contains(&f.header.id));
+                        return Some((header.id, rest.flat_map(|f| f.bytes.to_vec()).collect()));
+                    }
+                    _ => return Some((header.id, data)),
                 }
             }
             None
+        }
+    }
+
+    /// Every track of `clip` kept in its order, `rewritten` among them
+    fn every_track(clip: &Path, rewritten: &[u64]) -> CopyEdits {
+        let (_, tracks) = (Elements::open(clip))
+            .find(|(id, _)| *id == id::TRACKS)
+            .expect("the clip has Tracks");
+        let kept = entries(&tracks).into_iter().map(|(number, uid)| KeptTrack {
+            number,
+            uid,
+            rewritten: rewritten.contains(&number),
+            mappings: MappingEdits::default(),
+        });
+        CopyEdits {
+            tracks: kept.collect(),
+            drop_chapters: false,
         }
     }
 
@@ -1822,20 +2047,7 @@ mod tests {
         let clip = PathBuf::from(clip);
         let dir = tempfile::tempdir().unwrap();
         let copied = dir.path().join("copy.mkv");
-        // every track kept, track 1 rewritten
-        let (_, tracks) = (Elements::open(&clip))
-            .find(|(id, _)| *id == id::TRACKS)
-            .expect("the clip has Tracks");
-        let kept = entries(&tracks).into_iter().map(|(number, uid)| KeptTrack {
-            number,
-            uid,
-            rewritten: number == 1,
-        });
-        let edits = CopyEdits {
-            tracks: kept.collect(),
-            drop_chapters: false,
-        };
-        let mut copier = Copier::open(&clip, &copied, edits).unwrap();
+        let mut copier = Copier::open(&clip, &copied, every_track(&clip, &[1])).unwrap();
         let mut waiting = VecDeque::new();
         let mut blocks = 0;
         while let Some(block) = copier.next().unwrap() {
@@ -1869,5 +2081,43 @@ mod tests {
             Elements::open(&clip).count(),
             Elements::open(&copied).count()
         );
+    }
+
+    /// Set `REMUXKIT_DV_CLIP` as above, with mkvpropedit in tools/. A title
+    /// and a track name fit in the room the copy leaves, so the file keeps
+    /// its length
+    #[test]
+    fn mkvpropedit_edits_a_copy_in_place() {
+        let Ok(clip) = std::env::var("REMUXKIT_DV_CLIP") else {
+            return;
+        };
+        let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools")
+            .join(format!("mkvpropedit{}", std::env::consts::EXE_SUFFIX));
+        if !tool.is_file() {
+            return;
+        }
+        let clip = PathBuf::from(clip);
+        let dir = tempfile::tempdir().unwrap();
+        let copied = dir.path().join("copy.mkv");
+        let copier = Copier::open(&clip, &copied, every_track(&clip, &[])).unwrap();
+        copier.finish().unwrap();
+        let length = fs::metadata(&copied).unwrap().len();
+        let checked = check(&copied).unwrap();
+
+        let name = "n".repeat(500);
+        let output = std::process::Command::new(&tool)
+            .arg(&copied)
+            .args(["--edit", "info", "--set", &format!("title={name}")])
+            .args(["--edit", "track:1", "--set", &format!("name={name}")])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(fs::metadata(&copied).unwrap().len(), length);
+        assert_eq!(check(&copied).unwrap(), checked);
     }
 }
