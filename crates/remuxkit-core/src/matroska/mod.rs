@@ -1,6 +1,9 @@
+#[cfg(test)]
 mod check;
 mod copy;
 pub(crate) mod ebml;
+// some IDs only the tests' files have
+#[allow(dead_code)]
 pub(crate) mod id;
 mod index;
 mod info;
@@ -9,8 +12,11 @@ mod tracks;
 
 use std::io;
 
-pub(crate) use check::{Checked, check};
-pub(crate) use copy::{Block, Copier, CopyEdits};
+#[cfg(test)]
+pub(crate) use check::check;
+pub(crate) use copy::{Copier, CopyEdits};
+// TODO: drop the allow once the planner builds the copy's edits
+#[allow(unused_imports)]
 pub(crate) use tracks::{BlockAdditionMapping, KeptTrack, MappingEdits};
 
 /// The data of one block: one frame as a Matroska block stores it

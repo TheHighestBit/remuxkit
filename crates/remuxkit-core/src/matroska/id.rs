@@ -45,7 +45,6 @@ pub(crate) const TRACK_PLANE: Id = 0xE4;
 pub(crate) const TRACK_PLANE_UID: Id = 0xE5;
 pub(crate) const TRACK_JOIN_BLOCKS: Id = 0xE9;
 pub(crate) const TRACK_JOIN_UID: Id = 0xED;
-pub(crate) const CONTENT_ENCODINGS: Id = 0x6D80;
 
 pub(crate) const CHAPTERS: Id = 0x1043A770;
 pub(crate) const EDITION_ENTRY: Id = 0x45B9;

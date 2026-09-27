@@ -48,6 +48,8 @@ pub(crate) struct Block<'a> {
     pub(crate) decoded: u64,
     /// Its cluster's Timestamp plus its own, in the segment's ticks
     pub(crate) timestamp: u64,
+    /// Its track's CodecPrivate, which says how the frame is read
+    pub(crate) codec_private: Option<&'a [u8]>,
     pub(crate) frame: Frame<'a>,
 }
 
@@ -97,6 +99,8 @@ impl Held {
 /// tracks are handed out, and their new frames taken back
 pub(crate) struct Copier {
     input: BufReader<File>,
+    /// Where the input is read up to, as of the last cluster read
+    input_position: u64,
     output: BufWriter<File>,
     output_path: PathBuf,
     written: u64,
@@ -179,6 +183,7 @@ impl Copier {
         output.write_all(&head)?;
 
         Ok(Copier {
+            input_position: segment_start,
             input,
             output,
             output_path: output_path.to_owned(),
@@ -244,6 +249,7 @@ impl Copier {
             timestamp: cluster
                 .timestamp
                 .saturating_add_signed(head.timecode.into()),
+            codec_private: self.tracks.codec_private(head.track),
             frame: &data[head.length..],
         };
         *decoded += 1;
@@ -281,6 +287,11 @@ impl Copier {
         cluster.frames.insert(handed.at, frame);
         cluster.waiting -= 1;
         Ok(())
+    }
+
+    /// Where the input is read up to, as of the last cluster read
+    pub(crate) fn input_position(&self) -> u64 {
+        self.input_position
     }
 
     /// Copies what is left and writes the Cues and the Tags, then the
@@ -366,6 +377,7 @@ impl Copier {
                         self.read_listed()?;
                     }
                     let cluster = self.read_cluster(header, at)?;
+                    self.input_position = self.input.stream_position()?;
                     self.hold(Held::Cluster(cluster))?;
                     return Ok(true);
                 }

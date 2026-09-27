@@ -7,8 +7,6 @@ pub mod estimate;
 pub mod job;
 pub mod languages;
 pub(crate) mod local;
-// TODO: drop once the rewrite pass drives the copy
-#[allow(dead_code, unused_imports)]
 pub(crate) mod matroska;
 pub mod ops;
 pub mod plan;

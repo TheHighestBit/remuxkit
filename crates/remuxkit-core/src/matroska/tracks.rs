@@ -64,6 +64,8 @@ pub(super) struct TrackSet {
     removed_additions: HashMap<u64, HashSet<u64>>,
     /// The rewritten tracks' DefaultDurations, once Tracks is read
     default_durations: HashMap<u64, Duration>,
+    /// The rewritten tracks' CodecPrivates, once Tracks is read
+    codec_privates: HashMap<u64, Vec<u8>>,
 }
 
 impl TrackSet {
@@ -85,6 +87,7 @@ impl TrackSet {
             uids,
             removed_additions: HashMap::new(),
             default_durations: HashMap::new(),
+            codec_privates: HashMap::new(),
         })
     }
 
@@ -123,9 +126,14 @@ impl TrackSet {
             .unwrap_or_default()
     }
 
+    /// Rewritten track `number`'s CodecPrivate
+    pub(super) fn codec_private(&self, number: u64) -> Option<&[u8]> {
+        self.codec_privates.get(&number).map(Vec::as_slice)
+    }
+
     /// Checks Tracks' `data` against the plan, and notes the rewritten
-    /// tracks' DefaultDurations and the BlockAddIDs of the mappings to
-    /// remove
+    /// tracks' DefaultDurations and CodecPrivates, and the BlockAddIDs of
+    /// the mappings to remove
     pub(super) fn read_tracks(&mut self, data: &[u8]) -> Result<(), Error> {
         let entries = self.entries(data)?;
         for track in &self.kept {
@@ -135,6 +143,14 @@ impl TrackSet {
             {
                 let duration = Duration::from_nanos(nanoseconds);
                 self.default_durations.insert(track.number, duration);
+            }
+
+            let codec_private = fields.iter().find(|f| f.header.id == id::CODEC_PRIVATE);
+            if track.rewritten
+                && let Some(field) = codec_private
+            {
+                let data = field.data.to_vec();
+                self.codec_privates.insert(track.number, data);
             }
 
             let mut ids = HashSet::new();

@@ -103,6 +103,11 @@ impl<W: NalWriter> Pass<W> {
         self
     }
 
+    /// The writer, for a driver that takes what was written as the pass goes
+    pub(crate) fn writer(&mut self) -> &mut W {
+        &mut self.out
+    }
+
     /// Whether the pass needs each access unit's display number. It does to
     /// keep metadata for files and to write metadata files. Its driver then
     /// tells it each access unit and where the unit is shown

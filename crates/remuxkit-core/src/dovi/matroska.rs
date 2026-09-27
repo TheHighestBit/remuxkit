@@ -220,15 +220,15 @@ fn demux(error: DemuxError, file: &File, len: u64) -> Failure {
 
 /// What the pass needs from the HEVC decoder configuration record
 #[derive(Debug, PartialEq, Eq)]
-struct Record {
+pub(super) struct Record {
     /// Bytes in front of every NAL unit of a block
-    length_size: usize,
+    pub(super) length_size: usize,
     /// The VPS, SPS and PPS of the record's arrays
-    parameter_sets: Vec<NalBuf>,
+    pub(super) parameter_sets: Vec<NalBuf>,
 }
 
 impl Record {
-    fn parse(hvcc: &[u8]) -> Result<Record, Failure> {
+    pub(super) fn parse(hvcc: &[u8]) -> Result<Record, Failure> {
         let truncated = || Failure::Stream("the codec private data is truncated".to_owned());
         let length_size = usize::from(hvcc.get(21).ok_or_else(truncated)? & 3) + 1;
         let arrays = *hvcc.get(22).ok_or_else(truncated)?;

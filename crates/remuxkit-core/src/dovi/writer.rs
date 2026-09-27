@@ -46,8 +46,6 @@ impl<W: Write> NalWriter for AnnexBWriter<W> {
 
 /// Frames for the Matroska copy: each NAL unit behind its length, one frame
 /// per access unit.
-// TODO: drop both allows once the rewrite pass writes into it
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct FrameWriter {
     /// Bytes in front of every NAL unit, as the track's record says
@@ -60,7 +58,6 @@ pub(crate) struct FrameWriter {
     done: VecDeque<(u64, FrameBuf)>,
 }
 
-#[allow(dead_code)]
 impl FrameWriter {
     pub(crate) fn new(length_size: usize) -> FrameWriter {
         FrameWriter {

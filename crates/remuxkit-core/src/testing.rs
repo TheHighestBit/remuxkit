@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::matroska::ebml::{Header, vint_length, write_element, write_master, write_vint};
-use crate::matroska::id;
+use crate::matroska::{FrameBuf, id};
 use crate::plan::PlanContext;
 use crate::probe::{
     self, Attachment, AudioTrack, ColorInfo, ContainerInfo, DoviInfo, DvProfile, Enhancement,
@@ -332,23 +332,12 @@ pub fn matroska_hevc_timed(parameter_sets: &[Nal], blocks: &[(i16, Unit)]) -> Ve
     ]
     .concat();
 
-    // the record: 23 bytes of header naming four-byte lengths, then one
-    // array per parameter set
-    let mut hvcc = vec![1u8; 21];
-    hvcc.push(0xFF);
-    hvcc.push(parameter_sets.len() as u8);
-    for set in parameter_sets {
-        hvcc.push(set[0] >> 1);
-        hvcc.extend(1u16.to_be_bytes());
-        hvcc.extend((set.len() as u16).to_be_bytes());
-        hvcc.extend_from_slice(set);
-    }
     let entry = [
         uint(&[0xD7], 1),
         uint(&[0x73, 0xC5], 1),
         uint(&[0x83], 1),
         element(&[0x86], b"V_MPEGH/ISO/HEVC"),
-        element(&[0x63, 0xA2], &hvcc),
+        element(&[0x63, 0xA2], &hvcc(parameter_sets)),
     ]
     .concat();
 
@@ -358,10 +347,7 @@ pub fn matroska_hevc_timed(parameter_sets: &[Nal], blocks: &[(i16, Unit)]) -> Ve
         let mut data = vec![0x81];
         data.extend(timecode.to_be_bytes());
         data.push(0x80);
-        for nal in block.iter() {
-            data.extend((nal.len() as u32).to_be_bytes());
-            data.extend_from_slice(nal);
-        }
+        data.extend(hevc_frame(block));
         cluster.extend(element(&[0xA3], &data));
     }
 
@@ -376,6 +362,31 @@ pub fn matroska_hevc_timed(parameter_sets: &[Nal], blocks: &[(i16, Unit)]) -> Ve
         element(&[0x18, 0x53, 0x80, 0x67], &segment),
     ]
     .concat()
+}
+
+/// An HEVC configuration record: 23 bytes of header naming four-byte
+/// lengths, then one array per parameter set
+pub fn hvcc(parameter_sets: &[Nal]) -> Vec<u8> {
+    let mut hvcc = vec![1u8; 21];
+    hvcc.push(0xFF);
+    hvcc.push(parameter_sets.len() as u8);
+    for set in parameter_sets {
+        hvcc.push(set[0] >> 1);
+        hvcc.extend(1u16.to_be_bytes());
+        hvcc.extend((set.len() as u16).to_be_bytes());
+        hvcc.extend_from_slice(set);
+    }
+    hvcc
+}
+
+/// Each NAL unit behind a four-byte length
+pub fn hevc_frame(unit: Unit) -> FrameBuf {
+    let mut frame = FrameBuf::new();
+    for nal in unit {
+        frame.extend((nal.len() as u32).to_be_bytes());
+        frame.extend_from_slice(nal);
+    }
+    frame
 }
 
 /// An element of a Matroska file for the copy's tests. Sizes take as few

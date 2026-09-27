@@ -9,6 +9,9 @@ mod probe;
 // TODO: drop the allow once the planner routes jobs to the rewrite pass
 #[allow(dead_code)]
 mod record;
+// TODO: drop the allow once the planner routes jobs to the rewrite pass
+#[allow(dead_code)]
+mod rewrite;
 mod rpu;
 mod sei;
 mod writer;
@@ -21,8 +24,9 @@ use std::sync::atomic::AtomicBool;
 pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::Generate;
 pub(crate) use probe::first_rpu;
+pub(crate) use rewrite::Rewrite;
 pub(crate) use rpu::rpu_info;
-use writer::AnnexBWriter;
+use writer::{AnnexBWriter, NalWriter};
 
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
@@ -120,6 +124,40 @@ impl From<io::Error> for Failure {
     }
 }
 
+impl From<crate::matroska::Error> for Failure {
+    fn from(error: crate::matroska::Error) -> Failure {
+        match error {
+            crate::matroska::Error::Io(error) => Failure::Io(error),
+            crate::matroska::Error::Format(reason) => Failure::Stream(reason),
+        }
+    }
+}
+
+impl Conversion {
+    /// The pass this conversion asks for, writing into `out`. `injection`
+    /// holds the metadata files the pass writes
+    fn pass<W: NalWriter>(&self, out: W, injection: Option<inject::Injection>) -> convert::Pass<W> {
+        let extracts = extract::Extracts::new(
+            self.rpu_out.clone(),
+            self.hdr10plus_out.clone(),
+            self.generate.clone(),
+        );
+
+        convert::Pass::new(out, self.dolby_vision.as_ref(), self.hdr10plus.as_ref())
+            .extracting(extracts)
+            .injecting(injection)
+    }
+
+    /// The track must have RPUs if the pass uses them.
+    fn require_rpus(&self, summary: &convert::Summary) -> Result<(), Failure> {
+        if self.dolby_vision.is_some() && self.rpu_in.is_none() && summary.rpus == 0 {
+            return Err(Failure::Stream("the stream carries no RPU".to_owned()));
+        }
+
+        Ok(())
+    }
+}
+
 /// Progress as the share of the bytes, reported in half-percent steps
 pub(crate) struct Progress<'a> {
     len: u64,
@@ -166,18 +204,7 @@ pub(crate) fn convert(
         Some(path) => Box::new(BufWriter::with_capacity(CHUNK, File::create(path)?)),
         None => Box::new(io::sink()),
     };
-    let extracts = extract::Extracts::new(
-        conversion.rpu_out.clone(),
-        conversion.hdr10plus_out.clone(),
-        conversion.generate.clone(),
-    );
-    let pass = convert::Pass::new(
-        AnnexBWriter(out),
-        conversion.dolby_vision.as_ref(),
-        conversion.hdr10plus.as_ref(),
-    )
-    .extracting(extracts)
-    .injecting(injection);
+    let pass = conversion.pass(AnnexBWriter(out), injection);
     let (summary, out) = match conversion.format {
         StreamFormat::Raw => convert::stream(&conversion.input, pass, progress, cancel),
         StreamFormat::Matroska => {
@@ -185,9 +212,7 @@ pub(crate) fn convert(
         }
     }?;
     out.finish()?;
-    if conversion.dolby_vision.is_some() && conversion.rpu_in.is_none() && summary.rpus == 0 {
-        return Err(Failure::Stream("the stream carries no RPU".to_owned()));
-    }
+    conversion.require_rpus(&summary)?;
 
     Ok(summary)
 }
@@ -195,30 +220,19 @@ pub(crate) fn convert(
 /// `convert` as a job's work
 pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, JobError> {
     match convert(conversion, &mut |p| sink.progress(p), sink.cancel()) {
-        Ok(summary) => {
-            let counted = [
-                (summary.duplicates, "duplicate RPUs dropped"),
-                (summary.unread_seis, "unreadable SEI NALs kept"),
-            ];
-            let mut outcome = JobOutcome::Success;
-            for (count, what) in counted {
-                if count > 0 {
-                    sink.warning(format!("{count} {what}"));
-                    outcome = JobOutcome::SuccessWithWarnings;
-                }
-            }
-            let repeated = [
-                (&summary.repeated.rpus, "an RPU"),
-                (&summary.repeated.hdr10plus, "HDR10+ metadata"),
-            ];
-            for (frames, what) in repeated {
-                if !frames.is_empty() {
-                    sink.warning(repeated_warning(frames, what));
-                    outcome = JobOutcome::SuccessWithWarnings;
-                }
-            }
+        Ok(summary) => Ok(succeeded(summary_warnings(&summary), sink)),
+        Err(failure) => Err(failed(failure, sink)),
+    }
+}
 
-            Ok(outcome)
+/// `rewrite::rewrite` as a job's work
+// TODO: drop the allow once the planner routes jobs to the rewrite pass
+#[allow(dead_code)]
+pub(crate) fn run_rewrite(rewrite: &Rewrite, sink: &Sink) -> Result<JobOutcome, JobError> {
+    match rewrite::rewrite(rewrite, &mut |p| sink.progress(p), sink.cancel()) {
+        Ok((summaries, copy_warnings)) => {
+            let warnings = summaries.iter().flat_map(summary_warnings);
+            Ok(succeeded(warnings.chain(copy_warnings).collect(), sink))
         }
         Err(failure) => Err(failed(failure, sink)),
     }
@@ -234,6 +248,39 @@ pub(crate) fn run_generate(
         Ok(()) => Ok(JobOutcome::Success),
         Err(failure) => Err(failed(failure, sink)),
     }
+}
+
+/// Success, with `warnings` sent as the job's warnings
+fn succeeded(warnings: Vec<String>, sink: &Sink) -> JobOutcome {
+    if warnings.is_empty() {
+        return JobOutcome::Success;
+    }
+
+    for warning in warnings {
+        sink.warning(warning);
+    }
+
+    JobOutcome::SuccessWithWarnings
+}
+
+/// A warning for each thing a pass counted
+fn summary_warnings(summary: &convert::Summary) -> Vec<String> {
+    let counted = [
+        (summary.duplicates, "duplicate RPUs dropped"),
+        (summary.unread_seis, "unreadable SEI NALs kept"),
+    ];
+    let repeated = [
+        (&summary.repeated.rpus, "an RPU"),
+        (&summary.repeated.hdr10plus, "HDR10+ metadata"),
+    ];
+    let counted = (counted.into_iter())
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"));
+    let repeated = (repeated.into_iter())
+        .filter(|(frames, _)| !frames.is_empty())
+        .map(|(frames, what)| repeated_warning(frames, what));
+
+    counted.chain(repeated).collect()
 }
 
 /// The job error of `failure`. A stream failure is also reported as the
