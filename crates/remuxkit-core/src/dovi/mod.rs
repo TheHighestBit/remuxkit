@@ -6,6 +6,9 @@ mod generate;
 mod inject;
 mod matroska;
 mod probe;
+// TODO: drop the allow once the planner routes jobs to the rewrite pass
+#[allow(dead_code)]
+mod record;
 mod rpu;
 mod sei;
 mod writer;

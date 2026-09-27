@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use super::{HdrMetadataFiles, TrackRef, validate};
 use crate::probe::{
-    DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo, SpatialAudio,
-    TrackKind, VideoTrack,
+    ColorInfo, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo,
+    SpatialAudio, TrackHeader, TrackKind, VideoTrack,
 };
 pub use crate::probe::{Level6, Rational};
 
@@ -735,31 +735,68 @@ pub(crate) fn track_targets(video: &VideoTrack) -> Vec<DvTarget> {
 }
 
 /// Whether the base layer's transfer is HLG
-pub(super) fn is_hlg(video: &VideoTrack) -> bool {
+pub(crate) fn is_hlg(video: &VideoTrack) -> bool {
     transfer_is(video, 18, "arib-std-b67")
 }
 
 /// Whether the base layer's transfer is PQ. HDR10, HDR10+ and Dolby
 /// Vision 8.1 are all carried on it
-pub(super) fn is_pq(video: &VideoTrack) -> bool {
+pub(crate) fn is_pq(video: &VideoTrack) -> bool {
     transfer_is(video, 16, "smpte2084")
 }
 
-/// Whether the track's transfer is the one `code` and `name` stand for.
+/// Whether the base layer has BT.2020 primaries and the BT.2020
+/// non-constant luminance matrix
+pub(crate) fn is_wide_gamut(video: &VideoTrack) -> bool {
+    colour_is(video, Colour::Primaries, 9, "bt2020")
+        && colour_is(video, Colour::Matrix, 9, "bt2020nc")
+}
+
+/// Whether the track's transfer is the one `code` and `name` stand for
+pub(crate) fn transfer_is(video: &VideoTrack, code: u64, name: &str) -> bool {
+    colour_is(video, Colour::Transfer, code, name)
+}
+
+/// A colour property of a track
+#[derive(Debug, Clone, Copy)]
+enum Colour {
+    Primaries,
+    Matrix,
+    Transfer,
+}
+
+impl Colour {
+    /// Its code in the container's track header
+    fn code(self, header: &TrackHeader) -> Option<u64> {
+        match self {
+            Colour::Primaries => header.color_primaries,
+            Colour::Matrix => header.color_matrix_coefficients,
+            Colour::Transfer => header.color_transfer_characteristics,
+        }
+    }
+
+    /// The name in a stream declaration
+    fn name(self, info: &ColorInfo) -> Option<&str> {
+        match self {
+            Colour::Primaries => info.primaries.as_deref(),
+            Colour::Matrix => info.matrix.as_deref(),
+            Colour::Transfer => info.transfer.as_deref(),
+        }
+    }
+}
+
+/// Whether the track's `colour` is the one `code` and `name` stand for.
 /// Three places can say so: the container's track header gives the
 /// number, the stream declaration and the decoded frame give the name.
 /// Any one of them is enough
-fn transfer_is(video: &VideoTrack, code: u64, name: &str) -> bool {
-    let header = video
+fn colour_is(video: &VideoTrack, colour: Colour, code: u64, name: &str) -> bool {
+    let in_header = video
         .header
         .as_ref()
-        .is_some_and(|h| h.color_transfer_characteristics == Some(code));
-    let declared = video.color.transfer.as_deref() == Some(name);
-    let decoded = video
-        .bitstream
-        .as_ref()
-        .is_some_and(|b| b.color.transfer.as_deref() == Some(name));
-    header || declared || decoded
+        .is_some_and(|h| colour.code(h) == Some(code));
+    let declared = colour.name(&video.color) == Some(name);
+    let decoded = (video.bitstream.as_ref()).is_some_and(|b| colour.name(&b.color) == Some(name));
+    in_header || declared || decoded
 }
 
 #[cfg(test)]
