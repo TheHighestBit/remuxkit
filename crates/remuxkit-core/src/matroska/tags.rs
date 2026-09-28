@@ -135,8 +135,9 @@ impl Tags {
     }
 }
 
-/// `tag` without its dropped targets. A Tag whose targets are all dropped
-/// is left out.
+/// `tag` without its dropped targets. A Tag that loses all its targets of
+/// one kind is left out, since without them it would apply to every
+/// track, edition, chapter or attachment
 fn write_tag(out: &mut Vec<u8>, tag: &[u8], edits: &TagEdits) -> Result<(), Error> {
     let header = Header::parse(tag)?;
     let data = &tag[header.len()..];
@@ -150,12 +151,18 @@ fn write_tag(out: &mut Vec<u8>, tag: &[u8], edits: &TagEdits) -> Result<(), Erro
         }
     }
 
+    let emptied = targets.iter().any(|(kind, _)| {
+        (targets.iter())
+            .filter(|(id, _)| id == kind)
+            .all(|(id, uid)| edits.drops(*id, *uid))
+    });
+    if emptied {
+        return Ok(());
+    }
+
     let kept: Vec<_> = (targets.iter())
         .filter(|(id, uid)| !edits.drops(*id, *uid))
         .collect();
-    if kept.is_empty() && !targets.is_empty() {
-        return Ok(());
-    }
     let statistics = match kept[..] {
         [(id::TAG_TRACK_UID, uid)] => edits.statistics.get(uid),
         _ => None,
@@ -286,9 +293,15 @@ mod tests {
         ];
         let kept = HashSet::from([1]);
 
-        let expected = [whole_file, one.clone(), one.clone(), one, every];
+        // a Tag on track 1 in a chapter goes with the chapter
+        let expected = [whole_file, one.clone(), one, every];
         assert_eq!(written(&input, &edits(&kept, true)), Some(bytes(&expected)));
         assert_eq!(written(&input[2..3], &edits(&kept, true)), None);
+
+        // a Tag on track 2 in a chapter goes with the track
+        let chapter = Element::uint(id::TAG_CHAPTER_UID, 7);
+        let in_chapter = [tag(vec![chapter, track(2)], &TITLE)];
+        assert_eq!(written(&in_chapter, &edits(&kept, false)), None);
     }
 
     #[test]

@@ -93,6 +93,25 @@ pub(super) fn write_seek_head(
     Ok(())
 }
 
+/// The track, cluster position and relative position a CueTrackPositions
+/// names, where it has them
+type Named = (Option<u64>, Option<u64>, Option<u64>);
+
+/// What the CueTrackPositions `data` names
+fn named(data: &[u8]) -> Result<Named, Error> {
+    let (mut track, mut cluster, mut relative) = (None, None, None);
+    for field in children(data)? {
+        match field.header.id {
+            id::CUE_TRACK => track = Some(read_uint(field.data)?),
+            id::CUE_CLUSTER_POSITION => cluster = Some(read_uint(field.data)?),
+            id::CUE_RELATIVE_POSITION => relative = Some(read_uint(field.data)?),
+            _ => {}
+        }
+    }
+
+    Ok((track, cluster, relative))
+}
+
 /// Where the output has a cued block
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Found {
@@ -139,27 +158,35 @@ pub(super) struct Cues {
 }
 
 impl Cues {
-    /// Adds the CuePoints of a Cues element of the source
+    /// Adds the CuePoints of a Cues element of the source. One that cannot
+    /// be read adds nothing
     pub(super) fn read(&mut self, header: Header, data: &[u8]) -> Result<(), Error> {
         let elements = children(data)?;
-        if self.header.is_none() {
-            self.header = Some(header);
-            self.crc = elements.first().is_some_and(|c| c.header.id == id::CRC_32);
-        }
-
+        // each CuePoint, its time and the blocks it names
+        let mut points = Vec::new();
         for point in elements.iter().filter(|c| c.header.id == id::CUE_POINT) {
             let fields = children(point.data)?;
             let time = match fields.iter().find(|f| f.header.id == id::CUE_TIME) {
                 Some(time) => Some(read_uint(time.data)?),
                 None => None,
             };
-            for positions in fields
-                .iter()
+            let named: Result<Vec<Named>, Error> = (fields.iter())
                 .filter(|f| f.header.id == id::CUE_TRACK_POSITIONS)
-            {
-                self.name(time, positions.data)?;
+                .map(|positions| named(positions.data))
+                .collect();
+            points.push((point.bytes, time, named?));
+        }
+
+        if self.header.is_none() {
+            self.header = Some(header);
+            self.crc = elements.first().is_some_and(|c| c.header.id == id::CRC_32);
+        }
+        for (bytes, time, named) in points {
+            for block in named {
+                self.file(time, block);
             }
-            self.points.push(point.bytes.to_vec());
+
+            self.points.push(bytes.to_vec());
         }
 
         Ok(())
@@ -167,20 +194,11 @@ impl Cues {
 
     /// Files the next CueTrackPositions under the block it names. One
     /// without a time, track or cluster names no block
-    fn name(&mut self, time: Option<u64>, data: &[u8]) -> Result<(), Error> {
-        let (mut track, mut cluster, mut relative) = (None, None, None);
-        for field in children(data)? {
-            match field.header.id {
-                id::CUE_TRACK => track = Some(read_uint(field.data)?),
-                id::CUE_CLUSTER_POSITION => cluster = Some(read_uint(field.data)?),
-                id::CUE_RELATIVE_POSITION => relative = Some(read_uint(field.data)?),
-                _ => {}
-            }
-        }
+    fn file(&mut self, time: Option<u64>, (track, cluster, relative): Named) {
         let k = self.positions.len();
         self.positions.push((track, time, None));
         let (Some(time), Some(track), Some(cluster)) = (time, track, cluster) else {
-            return Ok(());
+            return;
         };
 
         self.clusters.insert(cluster);
@@ -197,7 +215,6 @@ impl Cues {
                 *rank += 1;
             }
         }
-        Ok(())
     }
 
     /// Whether a cue names a block of the source cluster at `cluster`

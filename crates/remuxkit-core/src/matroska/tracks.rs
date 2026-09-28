@@ -292,7 +292,9 @@ impl TrackSet {
     }
 
     /// Chapters without the dropped tracks: their UIDs are removed from
-    /// every ChapterTrack, and a ChapterTrack left empty is left out
+    /// every ChapterTrack that names a kept track. One that names dropped
+    /// tracks alone stays as it is, since without it the chapter would
+    /// apply to every track
     pub(super) fn write_chapters(
         &self,
         out: &mut Vec<u8>,
@@ -324,8 +326,9 @@ impl TrackSet {
                     out.extend_from_slice(field.bytes);
                     Ok(())
                 })?;
-                if kept {
-                    out.extend(track);
+                match kept {
+                    true => out.extend(track),
+                    false => out.extend_from_slice(child.bytes),
                 }
                 Ok(())
             }
@@ -547,12 +550,14 @@ mod tests {
             vec![Element::Data(id::VOID, vec![0; 2]), chapter_track(&[2])],
         );
 
+        // a chapter of track 2 alone keeps naming it, so it applies to no
+        // kept track
         let tracks = kept(&[1, 3]);
         let output = written(|o, h, d| tracks.write_chapters(o, h, d), &input);
         let expected = chapters(
-            Vec::new(),
+            vec![chapter_track(&[2])],
             vec![chapter_track(&[3])],
-            vec![Element::Data(id::VOID, vec![0; 2])],
+            vec![Element::Data(id::VOID, vec![0; 2]), chapter_track(&[2])],
         );
         assert_eq!(output.unwrap(), expected.bytes());
 

@@ -386,7 +386,8 @@ impl Copier {
                 }
                 id::SEEK_HEAD if self.clusters == 0 => {
                     let data = read_data(&mut self.input, header)?;
-                    self.read_seek_head(at, &data)?;
+                    let read = self.read_seek_head(at, &data);
+                    self.leave_out_damaged(id::SEEK_HEAD, at, read)?;
                 }
                 id::SEEK_HEAD => self.skip(header)?,
                 id::CUES => self.cues_met(header, at)?,
@@ -428,15 +429,18 @@ impl Copier {
                 ));
                 continue;
             };
-            let data = read_data(&mut self.input, header)?;
+            if target == id::CUES {
+                self.cues_read.push(position);
+            }
+            let read = read_data(&mut self.input, header).and_then(|data| match target {
+                id::SEEK_HEAD => self.read_seek_head(position, &data),
+                id::CUES => self.cues.read(header, &data),
+                id::INFO => timestamp_scale(&data).map(|scale| self.timestamp_scale = scale),
+                _ => self.tracks.read_tracks(&data),
+            });
             match target {
-                id::SEEK_HEAD => self.read_seek_head(position, &data)?,
-                id::CUES => {
-                    self.cues_read.push(position);
-                    self.cues.read(header, &data)?;
-                }
-                id::INFO => self.timestamp_scale = timestamp_scale(&data)?,
-                _ => self.tracks.read_tracks(&data)?,
+                id::SEEK_HEAD | id::CUES => self.leave_out_damaged(target, position, read)?,
+                _ => read?,
             }
         }
 
@@ -446,13 +450,32 @@ impl Copier {
 
     /// Takes a source SeekHead's entries. The output gets its own SeekHead
     fn read_seek_head(&mut self, at: u64, data: &[u8]) -> Result<(), Error> {
-        if self.seek_heads_read.is_empty() {
-            let first = children(data)?.first().map(|c| c.header.id);
-            self.seek_head_crc = first == Some(id::CRC_32);
-        }
+        let first = self.seek_heads_read.is_empty();
         self.seek_heads_read.push(at);
-        self.seek_entries.extend(seek_entries(data)?);
+        let entries = seek_entries(data)?;
+        if first {
+            let crc = children(data)?.first().map(|c| c.header.id);
+            self.seek_head_crc = crc == Some(id::CRC_32);
+        }
+
+        self.seek_entries.extend(entries);
         Ok(())
+    }
+
+    /// `read` of the source's SeekHead or Cues at `at`. One that cannot be
+    /// read is left out with a warning, since it doesn't affect the final
+    /// output's correctness.
+    fn leave_out_damaged(&mut self, id: Id, at: u64, read: Result<(), Error>) -> Result<(), Error> {
+        match read {
+            Err(Error::Format(reason)) => {
+                let name = if id == id::CUES { "Cues" } else { "SeekHead" };
+                self.warnings.push(format!(
+                    "the source's {name} at {at} is damaged and left out: {reason}"
+                ));
+                Ok(())
+            }
+            read => read,
+        }
     }
 
     /// Reads Cues met before the clusters, to write them after. Cues after
@@ -473,7 +496,8 @@ impl Copier {
 
         let data = read_data(&mut self.input, header)?;
         self.cues_read.push(at);
-        self.cues.read(header, &data)
+        let read = self.cues.read(header, &data);
+        self.leave_out_damaged(id::CUES, at, read)
     }
 
     fn skip(&mut self, header: Header) -> Result<(), Error> {
@@ -1825,12 +1849,9 @@ mod tests {
             entries(&element(&copied.bytes, id::TRACKS)),
             [(1, uid(1)), (2, uid(3))]
         );
-        // the second chapter no longer names a track
-        let atom = Element::Master(id::CHAPTER_ATOM, Vec::new());
-        let editions = [
-            edition(&[3]),
-            Element::Master(id::EDITION_ENTRY, vec![atom]),
-        ];
+        // the second chapter still names track 2 alone, so it applies to
+        // no kept track
+        let editions = [edition(&[3]), edition(&[2])];
         assert_eq!(
             element(&copied.bytes, id::CHAPTERS),
             editions.iter().flat_map(Element::bytes).collect::<Vec<_>>()
@@ -2171,6 +2192,46 @@ mod tests {
         assert_eq!(left_out(&tags), warned(tags.len()));
         let void = Element::Data(id::VOID, vec![0; 10]).bytes();
         assert_eq!(left_out(&void), Vec::<String>::new());
+    }
+
+    #[test]
+    fn damaged_cues_are_left_out() {
+        // the first CuePoint names the first block, so Cues read in part
+        // would keep it. The second has a CueTime that claims eight bytes
+        // and has one
+        let damaged = Element::Data(id::CUE_POINT, vec![0xB3, 0x88, 0x00]);
+        let cues = |first: u64| {
+            let points = vec![cue_point(0, 1, first, None), damaged.clone()];
+            Element::Master(id::CUES, points)
+        };
+        let length =
+            |elements: &[Element]| -> u64 { elements.iter().map(|e| e.bytes().len() as u64).sum() };
+
+        // met by the walk before the clusters, and listed after them
+        let mut before = vec![info(), cues(length(&[info(), cues(0)]))];
+        before.extend(clusters());
+        let head = [seek_head(&[(id::CUES, 0)]), info()];
+        let listed = length(&head) + length(&clusters());
+        let mut after = vec![seek_head(&[(id::CUES, listed)]), info()];
+        after.extend(clusters());
+        after.push(cues(length(&head)));
+
+        for (segment, at) in [(before, length(&[info()])), (after, listed)] {
+            let copied = copied(
+                &matroska(segment),
+                kept(&ALL, &[1]),
+                |_| 0,
+                |block| block.frame.to_vec(),
+            );
+            let copied = copied.unwrap();
+            assert!(!top_level(&copied.bytes).contains(&id::CUES));
+            assert_eq!(
+                copied.warnings,
+                [format!(
+                    "the source's Cues at {at} is damaged and left out: element 0xb3 runs past its parent"
+                )]
+            );
+        }
     }
 
     #[test]
