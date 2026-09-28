@@ -913,6 +913,8 @@ mod tests {
         };
         let mp4 = changed(&|p| p.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned()));
         let unnamed = changed(&|p| p.tracks[3].common_mut().unwrap().uid = None);
+        // the UID of track 1
+        let shared = changed(&|p| p.tracks[3].common_mut().unwrap().uid = Some(102));
 
         let cases = [
             ("the copy", film_to_81(&probe), plan_context(&probe)),
@@ -935,6 +937,11 @@ mod tests {
                 "a track without a UID",
                 film_to_81(&unnamed),
                 plan_context(&unnamed),
+            ),
+            (
+                "two tracks with one UID",
+                film_to_81(&shared),
+                plan_context(&shared),
             ),
             (
                 "a synced audio track",

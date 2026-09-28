@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use super::Step;
@@ -24,12 +25,15 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
     }
 
     // the copy checks each entry by its number and UID, and mkvpropedit
-    // selects tracks by UID
+    // selects tracks by UID, the first with it
     let numbered = |track: TrackRef| {
         let common = input.track(track.id).map(|(_, common)| common);
         track.source == 0 && common.is_some_and(|c| c.number.is_some() && c.uid.is_some())
     };
-    if !spec.tracks.iter().all(|t| numbered(t.track_ref())) {
+    let uids: HashSet<u64> = (spec.tracks.iter())
+        .filter_map(|t| input.track(t.id)?.1.uid)
+        .collect();
+    if !spec.tracks.iter().all(|t| numbered(t.track_ref())) || uids.len() < spec.tracks.len() {
         return false;
     }
 

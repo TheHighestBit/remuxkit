@@ -410,11 +410,12 @@ impl Copier {
         while let Some(&(target, position)) = self.seek_entries.get(next) {
             next += 1;
             let read = match target {
-                id::SEEK_HEAD => &self.seek_heads_read,
-                id::CUES => &self.cues_read,
+                id::SEEK_HEAD => self.seek_heads_read.contains(&position),
+                id::CUES => self.cues_read.contains(&position),
+                id::INFO | id::TRACKS => self.met.contains(&target),
                 _ => continue,
             };
-            if read.contains(&position) {
+            if read {
                 continue;
             }
 
@@ -430,10 +431,12 @@ impl Copier {
             let data = read_data(&mut self.input, header)?;
             match target {
                 id::SEEK_HEAD => self.read_seek_head(position, &data)?,
-                _ => {
+                id::CUES => {
                     self.cues_read.push(position);
                     self.cues.read(header, &data)?;
                 }
+                id::INFO => self.timestamp_scale = timestamp_scale(&data)?,
+                _ => self.tracks.read_tracks(&data)?,
             }
         }
 
@@ -625,23 +628,35 @@ impl Copier {
         Ok(Some((header, at - self.segment_start)))
     }
 
-    /// Past a Segment only Voids may follow
+    /// What follows the Segment is left out. A second Segment fails, and
+    /// anything but Voids is a warning
     fn after_segment(&mut self) -> Result<(), Error> {
-        while let Some(header) = Header::read(&mut self.input)? {
-            match (header.id, header.size) {
-                (id::VOID, Some(_)) => self.skip(header)?,
-                (id::SEGMENT, _) => {
+        loop {
+            let at = self.input.stream_position()?;
+            let header = match Header::read(&mut self.input) {
+                Ok(None) => return Ok(()),
+                Ok(Some(header)) => Some(header),
+                // bytes that are no element
+                Err(Error::Format(_)) => None,
+                Err(error) => return Err(error),
+            };
+
+            match header {
+                Some(header) if header.id == id::SEGMENT => {
                     return Err(Error::Format("the file has a second Segment".to_owned()));
                 }
-                (id, _) => {
-                    return Err(Error::Format(format!(
-                        "element {id:#x} follows the Segment"
-                    )));
+                Some(header) if header.id == id::VOID && header.size.is_some() => {
+                    self.skip(header)?;
+                }
+                _ => {
+                    let left = self.input.get_ref().metadata()?.len().saturating_sub(at);
+                    self.warnings.push(format!(
+                        "the source has {left} bytes after its Segment, which the copy leaves out"
+                    ));
+                    return Ok(());
                 }
             }
         }
-
-        Ok(())
     }
 
     fn copy_element(&mut self, header: Header) -> Result<(), Error> {
@@ -2109,6 +2124,53 @@ mod tests {
         ]);
         let copied = copy(&webm, &[], |_| unreachable!("nothing is rewritten"));
         assert!(refused(copied.map(|_| ()), "not matroska"));
+    }
+
+    #[test]
+    fn tracks_after_the_clusters_are_read_before_them() {
+        let record = Element::Data(id::CODEC_PRIVATE, b"record".to_vec());
+        let entries = vec![
+            track_entry(1, uid(1), vec![record]),
+            track_entry(2, uid(2), Vec::new()),
+            track_entry(3, uid(3), Vec::new()),
+        ];
+        let length =
+            |elements: &[Element]| -> u64 { elements.iter().map(|e| e.bytes().len() as u64).sum() };
+        let at = length(&[seek_head(&[(id::TRACKS, 0)]), info()]) + length(&clusters());
+        let mut segment = vec![seek_head(&[(id::TRACKS, at)]), info()];
+        segment.extend(clusters());
+        segment.push(Element::Master(id::TRACKS, entries));
+
+        let mut records = Vec::new();
+        let rewritten = copy(&matroska(segment), &[1], |block| {
+            records.push(block.codec_private.map(<[u8]>::to_vec));
+            block.frame.to_vec()
+        });
+        rewritten.unwrap();
+        assert_eq!(records, vec![Some(b"record".to_vec()); 3]);
+    }
+
+    #[test]
+    fn what_follows_the_segment_is_left_out() {
+        let input = film(b"one", b"two");
+        let nothing = |_: Block| -> FrameBuf { unreachable!("nothing is rewritten") };
+        let left_out = |after: &[u8]| {
+            let copied = copied(&[&input, after].concat(), kept(&ALL, &[]), |_| 0, nothing);
+            let copied = copied.unwrap();
+            assert_eq!(unindexed(&copied.bytes), input);
+            copied.warnings
+        };
+
+        let warned = |bytes: usize| {
+            vec![format!(
+                "the source has {bytes} bytes after its Segment, which the copy leaves out"
+            )]
+        };
+        assert_eq!(left_out(&[0; 4096]), warned(4096));
+        let tags = tags().bytes();
+        assert_eq!(left_out(&tags), warned(tags.len()));
+        let void = Element::Data(id::VOID, vec![0; 10]).bytes();
+        assert_eq!(left_out(&void), Vec::<String>::new());
     }
 
     #[test]
