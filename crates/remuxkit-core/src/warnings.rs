@@ -197,7 +197,7 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
         if audio.spatial != SpatialAudio::None {
             out.push(Warning::SpatialLost {
                 track: t.track,
-                spatial: audio.spatial,
+                spatial: audio.spatial.clone(),
                 to: encode.codec,
             });
         }

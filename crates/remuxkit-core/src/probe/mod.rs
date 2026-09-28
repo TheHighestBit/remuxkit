@@ -433,7 +433,8 @@ mod tests {
                      "Format": "MLP FBA",
                      "Format_Commercial_IfAny": "Dolby TrueHD with Dolby Atmos",
                      "Format_AdditionalFeatures": "16-ch",
-                     "extra": {"NumberOfDynamicObjects": "11", "BedChannelCount": "1"}},
+                     "extra": {"NumberOfDynamicObjects": "11", "BedChannelCount": "1",
+                               "BedChannelConfiguration": "LFE"}},
                     {"@type": "Audio", "StreamOrder": "0-1",
                      "Format_Commercial_IfAny": "DTS-HD Master Audio"}
                 ]
@@ -456,6 +457,7 @@ mod tests {
             Some("Dolby TrueHD with Dolby Atmos")
         );
         assert_eq!(a.extra.dynamic_objects, Some(11));
+        assert_eq!(a.extra.bed_channels.as_deref(), Some("LFE"));
 
         assert!(parse_mediainfo(b"garbage").is_none());
     }

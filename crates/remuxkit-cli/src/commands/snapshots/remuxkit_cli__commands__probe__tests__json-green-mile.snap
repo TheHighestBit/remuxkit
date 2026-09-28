@@ -152,7 +152,8 @@ expression: json_report(&info)
         "commercial": "Dolby TrueHD with Dolby Atmos",
         "spatial": {
           "Atmos": {
-            "objects": 11
+            "objects": 11,
+            "bed": "LFE"
           }
         }
       }

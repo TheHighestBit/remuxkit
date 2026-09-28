@@ -1,3 +1,4 @@
+use remuxkit_core::probe::display::format_atmos_mix;
 use remuxkit_core::probe::{AudioTrack, DvProfile, HdrFormat, SpatialAudio, VideoTrack};
 
 use crate::widgets::Chip;
@@ -98,8 +99,8 @@ fn nits(n: f64) -> String {
 
 /// Behind the Atmos chip
 pub(super) fn spatial_tip(a: &AudioTrack) -> Option<String> {
-    match a.spatial {
-        SpatialAudio::Atmos { objects: Some(n) } => Some(format!("{n} audio objects")),
+    match &a.spatial {
+        SpatialAudio::Atmos { objects, bed } => format_atmos_mix(*objects, bed.as_deref()),
         _ => None,
     }
 }

@@ -77,7 +77,13 @@ fn green_mile_dv_and_atmos() {
         panic!("track 1 is not audio")
     };
     assert_eq!(a.common.codec, "truehd");
-    assert_eq!(a.spatial, SpatialAudio::Atmos { objects: Some(11) });
+    assert_eq!(
+        a.spatial,
+        SpatialAudio::Atmos {
+            objects: Some(11),
+            bed: Some("LFE".to_owned())
+        }
+    );
     assert_eq!(a.common.language_ietf.as_deref(), Some("en"));
     assert_eq!(
         a.commercial.as_deref(),

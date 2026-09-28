@@ -71,6 +71,19 @@ pub fn format_khz(hz: u32) -> String {
     }
 }
 
+/// "11 objects + LFE bed", "11 objects"
+pub fn format_atmos_mix(objects: Option<u32>, bed: Option<&str>) -> Option<String> {
+    let parts: Vec<String> = [
+        objects.map(|n| format!("{n} objects")),
+        bed.map(|b| format!("{b} bed")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    (!parts.is_empty()).then(|| parts.join(" + "))
+}
+
 /// "3:09:31" — rounded to whole seconds
 pub fn format_duration(secs: f64) -> String {
     let total = secs.round() as u64;

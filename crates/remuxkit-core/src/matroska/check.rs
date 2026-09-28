@@ -299,4 +299,13 @@ mod tests {
         cut.pop();
         assert!(caught(&cut, "the Segment ends at byte"));
     }
+
+    /// Set `REMUXKIT_CHECK` to a Matroska file to run the checker on it
+    #[test]
+    fn a_file_named_by_the_environment_is_checked() {
+        let Ok(file) = std::env::var("REMUXKIT_CHECK") else {
+            return;
+        };
+        println!("{:?}", check(Path::new(&file)).unwrap());
+    }
 }

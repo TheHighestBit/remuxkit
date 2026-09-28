@@ -338,6 +338,8 @@ pub struct RawMediaInfoExtra {
         deserialize_with = "de_from_str_lenient"
     )]
     pub dynamic_objects: Option<u32>, // "11"
+    #[serde(rename = "BedChannelConfiguration")]
+    pub bed_channels: Option<String>, // "LFE"
 }
 
 /// Represents the format element from the ffprobe output
@@ -798,12 +800,14 @@ impl AudioTrack {
 }
 
 /// Object-based audio format of an audio track
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub enum SpatialAudio {
     #[default]
     None,
     Atmos {
         objects: Option<u32>,
+        /// The channels mixed to fixed speakers, like "LFE"
+        bed: Option<String>,
     },
     DtsX,
 }

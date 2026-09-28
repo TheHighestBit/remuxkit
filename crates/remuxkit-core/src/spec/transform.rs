@@ -549,7 +549,7 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
                 codec: audio.common.codec.clone(),
                 channels: audio.channels,
                 sample_rate: audio.sample_rate,
-                spatial: audio.spatial,
+                spatial: audio.spatial.clone(),
             },
             Offer::TrackSync {
                 kind: TrackKind::Audio,
@@ -902,7 +902,10 @@ mod tests {
             a.common.codec = "truehd".to_owned();
             a.channels = Some(8);
             a.sample_rate = Some(48_000);
-            a.spatial = SpatialAudio::Atmos { objects: Some(11) };
+            a.spatial = SpatialAudio::Atmos {
+                objects: Some(11),
+                bed: None,
+            };
         }
         let probe = info(vec![crate::testing::video(0), atmos]);
 
@@ -914,7 +917,10 @@ mod tests {
                     codec: "truehd".to_owned(),
                     channels: Some(8),
                     sample_rate: Some(48_000),
-                    spatial: SpatialAudio::Atmos { objects: Some(11) },
+                    spatial: SpatialAudio::Atmos {
+                        objects: Some(11),
+                        bed: None,
+                    },
                 },
                 Offer::TrackSync {
                     kind: TrackKind::Audio

@@ -156,6 +156,7 @@ fn spatial_audio(mt: &RawMediaInfoTrack) -> SpatialAudio {
     } else if commercial.contains("Atmos") {
         SpatialAudio::Atmos {
             objects: mt.extra.dynamic_objects,
+            bed: mt.extra.bed_channels.clone(),
         }
     } else {
         SpatialAudio::None
@@ -774,6 +775,7 @@ mod tests {
                         format_additional_features: Some("16-ch".into()),
                         extra: RawMediaInfoExtra {
                             dynamic_objects: Some(11),
+                            bed_channels: Some("LFE".into()),
                         },
                     },
                     RawMediaInfoTrack {
@@ -791,7 +793,13 @@ mod tests {
         let Track::Audio(a) = &tracks[1] else {
             panic!("expected audio track")
         };
-        assert_eq!(a.spatial, SpatialAudio::Atmos { objects: Some(11) });
+        assert_eq!(
+            a.spatial,
+            SpatialAudio::Atmos {
+                objects: Some(11),
+                bed: Some("LFE".to_owned())
+            }
+        );
         assert_eq!(
             a.commercial.as_deref(),
             Some("Dolby TrueHD with Dolby Atmos")
@@ -823,12 +831,18 @@ mod tests {
             (
                 Some("Dolby TrueHD with Dolby Atmos"),
                 Some("16-ch"), // the "ch" token must not read as an X extension
-                SpatialAudio::Atmos { objects: None },
+                SpatialAudio::Atmos {
+                    objects: None,
+                    bed: None,
+                },
             ),
             (
                 Some("Dolby Digital Plus with Dolby Atmos"),
                 None,
-                SpatialAudio::Atmos { objects: None },
+                SpatialAudio::Atmos {
+                    objects: None,
+                    bed: None,
+                },
             ),
         ];
 

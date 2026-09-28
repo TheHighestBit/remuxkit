@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use remuxkit_core::probe::display::{
-    format_bitrate, format_duration, format_fps, format_khz, format_size,
+    format_atmos_mix, format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
 use remuxkit_core::probe::{
     self, Attachment, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind, Track,
@@ -184,13 +184,13 @@ fn render_track(track: &Track, th: &Theme) -> String {
             let line = line
                 .head(a.common.index, "audio", Some(TrackKind::Audio))
                 .field(Role::Strong, codec);
-            let line = match a.spatial {
+            let line = match &a.spatial {
                 SpatialAudio::DtsX => line.field(Role::Strong, "DTS:X"),
-                SpatialAudio::Atmos { objects: Some(n) } => {
-                    line.field(Role::Text, format!("{n} objects"))
-                }
-                // objectless Atmos is already covered by the profile
-                _ => line,
+                SpatialAudio::Atmos { objects, bed } => line
+                    .maybe(format_atmos_mix(*objects, bed.as_deref()), |l, mix| {
+                        l.field(Role::Text, mix)
+                    }),
+                SpatialAudio::None => line,
             };
             let line = match (&a.channel_layout, a.channels) {
                 (Some(l), _) => line.field(Role::Text, l.as_str()),
@@ -329,12 +329,15 @@ mod tests {
             sample_rate: Some(48_000),
             profile: Some("Dolby TrueHD + Dolby Atmos".to_owned()),
             commercial: Some("Dolby TrueHD with Dolby Atmos".to_owned()),
-            spatial: SpatialAudio::Atmos { objects: Some(11) },
+            spatial: SpatialAudio::Atmos {
+                objects: Some(11),
+                bed: Some("LFE".to_owned()),
+            },
         });
 
         assert_eq!(
             render_track(&t, &Theme::plain()),
-            "#1  audio       truehd (Dolby TrueHD + Dolby Atmos)  11 objects  7.1  48 kHz  3.2 Mb/s  eng  \"TrueHD Atmos 7.1\"  [default]"
+            "#1  audio       truehd (Dolby TrueHD + Dolby Atmos)  11 objects + LFE bed  7.1  48 kHz  3.2 Mb/s  eng  \"TrueHD Atmos 7.1\"  [default]"
         );
     }
 
