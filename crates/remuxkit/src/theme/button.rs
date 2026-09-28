@@ -193,11 +193,6 @@ pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
     toggle(|t| t.accent, set)
 }
 
-/// A transform's option. It is a [`pill`] in the edit colour
-pub fn option(set: bool) -> impl Fn(&Theme, Status) -> Style {
-    toggle(|t| t.accent_alt, set)
-}
-
 fn toggle(fill: fn(&Theme) -> Color, set: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);

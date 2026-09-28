@@ -173,9 +173,9 @@ impl std::fmt::Display for Preset {
     }
 }
 
-/// The sync section: the switch, then the shift and the stretch, laid
-/// out as the summary reads them, `-1500 ms × 25/23.976`. `syncs` are the
-/// tracks' in scope, one for a track's pane, each kept one for a class's
+/// The sync section: the switch, then the shift and the stretch. `syncs`
+/// are the tracks' in scope, one for a track's pane, each kept one for a
+/// class's
 pub(super) fn view<'a>(
     scope: Scope,
     kind: TrackKind,
@@ -197,7 +197,7 @@ pub(super) fn view<'a>(
     let (shift, stretch) = drafts.shown(&shared);
     // a part the tracks do not share reads as mixed until one is typed
     let placeholder = |alike: bool, example| if alike { example } else { "mixed" };
-    let fields = row![
+    let shift = row![
         field(
             shift,
             placeholder(shared.shift.is_some(), "0"),
@@ -207,27 +207,32 @@ pub(super) fn view<'a>(
     ]
     .spacing(6)
     .align_y(Center);
+    let shift = super::labelled("Shift", shift);
     // audio plays its samples at their own rate, so a shift is all it takes
     if !TrackSync::can_stretch(kind) {
-        return super::section(column![header, fields].spacing(8), true);
+        return super::section(column![header, shift].spacing(8), true);
     }
 
     // an empty stretch is none; its placeholder shows the format with the
     // case it is for, a 25 fps subtitle on a 23.976 fps video
     let example = placeholder(shared.stretch.is_some(), "25/23.976");
-    let fields = fields
-        .push(unit("×"))
-        .push(field(stretch, example, move |typed| {
-            Message::SyncDraft(scope, SyncField::Stretch, typed)
-        }));
+    let stretch = field(stretch, example, move |typed| {
+        Message::SyncDraft(scope, SyncField::Stretch, typed)
+    });
     let presets = pick_list(
         PRESETS.to_vec(),
         shared.stretch.and_then(Preset::of),
         move |p: Preset| Message::SyncDraft(scope, SyncField::Stretch, p.typed()),
     )
-    .placeholder("subtitle fps → video fps");
+    .placeholder("subtitle → video");
 
-    let body = column![header, fields, super::picker(presets)].spacing(8);
+    let body = column![
+        header,
+        shift,
+        super::labelled("Stretch", stretch),
+        super::labelled("Frame rate", super::picker(presets)),
+    ]
+    .spacing(8);
     super::section(body, true)
 }
 

@@ -42,11 +42,11 @@ pub enum VideoEdit {
     Area(Area),
     /// One field of the active area
     Offset(Side, u16),
-    /// The L6 button
+    /// The L6 picker. `true` is `edit`
     Level6(bool),
     /// One field of L6
     Luminance(Luminance, u16),
-    /// The CM v2.9 button
+    /// The CM version picker. `true` is v2.9
     CmVersion(bool),
     /// The HDR10+ switch, and its picker's `drop`
     Hdr10Plus(bool),
@@ -190,8 +190,8 @@ pub(super) fn edited(
             all[side as usize] = value;
             dv.active_area = Some(offsets(all));
         }),
-        // the L6 button starts at the values the RPUs carry, else at those
-        // the track's HDR10 metadata gives
+        // an L6 edit starts at the values the RPUs carry, else at those the
+        // track's HDR10 metadata gives
         VideoEdit::Level6(on) => with_dolby_vision(&mut video, |dv| {
             dv.level6 =
                 on.then(|| level6_of(dv, probed, files).unwrap_or_else(|| probed.partial_level6()));
@@ -482,6 +482,27 @@ fn section<'a>(body: impl Into<Element<'a, Message>>, on: bool) -> Element<'a, M
         .into()
 }
 
+/// A control with the name of what it sets on its left
+fn labelled<'a>(
+    name: &'static str,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    row![
+        text(name)
+            .size(theme::text::SMALL)
+            .style(theme::text::dim)
+            .width(LABEL_WIDTH)
+            .wrapping(Wrapping::None),
+        control.into(),
+    ]
+    .spacing(8)
+    .align_y(Center)
+    .into()
+}
+
+/// Wide enough for the longest name, `Active area`
+const LABEL_WIDTH: f32 = 76.0;
+
 /// A picker that shares its line with the rest
 fn picker<'a, T>(
     list: pick_list::PickList<'a, T, Vec<T>, T, Message, Theme>,
@@ -752,7 +773,7 @@ mod tests {
                 max_content_light_level: 900,
                 max_frame_average_light_level: 300,
             }),
-            "the L6 button starts at the track's HDR10 metadata"
+            "an L6 edit starts at the track's HDR10 metadata"
         );
 
         // without the mastering display's range, the light levels still carry over
@@ -824,7 +845,7 @@ mod tests {
         assert_eq!(
             taken.level6,
             Some(level6),
-            "the L6 button starts at the file's values"
+            "an L6 edit starts at the file's values"
         );
         // a file is picked before it is read, and the target waits for
         // the read of that file

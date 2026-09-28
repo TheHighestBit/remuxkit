@@ -17,13 +17,12 @@ impl Hdr10PlusChoice {
     const ALL: [Hdr10PlusChoice; 2] = [Hdr10PlusChoice::Drop, Hdr10PlusChoice::File];
 }
 
-/// The picker has no label beside it, so each choice names the metadata.
 /// `file…` opens a file dialog
 impl std::fmt::Display for Hdr10PlusChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Hdr10PlusChoice::Drop => "HDR10+ · drop",
-            Hdr10PlusChoice::File => "HDR10+ · file…",
+            Hdr10PlusChoice::Drop => "drop",
+            Hdr10PlusChoice::File => "file…",
         })
     }
 }
@@ -87,6 +86,8 @@ pub(super) fn view<'a>(
         line = line.push(name);
         failure = failed;
     }
+
+    let line = super::labelled("Metadata", line);
 
     super::section(column![header, line].extend(failure).spacing(8), on)
 }

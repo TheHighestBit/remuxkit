@@ -1,4 +1,4 @@
-use iced::widget::{button, column, pick_list, row, space, text, text_input};
+use iced::widget::{column, pick_list, row, text, text_input};
 use iced::{Center, Fill, Right};
 use remuxkit_core::changes::{area, enhancement, level6, profile};
 use remuxkit_core::probe::{DvProfile, Enhancement};
@@ -65,26 +65,57 @@ impl RpuSourceChoice {
     }
 }
 
-/// The picker has no label beside it, so each choice names the RPUs. A
-/// choice with `…` opens a file dialog
+/// A choice with `…` opens a file dialog
 impl std::fmt::Display for RpuSourceChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            RpuSourceChoice::Track => "RPU · track",
-            RpuSourceChoice::File => "RPU · file…",
-            RpuSourceChoice::Generated => "RPU · from HDR10+",
-            RpuSourceChoice::GeneratedFile => "RPU · from HDR10+ file…",
+            RpuSourceChoice::Track => "track",
+            RpuSourceChoice::File => "file…",
+            RpuSourceChoice::Generated => "HDR10+",
+            RpuSourceChoice::GeneratedFile => "HDR10+ file…",
         })
     }
 }
 
-/// A peak source as its picker shows it
+/// The CM version choice the picker shows. The picker is drawn only for
+/// a CM v4.0 RPU, so `V40` leaves the RPU as it is
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Peak(PeakSource);
+enum CmChoice {
+    V40,
+    V29,
+}
 
-impl std::fmt::Display for Peak {
+impl CmChoice {
+    const ALL: [CmChoice; 2] = [CmChoice::V40, CmChoice::V29];
+}
+
+impl std::fmt::Display for CmChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "peak · {}", self.0)
+        f.write_str(match self {
+            CmChoice::V40 => "v4.0",
+            CmChoice::V29 => "v2.9",
+        })
+    }
+}
+
+/// The L6 choice the picker shows. `Keep` leaves the values the RPUs
+/// carry
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level6Choice {
+    Keep,
+    Edit,
+}
+
+impl Level6Choice {
+    const ALL: [Level6Choice; 2] = [Level6Choice::Keep, Level6Choice::Edit];
+}
+
+impl std::fmt::Display for Level6Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Level6Choice::Keep => "keep",
+            Level6Choice::Edit => "edit",
+        })
     }
 }
 
@@ -108,13 +139,12 @@ impl Area {
     }
 }
 
-/// The picker has no label beside it, so each choice names the area
 impl std::fmt::Display for Area {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Area::Keep => "area · keep",
-            Area::Crop => "area · crop",
-            Area::Offsets => "area · offsets",
+            Area::Keep => "keep",
+            Area::Crop => "crop",
+            Area::Offsets => "offsets",
         })
     }
 }
@@ -158,7 +188,7 @@ pub(super) fn view<'a>(
             None => edit(VideoEdit::RpuSource(source)),
         },
     )
-    .placeholder("RPU · source");
+    .placeholder("none");
     let mut line = row![super::picker(source)].spacing(8).align_y(Center);
     let mut failure = None;
     if let Some(path) = dv.source.file() {
@@ -166,31 +196,34 @@ pub(super) fn view<'a>(
         line = line.push(name);
         failure = failed;
     }
-    body = body.push(line).extend(failure);
+    body = body
+        .push(super::labelled("RPU source", line))
+        .extend(failure);
     if let RpuSource::Hdr10Plus { peak, .. } = dv.source {
-        let peaks = PeakSource::ALL.map(Peak).to_vec();
-        let peak = pick_list(peaks, Some(Peak(peak)), move |Peak(peak)| {
+        let peak = pick_list(PeakSource::ALL.to_vec(), Some(peak), move |peak| {
             edit(VideoEdit::Peak(peak))
         });
-        body = body.push(super::picker(peak));
+        body = body.push(super::labelled("Peak source", super::picker(peak)));
     }
 
     let target = pick_list(facts.targets.clone(), Some(dv.target), move |target| {
         edit(VideoEdit::Target(target))
     });
-    let mut line = row![super::picker(target)].spacing(8).align_y(Center);
+    body = body.push(super::labelled("Profile", super::picker(target)));
     // none leaves nothing to edit
     if dv.target == DvTarget::Removed {
-        return super::section(body.push(line), on);
+        return super::section(body, on);
     }
     if facts.cm_v40 {
-        line = line.push(option(
-            "CM v2.9",
-            dv.cm_version.is_some(),
-            edit(VideoEdit::CmVersion(dv.cm_version.is_none())),
-        ));
+        let chosen = match dv.cm_version {
+            Some(_) => CmChoice::V29,
+            None => CmChoice::V40,
+        };
+        let cm = pick_list(CmChoice::ALL.to_vec(), Some(chosen), move |cm| {
+            edit(VideoEdit::CmVersion(cm == CmChoice::V29))
+        });
+        body = body.push(super::labelled("CM version", super::picker(cm)));
     }
-    body = body.push(line);
 
     let current = facts.active_area;
     let choice = pick_list(
@@ -206,60 +239,65 @@ pub(super) fn view<'a>(
             bottom,
         }) => {
             let offset = move |side| move |n| edit(VideoEdit::Offset(side, n));
-            body.push(super::picker(choice)).push(
-                row![
-                    number("L", left, offset(Side::Left)),
-                    number("R", right, offset(Side::Right)),
-                    number("T", top, offset(Side::Top)),
-                    number("B", bottom, offset(Side::Bottom)),
-                ]
-                .spacing(8),
-            )
+            body.push(super::labelled("Active area", super::picker(choice)))
+                .push(
+                    row![
+                        number("L", left, offset(Side::Left)),
+                        number("R", right, offset(Side::Right)),
+                        number("T", top, offset(Side::Top)),
+                        number("B", bottom, offset(Side::Bottom)),
+                    ]
+                    .spacing(8),
+                )
         }
-        _ => body.push(
+        _ => body.push(super::labelled(
+            "Active area",
             row![
                 super::picker(choice),
                 fact(current.map_or_else(|| "none".to_owned(), area))
             ]
             .spacing(8)
             .align_y(Center),
-        ),
+        )),
     };
 
-    let l6_option = option(
-        "L6",
-        dv.level6.is_some(),
-        edit(VideoEdit::Level6(dv.level6.is_none())),
-    );
+    let chosen = match dv.level6 {
+        Some(_) => Level6Choice::Edit,
+        None => Level6Choice::Keep,
+    };
+    let choice = pick_list(Level6Choice::ALL.to_vec(), Some(chosen), move |l6| {
+        edit(VideoEdit::Level6(l6 == Level6Choice::Edit))
+    });
     body = match dv.level6 {
         Some(l6) => {
             let value = move |field| move |n| edit(VideoEdit::Luminance(field, n));
-            body.push(l6_option).push(
-                row![
-                    number(
-                        "MAX",
-                        l6.max_display_mastering_luminance,
-                        value(Luminance::Max)
-                    ),
-                    number(
-                        "MIN",
-                        l6.min_display_mastering_luminance,
-                        value(Luminance::Min)
-                    ),
-                    number("CLL", l6.max_content_light_level, value(Luminance::Cll)),
-                    number(
-                        "FALL",
-                        l6.max_frame_average_light_level,
-                        value(Luminance::Fall)
-                    ),
-                ]
-                .spacing(8),
-            )
+            body.push(super::labelled("L6", super::picker(choice)))
+                .push(
+                    row![
+                        number(
+                            "MAX",
+                            l6.max_display_mastering_luminance,
+                            value(Luminance::Max)
+                        ),
+                        number(
+                            "MIN",
+                            l6.min_display_mastering_luminance,
+                            value(Luminance::Min)
+                        ),
+                        number("CLL", l6.max_content_light_level, value(Luminance::Cll)),
+                        number(
+                            "FALL",
+                            l6.max_frame_average_light_level,
+                            value(Luminance::Fall)
+                        ),
+                    ]
+                    .spacing(8),
+                )
         }
-        None => body.push(
+        None => body.push(super::labelled(
+            "L6",
             row![
-                l6_option,
-                space().width(Fill),
+                super::picker(choice),
                 fact(
                     facts
                         .level6
@@ -269,7 +307,7 @@ pub(super) fn view<'a>(
             ]
             .spacing(8)
             .align_y(Center),
-        ),
+        )),
     };
 
     super::section(body, on)
@@ -310,15 +348,6 @@ fn parse(s: &str) -> Option<u16> {
     } else {
         s.parse().ok()
     }
-}
-
-/// An edit that is either set or not, like `CM v2.9`
-fn option<'a>(label: &'static str, set: bool, toggle: Message) -> Element<'a, Message> {
-    button(text(label).size(theme::text::SMALL))
-        .on_press(toggle)
-        .padding([4, 9])
-        .style(theme::button::option(set))
-        .into()
 }
 
 /// A value the track has now
