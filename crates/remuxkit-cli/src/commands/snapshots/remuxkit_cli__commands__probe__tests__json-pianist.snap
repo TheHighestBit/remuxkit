@@ -148,6 +148,7 @@ expression: json_report(&info)
         "channels": 6,
         "channel_layout": "5.1(side)",
         "sample_rate": 48000,
+        "bit_depth": 24,
         "profile": "DTS-HD MA",
         "commercial": "DTS-HD Master Audio",
         "spatial": "None"

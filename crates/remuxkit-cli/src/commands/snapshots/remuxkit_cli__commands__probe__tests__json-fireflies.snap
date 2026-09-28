@@ -108,6 +108,7 @@ expression: json_report(&info)
         "channels": 2,
         "channel_layout": "stereo",
         "sample_rate": 48000,
+        "bit_depth": 24,
         "profile": null,
         "commercial": null,
         "spatial": "None"
@@ -140,6 +141,7 @@ expression: json_report(&info)
         "channels": 2,
         "channel_layout": "stereo",
         "sample_rate": 48000,
+        "bit_depth": 24,
         "profile": null,
         "commercial": null,
         "spatial": "None"
@@ -172,6 +174,7 @@ expression: json_report(&info)
         "channels": 2,
         "channel_layout": "stereo",
         "sample_rate": 48000,
+        "bit_depth": 24,
         "profile": null,
         "commercial": null,
         "spatial": "None"
@@ -204,6 +207,7 @@ expression: json_report(&info)
         "channels": 2,
         "channel_layout": "stereo",
         "sample_rate": 48000,
+        "bit_depth": 16,
         "profile": null,
         "commercial": null,
         "spatial": "None"

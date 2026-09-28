@@ -778,9 +778,10 @@ pub struct AudioTrack {
     pub channels: Option<u32>,
     pub channel_layout: Option<String>, // display string, e.g. "7.1"
     pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>, // from bits_per_raw_sample, which lossy codecs leave unset
     pub profile: Option<String>, // carries "Dolby TrueHD + Dolby Atmos" etc.
     pub commercial: Option<String>, // "Dolby TrueHD with Dolby Atmos", from MediaInfo
-    pub spatial: SpatialAudio,   // from MediaInfo
+    pub spatial: SpatialAudio, // from MediaInfo
 }
 
 impl AudioTrack {

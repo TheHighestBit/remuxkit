@@ -197,7 +197,8 @@ fn render_track(track: &Track, th: &Theme) -> String {
                 (None, Some(n)) => line.field(Role::Text, format!("{n}ch")),
                 (None, None) => line,
             };
-            line.maybe(a.sample_rate, |l, hz| l.field(Role::Text, format_khz(hz)))
+            line.maybe(a.bit_depth, |l, d| l.field(Role::Text, format!("{d}-bit")))
+                .maybe(a.sample_rate, |l, hz| l.field(Role::Text, format_khz(hz)))
                 .tail(&a.common, &[])
         }
         Track::Subtitle(s) => {
@@ -327,6 +328,7 @@ mod tests {
             channels: Some(8),
             channel_layout: Some("7.1".to_owned()),
             sample_rate: Some(48_000),
+            bit_depth: Some(24),
             profile: Some("Dolby TrueHD + Dolby Atmos".to_owned()),
             commercial: Some("Dolby TrueHD with Dolby Atmos".to_owned()),
             spatial: SpatialAudio::Atmos {
@@ -337,7 +339,7 @@ mod tests {
 
         assert_eq!(
             render_track(&t, &Theme::plain()),
-            "#1  audio       truehd (Dolby TrueHD + Dolby Atmos)  11 objects + LFE bed  7.1  48 kHz  3.2 Mb/s  eng  \"TrueHD Atmos 7.1\"  [default]"
+            "#1  audio       truehd (Dolby TrueHD + Dolby Atmos)  11 objects + LFE bed  7.1  24-bit  48 kHz  3.2 Mb/s  eng  \"TrueHD Atmos 7.1\"  [default]"
         );
     }
 
@@ -347,6 +349,7 @@ mod tests {
             channels: None,
             channel_layout: None,
             sample_rate: None,
+            bit_depth: None,
             profile: None,
             commercial: None,
             spatial: SpatialAudio::None,

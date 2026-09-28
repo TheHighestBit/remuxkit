@@ -1,5 +1,5 @@
 ---
-source: crates/remuxkit/src/commands/probe.rs
+source: crates/remuxkit-cli/src/commands/probe.rs
 expression: "render(&info, &Theme::plain())"
 ---
 Container  matroska,webm
@@ -8,7 +8,7 @@ Duration   0:45:28
 Size       5.2 GiB (16.3 Mb/s overall)
 
 #0  video       hevc  3840x2160  23.976 fps  10-bit  yuv420p10le  HDR10+  MaxCLL 1000  MaxFALL 437  1000-nit master  14.5 Mb/s  [default]
-#1  audio       dts (DTS-HD MA)  5.1(side)  48 kHz  1.8 Mb/s  eng  "DTS-HD MA 5.1"  [default]
+#1  audio       dts (DTS-HD MA)  5.1(side)  16-bit  48 kHz  1.8 Mb/s  eng  "DTS-HD MA 5.1"  [default]
 #2  subtitle    subrip  text  74 b/s  eng  "English"  [default]
 #3  subtitle    subrip  text  77 b/s  eng  "English (SDH)"
 #4  subtitle    subrip  text  73 b/s  fre  "French"

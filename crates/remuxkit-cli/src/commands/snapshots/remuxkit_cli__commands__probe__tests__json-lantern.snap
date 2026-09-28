@@ -108,6 +108,7 @@ expression: json_report(&info)
         "channels": 2,
         "channel_layout": "stereo",
         "sample_rate": 48000,
+        "bit_depth": null,
         "profile": "LC",
         "commercial": null,
         "spatial": "None"

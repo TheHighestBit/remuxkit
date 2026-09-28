@@ -84,11 +84,17 @@ fn green_mile_dv_and_atmos() {
             bed: Some("LFE".to_owned())
         }
     );
+    assert_eq!(a.bit_depth, Some(24));
     assert_eq!(a.common.language_ietf.as_deref(), Some("en"));
     assert_eq!(
         a.commercial.as_deref(),
         Some("Dolby TrueHD with Dolby Atmos")
     );
+
+    let Track::Audio(ac3) = &info.tracks[2] else {
+        panic!("track 2 is not audio")
+    };
+    assert_eq!(ac3.bit_depth, None, "a lossy codec has none");
 }
 
 #[test]
@@ -138,6 +144,7 @@ fn expanse_hdr10plus_is_detected_from_frames() {
         panic!("track 1 is not audio")
     };
     assert_eq!(a.profile.as_deref(), Some("DTS-HD MA"));
+    assert_eq!(a.bit_depth, Some(16));
     assert_eq!(a.spatial, SpatialAudio::None);
 }
 

@@ -105,6 +105,7 @@ pub fn audio(index: u32) -> Track {
         channels: None,
         channel_layout: None,
         sample_rate: None,
+        bit_depth: None,
         profile: None,
         commercial: None,
         spatial: SpatialAudio::None,

@@ -118,6 +118,7 @@ pub(super) fn audio_row<'a>(
 ) -> TrackRow<'a> {
     let mut facts = vec![audio_format(a).to_owned()];
     facts.extend(layout(a).as_deref().map(short_layout));
+    facts.extend(a.bit_depth.map(|d| format!("{d}-bit")));
     facts.extend(a.sample_rate.map(format_khz));
     facts.extend(a.common.bit_rate.map(format_bitrate));
 

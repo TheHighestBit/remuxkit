@@ -148,6 +148,7 @@ expression: json_report(&info)
         "channels": 8,
         "channel_layout": "7.1",
         "sample_rate": 48000,
+        "bit_depth": 24,
         "profile": "Dolby TrueHD + Dolby Atmos",
         "commercial": "Dolby TrueHD with Dolby Atmos",
         "spatial": {
@@ -185,6 +186,7 @@ expression: json_report(&info)
         "channels": 6,
         "channel_layout": "5.1(side)",
         "sample_rate": 48000,
+        "bit_depth": null,
         "profile": null,
         "commercial": "Dolby Digital",
         "spatial": "None"
@@ -217,6 +219,7 @@ expression: json_report(&info)
         "channels": 2,
         "channel_layout": "stereo",
         "sample_rate": 48000,
+        "bit_depth": null,
         "profile": null,
         "commercial": "Dolby Digital",
         "spatial": "None"

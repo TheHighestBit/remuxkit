@@ -293,6 +293,7 @@ impl From<RawStream> for Track {
                 channels: raw.channels,
                 channel_layout: raw.channel_layout.clone(),
                 sample_rate: raw.sample_rate.and_then(|r| u32::try_from(r).ok()),
+                bit_depth: raw.bits_per_raw_sample.and_then(|b| u8::try_from(b).ok()),
                 profile: raw.profile.clone(),
                 commercial: None, // from MediaInfo, attached later
                 spatial: SpatialAudio::default(),
