@@ -504,6 +504,23 @@ where
         .into()
 }
 
+/// A field in a picker's place for a choice that only opens a file dialog
+fn file_field<'a>(label: String, pick: Message) -> Element<'a, Message> {
+    let content = row![
+        mono(label),
+        space().width(Fill),
+        theme::icon::glyph(theme::icon::FOLDER_OPEN).size(theme::text::SMALL),
+    ]
+    .align_y(Center);
+
+    button(content)
+        .on_press(pick)
+        .width(Fill)
+        .padding([4, 8])
+        .style(theme::button::field)
+        .into()
+}
+
 /// A class as its section names it
 fn class_name(kind: TrackKind) -> &'static str {
     match kind {

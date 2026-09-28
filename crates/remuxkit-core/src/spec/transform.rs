@@ -606,7 +606,7 @@ pub(super) fn is_hevc(video: &VideoTrack) -> bool {
 }
 
 /// Whether the frames of `video` carry ST 2094-40 metadata
-pub(super) fn has_hdr10plus(video: &VideoTrack) -> bool {
+pub(crate) fn has_hdr10plus(video: &VideoTrack) -> bool {
     video.bitstream.as_ref().is_some_and(|b| b.hdr10plus)
 }
 

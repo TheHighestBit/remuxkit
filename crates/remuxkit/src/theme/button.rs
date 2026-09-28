@@ -74,6 +74,21 @@ pub fn secondary(theme: &Theme, status: Status) -> Style {
     }
 }
 
+/// A field that opens a file dialog
+pub fn field(theme: &Theme, status: Status) -> Style {
+    let border_color = match status {
+        Status::Hovered | Status::Pressed => theme.text_dim,
+        Status::Active | Status::Disabled => theme.border,
+    };
+
+    Style {
+        background: Some(theme.bg.into()),
+        text_color: theme.text,
+        border: border::rounded(3).width(1).color(border_color),
+        ..Style::default()
+    }
+}
+
 /// The add-files card; lit while files are dragged over the window
 pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {

@@ -1,9 +1,9 @@
-use iced::widget::{button, column, pick_list, row, space, text};
-use iced::{Center, Fill};
+use iced::Center;
+use iced::widget::{column, pick_list, row};
 use remuxkit_core::spec::{Hdr10Plus, HdrMetadataFiles, Intents, TrackRef};
 
 use super::{HdrFilePurpose, VideoEdit};
-use crate::theme::{self, Element};
+use crate::theme::Element;
 use crate::workbench::Message;
 
 /// What the picker offers on a track whose frames carry the metadata
@@ -29,9 +29,9 @@ impl std::fmt::Display for Hdr10PlusChoice {
 }
 
 /// The HDR10+ section: the switch, what the output carries, and the
-/// extraction. While on, the metadata is dropped or taken from a file. A
-/// track whose frames carry none can only take a file, so its switch
-/// opens the dialog
+/// extraction. While on, the metadata is dropped or taken from a file. On
+/// a track whose frames carry none, the switch sets a drop. Validation
+/// refuses that drop until a file is picked
 pub(super) fn view<'a>(
     track: TrackRef,
     present: bool,
@@ -45,25 +45,16 @@ pub(super) fn view<'a>(
     let on = set.is_some();
     let pick = Message::PickFile(track, HdrFilePurpose::Hdr10Plus);
     let summary = match (&set, present) {
+        (None | Some(Hdr10Plus::Drop), false) => "none",
         (None, true) => "kept",
-        (None, false) => "none",
-        (Some(Hdr10Plus::Drop), _) => "dropped",
+        (Some(Hdr10Plus::Drop), true) => "dropped",
         (Some(Hdr10Plus::File(_)), true) => "replaced",
         (Some(Hdr10Plus::File(_)), false) => "added",
     };
     let header = super::header(
         "HDR10+",
         on,
-        {
-            let pick = pick.clone();
-            move |on| {
-                if on && !present {
-                    pick.clone()
-                } else {
-                    Message::VideoEdit(track, VideoEdit::Hdr10Plus(on))
-                }
-            }
-        },
+        move |on| Message::VideoEdit(track, VideoEdit::Hdr10Plus(on)),
         summary.to_owned(),
         extract,
     );
@@ -87,20 +78,14 @@ pub(super) fn view<'a>(
                 },
             );
         line = line.push(super::picker(choice));
+    } else {
+        line = line.push(super::file_field(Hdr10PlusChoice::File.to_string(), pick));
     }
     let mut failure = None;
     if let Some(path) = set.file() {
         let (name, failed) = super::picked_file(path, files);
         line = line.push(name);
         failure = failed;
-    }
-    // without a picker, `Choose…` picks another file
-    if !present {
-        let choose = button(text("Choose…").size(theme::text::SMALL))
-            .on_press(pick)
-            .padding([2, 7])
-            .style(theme::button::secondary);
-        line = line.push(space().width(Fill)).push(choose);
     }
 
     super::section(column![header, line].extend(failure).spacing(8), on)

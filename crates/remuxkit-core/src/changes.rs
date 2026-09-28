@@ -8,7 +8,7 @@ use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
     HdrMetadataFiles, Intents, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    VideoIntents, attachment_name, starting_rpu,
+    VideoIntents, attachment_name, has_hdr10plus, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -655,8 +655,11 @@ fn video_changes(
             }
         }
     }
-    if let Some(hdr10plus) = &set.hdr10plus {
-        changes.push(TransformChange::Hdr10Plus(hdr10plus.clone()));
+    match &set.hdr10plus {
+        // a drop from frames that carry none changes nothing
+        Some(Hdr10Plus::Drop) if !has_hdr10plus(video) => {}
+        Some(hdr10plus) => changes.push(TransformChange::Hdr10Plus(hdr10plus.clone())),
+        None => {}
     }
 
     changes
@@ -1613,6 +1616,7 @@ mod tests {
             unreachable!()
         };
         v.rpu = fel.rpu;
+        v.bitstream.get_or_insert_with(Default::default).hdr10plus = true;
         let mut s = spec(&probe);
         s.transforms.push(TrackTransform {
             track: video,
@@ -1640,6 +1644,20 @@ mod tests {
                 "video #0 CM: v4.0 → v2.9",
                 "video #0 HDR10+: dropped",
             ]
+        );
+
+        // frames without HDR10+ have none to drop
+        let Track::Video(v) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        v.bitstream.get_or_insert_with(Default::default).hdr10plus = false;
+        let lines: Vec<String> = changes(&s, &plan_context(&probe))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            !lines.iter().any(|l| l.contains("HDR10+")),
+            "got: {lines:?}"
         );
 
         // Keep is no line: the edits alone change the track

@@ -146,7 +146,7 @@ pub enum SpecError {
     #[error("track {track}: Dolby Vision keeps the profile and has no edit, so it changes nothing")]
     DolbyVisionChangesNothing { track: TrackRef },
 
-    #[error("track {track} carries no HDR10+ metadata to drop")]
+    #[error("track {track} carries no HDR10+ metadata")]
     NoHdr10Plus { track: TrackRef },
 
     #[error(
