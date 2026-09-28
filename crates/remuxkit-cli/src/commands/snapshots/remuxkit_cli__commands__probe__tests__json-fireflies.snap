@@ -111,7 +111,8 @@ expression: json_report(&info)
         "bit_depth": 24,
         "profile": null,
         "commercial": null,
-        "spatial": "None"
+        "spatial": "None",
+        "extended_surround": null
       }
     },
     {
@@ -144,7 +145,8 @@ expression: json_report(&info)
         "bit_depth": 24,
         "profile": null,
         "commercial": null,
-        "spatial": "None"
+        "spatial": "None",
+        "extended_surround": null
       }
     },
     {
@@ -177,7 +179,8 @@ expression: json_report(&info)
         "bit_depth": 24,
         "profile": null,
         "commercial": null,
-        "spatial": "None"
+        "spatial": "None",
+        "extended_surround": null
       }
     },
     {
@@ -210,7 +213,8 @@ expression: json_report(&info)
         "bit_depth": 16,
         "profile": null,
         "commercial": null,
-        "spatial": "None"
+        "spatial": "None",
+        "extended_surround": null
       }
     },
     {

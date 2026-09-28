@@ -156,7 +156,8 @@ expression: json_report(&info)
             "objects": 11,
             "bed": "LFE"
           }
-        }
+        },
+        "extended_surround": null
       }
     },
     {
@@ -189,7 +190,8 @@ expression: json_report(&info)
         "bit_depth": null,
         "profile": null,
         "commercial": "Dolby Digital",
-        "spatial": "None"
+        "spatial": "None",
+        "extended_surround": "SurroundEx"
       }
     },
     {
@@ -222,7 +224,8 @@ expression: json_report(&info)
         "bit_depth": null,
         "profile": null,
         "commercial": "Dolby Digital",
-        "spatial": "None"
+        "spatial": "None",
+        "extended_surround": null
       }
     },
     {

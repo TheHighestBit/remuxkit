@@ -325,6 +325,8 @@ pub struct RawMediaInfoTrack {
     pub format_commercial: Option<String>, // "Dolby TrueHD with Dolby Atmos"
     #[serde(rename = "Format_AdditionalFeatures")]
     pub format_additional_features: Option<String>, // "16-ch", "XLL X"
+    #[serde(rename = "Format_Settings_Mode")]
+    pub format_settings_mode: Option<String>, // "Dolby Surround EX"
     #[serde(default)]
     pub extra: RawMediaInfoExtra,
 }
@@ -782,6 +784,7 @@ pub struct AudioTrack {
     pub profile: Option<String>, // carries "Dolby TrueHD + Dolby Atmos" etc.
     pub commercial: Option<String>, // "Dolby TrueHD with Dolby Atmos", from MediaInfo
     pub spatial: SpatialAudio, // from MediaInfo
+    pub extended_surround: Option<ExtendedSurround>, // from MediaInfo
 }
 
 impl AudioTrack {
@@ -811,6 +814,14 @@ pub enum SpatialAudio {
         bed: Option<String>,
     },
     DtsX,
+}
+
+/// A back centre channel beyond the 5.1 layout of an audio track
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum ExtendedSurround {
+    DtsEs,
+    /// Dolby Digital Surround EX, matrixed into the surround channels
+    SurroundEx,
 }
 
 /// Stream element classified as a subtitle track

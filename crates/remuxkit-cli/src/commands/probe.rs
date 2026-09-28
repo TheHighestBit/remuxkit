@@ -192,6 +192,9 @@ fn render_track(track: &Track, th: &Theme) -> String {
                     }),
                 SpatialAudio::None => line,
             };
+            let line = line.maybe(a.extended_surround, |l, extended| {
+                l.field(Role::Strong, extended.to_string())
+            });
             let line = match (&a.channel_layout, a.channels) {
                 (Some(l), _) => line.field(Role::Text, l.as_str()),
                 (None, Some(n)) => line.field(Role::Text, format!("{n}ch")),
@@ -335,6 +338,7 @@ mod tests {
                 objects: Some(11),
                 bed: Some("LFE".to_owned()),
             },
+            extended_surround: None,
         });
 
         assert_eq!(
@@ -353,6 +357,7 @@ mod tests {
             profile: None,
             commercial: None,
             spatial: SpatialAudio::None,
+            extended_surround: None,
         })
     }
 

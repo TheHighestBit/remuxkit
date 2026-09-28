@@ -11,7 +11,9 @@ use remuxkit_core::probe::{
 };
 use remuxkit_core::spec::{Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection};
 
-use super::labels::{audio_format, codec_label, hdr_chips, layout, short_layout, spatial_tip};
+use super::labels::{
+    audio_format, codec_label, extended_surround_chip, hdr_chips, layout, short_layout, spatial_tip,
+};
 use super::languages::Entry;
 use super::{Message, Scope, State};
 use crate::theme::{self, Element, Theme};
@@ -130,6 +132,7 @@ pub(super) fn audio_row<'a>(
             .push(Chip::new("Atmos", |t| t.audio).tip(spatial_tip(a))),
         SpatialAudio::DtsX => row.chips.push(Chip::new("DTS:X", |t| t.audio)),
     }
+    row.chips.extend(extended_surround_chip(a));
 
     row
 }

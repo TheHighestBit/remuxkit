@@ -151,7 +151,8 @@ expression: json_report(&info)
         "bit_depth": 24,
         "profile": "DTS-HD MA",
         "commercial": "DTS-HD Master Audio",
-        "spatial": "None"
+        "spatial": "None",
+        "extended_surround": null
       }
     },
     {

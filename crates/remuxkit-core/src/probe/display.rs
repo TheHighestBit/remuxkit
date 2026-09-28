@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::types::{DvProfile, HdrFormat, Mismatch, Rational};
+use super::types::{DvProfile, ExtendedSurround, HdrFormat, Mismatch, Rational};
 
 impl std::fmt::Display for HdrFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,6 +28,15 @@ impl std::fmt::Display for DvProfile {
                 write!(f, "P8.{compat_id}{compat}")
             }
             DvProfile::Other(p) => write!(f, "P{p}"),
+        }
+    }
+}
+
+impl std::fmt::Display for ExtendedSurround {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExtendedSurround::DtsEs => f.write_str("ES"),
+            ExtendedSurround::SurroundEx => f.write_str("EX"),
         }
     }
 }

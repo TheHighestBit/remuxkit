@@ -105,6 +105,12 @@ pub(super) fn spatial_tip(a: &AudioTrack) -> Option<String> {
     }
 }
 
+/// The DTS-ES or Surround EX chip
+pub(super) fn extended_surround_chip(a: &AudioTrack) -> Option<Chip> {
+    let extended = a.extended_surround?;
+    Some(Chip::new(extended.to_string(), |t| t.audio).tip(Some("6.1 · back centre".to_owned())))
+}
+
 /// "DTS-HD MA", "TrueHD"
 pub(super) fn audio_format(a: &AudioTrack) -> &str {
     match (a.common.codec.as_str(), a.profile.as_deref()) {

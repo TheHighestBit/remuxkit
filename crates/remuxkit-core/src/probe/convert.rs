@@ -141,7 +141,23 @@ pub(crate) fn attach_mediainfo(tracks: &mut [Track], mi: RawMediaInfo) {
         };
 
         a.spatial = spatial_audio(&mt);
+        a.extended_surround = extended_surround(&mt);
         a.commercial = mt.format_commercial;
+    }
+}
+
+/// DTS-ES is signalled by the "ES" token in the additional features
+/// ("ES XLL"). Surround EX is signalled by the settings mode "Dolby
+/// Surround EX". A 2.0 track's "Dolby Surround" mode is a different flag
+fn extended_surround(mt: &RawMediaInfoTrack) -> Option<ExtendedSurround> {
+    let features = mt.format_additional_features.as_deref().unwrap_or("");
+
+    if features.split_whitespace().any(|f| f == "ES") {
+        Some(ExtendedSurround::DtsEs)
+    } else if mt.format_settings_mode.as_deref() == Some("Dolby Surround EX") {
+        Some(ExtendedSurround::SurroundEx)
+    } else {
+        None
     }
 }
 
@@ -297,6 +313,7 @@ impl From<RawStream> for Track {
                 profile: raw.profile.clone(),
                 commercial: None, // from MediaInfo, attached later
                 spatial: SpatialAudio::default(),
+                extended_surround: None, // from MediaInfo, attached later
                 common: common(&raw),
             }),
             "subtitle" => Track::Subtitle(SubtitleTrack {
@@ -778,6 +795,7 @@ mod tests {
                             dynamic_objects: Some(11),
                             bed_channels: Some("LFE".into()),
                         },
+                        ..Default::default()
                     },
                     RawMediaInfoTrack {
                         track_type: Some("Audio".into()),
@@ -852,6 +870,37 @@ mod tests {
                 spatial_audio(&track(*commercial, *features)),
                 *expected,
                 "commercial: {commercial:?}, features: {features:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extended_surround_classification() {
+        let track = |features: Option<&str>, mode: Option<&str>| RawMediaInfoTrack {
+            format_additional_features: features.map(Into::into),
+            format_settings_mode: mode.map(Into::into),
+            ..Default::default()
+        };
+
+        let cases: &[(Option<&str>, Option<&str>, Option<ExtendedSurround>)] = &[
+            (None, None, None),
+            (Some("XLL"), Some("16"), None),
+            (Some("XLL X"), None, None),
+            (Some("ES"), Some("16"), Some(ExtendedSurround::DtsEs)),
+            (Some("ES XLL"), None, Some(ExtendedSurround::DtsEs)),
+            (
+                None,
+                Some("Dolby Surround EX"),
+                Some(ExtendedSurround::SurroundEx),
+            ),
+            (None, Some("Dolby Surround"), None),
+        ];
+
+        for (features, mode, expected) in cases {
+            assert_eq!(
+                extended_surround(&track(*features, *mode)),
+                *expected,
+                "features: {features:?}, mode: {mode:?}"
             );
         }
     }

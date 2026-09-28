@@ -109,6 +109,7 @@ pub fn audio(index: u32) -> Track {
         profile: None,
         commercial: None,
         spatial: SpatialAudio::None,
+        extended_surround: None,
     })
 }
 

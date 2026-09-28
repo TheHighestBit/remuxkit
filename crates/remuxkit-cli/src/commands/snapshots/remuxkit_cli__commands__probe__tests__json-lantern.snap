@@ -111,7 +111,8 @@ expression: json_report(&info)
         "bit_depth": null,
         "profile": "LC",
         "commercial": null,
-        "spatial": "None"
+        "spatial": "None",
+        "extended_surround": null
       }
     }
   ],

@@ -3,8 +3,8 @@
 //! JSON shapes the tools produce in the wild. See `tests/fixtures/README.md`.
 
 use remuxkit_core::probe::{
-    self, DvProfile, HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, Track,
-    VideoTrack,
+    self, DvProfile, ExtendedSurround, HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio,
+    SubtitleKind, Track, VideoTrack,
 };
 use remuxkit_core::testing::{fixture, fixture_doc};
 
@@ -95,6 +95,15 @@ fn green_mile_dv_and_atmos() {
         panic!("track 2 is not audio")
     };
     assert_eq!(ac3.bit_depth, None, "a lossy codec has none");
+    assert_eq!(ac3.extended_surround, Some(ExtendedSurround::SurroundEx));
+
+    let Track::Audio(commentary) = &info.tracks[3] else {
+        panic!("track 3 is not audio")
+    };
+    assert_eq!(
+        commentary.extended_surround, None,
+        "a 2.0 Dolby Surround track"
+    );
 }
 
 #[test]
