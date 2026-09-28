@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::Path;
 
 use super::mkvmerge::safe_path;
 use super::mkvtoolnix;
@@ -23,11 +24,11 @@ pub(crate) fn spawn(tools: &Tools, args: &[OsString]) -> Result<Job, Error> {
     mkvtoolnix::spawn(cmd, "mkvpropedit", args)
 }
 
-/// Compile the metadata and attachment edits of an in-place [`RemuxSpec`]
-/// into the mkvpropedit argument vector applying them to the source file
-pub fn args(spec: &RemuxSpec, context: &PlanContext) -> Vec<OsString> {
+/// Compile the metadata and attachment edits of a [`RemuxSpec`] into the
+/// mkvpropedit argument vector applying them to `file`
+pub fn args(spec: &RemuxSpec, context: &PlanContext, file: &Path) -> Vec<OsString> {
     let probes = &context.sources;
-    let mut args = vec![safe_path(&spec.input)];
+    let mut args = vec![safe_path(file)];
     // each track's `--set`/`--delete` ops, keyed and emitted in source order
     let mut tracks: BTreeMap<TrackRef, Vec<OsString>> = BTreeMap::new();
     // attachment actions stand on their own, after the `--edit` sections
@@ -176,7 +177,6 @@ fn attachment_selector(probe: &MediaInfo, id: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::args as compile;
     use super::*;
     use crate::spec::{AttachmentSelection, Edit, TrackSelection};
     use crate::testing::{attachment, audio, info, plan_context, subtitle, video};
@@ -202,6 +202,11 @@ mod tests {
 
     fn spec(probe: &MediaInfo) -> RemuxSpec {
         RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv")
+    }
+
+    /// The arguments editing the source of `spec`
+    fn compile(spec: &RemuxSpec, context: &PlanContext) -> Vec<OsString> {
+        args(spec, context, &spec.input)
     }
 
     fn strs(args: &[OsString]) -> Vec<&str> {

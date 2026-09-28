@@ -508,11 +508,13 @@ impl App {
                             };
                             // a failed mkvpropedit may have half-written the
                             // source: re-probe rather than trust stale metadata.
+                            // On a new file it edits the output
                             let ran = matches!(
                                 e.as_ref(),
                                 Error::Job(JobError::Failed { .. } | JobError::Io(_))
                             );
                             let reprobe = ran
+                                && run.spec.in_place()
                                 && run
                                     .steps
                                     .failed()
@@ -1451,6 +1453,15 @@ mod tests {
         let id = running(&mut app, Some(1));
         let _ = app.handle(failed(id));
         assert!(matches!(app.files.get(id).unwrap().probe, Probe::Waiting));
+
+        // mkvpropedit failed on the copy it edits: the source is untouched
+        let mut app = App::new(Tools::default());
+        let id = running(&mut app, Some(1));
+        if let Some(JobState::Running { run, .. }) = &mut app.files.get_mut(id).unwrap().job {
+            run.spec.destination = spec::Destination::new_file("out.mkv");
+        }
+        let _ = app.handle(failed(id));
+        assert!(matches!(app.files.get(id).unwrap().probe, Probe::Ready(_)));
     }
 
     #[test]

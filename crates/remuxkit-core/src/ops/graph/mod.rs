@@ -20,13 +20,13 @@ pub(crate) struct Node {
     pub(crate) reads: Vec<PathBuf>,
     /// Scratch or staged files the tool writes
     pub(crate) writes: Vec<PathBuf>,
-    /// The source the tool edits in place
+    /// The file the tool edits in place
     pub(crate) rewrites: Option<PathBuf>,
 }
 
 /// The steps of a job by their data flow. An edge runs from the writer
-/// of a file to a reader of it, or from a reader of a source to the
-/// node rewriting it
+/// of a file to a reader of it or the node rewriting it, and from a reader
+/// of a source to the node rewriting it
 pub(crate) struct Graph {
     inner: DiGraph<Node, PathBuf>,
     /// Scratch files are named after this path and live beside it
@@ -155,6 +155,16 @@ impl Graph {
             if let Some(source) = old.rewrites.as_ref().filter(|s| new.reads.contains(s)) {
                 edges.push((ix, other, source.clone()));
             }
+
+            // new rewrites old's writes
+            if let Some(file) = new.rewrites.as_ref().filter(|f| old.writes.contains(f)) {
+                edges.push((other, ix, file.clone()));
+            }
+
+            // old rewrites new's writes
+            if let Some(file) = old.rewrites.as_ref().filter(|f| new.writes.contains(f)) {
+                edges.push((ix, other, file.clone()));
+            }
         }
 
         for (from, to, path) in edges {
@@ -280,6 +290,17 @@ mod tests {
         g.add(node(&["other.mkv"], &["c.tmp"]));
 
         assert_eq!(g.order().unwrap(), indices(&[1, 2, 0, 3]));
+    }
+
+    #[test]
+    fn an_edit_in_place_runs_after_the_writer_of_its_file() {
+        let mut g = Graph::new("out.mkv");
+        let mut edit = node(&[], &[]);
+        edit.rewrites = Some("out.mkv".into());
+        g.add(edit);
+        g.add(node(&["in.mkv"], &["out.mkv"]));
+
+        assert_eq!(g.order().unwrap(), indices(&[1, 0]));
     }
 
     #[test]

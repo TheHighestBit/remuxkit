@@ -546,6 +546,47 @@ mod tests {
         return format!("echo out > '{}'; exit {code}", path.display());
     }
 
+    #[test]
+    fn the_driver_compiles_the_steps_the_plan_shows() {
+        use crate::spec::{DolbyVision, DvTarget, Intents, TrackTransform, VideoIntents};
+        use crate::testing::{audio, dolby_vision_7, info, matroska_info};
+
+        let input = matroska_info(vec![dolby_vision_7(0), audio(1)]);
+        // the driver prunes the extra nothing reads, and compiles against
+        // the staging name. The copy is one step, the chain two
+        for (output, steps) in [("out.mkv", 1), ("out.webm", 2)] {
+            let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", output);
+            spec.extras.push("extra.mkv".into());
+            spec.transforms.push(TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(VideoIntents {
+                    dolby_vision: Some(DolbyVision {
+                        target: DvTarget::Profile81,
+                        ..DolbyVision::default()
+                    }),
+                    hdr10plus: None,
+                }),
+            });
+            let context = PlanContext {
+                sources: vec![input.clone(), info(vec![audio(0)])],
+                ..PlanContext::default()
+            };
+            let planned = crate::plan::plan(&spec, &context).steps;
+            assert_eq!(planned.len(), steps, "{output}");
+
+            spec.prune_extras();
+            let context = PlanContext {
+                sources: vec![input.clone()],
+                ..PlanContext::default()
+            };
+            let (staged, _) = stage(&spec, &context.sources);
+            let graph = compile(&staged, &context, anchor(&spec));
+            let order = graph.order().unwrap().into_iter();
+            let driven: Vec<_> = order.map(|ix| graph[ix].step.info()).collect();
+            assert_eq!(driven, planned, "{output}");
+        }
+    }
+
     #[tokio::test]
     async fn probe_failure_arrives_through_wait() {
         let spec = job_spec(PathBuf::from("out.mkv"));

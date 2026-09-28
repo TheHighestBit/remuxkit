@@ -32,7 +32,8 @@ expression: json_report(&info)
           "size_bytes": 23339998338,
           "frames": 127351,
           "uid": 1589839706741236611,
-          "number": 1
+          "number": 1,
+          "content_encoding_algorithms": null
         },
         "width": 1920,
         "height": 1080,
@@ -101,7 +102,8 @@ expression: json_report(&info)
           "size_bytes": 848561490,
           "frames": 62274,
           "uid": 7902586842734564486,
-          "number": 2
+          "number": 2,
+          "content_encoding_algorithms": null
         },
         "channels": 2,
         "channel_layout": "stereo",
@@ -132,7 +134,8 @@ expression: json_report(&info)
           "size_bytes": 788400998,
           "frames": 62274,
           "uid": 15411709405191081892,
-          "number": 3
+          "number": 3,
+          "content_encoding_algorithms": null
         },
         "channels": 2,
         "channel_layout": "stereo",
@@ -163,7 +166,8 @@ expression: json_report(&info)
           "size_bytes": 903633076,
           "frames": 62246,
           "uid": 5792379620248921085,
-          "number": 4
+          "number": 4,
+          "content_encoding_algorithms": null
         },
         "channels": 2,
         "channel_layout": "stereo",
@@ -194,7 +198,8 @@ expression: json_report(&info)
           "size_bytes": 275561093,
           "frames": 62325,
           "uid": 14908959070051498905,
-          "number": 5
+          "number": 5,
+          "content_encoding_algorithms": null
         },
         "channels": 2,
         "channel_layout": "stereo",
@@ -225,7 +230,8 @@ expression: json_report(&info)
           "size_bytes": 13074351,
           "frames": 1182,
           "uid": 4274426945115989780,
-          "number": 6
+          "number": 6,
+          "content_encoding_algorithms": "0"
         },
         "kind": "Bitmap"
       }
@@ -251,7 +257,8 @@ expression: json_report(&info)
           "size_bytes": 215444,
           "frames": 10,
           "uid": 1893783093863497653,
-          "number": 7
+          "number": 7,
+          "content_encoding_algorithms": "0"
         },
         "kind": "Bitmap"
       }
@@ -277,7 +284,8 @@ expression: json_report(&info)
           "size_bytes": 11927517,
           "frames": 1109,
           "uid": 13034115261591882125,
-          "number": 8
+          "number": 8,
+          "content_encoding_algorithms": "0"
         },
         "kind": "Bitmap"
       }
@@ -303,7 +311,8 @@ expression: json_report(&info)
           "size_bytes": 12225128,
           "frames": 1109,
           "uid": 17478198805679509740,
-          "number": 9
+          "number": 9,
+          "content_encoding_algorithms": "0"
         },
         "kind": "Bitmap"
       }
@@ -329,7 +338,8 @@ expression: json_report(&info)
           "size_bytes": 8125650,
           "frames": 1274,
           "uid": 1994960763116559322,
-          "number": 10
+          "number": 10,
+          "content_encoding_algorithms": "0"
         },
         "kind": "Bitmap"
       }
@@ -355,7 +365,8 @@ expression: json_report(&info)
           "size_bytes": 15582291,
           "frames": 1444,
           "uid": 13363266545503828149,
-          "number": 11
+          "number": 11,
+          "content_encoding_algorithms": "0"
         },
         "kind": "Bitmap"
       }
@@ -381,7 +392,8 @@ expression: json_report(&info)
           "size_bytes": 13883314,
           "frames": 1414,
           "uid": 16803981912371335019,
-          "number": 12
+          "number": 12,
+          "content_encoding_algorithms": "0"
         },
         "kind": "Bitmap"
       }
@@ -407,7 +419,8 @@ expression: json_report(&info)
           "size_bytes": 13087550,
           "frames": 1699,
           "uid": 17127341330138736835,
-          "number": 13
+          "number": 13,
+          "content_encoding_algorithms": "0"
         },
         "kind": "Bitmap"
       }
@@ -433,7 +446,8 @@ expression: json_report(&info)
           "size_bytes": 23898091,
           "frames": 1691,
           "uid": 13637890758392988925,
-          "number": 14
+          "number": 14,
+          "content_encoding_algorithms": "0"
         },
         "kind": "Bitmap"
       }

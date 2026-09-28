@@ -4,7 +4,8 @@ use std::fmt;
 use petgraph::dot::Dot;
 
 use super::{Graph, Node};
-use crate::dovi::Generate;
+use crate::dovi::{Conversion, Generate};
+use crate::matroska::MappingEdits;
 use crate::ops::Step;
 use crate::probe::Level6;
 use crate::spec::{DolbyVision, Hdr10Plus, RpuSource};
@@ -22,27 +23,27 @@ impl fmt::Display for Node {
             Step::Extract { args } | Step::Remux { args } | Step::EditInPlace { args } => {
                 field(f, "args", self.arg_lines(args))
             }
-            Step::Convert(c) => {
-                let track = c.track.map(|n| format!(", track {n}"));
-                field(
-                    f,
-                    "stream",
-                    [format!("{:?}{}", c.format, track.unwrap_or_default())],
-                )?;
-                if let Some(dolby_vision) = &c.dolby_vision {
-                    field(f, "dolby vision", dolby_vision_lines(dolby_vision))?;
+            Step::Convert(c) => conversion_fields(f, c),
+            Step::Rewrite(rewrite) => {
+                let edits = &rewrite.edits;
+                let tracks = edits.tracks.iter().map(|t| {
+                    let converted = if t.rewritten { ", converted" } else { "" };
+                    format!("{} uid {}{converted}", t.number, t.uid)
+                });
+                field(f, "tracks", tracks)?;
+                if edits.drop_chapters {
+                    field(f, "chapters", ["dropped"])?;
                 }
-                if let Some(hdr10plus) = &c.hdr10plus {
-                    let line = match hdr10plus {
-                        Hdr10Plus::Drop => "drop".to_owned(),
-                        Hdr10Plus::File(path) => format!("from {}", path.display()),
-                    };
-                    field(f, "hdr10+", [line])?;
+
+                for c in &rewrite.conversions {
+                    conversion_fields(f, c)?;
+                    let track = edits.tracks.iter().find(|t| Some(t.number) == c.track);
+                    if let Some(track) = track {
+                        field(f, "mappings", mapping_lines(&track.mappings))?;
+                    }
                 }
-                match &c.generate {
-                    Some(generate) => field(f, "generate", generate_lines(generate)),
-                    None => Ok(()),
-                }
+
+                Ok(())
             }
             Step::Generate { generate, .. } => field(f, "generate", generate_lines(generate)),
             #[cfg(test)]
@@ -97,6 +98,62 @@ impl Node {
         }
 
         text.into_owned()
+    }
+}
+
+fn conversion_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Result {
+    let track = c.track.map(|n| format!(", track {n}"));
+    field(
+        f,
+        "stream",
+        [format!("{:?}{}", c.format, track.unwrap_or_default())],
+    )?;
+    if let Some(dolby_vision) = &c.dolby_vision {
+        field(f, "dolby vision", dolby_vision_lines(dolby_vision))?;
+    }
+    if let Some(hdr10plus) = &c.hdr10plus {
+        let line = match hdr10plus {
+            Hdr10Plus::Drop => "drop".to_owned(),
+            Hdr10Plus::File(path) => format!("from {}", path.display()),
+        };
+        field(f, "hdr10+", [line])?;
+    }
+    match &c.generate {
+        Some(generate) => field(f, "generate", generate_lines(generate)),
+        None => Ok(()),
+    }
+}
+
+/// `remove dvcC, hvcE`, `add dvvC 01 00 10 35 10`
+fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !mappings.remove.is_empty() {
+        let removed: Vec<String> = mappings.remove.iter().map(|t| id_type(*t)).collect();
+        lines.push(format!("remove {}", removed.join(", ")));
+    }
+    for mapping in &mappings.add {
+        let data = &mapping.extra_data;
+        let end = data.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1);
+        let bytes: Vec<String> = data[..end].iter().map(|b| format!("{b:02X}")).collect();
+        lines.push(format!(
+            "add {} {}",
+            id_type(mapping.id_type),
+            bytes.join(" ")
+        ));
+    }
+    if let Some(max) = mappings.max_block_addition_id {
+        lines.push(format!("max block addition id {max}"));
+    }
+
+    lines
+}
+
+/// A BlockAddIDType as its four characters where it has them
+fn id_type(id_type: u64) -> String {
+    let bytes = u32::try_from(id_type).unwrap_or_default().to_be_bytes();
+    match bytes.iter().all(u8::is_ascii_alphanumeric) {
+        true => String::from_utf8_lossy(&bytes).into_owned(),
+        false => id_type.to_string(),
     }
 }
 

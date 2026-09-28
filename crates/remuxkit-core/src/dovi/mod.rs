@@ -6,11 +6,7 @@ mod generate;
 mod inject;
 mod matroska;
 mod probe;
-// TODO: drop the allow once the planner routes jobs to the rewrite pass
-#[allow(dead_code)]
 mod record;
-// TODO: drop the allow once the planner routes jobs to the rewrite pass
-#[allow(dead_code)]
 mod rewrite;
 mod rpu;
 mod sei;
@@ -24,6 +20,7 @@ use std::sync::atomic::AtomicBool;
 pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::Generate;
 pub(crate) use probe::first_rpu;
+pub(crate) use record::mapping_edits;
 pub(crate) use rewrite::Rewrite;
 pub(crate) use rpu::rpu_info;
 use writer::{AnnexBWriter, NalWriter};
@@ -226,8 +223,6 @@ pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, Jo
 }
 
 /// `rewrite::rewrite` as a job's work
-// TODO: drop the allow once the planner routes jobs to the rewrite pass
-#[allow(dead_code)]
 pub(crate) fn run_rewrite(rewrite: &Rewrite, sink: &Sink) -> Result<JobOutcome, JobError> {
     match rewrite::rewrite(rewrite, &mut |p| sink.progress(p), sink.cancel()) {
         Ok((summaries, copy_warnings)) => {

@@ -257,11 +257,12 @@ pub struct RawMkvTrack {
 /// Track properties from `mkvmerge -J` output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawMkvTrackProperties {
-    pub codec_id: Option<String>,      // "V_MPEGH/ISO/HEVC"
-    pub language: Option<String>,      // "eng" (ISO 639-2)
-    pub language_ietf: Option<String>, // "en" (BCP-47)
-    pub uid: Option<u64>,              // 15640654146314211685
-    pub number: Option<u64>,           // 1-based Matroska track number
+    pub codec_id: Option<String>,                    // "V_MPEGH/ISO/HEVC"
+    pub language: Option<String>,                    // "eng" (ISO 639-2)
+    pub language_ietf: Option<String>,               // "en" (BCP-47)
+    pub uid: Option<u64>,                            // 15640654146314211685
+    pub number: Option<u64>,                         // 1-based Matroska track number
+    pub content_encoding_algorithms: Option<String>, // "0", "3"
     // the header elements, see `TrackHeader`
     pub default_duration: Option<u64>, // nanoseconds per frame
     pub color_primaries: Option<u64>,
@@ -472,6 +473,7 @@ pub struct TrackCommon {
     pub frames: Option<u64>,     // "NUMBER_OF_FRAMES" statistics tag
     pub uid: Option<u64>,        // Matroska track UID, from mkvmerge
     pub number: Option<u64>,     // Matroska track number, 1-based, from mkvmerge
+    pub content_encoding_algorithms: Option<String>, // "0" zlib, "3" header removal, from mkvmerge
 }
 
 impl MediaInfo {

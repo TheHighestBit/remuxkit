@@ -33,6 +33,7 @@ pub fn common(index: u32) -> TrackCommon {
         frames: None,
         uid: None,
         number: None,
+        content_encoding_algorithms: None,
     }
 }
 
@@ -134,6 +135,22 @@ pub fn info(tracks: Vec<Track>) -> MediaInfo {
         tracks,
         attachments: Vec::new(),
     }
+}
+
+/// `info` of a Matroska file whose tracks have their numbers and UIDs, as
+/// mkvmerge reports them. The track at index `n` is number `n + 1` with
+/// UID `n + 101`
+pub fn matroska_info(tracks: Vec<Track>) -> MediaInfo {
+    let mut info = info(tracks);
+    info.container.format = Some("matroska,webm".to_owned());
+    for track in &mut info.tracks {
+        if let Some(common) = track.common_mut() {
+            common.number = Some(u64::from(common.index) + 1);
+            common.uid = Some(u64::from(common.index) + 101);
+        }
+    }
+
+    info
 }
 
 /// A job on `input` alone, with no metadata files

@@ -1,6 +1,7 @@
 pub mod extract;
 pub(crate) mod graph;
 pub(crate) mod remux;
+pub(crate) mod rewrite;
 pub(crate) mod transform;
 
 use std::ffi::OsString;
@@ -34,9 +35,12 @@ pub(crate) enum Step {
         json: PathBuf,
         generate: dovi::Generate,
     },
+    /// The conversion written directly into the output, without a
+    /// separate remux step
+    Rewrite(Box<dovi::Rewrite>),
     /// Writes the new container
     Remux { args: Vec<OsString> },
-    /// Edits the source file itself
+    /// mkvpropedit on the source, or on the output a rewrite wrote
     EditInPlace { args: Vec<OsString> },
     /// A shell one-liner standing in for a tool
     #[cfg(test)]
@@ -48,6 +52,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     let probes = &context.sources;
     let mut graph = Graph::new(anchor);
     let chains = transform::chains(spec, probes);
+    let copying = rewrite::copies(spec, context, &chains);
 
     // mkvextract's extractions first: a cancel during the long read is a clean
     // cancel even when the container step cannot be interrupted. A chain
@@ -82,8 +87,10 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         });
     }
 
-    // the chains' steps, each reading the track out of its source file
+    // the chains' steps, each reading the track out of its source file.
+    // The copy converts the kept tracks as it writes the output
     let mut converted: Vec<(TrackRef, PathBuf)> = Vec::new();
+    let mut rewritten = Vec::new();
     for c in &chains {
         let Some(probe) = probes.get(c.track.source) else {
             continue;
@@ -100,6 +107,14 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         let kept = matches!(spec.destination, Destination::NewFile { .. })
             && spec.tracks.iter().any(|t| t.track_ref() == c.track)
             && c.changes_stream();
+        if copying
+            && kept
+            && let Some(number) = number
+        {
+            rewritten.push(c.rewritten(&mut graph, source, number));
+            continue;
+        }
+
         if let Some(stream) = c.add(&mut graph, source, format, number, kept)
             && kept
         {
@@ -109,6 +124,9 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
 
     let attached = spec.attached_files().map(|(path, _)| path.to_owned());
     match &spec.destination {
+        Destination::NewFile { path } if copying => {
+            rewrite::add(&mut graph, spec, context, rewritten, path);
+        }
         Destination::NewFile { path } => {
             let (lowered, lowered_probes) = transform::lower(spec, probes, &converted);
             // mkvmerge opens the input and every extra with a kept track,
@@ -133,7 +151,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         Destination::InPlace => {
             graph.add(Node {
                 step: Step::EditInPlace {
-                    args: mkvpropedit::args(spec, context),
+                    args: mkvpropedit::args(spec, context, &spec.input),
                 },
                 reads: attached.collect(),
                 writes: Vec::new(),
@@ -161,7 +179,9 @@ impl Step {
             Step::Convert(c) if c.output.is_none() => {
                 ("extract", "extracting", dovi::ENGINE, StepKind::Extract)
             }
-            Step::Convert(_) => ("convert", "converting", dovi::ENGINE, StepKind::Transform),
+            Step::Convert(_) | Step::Rewrite(_) => {
+                ("convert", "converting", dovi::ENGINE, StepKind::Transform)
+            }
             Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
             Step::Remux { .. } => ("remux", "remuxing", "mkvmerge", StepKind::Remux),
             Step::EditInPlace { .. } => (
@@ -259,6 +279,10 @@ impl Step {
                     dovi::run_generate(&json, &generate, sink)
                 }))
             }
+            Step::Rewrite(rewrite) => {
+                let rewrite = rewrite.clone();
+                Ok(local::spawn(move |sink| dovi::run_rewrite(&rewrite, sink)))
+            }
             Step::Remux { args } => mkvmerge::spawn(tools, args),
             Step::EditInPlace { args } => mkvpropedit::spawn(tools, args),
             #[cfg(test)]
@@ -281,11 +305,15 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
+    use crate::probe::MediaInfo;
     use crate::spec::{
-        AttachmentSelection, DolbyVision, DvTarget, Edit, Extraction, Hdr10Plus, Intents,
-        PeakSource, RpuSource, TrackRef, TrackTransform, VideoIntents,
+        AttachmentSelection, AudioIntents, DolbyVision, DvTarget, Edit, Extraction, Hdr10Plus,
+        Intents, PeakSource, RpuSource, TrackRef, TrackSelection, TrackSync, TrackTransform,
+        VideoIntents,
     };
-    use crate::testing::{audio, hdr10, info, plan_context, video};
+    use crate::testing::{
+        audio, dolby_vision_7, hdr10, info, matroska_info, plan_context, subtitle, video,
+    };
 
     struct TestCtx {
         tools: Tools,
@@ -484,7 +512,8 @@ mod tests {
 
     /// The steps in order with their arguments. A conversion reads as its
     /// input, its track and its output, then the metadata files it reads
-    /// and writes
+    /// and writes. A rewrite reads as its input and output, its tracks with
+    /// the converted ones starred, then its conversions
     fn render(graph: &Graph) -> String {
         let mut out = String::new();
         for ix in graph.order().unwrap() {
@@ -496,29 +525,22 @@ mod tests {
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join(" "),
-                Step::Convert(c) => {
+                Step::Convert(c) => conversion_line(c),
+                Step::Rewrite(rewrite) => {
+                    let tracks: Vec<String> = (rewrite.edits.tracks.iter())
+                        .map(|t| format!("{}{}", t.number, if t.rewritten { "*" } else { "" }))
+                        .collect();
                     let mut line = format!(
-                        "{} {:?} track {:?} -> {} {:?} {:?}",
-                        c.input.display(),
-                        c.format,
-                        c.track,
-                        c.output
-                            .as_ref()
-                            .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()),
-                        c.dolby_vision.as_ref().map(|dv| dv.target),
-                        c.hdr10plus.as_ref()
+                        "{} -> {} · tracks {}",
+                        rewrite.input.display(),
+                        rewrite.output.display(),
+                        tracks.join(" ")
                     );
-                    let files = [
-                        ("rpu in", c.rpu_in.as_ref()),
-                        ("hdr10+ in", c.hdr10plus_in.as_ref()),
-                        ("rpu out", c.rpu_out.as_ref()),
-                        ("hdr10+ out", c.hdr10plus_out.as_ref()),
-                        ("generated", c.generate.as_ref().map(|g| &g.path)),
-                    ];
-                    for (what, path) in files {
-                        if let Some(path) = path {
-                            line.push_str(&format!(" · {what} {}", path.display()));
-                        }
+                    if rewrite.edits.drop_chapters {
+                        line.push_str(" · no chapters");
+                    }
+                    for c in &rewrite.conversions {
+                        line.push_str(&format!(" · {}", conversion_line(c)));
                     }
                     line
                 }
@@ -531,6 +553,34 @@ mod tests {
         }
 
         out
+    }
+
+    fn conversion_line(c: &dovi::Conversion) -> String {
+        let mut line = format!(
+            "{} {:?} track {:?} -> {} {:?} {:?}",
+            c.input.display(),
+            c.format,
+            c.track,
+            c.output
+                .as_ref()
+                .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string()),
+            c.dolby_vision.as_ref().map(|dv| dv.target),
+            c.hdr10plus.as_ref()
+        );
+        let files = [
+            ("rpu in", c.rpu_in.as_ref()),
+            ("hdr10+ in", c.hdr10plus_in.as_ref()),
+            ("rpu out", c.rpu_out.as_ref()),
+            ("hdr10+ out", c.hdr10plus_out.as_ref()),
+            ("generated", c.generate.as_ref().map(|g| &g.path)),
+        ];
+        for (what, path) in files {
+            if let Some(path) = path {
+                line.push_str(&format!(" · {what} {}", path.display()));
+            }
+        }
+
+        line
     }
 
     #[test]
@@ -759,5 +809,166 @@ mod tests {
         assert!(graph[remux].reads.contains(&converted));
         assert_eq!(graph.freed_by(&order, 2), [converted.as_path()]);
         insta::assert_snapshot!("chain-second-track", render(&graph));
+    }
+
+    /// A Matroska film of a profile 7 video, two audio tracks and a
+    /// subtitle, each numbered and with a UID
+    fn film() -> MediaInfo {
+        matroska_info(vec![dolby_vision_7(0), audio(1), audio(2), subtitle(3)])
+    }
+
+    /// `film` kept whole in `out.mkv`, its video converted to 8.1
+    fn film_to_81(probe: &MediaInfo) -> RemuxSpec {
+        let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+        spec.transforms.push(profile81(TrackRef::input(0)));
+        spec
+    }
+
+    #[test]
+    fn the_copy_writes_the_input_s_tracks_and_mkvpropedit_edits_its_output() {
+        let probe = film();
+        let context = plan_context(&probe);
+        let rendered = |spec: &RemuxSpec| render(&compile(spec, &context, graph::anchor(spec)));
+        let mut spec = film_to_81(&probe);
+        insta::assert_snapshot!("copy", rendered(&spec));
+
+        spec.title = Edit::Set("Film".to_owned());
+        spec.tracks[2].forced = Some(true);
+        let graph = compile(&spec, &context, graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        let &[copy, edit] = order.as_slice() else {
+            panic!("two steps, got {}", order.len());
+        };
+        assert_eq!(graph[copy].writes, paths(&["out.mkv"]));
+        assert_eq!(graph[edit].rewrites, Some(PathBuf::from("out.mkv")));
+        insta::assert_snapshot!("copy-edits", render(&graph));
+
+        // the copy drops and reorders, mkvpropedit has no form of either
+        spec.select_tracks(&[3, 0, 1].map(TrackRef::input)).unwrap();
+        spec.keep_chapters = false;
+        insta::assert_snapshot!("copy-drops-and-order", rendered(&spec));
+    }
+
+    #[test]
+    fn the_copy_reads_generated_rpus_and_writes_the_metadata_extractions() {
+        let mut probe = film();
+        probe.tracks[0] = hdr10(0);
+        probe = matroska_info(probe.tracks);
+        let track = TrackRef::input(0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    source: RpuSource::Hdr10Plus {
+                        peak: PeakSource::MaxScl,
+                        file: None,
+                    },
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
+            }),
+        });
+        spec.extracts.push(Extraction::rpu(track, "in.rpu.bin"));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+
+        let rpus = PathBuf::from("out.mkv.remuxkit-tmp.0.rpu.bin");
+        assert_eq!(
+            graph[order[1]].reads,
+            [PathBuf::from("in.mkv"), rpus.clone()]
+        );
+        assert_eq!(graph[order[1]].writes, paths(&["out.mkv", "in.rpu.bin"]));
+        assert_eq!(graph.freed_by(&order, 1), [rpus.as_path()]);
+        insta::assert_snapshot!("copy-generated", render(&graph));
+    }
+
+    #[test]
+    fn each_reason_to_fall_back_takes_mkvmerge() {
+        let probe = film();
+        let changed = |change: &dyn Fn(&mut MediaInfo)| {
+            let mut probe = film();
+            change(&mut probe);
+            probe
+        };
+        let edited = |edit: &dyn Fn(&mut RemuxSpec)| {
+            let mut spec = film_to_81(&probe);
+            edit(&mut spec);
+            spec
+        };
+        let extra = info(vec![audio(0)]);
+        let with_extra = PlanContext {
+            sources: vec![probe.clone(), extra.clone()],
+            ..PlanContext::default()
+        };
+        let synced = TrackTransform {
+            track: TrackRef::input(1),
+            intents: Intents::Audio(AudioIntents {
+                sync: Some(TrackSync {
+                    shift_ms: 40,
+                    stretch: None,
+                }),
+                encode: None,
+            }),
+        };
+        let mp4 = changed(&|p| p.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned()));
+        let unnamed = changed(&|p| p.tracks[3].common_mut().unwrap().uid = None);
+
+        let cases = [
+            ("the copy", film_to_81(&probe), plan_context(&probe)),
+            (
+                "a WebM output",
+                edited(&|s| s.destination = Destination::new_file("out.webm")),
+                plan_context(&probe),
+            ),
+            ("an MP4 input", film_to_81(&mp4), plan_context(&mp4)),
+            (
+                "a track of an extra",
+                edited(&|s| {
+                    s.extras.push("extra.mkv".into());
+                    s.tracks
+                        .push(TrackSelection::keeping_from(1, &extra.tracks[0]).unwrap());
+                }),
+                with_extra,
+            ),
+            (
+                "a track without a UID",
+                film_to_81(&unnamed),
+                plan_context(&unnamed),
+            ),
+            (
+                "a synced audio track",
+                edited(&|s| s.transforms.push(synced.clone())),
+                plan_context(&probe),
+            ),
+            (
+                "the converted track dropped, its RPUs extracted",
+                edited(&|s| {
+                    s.select_tracks(&[1, 2].map(TrackRef::input)).unwrap();
+                    s.extracts
+                        .push(Extraction::rpu(TrackRef::input(0), "in.rpu.bin"));
+                }),
+                plan_context(&probe),
+            ),
+            (
+                "the converted track extracted",
+                edited(&|s| {
+                    s.extracts
+                        .push(Extraction::track(TrackRef::input(0), "video.hevc"))
+                }),
+                plan_context(&probe),
+            ),
+        ];
+
+        let mut out = String::new();
+        for (reason, spec, context) in cases {
+            let graph = compile(&spec, &context, graph::anchor(&spec));
+            let steps: Vec<String> = (graph.order().unwrap().into_iter())
+                .map(|ix| graph[ix].step.info())
+                .map(|info| format!("{} ({})", info.title, info.engine))
+                .collect();
+            out.push_str(&format!("{reason}: {}\n", steps.join(", ")));
+        }
+        insta::assert_snapshot!("copy-fallbacks", out);
     }
 }

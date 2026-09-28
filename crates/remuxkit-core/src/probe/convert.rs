@@ -107,6 +107,7 @@ pub(crate) fn attach_mkv_ident(info: &mut MediaInfo, ident: RawMkvIdent) {
         c.language_ietf = p.language_ietf;
         c.uid = p.uid;
         c.number = p.number;
+        c.content_encoding_algorithms = p.content_encoding_algorithms;
         if let Track::Video(v) = track {
             v.header = Some(TrackHeader {
                 default_duration: p.default_duration,
@@ -309,10 +310,11 @@ fn common(raw: &RawStream) -> TrackCommon {
     TrackCommon {
         index: raw.index,
         codec: raw.codec_name.clone().unwrap_or_else(|| "unknown".into()),
-        codec_id: None,      // from mkvmerge, attached later
-        language_ietf: None, // from mkvmerge, attached later
-        uid: None,           // from mkvmerge, attached later
-        number: None,        // from mkvmerge, attached later
+        codec_id: None,                    // from mkvmerge, attached later
+        language_ietf: None,               // from mkvmerge, attached later
+        uid: None,                         // from mkvmerge, attached later
+        number: None,                      // from mkvmerge, attached later
+        content_encoding_algorithms: None, // from mkvmerge, attached later
         language: tag(raw, "language").map(|s| s.to_ascii_lowercase()),
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,

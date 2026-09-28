@@ -222,12 +222,7 @@ impl Chain {
         number: Option<u64>,
         kept: bool,
     ) -> Option<PathBuf> {
-        let generated = self.generate.as_ref().map(|generated| {
-            let path = graph.scratch_path("rpu.bin");
-            graph.add(generated.node(source, format, number, path.clone()));
-            path
-        });
-
+        let generated = self.generated(graph, source, format, number);
         let (mut input, mut format, mut number) = (source.to_owned(), format, number);
         let mut output = None;
         for (i, pass) in self.passes.iter().enumerate() {
@@ -254,6 +249,37 @@ impl Chain {
         }
 
         output
+    }
+
+    /// The conversion the Matroska copy makes of the track numbered
+    /// `number` in `source`. The step that generates its RPUs is inserted
+    /// into `graph`.
+    pub(crate) fn rewritten(&self, graph: &mut Graph, source: &Path, number: u64) -> Conversion {
+        let format = StreamFormat::Matroska;
+        let generated = self.generated(graph, source, format, Some(number));
+        let input = source.to_owned();
+        let mut conversion =
+            self.passes[0].conversion(input, format, Some(number), None, generated.as_deref());
+        conversion.rpu_out = self.rpu_out.clone();
+        conversion.hdr10plus_out = self.hdr10plus_out.clone();
+
+        conversion
+    }
+
+    /// The RPU file the chain generates before its passes, with its step
+    /// added to `graph`
+    fn generated(
+        &self,
+        graph: &mut Graph,
+        source: &Path,
+        format: StreamFormat,
+        number: Option<u64>,
+    ) -> Option<PathBuf> {
+        let generated = self.generate.as_ref()?;
+        let path = graph.scratch_path("rpu.bin");
+        graph.add(generated.node(source, format, number, path.clone()));
+
+        Some(path)
     }
 }
 

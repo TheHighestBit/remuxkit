@@ -11,6 +11,5 @@ Changes:
 Steps:
   1. generate (dolby_vision)
   2. convert (dolby_vision)
-  3. remux (mkvmerge)
 
 Estimate: 5.2 GiB → 5.2 GiB

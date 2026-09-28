@@ -32,7 +32,8 @@ expression: json_report(&info)
           "size_bytes": 4940152763,
           "frames": 65414,
           "uid": 4756928401566052417,
-          "number": 1
+          "number": 1,
+          "content_encoding_algorithms": null
         },
         "width": 3840,
         "height": 2160,
@@ -111,7 +112,8 @@ expression: json_report(&info)
           "size_bytes": 621699704,
           "frames": 255785,
           "uid": 14121636218149602421,
-          "number": 2
+          "number": 2,
+          "content_encoding_algorithms": null
         },
         "channels": 6,
         "channel_layout": "5.1(side)",
@@ -142,7 +144,8 @@ expression: json_report(&info)
           "size_bytes": 24426,
           "frames": 754,
           "uid": 3262827012667546164,
-          "number": 3
+          "number": 3,
+          "content_encoding_algorithms": null
         },
         "kind": "Text"
       }
@@ -168,7 +171,8 @@ expression: json_report(&info)
           "size_bytes": 25893,
           "frames": 806,
           "uid": 1840202568576881673,
-          "number": 4
+          "number": 4,
+          "content_encoding_algorithms": null
         },
         "kind": "Text"
       }
@@ -194,7 +198,8 @@ expression: json_report(&info)
           "size_bytes": 24294,
           "frames": 641,
           "uid": 789833509232261751,
-          "number": 5
+          "number": 5,
+          "content_encoding_algorithms": null
         },
         "kind": "Text"
       }

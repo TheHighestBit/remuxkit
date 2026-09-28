@@ -229,7 +229,7 @@ fn attachment_args(args: &mut Vec<OsString>, spec: &RemuxSpec, input: &MediaInfo
 }
 
 /// Whether `output` asks for a WebM file, seen through the staging path
-fn wants_webm(output: &std::path::Path) -> bool {
+pub(crate) fn wants_webm(output: &std::path::Path) -> bool {
     let name = output.as_os_str().to_string_lossy().to_ascii_lowercase();
     let name = name.strip_suffix(STAGING_SUFFIX).unwrap_or(&name);
 

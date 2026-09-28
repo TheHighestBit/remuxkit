@@ -205,6 +205,12 @@ pub enum SpecError {
     #[error("track {track} is {codec}, not HEVC, so nothing can be written into its frames")]
     NotHevc { track: TrackRef, codec: String },
 
+    /// ContentEncodings in the track's entry
+    #[error(
+        "track {track} stores its frames compressed or encrypted, so its HDR metadata cannot be read or written"
+    )]
+    EncodedFrames { track: TrackRef },
+
     #[error("track {track} is {found}: Dolby Vision can only be written onto a PQ or HLG picture")]
     DolbyVisionNeedsHdr { track: TrackRef, found: HdrFormat },
 
@@ -553,6 +559,26 @@ impl RemuxSpec {
                         }
                     }
                 }
+            }
+        }
+
+        // the pass reads each frame as its block stores it, which neither
+        // the copy nor the demuxer decodes
+        let converted = (self.transforms.iter())
+            .filter(|t| t.intents.video().is_some())
+            .map(|t| t.track);
+        let extracted = self.extracts.iter().filter_map(|e| match e.subject() {
+            ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => Some(track),
+            ExtractRef::Track(_) | ExtractRef::Attachment(_) => None,
+        });
+        let mut encoded = Vec::new();
+        for track in converted.chain(extracted) {
+            let common = known.get(&track).map(|(_, common)| common);
+            if common.is_some_and(|c| c.content_encoding_algorithms.is_some())
+                && !encoded.contains(&track)
+            {
+                encoded.push(track);
+                errors.push(SpecError::EncodedFrames { track });
             }
         }
 
@@ -1627,6 +1653,30 @@ mod tests {
         untouched.extracts.push(Extraction::track(video, "in.hevc"));
         untouched.transforms.push(to_dv81(video));
         assert_eq!(untouched.validate(&plan_context(&probe)), Ok(()));
+    }
+
+    #[test]
+    fn a_track_with_encoded_frames_takes_no_pass() {
+        let mut probe = dolby_vision(DvProfile::P7);
+        let common = probe.tracks[0].common_mut().unwrap();
+        common.content_encoding_algorithms = Some("3".to_owned());
+        let video = TrackRef::input(0);
+        let encoded = Err(vec![SpecError::EncodedFrames { track: video }]);
+
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        assert_eq!(
+            spec.validate(&plan_context(&probe)),
+            Ok(()),
+            "mkvmerge decodes"
+        );
+        spec.transforms.push(to_dv81(video));
+        assert_eq!(spec.validate(&plan_context(&probe)), encoded);
+
+        // one error for the track, however many passes would read it
+        spec.extracts.push(Extraction::rpu(video, "in.rpu.bin"));
+        assert_eq!(spec.validate(&plan_context(&probe)), encoded);
+        spec.transforms.clear();
+        assert_eq!(spec.validate(&plan_context(&probe)), encoded);
     }
 
     #[test]

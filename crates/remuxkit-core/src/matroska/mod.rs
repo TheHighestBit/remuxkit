@@ -15,8 +15,6 @@ use std::io;
 #[cfg(test)]
 pub(crate) use check::check;
 pub(crate) use copy::{Copier, CopyEdits};
-// TODO: drop the allow once the planner builds the copy's edits
-#[allow(unused_imports)]
 pub(crate) use tracks::{BlockAdditionMapping, KeptTrack, MappingEdits};
 
 /// The data of one block: one frame as a Matroska block stores it
