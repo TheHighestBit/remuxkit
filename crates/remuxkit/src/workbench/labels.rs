@@ -105,10 +105,15 @@ pub(super) fn spatial_tip(a: &AudioTrack) -> Option<String> {
     }
 }
 
+/// Behind the ES or EX chip
+pub(super) fn extended_surround_tip(a: &AudioTrack) -> Option<String> {
+    a.extended_surround.map(|_| "6.1 · back centre".to_owned())
+}
+
 /// The DTS-ES or Surround EX chip
 pub(super) fn extended_surround_chip(a: &AudioTrack) -> Option<Chip> {
     let extended = a.extended_surround?;
-    Some(Chip::new(extended.to_string(), |t| t.audio).tip(Some("6.1 · back centre".to_owned())))
+    Some(Chip::new(extended.to_string(), |t| t.audio).tip(extended_surround_tip(a)))
 }
 
 /// "DTS-HD MA", "TrueHD"

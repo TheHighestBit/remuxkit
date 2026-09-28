@@ -6,7 +6,9 @@ use remuxkit_core::probe::{AudioTrack, MediaInfo, SpatialAudio, Track, VideoTrac
 use remuxkit_core::spec::{Edit, RemuxSpec};
 
 use super::Message;
-use super::labels::{audio_format, codec_label, hdr_chips, layout, short_layout, spatial_tip};
+use super::labels::{
+    audio_format, codec_label, extended_surround_tip, hdr_chips, layout, short_layout, spatial_tip,
+};
 use crate::files::FileEntry;
 use crate::theme::{self, Element};
 use crate::widgets::{Chip, fact, mono};
@@ -118,17 +120,21 @@ fn facts(info: &MediaInfo) -> Vec<Chip> {
 
     if let Some(a) = audio.iter().find(|a| a.common.default).or(audio.first()) {
         let format = match a.spatial {
-            SpatialAudio::Atmos { .. } => "Atmos",
-            SpatialAudio::DtsX => "DTS:X",
-            SpatialAudio::None => audio_format(a),
+            SpatialAudio::Atmos { .. } => "Atmos".to_owned(),
+            SpatialAudio::DtsX => "DTS:X".to_owned(),
+            SpatialAudio::None => match a.extended_surround {
+                Some(extended) => format!("{} {extended}", audio_format(a)),
+                None => audio_format(a).to_owned(),
+            },
         };
 
         let label = match layout(a) {
             Some(l) => format!("{format} {}", short_layout(&l)),
-            None => format.to_owned(),
+            None => format,
         };
 
-        facts.push(Chip::new(label, |t| t.audio).tip(spatial_tip(a)));
+        let tip = spatial_tip(a).or_else(|| extended_surround_tip(a));
+        facts.push(Chip::new(label, |t| t.audio).tip(tip));
     }
 
     let c = &info.container;
