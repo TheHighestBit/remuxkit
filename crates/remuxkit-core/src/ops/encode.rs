@@ -400,6 +400,41 @@ mod tests {
     }
 
     #[test]
+    fn a_derived_track_is_made_beside_its_source_track() {
+        let probe = film();
+        let derived = TrackRef::input(1).nth_derived(1);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.keep_derived(derived, from_ref(&probe)).unwrap();
+        spec.transforms = vec![encoding(derived, AudioCodec::Ac3, Some(640))];
+        let graph = compiled(&spec, &probe);
+        let order = graph.order().unwrap();
+        let &[encode, _] = order.as_slice() else {
+            panic!("two steps, got {}", order.len());
+        };
+
+        let Step::Encode { tracks, .. } = &graph[encode].step else {
+            panic!("an encode");
+        };
+        assert_eq!(*tracks, [[derived]]);
+        insta::assert_snapshot!("derived", render(&graph));
+
+        // both extracted: mkvextract writes the TrueHD, and ffmpeg the
+        // AC-3 it makes of it
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(1), "in.en.thd"),
+            Extraction::track(derived, "in.en.ac3"),
+        ];
+        let graph = compiled(&spec, &probe);
+        let order = graph.order().unwrap();
+        let &[extract, encode, _] = order.as_slice() else {
+            panic!("three steps, got {}", order.len());
+        };
+        assert_eq!(graph[extract].writes, [PathBuf::from("in.en.thd")]);
+        let written = ["out.mkv.remuxkit-tmp.1.mka", "in.en.ac3"].map(PathBuf::from);
+        assert_eq!(graph[encode].writes, written);
+    }
+
+    #[test]
     fn one_run_makes_every_encode_of_a_source_in_the_specs_track_order() {
         let probe = film();
         let mut spec = truehd_to_flac(&probe);

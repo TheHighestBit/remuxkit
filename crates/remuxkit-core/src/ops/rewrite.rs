@@ -30,10 +30,10 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
         let common = input.track(track.id).map(|(_, common)| common);
         track.source == 0 && common.is_some_and(|c| c.number.is_some() && c.uid.is_some())
     };
-    let uids: HashSet<u64> = (spec.tracks.iter())
-        .filter_map(|t| input.track(t.id)?.1.uid)
-        .collect();
-    if !spec.tracks.iter().all(|t| numbered(t.track_ref())) || uids.len() < spec.tracks.len() {
+    // a derived track has no entry in the input to check, and no UID yet
+    let copied = || spec.tracks.iter().filter(|t| !t.track_ref().is_derived());
+    let uids: HashSet<u64> = copied().filter_map(|t| input.track(t.id)?.1.uid).collect();
+    if !copied().all(|t| numbered(t.track_ref())) || uids.len() < copied().count() {
         return false;
     }
 
@@ -70,6 +70,11 @@ pub(crate) fn add(
     let input = &context.sources[0];
     let mut tracks = Vec::new();
     for selection in &spec.tracks {
+        // TODO: the copy writes a derived track
+        if selection.track_ref().is_derived() {
+            continue;
+        }
+
         let Some((_, common)) = input.track(selection.id) else {
             continue;
         };

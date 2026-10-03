@@ -12,7 +12,7 @@ use crate::probe::{
 use crate::spec::{
     CmVersion, DolbyVision, DvTarget, Edit, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
     PeakSource, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection, TrackTransform,
-    VideoIntents, starting_rpu,
+    VideoIntents, kept_values, starting_rpu,
 };
 
 /// One track's conversion: the passes that make its stream what the spec
@@ -407,7 +407,8 @@ pub(crate) fn lower(
                 continue;
             };
             let to = TrackRef::new(source, id as u64);
-            if !point_selection_at_scratch(&mut lowered, *track, to, &audio.common) {
+            let kept = kept_values(*track, &audio.common);
+            if !point_selection_at_scratch(&mut lowered, *track, to, &kept) {
                 continue;
             }
 
@@ -443,23 +444,25 @@ pub(crate) fn lower(
 /// keeps its place in the output's track order.
 ///
 /// The UID is dropped, since the scratch track has a new one. Each `Keep`
-/// edit becomes the value of `source`, the source track. The scratch file
-/// does not have the source's language, name or flags to keep.
+/// edit becomes the value of `kept`. Those are the source track's values,
+/// or the baseline of a derived track. The scratch file has no language,
+/// name or flags to keep.
 ///
 /// Returns `false` when the spec keeps no such track
 fn point_selection_at_scratch(
     lowered: &mut RemuxSpec,
     track: TrackRef,
     scratch_track: TrackRef,
-    source: &TrackCommon,
+    kept: &TrackCommon,
 ) -> bool {
     let Some(selection) = lowered.track_mut(track) else {
         return false;
     };
     selection.source = scratch_track.source;
     selection.id = scratch_track.id;
+    selection.derived = scratch_track.derived;
     selection.uid = None;
-    resolve(selection, source);
+    resolve(selection, kept);
     let kind = selection.kind;
 
     // mkvmerge looks a sync up by the track its selection names. The rest
@@ -476,22 +479,19 @@ fn point_selection_at_scratch(
     true
 }
 
-/// Resolve user's edits with the source track's values
-pub(crate) fn resolve(selection: &mut TrackSelection, source: &TrackCommon) {
+/// Replaces each `Keep` edit of `selection` with the value of `kept`
+pub(crate) fn resolve(selection: &mut TrackSelection, kept: &TrackCommon) {
     for flag in TrackFlag::ALL {
         let edit = selection.flag_mut(flag);
         if edit.is_none() {
-            *edit = Some(flag.of(source));
+            *edit = Some(flag.of(kept));
         }
     }
     if selection.language.is_none() {
-        selection.language = source
-            .language_ietf
-            .clone()
-            .or_else(|| source.language.clone());
+        selection.language = kept.language_ietf.clone().or_else(|| kept.language.clone());
     }
     if selection.name == Edit::Keep {
-        selection.name = source.title.clone().map_or(Edit::Keep, Edit::Set);
+        selection.name = kept.title.clone().map_or(Edit::Keep, Edit::Set);
     }
 }
 
@@ -831,6 +831,57 @@ mod tests {
         assert_eq!(moved.name, Edit::Clear);
         // only what was left alone comes from the source
         assert_eq!(moved.default, Some(false));
+    }
+
+    #[test]
+    fn lowering_resolves_a_derived_track_from_its_baseline() {
+        let mut probe = info(vec![video(0), audio(1)]);
+        let Track::Audio(a) = &mut probe.tracks[1] else {
+            unreachable!()
+        };
+        a.common.codec = "truehd".to_owned();
+        a.common.uid = Some(101);
+        a.common.language = Some("eng".to_owned());
+        a.common.title = Some("Main".to_owned());
+        a.common.default = true;
+        a.common.commentary = true;
+        a.channels = Some(8);
+        let ac3 = AudioEncode {
+            codec: AudioCodec::Ac3,
+            bitrate_kbps: Some(640),
+            downmix: None,
+        };
+        let derived = TrackRef::input(1).nth_derived(1);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.keep_derived(derived, from_ref(&probe)).unwrap();
+        spec.transforms = vec![TrackTransform {
+            track: derived,
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(ac3),
+                sync: None,
+            }),
+        }];
+        let scratch = encode::Scratch {
+            path: "out.mkv.remuxkit-tmp.0.mka".into(),
+            tracks: vec![(derived, ac3)],
+        };
+
+        let lowered = lower(&spec, from_ref(&probe), &[], from_ref(&scratch)).spec;
+        let places: Vec<TrackRef> = lowered.tracks.iter().map(|t| t.track_ref()).collect();
+        assert_eq!(
+            places,
+            [TrackRef::input(0), TrackRef::input(1), TrackRef::new(1, 0)]
+        );
+        assert_eq!(lowered.tracks[1].uid, Some(101), "the source track stays");
+        assert!(lowered.transforms.is_empty());
+
+        // the language and the flags of the source track, without its
+        // default flag and its name
+        let made = &lowered.tracks[2];
+        assert_eq!(made.language.as_deref(), Some("eng"));
+        assert_eq!(made.commentary, Some(true));
+        assert_eq!(made.default, Some(false));
+        assert_eq!(made.name, Edit::Keep);
     }
 
     #[test]

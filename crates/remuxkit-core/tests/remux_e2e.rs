@@ -824,3 +824,64 @@ async fn an_encoded_track_is_kept_and_extracted_through_mkvmerge() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_derived_track_is_kept_beside_its_source_track_through_mkvmerge() {
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("derived");
+    // an English and a German AC-3
+    let input = synthesize(&tools.ffmpeg, &dir).await;
+    let output = dir.join("out.mkv");
+
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+    let derived = TrackRef::input(2).nth_derived(1);
+    spec.keep_derived(derived, std::slice::from_ref(&info))
+        .unwrap();
+    spec.track_mut(derived).unwrap().name = Edit::Set("Opus".to_owned());
+    spec.transforms = vec![TrackTransform {
+        track: derived,
+        intents: Intents::Audio(AudioIntents {
+            encode: Some(AudioEncode {
+                codec: AudioCodec::Opus,
+                bitrate_kbps: Some(64),
+                downmix: None,
+            }),
+            sync: None,
+        }),
+    }];
+
+    let mut running = job::run(&tools, &spec);
+    while running.events.recv().await.is_some() {}
+    let report = running.wait().await.unwrap();
+
+    assert_eq!(report.outcome, JobOutcome::Success);
+    match &report.verification {
+        Verification::Clean => {}
+        other => panic!("expected clean verification, got: {other:?}"),
+    }
+
+    // the Opus follows the German AC-3 it is made from, with that track's
+    // language and a name of its own
+    let written = report.output.as_ref().expect("the output was probed");
+    let audio: Vec<(&str, Option<&str>)> = written
+        .selectable()
+        .filter(|(kind, _)| *kind == probe::TrackKind::Audio)
+        .map(|(_, common)| (common.codec.as_str(), common.language.as_deref()))
+        .collect();
+    assert_eq!(
+        audio,
+        [
+            ("ac3", Some("eng")),
+            ("ac3", Some("ger")),
+            ("opus", Some("ger"))
+        ]
+    );
+    let opus = written.audio(3).expect("the fourth track");
+    assert_eq!(opus.common.title.as_deref(), Some("Opus"));
+    assert!(!opus.common.default);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

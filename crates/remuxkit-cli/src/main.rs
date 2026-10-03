@@ -37,9 +37,11 @@ enum Cli {
     ///
     /// Tracks are addressed by the `#N` ids shown by `probe`; an added
     /// file's tracks carry its letter, `A0` being the first `--add`'s
-    /// track 0 and `B0` the second's. Attachments have ids of their own,
-    /// listed by `probe` after the tracks. Id lists are comma-separated
-    /// (`--keep 0,1,A0`); list CLI options may also be repeated.
+    /// track 0 and `B0` the second's. `1.1` is the first track derived
+    /// from track 1, a new track that an `--encode` makes. Attachments
+    /// have ids of their own, listed by `probe` after the tracks. Id lists
+    /// are comma-separated (`--keep 0,1,A0`); list CLI options may also be
+    /// repeated.
     #[command(after_help = REMUX_EXAMPLES)]
     Remux {
         /// The media file to remux
@@ -285,6 +287,48 @@ struct RemuxOpts {
     dry_run: bool,
 }
 
+impl RemuxOpts {
+    /// Every track that a CLI option other than `--encode` names, with
+    /// the CLI option
+    fn named_tracks(&self) -> Vec<(&'static str, TrackRef)> {
+        let lists = [
+            ("--keep", self.keep.as_deref().unwrap_or_default()),
+            ("--default", &self.default),
+            ("--forced", &self.forced),
+            ("--sdh", &self.sdh),
+            ("--visual-impaired", &self.visual_impaired),
+            ("--commentary", &self.commentary),
+            ("--original", &self.original),
+            ("--text-descriptions", &self.text_descriptions),
+        ];
+        let listed = lists
+            .into_iter()
+            .flat_map(|(cli_option, tracks)| tracks.iter().map(move |t| (cli_option, *t)));
+        let languages = self.languages.iter().map(|(t, _)| ("--language", *t));
+        let names = self.names.iter().map(|(t, _)| ("--name", *t));
+        let downmixes = self.encode.downmix.iter().map(|(t, _)| ("--downmix", *t));
+        let syncs = self.sync.iter().map(|(t, _)| ("--sync", *t));
+        let extractions = [
+            ("--extract", &self.extract),
+            ("--extract-rpu", &self.extract_rpus),
+            ("--extract-hdr10plus", &self.extract_hdr10plus),
+        ];
+        let extracted = extractions.into_iter().flat_map(|(cli_option, items)| {
+            let tracks = items.iter().filter_map(|(subject, _)| subject.track());
+            tracks.map(move |track| (cli_option, track))
+        });
+
+        listed
+            .chain(languages)
+            .chain(names)
+            .chain(self.dolby_vision.named())
+            .chain(downmixes)
+            .chain(syncs)
+            .chain(extracted)
+            .collect()
+    }
+}
+
 /// The extraction CLI options, mapped onto an extract-only `RemuxSpec` by the
 /// extract command
 #[derive(clap::Args)]
@@ -464,7 +508,9 @@ impl DolbyVisionOpts {
 struct EncodeOpts {
     /// Encode an audio track, as `ID:CODEC` or `ID:CODEC,KBPS`. The codecs
     /// are `flac`, `opus`, `aac`, `eac3` and `ac3`. Every codec but `flac`
-    /// needs a bitrate in kbps: `--encode 1:opus,256` (repeatable)
+    /// needs a bitrate in kbps: `--encode 1:opus,256`. A derived id adds
+    /// the encode as a new track and leaves its source track as it is:
+    /// `--encode 1.1:ac3,640` (repeatable)
     #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS]")]
     encode: Vec<(TrackRef, AudioEncode)>,
 
@@ -528,7 +574,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --dv-generate 0
 
   Encode the first audio track to FLAC and the second to Opus at 256 kbps:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 1:flac --encode 2:opus,256";
+      remuxkit-cli remux in.mkv -o out.mkv --encode 1:flac --encode 2:opus,256
+
+  Keep the first audio track and add a named AC-3 made from it:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 1.1:ac3,640 --name \"1.1:AC-3 5.1\"";
 
 const EXTRACT_EXAMPLES: &str = "Examples:
   Write the English SDH subtitles beside the input, as in.en.sdh.sup:

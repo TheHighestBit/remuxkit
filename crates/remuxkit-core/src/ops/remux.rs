@@ -6,7 +6,7 @@ use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::{Attachment, MediaInfo, TrackKind};
-use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, attachment_name};
+use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, attachment_name, kept_values};
 
 /// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
 pub(crate) fn staging_path(output: &Path) -> PathBuf {
@@ -100,7 +100,8 @@ pub(crate) fn verify(
 
         // a converted or an encoded track is new to mkvmerge, so its UID
         // is new too. The lowering resolved its edits from the source
-        // track, and the same values are expected back
+        // track, or from the baseline of a derived track. The output is
+        // expected to hold those resolved values
         let probe = probes.get(selected.source);
         let intents = spec.transform(selected.track_ref());
         let converted = intents.zip(probe.and_then(|p| p.video(selected.id)));
@@ -110,7 +111,7 @@ pub(crate) fn verify(
             .or(encoded.map(|(_, source)| &source.common));
         let resolved = remade.map(|source| {
             let mut selection = selected.clone();
-            transform::resolve(&mut selection, source);
+            transform::resolve(&mut selection, &kept_values(selected.track_ref(), source));
             selection
         });
         let selected = resolved.as_ref().unwrap_or(selected);
@@ -334,6 +335,8 @@ fn show(value: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::probe::{
         DoviInfo, DvProfile, Enhancement, HdrFormat, RpuInfo, Track, TrackCommon, TrackHeader,
@@ -709,6 +712,71 @@ mod tests {
                 "track 0 colour primaries: expected 9, got (none)",
             ]
         );
+    }
+
+    #[test]
+    fn a_derived_track_is_checked_against_its_baseline() {
+        let mut main = common(1);
+        main.codec = "truehd".to_owned();
+        main.uid = Some(222);
+        main.language = Some("eng".to_owned());
+        main.title = Some("Main".to_owned());
+        main.default = true;
+        main.start_secs = Some(0.0);
+        main.duration_secs = Some(100.0);
+        let mut source = info(vec![video(0), audio(main.clone())]);
+        source.tracks[0].common_mut().unwrap().start_secs = Some(0.0);
+
+        let derived = TrackRef::input(1).nth_derived(1);
+        let mut spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+        spec.keep_derived(derived, from_ref(&source)).unwrap();
+        spec.transforms = vec![TrackTransform {
+            track: derived,
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(AudioEncode {
+                    codec: AudioCodec::Ac3,
+                    bitrate_kbps: Some(640),
+                    downmix: None,
+                }),
+                sync: None,
+            }),
+        }];
+        let checked = |made: TrackCommon| {
+            let mut output = info(vec![video(0), audio(main.clone()), audio(made)]);
+            output.tracks[0].common_mut().unwrap().start_secs = Some(0.0);
+            lines(&verify(&spec, &plan_context(&source), &output))
+        };
+
+        // the AC-3 as mkvmerge wrote it: ffmpeg's UID, the language of its
+        // source track, no name and no default flag
+        let made = TrackCommon {
+            index: 2,
+            codec: "ac3".to_owned(),
+            uid: Some(999),
+            title: None,
+            default: false,
+            bit_rate: Some(640_000),
+            ..main.clone()
+        };
+        assert_eq!(checked(made.clone()), Vec::<String>::new());
+
+        // the default flag of the source track is not the derived track's
+        let flagged = TrackCommon {
+            default: true,
+            ..made.clone()
+        };
+        assert_eq!(
+            checked(flagged),
+            ["track 2 default flag: expected unset, got set"]
+        );
+
+        // the source track in its place is not the encode
+        let copied = TrackCommon {
+            index: 2,
+            default: false,
+            ..main.clone()
+        };
+        assert_eq!(checked(copied), ["track 2 codec: expected ac3, got truehd"]);
     }
 
     #[test]

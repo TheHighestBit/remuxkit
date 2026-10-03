@@ -1,0 +1,19 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  add audio #1.1 (863.3 MiB)
+  audio #1.1 name: none → "AC-3 5.1"
+  audio #1.1 encode: truehd → ac3 · 640 kbps
+  extract audio #1.1 · in.en.ac3 · 863.3 MiB
+
+Warnings:
+  ! audio #1.1 carries Dolby Atmos: encoding it to ac3 drops the objects
+  ! audio #1.1 has 8 channels: encoding it to ac3 downmixes it to 6
+
+Steps:
+  1. encode (ffmpeg)
+  2. remux (mkvmerge)
+
+Estimate: 31.9 GiB → 32.7 GiB

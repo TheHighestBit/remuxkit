@@ -67,7 +67,8 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     // mkvextract's extractions first: a cancel during the long read is a clean
     // cancel even when the container step cannot be interrupted. A chain
     // that changes the stream writes the track's extraction itself, and
-    // ffmpeg writes an encoded track's
+    // ffmpeg writes an encoded track's. A derived track has the id of its
+    // source track, and mkvextract would write that track in its place
     let chained = chains
         .iter()
         .filter(|c| c.extraction.is_some())
@@ -76,7 +77,10 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         .transforms
         .iter()
         .filter(|t| t.intents.encode().is_some());
-    let skipped: Vec<TrackRef> = chained.chain(encoded.map(|t| t.track)).collect();
+    let skipped: Vec<TrackRef> = chained
+        .chain(encoded.map(|t| t.track))
+        .chain(spec.derived_tracks())
+        .collect();
     for source in 0..=spec.extras.len() {
         let args = mkvextract::args(spec, source, &skipped);
         if args.is_empty() {

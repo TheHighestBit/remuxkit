@@ -65,8 +65,8 @@ pub fn estimate(spec: &RemuxSpec, context: &PlanContext) -> Estimate {
     }
 }
 
-/// The kept tracks the spec encodes. Each gives its size now, then its
-/// size once encoded
+/// The kept tracks the spec encodes. Each gives the size of the track it
+/// replaces, 0 for a derived track, then its size once encoded
 fn encoded<'a>(
     spec: &'a RemuxSpec,
     probes: &'a [MediaInfo],
@@ -75,11 +75,14 @@ fn encoded<'a>(
         let encode = spec.transform(t.track_ref()).and_then(Intents::encode)?;
         let probe = probes.get(t.source)?;
         let (_, common) = probe.track(t.id)?;
+        // an encode replaces its track. A derived track replaces nothing
+        let replaced = if t.track_ref().is_derived() {
+            Some(0)
+        } else {
+            probe.track_size(common)
+        };
 
-        Some((
-            probe.track_size(common),
-            encoded_size(encode, common, probe),
-        ))
+        Some((replaced, encoded_size(encode, common, probe)))
     })
 }
 
@@ -122,6 +125,8 @@ fn sizes<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::spec::{AttachmentSelection, AudioIntents, Destination, TrackSelection};
     use crate::testing::{attachment, audio, info, plan_context, subtitle, video};
@@ -258,6 +263,33 @@ mod tests {
         spec.tracks
             .push(TrackSelection::keeping_from(1, &context.sources[1].tracks[1]).unwrap());
         assert_eq!(estimate(&spec, &context).output_bytes, None);
+    }
+
+    #[test]
+    fn a_derived_track_adds_its_encode_and_replaces_nothing() {
+        use crate::spec::{AudioCodec, AudioEncode, TrackTransform};
+        let mut probe = probe();
+        probe.tracks[1].common_mut().unwrap().duration_secs = Some(1000.0);
+        let derived = TrackRef::input(1).nth_derived(1);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.keep_derived(derived, from_ref(&probe)).unwrap();
+        spec.transforms.push(TrackTransform {
+            track: derived,
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(AudioEncode {
+                    codec: AudioCodec::Ac3,
+                    bitrate_kbps: Some(640),
+                    downmix: None,
+                }),
+                ..AudioIntents::default()
+            }),
+        });
+
+        // 640 kbps over 1000 s, beside the 100 MB track it is made from
+        assert_eq!(
+            estimate(&spec, &plan_context(&probe)).output_bytes,
+            Some(2_150_000_000 + 80_000_000)
+        );
     }
 
     #[test]

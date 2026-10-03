@@ -2,10 +2,13 @@ mod track;
 mod transform;
 mod validate;
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::probe::{self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackKind};
+use crate::probe::{
+    self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackCommon, TrackKind,
+};
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{
@@ -380,6 +383,48 @@ impl RemuxSpec {
             .map(|t| &t.intents)
     }
 
+    /// Every derived track the spec names, as a kept track, an extraction
+    /// or a transform. Each is listed once, in the order of the refs
+    pub fn derived_tracks(&self) -> Vec<TrackRef> {
+        let kept = self.tracks.iter().map(TrackSelection::track_ref);
+        let extracted = self.extracts.iter().filter_map(|e| e.subject().track());
+        let transformed = self.transforms.iter().map(|t| t.track);
+        let derived: BTreeSet<TrackRef> = kept
+            .chain(extracted)
+            .chain(transformed)
+            .filter(|track| track.is_derived())
+            .collect();
+
+        derived.into_iter().collect()
+    }
+
+    /// Keeps `track`, a derived track, with every edit left at `Keep`. Its
+    /// selection is inserted after the selection of its source track, and
+    /// after the derived tracks of that track with a lower number. When
+    /// the spec keeps none of those, the selection is appended.
+    ///
+    /// [`SpecError::UnknownTrack`] when `probes` hold no source track for
+    /// it, and [`SpecError::DuplicateTrack`] when the spec keeps it already
+    pub fn keep_derived(&mut self, track: TrackRef, probes: &[MediaInfo]) -> Result<(), SpecError> {
+        let source_track = probes.get(track.source).and_then(|probe| {
+            let is_source = |c: &TrackCommon| u64::from(c.index) == track.id;
+            (probe.tracks.iter()).find(|t| t.common().is_some_and(is_source))
+        });
+        let selection = source_track
+            .and_then(|source_track| TrackSelection::keeping_derived(track, source_track))
+            .ok_or(SpecError::UnknownTrack { track })?;
+        if self.track_mut(track).is_some() {
+            return Err(SpecError::DuplicateTrack { track });
+        }
+
+        let comes_before =
+            |t: &TrackSelection| t.track_ref().base() == track.base() && t.derived < track.derived;
+        let at = (self.tracks.iter().rposition(comes_before)).map_or(self.tracks.len(), |i| i + 1);
+        self.tracks.insert(at, selection);
+
+        Ok(())
+    }
+
     /// The input attachment ids the output keeps
     pub fn kept_attachments(&self) -> impl Iterator<Item = u64> {
         self.attachments.iter().filter_map(|a| match a {
@@ -612,7 +657,8 @@ impl TrackSelection {
             probes
                 .get(self.source)
                 .and_then(|p| p.track(self.id))
-                .is_some_and(|(_, c)| c.default)
+                // the default flag of a derived track starts off
+                .is_some_and(|(_, c)| !self.track_ref().is_derived() && c.default)
         })
     }
 
@@ -643,12 +689,51 @@ impl TrackSelection {
         })
     }
 
+    /// The selection of `track`, a derived track, with every edit left at
+    /// `Keep`. `source_track` is the probed track it is derived from. The
+    /// selection has no UID, because no file holds the track yet
+    pub fn keeping_derived(track: TrackRef, source_track: &Track) -> Option<TrackSelection> {
+        Some(TrackSelection {
+            derived: track.derived,
+            uid: None,
+            ..TrackSelection::keeping_from(track.source, source_track)?
+        })
+    }
+
     pub fn track_ref(&self) -> TrackRef {
         TrackRef {
             source: self.source,
             id: self.id,
             derived: self.derived,
         }
+    }
+}
+
+/// The values of a derived track before the edits of its selection. They
+/// are the values of `source`, the track it is derived from. Its default
+/// flag is off. Its name, UID, number, size, bit rate and frame count are
+/// unset, because no file holds the track yet
+pub fn derived_baseline(source: &TrackCommon) -> TrackCommon {
+    TrackCommon {
+        title: None,
+        default: false,
+        uid: None,
+        number: None,
+        size_bytes: None,
+        bit_rate: None,
+        frames: None,
+        ..source.clone()
+    }
+}
+
+/// The values that the `Keep` edits of `track` keep. `source` is the
+/// probed track with the id of `track`. A track of a file keeps the
+/// values of `source`. A derived track keeps its baseline
+pub fn kept_values(track: TrackRef, source: &TrackCommon) -> Cow<'_, TrackCommon> {
+    if track.is_derived() {
+        Cow::Owned(derived_baseline(source))
+    } else {
+        Cow::Borrowed(source)
     }
 }
 
@@ -1043,6 +1128,81 @@ mod tests {
             refs,
             [TrackRef::input(0), TrackRef::new(1, 0).nth_derived(1)]
         );
+    }
+
+    #[test]
+    fn a_derived_track_is_kept_after_its_source_track() {
+        let (probes, mut spec) = with_extra();
+        let audio = TrackRef::input(1);
+        let (first, second) = (audio.nth_derived(1), audio.nth_derived(2));
+        let refs = |spec: &RemuxSpec| -> Vec<TrackRef> {
+            spec.tracks.iter().map(TrackSelection::track_ref).collect()
+        };
+
+        spec.keep_derived(second, &probes).unwrap();
+        spec.keep_derived(first, &probes).unwrap();
+        let borrowed = [TrackRef::new(1, 0), TrackRef::new(1, 1)];
+        assert_eq!(
+            refs(&spec),
+            [
+                TrackRef::input(0),
+                audio,
+                first,
+                second,
+                borrowed[0],
+                borrowed[1]
+            ]
+        );
+        assert_eq!(spec.derived_tracks(), [first, second]);
+        let kept = spec.track_mut(first).unwrap();
+        assert_eq!((kept.kind, kept.uid), (TrackKind::Audio, None));
+
+        assert_eq!(
+            spec.keep_derived(first, &probes),
+            Err(SpecError::DuplicateTrack { track: first })
+        );
+        let unknown = TrackRef::input(9).nth_derived(1);
+        assert_eq!(
+            spec.keep_derived(unknown, &probes),
+            Err(SpecError::UnknownTrack { track: unknown })
+        );
+
+        // with its source track dropped, it goes last
+        spec.tracks.retain(|t| t.track_ref().base() != audio);
+        spec.keep_derived(first, &probes).unwrap();
+        assert_eq!(refs(&spec).last(), Some(&first));
+    }
+
+    #[test]
+    fn a_derived_track_keeps_its_baseline_not_its_source_tracks_values() {
+        let mut source = audio(1, Some(7));
+        {
+            let c = source.common_mut().unwrap();
+            c.default = true;
+            c.commentary = true;
+            c.language = Some("eng".to_owned());
+            c.title = Some("Main".to_owned());
+            c.size_bytes = Some(1000);
+        }
+        let probe = info(vec![video(0), source]);
+        let (_, common) = probe.track(1).unwrap();
+        let derived = TrackRef::input(1).nth_derived(1);
+
+        let baseline = kept_values(derived, common);
+        assert!(!baseline.default && baseline.commentary);
+        assert_eq!(baseline.language.as_deref(), Some("eng"));
+        assert_eq!((&baseline.title, baseline.uid), (&None, None));
+        assert_eq!(baseline.size_bytes, None);
+        let own = kept_values(TrackRef::input(1), common);
+        assert!(own.default && own.title.is_some() && own.uid == Some(7));
+
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        let probes = [probe];
+        spec.keep_derived(derived, &probes).unwrap();
+        let defaults: Vec<bool> = (spec.tracks.iter())
+            .map(|t| t.is_default(&probes))
+            .collect();
+        assert_eq!(defaults, [false, true, false]);
     }
 
     #[test]

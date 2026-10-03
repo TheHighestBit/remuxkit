@@ -5,8 +5,8 @@ use super::transform::{file_targets, has_hdr10plus, is_hevc, is_hlg, is_pq, targ
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
     DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Rates,
-    Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSync, carries_hdr10plus, carries_rpu,
-    default_layout, same_path,
+    Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync, carries_hdr10plus,
+    carries_rpu, default_layout, same_path,
 };
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
@@ -216,6 +216,17 @@ pub enum SpecError {
         channels: u32,
     },
 
+    #[error("track {track} has no encode, so it would only repeat track {}", track.base())]
+    DerivedWithoutEncode { track: TrackRef },
+
+    #[error(
+        "track {track} is derived from a {kind} track, and only an audio track has derived tracks"
+    )]
+    DerivedKind { track: TrackRef, kind: TrackKind },
+
+    #[error("track {track} is derived, so it has no UID yet, but its selection names one")]
+    DerivedWithUid { track: TrackRef },
+
     #[error("track {track} declares Dolby Vision, but its RPUs could not be read")]
     DolbyVisionRpuUnread { track: TrackRef },
 
@@ -325,6 +336,8 @@ impl RemuxSpec {
             }
         }
 
+        // the tracks of the files. A derived track is found by the track
+        // it is derived from
         let known: HashMap<TrackRef, (TrackKind, &TrackCommon)> = probes
             .iter()
             .enumerate()
@@ -348,13 +361,16 @@ impl RemuxSpec {
                 continue;
             }
 
-            match known.get(&track) {
+            match known.get(&track.base()) {
                 None => errors.push(SpecError::UnknownTrack { track }),
                 Some((kind, ..)) if *kind != t.kind => errors.push(SpecError::KindMismatch {
                     track,
                     spec: t.kind,
                     probed: *kind,
                 }),
+                // a derived track has no UID, so the UID of its source
+                // track is not compared
+                Some(_) if track.is_derived() => {}
                 Some((_, common)) => {
                     if let (Some(spec), Some(probed)) = (t.uid, common.uid)
                         && spec != probed
@@ -368,6 +384,8 @@ impl RemuxSpec {
                 }
             }
         }
+
+        errors.extend(derived_blockers(self, &known));
 
         let mut kept = std::collections::HashSet::new();
         let mut attached: Vec<&PathBuf> = Vec::new();
@@ -404,7 +422,7 @@ impl RemuxSpec {
             }
 
             match subject {
-                ExtractRef::Track(track) => match known.get(&track) {
+                ExtractRef::Track(track) => match known.get(&track.base()) {
                     None => errors.push(SpecError::UnknownTrack { track }),
                     // a converted track of a bare stream is written by its
                     // last pass, not by mkvextract
@@ -436,7 +454,9 @@ impl RemuxSpec {
                         errors.push(SpecError::ExtractNotMatroska { subject });
                     }
                 }
-                ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => match known.get(&track) {
+                ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => match known
+                    .get(&track.base())
+                {
                     None => errors.push(SpecError::UnknownTrack { track }),
                     // the pass reads the metadata out of the stream, and
                     // only these two containers hand it over
@@ -502,7 +522,7 @@ impl RemuxSpec {
                 errors.push(SpecError::UnknownSource { track });
                 continue;
             }
-            let Some((kind, _)) = known.get(&track) else {
+            let Some((kind, _)) = known.get(&track.base()) else {
                 errors.push(SpecError::UnknownTrack { track });
                 continue;
             };
@@ -607,7 +627,7 @@ impl RemuxSpec {
         });
         let mut encoded = Vec::new();
         for track in converted.chain(extracted) {
-            let common = known.get(&track).map(|(_, common)| common);
+            let common = known.get(&track.base()).map(|(_, common)| common);
             if common.is_some_and(|c| c.content_encoding_algorithms.is_some())
                 && !encoded.contains(&track)
             {
@@ -635,6 +655,37 @@ impl RemuxSpec {
     fn inputs(&self) -> impl Iterator<Item = &Path> {
         self.read_sources().chain(self.hdr_metadata_files())
     }
+}
+
+/// What is wrong with each derived track `spec` names. A derived track is
+/// an audio track that an encode makes, and its selection names no UID.
+/// `known` holds the tracks of the files. A derived track of a track that
+/// is not among them is reported where the spec names it
+fn derived_blockers(
+    spec: &RemuxSpec,
+    known: &HashMap<TrackRef, (TrackKind, &TrackCommon)>,
+) -> Vec<SpecError> {
+    let mut errors = Vec::new();
+    for track in spec.derived_tracks() {
+        let Some((kind, _)) = known.get(&track.base()) else {
+            continue;
+        };
+        if *kind != TrackKind::Audio {
+            errors.push(SpecError::DerivedKind { track, kind: *kind });
+            continue;
+        }
+
+        if spec.transform(track).and_then(Intents::encode).is_none() {
+            errors.push(SpecError::DerivedWithoutEncode { track });
+        }
+
+        let names_uid = |t: &TrackSelection| t.track_ref() == track && t.uid.is_some();
+        if spec.tracks.iter().any(names_uid) {
+            errors.push(SpecError::DerivedWithUid { track });
+        }
+    }
+
+    errors
 }
 
 /// What stops `encode` of the audio `track`, by what the probe says of
@@ -2508,6 +2559,128 @@ mod tests {
             bitrate_kbps,
             downmix,
         }
+    }
+
+    /// The spec keeping all of `probe`, with track 1.1 kept as well and
+    /// encoded to AC-3 at 192 kbps
+    fn with_derived(probe: &MediaInfo) -> (RemuxSpec, TrackRef) {
+        let derived = TrackRef::input(1).nth_derived(1);
+        let mut s = spec(probe);
+        s.keep_derived(derived, from_ref(probe)).unwrap();
+        s.transforms.push(TrackTransform {
+            track: derived,
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(encode(AudioCodec::Ac3, Some(192), None)),
+                ..AudioIntents::default()
+            }),
+        });
+
+        (s, derived)
+    }
+
+    #[test]
+    fn a_derived_track_is_kept_or_extracted_beside_its_source_track() {
+        let probe = matroska();
+        let context = plan_context(&probe);
+        let (mut s, derived) = with_derived(&probe);
+        assert_eq!(s.validate(&context), Ok(()));
+
+        // the source track may be dropped: the encode reads the file
+        s.tracks.retain(|t| t.track_ref() != derived.base());
+        assert_eq!(s.validate(&context), Ok(()));
+
+        // an extraction alone uses the encode too
+        s.tracks.retain(|t| t.track_ref() != derived);
+        assert_eq!(
+            s.validate(&context),
+            Err(vec![SpecError::TransformUnused { track: derived }])
+        );
+        s.extracts.push(Extraction::track(derived, "out.ac3"));
+        assert_eq!(s.validate(&context), Ok(()));
+    }
+
+    #[test]
+    fn a_derived_track_needs_an_encode() {
+        let probe = matroska();
+        let context = plan_context(&probe);
+        let (mut s, derived) = with_derived(&probe);
+        let without = SpecError::DerivedWithoutEncode { track: derived };
+
+        s.transforms.clear();
+        assert_eq!(s.validate(&context), Err(vec![without.clone()]));
+        assert_eq!(
+            without.to_string(),
+            "track 1.1 has no encode, so it would only repeat track 1"
+        );
+
+        // a sync alone does not make a stream of its own
+        s.transforms.push(TrackTransform {
+            track: derived,
+            intents: Intents::Audio(AudioIntents {
+                sync: Some(TrackSync {
+                    shift_ms: 250,
+                    stretch: None,
+                }),
+                encode: None,
+            }),
+        });
+        assert_eq!(s.validate(&context), Err(vec![without]));
+    }
+
+    #[test]
+    fn only_an_audio_track_has_derived_tracks() {
+        let probe = matroska();
+        let derived = TrackRef::input(2).nth_derived(1);
+        let mut s = spec(&probe);
+        s.keep_derived(derived, from_ref(&probe)).unwrap();
+
+        let refused = SpecError::DerivedKind {
+            track: derived,
+            kind: TrackKind::Subtitle,
+        };
+        assert_eq!(
+            s.validate(&plan_context(&probe)),
+            Err(vec![refused.clone()])
+        );
+        assert_eq!(
+            refused.to_string(),
+            "track 2.1 is derived from a subtitle track, and only an audio track has derived tracks"
+        );
+    }
+
+    #[test]
+    fn a_derived_selection_names_no_uid() {
+        let probe = matroska();
+        let (mut s, derived) = with_derived(&probe);
+        s.track_mut(derived).unwrap().uid = Some(7);
+
+        let refused = SpecError::DerivedWithUid { track: derived };
+        assert_eq!(
+            s.validate(&plan_context(&probe)),
+            Err(vec![refused.clone()])
+        );
+        assert_eq!(
+            refused.to_string(),
+            "track 1.1 is derived, so it has no UID yet, but its selection names one"
+        );
+    }
+
+    #[test]
+    fn a_derived_track_of_no_track_is_unknown() {
+        let probe = matroska();
+        let (mut s, derived) = with_derived(&probe);
+        let unknown = TrackRef::input(9).nth_derived(1);
+        s.track_mut(derived).unwrap().id = 9;
+        s.transforms[0].track = unknown;
+
+        assert_eq!(
+            s.validate(&plan_context(&probe)),
+            Err(vec![
+                SpecError::UnknownTrack { track: unknown },
+                SpecError::UnknownTrack { track: unknown },
+            ]),
+            "once for the selection and once for the transform"
+        );
     }
 
     #[test]

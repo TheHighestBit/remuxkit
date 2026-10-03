@@ -183,6 +183,14 @@ fn build_spec(
             );
         }
     }
+
+    // an in-place edit keeps the container's tracks, so a derived track
+    // can only be extracted
+    if !opts.in_place {
+        let named_tracks = opts.named_tracks();
+        super::transform::keep_derived_tracks(&mut spec, probes, &opts.encode, &named_tracks)?;
+    }
+
     if let Some(keep) = &opts.keep {
         spec.select_tracks(keep)
             .map_err(|e| anyhow::anyhow!("--keep: {e}"))?;
@@ -1371,6 +1379,88 @@ mod tests {
         opts.encode.encode = vec![flac];
         opts.encode.downmix = vec![(TrackRef::input(2), Downmix::Stereo)];
         assert_eq!(error(&opts), "--downmix: track 2 has no --encode");
+    }
+
+    #[test]
+    fn dry_run_renders_a_derived_track() {
+        let info = fixture("green-mile");
+        let derived = TrackRef::input(1).nth_derived(1);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(derived, encode(AudioCodec::Ac3, Some(640)))];
+        opts.names = vec![(derived, "AC-3 5.1".to_owned())];
+        opts.extract = vec![(ExtractRef::Track(derived), None)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(
+            refs[..3],
+            [TrackRef::input(0), TrackRef::input(1), derived],
+            "right after its source track"
+        );
+
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-derived", rendered);
+    }
+
+    #[test]
+    fn only_an_encode_makes_a_derived_track() {
+        let info = fixture("green-mile");
+        let built = |opts: &RemuxOpts| {
+            let output = (!opts.in_place).then(|| "out.mkv".into());
+            build_spec(from_ref(&info), "in.mkv".into(), output, opts)
+        };
+        let error = |opts: &RemuxOpts| built(opts).unwrap_err().to_string();
+        let derived = TrackRef::input(1).nth_derived(1);
+
+        let mut opts = remux_opts();
+        opts.names = vec![(derived, "AC-3".to_owned())];
+        assert_eq!(error(&opts), "--name: track 1.1 has no --encode");
+        let mut opts = remux_opts();
+        opts.sync = vec![(derived, shift(250))];
+        assert_eq!(error(&opts), "--sync: track 1.1 has no --encode");
+        let mut opts = remux_opts();
+        opts.keep = Some(vec![TrackRef::input(0), derived]);
+        assert_eq!(error(&opts), "--keep: track 1.1 has no --encode");
+
+        let unknown = TrackRef::input(99).nth_derived(1);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(unknown, encode(AudioCodec::Ac3, Some(640)))];
+        assert_eq!(
+            error(&opts),
+            "--encode: track 99.1 is derived from track 99, which does not exist"
+        );
+
+        // with its encode, the other CLI options find it
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(derived, encode(AudioCodec::Ac3, Some(640)))];
+        opts.sync = vec![(derived, shift(250))];
+        opts.keep = Some(vec![TrackRef::input(0), derived]);
+        opts.default = vec![derived];
+        let spec = built(&opts).unwrap();
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+        assert_eq!(spec.tracks[1].track_ref(), derived);
+        assert_eq!(spec.tracks[1].default, Some(true));
+
+        // in place the container keeps its tracks: the encode is only
+        // extracted
+        let mut opts = remux_opts();
+        opts.in_place = true;
+        opts.title = Some("A Different Title".to_owned());
+        opts.encode.encode = vec![(derived, encode(AudioCodec::Ac3, Some(640)))];
+        opts.extract = vec![(ExtractRef::Track(derived), None)];
+        let spec = built(&opts).unwrap();
+        assert!(spec.tracks.iter().all(|t| !t.track_ref().is_derived()));
+        let p = plan(&spec, &plan_context(&info));
+        assert_eq!(p.errors, Vec::new());
+        let engines: Vec<&str> = p.steps.iter().map(|s| s.engine).collect();
+        assert_eq!(engines, ["ffmpeg", "mkvpropedit"]);
     }
 
     #[test]

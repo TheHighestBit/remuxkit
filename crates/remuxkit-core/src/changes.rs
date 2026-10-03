@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::estimate::encoded_size;
 use crate::languages;
 use crate::plan::PlanContext;
@@ -9,7 +11,7 @@ use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
     HdrMetadataFiles, Intents, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    VideoIntents, attachment_name, has_hdr10plus, starting_rpu,
+    VideoIntents, attachment_name, derived_baseline, has_hdr10plus, kept_values, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -25,11 +27,14 @@ pub enum Change {
         /// The track's size, when the probe knows it
         saves: Option<u64>,
     },
-    /// A track borrowed from an extra
+    /// A track the input does not have. It is borrowed from an extra, or
+    /// it is a derived track
     Add {
         track: TrackRef,
         kind: TrackKind,
-        /// The track's size, when its probe knows it
+        /// The track's size, when it is known. It is what the probe says
+        /// of a borrowed track, and the encode's estimated size for a
+        /// derived one
         size: Option<u64>,
     },
     /// Kept tracks leave source order
@@ -673,10 +678,7 @@ fn video_changes(
 /// Calculates the differences between the sources and the resulting
 /// file
 pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
-    let PlanContext {
-        sources: probes,
-        files,
-    } = context;
+    let probes = &context.sources;
     let mut out = Vec::new();
     let input = &probes[0];
 
@@ -715,6 +717,7 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
         })
         .collect();
 
+    let derived_tracks = spec.derived_tracks();
     for &(track, kind, common, size) in &source {
         let selected = spec.tracks.iter().find(|t| t.track_ref() == track);
         match (selected, track.source) {
@@ -731,69 +734,52 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
             }
         }
 
-        if let Some(intents) = spec.transform(track) {
-            let kept =
-                selected.is_some() && matches!(spec.destination, Destination::NewFile { .. });
-            out.extend(transform_changes(
-                track,
-                kind,
-                kept,
-                spec,
-                intents,
-                &probes[track.source],
-                files,
-            ));
-        }
+        // an encoded track's file has the encode's estimated size, not
+        // the track's
+        let probe = &probes[track.source];
+        let encode_size = |track: TrackRef| {
+            let encode = spec.transform(track).and_then(Intents::encode);
+            encode.map(|encode| encoded_size(encode, common, probe))
+        };
+        let file_size = encode_size(track).unwrap_or(size);
+        out.extend(transform_and_extraction_changes(
+            spec, context, track, kind, file_size,
+        ));
 
-        // extractions should be kept last here so they are reported after the
-        // track's own changes in the GUI job preview
-        let extracted = spec.extracts.iter().find_map(|e| match e {
-            Extraction::Track { track: t, path } if *t == track => Some(path),
-            _ => None,
-        });
-        if let Some(path) = extracted {
-            // an encoded track's file has the encode's estimated size, not
-            // the track's
-            let size = match spec.transform(track).and_then(Intents::encode) {
-                Some(encode) => encoded_size(encode, common, &probes[track.source]),
-                None => size,
-            };
-            out.push(Change::Extract {
-                track,
-                kind,
-                path: path.clone(),
-                size,
-            });
-        }
-        for e in &spec.extracts {
-            match e {
-                Extraction::Rpu { track: t, path } if *t == track => {
-                    out.push(Change::ExtractRpu {
-                        track,
-                        path: path.clone(),
-                    });
-                }
-                Extraction::Hdr10Plus { track: t, path } if *t == track => {
-                    out.push(Change::ExtractHdr10Plus {
-                        track,
-                        path: path.clone(),
-                    });
-                }
-                _ => {}
+        // the lines of a derived track come right after its source track's
+        for &derived in derived_tracks.iter().filter(|d| d.base() == track) {
+            let derived_size = encode_size(derived).flatten();
+            if let Some(selected) = spec.tracks.iter().find(|t| t.track_ref() == derived) {
+                out.push(Change::Add {
+                    track: derived,
+                    kind,
+                    size: derived_size,
+                });
+                track_changes(&mut out, selected, kind, &derived_baseline(common));
             }
+
+            out.extend(transform_and_extraction_changes(
+                spec,
+                context,
+                derived,
+                kind,
+                derived_size,
+            ));
         }
     }
 
     for kind in [TrackKind::Video, TrackKind::Audio, TrackKind::Subtitle] {
-        // kept tracks of the class in output order, with their probed state
-        let kept: Vec<(&TrackSelection, &TrackCommon)> = spec
+        // kept tracks of the class in output order, each with the values
+        // its `Keep` edits keep
+        let kept: Vec<(&TrackSelection, Cow<'_, TrackCommon>)> = spec
             .tracks
             .iter()
             .filter(|t| t.kind == kind)
             .filter_map(|t| {
+                let track = t.track_ref();
                 let (_, _, common, _) =
-                    source.iter().find(|(track, ..)| *track == t.track_ref())?;
-                Some((t, *common))
+                    (source.iter()).find(|(probed, ..)| *probed == track.base())?;
+                Some((t, kept_values(track, common)))
             })
             .collect();
 
@@ -860,6 +846,62 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
             name: attachment_name(path, name),
             size: std::fs::metadata(path).ok().map(|m| m.len()),
         });
+    }
+
+    out
+}
+
+/// The lines of the transform of `track`, then of its extractions.
+/// `file_size` is the size of the track's extracted file
+fn transform_and_extraction_changes(
+    spec: &RemuxSpec,
+    context: &PlanContext,
+    track: TrackRef,
+    kind: TrackKind,
+    file_size: Option<u64>,
+) -> Vec<Change> {
+    let mut out = Vec::new();
+    if let Some(intents) = spec.transform(track) {
+        let selected = spec.tracks.iter().any(|t| t.track_ref() == track);
+        let kept = selected && matches!(spec.destination, Destination::NewFile { .. });
+        let probe = &context.sources[track.source];
+        out.extend(transform_changes(
+            track,
+            kind,
+            kept,
+            spec,
+            intents,
+            probe,
+            &context.files,
+        ));
+    }
+
+    // extractions should be kept last here so they are reported after the
+    // track's own changes in the GUI job preview
+    for e in &spec.extracts {
+        match e {
+            Extraction::Track { track: t, path } if *t == track => {
+                out.push(Change::Extract {
+                    track,
+                    kind,
+                    path: path.clone(),
+                    size: file_size,
+                });
+            }
+            Extraction::Rpu { track: t, path } if *t == track => {
+                out.push(Change::ExtractRpu {
+                    track,
+                    path: path.clone(),
+                });
+            }
+            Extraction::Hdr10Plus { track: t, path } if *t == track => {
+                out.push(Change::ExtractHdr10Plus {
+                    track,
+                    path: path.clone(),
+                });
+            }
+            _ => {}
+        }
     }
 
     out
@@ -947,6 +989,7 @@ mod tests {
     };
     use crate::testing::{attachment, audio, hdr10, info, plan_context, subtitle, video};
     use std::path::PathBuf;
+    use std::slice::from_ref;
 
     fn spec(probe: &MediaInfo) -> RemuxSpec {
         RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv")
@@ -1879,6 +1922,69 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(lines, ["audio #1 sync: -80 ms"]);
+    }
+
+    #[test]
+    fn a_derived_track_reads_as_an_added_track_after_its_source_track() {
+        let mut main = audio(1);
+        {
+            let c = main.common_mut().unwrap();
+            c.codec = "truehd".to_owned();
+            c.default = true;
+            c.language = Some("eng".to_owned());
+            c.title = Some("Main".to_owned());
+            c.duration_secs = Some(6000.0);
+        }
+        let probe = info(vec![video(0), main, subtitle(2)]);
+        let derived = TrackRef::input(1).nth_derived(1);
+        let mut s = spec(&probe);
+        s.keep_derived(derived, from_ref(&probe)).unwrap();
+        s.transforms.push(TrackTransform {
+            track: derived,
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(AudioEncode {
+                    codec: spec::AudioCodec::Ac3,
+                    bitrate_kbps: Some(640),
+                    downmix: None,
+                }),
+                sync: None,
+            }),
+        });
+        let lines = |s: &RemuxSpec| -> Vec<String> {
+            let found = changes(s, &plan_context(&probe));
+            found.iter().map(ToString::to_string).collect()
+        };
+
+        // 640 kbps over 6000 s
+        let add = "add audio #1.1 (457.8 MiB)";
+        let encode = "audio #1.1 encode: truehd → ac3 · 640 kbps";
+        assert_eq!(lines(&s), [add, encode]);
+
+        // its edits are compared with its baseline: no name, the default
+        // flag off, the language of its source track
+        let selection = s.track_mut(derived).unwrap();
+        selection.name = Edit::Set("Main".to_owned());
+        selection.language = Some("en".to_owned());
+        selection.default = Some(true);
+        assert_eq!(
+            lines(&s),
+            [
+                add,
+                "audio #1.1 name: none → \"Main\"",
+                encode,
+                "default audio: #1 → #1, #1.1",
+            ]
+        );
+
+        // extracted alone, it adds no track and leaves the container alone
+        s.tracks.retain(|t| t.track_ref() != derived);
+        s.extracts.push(Extraction::track(derived, "in.en.ac3"));
+        assert_eq!(
+            lines(&s),
+            [encode, "extract audio #1.1 · in.en.ac3 · 457.8 MiB"]
+        );
+        let found = changes(&s, &plan_context(&probe));
+        assert!(!found.iter().any(Change::touches_container));
     }
 
     #[test]

@@ -193,8 +193,14 @@ fn extractable<'p>(
             )
         })?;
 
+    // a derived track is found by its source track. Its identity selection
+    // keeps the derived number
     let found = probe.tracks.iter().find_map(|t| {
-        let identity = TrackSelection::keeping_from(track.source, t)?;
+        let identity = if track.is_derived() {
+            TrackSelection::keeping_derived(track, t)?
+        } else {
+            TrackSelection::keeping_from(track.source, t)?
+        };
         if identity.id != track.id {
             return None;
         }
@@ -208,6 +214,10 @@ fn extractable<'p>(
     // encoded track by ffmpeg, which reads more than Matroska
     let converted_stream = probe.container.is_hevc_stream() && spec.transform(track).is_some();
     let encoded = spec.transform(track).and_then(Intents::encode).is_some();
+    anyhow::ensure!(
+        !track.is_derived() || encoded,
+        "track {track} has no --encode"
+    );
     anyhow::ensure!(
         probe.container.is_matroska() || converted_stream || encoded,
         "track {track}: `{}` is not a Matroska file",
@@ -589,6 +599,39 @@ mod tests {
                 .starts_with("--encode: track 99 does not exist"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn a_derived_id_writes_the_encode_beside_its_source_track() {
+        let green = fixture("green-mile");
+        let derived = TrackRef::input(2).nth_derived(1);
+        let ac3 = AudioEncode {
+            codec: AudioCodec::Ac3,
+            bitrate_kbps: Some(192),
+            downmix: None,
+        };
+        let mut opts = extract_opts();
+        opts.items = vec![(track(2), None)];
+        opts.encode.encode = vec![(derived, ac3)];
+        opts.encode.downmix = vec![(derived, Downmix::Stereo)];
+
+        // both are AC-3, so the second name takes the derived track's id
+        let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(
+            paths(&spec),
+            [Path::new("in.en.ac3"), Path::new("in.en.2.1.ac3")]
+        );
+        assert_eq!(spec.validate(&plan_context(&green)), Ok(()));
+        assert!(
+            spec.tracks.iter().all(|t| !t.track_ref().is_derived()),
+            "the container is left alone"
+        );
+
+        opts.items = vec![(ExtractRef::Track(derived), None)];
+        opts.encode.encode.clear();
+        opts.encode.downmix.clear();
+        let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
+        assert_eq!(err.to_string(), "track 2.1 has no --encode");
     }
 
     #[test]

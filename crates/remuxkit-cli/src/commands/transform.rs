@@ -1,7 +1,7 @@
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec,
-    RpuSource, TrackRef, TrackSync, TrackTransform, VideoIntents,
+    RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoIntents,
 };
 
 use crate::{DolbyVisionOpts, EncodeOpts};
@@ -124,6 +124,39 @@ pub(super) fn add_encodes(spec: &mut RemuxSpec, opts: &EncodeOpts) -> anyhow::Re
                 encode: Some(encode),
             }),
         });
+    }
+
+    Ok(())
+}
+
+/// Keeps each derived track that an `--encode` names, right after its
+/// source track. Every other CLI option then finds its selection.
+/// `named_tracks` holds the tracks those CLI options name. A derived
+/// track among them without an `--encode` of it is refused, since only an
+/// encode makes one
+pub(super) fn keep_derived_tracks(
+    spec: &mut RemuxSpec,
+    probes: &[MediaInfo],
+    opts: &EncodeOpts,
+    named_tracks: &[(&str, TrackRef)],
+) -> anyhow::Result<()> {
+    let encoded = |track: TrackRef| opts.encode.iter().any(|(t, _)| *t == track);
+    for &(cli_option, track) in named_tracks {
+        anyhow::ensure!(
+            !track.is_derived() || encoded(track),
+            "{cli_option}: track {track} has no --encode"
+        );
+    }
+
+    for &(track, _) in opts.encode.iter().filter(|(t, _)| t.is_derived()) {
+        match spec.keep_derived(track, probes) {
+            // a second `--encode` of the track is refused by `add_encodes`
+            Ok(()) | Err(SpecError::DuplicateTrack { .. }) => {}
+            Err(_) => anyhow::bail!(
+                "--encode: track {track} is derived from track {}, which does not exist",
+                track.base()
+            ),
+        }
     }
 
     Ok(())
