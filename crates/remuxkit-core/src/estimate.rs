@@ -113,10 +113,7 @@ fn sizes<'a>(
     kept: bool,
 ) -> impl Iterator<Item = Option<u64>> + 'a {
     probe.selectable().filter_map(move |(_, common)| {
-        let track = TrackRef {
-            source,
-            id: u64::from(common.index),
-        };
+        let track = TrackRef::new(source, u64::from(common.index));
         let selected = spec.tracks.iter().any(|s| s.track_ref() == track);
 
         (selected == kept).then(|| probe.track_size(common))
@@ -250,12 +247,8 @@ mod tests {
         spec.extras.push("extra.mkv".into());
         spec.tracks
             .push(TrackSelection::keeping_from(1, &context.sources[1].tracks[0]).unwrap());
-        spec.select_tracks(&[
-            TrackRef::input(0),
-            TrackRef::input(2),
-            TrackRef { source: 1, id: 0 },
-        ])
-        .unwrap();
+        spec.select_tracks(&[TrackRef::input(0), TrackRef::input(2), TrackRef::new(1, 0)])
+            .unwrap();
         let e = estimate(&spec, &context);
         assert_eq!(e.input_bytes, Some(2_150_000_000));
         assert_eq!(e.output_bytes, Some(2_350_000_000));
@@ -311,7 +304,7 @@ mod tests {
         };
         let mut spec = RemuxSpec::keeping_all(&context.sources[0], "in.mkv", "out.mkv");
         spec.add_extra("extra.mkv".into(), &context.sources[1]);
-        let borrowed = TrackRef { source: 1, id: 0 };
+        let borrowed = TrackRef::new(1, 0);
         spec.transforms = vec![encode(borrowed, AudioCodec::Ac3, Some(640))];
         assert_eq!(
             estimate(&spec, &context).output_bytes,

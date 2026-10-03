@@ -376,10 +376,7 @@ pub(crate) fn lower(
         let Some(mut video) = video else {
             continue;
         };
-        let to = TrackRef {
-            source: lowered.extras.len() + 1,
-            id: 0,
-        };
+        let to = TrackRef::new(lowered.extras.len() + 1, 0);
         if !point_selection_at_scratch(&mut lowered, *track, to, &video.common) {
             continue;
         }
@@ -409,10 +406,7 @@ pub(crate) fn lower(
             let Some(mut audio) = audio else {
                 continue;
             };
-            let to = TrackRef {
-                source,
-                id: id as u64,
-            };
+            let to = TrackRef::new(source, id as u64);
             if !point_selection_at_scratch(&mut lowered, *track, to, &audio.common) {
                 continue;
             }
@@ -892,7 +886,7 @@ mod tests {
         assert_eq!(lowered.extras, from_ref(&scratch.path));
         assert_eq!(encoded, [1]);
         let places: Vec<TrackRef> = lowered.tracks.iter().map(|t| t.track_ref()).collect();
-        let scratch_track = |id| TrackRef { source: 1, id };
+        let scratch_track = |id| TrackRef::new(1, id);
         assert_eq!(
             places,
             [TrackRef::input(0), scratch_track(0), scratch_track(1)]

@@ -407,7 +407,7 @@ mod tests {
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
         assert!(err.to_string().contains("listed twice"), "got: {err}");
 
-        opts.items = vec![(ExtractRef::Track(TrackRef { source: 1, id: 0 }), None)];
+        opts.items = vec![(ExtractRef::Track(TrackRef::new(1, 0)), None)];
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
         assert!(err.to_string().contains("no added file A"), "got: {err}");
 

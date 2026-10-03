@@ -331,7 +331,7 @@ impl RemuxSpec {
             .flat_map(|(source, probe)| {
                 probe.selectable().map(move |(kind, common)| {
                     let id = u64::from(common.index);
-                    (TrackRef { source, id }, (kind, common))
+                    (TrackRef::new(source, id), (kind, common))
                 })
             })
             .collect();
@@ -1282,8 +1282,8 @@ mod tests {
             [
                 TrackRef::input(0),
                 TrackRef::input(1),
-                TrackRef { source: 1, id: 0 },
-                TrackRef { source: 1, id: 1 },
+                TrackRef::new(1, 0),
+                TrackRef::new(1, 1),
             ]
         );
 
@@ -1300,15 +1300,15 @@ mod tests {
             broken.validate(&context),
             Err(vec![
                 SpecError::UidMismatch {
-                    track: TrackRef { source: 1, id: 0 },
+                    track: TrackRef::new(1, 0),
                     spec: 8,
                     probed: 9,
                 },
                 SpecError::UnknownTrack {
-                    track: TrackRef { source: 1, id: 5 }
+                    track: TrackRef::new(1, 5)
                 },
                 SpecError::UnknownSource {
-                    track: TrackRef { source: 2, id: 1 }
+                    track: TrackRef::new(2, 1)
                 },
             ])
         );
@@ -1582,10 +1582,8 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         assert_eq!(spec.add_extra("extra.mkv".into(), &extra), Some(1));
         assert_eq!(spec.add_extra("more.mkv".into(), &extra), Some(2));
-        spec.extracts.push(Extraction::track(
-            TrackRef { source: 1, id: 1 },
-            "extra.ac3",
-        ));
+        spec.extracts
+            .push(Extraction::track(TrackRef::new(1, 1), "extra.ac3"));
         spec.tracks.retain(|t| t.source != 1);
 
         // mkvextract reads the extra: its path is no output
@@ -1607,12 +1605,12 @@ mod tests {
         );
 
         // once the extraction goes, the extra goes and the next moves up
-        spec.extracts = vec![Extraction::track(TrackRef { source: 2, id: 1 }, "more.ac3")];
+        spec.extracts = vec![Extraction::track(TrackRef::new(2, 1), "more.ac3")];
         spec.prune_extras();
         assert_eq!(spec.extras, [PathBuf::from("more.mkv")]);
         assert_eq!(
             spec.extracts,
-            [Extraction::track(TrackRef { source: 1, id: 1 }, "more.ac3")]
+            [Extraction::track(TrackRef::new(1, 1), "more.ac3")]
         );
         assert_eq!(
             spec.validate(&PlanContext {
@@ -1895,9 +1893,7 @@ mod tests {
         // tracks and sources the probes do not have
         let mut unknown = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         unknown.transforms.push(to_dv81(TrackRef::input(9)));
-        unknown
-            .transforms
-            .push(to_dv81(TrackRef { source: 1, id: 0 }));
+        unknown.transforms.push(to_dv81(TrackRef::new(1, 0)));
         assert_eq!(
             unknown.validate(&plan_context(&probe)),
             Err(vec![
@@ -1905,7 +1901,7 @@ mod tests {
                     track: TrackRef::input(9)
                 },
                 SpecError::UnknownSource {
-                    track: TrackRef { source: 1, id: 0 }
+                    track: TrackRef::new(1, 0)
                 },
             ])
         );
@@ -2212,7 +2208,7 @@ mod tests {
         let extra = matroska();
         let mut borrowed = spec(&probe);
         let source = borrowed.add_extra("other.mkv".into(), &extra).unwrap();
-        let from_extra = TrackRef { source, id: 2 };
+        let from_extra = TrackRef::new(source, 2);
         borrowed.tracks.retain(|t| t.source == 0);
         borrowed
             .extracts
@@ -2376,7 +2372,7 @@ mod tests {
 
         let mut s = spec(&probe);
         let source = s.add_extra("subs.srt".into(), &srt).unwrap();
-        let borrowed = TrackRef { source, id: 0 };
+        let borrowed = TrackRef::new(source, 0);
         s.transforms.push(synced(borrowed, shift(-1500)));
         assert_eq!(
             s.validate(&PlanContext {

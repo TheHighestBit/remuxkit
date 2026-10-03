@@ -931,7 +931,7 @@ mod tests {
         opts.keep = Some(vec![
             TrackRef::input(0),
             TrackRef::input(1),
-            TrackRef { source: 1, id: 1 },
+            TrackRef::new(1, 1),
             TrackRef::input(4),
         ]);
         (probes, opts)
@@ -940,7 +940,7 @@ mod tests {
     #[test]
     fn builds_spec_with_an_added_file() {
         let (probes, mut opts) = with_extra();
-        let borrowed = TrackRef { source: 1, id: 1 };
+        let borrowed = TrackRef::new(1, 1);
         opts.default = vec![borrowed];
         opts.commentary = vec![borrowed];
         opts.languages = vec![(borrowed, "en".to_owned())];
@@ -976,7 +976,7 @@ mod tests {
 
         // an added file's track that is not kept is refused like any other
         let (probes, mut opts) = with_extra();
-        opts.forced = vec![TrackRef { source: 1, id: 2 }];
+        opts.forced = vec![TrackRef::new(1, 2)];
         let err = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap_err();
         assert!(err.to_string().contains("--forced: track A2"), "got: {err}");
     }
@@ -1021,7 +1021,7 @@ mod tests {
         // dropping the input's default audio leaves the borrowed track's
         // own flag standing: --keep decides before defaults yield
         let (probes, mut opts) = with_extra();
-        let a1 = TrackRef { source: 1, id: 1 };
+        let a1 = TrackRef::new(1, 1);
         opts.keep = Some(vec![TrackRef::input(0), a1, TrackRef::input(4)]);
 
         let spec = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
@@ -1033,7 +1033,7 @@ mod tests {
     #[test]
     fn dry_run_lists_the_sources() {
         let (probes, mut opts) = with_extra();
-        opts.default = vec![TrackRef { source: 1, id: 1 }];
+        opts.default = vec![TrackRef::new(1, 1)];
 
         let spec = build_spec(&probes, "in.mkv".into(), Some("out.mkv".into()), &opts).unwrap();
         let rendered = render_plan(
@@ -1287,7 +1287,7 @@ mod tests {
             "--sync: track 99 does not exist"
         );
         assert_eq!(
-            error(vec![(TrackRef { source: 1, id: 0 }, shift(250))], None),
+            error(vec![(TrackRef::new(1, 0), shift(250))], None),
             "--sync: track A0 does not exist"
         );
         assert_eq!(

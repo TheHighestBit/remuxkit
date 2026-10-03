@@ -770,7 +770,7 @@ mod tests {
     }
 
     fn borrowed(id: u64) -> TrackRef {
-        TrackRef { source: 1, id }
+        TrackRef::new(1, id)
     }
 
     fn refs(spec: &RemuxSpec) -> Vec<TrackRef> {
@@ -1598,7 +1598,7 @@ mod tests {
             a.common.language_ietf = Some("et".to_owned());
         }
         b.context.sources.push(info(vec![extra]));
-        let borrowed = TrackRef { source: 1, id: 0 };
+        let borrowed = TrackRef::new(1, 0);
         let mut spec = b.edits.spec.clone();
         spec.add_extra("commentary.ac3".into(), &b.context.sources[1]);
         b.edits = Edits::new(spec);

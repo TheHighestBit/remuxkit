@@ -575,7 +575,7 @@ mod tests {
             "the name is taken"
         );
         assert_eq!(
-            metadata_path(&spec, dir, ExtractRef::Rpu(TrackRef { source: 1, id: 0 })),
+            metadata_path(&spec, dir, ExtractRef::Rpu(TrackRef::new(1, 0))),
             None
         );
         assert_eq!(metadata_path(&spec, dir, ExtractRef::Attachment(1)), None);
@@ -928,7 +928,7 @@ mod tests {
             Some((TrackKind::Subtitle, "subrip"))
         );
         assert_eq!(expected(TrackRef::input(9)), None);
-        assert_eq!(expected(TrackRef { source: 1, id: 0 }), None);
+        assert_eq!(expected(TrackRef::new(1, 0)), None);
     }
 
     #[test]

@@ -144,7 +144,7 @@ mod tests {
         spec.extracts = vec![
             Extraction::attachment(1, "cover.jpg"),
             Extraction::track(TrackRef::input(2), "in.ac3"),
-            Extraction::track(TrackRef { source: 1, id: 0 }, "extra.ac3"),
+            Extraction::track(TrackRef::new(1, 0), "extra.ac3"),
         ];
         assert_eq!(
             args(&spec, 0, &[]),
@@ -162,10 +162,7 @@ mod tests {
             ["in.mkv", "attachments", "1:cover.jpg"].map(OsString::from)
         );
         // an extra's track of the same id is another track
-        assert_eq!(
-            args(&spec, 0, &[TrackRef { source: 1, id: 2 }]),
-            args(&spec, 0, &[])
-        );
+        assert_eq!(args(&spec, 0, &[TrackRef::new(1, 2)]), args(&spec, 0, &[]));
     }
 
     #[test]

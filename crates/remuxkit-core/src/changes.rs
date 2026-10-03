@@ -706,7 +706,7 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
             probe.selectable().map(move |(kind, common)| {
                 let id = u64::from(common.index);
                 (
-                    TrackRef { source, id },
+                    TrackRef::new(source, id),
                     kind,
                     common,
                     probe.track_size(common),
@@ -1158,7 +1158,7 @@ mod tests {
                 saves: None,
             },
             Change::Add {
-                track: TrackRef { source: 1, id: 0 },
+                track: TrackRef::new(1, 0),
                 kind: TrackKind::Audio,
                 size: None,
             },
@@ -1238,7 +1238,7 @@ mod tests {
     #[test]
     fn a_borrowed_track_is_an_add() {
         let (mut context, s) = with_extra();
-        let borrowed = TrackRef { source: 1, id: 0 };
+        let borrowed = TrackRef::new(1, 0);
         // the extra's subtitle stays home unmentioned; appended is source
         // order, not a reorder; its file's default flag comes along, so the
         // output would carry two unless it is demoted
@@ -1335,7 +1335,7 @@ mod tests {
         );
 
         // chosen outright, the line is back
-        let borrowed = TrackRef { source: 1, id: 0 };
+        let borrowed = TrackRef::new(1, 0);
         s.track_mut(borrowed).unwrap().default = Some(true);
         assert!(changes(&s, &context).iter().any(|c| matches!(
             c,
@@ -1453,7 +1453,7 @@ mod tests {
             ),
             (
                 Change::Add {
-                    track: TrackRef { source: 1, id: 0 },
+                    track: TrackRef::new(1, 0),
                     kind: TrackKind::Subtitle,
                     size: Some(215_444),
                 },

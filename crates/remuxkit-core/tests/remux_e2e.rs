@@ -571,8 +571,8 @@ async fn borrowed_tracks_round_trip_through_verification() {
 
     // the borrowed audio between the input's two, as the new default; the
     // subtitle tagged and named
-    let commentary = TrackRef { source: 1, id: 0 };
-    let subtitle = TrackRef { source: 2, id: 0 };
+    let commentary = TrackRef::new(1, 0);
+    let subtitle = TrackRef::new(2, 0);
     spec.select_tracks(&[
         TrackRef::input(0),
         TrackRef::input(1),
@@ -728,7 +728,7 @@ async fn a_sync_moves_the_audio_and_the_cues_of_a_kept_and_a_borrowed_subtitle()
     spec.transforms = vec![
         audio,
         synced(TrackRef::input(2), 250, None),
-        synced(TrackRef { source: 1, id: 0 }, -100, Some("25/24")),
+        synced(TrackRef::new(1, 0), -100, Some("25/24")),
     ];
 
     let audio_starts = packet_starts(&tools, &input, "a").await;

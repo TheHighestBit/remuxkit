@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(
             found,
             [Warning::DurationGap {
-                track: TrackRef { source: 1, id: 0 },
+                track: TrackRef::new(1, 0),
                 kind: TrackKind::Audio,
                 secs: 6900.0,
                 input_secs: 7200.0,

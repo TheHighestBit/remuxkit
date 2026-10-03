@@ -433,10 +433,7 @@ mod tests {
         extra.container.duration_secs = Some(5390.0);
         let mut spec = truehd_to_flac(&probe);
         let borrowed = spec.add_extra("extra.ac3".into(), &extra).unwrap();
-        let borrowed = TrackRef {
-            source: borrowed,
-            id: 0,
-        };
+        let borrowed = TrackRef::new(borrowed, 0);
         spec.transforms
             .push(encoding(borrowed, AudioCodec::Opus, Some(128)));
         let context = PlanContext {

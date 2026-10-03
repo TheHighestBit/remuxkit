@@ -330,6 +330,7 @@ mod tests {
         TrackSelection {
             source,
             id,
+            derived: 0,
             kind,
             uid: None,
             default: None,
@@ -615,7 +616,7 @@ mod tests {
                 })),
             },
             synced(TrackRef::input(2), 250, None),
-            synced(TrackRef { source: 1, id: 0 }, -1500, Some("25/23.976")),
+            synced(TrackRef::new(1, 0), -1500, Some("25/23.976")),
         ];
 
         assert_eq!(

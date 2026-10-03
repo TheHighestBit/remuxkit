@@ -909,7 +909,7 @@ mod tests {
         assert_eq!(parse_ref_value("0:"), Ok((input(0), String::new())));
         assert_eq!(
             parse_ref_value("A0:en"),
-            Ok((TrackRef { source: 1, id: 0 }, "en".to_owned()))
+            Ok((TrackRef::new(1, 0), "en".to_owned()))
         );
         assert_eq!(
             parse_ref_value("2:Director's Commentary: Take 1"),
@@ -933,7 +933,7 @@ mod tests {
         assert_eq!(parse_sync("3:-1500"), Ok((input(3), sync(-1500, None))));
         assert_eq!(
             parse_sync("A0:0,25/23.976"),
-            Ok((TrackRef { source: 1, id: 0 }, sync(0, Some("25000/23976"))))
+            Ok((TrackRef::new(1, 0), sync(0, Some("25000/23976"))))
         );
         assert_eq!(
             parse_sync("3:-1500,1.001"),
@@ -968,10 +968,7 @@ mod tests {
         );
         assert_eq!(
             parse_encode("A0:opus,256"),
-            Ok((
-                TrackRef { source: 1, id: 0 },
-                encode(AudioCodec::Opus, Some(256))
-            ))
+            Ok((TrackRef::new(1, 0), encode(AudioCodec::Opus, Some(256))))
         );
         for (name, codec) in [
             ("aac", AudioCodec::Aac),
@@ -1084,7 +1081,7 @@ mod tests {
         assert_eq!(
             parse_extract_item("A0:D:\\subs\\x.srt"),
             Ok((
-                ExtractRef::Track(TrackRef { source: 1, id: 0 }),
+                ExtractRef::Track(TrackRef::new(1, 0)),
                 Some(PathBuf::from("D:\\subs\\x.srt"))
             )),
             "the first colon ends the id"
@@ -1116,7 +1113,7 @@ mod tests {
         );
         assert_eq!(
             parse_dolby_vision("A0:8.1"),
-            Ok((TrackRef { source: 1, id: 0 }, DvTarget::Profile81))
+            Ok((TrackRef::new(1, 0), DvTarget::Profile81))
         );
         for (word, target) in [
             ("8.1-mapped", DvTarget::Profile81Mapped),
@@ -1152,7 +1149,7 @@ mod tests {
         assert_eq!(
             parse_level6("A0:4000, 50, 1000, 400"),
             Ok((
-                TrackRef { source: 1, id: 0 },
+                TrackRef::new(1, 0),
                 Level6 {
                     max_display_mastering_luminance: 4000,
                     min_display_mastering_luminance: 50,
@@ -1239,7 +1236,7 @@ mod tests {
             [
                 (ExtractRef::Track(TrackRef::input(4)), None),
                 (
-                    ExtractRef::Track(TrackRef { source: 1, id: 0 }),
+                    ExtractRef::Track(TrackRef::new(1, 0)),
                     Some(PathBuf::from("a.ac3"))
                 )
             ]

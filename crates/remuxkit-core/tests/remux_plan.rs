@@ -112,7 +112,11 @@ fn an_invalid_spec_still_gets_a_plan() {
         matches!(
             plan.changes[..],
             [Change::Drop {
-                track: TrackRef { source: 0, id: 3 },
+                track: TrackRef {
+                    source: 0,
+                    id: 3,
+                    ..
+                },
                 ..
             }]
         ),

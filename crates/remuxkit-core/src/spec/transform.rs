@@ -1096,7 +1096,7 @@ mod tests {
 
         // subtitles from both files, and a lone audio track
         let subtitles = [3, 4].map(TrackRef::input);
-        let with_extra = [TrackRef::input(3), TrackRef { source: 1, id: 0 }];
+        let with_extra = [TrackRef::input(3), TrackRef::new(1, 0)];
         for tracks in [&subtitles[..], &with_extra, &[TrackRef::input(2)]] {
             assert!(class(tracks).iter().all(Offer::class_wide), "{tracks:?}");
             assert_eq!(class(tracks).len(), 1, "{tracks:?}");

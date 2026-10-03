@@ -101,6 +101,9 @@ pub struct TrackSelection {
     pub source: usize,
     /// mkvmerge track id (file order; equals the ffprobe stream index)
     pub id: u64,
+    /// 0 = the track itself, n = the nth track derived from it
+    #[serde(default, skip_serializing_if = "track::is_zero")]
+    pub derived: u16,
     pub kind: TrackKind,
     /// Matroska track UID, for staleness checks at validation time
     #[serde(default)]
@@ -625,6 +628,7 @@ impl TrackSelection {
         Some(TrackSelection {
             source,
             id: u64::from(common.index),
+            derived: 0,
             kind,
             uid: common.uid,
             default: None,
@@ -643,6 +647,7 @@ impl TrackSelection {
         TrackRef {
             source: self.source,
             id: self.id,
+            derived: self.derived,
         }
     }
 }
@@ -744,10 +749,8 @@ mod tests {
         ];
         spec.extras.push("extra.mkv".into());
         spec.tracks[1].source = 1;
-        spec.extracts.push(Extraction::track(
-            TrackRef { source: 1, id: 1 },
-            "extra.ac3",
-        ));
+        spec.extracts
+            .push(Extraction::track(TrackRef::new(1, 1), "extra.ac3"));
         spec.extracts.push(Extraction::attachment(2, "cover.png"));
         spec.transforms.push(TrackTransform {
             track: TrackRef::input(0),
@@ -908,7 +911,7 @@ mod tests {
     #[test]
     fn selection_edits_reach_across_sources() {
         let (_, mut spec) = with_extra();
-        let borrowed = TrackRef { source: 1, id: 0 };
+        let borrowed = TrackRef::new(1, 0);
 
         // the extra's audio becomes the default: the input's is demoted
         spec.make_default(borrowed).unwrap();
@@ -965,7 +968,7 @@ mod tests {
 
         let intents = Intents::Video(VideoIntents::default());
         spec.transforms.push(TrackTransform {
-            track: TrackRef { source: 2, id: 0 },
+            track: TrackRef::new(2, 0),
             intents: intents.clone(),
         });
         spec.tracks.retain(|t| t.source != 1);
@@ -974,11 +977,11 @@ mod tests {
         let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
         assert_eq!(
             refs,
-            [TrackRef::input(0), TrackRef { source: 1, id: 0 }],
+            [TrackRef::input(0), TrackRef::new(1, 0)],
             "the survivor is renumbered"
         );
         assert_eq!(
-            spec.transform(TrackRef { source: 1, id: 0 }),
+            spec.transform(TrackRef::new(1, 0)),
             Some(&intents),
             "with its transform"
         );
@@ -990,7 +993,56 @@ mod tests {
             [] as [PathBuf; 0],
             "a transform holds no extra"
         );
-        assert_eq!(spec.transforms[0].track, TrackRef { source: 1, id: 0 });
+        assert_eq!(spec.transforms[0].track, TrackRef::new(1, 0));
+    }
+
+    /// The first track derived from `track`. It copies every edit of
+    /// `track`. It has no UID, because no file holds it yet
+    fn derived_from(track: &TrackSelection) -> TrackSelection {
+        TrackSelection {
+            derived: 1,
+            uid: None,
+            ..track.clone()
+        }
+    }
+
+    #[test]
+    fn a_derived_selection_is_written_and_read_with_its_number() {
+        let (_, mut spec) = with_extra();
+        let first = TrackRef::input(1).nth_derived(1);
+        let derived = derived_from(&spec.tracks[1]);
+        assert_eq!(derived.track_ref(), first);
+        spec.tracks.insert(2, derived);
+        spec.extracts.push(Extraction::track(first, "in.ac3"));
+
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(json["tracks"][1].get("derived"), None, "left out at 0");
+        assert_eq!(json["tracks"][2]["derived"], 1);
+        assert_eq!(json["extracts"][0]["track"]["track"]["derived"], 1);
+        assert_eq!(serde_json::from_value::<RemuxSpec>(json).unwrap(), spec);
+    }
+
+    #[test]
+    fn pruning_renumbers_a_derived_track_with_its_source() {
+        let input = info(vec![video(0)]);
+        let first = info(vec![audio(0, None)]);
+        let second = info(vec![audio(0, None)]);
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        spec.add_extra("a.ac3".into(), &first);
+        spec.add_extra("b.ac3".into(), &second);
+        let derived = derived_from(&spec.tracks[2]);
+        spec.tracks.push(derived);
+
+        // only the derived track still reads the second extra
+        spec.tracks
+            .retain(|t| t.source == 0 || t.track_ref().is_derived());
+        spec.prune_extras();
+        assert_eq!(spec.extras, [PathBuf::from("b.ac3")]);
+        let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        assert_eq!(
+            refs,
+            [TrackRef::input(0), TrackRef::new(1, 0).nth_derived(1)]
+        );
     }
 
     #[test]
@@ -1009,11 +1061,7 @@ mod tests {
         let refs: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
         assert_eq!(
             refs,
-            [
-                TrackRef::input(0),
-                TrackRef { source: 1, id: 0 },
-                TrackRef { source: 1, id: 1 }
-            ]
+            [TrackRef::input(0), TrackRef::new(1, 0), TrackRef::new(1, 1)]
         );
 
         let subs = info(vec![subtitle(0)]);
