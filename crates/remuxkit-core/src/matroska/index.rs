@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::Error;
 use super::ebml::{
-    Child, Header, children, read_uint, rebuild, write_element, write_master, write_uint,
-    write_void,
+    Child, Header, children, read_uint, rebuild, uint_child, write_element, write_master,
+    write_uint, write_void,
 };
 use super::id::{self, Id};
 
@@ -155,6 +155,9 @@ pub(super) struct Cues {
     ranks: HashMap<(u64, u64, u64), usize>,
     /// The source clusters any cue names
     clusters: HashSet<u64>,
+    /// Cue points the source does not have, in the order of their times.
+    /// Each holds its block's time and where the output has that block
+    added: Vec<(u64, Found)>,
 }
 
 impl Cues {
@@ -237,18 +240,29 @@ impl Cues {
         }
     }
 
-    /// The cues whose blocks the output has. `false` when none has, and
-    /// nothing is written
-    pub(super) fn write(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
-        let Some(header) = self.header else {
-            return Ok(false);
-        };
+    /// Adds a cue point for a block the source does not have. The block is
+    /// at `time`, and the output has it where `found` says
+    pub(super) fn add(&mut self, time: u64, found: Found) {
+        let after = self.added.partition_point(|(added, _)| *added <= time);
+        self.added.insert(after, (time, found));
+    }
 
+    /// The cues whose blocks the output has, and the added ones. Each
+    /// added cue point goes before the first source cue point with a later
+    /// time. `false` when there is none, and nothing is written
+    pub(super) fn write(&self, out: &mut Vec<u8>) -> Result<bool, Error> {
         let mut data = Vec::new();
+        let mut added = self.added.iter().peekable();
         let mut k = 0;
         for point in &self.points {
             let point_header = Header::parse(point)?;
             let point_data = &point[point_header.len()..];
+            let point_time = uint_child(&children(point_data)?, id::CUE_TIME)?;
+            let is_earlier = |added_time: u64| point_time.is_some_and(|time| added_time < time);
+            while let Some((time, found)) = added.next_if(|(time, _)| is_earlier(*time)) {
+                write_cue_point(&mut data, *time, *found);
+            }
+
             let mut written = Vec::new();
             let mut kept = false;
             rebuild(&mut written, point_header, point_data, |out, child| {
@@ -268,13 +282,32 @@ impl Cues {
                 data.extend(written);
             }
         }
+        for (time, found) in added {
+            write_cue_point(&mut data, *time, *found);
+        }
+
         if data.is_empty() {
             return Ok(false);
         }
 
+        // a source without Cues gets the element for the added cue points
+        let header = self.header.unwrap_or(Header::new(id::CUES, 0));
         write_master(out, header, self.crc, &data);
         Ok(true)
     }
+}
+
+/// A CuePoint for the block at `time` that the output has where `found`
+/// says
+fn write_cue_point(out: &mut Vec<u8>, time: u64, found: Found) {
+    let mut positions = Vec::new();
+    write_uint(&mut positions, id::CUE_TRACK, found.track);
+    write_uint(&mut positions, id::CUE_CLUSTER_POSITION, found.cluster);
+    write_uint(&mut positions, id::CUE_RELATIVE_POSITION, found.relative);
+    let mut point = Vec::new();
+    write_uint(&mut point, id::CUE_TIME, time);
+    write_element(&mut point, id::CUE_TRACK_POSITIONS, &positions);
+    write_element(out, id::CUE_POINT, &point);
 }
 
 /// `positions` pointing at `found`. A missing CueRelativePosition is added

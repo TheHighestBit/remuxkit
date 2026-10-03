@@ -10,6 +10,9 @@ use super::ebml::{
 use super::flac::{self, FlacTotals};
 use super::id;
 
+/// The TrackType of a video track
+const VIDEO_TRACK_TYPE: u64 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OutputTrack {
     /// A track of the input, copied or rewritten
@@ -59,6 +62,20 @@ struct Spliced {
     /// The data of its entry in the encoded stream, once the copy has
     /// taken it
     encoded_entry: Option<Vec<u8>>,
+    /// The DefaultDuration of its entry in the encoded stream. Zero when
+    /// the entry has none
+    default_duration: Duration,
+}
+
+/// What the copy needs of a spliced track to write one of its blocks
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SplicedOutput {
+    /// The track's number in the output
+    pub(super) number: u64,
+    pub(super) uid: u64,
+    /// How long a block without a BlockDuration lasts. Zero when the
+    /// encoded stream does not say
+    pub(super) default_duration: Duration,
 }
 
 /// A track the copy keeps
@@ -119,6 +136,8 @@ pub(super) struct TrackSet {
     /// The source's entry of each track an encode reads, once Tracks is
     /// read
     fed_entries: HashMap<u64, Vec<u8>>,
+    /// Whether a kept track is a video track, once Tracks is read
+    has_video: bool,
     /// The BlockAddIDs of the removed mappings, once Tracks is
     /// read
     removed_additions: HashMap<u64, HashSet<u64>>,
@@ -163,6 +182,7 @@ impl TrackSet {
                 place,
                 uid,
                 encoded_entry: None,
+                default_duration: Duration::ZERO,
             };
             if spliced.insert((track.from, track.number), held).is_some() {
                 return Err(Error::Format(format!(
@@ -178,6 +198,7 @@ impl TrackSet {
             spliced,
             uids,
             fed_entries: HashMap::new(),
+            has_video: false,
             removed_additions: HashMap::new(),
             default_durations: HashMap::new(),
             codec_privates: HashMap::new(),
@@ -214,6 +235,32 @@ impl TrackSet {
         self.spliced.len()
     }
 
+    /// The source track each encode reads and the number of each track of
+    /// its stream that the output takes, in the order of the two numbers
+    pub(super) fn spliced_tracks(&self) -> Vec<(u64, u64)> {
+        let mut tracks: Vec<(u64, u64)> = self.spliced.keys().copied().collect();
+        tracks.sort_unstable();
+        tracks
+    }
+
+    /// What the output makes of track `number` of the encoded stream of
+    /// source track `from`. `None` for a track the output does not take
+    pub(super) fn spliced_output(&self, from: u64, number: u64) -> Option<SplicedOutput> {
+        let spliced = self.spliced.get(&(from, number))?;
+
+        Some(SplicedOutput {
+            number: spliced.place as u64 + 1,
+            uid: spliced.uid,
+            default_duration: spliced.default_duration,
+        })
+    }
+
+    /// Whether the output has a video track among those it keeps. `false`
+    /// until Tracks is read
+    pub(super) fn has_video(&self) -> bool {
+        self.has_video
+    }
+
     /// The UIDs drawn for the derived tracks, in output order
     pub(super) fn derived_uids(&self) -> Vec<u64> {
         let derived = self.tracks.iter().filter_map(|track| match track {
@@ -241,10 +288,12 @@ impl TrackSet {
                 "the encode of track {from} wrote a track {number}, which the output does not take"
             )));
         };
-        let is_flac = flac::is_flac(&children(entry)?);
+        let fields = children(entry)?;
+        let default_duration = uint_child(&fields, id::DEFAULT_DURATION)?;
+        spliced.default_duration = Duration::from_nanos(default_duration.unwrap_or(0));
         spliced.encoded_entry = Some(entry.to_vec());
 
-        Ok((spliced.uid, is_flac))
+        Ok((spliced.uid, flac::is_flac(&fields)))
     }
 
     /// The BlockAddIDs whose BlockMores source track `number` loses.
@@ -286,6 +335,7 @@ impl TrackSet {
                 }
             };
             let fields = children(entries[&track.number].data)?;
+            self.has_video |= uint_child(&fields, id::TRACK_TYPE)? == Some(VIDEO_TRACK_TYPE);
             if track.rewritten
                 && let Some(nanoseconds) = uint_child(&fields, id::DEFAULT_DURATION)?
             {
@@ -376,6 +426,7 @@ impl TrackSet {
             place,
             uid,
             encoded_entry,
+            ..
         } = &self.spliced[&(from, number)];
         let (Some(encoded), Some(fed)) = (encoded_entry, self.fed_entries.get(&from)) else {
             return Err(Error::Format(format!(

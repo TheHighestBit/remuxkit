@@ -1,0 +1,416 @@
+use std::collections::VecDeque;
+use std::io::{self, Read};
+
+use super::Error;
+use super::copy::{
+    block_data, block_head, cut_short, read_data, timestamp_scale, unknown_size, write_frame,
+};
+use super::ebml::{Header, child, children, read_uint, rebuild, uint_child, write_uint};
+use super::id;
+
+/// What the reader of an encoded stream finds, in the stream's order
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Encoded {
+    /// One entry of the stream's Tracks
+    Entry {
+        /// The track's number in the stream
+        number: u64,
+        /// The data of its TrackEntry
+        data: Vec<u8>,
+    },
+    Block(EncodedBlock),
+}
+
+/// One block of an encoded stream
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EncodedBlock {
+    /// Its track's number in the stream
+    pub(crate) track: u64,
+    /// Its time in the stream's ticks. It is its cluster's Timestamp plus
+    /// the block's timecode
+    pub(crate) ticks: u64,
+    /// The stream's TimestampScale, the nanoseconds one tick lasts
+    pub(crate) timestamp_scale: u64,
+    /// Its SimpleBlock or BlockGroup, as the stream has it
+    pub(crate) element: Vec<u8>,
+}
+
+/// A Matroska stream read once from its start to its end, as an encode
+/// writes one to a pipe. Its Info, its Tracks and its clusters are read,
+/// and its other elements are passed over
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
+)]
+pub(crate) struct EncodedStream<R> {
+    input: R,
+    /// Info's
+    timestamp_scale: u64,
+    /// What the element read last holds and `next` has not given yet
+    queued: VecDeque<Encoded>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
+)]
+impl<R: Read> EncodedStream<R> {
+    /// Reads the EBML header and the Segment's header
+    pub(crate) fn open(mut input: R) -> Result<EncodedStream<R>, Error> {
+        let header = Header::read(&mut input)?
+            .filter(|h| h.id == id::EBML)
+            .ok_or_else(|| Error::Format("the encoded stream is not an EBML file".to_owned()))?;
+        read_data(&mut input, header)?;
+        Header::read(&mut input)?
+            .filter(|h| h.id == id::SEGMENT)
+            .ok_or_else(|| {
+                Error::Format("no Segment follows the encoded stream's EBML header".to_owned())
+            })?;
+
+        Ok(EncodedStream {
+            input,
+            timestamp_scale: 1_000_000,
+            queued: VecDeque::new(),
+        })
+    }
+
+    /// The next entry or block. `None` at the end of the stream. A stream
+    /// that ends inside an element fails
+    pub(crate) fn next(&mut self) -> Result<Option<Encoded>, Error> {
+        loop {
+            if let Some(queued) = self.queued.pop_front() {
+                return Ok(Some(queued));
+            }
+            let Some(header) = Header::read(&mut self.input)? else {
+                return Ok(None);
+            };
+
+            match header.id {
+                id::INFO => {
+                    let data = read_data(&mut self.input, header)?;
+                    self.timestamp_scale = timestamp_scale(&data)?;
+                }
+                id::TRACKS => {
+                    let data = read_data(&mut self.input, header)?;
+                    self.queue_entries(&data)?;
+                }
+                id::CLUSTER => {
+                    let data = read_data(&mut self.input, header)?;
+                    self.queue_blocks(&data)?;
+                }
+                _ => self.skip(header)?,
+            }
+        }
+    }
+
+    /// Queues the entries of Tracks' `data`
+    fn queue_entries(&mut self, data: &[u8]) -> Result<(), Error> {
+        for entry in children(data)? {
+            if entry.header.id != id::TRACK_ENTRY {
+                continue;
+            }
+            let number =
+                uint_child(&children(entry.data)?, id::TRACK_NUMBER)?.ok_or_else(|| {
+                    Error::Format("an entry of the encoded stream has no TrackNumber".to_owned())
+                })?;
+            self.queued.push_back(Encoded::Entry {
+                number,
+                data: entry.data.to_vec(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Queues the blocks of a cluster's `data`
+    fn queue_blocks(&mut self, data: &[u8]) -> Result<(), Error> {
+        let fields = children(data)?;
+        let timestamp = uint_child(&fields, id::TIMESTAMP)?.ok_or_else(|| {
+            Error::Format("a cluster of the encoded stream has no Timestamp".to_owned())
+        })?;
+        for field in fields {
+            if !matches!(field.header.id, id::SIMPLE_BLOCK | id::BLOCK_GROUP) {
+                continue;
+            }
+            let head = block_head(block_data(&field)?)?;
+            self.queued.push_back(Encoded::Block(EncodedBlock {
+                track: head.track,
+                ticks: timestamp.saturating_add_signed(head.timecode.into()),
+                timestamp_scale: self.timestamp_scale,
+                element: field.bytes.to_vec(),
+            }));
+        }
+
+        Ok(())
+    }
+
+    /// Reads past the element of `header`
+    fn skip(&mut self, header: Header) -> Result<(), Error> {
+        let size = header.size.ok_or_else(|| unknown_size(header.id))?;
+        let skipped = io::copy(&mut (&mut self.input).take(size), &mut io::sink())?;
+        if skipped < size {
+            return Err(cut_short(header.id));
+        }
+
+        Ok(())
+    }
+}
+
+/// A block of an encoded stream as the output has it, placed in a cluster
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SplicedBlock {
+    /// Its time in the output's ticks
+    pub(super) time: u64,
+    /// Its track's number in the output
+    pub(super) track: u64,
+    /// Its SimpleBlock or BlockGroup
+    pub(super) element: Vec<u8>,
+}
+
+/// Where a spliced block goes among the clusters the copy holds
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SplicedInto {
+    /// The held cluster at place `at`, `timecode` ticks after its Timestamp
+    Held { at: usize, timecode: i16 },
+    /// A new cluster for the block, inserted at place `at`
+    NewCluster { at: usize },
+}
+
+/// The cluster that takes a spliced block at `time`. `clusters` gives the
+/// place and the Timestamp of each held cluster, in file order.
+///
+/// A block stores its time in 16 bits, as ticks after its cluster's
+/// Timestamp. The block goes into the latest cluster that starts at or
+/// before `time`, when those bits reach that far. Otherwise it goes into
+/// the next cluster, with a negative time. When neither is in reach, the
+/// block gets a cluster of its own between the two. The clusters of an
+/// audio file are often further apart than a block's 16 bits can count in
+/// the file's short ticks
+pub(super) fn cluster_in_reach(
+    clusters: impl IntoIterator<Item = (usize, u64)>,
+    time: u64,
+) -> SplicedInto {
+    let (mut before, mut after) = (None, None);
+    for (at, timestamp) in clusters {
+        if timestamp <= time {
+            before = Some((at, timestamp));
+        } else if after.is_none() {
+            after = Some((at, timestamp));
+        }
+    }
+
+    if let Some((at, timestamp)) = before
+        && let Ok(timecode) = i16::try_from(time - timestamp)
+    {
+        return SplicedInto::Held { at, timecode };
+    }
+    if let Some((at, timestamp)) = after
+        && let Ok(timecode) = i16::try_from(-i128::from(timestamp - time))
+    {
+        return SplicedInto::Held { at, timecode };
+    }
+
+    let at = before.map_or(0, |(at, _)| at + 1);
+
+    SplicedInto::NewCluster { at }
+}
+
+/// `ticks` of `from_scale` nanoseconds each, counted in ticks of
+/// `to_scale` nanoseconds, to the nearest tick
+pub(super) fn retimed(ticks: u64, from_scale: u64, to_scale: u64) -> u64 {
+    let nanoseconds = u128::from(ticks) * u128::from(from_scale);
+    let to_scale = u128::from(to_scale.max(1));
+
+    u64::try_from((nanoseconds + to_scale / 2) / to_scale).unwrap_or(u64::MAX)
+}
+
+/// `block` as a block of output track `track`, `timecode` ticks after its
+/// cluster's Timestamp. The output's ticks last `timestamp_scale`
+/// nanoseconds. A BlockDuration counts ticks, so it is counted anew. A
+/// DiscardPadding counts nanoseconds, so it stays
+pub(super) fn write_spliced(
+    out: &mut Vec<u8>,
+    block: &EncodedBlock,
+    track: u64,
+    timecode: i16,
+    timestamp_scale: u64,
+) -> Result<(), Error> {
+    let element = child(&block.element, 0)?;
+    if element.header.id == id::SIMPLE_BLOCK {
+        return write_frame(out, &element, track, Some(timecode), None);
+    }
+
+    rebuild(out, element.header, element.data, |out, field| {
+        match field.header.id {
+            id::BLOCK => write_frame(out, &field, track, Some(timecode), None)?,
+            id::BLOCK_DURATION => {
+                let ticks = read_uint(field.data)?;
+                let duration = retimed(ticks, block.timestamp_scale, timestamp_scale);
+                write_uint(out, id::BLOCK_DURATION, duration);
+            }
+            _ => out.extend_from_slice(field.bytes),
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{
+        Element, block_group, cluster, matroska, seek_head, simple_block, tag, track_entry,
+    };
+
+    /// A stream of two tracks at 500 000 ns a tick. It starts with elements
+    /// the copy has no use for. It has two clusters, the second with a
+    /// CRC-32
+    fn stream() -> Vec<u8> {
+        let info = vec![Element::uint(id::TIMESTAMP_SCALE, 500_000)];
+        let second = vec![
+            Element::uint(id::TIMESTAMP, 64),
+            block_group(1, -4, b"three", vec![Element::uint(id::BLOCK_DURATION, 6)]),
+        ];
+        matroska(vec![
+            seek_head(&[(id::INFO, 0)]),
+            Element::Data(id::VOID, vec![0; 20]),
+            Element::Master(id::INFO, info),
+            Element::Master(
+                id::TRACKS,
+                vec![
+                    track_entry(1, 11, Vec::new()),
+                    track_entry(2, 12, Vec::new()),
+                ],
+            ),
+            Element::Master(id::TAGS, vec![tag(Vec::new(), &[("ENCODER", "e")])]),
+            cluster(
+                0,
+                vec![simple_block(1, 0, b"one"), simple_block(2, 32, b"two")],
+            ),
+            Element::Checked(id::CLUSTER, second),
+        ])
+    }
+
+    fn read(stream: &[u8]) -> Result<Vec<Encoded>, Error> {
+        let mut stream = EncodedStream::open(stream)?;
+        let mut found = Vec::new();
+        while let Some(next) = stream.next()? {
+            found.push(next);
+        }
+
+        Ok(found)
+    }
+
+    fn refused(stream: &[u8], reason: &str) -> bool {
+        matches!(read(stream), Err(Error::Format(r)) if r.contains(reason))
+    }
+
+    #[test]
+    fn a_stream_gives_its_entries_then_its_blocks_with_their_times() {
+        let entry = |number, uid| Encoded::Entry {
+            number,
+            data: track_entry(number, uid, Vec::new()).data(),
+        };
+        let block = |track, ticks, element: Element| {
+            Encoded::Block(EncodedBlock {
+                track,
+                ticks,
+                timestamp_scale: 500_000,
+                element: element.bytes(),
+            })
+        };
+        let last = block_group(1, -4, b"three", vec![Element::uint(id::BLOCK_DURATION, 6)]);
+
+        assert_eq!(
+            read(&stream()).unwrap(),
+            [
+                entry(1, 11),
+                entry(2, 12),
+                block(1, 0, simple_block(1, 0, b"one")),
+                block(2, 32, simple_block(2, 32, b"two")),
+                block(1, 60, last),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stream_cut_short_or_not_matroska_fails() {
+        let whole = stream();
+        assert!(refused(&whole[..whole.len() - 3], "the file ends inside"));
+        assert!(refused(
+            b"RIFF....WAVE",
+            "the encoded stream is not an EBML file"
+        ));
+        assert!(refused(&[], "the encoded stream is not an EBML file"));
+
+        // an element the copy passes over, cut short
+        let passed_over = matroska(vec![Element::Data(id::VOID, vec![0; 20])]);
+        let cut = &passed_over[..passed_over.len() - 3];
+        assert!(refused(cut, "the file ends inside element 0xec"));
+
+        // a stream that ends between two elements has ended
+        let one_cluster = matroska(vec![cluster(0, vec![simple_block(1, 0, b"one")])]);
+        assert_eq!(read(&one_cluster).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_block_goes_into_the_cluster_in_reach_of_its_time() {
+        // the places skip the elements held between the clusters
+        let placed = |time| cluster_in_reach([(0, 1000), (2, 40_000), (3, 150_000)], time);
+        let held = |at, timecode| SplicedInto::Held { at, timecode };
+
+        assert_eq!(placed(1000), held(0, 0));
+        assert_eq!(placed(33_767), held(0, 32_767));
+        assert_eq!(placed(33_768), held(2, -6232), "out of reach");
+        assert_eq!(placed(40_000), held(2, 0));
+        assert_eq!(placed(990), held(0, -10), "before the first");
+        assert_eq!(placed(117_232), held(3, -32_768));
+
+        // between two clusters and in reach of neither, and past the last
+        assert_eq!(placed(100_000), SplicedInto::NewCluster { at: 3 });
+        assert_eq!(placed(182_768), SplicedInto::NewCluster { at: 4 });
+        assert_eq!(cluster_in_reach([], 7), SplicedInto::NewCluster { at: 0 });
+    }
+
+    #[test]
+    fn a_time_is_counted_in_the_outputs_ticks_to_the_nearest_tick() {
+        assert_eq!(retimed(500, 1_000_000, 20_832), 24_002);
+        assert_eq!(retimed(800, 1_000_000, 20_832), 38_402);
+        assert_eq!(retimed(7, 1_000_000, 1_000_000), 7);
+        assert_eq!(retimed(3, 500_000, 1_000_000), 2, "half a tick rounds up");
+        assert_eq!(retimed(u64::MAX, 2, 1), u64::MAX);
+    }
+
+    #[test]
+    fn a_block_gets_its_track_its_time_and_its_duration_in_the_outputs_ticks() {
+        let padding = 13_854_167_u32.to_be_bytes().to_vec();
+        let padding = Element::Data(id::DISCARD_PADDING, padding);
+        let written = |element: Element, track, timecode| {
+            let block = EncodedBlock {
+                track: 1,
+                ticks: 0,
+                timestamp_scale: 1_000_000,
+                element: element.bytes(),
+            };
+            let mut out = Vec::new();
+            write_spliced(&mut out, &block, track, timecode, 20_832).unwrap();
+            out
+        };
+
+        assert_eq!(
+            written(simple_block(1, 20, b"frame"), 3, -9598),
+            simple_block(3, -9598, b"frame").bytes()
+        );
+        // a track number of two bytes
+        assert_eq!(
+            written(simple_block(1, 20, b"frame"), 200, 7),
+            simple_block(200, 7, b"frame").bytes()
+        );
+
+        // 6 ms are 288 ticks of 20 832 ns. The padding is in nanoseconds
+        let group = |track, timecode, duration| {
+            let rest = vec![Element::uint(id::BLOCK_DURATION, duration), padding.clone()];
+            block_group(track, timecode, b"last", rest)
+        };
+        assert_eq!(written(group(1, 20, 6), 3, 100), group(3, 100, 288).bytes());
+    }
+}

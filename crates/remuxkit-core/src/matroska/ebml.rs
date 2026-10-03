@@ -227,6 +227,29 @@ pub(crate) fn rebuild<'a>(
     data: &'a [u8],
     mut write: impl FnMut(&mut Vec<u8>, Child<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    rebuild_to_end(out, header, data, |out, rebuilt| match rebuilt {
+        Rebuilt::Child(child) => write(out, child),
+        Rebuilt::End => Ok(()),
+    })
+}
+
+/// What `rebuild_to_end` gives its `write`
+pub(crate) enum Rebuilt<'a> {
+    /// A child of the master
+    Child(Child<'a>),
+    /// The master's end, where `write` adds new children after the last
+    /// child
+    End,
+}
+
+/// `rebuild`, with `write` called once more after the last child. The
+/// master then takes the children that `write` adds at its end
+pub(crate) fn rebuild_to_end<'a>(
+    out: &mut Vec<u8>,
+    header: Header,
+    data: &'a [u8],
+    mut write: impl FnMut(&mut Vec<u8>, Rebuilt<'a>) -> Result<(), Error>,
+) -> Result<(), Error> {
     let elements = children(data)?;
     let crc = elements.first().is_some_and(|c| c.header.id == id::CRC_32);
     let mut body = Vec::with_capacity(data.len());
@@ -235,9 +258,11 @@ pub(crate) fn rebuild<'a>(
     }
     for child in elements {
         if child.header.id != id::CRC_32 {
-            write(&mut body, child)?;
+            write(&mut body, Rebuilt::Child(child))?;
         }
     }
+
+    write(&mut body, Rebuilt::End)?;
     if crc {
         let mut element = Vec::with_capacity(CRC_LENGTH);
         write_crc(&mut element, &body[CRC_LENGTH..]);

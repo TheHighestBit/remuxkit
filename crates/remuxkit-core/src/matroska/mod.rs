@@ -8,6 +8,7 @@ mod flac;
 pub(crate) mod id;
 mod index;
 mod info;
+mod splice;
 mod tags;
 mod tracks;
 

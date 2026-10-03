@@ -1,17 +1,20 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::ebml::{
-    Child, Header, child, children, read_uint, read_vint, rebuild, uint_child, vint_length,
-    write_uint, write_uint_like, write_vint, write_void,
+    Child, Header, Rebuilt, child, children, read_uint, read_vint, rebuild, rebuild_to_end,
+    uint_child, vint_length, write_uint, write_uint_like, write_vint, write_void,
 };
 use super::flac::FlacTotals;
 use super::id::{self, Id};
 use super::index::{CuedBlock, Cues, Found, SEEK_HEAD_SPAN, listed, seek_entries, write_seek_head};
 use super::info::InfoFields;
+use super::splice::{
+    EncodedBlock, SplicedBlock, SplicedInto, cluster_in_reach, retimed, write_spliced,
+};
 use super::tags::{Statistics, TagEdits, Tags};
 use super::tracks::{OutputTrack, TrackSet};
 use super::{Error, Frame, FrameBuf};
@@ -73,8 +76,9 @@ struct Handed {
 struct Cluster {
     /// Counted from 0 in file order
     number: u64,
-    /// Its position in the source's Segment
-    source: u64,
+    /// Its position in the source's Segment. `None` for a cluster the copy
+    /// made for spliced blocks
+    source: Option<u64>,
     header: Header,
     data: Vec<u8>,
     timestamp: u64,
@@ -84,6 +88,9 @@ struct Cluster {
     waiting: usize,
     /// The new frames, by where their block starts in `data`
     frames: HashMap<usize, FrameBuf>,
+    /// The blocks of encoded streams placed in the cluster, in the order
+    /// of their times
+    spliced: Vec<SplicedBlock>,
 }
 
 /// What waits to be written, in file order
@@ -93,13 +100,42 @@ enum Held {
     Element(Header, Vec<u8>),
 }
 
+impl Cluster {
+    /// Whether a block of a rewritten track is still to hand out, or its
+    /// new frame still to come back
+    fn awaits_frames(&self) -> bool {
+        !self.blocks.is_empty() || self.waiting > 0
+    }
+}
+
 impl Held {
+    /// The Timestamp of a held cluster
+    fn timestamp(&self) -> Option<u64> {
+        match self {
+            Held::Cluster(cluster) => Some(cluster.timestamp),
+            Held::Element(..) => None,
+        }
+    }
+
     fn len(&self) -> u64 {
         match self {
-            Held::Cluster(cluster) => cluster.data.len() as u64,
+            Held::Cluster(cluster) => {
+                let spliced: usize = cluster.spliced.iter().map(|b| b.element.len()).sum();
+                (cluster.data.len() + spliced) as u64
+            }
             Held::Element(header, data) => (header.len() + data.len()) as u64,
         }
     }
+}
+
+/// What the copy knows of an encode that runs beside it
+#[derive(Debug, Default)]
+struct EncodeState {
+    /// The time of the first block of the source track the encode reads,
+    /// once a cluster with one is read
+    first_fed: Option<u64>,
+    /// The encoded stream has ended, so no block of it is still to come
+    ended: bool,
 }
 
 /// What the blocks of a spliced track add up to
@@ -163,6 +199,12 @@ pub(crate) struct Copier {
     statistics: HashMap<u64, Statistics>,
     /// Of each spliced track, by its UID
     spliced: HashMap<u64, SplicedCounts>,
+    /// The encodes, each by the source track it reads
+    encodes: BTreeMap<u64, EncodeState>,
+    /// The time of the latest block spliced for each spliced track, by
+    /// the source track its encode reads and its number in the encoded
+    /// stream
+    latest_spliced: HashMap<(u64, u64), u64>,
     /// `None` when the output has no spliced track, or before Tracks is met
     tracks_written: Option<TracksWritten>,
     /// The output's elements a SeekHead lists, and where they are
@@ -172,7 +214,8 @@ pub(crate) struct Copier {
     held_bytes: u64,
     max_held: u64,
     clusters: u64,
-    /// Info's, for the seconds a failure names
+    /// Info's, for the seconds a failure names. Spliced blocks are retimed
+    /// to it
     timestamp_scale: u64,
     /// By track and decode number
     handed: HashMap<(u64, u64), Handed>,
@@ -194,6 +237,9 @@ impl Copier {
             .map(|track| (track.number, Statistics::default()))
             .collect();
         let tracks = TrackSet::new(edits.tracks)?;
+        let encodes = (tracks.spliced_tracks().into_iter())
+            .map(|(from, _)| (from, EncodeState::default()))
+            .collect();
         let mut input = BufReader::with_capacity(BUFFER, File::open(input)?);
         let mut output = BufWriter::with_capacity(BUFFER, File::create(output_path)?);
 
@@ -239,6 +285,8 @@ impl Copier {
             tags: Tags::default(),
             statistics,
             spliced: HashMap::new(),
+            encodes,
+            latest_spliced: HashMap::new(),
             tracks_written: None,
             listed: Vec::new(),
             warnings: Vec::new(),
@@ -344,12 +392,101 @@ impl Copier {
         Ok(())
     }
 
-    /// Counts a block of the spliced track `uid`, for the track's
-    /// statistics. `time` is the block's time in the Segment
+    /// Places `block`, a block of the encoded stream of source track
+    /// `from`, in the output. It goes into the held cluster of its time, and
+    /// is written with that cluster. A block of a track the output does not
+    /// take fails
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the splice, still to come, counts its blocks")
+        expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
     )]
+    pub(crate) fn splice(&mut self, from: u64, block: &EncodedBlock) -> Result<(), Error> {
+        let Some(output) = self.tracks.spliced_output(from, block.track) else {
+            return Err(Error::Format(format!(
+                "the encode of track {from} wrote a block of track {}, which the output does not \
+                 take",
+                block.track
+            )));
+        };
+        let scale = self.timestamp_scale;
+        let time = retimed(block.ticks, block.timestamp_scale, scale);
+
+        let element = child(&block.element, 0)?;
+        let data = block_data(&element)?;
+        let frame = &data[block_head(data)?.length..];
+        let duration = match block_duration(&element)? {
+            Some(ticks) => Duration::from_nanos(ticks.saturating_mul(block.timestamp_scale)),
+            None => output.default_duration,
+        };
+        let starts = Duration::from_nanos(time.saturating_mul(scale));
+        self.count_spliced(output.uid, starts, duration, frame)?;
+
+        let (at, timecode) = self.find_or_make_cluster(time);
+        let mut written = Vec::with_capacity(block.element.len() + 8);
+        write_spliced(&mut written, block, output.number, timecode, scale)?;
+        self.held_bytes += written.len() as u64;
+        let Held::Cluster(cluster) = &mut self.held[at] else {
+            unreachable!("`find_or_make_cluster` gives the place of a cluster");
+        };
+        let after = cluster.spliced.partition_point(|b| b.time <= time);
+        let placed = SplicedBlock {
+            time,
+            track: output.number,
+            element: written,
+        };
+        cluster.spliced.insert(after, placed);
+        let latest = self.latest_spliced.entry((from, block.track)).or_default();
+        *latest = (*latest).max(time);
+
+        self.check_held()
+    }
+
+    /// Notes that the encoded stream of source track `from` has ended. No
+    /// cluster waits for a block of it from here on
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
+    )]
+    pub(crate) fn note_encode_ended(&mut self, from: u64) {
+        if let Some(encode) = self.encodes.get_mut(&from) {
+            encode.ended = true;
+        }
+    }
+
+    /// The place in `held` of the cluster that takes a spliced block at
+    /// `time`, and the block's time after that cluster's Timestamp. When
+    /// no held cluster is in reach of the block, the copy makes one for it
+    fn find_or_make_cluster(&mut self, time: u64) -> (usize, i16) {
+        let clusters =
+            (self.held.iter().enumerate()).filter_map(|(at, held)| Some((at, held.timestamp()?)));
+        let at = match cluster_in_reach(clusters, time) {
+            SplicedInto::Held { at, timecode } => return (at, timecode),
+            SplicedInto::NewCluster { at } => at,
+        };
+
+        let mut data = Vec::new();
+        write_uint(&mut data, id::TIMESTAMP, time);
+        let cluster = Cluster {
+            // no block of it is handed out, so its number is never looked up
+            number: u64::MAX,
+            source: None,
+            header: Header::new(id::CLUSTER, 0),
+            data,
+            timestamp: time,
+            blocks: VecDeque::new(),
+            waiting: 0,
+            frames: HashMap::new(),
+            spliced: Vec::new(),
+        };
+        let held = Held::Cluster(cluster);
+        self.held_bytes += held.len();
+        self.held.insert(at, held);
+
+        (at, 0)
+    }
+
+    /// Counts a block of the spliced track `uid`, for the track's
+    /// statistics. `time` is the block's time in the Segment
     fn count_spliced(
         &mut self,
         uid: u64,
@@ -373,19 +510,33 @@ impl Copier {
 
     /// Copies what is left and writes the Cues and the Tags, then the
     /// SeekHead and the Segment's size. A block handed out and not
-    /// replaced, or one never handed out, fails.
+    /// replaced, or one never handed out, fails. A spliced track without a
+    /// block fails.
     pub(crate) fn finish(mut self) -> Result<Vec<String>, Error> {
         if let Some((track, decoded)) = self.handed.keys().min() {
             return Err(Error::Format(format!(
                 "block {decoded} of track {track} was never replaced"
             )));
         }
+        // `finish` runs after every encoded stream has ended, so no cluster
+        // waits for an encode
+        for encode in self.encodes.values_mut() {
+            encode.ended = true;
+        }
+
         if let Some(Block { track, decoded, .. }) = self.next()? {
             return Err(Error::Format(format!(
                 "block {decoded} of track {track} was never handed out"
             )));
         }
         self.flush()?;
+        for (from, number) in self.tracks.spliced_tracks() {
+            if !self.latest_spliced.contains_key(&(from, number)) {
+                return Err(Error::Format(format!(
+                    "the encode of track {from} wrote no block of its track {number}"
+                )));
+            }
+        }
 
         let mut cues = Vec::new();
         if self.cues.write(&mut cues)? {
@@ -726,14 +877,19 @@ impl Copier {
     fn hold(&mut self, held: Held) -> Result<(), Error> {
         self.held_bytes += held.len();
         self.held.push_back(held);
+
+        self.check_held()
+    }
+
+    /// Fails when more than `max_held` bytes wait to be written. The error
+    /// names what the first held cluster waits for. That is the frames of
+    /// a rewritten track or the blocks of an encode
+    fn check_held(&self) -> Result<(), Error> {
         if self.held_bytes <= self.max_held {
             return Ok(());
         }
 
-        let mut timestamps = self.held.iter().filter_map(|held| match held {
-            Held::Cluster(cluster) => Some(cluster.timestamp),
-            Held::Element(..) => None,
-        });
+        let mut timestamps = self.held.iter().filter_map(Held::timestamp);
         let first = timestamps.next().unwrap_or_default();
         let span = timestamps
             .next_back()
@@ -741,19 +897,68 @@ impl Copier {
             .saturating_sub(first);
         let span = Duration::from_nanos(span.saturating_mul(self.timestamp_scale));
         let secs = span.as_secs_f64();
-        Err(Error::Format(format!(
-            "frames {secs:.1} s back are still to come, with over {} MB of the file held: \
-             the track's keyframes are too far apart",
-            self.max_held >> 20
-        )))
+        let megabytes = self.max_held >> 20;
+        let awaits_frames = matches!(
+            self.held.front(),
+            Some(Held::Cluster(cluster)) if cluster.awaits_frames()
+        );
+        Err(Error::Format(match self.awaited_encode() {
+            Some(from) if !awaits_frames => format!(
+                "the encode of track {from} is {secs:.1} s behind, with over {megabytes} MB of \
+                 the file held"
+            ),
+            _ => format!(
+                "frames {secs:.1} s back are still to come, with over {megabytes} MB of the \
+                 file held: the track's keyframes are too far apart"
+            ),
+        }))
+    }
+
+    /// The source track of an encode that may still return a block for the
+    /// first held cluster. `None` when no encode does.
+    ///
+    /// A cluster ends where the next one starts. An encode may still return
+    /// a block for it when three things hold. The track the encode reads
+    /// has started by the cluster's end, a tick of rounding allowed. The
+    /// encoded stream has not ended. And no block at or after the
+    /// cluster's end is spliced yet for a track of that stream. The last
+    /// cluster read has no known end, so it waits for every encode that
+    /// has started
+    fn awaited_encode(&self) -> Option<u64> {
+        let mut clusters = self.held.iter().filter_map(Held::timestamp);
+        clusters.next()?;
+        let end = clusters.next();
+        let tracks = self.tracks.spliced_tracks();
+
+        self.encodes.iter().find_map(|(from, encode)| {
+            if encode.ended {
+                return None;
+            }
+            let first_fed = encode.first_fed?;
+            let Some(end) = end else {
+                return Some(*from);
+            };
+            if first_fed > end.saturating_add(1) {
+                return None;
+            }
+
+            let mut of_encode = tracks.iter().filter(|(of, _)| of == from);
+            let behind = |track| {
+                self.latest_spliced
+                    .get(track)
+                    .is_none_or(|time| *time < end)
+            };
+            of_encode.any(behind).then_some(*from)
+        })
     }
 
     /// Writes what is held from the front, up to the first cluster with a
-    /// block still to hand out or a frame still to come back
+    /// block still to hand out, a frame still to come back, or a block of
+    /// an encode still to come
     fn flush(&mut self) -> Result<(), Error> {
         while let Some(front) = self.held.front() {
             if let Held::Cluster(cluster) = front
-                && (!cluster.blocks.is_empty() || cluster.waiting > 0)
+                && (cluster.awaits_frames() || self.awaited_encode().is_some())
             {
                 break;
             }
@@ -859,11 +1064,16 @@ impl Copier {
 
         let mut timestamp = None;
         let mut blocks = VecDeque::new();
+        // the timecode of each block of a track an encode reads
+        let mut fed_timecodes = Vec::new();
         for child in children(&data)? {
             match child.header.id {
                 id::TIMESTAMP => timestamp = Some(read_uint(child.data)?),
                 id::SIMPLE_BLOCK | id::BLOCK_GROUP => {
                     let head = block_head(block_data(&child)?)?;
+                    if self.encodes.contains_key(&head.track) {
+                        fed_timecodes.push((head.track, head.timecode));
+                    }
                     if !self.tracks.rewritten(head.track) {
                         continue;
                     }
@@ -880,18 +1090,27 @@ impl Copier {
             }
         }
 
+        let timestamp =
+            timestamp.ok_or_else(|| Error::Format("a cluster has no Timestamp".to_owned()))?;
+        for (track, timecode) in fed_timecodes {
+            let time = timestamp.saturating_add_signed(timecode.into());
+            if let Some(encode) = self.encodes.get_mut(&track) {
+                encode.first_fed = Some(encode.first_fed.map_or(time, |first| first.min(time)));
+            }
+        }
+
         let number = self.clusters;
         self.clusters += 1;
         Ok(Cluster {
             number,
-            source,
+            source: Some(source),
             header,
-            timestamp: timestamp
-                .ok_or_else(|| Error::Format("a cluster has no Timestamp".to_owned()))?,
+            timestamp,
             data,
             blocks,
             waiting: 0,
             frames: HashMap::new(),
+            spliced: Vec::new(),
         })
     }
 
@@ -916,81 +1135,121 @@ impl Copier {
 
     /// `cluster` with its new frames and track numbers, and its Position
     /// and PrevSize true. Where its cued blocks went goes to the Cues, and
-    /// its rewritten blocks to the statistics. A cluster left without a
-    /// block is left out
+    /// its rewritten blocks to the statistics. Each spliced block placed
+    /// in it goes before the first of its own blocks that starts later. A
+    /// cluster left without a block is left out
     fn write_cluster(&mut self, cluster: Cluster) -> Result<(), Error> {
         let position = self.written - self.segment_data;
-        let cued = self.cues.names(cluster.source);
+        let cued = cluster.source.filter(|source| self.cues.names(*source));
         let prev_size = self.prev_size;
         let scale = self.timestamp_scale;
+        // without a video track to seek by, the first block each spliced
+        // track has in the cluster gets a cue point
+        let cue_spliced = !self.tracks.has_video();
         let mut number = 0;
 
         // each cued block, and where it went
         let mut found = Vec::new();
         let mut ranks: HashMap<(u64, u64), usize> = HashMap::new();
-        let mut element = Vec::with_capacity(cluster.data.len() + 16);
-        rebuild(&mut element, cluster.header, &cluster.data, |out, child| {
-            match (child.header.id, prev_size) {
-                (id::POSITION, _) => write_uint_like(out, &child, position),
-                (id::PREV_SIZE, Some(size)) => write_uint_like(out, &child, size),
-                (id::SIMPLE_BLOCK | id::BLOCK_GROUP, _) => {
-                    let data = block_data(&child)?;
-                    let head = block_head(data)?;
-                    let Some(track) = self.tracks.output(head.track) else {
-                        return Ok(());
-                    };
-                    number += 1;
-                    let time = cluster
-                        .timestamp
-                        .saturating_add_signed(head.timecode.into());
-                    if cued {
-                        let rank = ranks.entry((head.track, time)).or_default();
-                        let block = CuedBlock {
-                            cluster: cluster.source,
-                            relative: child.at as u64,
-                            track: head.track,
-                            time,
-                            rank: *rank,
-                        };
-                        *rank += 1;
-                        // from the cluster's data, its CRC-32 included
-                        let at = Found {
-                            cluster: position,
-                            relative: out.len() as u64,
-                            number,
-                            track,
-                        };
-                        found.push((block, at));
-                    }
-                    let frame = cluster.frames.get(&child.at).map(Vec::as_slice);
-                    if let Some(statistics) = self.statistics.get_mut(&head.track) {
-                        let duration = match block_duration(&child)? {
-                            Some(ticks) => Duration::from_nanos(ticks * scale),
-                            None => self.tracks.default_duration(head.track),
-                        };
-                        let bytes = frame.unwrap_or(&data[head.length..]).len();
-                        let time = Duration::from_nanos(time * scale);
-                        statistics.add(time, duration, bytes as u64);
-                    }
-
-                    let removed = self.tracks.removed_additions(head.track);
-                    match frame {
-                        None if track == head.track && removed.is_none() => {
-                            out.extend_from_slice(child.bytes);
-                        }
-                        frame => write_block(out, &child, track, frame, removed)?,
-                    }
-                }
-                _ => out.extend_from_slice(child.bytes),
+        // the cue points of the spliced blocks
+        let mut added: Vec<(u64, Found)> = Vec::new();
+        let mut write_spliced_block = |out: &mut Vec<u8>, block: &SplicedBlock, number| {
+            if cue_spliced && !added.iter().any(|(_, at)| at.track == block.track) {
+                let at = Found {
+                    cluster: position,
+                    relative: out.len() as u64,
+                    number,
+                    track: block.track,
+                };
+                added.push((block.time, at));
             }
-            Ok(())
-        })?;
+
+            out.extend_from_slice(&block.element);
+        };
+        let mut spliced = cluster.spliced.iter().peekable();
+        let mut element = Vec::with_capacity(cluster.data.len() + 16);
+        rebuild_to_end(
+            &mut element,
+            cluster.header,
+            &cluster.data,
+            |out, rebuilt| {
+                let Rebuilt::Child(child) = rebuilt else {
+                    for block in spliced.by_ref() {
+                        number += 1;
+                        write_spliced_block(out, block, number);
+                    }
+                    return Ok(());
+                };
+                match (child.header.id, prev_size) {
+                    (id::POSITION, _) => write_uint_like(out, &child, position),
+                    (id::PREV_SIZE, Some(size)) => write_uint_like(out, &child, size),
+                    (id::SIMPLE_BLOCK | id::BLOCK_GROUP, _) => {
+                        let data = block_data(&child)?;
+                        let head = block_head(data)?;
+                        let Some(track) = self.tracks.output(head.track) else {
+                            return Ok(());
+                        };
+                        let time = cluster
+                            .timestamp
+                            .saturating_add_signed(head.timecode.into());
+                        while let Some(block) = spliced.next_if(|block| block.time < time) {
+                            number += 1;
+                            write_spliced_block(out, block, number);
+                        }
+
+                        number += 1;
+                        if let Some(source) = cued {
+                            let rank = ranks.entry((head.track, time)).or_default();
+                            let block = CuedBlock {
+                                cluster: source,
+                                relative: child.at as u64,
+                                track: head.track,
+                                time,
+                                rank: *rank,
+                            };
+                            *rank += 1;
+                            // from the cluster's data, its CRC-32 included
+                            let at = Found {
+                                cluster: position,
+                                relative: out.len() as u64,
+                                number,
+                                track,
+                            };
+                            found.push((block, at));
+                        }
+                        let frame = cluster.frames.get(&child.at).map(Vec::as_slice);
+                        if let Some(statistics) = self.statistics.get_mut(&head.track) {
+                            let duration = match block_duration(&child)? {
+                                Some(ticks) => Duration::from_nanos(ticks * scale),
+                                None => self.tracks.default_duration(head.track),
+                            };
+                            let bytes = frame.unwrap_or(&data[head.length..]).len();
+                            let time = Duration::from_nanos(time * scale);
+                            statistics.add(time, duration, bytes as u64);
+                        }
+
+                        let removed = self.tracks.removed_additions(head.track);
+                        match frame {
+                            None if track == head.track && removed.is_none() => {
+                                out.extend_from_slice(child.bytes);
+                            }
+                            frame => write_block(out, &child, track, frame, removed)?,
+                        }
+                    }
+                    _ => out.extend_from_slice(child.bytes),
+                }
+                Ok(())
+            },
+        )?;
         if number == 0 {
             return Ok(());
         }
 
         for (block, at) in found {
             self.cues.found(block, at);
+        }
+        for (time, at) in added {
+            self.cues.add(time, at);
         }
         self.prev_size = Some(element.len() as u64);
         self.write(&element)
@@ -1029,7 +1288,7 @@ impl Copier {
 }
 
 /// Info's TimestampScale, nanoseconds per tick
-fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
+pub(super) fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
     match children(info)?
         .into_iter()
         .find(|c| c.header.id == id::TIMESTAMP_SCALE)
@@ -1086,12 +1345,12 @@ fn write_block(
     removed: Option<&HashSet<u64>>,
 ) -> Result<(), Error> {
     if element.header.id == id::SIMPLE_BLOCK {
-        return write_frame(out, element, track, frame);
+        return write_frame(out, element, track, None, frame);
     }
 
     rebuild(out, element.header, element.data, |out, child| {
         match (child.header.id, removed) {
-            (id::BLOCK, _) => write_frame(out, &child, track, frame)?,
+            (id::BLOCK, _) => write_frame(out, &child, track, None, frame)?,
             (id::BLOCK_ADDITIONS, Some(removed)) => write_additions(out, &child, removed)?,
             _ => out.extend_from_slice(child.bytes),
         }
@@ -1127,23 +1386,25 @@ fn write_additions(
     Ok(())
 }
 
-/// `block`, a Block or a SimpleBlock, as a block of `track`, with `frame`
-/// in place of its own where given. A new track number takes as few bytes
-/// as it can
-fn write_frame(
+/// `block`, a Block or a SimpleBlock, as a block of `track`, with
+/// `timecode` and `frame` in place of its own where given. A new track
+/// number takes as few bytes as it can
+pub(super) fn write_frame(
     out: &mut Vec<u8>,
     block: &Child,
     track: u64,
+    timecode: Option<i16>,
     frame: Option<Frame>,
 ) -> Result<(), Error> {
     let head = block_head(block.data)?;
     let mut new_head = Vec::with_capacity(head.length + 1);
-    if track == head.track {
+    if track == head.track && timecode.is_none() {
         new_head.extend_from_slice(&block.data[..head.length]);
     } else {
         write_vint(&mut new_head, track, vint_length(track));
-        // the timecode and the flags
-        new_head.extend_from_slice(&block.data[head.length - 3..head.length]);
+        new_head.extend(timecode.unwrap_or(head.timecode).to_be_bytes());
+        // the flags are the head's last byte
+        new_head.push(block.data[head.length - 1]);
     }
     let frame = frame.unwrap_or(&block.data[head.length..]);
 
@@ -1162,7 +1423,7 @@ pub(super) struct BlockHead {
     pub(super) timecode: i16,
     flags: u8,
     /// The bytes the head takes
-    length: usize,
+    pub(super) length: usize,
 }
 
 pub(super) fn block_head(data: &[u8]) -> Result<BlockHead, Error> {
@@ -1234,11 +1495,11 @@ fn ends_cluster(id: Id) -> bool {
     )
 }
 
-fn unknown_size(id: Id) -> Error {
+pub(super) fn unknown_size(id: Id) -> Error {
     Error::Format(format!("element {id:#x} has an unknown size"))
 }
 
-fn cut_short(id: Id) -> Error {
+pub(super) fn cut_short(id: Id) -> Error {
     Error::Format(format!("the file ends inside element {id:#x}"))
 }
 
@@ -1256,6 +1517,7 @@ mod tests {
     use crate::matroska::check::{Checked, check};
     use crate::matroska::ebml::write_master;
     use crate::matroska::info::{APP, date_utc};
+    use crate::matroska::splice::{Encoded, EncodedStream};
     use crate::matroska::tracks::{KeptTrack, MappingEdits, SplicedTrack};
     use crate::testing::{
         Element, block, block_group, cluster, cue_point, ebml_header, matroska, seek_head,
@@ -1584,15 +1846,20 @@ mod tests {
         ])
     }
 
-    /// Info as the copy writes it
+    /// Info as the copy writes it, at 1 ms a tick
     fn info() -> Element {
+        info_at(1_000_000)
+    }
+
+    /// Info as the copy writes it, at `scale` nanoseconds a tick
+    fn info_at(scale: u64) -> Element {
         let app = |id| Element::Data(id, APP.as_bytes().to_vec());
         let fields = info_fields();
         let date = date_utc(fields.date).to_be_bytes();
         Element::Master(
             id::INFO,
             vec![
-                Element::uint(id::TIMESTAMP_SCALE, 1_000_000),
+                Element::uint(id::TIMESTAMP_SCALE, scale),
                 Element::Data(id::SEGMENT_UUID, fields.segment_uuid.to_vec()),
                 Element::Data(id::DATE_UTC, date.to_vec()),
                 app(id::MUXING_APP),
@@ -2288,8 +2555,8 @@ mod tests {
         assert_eq!(unindexed(&copied.unwrap().bytes), expected);
     }
 
-    /// Tracks 1 to 3. Track 2 is the German commentary "Main", flagged
-    /// default
+    /// Tracks 1 to 3. Track 1 is video. Track 2 is the German commentary
+    /// "Main", flagged default
     fn described_tracks() -> Element {
         let described = vec![
             Element::Data(id::NAME, b"Main".to_vec()),
@@ -2300,36 +2567,51 @@ mod tests {
         Element::Master(
             id::TRACKS,
             vec![
-                track_entry(1, uid(1), Vec::new()),
+                track_entry(1, uid(1), vec![Element::uint(id::TRACK_TYPE, 1)]),
                 track_entry(2, uid(2), described),
                 track_entry(3, uid(3), Vec::new()),
             ],
         )
     }
 
-    /// The data of the entry of an encoded stream's only track: an AC-3
-    fn encoded_entry() -> Vec<u8> {
+    /// An encoded stream at 1 ms a tick: one AC-3 track, then `clusters`
+    fn encoded(clusters: Vec<Element>) -> Vec<u8> {
+        let info = vec![Element::uint(id::TIMESTAMP_SCALE, 1_000_000)];
         let fields = vec![
             Element::Data(id::LANGUAGE, b"und".to_vec()),
             Element::uint(id::FLAG_DEFAULT, 0),
             Element::Data(id::CODEC_ID, b"A_AC3".to_vec()),
             Element::uint(id::TRACK_TYPE, 2),
         ];
-        let stream = matroska(vec![Element::Master(
-            id::TRACKS,
-            vec![track_entry(1, 999, fields)],
-        )]);
-        let tracks = element(&stream, id::TRACKS);
-        children(&tracks).unwrap()[0].data.to_vec()
+        let tracks = vec![track_entry(1, 999, fields)];
+        let mut elements = vec![
+            Element::Master(id::INFO, info),
+            Element::Master(id::TRACKS, tracks),
+        ];
+        elements.extend(clusters);
+        matroska(elements)
     }
 
-    /// `input` copied with `edits`. The encode of track 2 has one track,
-    /// with `entry`. Two blocks are counted for it: 5 bytes at 0 ms, and 7
-    /// bytes at 32 ms that last 32 ms
+    /// An encoded stream of two blocks: 5 bytes at 0 ms, and 7 bytes at
+    /// 32 ms that last 32 ms
+    fn two_blocks() -> Vec<u8> {
+        let duration = vec![Element::uint(id::BLOCK_DURATION, 32)];
+        encoded(vec![cluster(
+            0,
+            vec![
+                simple_block(1, 0, b"first"),
+                block_group(1, 32, b"second!", duration),
+            ],
+        )])
+    }
+
+    /// `input` copied with `edits`, with `stream` spliced in as the
+    /// encoded stream of track 2. The copy reads every cluster of the input
+    /// before the stream's first block comes
     fn copied_with_an_encode(
         input: &[u8],
         edits: CopyEdits,
-        entry: Option<&[u8]>,
+        stream: &[u8],
     ) -> Result<Copied, Error> {
         let dir = tempfile::tempdir().unwrap();
         let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
@@ -2338,15 +2620,7 @@ mod tests {
         let mut copier = Copier::open(&from, &to, edits)?;
         copier.info = info_fields();
         assert_eq!(copier.next()?, None, "no track is rewritten");
-        if let Some(entry) = entry {
-            copier.take_encoded_entry(2, 1, entry)?;
-        }
-        // a derived track's UID is drawn, and a replaced track keeps its own
-        let drawn = copier.tracks.derived_uids().first().copied();
-        let spliced = drawn.unwrap_or(uid(2));
-        let ms = Duration::from_millis;
-        copier.count_spliced(spliced, ms(0), ms(0), b"first")?;
-        copier.count_spliced(spliced, ms(32), ms(32), b"second!")?;
+        splice_stream(&mut copier, 2, stream)?;
         let warnings = copier.finish()?;
 
         Ok(Copied {
@@ -2354,6 +2628,36 @@ mod tests {
             warnings,
             checked: check(&to).expect("the copy passes the checker"),
         })
+    }
+
+    /// Gives `copier` every entry and every block of `stream`, the encoded
+    /// stream of source track `from`
+    fn splice_stream(copier: &mut Copier, from: u64, stream: impl Read) -> Result<(), Error> {
+        let mut stream = EncodedStream::open(stream)?;
+        while let Some(found) = stream.next()? {
+            match found {
+                Encoded::Entry { number, data } => {
+                    copier.take_encoded_entry(from, number, &data)?;
+                }
+                Encoded::Block(block) => copier.splice(from, &block)?,
+            }
+        }
+
+        Ok(())
+    }
+
+    /// The edits that keep `order`, with track 1 of the encode of track 2
+    /// at place `at`. It replaces track 2, or is derived from it
+    fn kept_with_spliced(order: &[u64], at: usize, derived: bool) -> CopyEdits {
+        let spliced = SplicedTrack {
+            from: 2,
+            number: 1,
+            uid: (!derived).then(|| uid(2)),
+            derived,
+        };
+        let mut edits = kept(order, &[]);
+        edits.tracks.insert(at, OutputTrack::Spliced(spliced));
+        edits
     }
 
     /// The fields of entry `number` of `tracks`, the data of Tracks
@@ -2364,6 +2668,40 @@ mod tests {
             .iter()
             .map(|f| (f.header.id, f.data.to_vec()))
             .collect()
+    }
+
+    /// The Timestamp of each cluster of `file`
+    fn cluster_times(file: &[u8]) -> Vec<u64> {
+        let elements = children(segment(file)).unwrap();
+        let clusters = elements.iter().filter(|e| e.header.id == id::CLUSTER);
+        let time = |cluster: &Child| {
+            let fields = children(cluster.data).unwrap();
+            uint_child(&fields, id::TIMESTAMP).unwrap().unwrap()
+        };
+        clusters.map(time).collect()
+    }
+
+    /// The track, the time and the frame of each block of `file`, in file
+    /// order
+    fn timed_blocks(file: &[u8]) -> Vec<(u64, u64, String)> {
+        let mut out = Vec::new();
+        for cluster in children(segment(file)).unwrap() {
+            if cluster.header.id != id::CLUSTER {
+                continue;
+            }
+            let fields = children(cluster.data).unwrap();
+            let timestamp = uint_child(&fields, id::TIMESTAMP).unwrap().unwrap();
+            for field in fields {
+                if matches!(field.header.id, id::SIMPLE_BLOCK | id::BLOCK_GROUP) {
+                    let data = block_data(&field).unwrap();
+                    let head = block_head(data).unwrap();
+                    let time = timestamp.saturating_add_signed(head.timecode.into());
+                    let frame = String::from_utf8_lossy(&data[head.length..]).into_owned();
+                    out.push((head.track, time, frame));
+                }
+            }
+        }
+        out
     }
 
     /// The statistics a Tag holds for 12 bytes in two blocks over 64 ms
@@ -2387,16 +2725,9 @@ mod tests {
         let mut elements = vec![info(), room(), described_tracks()];
         elements.extend(clusters());
         let input = matroska(elements);
-        let derived = SplicedTrack {
-            from: 2,
-            number: 1,
-            uid: None,
-            derived: true,
-        };
-        let mut edits = kept(&ALL, &[]);
-        edits.tracks.insert(2, OutputTrack::Spliced(derived));
+        let edits = kept_with_spliced(&ALL, 2, true);
 
-        let copied = copied_with_an_encode(&input, edits, Some(&encoded_entry())).unwrap();
+        let copied = copied_with_an_encode(&input, edits, &two_blocks()).unwrap();
         assert_eq!(copied.warnings, Vec::<String>::new());
         let output = copied.bytes;
         let tracks = element(&output, id::TRACKS);
@@ -2454,16 +2785,9 @@ mod tests {
         elements.extend(clusters());
         elements.push(Element::Master(id::TAGS, vec![statistics]));
         let input = matroska(elements);
-        let replaced = SplicedTrack {
-            from: 2,
-            number: 1,
-            uid: Some(uid(2)),
-            derived: false,
-        };
-        let mut edits = kept(&[1, 3], &[]);
-        edits.tracks.insert(1, OutputTrack::Spliced(replaced));
+        let edits = kept_with_spliced(&[1, 3], 1, false);
 
-        let copied = copied_with_an_encode(&input, edits, Some(&encoded_entry())).unwrap();
+        let copied = copied_with_an_encode(&input, edits, &two_blocks()).unwrap();
         let output = copied.bytes;
         let tracks = element(&output, id::TRACKS);
         assert_eq!(entries(&tracks), [(1, uid(1)), (2, uid(2)), (3, uid(3))]);
@@ -2479,9 +2803,13 @@ mod tests {
             ]
         );
 
-        // the blocks of the track the encode replaces are left out
-        let tracks_with_blocks: HashSet<u64> = blocks(&output).iter().map(|b| b.0).collect();
-        assert_eq!(tracks_with_blocks, HashSet::from([1, 3]));
+        // the blocks of the encode take the place of the track's own
+        let of_track_2: Vec<String> = timed_blocks(&output)
+            .into_iter()
+            .filter(|(track, ..)| *track == 2)
+            .map(|(.., frame)| frame)
+            .collect();
+        assert_eq!(of_track_2, ["first", "second!"]);
 
         // what names the UID stays, and the Tag has the encode's statistics
         let expected = tag(
@@ -2494,45 +2822,277 @@ mod tests {
     }
 
     #[test]
-    fn a_spliced_track_without_its_entry_or_without_tracks_fails_the_copy() {
-        let derived = || {
-            OutputTrack::Spliced(SplicedTrack {
-                from: 2,
-                number: 1,
-                uid: None,
-                derived: true,
-            })
-        };
-        let failed = |input: &[u8], entry: Option<&[u8]>, reason: &str| {
-            let mut edits = kept(&ALL, &[]);
-            edits.tracks.push(derived());
-            let copied = copied_with_an_encode(input, edits, entry).map(|_| ());
+    fn a_spliced_track_without_its_entry_its_blocks_or_tracks_fails_the_copy() {
+        let failed = |input: &[u8], stream: &[u8], reason: &str| {
+            let edits = kept_with_spliced(&ALL, 3, true);
+            let copied = copied_with_an_encode(input, edits, stream).map(|_| ());
             refused(copied, reason)
         };
-
         let mut elements = vec![info(), room(), described_tracks()];
         elements.extend(clusters());
         let input = matroska(elements);
+        let block = || cluster(0, vec![simple_block(1, 0, b"first")]);
+
+        let without_entry = matroska(vec![block()]);
         assert!(failed(
             &input,
-            None,
+            &without_entry,
             "the encode of track 2 wrote no track 1"
         ));
-
-        let mut large = encoded_entry();
-        large.extend(Element::Data(id::CODEC_PRIVATE, vec![0; 3000]).bytes());
         assert!(failed(
             &input,
-            Some(&large),
+            &encoded(Vec::new()),
+            "the encode of track 2 wrote no block of its track 1"
+        ));
+        let of_another_track = encoded(vec![cluster(0, vec![simple_block(4, 0, b"first")])]);
+        assert!(failed(
+            &input,
+            &of_another_track,
+            "the encode of track 2 wrote a block of track 4, which the output does not take"
+        ));
+
+        let private = Element::Data(id::CODEC_PRIVATE, vec![0; 3000]);
+        let large = matroska(vec![
+            Element::Master(id::TRACKS, vec![track_entry(1, 999, vec![private])]),
+            block(),
+        ]);
+        assert!(failed(
+            &input,
+            &large,
             "Tracks with the encoded tracks takes"
         ));
 
         let without_tracks = matroska([vec![info(), room()], clusters()].concat());
         assert!(failed(
             &without_tracks,
-            Some(&encoded_entry()),
+            &two_blocks(),
             "the source has no Tracks to add the encoded tracks to"
         ));
+    }
+
+    #[test]
+    fn a_spliced_block_goes_before_the_first_block_of_its_cluster_that_starts_later() {
+        // the video in decode order, and the audio the encode replaces
+        let input = matroska(vec![
+            info(),
+            room(),
+            described_tracks(),
+            cluster(
+                0,
+                vec![
+                    simple_block(1, 0, b"v0"),
+                    simple_block(2, 0, b"a0"),
+                    simple_block(1, 120, b"v120"),
+                    simple_block(1, 40, b"v40"),
+                    simple_block(1, 80, b"v80"),
+                ],
+            ),
+            cluster(
+                160,
+                vec![simple_block(1, 0, b"v160"), simple_block(2, 5, b"a165")],
+            ),
+        ]);
+        let times = [0, 30, 100, 130, 160, 190];
+        let blocks = times.map(|time| simple_block(1, time, format!("e{time}").as_bytes()));
+        let stream = encoded(vec![cluster(0, blocks.to_vec())]);
+        let edits = kept_with_spliced(&[1, 3], 1, false);
+
+        let copied = copied_with_an_encode(&input, edits, &stream).unwrap();
+        let output = copied.bytes;
+        let expected = [
+            (1, 0, "v0"),
+            (2, 0, "e0"),
+            (2, 30, "e30"),
+            (2, 100, "e100"),
+            (1, 120, "v120"),
+            (1, 40, "v40"),
+            (1, 80, "v80"),
+            (2, 130, "e130"),
+            (1, 160, "v160"),
+            (2, 160, "e160"),
+            (2, 190, "e190"),
+        ];
+        assert_eq!(
+            timed_blocks(&output),
+            expected.map(|(track, time, frame)| (track, time, frame.to_owned()))
+        );
+        assert_eq!(cluster_times(&output), [0, 160]);
+        // the video's cue points are the ones a player seeks by
+        assert!(!top_level(&output).contains(&id::CUES));
+    }
+
+    #[test]
+    fn short_ticks_put_a_block_in_the_next_cluster_or_in_one_of_its_own() {
+        // audio alone, at the ticks mkvmerge gives 48 kHz. The clusters are
+        // further apart than the 16 bits of a block's time reach
+        let audio = |frame: &[u8]| vec![simple_block(2, 0, frame)];
+        let input = matroska(vec![
+            info_at(20_832),
+            room(),
+            three_tracks(),
+            cluster(0, audio(b"a")),
+            cluster(48_000, audio(b"b")),
+            cluster(150_000, audio(b"c")),
+        ]);
+        let last = vec![
+            Element::uint(id::BLOCK_DURATION, 32),
+            Element::Data(id::DISCARD_PADDING, vec![0x00, 0xD3, 0x65, 0x17]),
+        ];
+        let stream = encoded(vec![cluster(
+            0,
+            vec![
+                simple_block(1, 0, b"e0"),
+                simple_block(1, 500, b"e500"),
+                simple_block(1, 800, b"e800"),
+                simple_block(1, 2000, b"e2000"),
+                block_group(1, 2032, b"e2032", last),
+            ],
+        )]);
+        let edits = kept_with_spliced(&[1, 3], 1, false);
+
+        let copied = copied_with_an_encode(&input, edits, &stream).unwrap();
+        let output = copied.bytes;
+        // 500 ms is in reach of the first cluster, and 800 ms only of the
+        // second, 9598 ticks before it. 2000 ms is in reach of neither
+        let expected = [
+            (2, 0, "e0"),
+            (2, 24_002, "e500"),
+            (2, 38_402, "e800"),
+            (2, 96_006, "e2000"),
+            (2, 97_542, "e2032"),
+        ];
+        assert_eq!(
+            timed_blocks(&output),
+            expected.map(|(track, time, frame)| (track, time, frame.to_owned()))
+        );
+        assert_eq!(
+            cluster_times(&output),
+            [0, 48_000, 96_006],
+            "a cluster left without a block is left out"
+        );
+
+        // the duration is in the output's ticks, and the padding as it was
+        let clusters = children(segment(&output)).unwrap();
+        let last_cluster = clusters.iter().rfind(|e| e.header.id == id::CLUSTER);
+        let fields = children(last_cluster.unwrap().data).unwrap();
+        let group = children(fields.last().unwrap().data).unwrap();
+        assert_eq!(uint_child(&group, id::BLOCK_DURATION).unwrap(), Some(1536));
+        let padding = group.iter().find(|f| f.header.id == id::DISCARD_PADDING);
+        assert_eq!(padding.unwrap().data, [0x00, 0xD3, 0x65, 0x17]);
+
+        // without video, each cluster gets a cue point for the spliced track
+        assert_eq!(copied.checked.cues, 3);
+        let cued: Vec<u64> = cue_positions(&output).iter().map(|c| c.0).collect();
+        assert_eq!(cued, [2, 2, 2]);
+    }
+
+    #[test]
+    fn blocks_before_the_first_cluster_and_past_the_last_are_placed() {
+        let input = matroska(vec![
+            info(),
+            room(),
+            described_tracks(),
+            cluster(
+                1000,
+                vec![simple_block(1, 0, b"v"), simple_block(2, 0, b"a")],
+            ),
+            cluster(2000, vec![simple_block(1, 0, b"w")]),
+        ]);
+        let stream = encoded(vec![
+            cluster(
+                990,
+                vec![simple_block(1, 0, b"e990"), simple_block(1, 10, b"e1000")],
+            ),
+            cluster(
+                42_000,
+                vec![
+                    simple_block(1, 0, b"e42000"),
+                    simple_block(1, 32, b"e42032"),
+                ],
+            ),
+            cluster(75_000, vec![simple_block(1, 0, b"e75000")]),
+        ]);
+        let edits = kept_with_spliced(&ALL, 2, true);
+
+        let copied = copied_with_an_encode(&input, edits, &stream).unwrap();
+        let output = copied.bytes;
+        // the derived track is track 3, beside the track 2 it is made of
+        let expected = [
+            (3, 990, "e990"),
+            (1, 1000, "v"),
+            (2, 1000, "a"),
+            (3, 1000, "e1000"),
+            (1, 2000, "w"),
+            (3, 42_000, "e42000"),
+            (3, 42_032, "e42032"),
+            (3, 75_000, "e75000"),
+        ];
+        assert_eq!(
+            timed_blocks(&output),
+            expected.map(|(track, time, frame)| (track, time, frame.to_owned()))
+        );
+        assert_eq!(
+            cluster_times(&output),
+            [1000, 2000, 42_000, 75_000],
+            "as many new clusters as the blocks need"
+        );
+    }
+
+    #[test]
+    fn a_cluster_waits_for_the_blocks_an_encode_still_has_for_it() {
+        let mut elements = vec![info(), room(), described_tracks()];
+        elements.extend(clusters());
+        let input = matroska(elements);
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
+        fs::write(&from, &input).unwrap();
+        let edits = kept_with_spliced(&[1, 3], 1, false);
+        let mut copier = Copier::open(&from, &to, edits).unwrap();
+        let held = |copier: &mut Copier| {
+            copier.flush().unwrap();
+            copier.held.len()
+        };
+        let block = |ticks| EncodedBlock {
+            track: 1,
+            ticks,
+            timestamp_scale: 1_000_000,
+            element: simple_block(1, 0, b"e").bytes(),
+        };
+
+        // track 2 has a block in the first cluster, so each cluster waits
+        assert_eq!(copier.next().unwrap(), None);
+        assert_eq!(held(&mut copier), 3);
+        copier.splice(2, &block(0)).unwrap();
+        assert_eq!(held(&mut copier), 3, "more may come before 80 ms");
+        copier.splice(2, &block(80)).unwrap();
+        assert_eq!(held(&mut copier), 2, "the first cluster is whole");
+        copier.splice(2, &block(200)).unwrap();
+        assert_eq!(held(&mut copier), 1, "the last cluster's end is not known");
+        copier.note_encode_ended(2);
+        assert_eq!(held(&mut copier), 0);
+    }
+
+    #[test]
+    fn holding_past_the_bound_for_an_encode_fails_naming_its_track() {
+        let second = |at| cluster(at, vec![simple_block(2, 0, &[0; 100])]);
+        let input = matroska(vec![
+            info(),
+            room(),
+            described_tracks(),
+            second(0),
+            second(1000),
+            second(2000),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
+        fs::write(&from, &input).unwrap();
+        let edits = kept_with_spliced(&[1, 3], 1, false);
+        let mut copier = Copier::open(&from, &to, edits).unwrap();
+        copier.max_held = 250;
+
+        // the encode returns nothing
+        let read = copier.next().map(|_| ());
+        assert!(refused(read, "the encode of track 2 is 2.0 s behind"));
     }
 
     #[test]
@@ -2715,10 +3275,104 @@ mod tests {
 
     /// mkvpropedit in tools/, when it is there
     fn mkvpropedit() -> Option<PathBuf> {
+        tool("mkvpropedit")
+    }
+
+    /// The tool `name` of the repository's `tools` folder, when it is there
+    fn tool(name: &str) -> Option<PathBuf> {
         let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tools")
-            .join(format!("mkvpropedit{}", std::env::consts::EXE_SUFFIX));
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         tool.is_file().then_some(tool)
+    }
+
+    /// Runs `tool` with `args` and asserts that it succeeds. Returns what
+    /// it wrote to stdout and to stderr
+    fn run(tool: &Path, args: &[&str]) -> (String, String) {
+        let output = std::process::Command::new(tool)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+        assert!(output.status.success(), "{args:?}: {stdout}{stderr}");
+
+        (stdout, stderr)
+    }
+
+    #[test]
+    fn a_flac_that_ffmpeg_made_is_spliced_into_a_file_that_mkvmerge_made() {
+        let (Some(ffmpeg), Some(ffprobe), Some(mkvmerge)) =
+            (tool("ffmpeg"), tool("ffprobe"), tool("mkvmerge"))
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (raw, input, stream, output) = (
+            path("raw.mkv"),
+            path("in.mkv"),
+            path("encoded.mka"),
+            path("out.mkv"),
+        );
+
+        // three seconds of video and of AC-3, muxed by mkvmerge. Then the
+        // FLAC ffmpeg makes of the audio, at the input's times
+        let video = ["-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=3"];
+        let audio = ["-f", "lavfi", "-i", "sine=frequency=440:duration=3"];
+        let codecs = ["-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "192k", &raw];
+        run(
+            &ffmpeg,
+            &[&["-v", "error"], &video[..], &audio, &codecs].concat(),
+        );
+        run(&mkvmerge, &["-q", "-o", &input, &raw]);
+        let read = ["-v", "error", "-copyts", "-i", &input, "-map", "0:1"];
+        let write = [
+            "-c:a",
+            "flac",
+            "-map_metadata",
+            "-1",
+            "-f",
+            "matroska",
+            &stream,
+        ];
+        run(&ffmpeg, &[&read[..], &write].concat());
+
+        // the FLAC takes the place of the AC-3, which mkvmerge wrote as
+        // track 2
+        let mut edits = every_track(Path::new(&input), &[]);
+        let audio = edits.tracks[1].kept().expect("every track is kept");
+        let replaced = SplicedTrack {
+            from: 2,
+            number: 1,
+            uid: Some(audio.uid),
+            derived: false,
+        };
+        edits.tracks[1] = OutputTrack::Spliced(replaced);
+        let mut copier = Copier::open(Path::new(&input), Path::new(&output), edits).unwrap();
+        assert_eq!(copier.next().unwrap(), None);
+        let encoded = BufReader::new(File::open(&stream).unwrap());
+        splice_stream(&mut copier, 2, encoded).unwrap();
+        assert_eq!(copier.finish().unwrap(), Vec::<String>::new());
+
+        // every position is true, and the tools read the file as it is
+        let checked = check(Path::new(&output)).expect("the copy passes the checker");
+        assert!(checked.cues > 0 && checked.seeks > 0, "{checked:?}");
+        run(&mkvmerge, &["-J", &output]);
+        let (_, errors) = run(&ffmpeg, &["-v", "error", "-i", &output, "-f", "null", "-"]);
+        assert_eq!(errors, "", "the output decodes without an error");
+        let shown = [
+            "-show_entries",
+            "stream=codec_name,duration:stream_tags=DURATION",
+        ];
+        let format = ["-of", "default=nw=1:nk=1", &output];
+        let (probed, _) = run(&ffprobe, &[&["-v", "error"], &shown[..], &format].concat());
+        let lines: Vec<&str> = probed.lines().collect();
+        assert_eq!(lines[0], "mpeg4", "{probed}");
+        assert!(lines.contains(&"flac"), "{probed}");
+        // the statistics of the FLAC say three seconds, as the AC-3's did
+        let durations = lines.iter().filter(|line| line.starts_with("00:00:0"));
+        assert_eq!(durations.count(), 2, "{probed}");
     }
 
     /// Runs mkvpropedit on `file` with `args`

@@ -79,6 +79,7 @@ pub(crate) const SIMPLE_BLOCK: Id = 0xA3;
 pub(crate) const BLOCK_GROUP: Id = 0xA0;
 pub(crate) const BLOCK: Id = 0xA1;
 pub(crate) const BLOCK_DURATION: Id = 0x9B;
+pub(crate) const DISCARD_PADDING: Id = 0x75A2;
 pub(crate) const BLOCK_ADDITIONS: Id = 0x75A1;
 pub(crate) const BLOCK_MORE: Id = 0xA6;
 pub(crate) const BLOCK_ADD_ID: Id = 0xEE;
