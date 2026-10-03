@@ -53,9 +53,10 @@ impl Converting {
 }
 
 /// The copy `rewrite` asks for, each converted track's frames written by
-/// its pass. Blocks until the output is written. `cancel` is read once per
-/// block. Returns each pass's summary, in the order of the conversions,
-/// and the copy's warnings
+/// its pass. Blocks until the output is written. The copy takes the input
+/// one cluster at a time. `cancel` is read before each cluster. The
+/// progress is reported after each cluster. Returns each pass's summary,
+/// in the order of the conversions, and the copy's warnings
 pub(crate) fn rewrite(
     rewrite: &Rewrite,
     progress: &mut dyn FnMut(f32),
@@ -82,37 +83,42 @@ pub(crate) fn rewrite(
     let len = fs::metadata(&rewrite.input)?.len();
     let mut progress = Progress::new(len, progress);
     let mut copier = Copier::open(&rewrite.input, &rewrite.output, rewrite.edits.clone())?;
-    while let Some(block) = copier.next()? {
+    loop {
         if cancel.load(Relaxed) {
             return Err(Failure::Cancelled);
         }
+        if !copier.read_next_cluster()? {
+            break;
+        }
 
-        let number = block.track;
-        let track = (tracks.iter_mut())
-            .find(|track| track.number == number)
-            .ok_or_else(|| {
-                Failure::Stream(format!("track {number} is rewritten without a conversion"))
-            })?;
-
-        let converting = match &mut track.converting {
-            Some(converting) => converting,
-            none => {
-                let codec_private = block.codec_private.ok_or_else(|| {
-                    Failure::Stream(format!("track {number} has no codec private data"))
+        while let Some(block) = copier.next_block()? {
+            let number = block.track;
+            let track = (tracks.iter_mut())
+                .find(|track| track.number == number)
+                .ok_or_else(|| {
+                    Failure::Stream(format!("track {number} is rewritten without a conversion"))
                 })?;
-                let length_size = Record::parse(codec_private)?.length_size;
-                let frames = FrameWriter::new(length_size);
-                none.insert(Converting {
-                    pass: track.conversion.pass(frames, track.injection.take()),
-                    timestamps: Timestamps::default(),
-                    length_size,
-                })
-            }
-        };
 
-        converting.block(block.decoded, block.timestamp, block.frame)?;
-        for (decoded, frame) in converting.pass.writer().take() {
-            copier.replace(number, decoded, frame)?;
+            let converting = match &mut track.converting {
+                Some(converting) => converting,
+                none => {
+                    let codec_private = block.codec_private.ok_or_else(|| {
+                        Failure::Stream(format!("track {number} has no codec private data"))
+                    })?;
+                    let length_size = Record::parse(codec_private)?.length_size;
+                    let frames = FrameWriter::new(length_size);
+                    none.insert(Converting {
+                        pass: track.conversion.pass(frames, track.injection.take()),
+                        timestamps: Timestamps::default(),
+                        length_size,
+                    })
+                }
+            };
+
+            converting.block(block.decoded, block.timestamp, block.frame)?;
+            for (decoded, frame) in converting.pass.writer().take() {
+                copier.replace(number, decoded, frame)?;
+            }
         }
 
         progress.at(copier.input_position());
@@ -345,18 +351,18 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_stops_the_copy_at_the_next_block() {
+    fn a_cancel_stops_the_copy_at_the_next_cluster() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.mkv");
         std::fs::write(&input, film(&rpu_nal("transformers"))).unwrap();
         let job = film_to_81(&input, &dir.path().join("out.mkv"), None);
 
         let cancel = AtomicBool::new(false);
-        let mut blocks = 0;
+        let mut reports = 0;
         let stopped = rewrite(
             &job,
             &mut |_| {
-                blocks += 1;
+                reports += 1;
                 cancel.store(true, Relaxed);
             },
             &cancel,
@@ -365,7 +371,39 @@ mod tests {
             matches!(stopped, Err(Failure::Cancelled)),
             "got: {stopped:?}"
         );
-        assert_eq!(blocks, 1);
+        assert_eq!(reports, 1);
+    }
+
+    #[test]
+    fn a_copy_that_converts_nothing_reports_its_progress_and_stops_at_a_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.mkv");
+        std::fs::write(&input, film(&rpu_nal("transformers"))).unwrap();
+        let mut job = film_to_81(&input, &dir.path().join("out.mkv"), None);
+        job.conversions.clear();
+        job.edits.tracks = [1, 2]
+            .map(|number| {
+                OutputTrack::Kept(KeptTrack {
+                    number,
+                    uid: 100 + number,
+                    rewritten: false,
+                    mappings: MappingEdits::default(),
+                })
+            })
+            .to_vec();
+
+        // a report after each of the two clusters
+        let mut seen = Vec::new();
+        rewrite(&job, &mut |p| seen.push(p), &AtomicBool::new(false)).unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0] < 1.0 && seen[1] == 1.0, "{seen:?}");
+
+        let cancel = AtomicBool::new(false);
+        let stopped = rewrite(&job, &mut |_| cancel.store(true, Relaxed), &cancel);
+        assert!(
+            matches!(stopped, Err(Failure::Cancelled)),
+            "got: {stopped:?}"
+        );
     }
 
     /// The tools in `tools/`

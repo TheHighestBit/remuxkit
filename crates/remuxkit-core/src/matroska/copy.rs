@@ -109,7 +109,12 @@ impl Cluster {
     /// Whether a block of a rewritten track is still to hand out, or its
     /// new frame still to come back
     fn awaits_frames(&self) -> bool {
-        !self.blocks.is_empty() || self.waiting > 0
+        self.has_block_to_hand_out() || self.waiting > 0
+    }
+
+    /// Whether a block of a rewritten track is still to hand out
+    fn has_block_to_hand_out(&self) -> bool {
+        !self.blocks.is_empty()
     }
 }
 
@@ -219,6 +224,8 @@ pub(crate) struct Copier {
     /// The output's elements a SeekHead lists, and where they are
     listed: Vec<(Id, u64)>,
     warnings: Vec<String>,
+    /// Clusters wait here in file order until all their new frames are
+    /// back. A frame may come back after later blocks are handed out
     held: VecDeque<Held>,
     held_bytes: u64,
     max_held: u64,
@@ -311,27 +318,31 @@ impl Copier {
         })
     }
 
-    /// The next block of a rewritten track. `None` at the end of the input.
-    /// A frame may come back after later blocks are handed out so we need to
-    /// hold the clusters in file order until all their blocks are handed out.
+    /// The next block of a rewritten track. Reads clusters until one has a
+    /// block to hand out. `None` at the end of the input
     pub(crate) fn next(&mut self) -> Result<Option<Block<'_>>, Error> {
-        loop {
-            self.flush()?;
-            if matches!(self.held.back(), Some(Held::Cluster(c)) if !c.blocks.is_empty()) {
-                break;
-            }
-            if !self.read_to_cluster()? {
+        let has_block =
+            |held: &Held| matches!(held, Held::Cluster(cluster) if cluster.has_block_to_hand_out());
+        while !self.held.iter().any(has_block) {
+            if !self.read_next_cluster()? {
                 return Ok(None);
             }
         }
 
-        let Some(Held::Cluster(cluster)) = self.held.back_mut() else {
-            unreachable!("the walk stops at a cluster with a block");
+        self.next_block()
+    }
+
+    /// The next block of a rewritten track in the clusters read so far.
+    /// `None` once each of their blocks is handed out
+    pub(crate) fn next_block(&mut self) -> Result<Option<Block<'_>>, Error> {
+        let found = self.held.iter_mut().find_map(|held| match held {
+            Held::Cluster(cluster) => Some((cluster.blocks.pop_front()?, cluster)),
+            Held::Element(..) => None,
+        });
+        let Some((at, cluster)) = found else {
+            return Ok(None);
         };
-        let at = cluster
-            .blocks
-            .pop_front()
-            .expect("the walk stops at a cluster with a block");
+
         cluster.waiting += 1;
         let data = block_data(&child(&cluster.data, at)?)?;
         let head = block_head(data)?;
@@ -665,9 +676,11 @@ impl Copier {
         Ok(())
     }
 
-    /// Copies top-level elements until a cluster is read and held. `false`
-    /// at the end of the Segment
-    fn read_to_cluster(&mut self) -> Result<bool, Error> {
+    /// Copies top-level elements until a cluster is read and held. First
+    /// writes what is held, up to the first cluster that waits for a frame
+    /// or an encoded block. `false` at the end of the Segment
+    pub(crate) fn read_next_cluster(&mut self) -> Result<bool, Error> {
+        self.flush()?;
         while let Some((header, at)) = self.next_header()? {
             match header.id {
                 id::CLUSTER => {
