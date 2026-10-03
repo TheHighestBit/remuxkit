@@ -21,7 +21,7 @@ pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::Generate;
 pub(crate) use probe::first_rpu;
 pub(crate) use record::mapping_edits;
-pub(crate) use rewrite::Rewrite;
+pub(crate) use rewrite::Conversions;
 pub(crate) use rpu::rpu_info;
 use writer::{AnnexBWriter, NalWriter};
 
@@ -111,7 +111,8 @@ pub(crate) struct Conversion {
 pub(crate) enum Failure {
     Cancelled,
     Io(io::Error),
-    /// The stream or an RPU in it is not what the pass can read
+    /// The reason a pass or a copy cannot go on. It is shown as the job's
+    /// error
     Stream(String),
 }
 
@@ -217,19 +218,8 @@ pub(crate) fn convert(
 /// `convert` as a job's work
 pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, JobError> {
     match convert(conversion, &mut |p| sink.progress(p), sink.cancel()) {
-        Ok(summary) => Ok(succeeded(summary_warnings(&summary), sink)),
-        Err(failure) => Err(failed(failure, sink)),
-    }
-}
-
-/// `rewrite::rewrite` as a job's work
-pub(crate) fn run_rewrite(rewrite: &Rewrite, sink: &Sink) -> Result<JobOutcome, JobError> {
-    match rewrite::rewrite(rewrite, &mut |p| sink.progress(p), sink.cancel()) {
-        Ok((summaries, copy_warnings)) => {
-            let warnings = summaries.iter().flat_map(summary_warnings);
-            Ok(succeeded(warnings.chain(copy_warnings).collect(), sink))
-        }
-        Err(failure) => Err(failed(failure, sink)),
+        Ok(summary) => Ok(job_outcome(summary_warnings(&summary), sink)),
+        Err(failure) => Err(job_error(failure, sink)),
     }
 }
 
@@ -241,12 +231,12 @@ pub(crate) fn run_generate(
 ) -> Result<JobOutcome, JobError> {
     match generate.write_from_json(json, &mut |p| sink.progress(p), sink.cancel()) {
         Ok(()) => Ok(JobOutcome::Success),
-        Err(failure) => Err(failed(failure, sink)),
+        Err(failure) => Err(job_error(failure, sink)),
     }
 }
 
 /// Success, with `warnings` sent as the job's warnings
-fn succeeded(warnings: Vec<String>, sink: &Sink) -> JobOutcome {
+pub(crate) fn job_outcome(warnings: Vec<String>, sink: &Sink) -> JobOutcome {
     if warnings.is_empty() {
         return JobOutcome::Success;
     }
@@ -280,7 +270,7 @@ fn summary_warnings(summary: &convert::Summary) -> Vec<String> {
 
 /// The job error of `failure`. A stream failure is also reported as the
 /// job's error event
-fn failed(failure: Failure, sink: &Sink) -> JobError {
+pub(crate) fn job_error(failure: Failure, sink: &Sink) -> JobError {
     match failure {
         Failure::Cancelled => JobError::Cancelled,
         Failure::Io(error) => JobError::ConversionIo(error),

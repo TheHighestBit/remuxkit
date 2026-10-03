@@ -42,10 +42,6 @@ pub(super) struct FlacTotals {
 
 impl FlacTotals {
     /// Counts `frame`, one FLAC frame as a block holds it
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the splice, still to come, counts its blocks")
-    )]
     pub(super) fn add(&mut self, frame: &[u8]) -> Result<(), Error> {
         let samples = block_size(frame)
             .ok_or_else(|| Error::Format("a FLAC frame's header cannot be read".to_owned()))?;

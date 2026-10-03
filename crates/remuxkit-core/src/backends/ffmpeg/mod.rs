@@ -3,6 +3,7 @@ mod external_ffmpeg_tests;
 mod log;
 
 use std::ffi::OsString;
+use std::io::{BufRead as _, Read};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -12,9 +13,9 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use log::Log;
+pub(crate) use log::Log;
 
-use super::{Job, JobHandle, command, pump};
+use super::{Job, JobHandle, blocking_command, command, pump};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::probe::{AudioTrack, ExtendedSurround};
@@ -33,8 +34,8 @@ const GLOBAL: [&str; 6] = [
     "-y",
 ];
 
-/// After [`GLOBAL`], the progress blocks on stdout. Separate from GLOBAL
-/// because the direct copy path doesnt need them
+/// After [`GLOBAL`], the progress blocks on stdout. The copy's ffmpeg
+/// runs without them, since its stdout carries the encoded stream
 const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
 
 /// What an encode run reads
@@ -224,6 +225,19 @@ pub(crate) fn spawn(
     start(cmd, duration, tracks)
 }
 
+/// ffmpeg with `args` after the global ones, and with its stdin, stdout
+/// and stderr on pipes. It prints no progress. It is a std command, since
+/// the copy spawns it from a blocking thread
+pub(crate) fn piped_command(ffmpeg: &Path, args: &[OsString]) -> std::process::Command {
+    let mut cmd = blocking_command(ffmpeg);
+    cmd.args(GLOBAL).args(args);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    cmd
+}
+
 fn start(
     mut cmd: Command,
     duration: Option<f64>,
@@ -354,6 +368,20 @@ async fn read_log(stderr: impl AsyncRead + Unpin, tracks: Vec<Vec<TrackRef>>) ->
         .await
         .is_ok_and(|n| n > 0)
     {
+        log.read(&String::from_utf8_lossy(&buf));
+        buf.clear();
+    }
+
+    log
+}
+
+/// `read_log` for a blocking thread. It returns once `stderr` ends. ffmpeg
+/// closes its stderr when it exits
+pub(crate) fn read_log_blocking(stderr: impl Read, tracks: Vec<Vec<TrackRef>>) -> Log {
+    let mut reader = std::io::BufReader::new(stderr);
+    let mut log = Log::of(tracks);
+    let mut buf = Vec::new();
+    while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
         log.read(&String::from_utf8_lossy(&buf));
         buf.clear();
     }

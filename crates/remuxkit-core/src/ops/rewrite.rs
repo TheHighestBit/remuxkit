@@ -5,7 +5,8 @@ use super::Step;
 use super::graph::{Graph, Node};
 use super::transform::Chain;
 use crate::backends::{mkvmerge, mkvpropedit};
-use crate::dovi::{Conversion, Rewrite, mapping_edits};
+use crate::copy::Rewrite;
+use crate::dovi::{Conversion, mapping_edits};
 use crate::matroska::{CopyEdits, KeptTrack, MappingEdits, OutputTrack};
 use crate::plan::PlanContext;
 use crate::spec::{Destination, Intents, RemuxSpec, TrackRef};
@@ -111,6 +112,8 @@ pub(crate) fn add(
         input: spec.input.clone(),
         output: output.to_owned(),
         conversions,
+        // TODO: one ffmpeg for each track the spec encodes
+        encodes: Vec::new(),
         edits: CopyEdits {
             tracks,
             // TODO: the tracks the spec encodes

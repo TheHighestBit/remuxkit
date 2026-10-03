@@ -144,12 +144,30 @@ pub(crate) fn command(program: &Path) -> tokio::process::Command {
     cmd.stdin(Stdio::null());
     cmd.kill_on_drop(true);
 
-    // Keep a console window from flashing when spawned from a GUI process
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
     cmd
 }
+
+/// `program` as a command for a blocking thread, without a console window
+pub(crate) fn blocking_command(program: &Path) -> std::process::Command {
+    #[cfg_attr(not(windows), expect(unused_mut, reason = "only Windows sets a flag"))]
+    let mut cmd = std::process::Command::new(program);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd
+}
+
+/// The Windows creation flag that keeps a console window from flashing
+/// when a GUI process spawns a tool
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A path like `-weird.mkv` must reach the tool as a path, not get parsed
 /// as an option

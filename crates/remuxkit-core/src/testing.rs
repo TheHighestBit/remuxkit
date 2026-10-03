@@ -9,8 +9,69 @@ use crate::probe::{
     TrackCommon, VideoTrack,
 };
 use crate::spec::HdrMetadataFiles;
+use crate::tools::Tools;
 
 pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
+
+/// A tool in the repo's `tools/`, when it is there
+pub fn dev_tool(name: &str) -> Option<PathBuf> {
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+
+    tool.is_file().then_some(tool)
+}
+
+/// The tools in the repo's `tools/`. A tool that is not there has an
+/// empty path
+pub fn dev_tools() -> Tools {
+    let tool = |name| dev_tool(name).unwrap_or_default();
+    Tools {
+        ffprobe: tool("ffprobe"),
+        ffmpeg: tool("ffmpeg"),
+        mkvmerge: tool("mkvmerge"),
+        mkvpropedit: tool("mkvpropedit"),
+        mkvextract: tool("mkvextract"),
+        mediainfo: tool("mediainfo"),
+    }
+}
+
+/// Writes the Matroska file `in.mkv` into `dir` and returns its path.
+/// `ffmpeg` encodes it and `mkvmerge` writes it. MPEG-4 video is its
+/// track 1, and mono AC-3 its track 2. The video lasts `video_secs`, and
+/// the audio `audio_secs`
+pub fn mpeg4_ac3_file(
+    ffmpeg: &Path,
+    mkvmerge: &Path,
+    dir: &Path,
+    video_secs: u32,
+    audio_secs: u32,
+) -> PathBuf {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let (raw, input) = (text(&dir.join("raw.mkv")), dir.join("in.mkv"));
+    let video = format!("testsrc=size=64x64:rate=25:duration={video_secs}");
+    let audio = format!("sine=frequency=440:duration={audio_secs}");
+    let inputs = ["-f", "lavfi", "-i", &video, "-f", "lavfi", "-i", &audio];
+    let codecs = ["-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "192k", &raw];
+    run_tool(ffmpeg, &[&["-v", "error"], &inputs[..], &codecs].concat());
+    run_tool(mkvmerge, &["-q", "-o", &text(&input), &raw]);
+
+    input
+}
+
+/// Runs `tool` with `args` and asserts that it succeeds. Returns what it
+/// wrote to stdout and to stderr
+pub fn run_tool(tool: &Path, args: &[&str]) -> (String, String) {
+    let output = std::process::Command::new(tool)
+        .args(args)
+        .output()
+        .unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{args:?}: {stdout}{stderr}");
+
+    (stdout, stderr)
+}
 
 pub fn common(index: u32) -> TrackCommon {
     TrackCommon {

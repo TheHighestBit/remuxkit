@@ -85,12 +85,26 @@ impl Log {
 
     /// Warnings emitted by a successful run
     pub(crate) fn warnings(&self) -> Vec<String> {
-        let mut warnings = Vec::new();
+        let mut warnings: Vec<String> = self.concealed_warning().into_iter().collect();
+        warnings.extend(self.change_warnings());
+
+        warnings
+    }
+
+    /// The warning of a successful run that printed error lines. Each
+    /// error line of such a run is a decode error that ffmpeg concealed.
+    /// `None` when there was no error line
+    pub(crate) fn concealed_warning(&self) -> Option<String> {
         match self.error_count {
-            0 => {}
-            1 => warnings.push("ffmpeg concealed 1 decode error".to_owned()),
-            count => warnings.push(format!("ffmpeg concealed {count} decode errors")),
+            0 => None,
+            1 => Some("ffmpeg concealed 1 decode error".to_owned()),
+            count => Some(format!("ffmpeg concealed {count} decode errors")),
         }
+    }
+
+    /// A warning for each track whose audio parameters changed mid-track
+    pub(crate) fn change_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
         for (stream, to) in &self.changes {
             let subject = match self.track(stream) {
                 Some(track) => format!("audio #{track}"),

@@ -1,5 +1,6 @@
 pub mod backends;
 pub mod changes;
+pub(crate) mod copy;
 pub mod cover;
 pub(crate) mod dovi;
 pub mod error;

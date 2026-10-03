@@ -38,10 +38,6 @@ pub(crate) struct EncodedBlock {
 /// A Matroska stream read once from its start to its end, as an encode
 /// writes one to a pipe. Its Info, its Tracks and its clusters are read,
 /// and its other elements are passed over
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
-)]
 pub(crate) struct EncodedStream<R> {
     input: R,
     /// Info's
@@ -50,10 +46,6 @@ pub(crate) struct EncodedStream<R> {
     queued: VecDeque<Encoded>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
-)]
 impl<R: Read> EncodedStream<R> {
     /// Reads the EBML header and the Segment's header
     pub(crate) fn open(mut input: R) -> Result<EncodedStream<R>, Error> {

@@ -1,23 +1,15 @@
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
-use super::convert::{Pass, Summary};
+use super::convert::Pass;
 use super::display_order::{Timestamps, is_irap};
 use super::inject::Injection;
 use super::matroska::{Record, units};
 use super::writer::FrameWriter;
-use super::{Conversion, Failure, Progress};
-use crate::matroska::{Copier, CopyEdits, Frame};
+use super::{Conversion, Failure, summary_warnings};
+use crate::matroska::{Copier, Frame};
 
-/// One pass over a Matroska input that writes the output
-#[derive(Debug, Clone)]
-pub(crate) struct Rewrite {
-    pub(crate) input: PathBuf,
-    pub(crate) output: PathBuf,
-    /// One per converted track, each with its track number and no output
-    pub(crate) conversions: Vec<Conversion>,
-    pub(crate) edits: CopyEdits,
+/// The conversions of a Matroska copy, one per converted track. The copy
+/// hands out the blocks of those tracks, and takes their new frames back
+pub(crate) struct Conversions<'a> {
+    tracks: Vec<Track<'a>>,
 }
 
 /// A converted track
@@ -52,48 +44,39 @@ impl Converting {
     }
 }
 
-/// The copy `rewrite` asks for, each converted track's frames written by
-/// its pass. Blocks until the output is written. The copy takes the input
-/// one cluster at a time. `cancel` is read before each cluster. The
-/// progress is reported after each cluster. Returns each pass's summary,
-/// in the order of the conversions, and the copy's warnings
-pub(crate) fn rewrite(
-    rewrite: &Rewrite,
-    progress: &mut dyn FnMut(f32),
-    cancel: &AtomicBool,
-) -> Result<(Vec<Summary>, Vec<String>), Failure> {
-    // read before the output is created, since a file may not match
-    let mut tracks = Vec::new();
-    for conversion in &rewrite.conversions {
-        let number = conversion
-            .track
-            .ok_or_else(|| Failure::Stream("a conversion of the copy names no track".to_owned()))?;
-        let injection = Injection::read(
-            conversion.rpu_in.as_deref(),
-            conversion.hdr10plus_in.as_deref(),
-        )?;
-        tracks.push(Track {
-            number,
-            conversion,
-            injection,
-            converting: None,
-        });
+impl<'a> Conversions<'a> {
+    /// Reads the metadata files each of `conversions` writes into its
+    /// track. Each conversion names its track and has no output. A copy
+    /// reads the files before it creates its output, since a file may not
+    /// match
+    pub(crate) fn read(conversions: &'a [Conversion]) -> Result<Conversions<'a>, Failure> {
+        let mut tracks = Vec::new();
+        for conversion in conversions {
+            let number = conversion.track.ok_or_else(|| {
+                Failure::Stream("a conversion of the copy names no track".to_owned())
+            })?;
+            let injection = Injection::read(
+                conversion.rpu_in.as_deref(),
+                conversion.hdr10plus_in.as_deref(),
+            )?;
+            tracks.push(Track {
+                number,
+                conversion,
+                injection,
+                converting: None,
+            });
+        }
+
+        Ok(Conversions { tracks })
     }
 
-    let len = fs::metadata(&rewrite.input)?.len();
-    let mut progress = Progress::new(len, progress);
-    let mut copier = Copier::open(&rewrite.input, &rewrite.output, rewrite.edits.clone())?;
-    loop {
-        if cancel.load(Relaxed) {
-            return Err(Failure::Cancelled);
-        }
-        if !copier.read_next_cluster()? {
-            break;
-        }
-
+    /// Converts each block `copier` has to hand out in the clusters it has
+    /// read. The copier takes each new frame back once the track's pass
+    /// has written it
+    pub(crate) fn convert_blocks(&mut self, copier: &mut Copier) -> Result<(), Failure> {
         while let Some(block) = copier.next_block()? {
             let number = block.track;
-            let track = (tracks.iter_mut())
+            let track = (self.tracks.iter_mut())
                 .find(|track| track.number == number)
                 .ok_or_else(|| {
                     Failure::Stream(format!("track {number} is rewritten without a conversion"))
@@ -121,32 +104,34 @@ pub(crate) fn rewrite(
             }
         }
 
-        progress.at(copier.input_position());
+        Ok(())
     }
 
-    let mut summaries = Vec::new();
-    for track in tracks {
-        let Some(mut converting) = track.converting else {
-            return Err(Failure::Stream(format!(
-                "track {} has no block to convert",
-                track.number
-            )));
-        };
+    /// Ends each pass, and gives `copier` the frames the pass still held.
+    /// Returns the warnings of the passes, in the order of the
+    /// conversions. A converted track without a block fails
+    pub(crate) fn finish(self, copier: &mut Copier) -> Result<Vec<String>, Failure> {
+        let mut warnings = Vec::new();
+        for track in self.tracks {
+            let Some(mut converting) = track.converting else {
+                return Err(Failure::Stream(format!(
+                    "track {} has no block to convert",
+                    track.number
+                )));
+            };
 
-        converting.pass.placed(converting.timestamps.finish())?;
-        let (summary, mut frames) = converting.pass.finish()?;
-        for (decoded, frame) in frames.take() {
-            copier.replace(track.number, decoded, frame)?;
+            converting.pass.placed(converting.timestamps.finish())?;
+            let (summary, mut frames) = converting.pass.finish()?;
+            for (decoded, frame) in frames.take() {
+                copier.replace(track.number, decoded, frame)?;
+            }
+
+            track.conversion.require_rpus(&summary)?;
+            warnings.extend(summary_warnings(&summary));
         }
 
-        track.conversion.require_rpus(&summary)?;
-        summaries.push(summary);
+        Ok(warnings)
     }
-
-    let warnings = copier.finish()?;
-    progress.at(len);
-
-    Ok((summaries, warnings))
 }
 
 #[cfg(test)]
@@ -154,7 +139,8 @@ mod tests {
     use std::ffi::OsString;
     use std::fs::File;
     use std::io::{BufReader, Read};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     use matroska_demuxer::MatroskaFile;
 
@@ -162,15 +148,15 @@ mod tests {
     use super::super::{Nal, StreamFormat, Unit, convert};
     use super::*;
     use crate::backends::mkvmerge::header_elements;
+    use crate::copy::{self, Rewrite};
     use crate::matroska::ebml::{Child, Header, children, uint_child};
-    use crate::matroska::{FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id};
+    use crate::matroska::{CopyEdits, FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id};
     use crate::probe::{self, Track};
     use crate::spec::{DolbyVision, DvTarget, HdrMetadataFiles};
     use crate::testing::{
-        Element, annex_b, cluster, hevc_frame, hvcc, matroska, nals, rpu_nal, simple_block,
-        track_entry,
+        Element, annex_b, cluster, dev_tools, hevc_frame, hvcc, matroska, nals, rpu_nal,
+        simple_block, track_entry,
     };
-    use crate::tools::Tools;
 
     const AUD: Nal = &[0x46, 0x01, 0x50];
     const VPS: Nal = &[0x40, 0x01, 0x0C];
@@ -266,12 +252,23 @@ mod tests {
             input: input.to_owned(),
             output: output.to_owned(),
             conversions: vec![to_81(input, 1, None, rpus)],
+            encodes: Vec::new(),
             edits: CopyEdits {
                 tracks: vec![kept(1, true), kept(2, false)],
                 fed: Vec::new(),
                 drop_chapters: false,
             },
         }
+    }
+
+    /// The copy of `job`. The job has no encode, so the copy never starts
+    /// ffmpeg
+    fn rewrite(
+        job: &Rewrite,
+        progress: &mut dyn FnMut(f32),
+        cancel: &AtomicBool,
+    ) -> Result<Vec<String>, copy::Failure> {
+        copy::rewrite(job, Path::new("ffmpeg"), progress, cancel)
     }
 
     /// The blocks of `file` in file order, each with its track, timestamp
@@ -309,8 +306,7 @@ mod tests {
         for rpus in [None, Some(rpus.as_path())] {
             let mut seen = Vec::new();
             let job = film_to_81(&input, &output, rpus);
-            let (summaries, warnings) = rewrite(&job, &mut |p| seen.push(p), &cancel).unwrap();
-            assert_eq!(summaries.len(), 1);
+            let warnings = rewrite(&job, &mut |p| seen.push(p), &cancel).unwrap();
             assert_eq!(warnings, Vec::<String>::new());
             assert_eq!(seen.last(), Some(&1.0));
             check(&output).unwrap();
@@ -368,56 +364,10 @@ mod tests {
             &cancel,
         );
         assert!(
-            matches!(stopped, Err(Failure::Cancelled)),
+            matches!(stopped, Err(copy::Failure::Pass(Failure::Cancelled))),
             "got: {stopped:?}"
         );
         assert_eq!(reports, 1);
-    }
-
-    #[test]
-    fn a_copy_that_converts_nothing_reports_its_progress_and_stops_at_a_cancel() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.mkv");
-        std::fs::write(&input, film(&rpu_nal("transformers"))).unwrap();
-        let mut job = film_to_81(&input, &dir.path().join("out.mkv"), None);
-        job.conversions.clear();
-        job.edits.tracks = [1, 2]
-            .map(|number| {
-                OutputTrack::Kept(KeptTrack {
-                    number,
-                    uid: 100 + number,
-                    rewritten: false,
-                    mappings: MappingEdits::default(),
-                })
-            })
-            .to_vec();
-
-        // a report after each of the two clusters
-        let mut seen = Vec::new();
-        rewrite(&job, &mut |p| seen.push(p), &AtomicBool::new(false)).unwrap();
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert!(seen[0] < 1.0 && seen[1] == 1.0, "{seen:?}");
-
-        let cancel = AtomicBool::new(false);
-        let stopped = rewrite(&job, &mut |_| cancel.store(true, Relaxed), &cancel);
-        assert!(
-            matches!(stopped, Err(Failure::Cancelled)),
-            "got: {stopped:?}"
-        );
-    }
-
-    /// The tools in `tools/`
-    fn dev_tools() -> Tools {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools");
-        let tool = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        Tools {
-            ffprobe: tool("ffprobe"),
-            ffmpeg: tool("ffmpeg"),
-            mkvmerge: tool("mkvmerge"),
-            mkvpropedit: tool("mkvpropedit"),
-            mkvextract: tool("mkvextract"),
-            mediainfo: tool("mediainfo"),
-        }
     }
 
     /// A mapping's name, BlockAddIDType and BlockAddIDExtraData
@@ -511,13 +461,14 @@ mod tests {
             input: clip.clone(),
             output: copy.clone(),
             conversions: vec![conversion.clone()],
+            encodes: Vec::new(),
             edits: CopyEdits {
                 tracks: kept.collect(),
                 fed: Vec::new(),
                 drop_chapters: false,
             },
         };
-        let (_, warnings) = rewrite(&job, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let warnings = rewrite(&job, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(warnings, Vec::<String>::new());
         println!("{:?}", check(&copy).unwrap());
 

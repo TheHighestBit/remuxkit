@@ -13,6 +13,7 @@ use tokio::sync::{Notify, mpsc};
 #[cfg(test)]
 use crate::backends::mkvtoolnix;
 use crate::backends::{Job, ffmpeg, mkvextract, mkvmerge, mkvpropedit};
+use crate::copy;
 use crate::dovi::{self, StreamFormat};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
@@ -47,7 +48,7 @@ pub(crate) enum Step {
     },
     /// The conversion written directly into the output, without a
     /// separate remux step
-    Rewrite(Box<dovi::Rewrite>),
+    Rewrite(Box<copy::Rewrite>),
     /// Writes the new container
     Remux { args: Vec<OsString> },
     /// mkvpropedit on the source, or on the output a rewrite wrote
@@ -307,8 +308,8 @@ impl Step {
                 }))
             }
             Step::Rewrite(rewrite) => {
-                let rewrite = rewrite.clone();
-                Ok(local::spawn(move |sink| dovi::run_rewrite(&rewrite, sink)))
+                let (rewrite, ffmpeg) = (rewrite.clone(), tools.ffmpeg.clone());
+                Ok(local::spawn(move |sink| copy::run(&rewrite, &ffmpeg, sink)))
             }
             Step::Encode {
                 args,

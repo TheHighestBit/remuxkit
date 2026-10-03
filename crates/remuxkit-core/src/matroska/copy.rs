@@ -40,6 +40,11 @@ const MAX_READ: u64 = 1 << 28;
 /// since it indicates a malformed file with keyframes too far apart.
 const MAX_HELD: u64 = 1 << 30;
 
+/// A fed track with no block for this long has ended. The copy then ends
+/// its feed. ffmpeg keeps an encode's last blocks until its feed ends. The
+/// clusters those blocks go into are held until then
+const FEED_END_GAP: Duration = Duration::from_secs(10);
+
 /// What the copy changes besides the frames
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CopyEdits {
@@ -146,6 +151,10 @@ struct EncodeState {
     /// The time of the first block of the source track the encode reads,
     /// once a cluster with one is read
     first_fed: Option<u64>,
+    /// The time of the latest block of that track read so far
+    last_fed: Option<u64>,
+    /// The track had no block for `FEED_END_GAP`, so the feed has ended
+    feed_ended: bool,
     /// The encoded stream has ended, so no block of it is still to come
     ended: bool,
 }
@@ -215,6 +224,9 @@ pub(crate) struct Copier {
     encodes: BTreeMap<u64, EncodeState>,
     /// The feed parts queued since the last `take_feed_parts`
     feed_parts: Vec<FeedPart>,
+    /// The source tracks whose feeds ended since the last
+    /// `take_ended_feeds`
+    ended_feeds: Vec<u64>,
     /// The time of the latest block spliced for each spliced track, by
     /// the source track its encode reads and its number in the encoded
     /// stream
@@ -303,6 +315,7 @@ impl Copier {
             spliced: HashMap::new(),
             encodes,
             feed_parts: Vec::new(),
+            ended_feeds: Vec::new(),
             latest_spliced: HashMap::new(),
             tracks_written: None,
             listed: Vec::new(),
@@ -396,10 +409,6 @@ impl Copier {
     /// Takes `entry`, the data of the entry that track `number` has in the
     /// encoded stream of source track `from`. The copy makes the track's
     /// entry in the output of it. A track the output does not take fails
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
-    )]
     pub(crate) fn take_encoded_entry(
         &mut self,
         from: u64,
@@ -416,22 +425,22 @@ impl Copier {
     /// The feed parts queued since the last call, in the order to write
     /// them. Each feed is a Matroska stream, and starts with the first
     /// cluster the copy reads
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the copy's driver, still to come, feeds ffmpeg")
-    )]
     pub(crate) fn take_feed_parts(&mut self) -> Vec<FeedPart> {
         std::mem::take(&mut self.feed_parts)
+    }
+
+    /// The source tracks whose feeds ended since the last call. A feed
+    /// ends once its track has had no block for `FEED_END_GAP`. A feed
+    /// still open at the end of the input is not listed. It ends with the
+    /// input
+    pub(crate) fn take_ended_feeds(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.ended_feeds)
     }
 
     /// Places `block`, a block of the encoded stream of source track
     /// `from`, in the output. It goes into the held cluster of its time, and
     /// is written with that cluster. A block of a track the output does not
     /// take fails
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
-    )]
     pub(crate) fn splice(&mut self, from: u64, block: &EncodedBlock) -> Result<(), Error> {
         let Some(output) = self.tracks.spliced_output(from, block.track) else {
             return Err(Error::Format(format!(
@@ -475,10 +484,6 @@ impl Copier {
 
     /// Notes that the encoded stream of source track `from` has ended. No
     /// cluster waits for a block of it from here on
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
-    )]
     pub(crate) fn note_encode_ended(&mut self, from: u64) {
         if let Some(encode) = self.encodes.get_mut(&from) {
             encode.ended = true;
@@ -1128,11 +1133,21 @@ impl Copier {
 
         let timestamp =
             timestamp.ok_or_else(|| Error::Format("a cluster has no Timestamp".to_owned()))?;
+        self.end_quiet_feeds(timestamp);
         for (track, timecode) in fed_timecodes {
             let time = timestamp.saturating_add_signed(timecode.into());
-            if let Some(encode) = self.encodes.get_mut(&track) {
-                encode.first_fed = Some(encode.first_fed.map_or(time, |first| first.min(time)));
+            let Some(encode) = self.encodes.get_mut(&track) else {
+                continue;
+            };
+            if encode.feed_ended {
+                return Err(Error::Format(format!(
+                    "track {track} resumes after more than {} s without a block",
+                    FEED_END_GAP.as_secs()
+                )));
             }
+
+            encode.first_fed = Some(encode.first_fed.map_or(time, |first| first.min(time)));
+            encode.last_fed = Some(encode.last_fed.map_or(time, |last| last.max(time)));
         }
         self.queue_feed_parts(timestamp, &fed_blocks)?;
 
@@ -1149,6 +1164,23 @@ impl Copier {
             frames: HashMap::new(),
             spliced: Vec::new(),
         })
+    }
+
+    /// Ends the feed of each track that has had no block for more than
+    /// `FEED_END_GAP`. `timestamp` is the Timestamp of the cluster read
+    /// last. A track with no block yet keeps its feed
+    fn end_quiet_feeds(&mut self, timestamp: u64) {
+        let gap = FEED_END_GAP.as_nanos() / u128::from(self.timestamp_scale.max(1));
+        let gap = u64::try_from(gap).unwrap_or(u64::MAX);
+        for (track, encode) in &mut self.encodes {
+            let quiet = encode
+                .last_fed
+                .is_some_and(|last| timestamp > last.saturating_add(gap));
+            if quiet && !encode.feed_ended {
+                encode.feed_ended = true;
+                self.ended_feeds.push(*track);
+            }
+        }
     }
 
     /// Queues the feed part of each encode for a cluster at `timestamp`.
@@ -1590,8 +1622,8 @@ mod tests {
     use crate::matroska::splice::{Encoded, EncodedStream};
     use crate::matroska::tracks::{KeptTrack, MappingEdits, SplicedTrack};
     use crate::testing::{
-        Element, block, block_group, cluster, cue_point, ebml_header, matroska, seek_head,
-        simple_block, tag, track_entry,
+        Element, block, block_group, cluster, cue_point, dev_tool, ebml_header, matroska,
+        mpeg4_ac3_file, run_tool, seek_head, simple_block, tag, track_entry,
     };
 
     /// The tracks the builder files have. Most of the files have no Tracks,
@@ -3239,6 +3271,39 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_ends_once_its_track_has_no_block_for_ten_seconds() {
+        // track 2 has a block at 5 ms and none again until 11 s. Track 3
+        // has no block
+        let video = |timestamp| cluster(timestamp, vec![simple_block(1, 0, b"video")]);
+        let input = matroska(vec![
+            info(),
+            room(),
+            described_tracks(),
+            cluster(
+                0,
+                vec![simple_block(1, 0, b"video"), simple_block(2, 5, b"audio")],
+            ),
+            video(10_005),
+            video(10_006),
+            cluster(11_000, vec![simple_block(2, 0, b"audio")]),
+        ]);
+        let (_dir, mut copier) = open_feeding(&input, &[2, 3]);
+
+        // ten seconds after the block the feed goes on, and a tick later
+        // it has ended
+        assert!(copier.read_next_cluster().unwrap());
+        assert!(copier.read_next_cluster().unwrap());
+        assert_eq!(copier.take_ended_feeds(), Vec::<u64>::new());
+        assert!(copier.read_next_cluster().unwrap());
+        assert_eq!(copier.take_ended_feeds(), [2], "track 3 has not started");
+        assert_eq!(copier.take_ended_feeds(), Vec::<u64>::new(), "given once");
+
+        let resumed = copier.read_next_cluster().map(|_| ());
+        let reason = "track 2 resumes after more than 10 s without a block";
+        assert!(refused(resumed, reason));
+    }
+
+    #[test]
     fn a_cluster_waits_for_the_blocks_an_encode_still_has_for_it() {
         let mut elements = vec![info(), room(), described_tracks()];
         elements.extend(clusters());
@@ -3475,54 +3540,19 @@ mod tests {
 
     /// mkvpropedit in tools/, when it is there
     fn mkvpropedit() -> Option<PathBuf> {
-        tool("mkvpropedit")
-    }
-
-    /// The tool `name` of the repository's `tools` folder, when it is there
-    fn tool(name: &str) -> Option<PathBuf> {
-        let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools")
-            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        tool.is_file().then_some(tool)
-    }
-
-    /// Runs `tool` with `args` and asserts that it succeeds. Returns what
-    /// it wrote to stdout and to stderr
-    fn run(tool: &Path, args: &[&str]) -> (String, String) {
-        let output = std::process::Command::new(tool)
-            .args(args)
-            .output()
-            .unwrap();
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
-        assert!(output.status.success(), "{args:?}: {stdout}{stderr}");
-
-        (stdout, stderr)
+        dev_tool("mkvpropedit")
     }
 
     #[test]
     fn ffmpeg_decodes_the_feed_of_a_track_to_the_samples_of_the_file() {
-        let (Some(ffmpeg), Some(mkvmerge)) = (tool("ffmpeg"), tool("mkvmerge")) else {
+        let (Some(ffmpeg), Some(mkvmerge)) = (dev_tool("ffmpeg"), dev_tool("mkvmerge")) else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
-        let (raw, input, feed, output) = (
-            path("raw.mkv"),
-            path("in.mkv"),
-            path("feed.mka"),
-            path("out.mkv"),
-        );
-
-        // three seconds of video and of AC-3, muxed by mkvmerge
-        let video = ["-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=3"];
-        let audio = ["-f", "lavfi", "-i", "sine=frequency=440:duration=3"];
-        let codecs = ["-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "192k", &raw];
-        run(
-            &ffmpeg,
-            &[&["-v", "error"], &video[..], &audio, &codecs].concat(),
-        );
-        run(&mkvmerge, &["-q", "-o", &input, &raw]);
+        let (input, feed, output) = (path("in.mkv"), path("feed.mka"), path("out.mkv"));
+        // three seconds of video and of AC-3
+        mpeg4_ac3_file(&ffmpeg, &mkvmerge, dir.path(), 3, 3);
 
         // the audio is track 2, fed and kept
         let edits = CopyEdits {
@@ -3539,7 +3569,7 @@ mod tests {
         // the MD5 of the samples ffmpeg decodes
         let samples = |file: &str, stream: &str| {
             let read = ["-v", "error", "-i", file, "-map", stream];
-            let (md5, _) = run(&ffmpeg, &[&read[..], &["-f", "md5", "-"]].concat());
+            let (md5, _) = run_tool(&ffmpeg, &[&read[..], &["-f", "md5", "-"]].concat());
             md5
         };
         let of_feed = samples(&feed, "0:0");
@@ -3549,30 +3579,20 @@ mod tests {
 
     #[test]
     fn a_flac_that_ffmpeg_made_is_spliced_into_a_file_that_mkvmerge_made() {
-        let (Some(ffmpeg), Some(ffprobe), Some(mkvmerge)) =
-            (tool("ffmpeg"), tool("ffprobe"), tool("mkvmerge"))
-        else {
+        let (Some(ffmpeg), Some(ffprobe), Some(mkvmerge)) = (
+            dev_tool("ffmpeg"),
+            dev_tool("ffprobe"),
+            dev_tool("mkvmerge"),
+        ) else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
-        let (raw, input, stream, output) = (
-            path("raw.mkv"),
-            path("in.mkv"),
-            path("encoded.mka"),
-            path("out.mkv"),
-        );
+        let (input, stream, output) = (path("in.mkv"), path("encoded.mka"), path("out.mkv"));
 
-        // three seconds of video and of AC-3, muxed by mkvmerge. Then the
-        // FLAC ffmpeg makes of the audio, at the input's times
-        let video = ["-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=3"];
-        let audio = ["-f", "lavfi", "-i", "sine=frequency=440:duration=3"];
-        let codecs = ["-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "192k", &raw];
-        run(
-            &ffmpeg,
-            &[&["-v", "error"], &video[..], &audio, &codecs].concat(),
-        );
-        run(&mkvmerge, &["-q", "-o", &input, &raw]);
+        // three seconds of video and of AC-3. Then the FLAC ffmpeg makes
+        // of the audio, at the input's times
+        mpeg4_ac3_file(&ffmpeg, &mkvmerge, dir.path(), 3, 3);
         let read = ["-v", "error", "-copyts", "-i", &input, "-map", "0:1"];
         let write = [
             "-c:a",
@@ -3583,7 +3603,7 @@ mod tests {
             "matroska",
             &stream,
         ];
-        run(&ffmpeg, &[&read[..], &write].concat());
+        run_tool(&ffmpeg, &[&read[..], &write].concat());
 
         // the FLAC takes the place of the AC-3, which mkvmerge wrote as
         // track 2
@@ -3605,15 +3625,15 @@ mod tests {
         // every position is true, and the tools read the file as it is
         let checked = check(Path::new(&output)).expect("the copy passes the checker");
         assert!(checked.cues > 0 && checked.seeks > 0, "{checked:?}");
-        run(&mkvmerge, &["-J", &output]);
-        let (_, errors) = run(&ffmpeg, &["-v", "error", "-i", &output, "-f", "null", "-"]);
+        run_tool(&mkvmerge, &["-J", &output]);
+        let (_, errors) = run_tool(&ffmpeg, &["-v", "error", "-i", &output, "-f", "null", "-"]);
         assert_eq!(errors, "", "the output decodes without an error");
         let shown = [
             "-show_entries",
             "stream=codec_name,duration:stream_tags=DURATION",
         ];
         let format = ["-of", "default=nw=1:nk=1", &output];
-        let (probed, _) = run(&ffprobe, &[&["-v", "error"], &shown[..], &format].concat());
+        let (probed, _) = run_tool(&ffprobe, &[&["-v", "error"], &shown[..], &format].concat());
         let lines: Vec<&str> = probed.lines().collect();
         assert_eq!(lines[0], "mpeg4", "{probed}");
         assert!(lines.contains(&"flac"), "{probed}");

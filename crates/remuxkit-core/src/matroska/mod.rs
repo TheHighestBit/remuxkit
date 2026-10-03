@@ -18,6 +18,10 @@ use std::io;
 #[cfg(test)]
 pub(crate) use check::check;
 pub(crate) use copy::{Copier, CopyEdits};
+pub(crate) use splice::{Encoded, EncodedStream};
+// TODO: the planner asks for spliced tracks
+#[cfg(test)]
+pub(crate) use tracks::SplicedTrack;
 pub(crate) use tracks::{BlockAdditionMapping, KeptTrack, MappingEdits, OutputTrack};
 
 /// The data of one block: one frame as a Matroska block stores it
