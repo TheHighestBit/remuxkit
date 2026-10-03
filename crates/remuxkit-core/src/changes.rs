@@ -1,3 +1,4 @@
+use crate::estimate::encoded_size;
 use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::display::{file_name, format_size};
@@ -75,7 +76,8 @@ pub enum Change {
         track: TrackRef,
         kind: TrackKind,
         path: std::path::PathBuf,
-        /// The track's size, when the probe knows it
+        /// The file's size, when it is known. It is the track's size, or
+        /// the estimated size of its encode
         size: Option<u64>,
     },
     DropChapters,
@@ -750,6 +752,12 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
             _ => None,
         });
         if let Some(path) = extracted {
+            // an encoded track's file has the encode's estimated size, not
+            // the track's
+            let size = match spec.transform(track).and_then(Intents::encode) {
+                Some(encode) => encoded_size(encode, common, &probes[track.source]),
+                None => size,
+            };
             out.push(Change::Extract {
                 track,
                 kind,

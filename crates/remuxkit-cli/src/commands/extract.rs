@@ -37,8 +37,11 @@ fn build_spec(
         .collect();
     let converted_stream = probes[0].container.is_hevc_stream()
         && (!opts.dolby_vision.tracks().is_empty() || !metadata.is_empty());
+    // ffmpeg reads containers other than Matroska. `extractable` still
+    // refuses such a file for a track without an encode
+    let any_encode = !opts.encode.encode.is_empty();
     anyhow::ensure!(
-        probes[0].container.is_matroska() || converted_stream,
+        probes[0].container.is_matroska() || converted_stream || any_encode,
         "`{}` is not a Matroska file",
         input.display()
     );
@@ -71,6 +74,7 @@ fn build_spec(
         );
     }
     super::transform::add(&mut spec, &opts.dolby_vision)?;
+    super::transform::add_encodes(&mut spec, &opts.encode)?;
     // the metadata files first, since they may carry the conversions
     add_extractions(&mut spec, probes, &metadata, opts.dir.as_deref())?;
 
@@ -83,6 +87,13 @@ fn build_spec(
             .transform(track)
             .is_some_and(|intents| spec.extractions_carry(track, intents));
         if !listed && !carried {
+            items.push((ExtractRef::Track(track), None));
+        }
+    }
+    for &(track, _) in &opts.encode.encode {
+        extractable(&spec, probes, track).map_err(|e| anyhow::anyhow!("--encode: {e}"))?;
+        let listed = items.iter().any(|(t, _)| *t == ExtractRef::Track(track));
+        if !listed {
             items.push((ExtractRef::Track(track), None));
         }
     }
@@ -229,8 +240,8 @@ mod tests {
     use crate::theme::Theme;
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::Track;
-    use remuxkit_core::spec::DvTarget;
-    use remuxkit_core::testing::{attachment, fixture, info, plan_context, subtitle, video};
+    use remuxkit_core::spec::{AudioCodec, AudioEncode, Downmix, DvTarget};
+    use remuxkit_core::testing::{attachment, audio, fixture, info, plan_context, subtitle, video};
 
     fn extract_opts() -> ExtractOpts {
         ExtractOpts {
@@ -240,6 +251,7 @@ mod tests {
             extract_rpus: Vec::new(),
             extract_hdr10plus: Vec::new(),
             dolby_vision: crate::DolbyVisionOpts::default(),
+            encode: crate::EncodeOpts::default(),
             dir: None,
             overwrite: false,
             dry_run: false,
@@ -537,6 +549,67 @@ mod tests {
                 Path::new("movies/in.en.hevc")
             ]
         );
+    }
+
+    #[test]
+    fn the_encode_alone_writes_the_encoded_file() {
+        let green = fixture("green-mile");
+        let eac3 = AudioEncode {
+            codec: AudioCodec::Eac3,
+            bitrate_kbps: Some(768),
+            downmix: None,
+        };
+        let mut opts = extract_opts();
+        opts.encode.encode = vec![(TrackRef::input(1), eac3)];
+
+        let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("in.en.eac3")]);
+        assert_eq!(spec.validate(&plan_context(&green)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-extract-encode", rendered);
+
+        // a listed item keeps its path, and the downmix is set on the encode
+        opts.items = vec![(track(1), Some("stereo.eac3".into()))];
+        opts.encode.downmix = vec![(TrackRef::input(1), Downmix::Stereo)];
+        let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("stereo.eac3")]);
+        assert_eq!(
+            spec.transform(TrackRef::input(1)).and_then(Intents::encode),
+            Some(AudioEncode {
+                downmix: Some(Downmix::Stereo),
+                ..eac3
+            })
+        );
+
+        opts.encode.encode = vec![(TrackRef::input(99), eac3)];
+        opts.encode.downmix.clear();
+        let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("--encode: track 99 does not exist"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn an_encode_reads_a_file_that_is_not_matroska() {
+        let mut mp4 = info(vec![video(0), audio(1), audio(2)]);
+        mp4.container.format = Some("mov,mp4".to_owned());
+        let flac = AudioEncode {
+            codec: AudioCodec::Flac,
+            bitrate_kbps: None,
+            downmix: None,
+        };
+        let mut opts = extract_opts();
+        opts.encode.encode = vec![(TrackRef::input(1), flac)];
+
+        let spec = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("in.flac")]);
+
+        // a track without an encode still needs mkvextract
+        opts.items = vec![(track(2), None)];
+        let err = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap_err();
+        assert_eq!(err.to_string(), "track 2: `in.mp4` is not a Matroska file");
     }
 
     #[test]

@@ -1,0 +1,14 @@
+---
+source: crates/remuxkit-cli/src/commands/extract.rs
+expression: rendered
+---
+Changes:
+  audio #1 encode: truehd → eac3 · 768 kbps
+  extract audio #1 · in.en.eac3 · 1.0 GiB
+
+Warnings:
+  ! audio #1 carries Dolby Atmos: encoding it to eac3 drops the objects
+  ! audio #1 has 8 channels: encoding it to eac3 downmixes it to 6
+
+Steps:
+  1. encode (ffmpeg)

@@ -1,10 +1,10 @@
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
-    ActiveArea, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec, RpuSource, TrackRef,
-    TrackSync, TrackTransform, VideoIntents,
+    ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec,
+    RpuSource, TrackRef, TrackSync, TrackTransform, VideoIntents,
 };
 
-use crate::DolbyVisionOpts;
+use crate::{DolbyVisionOpts, EncodeOpts};
 
 /// One transform per track the CLI options name, every CLI option of the
 /// track in its one set
@@ -101,9 +101,38 @@ pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Resul
     Ok(())
 }
 
-/// One transform per `--sync`, its intents the kind the probe gives the
-/// track. A sync is written into the output, so, like a language or a
-/// name, it needs its track kept
+/// One transform per `--encode`, with the `--downmix` of its track
+pub(super) fn add_encodes(spec: &mut RemuxSpec, opts: &EncodeOpts) -> anyhow::Result<()> {
+    twice("--encode", opts.encode.iter().map(|(t, _)| *t))?;
+    twice("--downmix", opts.downmix.iter().map(|(t, _)| *t))?;
+    for (track, _) in &opts.downmix {
+        anyhow::ensure!(
+            opts.encode.iter().any(|(t, _)| t == track),
+            "--downmix: track {track} has no --encode"
+        );
+    }
+
+    for &(track, encode) in &opts.encode {
+        let encode = AudioEncode {
+            downmix: of(&opts.downmix, track),
+            ..encode
+        };
+        spec.transforms.push(TrackTransform {
+            track,
+            intents: Intents::Audio(AudioIntents {
+                sync: None,
+                encode: Some(encode),
+            }),
+        });
+    }
+
+    Ok(())
+}
+
+/// Sets each `--sync` on the transform of its track. A track with an
+/// `--encode` has a transform already. Any other track gets a new one, of
+/// the kind the probe gives the track. A sync is written into the output,
+/// so, like a language or a name, it needs its track kept
 pub(super) fn add_syncs(
     spec: &mut RemuxSpec,
     probes: &[MediaInfo],
@@ -120,13 +149,20 @@ pub(super) fn add_syncs(
             kind != TrackKind::Video,
             "--sync: track {track} is video; only audio and subtitle tracks are synced"
         );
-        let intents = Intents::of(kind).with_sync(Some(sync));
         anyhow::ensure!(
             spec.tracks.iter().any(|t| t.track_ref() == track),
             "--sync: track {track} is not among the kept tracks"
         );
 
-        spec.transforms.push(TrackTransform { track, intents });
+        match spec.transforms.iter_mut().find(|t| t.track == track) {
+            Some(transform) => {
+                transform.intents = transform.intents.clone().with_sync(Some(sync));
+            }
+            None => spec.transforms.push(TrackTransform {
+                track,
+                intents: Intents::of(kind).with_sync(Some(sync)),
+            }),
+        }
     }
 
     Ok(())

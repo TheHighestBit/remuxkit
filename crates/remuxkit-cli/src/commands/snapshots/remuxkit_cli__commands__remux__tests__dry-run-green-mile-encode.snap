@@ -1,0 +1,21 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  audio #1 encode: truehd → flac
+  audio #2 encode: ac3 → opus · 256 kbps · 2.0
+  audio #2 sync: -80 ms
+  audio #3 encode: ac3 → aac · 128 kbps
+  extract audio #3 · in.en.aac · 172.7 MiB
+
+Warnings:
+  ! audio #1 carries Dolby Atmos: encoding it to flac drops the objects
+  ! audio #2 is already lossy ac3: encoding it to opus lowers its quality further
+  ! audio #3 is already lossy ac3: encoding it to aac lowers its quality further
+
+Steps:
+  1. encode (ffmpeg)
+  2. remux (mkvmerge)
+
+Estimate: 31.9 GiB → ?

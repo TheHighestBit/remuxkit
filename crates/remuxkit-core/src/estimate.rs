@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use crate::plan::PlanContext;
-use crate::probe::MediaInfo;
-use crate::spec::{AudioIntents, Destination, Intents, RemuxSpec, TrackRef};
+use crate::probe::{MediaInfo, TrackCommon};
+use crate::spec::{AudioEncode, Destination, Intents, RemuxSpec, TrackRef};
 
 /// Estimate of the output size
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -65,31 +65,38 @@ pub fn estimate(spec: &RemuxSpec, context: &PlanContext) -> Estimate {
     }
 }
 
-/// Each kept track the spec encodes: its size now, and the size its
-/// bitrate gives it over its length
+/// The kept tracks the spec encodes. Each gives its size now, then its
+/// size once encoded
 fn encoded<'a>(
     spec: &'a RemuxSpec,
     probes: &'a [MediaInfo],
 ) -> impl Iterator<Item = (Option<u64>, Option<u64>)> + 'a {
     spec.tracks.iter().filter_map(move |t| {
-        let Some(Intents::Audio(AudioIntents {
-            encode: Some(encode),
-            ..
-        })) = spec.transform(t.track_ref())
-        else {
-            return None;
-        };
-
+        let encode = spec.transform(t.track_ref()).and_then(Intents::encode)?;
         let probe = probes.get(t.source)?;
         let (_, common) = probe.track(t.id)?;
-        // a bare stream's length is its file's
-        let secs = (common.duration_secs.or(probe.container.duration_secs))
-            .filter(|secs| secs.is_finite() && *secs >= 0.0);
-        let after = (encode.bitrate_kbps.zip(secs))
-            .map(|(kbps, secs)| (f64::from(kbps) * 1000.0 / 8.0 * secs).round() as u64);
 
-        Some((probe.track_size(common), after))
+        Some((
+            probe.track_size(common),
+            encoded_size(encode, common, probe),
+        ))
     })
+}
+
+/// The size of the track `common` of `probe` once `encode` has encoded
+/// it. It is the encode's bitrate times the track's length. It is `None`
+/// when the codec is lossless or the length is unknown
+pub(crate) fn encoded_size(
+    encode: AudioEncode,
+    common: &TrackCommon,
+    probe: &MediaInfo,
+) -> Option<u64> {
+    let kbps = encode.bitrate_kbps?;
+    // a bare stream's length is its file's
+    let secs = (common.duration_secs.or(probe.container.duration_secs))
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)?;
+
+    Some((f64::from(kbps) * 1000.0 / 8.0 * secs).round() as u64)
 }
 
 /// An attached file's size on disk, when it exists
@@ -119,7 +126,7 @@ fn sizes<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{AttachmentSelection, Destination, TrackSelection};
+    use crate::spec::{AttachmentSelection, AudioIntents, Destination, TrackSelection};
     use crate::testing::{attachment, audio, info, plan_context, subtitle, video};
 
     /// Video 0 (2 GB), audio 1 (100 MB), audio 2 (unknown), an attachment

@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
-    DvTarget, ExtractRef, Level6, PeakSource, Rational, TrackRef, TrackSync,
+    AudioCodec, AudioEncode, Downmix, DvTarget, ExtractRef, Level6, PeakSource, Rational, TrackRef,
+    TrackSync,
 };
 use remuxkit_core::tools::Tools;
 
@@ -228,6 +229,9 @@ struct RemuxOpts {
     #[command(flatten)]
     dolby_vision: DolbyVisionOpts,
 
+    #[command(flatten)]
+    encode: EncodeOpts,
+
     /// Shift an audio or subtitle track by SHIFT milliseconds, negative to
     /// start earlier. A subtitle also takes a STRETCH, which multiplies
     /// its timestamps first, for a drift: `25/23.976` fits a 25 fps
@@ -286,15 +290,15 @@ struct RemuxOpts {
 #[derive(clap::Args)]
 struct ExtractOpts {
     /// Tracks to write, as `ID` or `ID:PATH`; `--kind`, `--attachment`,
-    /// `--extract-rpu`, `--extract-hdr10plus` or a conversion CLI option may
-    /// stand in for the list
+    /// `--extract-rpu`, `--extract-hdr10plus`, `--encode` or a conversion CLI
+    /// option may stand in for the list
     #[arg(
         value_name = "ID[:PATH]",
         value_parser = parse_extract_item,
         required_unless_present_any = [
             "kind", "attachments", "extract_rpus", "extract_hdr10plus", "dolby_vision",
             "dv_rpu", "dv_generate", "dv_crop", "dv_active_area", "dv_level6", "dv_cm29",
-            "drop_hdr10plus", "hdr10plus_json"
+            "drop_hdr10plus", "hdr10plus_json", "encode"
         ]
     )]
     items: Vec<ExtractItem>,
@@ -326,6 +330,11 @@ struct ExtractOpts {
     /// the stream as well
     #[command(flatten)]
     dolby_vision: DolbyVisionOpts,
+
+    /// An `--encode` writes the encoded track, so its track need not be
+    /// listed
+    #[command(flatten)]
+    encode: EncodeOpts,
 
     /// Where the files named after the input go (default: beside it)
     #[arg(long, value_name = "DIR")]
@@ -450,6 +459,21 @@ impl DolbyVisionOpts {
     }
 }
 
+/// The CLI options of an audio track's encode
+#[derive(Debug, Default, clap::Args)]
+struct EncodeOpts {
+    /// Encode an audio track, as `ID:CODEC` or `ID:CODEC,KBPS`. The codecs
+    /// are `flac`, `opus`, `aac`, `eac3` and `ac3`. Every codec but `flac`
+    /// needs a bitrate in kbps: `--encode 1:opus,256` (repeatable)
+    #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS]")]
+    encode: Vec<(TrackRef, AudioEncode)>,
+
+    /// Mix an encoded track down to stereo or to 5.1, as `ID:2.0` or
+    /// `ID:5.1` (repeatable)
+    #[arg(long = "downmix", value_parser = parse_downmix, value_name = "ID:LAYOUT")]
+    downmix: Vec<(TrackRef, Downmix)>,
+}
+
 /// A track class as `--kind` names it
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Kind {
@@ -501,7 +525,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --dv-crop 0
 
   Make Dolby Vision profile 8.1 from the video's HDR10+ metadata:
-      remuxkit-cli remux in.mkv -o out.mkv --dv-generate 0";
+      remuxkit-cli remux in.mkv -o out.mkv --dv-generate 0
+
+  Encode the first audio track to FLAC and the second to Opus at 256 kbps:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 1:flac --encode 2:opus,256";
 
 const EXTRACT_EXAMPLES: &str = "Examples:
   Write the English SDH subtitles beside the input, as in.en.sdh.sup:
@@ -517,7 +544,10 @@ const EXTRACT_EXAMPLES: &str = "Examples:
       remuxkit-cli extract in.mkv --dolby-vision 0:8.1
 
   The video's RPUs converted to profile 8.1, as in.rpu.bin, without the stream:
-      remuxkit-cli extract in.mkv --dolby-vision 0:8.1 --extract-rpu 0";
+      remuxkit-cli extract in.mkv --dolby-vision 0:8.1 --extract-rpu 0
+
+  The first audio track as stereo AAC at 192 kbps, as in.en.aac beside the input:
+      remuxkit-cli extract in.mkv --encode 1:aac,192 --downmix 1:2.0";
 
 /// "3:eng" -> (3, "eng"), "A0:en" -> (A0, "en"); the value may be empty
 /// ("3:") and may itself contain colons
@@ -672,6 +702,60 @@ fn parse_sync(s: &str) -> Result<(TrackRef, TrackSync), String> {
         .transpose()?;
 
     Ok((id, TrackSync { shift_ms, stretch }))
+}
+
+/// "1:flac" -> (1, Flac); "1:opus,256" -> (1, Opus, 256 kbps). The codec
+/// names are ffprobe's
+fn parse_encode(s: &str) -> Result<(TrackRef, AudioEncode), String> {
+    let expected = || format!("expected ID:CODEC or ID:CODEC,KBPS, got `{s}`");
+    let (id, value) = s.split_once(':').ok_or_else(expected)?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+
+    let (name, kbps) = match value.split_once(',') {
+        Some((name, kbps)) => (name, Some(kbps)),
+        None => (value, None),
+    };
+    if name.is_empty() || kbps.is_some_and(str::is_empty) {
+        return Err(expected());
+    }
+
+    let codec = AudioCodec::ALL
+        .into_iter()
+        .find(|codec| codec.probe_name() == name)
+        .ok_or_else(|| {
+            format!(
+                "`{name}` is not a codec to encode to; the codecs are flac, opus, aac, eac3 and ac3"
+            )
+        })?;
+    let bitrate_kbps = kbps
+        .map(|kbps| {
+            kbps.parse::<u32>()
+                .map_err(|_| format!("`{kbps}` is not a whole number of kbps"))
+        })
+        .transpose()?;
+
+    Ok((
+        id,
+        AudioEncode {
+            codec,
+            bitrate_kbps,
+            downmix: None,
+        },
+    ))
+}
+
+/// "1:2.0" -> (1, Stereo), "1:5.1" -> (1, Surround51)
+fn parse_downmix(s: &str) -> Result<(TrackRef, Downmix), String> {
+    let (id, layout) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected ID:LAYOUT, got `{s}`"))?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+    let downmix = Downmix::ALL
+        .into_iter()
+        .find(|downmix| downmix.to_string() == layout)
+        .ok_or_else(|| format!("`{layout}` is not a downmix; the downmixes are 2.0 and 5.1"))?;
+
+    Ok((id, downmix))
 }
 
 /// The id before the first colon, the path after it
@@ -866,6 +950,100 @@ mod tests {
         assert_eq!(
             parse_sync("3:250,fast"),
             Err("`fast` is not a ratio like 25/23.976".to_owned())
+        );
+    }
+
+    #[test]
+    fn parses_encodes() {
+        let encode = |codec, bitrate_kbps| AudioEncode {
+            codec,
+            bitrate_kbps,
+            downmix: None,
+        };
+        let input = TrackRef::input;
+
+        assert_eq!(
+            parse_encode("1:flac"),
+            Ok((input(1), encode(AudioCodec::Flac, None)))
+        );
+        assert_eq!(
+            parse_encode("A0:opus,256"),
+            Ok((
+                TrackRef { source: 1, id: 0 },
+                encode(AudioCodec::Opus, Some(256))
+            ))
+        );
+        for (name, codec) in [
+            ("aac", AudioCodec::Aac),
+            ("eac3", AudioCodec::Eac3),
+            ("ac3", AudioCodec::Ac3),
+        ] {
+            assert_eq!(
+                parse_encode(&format!("2:{name},640")),
+                Ok((input(2), encode(codec, Some(640))))
+            );
+        }
+        assert_eq!(
+            parse_encode("1:opus"),
+            Ok((input(1), encode(AudioCodec::Opus, None))),
+            "the missing rate is validate's to refuse"
+        );
+        assert_eq!(
+            parse_encode("1:mp3,320"),
+            Err(
+                "`mp3` is not a codec to encode to; the codecs are flac, opus, aac, eac3 and ac3"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            parse_encode("1:opus,256k"),
+            Err("`256k` is not a whole number of kbps".to_owned())
+        );
+        assert!(parse_encode("x:flac").is_err());
+        for bad in ["1", "1:", "1:opus,", "1:,256"] {
+            assert_eq!(
+                parse_encode(bad),
+                Err(format!("expected ID:CODEC or ID:CODEC,KBPS, got `{bad}`"))
+            );
+        }
+    }
+
+    #[test]
+    fn parses_downmixes() {
+        let input = TrackRef::input;
+
+        assert_eq!(parse_downmix("1:2.0"), Ok((input(1), Downmix::Stereo)));
+        assert_eq!(parse_downmix("1:5.1"), Ok((input(1), Downmix::Surround51)));
+        assert_eq!(
+            parse_downmix("1:7.1"),
+            Err("`7.1` is not a downmix; the downmixes are 2.0 and 5.1".to_owned())
+        );
+        assert!(parse_downmix("1").is_err());
+    }
+
+    #[test]
+    fn an_encode_is_a_remux_and_an_extract_cli_option() {
+        let input = TrackRef::input;
+        let parse = |args: &[&str]| Cli::try_parse_from(["remuxkit-cli"].iter().chain(args));
+        let Ok(Cli::Remux { opts, .. }) = parse(&[
+            "remux",
+            "in.mkv",
+            "-o",
+            "out.mkv",
+            "--encode",
+            "1:flac",
+            "--encode",
+            "2:ac3,640",
+            "--downmix",
+            "1:5.1",
+        ]) else {
+            panic!("the encode CLI options parse");
+        };
+        assert_eq!(opts.encode.encode.len(), 2);
+        assert_eq!(opts.encode.downmix, [(input(1), Downmix::Surround51)]);
+        assert!(
+            parse(&["extract", "in.mkv", "--encode", "1:flac"]).is_ok(),
+            "the encode alone names what to write"
         );
     }
 

@@ -151,6 +151,8 @@ pub enum Downmix {
 }
 
 impl Downmix {
+    pub const ALL: [Downmix; 2] = [Downmix::Stereo, Downmix::Surround51];
+
     pub fn channels(self) -> u32 {
         match self {
             Downmix::Stereo => 2,

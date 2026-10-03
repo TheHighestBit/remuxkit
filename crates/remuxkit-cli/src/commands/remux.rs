@@ -277,6 +277,7 @@ fn build_spec(
     // the transforms name the metadata files they read, so extraction
     // names don't clash with them
     super::transform::add(&mut spec, &opts.dolby_vision)?;
+    super::transform::add_encodes(&mut spec, &opts.encode)?;
     super::transform::add_syncs(&mut spec, probes, &opts.sync)?;
     let items = [
         ("--extract", &opts.extract),
@@ -568,8 +569,8 @@ mod tests {
     use super::*;
     use remuxkit_core::probe::TrackKind;
     use remuxkit_core::spec::{
-        ActiveArea, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus, Intents, PeakSource,
-        RpuSource, TrackSync,
+        ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget,
+        ExtractRef, Extraction, Hdr10Plus, Intents, PeakSource, RpuSource, TrackSync,
     };
     use remuxkit_core::testing::{fixture, jpeg_file, plan_context, png_file};
 
@@ -593,6 +594,7 @@ mod tests {
             attach: Vec::new(),
             cover: Vec::new(),
             dolby_vision: crate::DolbyVisionOpts::default(),
+            encode: crate::EncodeOpts::default(),
             sync: Vec::new(),
             extract: Vec::new(),
             extract_attachments: Vec::new(),
@@ -1298,6 +1300,96 @@ mod tests {
                 Some([0, 1, 4].map(input).to_vec())
             ),
             "--sync: track 5 is not among the kept tracks"
+        );
+    }
+
+    fn encode(codec: AudioCodec, bitrate_kbps: Option<u32>) -> AudioEncode {
+        AudioEncode {
+            codec,
+            bitrate_kbps,
+            downmix: None,
+        }
+    }
+
+    #[test]
+    fn dry_run_renders_an_encode() {
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![
+            (TrackRef::input(1), encode(AudioCodec::Flac, None)),
+            (TrackRef::input(2), encode(AudioCodec::Opus, Some(256))),
+            (TrackRef::input(3), encode(AudioCodec::Aac, Some(128))),
+        ];
+        opts.encode.downmix = vec![(TrackRef::input(2), Downmix::Stereo)];
+        opts.sync = vec![(TrackRef::input(2), shift(-80))];
+        opts.extract = vec![(ExtractRef::Track(TrackRef::input(3)), None)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+        assert_eq!(
+            spec.transform(TrackRef::input(2)),
+            Some(&Intents::Audio(AudioIntents {
+                sync: Some(shift(-80)),
+                encode: Some(AudioEncode {
+                    downmix: Some(Downmix::Stereo),
+                    ..encode(AudioCodec::Opus, Some(256))
+                }),
+            })),
+            "the encode, its downmix and the sync are one transform"
+        );
+        assert_eq!(spec.transforms.len(), 3);
+
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-encode", rendered);
+    }
+
+    #[test]
+    fn an_encode_is_named_once_and_a_downmix_needs_one() {
+        let info = fixture("green-mile");
+        let error = |opts: &RemuxOpts| {
+            build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let flac = (TrackRef::input(1), encode(AudioCodec::Flac, None));
+
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![flac, flac];
+        assert_eq!(error(&opts), "--encode: track 1 is listed twice");
+
+        opts.encode.encode = vec![flac];
+        opts.encode.downmix = vec![(TrackRef::input(2), Downmix::Stereo)];
+        assert_eq!(error(&opts), "--downmix: track 2 has no --encode");
+    }
+
+    #[test]
+    fn an_encode_rate_is_checked() {
+        // what the encoder takes is validate's to check; the plan reports it
+        let info = fixture("green-mile");
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(TrackRef::input(2), encode(AudioCodec::Ac3, Some(700)))];
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        assert!(
+            out.contains("Cannot run:\n  ! track 2: AC-3 is not written at 700 kbps"),
+            "got: {out}"
         );
     }
 
