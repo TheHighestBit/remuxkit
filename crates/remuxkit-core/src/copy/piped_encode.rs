@@ -1,4 +1,4 @@
-use std::io::{self, BufReader, Write as _};
+use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -250,7 +250,13 @@ fn read_stream(mut stdout: ChildStdout, found: &Sender<Returned>) {
 
 /// Sends each entry and block of the encoded stream on `stdout` to `found`
 fn send_stream(stdout: &mut ChildStdout, found: &Sender<Returned>) -> Result<(), matroska::Error> {
-    let mut stream = EncodedStream::open(BufReader::new(stdout))?;
+    let mut stdout = BufReader::new(stdout);
+    // an ffmpeg that only writes extractions writes nothing to its stdout
+    if stdout.fill_buf()?.is_empty() {
+        return Ok(());
+    }
+
+    let mut stream = EncodedStream::open(stdout)?;
     while let Some(next) = stream.next()? {
         // the copy has failed, and no longer takes the stream
         if found.send(Ok(next)).is_err() {

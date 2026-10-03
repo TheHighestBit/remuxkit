@@ -548,13 +548,30 @@ mod tests {
 
     #[test]
     fn the_driver_compiles_the_steps_the_plan_shows() {
-        use crate::spec::{DolbyVision, DvTarget, Intents, TrackTransform, VideoIntents};
+        use crate::spec::{
+            AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Extraction, Intents,
+            TrackTransform, VideoIntents,
+        };
         use crate::testing::{audio, dolby_vision_7, info, matroska_info};
 
         let input = matroska_info(vec![dolby_vision_7(0), audio(1)]);
+        let flac = AudioEncode {
+            codec: AudioCodec::Flac,
+            bitrate_kbps: None,
+            downmix: None,
+        };
         // the driver prunes the extra nothing reads, and compiles against
-        // the staging name. The copy is one step, the chain two
-        for (output, steps) in [("out.mkv", 1), ("out.webm", 2)] {
+        // the staging name. The copy is one step, the chain two. An
+        // encoded and extracted track stays inside the copy, and adds
+        // ffmpeg's step to the chain
+        let cases = [
+            ("out.mkv", false, 1),
+            ("out.webm", false, 2),
+            ("out.mkv", true, 1),
+            ("out.webm", true, 3),
+        ];
+        for (output, encoded, steps) in cases {
+            let case = format!("{output}, encoded: {encoded}");
             let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", output);
             spec.extras.push("extra.mkv".into());
             spec.transforms.push(TrackTransform {
@@ -567,12 +584,21 @@ mod tests {
                     hdr10plus: None,
                 }),
             });
+            if encoded {
+                let track = TrackRef::input(1);
+                let intents = Intents::Audio(AudioIntents {
+                    sync: None,
+                    encode: Some(flac),
+                });
+                spec.transforms.push(TrackTransform { track, intents });
+                spec.extracts.push(Extraction::track(track, "in.flac"));
+            }
             let context = PlanContext {
                 sources: vec![input.clone(), info(vec![audio(0)])],
                 ..PlanContext::default()
             };
             let planned = crate::plan::plan(&spec, &context).steps;
-            assert_eq!(planned.len(), steps, "{output}");
+            assert_eq!(planned.len(), steps, "{case}");
 
             spec.prune_extras();
             let context = PlanContext {
@@ -583,7 +609,7 @@ mod tests {
             let graph = compile(&staged, &context, anchor(&spec));
             let order = graph.order().unwrap().into_iter();
             let driven: Vec<_> = order.map(|ix| graph[ix].step.info()).collect();
-            assert_eq!(driven, planned, "{output}");
+            assert_eq!(driven, planned, "{case}");
         }
     }
 

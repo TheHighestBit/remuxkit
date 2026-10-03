@@ -1,0 +1,5 @@
+---
+source: crates/remuxkit-core/src/ops/mod.rs
+expression: render(&compiled(&spec))
+---
+encode (ffmpeg): in.mkv -> out.mkv · tracks 1 2 2:1+ 2:2+ 3 4 · fed 2: -copyts -drc_scale 0 -f matroska -i pipe:0 -map 0:0 -c:a:0 ac3 -b:a:0 640k -map 0:0 -c:a:1 libopus -b:a:1 256k -mapping_family:a:1 1 -map_metadata -1 -map_chapters -1 -f matroska pipe:1

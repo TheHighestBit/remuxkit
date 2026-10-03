@@ -31,8 +31,8 @@ pub(crate) struct Rewrite {
 }
 
 /// One ffmpeg of the copy. It reads the feed of one source track on its
-/// stdin. It writes that track's encodes on its stdout, as one Matroska
-/// stream
+/// stdin. It writes the track's kept encodes on its stdout as one Matroska
+/// stream. It writes each encoded extraction of the track to a file
 #[derive(Debug, Clone)]
 pub(crate) struct Encoding {
     /// The input number of the track ffmpeg is fed
@@ -500,6 +500,36 @@ mod tests {
             "the last block is at {last}"
         );
         assert_decodes(&ffmpeg, &output);
+        assert_decodes(&ffmpeg, &extraction);
+    }
+
+    #[test]
+    fn an_encode_that_is_only_extracted_leaves_the_tracks_as_they_are() {
+        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 3, 3);
+        let (output, extraction) = (dir.path().join("out.mkv"), dir.path().join("out.flac"));
+
+        // ffmpeg writes the file, and nothing to its stdout
+        let source = sample_audio();
+        let file = EncodeOutput::Extraction {
+            path: &extraction,
+            track: encoded(&source, AudioCodec::Flac, None),
+        };
+        let job = job(
+            &input,
+            &output,
+            vec![kept(video), kept(audio)],
+            vec![fed_track_2(&[file])],
+        );
+        let warnings = rewrite(&job, &ffmpeg, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(warnings, Vec::<String>::new());
+
+        check(&output).expect("the copy passes the checker");
+        assert_eq!(tracks(&output), [video, audio]);
+        assert_eq!(track_blocks(&output, 2), track_blocks(&input, 2));
         assert_decodes(&ffmpeg, &extraction);
     }
 

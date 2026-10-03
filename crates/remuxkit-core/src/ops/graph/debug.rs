@@ -51,6 +51,11 @@ impl fmt::Display for Node {
                     }
                 }
 
+                for encoding in &rewrite.encodes {
+                    field(f, "ffmpeg", [format!("fed track {}", encoding.fed)])?;
+                    field(f, "args", self.encode_lines(&encoding.args))?;
+                }
+
                 Ok(())
             }
             Step::Generate { generate, .. } => field(f, "generate", generate_lines(generate)),

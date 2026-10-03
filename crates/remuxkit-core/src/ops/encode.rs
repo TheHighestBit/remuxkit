@@ -29,6 +29,51 @@ pub(crate) struct Scratch {
     pub(crate) tracks: Vec<(TrackRef, AudioEncode)>,
 }
 
+/// The encodes a spec asks of the tracks of one source file
+pub(crate) struct Encodes<'a> {
+    /// The encoded tracks the container keeps, in the spec's track order
+    pub(crate) kept: Vec<(TrackRef, EncodedTrack<'a>)>,
+    /// The encoded extractions, each with the path it is written to
+    pub(crate) extracted: Vec<(&'a Path, TrackRef, EncodedTrack<'a>)>,
+}
+
+impl<'a> Encodes<'a> {
+    /// The encodes `spec` asks of the tracks of mkvmerge file `source`.
+    /// `probe` is the probe of that file. Each encode reads its track as
+    /// the stream that an ffmpeg reading the whole file numbers by the
+    /// track's id
+    pub(crate) fn of(spec: &'a RemuxSpec, probe: &'a MediaInfo, source: usize) -> Encodes<'a> {
+        let encoded = |track: TrackRef| {
+            let encode = spec.transform(track).and_then(Intents::encode)?;
+            let made = EncodedTrack {
+                stream: track.id,
+                encode,
+                source: probe.audio(track.id)?,
+            };
+
+            Some((track, made))
+        };
+
+        // only a container written anew carries an encoded track
+        let written_anew = matches!(spec.destination, Destination::NewFile { .. });
+        let kept = (spec.tracks.iter())
+            .map(TrackSelection::track_ref)
+            .filter(|track| written_anew && track.source == source)
+            .filter_map(encoded)
+            .collect();
+        let extracted = (spec.extracts.iter())
+            .filter_map(|e| match e {
+                Extraction::Track { track, path } if track.source == source => {
+                    encoded(*track).map(|(track, made)| (path.as_path(), track, made))
+                }
+                _ => None,
+            })
+            .collect();
+
+        Encodes { kept, extracted }
+    }
+}
+
 /// Adds the encode run of mkvmerge file `source` to `graph`. One ffmpeg
 /// reads the file once and makes every encode of its tracks. The encodes
 /// the container keeps go into one scratch file, in the spec's track
@@ -42,32 +87,7 @@ pub(crate) fn add(
 ) -> Option<Scratch> {
     let probe = probes.get(source)?;
     let input = spec.source_path(source)?;
-    let encoded = |track: TrackRef| {
-        let encode = spec.transform(track).and_then(Intents::encode)?;
-        let made = EncodedTrack {
-            stream: track.id,
-            encode,
-            source: probe.audio(track.id)?,
-        };
-
-        Some((track, made))
-    };
-
-    // only a container written anew carries an encoded track
-    let written_anew = matches!(spec.destination, Destination::NewFile { .. });
-    let kept: Vec<(TrackRef, EncodedTrack)> = (spec.tracks.iter())
-        .map(TrackSelection::track_ref)
-        .filter(|track| written_anew && track.source == source)
-        .filter_map(encoded)
-        .collect();
-    let extracted: Vec<(&Path, (TrackRef, EncodedTrack))> = (spec.extracts.iter())
-        .filter_map(|e| match e {
-            Extraction::Track { track, path } if track.source == source => {
-                Some((path.as_path(), encoded(*track)?))
-            }
-            _ => None,
-        })
-        .collect();
+    let Encodes { kept, extracted } = Encodes::of(spec, probe, source);
     if kept.is_empty() && extracted.is_empty() {
         return None;
     }
@@ -83,17 +103,18 @@ pub(crate) fn add(
         });
         tracks.push(kept.iter().map(|(track, _)| *track).collect());
     }
-    for (path, (track, made)) in &extracted {
+    for (path, track, made) in &extracted {
         outputs.push(EncodeOutput::Extraction { path, track: *made });
         tracks.push(vec![*track]);
     }
 
-    let made = kept.iter().chain(extracted.iter().map(|(_, made)| made));
-    let length = |(_, made): &(TrackRef, EncodedTrack)| {
+    let kept_encodes = kept.iter().map(|(_, made)| made);
+    let made = kept_encodes.chain(extracted.iter().map(|(_, _, made)| made));
+    let length = |made: &EncodedTrack| {
         let own = made.source.common.duration_secs;
         own.or(probe.container.duration_secs)
     };
-    let files = extracted.iter().map(|(path, _)| path.to_path_buf());
+    let files = extracted.iter().map(|(path, ..)| path.to_path_buf());
     graph.add(Node {
         step: Step::Encode {
             args: encode_args(&EncodeInput::File(input), &outputs),
@@ -289,7 +310,8 @@ mod tests {
     }
 
     /// A Matroska film that starts 977 ms in: a profile 7 video, a TrueHD
-    /// 7.1, an AC-3 5.1 with a dialnorm, and a subtitle
+    /// 7.1, an AC-3 5.1 with a dialnorm, and a subtitle. The subtitle has
+    /// no UID, so the copy leaves the film to mkvmerge
     fn film() -> MediaInfo {
         let truehd = sound(1, "truehd", 8, "7.1", 5400.0);
         let mut ac3 = sound(2, "ac3", 6, "5.1(side)", 5399.5);
@@ -298,6 +320,7 @@ mod tests {
         }
         let mut film = matroska_info(vec![dolby_vision_7(0), truehd, ac3, subtitle(3)]);
         film.container.start_secs = Some(0.977);
+        film.tracks[3].common_mut().unwrap().uid = None;
 
         film
     }

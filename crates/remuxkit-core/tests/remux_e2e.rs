@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobError, JobEvent, JobOutcome, Verification};
+use remuxkit_core::plan::{PlanContext, plan};
 use remuxkit_core::probe;
 use remuxkit_core::spec::{
     AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination, Edit, Extraction,
@@ -762,23 +763,10 @@ async fn a_sync_moves_the_audio_and_the_cues_of_a_kept_and_a_borrowed_subtitle()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn an_encoded_track_is_kept_and_extracted_through_mkvmerge() {
-    let Some(tools) = available().await else {
-        return;
-    };
-    let dir = test_dir("encode");
-    // an English and a German AC-3
-    let input = synthesize(&tools.ffmpeg, &dir).await;
-    let output = dir.join("out.mkv");
-
-    let info = probe::probe_with(&tools, &input).await.unwrap();
-    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
-    let german = TrackRef::input(2);
-    let extracted = dir.join("out.ger.opus");
-    spec.extracts.push(Extraction::track(german, &extracted));
-    spec.transforms = vec![TrackTransform {
-        track: german,
+/// The encode of `track` to Opus at 64 kbps
+fn to_opus(track: TrackRef) -> TrackTransform {
+    TrackTransform {
+        track,
         intents: Intents::Audio(AudioIntents {
             encode: Some(AudioEncode {
                 codec: AudioCodec::Opus,
@@ -787,101 +775,147 @@ async fn an_encoded_track_is_kept_and_extracted_through_mkvmerge() {
             }),
             sync: None,
         }),
-    }];
-
-    let mut running = job::run(&tools, &spec);
-    let mut events = Vec::new();
-    while let Some(event) = running.events.recv().await {
-        events.push(event);
     }
-    let report = running.wait().await.unwrap();
+}
 
-    assert_eq!(report.outcome, JobOutcome::Success);
-    assert_eq!(steps_announced(&events), [0, 1], "ffmpeg, then mkvmerge");
-    assert!(events.contains(&JobEvent::Progress(1.0)));
-    match &report.verification {
-        Verification::Clean => {}
-        other => panic!("expected clean verification, got: {other:?}"),
+/// The English track moved by 40 ms. The copy moves no track's times, so
+/// a job with this transform goes through mkvmerge
+fn english_shifted() -> TrackTransform {
+    let shift = TrackSync {
+        shift_ms: 40,
+        stretch: None,
+    };
+
+    TrackTransform {
+        track: TrackRef::input(1),
+        intents: Intents::of(probe::TrackKind::Audio).with_sync(Some(shift)),
     }
+}
 
-    // the German track comes back as Opus, with the language ffmpeg left out
-    let written = report.output.as_ref().expect("the output was probed");
-    let audio: Vec<(&str, Option<&str>)> = written
-        .selectable()
+/// The codec and the language of each audio track of `info`
+fn audio_tracks(info: &probe::MediaInfo) -> Vec<(&str, Option<&str>)> {
+    info.selectable()
         .filter(|(kind, _)| *kind == probe::TrackKind::Audio)
         .map(|(_, common)| (common.codec.as_str(), common.language.as_deref()))
-        .collect();
-    assert_eq!(audio, [("ac3", Some("eng")), ("opus", Some("ger"))]);
-
-    let file = probe::probe_with(&tools, &extracted).await.unwrap();
-    let codecs: Vec<&str> = file.selectable().map(|(_, c)| c.codec.as_str()).collect();
-    assert_eq!(codecs, ["opus"]);
-    assert_eq!(
-        std::fs::read_dir(&dir).unwrap().count(),
-        3,
-        "the input, the output and the extraction; no scratch left behind"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
+        .collect()
 }
 
 #[tokio::test]
-async fn a_derived_track_is_kept_beside_its_source_track_through_mkvmerge() {
+async fn an_encoded_track_is_kept_and_extracted_on_both_routes() {
     let Some(tools) = available().await else {
         return;
     };
-    let dir = test_dir("derived");
-    // an English and a German AC-3
-    let input = synthesize(&tools.ffmpeg, &dir).await;
-    let output = dir.join("out.mkv");
 
-    let info = probe::probe_with(&tools, &input).await.unwrap();
-    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
-    let derived = TrackRef::input(2).nth_derived(1);
-    spec.keep_derived(derived, std::slice::from_ref(&info))
-        .unwrap();
-    spec.track_mut(derived).unwrap().name = Edit::Set("Opus".to_owned());
-    spec.transforms = vec![TrackTransform {
-        track: derived,
-        intents: Intents::Audio(AudioIntents {
-            encode: Some(AudioEncode {
-                codec: AudioCodec::Opus,
-                bitrate_kbps: Some(64),
-                downmix: None,
-            }),
-            sync: None,
-        }),
-    }];
+    // the copy runs ffmpeg itself. With a synced track, ffmpeg runs first
+    // and mkvmerge writes the container
+    let routes = [("copy", false, vec![0]), ("mkvmerge", true, vec![0, 1])];
+    for (route, synced, steps) in routes {
+        let dir = test_dir(&format!("encode-{route}"));
+        // an English and a German AC-3
+        let input = synthesize(&tools.ffmpeg, &dir).await;
+        let output = dir.join("out.mkv");
 
-    let mut running = job::run(&tools, &spec);
-    while running.events.recv().await.is_some() {}
-    let report = running.wait().await.unwrap();
+        let info = probe::probe_with(&tools, &input).await.unwrap();
+        let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+        let german = TrackRef::input(2);
+        let extracted = dir.join("out.ger.opus");
+        spec.extracts.push(Extraction::track(german, &extracted));
+        spec.transforms = vec![to_opus(german)];
+        if synced {
+            spec.transforms.push(english_shifted());
+        }
 
-    assert_eq!(report.outcome, JobOutcome::Success);
-    match &report.verification {
-        Verification::Clean => {}
-        other => panic!("expected clean verification, got: {other:?}"),
+        let mut running = job::run(&tools, &spec);
+        let mut events = Vec::new();
+        while let Some(event) = running.events.recv().await {
+            events.push(event);
+        }
+        let report = running.wait().await.unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success, "{route}");
+        assert_eq!(steps_announced(&events), steps, "{route}");
+        assert!(events.contains(&JobEvent::Progress(1.0)), "{route}");
+        match &report.verification {
+            Verification::Clean => {}
+            other => panic!("{route}: expected clean verification, got: {other:?}"),
+        }
+
+        // the German track comes back as Opus, with the language ffmpeg
+        // left out
+        let written = report.output.as_ref().expect("the output was probed");
+        let expected = [("ac3", Some("eng")), ("opus", Some("ger"))];
+        assert_eq!(audio_tracks(written), expected, "{route}");
+
+        let file = probe::probe_with(&tools, &extracted).await.unwrap();
+        let codecs: Vec<&str> = file.selectable().map(|(_, c)| c.codec.as_str()).collect();
+        assert_eq!(codecs, ["opus"], "{route}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            3,
+            "{route}: the input, the output and the extraction; no scratch left behind"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
+}
 
-    // the Opus follows the German AC-3 it is made from, with that track's
-    // language and a name of its own
-    let written = report.output.as_ref().expect("the output was probed");
-    let audio: Vec<(&str, Option<&str>)> = written
-        .selectable()
-        .filter(|(kind, _)| *kind == probe::TrackKind::Audio)
-        .map(|(_, common)| (common.codec.as_str(), common.language.as_deref()))
-        .collect();
-    assert_eq!(
-        audio,
-        [
+#[tokio::test]
+async fn a_derived_track_is_kept_beside_its_source_track_on_both_routes() {
+    let Some(tools) = available().await else {
+        return;
+    };
+
+    // the copy leaves the name to mkvpropedit. With a synced track,
+    // mkvmerge sets the name after ffmpeg has run
+    let routes = [
+        ("copy", false, ["ffmpeg", "mkvpropedit"]),
+        ("mkvmerge", true, ["ffmpeg", "mkvmerge"]),
+    ];
+    for (route, synced, expected_engines) in routes {
+        let dir = test_dir(&format!("derived-{route}"));
+        // an English and a German AC-3
+        let input = synthesize(&tools.ffmpeg, &dir).await;
+        let output = dir.join("out.mkv");
+
+        let info = probe::probe_with(&tools, &input).await.unwrap();
+        let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+        let derived = TrackRef::input(2).nth_derived(1);
+        spec.keep_derived(derived, std::slice::from_ref(&info))
+            .unwrap();
+        spec.track_mut(derived).unwrap().name = Edit::Set("Opus".to_owned());
+        spec.transforms = vec![to_opus(derived)];
+        if synced {
+            spec.transforms.push(english_shifted());
+        }
+
+        let context = PlanContext::read(&tools, &spec).await.unwrap();
+        let planned = plan(&spec, &context).steps;
+        let engines: Vec<&str> = planned.iter().map(|step| step.engine).collect();
+        assert_eq!(engines, expected_engines, "{route}");
+
+        let mut running = job::run(&tools, &spec);
+        while running.events.recv().await.is_some() {}
+        let report = running.wait().await.unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success, "{route}");
+        match &report.verification {
+            Verification::Clean => {}
+            other => panic!("{route}: expected clean verification, got: {other:?}"),
+        }
+
+        // the Opus follows the German AC-3 it is made from, with that
+        // track's language and a name of its own
+        let written = report.output.as_ref().expect("the output was probed");
+        let expected = [
             ("ac3", Some("eng")),
             ("ac3", Some("ger")),
-            ("opus", Some("ger"))
-        ]
-    );
-    let opus = written.audio(3).expect("the fourth track");
-    assert_eq!(opus.common.title.as_deref(), Some("Opus"));
-    assert!(!opus.common.default);
+            ("opus", Some("ger")),
+        ];
+        assert_eq!(audio_tracks(written), expected, "{route}");
+        let opus = written.audio(3).expect("the fourth track");
+        assert_eq!(opus.common.title.as_deref(), Some("Opus"), "{route}");
+        assert!(!opus.common.default, "{route}");
 
-    let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

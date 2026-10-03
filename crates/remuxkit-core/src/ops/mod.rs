@@ -26,6 +26,9 @@ use graph::{Graph, Node};
 /// Appended to a path while a job is writing it
 pub(crate) const STAGING_SUFFIX: &str = ".remuxkit-tmp";
 
+/// The engine words of a copy that converts a track and encodes another
+const CONVERTING_AND_ENCODING_ENGINES: &str = "dolby_vision, ffmpeg";
+
 /// One tool run of a job; the frontends only ever see its [`StepInfo`]
 pub(crate) enum Step {
     /// Extracts tracks and attachments from one source file
@@ -109,8 +112,15 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
 
     // each source file with an encoded track gets one ffmpeg step. The
     // step reads the file once, however many of its tracks are encoded.
-    // Its scratch file holds the encoded tracks the output keeps
-    let scratches: Vec<encode::Scratch> = (0..=spec.extras.len())
+    // Its scratch file holds the encoded tracks the output keeps. When
+    // the copy runs, every encoded track is an input track. The copy runs
+    // those encodes itself and gets no ffmpeg step
+    let sources_with_ffmpeg = if copying {
+        0..0
+    } else {
+        0..spec.extras.len() + 1
+    };
+    let scratches: Vec<encode::Scratch> = sources_with_ffmpeg
         .filter_map(|source| encode::add(&mut graph, spec, probes, source))
         .collect();
 
@@ -206,6 +216,15 @@ impl Step {
             Step::Convert(c) if c.output.is_none() => {
                 ("extract", "extracting", dovi::ENGINE, StepKind::Extract)
             }
+            Step::Rewrite(rewrite) if rewrite.conversions.is_empty() => {
+                ("encode", "encoding", "ffmpeg", StepKind::Transform)
+            }
+            Step::Rewrite(rewrite) if !rewrite.encodes.is_empty() => (
+                "convert",
+                "converting",
+                CONVERTING_AND_ENCODING_ENGINES,
+                StepKind::Transform,
+            ),
             Step::Convert(_) | Step::Rewrite(_) => {
                 ("convert", "converting", dovi::ENGINE, StepKind::Transform)
             }
@@ -341,9 +360,9 @@ mod tests {
     use crate::matroska::OutputTrack;
     use crate::probe::MediaInfo;
     use crate::spec::{
-        AttachmentSelection, AudioIntents, DolbyVision, DvTarget, Edit, Extraction, Hdr10Plus,
-        Intents, PeakSource, RpuSource, TrackRef, TrackSelection, TrackSync, TrackTransform,
-        VideoIntents,
+        AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Edit,
+        Extraction, Hdr10Plus, Intents, PeakSource, RpuSource, TrackRef, TrackSelection, TrackSync,
+        TrackTransform, VideoIntents,
     };
     use crate::testing::{
         audio, dolby_vision_7, hdr10, info, matroska_info, plan_context, subtitle, video,
@@ -547,7 +566,8 @@ mod tests {
     /// The steps in order with their arguments. A conversion reads as its
     /// input, its track and its output, then the metadata files it reads
     /// and writes. A rewrite reads as its input and output, its tracks with
-    /// the converted ones starred, then its conversions
+    /// the converted ones starred, then its conversions. Each ffmpeg of a
+    /// rewrite then reads as its fed track's number and its arguments
     pub(super) fn render(graph: &Graph) -> String {
         let mut out = String::new();
         for ix in graph.order().unwrap() {
@@ -557,11 +577,7 @@ mod tests {
                 Step::Extract { args }
                 | Step::Encode { args, .. }
                 | Step::Remux { args }
-                | Step::EditInPlace { args } => args
-                    .iter()
-                    .map(|a| a.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                | Step::EditInPlace { args } => joined(args),
                 Step::Convert(c) => conversion_line(c),
                 Step::Rewrite(rewrite) => {
                     // `2*` is a rewritten track. `2:1` is track 1 of the
@@ -588,6 +604,9 @@ mod tests {
                     for c in &rewrite.conversions {
                         line.push_str(&format!(" · {}", conversion_line(c)));
                     }
+                    for e in &rewrite.encodes {
+                        line.push_str(&format!(" · fed {}: {}", e.fed, joined(&e.args)));
+                    }
                     line
                 }
                 Step::Generate { json, generate } => {
@@ -599,6 +618,13 @@ mod tests {
         }
 
         out
+    }
+
+    /// `args` on one line, a space between each two
+    fn joined(args: &[OsString]) -> String {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+
+        args.join(" ")
     }
 
     fn conversion_line(c: &dovi::Conversion) -> String {
@@ -929,6 +955,76 @@ mod tests {
         insta::assert_snapshot!("copy-generated", render(&graph));
     }
 
+    /// The encode of `track` to `codec` at `bitrate_kbps`
+    fn encoded(track: TrackRef, codec: AudioCodec, bitrate_kbps: Option<u32>) -> TrackTransform {
+        TrackTransform {
+            track,
+            intents: Intents::Audio(AudioIntents {
+                sync: None,
+                encode: Some(AudioEncode {
+                    codec,
+                    bitrate_kbps,
+                    downmix: None,
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_copy_runs_the_encodes_of_the_input_s_tracks() {
+        let probe = film();
+        let context = plan_context(&probe);
+        let compiled = |spec: &RemuxSpec| compile(spec, &context, graph::anchor(spec));
+        let titled = |graph: &Graph| {
+            let info = graph[graph.order().unwrap()[0]].step.info();
+            (info.title, info.engine)
+        };
+
+        // a track replaced by its encode, which is also extracted
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms = vec![encoded(TrackRef::input(1), AudioCodec::Flac, None)];
+        spec.extracts = vec![Extraction::track(TrackRef::input(1), "in.flac")];
+        let graph = compiled(&spec);
+        let order = graph.order().unwrap();
+        assert_eq!(graph[order[0]].reads, paths(&["in.mkv"]));
+        assert_eq!(graph[order[0]].writes, paths(&["out.mkv", "in.flac"]));
+        assert_eq!(titled(&graph), ("encode".to_owned(), "ffmpeg"));
+        insta::assert_snapshot!("copy-encode", render(&graph));
+
+        // two tracks derived from one track share its ffmpeg
+        let derived = [1, 2].map(|n| TrackRef::input(1).nth_derived(n));
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        for track in derived {
+            spec.keep_derived(track, from_ref(&probe)).unwrap();
+        }
+        spec.transforms = vec![
+            encoded(derived[0], AudioCodec::Ac3, Some(640)),
+            encoded(derived[1], AudioCodec::Opus, Some(256)),
+        ];
+        insta::assert_snapshot!("copy-derived", render(&compiled(&spec)));
+
+        // an encode that is only extracted is enough for the copy
+        spec.select_tracks(&[0, 1, 2, 3].map(TrackRef::input))
+            .unwrap();
+        spec.transforms = vec![encoded(derived[0], AudioCodec::Ac3, Some(640))];
+        spec.extracts = vec![Extraction::track(derived[0], "in.ac3")];
+        insta::assert_snapshot!("copy-encode-extracted", render(&compiled(&spec)));
+
+        // both kinds beside a conversion, each fed track with its ffmpeg
+        let mut spec = film_to_81(&probe);
+        spec.keep_derived(derived[0], from_ref(&probe)).unwrap();
+        spec.transforms.extend([
+            encoded(derived[0], AudioCodec::Ac3, Some(640)),
+            encoded(TrackRef::input(2), AudioCodec::Flac, None),
+        ]);
+        let graph = compiled(&spec);
+        assert_eq!(
+            titled(&graph),
+            ("convert".to_owned(), "dolby_vision, ffmpeg")
+        );
+        insta::assert_snapshot!("copy-encodes-and-conversion", render(&graph));
+    }
+
     #[test]
     fn each_reason_to_fall_back_takes_mkvmerge() {
         let probe = film();
@@ -943,7 +1039,7 @@ mod tests {
             spec
         };
         let extra = info(vec![audio(0)]);
-        let with_extra = PlanContext {
+        let with_extra = || PlanContext {
             sources: vec![probe.clone(), extra.clone()],
             ..PlanContext::default()
         };
@@ -977,7 +1073,7 @@ mod tests {
                     s.tracks
                         .push(TrackSelection::keeping_from(1, &extra.tracks[0]).unwrap());
                 }),
-                with_extra,
+                with_extra(),
             ),
             (
                 "a track without a UID",
@@ -1010,6 +1106,25 @@ mod tests {
                         .push(Extraction::track(TrackRef::input(0), "video.hevc"))
                 }),
                 plan_context(&probe),
+            ),
+            (
+                "an encoded track, synced",
+                edited(&|s| {
+                    let mut flac = encoded(TrackRef::input(1), AudioCodec::Flac, None);
+                    flac.intents = flac.intents.with_sync(synced.intents.sync());
+                    s.transforms.push(flac);
+                }),
+                plan_context(&probe),
+            ),
+            (
+                "a track of an extra encoded into a file",
+                edited(&|s| {
+                    let borrowed = TrackRef::new(1, 0);
+                    s.extras.push("extra.mkv".into());
+                    s.transforms.push(encoded(borrowed, AudioCodec::Flac, None));
+                    s.extracts.push(Extraction::track(borrowed, "extra.flac"));
+                }),
+                with_extra(),
             ),
         ];
 

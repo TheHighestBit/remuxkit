@@ -1,19 +1,23 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use super::Step;
+use super::encode::Encodes;
 use super::graph::{Graph, Node};
 use super::transform::Chain;
+use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
 use crate::backends::{mkvmerge, mkvpropedit};
-use crate::copy::Rewrite;
+use crate::copy::{Encoding, Rewrite};
 use crate::dovi::{Conversion, mapping_edits};
-use crate::matroska::{CopyEdits, KeptTrack, MappingEdits, OutputTrack};
+use crate::matroska::{CopyEdits, KeptTrack, MappingEdits, OutputTrack, SplicedTrack};
 use crate::plan::PlanContext;
-use crate::spec::{Destination, Intents, RemuxSpec, TrackRef};
+use crate::probe::MediaInfo;
+use crate::spec::{Destination, RemuxSpec, TrackRef};
 
 /// Whether the Matroska copy writes the output of `spec`, whose chains are
-/// `chains`, in place of the chains' scratch and mkvmerge. It does for a
-/// new Matroska file of the input's tracks, some of them converted
+/// `chains`, in place of the scratch files and mkvmerge. It does for a new
+/// Matroska file of the input's tracks, when a track is converted or
+/// encoded
 pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) -> bool {
     let (Destination::NewFile { path }, Some(input)) = (&spec.destination, context.sources.first())
     else {
@@ -25,12 +29,15 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
         return false;
     }
 
+    // the input's track `track` names. A track of an extra is none
+    let of_input = |track: TrackRef| {
+        let found = (track.source == 0).then(|| input.track(track.id));
+        found.flatten().map(|(_, common)| common)
+    };
+
     // the copy checks each entry by its number and UID, and mkvpropedit
     // selects tracks by UID, the first with it
-    let numbered = |track: TrackRef| {
-        let common = input.track(track.id).map(|(_, common)| common);
-        track.source == 0 && common.is_some_and(|c| c.number.is_some() && c.uid.is_some())
-    };
+    let numbered = |track| of_input(track).is_some_and(|c| c.number.is_some() && c.uid.is_some());
     // a derived track has no entry in the input to check, and no UID yet
     let copied = || spec.tracks.iter().filter(|t| !t.track_ref().is_derived());
     let uids: HashSet<u64> = copied().filter_map(|t| input.track(t.id)?.1.uid).collect();
@@ -38,10 +45,18 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
         return false;
     }
 
-    // a sync or an encode is mkvmerge's or ffmpeg's
-    // TODO: the copy feeds the input's encoded tracks to ffmpeg itself
-    let other = |intents: &Intents| intents.video().is_none() && !intents.is_empty();
-    if spec.transforms.iter().any(|t| other(&t.intents)) {
+    // mkvmerge moves a synced track's times, and the copy moves none
+    if spec.transforms.iter().any(|t| t.intents.sync().is_some()) {
+        return false;
+    }
+
+    // the copy feeds ffmpeg from the input, by the track's number
+    let fed = |track| of_input(track).is_some_and(|c| c.number.is_some());
+    let encoded: Vec<TrackRef> = (spec.transforms.iter())
+        .filter(|t| t.intents.encode().is_some())
+        .map(|t| t.track)
+        .collect();
+    if !encoded.iter().all(|&track| fed(track)) {
         return false;
     }
 
@@ -54,13 +69,19 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
     // the copy runs one pass per track
     let kept = |track: TrackRef| spec.tracks.iter().any(|t| t.track_ref() == track);
     let converted: Vec<&Chain> = converted.into_iter().filter(|c| kept(c.track)).collect();
+    if converted.iter().any(|c| c.passes.len() != 1) {
+        return false;
+    }
 
-    !converted.is_empty() && converted.iter().all(|c| c.passes.len() == 1)
+    // an encode that is only extracted is enough. The feed spares ffmpeg
+    // a read of the input of its own
+    !converted.is_empty() || !encoded.is_empty()
 }
 
 /// Adds the copy of the input of `spec` into `output` to `graph`, with
-/// `conversions` of the kept tracks. An mkvpropedit step is also added
-/// if the spec asks for edits that the copy does not support.
+/// `conversions` of the kept tracks and the encodes of the input's
+/// tracks. An mkvpropedit step is also added if the spec asks for edits
+/// that the copy does not support.
 pub(crate) fn add(
     graph: &mut Graph,
     spec: &RemuxSpec,
@@ -69,17 +90,36 @@ pub(crate) fn add(
     output: &Path,
 ) {
     let input = &context.sources[0];
+    let encodes = Encodes::of(spec, input, 0);
     let mut tracks = Vec::new();
     for selection in &spec.tracks {
-        // TODO: the copy writes a derived track
-        if selection.track_ref().is_derived() {
-            continue;
-        }
-
+        let track = selection.track_ref();
         let Some((_, common)) = input.track(selection.id) else {
             continue;
         };
-        let (Some(number), Some(uid)) = (common.number, common.uid) else {
+        let Some(number) = common.number else {
+            continue;
+        };
+
+        // ffmpeg numbers the tracks of its stream from 1, in the order of
+        // the kept encodes of the fed track
+        let derived = track.is_derived();
+        let mut kept_of_fed_track = encodes.kept.iter().filter(|(kept, _)| kept.id == track.id);
+        if let Some(index) = kept_of_fed_track.position(|(kept, _)| *kept == track) {
+            tracks.push(OutputTrack::Spliced(SplicedTrack {
+                from: number,
+                number: index as u64 + 1,
+                uid: if derived { None } else { common.uid },
+                derived,
+            }));
+            continue;
+        }
+
+        // validate refuses a derived track without an encode
+        if derived {
+            continue;
+        }
+        let Some(uid) = common.uid else {
             continue;
         };
 
@@ -108,18 +148,23 @@ pub(crate) fn add(
         writes.extend(made.into_iter().flatten().cloned());
     }
 
+    let extractions = encodes
+        .extracted
+        .iter()
+        .map(|(path, ..)| path.to_path_buf());
+    writes.extend(extractions);
+
+    let ffmpegs = fed_encodings(&encodes, input);
     let rewrite = Rewrite {
         input: spec.input.clone(),
         output: output.to_owned(),
         conversions,
-        // TODO: one ffmpeg for each track the spec encodes
-        encodes: Vec::new(),
         edits: CopyEdits {
             tracks,
-            // TODO: the tracks the spec encodes
-            fed: Vec::new(),
+            fed: ffmpegs.iter().map(|encoding| encoding.fed).collect(),
             drop_chapters: !spec.keep_chapters,
         },
+        encodes: ffmpegs,
     };
     graph.add(Node {
         step: Step::Rewrite(Box::new(rewrite)),
@@ -140,4 +185,60 @@ pub(crate) fn add(
             rewrites: Some(output.to_owned()),
         });
     }
+}
+
+/// The ffmpegs that make `encodes` inside the copy of `input`. Each input
+/// track with an encode is fed to an ffmpeg of its own. That ffmpeg writes
+/// the track's kept encodes to its stdout as one stream. It writes each
+/// encoded extraction of the track to a file
+fn fed_encodings(encodes: &Encodes, input: &MediaInfo) -> Vec<Encoding> {
+    let kept_ids = encodes.kept.iter().map(|(track, _)| track.id);
+    let extracted_ids = encodes.extracted.iter().map(|(_, track, _)| track.id);
+    let fed: BTreeSet<u64> = kept_ids.chain(extracted_ids).collect();
+
+    let mut ffmpegs = Vec::new();
+    for id in fed {
+        let Some(number) = input.track(id).and_then(|(_, common)| common.number) else {
+            continue;
+        };
+        let kept = encodes.kept.iter().filter(|(track, _)| track.id == id);
+        let extracted = encodes
+            .extracted
+            .iter()
+            .filter(|(_, track, _)| track.id == id);
+
+        let mut outputs = Vec::new();
+        let mut tracks = Vec::new();
+        let (kept_tracks, kept_encodes): (Vec<TrackRef>, Vec<EncodedTrack>) = kept
+            .map(|(track, made)| (*track, reading_the_feed(*made)))
+            .unzip();
+        if !kept_tracks.is_empty() {
+            outputs.push(EncodeOutput::Stdout {
+                tracks: kept_encodes,
+            });
+            tracks.push(kept_tracks);
+        }
+
+        for (path, track, made) in extracted {
+            outputs.push(EncodeOutput::Extraction {
+                path,
+                track: reading_the_feed(*made),
+            });
+            tracks.push(vec![*track]);
+        }
+
+        ffmpegs.push(Encoding {
+            fed: number,
+            args: encode_args(&EncodeInput::Feed, &outputs),
+            tracks,
+        });
+    }
+
+    ffmpegs
+}
+
+/// The encode `made`, reading its track from the copy's feed. The feed
+/// holds one track. ffmpeg numbers that track 0
+fn reading_the_feed(made: EncodedTrack) -> EncodedTrack {
+    EncodedTrack { stream: 0, ..made }
 }

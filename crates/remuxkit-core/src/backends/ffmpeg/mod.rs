@@ -42,10 +42,6 @@ const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
 pub(crate) enum EncodeInput<'a> {
     File(&'a Path),
     /// One track as a Matroska stream on stdin, which the copy feeds
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the copy, still to come, feeds ffmpeg")
-    )]
     Feed,
 }
 
@@ -56,10 +52,7 @@ pub(crate) enum EncodeOutput<'a> {
         start_secs: Option<f64>,
         tracks: Vec<EncodedTrack<'a>>,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the copy, still to come, reads ffmpeg's stdout")
-    )]
+    /// The encoded tracks the copy keeps, as one Matroska stream on stdout
     Stdout { tracks: Vec<EncodedTrack<'a>> },
     /// One encoded track in a file of its codec's own format
     Extraction {

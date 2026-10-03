@@ -18,10 +18,6 @@ pub(crate) enum OutputTrack {
     /// A track of the input, copied or rewritten
     Kept(KeptTrack),
     /// A track of an encoded stream
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the planner, still to come, asks for one")
-    )]
     Spliced(SplicedTrack),
 }
 
