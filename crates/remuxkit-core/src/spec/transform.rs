@@ -121,6 +121,17 @@ impl AudioEncode {
 
         self.downmix.or(over.then_some(own))
     }
+
+    /// The channels an encode of a track of `channels` has
+    pub fn encoded_channels(&self, channels: Option<u32>) -> Option<u32> {
+        let asked = self.downmix.map(Downmix::channels);
+        let kept = match (asked, channels) {
+            (Some(asked), Some(channels)) => Some(asked.min(channels)),
+            (asked, channels) => asked.or(channels),
+        };
+
+        kept.map(|kept| kept.min(self.codec.max_channels()))
+    }
 }
 
 /// The channels an encode mixes its track down to
@@ -145,6 +156,31 @@ impl Downmix {
             Downmix::Stereo => "stereo",
             Downmix::Surround51 => "5.1",
         }
+    }
+}
+
+impl std::fmt::Display for Downmix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Downmix::Stereo => "2.0",
+            Downmix::Surround51 => "5.1",
+        })
+    }
+}
+
+/// The layout ffmpeg takes a track of `channels` to have when its
+/// container names none
+pub fn default_layout(channels: u32) -> Option<&'static str> {
+    match channels {
+        1 => Some("mono"),
+        2 => Some("stereo"),
+        3 => Some("2.1"),
+        4 => Some("4.0"),
+        5 => Some("5.0"),
+        6 => Some("5.1"),
+        7 => Some("6.1"),
+        8 => Some("7.1"),
+        _ => None,
     }
 }
 
@@ -300,7 +336,7 @@ impl AudioCodec {
 }
 
 /// The kbps an encoder writes at
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum Rates {
     /// Exactly these, in rising order: AC-3's table
     Table(&'static [u32]),
@@ -313,6 +349,24 @@ impl Rates {
         match self {
             Rates::Table(rates) => rates.contains(&kbps),
             Rates::Range(range) => range.contains(&kbps),
+        }
+    }
+}
+
+/// `192, 224 or 256 kbps` for a table, and `12 to 512 kbps` for a range
+impl std::fmt::Display for Rates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Rates::Table(rates) => {
+                let (last, rest) = rates.split_last().ok_or(std::fmt::Error)?;
+                let rest: Vec<String> = rest.iter().map(u32::to_string).collect();
+                if rest.is_empty() {
+                    write!(f, "{last} kbps")
+                } else {
+                    write!(f, "{} or {last} kbps", rest.join(", "))
+                }
+            }
+            Rates::Range(range) => write!(f, "{} to {} kbps", range.start(), range.end()),
         }
     }
 }
@@ -1143,6 +1197,35 @@ mod tests {
         let mixes = [Downmix::Stereo, Downmix::Surround51];
         assert_eq!(mixes.map(Downmix::channels), [2, 6]);
         assert_eq!(mixes.map(Downmix::layout), ["stereo", "5.1"]);
+        assert_eq!(mixes.map(|mix| mix.to_string()), ["2.0", "5.1"]);
+    }
+
+    #[test]
+    fn an_encode_has_the_fewer_of_its_tracks_and_its_downmixs_channels() {
+        let encode = |codec, downmix| AudioEncode {
+            codec,
+            bitrate_kbps: None,
+            downmix,
+        };
+        let plain = |codec| encode(codec, None);
+
+        assert_eq!(plain(AudioCodec::Opus).encoded_channels(Some(8)), Some(8));
+        assert_eq!(plain(AudioCodec::Ac3).encoded_channels(Some(8)), Some(6));
+        assert_eq!(plain(AudioCodec::Ac3).encoded_channels(Some(2)), Some(2));
+        assert_eq!(plain(AudioCodec::Ac3).encoded_channels(None), None);
+
+        let stereo = encode(AudioCodec::Flac, Some(Downmix::Stereo));
+        assert_eq!(stereo.encoded_channels(Some(8)), Some(2));
+        assert_eq!(stereo.encoded_channels(None), Some(2));
+        assert_eq!(stereo.encoded_channels(Some(1)), Some(1), "never more");
+    }
+
+    #[test]
+    fn a_track_with_no_layout_has_ffmpegs_default_for_its_channels() {
+        let layouts = [1, 2, 3, 4, 5, 6, 7, 8].map(default_layout);
+        let named = ["mono", "stereo", "2.1", "4.0", "5.0", "5.1", "6.1", "7.1"];
+        assert_eq!(layouts, named.map(Some));
+        assert_eq!([default_layout(0), default_layout(9)], [None; 2]);
     }
 
     #[test]
@@ -1222,6 +1305,12 @@ mod tests {
         let stereo = rates(Opus, 2).unwrap();
         assert!(stereo.contains(12) && stereo.contains(512));
         assert!(!stereo.contains(11) && !stereo.contains(513));
+        assert_eq!(stereo.to_string(), "12 to 512 kbps");
+        assert_eq!(
+            surround.to_string(),
+            "192, 224, 256, 320, 384, 448, 512, 576 or 640 kbps"
+        );
+        assert_eq!(Rates::Table(&[640]).to_string(), "640 kbps");
 
         // a track with more channels is downmixed to the encoder's most
         assert_eq!(rates(Ac3, 8), rates(Ac3, 6));

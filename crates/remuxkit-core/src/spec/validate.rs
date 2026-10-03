@@ -4,15 +4,17 @@ use std::path::{Path, PathBuf};
 use super::transform::{file_targets, has_hdr10plus, is_hevc, is_hlg, is_pq, targets};
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
-    DolbyVision, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Rational, RemuxSpec,
-    RpuSource, TrackRef, TrackSync, carries_hdr10plus, carries_rpu, same_path,
+    DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Rates,
+    Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSync, carries_hdr10plus, carries_rpu,
+    default_layout, same_path,
 };
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
 use crate::ops;
 use crate::plan::PlanContext;
 use crate::probe::{
-    HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo, TrackCommon, TrackKind, VideoTrack,
+    AudioTrack, ContainerInfo, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo, TrackCommon,
+    TrackKind, VideoTrack,
 };
 
 /// A problem with a [`RemuxSpec`]
@@ -174,6 +176,45 @@ pub enum SpecError {
 
     #[error("track {track}: {codec} is lossless, so it takes no bitrate")]
     EncodeBitrateLossless { track: TrackRef, codec: AudioCodec },
+
+    #[error("track {track}: {codec} is not written at {kbps} kbps, only at {rates}")]
+    EncodeBitrate {
+        track: TrackRef,
+        codec: AudioCodec,
+        kbps: u32,
+        /// What the encoder writes the track's channels at
+        rates: Rates,
+    },
+
+    #[error("track {track} cannot be encoded: its source is an {format} file")]
+    EncodeContainer {
+        track: TrackRef,
+        /// `MPEG-TS` or `MPEG-PS`
+        format: &'static str,
+    },
+
+    /// The encoder would move the layout's channels, mix them or refuse
+    /// them
+    #[error("track {track} is {layout}, which {codec} takes only through a downmix")]
+    EncodeLayout {
+        track: TrackRef,
+        codec: AudioCodec,
+        layout: String,
+    },
+
+    #[error(
+        "track {track} has float samples or more than 24 bits a sample, which FLAC cannot hold whole"
+    )]
+    EncodeSampleFormat { track: TrackRef },
+
+    #[error(
+        "track {track}: a downmix to {downmix} needs more channels than the track's {channels}"
+    )]
+    DownmixNotFewer {
+        track: TrackRef,
+        downmix: Downmix,
+        channels: u32,
+    },
 
     #[error("track {track} declares Dolby Vision, but its RPUs could not be read")]
     DolbyVisionRpuUnread { track: TrackRef },
@@ -540,24 +581,12 @@ impl RemuxSpec {
                         }
                     }
                     if let Intents::Audio(AudioIntents {
-                        encode:
-                            Some(AudioEncode {
-                                codec,
-                                bitrate_kbps,
-                                ..
-                            }),
+                        encode: Some(encode),
                         ..
                     }) = t.intents
+                        && let Some(audio) = probe.audio(track.id)
                     {
-                        match (codec.is_lossless(), bitrate_kbps) {
-                            (false, None | Some(0)) => {
-                                errors.push(SpecError::EncodeNeedsBitrate { track, codec });
-                            }
-                            (true, Some(_)) => {
-                                errors.push(SpecError::EncodeBitrateLossless { track, codec });
-                            }
-                            _ => {}
-                        }
+                        errors.extend(encode_blockers(track, encode, audio, &probe.container));
                     }
                 }
             }
@@ -602,6 +631,99 @@ impl RemuxSpec {
     fn inputs(&self) -> impl Iterator<Item = &Path> {
         self.read_sources().chain(self.hdr_metadata_files())
     }
+}
+
+/// What stops `encode` of the audio `track`, by what the probe says of
+/// the track and its container
+fn encode_blockers(
+    track: TrackRef,
+    encode: AudioEncode,
+    audio: &AudioTrack,
+    container: &ContainerInfo,
+) -> Vec<SpecError> {
+    let AudioEncode {
+        codec,
+        bitrate_kbps,
+        downmix,
+    } = encode;
+    let mut errors = Vec::new();
+
+    if let Some(format) = mpeg_stream(container) {
+        errors.push(SpecError::EncodeContainer { track, format });
+    }
+    if let (Some(downmix), Some(channels)) = (downmix, audio.channels)
+        && downmix.channels() >= channels
+    {
+        errors.push(SpecError::DownmixNotFewer {
+            track,
+            downmix,
+            channels,
+        });
+    }
+
+    // a downmix comes out in a layout every encoder takes
+    if encode.downmix_for(audio.channels).is_none() {
+        let named = audio.channel_layout.as_deref();
+        let layout = named.or_else(|| audio.channels.and_then(default_layout));
+        let refused = layout.filter(|layout| codec.takes(layout) == Takes::Refused);
+        let over = audio.channels.filter(|n| *n > codec.max_channels());
+        let layout = (refused.map(str::to_owned)).or_else(|| over.map(|n| format!("{n} channels")));
+        if let Some(layout) = layout {
+            errors.push(SpecError::EncodeLayout {
+                track,
+                codec,
+                layout,
+            });
+        }
+    }
+    if codec == AudioCodec::Flac && exceeds_flac(audio) {
+        errors.push(SpecError::EncodeSampleFormat { track });
+    }
+
+    // unknown channels take the rates of the encoder's most, and an
+    // unknown sample rate those of 48 kHz
+    let channels = encode.encoded_channels(audio.channels);
+    let channels = channels.unwrap_or(codec.max_channels());
+    let rates = codec.rates(channels, audio.sample_rate.unwrap_or(48_000));
+    match (rates, bitrate_kbps) {
+        (Some(_), None | Some(0)) => {
+            errors.push(SpecError::EncodeNeedsBitrate { track, codec });
+        }
+        (None, Some(_)) => {
+            errors.push(SpecError::EncodeBitrateLossless { track, codec });
+        }
+        (Some(rates), Some(kbps)) if !rates.contains(kbps) => {
+            errors.push(SpecError::EncodeBitrate {
+                track,
+                codec,
+                kbps,
+                rates,
+            });
+        }
+        _ => {}
+    }
+
+    errors
+}
+
+/// The name of the MPEG stream format `container` is
+fn mpeg_stream(container: &ContainerInfo) -> Option<&'static str> {
+    let format = container.format.as_deref()?;
+    format.split(',').find_map(|name| match name {
+        "mpegts" => Some("MPEG-TS"),
+        "mpeg" => Some("MPEG-PS"),
+        _ => None,
+    })
+}
+
+/// Whether the samples of `audio` are more than FLAC holds: floats, or
+/// integers of more than 24 bits
+fn exceeds_flac(audio: &AudioTrack) -> bool {
+    let codec = audio.common.codec.as_str();
+    let wide = ["pcm_f", "pcm_s32", "pcm_u32", "pcm_s64"];
+
+    wide.iter().any(|prefix| codec.starts_with(prefix))
+        || audio.bit_depth.is_some_and(|bits| bits > 24)
 }
 
 /// Why this spec cannot run in place; empty = mkvpropedit can realize it
@@ -2319,6 +2441,224 @@ mod tests {
             lossy.to_string(),
             "track 1: Opus is lossy, so it needs a bitrate"
         );
+    }
+
+    /// What validate says of `encode` on the audio track of `matroska`,
+    /// after `edit` changed the probe
+    fn encode_errors(edit: impl Fn(&mut MediaInfo), encode: AudioEncode) -> Vec<SpecError> {
+        let mut probe = matroska();
+        edit(&mut probe);
+        let mut s = spec(&probe);
+        s.transforms.push(TrackTransform {
+            track: TrackRef::input(1),
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(encode),
+                ..AudioIntents::default()
+            }),
+        });
+
+        s.validate(&plan_context(&probe)).err().unwrap_or_default()
+    }
+
+    /// An edit that gives the audio track of `matroska` its channels and
+    /// its layout
+    fn laid_out(channels: u32, layout: Option<&str>) -> impl Fn(&mut MediaInfo) {
+        move |probe| {
+            let Track::Audio(audio) = &mut probe.tracks[1] else {
+                unreachable!()
+            };
+            audio.channels = Some(channels);
+            audio.channel_layout = layout.map(str::to_owned);
+        }
+    }
+
+    fn encode(
+        codec: AudioCodec,
+        bitrate_kbps: Option<u32>,
+        downmix: Option<Downmix>,
+    ) -> AudioEncode {
+        AudioEncode {
+            codec,
+            bitrate_kbps,
+            downmix,
+        }
+    }
+
+    #[test]
+    fn an_encode_from_an_mpeg_stream_is_refused() {
+        let audio = TrackRef::input(1);
+        let from = |format: &'static str| {
+            let edit =
+                move |probe: &mut MediaInfo| probe.container.format = Some(format.to_owned());
+            encode_errors(edit, encode(AudioCodec::Flac, None, None))
+        };
+
+        let refused = |format| SpecError::EncodeContainer {
+            track: audio,
+            format,
+        };
+        assert_eq!(from("mpegts"), [refused("MPEG-TS")]);
+        assert_eq!(from("mpeg"), [refused("MPEG-PS")]);
+        assert!(from("mov,mp4,m4a,3gp,3g2,mj2").is_empty());
+        assert!(from("ac3").is_empty(), "a bare stream is read as it is");
+        assert_eq!(
+            refused("MPEG-TS").to_string(),
+            "track 1 cannot be encoded: its source is an MPEG-TS file"
+        );
+    }
+
+    #[test]
+    fn a_layout_the_encoder_would_move_needs_a_downmix() {
+        let audio = TrackRef::input(1);
+        let refused = |codec, layout: &str| SpecError::EncodeLayout {
+            track: audio,
+            codec,
+            layout: layout.to_owned(),
+        };
+        let opus = |downmix| encode(AudioCodec::Opus, Some(96), downmix);
+
+        assert_eq!(
+            encode_errors(laid_out(3, Some("2.1")), opus(None)),
+            [refused(AudioCodec::Opus, "2.1")]
+        );
+        assert!(encode_errors(laid_out(3, Some("2.1")), opus(Some(Downmix::Stereo))).is_empty());
+        assert!(encode_errors(laid_out(6, Some("5.1(side)")), opus(None)).is_empty());
+
+        // PCM in Matroska names no layout, so ffmpeg takes the default one
+        assert_eq!(
+            encode_errors(laid_out(3, None), opus(None)),
+            [refused(AudioCodec::Opus, "2.1")]
+        );
+        assert!(encode_errors(laid_out(6, None), opus(None)).is_empty());
+
+        // the encoder's own downmix takes 7.1 to 5.1. Six channels it does
+        // not list stay as they are, and would be mixed
+        let ac3 = encode(AudioCodec::Ac3, Some(640), None);
+        assert!(encode_errors(laid_out(8, Some("7.1")), ac3).is_empty());
+        assert_eq!(
+            encode_errors(laid_out(6, Some("hexagonal")), ac3),
+            [refused(AudioCodec::Ac3, "hexagonal")]
+        );
+
+        // FLAC takes any layout of up to eight channels
+        let flac = encode(AudioCodec::Flac, None, None);
+        assert!(encode_errors(laid_out(6, Some("hexagonal")), flac).is_empty());
+        assert_eq!(
+            encode_errors(laid_out(10, None), flac),
+            [refused(AudioCodec::Flac, "10 channels")]
+        );
+        assert_eq!(
+            refused(AudioCodec::Opus, "2.1").to_string(),
+            "track 1 is 2.1, which Opus takes only through a downmix"
+        );
+    }
+
+    #[test]
+    fn flac_takes_no_floats_and_no_more_than_24_bits() {
+        let sampled = |codec: &'static str, bit_depth: Option<u8>, to: AudioCodec| {
+            let edit = move |probe: &mut MediaInfo| {
+                let Track::Audio(audio) = &mut probe.tracks[1] else {
+                    unreachable!()
+                };
+                audio.common.codec = codec.to_owned();
+                audio.bit_depth = bit_depth;
+            };
+            let kbps = (!to.is_lossless()).then_some(256);
+            encode_errors(edit, encode(to, kbps, None))
+        };
+        let refused = [SpecError::EncodeSampleFormat {
+            track: TrackRef::input(1),
+        }];
+
+        assert_eq!(sampled("pcm_f32le", None, AudioCodec::Flac), refused);
+        assert_eq!(sampled("pcm_s32le", None, AudioCodec::Flac), refused);
+        assert_eq!(sampled("wavpack", Some(32), AudioCodec::Flac), refused);
+        assert!(sampled("pcm_s24le", Some(24), AudioCodec::Flac).is_empty());
+        assert!(sampled("truehd", Some(24), AudioCodec::Flac).is_empty());
+        assert!(sampled("pcm_f32le", None, AudioCodec::Opus).is_empty());
+    }
+
+    #[test]
+    fn a_lossy_rate_is_one_the_encoder_writes_the_tracks_channels_at() {
+        let audio = TrackRef::input(1);
+        let surround = || laid_out(8, Some("7.1"));
+        let refused = |errors: Vec<SpecError>| match &errors[..] {
+            [SpecError::EncodeBitrate { rates, .. }] => rates.to_string(),
+            other => panic!("no bitrate error: {other:?}"),
+        };
+
+        // AC-3 writes 7.1 as 5.1, from its table
+        let ac3 = |kbps| encode(AudioCodec::Ac3, Some(kbps), None);
+        assert!(encode_errors(surround(), ac3(640)).is_empty());
+        let off_table = encode_errors(surround(), ac3(600));
+        assert_eq!(
+            off_table[0].to_string(),
+            "track 1: AC-3 is not written at 600 kbps, only at 192, 224, 256, 320, 384, 448, 512, 576 or 640 kbps"
+        );
+        assert_eq!(off_table.len(), 1);
+        assert_eq!(
+            encode_errors(surround(), ac3(160)),
+            [SpecError::EncodeBitrate {
+                track: audio,
+                codec: AudioCodec::Ac3,
+                kbps: 160,
+                rates: AudioCodec::Ac3.rates(6, 48_000).unwrap(),
+            }],
+            "too low for six channels"
+        );
+
+        // the channels a downmix leaves
+        let opus = |downmix| encode(AudioCodec::Opus, Some(600), downmix);
+        assert!(encode_errors(surround(), opus(None)).is_empty());
+        let stereo = encode_errors(surround(), opus(Some(Downmix::Stereo)));
+        assert_eq!(refused(stereo), "12 to 512 kbps");
+
+        // unknown channels take the rates of the encoder's most
+        let unknown = encode_errors(|_| {}, encode(AudioCodec::Aac, Some(900), None));
+        assert_eq!(refused(unknown), "96 to 850 kbps");
+
+        // E-AC-3's top follows the sample rate
+        let at = |sample_rate: u32| {
+            let edit = move |probe: &mut MediaInfo| {
+                let Track::Audio(audio) = &mut probe.tracks[1] else {
+                    unreachable!()
+                };
+                audio.channels = Some(2);
+                audio.sample_rate = Some(sample_rate);
+            };
+            encode_errors(edit, encode(AudioCodec::Eac3, Some(6000), None))
+        };
+        assert!(at(48_000).is_empty());
+        assert_eq!(refused(at(44_100)), "64 to 5644 kbps");
+    }
+
+    #[test]
+    fn a_downmix_needs_more_channels_than_it_leaves() {
+        let mixed = |channels, downmix| {
+            let flac = encode(AudioCodec::Flac, None, Some(downmix));
+            encode_errors(laid_out(channels, None), flac)
+        };
+        let refused = |channels, downmix| SpecError::DownmixNotFewer {
+            track: TrackRef::input(1),
+            downmix,
+            channels,
+        };
+
+        assert!(mixed(8, Downmix::Surround51).is_empty());
+        assert!(mixed(6, Downmix::Stereo).is_empty());
+        assert_eq!(
+            mixed(6, Downmix::Surround51),
+            [refused(6, Downmix::Surround51)]
+        );
+        assert_eq!(mixed(2, Downmix::Stereo), [refused(2, Downmix::Stereo)]);
+        assert_eq!(
+            refused(2, Downmix::Stereo).to_string(),
+            "track 1: a downmix to 2.0 needs more channels than the track's 2"
+        );
+
+        // unknown channels are taken on trust
+        let unknown = encode(AudioCodec::Flac, None, Some(Downmix::Stereo));
+        assert!(encode_errors(|_| {}, unknown).is_empty());
     }
 
     /// A Matroska file with the PQ HEVC track of `hdr10`, `frames` long

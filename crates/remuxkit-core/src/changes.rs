@@ -382,6 +382,9 @@ impl Change {
                         .span(Role::Strong, to.codec.probe_name())
                         .maybe(to.bitrate_kbps, |line, kbps| {
                             line.joiner(" · ").quiet(format!("{kbps} kbps"))
+                        })
+                        .maybe(to.downmix, |line, downmix| {
+                            line.joiner(" · ").quiet(downmix.to_string())
                         }),
                 }
             }
@@ -1903,6 +1906,17 @@ mod tests {
                 "audio #1 encode: truehd → opus · 256 kbps",
                 "audio #1 sync: -80 ms"
             ]
+        );
+
+        // a downmix that was asked for closes the line
+        let mut downmixed = encoded(AudioCodec::Opus, Some(256), None);
+        if let Intents::Audio(audio) = &mut downmixed.intents {
+            audio.encode.as_mut().unwrap().downmix = Some(spec::Downmix::Stereo);
+        }
+        s.transforms = vec![downmixed];
+        assert_eq!(
+            changes(&s, &plan_context(&probe))[0].to_string(),
+            "audio #1 encode: truehd → opus · 256 kbps · 2.0"
         );
 
         s.transforms = vec![encoded(AudioCodec::Flac, None, None)];

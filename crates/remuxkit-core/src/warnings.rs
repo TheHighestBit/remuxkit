@@ -41,10 +41,17 @@ pub enum Warning {
         to: AudioCodec,
     },
     /// An audio track with more channels than the encoder writes, which
-    /// ffmpeg downmixes without a word
+    /// the encode mixes down to fit
     Downmixed {
         track: TrackRef,
         channels: u32,
+        to: AudioCodec,
+    },
+    /// An AC-3 or E-AC-3 track that tells a receiver to play it quieter,
+    /// encoded to a codec that cannot carry that information
+    DialnormLost {
+        track: TrackRef,
+        dialnorm: i8,
         to: AudioCodec,
     },
 }
@@ -56,7 +63,8 @@ impl Warning {
             Warning::DurationGap { track, .. }
             | Warning::LossyAgain { track, .. }
             | Warning::SpatialLost { track, .. }
-            | Warning::Downmixed { track, .. } => Some(*track),
+            | Warning::Downmixed { track, .. }
+            | Warning::DialnormLost { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } => None,
         }
     }
@@ -67,7 +75,8 @@ impl Warning {
             Warning::DurationGap { .. }
             | Warning::LossyAgain { .. }
             | Warning::SpatialLost { .. }
-            | Warning::Downmixed { .. } => None,
+            | Warning::Downmixed { .. }
+            | Warning::DialnormLost { .. } => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
     }
@@ -110,6 +119,11 @@ impl Warning {
                 to.probe_name(),
                 to.max_channels()
             ),
+            Warning::DialnormLost { dialnorm, to, .. } => format!(
+                "has a dialnorm of {dialnorm} dB: encoding it to {} plays it {} dB louder on a receiver that applies dialnorm",
+                to.probe_name(),
+                i16::from(*dialnorm) + 31
+            ),
         }
     }
 }
@@ -125,7 +139,8 @@ impl fmt::Display for Warning {
             }
             Warning::LossyAgain { track, .. }
             | Warning::SpatialLost { track, .. }
-            | Warning::Downmixed { track, .. } => {
+            | Warning::Downmixed { track, .. }
+            | Warning::DialnormLost { track, .. } => {
                 write!(f, "{} #{track} {}", TrackKind::Audio, self.detail())
             }
         }
@@ -172,7 +187,8 @@ fn duration_gaps(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
 }
 
 /// What each audio encode loses: another generation of a lossy track, the
-/// objects of a spatial one, or the channels past what the encoder writes
+/// objects of a spatial one, the channels past what the encoder writes, or
+/// the level a receiver plays it at
 fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = Vec::new();
     for t in &spec.transforms {
@@ -201,10 +217,25 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
                 to: encode.codec,
             });
         }
-        if let Some(channels) = audio.channels.filter(|n| *n > encode.codec.max_channels()) {
+        if let (None, Some(_), Some(channels)) = (
+            encode.downmix,
+            encode.downmix_for(audio.channels),
+            audio.channels,
+        ) {
             out.push(Warning::Downmixed {
                 track: t.track,
                 channels,
+                to: encode.codec,
+            });
+        }
+        // AC-3 and E-AC-3 are written with the source's dialnorm
+        let carried = matches!(encode.codec, AudioCodec::Eac3 | AudioCodec::Ac3);
+        if let Some(dialnorm) = audio.dialnorm.filter(|level| (-30..=-1).contains(level))
+            && !carried
+        {
+            out.push(Warning::DialnormLost {
+                track: t.track,
+                dialnorm,
                 to: encode.codec,
             });
         }
@@ -259,7 +290,7 @@ fn name_clashes(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
 mod tests {
     use super::*;
     use crate::probe::{Attachment, Track};
-    use crate::spec::AttachmentSelection;
+    use crate::spec::{AttachmentSelection, Downmix};
     use crate::testing::{attachment, audio, info, plan_context, subtitle, video};
 
     fn lasting(track: Track, secs: f64) -> Track {
@@ -390,11 +421,59 @@ mod tests {
 
         // Opus writes all eight channels
         spec.transforms = vec![encode(1, AudioCodec::Opus, Some(512))];
-        assert!(
-            !found(&spec)
-                .iter()
-                .any(|w| matches!(w, Warning::Downmixed { .. }))
+        let downmixed = |spec: &RemuxSpec| {
+            let found = found(spec);
+            found.iter().any(|w| matches!(w, Warning::Downmixed { .. }))
+        };
+        assert!(!downmixed(&spec));
+
+        // a downmix that was asked for is no surprise
+        let mut asked = encode(1, AudioCodec::Eac3, Some(1024));
+        if let Intents::Audio(audio) = &mut asked.intents {
+            audio.encode.as_mut().unwrap().downmix = Some(Downmix::Surround51);
+        }
+        spec.transforms = vec![asked];
+        assert!(!downmixed(&spec));
+    }
+
+    #[test]
+    fn an_encode_that_drops_a_dialnorm_is_warned_of() {
+        use crate::spec::{AudioEncode, TrackTransform};
+        let lines = |dialnorm: Option<i8>, codec: AudioCodec| -> Vec<String> {
+            let mut eac3 = audio(1);
+            if let Track::Audio(a) = &mut eac3 {
+                a.common.codec = "eac3".to_owned();
+                a.dialnorm = dialnorm;
+            }
+            let probe = info(vec![video(0), eac3]);
+            let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+            spec.transforms = vec![TrackTransform {
+                track: TrackRef::input(1),
+                intents: Intents::Audio(AudioIntents {
+                    encode: Some(AudioEncode {
+                        codec,
+                        bitrate_kbps: None,
+                        downmix: None,
+                    }),
+                    ..AudioIntents::default()
+                }),
+            }];
+            let found = warnings(&spec, &plan_context(&probe));
+            let lost = |w: &&Warning| matches!(w, Warning::DialnormLost { .. });
+            found.iter().filter(lost).map(ToString::to_string).collect()
+        };
+
+        assert_eq!(
+            lines(Some(-22), AudioCodec::Flac),
+            [
+                "audio #1 has a dialnorm of -22 dB: encoding it to flac plays it 9 dB louder on a receiver that applies dialnorm"
+            ]
         );
+        // AC-3 and E-AC-3 are written with it, and -31 changes nothing
+        assert!(lines(Some(-22), AudioCodec::Ac3).is_empty());
+        assert!(lines(Some(-22), AudioCodec::Eac3).is_empty());
+        assert!(lines(Some(-31), AudioCodec::Flac).is_empty());
+        assert!(lines(None, AudioCodec::Flac).is_empty());
     }
 
     fn named(id: u64, filename: &str, mimetype: &str) -> Attachment {
