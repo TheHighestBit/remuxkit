@@ -25,8 +25,8 @@ mod tracks;
 mod update;
 
 use header::header;
+use processing::{AudioEdit, Pane, Scope, SyncField};
 pub use processing::{HdrFilePurpose, VideoEdit, processing};
-use processing::{Pane, Scope, SyncField};
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
@@ -209,6 +209,9 @@ pub enum Message {
     /// A track's intents as edited; an empty set takes the entry out
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),
+    /// One control of an audio track's encode section says what it now
+    /// holds
+    AudioEdit(TrackRef, AudioEdit),
     /// Show a track's or a class's PROCESSING view in the right pane.
     /// `None` returns to the job
     Processing(Option<Scope>),

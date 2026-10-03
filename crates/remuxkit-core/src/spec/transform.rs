@@ -78,6 +78,15 @@ impl Intents {
         }
     }
 
+    /// The set with its encode replaced, the rest as it was. Only audio is
+    /// encoded, so a set of another kind comes back unchanged
+    pub fn with_encode(self, encode: Option<AudioEncode>) -> Intents {
+        match self {
+            Intents::Audio(audio) => Intents::Audio(AudioIntents { encode, ..audio }),
+            Intents::Video(_) | Intents::Subtitle(_) => self,
+        }
+    }
+
     /// The set with its sync replaced, the rest as it was. Video is never
     /// synced, so a video set comes back unchanged
     pub fn with_sync(self, sync: Option<TrackSync>) -> Intents {
@@ -140,6 +149,11 @@ impl AudioEncode {
 
         kept.map(|kept| kept.min(self.codec.max_channels()))
     }
+}
+
+/// An encode's rate as the plan and the pickers show it: `640 kbps`
+pub fn kbps_label(kbps: u32) -> String {
+    format!("{kbps} kbps")
 }
 
 /// The channels an encode mixes its track down to

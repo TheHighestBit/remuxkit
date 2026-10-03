@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use iced::Task;
 use iced::widget::operation;
 use remuxkit_core::backends::mkvextract::extension;
-use remuxkit_core::changes::Change;
+use remuxkit_core::changes::{Change, TransformChange};
 use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::ops::extract::{
@@ -162,6 +162,17 @@ pub fn update(
             };
             let intents = processing::edited(spec.transform(track), track, probe, files, edit);
             set_intents(spec, track, intents);
+        }
+        Message::AudioEdit(track, edit) => {
+            let source = sources.get(track.source).and_then(|p| p.audio(track.id));
+            let Some(source) = source.filter(|_| order.contains(&track)) else {
+                return Task::none();
+            };
+            let before = extraction_extension(spec, track, &source.common);
+            let intents = processing::audio_edited(spec.transform(track), source, edit);
+            set_intents(spec, track, intents);
+            let after = extraction_extension(spec, track, &source.common);
+            replace_extraction_extension(spec, track, before, after);
         }
         Message::Processing(track) => {
             // the open pane's gear opens it again, keeping what is typed
@@ -377,8 +388,23 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                 t.name = Edit::Keep;
             }
         }
-        Change::Transform { track, kind, .. } => {
-            spec.transforms.retain(|t| t.track != *track);
+        Change::Transform {
+            track,
+            kind,
+            change,
+            ..
+        } => {
+            // an audio track's encode and its sync have a line each, and
+            // each line takes back its own intent
+            match (change, spec.transform(*track).cloned()) {
+                (TransformChange::AudioEncode { .. }, Some(intents)) => {
+                    set_intents(spec, *track, intents.with_encode(None));
+                }
+                (TransformChange::TrackSync(_), Some(intents)) => {
+                    set_intents(spec, *track, intents.with_sync(None));
+                }
+                _ => spec.transforms.retain(|t| t.track != *track),
+            }
             // the text typed for it, alone or with its class, goes too
             for scope in [Scope::Track(*track), Scope::Class(*kind)] {
                 if let Some(pane) = state.pane_in(scope) {
@@ -559,6 +585,38 @@ fn extract_metadata(spec: &mut RemuxSpec, subject: ExtractRef) {
     });
 }
 
+/// The extension an extraction of `track` gets from the track's codec in
+/// the output of `spec`. `common` is the track as probed
+fn extraction_extension(
+    spec: &RemuxSpec,
+    track: TrackRef,
+    common: &TrackCommon,
+) -> Option<&'static str> {
+    output_codec_id(spec, track, common).and_then(extension)
+}
+
+/// Give the extraction of `track` the extension `to` when its path ends in
+/// `from`. An edit of the track's codec changes the format of its file. A
+/// path with another extension was picked by the user. It keeps its
+/// extension
+fn replace_extraction_extension(
+    spec: &mut RemuxSpec,
+    track: TrackRef,
+    from: Option<&str>,
+    to: Option<&str>,
+) {
+    let (Some(from), Some(to)) = (from, to) else {
+        return;
+    };
+    let subject = ExtractRef::Track(track);
+    for extraction in spec.extracts.iter_mut().filter(|e| e.subject() == subject) {
+        let path = extraction.path_mut();
+        if path.extension().is_some_and(|ext| ext == from) {
+            path.set_extension(to);
+        }
+    }
+}
+
 /// Replace the track's intents, in place. An empty set takes the entry
 /// out
 fn set_intents(spec: &mut RemuxSpec, track: TrackRef, intents: Intents) {
@@ -617,8 +675,7 @@ pub(super) fn extractable(
         .get(r.source)
         .is_some_and(|s| encoded || s.container.is_matroska())
         && source_track(sources, r)
-            .and_then(|t| output_codec_id(spec, r, t))
-            .and_then(extension)
+            .and_then(|t| extraction_extension(spec, r, t))
             .is_some()
 }
 
@@ -691,7 +748,7 @@ mod tests {
     use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
 
     use super::*;
-    use crate::workbench::processing::{Shared, SyncField, VideoEdit};
+    use crate::workbench::processing::{AudioEdit, Shared, SyncField, VideoEdit};
     use crate::workbench::{file_tags, languages};
 
     /// A file open in the workbench, driven as the app drives it
@@ -2299,6 +2356,83 @@ mod tests {
         b.send(Message::Extract(input(0)));
         let plan = remuxkit_core::plan::plan(&b.edits.spec, &b.context);
         assert!(plan.errors.is_empty(), "got: {:?}", plan.errors);
+    }
+
+    /// What a control of track 2's encode section sends
+    fn encode_edit(edit: AudioEdit) -> Message {
+        Message::AudioEdit(input(2), edit)
+    }
+
+    #[test]
+    fn an_audio_edit_sets_the_encode_and_the_extraction_follows_its_codec() {
+        let mut b = extractable_file();
+        let encode = |b: &Bench| b.edits.spec.transform(input(2)).and_then(Intents::encode);
+        let extracted_ext = |b: &Bench| {
+            let path = b.edits.spec.extracts[0].path();
+            path.extension().map(|e| e.to_string_lossy().into_owned())
+        };
+        b.send(Message::Extract(input(2)));
+        assert_eq!(extracted_ext(&b).as_deref(), Some("ac3"));
+
+        b.send(encode_edit(AudioEdit::Encode(true)));
+        b.send(encode_edit(AudioEdit::Codec(AudioCodec::Opus)));
+        assert_eq!(encode(&b).map(|e| e.codec), Some(AudioCodec::Opus));
+        assert_eq!(extracted_ext(&b).as_deref(), Some("opus"));
+        b.send(encode_edit(AudioEdit::Codec(AudioCodec::Flac)));
+        assert_eq!(extracted_ext(&b).as_deref(), Some("flac"));
+        b.send(encode_edit(AudioEdit::Encode(false)));
+        assert!(b.edits.spec.transforms.is_empty());
+        assert_eq!(extracted_ext(&b).as_deref(), Some("ac3"));
+
+        // a path picked with another extension stays as it is
+        *b.edits.spec.extracts[0].path_mut() = "picked.bin".into();
+        b.send(encode_edit(AudioEdit::Encode(true)));
+        assert_eq!(extracted_ext(&b).as_deref(), Some("bin"));
+    }
+
+    #[test]
+    fn an_audio_edit_on_a_gone_row_does_nothing() {
+        let mut b = extractable_file();
+        b.send(Message::AudioEdit(input(9), AudioEdit::Encode(true)));
+        assert!(b.edits.spec.transforms.is_empty());
+    }
+
+    #[test]
+    fn the_lines_of_an_encode_and_of_a_sync_each_take_back_their_own_intent() {
+        let mut b = extractable_file();
+        let lines = |b: &Bench| -> Vec<Change> {
+            changes(&b.edits.spec, &b.context)
+                .into_iter()
+                .filter(|c| matches!(c, Change::Transform { .. }))
+                .collect()
+        };
+        let encode_and_sync = |b: &mut Bench| {
+            b.send(encode_edit(AudioEdit::Encode(true)));
+            b.send(sync_switch(true));
+            b.send(typed(SyncField::Shift, "40"));
+        };
+        // whether track 2 has an encode, and whether it has a sync
+        let left = |b: &Bench| {
+            let intents = b.edits.spec.transform(input(2));
+            let encoded = intents.and_then(Intents::encode).is_some();
+            (encoded, intents.and_then(Intents::sync).is_some())
+        };
+
+        encode_and_sync(&mut b);
+        let [encode, sync] = &lines(&b)[..] else {
+            panic!("a line for the encode and one for the sync");
+        };
+        b.reset(encode);
+        assert_eq!(left(&b), (false, true), "the sync stays");
+        b.reset(sync);
+        assert!(b.edits.spec.transforms.is_empty());
+
+        encode_and_sync(&mut b);
+        let [_, sync] = &lines(&b)[..] else {
+            panic!("a line for the encode and one for the sync");
+        };
+        b.reset(sync);
+        assert_eq!(left(&b), (true, false), "the encode stays");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use remuxkit_core::probe::display::format_atmos_mix;
 use remuxkit_core::probe::{AudioTrack, DvProfile, HdrFormat, SpatialAudio, VideoTrack};
+use remuxkit_core::spec::default_layout;
 
 use crate::widgets::Chip;
 
@@ -130,6 +131,14 @@ pub(super) fn layout(a: &AudioTrack) -> Option<String> {
         (Some(l), _) => Some(l.clone()),
         (None, Some(n)) => Some(format!("{n}ch")),
         (None, None) => None,
+    }
+}
+
+/// "7.1", "5.1", "2.0", or "9ch" for a count without a usual layout
+pub(super) fn channels_label(channels: u32) -> String {
+    match default_layout(channels) {
+        Some(layout) => short_layout(layout),
+        None => format!("{channels}ch"),
     }
 }
 

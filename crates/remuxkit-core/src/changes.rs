@@ -11,7 +11,8 @@ use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
     HdrMetadataFiles, Intents, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    VideoIntents, attachment_name, derived_baseline, has_hdr10plus, kept_values, starting_rpu,
+    VideoIntents, attachment_name, derived_baseline, has_hdr10plus, kbps_label, kept_values,
+    starting_rpu,
 };
 
 /// How the output differs from the source
@@ -388,7 +389,7 @@ impl Change {
                         .joiner(" ")
                         .span(Role::Strong, to.codec.probe_name())
                         .maybe(to.bitrate_kbps, |line, kbps| {
-                            line.joiner(" · ").quiet(format!("{kbps} kbps"))
+                            line.joiner(" · ").quiet(kbps_label(kbps))
                         })
                         .maybe(to.downmix, |line, downmix| {
                             line.joiner(" · ").quiet(downmix.to_string())

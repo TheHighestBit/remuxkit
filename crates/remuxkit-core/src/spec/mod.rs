@@ -15,7 +15,7 @@ pub use transform::{
     ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, Downmix, DvTarget,
     Hdr10Plus, Intents, Level6, Offer, PeakSource, Rates, Rational, RpuSource, SubtitleIntents,
     Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus, carries_rpu, class_offers,
-    default_layout, offers, starting_rpu, targets,
+    default_layout, kbps_label, offers, starting_rpu, targets,
 };
 pub(crate) use transform::{has_hdr10plus, is_hlg, is_pq, is_wide_gamut, transfer_is};
 pub use validate::SpecError;

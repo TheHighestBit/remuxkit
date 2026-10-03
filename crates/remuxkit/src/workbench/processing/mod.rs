@@ -18,10 +18,13 @@ use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, hairline, mono};
 
 mod dolby_vision;
+mod encode;
 mod hdr10plus;
 mod sync;
 
 pub use dolby_vision::{Area, RpuSourceChoice};
+pub use encode::AudioEdit;
+pub(super) use encode::audio_edited;
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
@@ -623,8 +626,11 @@ fn widget<'a>(
             );
             hdr10plus::view(track, present, intents, files, pill)
         }
-        // the pane has no encode section yet
-        Offer::AudioEncode { .. } => return None,
+        Offer::AudioEncode { .. } => {
+            let track = track?;
+            let source = sources.get(track.source)?.audio(track.id)?;
+            encode::view(track, source, intents)
+        }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
                 .map(|&track| spec.transform(track).and_then(Intents::sync))
