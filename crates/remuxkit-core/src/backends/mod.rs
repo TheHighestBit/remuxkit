@@ -1,7 +1,3 @@
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the encode step, still to come, runs it")
-)]
 pub mod ffmpeg;
 pub mod ffprobe;
 pub mod mediainfo;

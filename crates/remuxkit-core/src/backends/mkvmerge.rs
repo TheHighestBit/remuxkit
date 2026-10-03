@@ -29,8 +29,9 @@ pub(crate) async fn identify(tools: &Tools, input: &Path) -> Option<Vec<u8>> {
 
 /// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing
 /// it. `probes` holds one probe per source, the input's first; only the
-/// input's attachment set is consulted
-pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
+/// input's attachment set is consulted. `encoded` names the sources ffmpeg
+/// wrote for the job
+pub fn args(spec: &RemuxSpec, probes: &[MediaInfo], encoded: &[usize]) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--output".into(), safe_path(spec.target())];
 
     // mkvmerge normally infers WebM mode from the output extension, which
@@ -78,10 +79,14 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
             spec,
             source_id,
             &tracks,
-            path,
             &probes[0],
             probes.get(source_id),
         );
+        // ffmpeg tags each track it writes with its encoder's name
+        if encoded.contains(&source_id) {
+            args.push("--no-track-tags".into());
+        }
+        args.push(safe_path(path));
         emitted.push(source_id);
     }
 
@@ -100,13 +105,12 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
     args
 }
 
-/// One file's block: its selected tracks by class
+/// One file's block ahead of its path: its selected tracks by class
 fn file_args(
     args: &mut Vec<OsString>,
     spec: &RemuxSpec,
     source: usize,
     tracks: &[&TrackSelection],
-    path: &std::path::Path,
     input: &MediaInfo,
     own: Option<&MediaInfo>,
 ) {
@@ -156,8 +160,6 @@ fn file_args(
             }
         }
     }
-
-    args.push(safe_path(path));
 }
 
 /// A track's frame rate and colour elements
@@ -304,7 +306,6 @@ fn track_edit_args(args: &mut Vec<OsString>, t: &TrackSelection) {
 
 #[cfg(test)]
 mod tests {
-    use super::args as compile;
     use super::*;
     use crate::spec::{
         AttachmentSelection, Destination, SubtitleIntents, TrackRef, TrackSync, TrackTransform,
@@ -361,6 +362,11 @@ mod tests {
 
     fn strs(args: &[OsString]) -> Vec<&str> {
         args.iter().map(|a| a.to_str().unwrap()).collect()
+    }
+
+    /// The arguments of a job that encodes nothing
+    fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
+        args(spec, probes, &[])
     }
 
     #[tokio::test]
@@ -725,6 +731,26 @@ mod tests {
                 "0:0,1:1",
             ]
         );
+    }
+
+    #[test]
+    fn a_file_ffmpeg_wrote_loses_its_track_tags() {
+        let mut s = spec(vec![
+            sel(0, TrackKind::Video),
+            sel_from(1, 0, TrackKind::Audio),
+        ]);
+        s.extras = vec!["scratch.mka".into()];
+
+        let encoded = args(&s, from_ref(&probe()), &[1]);
+        let block = [
+            "--no-chapters",
+            "--no-attachments",
+            "--no-global-tags",
+            "--no-track-tags",
+            "scratch.mka",
+        ];
+        assert!(strs(&encoded).windows(5).any(|w| w == block));
+        assert!(!strs(&compile(&s, from_ref(&probe()))).contains(&"--no-track-tags"));
     }
 
     #[test]

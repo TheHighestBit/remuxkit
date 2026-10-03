@@ -86,6 +86,7 @@ pub(crate) fn verify(
         // a converted track is new to mkvmerge, so its UID is new too. The
         // lowering resolved its edits from the source track, and the same
         // values are expected back
+        // TODO: an encoded audio track is new to mkvmerge too
         let converted = spec.transform(selected.track_ref()).and_then(|intents| {
             let source = probes.get(selected.source)?.video(selected.id)?;
             Some((intents, source))

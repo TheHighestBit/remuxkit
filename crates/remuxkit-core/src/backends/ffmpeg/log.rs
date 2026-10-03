@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+use crate::spec::TrackRef;
+
 /// The error lines a failure keeps, the last ones: a damaged source can
 /// print one per frame before the line that ends the run
 const KEPT_ERRORS: usize = 20;
@@ -24,9 +26,20 @@ pub(crate) struct Log {
     /// Each output stream whose audio parameters changed mid-track, and
     /// what they first changed to: `0:1` and `48000 Hz, 5.1(side)`
     pub(crate) changes: Vec<(String, String)>,
+    /// The source track of each output stream. Sorted by output and
+    /// then by stream.
+    tracks: Vec<Vec<TrackRef>>,
 }
 
 impl Log {
+    /// The empty log of a run whose output streams are made from `tracks`
+    pub(crate) fn of(tracks: Vec<Vec<TrackRef>>) -> Log {
+        Log {
+            tracks,
+            ..Log::default()
+        }
+    }
+
     /// Takes one line of the log at `level+info`
     pub(crate) fn read(&mut self, line: &str) {
         // contexts like `[ac3 @ 000002a19ed4b400]`, then the level
@@ -70,7 +83,7 @@ impl Log {
         }
     }
 
-    /// What a run that ended well still has to say
+    /// Warnings emitted by a successful run
     pub(crate) fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         match self.error_count {
@@ -78,14 +91,29 @@ impl Log {
             1 => warnings.push("ffmpeg concealed 1 decode error".to_owned()),
             count => warnings.push(format!("ffmpeg concealed {count} decode errors")),
         }
-        // TODO: name the track, once the encode step knows its tracks
         for (stream, to) in &self.changes {
-            warnings.push(format!(
-                "stream {stream} changes to {to} mid-track, and is converted to what it started as"
-            ));
+            let subject = match self.track(stream) {
+                Some(track) => format!("audio #{track}"),
+                None => format!("stream {stream}"),
+            };
+            let warning = format!(
+                "{subject} changes to {to} mid-track, and is converted to what it started as"
+            );
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
         }
 
         warnings
+    }
+
+    /// The source track of the output stream the log names `stream`: `1:0`
+    /// is the first stream of the second output
+    fn track(&self, stream: &str) -> Option<TrackRef> {
+        let (output, stream) = stream.split_once(':')?;
+        let streams = self.tracks.get(output.parse::<usize>().ok()?)?;
+
+        streams.get(stream.parse::<usize>().ok()?).copied()
     }
 }
 
@@ -147,6 +175,20 @@ mod tests {
         );
         // a stream that changes back and forth is named once
         assert_eq!(read(&format!("{TURNING}{TURNING}")).changes, changed);
+
+        // a track kept and extracted changes in both outputs, and is named
+        // once
+        let mut both = Log::of(vec![vec![TrackRef::input(2)], vec![TrackRef::input(2)]]);
+        let extracted = TURNING.replace("af#0:0", "af#1:0");
+        let lines = TURNING.lines().chain(extracted.lines());
+        lines.for_each(|line| both.read(line));
+        assert_eq!(both.changes.len(), 2);
+        assert_eq!(
+            both.warnings(),
+            [
+                "audio #2 changes to 44100 Hz, 5.1(side) mid-track, and is converted to what it started as"
+            ]
+        );
 
         let damaged = read(DAMAGED);
         assert_eq!(damaged.error_count, 4);

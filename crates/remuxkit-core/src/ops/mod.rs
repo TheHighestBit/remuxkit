@@ -1,3 +1,4 @@
+pub(crate) mod encode;
 pub mod extract;
 pub(crate) mod graph;
 pub(crate) mod remux;
@@ -11,7 +12,7 @@ use tokio::sync::{Notify, mpsc};
 
 #[cfg(test)]
 use crate::backends::mkvtoolnix;
-use crate::backends::{Job, mkvextract, mkvmerge, mkvpropedit};
+use crate::backends::{Job, ffmpeg, mkvextract, mkvmerge, mkvpropedit};
 use crate::dovi::{self, StreamFormat};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
@@ -35,6 +36,15 @@ pub(crate) enum Step {
         json: PathBuf,
         generate: dovi::Generate,
     },
+    /// One encoding/transcoding run of a source
+    Encode {
+        args: Vec<OsString>,
+        /// The longest encoded track's length, for the progress
+        duration: Option<f64>,
+        /// The source track of each output stream, sorted by output then by
+        /// stream, for the warnings
+        tracks: Vec<Vec<TrackRef>>,
+    },
     /// The conversion written directly into the output, without a
     /// separate remux step
     Rewrite(Box<dovi::Rewrite>),
@@ -56,14 +66,19 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
 
     // mkvextract's extractions first: a cancel during the long read is a clean
     // cancel even when the container step cannot be interrupted. A chain
-    // that changes the stream writes the track's extraction itself
+    // that changes the stream writes the track's extraction itself, and
+    // ffmpeg writes an encoded track's
+    let chained = chains
+        .iter()
+        .filter(|c| c.extraction.is_some())
+        .map(|c| c.track);
+    let encoded = spec
+        .transforms
+        .iter()
+        .filter(|t| t.intents.encode().is_some());
+    let skipped: Vec<TrackRef> = chained.chain(encoded.map(|t| t.track)).collect();
     for source in 0..=spec.extras.len() {
-        let converted: Vec<u64> = chains
-            .iter()
-            .filter(|c| c.track.source == source && c.extraction.is_some())
-            .map(|c| c.track.id)
-            .collect();
-        let args = mkvextract::args(spec, source, &converted);
+        let args = mkvextract::args(spec, source, &skipped);
         if args.is_empty() {
             continue;
         }
@@ -72,7 +87,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             .extracts
             .iter()
             .filter(|e| e.source() == source)
-            .filter(|e| !matches!(e.subject(), ExtractRef::Track(t) if converted.contains(&t.id)))
+            .filter(|e| !matches!(e.subject(), ExtractRef::Track(t) if skipped.contains(&t)))
             .filter(|e| !e.is_hdr_metadata())
             .flat_map(|e| e.files(spec, probes));
         graph.add(Node {
@@ -86,6 +101,13 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             rewrites: None,
         });
     }
+
+    // each source file with an encoded track gets one ffmpeg step. The
+    // step reads the file once, however many of its tracks are encoded.
+    // Its scratch file holds the encoded tracks the output keeps
+    let scratches: Vec<encode::Scratch> = (0..=spec.extras.len())
+        .filter_map(|source| encode::add(&mut graph, spec, probes, source))
+        .collect();
 
     // the chains' steps, each reading the track out of its source file.
     // The copy converts the kept tracks as it writes the output
@@ -128,20 +150,20 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             rewrite::add(&mut graph, spec, context, rewritten, path);
         }
         Destination::NewFile { path } => {
-            let (lowered, lowered_probes) = transform::lower(spec, probes, &converted);
+            let lowered = transform::lower(spec, probes, &converted, &scratches);
+            let kept = &lowered.spec.tracks;
             // mkvmerge opens the input and every extra with a kept track,
-            // the converted streams among them
+            // the converted streams and the encoded tracks among them
             let sources = lowered
+                .spec
                 .sources()
                 .enumerate()
-                .filter(|(source, _)| {
-                    *source == 0 || lowered.tracks.iter().any(|t| t.source == *source)
-                })
+                .filter(|(source, _)| *source == 0 || kept.iter().any(|t| t.source == *source))
                 .map(|(_, path)| path.to_owned());
 
             graph.add(Node {
                 step: Step::Remux {
-                    args: mkvmerge::args(&lowered, &lowered_probes),
+                    args: mkvmerge::args(&lowered.spec, &lowered.probes, &lowered.encoded),
                 },
                 reads: sources.chain(attached).collect(),
                 writes: vec![path.clone()],
@@ -183,6 +205,7 @@ impl Step {
                 ("convert", "converting", dovi::ENGINE, StepKind::Transform)
             }
             Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
+            Step::Encode { .. } => ("encode", "encoding", "ffmpeg", StepKind::Transform),
             Step::Remux { .. } => ("remux", "remuxing", "mkvmerge", StepKind::Remux),
             Step::EditInPlace { .. } => (
                 "edit in place",
@@ -283,6 +306,11 @@ impl Step {
                 let rewrite = rewrite.clone();
                 Ok(local::spawn(move |sink| dovi::run_rewrite(&rewrite, sink)))
             }
+            Step::Encode {
+                args,
+                duration,
+                tracks,
+            } => ffmpeg::spawn(tools, args, *duration, tracks.clone()),
             Step::Remux { args } => mkvmerge::spawn(tools, args),
             Step::EditInPlace { args } => mkvpropedit::spawn(tools, args),
             #[cfg(test)]
@@ -514,13 +542,16 @@ mod tests {
     /// input, its track and its output, then the metadata files it reads
     /// and writes. A rewrite reads as its input and output, its tracks with
     /// the converted ones starred, then its conversions
-    fn render(graph: &Graph) -> String {
+    pub(super) fn render(graph: &Graph) -> String {
         let mut out = String::new();
         for ix in graph.order().unwrap() {
             let node = &graph[ix];
             let info = node.step.info();
             let args = match &node.step {
-                Step::Extract { args } | Step::Remux { args } | Step::EditInPlace { args } => args
+                Step::Extract { args }
+                | Step::Encode { args, .. }
+                | Step::Remux { args }
+                | Step::EditInPlace { args } => args
                     .iter()
                     .map(|a| a.to_string_lossy().into_owned())
                     .collect::<Vec<_>>()

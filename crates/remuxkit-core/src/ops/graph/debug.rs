@@ -23,6 +23,7 @@ impl fmt::Display for Node {
             Step::Extract { args } | Step::Remux { args } | Step::EditInPlace { args } => {
                 field(f, "args", self.arg_lines(args))
             }
+            Step::Encode { args, .. } => field(f, "args", self.encode_lines(args)),
             Step::Convert(c) => conversion_fields(f, c),
             Step::Rewrite(rewrite) => {
                 let edits = &rewrite.edits;
@@ -78,6 +79,26 @@ impl Node {
             }
             starts_line = file;
             takes_value = option && !arg.to_string_lossy().starts_with("--no-");
+        }
+
+        lines
+    }
+
+    /// ffmpeg's arguments as the rows the `args` field prints. The first
+    /// row holds the input and its options. Each `-map` starts a row with
+    /// one encode's options. Each `-map_metadata` starts a row with one
+    /// output's options and its path
+    fn encode_lines(&self, args: &[OsString]) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        for arg in args {
+            let text = self.named(arg);
+            match lines.last_mut() {
+                Some(line) if !matches!(text.as_str(), "-map" | "-map_metadata") => {
+                    line.push(' ');
+                    line.push_str(&text);
+                }
+                _ => lines.push(text),
+            }
         }
 
         lines

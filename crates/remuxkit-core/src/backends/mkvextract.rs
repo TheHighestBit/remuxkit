@@ -6,18 +6,18 @@ use super::mkvtoolnix;
 use super::{Job, TOOL_TIMEOUT, command};
 use crate::error::Error;
 use crate::job::JobError;
-use crate::spec::{Extraction, RemuxSpec};
+use crate::spec::{Extraction, RemuxSpec, TrackRef};
 use crate::tools::Tools;
 
 /// mkvextract's command line for the extractions from file `source`.
-/// Empty when there is nothing to extract. The tracks in `converted` are
-/// skipped: the converter writes their files
-pub fn args(spec: &RemuxSpec, source: usize, converted: &[u64]) -> Vec<OsString> {
+/// Empty when there is nothing to extract. The tracks in `skipped` are
+/// left out: a conversion or an encode writes their files
+pub fn args(spec: &RemuxSpec, source: usize, skipped: &[TrackRef]) -> Vec<OsString> {
     let (mut tracks, mut attachments) = (Vec::new(), Vec::new());
     for e in &spec.extracts {
         match e {
             Extraction::Track { track, path }
-                if track.source == source && !converted.contains(&track.id) =>
+                if track.source == source && !skipped.contains(track) =>
             {
                 tracks.push(item(track.id, path));
             }
@@ -133,7 +133,6 @@ pub async fn extract_attachment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::TrackRef;
     use crate::testing::info;
 
     #[test]
@@ -159,8 +158,13 @@ mod tests {
 
         // the converted track's item leaves
         assert_eq!(
-            args(&spec, 0, &[2]),
+            args(&spec, 0, &[TrackRef::input(2)]),
             ["in.mkv", "attachments", "1:cover.jpg"].map(OsString::from)
+        );
+        // an extra's track of the same id is another track
+        assert_eq!(
+            args(&spec, 0, &[TrackRef { source: 1, id: 2 }]),
+            args(&spec, 0, &[])
         );
     }
 

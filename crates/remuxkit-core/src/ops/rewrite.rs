@@ -38,6 +38,7 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
     }
 
     // a sync or an encode is mkvmerge's or ffmpeg's
+    // TODO: the copy feeds the input's encoded tracks to ffmpeg itself
     let other = |intents: &Intents| intents.video().is_none() && !intents.is_empty();
     if spec.transforms.iter().any(|t| other(&t.intents)) {
         return false;

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use super::Step;
 use super::graph::{Graph, Node};
+use super::{Step, encode};
 use crate::changes;
 use crate::dovi::{Conversion, Generate, StreamFormat};
 use crate::job::Divergence;
@@ -11,8 +11,8 @@ use crate::probe::{
 };
 use crate::spec::{
     CmVersion, DolbyVision, DvTarget, Edit, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
-    PeakSource, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection, VideoIntents,
-    starting_rpu,
+    PeakSource, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection, TrackTransform,
+    VideoIntents, starting_rpu,
 };
 
 /// One track's conversion: the passes that make its stream what the spec
@@ -146,7 +146,6 @@ pub(crate) fn chains(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Chain> {
 /// The chain of `track`. A track whose metadata is extracted but whose
 /// stream stays as it is gets a pass that only reads
 fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chain> {
-    // TODO: the passes of audio and subtitle transforms, an audio encode first
     let video = probes.get(track.source)?.video(track.id)?;
     let set = match spec.transform(track) {
         Some(Intents::Video(set)) => Some(set),
@@ -341,14 +340,31 @@ fn converting(conversion: Conversion) -> Node {
     }
 }
 
-/// The spec the container step runs and its probes. Each converted track
-/// moves to an extra of its own as track 0. Its `Keep` edits become the
-/// source's values, since the bare stream has nothing to keep
+/// The spec rewritten for mkvmerge. A track that an earlier step
+/// converted or encoded is taken from the scratch file that step wrote,
+/// not from its source file. Each scratch file is one of the extras
+pub(crate) struct Lowered {
+    pub(crate) spec: RemuxSpec,
+    /// The probe of each file `spec` reads: the input's, then each
+    /// extra's
+    pub(crate) probes: Vec<MediaInfo>,
+    /// The mkvmerge file ids of the scratch files ffmpeg wrote. mkvmerge
+    /// drops the track tags of these files
+    pub(crate) encoded: Vec<usize>,
+}
+
+/// Rewrites `spec` for mkvmerge. Each converted track is taken from its
+/// own scratch file, where it is track 0. The encoded tracks of a source
+/// are taken from that source's scratch file, in the order `scratches`
+/// lists them. Every scratch file becomes an extra. A moved track's
+/// `Keep` edits become its source track's values, since the scratch file
+/// has nothing to keep.
 pub(crate) fn lower(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
     converted: &[(TrackRef, PathBuf)],
-) -> (RemuxSpec, Vec<MediaInfo>) {
+    scratches: &[encode::Scratch],
+) -> Lowered {
     let mut lowered = spec.clone();
     let mut probes = probes.to_vec();
 
@@ -357,18 +373,18 @@ pub(crate) fn lower(
             .get(track.source)
             .and_then(|p| p.video(track.id))
             .cloned();
-        let at = lowered.tracks.iter().position(|t| t.track_ref() == *track);
-        let (Some(mut video), Some(at)) = (video, at) else {
+        let Some(mut video) = video else {
             continue;
         };
+        let to = TrackRef {
+            source: lowered.extras.len() + 1,
+            id: 0,
+        };
+        if !point_selection_at_scratch(&mut lowered, *track, to, &video.common) {
+            continue;
+        }
 
         lowered.extras.push(path.clone());
-        let selection = &mut lowered.tracks[at];
-        selection.source = lowered.extras.len();
-        selection.id = 0;
-        selection.uid = None;
-        resolve(selection, &video.common);
-
         video.common.index = 0;
         probes.push(MediaInfo {
             container: ContainerInfo {
@@ -380,7 +396,90 @@ pub(crate) fn lower(
         });
     }
 
-    (lowered, probes)
+    let mut encoded = Vec::new();
+    for scratch in scratches {
+        lowered.extras.push(scratch.path.clone());
+        let source = lowered.extras.len();
+        let mut tracks = Vec::new();
+        for (id, (track, encode)) in scratch.tracks.iter().enumerate() {
+            let audio = probes
+                .get(track.source)
+                .and_then(|p| p.audio(track.id))
+                .cloned();
+            let Some(mut audio) = audio else {
+                continue;
+            };
+            let to = TrackRef {
+                source,
+                id: id as u64,
+            };
+            if !point_selection_at_scratch(&mut lowered, *track, to, &audio.common) {
+                continue;
+            }
+
+            audio.common.index = id as u32;
+            audio.common.codec = encode.codec.probe_name().to_owned();
+            audio.common.codec_id = Some(encode.codec.codec_id().to_owned());
+            audio.channels = encode.encoded_channels(audio.channels);
+            tracks.push(Track::Audio(audio));
+        }
+
+        probes.push(MediaInfo {
+            container: ContainerInfo {
+                format: Some("matroska,webm".to_owned()),
+                ..ContainerInfo::default()
+            },
+            tracks,
+            attachments: Vec::new(),
+        });
+        encoded.push(source);
+    }
+
+    Lowered {
+        spec: lowered,
+        probes,
+        encoded,
+    }
+}
+
+/// Points the selection of `track` at `scratch_track`, the track of a
+/// scratch file that holds its converted or encoded stream. mkvmerge
+/// takes each kept track from the file and the track id its selection
+/// names, and the source file still holds the old stream. The selection
+/// keeps its place in the output's track order.
+///
+/// The UID is dropped, since the scratch track has a new one. Each `Keep`
+/// edit becomes the value of `source`, the source track. The scratch file
+/// does not have the source's language, name or flags to keep.
+///
+/// Returns `false` when the spec keeps no such track
+fn point_selection_at_scratch(
+    lowered: &mut RemuxSpec,
+    track: TrackRef,
+    scratch_track: TrackRef,
+    source: &TrackCommon,
+) -> bool {
+    let Some(selection) = lowered.track_mut(track) else {
+        return false;
+    };
+    selection.source = scratch_track.source;
+    selection.id = scratch_track.id;
+    selection.uid = None;
+    resolve(selection, source);
+    let kind = selection.kind;
+
+    // mkvmerge looks a sync up by the track its selection names. The rest
+    // of the transform is done: the scratch file holds its result
+    let sync = lowered.transform(track).and_then(Intents::sync);
+    lowered.transforms.retain(|t| t.track != track);
+    if sync.is_some() {
+        lowered.transforms.push(TrackTransform {
+            track: scratch_track,
+            intents: Intents::of(kind).with_sync(sync),
+        });
+    }
+
+    true
 }
 
 /// Resolve user's edits with the source track's values
@@ -592,7 +691,7 @@ mod tests {
     use super::*;
     use crate::backends::mkvmerge;
     use crate::probe::{BitstreamInfo, HdrMetadataFile, TrackHeader};
-    use crate::spec::{ActiveArea, Extraction, TrackTransform};
+    use crate::spec::{ActiveArea, AudioCodec, AudioEncode, AudioIntents, Extraction, TrackSync};
     use crate::testing::{audio, dolby_vision_7, hdr10, info, video};
 
     fn dolby_vision(track: TrackRef, dolby_vision: Option<DolbyVision>) -> TrackTransform {
@@ -689,7 +788,12 @@ mod tests {
             PathBuf::from("out.mkv.remuxkit-tmp.0.hevc"),
         )];
 
-        let (lowered, probes) = lower(&spec, from_ref(&probe), &converted);
+        let Lowered {
+            spec: lowered,
+            probes,
+            encoded,
+        } = lower(&spec, from_ref(&probe), &converted, &[]);
+        assert!(encoded.is_empty());
         assert_eq!(
             lowered.extras,
             [PathBuf::from("out.mkv.remuxkit-tmp.0.hevc")]
@@ -702,7 +806,7 @@ mod tests {
         assert!(probes[1].container.is_hevc_stream());
         insta::assert_snapshot!(
             "lowered-with-header",
-            render(mkvmerge::args(&lowered, &probes))
+            render(mkvmerge::args(&lowered, &probes, &[]))
         );
 
         // a source without a header has nothing to declare
@@ -710,10 +814,10 @@ mod tests {
             unreachable!()
         };
         v.header = None;
-        let (lowered, probes) = lower(&spec, from_ref(&probe), &converted);
+        let lowered = lower(&spec, from_ref(&probe), &converted, &[]);
         insta::assert_snapshot!(
             "lowered-without-header",
-            render(mkvmerge::args(&lowered, &probes))
+            render(mkvmerge::args(&lowered.spec, &lowered.probes, &[]))
         );
     }
 
@@ -726,13 +830,110 @@ mod tests {
         spec.tracks[0].name = Edit::Clear;
         let converted = [(TrackRef::input(0), PathBuf::from("video.hevc"))];
 
-        let (lowered, _) = lower(&spec, from_ref(&probe), &converted);
+        let lowered = lower(&spec, from_ref(&probe), &converted, &[]).spec;
         let moved = &lowered.tracks[0];
         assert_eq!(moved.forced, Some(true));
         assert_eq!(moved.language.as_deref(), Some("de"));
         assert_eq!(moved.name, Edit::Clear);
         // only what was left alone comes from the source
         assert_eq!(moved.default, Some(false));
+    }
+
+    #[test]
+    fn lowering_moves_the_encoded_tracks_of_a_source_into_its_scratch() {
+        let mut probe = info(vec![video(0), audio(1), audio(2)]);
+        for (id, codec, channels) in [(1, "truehd", 8), (2, "eac3", 6)] {
+            let Track::Audio(a) = &mut probe.tracks[id] else {
+                unreachable!()
+            };
+            a.common.codec = codec.to_owned();
+            a.common.uid = Some(100 + id as u64);
+            a.common.language = Some("eng".to_owned());
+            a.common.title = Some("Main".to_owned());
+            a.common.default = id == 1;
+            a.channels = Some(channels);
+        }
+        let encode = |codec, bitrate_kbps| AudioEncode {
+            codec,
+            bitrate_kbps,
+            downmix: None,
+        };
+        let (ac3, flac) = (
+            encode(AudioCodec::Ac3, Some(640)),
+            encode(AudioCodec::Flac, None),
+        );
+        let sync = TrackSync {
+            shift_ms: -80,
+            stretch: None,
+        };
+        let encoding = |id, encode, sync| TrackTransform {
+            track: TrackRef::input(id),
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(encode),
+                sync,
+            }),
+        };
+
+        // the E-AC-3 ahead of the TrueHD, as the scratch has them
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.select_tracks(&[0, 2, 1].map(TrackRef::input)).unwrap();
+        spec.tracks[2].name = Edit::Clear;
+        spec.transforms = vec![encoding(1, ac3, Some(sync)), encoding(2, flac, None)];
+        let scratch = encode::Scratch {
+            path: "out.mkv.remuxkit-tmp.0.mka".into(),
+            tracks: vec![(TrackRef::input(2), flac), (TrackRef::input(1), ac3)],
+        };
+
+        let Lowered {
+            spec: lowered,
+            probes,
+            encoded,
+        } = lower(&spec, from_ref(&probe), &[], from_ref(&scratch));
+        assert_eq!(lowered.extras, from_ref(&scratch.path));
+        assert_eq!(encoded, [1]);
+        let places: Vec<TrackRef> = lowered.tracks.iter().map(|t| t.track_ref()).collect();
+        let scratch_track = |id| TrackRef { source: 1, id };
+        assert_eq!(
+            places,
+            [TrackRef::input(0), scratch_track(0), scratch_track(1)]
+        );
+
+        // ffmpeg writes no language, name or flag, so each comes from the
+        // source track or the spec
+        let (eac3, truehd) = (&lowered.tracks[1], &lowered.tracks[2]);
+        assert_eq!((eac3.uid, truehd.uid), (None, None));
+        assert_eq!(eac3.language.as_deref(), Some("eng"));
+        assert_eq!(eac3.name, Edit::Set("Main".to_owned()));
+        assert_eq!((eac3.default, truehd.default), (Some(false), Some(true)));
+        assert_eq!(truehd.name, Edit::Clear);
+
+        // the sync alone moves with its track, for mkvmerge to apply
+        assert_eq!(
+            lowered.transforms,
+            [TrackTransform {
+                track: scratch_track(1),
+                intents: Intents::Audio(AudioIntents {
+                    encode: None,
+                    sync: Some(sync),
+                }),
+            }]
+        );
+
+        // the scratch is probed as what the encodes make
+        let made: Vec<_> = probes[1]
+            .tracks
+            .iter()
+            .map(|t| match t {
+                Track::Audio(a) => (a.common.index, a.common.codec.as_str(), a.channels),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(made, [(0, "flac", Some(6)), (1, "ac3", Some(6))]);
+        assert_eq!(
+            probes[1].audio(1).unwrap().common.codec_id.as_deref(),
+            Some("A_AC3")
+        );
+        assert!(probes[1].container.is_matroska());
     }
 
     /// The lines of `check` on a bare stream whose RPU is `rpu`

@@ -8,8 +8,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use log::Log;
 
@@ -17,7 +18,7 @@ use super::{Job, JobHandle, command, pump};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::probe::{AudioTrack, ExtendedSurround};
-use crate::spec::{AudioCodec, AudioEncode, Downmix, Takes};
+use crate::spec::{AudioCodec, AudioEncode, Downmix, Takes, TrackRef};
 use crate::tools::Tools;
 
 /// Ahead of a run's own arguments: no prompt and no banner, the log down
@@ -40,6 +41,10 @@ const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
 pub(crate) enum EncodeInput<'a> {
     File(&'a Path),
     /// One track as a Matroska stream on stdin, which the copy feeds
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the copy, still to come, feeds ffmpeg")
+    )]
     Feed,
 }
 
@@ -50,9 +55,11 @@ pub(crate) enum EncodeOutput<'a> {
         start_secs: Option<f64>,
         tracks: Vec<EncodedTrack<'a>>,
     },
-    Stdout {
-        tracks: Vec<EncodedTrack<'a>>,
-    },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the copy, still to come, reads ffmpeg's stdout")
+    )]
+    Stdout { tracks: Vec<EncodedTrack<'a>> },
     /// One encoded track in a file of its codec's own format
     Extraction {
         path: &'a Path,
@@ -202,16 +209,26 @@ fn file(path: &Path) -> OsString {
 
 /// Spawn ffmpeg with `args` after the global ones. The progress is the
 /// share written of `duration`, the longest encoded track's length in
-/// seconds.
+/// seconds. `tracks` holds the source track of each output stream, by
+/// output then by stream. A warning names a stream by its track.
 ///
 /// Must be called from within a tokio runtime
-pub(crate) fn spawn(tools: &Tools, args: &[OsString], duration: Option<f64>) -> Result<Job, Error> {
+pub(crate) fn spawn(
+    tools: &Tools,
+    args: &[OsString],
+    duration: Option<f64>,
+    tracks: Vec<Vec<TrackRef>>,
+) -> Result<Job, Error> {
     let mut cmd = command(&tools.ffmpeg);
     cmd.args(GLOBAL).args(PROGRESS).args(args);
-    start(cmd, duration)
+    start(cmd, duration, tracks)
 }
 
-fn start(mut cmd: Command, duration: Option<f64>) -> Result<Job, Error> {
+fn start(
+    mut cmd: Command,
+    duration: Option<f64>,
+    tracks: Vec<Vec<TrackRef>>,
+) -> Result<Job, Error> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|source| Error::JobSpawn {
         tool: "ffmpeg",
@@ -223,6 +240,8 @@ fn start(mut cmd: Command, duration: Option<f64>) -> Result<Job, Error> {
         .filter(|d| d.is_finite() && *d > 0.0)
         .map(|d| d * 1e6);
 
+    // drained beside stdout, since a full stderr pipe would stall ffmpeg
+    let log = tokio::spawn(read_log(stderr, tracks));
     let (events_tx, events) = mpsc::channel(256);
     let cancel = Arc::new(Notify::new());
     let (done_tx, done_rx) = oneshot::channel();
@@ -230,7 +249,7 @@ fn start(mut cmd: Command, duration: Option<f64>) -> Result<Job, Error> {
     tokio::spawn(drive(
         child,
         stdout,
-        stderr,
+        log,
         total_us,
         events_tx,
         driver_cancel,
@@ -248,19 +267,17 @@ fn start(mut cmd: Command, duration: Option<f64>) -> Result<Job, Error> {
 
 /// Pumps the progress into the event channel and reports the outcome
 /// through the handle. Exit code 0 is success, with a warning for each
-/// thing the log says went wrong on the way. Anything else fails with the
+/// thing `log` says went wrong on the way. Anything else fails with the
 /// last error lines of the log
 async fn drive(
     mut child: Child,
     stdout: ChildStdout,
-    stderr: ChildStderr,
+    log: JoinHandle<Log>,
     total_us: Option<f64>,
     events: mpsc::Sender<JobEvent>,
     cancel: Arc<Notify>,
     mut done: oneshot::Sender<Result<JobOutcome, JobError>>,
 ) {
-    // drained beside stdout, since a full stderr pipe would stall ffmpeg
-    let log = tokio::spawn(read_log(stderr));
     let mut written = 0.0;
     let parse = |line: &str| {
         written = share(line, total_us?)?;
@@ -325,11 +342,12 @@ fn share(line: &str, total_us: f64) -> Option<f32> {
     Some((us as f64 / total_us).clamp(0.0, 1.0) as f32)
 }
 
-/// The log on `stderr`, read as bytes so a message with a path that is
-/// not UTF-8 cannot stop the draining
-async fn read_log(stderr: impl AsyncRead + Unpin) -> Log {
+/// The log on `stderr` of a run whose output streams are made from
+/// `tracks`. It is read as bytes so a message with a path that is not
+/// UTF-8 cannot stop the draining
+async fn read_log(stderr: impl AsyncRead + Unpin, tracks: Vec<Vec<TrackRef>>) -> Log {
     let mut reader = BufReader::new(stderr);
-    let mut log = Log::default();
+    let mut log = Log::of(tracks);
     let mut buf = Vec::new();
     while reader
         .read_until(b'\n', &mut buf)
@@ -566,9 +584,11 @@ progress=end
         assert_eq!(opus, ["-mapping_family:a:0", "1"]);
     }
 
-    /// ffmpeg played by a shell one-liner, over a 1 s source
+    /// ffmpeg played by a shell one-liner, over a 1 s source. Its first
+    /// output holds the encodes of the input's tracks 3 and 1
     fn fake(script: &str) -> Job {
-        start(crate::backends::script(script), Some(1.0)).unwrap()
+        let tracks = vec![[3, 1].map(TrackRef::input).to_vec()];
+        start(crate::backends::script(script), Some(1.0), tracks).unwrap()
     }
 
     async fn drain(job: &mut Job) -> Vec<JobEvent> {
@@ -633,7 +653,7 @@ progress=end
                 JobEvent::Progress(1.0),
                 warning("ffmpeg concealed 1 decode error"),
                 warning(
-                    "stream 0:1 changes to 48000 Hz, 5.1(side) mid-track, and is converted to what it started as"
+                    "audio #1 changes to 48000 Hz, 5.1(side) mid-track, and is converted to what it started as"
                 ),
             ]
         );
@@ -666,7 +686,7 @@ progress=end
             ffmpeg: "definitely-not-a-real-ffmpeg".into(),
             ..Default::default()
         };
-        let spawned = spawn(&tools, &[], None);
+        let spawned = spawn(&tools, &[], None, Vec::new());
         assert!(matches!(
             spawned,
             Err(Error::JobSpawn { tool: "ffmpeg", .. })

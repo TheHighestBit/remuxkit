@@ -4,8 +4,9 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobError, JobEvent, JobOutcome, Verification};
 use remuxkit_core::probe;
 use remuxkit_core::spec::{
-    AttachmentSelection, Destination, Edit, Extraction, Intents, RemuxSpec, SpecError,
-    SubtitleIntents, TrackRef, TrackSelection, TrackSync, TrackTransform,
+    AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination, Edit, Extraction,
+    Intents, RemuxSpec, SpecError, SubtitleIntents, TrackRef, TrackSelection, TrackSync,
+    TrackTransform,
 };
 use remuxkit_core::tools::Tools;
 
@@ -757,6 +758,67 @@ async fn a_sync_moves_the_audio_and_the_cues_of_a_kept_and_a_borrowed_subtitle()
             );
         }
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_encoded_track_is_kept_and_extracted_through_mkvmerge() {
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("encode");
+    // an English and a German AC-3
+    let input = synthesize(&tools.ffmpeg, &dir).await;
+    let output = dir.join("out.mkv");
+
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+    let german = TrackRef::input(2);
+    let extracted = dir.join("out.ger.opus");
+    spec.extracts.push(Extraction::track(german, &extracted));
+    spec.transforms = vec![TrackTransform {
+        track: german,
+        intents: Intents::Audio(AudioIntents {
+            encode: Some(AudioEncode {
+                codec: AudioCodec::Opus,
+                bitrate_kbps: Some(64),
+                downmix: None,
+            }),
+            sync: None,
+        }),
+    }];
+
+    let mut running = job::run(&tools, &spec);
+    let mut events = Vec::new();
+    while let Some(event) = running.events.recv().await {
+        events.push(event);
+    }
+    let report = running.wait().await.unwrap();
+
+    assert_eq!(report.outcome, JobOutcome::Success);
+    assert_eq!(steps_announced(&events), [0, 1], "ffmpeg, then mkvmerge");
+    assert!(events.contains(&JobEvent::Progress(1.0)));
+    // TODO: a clean verification, once verify knows an encoded track
+    assert!(!matches!(report.verification, Verification::Failed(_)));
+
+    // the German track comes back as Opus, with the language ffmpeg left out
+    let written = report.output.as_ref().expect("the output was probed");
+    let audio: Vec<(&str, Option<&str>)> = written
+        .selectable()
+        .filter(|(kind, _)| *kind == probe::TrackKind::Audio)
+        .map(|(_, common)| (common.codec.as_str(), common.language.as_deref()))
+        .collect();
+    assert_eq!(audio, [("ac3", Some("eng")), ("opus", Some("ger"))]);
+
+    let file = probe::probe_with(&tools, &extracted).await.unwrap();
+    let codecs: Vec<&str> = file.selectable().map(|(_, c)| c.codec.as_str()).collect();
+    assert_eq!(codecs, ["opus"]);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        3,
+        "the input, the output and the extraction; no scratch left behind"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
