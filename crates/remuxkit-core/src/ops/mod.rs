@@ -337,6 +337,7 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
+    use crate::matroska::OutputTrack;
     use crate::probe::MediaInfo;
     use crate::spec::{
         AttachmentSelection, AudioIntents, DolbyVision, DvTarget, Edit, Extraction, Hdr10Plus,
@@ -562,8 +563,17 @@ mod tests {
                     .join(" "),
                 Step::Convert(c) => conversion_line(c),
                 Step::Rewrite(rewrite) => {
+                    // `2*` is a rewritten track. `2:1` is track 1 of the
+                    // encode of track 2, and `2:1+` a derived track
                     let tracks: Vec<String> = (rewrite.edits.tracks.iter())
-                        .map(|t| format!("{}{}", t.number, if t.rewritten { "*" } else { "" }))
+                        .map(|track| match track {
+                            OutputTrack::Kept(t) if t.rewritten => format!("{}*", t.number),
+                            OutputTrack::Kept(t) => t.number.to_string(),
+                            OutputTrack::Spliced(t) if t.derived => {
+                                format!("{}:{}+", t.from, t.number)
+                            }
+                            OutputTrack::Spliced(t) => format!("{}:{}", t.from, t.number),
+                        })
                         .collect();
                     let mut line = format!(
                         "{} -> {} · tracks {}",

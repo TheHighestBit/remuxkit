@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::time::Duration;
 
 use super::Error;
@@ -6,7 +7,59 @@ use super::ebml::{
     Child, Header, children, read_uint, rebuild, uint_child, write_element, write_uint,
     write_uint_like,
 };
+use super::flac::{self, FlacTotals};
 use super::id;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutputTrack {
+    /// A track of the input, copied or rewritten
+    Kept(KeptTrack),
+    /// A track of an encoded stream
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the planner, still to come, asks for one")
+    )]
+    Spliced(SplicedTrack),
+}
+
+impl OutputTrack {
+    /// The track, when it is one of the input's
+    pub(crate) fn kept(&self) -> Option<&KeptTrack> {
+        match self {
+            OutputTrack::Kept(kept) => Some(kept),
+            OutputTrack::Spliced(_) => None,
+        }
+    }
+}
+
+/// A track that an encode makes of an input track. The copy adds it to the
+/// output
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SplicedTrack {
+    /// The input number of the track the encode reads. That track's entry
+    /// gives the language and the flags
+    pub(crate) from: u64,
+    /// The track's number in the encoded stream, from 1
+    pub(crate) number: u64,
+    /// The input track's UID, for a track that replaces it. `None` for a
+    /// derived track. The copy draws its UID when it opens
+    pub(crate) uid: Option<u64>,
+    /// Whether the track is added beside the track the encode reads,
+    /// instead of replacing it. A derived track has its default flag off
+    /// and no name
+    pub(crate) derived: bool,
+}
+
+/// What the copy holds of a spliced track
+#[derive(Debug)]
+struct Spliced {
+    /// Its place in the output's tracks
+    place: usize,
+    uid: u64,
+    /// The data of its entry in the encoded stream, once the copy has
+    /// taken it
+    encoded_entry: Option<Vec<u8>>,
+}
 
 /// A track the copy keeps
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,15 +103,22 @@ impl BlockAdditionMapping {
     }
 }
 
-/// The kept tracks, and what the copy makes of the others
+/// The output's tracks, and what the copy makes of the input's others
 #[derive(Debug)]
 pub(super) struct TrackSet {
     /// In output order. Output track n is the nth, as mkvmerge numbers
     /// tracks
-    kept: Vec<KeptTrack>,
-    /// Each kept track's place in `kept`, by its number in the source
+    tracks: Vec<OutputTrack>,
+    /// Each kept track's place in `tracks`, by its number in the source
     places: HashMap<u64, usize>,
+    /// The spliced tracks, each by the source track its encode reads and
+    /// its number in the encoded stream
+    spliced: HashMap<(u64, u64), Spliced>,
+    /// Of every track of the output
     uids: HashSet<u64>,
+    /// The source's entry of each track an encode reads, once Tracks is
+    /// read
+    fed_entries: HashMap<u64, Vec<u8>>,
     /// The BlockAddIDs of the removed mappings, once Tracks is
     /// read
     removed_additions: HashMap<u64, HashSet<u64>>,
@@ -69,36 +129,69 @@ pub(super) struct TrackSet {
 }
 
 impl TrackSet {
-    pub(super) fn new(kept: Vec<KeptTrack>) -> Result<TrackSet, Error> {
+    pub(super) fn new(tracks: Vec<OutputTrack>) -> Result<TrackSet, Error> {
         let mut places = HashMap::new();
-        for (place, track) in kept.iter().enumerate() {
-            if places.insert(track.number, place).is_some() {
+        let mut uids = HashSet::new();
+        for (place, track) in tracks.iter().enumerate() {
+            match track {
+                OutputTrack::Kept(kept) => {
+                    if places.insert(kept.number, place).is_some() {
+                        return Err(Error::Format(format!(
+                            "track {} is kept twice",
+                            kept.number
+                        )));
+                    }
+                    uids.insert(kept.uid);
+                }
+                OutputTrack::Spliced(track) => uids.extend(track.uid),
+            }
+        }
+
+        let mut spliced = HashMap::new();
+        for (place, track) in tracks.iter().enumerate() {
+            let OutputTrack::Spliced(track) = track else {
+                continue;
+            };
+            // a derived track is new to the file, so its UID is drawn
+            let uid = match track.uid {
+                Some(uid) => uid,
+                None => new_uid(&uids)?,
+            };
+            uids.insert(uid);
+
+            let held = Spliced {
+                place,
+                uid,
+                encoded_entry: None,
+            };
+            if spliced.insert((track.from, track.number), held).is_some() {
                 return Err(Error::Format(format!(
-                    "track {} is kept twice",
-                    track.number
+                    "track {} of the encode of track {} is taken twice",
+                    track.number, track.from
                 )));
             }
         }
-        let uids = kept.iter().map(|track| track.uid).collect();
 
         Ok(TrackSet {
-            kept,
+            tracks,
             places,
+            spliced,
             uids,
+            fed_entries: HashMap::new(),
             removed_additions: HashMap::new(),
             default_durations: HashMap::new(),
             codec_privates: HashMap::new(),
         })
     }
 
-    /// The UIDs of the kept tracks
+    /// The UIDs of the output's tracks
     pub(super) fn uids(&self) -> &HashSet<u64> {
         &self.uids
     }
 
     /// The UID of source track `number`. `None` when it is dropped
     pub(super) fn uid(&self, number: u64) -> Option<u64> {
-        self.places.get(&number).map(|place| self.kept[*place].uid)
+        self.kept(number).map(|track| track.uid)
     }
 
     /// The output number of source track `number`. `None` when it is
@@ -108,9 +201,50 @@ impl TrackSet {
     }
 
     pub(super) fn rewritten(&self, number: u64) -> bool {
-        self.places
-            .get(&number)
-            .is_some_and(|place| self.kept[*place].rewritten)
+        self.kept(number).is_some_and(|track| track.rewritten)
+    }
+
+    /// Source track `number`, when the copy keeps it
+    fn kept(&self, number: u64) -> Option<&KeptTrack> {
+        self.tracks.get(*self.places.get(&number)?)?.kept()
+    }
+
+    /// How many tracks of encoded streams the output has
+    pub(super) fn spliced_count(&self) -> usize {
+        self.spliced.len()
+    }
+
+    /// The UIDs drawn for the derived tracks, in output order
+    pub(super) fn derived_uids(&self) -> Vec<u64> {
+        let derived = self.tracks.iter().filter_map(|track| match track {
+            OutputTrack::Spliced(track) if track.derived => {
+                Some(self.spliced[&(track.from, track.number)].uid)
+            }
+            OutputTrack::Kept(_) | OutputTrack::Spliced(_) => None,
+        });
+
+        derived.collect()
+    }
+
+    /// Takes `entry`, the data of the entry that track `number` has in the
+    /// encoded stream of source track `from`. Returns the UID the track
+    /// has in the output, and whether it is FLAC. A track the output does
+    /// not take fails
+    pub(super) fn take_encoded_entry(
+        &mut self,
+        from: u64,
+        number: u64,
+        entry: &[u8],
+    ) -> Result<(u64, bool), Error> {
+        let Some(spliced) = self.spliced.get_mut(&(from, number)) else {
+            return Err(Error::Format(format!(
+                "the encode of track {from} wrote a track {number}, which the output does not take"
+            )));
+        };
+        let is_flac = flac::is_flac(&children(entry)?);
+        spliced.encoded_entry = Some(entry.to_vec());
+
+        Ok((spliced.uid, is_flac))
     }
 
     /// The BlockAddIDs whose BlockMores source track `number` loses.
@@ -133,10 +267,24 @@ impl TrackSet {
 
     /// Checks Tracks' `data` against the plan, and notes the rewritten
     /// tracks' DefaultDurations and CodecPrivates, and the BlockAddIDs of
-    /// the mappings to remove
+    /// the mappings to remove. The entry of each track an encode reads is
+    /// kept for the spliced tracks made of it
     pub(super) fn read_tracks(&mut self, data: &[u8]) -> Result<(), Error> {
         let entries = self.entries(data)?;
-        for track in &self.kept {
+        for track in &self.tracks {
+            let track = match track {
+                OutputTrack::Kept(kept) => kept,
+                OutputTrack::Spliced(spliced) => {
+                    let entry = entries.get(&spliced.from).ok_or_else(|| {
+                        Error::Format(format!(
+                            "the source has no track {} to encode",
+                            spliced.from
+                        ))
+                    })?;
+                    self.fed_entries.insert(spliced.from, entry.data.to_vec());
+                    continue;
+                }
+            };
             let fields = children(entries[&track.number].data)?;
             if track.rewritten
                 && let Some(nanoseconds) = uint_child(&fields, id::DEFAULT_DURATION)?
@@ -171,13 +319,20 @@ impl TrackSet {
         Ok(())
     }
 
-    /// Tracks with the kept entries in output order, where the first entry
-    /// was, each with its output number
+    /// Tracks with the entries of the output's tracks in output order,
+    /// where the first entry was, each with its output number.
+    ///
+    /// The copy meets Tracks before ffmpeg has written anything, so it
+    /// first writes the kept entries alone. `None` for `flac_totals` writes
+    /// those. Once the encoded streams have ended, the copy writes Tracks
+    /// again with the spliced entries. `flac_totals` then holds the totals
+    /// of the FLAC tracks among them, by UID
     pub(super) fn write_tracks(
         &self,
         out: &mut Vec<u8>,
         header: Header,
         data: &[u8],
+        flac_totals: Option<&HashMap<u64, FlacTotals>>,
     ) -> Result<(), Error> {
         let entries = self.entries(data)?;
         let mut first = true;
@@ -185,9 +340,18 @@ impl TrackSet {
             match child.header.id {
                 id::TRACK_ENTRY if first => {
                     first = false;
-                    for (place, track) in self.kept.iter().enumerate() {
-                        let entry = &entries[&track.number];
-                        self.write_entry(out, entry, place as u64 + 1, &track.mappings)?;
+                    for (place, track) in self.tracks.iter().enumerate() {
+                        let number = place as u64 + 1;
+                        match (track, flac_totals) {
+                            (OutputTrack::Kept(track), _) => {
+                                let entry = &entries[&track.number];
+                                self.write_entry(out, entry, number, &track.mappings)?;
+                            }
+                            (OutputTrack::Spliced(track), Some(flac_totals)) => {
+                                self.write_spliced_entry(out, track, flac_totals)?;
+                            }
+                            (OutputTrack::Spliced(_), None) => {}
+                        }
                     }
                 }
                 id::TRACK_ENTRY => {}
@@ -195,6 +359,93 @@ impl TrackSet {
             }
             Ok(())
         })
+    }
+
+    /// The entry of the spliced track `track`. Its codec fields are the
+    /// ones ffmpeg wrote. Its language, its flags and its name are those
+    /// of the source track the encode reads, since ffmpeg writes none. A
+    /// derived track has its default flag off and no name
+    fn write_spliced_entry(
+        &self,
+        out: &mut Vec<u8>,
+        track: &SplicedTrack,
+        flac_totals: &HashMap<u64, FlacTotals>,
+    ) -> Result<(), Error> {
+        let SplicedTrack { from, number, .. } = *track;
+        let Spliced {
+            place,
+            uid,
+            encoded_entry,
+        } = &self.spliced[&(from, number)];
+        let (Some(encoded), Some(fed)) = (encoded_entry, self.fed_entries.get(&from)) else {
+            return Err(Error::Format(format!(
+                "the encode of track {from} wrote no track {number}"
+            )));
+        };
+
+        let mut data = Vec::new();
+        write_uint(&mut data, id::TRACK_NUMBER, *place as u64 + 1);
+        write_uint(&mut data, id::TRACK_UID, *uid);
+        for field in children(fed)? {
+            match field.header.id {
+                id::FLAG_DEFAULT | id::NAME if track.derived => {}
+                id::FLAG_ENABLED
+                | id::FLAG_DEFAULT
+                | id::FLAG_FORCED
+                | id::FLAG_HEARING_IMPAIRED
+                | id::FLAG_VISUAL_IMPAIRED
+                | id::FLAG_TEXT_DESCRIPTIONS
+                | id::FLAG_ORIGINAL
+                | id::FLAG_COMMENTARY
+                | id::NAME
+                | id::LANGUAGE
+                | id::LANGUAGE_BCP47 => data.extend_from_slice(field.bytes),
+                _ => {}
+            }
+        }
+
+        if track.derived {
+            // an entry without the flag has it on
+            write_uint(&mut data, id::FLAG_DEFAULT, 0);
+        }
+
+        let fields = children(encoded)?;
+        let is_flac = flac::is_flac(&fields);
+        let totals = flac_totals.get(uid);
+        for field in fields {
+            match (field.header.id, totals) {
+                (id::CODEC_PRIVATE, Some(totals)) => {
+                    let finished = totals.finished_codec_private(field.data)?;
+                    write_element(&mut data, id::CODEC_PRIVATE, &finished);
+                }
+                // ffmpeg writes a BitDepth of 32 for a lossy codec. A lossy
+                // codec's samples have no bit depth
+                (id::AUDIO, _) if !is_flac => {
+                    rebuild(&mut data, field.header, field.data, |out, child| {
+                        if child.header.id != id::BIT_DEPTH {
+                            out.extend_from_slice(child.bytes);
+                        }
+                        Ok(())
+                    })?;
+                }
+                (
+                    id::TRACK_TYPE
+                    | id::FLAG_LACING
+                    | id::CODEC_ID
+                    | id::CODEC_PRIVATE
+                    | id::CODEC_DELAY
+                    | id::SEEK_PRE_ROLL
+                    | id::DEFAULT_DURATION
+                    | id::AUDIO,
+                    _,
+                ) => data.extend_from_slice(field.bytes),
+                _ => {}
+            }
+        }
+
+        write_element(out, id::TRACK_ENTRY, &data);
+
+        Ok(())
     }
 
     /// The entries of Tracks' `data` by number. A kept track without an
@@ -217,7 +468,10 @@ impl TrackSet {
             uids.insert(number, uint_child(&fields, id::TRACK_UID)?);
         }
 
-        for track in &self.kept {
+        for track in &self.tracks {
+            let OutputTrack::Kept(track) = track else {
+                continue;
+            };
             match uids.get(&track.number) {
                 Some(uid) if *uid == Some(track.uid) => {}
                 Some(_) => {
@@ -340,6 +594,19 @@ impl TrackSet {
     }
 }
 
+/// A track UID no track in `taken` has, drawn at random
+fn new_uid(taken: &HashSet<u64>) -> Result<u64, Error> {
+    loop {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).map_err(io::Error::from)?;
+        let uid = u64::from_be_bytes(bytes);
+        // a UID is never 0
+        if uid != 0 && !taken.contains(&uid) {
+            return Ok(uid);
+        }
+    }
+}
+
 /// The BlockAddIDType of a BlockAdditionMapping's `data`
 fn mapping_type(data: &[u8]) -> Result<u64, Error> {
     Ok(uint_child(&children(data)?, id::BLOCK_ADD_ID_TYPE)?.unwrap_or(0))
@@ -351,7 +618,8 @@ mod tests {
     use crate::testing::{Element, track_entry};
 
     fn kept(order: &[u64]) -> TrackSet {
-        TrackSet::new(order.iter().map(|&number| track(number)).collect()).unwrap()
+        let tracks = order.iter().map(|&number| OutputTrack::Kept(track(number)));
+        TrackSet::new(tracks.collect()).unwrap()
     }
 
     /// Track `number` kept as it is
@@ -404,7 +672,7 @@ mod tests {
 
         // track 2 is dropped, and so is the operation that names it
         let tracks = kept(&[3, 1]);
-        let output = written(|o, h, d| tracks.write_tracks(o, h, d), &input);
+        let output = written(|o, h, d| tracks.write_tracks(o, h, d, None), &input);
         let expected = Element::Checked(
             id::TRACKS,
             vec![
@@ -428,7 +696,7 @@ mod tests {
         );
         let refused = |order: &[u64], reason: &str| {
             let tracks = kept(order);
-            let output = written(|o, h, d| tracks.write_tracks(o, h, d), &input);
+            let output = written(|o, h, d| tracks.write_tracks(o, h, d, None), &input);
             matches!(output, Err(Error::Format(r)) if r.contains(reason))
         };
 
@@ -438,9 +706,206 @@ mod tests {
         ));
         assert!(refused(&[1, 3], "the source has no track 3"));
         assert!(matches!(
-            TrackSet::new(vec![track(1); 2]),
+            TrackSet::new(vec![OutputTrack::Kept(track(1)); 2]),
             Err(Error::Format(_))
         ));
+    }
+
+    /// What the entry of source track 2 says of the track, apart from its
+    /// codec
+    fn described() -> Vec<Element> {
+        vec![
+            Element::Data(id::NAME, b"Main".to_vec()),
+            Element::Data(id::LANGUAGE, b"ger".to_vec()),
+            Element::Data(id::LANGUAGE_BCP47, b"de".to_vec()),
+            Element::uint(id::FLAG_DEFAULT, 1),
+            Element::uint(id::FLAG_COMMENTARY, 1),
+        ]
+    }
+
+    /// Track 1, and track 2 as `described`
+    fn source() -> Element {
+        let codec = Element::Data(id::CODEC_ID, b"A_TRUEHD".to_vec());
+        Element::Master(
+            id::TRACKS,
+            vec![
+                track_entry(1, uid(1), Vec::new()),
+                track_entry(2, uid(2), [described(), vec![codec]].concat()),
+            ],
+        )
+    }
+
+    /// The codec fields of an AC-3 entry. ffmpeg writes a BitDepth, which
+    /// the copy leaves out
+    fn ac3_fields(depth: bool) -> Vec<Element> {
+        let depth = depth.then(|| Element::uint(id::BIT_DEPTH, 32));
+        let audio = [Element::uint(id::CHANNELS, 6)].into_iter().chain(depth);
+        vec![
+            Element::uint(id::FLAG_LACING, 0),
+            Element::Data(id::CODEC_ID, b"A_AC3".to_vec()),
+            Element::uint(id::CODEC_DELAY, 5_804_989),
+            Element::uint(id::TRACK_TYPE, 2),
+            Element::uint(id::DEFAULT_DURATION, 32_000_000),
+            Element::Master(id::AUDIO, audio.collect()),
+        ]
+    }
+
+    /// The data of the entry ffmpeg writes for the only track of an encoded
+    /// stream: a UID and a language of its own, the default flag off, then
+    /// `codec`
+    fn ffmpeg_entry(codec: Vec<Element>) -> Vec<u8> {
+        let own = vec![
+            Element::Data(id::LANGUAGE, b"und".to_vec()),
+            Element::uint(id::FLAG_DEFAULT, 0),
+        ];
+        track_entry(1, 999, [own, codec].concat()).data()
+    }
+
+    /// The output's Tracks of `source`, once the encoded streams have ended
+    fn with_spliced(tracks: &TrackSet, flac: &HashMap<u64, FlacTotals>) -> Result<Vec<u8>, Error> {
+        written(
+            |o, h, d| tracks.write_tracks(o, h, d, Some(flac)),
+            &source(),
+        )
+    }
+
+    #[test]
+    fn a_spliced_entry_has_ffmpegs_codec_fields_and_describes_its_source_track() {
+        let replaced = SplicedTrack {
+            from: 2,
+            number: 1,
+            uid: Some(uid(2)),
+            derived: false,
+        };
+        let set = vec![OutputTrack::Kept(track(1)), OutputTrack::Spliced(replaced)];
+        let mut tracks = TrackSet::new(set).unwrap();
+        tracks.read_tracks(&source().data()).unwrap();
+        let taken = tracks.take_encoded_entry(2, 1, &ffmpeg_entry(ac3_fields(true)));
+        assert_eq!(taken.unwrap(), (uid(2), false), "its UID, and not FLAC");
+
+        // the UID, the name, the language and the flags of track 2
+        let expected = Element::Master(
+            id::TRACKS,
+            vec![
+                track_entry(1, uid(1), Vec::new()),
+                track_entry(2, uid(2), [described(), ac3_fields(false)].concat()),
+            ],
+        );
+        let output = with_spliced(&tracks, &HashMap::new()).unwrap();
+        assert_eq!(output, expected.bytes());
+        assert_eq!(tracks.derived_uids(), Vec::<u64>::new());
+
+        // when the copy meets Tracks, the kept entries alone go out
+        let first = written(|o, h, d| tracks.write_tracks(o, h, d, None), &source());
+        let kept = Element::Master(id::TRACKS, vec![track_entry(1, uid(1), Vec::new())]);
+        assert_eq!(first.unwrap(), kept.bytes());
+    }
+
+    #[test]
+    fn a_derived_entry_has_a_drawn_uid_no_name_and_its_default_flag_off() {
+        let derived = SplicedTrack {
+            from: 2,
+            number: 1,
+            uid: None,
+            derived: true,
+        };
+        let set = vec![
+            OutputTrack::Kept(track(1)),
+            OutputTrack::Kept(track(2)),
+            OutputTrack::Spliced(derived),
+        ];
+        let mut tracks = TrackSet::new(set).unwrap();
+        tracks.read_tracks(&source().data()).unwrap();
+        let entry = ffmpeg_entry(ac3_fields(true));
+        let (drawn, _) = tracks.take_encoded_entry(2, 1, &entry).unwrap();
+        assert!(drawn != 0 && drawn != uid(1) && drawn != uid(2));
+        assert_eq!(tracks.derived_uids(), [drawn]);
+        assert!(tracks.uids().contains(&drawn));
+
+        let own = vec![
+            Element::Data(id::LANGUAGE, b"ger".to_vec()),
+            Element::Data(id::LANGUAGE_BCP47, b"de".to_vec()),
+            Element::uint(id::FLAG_COMMENTARY, 1),
+            Element::uint(id::FLAG_DEFAULT, 0),
+        ];
+        let Element::Master(_, mut entries) = source() else {
+            unreachable!()
+        };
+        entries.push(track_entry(3, drawn, [own, ac3_fields(false)].concat()));
+        let output = with_spliced(&tracks, &HashMap::new()).unwrap();
+        assert_eq!(output, Element::Master(id::TRACKS, entries).bytes());
+    }
+
+    #[test]
+    fn a_flac_entry_keeps_its_bit_depth_and_gets_its_totals() {
+        let mut private = b"fLaC".to_vec();
+        private.extend([0x80, 0x00, 0x00, 0x22]);
+        private.extend([0; 34]);
+        let flac_fields = |private: &[u8]| {
+            let audio = vec![
+                Element::uint(id::CHANNELS, 2),
+                Element::uint(id::BIT_DEPTH, 24),
+            ];
+            vec![
+                Element::Data(id::CODEC_ID, b"A_FLAC".to_vec()),
+                Element::Master(id::AUDIO, audio),
+                Element::Data(id::CODEC_PRIVATE, private.to_vec()),
+            ]
+        };
+        let replaced = SplicedTrack {
+            from: 1,
+            number: 1,
+            uid: Some(uid(1)),
+            derived: false,
+        };
+        let mut tracks = TrackSet::new(vec![OutputTrack::Spliced(replaced)]).unwrap();
+        tracks.read_tracks(&source().data()).unwrap();
+        let taken = tracks.take_encoded_entry(1, 1, &ffmpeg_entry(flac_fields(&private)));
+        assert_eq!(taken.unwrap(), (uid(1), true));
+
+        // one frame of 4608 samples in 16 bytes
+        let mut totals = FlacTotals::default();
+        let mut frame = vec![0xFF, 0xF8, 0x59, 0x18, 0x00];
+        frame.resize(16, 0);
+        totals.add(&frame).unwrap();
+        let mut finished = private.clone();
+        finished[12..18].copy_from_slice(&[0, 0, 16, 0, 0, 16]);
+        finished[22..26].copy_from_slice(&[0, 0, 0x12, 0]);
+
+        let output = with_spliced(&tracks, &HashMap::from([(uid(1), totals)]));
+        let entry = track_entry(1, uid(1), flac_fields(&finished));
+        let expected = Element::Master(id::TRACKS, vec![entry]);
+        assert_eq!(output.unwrap(), expected.bytes());
+    }
+
+    #[test]
+    fn a_spliced_track_needs_its_source_entry_and_its_encoded_entry() {
+        let spliced = |from| {
+            OutputTrack::Spliced(SplicedTrack {
+                from,
+                number: 1,
+                uid: None,
+                derived: true,
+            })
+        };
+        let refused = |result: Result<(), Error>, reason: &str| matches!(result, Err(Error::Format(r)) if r == reason);
+        let entry = ffmpeg_entry(ac3_fields(true));
+
+        let mut tracks = TrackSet::new(vec![OutputTrack::Kept(track(1)), spliced(7)]).unwrap();
+        let read = tracks.read_tracks(&source().data());
+        assert!(refused(read, "the source has no track 7 to encode"));
+
+        let mut tracks = TrackSet::new(vec![OutputTrack::Kept(track(1)), spliced(2)]).unwrap();
+        tracks.read_tracks(&source().data()).unwrap();
+        let taken = tracks.take_encoded_entry(2, 2, &entry).map(|_| ());
+        assert!(refused(
+            taken,
+            "the encode of track 2 wrote a track 2, which the output does not take"
+        ));
+        let output = with_spliced(&tracks, &HashMap::new()).map(|_| ());
+        assert!(refused(output, "the encode of track 2 wrote no track 1"));
+
+        assert!(TrackSet::new(vec![spliced(2), spliced(2)]).is_err());
     }
 
     #[test]
@@ -496,8 +961,9 @@ mod tests {
             },
             ..track(2)
         };
-        let mut tracks = TrackSet::new(vec![one, two]).unwrap();
-        let output = written(|o, h, d| tracks.write_tracks(o, h, d), &input);
+        let both = [one, two].map(OutputTrack::Kept).to_vec();
+        let mut tracks = TrackSet::new(both).unwrap();
+        let output = written(|o, h, d| tracks.write_tracks(o, h, d, None), &input);
 
         let added = Element::Master(
             id::BLOCK_ADDITION_MAPPING,

@@ -2,11 +2,21 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use super::Error;
-use super::ebml::{Child, Header, children, read_uint, rebuild, write_element, write_master};
+use super::ebml::{
+    Child, Header, children, read_uint, rebuild, write_element, write_master, write_uint,
+};
 use super::id::{self, Id};
 use super::info::APP;
 
-/// What a rewritten track's blocks add up to
+/// The names of the statistics counted from a track's blocks, in the
+/// order a Tag holds them
+const COUNTED_STATISTICS: [&str; 4] = ["BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES"];
+
+/// The names of the tags that say what counted a track's statistics, and
+/// when
+const STATISTICS_WRITER: [&str; 2] = ["_STATISTICS_WRITING_APP", "_STATISTICS_WRITING_DATE_UTC"];
+
+/// What a rewritten or a spliced track's blocks add up to
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Statistics {
     frames: u64,
@@ -70,12 +80,16 @@ impl Statistics {
 /// What the copy changes in the Tags
 #[derive(Debug)]
 pub(super) struct TagEdits<'a> {
-    /// The UIDs of the kept tracks. A TagTrackUID naming another is dropped
-    pub(super) kept: &'a HashSet<u64>,
+    /// The UIDs of the output's tracks. A TagTrackUID naming another is
+    /// dropped
+    pub(super) output_uids: &'a HashSet<u64>,
     /// Every TagEditionUID and TagChapterUID is dropped
     pub(super) drop_chapters: bool,
-    /// Of the rewritten tracks, by UID
+    /// Of the rewritten and the spliced tracks, by UID
     pub(super) statistics: HashMap<u64, Statistics>,
+    /// The UIDs of the derived tracks. The source has no Tag for them, so
+    /// each gets one with its statistics
+    pub(super) derived: Vec<u64>,
     /// When the statistics are written
     pub(super) date: SystemTime,
 }
@@ -84,7 +98,7 @@ impl TagEdits<'_> {
     /// Whether the target `id` with `uid` goes
     fn drops(&self, id: Id, uid: u64) -> bool {
         match id {
-            id::TAG_TRACK_UID => uid != 0 && !self.kept.contains(&uid),
+            id::TAG_TRACK_UID => uid != 0 && !self.output_uids.contains(&uid),
             id::TAG_EDITION_UID | id::TAG_CHAPTER_UID => self.drop_chapters,
             _ => false,
         }
@@ -118,21 +132,48 @@ impl Tags {
     /// The Tags with `edits` made. `false` when no Tag remains, and nothing
     /// is written
     pub(super) fn write(&self, out: &mut Vec<u8>, edits: &TagEdits) -> Result<bool, Error> {
-        let Some(header) = self.header else {
-            return Ok(false);
-        };
-
         let mut data = Vec::new();
         for tag in &self.tags {
             write_tag(&mut data, tag, edits)?;
         }
+        for uid in &edits.derived {
+            let statistics = edits.statistics.get(uid).copied().unwrap_or_default();
+            write_statistics_tag(&mut data, *uid, &statistics, edits.date);
+        }
+
         if data.is_empty() {
             return Ok(false);
         }
 
+        // a source without Tags gets the element for its derived tracks
+        let header = self.header.unwrap_or(Header::new(id::TAGS, 0));
         write_master(out, header, self.crc, &data);
         Ok(true)
     }
+}
+
+/// A new Tag for track `uid` that holds its `statistics`, written at
+/// `date`
+fn write_statistics_tag(out: &mut Vec<u8>, uid: u64, statistics: &Statistics, date: SystemTime) {
+    let simple_tag = |tag: &mut Vec<u8>, name: &str, value: &str| {
+        let mut fields = Vec::new();
+        write_element(&mut fields, id::TAG_NAME, name.as_bytes());
+        write_element(&mut fields, id::TAG_STRING, value.as_bytes());
+        write_element(tag, id::SIMPLE_TAG, &fields);
+    };
+
+    let mut targets = Vec::new();
+    write_uint(&mut targets, id::TAG_TRACK_UID, uid);
+    let mut tag = Vec::new();
+    write_element(&mut tag, id::TARGETS, &targets);
+    for name in COUNTED_STATISTICS.into_iter().chain(STATISTICS_WRITER) {
+        let value = statistics.value(name, date).unwrap_or_default();
+        simple_tag(&mut tag, name, &value);
+    }
+
+    // the names of the tags to replace when a muxer counts the track anew
+    simple_tag(&mut tag, "_STATISTICS_TAGS", &COUNTED_STATISTICS.join(" "));
+    write_element(out, id::TAG, &tag);
 }
 
 /// `tag` without its dropped targets. A Tag that loses all its targets of
@@ -234,9 +275,10 @@ mod tests {
 
     fn edits(kept: &HashSet<u64>, drop_chapters: bool) -> TagEdits<'_> {
         TagEdits {
-            kept,
+            output_uids: kept,
             drop_chapters,
             statistics: HashMap::new(),
+            derived: Vec::new(),
             date: UNIX_EPOCH + Duration::from_secs(2_000_000_000),
         }
     }

@@ -6,7 +6,7 @@ use super::graph::{Graph, Node};
 use super::transform::Chain;
 use crate::backends::{mkvmerge, mkvpropedit};
 use crate::dovi::{Conversion, Rewrite, mapping_edits};
-use crate::matroska::{CopyEdits, KeptTrack, MappingEdits};
+use crate::matroska::{CopyEdits, KeptTrack, MappingEdits, OutputTrack};
 use crate::plan::PlanContext;
 use crate::spec::{Destination, Intents, RemuxSpec, TrackRef};
 
@@ -91,12 +91,12 @@ pub(crate) fn add(
             }
             _ => MappingEdits::default(),
         };
-        tracks.push(KeptTrack {
+        tracks.push(OutputTrack::Kept(KeptTrack {
             number,
             uid,
             rewritten: conversion.is_some(),
             mappings,
-        });
+        }));
     }
 
     let mut reads = vec![spec.input.clone()];

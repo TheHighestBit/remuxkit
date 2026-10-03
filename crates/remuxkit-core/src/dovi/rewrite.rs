@@ -157,7 +157,7 @@ mod tests {
     use super::*;
     use crate::backends::mkvmerge::header_elements;
     use crate::matroska::ebml::{Child, Header, children, uint_child};
-    use crate::matroska::{FrameBuf, KeptTrack, MappingEdits, check, id};
+    use crate::matroska::{FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id};
     use crate::probe::{self, Track};
     use crate::spec::{DolbyVision, DvTarget, HdrMetadataFiles};
     use crate::testing::{
@@ -247,11 +247,13 @@ mod tests {
 
     /// `film`'s copy with track 1 converted to 8.1 with the RPU file `rpus`
     fn film_to_81(input: &Path, output: &Path, rpus: Option<&Path>) -> Rewrite {
-        let kept = |number, rewritten| KeptTrack {
-            number,
-            uid: 100 + number,
-            rewritten,
-            mappings: MappingEdits::default(),
+        let kept = |number, rewritten| {
+            OutputTrack::Kept(KeptTrack {
+                number,
+                uid: 100 + number,
+                rewritten,
+                mappings: MappingEdits::default(),
+            })
         };
 
         Rewrite {
@@ -456,7 +458,7 @@ mod tests {
         let copy = dir.path().join("copy.mkv");
         let kept = info.selectable().map(|(_, common)| {
             let rewritten = common.number == Some(number);
-            KeptTrack {
+            OutputTrack::Kept(KeptTrack {
                 number: common.number.unwrap(),
                 uid: common.uid.unwrap(),
                 rewritten,
@@ -464,7 +466,7 @@ mod tests {
                     true => mappings.clone(),
                     false => MappingEdits::default(),
                 },
-            }
+            })
         });
         let job = Rewrite {
             input: clip.clone(),

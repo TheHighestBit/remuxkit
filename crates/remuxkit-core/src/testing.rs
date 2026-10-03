@@ -440,6 +440,13 @@ impl Element {
         Element::Data(id, value.to_be_bytes()[zeros..].to_vec())
     }
 
+    /// The element's data, without its header
+    pub fn data(&self) -> Vec<u8> {
+        let bytes = self.bytes();
+        let header = Header::parse(&bytes).expect("the element's own header");
+        bytes[header.len()..].to_vec()
+    }
+
     pub fn bytes(&self) -> Vec<u8> {
         let all = |children: &[Element]| -> Vec<u8> {
             children.iter().flat_map(Element::bytes).collect()

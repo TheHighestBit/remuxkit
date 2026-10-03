@@ -8,11 +8,12 @@ use super::ebml::{
     Child, Header, child, children, read_uint, read_vint, rebuild, uint_child, vint_length,
     write_uint, write_uint_like, write_vint, write_void,
 };
+use super::flac::FlacTotals;
 use super::id::{self, Id};
 use super::index::{CuedBlock, Cues, Found, SEEK_HEAD_SPAN, listed, seek_entries, write_seek_head};
 use super::info::InfoFields;
 use super::tags::{Statistics, TagEdits, Tags};
-use super::tracks::{KeptTrack, TrackSet};
+use super::tracks::{OutputTrack, TrackSet};
 use super::{Error, Frame, FrameBuf};
 
 /// The input is read and the output written through buffers this big
@@ -21,6 +22,12 @@ const BUFFER: usize = 1 << 20;
 /// Info and Tracks are each followed by a Void of at least this many bytes,
 /// so that mkvpropedit has room to change them in place.
 const ROOM: u64 = 1024;
+
+/// The Void after Tracks is this many bytes longer for each spliced track.
+/// The copy writes Tracks before ffmpeg has written the track's entry, and
+/// writes it again into the same bytes at the end. ffmpeg's audio entries
+/// take 70 to 113 bytes
+const SPLICED_ROOM: u64 = 1024;
 
 /// An element read whole past this size is taken for a damaged size
 const MAX_READ: u64 = 1 << 28;
@@ -32,10 +39,10 @@ const MAX_HELD: u64 = 1 << 30;
 /// What the copy changes besides the frames
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CopyEdits {
-    /// The kept tracks in output order. The others are left out: their
-    /// entries, blocks, cue points, tags, ChapterTrack UIDs and
-    /// TrackOperations
-    pub(crate) tracks: Vec<KeptTrack>,
+    /// The output's tracks in output order. The input's other tracks are
+    /// left out: their entries, blocks, cue points, tags, ChapterTrack UIDs
+    /// and TrackOperations
+    pub(crate) tracks: Vec<OutputTrack>,
     pub(crate) drop_chapters: bool,
 }
 
@@ -95,6 +102,27 @@ impl Held {
     }
 }
 
+/// What the blocks of a spliced track add up to
+#[derive(Debug, Default)]
+struct SplicedCounts {
+    statistics: Statistics,
+    /// Of a FLAC track, for its STREAMINFO
+    flac: Option<FlacTotals>,
+}
+
+/// The Tracks the copy wrote when it met the element. It is written again
+/// at the end, into the same bytes, with the entries of the spliced tracks
+#[derive(Debug)]
+struct TracksWritten {
+    /// The source's Tracks
+    header: Header,
+    data: Vec<u8>,
+    /// Where the element starts in the output, once it is written
+    at: Option<u64>,
+    /// The bytes that the element and the Void after it take
+    reserved: u64,
+}
+
 /// A Matroska file copied element by element. The blocks of the rewritten
 /// tracks are handed out, and their new frames taken back
 pub(crate) struct Copier {
@@ -133,6 +161,10 @@ pub(crate) struct Copier {
     tags: Tags,
     /// Of the rewritten tracks, by source number
     statistics: HashMap<u64, Statistics>,
+    /// Of each spliced track, by its UID
+    spliced: HashMap<u64, SplicedCounts>,
+    /// `None` when the output has no spliced track, or before Tracks is met
+    tracks_written: Option<TracksWritten>,
     /// The output's elements a SeekHead lists, and where they are
     listed: Vec<(Id, u64)>,
     warnings: Vec<String>,
@@ -156,8 +188,9 @@ impl Copier {
         output_path: &Path,
         edits: CopyEdits,
     ) -> Result<Copier, Error> {
-        let rewritten = edits.tracks.iter().filter(|track| track.rewritten);
-        let statistics = rewritten
+        let kept = edits.tracks.iter().filter_map(OutputTrack::kept);
+        let statistics = kept
+            .filter(|track| track.rewritten)
             .map(|track| (track.number, Statistics::default()))
             .collect();
         let tracks = TrackSet::new(edits.tracks)?;
@@ -205,6 +238,8 @@ impl Copier {
             cues: Cues::default(),
             tags: Tags::default(),
             statistics,
+            spliced: HashMap::new(),
+            tracks_written: None,
             listed: Vec::new(),
             warnings: Vec::new(),
             held: VecDeque::new(),
@@ -289,6 +324,48 @@ impl Copier {
         Ok(())
     }
 
+    /// Takes `entry`, the data of the entry that track `number` has in the
+    /// encoded stream of source track `from`. The copy makes the track's
+    /// entry in the output of it. A track the output does not take fails
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the copy's driver, still to come, reads ffmpeg")
+    )]
+    pub(crate) fn take_encoded_entry(
+        &mut self,
+        from: u64,
+        number: u64,
+        entry: &[u8],
+    ) -> Result<(), Error> {
+        let (uid, is_flac) = self.tracks.take_encoded_entry(from, number, entry)?;
+        let counts = self.spliced.entry(uid).or_default();
+        counts.flac = is_flac.then(FlacTotals::default);
+
+        Ok(())
+    }
+
+    /// Counts a block of the spliced track `uid`, for the track's
+    /// statistics. `time` is the block's time in the Segment
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the splice, still to come, counts its blocks")
+    )]
+    fn count_spliced(
+        &mut self,
+        uid: u64,
+        time: Duration,
+        duration: Duration,
+        frame: Frame,
+    ) -> Result<(), Error> {
+        let counts = self.spliced.entry(uid).or_default();
+        counts.statistics.add(time, duration, frame.len() as u64);
+        if let Some(flac) = &mut counts.flac {
+            flac.add(frame)?;
+        }
+
+        Ok(())
+    }
+
     /// Where the input is read up to, as of the last cluster read
     pub(crate) fn input_position(&self) -> u64 {
         self.input_position
@@ -315,12 +392,14 @@ impl Copier {
             self.note(id::CUES);
             self.write(&cues)?;
         }
-        let statistics = (self.statistics.iter())
+        let rewritten = (self.statistics.iter())
             .filter_map(|(number, statistics)| Some((self.tracks.uid(*number)?, *statistics)));
+        let spliced = (self.spliced.iter()).map(|(uid, counts)| (*uid, counts.statistics));
         let edits = TagEdits {
-            kept: self.tracks.uids(),
+            output_uids: self.tracks.uids(),
             drop_chapters: self.drop_chapters,
-            statistics: statistics.collect(),
+            statistics: rewritten.chain(spliced).collect(),
+            derived: self.tracks.derived_uids(),
             date: self.info.date,
         };
         let mut tags = Vec::new();
@@ -328,6 +407,8 @@ impl Copier {
             self.note(id::TAGS);
             self.write(&tags)?;
         }
+
+        self.write_spliced_tracks()?;
 
         let mut seek_head = Vec::new();
         write_seek_head(&mut seek_head, &self.listed, self.seek_head_crc)?;
@@ -345,6 +426,51 @@ impl Copier {
 
         self.check_seek_head()?;
         Ok(self.warnings)
+    }
+
+    /// Writes Tracks again where the copy first wrote it, now with the
+    /// entries of the spliced tracks. The Void after it takes the rest of
+    /// the bytes reserved for Tracks and its first Void
+    fn write_spliced_tracks(&mut self) -> Result<(), Error> {
+        if self.tracks.spliced_count() == 0 {
+            return Ok(());
+        }
+
+        let Some(TracksWritten {
+            header,
+            data,
+            at: Some(at),
+            reserved,
+        }) = &self.tracks_written
+        else {
+            return Err(Error::Format(
+                "the source has no Tracks to add the encoded tracks to".to_owned(),
+            ));
+        };
+        let flac_totals: HashMap<u64, FlacTotals> = (self.spliced.iter())
+            .filter_map(|(uid, counts)| Some((*uid, counts.flac?)))
+            .collect();
+        let mut bytes = Vec::new();
+        self.tracks
+            .write_tracks(&mut bytes, *header, data, Some(&flac_totals))?;
+
+        // a Void takes two bytes at least
+        match reserved.checked_sub(bytes.len() as u64) {
+            Some(0) => {}
+            Some(rest @ 2..) => write_void(&mut bytes, rest as usize),
+            Some(_) | None => {
+                return Err(Error::Format(format!(
+                    "Tracks with the encoded tracks takes {} bytes, more than the {reserved} \
+                     reserved for it",
+                    bytes.len()
+                )));
+            }
+        }
+
+        self.output.seek(SeekFrom::Start(*at))?;
+        self.output.write_all(&bytes)?;
+
+        Ok(())
     }
 
     /// Reads the SeekHead written back: each entry must land on its element
@@ -530,12 +656,31 @@ impl Copier {
         let data = read_data(&mut self.input, header)?;
         match header.id {
             id::INFO => self.timestamp_scale = timestamp_scale(&data)?,
-            id::TRACKS => self.tracks.read_tracks(&data)?,
+            id::TRACKS => {
+                self.tracks.read_tracks(&data)?;
+                if self.tracks.spliced_count() > 0 {
+                    self.tracks_written = Some(TracksWritten {
+                        header,
+                        data: data.clone(),
+                        at: None,
+                        reserved: 0,
+                    });
+                }
+            }
             _ => {}
         }
         self.place(header, data)?;
         match header.id {
-            id::INFO | id::TRACKS => self.room(),
+            id::INFO => self.room(ROOM).map(|_| ()),
+            id::TRACKS => {
+                let spliced = self.tracks.spliced_count() as u64;
+                let room = self.room(ROOM + SPLICED_ROOM * spliced)?;
+                if let Some(written) = &mut self.tracks_written {
+                    written.reserved += room;
+                }
+
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -548,24 +693,32 @@ impl Copier {
         }
     }
 
-    /// A Void of `ROOM` bytes. If a source already has enough room,
-    /// it is left in place.
-    fn room(&mut self) -> Result<(), Error> {
+    /// A Void of `length` bytes. If a source already has enough room,
+    /// it is left in place. Returns the bytes the Void takes
+    fn room(&mut self, length: u64) -> Result<u64, Error> {
         if let Some((header, at)) = self.next_header()? {
-            let length = header.size.map(|size| header.len() as u64 + size);
-            match (header.id, length) {
-                (id::VOID, Some(length)) if length >= ROOM => {
+            let found = header.size.map(|size| header.len() as u64 + size);
+            match (header.id, found) {
+                (id::VOID, Some(found)) if found >= length => {
                     self.pending = Some((header, at));
-                    return Ok(());
+                    return Ok(found);
                 }
                 (id::VOID, Some(_)) => self.skip(header)?,
                 _ => self.pending = Some((header, at)),
             }
         }
 
-        // its header takes three bytes
-        let void = Header::new(id::VOID, ROOM - 3);
-        self.place(void, vec![0; ROOM as usize - 3])
+        // the Void's size takes two bytes up to 16 KB, and eight past that
+        let size_length: u8 = if length - 3 < (1 << 14) - 1 { 2 } else { 8 };
+        let size = length - 1 - u64::from(size_length);
+        let void = Header {
+            id: id::VOID,
+            size: Some(size),
+            size_length,
+        };
+        self.place(void, vec![0; size as usize])?;
+
+        Ok(length)
     }
 
     /// Queues `held` to be written in file order. Past `max_held` the copy
@@ -850,7 +1003,13 @@ impl Copier {
         let mut bytes = Vec::new();
         match header.id {
             id::INFO => self.info.write(&mut bytes, header, data)?,
-            id::TRACKS => self.tracks.write_tracks(&mut bytes, header, data)?,
+            id::TRACKS => {
+                self.tracks.write_tracks(&mut bytes, header, data, None)?;
+                if let Some(written) = &mut self.tracks_written {
+                    written.at = Some(self.written);
+                    written.reserved += bytes.len() as u64;
+                }
+            }
             id::CHAPTERS => self.tracks.write_chapters(&mut bytes, header, data)?,
             _ => {
                 header.write(&mut bytes);
@@ -1097,7 +1256,7 @@ mod tests {
     use crate::matroska::check::{Checked, check};
     use crate::matroska::ebml::write_master;
     use crate::matroska::info::{APP, date_utc};
-    use crate::matroska::tracks::MappingEdits;
+    use crate::matroska::tracks::{KeptTrack, MappingEdits, SplicedTrack};
     use crate::testing::{
         Element, block, block_group, cluster, cue_point, ebml_header, matroska, seek_head,
         simple_block, tag, track_entry,
@@ -1203,11 +1362,13 @@ mod tests {
 
     /// Tracks `order` kept in that order, `rewritten` among them
     fn kept(order: &[u64], rewritten: &[u64]) -> CopyEdits {
-        let tracks = order.iter().map(|&number| KeptTrack {
-            number,
-            uid: uid(number),
-            rewritten: rewritten.contains(&number),
-            mappings: MappingEdits::default(),
+        let tracks = order.iter().map(|&number| {
+            OutputTrack::Kept(KeptTrack {
+                number,
+                uid: uid(number),
+                rewritten: rewritten.contains(&number),
+                mappings: MappingEdits::default(),
+            })
         });
         CopyEdits {
             tracks: tracks.collect(),
@@ -2022,7 +2183,10 @@ mod tests {
         );
 
         let mut edits = kept(&[1, 2], &[]);
-        edits.tracks[0].mappings.remove = vec![4];
+        let OutputTrack::Kept(first) = &mut edits.tracks[0] else {
+            unreachable!("both are kept");
+        };
+        first.mappings.remove = vec![4];
         let copied = copied(
             &input,
             edits,
@@ -2122,6 +2286,253 @@ mod tests {
             ),
         ]);
         assert_eq!(unindexed(&copied.unwrap().bytes), expected);
+    }
+
+    /// Tracks 1 to 3. Track 2 is the German commentary "Main", flagged
+    /// default
+    fn described_tracks() -> Element {
+        let described = vec![
+            Element::Data(id::NAME, b"Main".to_vec()),
+            Element::Data(id::LANGUAGE, b"ger".to_vec()),
+            Element::uint(id::FLAG_DEFAULT, 1),
+            Element::uint(id::FLAG_COMMENTARY, 1),
+        ];
+        Element::Master(
+            id::TRACKS,
+            vec![
+                track_entry(1, uid(1), Vec::new()),
+                track_entry(2, uid(2), described),
+                track_entry(3, uid(3), Vec::new()),
+            ],
+        )
+    }
+
+    /// The data of the entry of an encoded stream's only track: an AC-3
+    fn encoded_entry() -> Vec<u8> {
+        let fields = vec![
+            Element::Data(id::LANGUAGE, b"und".to_vec()),
+            Element::uint(id::FLAG_DEFAULT, 0),
+            Element::Data(id::CODEC_ID, b"A_AC3".to_vec()),
+            Element::uint(id::TRACK_TYPE, 2),
+        ];
+        let stream = matroska(vec![Element::Master(
+            id::TRACKS,
+            vec![track_entry(1, 999, fields)],
+        )]);
+        let tracks = element(&stream, id::TRACKS);
+        children(&tracks).unwrap()[0].data.to_vec()
+    }
+
+    /// `input` copied with `edits`. The encode of track 2 has one track,
+    /// with `entry`. Two blocks are counted for it: 5 bytes at 0 ms, and 7
+    /// bytes at 32 ms that last 32 ms
+    fn copied_with_an_encode(
+        input: &[u8],
+        edits: CopyEdits,
+        entry: Option<&[u8]>,
+    ) -> Result<Copied, Error> {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
+        fs::write(&from, input).unwrap();
+
+        let mut copier = Copier::open(&from, &to, edits)?;
+        copier.info = info_fields();
+        assert_eq!(copier.next()?, None, "no track is rewritten");
+        if let Some(entry) = entry {
+            copier.take_encoded_entry(2, 1, entry)?;
+        }
+        // a derived track's UID is drawn, and a replaced track keeps its own
+        let drawn = copier.tracks.derived_uids().first().copied();
+        let spliced = drawn.unwrap_or(uid(2));
+        let ms = Duration::from_millis;
+        copier.count_spliced(spliced, ms(0), ms(0), b"first")?;
+        copier.count_spliced(spliced, ms(32), ms(32), b"second!")?;
+        let warnings = copier.finish()?;
+
+        Ok(Copied {
+            bytes: fs::read(&to).unwrap(),
+            warnings,
+            checked: check(&to).expect("the copy passes the checker"),
+        })
+    }
+
+    /// The fields of entry `number` of `tracks`, the data of Tracks
+    fn entry_fields(tracks: &[u8], number: usize) -> Vec<(Id, Vec<u8>)> {
+        let entries = children(tracks).unwrap();
+        let fields = children(entries[number - 1].data).unwrap();
+        fields
+            .iter()
+            .map(|f| (f.header.id, f.data.to_vec()))
+            .collect()
+    }
+
+    /// The statistics a Tag holds for 12 bytes in two blocks over 64 ms
+    fn counted() -> [(&'static str, &'static str); 7] {
+        [
+            ("BPS", "1500"),
+            ("DURATION", "00:00:00.064000000"),
+            ("NUMBER_OF_FRAMES", "2"),
+            ("NUMBER_OF_BYTES", "12"),
+            ("_STATISTICS_WRITING_APP", APP),
+            ("_STATISTICS_WRITING_DATE_UTC", "2033-05-18 03:33:20"),
+            (
+                "_STATISTICS_TAGS",
+                "BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_derived_track_gets_an_entry_a_uid_and_a_tag_of_its_own() {
+        let mut elements = vec![info(), room(), described_tracks()];
+        elements.extend(clusters());
+        let input = matroska(elements);
+        let derived = SplicedTrack {
+            from: 2,
+            number: 1,
+            uid: None,
+            derived: true,
+        };
+        let mut edits = kept(&ALL, &[]);
+        edits.tracks.insert(2, OutputTrack::Spliced(derived));
+
+        let copied = copied_with_an_encode(&input, edits, Some(&encoded_entry())).unwrap();
+        assert_eq!(copied.warnings, Vec::<String>::new());
+        let output = copied.bytes;
+        let tracks = element(&output, id::TRACKS);
+        let written = entries(&tracks);
+        let drawn = written[2].1;
+        assert_eq!(
+            written,
+            [(1, uid(1)), (2, uid(2)), (3, drawn), (4, uid(3))],
+            "after the track it is made of"
+        );
+        assert!(drawn != 0 && !ALL.map(uid).contains(&drawn));
+        assert_eq!(
+            entry_fields(&tracks, 3)[2..],
+            [
+                (id::LANGUAGE, b"ger".to_vec()),
+                (id::FLAG_COMMENTARY, vec![1]),
+                (id::FLAG_DEFAULT, vec![0]),
+                (id::CODEC_ID, b"A_AC3".to_vec()),
+                (id::TRACK_TYPE, vec![2]),
+            ]
+        );
+
+        // Tracks and its Void take the bytes they took when Tracks went
+        // out without the entry: the room for mkvpropedit, and 1 KB for
+        // the spliced track
+        let elements = children(segment(&output)).unwrap();
+        let at = elements.iter().position(|e| e.header.id == id::TRACKS);
+        let (tracks, void) = (&elements[at.unwrap()], &elements[at.unwrap() + 1]);
+        assert_eq!(void.header.id, id::VOID);
+        assert_eq!(
+            (tracks.bytes.len() + void.bytes.len()) as u64,
+            described_tracks().bytes().len() as u64 + ROOM + SPLICED_ROOM
+        );
+        assert!(void.bytes.len() as u64 >= ROOM);
+
+        // the source has no Tags: the output gets them for the statistics
+        let uid = Element::uint(id::TAG_TRACK_UID, drawn);
+        let expected = Element::Master(id::TAGS, vec![tag(vec![uid], &counted())]);
+        let tags = elements.iter().find(|e| e.header.id == id::TAGS).unwrap();
+        assert_eq!(tags.bytes, expected.bytes());
+        assert!(
+            copied.checked.seeks >= 3,
+            "Info, Tracks and Tags are listed"
+        );
+    }
+
+    #[test]
+    fn a_replaced_track_keeps_its_uid_its_name_its_tag_and_its_chapters() {
+        let statistics = tag(
+            vec![Element::uint(id::TAG_TRACK_UID, uid(2))],
+            &[("TITLE", "t"), ("NUMBER_OF_FRAMES", "9")],
+        );
+        let chapters = Element::Master(id::CHAPTERS, vec![edition(&[2])]);
+        let mut elements = vec![info(), room(), described_tracks(), chapters.clone()];
+        elements.extend(clusters());
+        elements.push(Element::Master(id::TAGS, vec![statistics]));
+        let input = matroska(elements);
+        let replaced = SplicedTrack {
+            from: 2,
+            number: 1,
+            uid: Some(uid(2)),
+            derived: false,
+        };
+        let mut edits = kept(&[1, 3], &[]);
+        edits.tracks.insert(1, OutputTrack::Spliced(replaced));
+
+        let copied = copied_with_an_encode(&input, edits, Some(&encoded_entry())).unwrap();
+        let output = copied.bytes;
+        let tracks = element(&output, id::TRACKS);
+        assert_eq!(entries(&tracks), [(1, uid(1)), (2, uid(2)), (3, uid(3))]);
+        assert_eq!(
+            entry_fields(&tracks, 2)[2..],
+            [
+                (id::NAME, b"Main".to_vec()),
+                (id::LANGUAGE, b"ger".to_vec()),
+                (id::FLAG_DEFAULT, vec![1]),
+                (id::FLAG_COMMENTARY, vec![1]),
+                (id::CODEC_ID, b"A_AC3".to_vec()),
+                (id::TRACK_TYPE, vec![2]),
+            ]
+        );
+
+        // the blocks of the track the encode replaces are left out
+        let tracks_with_blocks: HashSet<u64> = blocks(&output).iter().map(|b| b.0).collect();
+        assert_eq!(tracks_with_blocks, HashSet::from([1, 3]));
+
+        // what names the UID stays, and the Tag has the encode's statistics
+        let expected = tag(
+            vec![Element::uint(id::TAG_TRACK_UID, uid(2))],
+            &[("TITLE", "t"), ("NUMBER_OF_FRAMES", "2")],
+        );
+        let tags = Element::Master(id::TAGS, vec![expected]);
+        assert_eq!(element(&output, id::TAGS), tags.data());
+        assert_eq!(element(&output, id::CHAPTERS), chapters.data());
+    }
+
+    #[test]
+    fn a_spliced_track_without_its_entry_or_without_tracks_fails_the_copy() {
+        let derived = || {
+            OutputTrack::Spliced(SplicedTrack {
+                from: 2,
+                number: 1,
+                uid: None,
+                derived: true,
+            })
+        };
+        let failed = |input: &[u8], entry: Option<&[u8]>, reason: &str| {
+            let mut edits = kept(&ALL, &[]);
+            edits.tracks.push(derived());
+            let copied = copied_with_an_encode(input, edits, entry).map(|_| ());
+            refused(copied, reason)
+        };
+
+        let mut elements = vec![info(), room(), described_tracks()];
+        elements.extend(clusters());
+        let input = matroska(elements);
+        assert!(failed(
+            &input,
+            None,
+            "the encode of track 2 wrote no track 1"
+        ));
+
+        let mut large = encoded_entry();
+        large.extend(Element::Data(id::CODEC_PRIVATE, vec![0; 3000]).bytes());
+        assert!(failed(
+            &input,
+            Some(&large),
+            "Tracks with the encoded tracks takes"
+        ));
+
+        let without_tracks = matroska([vec![info(), room()], clusters()].concat());
+        assert!(failed(
+            &without_tracks,
+            Some(&encoded_entry()),
+            "the source has no Tracks to add the encoded tracks to"
+        ));
     }
 
     #[test]
@@ -2329,11 +2740,13 @@ mod tests {
         let (_, tracks) = (Elements::open(clip))
             .find(|(id, _)| *id == id::TRACKS)
             .expect("the clip has Tracks");
-        let kept = entries(&tracks).into_iter().map(|(number, uid)| KeptTrack {
-            number,
-            uid,
-            rewritten: rewritten.contains(&number),
-            mappings: MappingEdits::default(),
+        let kept = entries(&tracks).into_iter().map(|(number, uid)| {
+            OutputTrack::Kept(KeptTrack {
+                number,
+                uid,
+                rewritten: rewritten.contains(&number),
+                mappings: MappingEdits::default(),
+            })
         });
         CopyEdits {
             tracks: kept.collect(),
@@ -2455,7 +2868,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let copied = dir.path().join("copy.mkv");
         let edits = every_track(&clip, &[1]);
-        let uid = edits.tracks.iter().find(|t| t.number == 1).unwrap().uid;
+        let mut kept = edits.tracks.iter().filter_map(OutputTrack::kept);
+        let uid = kept.find(|track| track.number == 1).unwrap().uid;
         let mut copier = Copier::open(&clip, &copied, edits).unwrap();
         while let Some(block) = copier.next().unwrap() {
             let (track, decoded, frame) = (block.track, block.decoded, block.frame.to_vec());

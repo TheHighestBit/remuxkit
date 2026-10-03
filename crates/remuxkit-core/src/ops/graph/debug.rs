@@ -5,7 +5,7 @@ use petgraph::dot::Dot;
 
 use super::{Graph, Node};
 use crate::dovi::{Conversion, Generate};
-use crate::matroska::MappingEdits;
+use crate::matroska::{MappingEdits, OutputTrack};
 use crate::ops::Step;
 use crate::probe::Level6;
 use crate::spec::{DolbyVision, Hdr10Plus, RpuSource};
@@ -27,9 +27,16 @@ impl fmt::Display for Node {
             Step::Convert(c) => conversion_fields(f, c),
             Step::Rewrite(rewrite) => {
                 let edits = &rewrite.edits;
-                let tracks = edits.tracks.iter().map(|t| {
-                    let converted = if t.rewritten { ", converted" } else { "" };
-                    format!("{} uid {}{converted}", t.number, t.uid)
+                let tracks = edits.tracks.iter().map(|track| match track {
+                    OutputTrack::Kept(t) => {
+                        let converted = if t.rewritten { ", converted" } else { "" };
+                        format!("{} uid {}{converted}", t.number, t.uid)
+                    }
+                    OutputTrack::Spliced(t) => {
+                        let uid = (t.uid)
+                            .map_or_else(|| "derived".to_owned(), |uid| format!("uid {uid}"));
+                        format!("encode {} of {}, {uid}", t.number, t.from)
+                    }
                 });
                 field(f, "tracks", tracks)?;
                 if edits.drop_chapters {
@@ -38,8 +45,8 @@ impl fmt::Display for Node {
 
                 for c in &rewrite.conversions {
                     conversion_fields(f, c)?;
-                    let track = edits.tracks.iter().find(|t| Some(t.number) == c.track);
-                    if let Some(track) = track {
+                    let mut kept = edits.tracks.iter().filter_map(OutputTrack::kept);
+                    if let Some(track) = kept.find(|t| Some(t.number) == c.track) {
                         field(f, "mappings", mapping_lines(&track.mappings))?;
                     }
                 }

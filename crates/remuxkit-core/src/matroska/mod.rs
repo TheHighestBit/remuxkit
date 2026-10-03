@@ -2,6 +2,7 @@
 mod check;
 mod copy;
 pub(crate) mod ebml;
+mod flac;
 // some IDs only the tests' files have
 #[allow(dead_code)]
 pub(crate) mod id;
@@ -15,7 +16,7 @@ use std::io;
 #[cfg(test)]
 pub(crate) use check::check;
 pub(crate) use copy::{Copier, CopyEdits};
-pub(crate) use tracks::{BlockAdditionMapping, KeptTrack, MappingEdits};
+pub(crate) use tracks::{BlockAdditionMapping, KeptTrack, MappingEdits, OutputTrack};
 
 /// The data of one block: one frame as a Matroska block stores it
 pub(crate) type Frame<'a> = &'a [u8];
