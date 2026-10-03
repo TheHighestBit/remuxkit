@@ -9,6 +9,13 @@ pub enum Error {
         source: Option<std::io::Error>,
     },
 
+    #[error("`ffmpeg` at `{}` cannot encode with {}", path.display(), encoders.join(", "))]
+    EncodersMissing {
+        path: std::path::PathBuf,
+        /// ffmpeg's names of the encoders its build lacks
+        encoders: Vec<&'static str>,
+    },
+
     #[error("Failed to probe `{}`", path.display())]
     Probe {
         path: std::path::PathBuf,

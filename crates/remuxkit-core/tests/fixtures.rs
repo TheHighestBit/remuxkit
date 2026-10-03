@@ -96,6 +96,11 @@ fn green_mile_dv_and_atmos() {
     };
     assert_eq!(ac3.bit_depth, None, "a lossy codec has none");
     assert_eq!(ac3.extended_surround, Some(ExtendedSurround::SurroundEx));
+    assert_eq!(
+        (ac3.dialnorm, a.dialnorm),
+        (Some(-31), None),
+        "TrueHD has none"
+    );
 
     let Track::Audio(commentary) = &info.tracks[3] else {
         panic!("track 3 is not audio")
@@ -134,6 +139,14 @@ fn pianist_sei_only_hdr10_is_backfilled() {
         .filter_map(|t| t.common()?.language_ietf.as_deref())
         .collect();
     assert!(ietf.contains(&"pt-BR") && ietf.contains(&"pt-PT"));
+
+    // the file and its video start at 0, and two subtitle tracks after it
+    assert_eq!(info.container.start_secs, Some(0.0));
+    assert_eq!(v.common.start_secs, Some(0.0));
+    let late: Vec<f64> = (info.tracks.iter())
+        .filter_map(|t| t.common()?.start_secs.filter(|start| *start > 0.0))
+        .collect();
+    assert_eq!(late, [1.084, 1.46]);
 }
 
 #[test]

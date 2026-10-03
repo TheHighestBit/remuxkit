@@ -4,6 +4,7 @@ impl From<RawFormat> for ContainerInfo {
     fn from(raw: RawFormat) -> Self {
         ContainerInfo {
             format: raw.format_name,
+            start_secs: raw.start_time,
             duration_secs: raw.duration,
             size_bytes: raw.size,
             bit_rate: raw.bit_rate,
@@ -142,6 +143,7 @@ pub(crate) fn attach_mediainfo(tracks: &mut [Track], mi: RawMediaInfo) {
 
         a.spatial = spatial_audio(&mt);
         a.extended_surround = extended_surround(&mt);
+        a.dialnorm = mt.extra.dialnorm;
         a.commercial = mt.format_commercial;
     }
 }
@@ -314,6 +316,7 @@ impl From<RawStream> for Track {
                 commercial: None, // from MediaInfo, attached later
                 spatial: SpatialAudio::default(),
                 extended_surround: None, // from MediaInfo, attached later
+                dialnorm: None,          // from MediaInfo, attached later
                 common: common(&raw),
             }),
             "subtitle" => Track::Subtitle(SubtitleTrack {
@@ -343,6 +346,7 @@ fn common(raw: &RawStream) -> TrackCommon {
         commentary: raw.disposition.comment != 0,
         original: raw.disposition.original != 0,
         text_descriptions: raw.disposition.descriptions != 0,
+        start_secs: raw.start_time,
         duration_secs: raw.duration.or_else(|| {
             tag(raw, "DURATION").and_then(|s| s.parse::<TagDuration>().ok().map(|d| d.0))
         }),
@@ -794,6 +798,7 @@ mod tests {
                         extra: RawMediaInfoExtra {
                             dynamic_objects: Some(11),
                             bed_channels: Some("LFE".into()),
+                            dialnorm: None,
                         },
                         ..Default::default()
                     },

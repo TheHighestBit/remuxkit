@@ -342,6 +342,8 @@ pub struct RawMediaInfoExtra {
     pub dynamic_objects: Option<u32>, // "11"
     #[serde(rename = "BedChannelConfiguration")]
     pub bed_channels: Option<String>, // "LFE"
+    #[serde(default, deserialize_with = "de_from_str_lenient")]
+    pub dialnorm: Option<i8>, // "-31" (AC-3 and E-AC-3 only)
 }
 
 /// Represents the format element from the ffprobe output
@@ -376,6 +378,7 @@ pub struct MediaInfo {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ContainerInfo {
     pub format: Option<String>, // demuxer family as ffprobe names it, e.g. "matroska,webm"
+    pub start_secs: Option<f64>, // when the file starts, ffprobe's start_time
     pub duration_secs: Option<f64>,
     pub size_bytes: Option<u64>,
     pub bit_rate: Option<u64>,
@@ -471,6 +474,7 @@ pub struct TrackCommon {
     pub commentary: bool,
     pub original: bool,
     pub text_descriptions: bool,
+    pub start_secs: Option<f64>, // when the track starts, ffprobe's start_time
     pub duration_secs: Option<f64>,
     pub bit_rate: Option<u64>,
     pub size_bytes: Option<u64>, // "NUMBER_OF_BYTES" statistics tag
@@ -785,6 +789,7 @@ pub struct AudioTrack {
     pub commercial: Option<String>, // "Dolby TrueHD with Dolby Atmos", from MediaInfo
     pub spatial: SpatialAudio, // from MediaInfo
     pub extended_surround: Option<ExtendedSurround>, // from MediaInfo
+    pub dialnorm: Option<i8>,  // dB, from MediaInfo, AC-3 and E-AC-3 only
 }
 
 impl AudioTrack {

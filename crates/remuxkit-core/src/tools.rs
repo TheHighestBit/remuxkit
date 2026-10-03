@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use tokio::process::Command;
+
 use crate::backends::{TOOL_TIMEOUT, command, output_within};
 use crate::error::Error;
+use crate::spec::AudioCodec;
 
 /// Where the external binaries are. Construct one at startup and call
 /// [`Tools::verify`] before doing anything else; the `backends` run them
@@ -46,10 +49,13 @@ impl Tools {
         }
     }
 
-    /// Check that every tool can actually be launched
+    /// Check that every tool can actually be launched, and that ffmpeg
+    /// has every encoder an encode can ask for
     pub async fn verify(&self) -> Result<(), Error> {
         check(&self.ffprobe, "ffprobe", &["-version"]).await?;
-        check(&self.ffmpeg, "ffmpeg", &["-version"]).await?;
+        let mut listing = command(&self.ffmpeg);
+        listing.args(["-hide_banner", "-encoders"]);
+        check_encoders(listing, &self.ffmpeg).await?;
         check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
         check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         check(&self.mkvextract, "mkvextract", &["--version"]).await?;
@@ -84,24 +90,65 @@ fn locate_in(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> PathBuf {
 }
 
 async fn check(path: &Path, tool: &'static str, args: &[&str]) -> Result<(), Error> {
+    let mut cmd = command(path);
+    cmd.args(args);
+    launch(cmd, path, tool).await.map(drop)
+}
+
+/// The stdout of `cmd`, which launches `tool` at `path`
+async fn launch(mut cmd: Command, path: &Path, tool: &'static str) -> Result<Vec<u8>, Error> {
     let unavailable = |source| Error::ToolUnavailable {
         tool,
         path: path.to_owned(),
         source,
     };
 
-    let mut cmd = command(path);
-    cmd.args(args);
     let output = output_within(TOOL_TIMEOUT, &mut cmd)
         .await
         .map_err(|_| unavailable(Some(std::io::ErrorKind::TimedOut.into())))?
         .map_err(|e| unavailable(Some(e)))?;
 
     if output.status.success() {
-        Ok(())
+        Ok(output.stdout)
     } else {
         Err(unavailable(None))
     }
+}
+
+/// Fails unless `listing`, the `-encoders` run of the ffmpeg at `path`,
+/// names the encoder of every [`AudioCodec`]
+async fn check_encoders(listing: Command, path: &Path) -> Result<(), Error> {
+    let listing = launch(listing, path, "ffmpeg").await?;
+    let encoders = missing_encoders(&String::from_utf8_lossy(&listing));
+    if encoders.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::EncodersMissing {
+            path: path.to_owned(),
+            encoders,
+        })
+    }
+}
+
+/// The encoders an encode can ask for that `listing` lacks. The listing
+/// is a legend that ends at a line of dashes, then a line for each
+/// encoder: its flags, its name and its description. A name is matched
+/// whole, since `opus` and `ac3_fixed` are encoders of their own
+fn missing_encoders(listing: &str) -> Vec<&'static str> {
+    let audio: Vec<&str> = listing
+        .lines()
+        .skip_while(|line| line.trim() != "------")
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next()?.starts_with('A').then(|| fields.next())?
+        })
+        .collect();
+
+    AudioCodec::ALL
+        .map(AudioCodec::encoder)
+        .into_iter()
+        .filter(|name| !audio.contains(name))
+        .collect()
 }
 
 #[cfg(test)]
@@ -119,6 +166,77 @@ mod tests {
             Err(Error::ToolUnavailable { tool, .. }) => assert_eq!(tool, "ffprobe"),
             other => panic!("expected ToolUnavailable, got: {other:?}"),
         }
+    }
+
+    /// What ffmpeg 8.1 prints for `-encoders` (abbreviated)
+    const ENCODERS: &str = "\
+Encoders:
+ V..... = Video
+ A..... = Audio
+ S..... = Subtitle
+ .F.... = Frame-level multithreading
+ ..S... = Slice-level multithreading
+ ...X.. = Codec is experimental
+ ....B. = Supports draw_horiz_band
+ .....D = Supports direct rendering method 1
+ ------
+ V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)
+ A....D aac                  AAC (Advanced Audio Coding)
+ A....D aac_mf               AAC via MediaFoundation (codec aac)
+ A....D ac3                  ATSC A/52A (AC-3)
+ A....D ac3_fixed            ATSC A/52A (AC-3) (codec ac3)
+ A....D eac3                 ATSC A/52 E-AC-3
+ A....D flac                 FLAC (Free Lossless Audio Codec)
+ A..X.D opus                 Opus
+ A....D libopus              libopus Opus (codec opus)
+ S..... srt                  SubRip subtitle (codec subrip)
+";
+
+    #[test]
+    fn an_encoder_is_found_by_its_whole_name() {
+        assert!(missing_encoders(ENCODERS).is_empty());
+
+        // the listing without the line of the encoder `name`
+        let without = |name: &str| -> String {
+            let kept = ENCODERS
+                .lines()
+                .filter(|line| line.split_whitespace().nth(1) != Some(name));
+            kept.map(|line| format!("{line}\n")).collect()
+        };
+        assert_eq!(
+            missing_encoders(&without("libopus")),
+            ["libopus"],
+            "the native `opus` is another encoder"
+        );
+        assert_eq!(missing_encoders(&without("ac3")), ["ac3"]);
+        assert_eq!(
+            missing_encoders("no listing"),
+            ["flac", "libopus", "aac", "eac3", "ac3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_fails_for_an_ffmpeg_that_lacks_an_encoder() {
+        #[cfg(windows)]
+        let script = "echo  ------ & echo  A....D flac & echo  A....D aac & echo  A....D ac3 & echo  A..X.D opus";
+        #[cfg(not(windows))]
+        let script = "echo ' ------'; echo ' A....D flac'; echo ' A....D aac'; echo ' A....D ac3'; echo ' A..X.D opus'";
+
+        let listing = crate::backends::script(script);
+        match check_encoders(listing, Path::new("ffmpeg")).await {
+            Err(e @ Error::EncodersMissing { .. }) => assert_eq!(
+                e.to_string(),
+                "`ffmpeg` at `ffmpeg` cannot encode with libopus, eac3"
+            ),
+            other => panic!("expected EncodersMissing, got: {other:?}"),
+        }
+
+        // a listing that fails is a tool that cannot be used
+        let failed = crate::backends::script("exit 3");
+        assert!(matches!(
+            check_encoders(failed, Path::new("ffmpeg")).await,
+            Err(Error::ToolUnavailable { tool: "ffmpeg", .. })
+        ));
     }
 
     #[test]

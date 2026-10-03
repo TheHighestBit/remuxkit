@@ -68,8 +68,6 @@ pub(crate) struct EncodedTrack<'a> {
     pub(crate) encode: AudioEncode,
     /// The source track as probed
     pub(crate) source: &'a AudioTrack,
-    // TODO: read it from the probe, once the probe has it
-    pub(crate) dialnorm: Option<i8>,
 }
 
 /// The arguments of one run that reads `input` once and writes each of
@@ -134,7 +132,6 @@ fn track_args(track: &EncodedTrack, n: usize) -> Vec<String> {
         stream,
         encode,
         source,
-        dialnorm,
     } = *track;
     let codec = encode.codec;
     let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
@@ -166,7 +163,7 @@ fn track_args(track: &EncodedTrack, n: usize) -> Vec<String> {
         AudioCodec::Eac3 | AudioCodec::Ac3 => {
             // the encoder writes -31 otherwise, which plays the track
             // louder than its source
-            if let Some(dialnorm) = dialnorm.filter(|level| (-31..=-1).contains(level)) {
+            if let Some(dialnorm) = source.dialnorm.filter(|level| (-31..=-1).contains(level)) {
                 args.extend([format!("-dialnorm:a:{n}"), dialnorm.to_string()]);
             }
             let surround_ex = source.extended_surround == Some(ExtendedSurround::SurroundEx);
@@ -409,7 +406,7 @@ progress=end
         }
     }
 
-    /// The encode of `source` as stream `stream`, with no dialnorm
+    /// The encode of `source` as stream `stream`
     pub(super) fn encoded(
         stream: u64,
         encode: AudioEncode,
@@ -419,7 +416,6 @@ progress=end
             stream,
             encode,
             source,
-            dialnorm: None,
         }
     }
 
@@ -428,11 +424,9 @@ progress=end
         let truehd = source("truehd", 6, "5.1(side)", 48_000);
         let mut eac3 = source("eac3", 6, "5.1(side)", 48_000);
         eac3.extended_surround = Some(ExtendedSurround::SurroundEx);
+        eac3.dialnorm = Some(-22);
         let opus = encoded(1, encoding(AudioCodec::Opus, Some(256)), &truehd);
-        let ac3 = EncodedTrack {
-            dialnorm: Some(-22),
-            ..encoded(2, encoding(AudioCodec::Ac3, Some(640)), &eac3)
-        };
+        let ac3 = encoded(2, encoding(AudioCodec::Ac3, Some(640)), &eac3);
         let flac = encoded(1, encoding(AudioCodec::Flac, None), &truehd);
 
         let outputs = [
@@ -506,11 +500,8 @@ progress=end
     #[test]
     fn each_encode_takes_what_its_encoder_and_its_source_need() {
         // the options of an encode after its codec and its rate
-        let rules = |encode: AudioEncode, source: &AudioTrack, dialnorm: Option<i8>| {
-            let track = EncodedTrack {
-                dialnorm,
-                ..encoded(1, encode, source)
-            };
+        let rules = |encode: AudioEncode, source: &AudioTrack| {
+            let track = encoded(1, encode, source);
             let skipped = if encode.bitrate_kbps.is_some() { 6 } else { 4 };
             track_args(&track, 0).split_off(skipped)
         };
@@ -523,59 +514,55 @@ progress=end
 
         // a downmix that was asked for, and Opus's stereo with its one mapping
         let stereo = downmixed(AudioCodec::Opus, Some(128), Downmix::Stereo);
-        assert_eq!(
-            rules(stereo, &truehd, None),
-            ["-filter:a:0", &matrix("stereo")]
-        );
+        assert_eq!(rules(stereo, &truehd), ["-filter:a:0", &matrix("stereo")]);
         let surround = downmixed(AudioCodec::Flac, None, Downmix::Surround51);
-        assert_eq!(
-            rules(surround, &truehd, None),
-            ["-filter:a:0", &matrix("5.1")]
-        );
+        assert_eq!(rules(surround, &truehd), ["-filter:a:0", &matrix("5.1")]);
 
         // the encoder's own, through the matrix too
         for codec in [AudioCodec::Eac3, AudioCodec::Ac3, AudioCodec::Aac] {
-            let own = rules(encoding(codec, Some(640)), &truehd, None);
+            let own = rules(encoding(codec, Some(640)), &truehd);
             assert_eq!(own, ["-filter:a:0", &matrix("5.1")], "{codec}");
         }
 
         // all eight channels as they are
-        let opus = rules(encoding(AudioCodec::Opus, Some(512)), &truehd, None);
+        let opus = rules(encoding(AudioCodec::Opus, Some(512)), &truehd);
         assert_eq!(opus, ["-mapping_family:a:0", "1"]);
-        assert!(rules(encoding(AudioCodec::Flac, None), &truehd, None).is_empty());
+        assert!(rules(encoding(AudioCodec::Flac, None), &truehd).is_empty());
 
         // a 5.1 E-AC-3 marked Surround EX at -27
         let mut eac3 = source("eac3", 6, "5.1(side)", 48_000);
         eac3.extended_surround = Some(ExtendedSurround::SurroundEx);
+        eac3.dialnorm = Some(-27);
         let ac3 = encoding(AudioCodec::Ac3, Some(640));
         assert_eq!(
-            rules(ac3, &eac3, Some(-27)),
+            rules(ac3, &eac3),
             ["-dialnorm:a:0", "-27", "-dsurex_mode:a:0", "on"]
         );
         let stereo = downmixed(AudioCodec::Ac3, Some(192), Downmix::Stereo);
         assert_eq!(
-            rules(stereo, &eac3, Some(-27)),
+            rules(stereo, &eac3),
             ["-filter:a:0", &matrix("stereo"), "-dialnorm:a:0", "-27"],
             "stereo has no surrounds to mark"
         );
         assert!(
-            rules(encoding(AudioCodec::Flac, None), &eac3, Some(-27)).is_empty(),
+            rules(encoding(AudioCodec::Flac, None), &eac3).is_empty(),
             "only AC-3 and E-AC-3 carry a dialnorm"
         );
         eac3.extended_surround = None;
-        assert!(rules(ac3, &eac3, Some(0)).is_empty(), "0 is no dialnorm");
+        eac3.dialnorm = Some(0);
+        assert!(rules(ac3, &eac3).is_empty(), "0 is no dialnorm");
 
         // AAC written at 48 kHz at most
         let high = source("flac", 2, "stereo", 96_000);
         let aac = encoding(AudioCodec::Aac, Some(256));
-        assert_eq!(rules(aac, &high, None), ["-ar:a:0", "48000"]);
-        assert!(rules(aac, &source("flac", 2, "stereo", 44_100), None).is_empty());
+        assert_eq!(rules(aac, &high), ["-ar:a:0", "48000"]);
+        assert!(rules(aac, &source("flac", 2, "stereo", 44_100)).is_empty());
 
         // a track of unknown channels may have more than two
         let Track::Audio(unknown) = crate::testing::audio(1) else {
             unreachable!()
         };
-        let opus = rules(encoding(AudioCodec::Opus, Some(128)), &unknown, None);
+        let opus = rules(encoding(AudioCodec::Opus, Some(128)), &unknown);
         assert_eq!(opus, ["-mapping_family:a:0", "1"]);
     }
 

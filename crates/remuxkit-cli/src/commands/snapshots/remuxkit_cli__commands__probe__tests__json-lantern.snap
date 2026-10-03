@@ -5,6 +5,7 @@ expression: json_report(&info)
 {
   "container": {
     "format": "matroska,webm",
+    "start_secs": 0.0,
     "duration_secs": 300.0,
     "size_bytes": 50094557,
     "bit_rate": 1335855,
@@ -27,6 +28,7 @@ expression: json_report(&info)
           "commentary": false,
           "original": false,
           "text_descriptions": false,
+          "start_secs": 0.0,
           "duration_secs": 300.0,
           "bit_rate": 1200000,
           "size_bytes": 45000000,
@@ -97,6 +99,7 @@ expression: json_report(&info)
           "commentary": false,
           "original": false,
           "text_descriptions": false,
+          "start_secs": 0.0,
           "duration_secs": 300.0,
           "bit_rate": 128000,
           "size_bytes": 4800000,
@@ -112,7 +115,8 @@ expression: json_report(&info)
         "profile": "LC",
         "commercial": null,
         "spatial": "None",
-        "extended_surround": null
+        "extended_surround": null,
+        "dialnorm": null
       }
     }
   ],

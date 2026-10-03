@@ -339,6 +339,7 @@ mod tests {
                 bed: Some("LFE".to_owned()),
             },
             extended_surround: None,
+            dialnorm: None,
         });
 
         assert_eq!(
@@ -358,6 +359,7 @@ mod tests {
             commercial: None,
             spatial: SpatialAudio::None,
             extended_surround: None,
+            dialnorm: None,
         })
     }
 
@@ -396,6 +398,7 @@ mod tests {
             attachments: Vec::new(),
             container: ContainerInfo {
                 format: Some("matroska,webm".to_owned()),
+                start_secs: Some(0.0),
                 duration_secs: Some(11315.584),
                 size_bytes: Some(34_215_479_539),
                 bit_rate: Some(24_189_987),

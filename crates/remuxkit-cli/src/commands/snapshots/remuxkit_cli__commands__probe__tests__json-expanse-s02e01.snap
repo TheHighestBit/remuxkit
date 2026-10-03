@@ -5,6 +5,7 @@ expression: json_report(&info)
 {
   "container": {
     "format": "matroska,webm",
+    "start_secs": 0.0,
     "duration_secs": 2728.373,
     "size_bytes": 5564375618,
     "bit_rate": 16315586,
@@ -27,6 +28,7 @@ expression: json_report(&info)
           "commentary": false,
           "original": false,
           "text_descriptions": false,
+          "start_secs": 0.0,
           "duration_secs": 2728.308,
           "bit_rate": 14485610,
           "size_bytes": 4940152763,
@@ -107,6 +109,7 @@ expression: json_report(&info)
           "commentary": false,
           "original": false,
           "text_descriptions": false,
+          "start_secs": 0.0,
           "duration_secs": 2728.373,
           "bit_rate": 1822916,
           "size_bytes": 621699704,
@@ -122,7 +125,8 @@ expression: json_report(&info)
         "profile": "DTS-HD MA",
         "commercial": "DTS-HD Master Audio",
         "spatial": "None",
-        "extended_surround": null
+        "extended_surround": null,
+        "dialnorm": null
       }
     },
     {
@@ -141,6 +145,7 @@ expression: json_report(&info)
           "commentary": false,
           "original": false,
           "text_descriptions": false,
+          "start_secs": 0.0,
           "duration_secs": 2728.373,
           "bit_rate": 74,
           "size_bytes": 24426,
@@ -168,6 +173,7 @@ expression: json_report(&info)
           "commentary": false,
           "original": false,
           "text_descriptions": false,
+          "start_secs": 0.0,
           "duration_secs": 2728.373,
           "bit_rate": 77,
           "size_bytes": 25893,
@@ -195,6 +201,7 @@ expression: json_report(&info)
           "commentary": false,
           "original": false,
           "text_descriptions": false,
+          "start_secs": 0.0,
           "duration_secs": 2728.373,
           "bit_rate": 73,
           "size_bytes": 24294,

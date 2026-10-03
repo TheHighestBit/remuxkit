@@ -27,6 +27,7 @@ pub fn common(index: u32) -> TrackCommon {
         commentary: false,
         original: false,
         text_descriptions: false,
+        start_secs: None,
         duration_secs: None,
         bit_rate: None,
         size_bytes: None,
@@ -110,6 +111,7 @@ pub fn audio(index: u32) -> Track {
         commercial: None,
         spatial: SpatialAudio::None,
         extended_surround: None,
+        dialnorm: None,
     })
 }
 
