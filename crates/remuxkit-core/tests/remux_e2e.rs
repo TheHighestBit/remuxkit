@@ -799,8 +799,10 @@ async fn an_encoded_track_is_kept_and_extracted_through_mkvmerge() {
     assert_eq!(report.outcome, JobOutcome::Success);
     assert_eq!(steps_announced(&events), [0, 1], "ffmpeg, then mkvmerge");
     assert!(events.contains(&JobEvent::Progress(1.0)));
-    // TODO: a clean verification, once verify knows an encoded track
-    assert!(!matches!(report.verification, Verification::Failed(_)));
+    match &report.verification {
+        Verification::Clean => {}
+        other => panic!("expected clean verification, got: {other:?}"),
+    }
 
     // the German track comes back as Opus, with the language ffmpeg left out
     let written = report.output.as_ref().expect("the output was probed");

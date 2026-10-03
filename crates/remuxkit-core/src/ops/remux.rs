@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use super::{STAGING_SUFFIX, transform};
+use super::{STAGING_SUFFIX, encode, transform};
 use crate::backends::mkvmerge;
 use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
-use crate::probe::{Attachment, MediaInfo};
-use crate::spec::{Edit, RemuxSpec, TrackFlag, attachment_name};
+use crate::probe::{Attachment, MediaInfo, TrackKind};
+use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, attachment_name};
 
 /// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
 pub(crate) fn staging_path(output: &Path) -> PathBuf {
@@ -56,6 +56,21 @@ pub(crate) fn verify(
 
     let actual: Vec<_> = output.selectable().collect();
 
+    // where the first video track starts, in its source file and in the
+    // output. An encoded track's start is measured from there on both
+    // sides, since its distance from the picture is what a viewer hears
+    // as sync. A job that keeps no video measures from 0
+    let is_video = |kind: TrackKind| kind == TrackKind::Video;
+    let video_starts = match spec.tracks.iter().find(|t| is_video(t.kind)) {
+        None => Some((0.0, 0.0)),
+        Some(selection) => {
+            let probe = probes.get(selection.source);
+            let source = probe.and_then(|p| p.track(selection.id)?.1.start_secs);
+            let written = actual.iter().find(|(kind, _)| is_video(*kind));
+            source.zip(written.and_then(|(_, common)| common.start_secs))
+        }
+    };
+
     if actual.len() != spec.tracks.len() {
         out.push(Divergence {
             track: None,
@@ -83,22 +98,24 @@ pub(crate) fn verify(
             continue; // the per-field checks would only cascade
         }
 
-        // a converted track is new to mkvmerge, so its UID is new too. The
-        // lowering resolved its edits from the source track, and the same
-        // values are expected back
-        // TODO: an encoded audio track is new to mkvmerge too
-        let converted = spec.transform(selected.track_ref()).and_then(|intents| {
-            let source = probes.get(selected.source)?.video(selected.id)?;
-            Some((intents, source))
-        });
-        let resolved = converted.map(|(_, source)| {
+        // a converted or an encoded track is new to mkvmerge, so its UID
+        // is new too. The lowering resolved its edits from the source
+        // track, and the same values are expected back
+        let probe = probes.get(selected.source);
+        let intents = spec.transform(selected.track_ref());
+        let converted = intents.zip(probe.and_then(|p| p.video(selected.id)));
+        let encode = intents.and_then(Intents::encode);
+        let encoded = encode.zip(probe.and_then(|p| p.audio(selected.id)));
+        let remade = (converted.map(|(_, source)| &source.common))
+            .or(encoded.map(|(_, source)| &source.common));
+        let resolved = remade.map(|source| {
             let mut selection = selected.clone();
-            transform::resolve(&mut selection, &source.common);
+            transform::resolve(&mut selection, source);
             selection
         });
         let selected = resolved.as_ref().unwrap_or(selected);
 
-        if converted.is_none()
+        if remade.is_none()
             && let (Some(expected), Some(actual)) = (selected.uid, common.uid)
             && expected != actual
         {
@@ -175,6 +192,21 @@ pub(crate) fn verify(
             }
 
             let short = transform::check(intents, source, video, &output.container, files);
+            out.extend(short.into_iter().map(|d| Divergence {
+                track: Some(position),
+                ..d
+            }));
+        }
+
+        if let Some((encode, source)) = encoded
+            && let Some(audio) = output.audio(u64::from(common.index))
+        {
+            let sync = intents.and_then(Intents::sync);
+            let placement = encode::Placement {
+                shift_secs: sync.map_or(0.0, |sync| sync.shift_ms as f64 / 1000.0),
+                video_starts,
+            };
+            let short = encode::check(&encode, source, audio, Some(&placement));
             out.extend(short.into_iter().map(|d| Divergence {
                 track: Some(position),
                 ..d
@@ -308,7 +340,8 @@ mod tests {
         VideoTrack,
     };
     use crate::spec::{
-        AttachmentSelection, DolbyVision, DvTarget, Intents, TrackRef, TrackTransform, VideoIntents,
+        AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget,
+        TrackRef, TrackSync, TrackTransform, VideoIntents,
     };
     use crate::testing::{common, info, plan_context, subtitle, video};
 
@@ -675,6 +708,104 @@ mod tests {
                 "track 0 language: expected \"eng\", got (none)",
                 "track 0 colour primaries: expected 9, got (none)",
             ]
+        );
+    }
+
+    #[test]
+    fn an_encoded_track_is_checked_against_its_source_and_its_encode() {
+        let sound = |file: &mut MediaInfo, edit: &dyn Fn(&mut crate::probe::AudioTrack)| {
+            let Track::Audio(a) = &mut file.tracks[1] else {
+                unreachable!()
+            };
+            edit(a);
+        };
+        let mut source = info(vec![video(0), audio(common(1))]);
+        source.tracks[0].common_mut().unwrap().start_secs = Some(0.0);
+        sound(&mut source, &|a| {
+            a.common.codec = "truehd".to_owned();
+            a.common.uid = Some(222);
+            a.common.language = Some("eng".to_owned());
+            a.common.title = Some("Main".to_owned());
+            a.common.default = true;
+            a.common.start_secs = Some(0.0);
+            a.common.duration_secs = Some(100.0);
+            a.channels = Some(8);
+        });
+        let encoding = |sync: Option<TrackSync>| TrackTransform {
+            track: TrackRef::input(1),
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(AudioEncode {
+                    codec: AudioCodec::Flac,
+                    bitrate_kbps: None,
+                    downmix: None,
+                }),
+                sync,
+            }),
+        };
+        let mut spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+        spec.transforms = vec![encoding(None)];
+        let checked = |spec: &RemuxSpec, output: &MediaInfo| {
+            lines(&verify(spec, &plan_context(&source), output))
+        };
+
+        // the FLAC as mkvmerge wrote it, with the UID ffmpeg drew and the
+        // edits the lowering passed on
+        let mut done = source.clone();
+        sound(&mut done, &|a| {
+            a.common.codec = "flac".to_owned();
+            a.common.uid = Some(999);
+        });
+        assert_eq!(checked(&spec, &done), Vec::<String>::new());
+
+        // the track as it was
+        assert_eq!(
+            checked(&spec, &source),
+            ["track 1 codec: expected flac, got truehd"]
+        );
+
+        // what ffmpeg leaves out and the lowering should have passed on
+        let mut stripped = done.clone();
+        sound(&mut stripped, &|a| {
+            a.common.language = None;
+            a.common.title = None;
+            a.common.default = false;
+            a.channels = Some(6);
+        });
+        assert_eq!(
+            checked(&spec, &stripped),
+            [
+                "track 1 default flag: expected set, got unset",
+                "track 1 language: expected \"eng\", got (none)",
+                "track 1 name: expected \"Main\", got (none)",
+                "track 1 channels: expected 8, got 6",
+            ]
+        );
+
+        // a sync moves the start the encode is expected at
+        let later = Some(TrackSync {
+            shift_ms: 1500,
+            stretch: None,
+        });
+        spec.transforms = vec![encoding(later)];
+        assert_eq!(
+            checked(&spec, &done),
+            ["track 1 start: expected 1.500 s, got 0.000 s"]
+        );
+        let mut moved = done.clone();
+        sound(&mut moved, &|a| a.common.start_secs = Some(1.5));
+        assert_eq!(checked(&spec, &moved), Vec::<String>::new());
+
+        // a track that is only synced is mkvmerge's own copy, UID and all
+        spec.transforms = vec![TrackTransform {
+            track: TrackRef::input(1),
+            intents: Intents::Audio(AudioIntents {
+                encode: None,
+                sync: later,
+            }),
+        }];
+        assert_eq!(
+            checked(&spec, &done),
+            ["track 1 uid: expected 222, got 999"]
         );
     }
 }

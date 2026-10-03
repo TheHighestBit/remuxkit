@@ -1,16 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use super::{STAGING_SUFFIX, transform};
+use super::{STAGING_SUFFIX, encode, transform};
 use crate::backends::mkvextract;
 use crate::job::{Divergence, Extracted};
 use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::{
-    self, Attachment, HdrMetadataFile, MediaInfo, TrackCommon, TrackKind, VideoTrack,
+    self, Attachment, AudioTrack, HdrMetadataFile, MediaInfo, TrackCommon, TrackKind, VideoTrack,
 };
 use crate::spec::{
-    Destination, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, same_path,
+    AudioEncode, Destination, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec,
+    TrackFlag, TrackRef, TrackSelection, same_path,
 };
 use crate::tools::Tools;
 
@@ -321,18 +321,33 @@ pub(crate) async fn verify(
                 Err(_) => Found::Unreadable,
             },
         };
-        let source = probes.get(track.source).and_then(|p| p.video(track.id));
+        let probe = probes.get(track.source);
+        let intents = spec.transform(track);
+        let converted = intents
+            .zip(probe.and_then(|p| p.video(track.id)))
+            .map(|(intents, source)| Made::Converted(intents, source));
+        let encoded = (intents.and_then(Intents::encode))
+            .zip(probe.and_then(|p| p.audio(track.id)))
+            .map(|(encode, source)| Made::Encoded(encode, source));
         divergences.extend(track_check(
             &name,
             kind,
             codec,
-            spec.transform(track).zip(source),
+            converted.or(encoded),
             found,
             files,
         ));
     }
 
     (extracted, divergences)
+}
+
+/// The step that made an extracted file's stream out of its source track
+enum Made<'a> {
+    /// A conversion that follows the video track's intents
+    Converted(&'a Intents, &'a VideoTrack),
+    /// An encode of the audio track
+    Encoded(AudioEncode, &'a AudioTrack),
 }
 
 /// What the driver found at an extraction's path
@@ -361,13 +376,14 @@ fn extracted_codec<'a>(
     ))
 }
 
-/// An extracted file against the track it came from. `converted` is the
-/// intents of its conversion with the source track, when it had one
+/// An extracted file against the track it came from. `made` is the
+/// conversion or the encode that made its stream. It is `None` for a
+/// stream written as the source has it
 fn track_check(
     name: &str,
     kind: TrackKind,
     codec: &str,
-    converted: Option<(&Intents, &VideoTrack)>,
+    made: Option<Made>,
     found: Found,
     files: &HdrMetadataFiles,
 ) -> Option<Divergence> {
@@ -379,18 +395,21 @@ fn track_check(
             let tracks: Vec<_> = file.selectable().collect();
             match tracks[..] {
                 [(k, c)] if k == kind && same_codec(codec, &c.codec) => {
-                    let video = file.video(u64::from(c.index));
-                    return converted
-                        .zip(video)
-                        .and_then(|((intents, source), video)| {
+                    let id = u64::from(c.index);
+                    let short = match made {
+                        Some(Made::Converted(intents, source)) => file.video(id).map(|video| {
                             transform::check(intents, source, video, &file.container, files)
-                                .into_iter()
-                                .next()
-                        })
-                        .map(|d| Divergence {
-                            field: format!("extracted {name} {}", d.field),
-                            ..d
-                        });
+                        }),
+                        Some(Made::Encoded(encode, source)) => file
+                            .audio(id)
+                            .map(|audio| encode::check(&encode, source, audio, None)),
+                        None => None,
+                    };
+                    let first = short.and_then(|short| short.into_iter().next());
+                    return first.map(|d| Divergence {
+                        field: format!("extracted {name} {}", d.field),
+                        ..d
+                    });
                 }
                 [(k, c)] => format!("{k} ({})", c.codec),
                 [] => "no tracks".to_owned(),
@@ -942,7 +961,7 @@ mod tests {
             Found::Probed(file)
         };
         let check = |intents: Option<&Intents>, found: Found| {
-            let converted = intents.map(|i| (i, &*source));
+            let converted = intents.map(|i| Made::Converted(i, &source));
             track_check(
                 "clip.hevc",
                 TrackKind::Video,
@@ -964,6 +983,48 @@ mod tests {
             Some("extracted clip.hevc RPU profile: expected 8, got (none)")
         );
         assert_eq!(check(None, stream(Some(7))), None, "no intent, no promise");
+    }
+
+    #[test]
+    fn an_encoded_file_must_be_what_its_encode_asks() {
+        use crate::spec::{AudioCodec, Downmix};
+
+        let sound = |codec: &str, channels: u32| {
+            let Track::Audio(mut sound) = audio(common(0)) else {
+                unreachable!()
+            };
+            sound.common.codec = codec.to_owned();
+            sound.channels = Some(channels);
+            sound
+        };
+        let source = sound("truehd", 8);
+        let encode = AudioEncode {
+            codec: AudioCodec::Flac,
+            bitrate_kbps: None,
+            downmix: Some(Downmix::Stereo),
+        };
+        let check = |codec: &str, channels: u32| {
+            let file = info(vec![Track::Audio(sound(codec, channels))]);
+            track_check(
+                "clip.en.flac",
+                TrackKind::Audio,
+                "flac",
+                Some(Made::Encoded(encode, &source)),
+                Found::Probed(file),
+                &HdrMetadataFiles::new(),
+            )
+            .map(|d| d.to_string())
+        };
+
+        assert_eq!(check("flac", 2), None);
+        assert_eq!(
+            check("flac", 8).as_deref(),
+            Some("extracted clip.en.flac channels: expected 2, got 8")
+        );
+        assert_eq!(
+            check("truehd", 8).as_deref(),
+            Some("extracted clip.en.flac: expected audio (flac), got audio (truehd)")
+        );
     }
 
     #[test]
