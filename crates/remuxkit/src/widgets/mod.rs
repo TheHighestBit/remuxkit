@@ -92,11 +92,16 @@ pub fn action<'a, Message>(label: &'a str) -> Button<'a, Message, Theme> {
         .padding([8, 12])
 }
 
-/// The small `×` that takes a row or strip away
-pub fn close<'a, Message>() -> Button<'a, Message, Theme> {
-    button(theme::icon::glyph(theme::icon::CLOSE).size(theme::text::SMALL))
+/// A small button that shows `glyph` alone, without a frame
+pub fn glyph_button<'a, Message>(glyph: char) -> Button<'a, Message, Theme> {
+    button(theme::icon::glyph(glyph).size(theme::text::SMALL))
         .padding([2, 4])
         .style(theme::button::ghost)
+}
+
+/// The small `×` that takes a row or strip away
+pub fn close<'a, Message>() -> Button<'a, Message, Theme> {
+    glyph_button(theme::icon::CLOSE)
 }
 
 /// A warning or error line: a 2px rule on an 8% ground, no box

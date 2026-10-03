@@ -13,7 +13,7 @@ use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
     AttachmentSelection, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, TrackTransform, same_path,
+    TrackSelection, TrackTransform, kept_values, same_path,
 };
 
 use super::processing::{self, Pane, Scope};
@@ -52,15 +52,7 @@ pub fn update(
                 include(spec, order, parked.remove(at), sources);
             }
         }
-        Message::KeepAll(kind) => {
-            let (back, stay) = std::mem::take(parked)
-                .into_iter()
-                .partition(|t| t.kind == kind);
-            *parked = stay;
-            for selection in back {
-                include(spec, order, selection, sources);
-            }
-        }
+        Message::KeepAll(kind) => include_parked(spec, parked, order, sources, |t| t.kind == kind),
         Message::Move(track, to) => {
             let kind_of = |track: TrackRef| {
                 spec.tracks
@@ -140,9 +132,10 @@ pub fn update(
             let Some(source) = source_track(sources, track) else {
                 return Task::none();
             };
+            let kept = kept_values(track, source);
             let Some(set) = spec
                 .track_mut(track)
-                .map(|t| t.flag(flag).unwrap_or(flag.of(source)))
+                .map(|t| t.flag(flag).unwrap_or(flag.of(&kept)))
             else {
                 return Task::none();
             };
@@ -173,6 +166,30 @@ pub fn update(
             set_intents(spec, track, intents);
             let after = extraction_extension(spec, track, &source.common);
             replace_extraction_extension(spec, track, before, after);
+        }
+        Message::AddDerived(track) => {
+            let base = track.base();
+            let Some(source @ Track::Audio(audio)) = self::track(sources, base) else {
+                return Task::none();
+            };
+            // the lowest number no row of the track has
+            let Some(number) = (1..=u16::MAX).find(|n| !order.contains(&base.nth_derived(*n)))
+            else {
+                return Task::none();
+            };
+            let derived = base.nth_derived(number);
+            let Some(selection) = TrackSelection::keeping_derived(derived, source) else {
+                return Task::none();
+            };
+
+            // past the source track's row and the rows already derived from it
+            let last = order.iter().rposition(|r| r.base() == base);
+            order.insert(last.map_or(order.len(), |at| at + 1), derived);
+            include(spec, order, selection, sources);
+            let encode = Some(processing::starting_derived_encode(audio));
+            let intents = Intents::of(TrackKind::Audio).with_encode(encode);
+            set_intents(spec, derived, intents);
+            state.processing = Some(Pane::new(Scope::Track(derived)));
         }
         Message::Processing(track) => {
             // the open pane's gear opens it again, keeping what is typed
@@ -319,7 +336,7 @@ pub fn update(
                 return Task::none();
             };
             if let Some(t) = spec.track_mut(track) {
-                t.name = edit(name, source.title.as_deref());
+                t.name = edit(name, kept_values(track, source).title.as_deref());
             }
         }
         Message::Language(track, language) => {
@@ -338,6 +355,9 @@ pub fn update(
         // drop whatever was typed so the next picker opens clean
         Message::LanguagePickerClosed => state.reset_picker(),
     }
+
+    keep_unextracted_derived(spec, parked, order, sources);
+
     Task::none()
 }
 
@@ -395,8 +415,12 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
             ..
         } => {
             // an audio track's encode and its sync have a line each, and
-            // each line takes back its own intent
+            // each line takes back its own intent. A derived track is made
+            // of its encode alone, so its encode line removes the track
             match (change, spec.transform(*track).cloned()) {
+                (TransformChange::AudioEncode { .. }, _) if track.is_derived() => {
+                    remove(spec, parked, order, *track);
+                }
                 (TransformChange::AudioEncode { .. }, Some(intents)) => {
                     set_intents(spec, *track, intents.with_encode(None));
                 }
@@ -430,6 +454,8 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
             |a| !matches!(a, AttachmentSelection::Attach { path: p, .. } if same_path(p, path)),
         ),
     }
+
+    keep_unextracted_derived(spec, parked, order, sources);
     state.close_missing(order);
 }
 
@@ -541,23 +567,63 @@ fn edit(new: String, source: Option<&str>) -> Edit<String> {
     }
 }
 
-/// Completely removes a track from the spec, given it is from an extra
+/// Removes a borrowed track or a derived track from the spec. A borrowed
+/// track takes its derived tracks along. An input track stays
 fn remove(
     spec: &mut RemuxSpec,
     parked: &mut Vec<TrackSelection>,
     order: &mut Vec<TrackRef>,
     track: TrackRef,
 ) {
-    if track.source == 0 {
+    if track.source == 0 && !track.is_derived() {
         return;
     }
 
-    spec.tracks.retain(|t| t.track_ref() != track);
-    parked.retain(|t| t.track_ref() != track);
-    order.retain(|r| *r != track);
+    let is_removed = |r: TrackRef| r == track || (!track.is_derived() && r.base() == track);
+    spec.tracks.retain(|t| !is_removed(t.track_ref()));
+    parked.retain(|t| !is_removed(t.track_ref()));
+    order.retain(|r| !is_removed(*r));
     // the track's stream, RPUs and HDR10+
-    spec.extracts.retain(|e| e.subject().track() != Some(track));
-    spec.transforms.retain(|t| t.track != track);
+    spec.extracts
+        .retain(|e| !e.subject().track().is_some_and(is_removed));
+    spec.transforms.retain(|t| !is_removed(t.track));
+}
+
+/// Keep each excluded derived track that is not extracted. A derived
+/// track is made of its encode alone. An excluded derived track that is
+/// not extracted writes nothing. Only its × removes it
+fn keep_unextracted_derived(
+    spec: &mut RemuxSpec,
+    parked: &mut Vec<TrackSelection>,
+    order: &[TrackRef],
+    sources: &[MediaInfo],
+) {
+    let extracted = |track| {
+        let subject = ExtractRef::Track(track);
+        spec.extracts.iter().any(|e| e.subject() == subject)
+    };
+    let unextracted: Vec<TrackRef> = (parked.iter())
+        .map(TrackSelection::track_ref)
+        .filter(|track| track.is_derived() && !extracted(*track))
+        .collect();
+
+    include_parked(spec, parked, order, sources, |t| {
+        unextracted.contains(&t.track_ref())
+    });
+}
+
+/// Put each parked track `is_included` picks back among the kept ones
+fn include_parked(
+    spec: &mut RemuxSpec,
+    parked: &mut Vec<TrackSelection>,
+    order: &[TrackRef],
+    sources: &[MediaInfo],
+    mut is_included: impl FnMut(&TrackSelection) -> bool,
+) {
+    let back: Vec<TrackSelection> = parked.extract_if(.., |t| is_included(t)).collect();
+    for selection in back {
+        include(spec, order, selection, sources);
+    }
 }
 
 /// Take the extraction of `subject` out; returns true if it was there
@@ -2433,6 +2499,168 @@ mod tests {
         };
         b.reset(sync);
         assert_eq!(left(&b), (true, false), "the encode stays");
+    }
+
+    /// The first track derived from track 2
+    fn derived() -> TrackRef {
+        input(2).nth_derived(1)
+    }
+
+    /// Whether the spec keeps the first track derived from track 2
+    fn keeps_derived(b: &Bench) -> bool {
+        refs(&b.edits.spec).contains(&derived())
+    }
+
+    #[test]
+    fn a_derived_track_is_added_after_its_source_track_and_opens_its_processing() {
+        let mut b = extractable_file();
+        b.send(Message::AddDerived(input(2)));
+        let rows = [input(1), input(2), derived(), input(3)];
+        assert_eq!(b.edits.order, rows);
+        assert_eq!(refs(&b.edits.spec), rows);
+        let encode = b.edits.spec.transform(derived()).and_then(Intents::encode);
+        let encode = encode.expect("a derived track is made of its encode");
+        assert_eq!(
+            (encode.codec, encode.bitrate_kbps),
+            (AudioCodec::Ac3, Some(640))
+        );
+        assert_eq!(b.state.processing(), Some(Scope::Track(derived())));
+        assert_eq!(errors(&b), Vec::new());
+
+        // the next one takes the next number, and the place after the first
+        b.send(Message::AddDerived(input(2)));
+        let second = input(2).nth_derived(2);
+        assert_eq!(
+            b.edits.order,
+            [input(1), input(2), derived(), second, input(3)]
+        );
+
+        // a number a removed row leaves free is taken again
+        b.send(Message::Remove(derived()));
+        b.send(Message::AddDerived(input(2)));
+        assert_eq!(
+            b.edits.order,
+            [input(1), input(2), second, derived(), input(3)]
+        );
+    }
+
+    #[test]
+    fn a_derived_row_leaves_through_its_close() {
+        let mut b = extractable_file();
+        b.send(Message::AddDerived(input(2)));
+        b.send(Message::Extract(derived()));
+        b.send(Message::Remove(derived()));
+        assert_eq!(b.edits.order, [1, 2, 3].map(input));
+        assert!(b.edits.spec.transforms.is_empty());
+        assert!(b.edits.spec.extracts.is_empty());
+        assert_eq!(b.state.processing(), None, "its pane closes with it");
+
+        // a borrowed row takes the rows derived from it along
+        b.add(TrackKind::Audio, "x.mkv", info(vec![audio(0, false)]));
+        b.send(Message::AddDerived(borrowed(0)));
+        assert!(b.edits.order.contains(&borrowed(0).nth_derived(1)));
+        b.send(Message::Remove(borrowed(0)));
+        assert_eq!(b.edits.order, [1, 2, 3].map(input));
+        assert!(b.edits.spec.transforms.is_empty());
+
+        // an input row has no ×
+        b.send(Message::Remove(input(2)));
+        assert_eq!(b.edits.order, [1, 2, 3].map(input));
+    }
+
+    #[test]
+    fn a_derived_track_is_excluded_only_while_it_is_extracted() {
+        let mut b = extractable_file();
+        b.send(Message::AddDerived(input(2)));
+        b.send(Message::Toggle(derived()));
+        assert!(keeps_derived(&b), "nothing else would carry it");
+        b.send(Message::ExcludeAll(TrackKind::Audio));
+        assert_eq!(refs(&b.edits.spec), [derived()]);
+
+        // excluding its source track leaves it kept
+        b.send(Message::KeepAll(TrackKind::Audio));
+        b.send(Message::Toggle(input(2)));
+        assert!(keeps_derived(&b));
+        assert_eq!(errors(&b), Vec::new());
+
+        b.send(Message::Extract(derived()));
+        b.send(Message::Toggle(derived()));
+        assert!(!keeps_derived(&b), "its extraction carries it");
+        assert_eq!(errors(&b), Vec::new());
+
+        // once the extraction is cleared, the track is kept again
+        b.send(Message::Extract(derived()));
+        assert!(keeps_derived(&b));
+        b.send(Message::Extract(derived()));
+        b.send(Message::Toggle(derived()));
+        b.send(Message::ExtractNone(TrackKind::Audio));
+        assert!(keeps_derived(&b));
+    }
+
+    #[test]
+    fn the_add_line_and_the_encode_line_of_a_derived_track_take_it_away() {
+        let mut b = extractable_file();
+        let line = |b: &Bench, wanted: fn(&Change) -> bool| {
+            let mut lines = changes(&b.edits.spec, &b.context).into_iter();
+            lines.find(wanted).expect("the derived track has the line")
+        };
+        let is_add = |c: &Change| matches!(c, Change::Add { .. });
+        let is_encode = |c: &Change| {
+            matches!(
+                c,
+                Change::Transform {
+                    change: TransformChange::AudioEncode { .. },
+                    ..
+                }
+            )
+        };
+
+        b.send(Message::AddDerived(input(2)));
+        b.reset(&line(&b, is_add));
+        assert_eq!(b.edits.order, [1, 2, 3].map(input));
+        assert!(b.edits.spec.transforms.is_empty());
+
+        b.send(Message::AddDerived(input(2)));
+        b.send(Message::SyncSwitch(Scope::Track(derived()), true));
+        b.reset(&line(&b, is_encode));
+        assert_eq!(b.edits.order, [1, 2, 3].map(input));
+        assert!(b.edits.spec.transforms.is_empty(), "its sync goes with it");
+        assert_eq!(b.state.processing(), None);
+    }
+
+    #[test]
+    fn a_derived_track_starts_without_a_name_and_with_its_default_off() {
+        let mut b = extractable_file();
+        if let Track::Audio(source) = &mut b.context.sources[0].tracks[0] {
+            source.common.title = Some("Main".to_owned());
+        }
+        let first = input(1).nth_derived(1);
+        b.send(Message::AddDerived(input(1)));
+        let selection = |b: &Bench| b.edits.spec.tracks[1].clone();
+        assert_eq!(selection(&b).track_ref(), first);
+
+        // the name of its source track is a name it has to be given
+        b.send(Message::Name(first, "Main".to_owned()));
+        assert_eq!(selection(&b).name, Edit::Set("Main".to_owned()));
+        b.send(Message::Name(first, String::new()));
+        assert_eq!(selection(&b).name, Edit::Keep);
+
+        // its source track is the default, and the derived track is not
+        b.send(Message::Flag(first, TrackFlag::Default));
+        assert_eq!(selection(&b).default, Some(true));
+    }
+
+    #[test]
+    fn a_kept_derived_track_changes_the_container_and_an_extracted_one_does_not() {
+        let mut b = extractable_file();
+        b.send(Message::AddDerived(input(2)));
+        b.send(Message::Extract(derived()));
+        b.edits.sync_destination(&b.context);
+        assert_eq!(b.edits.spec.destination, Destination::new_file("out.mkv"));
+
+        b.send(Message::Toggle(derived()));
+        b.edits.sync_destination(&b.context);
+        assert_eq!(b.edits.spec.destination, Destination::Untouched);
     }
 
     #[test]

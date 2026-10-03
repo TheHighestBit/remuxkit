@@ -212,6 +212,9 @@ pub enum Message {
     /// One control of an audio track's encode section says what it now
     /// holds
     AudioEdit(TrackRef, AudioEdit),
+    /// Add a track derived from this track and show its PROCESSING. The
+    /// derived track is an encode of this track
+    AddDerived(TrackRef),
     /// Show a track's or a class's PROCESSING view in the right pane.
     /// `None` returns to the job
     Processing(Option<Scope>),

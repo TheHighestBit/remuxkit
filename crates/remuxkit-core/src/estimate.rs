@@ -89,11 +89,7 @@ fn encoded<'a>(
 /// The size of the track `common` of `probe` once `encode` has encoded
 /// it. It is the encode's bitrate times the track's length. It is `None`
 /// when the codec is lossless or the length is unknown
-pub(crate) fn encoded_size(
-    encode: AudioEncode,
-    common: &TrackCommon,
-    probe: &MediaInfo,
-) -> Option<u64> {
+pub fn encoded_size(encode: AudioEncode, common: &TrackCommon, probe: &MediaInfo) -> Option<u64> {
     let kbps = encode.bitrate_kbps?;
     // a bare stream's length is its file's
     let secs = (common.duration_secs.or(probe.container.duration_secs))

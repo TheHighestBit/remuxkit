@@ -9,10 +9,14 @@ use remuxkit_core::probe::{
     AudioTrack, ContainerInfo, SpatialAudio, SubtitleKind, SubtitleTrack, TrackCommon, TrackKind,
     VideoTrack,
 };
-use remuxkit_core::spec::{Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection};
+use remuxkit_core::spec::{
+    AudioEncode, Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection, derived_baseline,
+    kbps_label,
+};
 
 use super::labels::{
-    audio_format, codec_label, extended_surround_chip, hdr_chips, layout, short_layout, spatial_tip,
+    audio_format, channels_label, codec_label, extended_surround_chip, hdr_chips, layout,
+    short_layout, spatial_tip,
 };
 use super::languages::Entry;
 use super::{Message, Scope, State};
@@ -21,7 +25,8 @@ use crate::widgets::{self, Chip, chip, lead, mono, tipped};
 
 /// The drag grip's gutter
 pub(super) const HANDLE: f32 = 18.0;
-pub(super) const OUT: f32 = 34.0;
+/// Wide enough for a derived track of an extra, `#A0.1`
+pub(super) const OUT: f32 = 46.0;
 pub(super) const FORMAT: f32 = 200.0;
 pub(super) const SIZE: f32 = 112.0;
 /// The picker's menu is exactly as wide as its box,
@@ -31,7 +36,8 @@ pub(super) const FLAGS: f32 = 96.0;
 pub(super) const EXTRACT: f32 = 64.0;
 /// The gear that opens a track's PROCESSING
 pub(super) const OP: f32 = 26.0;
-/// A borrowed row's ×, past every column; its strips keep the slot
+/// The × of a borrowed row or a derived row, past every column. The
+/// row's strips keep the slot
 pub(super) const CLOSE: f32 = 22.0;
 pub(super) const GAP: f32 = 10.0;
 pub(super) const ROW_PAD: Padding = Padding {
@@ -61,7 +67,8 @@ pub(super) struct TrackRow<'a> {
     pub(super) kept: bool,
     /// The track's title as the spec leaves it
     pub(super) title: Option<String>,
-    /// The source's title while the spec renames the track: what `↺` restores
+    /// The title `↺` restores while the spec renames the track. It is the
+    /// title the `Keep` edit keeps
     pub(super) reset: Option<String>,
     /// The format of the stream: codec · geometry · rate
     pub(super) format: String,
@@ -70,6 +77,8 @@ pub(super) struct TrackRow<'a> {
     pub(super) chips: Vec<Chip>,
     /// A borrowed track's file, behind its `#A0`
     pub(super) source: Option<&'a Path>,
+    /// The track a derived track is made of, behind its `#1.1`
+    pub(super) derived_from: Option<TrackRef>,
     /// mkvextract can write the track, so the row offers the pill
     pub(super) extractable: bool,
     /// The file the track goes to while the pill is set
@@ -104,7 +113,7 @@ pub(super) fn video_row<'a>(
         facts.push("interlaced".to_owned());
     }
 
-    let mut row = common_row(&v.common, selection, facts);
+    let mut row = common_row(&v.common, &v.common, selection, facts);
     row.chips.extend(hdr_chips(v));
     row.warnings = v
         .mismatches(container)
@@ -124,7 +133,7 @@ pub(super) fn audio_row<'a>(
     facts.extend(a.sample_rate.map(format_khz));
     facts.extend(a.common.bit_rate.map(format_bitrate));
 
-    let mut row = common_row(&a.common, selection, facts);
+    let mut row = common_row(&a.common, &a.common, selection, facts);
     match a.spatial {
         SpatialAudio::None => {}
         SpatialAudio::Atmos { .. } => row
@@ -135,6 +144,25 @@ pub(super) fn audio_row<'a>(
     row.chips.extend(extended_surround_chip(a));
 
     row
+}
+
+/// The row of a track derived from `a`. FORMAT shows what `encode` makes
+/// of the track, such as `AC-3 · 5.1 · 640 kbps`. The name and the flags
+/// start at the derived track's baseline. The baseline has no name and
+/// has the default flag off
+pub(super) fn derived_row<'a>(
+    a: &'a AudioTrack,
+    selection: Option<&'a TrackSelection>,
+    encode: Option<AudioEncode>,
+) -> TrackRow<'a> {
+    let mut facts = Vec::new();
+    if let Some(encode) = encode {
+        facts.push(encode.codec.to_string());
+        facts.extend(encode.encoded_channels(a.channels).map(channels_label));
+        facts.extend(encode.bitrate_kbps.map(kbps_label));
+    }
+
+    common_row(&a.common, &derived_baseline(&a.common), selection, facts)
 }
 
 pub(super) fn subtitle_row<'a>(
@@ -152,20 +180,23 @@ pub(super) fn subtitle_row<'a>(
     }
     facts.extend(s.common.bit_rate.map(format_bitrate));
 
-    common_row(&s.common, selection, facts)
+    common_row(&s.common, &s.common, selection, facts)
 }
 
-/// The parts every track kind shares
+/// The parts every track kind shares. `c` is the probed track.
+/// `kept_values` holds the values the selection's `Keep` edits keep. They
+/// are the probed track's own, or the baseline of a derived track
 fn common_row<'a>(
     c: &'a TrackCommon,
+    kept_values: &TrackCommon,
     selection: Option<&'a TrackSelection>,
     facts: Vec<String>,
 ) -> TrackRow<'a> {
-    let source = || c.title.clone().unwrap_or_default();
+    let kept_title = || kept_values.title.clone().unwrap_or_default();
     let (title, reset) = match selection.map(|s| &s.name) {
-        Some(Edit::Set(name)) => (Some(name.clone()), Some(source())),
-        Some(Edit::Clear) => (None, Some(source())),
-        Some(Edit::Keep) | None => (c.title.clone(), None),
+        Some(Edit::Set(name)) => (Some(name.clone()), Some(kept_title())),
+        Some(Edit::Clear) => (None, Some(kept_title())),
+        Some(Edit::Keep) | None => (kept_values.title.clone(), None),
     };
 
     let language = selection
@@ -177,8 +208,8 @@ fn common_row<'a>(
     let flags = TrackFlag::ALL
         .into_iter()
         .map(|flag| {
-            let set = selection.and_then(|s| s.flag(flag)).unwrap_or(flag.of(c));
-            (flag, set)
+            let kept = flag.of(kept_values);
+            (flag, selection.and_then(|s| s.flag(flag)).unwrap_or(kept))
         })
         .collect();
 
@@ -192,7 +223,8 @@ fn common_row<'a>(
     }
 }
 
-/// One track. Pressing the row flips keep/exclude
+/// One track. Pressing the row flips keep/exclude. A derived row flips
+/// only while it is extracted
 pub(super) fn track_row<'a>(
     r: TrackRow<'a>,
     state: &'a State,
@@ -208,6 +240,7 @@ pub(super) fn track_row<'a>(
         size,
         chips,
         source,
+        derived_from,
         extractable,
         extract,
         hdr_metadata_extracts,
@@ -218,6 +251,11 @@ pub(super) fn track_row<'a>(
         warnings,
     } = r;
     let borrowed = id.is_some_and(|r| r.source != 0);
+    // a borrowed row and a derived row leave through their ×
+    let removable = borrowed || derived_from.is_some();
+    // a derived track is made of its encode alone, so it is excluded only
+    // while an extraction carries it
+    let toggles = derived_from.is_none() || extract.is_some();
     let editable = id.filter(|_| kept);
 
     // full-strength ink means a value exists; dim means the row is off
@@ -227,7 +265,7 @@ pub(super) fn track_row<'a>(
         theme::text::faint
     };
 
-    let derived: fn(&Theme) -> text::Style = if kept {
+    let fact_ink: fn(&Theme) -> text::Style = if kept {
         theme::text::dim
     } else {
         theme::text::faint
@@ -241,7 +279,11 @@ pub(super) fn track_row<'a>(
     .style(theme::text::color(out))
     .width(OUT)
     .center();
-    let out = tipped(out.into(), source.map(|p| p.display().to_string()));
+    let out_tip = match derived_from {
+        Some(from) => Some(format!("from #{from}")),
+        None => source.map(|p| p.display().to_string()),
+    };
+    let out = tipped(out.into(), out_tip);
 
     let name: Element<'_, Message> = match editable {
         Some(id) if state.naming == Some(id) => {
@@ -285,7 +327,7 @@ pub(super) fn track_row<'a>(
         .align_y(Center);
     if !compact {
         line = line
-            .push(format_cell(format, derived))
+            .push(format_cell(format, fact_ink))
             .push(container(mono(size.map_or("—".to_owned(), format_size)).style(ink)).width(SIZE));
     }
 
@@ -371,16 +413,16 @@ pub(super) fn track_row<'a>(
     line = line.push(container(gear).width(OP));
 
     // past every column, so the width of nothing else can hide it
-    if let Some(id) = id.filter(|_| borrowed) {
+    if let Some(id) = id.filter(|_| removable) {
         line = line.push(widgets::close().width(CLOSE).on_press(Message::Remove(id)));
     }
 
     let strips = extract
-        .map(|path| extract_strip(path, id.map(ExtractRef::Track), borrowed))
+        .map(|path| extract_strip(path, id.map(ExtractRef::Track), removable))
         .into_iter()
         .chain(
             (hdr_metadata_extracts.into_iter())
-                .map(|(subject, path)| extract_strip(path, Some(subject), borrowed)),
+                .map(|(subject, path)| extract_strip(path, Some(subject), removable)),
         )
         .chain(
             warnings
@@ -393,7 +435,7 @@ pub(super) fn track_row<'a>(
         column([line.into()].into_iter().chain(more.map(Into::into)))
             .spacing(8)
             .into(),
-        id.map(Message::Toggle),
+        id.filter(|_| toggles).map(Message::Toggle),
         kept,
         borrowed,
         strips,
@@ -583,5 +625,46 @@ fn flag_label(flag: TrackFlag) -> &'static str {
         TrackFlag::Commentary => "commentary",
         TrackFlag::Original => "original",
         TrackFlag::TextDescriptions => "text descriptions",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::probe::Track;
+    use remuxkit_core::spec::AudioCodec;
+    use remuxkit_core::testing::audio;
+
+    use super::*;
+
+    #[test]
+    fn a_derived_row_shows_what_its_encode_makes_and_starts_at_its_baseline() {
+        let Track::Audio(mut source) = audio(1) else {
+            unreachable!()
+        };
+        source.common.title = Some("Main".to_owned());
+        source.common.default = true;
+        source.channels = Some(8);
+        let encode = AudioEncode {
+            codec: AudioCodec::Ac3,
+            bitrate_kbps: Some(640),
+            downmix: None,
+        };
+
+        let row = derived_row(&source, None, Some(encode));
+        assert_eq!(row.format, "AC-3 · 5.1 · 640 kbps");
+        assert_eq!(row.title, None);
+        assert!(row.flags.contains(&(TrackFlag::Default, false)));
+
+        let flac = AudioEncode {
+            codec: AudioCodec::Flac,
+            bitrate_kbps: None,
+            downmix: None,
+        };
+        assert_eq!(derived_row(&source, None, Some(flac)).format, "FLAC · 7.1");
+        assert!(
+            audio_row(&source, None)
+                .flags
+                .contains(&(TrackFlag::Default, true))
+        );
     }
 }

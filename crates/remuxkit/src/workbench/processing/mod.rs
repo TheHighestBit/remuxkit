@@ -24,7 +24,7 @@ mod sync;
 
 pub use dolby_vision::{Area, RpuSourceChoice};
 pub use encode::AudioEdit;
-pub(super) use encode::audio_edited;
+pub(super) use encode::{audio_edited, starting_derived_encode};
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
@@ -411,31 +411,51 @@ pub fn processing<'a>(
 }
 
 /// A transform's first line: its switch, its name, its summary, and the
-/// pill that extracts what it edits
+/// control at its end. That control is the pill that extracts what the
+/// transform edits, or the encode's `copy-plus`
 fn header<'a>(
     name: &'static str,
     on: bool,
     toggle: impl Fn(bool) -> Message + 'a,
     summary: String,
-    extract: Option<Element<'a, Message>>,
+    action: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    row![
-        toggler(on)
-            .on_toggle(toggle)
-            .size(14)
-            .style(theme::toggler::switch),
-        text(name)
-            .font(theme::font::UI_SEMIBOLD)
-            .style(theme::text::name(on)),
-        space().width(Fill),
-        mono(summary)
-            .size(theme::text::SMALL)
-            .style(theme::text::lit(on)),
-    ]
-    .extend(extract)
-    .spacing(8)
-    .align_y(Center)
-    .into()
+    let switch = toggler(on)
+        .on_toggle(toggle)
+        .size(14)
+        .style(theme::toggler::switch);
+
+    header_line(Some(switch.into()), name, on, summary, action)
+}
+
+/// The first line of a transform that cannot be off. It shows the
+/// transform's name and its summary. It has no switch
+fn switchless_header<'a>(name: &'static str, summary: String) -> Element<'a, Message> {
+    header_line(None, name, true, summary, None)
+}
+
+fn header_line<'a>(
+    switch: Option<Element<'a, Message>>,
+    name: &'static str,
+    on: bool,
+    summary: String,
+    action: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let name = text(name)
+        .font(theme::font::UI_SEMIBOLD)
+        .style(theme::text::name(on));
+    let summary = mono(summary)
+        .size(theme::text::SMALL)
+        .style(theme::text::lit(on));
+
+    row(switch)
+        .push(name)
+        .push(space().width(Fill))
+        .push(summary)
+        .extend(action)
+        .spacing(8)
+        .align_y(Center)
+        .into()
 }
 
 /// The header's extract pill for the track's `subject`, in the video

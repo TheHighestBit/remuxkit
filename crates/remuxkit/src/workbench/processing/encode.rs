@@ -4,7 +4,8 @@ use remuxkit_core::spec::{
     AudioCodec, AudioEncode, AudioIntents, Downmix, Intents, TrackRef, kbps_label,
 };
 
-use crate::theme::Element;
+use crate::theme::{self, Element};
+use crate::widgets;
 use crate::workbench::Message;
 use crate::workbench::labels::{audio_format, channels_label, layout, short_layout};
 
@@ -62,14 +63,26 @@ fn starting_encode(source: &AudioTrack) -> AudioEncode {
         false => AudioCodec::Ac3,
     };
 
-    match_encode_to_pickers(
-        AudioEncode {
-            codec,
-            bitrate_kbps: None,
-            downmix: None,
-        },
-        source,
-    )
+    encode_at_highest_rate(codec, source)
+}
+
+/// The encode a track derived from `source` starts at. It is AC-3 at the
+/// highest rate the rate picker offers. Most players play AC-3. The usual
+/// derived track is an AC-3 copy of a lossless track
+pub(in crate::workbench) fn starting_derived_encode(source: &AudioTrack) -> AudioEncode {
+    encode_at_highest_rate(AudioCodec::Ac3, source)
+}
+
+/// The encode of `source` to `codec` without a downmix, at the highest
+/// rate the rate picker offers
+fn encode_at_highest_rate(codec: AudioCodec, source: &AudioTrack) -> AudioEncode {
+    let encode = AudioEncode {
+        codec,
+        bitrate_kbps: None,
+        downmix: None,
+    };
+
+    match_encode_to_pickers(encode, source)
 }
 
 /// `encode` with a downmix and a rate that its pickers offer for
@@ -179,9 +192,19 @@ fn summary(source: &AudioTrack, encode: Option<AudioEncode>) -> String {
     }
 }
 
+/// The header's button that adds a track derived from `track`
+fn add_encoded_copy<'a>(track: TrackRef) -> Element<'a, Message> {
+    let add = widgets::glyph_button(theme::icon::COPY_PLUS).on_press(Message::AddDerived(track));
+
+    widgets::tipped(add.into(), Some("add encoded copy".to_owned()))
+}
+
 /// The encode section: the switch, then the codec, the rate and the
 /// channels. A lossless codec has no rate picker. A track with nothing to
-/// mix down has no channels picker
+/// mix down has no channels picker.
+///
+/// A derived track is made of its encode alone. Its section has no switch
+/// and no `copy-plus`
 pub(super) fn view<'a>(
     track: TrackRef,
     source: &AudioTrack,
@@ -189,13 +212,18 @@ pub(super) fn view<'a>(
 ) -> Element<'a, Message> {
     let set = intents.and_then(Intents::encode);
     let edit = move |edit| Message::AudioEdit(track, edit);
-    let header = super::header(
-        "Encode",
-        set.is_some(),
-        move |on| edit(AudioEdit::Encode(on)),
-        summary(source, set),
-        None,
-    );
+    let summary = summary(source, set);
+    let header = if track.is_derived() {
+        super::switchless_header("Encode", summary)
+    } else {
+        super::header(
+            "Encode",
+            set.is_some(),
+            move |on| edit(AudioEdit::Encode(on)),
+            summary,
+            Some(add_encoded_copy(track)),
+        )
+    };
     let Some(encode) = set else {
         return super::section(header, false);
     };

@@ -3,15 +3,18 @@ use std::time::Duration;
 use iced::widget::text::Wrapping;
 use iced::widget::{Row, button, column, container, row, scrollable, space, text, tooltip};
 use iced::{Center, Fill};
+use remuxkit_core::estimate::encoded_size;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
-use remuxkit_core::spec::{ExtractRef, Extraction, RemuxSpec, TrackRef, TrackSelection, offers};
+use remuxkit_core::spec::{
+    ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection, offers,
+};
 use remuxkit_core::warnings::Warning;
 
 use super::attachments::attachments_section;
 use super::processing::{Scope, class_wide};
 use super::rows::{
     EXTRACT, FLAGS, FORMAT, GAP, HANDLE, LANG, NAME_X, OP, OUT, ROW_PAD, SIZE, TrackRow, audio_row,
-    is_compact, subtitle_row, track_row, video_row,
+    derived_row, is_compact, subtitle_row, track_row, video_row,
 };
 use super::update::{extractable, track};
 use super::{Message, State, TRACKS};
@@ -40,28 +43,43 @@ pub(super) fn tracks<'a>(
     let mut audio = Rows::default();
     let mut subtitles = Rows::default();
     let mut other = Rows::default();
-    let mut place = |source: usize, track: &'a Track| {
+    // `r` is the row's ref, and `None` for a track mkvmerge cannot select.
+    // For a derived row, `track` is the probed track it is derived from
+    let mut place = |r: Option<TrackRef>, track: &'a Track| {
+        let source = r.map_or(0, |r| r.source);
         // where the track sits in the output, if it is kept
-        let r = TrackSelection::keeping_from(source, track).map(|s| s.track_ref());
         let kept = r.and_then(|r| edits.spec.tracks.iter().position(|t| t.track_ref() == r));
         let selection = match kept {
             Some(i) => Some(&edits.spec.tracks[i]),
             None => r.and_then(|r| edits.parked.iter().find(|t| t.track_ref() == r)),
         };
+        let derived = r.filter(|r| r.is_derived());
+        let encode = derived
+            .and_then(|r| edits.spec.transform(r))
+            .and_then(Intents::encode);
 
-        let mut row = match track {
-            Track::Video(v) => video_row(v, &sources[source].container, selection),
-            Track::Audio(a) => audio_row(a, selection),
-            Track::Subtitle(s) => subtitle_row(s, selection),
-            Track::Other { codec_type, .. } => TrackRow {
+        let mut row = match (track, derived) {
+            (Track::Audio(a), Some(_)) => derived_row(a, selection, encode),
+            (Track::Audio(a), None) => audio_row(a, selection),
+            (Track::Video(v), _) => video_row(v, &sources[source].container, selection),
+            (Track::Subtitle(s), _) => subtitle_row(s, selection),
+            (Track::Other { codec_type, .. }, _) => TrackRow {
                 title: Some(codec_type.clone()),
                 format: "unsupported".to_owned(),
                 ..TrackRow::default()
             },
         };
         row.id = r;
+        row.derived_from = derived.map(TrackRef::base);
         row.kept = kept.is_some();
-        row.size = track.common().and_then(|c| sources[source].track_size(c));
+        // a derived track is as big as its encode is estimated to be
+        row.size = track.common().and_then(|c| {
+            if derived.is_some() {
+                encoded_size(encode?, c, &sources[source])
+            } else {
+                sources[source].track_size(c)
+            }
+        });
         if let Some(selection) = selection {
             let track = selection.track_ref();
             row.kind = Some(selection.kind);
@@ -105,13 +123,13 @@ pub(super) fn tracks<'a>(
     // the selectable tracks as the user has ordered them, then the input's rest
     for r in &edits.order {
         if let Some(t) = track(sources, *r) {
-            place(r.source, t);
+            place(Some(*r), t);
         }
     }
 
     for t in &sources[0].tracks {
         if TrackSelection::keeping(t).is_none() {
-            place(0, t);
+            place(None, t);
         }
     }
 
