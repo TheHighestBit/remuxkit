@@ -306,17 +306,17 @@ impl Extraction {
         }
     }
 
-    /// Every file the extraction writes, as `probes` name the track's
-    /// codec: a VobSub track's `.idx` and `.sub` whatever extension its
-    /// path carries, one file otherwise
-    pub fn files(&self, probes: &[MediaInfo]) -> Vec<PathBuf> {
-        crate::ops::extract::files(self, probes)
+    /// Every file the extraction writes, by the codec the output of `spec`
+    /// carries for its track: a VobSub track's `.idx` and `.sub` whatever
+    /// extension its path carries, one file otherwise
+    pub fn files(&self, spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<PathBuf> {
+        crate::ops::extract::files(spec, self, probes)
     }
 
     /// Point the path at the file mkvextract writes first: VobSub's
     /// `.idx`, whatever extension the path was given
-    pub fn normalise_path(&mut self, probes: &[MediaInfo]) {
-        let mut files = self.files(probes);
+    pub fn normalise_path(&mut self, spec: &RemuxSpec, probes: &[MediaInfo]) {
+        let mut files = self.files(spec, probes);
         *self.path_mut() = files.swap_remove(0);
     }
 

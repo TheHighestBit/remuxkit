@@ -141,10 +141,12 @@ impl App {
                 {
                     session.edit(|context, edits| {
                         let mut matched = false;
-                        for e in &mut edits.spec.extracts {
-                            if e.subject() == subject {
-                                *e.path_mut() = path.clone();
-                                e.normalise_path(&context.sources);
+                        for n in 0..edits.spec.extracts.len() {
+                            if edits.spec.extracts[n].subject() == subject {
+                                let mut chosen = edits.spec.extracts[n].clone();
+                                *chosen.path_mut() = path.clone();
+                                chosen.normalise_path(&edits.spec, &context.sources);
+                                edits.spec.extracts[n] = chosen;
                                 matched = true;
                             }
                         }

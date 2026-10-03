@@ -411,12 +411,16 @@ impl RemuxSpec {
                     Some(_)
                         if probes[track.source].container.is_hevc_stream()
                             && self.transform(track).is_some() => {}
-                    Some(_) if !probes[track.source].container.is_matroska() => {
+                    // ffmpeg writes an encoded track, and reads more than
+                    // Matroska
+                    Some(_)
+                        if !probes[track.source].container.is_matroska()
+                            && self.transform(track).and_then(Intents::encode).is_none() =>
+                    {
                         errors.push(SpecError::ExtractNotMatroska { subject });
                     }
                     Some((.., common)) => {
-                        let selection = self.tracks.iter().find(|t| t.track_ref() == track);
-                        let codec_id = ops::extract::effective_codec_id(common, selection);
+                        let codec_id = ops::extract::output_codec_id(self, track, common);
                         if codec_id.and_then(mkvextract::extension).is_none() {
                             errors.push(SpecError::ExtractUnsupported {
                                 track,
@@ -461,7 +465,7 @@ impl RemuxSpec {
             }
 
             // every file it writes, the twin included
-            for path in e.files(probes) {
+            for path in e.files(self, probes) {
                 // the job already writes or reads the path
                 let clashes = written
                     .iter()
@@ -1502,7 +1506,7 @@ mod tests {
             Extraction::track(TrackRef::input(2), "x.sub"),
         ];
         assert_eq!(
-            spec.extracts[0].files(from_ref(&vobsub)),
+            spec.extracts[0].files(&spec, from_ref(&vobsub)),
             [PathBuf::from("x.idx"), PathBuf::from("x.sub")]
         );
         assert_eq!(
@@ -2396,6 +2400,32 @@ mod tests {
                 kind: TrackKind::Video,
             },])
         );
+    }
+
+    #[test]
+    fn an_encoded_extraction_is_read_from_any_container() {
+        let mut probe = matroska();
+        probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let audio = TrackRef::input(1);
+        let mut s = RemuxSpec::keeping_all_to(&probe, "in.mp4", Destination::Untouched);
+        s.extracts.push(Extraction::track(audio, "out.flac"));
+        assert_eq!(
+            s.validate(&plan_context(&probe)),
+            Err(vec![SpecError::ExtractNotMatroska {
+                subject: ExtractRef::Track(audio)
+            }]),
+            "mkvextract reads Matroska alone"
+        );
+
+        // ffmpeg writes the encoded track
+        s.transforms.push(TrackTransform {
+            track: audio,
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(encode(AudioCodec::Flac, None, None)),
+                ..AudioIntents::default()
+            }),
+        });
+        assert_eq!(s.validate(&plan_context(&probe)), Ok(()));
     }
 
     #[test]

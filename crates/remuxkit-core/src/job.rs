@@ -402,10 +402,10 @@ fn stage(spec: &RemuxSpec, probes: &[MediaInfo]) -> (RemuxSpec, Vec<Staged>) {
     // the staging name is the first file's: VobSub's `.idx` however the
     // path was spelled, so the pair lands under the marker
     for e in &mut staged.extracts {
-        let targets = e.files(probes);
+        let targets = e.files(spec, probes);
         *e.path_mut() = ops::extract::staging_path(&targets[0]);
         files.extend(
-            e.files(probes)
+            e.files(spec, probes)
                 .into_iter()
                 .zip(targets)
                 .map(|(tmp, target)| Staged { tmp, target }),

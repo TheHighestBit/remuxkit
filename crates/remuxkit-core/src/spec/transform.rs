@@ -59,6 +59,14 @@ impl Intents {
         }
     }
 
+    /// The encode the set asks for, when the track is an audio track
+    pub fn encode(&self) -> Option<AudioEncode> {
+        match self {
+            Intents::Audio(audio) => audio.encode,
+            Intents::Video(_) | Intents::Subtitle(_) => None,
+        }
+    }
+
     /// The timestamp correction the set asks for, whatever the kind.
     /// Every kind that can be synced answers here, so nothing downstream
     /// has to know which one it is

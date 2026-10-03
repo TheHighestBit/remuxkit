@@ -28,26 +28,20 @@ pub(crate) fn staging_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Every file the extraction writes, as `probes` name the track's codec:
-/// a VobSub track's `.idx` and `.sub` whatever extension its path carries,
-/// one file otherwise
-pub(crate) fn files(e: &Extraction, probes: &[MediaInfo]) -> Vec<PathBuf> {
+/// Every file the extraction writes, by the codec the output carries for
+/// its track: a VobSub track's `.idx` and `.sub` whatever extension its
+/// path carries, one file otherwise
+pub(crate) fn files(spec: &RemuxSpec, e: &Extraction, probes: &[MediaInfo]) -> Vec<PathBuf> {
     match e {
         Extraction::Track { track, path } => {
-            mkvextract::files_written(path, codec_id(probes, *track))
+            let probed = probes.get(track.source).and_then(|p| p.track(track.id));
+            let codec_id = probed.and_then(|(_, common)| output_codec_id(spec, *track, common));
+            mkvextract::files_written(path, codec_id)
         }
         Extraction::Attachment { path, .. }
         | Extraction::Rpu { path, .. }
         | Extraction::Hdr10Plus { path, .. } => vec![path.clone()],
     }
-}
-
-/// The codec id of `track` as `probes` know it
-fn codec_id(probes: &[MediaInfo], track: TrackRef) -> Option<&str> {
-    let (_, common) = probes.get(track.source)?.track(track.id)?;
-
-    // TODO: the selection's transform, once one can change the id
-    effective_codec_id(common, None)
 }
 
 /// Whether the probe reads the format back; `usf` and `textst` have no
@@ -56,25 +50,30 @@ fn probeable(ext: &str) -> bool {
     !matches!(ext, "usf" | "textst")
 }
 
-/// The Matroska codec id the output would carry for `track`
-pub fn effective_codec_id<'a>(
-    track: &'a TrackCommon,
-    _selection: Option<&TrackSelection>,
+/// The Matroska codec id the output carries for `track`
+pub fn output_codec_id<'a>(
+    spec: &RemuxSpec,
+    track: TrackRef,
+    common: &'a TrackCommon,
 ) -> Option<&'a str> {
-    // TODO: a transform on the selection changes the id it carries
-    track.codec_id.as_deref()
+    match spec.transform(track).and_then(Intents::encode) {
+        Some(encode) => Some(encode.codec.codec_id()),
+        None => common.codec_id.as_deref(),
+    }
 }
 
 /// `<stem>[.<lang>][.forced][.sdh].<ext>` When `taken` already
 /// holds the name, the track's ref goes before the extension;
-/// `None` for a codec mkvextract cannot write
+/// `None` for a codec with no file format to extract it to
 pub fn file_name(
+    spec: &RemuxSpec,
     stem: &str,
     track: &TrackCommon,
     selection: &TrackSelection,
     taken: &[impl AsRef<str>],
 ) -> Option<String> {
-    let ext = mkvextract::extension(effective_codec_id(track, Some(selection))?)?;
+    let codec_id = output_codec_id(spec, selection.track_ref(), track)?;
+    let ext = mkvextract::extension(codec_id)?;
 
     let mut base = stem.to_owned();
     if let Some(lang) = language(track, selection) {
@@ -157,7 +156,9 @@ pub fn derived_path(
     let source = spec.source_path(selection.source)?;
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
 
-    Some(dir.join(file_name(&stem, track, selection, &taken(spec, dir))?))
+    let name = file_name(spec, &stem, track, selection, &taken(spec, dir))?;
+
+    Some(dir.join(name))
 }
 
 /// Where an extraction of attachment `a` into `dir` goes when it doesn't
@@ -241,7 +242,7 @@ pub(crate) async fn verify(
     let mut extracted = Vec::with_capacity(spec.extracts.len());
     let mut divergences = Vec::new();
     for e in &spec.extracts {
-        let written = e.files(probes);
+        let written = e.files(spec, probes);
         let Some((path, twins)) = written.split_first() else {
             continue;
         };
@@ -306,8 +307,7 @@ pub(crate) async fn verify(
                 continue;
             }
         };
-        // TODO: the effective codec, once a transform can change it
-        let Some((kind, codec)) = source_codec(probes, track) else {
+        let Some((kind, codec)) = extracted_codec(spec, probes, track) else {
             continue;
         };
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -344,11 +344,21 @@ enum Found {
     Probed(MediaInfo),
 }
 
-/// The kind and ffprobe codec name of `track` as its source was probed.
+/// The kind of `track` and the ffprobe codec name of its extraction. The
+/// name is its encode's when `spec` has one, and its source's otherwise.
 /// `probes` holds one probe per source
-fn source_codec(probes: &[MediaInfo], track: TrackRef) -> Option<(TrackKind, &str)> {
+fn extracted_codec<'a>(
+    spec: &RemuxSpec,
+    probes: &'a [MediaInfo],
+    track: TrackRef,
+) -> Option<(TrackKind, &'a str)> {
     let (kind, common) = probes.get(track.source)?.track(track.id)?;
-    Some((kind, common.codec.as_str()))
+    let encode = spec.transform(track).and_then(Intents::encode);
+
+    Some((
+        kind,
+        encode.map_or(common.codec.as_str(), |e| e.codec.probe_name()),
+    ))
 }
 
 /// An extracted file against the track it came from. `converted` is the
@@ -482,6 +492,11 @@ mod tests {
     use crate::probe::{RpuInfo, Track};
     use crate::spec::{DolbyVision, DvTarget, PeakSource, RpuSource, TrackTransform, VideoIntents};
     use crate::testing::{attachment, common, dolby_vision_7, info, subtitle, video};
+
+    /// A spec with no transform
+    fn plain() -> RemuxSpec {
+        RemuxSpec::keeping_all(&info(Vec::new()), "in.mkv", "out.mkv")
+    }
 
     fn probed(codec_id: &str) -> (TrackCommon, TrackSelection) {
         let mut track = common(4);
@@ -655,34 +670,34 @@ mod tests {
         let none: &[&str] = &[];
         let (mut track, mut selection) = probed("S_TEXT/UTF8");
         assert_eq!(
-            file_name("clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
             Some("clip.srt")
         );
 
         track.language = Some("eng".to_owned());
         assert_eq!(
-            file_name("clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
             Some("clip.en.srt"),
             "the ISO code reads as its tag"
         );
 
         track.language_ietf = Some("en-US".to_owned());
         assert_eq!(
-            file_name("clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
             Some("clip.en-US.srt"),
             "the IETF tag wins over the ISO code"
         );
 
         selection.language = Some("ger".to_owned());
         assert_eq!(
-            file_name("clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
             Some("clip.de.srt"),
             "the edit wins over both"
         );
 
         selection.language = Some("und".to_owned());
         assert_eq!(
-            file_name("clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
             Some("clip.srt"),
             "und is left out"
         );
@@ -695,21 +710,21 @@ mod tests {
         track.language = Some("ja".to_owned());
         track.forced = true;
         assert_eq!(
-            file_name("clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
             Some("clip.ja.forced.sup")
         );
 
         selection.forced = Some(false);
         selection.hearing_impaired = Some(true);
         assert_eq!(
-            file_name("clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
             Some("clip.ja.sdh.sup"),
             "edits override the probed flags"
         );
 
         selection.forced = None;
         assert_eq!(
-            file_name("clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
             Some("clip.ja.forced.sdh.sup"),
             "forced before sdh"
         );
@@ -721,16 +736,17 @@ mod tests {
         track.language = Some("en".to_owned());
 
         assert_eq!(
-            file_name("clip", &track, &selection, &["clip.en.srt"]).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, &["clip.en.srt"]).as_deref(),
             Some("clip.en.4.srt")
         );
         assert_eq!(
-            file_name("clip", &track, &selection, &["CLIP.EN.SRT"]).as_deref(),
+            file_name(&plain(), "clip", &track, &selection, &["CLIP.EN.SRT"]).as_deref(),
             Some("clip.en.4.srt"),
             "taken regardless of case"
         );
         assert_eq!(
             file_name(
+                &plain(),
                 "clip",
                 &track,
                 &selection,
@@ -743,21 +759,69 @@ mod tests {
 
         let borrowed = TrackSelection::keeping_from(1, &subtitle(4)).unwrap();
         assert_eq!(
-            file_name("clip", &track, &borrowed, &["clip.en.srt"]).as_deref(),
+            file_name(&plain(), "clip", &track, &borrowed, &["clip.en.srt"]).as_deref(),
             Some("clip.en.A4.srt"),
             "a borrowed track's ref carries its letter"
         );
     }
 
     #[test]
+    fn an_encoded_track_is_named_and_counted_by_the_codec_it_becomes() {
+        use crate::spec::{AudioCodec, AudioEncode, AudioIntents};
+
+        // a TrueHD track of a file mkvextract cannot read
+        let mut track = common(1);
+        track.codec = "truehd".to_owned();
+        track.codec_id = Some("A_TRUEHD".to_owned());
+        track.language = Some("eng".to_owned());
+        let probes = [info(vec![video(0), audio(track.clone())])];
+        let mut spec = RemuxSpec::keeping_all(&probes[0], "movies/in.mp4", "out.mkv");
+        let (r, selection) = (TrackRef::input(1), spec.tracks[1].clone());
+        let dir = Path::new("movies");
+        let named = |spec: &RemuxSpec| derived_path(spec, dir, &track, &selection).unwrap();
+
+        assert_eq!(output_codec_id(&spec, r, &track), Some("A_TRUEHD"));
+        assert_eq!(named(&spec), Path::new("movies/in.en.thd"));
+        assert_eq!(
+            extracted_codec(&spec, &probes, r),
+            Some((TrackKind::Audio, "truehd"))
+        );
+
+        spec.transforms.push(TrackTransform {
+            track: r,
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(AudioEncode {
+                    codec: AudioCodec::Ac3,
+                    bitrate_kbps: Some(640),
+                    downmix: None,
+                }),
+                sync: None,
+            }),
+        });
+        assert_eq!(output_codec_id(&spec, r, &track), Some("A_AC3"));
+        assert_eq!(named(&spec), Path::new("movies/in.en.ac3"));
+        assert_eq!(
+            extracted_codec(&spec, &probes, r),
+            Some((TrackKind::Audio, "ac3")),
+            "the file is probed as what the encode makes"
+        );
+
+        // one file, and the video beside it keeps its own codec
+        let extraction = Extraction::track(r, named(&spec));
+        assert_eq!(extraction.files(&spec, &probes), [named(&spec)]);
+        let video = probes[0].tracks[0].common().unwrap();
+        assert_eq!(output_codec_id(&spec, TrackRef::input(0), video), None);
+    }
+
+    #[test]
     fn no_name_without_an_output_format() {
         let none: &[&str] = &[];
         let (track, selection) = probed("S_DVBSUB");
-        assert_eq!(file_name("clip", &track, &selection, none), None);
+        assert_eq!(file_name(&plain(), "clip", &track, &selection, none), None);
 
         let (mut track, selection) = probed("S_TEXT/UTF8");
         track.codec_id = None;
-        assert_eq!(file_name("clip", &track, &selection, none), None);
+        assert_eq!(file_name(&plain(), "clip", &track, &selection, none), None);
     }
 
     fn audio(c: TrackCommon) -> Track {
@@ -839,12 +903,13 @@ mod tests {
 
         // the expectation comes from the track's own probe
         let probes = [info(vec![video(0), coded(subtitle(1), "subrip")])];
+        let expected = |track| extracted_codec(&plain(), &probes, track);
         assert_eq!(
-            source_codec(&probes, TrackRef::input(1)),
+            expected(TrackRef::input(1)),
             Some((TrackKind::Subtitle, "subrip"))
         );
-        assert_eq!(source_codec(&probes, TrackRef::input(9)), None);
-        assert_eq!(source_codec(&probes, TrackRef { source: 1, id: 0 }), None);
+        assert_eq!(expected(TrackRef::input(9)), None);
+        assert_eq!(expected(TrackRef { source: 1, id: 0 }), None);
     }
 
     #[test]

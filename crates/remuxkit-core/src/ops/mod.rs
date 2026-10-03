@@ -74,7 +74,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             .filter(|e| e.source() == source)
             .filter(|e| !matches!(e.subject(), ExtractRef::Track(t) if converted.contains(&t.id)))
             .filter(|e| !e.is_hdr_metadata())
-            .flat_map(|e| e.files(probes));
+            .flat_map(|e| e.files(spec, probes));
         graph.add(Node {
             step: Step::Extract { args },
             reads: spec

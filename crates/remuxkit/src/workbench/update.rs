@@ -7,7 +7,7 @@ use remuxkit_core::changes::Change;
 use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::ops::extract::{
-    attachment_path, derived_path, effective_codec_id, metadata_path, shared_folder,
+    attachment_path, derived_path, metadata_path, output_codec_id, shared_folder,
 };
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
@@ -593,7 +593,7 @@ fn extract_path(
         .iter()
         .chain(parked)
         .find(|t| t.track_ref() == r)
-        .filter(|s| extractable(sources, s))?;
+        .filter(|s| extractable(spec, sources, s))?;
 
     derived_path(
         spec,
@@ -603,14 +603,21 @@ fn extract_path(
     )
 }
 
-/// Whether mkvextract can write the track as the output would carry it
-pub(super) fn extractable(sources: &[MediaInfo], selection: &TrackSelection) -> bool {
+/// Whether the track can be written to a file of its own, as the output
+/// of `spec` would carry it. mkvextract writes it out of a Matroska file.
+/// ffmpeg writes an encoded track out of any file
+pub(super) fn extractable(
+    spec: &RemuxSpec,
+    sources: &[MediaInfo],
+    selection: &TrackSelection,
+) -> bool {
     let r = selection.track_ref();
+    let encoded = spec.transform(r).and_then(Intents::encode).is_some();
     sources
         .get(r.source)
-        .is_some_and(|s| s.container.is_matroska())
+        .is_some_and(|s| encoded || s.container.is_matroska())
         && source_track(sources, r)
-            .and_then(|t| effective_codec_id(t, Some(selection)))
+            .and_then(|t| output_codec_id(spec, r, t))
             .and_then(extension)
             .is_some()
 }
@@ -678,7 +685,8 @@ mod tests {
     use remuxkit_core::changes::changes;
     use remuxkit_core::probe::Attachment;
     use remuxkit_core::spec::{
-        Destination, DolbyVision, DvTarget, Offer, SpecError, TrackSync, VideoIntents,
+        AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Offer,
+        SpecError, TrackSync, VideoIntents,
     };
     use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
 
@@ -1365,7 +1373,29 @@ mod tests {
         b.context.sources[0].container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         b.send(Message::Extract(input(2)));
         assert!(b.edits.spec.extracts.is_empty(), "not Matroska");
-        assert!(!extractable(&b.context.sources, &b.edits.spec.tracks[1]));
+        assert!(!extractable(
+            &b.edits.spec,
+            &b.context.sources,
+            &b.edits.spec.tracks[1]
+        ));
+
+        // ffmpeg writes an encoded track, out of any container
+        b.edits.spec.transforms.push(TrackTransform {
+            track: input(2),
+            intents: Intents::Audio(AudioIntents {
+                encode: Some(AudioEncode {
+                    codec: AudioCodec::Flac,
+                    bitrate_kbps: None,
+                    downmix: None,
+                }),
+                sync: None,
+            }),
+        });
+        assert!(extractable(
+            &b.edits.spec,
+            &b.context.sources,
+            &b.edits.spec.tracks[1]
+        ));
     }
 
     #[test]

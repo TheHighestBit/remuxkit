@@ -65,7 +65,7 @@ pub(super) fn tracks<'a>(
         if let Some(selection) = selection {
             let track = selection.track_ref();
             row.kind = Some(selection.kind);
-            row.extractable = extractable(sources, selection);
+            row.extractable = extractable(&edits.spec, sources, selection);
             row.transformable = !offers(track, &sources[source]).is_empty();
             row.transformed = edits.spec.transform(track).is_some();
             row.extract = edits

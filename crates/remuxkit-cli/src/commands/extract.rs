@@ -2,12 +2,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use remuxkit_core::backends::mkvextract::extension;
-use remuxkit_core::ops::extract::{
-    attachment_path, derived_path, effective_codec_id, metadata_path,
-};
+use remuxkit_core::ops::extract::{attachment_path, derived_path, metadata_path, output_codec_id};
 use remuxkit_core::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
-    Destination, ExtractRef, Extraction, RemuxSpec, TrackRef, TrackSelection,
+    Destination, ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection,
 };
 use remuxkit_core::tools::Tools;
 
@@ -134,7 +132,7 @@ pub(super) fn add_extractions(
             ExtractRef::Rpu(track) => Extraction::rpu(track, path),
             ExtractRef::Hdr10Plus(track) => Extraction::hdr10plus(track, path),
         };
-        extraction.normalise_path(probes);
+        extraction.normalise_path(spec, probes);
         spec.extracts.push(extraction);
     }
 
@@ -195,10 +193,12 @@ fn extractable<'p>(
         anyhow::bail!("track {track} does not exist in `{}`", source.display());
     };
 
-    // a bare stream's converted track is written by its last pass
+    // a bare stream's converted track is written by its last pass, and an
+    // encoded track by ffmpeg, which reads more than Matroska
     let converted_stream = probe.container.is_hevc_stream() && spec.transform(track).is_some();
+    let encoded = spec.transform(track).and_then(Intents::encode).is_some();
     anyhow::ensure!(
-        probe.container.is_matroska() || converted_stream,
+        probe.container.is_matroska() || converted_stream || encoded,
         "track {track}: `{}` is not a Matroska file",
         source.display()
     );
@@ -209,7 +209,7 @@ fn extractable<'p>(
         .find(|t| t.track_ref() == track)
         .cloned()
         .unwrap_or(identity);
-    let codec_id = effective_codec_id(common, Some(&selection));
+    let codec_id = output_codec_id(spec, track, common);
     anyhow::ensure!(
         codec_id.and_then(extension).is_some(),
         "track {track} ({}) is not a supported extraction format",
