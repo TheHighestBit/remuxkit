@@ -1,0 +1,519 @@
+use std::f32::consts::{PI, TAU};
+use std::ffi::OsStr;
+use std::fs;
+use std::path::PathBuf;
+
+use super::tests::{encoded, encoding, source};
+use super::*;
+use crate::spec::Rates;
+
+const RATE: usize = 48_000;
+
+/// The samples of one slot of a tone source. Each channel sounds in a
+/// slot of its own
+const SLOT: usize = RATE / 2;
+
+/// The length of a noise source at 48 kHz
+const NOISE_SECS: usize = 10;
+
+/// ffmpeg's layouts of up to eight channels, each with its channels
+const LAYOUTS: [(&str, usize); 30] = [
+    ("mono", 1),
+    ("stereo", 2),
+    ("2.1", 3),
+    ("3.0", 3),
+    ("3.0(back)", 3),
+    ("4.0", 4),
+    ("quad", 4),
+    ("quad(side)", 4),
+    ("3.1", 4),
+    ("5.0", 5),
+    ("5.0(side)", 5),
+    ("4.1", 5),
+    ("5.1", 6),
+    ("5.1(side)", 6),
+    ("6.0", 6),
+    ("6.0(front)", 6),
+    ("3.1.2", 6),
+    ("hexagonal", 6),
+    ("6.1", 7),
+    ("6.1(back)", 7),
+    ("6.1(front)", 7),
+    ("7.0", 7),
+    ("7.0(front)", 7),
+    ("7.1", 8),
+    ("7.1(wide)", 8),
+    ("7.1(wide-side)", 8),
+    ("5.1.2", 8),
+    ("5.1.2(back)", 8),
+    ("octagonal", 8),
+    ("cube", 8),
+];
+
+/// `name` in tools/, when it is there
+fn external_tool(name: &str) -> Option<PathBuf> {
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    tool.is_file().then_some(tool)
+}
+
+/// The stdout of `tool` run with `args`, or its stderr when it fails
+fn output<S: AsRef<OsStr>>(tool: &Path, args: &[S]) -> Result<Vec<u8>, String> {
+    let output = std::process::Command::new(tool)
+        .args(args)
+        .output()
+        .unwrap();
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+}
+
+/// The lines `tool` prints when run with `args`
+fn lines(tool: &Path, args: &[&str]) -> Vec<String> {
+    let printed = output(tool, args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+    let printed = String::from_utf8(printed).unwrap();
+    printed.lines().map(str::to_owned).collect()
+}
+
+fn utf8(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+/// Runs the encode of `input` into `outputs`, with errors alone in
+/// the log
+fn run_encode(ffmpeg: &Path, input: &Path, outputs: &[EncodeOutput]) -> Result<(), String> {
+    let mut args: Vec<OsString> = ["-v", "error", "-y"].map(OsString::from).to_vec();
+    args.extend(encode_args(&EncodeInput::File(input), outputs));
+    output(ffmpeg, &args).map(drop)
+}
+
+/// Writes the 16-bit PCM in `pcm` as a FLAC track in Matroska, read as
+/// `layout` at `sample_rate` Hz. FLAC keeps the name of any layout
+fn flac_source(ffmpeg: &Path, pcm: &Path, sample_rate: u32, layout: &str, to: &Path) {
+    let sample_rate = sample_rate.to_string();
+    let mut args = vec!["-v", "error", "-y", "-f", "s16le", "-ar", &sample_rate];
+    args.extend(["-ch_layout", layout, "-i", utf8(pcm), "-c:a", "flac"]);
+    args.extend(["-f", "matroska", utf8(to)]);
+    output(ffmpeg, &args).unwrap_or_else(|e| panic!("{layout}: {e}"));
+}
+
+/// 16-bit PCM of `channels` channels. Channel `n` carries a 100 Hz
+/// tone over the middle of slot `n`, and silence in every other slot
+fn tones(channels: usize) -> Vec<u8> {
+    let mut pcm = Vec::with_capacity(channels * SLOT * channels * 2);
+    for n in 0..channels * SLOT {
+        let at = (n % SLOT) as f32 / SLOT as f32;
+        let level = if (0.2..0.8).contains(&at) {
+            let fade = (PI * (at - 0.2) / 0.6).sin();
+            0.5 * fade * (TAU * 100.0 * n as f32 / RATE as f32).sin()
+        } else {
+            0.0
+        };
+        for channel in 0..channels {
+            let sample = if channel == n / SLOT { level } else { 0.0 };
+            pcm.extend(((sample * 32767.0) as i16).to_le_bytes());
+        }
+    }
+
+    pcm
+}
+
+/// 16-bit PCM of white noise in `channels` channels, a quarter of
+/// full scale
+fn noise(channels: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let samples = (0..channels * RATE * NOISE_SECS).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 48) as u16 as i16 / 4
+    });
+
+    samples.flat_map(i16::to_le_bytes).collect()
+}
+
+/// The samples of 32-bit float PCM
+fn samples(pcm: &[u8]) -> Vec<f32> {
+    let (samples, _) = pcm.as_chunks::<4>();
+    samples.iter().map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+/// How loud each of the `channels` of `pcm` is over the middle fifth
+/// of `slot`
+fn levels(pcm: &[f32], channels: usize, slot: usize) -> Vec<f32> {
+    let start = slot * SLOT + SLOT * 2 / 5;
+    let mut squares = vec![0.0; channels];
+    for frame in pcm.chunks_exact(channels).skip(start).take(SLOT / 5) {
+        for (sum, sample) in squares.iter_mut().zip(frame) {
+            *sum += sample * sample;
+        }
+    }
+
+    squares
+        .into_iter()
+        .map(|sum: f32| (sum / (SLOT / 5) as f32).sqrt())
+        .collect()
+}
+
+/// A rate `codec` writes `channels` at, well inside both ends: the
+/// middle of a table, and four times the low end of a range
+fn inner_rate(codec: AudioCodec, channels: usize) -> Option<u32> {
+    match codec.rates(channels as u32, RATE as u32)? {
+        Rates::Table(rates) => Some(rates[rates.len() / 2]),
+        Rates::Range(range) => Some(range.start() * 4),
+    }
+}
+
+/// Runs with ffmpeg and ffprobe in tools/. Every layout a codec takes
+/// is encoded from a tone source, into Matroska and into the codec's
+/// own format. Each tone comes back in the channel it went in by, and
+/// the layout comes back named
+#[test]
+fn keeps_the_channels_of_every_layout_a_codec_takes() {
+    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for channels in 1..=8 {
+        fs::write(dir.path().join(format!("{channels}.pcm")), tones(channels)).unwrap();
+    }
+    let source_of = |case: usize| dir.path().join(format!("{case}.mka"));
+    std::thread::scope(|scope| {
+        for (case, (layout, channels)) in LAYOUTS.into_iter().enumerate() {
+            let (ffmpeg, to) = (&ffmpeg, source_of(case));
+            let pcm = dir.path().join(format!("{channels}.pcm"));
+            scope.spawn(move || flac_source(ffmpeg, &pcm, RATE as u32, layout, &to));
+        }
+    });
+
+    let check = |codec: AudioCodec, case: usize| {
+        let (layout, channels) = LAYOUTS[case];
+        let relabel = match codec.takes(layout) {
+            Takes::Direct => None,
+            Takes::Relabel(to) => Some(to),
+            Takes::Refused => return,
+        };
+        let probed = source("flac", channels as u32, layout, RATE as u32);
+        let track = encoded(0, encoding(codec, inner_rate(codec, channels)), &probed);
+        let at = |extension: &str| {
+            let name = format!("{}-{case}.{extension}", codec.encoder());
+            dir.path().join(name)
+        };
+        let (scratch, extracted) = (at("mka"), at(muxer(codec)));
+        let outputs = [
+            EncodeOutput::Scratch {
+                path: &scratch,
+                start_secs: None,
+                tracks: vec![track],
+            },
+            EncodeOutput::Extraction {
+                path: &extracted,
+                track,
+            },
+        ];
+        run_encode(&ffmpeg, &source_of(case), &outputs)
+            .unwrap_or_else(|e| panic!("{layout} to {codec}: {e}"));
+
+        // the AC-3 decoder names a pair of back surrounds as side ones
+        let written = match (codec, relabel.unwrap_or(layout)) {
+            (AudioCodec::Eac3 | AudioCodec::Ac3, back @ ("quad" | "5.0" | "5.1")) => {
+                format!("{back}(side)")
+            }
+            (_, layout) => layout.to_owned(),
+        };
+        for file in [&scratch, &extracted] {
+            let name = format!("{layout} to {codec} in {}", file.display());
+            let mut args = vec!["-v", "error", "-select_streams", "a:0", "-show_entries"];
+            args.extend(["stream=channels,channel_layout", "-of", "default=nw=1:nk=1"]);
+            args.push(utf8(file));
+            let probed = lines(&ffprobe, &args);
+            assert_eq!(probed, [channels.to_string(), written.clone()], "{name}");
+
+            let args = ["-v", "error", "-i", utf8(file), "-f", "f32le", "-"];
+            let pcm = output(&ffmpeg, &args).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let pcm = samples(&pcm);
+            for slot in 0..channels {
+                let levels = levels(&pcm, channels, slot);
+                let quiet = |channel: usize| levels[channel] < levels[slot] / 10.0;
+                assert!(
+                    levels[slot] > 0.2 && (0..channels).all(|c| c == slot || quiet(c)),
+                    "{name}: the tone of channel {slot} came back as {levels:?}"
+                );
+            }
+        }
+    };
+
+    std::thread::scope(|scope| {
+        let check = &check;
+        for codec in AudioCodec::ALL {
+            for case in 0..LAYOUTS.len() {
+                scope.spawn(move || check(codec, case));
+            }
+        }
+    });
+}
+
+/// Runs with ffmpeg and ffprobe in tools/. White noise of one, two and
+/// the most channels is encoded at each end of the rates. The encoder
+/// writes at the rate it was asked for. Past the ends it does not.
+/// E-AC-3 is also encoded at each sample rate it is written at, and
+/// from two it resamples
+#[test]
+fn writes_at_each_end_of_the_rates() {
+    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let layouts = [(1, "mono"), (2, "stereo"), (6, "5.1"), (8, "7.1")];
+    let layout_of = |channels: usize| layouts.iter().find(|(n, _)| *n == channels).unwrap().1;
+    let resampled = [44_100, 32_000, 96_000, 22_050];
+    let source_of = |channels: usize, sample_rate: u32| {
+        let name = format!("{channels}-{sample_rate}.mka");
+        dir.path().join(name)
+    };
+    // the noise of each channel count at 48 kHz, and the stereo one
+    // read at each other rate
+    let sources = (layouts.iter().map(|(channels, _)| (*channels, RATE as u32)))
+        .chain(resampled.iter().map(|rate| (2, *rate)));
+    for (channels, _) in layouts {
+        fs::write(dir.path().join(format!("{channels}.pcm")), noise(channels)).unwrap();
+    }
+    std::thread::scope(|scope| {
+        for (channels, sample_rate) in sources {
+            let (ffmpeg, to) = (&ffmpeg, source_of(channels, sample_rate));
+            let pcm = dir.path().join(format!("{channels}.pcm"));
+            let layout = layout_of(channels);
+            scope.spawn(move || flac_source(ffmpeg, &pcm, sample_rate, layout, &to));
+        }
+    });
+
+    // the kbps `codec` writes when asked for `kbps`, or ffmpeg's refusal
+    let written = |codec: AudioCodec, channels: usize, sample_rate: u32, kbps: u32| {
+        let probed = source("flac", channels as u32, layout_of(channels), sample_rate);
+        let track = encoded(0, encoding(codec, Some(kbps)), &probed);
+        let name = format!("{}-{channels}-{sample_rate}.mka", codec.encoder());
+        let scratch = dir.path().join(name);
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: None,
+            tracks: vec![track],
+        }];
+        run_encode(&ffmpeg, &source_of(channels, sample_rate), &outputs)?;
+
+        let mut args = vec!["-v", "error", "-select_streams", "a:0", "-show_entries"];
+        args.extend(["packet=size", "-of", "default=nw=1:nk=1", utf8(&scratch)]);
+        let sizes = lines(&ffprobe, &args);
+        let bytes: u64 = sizes.iter().map(|size| size.parse::<u64>().unwrap()).sum();
+        let secs = (NOISE_SECS * RATE) as f64 / f64::from(sample_rate);
+
+        Ok::<f64, String>(bytes as f64 * 8.0 / secs / 1000.0)
+    };
+
+    let check = |codec: AudioCodec, channels: usize, sample_rate: u32| {
+        let name = format!("{codec} of {channels} channels at {sample_rate} Hz");
+        let (low, high) = match codec.rates(channels as u32, sample_rate).unwrap() {
+            Rates::Table(rates) => (rates[0], rates[rates.len() - 1]),
+            Rates::Range(range) => (*range.start(), *range.end()),
+        };
+        // the share of `kbps` that is written when it is asked for
+        let share = |kbps: u32| {
+            let wrote = written(codec, channels, sample_rate, kbps);
+            wrote.unwrap_or_else(|e| panic!("{name}, {kbps} kbps: {e}")) / f64::from(kbps)
+        };
+
+        // Opus aims at its rate and lands under it
+        let close = match codec {
+            AudioCodec::Opus => 0.5..1.1,
+            AudioCodec::Aac => 0.97..1.03,
+            _ => 0.99..1.01,
+        };
+        for kbps in [low, high] {
+            let share = share(kbps);
+            assert!(close.contains(&share), "{name}, {kbps} kbps: {share}");
+        }
+
+        match codec {
+            // a rate off the table is moved to the nearest one on it
+            AudioCodec::Ac3 => {
+                let moved = share(600) * 600.0 / 576.0;
+                assert!(close.contains(&moved), "{name}, 600 kbps: {moved}");
+            }
+            AudioCodec::Opus | AudioCodec::Eac3 => {
+                let refused = written(codec, channels, sample_rate, high + 1);
+                assert!(refused.is_err(), "{name} past {high} kbps: {refused:?}");
+            }
+            AudioCodec::Aac => {
+                let (under, over) = (share(low / 2), share(high * 3 / 2));
+                assert!(under > 1.1 && over < 0.95, "{name}: {under} and {over}");
+            }
+            AudioCodec::Flac => unreachable!(),
+        }
+    };
+
+    std::thread::scope(|scope| {
+        let check = &check;
+        for codec in AudioCodec::ALL.into_iter().filter(|c| !c.is_lossless()) {
+            for channels in [1, 2, codec.max_channels() as usize] {
+                scope.spawn(move || check(codec, channels, RATE as u32));
+            }
+        }
+        for sample_rate in resampled {
+            scope.spawn(move || check(AudioCodec::Eac3, 2, sample_rate));
+        }
+    });
+}
+
+/// Runs with ffmpeg, ffprobe and mkvmerge in tools/. A track with a
+/// click one second in is encoded and muxed back beside its source's
+/// video. The click plays when it did in the source. That holds for
+/// audio that starts with the video, for audio that starts half a
+/// second late, and for a file whose every track starts late
+#[test]
+fn keeps_a_click_in_time_whatever_the_start() {
+    let tools = (
+        external_tool("ffmpeg"),
+        external_tool("ffprobe"),
+        external_tool("mkvmerge"),
+    );
+    let (Some(ffmpeg), Some(ffprobe), Some(mkvmerge)) = tools else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (video, audio) = (dir.path().join("video.h264"), dir.path().join("click.flac"));
+    let picture = "testsrc=size=320x240:rate=24000/1001:duration=4";
+    let mut args = vec!["-v", "error", "-f", "lavfi", "-i", picture];
+    args.extend(["-c:v", "libx264", "-f", "h264", utf8(&video)]);
+    output(&ffmpeg, &args).unwrap();
+    let click = "aevalsrc='if(eq(n,48000),0.9,0)|if(eq(n,48000),0.9,0)':s=48000:d=4";
+    let mut args = vec!["-v", "error", "-f", "lavfi", "-i", click];
+    args.extend(["-c:a", "flac", utf8(&audio)]);
+    output(&ffmpeg, &args).unwrap();
+
+    // mkvmerge exits with 1 when it only warns
+    let mux = |args: &[&str]| {
+        let output = std::process::Command::new(&mkvmerge)
+            .args(args)
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(matches!(output.status.code(), Some(0 | 1)), "{printed}");
+    };
+    // when the loudest sample of the audio of `file` plays, in seconds
+    let click = |file: &Path| {
+        let mut args = vec!["-v", "error", "-copyts", "-i", utf8(file), "-map", "0:a:0"];
+        args.extend(["-af", "aresample=async=1:first_pts=0", "-ac", "1"]);
+        args.extend(["-f", "f32le", "-"]);
+        let pcm = samples(&output(&ffmpeg, &args).unwrap());
+        let loudest = (0..pcm.len()).max_by(|a, b| pcm[*a].abs().total_cmp(&pcm[*b].abs()));
+        loudest.unwrap() as f64 / RATE as f64
+    };
+
+    let check = |name: &str, video_late: bool, audio_late: bool| {
+        let at = |file: &str| dir.path().join(format!("{name}.{file}"));
+        let (source_file, scratch, muxed) = (at("source.mkv"), at("scratch.mka"), at("muxed.mkv"));
+        let mut args = vec!["-q", "-o", utf8(&source_file)];
+        if video_late {
+            args.extend(["--sync", "0:500"]);
+        }
+        args.extend(["--default-duration", "0:24000/1001p", utf8(&video)]);
+        if audio_late {
+            args.extend(["--sync", "0:500"]);
+        }
+        args.push(utf8(&audio));
+        mux(&args);
+
+        let expected = if audio_late { 1.5 } else { 1.0 };
+        assert!((click(&source_file) - expected).abs() < 0.0005, "{name}");
+        let mut args = vec!["-v", "error", "-show_entries", "format=start_time"];
+        args.extend(["-of", "default=nw=1:nk=1", utf8(&source_file)]);
+        let start_secs: f64 = lines(&ffprobe, &args)[0].parse().unwrap();
+        assert_eq!(start_secs, if video_late { 0.5 } else { 0.0 }, "{name}");
+
+        let probed = source("flac", 2, "stereo", RATE as u32);
+        for codec in AudioCodec::ALL {
+            let track = encoded(1, encoding(codec, inner_rate(codec, 2)), &probed);
+            let outputs = [EncodeOutput::Scratch {
+                path: &scratch,
+                start_secs: Some(start_secs),
+                tracks: vec![track],
+            }];
+            run_encode(&ffmpeg, &source_file, &outputs)
+                .unwrap_or_else(|e| panic!("{name} {codec}: {e}"));
+
+            mux(&[
+                "-q",
+                "-o",
+                utf8(&muxed),
+                "-A",
+                utf8(&source_file),
+                utf8(&scratch),
+            ]);
+            let moved = click(&muxed) - expected;
+            assert!(moved.abs() < 0.0015, "{name} {codec}: moved by {moved} s");
+        }
+    };
+
+    std::thread::scope(|scope| {
+        let check = &check;
+        scope.spawn(move || check("together", false, false));
+        scope.spawn(move || check("audio-late", false, true));
+        scope.spawn(move || check("all-late", true, true));
+    });
+}
+
+/// Runs with ffmpeg in tools/. An AC-3 stream that turns from stereo
+/// to 5.1 is encoded, then one with damaged frames. The log names the
+/// stream that changed, and counts the errors ffmpeg concealed
+#[test]
+fn logs_a_change_of_layout_and_the_errors_it_conceals() {
+    let Some(ffmpeg) = external_tool("ffmpeg") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let tone = "sine=frequency=300:duration=2:sample_rate=48000";
+    let ac3 = |layout: &str, to: &Path| {
+        let mut args = vec!["-v", "error", "-f", "lavfi", "-i", tone];
+        args.extend(["-ch_layout", layout, "-c:a", "ac3", "-f", "ac3", utf8(to)]);
+        output(&ffmpeg, &args).unwrap();
+        fs::read(to).unwrap()
+    };
+    let (stereo, surround) = (ac3("stereo", &at("a.ac3")), ac3("5.1(side)", &at("b.ac3")));
+    fs::write(at("turning.ac3"), [&stereo[..], &surround[..]].concat()).unwrap();
+    let mut damaged = surround;
+    for frame in damaged.chunks_mut(9000).skip(1) {
+        frame[..64].fill(0);
+    }
+    fs::write(at("damaged.ac3"), damaged).unwrap();
+
+    // the log of `input` encoded to FLAC, once ffmpeg exits with 0
+    let log_of = |input: &str, layout: &str, channels: u32| {
+        let probed = source("ac3", channels, layout, RATE as u32);
+        let scratch = at("scratch.mka");
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: None,
+            tracks: vec![encoded(0, encoding(AudioCodec::Flac, None), &probed)],
+        }];
+        let run = std::process::Command::new(&ffmpeg)
+            .args(GLOBAL)
+            .args(encode_args(&EncodeInput::File(&at(input)), &outputs))
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{input}: {printed}");
+
+        let mut log = Log::default();
+        printed.lines().for_each(|line| log.read(line));
+        log
+    };
+
+    let turning = log_of("turning.ac3", "stereo", 2);
+    let changed = ("0:0".to_owned(), "48000 Hz, 5.1(side)".to_owned());
+    assert_eq!((turning.changes, turning.error_count), (vec![changed], 0));
+    let damaged = log_of("damaged.ac3", "5.1(side)", 6);
+    assert!(damaged.error_count > 0 && damaged.changes.is_empty());
+}

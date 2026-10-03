@@ -1,3 +1,4 @@
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use super::{HdrMetadataFiles, TrackRef, validate};
@@ -104,6 +105,47 @@ pub struct AudioEncode {
     /// none
     #[serde(default)]
     pub bitrate_kbps: Option<u32>,
+    /// Fewer channels than the track has. `None` keeps them, or keeps the
+    /// most the encoder writes
+    #[serde(default)]
+    pub downmix: Option<Downmix>,
+}
+
+impl AudioEncode {
+    /// The downmix a track of `channels` is encoded through. Without one, a
+    /// track with more channels than the  encoder writes is mixed to 5.1
+    pub fn downmix_for(&self, channels: Option<u32>) -> Option<Downmix> {
+        let own = Downmix::Surround51;
+        let most = self.codec.max_channels();
+        let over = most == own.channels() && channels.is_some_and(|n| n > most);
+
+        self.downmix.or(over.then_some(own))
+    }
+}
+
+/// The channels an encode mixes its track down to
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Downmix {
+    Stereo,
+    Surround51,
+}
+
+impl Downmix {
+    pub fn channels(self) -> u32 {
+        match self {
+            Downmix::Stereo => 2,
+            Downmix::Surround51 => 6,
+        }
+    }
+
+    /// ffmpeg's name for the layout the mix comes out in
+    pub fn layout(self) -> &'static str {
+        match self {
+            Downmix::Stereo => "stereo",
+            Downmix::Surround51 => "5.1",
+        }
+    }
 }
 
 /// What an audio track can be encoded to
@@ -117,7 +159,42 @@ pub enum AudioCodec {
     Ac3,
 }
 
+/// Every rate AC-3 is written at, in kbps
+const AC3_RATES: [u32; 19] = [
+    32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+];
+
+/// The sample rates ffmpeg's AC-3 and E-AC-3 encoders write at. ffmpeg
+/// resamples any other rate to the nearest of these
+const AC3_SAMPLE_RATES: [u32; 3] = [48_000, 44_100, 32_000];
+
+/// The layouts ffmpeg's AC-3 and E-AC-3 encoders list
+const AC3_LAYOUTS: [&str; 14] = [
+    "mono",
+    "stereo",
+    "2.1",
+    "3.0",
+    "3.0(back)",
+    "3.1",
+    "4.0",
+    "quad",
+    "quad(side)",
+    "4.1",
+    "5.0",
+    "5.0(side)",
+    "5.1",
+    "5.1(side)",
+];
+
 impl AudioCodec {
+    pub const ALL: [AudioCodec; 5] = [
+        AudioCodec::Flac,
+        AudioCodec::Opus,
+        AudioCodec::Aac,
+        AudioCodec::Eac3,
+        AudioCodec::Ac3,
+    ];
+
     /// Whether every sample comes out as it went in, so no bitrate applies
     pub fn is_lossless(self) -> bool {
         self == AudioCodec::Flac
@@ -134,14 +211,121 @@ impl AudioCodec {
         }
     }
 
-    /// The most channels ffmpeg's encoder writes. A track with more is
-    /// downmixed to fit: E-AC-3 carries 7.1, but ffmpeg writes 5.1 at most
-    pub fn max_channels(self) -> u32 {
+    /// ffmpeg's encoder for the codec
+    pub fn encoder(self) -> &'static str {
         match self {
-            AudioCodec::Eac3 | AudioCodec::Ac3 => 6,
-            AudioCodec::Flac | AudioCodec::Opus | AudioCodec::Aac => 8,
+            AudioCodec::Flac => "flac",
+            AudioCodec::Opus => "libopus",
+            AudioCodec::Aac => "aac",
+            AudioCodec::Eac3 => "eac3",
+            AudioCodec::Ac3 => "ac3",
         }
     }
+
+    /// The Matroska codec id of a track of the codec
+    pub fn codec_id(self) -> &'static str {
+        match self {
+            AudioCodec::Flac => "A_FLAC",
+            AudioCodec::Opus => "A_OPUS",
+            AudioCodec::Aac => "A_AAC",
+            AudioCodec::Eac3 => "A_EAC3",
+            AudioCodec::Ac3 => "A_AC3",
+        }
+    }
+
+    /// The most channels an encode to the codec has. A track with more is
+    /// downmixed to fit. E-AC-3 carries 7.1, but ffmpeg writes 5.1 at
+    /// most. AAC stops at 5.1 because its 7.1 is ambiguous. The standard
+    /// defines it as front-wide 7.1, and ffprobe reads it as 7.1
+    pub fn max_channels(self) -> u32 {
+        match self {
+            AudioCodec::Aac | AudioCodec::Eac3 | AudioCodec::Ac3 => 6,
+            AudioCodec::Flac | AudioCodec::Opus => 8,
+        }
+    }
+
+    /// The rates a track of `channels` at `sample_rate` Hz is written at.
+    /// `None` for a lossless codec
+    pub fn rates(self, channels: u32, sample_rate: u32) -> Option<Rates> {
+        let channels = channels.clamp(1, self.max_channels());
+        match self {
+            AudioCodec::Flac => None,
+            // libopus refuses more than 256 kbps a channel
+            AudioCodec::Opus => Some(Rates::Range(6 * channels..=256 * channels)),
+            // the encoder writes more than it is asked below 16 kbps a
+            // channel, and less above 170. The LFE of 5.1 takes next to
+            // nothing, so the sixth channel adds no rate
+            AudioCodec::Aac => Some(Rates::Range(16 * channels..=170 * channels.min(5))),
+            // AC-3 and E-AC-3 fail mid-run on a rate too low for the audio.
+            // 32 kbps a channel is well above where they do
+            AudioCodec::Eac3 => {
+                let written = AC3_SAMPLE_RATES
+                    .into_iter()
+                    .min_by_key(|rate| rate.abs_diff(sample_rate))
+                    .expect("the encoders write at three rates");
+
+                // an E-AC-3 frame holds 4096 bytes at most and 256 samples
+                // at least. That is 6144 kbps at 48 kHz
+                Some(Rates::Range(32 * channels..=written * 128 / 1000))
+            }
+            AudioCodec::Ac3 => {
+                let enough = AC3_RATES.partition_point(|rate| *rate < 32 * channels);
+                Some(Rates::Table(&AC3_RATES[enough..]))
+            }
+        }
+    }
+
+    /// What the encoder does with a decoded `layout`
+    pub fn takes(self, layout: &str) -> Takes {
+        match (self, layout) {
+            (AudioCodec::Flac, _) => Takes::Direct,
+            (AudioCodec::Eac3 | AudioCodec::Ac3, _) if AC3_LAYOUTS.contains(&layout) => {
+                Takes::Direct
+            }
+            // the layouts libopus has a channel mapping for
+            (
+                AudioCodec::Opus,
+                "mono" | "stereo" | "3.0" | "quad" | "5.0" | "5.1" | "6.1" | "7.1",
+            ) => Takes::Direct,
+            // the layouts AAC has a channel configuration for. The encoder
+            // writes any other with a program config element. An ADTS file
+            // extracted from such a track does not decode
+            (AudioCodec::Aac, "mono" | "stereo" | "3.0" | "4.0" | "5.0" | "5.1") => Takes::Direct,
+            (AudioCodec::Opus, "quad(side)") => Takes::Relabel("quad"),
+            (AudioCodec::Opus | AudioCodec::Aac, "5.0(side)") => Takes::Relabel("5.0"),
+            (AudioCodec::Opus | AudioCodec::Aac, "5.1(side)") => Takes::Relabel("5.1"),
+            _ => Takes::Refused,
+        }
+    }
+}
+
+/// The kbps an encoder writes at
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rates {
+    /// Exactly these, in rising order: AC-3's table
+    Table(&'static [u32]),
+    /// Anything in the range
+    Range(RangeInclusive<u32>),
+}
+
+impl Rates {
+    pub fn contains(&self, kbps: u32) -> bool {
+        match self {
+            Rates::Table(rates) => rates.contains(&kbps),
+            Rates::Range(range) => range.contains(&kbps),
+        }
+    }
+}
+
+/// What an encoder does with a decoded layout
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takes {
+    /// As it is
+    Direct,
+    /// Relabelled first, without mixing: 5.1(side) as 5.1
+    Relabel(&'static str),
+    /// Moved or refused by the encoder
+    Refused,
 }
 
 impl std::fmt::Display for AudioCodec {
@@ -937,6 +1121,7 @@ mod tests {
         let eac3 = AudioEncode {
             codec: AudioCodec::Eac3,
             bitrate_kbps: Some(640),
+            downmix: None,
         };
         assert_eq!(set.encode, Some(eac3));
         assert!(!Intents::Audio(set).is_empty(), "an encode alone asks");
@@ -944,6 +1129,158 @@ mod tests {
         assert_eq!((flac.codec, flac.bitrate_kbps), (AudioCodec::Flac, None));
         assert!(flac.codec.is_lossless() && !eac3.codec.is_lossless());
         assert_eq!(eac3.codec.to_string(), "E-AC-3");
+    }
+
+    #[test]
+    fn a_downmix_reads_by_name_and_an_omitted_one_keeps_the_channels() {
+        let encode = |json| serde_json::from_str::<AudioEncode>(json).unwrap();
+        let stereo = encode(r#"{"codec": "ac3", "bitrate_kbps": 192, "downmix": "stereo"}"#);
+        assert_eq!(stereo.downmix, Some(Downmix::Stereo));
+        let surround = encode(r#"{"codec": "flac", "downmix": "surround51"}"#);
+        assert_eq!(surround.downmix, Some(Downmix::Surround51));
+        assert_eq!(encode(r#"{"codec": "flac"}"#).downmix, None);
+
+        let mixes = [Downmix::Stereo, Downmix::Surround51];
+        assert_eq!(mixes.map(Downmix::channels), [2, 6]);
+        assert_eq!(mixes.map(Downmix::layout), ["stereo", "5.1"]);
+    }
+
+    #[test]
+    fn a_track_with_more_channels_than_the_encoder_writes_is_mixed_to_5_1() {
+        let encode = |codec, downmix| AudioEncode {
+            codec,
+            bitrate_kbps: None,
+            downmix,
+        };
+        let surround = Some(Downmix::Surround51);
+
+        for codec in [AudioCodec::Aac, AudioCodec::Eac3, AudioCodec::Ac3] {
+            let own = |channels| encode(codec, None).downmix_for(channels);
+            assert_eq!([own(Some(8)), own(Some(7))], [surround; 2], "{codec}");
+            assert_eq!([own(Some(6)), own(None)], [None; 2], "{codec}");
+        }
+        // FLAC and Opus write all eight
+        for codec in [AudioCodec::Flac, AudioCodec::Opus] {
+            assert_eq!(encode(codec, None).downmix_for(Some(8)), None);
+        }
+
+        // the one asked for comes first
+        let stereo = encode(AudioCodec::Ac3, Some(Downmix::Stereo));
+        assert_eq!(stereo.downmix_for(Some(8)), Some(Downmix::Stereo));
+        assert_eq!(stereo.downmix_for(None), Some(Downmix::Stereo));
+    }
+
+    #[test]
+    fn each_codec_has_its_encoder_its_codec_id_and_its_most_channels() {
+        let rules = AudioCodec::ALL.map(|c| (c.encoder(), c.codec_id(), c.max_channels()));
+        assert_eq!(
+            rules,
+            [
+                ("flac", "A_FLAC", 8),
+                ("libopus", "A_OPUS", 8),
+                ("aac", "A_AAC", 6),
+                ("eac3", "A_EAC3", 6),
+                ("ac3", "A_AC3", 6),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_rates_follow_the_codec_the_channels_and_the_sample_rate() {
+        use AudioCodec::*;
+        let rates = |codec: AudioCodec, channels| codec.rates(channels, 48_000);
+        let range =
+            |codec: AudioCodec, channels, sample_rate| match codec.rates(channels, sample_rate) {
+                Some(Rates::Range(range)) => range,
+                other => panic!("no range: {other:?}"),
+            };
+
+        assert_eq!(rates(Flac, 6), None, "lossless takes no rate");
+        assert_eq!(range(Opus, 2, 48_000), 12..=512);
+        assert_eq!(range(Opus, 8, 48_000), 48..=2048);
+        assert_eq!(range(Aac, 2, 48_000), 32..=340);
+        assert_eq!(range(Aac, 6, 48_000), 96..=850, "the LFE adds no rate");
+        assert_eq!(range(Eac3, 2, 48_000), 64..=6144);
+        assert_eq!(range(Eac3, 6, 48_000), 192..=6144);
+
+        // E-AC-3's top follows the sample rate it is written at, the
+        // nearest of 48, 44.1 and 32 kHz
+        assert_eq!(range(Eac3, 2, 44_100), 64..=5644);
+        assert_eq!(range(Eac3, 2, 32_000), 64..=4096);
+        assert_eq!(range(Eac3, 2, 96_000), 64..=6144);
+        assert_eq!(range(Eac3, 2, 22_050), 64..=4096);
+        assert_eq!(range(Opus, 2, 44_100), range(Opus, 2, 48_000));
+
+        // AC-3 has a table, cut below 32 kbps a channel
+        assert_eq!(rates(Ac3, 1), Some(Rates::Table(&AC3_RATES)));
+        let surround = rates(Ac3, 6).unwrap();
+        assert_eq!(
+            surround,
+            Rates::Table(&[192, 224, 256, 320, 384, 448, 512, 576, 640])
+        );
+        assert!(surround.contains(640) && !surround.contains(600) && !surround.contains(160));
+        let stereo = rates(Opus, 2).unwrap();
+        assert!(stereo.contains(12) && stereo.contains(512));
+        assert!(!stereo.contains(11) && !stereo.contains(513));
+
+        // a track with more channels is downmixed to the encoder's most
+        assert_eq!(rates(Ac3, 8), rates(Ac3, 6));
+        assert_eq!(rates(Aac, 8), rates(Aac, 6));
+        assert_ne!(rates(Opus, 8), rates(Opus, 6));
+    }
+
+    #[test]
+    fn each_encoder_takes_relabels_or_refuses_a_layout() {
+        use AudioCodec::*;
+        use Takes::*;
+        let takes = |codec: AudioCodec, layouts: &[&str]| -> Vec<Takes> {
+            layouts.iter().map(|layout| codec.takes(layout)).collect()
+        };
+
+        // layouts ffmpeg's decoders give
+        let decoded = ["stereo", "5.1(side)", "5.1", "6.1", "7.1", "2.1", "4.0"];
+        assert_eq!(takes(Flac, &decoded), [Direct; 7]);
+        assert_eq!(
+            takes(Opus, &decoded),
+            [
+                Direct,
+                Relabel("5.1"),
+                Direct,
+                Direct,
+                Direct,
+                Refused,
+                Refused
+            ]
+        );
+        assert_eq!(
+            takes(Aac, &decoded),
+            [
+                Direct,
+                Relabel("5.1"),
+                Direct,
+                Refused,
+                Refused,
+                Refused,
+                Direct
+            ]
+        );
+        for codec in [Eac3, Ac3] {
+            assert_eq!(
+                takes(codec, &decoded),
+                [Direct, Direct, Direct, Refused, Refused, Direct, Direct]
+            );
+        }
+
+        // only Opus has quad, and both relabel a 5.0 with side surrounds
+        let side = ["quad(side)", "5.0(side)"];
+        assert_eq!(takes(Opus, &side), [Relabel("quad"), Relabel("5.0")]);
+        assert_eq!(takes(Aac, &side), [Refused, Relabel("5.0")]);
+        assert_eq!(Aac.takes("quad"), Refused);
+
+        // six channels the AC-3 encoders do not list would be mixed
+        assert_eq!(takes(Ac3, &["hexagonal", "6.0"]), [Refused; 2]);
+        assert_eq!(takes(Flac, &["hexagonal", "7.1(wide)"]), [Direct; 2]);
+        assert_eq!(Opus.takes("no such layout"), Refused);
     }
 
     #[test]

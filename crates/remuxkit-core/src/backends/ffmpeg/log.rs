@@ -1,0 +1,181 @@
+use std::collections::VecDeque;
+
+/// The error lines a failure keeps, the last ones: a damaged source can
+/// print one per frame before the line that ends the run
+const KEPT_ERRORS: usize = 20;
+
+/// The names ffmpeg tags a log line's level with
+const LEVELS: [&str; 8] = [
+    "panic", "fatal", "error", "warning", "info", "verbose", "debug", "trace",
+];
+
+/// The log line of an output stream whose audio parameters changed
+/// mid-track, up to the parameters
+const PARAMETERS_CHANGED: &str = "Reconfiguring filter graph because audio parameters changed to ";
+
+/// What ffmpeg's log says of a run
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Log {
+    /// The last error lines, without their level and the addresses of
+    /// their contexts
+    pub(crate) errors: VecDeque<String>,
+    /// How many error lines there were
+    pub(crate) error_count: usize,
+    /// Each output stream whose audio parameters changed mid-track, and
+    /// what they first changed to: `0:1` and `48000 Hz, 5.1(side)`
+    pub(crate) changes: Vec<(String, String)>,
+}
+
+impl Log {
+    /// Takes one line of the log at `level+info`
+    pub(crate) fn read(&mut self, line: &str) {
+        // contexts like `[ac3 @ 000002a19ed4b400]`, then the level
+        let mut contexts = Vec::new();
+        let mut rest = line.trim();
+        let level = loop {
+            let Some((tag, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) else {
+                return;
+            };
+            rest = after.trim_start();
+            if LEVELS.contains(&tag) {
+                break tag;
+            }
+            contexts.push(tag.split_once(" @ ").map_or(tag, |(name, _)| name));
+        };
+
+        match level {
+            "error" | "fatal" | "panic" => {
+                self.error_count += 1;
+                if self.errors.len() == KEPT_ERRORS {
+                    self.errors.pop_front();
+                }
+                let contexts: String = contexts.iter().map(|name| format!("[{name}] ")).collect();
+                self.errors.push_back(format!("{contexts}{rest}"));
+            }
+            "info" => {
+                let Some(parameters) = rest.strip_prefix(PARAMETERS_CHANGED) else {
+                    return;
+                };
+                // the filter of an output stream is named `af#0:1`
+                let stream = contexts.iter().find_map(|name| name.strip_prefix("af#"));
+                let stream = stream.unwrap_or_default();
+                if self.changes.iter().all(|(changed, _)| changed != stream) {
+                    // the sample rate and the layout, ahead of the sample
+                    // format
+                    let to: Vec<&str> = parameters.split(", ").take(2).collect();
+                    self.changes.push((stream.to_owned(), to.join(", ")));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What a run that ended well still has to say
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        match self.error_count {
+            0 => {}
+            1 => warnings.push("ffmpeg concealed 1 decode error".to_owned()),
+            count => warnings.push(format!("ffmpeg concealed {count} decode errors")),
+        }
+        // TODO: name the track, once the encode step knows its tracks
+        for (stream, to) in &self.changes {
+            warnings.push(format!(
+                "stream {stream} changes to {to} mid-track, and is converted to what it started as"
+            ));
+        }
+
+        warnings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ffmpeg 8.1's log of an AC-3 track that turns from stereo to 5.1,
+    /// encoded to FLAC
+    const TURNING: &str = "\
+[info] Stream mapping:
+[info]   Stream #0:0 -> #0:0 (ac3 (native) -> flac (native))
+[flac @ 0000021746bd9a40] [warning] encoding as 24 bits-per-sample, more is considered experimental. Add -strict experimental if you want to encode more than 24 bits-per-sample
+[info] Output #0, matroska, to 'file:out.mka':
+[info]   Stream #0:0: Audio: flac ([172][241][0][0] / 0xF1AC), 44100 Hz, stereo, s32 (24 bit), 128 kb/s (default)
+[af#0:0 @ 0000021746bd9e00] [info] Reconfiguring filter graph because audio parameters changed to 44100 Hz, 5.1(side), fltp, downmix medatata changed
+[out#0/matroska @ 00000217451f0280] [info] video:0KiB audio:396KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.255429%
+[info] size=     397KiB time=00:00:06.06 bitrate= 536.8kbits/s speed= 361x elapsed=0:00:00.01
+";
+
+    /// Its log of a damaged AC-3 track, which it encodes to the end
+    const DAMAGED: &str = "\
+[ac3 @ 000002a19ed4b400] [error] exponent -2 is out-of-range
+[ac3 @ 000002a19ed4b400] [error] error decoding the audio block
+[aist#0:0/ac3 @ 000002a19ed4d100] [dec:ac3 @ 000002a19ed4fd40] [warning] corrupt decoded frame
+[ac3 @ 000002a19ed4b400] [error] exponent -2 is out-of-range
+[ac3 @ 000002a19ed4b400] [error] error decoding the audio block
+[aist#0:0/ac3 @ 000002a19ed4d100] [dec:ac3 @ 000002a19ed4fd40] [warning] corrupt decoded frame
+[out#0/matroska @ 000002a19ed00240] [info] video:0KiB audio:371KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: 0.210471%
+";
+
+    /// Its log of a layout libopus refuses
+    const REFUSED: &str = "\
+[info]   Stream #0:0 -> #0:0 (ac3 (native) -> opus (libopus))
+[libopus @ 00000227bfbe9b80] [error] Invalid channel layout 5.1(side) for specified mapping family -1.
+[aost#0:0/libopus @ 00000227be1f6380] [enc:libopus @ 00000227be26d5c0] [error] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.
+[out#0/matroska @ 00000227be1af880] [error] Nothing was written into output file, because at least one of its streams received no packets.
+[info] size=       0KiB time=N/A bitrate=N/A speed=N/A elapsed=0:00:00.00
+[info] Conversion failed!
+";
+
+    #[test]
+    fn the_log_gives_its_error_lines_and_the_streams_that_changed() {
+        let read = |lines: &str| {
+            let mut log = Log::default();
+            lines.lines().for_each(|line| log.read(line));
+            log
+        };
+
+        let turning = read(TURNING);
+        let changed = [("0:0".to_owned(), "44100 Hz, 5.1(side)".to_owned())];
+        assert_eq!(turning.changes, changed);
+        assert_eq!(turning.error_count, 0);
+        assert_eq!(
+            turning.warnings(),
+            [
+                "stream 0:0 changes to 44100 Hz, 5.1(side) mid-track, and is converted to what it started as"
+            ]
+        );
+        // a stream that changes back and forth is named once
+        assert_eq!(read(&format!("{TURNING}{TURNING}")).changes, changed);
+
+        let damaged = read(DAMAGED);
+        assert_eq!(damaged.error_count, 4);
+        assert_eq!(damaged.errors[0], "[ac3] exponent -2 is out-of-range");
+        assert_eq!(damaged.warnings(), ["ffmpeg concealed 4 decode errors"]);
+        let once = read(DAMAGED.lines().next().unwrap());
+        assert_eq!(once.warnings(), ["ffmpeg concealed 1 decode error"]);
+
+        // the contexts stay, without their addresses
+        assert_eq!(
+            read(REFUSED).errors,
+            [
+                "[libopus] Invalid channel layout 5.1(side) for specified mapping family -1.",
+                "[aost#0:0/libopus] [enc:libopus] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.",
+                "[out#0/matroska] Nothing was written into output file, because at least one of its streams received no packets.",
+            ]
+        );
+
+        // the last twenty are kept and all are counted
+        let many: String = (1..=25).map(|n| format!("[fatal] line {n}\n")).collect();
+        let many = read(&many);
+        let last: Vec<String> = (6..=25).map(|n| format!("line {n}")).collect();
+        assert_eq!((many.errors, many.error_count), (last.into(), 25));
+
+        // a line with no level says nothing
+        assert_eq!(
+            read("out of memory\n[x265 @ 1] encoded 1 frame\n\n"),
+            Log::default()
+        );
+        assert!(Log::default().warnings().is_empty());
+    }
+}

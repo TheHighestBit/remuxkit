@@ -9,10 +9,10 @@ use crate::probe::{self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track
 
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{
-    ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Hdr10Plus,
-    Intents, Level6, Offer, PeakSource, Rational, RpuSource, SubtitleIntents, TrackSync,
-    TrackTransform, VideoIntents, carries_hdr10plus, carries_rpu, class_offers, offers,
-    starting_rpu, targets,
+    ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, Downmix, DvTarget,
+    Hdr10Plus, Intents, Level6, Offer, PeakSource, Rates, Rational, RpuSource, SubtitleIntents,
+    Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus, carries_rpu, class_offers,
+    offers, starting_rpu, targets,
 };
 pub(crate) use transform::{has_hdr10plus, is_hlg, is_pq, is_wide_gamut, transfer_is};
 pub use validate::SpecError;
@@ -766,6 +766,7 @@ mod tests {
                 encode: Some(AudioEncode {
                     codec: AudioCodec::Opus,
                     bitrate_kbps: Some(256),
+                    downmix: None,
                 }),
             }),
         });

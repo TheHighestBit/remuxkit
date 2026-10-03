@@ -269,6 +269,7 @@ mod tests {
                 encode: Some(AudioEncode {
                     codec,
                     bitrate_kbps,
+                    downmix: None,
                 }),
                 ..AudioIntents::default()
             }),

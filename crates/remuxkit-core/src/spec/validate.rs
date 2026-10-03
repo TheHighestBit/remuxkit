@@ -544,6 +544,7 @@ impl RemuxSpec {
                             Some(AudioEncode {
                                 codec,
                                 bitrate_kbps,
+                                ..
                             }),
                         ..
                     }) = t.intents
@@ -2287,6 +2288,7 @@ mod tests {
                     encode: Some(AudioEncode {
                         codec,
                         bitrate_kbps,
+                        downmix: None,
                     }),
                     ..AudioIntents::default()
                 }),
