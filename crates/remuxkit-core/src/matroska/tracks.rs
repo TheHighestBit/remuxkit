@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::time::Duration;
 
@@ -133,9 +133,9 @@ pub(super) struct TrackSet {
     spliced: HashMap<(u64, u64), Spliced>,
     /// Of every track of the output
     uids: HashSet<u64>,
-    /// The source's entry of each track an encode reads, once Tracks is
-    /// read
-    fed_entries: HashMap<u64, Vec<u8>>,
+    /// The source's entry of each track an encode reads, by the track's
+    /// source number. `None` until Tracks is read
+    fed: BTreeMap<u64, Option<Vec<u8>>>,
     /// Whether a kept track is a video track, once Tracks is read
     has_video: bool,
     /// The BlockAddIDs of the removed mappings, once Tracks is
@@ -148,7 +148,12 @@ pub(super) struct TrackSet {
 }
 
 impl TrackSet {
-    pub(super) fn new(tracks: Vec<OutputTrack>) -> Result<TrackSet, Error> {
+    /// The set of `tracks`, with `fed` the source numbers of the tracks
+    /// the encodes read. The track a spliced track is made of is fed
+    /// whether `fed` names it or not
+    pub(super) fn new(tracks: Vec<OutputTrack>, fed: &[u64]) -> Result<TrackSet, Error> {
+        let mut fed: BTreeMap<u64, Option<Vec<u8>>> =
+            fed.iter().map(|number| (*number, None)).collect();
         let mut places = HashMap::new();
         let mut uids = HashSet::new();
         for (place, track) in tracks.iter().enumerate() {
@@ -190,6 +195,7 @@ impl TrackSet {
                     track.number, track.from
                 )));
             }
+            fed.entry(track.from).or_default();
         }
 
         Ok(TrackSet {
@@ -197,7 +203,7 @@ impl TrackSet {
             places,
             spliced,
             uids,
-            fed_entries: HashMap::new(),
+            fed,
             has_video: false,
             removed_additions: HashMap::new(),
             default_durations: HashMap::new(),
@@ -228,6 +234,18 @@ impl TrackSet {
     /// Source track `number`, when the copy keeps it
     fn kept(&self, number: u64) -> Option<&KeptTrack> {
         self.tracks.get(*self.places.get(&number)?)?.kept()
+    }
+
+    /// The source numbers of the tracks the encodes read, lowest number
+    /// first
+    pub(super) fn fed(&self) -> impl Iterator<Item = u64> {
+        self.fed.keys().copied()
+    }
+
+    /// The data of the source's entry of fed track `number`. `None` until
+    /// Tracks is read
+    pub(super) fn fed_entry(&self, number: u64) -> Option<&[u8]> {
+        self.fed.get(&number)?.as_deref()
     }
 
     /// How many tracks of encoded streams the output has
@@ -317,22 +335,19 @@ impl TrackSet {
     /// Checks Tracks' `data` against the plan, and notes the rewritten
     /// tracks' DefaultDurations and CodecPrivates, and the BlockAddIDs of
     /// the mappings to remove. The entry of each track an encode reads is
-    /// kept for the spliced tracks made of it
+    /// kept, for its feed and for the spliced tracks made of it
     pub(super) fn read_tracks(&mut self, data: &[u8]) -> Result<(), Error> {
         let entries = self.entries(data)?;
+        for (number, fed_entry) in &mut self.fed {
+            let entry = entries.get(number).ok_or_else(|| {
+                Error::Format(format!("the source has no track {number} to encode"))
+            })?;
+            *fed_entry = Some(entry.data.to_vec());
+        }
+
         for track in &self.tracks {
-            let track = match track {
-                OutputTrack::Kept(kept) => kept,
-                OutputTrack::Spliced(spliced) => {
-                    let entry = entries.get(&spliced.from).ok_or_else(|| {
-                        Error::Format(format!(
-                            "the source has no track {} to encode",
-                            spliced.from
-                        ))
-                    })?;
-                    self.fed_entries.insert(spliced.from, entry.data.to_vec());
-                    continue;
-                }
+            let Some(track) = track.kept() else {
+                continue;
             };
             let fields = children(entries[&track.number].data)?;
             self.has_video |= uint_child(&fields, id::TRACK_TYPE)? == Some(VIDEO_TRACK_TYPE);
@@ -428,7 +443,7 @@ impl TrackSet {
             encoded_entry,
             ..
         } = &self.spliced[&(from, number)];
-        let (Some(encoded), Some(fed)) = (encoded_entry, self.fed_entries.get(&from)) else {
+        let (Some(encoded), Some(fed)) = (encoded_entry, self.fed_entry(from)) else {
             return Err(Error::Format(format!(
                 "the encode of track {from} wrote no track {number}"
             )));
@@ -670,7 +685,7 @@ mod tests {
 
     fn kept(order: &[u64]) -> TrackSet {
         let tracks = order.iter().map(|&number| OutputTrack::Kept(track(number)));
-        TrackSet::new(tracks.collect()).unwrap()
+        TrackSet::new(tracks.collect(), &[]).unwrap()
     }
 
     /// Track `number` kept as it is
@@ -757,7 +772,7 @@ mod tests {
         ));
         assert!(refused(&[1, 3], "the source has no track 3"));
         assert!(matches!(
-            TrackSet::new(vec![OutputTrack::Kept(track(1)); 2]),
+            TrackSet::new(vec![OutputTrack::Kept(track(1)); 2], &[]),
             Err(Error::Format(_))
         ));
     }
@@ -829,7 +844,7 @@ mod tests {
             derived: false,
         };
         let set = vec![OutputTrack::Kept(track(1)), OutputTrack::Spliced(replaced)];
-        let mut tracks = TrackSet::new(set).unwrap();
+        let mut tracks = TrackSet::new(set, &[]).unwrap();
         tracks.read_tracks(&source().data()).unwrap();
         let taken = tracks.take_encoded_entry(2, 1, &ffmpeg_entry(ac3_fields(true)));
         assert_eq!(taken.unwrap(), (uid(2), false), "its UID, and not FLAC");
@@ -865,7 +880,7 @@ mod tests {
             OutputTrack::Kept(track(2)),
             OutputTrack::Spliced(derived),
         ];
-        let mut tracks = TrackSet::new(set).unwrap();
+        let mut tracks = TrackSet::new(set, &[]).unwrap();
         tracks.read_tracks(&source().data()).unwrap();
         let entry = ffmpeg_entry(ac3_fields(true));
         let (drawn, _) = tracks.take_encoded_entry(2, 1, &entry).unwrap();
@@ -909,7 +924,7 @@ mod tests {
             uid: Some(uid(1)),
             derived: false,
         };
-        let mut tracks = TrackSet::new(vec![OutputTrack::Spliced(replaced)]).unwrap();
+        let mut tracks = TrackSet::new(vec![OutputTrack::Spliced(replaced)], &[]).unwrap();
         tracks.read_tracks(&source().data()).unwrap();
         let taken = tracks.take_encoded_entry(1, 1, &ffmpeg_entry(flac_fields(&private)));
         assert_eq!(taken.unwrap(), (uid(1), true));
@@ -942,11 +957,11 @@ mod tests {
         let refused = |result: Result<(), Error>, reason: &str| matches!(result, Err(Error::Format(r)) if r == reason);
         let entry = ffmpeg_entry(ac3_fields(true));
 
-        let mut tracks = TrackSet::new(vec![OutputTrack::Kept(track(1)), spliced(7)]).unwrap();
+        let mut tracks = TrackSet::new(vec![OutputTrack::Kept(track(1)), spliced(7)], &[]).unwrap();
         let read = tracks.read_tracks(&source().data());
         assert!(refused(read, "the source has no track 7 to encode"));
 
-        let mut tracks = TrackSet::new(vec![OutputTrack::Kept(track(1)), spliced(2)]).unwrap();
+        let mut tracks = TrackSet::new(vec![OutputTrack::Kept(track(1)), spliced(2)], &[]).unwrap();
         tracks.read_tracks(&source().data()).unwrap();
         let taken = tracks.take_encoded_entry(2, 2, &entry).map(|_| ());
         assert!(refused(
@@ -956,7 +971,7 @@ mod tests {
         let output = with_spliced(&tracks, &HashMap::new()).map(|_| ());
         assert!(refused(output, "the encode of track 2 wrote no track 1"));
 
-        assert!(TrackSet::new(vec![spliced(2), spliced(2)]).is_err());
+        assert!(TrackSet::new(vec![spliced(2), spliced(2)], &[]).is_err());
     }
 
     #[test]
@@ -1013,7 +1028,7 @@ mod tests {
             ..track(2)
         };
         let both = [one, two].map(OutputTrack::Kept).to_vec();
-        let mut tracks = TrackSet::new(both).unwrap();
+        let mut tracks = TrackSet::new(both, &[]).unwrap();
         let output = written(|o, h, d| tracks.write_tracks(o, h, d, None), &input);
 
         let added = Element::Master(

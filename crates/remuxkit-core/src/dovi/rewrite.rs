@@ -262,6 +262,7 @@ mod tests {
             conversions: vec![to_81(input, 1, None, rpus)],
             edits: CopyEdits {
                 tracks: vec![kept(1, true), kept(2, false)],
+                fed: Vec::new(),
                 drop_chapters: false,
             },
         }
@@ -474,6 +475,7 @@ mod tests {
             conversions: vec![conversion.clone()],
             edits: CopyEdits {
                 tracks: kept.collect(),
+                fed: Vec::new(),
                 drop_chapters: false,
             },
         };

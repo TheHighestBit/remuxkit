@@ -113,6 +113,8 @@ pub(crate) fn add(
         conversions,
         edits: CopyEdits {
             tracks,
+            // TODO: the tracks the spec encodes
+            fed: Vec::new(),
             drop_chapters: !spec.keep_chapters,
         },
     };

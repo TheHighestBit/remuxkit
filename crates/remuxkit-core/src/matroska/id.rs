@@ -52,6 +52,7 @@ pub(crate) const AUDIO: Id = 0xE1;
 pub(crate) const CHANNELS: Id = 0x9F;
 pub(crate) const BIT_DEPTH: Id = 0x6264;
 pub(crate) const CODEC_PRIVATE: Id = 0x63A2;
+pub(crate) const CONTENT_ENCODINGS: Id = 0x6D80;
 pub(crate) const MAX_BLOCK_ADDITION_ID: Id = 0x55EE;
 pub(crate) const BLOCK_ADDITION_MAPPING: Id = 0x41E4;
 pub(crate) const BLOCK_ADD_ID_VALUE: Id = 0x41F0;

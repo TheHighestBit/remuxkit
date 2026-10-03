@@ -8,6 +8,7 @@ use super::ebml::{
     Child, Header, Rebuilt, child, children, read_uint, read_vint, rebuild, rebuild_to_end,
     uint_child, vint_length, write_uint, write_uint_like, write_vint, write_void,
 };
+use super::feed::{FeedPart, write_feed_cluster, write_feed_start};
 use super::flac::FlacTotals;
 use super::id::{self, Id};
 use super::index::{CuedBlock, Cues, Found, SEEK_HEAD_SPAN, listed, seek_entries, write_seek_head};
@@ -46,6 +47,10 @@ pub(crate) struct CopyEdits {
     /// left out: their entries, blocks, cue points, tags, ChapterTrack UIDs
     /// and TrackOperations
     pub(crate) tracks: Vec<OutputTrack>,
+    /// The input numbers of the tracks the copy feeds to an encode. The
+    /// track a spliced track is made of is fed whether it is listed here
+    /// or not
+    pub(crate) fed: Vec<u64>,
     pub(crate) drop_chapters: bool,
 }
 
@@ -131,6 +136,8 @@ impl Held {
 /// What the copy knows of an encode that runs beside it
 #[derive(Debug, Default)]
 struct EncodeState {
+    /// The start of the encode's feed is queued
+    feed_started: bool,
     /// The time of the first block of the source track the encode reads,
     /// once a cluster with one is read
     first_fed: Option<u64>,
@@ -201,6 +208,8 @@ pub(crate) struct Copier {
     spliced: HashMap<u64, SplicedCounts>,
     /// The encodes, each by the source track it reads
     encodes: BTreeMap<u64, EncodeState>,
+    /// The feed parts queued since the last `take_feed_parts`
+    feed_parts: Vec<FeedPart>,
     /// The time of the latest block spliced for each spliced track, by
     /// the source track its encode reads and its number in the encoded
     /// stream
@@ -236,9 +245,9 @@ impl Copier {
             .filter(|track| track.rewritten)
             .map(|track| (track.number, Statistics::default()))
             .collect();
-        let tracks = TrackSet::new(edits.tracks)?;
-        let encodes = (tracks.spliced_tracks().into_iter())
-            .map(|(from, _)| (from, EncodeState::default()))
+        let tracks = TrackSet::new(edits.tracks, &edits.fed)?;
+        let encodes = (tracks.fed())
+            .map(|from| (from, EncodeState::default()))
             .collect();
         let mut input = BufReader::with_capacity(BUFFER, File::open(input)?);
         let mut output = BufWriter::with_capacity(BUFFER, File::create(output_path)?);
@@ -286,6 +295,7 @@ impl Copier {
             statistics,
             spliced: HashMap::new(),
             encodes,
+            feed_parts: Vec::new(),
             latest_spliced: HashMap::new(),
             tracks_written: None,
             listed: Vec::new(),
@@ -390,6 +400,17 @@ impl Copier {
         counts.flac = is_flac.then(FlacTotals::default);
 
         Ok(())
+    }
+
+    /// The feed parts queued since the last call, in the order to write
+    /// them. Each feed is a Matroska stream, and starts with the first
+    /// cluster the copy reads
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the copy's driver, still to come, feeds ffmpeg")
+    )]
+    pub(crate) fn take_feed_parts(&mut self) -> Vec<FeedPart> {
+        std::mem::take(&mut self.feed_parts)
     }
 
     /// Places `block`, a block of the encoded stream of source track
@@ -1064,7 +1085,8 @@ impl Copier {
 
         let mut timestamp = None;
         let mut blocks = VecDeque::new();
-        // the timecode of each block of a track an encode reads
+        // the blocks of each track an encode reads, and their timecodes
+        let mut fed_blocks: HashMap<u64, Vec<Child>> = HashMap::new();
         let mut fed_timecodes = Vec::new();
         for child in children(&data)? {
             match child.header.id {
@@ -1072,6 +1094,7 @@ impl Copier {
                 id::SIMPLE_BLOCK | id::BLOCK_GROUP => {
                     let head = block_head(block_data(&child)?)?;
                     if self.encodes.contains_key(&head.track) {
+                        fed_blocks.entry(head.track).or_default().push(child);
                         fed_timecodes.push((head.track, head.timecode));
                     }
                     if !self.tracks.rewritten(head.track) {
@@ -1098,6 +1121,7 @@ impl Copier {
                 encode.first_fed = Some(encode.first_fed.map_or(time, |first| first.min(time)));
             }
         }
+        self.queue_feed_parts(timestamp, &fed_blocks)?;
 
         let number = self.clusters;
         self.clusters += 1;
@@ -1112,6 +1136,39 @@ impl Copier {
             frames: HashMap::new(),
             spliced: Vec::new(),
         })
+    }
+
+    /// Queues the feed part of each encode for a cluster at `timestamp`.
+    /// `fed_blocks` holds the cluster's blocks of each track an encode
+    /// reads. Every feed starts with the first cluster read, whether its
+    /// track has a block there or not. An encode whose track starts late
+    /// then has a stream to open
+    fn queue_feed_parts(
+        &mut self,
+        timestamp: u64,
+        fed_blocks: &HashMap<u64, Vec<Child>>,
+    ) -> Result<(), Error> {
+        for (track, encode) in &mut self.encodes {
+            let mut bytes = Vec::new();
+            if !encode.feed_started {
+                let entry = self.tracks.fed_entry(*track).ok_or_else(|| {
+                    Error::Format("the source has no Tracks before its first cluster".to_owned())
+                })?;
+                write_feed_start(&mut bytes, self.timestamp_scale, entry)?;
+                encode.feed_started = true;
+            }
+
+            if let Some(blocks) = fed_blocks.get(track) {
+                write_feed_cluster(&mut bytes, timestamp, blocks)?;
+            }
+
+            if !bytes.is_empty() {
+                let from = *track;
+                self.feed_parts.push(FeedPart { from, bytes });
+            }
+        }
+
+        Ok(())
     }
 
     /// The children of a cluster of unknown size, up to the first element
@@ -1337,7 +1394,7 @@ fn write_ebml_header(out: &mut Vec<u8>, header: Header, data: &[u8]) -> Result<(
 /// `element`, a SimpleBlock or a BlockGroup, as a block of `track`, with
 /// `frame` in place of its own where given, and without the BlockMores
 /// whose BlockAddIDs `removed` holds
-fn write_block(
+pub(super) fn write_block(
     out: &mut Vec<u8>,
     element: &Child,
     track: u64,
@@ -1634,6 +1691,7 @@ mod tests {
         });
         CopyEdits {
             tracks: tracks.collect(),
+            fed: Vec::new(),
             drop_chapters: false,
         }
     }
@@ -2663,7 +2721,13 @@ mod tests {
     /// The fields of entry `number` of `tracks`, the data of Tracks
     fn entry_fields(tracks: &[u8], number: usize) -> Vec<(Id, Vec<u8>)> {
         let entries = children(tracks).unwrap();
-        let fields = children(entries[number - 1].data).unwrap();
+        fields_of(entries[number - 1].data)
+    }
+
+    /// The ID and the data of each field of `entry`, the data of a
+    /// TrackEntry
+    fn fields_of(entry: &[u8]) -> Vec<(Id, Vec<u8>)> {
+        let fields = children(entry).unwrap();
         fields
             .iter()
             .map(|f| (f.header.id, f.data.to_vec()))
@@ -2866,7 +2930,7 @@ mod tests {
         assert!(failed(
             &without_tracks,
             &two_blocks(),
-            "the source has no Tracks to add the encoded tracks to"
+            "the source has no Tracks before its first cluster"
         ));
     }
 
@@ -3036,6 +3100,129 @@ mod tests {
             [1000, 2000, 42_000, 75_000],
             "as many new clusters as the blocks need"
         );
+    }
+
+    /// A copier of `input` that feeds the tracks `fed` to encodes, beside
+    /// the directory that holds its files
+    fn open_feeding(input: &[u8], fed: &[u64]) -> (tempfile::TempDir, Copier) {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
+        fs::write(&from, input).unwrap();
+        let edits = CopyEdits {
+            fed: fed.to_vec(),
+            ..kept(&ALL, &[])
+        };
+
+        let copier = Copier::open(&from, &to, edits).unwrap();
+        (dir, copier)
+    }
+
+    /// Everything the reader of encoded streams finds in `stream`
+    fn read_stream(stream: &[u8]) -> Vec<Encoded> {
+        let mut stream = EncodedStream::open(stream).unwrap();
+        let mut found = Vec::new();
+        while let Some(next) = stream.next().unwrap() {
+            found.push(next);
+        }
+
+        found
+    }
+
+    /// The block `element` as the reader of encoded streams finds it in a
+    /// feed, `ticks` into a stream of `timestamp_scale` nanoseconds a tick
+    fn fed_block(ticks: u64, timestamp_scale: u64, element: Element) -> Encoded {
+        Encoded::Block(EncodedBlock {
+            track: 1,
+            ticks,
+            timestamp_scale,
+            element: element.bytes(),
+        })
+    }
+
+    #[test]
+    fn the_feed_of_a_track_is_a_stream_of_its_entry_and_its_blocks() {
+        let mut elements = vec![info(), room(), described_tracks()];
+        elements.extend(clusters());
+        let input = matroska(elements);
+        let (_dir, mut copier) = open_feeding(&input, &[2]);
+
+        // the track has a block in two of the three clusters
+        assert_eq!(copier.next().unwrap(), None);
+        let parts = copier.take_feed_parts();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|part| part.from == 2));
+        assert_eq!(copier.take_feed_parts(), Vec::new(), "each is given once");
+        let stream: Vec<u8> = parts.into_iter().flat_map(|part| part.bytes).collect();
+        let found = read_stream(&stream);
+
+        // the entry as the source has it, as track 1
+        let Encoded::Entry { number: 1, data } = &found[0] else {
+            panic!("the stream starts with the entry of its track 1");
+        };
+        let fields = fields_of(data);
+        let source = entry_fields(&element(&input, id::TRACKS), 2);
+        assert_eq!(fields[0], (id::TRACK_NUMBER, vec![1]));
+        assert_eq!(fields[1..], source[1..]);
+
+        assert_eq!(
+            found[1..],
+            [
+                fed_block(0, 1_000_000, simple_block(1, 0, b"audio")),
+                fed_block(85, 1_000_000, simple_block(1, 5, b"audio")),
+            ]
+        );
+        copier.finish().unwrap();
+    }
+
+    #[test]
+    fn a_feed_starts_with_the_first_cluster_and_keeps_each_block_whole() {
+        // a laced block, and a BlockGroup with a duration
+        let laced = Element::Data(id::SIMPLE_BLOCK, block(2, 3, 0x86, b"laced frames"));
+        let duration = vec![Element::uint(id::BLOCK_DURATION, 32)];
+        let input = matroska(vec![
+            info_at(20_832),
+            room(),
+            described_tracks(),
+            cluster(0, vec![simple_block(1, 0, b"video")]),
+            cluster(
+                900,
+                vec![laced, block_group(2, 40, b"group", duration.clone())],
+            ),
+        ]);
+        let (_dir, mut copier) = open_feeding(&input, &[2]);
+        assert_eq!(copier.next().unwrap(), None);
+
+        // the stream's start comes with the first cluster, where the track
+        // has no block yet
+        let parts = copier.take_feed_parts();
+        let [start, blocks] = &parts[..] else {
+            panic!("two parts of the feed of track 2, got {}", parts.len());
+        };
+        assert!(matches!(
+            read_stream(&start.bytes)[..],
+            [Encoded::Entry { number: 1, .. }]
+        ));
+
+        let stream = [&start.bytes[..], &blocks.bytes].concat();
+        let laced = Element::Data(id::SIMPLE_BLOCK, block(1, 3, 0x86, b"laced frames"));
+        assert_eq!(
+            read_stream(&stream)[1..],
+            [
+                fed_block(903, 20_832, laced),
+                fed_block(940, 20_832, block_group(1, 40, b"group", duration)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fed_track_the_source_does_not_have_fails_the_copy() {
+        let mut elements = vec![info(), room(), described_tracks()];
+        elements.extend(clusters());
+        let input = matroska(elements);
+        let (_dir, mut copier) = open_feeding(&input, &[7]);
+
+        let read = copier.next().map(|_| ());
+        assert!(refused(read, "the source has no track 7 to encode"));
     }
 
     #[test]
@@ -3301,6 +3488,53 @@ mod tests {
     }
 
     #[test]
+    fn ffmpeg_decodes_the_feed_of_a_track_to_the_samples_of_the_file() {
+        let (Some(ffmpeg), Some(mkvmerge)) = (tool("ffmpeg"), tool("mkvmerge")) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (raw, input, feed, output) = (
+            path("raw.mkv"),
+            path("in.mkv"),
+            path("feed.mka"),
+            path("out.mkv"),
+        );
+
+        // three seconds of video and of AC-3, muxed by mkvmerge
+        let video = ["-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=3"];
+        let audio = ["-f", "lavfi", "-i", "sine=frequency=440:duration=3"];
+        let codecs = ["-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "192k", &raw];
+        run(
+            &ffmpeg,
+            &[&["-v", "error"], &video[..], &audio, &codecs].concat(),
+        );
+        run(&mkvmerge, &["-q", "-o", &input, &raw]);
+
+        // the audio is track 2, fed and kept
+        let edits = CopyEdits {
+            fed: vec![2],
+            ..every_track(Path::new(&input), &[])
+        };
+        let mut copier = Copier::open(Path::new(&input), Path::new(&output), edits).unwrap();
+        assert_eq!(copier.next().unwrap(), None);
+        let parts = copier.take_feed_parts().into_iter();
+        let stream: Vec<u8> = parts.flat_map(|part| part.bytes).collect();
+        fs::write(&feed, stream).unwrap();
+        copier.finish().unwrap();
+
+        // the MD5 of the samples ffmpeg decodes
+        let samples = |file: &str, stream: &str| {
+            let read = ["-v", "error", "-i", file, "-map", stream];
+            let (md5, _) = run(&ffmpeg, &[&read[..], &["-f", "md5", "-"]].concat());
+            md5
+        };
+        let of_feed = samples(&feed, "0:0");
+        assert!(of_feed.starts_with("MD5="), "{of_feed}");
+        assert_eq!(of_feed, samples(&input, "0:1"));
+    }
+
+    #[test]
     fn a_flac_that_ffmpeg_made_is_spliced_into_a_file_that_mkvmerge_made() {
         let (Some(ffmpeg), Some(ffprobe), Some(mkvmerge)) =
             (tool("ffmpeg"), tool("ffprobe"), tool("mkvmerge"))
@@ -3404,6 +3638,7 @@ mod tests {
         });
         CopyEdits {
             tracks: kept.collect(),
+            fed: Vec::new(),
             drop_chapters: false,
         }
     }

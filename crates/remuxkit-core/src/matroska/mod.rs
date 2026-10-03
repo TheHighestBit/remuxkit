@@ -2,6 +2,7 @@
 mod check;
 mod copy;
 pub(crate) mod ebml;
+mod feed;
 mod flac;
 // some IDs only the tests' files have
 #[allow(dead_code)]
