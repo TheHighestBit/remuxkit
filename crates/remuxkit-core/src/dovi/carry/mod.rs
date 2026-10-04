@@ -19,6 +19,7 @@ use super::writer::{AnnexBWriter, NalWriter};
 use super::{
     CHUNK, Failure, Nal, NalBuf, Progress, Unit, plural, require_rpus, sei, summary_warnings,
 };
+use crate::backends::ffmpeg::leading_frames_warning;
 use crate::spec::{DolbyVision, Hdr10Plus};
 
 /// What the pass carries across the encode of one track. ffmpeg encodes
@@ -362,14 +363,7 @@ impl Carrying {
 
         let mut warnings = Vec::new();
         if leading > 0 {
-            let (frames, them) = match leading {
-                1 => ("1 frame".to_owned(), "it"),
-                n => (format!("{n} frames"), "them"),
-            };
-            warnings.push(format!(
-                "{}: {frames} before the first keyframe cannot be decoded, and the encode leaves {them} out",
-                self.name
-            ));
+            warnings.push(leading_frames_warning(&self.name, leading));
         }
 
         warnings.extend(summary_warnings(&Summary {

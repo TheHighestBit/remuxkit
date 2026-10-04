@@ -22,8 +22,10 @@ pub(crate) use carry::Carry;
 pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::Generate;
 pub(crate) use probe::first_rpu;
+pub(crate) use record::frame_duration;
 pub(crate) use record::mapping_edits;
 pub(crate) use rewrite::Conversions;
+pub(crate) use rpu::PictureChange;
 pub(crate) use rpu::rpu_info;
 use writer::{AnnexBWriter, NalWriter};
 
@@ -241,7 +243,6 @@ pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, Jo
 }
 
 /// `carry::carry` as a job's work
-#[expect(dead_code, reason = "the planner, still to come, plans the carry")]
 pub(crate) fn run_carry(carry: &Carry, sink: &Sink) -> Result<JobOutcome, JobError> {
     match carry::carry(carry, &mut |p| sink.progress(p), sink.cancel()) {
         Ok(warnings) => Ok(job_outcome(warnings, sink)),

@@ -19,7 +19,9 @@ use super::{Job, JobHandle, blocking_command, command, pump};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::probe::{AudioTrack, ExtendedSurround, TrackCommon, VideoTrack};
-use crate::spec::{AudioCodec, AudioEncode, Downmix, Takes, TrackRef, VideoCodec, VideoEncode};
+use crate::spec::{
+    AudioCodec, AudioEncode, Downmix, Encode, Takes, TrackRef, VideoCodec, VideoEncode,
+};
 use crate::tools::Tools;
 
 /// Ahead of a run's own arguments: no prompt and no banner, the log down
@@ -37,6 +39,11 @@ const GLOBAL: [&str; 6] = [
 /// After [`GLOBAL`], the progress blocks on stdout. The copy's ffmpeg
 /// runs without them, since its stdout carries the encoded stream
 const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
+
+/// The most pictures a decoder holds back to put them in display order.
+/// A stream that starts on an open GOP has at most as many leading
+/// frames that no decoder can show
+const MOST_REORDERED_FRAMES: u64 = 16;
 
 /// What an encode run reads
 pub(crate) enum EncodeInput<'a> {
@@ -71,10 +78,6 @@ pub(crate) enum EncodedTrack<'a> {
         /// The source track as probed
         source: &'a AudioTrack,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the planner, still to come, encodes video")
-    )]
     Video {
         /// ffmpeg's index of the source track in the input
         stream: u64,
@@ -92,6 +95,14 @@ impl<'a> EncodedTrack<'a> {
         *index = stream;
 
         self
+    }
+
+    /// The encode the track was asked for
+    pub(crate) fn encode(&self) -> Encode {
+        match *self {
+            EncodedTrack::Audio { encode, .. } => Encode::Audio(encode),
+            EncodedTrack::Video { encode, .. } => Encode::Video(encode),
+        }
     }
 
     /// What the probe says of the source track, whatever its kind
@@ -350,6 +361,9 @@ fn file(path: &Path) -> OsString {
 /// share written of `duration`, the longest encoded track's length in
 /// seconds. `tracks` holds the source track of each output stream, by
 /// output then by stream. A warning names a stream by its track.
+/// `counted` is the video track whose encoded frames the progress
+/// counts, with the frames its source holds. A run that leaves out
+/// leading frames of it ends with a warning.
 ///
 /// Must be called from within a tokio runtime
 pub(crate) fn spawn(
@@ -357,10 +371,40 @@ pub(crate) fn spawn(
     args: &[OsString],
     duration: Option<f64>,
     tracks: Vec<Vec<TrackRef>>,
+    counted: Option<(TrackRef, u64)>,
 ) -> Result<Job, Error> {
     let mut cmd = command(&tools.ffmpeg);
     cmd.args(GLOBAL).args(PROGRESS).args(args);
-    start(cmd, duration, tracks)
+    start(cmd, duration, tracks, counted)
+}
+
+/// The warning of an encode that left out the first `frames` frames of a
+/// track. `name` is the track as the message names it: `video #0`
+pub(crate) fn leading_frames_warning(name: &str, frames: u64) -> String {
+    let (frames, them) = match frames {
+        1 => ("1 frame".to_owned(), "it"),
+        n => (format!("{n} frames"), "them"),
+    };
+
+    format!(
+        "{name}: {frames} before the first keyframe cannot be decoded, and the encode leaves {them} out"
+    )
+}
+
+/// The warning of a run that encoded fewer frames than the source track
+/// holds. `counted` is the track and its source's frame count. `encoded`
+/// is the last frame count of the progress. More than
+/// `MOST_REORDERED_FRAMES` missing frames are not leading frames. Verify
+/// reports them
+fn missing_leading_frames_warning(
+    counted: Option<(TrackRef, u64)>,
+    encoded: Option<u64>,
+) -> Option<String> {
+    let (track, source_frames) = counted?;
+    let left_out = source_frames.checked_sub(encoded?)?;
+    let leading = (1..=MOST_REORDERED_FRAMES).contains(&left_out);
+
+    leading.then(|| leading_frames_warning(&format!("video #{track}"), left_out))
 }
 
 /// ffmpeg with `args` after the global ones, and with its stdin, stdout
@@ -380,6 +424,7 @@ fn start(
     mut cmd: Command,
     duration: Option<f64>,
     tracks: Vec<Vec<TrackRef>>,
+    counted: Option<(TrackRef, u64)>,
 ) -> Result<Job, Error> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|source| Error::JobSpawn {
@@ -403,6 +448,7 @@ fn start(
         stdout,
         log,
         total_us,
+        counted,
         events_tx,
         driver_cancel,
         done_tx,
@@ -419,19 +465,31 @@ fn start(
 
 /// Pumps the progress into the event channel and reports the outcome
 /// through the handle. Exit code 0 is success, with a warning for each
-/// thing `log` says went wrong on the way. Anything else fails with the
-/// last error lines of the log
+/// thing `log` says went wrong on the way, and for leading frames of
+/// `counted` that were left out. Anything else fails with the last error
+/// lines of the log
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one caller hands over all a run has"
+)]
 async fn drive(
     mut child: Child,
     stdout: ChildStdout,
     log: JoinHandle<Log>,
     total_us: Option<f64>,
+    counted: Option<(TrackRef, u64)>,
     events: mpsc::Sender<JobEvent>,
     cancel: Arc<Notify>,
     mut done: oneshot::Sender<Result<JobOutcome, JobError>>,
 ) {
     let mut written = 0.0;
+    let mut encoded_frames = None;
     let parse = |line: &str| {
+        if let Some(frames) = line.strip_prefix("frame=") {
+            encoded_frames = frames.trim().parse().ok();
+            return None;
+        }
+
         written = share(line, total_us?)?;
         Some(JobEvent::Progress(written))
     };
@@ -441,7 +499,8 @@ async fn drive(
 
     let result = match ended {
         Ok((Some(0), _)) => {
-            let warnings = log.await.unwrap_or_default().warnings();
+            let mut warnings = log.await.unwrap_or_default().warnings();
+            warnings.extend(missing_leading_frames_warning(counted, encoded_frames));
             let outcome = if warnings.is_empty() {
                 JobOutcome::Success
             } else {
@@ -999,7 +1058,51 @@ progress=end
     /// output holds the encodes of the input's tracks 3 and 1
     fn fake(script: &str) -> Job {
         let tracks = vec![[3, 1].map(TrackRef::input).to_vec()];
-        start(crate::backends::script(script), Some(1.0), tracks).unwrap()
+        start(crate::backends::script(script), Some(1.0), tracks, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_encode_that_leaves_out_leading_frames_warns_of_them() {
+        #[cfg(windows)]
+        let script = "echo frame=10 & echo out_time_us=500000 & echo frame=482 & echo out_time_us=1000000 & exit 0";
+        #[cfg(not(windows))]
+        let script = "echo frame=10; echo out_time_us=500000; echo frame=482; echo out_time_us=1000000; exit 0";
+        let run_with = |source_frames| {
+            let counted = Some((TrackRef::input(0), source_frames));
+            start(
+                crate::backends::script(script),
+                Some(1.0),
+                Vec::new(),
+                counted,
+            )
+            .unwrap()
+        };
+
+        let mut job = run_with(484);
+        let warning = "video #0: 2 frames before the first keyframe cannot be decoded, and the encode leaves them out";
+        assert_eq!(
+            drain(&mut job).await,
+            [
+                JobEvent::Progress(0.5),
+                JobEvent::Progress(1.0),
+                JobEvent::Warning(warning.to_owned()),
+            ]
+        );
+        let outcome = job.handle.wait().await;
+        assert!(matches!(outcome, Ok(JobOutcome::SuccessWithWarnings)));
+
+        // every frame encoded, more frames than the source holds, and
+        // more missing than a decoder reorders
+        for source_frames in [482, 480, 499] {
+            let mut job = run_with(source_frames);
+            assert_eq!(drain(&mut job).await.len(), 2, "{source_frames}");
+            assert!(matches!(job.handle.wait().await, Ok(JobOutcome::Success)));
+        }
+
+        assert_eq!(
+            leading_frames_warning("video #1", 1),
+            "video #1: 1 frame before the first keyframe cannot be decoded, and the encode leaves it out"
+        );
     }
 
     async fn drain(job: &mut Job) -> Vec<JobEvent> {
@@ -1097,7 +1200,7 @@ progress=end
             ffmpeg: "definitely-not-a-real-ffmpeg".into(),
             ..Default::default()
         };
-        let spawned = spawn(&tools, &[], None, Vec::new());
+        let spawned = spawn(&tools, &[], None, Vec::new(), None);
         assert!(matches!(
             spawned,
             Err(Error::JobSpawn { tool: "ffmpeg", .. })

@@ -4,6 +4,8 @@ pub(crate) mod graph;
 pub(crate) mod remux;
 pub(crate) mod rewrite;
 pub(crate) mod transform;
+#[cfg(test)]
+mod video_encode_tests;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -48,7 +50,14 @@ pub(crate) enum Step {
         /// The source track of each output stream, sorted by output then by
         /// stream, for the warnings
         tracks: Vec<Vec<TrackRef>>,
+        /// The video track whose encoded frames the progress counts, with
+        /// the frames its source holds. `None` when the run encodes no
+        /// video, when a carry counts the frames, or when the source's
+        /// frame count is unknown
+        counted: Option<(TrackRef, u64)>,
     },
+    /// The carry of one encoded track, outside the copy
+    Carry(Box<dovi::Carry>),
     /// The conversion written directly into the output, without a
     /// separate remux step
     Rewrite(Box<copy::Rewrite>),
@@ -120,13 +129,17 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     } else {
         0..spec.extras.len() + 1
     };
+    let carried: Vec<TrackRef> = (chains.iter())
+        .filter(|chain| chain.carries())
+        .map(|chain| chain.track)
+        .collect();
     let scratches: Vec<encode::Scratch> = sources_with_ffmpeg
-        .filter_map(|source| encode::add(&mut graph, spec, probes, source))
+        .filter_map(|source| encode::add(&mut graph, spec, probes, source, &carried))
         .collect();
 
     // the chains' steps, each reading the track out of its source file.
     // The copy converts the kept tracks as it writes the output
-    let mut converted: Vec<(TrackRef, PathBuf)> = Vec::new();
+    let mut converted: Vec<transform::Converted> = Vec::new();
     let mut rewritten = Vec::new();
     for c in &chains {
         let Some(probe) = probes.get(c.track.source) else {
@@ -147,15 +160,21 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         if copying
             && kept
             && let Some(number) = number
+            && let Some(conversion) = c.rewritten(&mut graph, source, number)
         {
-            rewritten.push(c.rewritten(&mut graph, source, number));
+            rewritten.push(conversion);
             continue;
         }
 
-        if let Some(stream) = c.add(&mut graph, source, format, number, kept)
+        // a carry reads its track's encode out of the source's scratch file
+        let encoded = scratches.iter().find_map(|scratch| {
+            let number = scratch.number_of(c.track)?;
+            Some((scratch.path.as_path(), number))
+        });
+        if let Some(written) = c.add(&mut graph, source, format, number, kept, encoded)
             && kept
         {
-            converted.push((c.track, stream));
+            converted.push(written);
         }
     }
 
@@ -183,6 +202,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
                         &lowered.probes,
                         &lowered.encoded,
                         &lowered.moved_ms,
+                        &lowered.timestamps,
                     ),
                 },
                 reads: sources.chain(attached).collect(),
@@ -230,7 +250,7 @@ impl Step {
                 CONVERTING_AND_ENCODING_ENGINES,
                 StepKind::Transform,
             ),
-            Step::Convert(_) | Step::Rewrite(_) => {
+            Step::Convert(_) | Step::Rewrite(_) | Step::Carry(_) => {
                 ("convert", "converting", dovi::ENGINE, StepKind::Transform)
             }
             Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
@@ -339,7 +359,12 @@ impl Step {
                 args,
                 duration,
                 tracks,
-            } => ffmpeg::spawn(tools, args, *duration, tracks.clone()),
+                counted,
+            } => ffmpeg::spawn(tools, args, *duration, tracks.clone(), *counted),
+            Step::Carry(carry) => {
+                let carry = carry.clone();
+                Ok(local::spawn(move |sink| dovi::run_carry(&carry, sink)))
+            }
             Step::Remux { args } => mkvmerge::spawn(tools, args),
             Step::EditInPlace { args } => mkvpropedit::spawn(tools, args),
             #[cfg(test)]
@@ -489,7 +514,7 @@ mod tests {
         }
     }
 
-    fn paths(paths: &[&str]) -> Vec<PathBuf> {
+    pub(super) fn paths(paths: &[&str]) -> Vec<PathBuf> {
         paths.iter().map(PathBuf::from).collect()
     }
 
@@ -585,6 +610,7 @@ mod tests {
                 | Step::Remux { args }
                 | Step::EditInPlace { args } => joined(args),
                 Step::Convert(c) => conversion_line(c),
+                Step::Carry(carry) => carry_line(carry),
                 Step::Rewrite(rewrite) => {
                     // `2*` is a rewritten track. `2:1` is track 1 of the
                     // encode of track 2, and `2:1+` a derived track
@@ -651,6 +677,49 @@ mod tests {
             ("rpu out", c.rpu_out.as_ref()),
             ("hdr10+ out", c.hdr10plus_out.as_ref()),
             ("generated", c.generate.as_ref().map(|g| &g.path)),
+        ];
+        for (what, path) in files {
+            if let Some(path) = path {
+                line.push_str(&format!(" · {what} {}", path.display()));
+            }
+        }
+
+        line
+    }
+
+    /// A carry as one line: its source track, its encode, the stream and
+    /// the timestamps file it writes, its intents, then its metadata files
+    fn carry_line(carry: &dovi::Carry) -> String {
+        let shown = |path: &Option<PathBuf>| {
+            path.as_ref()
+                .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string())
+        };
+        let encoded = carry.encoded.as_ref().map_or_else(
+            || "(none)".to_owned(),
+            |(path, number)| format!("{} track {number}", path.display()),
+        );
+        let mut line = format!(
+            "{} track {} + {encoded} -> {} · times {} · {:?} {:?}",
+            carry.source.display(),
+            carry.track,
+            shown(&carry.output),
+            shown(&carry.timestamps),
+            carry.dolby_vision.as_ref().map(|dv| dv.target),
+            carry.hdr10plus.as_ref()
+        );
+        let picture = &carry.picture;
+        if picture.moves_the_active_area() {
+            line.push_str(&format!(
+                " · cut {:?} {:?} to {:?}",
+                picture.cut, picture.source, picture.encoded
+            ));
+        }
+
+        let files = [
+            ("rpu in", carry.rpu_in.as_ref()),
+            ("hdr10+ in", carry.hdr10plus_in.as_ref()),
+            ("rpu out", carry.rpu_out.as_ref()),
+            ("hdr10+ out", carry.hdr10plus_out.as_ref()),
         ];
         for (what, path) in files {
             if let Some(path) = path {

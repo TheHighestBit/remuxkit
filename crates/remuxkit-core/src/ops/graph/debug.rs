@@ -4,7 +4,7 @@ use std::fmt;
 use petgraph::dot::Dot;
 
 use super::{Graph, Node};
-use crate::dovi::{Conversion, Generate};
+use crate::dovi::{Carry, Conversion, Generate};
 use crate::matroska::{MappingEdits, OutputTrack};
 use crate::ops::Step;
 use crate::probe::Level6;
@@ -25,6 +25,7 @@ impl fmt::Display for Node {
             }
             Step::Encode { args, .. } => field(f, "args", self.encode_lines(args)),
             Step::Convert(c) => conversion_fields(f, c),
+            Step::Carry(carry) => carry_fields(f, carry),
             Step::Rewrite(rewrite) => {
                 let edits = &rewrite.edits;
                 let tracks = edits.tracks.iter().map(|track| match track {
@@ -145,15 +146,50 @@ fn conversion_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Result 
         field(f, "dolby vision", dolby_vision_lines(dolby_vision))?;
     }
     if let Some(hdr10plus) = &c.hdr10plus {
-        let line = match hdr10plus {
-            Hdr10Plus::Drop => "drop".to_owned(),
-            Hdr10Plus::File(path) => format!("from {}", path.display()),
-        };
-        field(f, "hdr10+", [line])?;
+        field(f, "hdr10+", [hdr10plus_line(hdr10plus)])?;
     }
     match &c.generate {
         Some(generate) => field(f, "generate", generate_lines(generate)),
         None => Ok(()),
+    }
+}
+
+fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
+    field(f, "source", [format!("track {}", carry.track)])?;
+    if let Some((_, number)) = &carry.encoded {
+        field(f, "encode", [format!("track {number}")])?;
+    }
+
+    let picture = &carry.picture;
+    let (source, encoded) = (picture.source, picture.encoded);
+    if picture.moves_the_active_area() {
+        let [left, right, top, bottom] = picture.cut;
+        let lines = [
+            format!("{}x{} to {}x{}", source.0, source.1, encoded.0, encoded.1),
+            format!("cut left {left}, right {right}, top {top}, bottom {bottom}"),
+        ];
+        field(f, "picture", lines)?;
+    }
+
+    if let Some(duration) = carry.frame_duration {
+        field(f, "frame", [format!("{duration} ns")])?;
+    }
+
+    if let Some(dolby_vision) = &carry.dolby_vision {
+        field(f, "dolby vision", dolby_vision_lines(dolby_vision))?;
+    }
+
+    match &carry.hdr10plus {
+        Some(hdr10plus) => field(f, "hdr10+", [hdr10plus_line(hdr10plus)]),
+        None => Ok(()),
+    }
+}
+
+/// `drop`, `from other.json`
+fn hdr10plus_line(hdr10plus: &Hdr10Plus) -> String {
+    match hdr10plus {
+        Hdr10Plus::Drop => "drop".to_owned(),
+        Hdr10Plus::File(path) => format!("from {}", path.display()),
     }
 }
 

@@ -49,6 +49,18 @@ pub fn args(spec: &RemuxSpec, source: usize, skipped: &[TrackRef]) -> Vec<OsStri
     args
 }
 
+/// mkvextract's command line that writes tracks of `file` to files of
+/// their own. Each of `tracks` is a track's mkvextract id in `file`,
+/// counted from 0, and the path it is written to
+pub(crate) fn track_args(file: &Path, tracks: &[(u64, &Path)]) -> Vec<OsString> {
+    let items = tracks.iter().map(|(id, path)| item(*id, path));
+
+    [safe_path(file), "tracks".into()]
+        .into_iter()
+        .chain(items)
+        .collect()
+}
+
 /// One `id:path` item of a mode
 fn item(id: u64, path: &Path) -> OsString {
     let mut item = OsString::from(format!("{id}:"));

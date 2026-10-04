@@ -195,7 +195,7 @@ fn level(video: &VideoTrack) -> u8 {
 }
 
 /// The track's DefaultDuration, or else its frame rate's
-fn frame_duration(video: &VideoTrack) -> Option<Duration> {
+pub(crate) fn frame_duration(video: &VideoTrack) -> Option<Duration> {
     let header = video.header.as_ref().and_then(|h| h.default_duration);
     if let Some(nanoseconds) = header {
         return Some(Duration::from_nanos(nanoseconds));

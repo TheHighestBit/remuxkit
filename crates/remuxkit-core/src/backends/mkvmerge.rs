@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::mkvtoolnix;
 use super::{Job, TOOL_TIMEOUT, absolute_input, command, output_within};
@@ -31,12 +31,15 @@ pub(crate) async fn identify(tools: &Tools, input: &Path) -> Option<Vec<u8>> {
 /// it. `probes` holds one probe per source, the input's first; only the
 /// input's attachment set is consulted. `encoded` names the sources ffmpeg
 /// wrote for the job. `moved_ms` holds the milliseconds added to every
-/// time of a source's tracks, by the source's id
+/// time of a source's tracks, by the source's id. `timestamps` holds the
+/// file a bare stream's frame times are read from, by the stream's
+/// source id
 pub fn args(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
     encoded: &[usize],
     moved_ms: &[(usize, i64)],
+    timestamps: &[(usize, PathBuf)],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--output".into(), safe_path(spec.target())];
 
@@ -89,11 +92,21 @@ pub fn args(
             &probes[0],
             probes.get(source_id),
             moved.map_or(0, |(_, ms)| *ms),
+            encoded.contains(&source_id),
         );
         // ffmpeg tags each track it writes with its encoder's name
         if encoded.contains(&source_id) {
             args.push("--no-track-tags".into());
         }
+
+        // the stream is the file's only track, numbered 0
+        let timed = timestamps.iter().find(|(source, _)| *source == source_id);
+        if let Some((_, file)) = timed {
+            let mut times_of_track_0 = OsString::from("0:");
+            times_of_track_0.push(file);
+            args.extend(["--timestamps".into(), times_of_track_0]);
+        }
+
         args.push(safe_path(path));
         emitted.push(source_id);
     }
@@ -114,7 +127,12 @@ pub fn args(
 }
 
 /// One file's block ahead of its path: its selected tracks by class.
-/// `moved_ms` is added to every time of its tracks
+/// `moved_ms` is added to every time of its tracks. `encoded` says
+/// whether ffmpeg wrote the file for the job
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one caller hands over all a file has"
+)]
 fn file_args(
     args: &mut Vec<OsString>,
     spec: &RemuxSpec,
@@ -123,6 +141,7 @@ fn file_args(
     input: &MediaInfo,
     own: Option<&MediaInfo>,
     moved_ms: i64,
+    encoded: bool,
 ) {
     for (kind, keep_flag, none_flag) in [
         (TrackKind::Video, "--video-tracks", "--no-video"),
@@ -162,8 +181,10 @@ fn file_args(
     }
 
     // a bare stream declares nothing about itself, so what its probe
-    // knows of the header goes on the command line
-    if let Some(probe) = own.filter(|p| p.container.is_hevc_stream()) {
+    // knows of the header goes on the command line. ffmpeg's entry for
+    // an encode holds only what the stream declares, so the source
+    // track's header values go on the command line too
+    if let Some(probe) = own.filter(|p| p.container.is_hevc_stream() || encoded) {
         for track in tracks.iter().filter(|t| t.kind == TrackKind::Video) {
             if let Some(header) = probe.video(track.id).and_then(|v| v.header.as_ref()) {
                 header_args(args, track.id, header);
@@ -380,7 +401,7 @@ mod tests {
 
     /// The arguments of a job that encodes nothing
     fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
-        args(spec, probes, &[], &[])
+        args(spec, probes, &[], &[], &[])
     }
 
     #[tokio::test]
@@ -755,7 +776,7 @@ mod tests {
         ]);
         s.extras = vec!["scratch.mka".into()];
 
-        let encoded = args(&s, from_ref(&probe()), &[1], &[]);
+        let encoded = args(&s, from_ref(&probe()), &[1], &[], &[]);
         let block = [
             "--no-chapters",
             "--no-attachments",

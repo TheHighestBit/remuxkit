@@ -88,7 +88,7 @@ pub(crate) struct PictureChange {
 
 impl PictureChange {
     /// Whether the encode moves the area an RPU's L5 offsets describe
-    fn moves_the_active_area(&self) -> bool {
+    pub(crate) fn moves_the_active_area(&self) -> bool {
         self.cut != [0; 4] || self.encoded != self.source
     }
 
