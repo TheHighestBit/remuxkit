@@ -533,6 +533,7 @@ pub(crate) fn check(
     let Intents::Video(VideoIntents {
         dolby_vision,
         hdr10plus,
+        ..
     }) = intents
     else {
         // nothing to check for sync
@@ -718,6 +719,7 @@ mod tests {
             intents: Intents::Video(VideoIntents {
                 dolby_vision,
                 hdr10plus: None,
+                encode: None,
             }),
         }
     }
@@ -764,6 +766,7 @@ mod tests {
             intents: Intents::Video(VideoIntents {
                 dolby_vision: None,
                 hdr10plus: Some(Hdr10Plus::Drop),
+                encode: None,
             }),
         }];
         assert_eq!(chains(&spec, &[info(vec![audio(0), video(1)])]).len(), 1);
@@ -1022,6 +1025,7 @@ mod tests {
         let intents = Intents::Video(VideoIntents {
             dolby_vision: Some(dv),
             hdr10plus: None,
+            encode: None,
         });
         check(&intents, &source, &written, &bare, &HdrMetadataFiles::new())
             .iter()
@@ -1141,6 +1145,7 @@ mod tests {
                 ..DolbyVision::default()
             }),
             hdr10plus: None,
+            encode: None,
         };
         let file = from(RpuSource::File("other.rpu.bin".into()));
         let generated = from(RpuSource::Hdr10Plus {
@@ -1174,6 +1179,7 @@ mod tests {
         let hdr10plus = |hdr10plus| VideoIntents {
             dolby_vision: None,
             hdr10plus: Some(hdr10plus),
+            encode: None,
         };
         let carrying = |carries: bool| VideoTrack {
             bitstream: Some(BitstreamInfo {

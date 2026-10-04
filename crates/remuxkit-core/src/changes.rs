@@ -1655,6 +1655,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         }
     }
@@ -1684,6 +1685,7 @@ mod tests {
                     cm_version: Some(CmVersion::V29),
                 }),
                 hdr10plus: Some(Hdr10Plus::Drop),
+                encode: None,
             }),
         });
 
@@ -1722,6 +1724,7 @@ mod tests {
                 ..DolbyVision::default()
             }),
             hdr10plus: None,
+            encode: None,
         });
         assert_eq!(
             changes(&s, &plan_context(&probe))
@@ -2151,6 +2154,7 @@ mod tests {
         let dv = |dolby_vision| VideoIntents {
             dolby_vision: Some(dolby_vision),
             hdr10plus: None,
+            encode: None,
         };
 
         // the file's first RPU is what the edits start from
@@ -2241,6 +2245,7 @@ mod tests {
             intents: Intents::Video(VideoIntents {
                 dolby_vision: None,
                 hdr10plus: Some(Hdr10Plus::File("other.hdr10plus.json".into())),
+                encode: None,
             }),
         });
         s.extracts.push(Extraction::rpu(video, "out/Movie.rpu.bin"));

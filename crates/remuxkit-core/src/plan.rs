@@ -335,6 +335,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         });
         spec.extracts

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::tests::{encoded, encoding, source};
 use super::*;
-use crate::spec::Rates;
+use crate::spec::{Rates, VideoCodec};
 
 const RATE: usize = 48_000;
 
@@ -516,4 +516,146 @@ fn logs_a_change_of_layout_and_the_errors_it_conceals() {
     assert_eq!((turning.changes, turning.error_count), (vec![changed], 0));
     let damaged = log_of("damaged.ac3", "5.1(side)", 6);
     assert!(damaged.error_count > 0 && damaged.changes.is_empty());
+}
+
+/// The lavfi source of a moving test picture of 128 by 72 pixels in
+/// `pix_fmt`
+fn test_picture(pix_fmt: &str) -> String {
+    format!("testsrc2=size=128x72:rate=24,format={pix_fmt}")
+}
+
+/// Runs with ffmpeg in tools/. Each video encoder opens at each of its
+/// presets. It refuses a preset it does not have
+#[test]
+fn opens_a_video_encoder_at_each_of_its_presets() {
+    let Some(ffmpeg) = external_tool("ffmpeg") else {
+        return;
+    };
+    let picture = test_picture("yuv420p");
+    let open = |codec: VideoCodec, preset: &str| {
+        let mut args = vec!["-v", "error", "-f", "lavfi", "-i", &picture];
+        args.extend(["-frames:v", "2", "-c:v", codec.encoder()]);
+        args.extend(["-preset", preset, "-f", "null", "-"]);
+        output(&ffmpeg, &args)
+    };
+
+    std::thread::scope(|scope| {
+        let open = &open;
+        for codec in VideoCodec::ALL {
+            for preset in codec.presets() {
+                scope.spawn(move || {
+                    let opened = open(codec, &preset.to_string());
+                    opened.unwrap_or_else(|e| panic!("{codec} at {preset}: {e}"));
+                });
+            }
+        }
+    });
+
+    assert!(open(VideoCodec::Hevc, "snail").is_err());
+    assert!(open(VideoCodec::Av1, "14").is_err());
+}
+
+/// Runs with ffmpeg in tools/. Each video encoder opens at each end of
+/// its CRFs and at none above them. ffmpeg passes SVT-AV1 no CRF when
+/// asked for 0. SVT-AV1 then encodes at its default CRF
+#[test]
+fn opens_a_video_encoder_at_each_end_of_its_crfs() {
+    let Some(ffmpeg) = external_tool("ffmpeg") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let picture = test_picture("yuv420p");
+    // the bytes `codec` writes at `crf`, or ffmpeg's refusal. `None`
+    // leaves the CRF to the encoder
+    let encode = |codec: VideoCodec, crf: Option<u8>| {
+        let crf = crf.map(|crf| crf.to_string());
+        let name = format!("{codec}-{}", crf.as_deref().unwrap_or("none"));
+        let to = dir.path().join(name);
+        let fastest = codec.presets()[0].to_string();
+        let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", &picture];
+        args.extend(["-frames:v", "5", "-c:v", codec.encoder()]);
+        args.extend(["-preset", &fastest]);
+        if let Some(crf) = &crf {
+            args.extend(["-crf", crf]);
+        }
+        let muxer = match codec {
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => "ivf",
+        };
+        args.extend(["-f", muxer, utf8(&to)]);
+
+        output(&ffmpeg, &args).map(|_| fs::read(&to).unwrap())
+    };
+
+    for codec in VideoCodec::ALL {
+        let (lowest, highest) = codec.crfs().into_inner();
+        for crf in [lowest, highest] {
+            let encoded = encode(codec, Some(crf));
+            encoded.unwrap_or_else(|e| panic!("{codec} at CRF {crf}: {e}"));
+        }
+        assert!(encode(codec, Some(highest + 1)).is_err(), "{codec}");
+    }
+
+    let av1 = |crf| encode(VideoCodec::Av1, crf).unwrap();
+    let without_crf = av1(None);
+    assert!(av1(Some(0)) == without_crf, "a CRF of 0 is no CRF");
+    assert!(av1(Some(1)) != without_crf);
+}
+
+/// Runs with ffmpeg and ffprobe in tools/. Each video encoder writes a
+/// picture it takes with the layout, the depth and the range it came
+/// in. It converts a YUV picture it does not take
+#[test]
+fn keeps_every_picture_a_video_encoder_takes() {
+    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let formats = [
+        "yuv420p",
+        "yuv422p",
+        "yuv444p",
+        "yuvj420p",
+        "yuvj422p",
+        "yuvj444p",
+        "yuv420p10le",
+        "yuv422p10le",
+        "yuv444p10le",
+        "yuv420p12le",
+        "yuv422p12le",
+        "yuv444p12le",
+    ];
+    let check = |codec: VideoCodec, format: &str| {
+        let name = format!("{format} to {codec}");
+        let to = dir.path().join(format!("{codec}-{format}.mkv"));
+        let picture = test_picture(format);
+        let fastest = codec.presets()[0].to_string();
+        let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", &picture];
+        args.extend(["-frames:v", "2", "-c:v", codec.encoder()]);
+        args.extend(["-preset", &fastest, "-f", "matroska", utf8(&to)]);
+        output(&ffmpeg, &args).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let mut args = vec!["-v", "error", "-select_streams", "v:0", "-show_entries"];
+        args.extend(["stream=pix_fmt,color_range", "-of", "default=nw=1:nk=1"]);
+        args.push(utf8(&to));
+        let probed = lines(&ffprobe, &args);
+        let (written, range) = (probed[0].as_str(), probed[1].as_str());
+
+        // some decoders name a full-range picture `yuvj420p`. Others name
+        // it `yuv420p` and give it the range `pc`. So the format is
+        // compared without its `j`, and the range on its own
+        let limited_name = |format: &str| format.replace("yuvj", "yuv");
+        let full_range = format.starts_with("yuvj");
+        let kept = limited_name(written) == limited_name(format) && (!full_range || range == "pc");
+        assert_eq!(kept, codec.takes(format), "{name} wrote {written}, {range}");
+    };
+
+    std::thread::scope(|scope| {
+        let check = &check;
+        for codec in VideoCodec::ALL {
+            for format in formats {
+                scope.spawn(move || check(codec, format));
+            }
+        }
+    });
 }

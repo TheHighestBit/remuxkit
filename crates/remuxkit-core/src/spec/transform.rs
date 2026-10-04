@@ -1,7 +1,7 @@
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
-use super::{HdrMetadataFiles, TrackRef, validate};
+use super::{HdrMetadataFiles, TrackRef, VideoEncode, validate};
 use crate::probe::{
     ColorInfo, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo,
     SpatialAudio, TrackHeader, TrackKind, VideoTrack,
@@ -45,7 +45,9 @@ impl Intents {
     /// Whether no field asks for anything
     pub fn is_empty(&self) -> bool {
         match self {
-            Intents::Video(video) => video.dolby_vision.is_none() && video.hdr10plus.is_none(),
+            Intents::Video(video) => {
+                video.dolby_vision.is_none() && video.hdr10plus.is_none() && video.encode.is_none()
+            }
             Intents::Audio(audio) => audio.sync.is_none() && audio.encode.is_none(),
             Intents::Subtitle(subtitle) => subtitle.sync.is_none(),
         }
@@ -481,7 +483,8 @@ pub struct VideoIntents {
     pub dolby_vision: Option<DolbyVision>,
     #[serde(default)]
     pub hdr10plus: Option<Hdr10Plus>,
-    // TODO: encode, crop, scale
+    #[serde(default)]
+    pub encode: Option<VideoEncode>,
 }
 
 impl VideoIntents {
@@ -1065,6 +1068,7 @@ fn colour_is(video: &VideoTrack, colour: Colour, code: u64, name: &str) -> bool 
 mod tests {
     use super::*;
     use crate::probe::{RpuInfo, Track};
+    use crate::spec::{Preset, VideoCodec};
     use crate::testing::{dolby_vision_7, info};
 
     #[test]
@@ -1411,6 +1415,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             })
         );
         assert_eq!(transform.intents.kind(), TrackKind::Video);
@@ -1474,6 +1479,28 @@ mod tests {
             plus.hdr10plus.as_ref().and_then(Hdr10Plus::file),
             Some(Path::new("other.json"))
         );
+    }
+
+    #[test]
+    fn a_video_encode_alone_is_an_intent() {
+        let set: VideoIntents =
+            serde_json::from_str(r#"{"encode": {"codec": "av1", "crf": 25, "preset": 4}}"#)
+                .unwrap();
+        let encode = VideoEncode {
+            codec: VideoCodec::Av1,
+            crf: 25,
+            preset: Preset::SvtAv1(4),
+            crop: None,
+            scale: None,
+        };
+        assert_eq!(
+            set,
+            VideoIntents {
+                encode: Some(encode),
+                ..VideoIntents::default()
+            }
+        );
+        assert!(!Intents::Video(set).is_empty());
     }
 
     #[test]
@@ -1737,6 +1764,7 @@ mod tests {
         let set = |dolby_vision, hdr10plus| VideoIntents {
             dolby_vision,
             hdr10plus,
+            encode: None,
         };
 
         assert!(carries_rpu(dv, None));

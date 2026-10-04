@@ -564,6 +564,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         }
     }
@@ -719,6 +720,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: Some(Hdr10Plus::File("other.json".into())),
+                encode: None,
             }),
         });
         spec.extracts.push(Extraction::rpu(track, "in.rpu.bin"));
@@ -761,6 +763,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         };
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
@@ -944,6 +947,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         });
         spec.extracts.push(Extraction::rpu(track, "in.rpu.bin"));

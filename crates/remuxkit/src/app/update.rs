@@ -1340,6 +1340,7 @@ mod tests {
                     ..spec::DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         });
         let plan = plan::plan(&spec, &plan_context(&probe));

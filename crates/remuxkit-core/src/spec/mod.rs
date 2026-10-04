@@ -1,6 +1,7 @@
 mod track;
 mod transform;
 mod validate;
+mod video_encode;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -19,6 +20,7 @@ pub use transform::{
 };
 pub(crate) use transform::{has_hdr10plus, is_hlg, is_pq, is_wide_gamut, transfer_is};
 pub use validate::{SpecError, exceeds_flac};
+pub use video_encode::{PictureCrop, Preset, ScaleToFit, VideoCodec, VideoEncode, X265Preset};
 
 /// What each HDR metadata file a spec names holds, by path
 pub type HdrMetadataFiles = HashMap<PathBuf, Result<HdrMetadataFile, HdrMetadataFileError>>;
@@ -845,6 +847,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         });
         spec.transforms.push(TrackTransform {
@@ -1264,6 +1267,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: Some(Hdr10Plus::File("other.json".into())),
+                encode: None,
             }),
         });
         assert_eq!(spec.rpu_files().count(), 0);

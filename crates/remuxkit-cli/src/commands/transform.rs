@@ -94,6 +94,7 @@ pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Resul
             intents: Intents::Video(VideoIntents {
                 dolby_vision,
                 hdr10plus,
+                encode: None,
             }),
         });
     }

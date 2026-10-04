@@ -1803,6 +1803,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         }
     }
@@ -2114,6 +2115,7 @@ mod tests {
                 intents: Intents::Video(VideoIntents {
                     dolby_vision: Some(dv),
                     hdr10plus: None,
+                    encode: None,
                 }),
             });
             spec.validate(&plan_context(&probe))
@@ -2188,6 +2190,7 @@ mod tests {
             intents: Intents::Video(VideoIntents {
                 dolby_vision: None,
                 hdr10plus: Some(Hdr10Plus::Drop),
+                encode: None,
             }),
         });
         assert_eq!(
@@ -2939,6 +2942,7 @@ mod tests {
         let video = VideoIntents {
             dolby_vision: Some(dolby_vision),
             hdr10plus: None,
+            encode: None,
         };
         with_video(probe, video, files)
     }
@@ -3194,6 +3198,7 @@ mod tests {
         let from_file = || VideoIntents {
             dolby_vision: None,
             hdr10plus: Some(Hdr10Plus::File(json.into())),
+            encode: None,
         };
         // injecting does not read the scene summary
         let entries = |count| {
@@ -3284,6 +3289,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: Some(Hdr10Plus::File(json.into())),
+                encode: None,
             }),
         });
         let context = PlanContext {
@@ -3322,6 +3328,7 @@ mod tests {
             intents: Intents::Video(VideoIntents {
                 dolby_vision: None,
                 hdr10plus: Some(Hdr10Plus::Drop),
+                encode: None,
             }),
         });
         assert_eq!(
@@ -3343,6 +3350,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         });
         assert_eq!(

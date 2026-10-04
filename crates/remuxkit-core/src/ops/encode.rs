@@ -582,6 +582,7 @@ mod tests {
                     ..DolbyVision::default()
                 }),
                 hdr10plus: None,
+                encode: None,
             }),
         });
         let graph = compiled(&spec, &probe);
