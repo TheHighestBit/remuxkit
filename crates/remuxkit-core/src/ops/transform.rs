@@ -351,6 +351,9 @@ pub(crate) struct Lowered {
     /// The mkvmerge file ids of the scratch files ffmpeg wrote. mkvmerge
     /// drops the track tags of these files
     pub(crate) encoded: Vec<usize>,
+    /// The milliseconds mkvmerge adds to the times of every track it reads
+    /// from a file, by the file's id
+    pub(crate) moved_ms: Vec<(usize, i64)>,
 }
 
 /// Rewrites `spec` for mkvmerge. Each converted track is taken from its
@@ -430,10 +433,31 @@ pub(crate) fn lower(
         encoded.push(source);
     }
 
+    // mkvmerge shifts an MP4's times so that the earliest track it reads
+    // from the file starts at 0. An encoded or converted track is read
+    // from its scratch file instead. When that track was the MP4's
+    // earliest, mkvmerge shifts the MP4's other tracks further than a
+    // plain remux would. A sync on those tracks fixes thtat.
+    // The scratch files already hold the times of a plain remux
+    let mut moved_ms = Vec::new();
+    let sources = spec.extras.len() + 1;
+    for (source, probe) in probes.iter().enumerate().take(sources) {
+        if !lowered.tracks.iter().any(|t| t.source == source) {
+            continue;
+        }
+        let plain = encode::mkvmerge_shift_secs(spec, probe, source);
+        let actual = encode::mkvmerge_shift_secs(&lowered, probe, source);
+        let ms = ((plain - actual) * 1000.0).round() as i64;
+        if ms != 0 {
+            moved_ms.push((source, ms));
+        }
+    }
+
     Lowered {
         spec: lowered,
         probes,
         encoded,
+        moved_ms,
     }
 }
 
@@ -786,6 +810,7 @@ mod tests {
             spec: lowered,
             probes,
             encoded,
+            ..
         } = lower(&spec, from_ref(&probe), &converted, &[]);
         assert!(encoded.is_empty());
         assert_eq!(
@@ -800,7 +825,7 @@ mod tests {
         assert!(probes[1].container.is_hevc_stream());
         insta::assert_snapshot!(
             "lowered-with-header",
-            render(mkvmerge::args(&lowered, &probes, &[]))
+            render(mkvmerge::args(&lowered, &probes, &[], &[]))
         );
 
         // a source without a header has nothing to declare
@@ -811,7 +836,7 @@ mod tests {
         let lowered = lower(&spec, from_ref(&probe), &converted, &[]);
         insta::assert_snapshot!(
             "lowered-without-header",
-            render(mkvmerge::args(&lowered.spec, &lowered.probes, &[]))
+            render(mkvmerge::args(&lowered.spec, &lowered.probes, &[], &[]))
         );
     }
 
@@ -933,6 +958,7 @@ mod tests {
             spec: lowered,
             probes,
             encoded,
+            ..
         } = lower(&spec, from_ref(&probe), &[], from_ref(&scratch));
         assert_eq!(lowered.extras, from_ref(&scratch.path));
         assert_eq!(encoded, [1]);

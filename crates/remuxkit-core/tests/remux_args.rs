@@ -16,7 +16,7 @@ fn identity(name: &str) -> (MediaInfo, RemuxSpec) {
 }
 
 fn rendered_args(spec: &RemuxSpec, info: &MediaInfo) -> String {
-    mkvmerge::args(spec, from_ref(info), &[])
+    mkvmerge::args(spec, from_ref(info), &[], &[])
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect::<Vec<_>>()

@@ -59,6 +59,13 @@ pub enum JobError {
 
     #[error("failed to read the tool's output")]
     Io(#[from] std::io::Error),
+
+    #[error("could not create the folder `{}`", path.display())]
+    CreateFolder {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Detached cancel signal for a running job, from [`RunningJob::canceller`]
@@ -272,6 +279,18 @@ async fn drive(
     }
     if cancel_requested(cancel).await {
         return Err(Error::Job(JobError::Cancelled));
+    }
+
+    // mkvextract creates the folders of its extractions. ffmpeg and the
+    // passes in process create none
+    for f in &staging {
+        if let Some(folder) = f.tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let created = tokio::fs::create_dir_all(folder).await;
+            created.map_err(|source| JobError::CreateFolder {
+                path: folder.to_owned(),
+                source,
+            })?;
+        }
     }
 
     // 3. the steps, in order; a staging file that sat there before the

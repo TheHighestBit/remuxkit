@@ -30,8 +30,14 @@ pub(crate) async fn identify(tools: &Tools, input: &Path) -> Option<Vec<u8>> {
 /// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing
 /// it. `probes` holds one probe per source, the input's first; only the
 /// input's attachment set is consulted. `encoded` names the sources ffmpeg
-/// wrote for the job
-pub fn args(spec: &RemuxSpec, probes: &[MediaInfo], encoded: &[usize]) -> Vec<OsString> {
+/// wrote for the job. `moved_ms` holds the milliseconds added to every
+/// time of a source's tracks, by the source's id
+pub fn args(
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+    encoded: &[usize],
+    moved_ms: &[(usize, i64)],
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--output".into(), safe_path(spec.target())];
 
     // mkvmerge normally infers WebM mode from the output extension, which
@@ -74,6 +80,7 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo], encoded: &[usize]) -> Vec<Os
             continue;
         }
 
+        let moved = moved_ms.iter().find(|(source, _)| *source == source_id);
         file_args(
             &mut args,
             spec,
@@ -81,6 +88,7 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo], encoded: &[usize]) -> Vec<Os
             &tracks,
             &probes[0],
             probes.get(source_id),
+            moved.map_or(0, |(_, ms)| *ms),
         );
         // ffmpeg tags each track it writes with its encoder's name
         if encoded.contains(&source_id) {
@@ -105,7 +113,8 @@ pub fn args(spec: &RemuxSpec, probes: &[MediaInfo], encoded: &[usize]) -> Vec<Os
     args
 }
 
-/// One file's block ahead of its path: its selected tracks by class
+/// One file's block ahead of its path: its selected tracks by class.
+/// `moved_ms` is added to every time of its tracks
 fn file_args(
     args: &mut Vec<OsString>,
     spec: &RemuxSpec,
@@ -113,6 +122,7 @@ fn file_args(
     tracks: &[&TrackSelection],
     input: &MediaInfo,
     own: Option<&MediaInfo>,
+    moved_ms: i64,
 ) {
     for (kind, keep_flag, none_flag) in [
         (TrackKind::Video, "--video-tracks", "--no-video"),
@@ -148,7 +158,7 @@ fn file_args(
 
     for track in tracks {
         track_edit_args(args, track);
-        sync_args(args, spec, track);
+        sync_args(args, spec, track, moved_ms);
     }
 
     // a bare stream declares nothing about itself, so what its probe
@@ -269,14 +279,17 @@ fn flag_option(flag: TrackFlag) -> &'static str {
 }
 
 /// The track's timestamp correction, as `--sync TID:d[,o/p]`: mkvmerge
-/// multiplies by `o/p`, then adds `d` milliseconds
-fn sync_args(args: &mut Vec<OsString>, spec: &RemuxSpec, t: &TrackSelection) {
-    let Some(sync) = spec.transform(t.track_ref()).and_then(Intents::sync) else {
+/// multiplies by `o/p`, then adds `d` milliseconds. `moved_ms` is added to
+/// `d`
+fn sync_args(args: &mut Vec<OsString>, spec: &RemuxSpec, t: &TrackSelection, moved_ms: i64) {
+    let sync = spec.transform(t.track_ref()).and_then(Intents::sync);
+    if sync.is_none() && moved_ms == 0 {
         return;
-    };
+    }
 
-    let mut value = format!("{}:{}", t.id, sync.shift_ms);
-    if let Some(stretch) = sync.stretch {
+    let shift_ms = sync.as_ref().map_or(0, |sync| sync.shift_ms) + moved_ms;
+    let mut value = format!("{}:{shift_ms}", t.id);
+    if let Some(stretch) = sync.and_then(|sync| sync.stretch) {
         value.push_str(&format!(",{stretch}"));
     }
     args.extend(["--sync".into(), value.into()]);
@@ -367,7 +380,7 @@ mod tests {
 
     /// The arguments of a job that encodes nothing
     fn compile(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<OsString> {
-        args(spec, probes, &[])
+        args(spec, probes, &[], &[])
     }
 
     #[tokio::test]
@@ -742,7 +755,7 @@ mod tests {
         ]);
         s.extras = vec!["scratch.mka".into()];
 
-        let encoded = args(&s, from_ref(&probe()), &[1]);
+        let encoded = args(&s, from_ref(&probe()), &[1], &[]);
         let block = [
             "--no-chapters",
             "--no-attachments",

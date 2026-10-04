@@ -96,9 +96,12 @@ pub(crate) fn add(
     let mut outputs = Vec::new();
     let mut tracks = Vec::new();
     if let Some(path) = &scratch {
+        // ffmpeg moves the file's times to start at 0. The scratch's times
+        // go where mkvmerge puts the times of the file's kept tracks
+        let start = probe.container.start_secs.unwrap_or(0.0);
         outputs.push(EncodeOutput::Scratch {
             path,
-            start_secs: probe.container.start_secs,
+            start_secs: Some(start + mkvmerge_shift_secs(spec, probe, source)),
             tracks: kept.iter().map(|(_, made)| *made).collect(),
         });
         tracks.push(kept.iter().map(|(track, _)| *track).collect());
@@ -135,11 +138,27 @@ pub(crate) fn add(
     })
 }
 
+/// How far mkvmerge moves the times of the tracks `spec` selects from
+/// file `source`, in seconds. `probe` is the probe of the file.
+///
+/// mkvmerge keeps a Matroska file's times. It moves an MP4's and an
+/// MPEG-TS's so that the earliest track it reads starts at 0
+pub(crate) fn mkvmerge_shift_secs(spec: &RemuxSpec, probe: &MediaInfo, source: usize) -> f64 {
+    if probe.container.is_matroska() {
+        return 0.0;
+    }
+    let kept = spec.tracks.iter().filter(|t| t.source == source);
+    let starts = kept.filter_map(|t| probe.track(t.id)?.1.start_secs);
+    let earliest = starts.reduce(f64::min).or(probe.container.start_secs);
+
+    -earliest.unwrap_or(0.0)
+}
+
 /// What `check` needs to know of the output container to check an
 /// encoded track's times in it
 pub(crate) struct Placement {
-    /// The shift of the track's sync, in seconds. mkvmerge adds it to
-    /// every time of the track
+    /// How far mkvmerge moves every time of the track, in seconds. That is
+    /// the shift of the track's sync and the move of its file's times
     pub(crate) shift_secs: f64,
     /// When the first video track starts: in its source file, then in the
     /// output. `check` compares how long after the video the encoded
@@ -292,7 +311,7 @@ mod tests {
     use crate::spec::{
         AudioCodec, AudioIntents, DolbyVision, DvTarget, TrackSync, TrackTransform, VideoIntents,
     };
-    use crate::testing::{audio, dolby_vision_7, matroska_info, plan_context, subtitle};
+    use crate::testing::{audio, dolby_vision_7, matroska_info, plan_context, subtitle, video};
 
     /// A probed audio track of `codec`, with `secs` of `channels` channels
     fn sound(index: u32, codec: &str, channels: u32, layout: &str, secs: f64) -> Track {
@@ -348,6 +367,23 @@ mod tests {
 
     fn compiled(spec: &RemuxSpec, probe: &MediaInfo) -> Graph {
         compile(spec, &plan_context(probe), graph::anchor(spec))
+    }
+
+    #[test]
+    fn an_mp4_s_tracks_keep_their_distance_when_the_earliest_is_encoded() {
+        // mkvmerge starts an MP4 at the earliest track it reads. With the
+        // AAC encoded, it reads the video alone
+        let mut probe = matroska_info(vec![video(0), sound(1, "aac", 2, "stereo", 60.0)]);
+        probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        probe.container.start_secs = Some(0.5);
+        probe.tracks[0].common_mut().unwrap().start_secs = Some(0.583);
+        probe.tracks[1].common_mut().unwrap().start_secs = Some(0.5);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mp4", "out.mkv");
+        spec.transforms = vec![encoding(TrackRef::input(1), AudioCodec::Flac, None)];
+
+        let rendered = render(&compiled(&spec, &probe));
+        assert!(!rendered.contains("-output_ts_offset"), "{rendered}");
+        assert!(rendered.contains("--sync 0:83"), "{rendered}");
     }
 
     #[test]

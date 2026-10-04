@@ -6,7 +6,7 @@ use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::{Attachment, MediaInfo, TrackKind};
-use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, attachment_name, kept_values};
+use crate::spec::{Destination, Edit, Intents, RemuxSpec, TrackFlag, attachment_name, kept_values};
 
 /// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
 pub(crate) fn staging_path(output: &Path) -> PathBuf {
@@ -56,6 +56,10 @@ pub(crate) fn verify(
 
     let actual: Vec<_> = output.selectable().collect();
 
+    // only a container written anew carries a transformed track. In place
+    // it keeps its own, and the transform goes only to an extraction
+    let written_anew = matches!(spec.destination, Destination::NewFile { .. });
+
     // where the first video track starts, in its source file and in the
     // output. An encoded track's start is measured from there on both
     // sides, since its distance from the picture is what a viewer hears
@@ -65,7 +69,10 @@ pub(crate) fn verify(
         None => Some((0.0, 0.0)),
         Some(selection) => {
             let probe = probes.get(selection.source);
-            let source = probe.and_then(|p| p.track(selection.id)?.1.start_secs);
+            let source = probe.and_then(|p| {
+                let start = p.track(selection.id)?.1.start_secs?;
+                Some(start + encode::mkvmerge_shift_secs(spec, p, selection.source))
+            });
             let written = actual.iter().find(|(kind, _)| is_video(*kind));
             source.zip(written.and_then(|(_, common)| common.start_secs))
         }
@@ -103,7 +110,9 @@ pub(crate) fn verify(
         // track, or from the baseline of a derived track. The output is
         // expected to hold those resolved values
         let probe = probes.get(selected.source);
-        let intents = spec.transform(selected.track_ref());
+        let intents = spec
+            .transform(selected.track_ref())
+            .filter(|_| written_anew);
         let converted = intents.zip(probe.and_then(|p| p.video(selected.id)));
         let encode = intents.and_then(Intents::encode);
         let encoded = encode.zip(probe.and_then(|p| p.audio(selected.id)));
@@ -203,8 +212,12 @@ pub(crate) fn verify(
             && let Some(audio) = output.audio(u64::from(common.index))
         {
             let sync = intents.and_then(Intents::sync);
+            let sync_secs = sync.map_or(0.0, |sync| sync.shift_ms as f64 / 1000.0);
+            let moved_secs = probe.map_or(0.0, |p| {
+                encode::mkvmerge_shift_secs(spec, p, selected.source)
+            });
             let placement = encode::Placement {
-                shift_secs: sync.map_or(0.0, |sync| sync.shift_ms as f64 / 1000.0),
+                shift_secs: sync_secs + moved_secs,
                 video_starts,
             };
             let short = encode::check(&encode, source, audio, Some(&placement));

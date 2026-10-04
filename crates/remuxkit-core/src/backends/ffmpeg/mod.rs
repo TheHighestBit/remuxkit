@@ -147,7 +147,10 @@ fn track_args(track: &EncodedTrack, n: usize) -> Vec<String> {
     let filter = match (downmix, layout.map(|layout| codec.takes(layout))) {
         // the matrix scaled so no sum of channels passes full scale
         (Some(mix), _) => Some(format!("aresample=ochl={}:rematrix_maxval=1", mix.layout())),
-        (None, Some(Takes::Relabel(to))) => Some(format!("channelmap=channel_layout={to}")),
+        // swresample moves side channels to the back ones as they are. A
+        // channelmap would do the same, but fails when the layout changes
+        // mid-track
+        (None, Some(Takes::Relabel(to))) => Some(format!("aresample=ochl={to}")),
         (None, _) => None,
     };
     if let Some(filter) = filter {
@@ -487,7 +490,7 @@ progress=end
                 "-drc_scale", "0", "-i", "file:a:in.mkv",
                 // relabelled for libopus, and its channels kept in place
                 "-map", "0:1", "-c:a:0", "libopus", "-b:a:0", "256k",
-                "-filter:a:0", "channelmap=channel_layout=5.1", "-mapping_family:a:0", "1",
+                "-filter:a:0", "aresample=ochl=5.1", "-mapping_family:a:0", "1",
                 // what the source says of its level and its surrounds
                 "-map", "0:2", "-c:a:1", "ac3", "-b:a:1", "640k",
                 "-dialnorm:a:1", "-22", "-dsurex_mode:a:1", "on",

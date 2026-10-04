@@ -178,7 +178,12 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
 
             graph.add(Node {
                 step: Step::Remux {
-                    args: mkvmerge::args(&lowered.spec, &lowered.probes, &lowered.encoded),
+                    args: mkvmerge::args(
+                        &lowered.spec,
+                        &lowered.probes,
+                        &lowered.encoded,
+                        &lowered.moved_ms,
+                    ),
                 },
                 reads: sources.chain(attached).collect(),
                 writes: vec![path.clone()],

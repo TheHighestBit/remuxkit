@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::ebml::{
     Child, Header, Rebuilt, child, children, read_uint, read_vint, rebuild, rebuild_to_end,
-    uint_child, vint_length, write_uint, write_uint_like, write_vint, write_void,
+    uint_child, vint_length, write_element, write_uint, write_uint_like, write_vint, write_void,
 };
 use super::feed::{FeedPart, write_feed_cluster, write_feed_start};
 use super::flac::FlacTotals;
@@ -1403,7 +1403,8 @@ pub(super) fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
 /// The EBML header, with DocTypeVersion at least 4 and EBMLMaxSizeLength
 /// at least 8: BlockAdditionMapping is a version 4 element, and the
 /// Segment's size takes eight bytes. A missing DocTypeVersion is added
-/// after DocType
+/// after DocType. A WebM input's DocType becomes matroska, since the copy
+/// may write elements that WebM leaves out
 fn write_ebml_header(out: &mut Vec<u8>, header: Header, data: &[u8]) -> Result<(), Error> {
     let fields = children(data)?;
     let doc_type = (fields.iter())
@@ -1411,18 +1412,25 @@ fn write_ebml_header(out: &mut Vec<u8>, header: Header, data: &[u8]) -> Result<(
         .ok_or_else(|| Error::Format("the EBML header has no DocType".to_owned()))?;
     let doc_type = String::from_utf8_lossy(doc_type.data);
     let doc_type = doc_type.trim_end_matches('\0');
-    if doc_type != "matroska" {
+    if !matches!(doc_type, "matroska" | "webm") {
         return Err(Error::Format(format!(
             "the input is {doc_type:?}, not matroska"
         )));
     }
+    let webm = doc_type == "webm";
     let versioned = fields.iter().any(|c| c.header.id == id::DOC_TYPE_VERSION);
 
     rebuild(out, header, data, |out, child| {
         match child.header.id {
-            id::DOC_TYPE if !versioned => {
-                out.extend_from_slice(child.bytes);
-                write_uint(out, id::DOC_TYPE_VERSION, 4);
+            id::DOC_TYPE => {
+                if webm {
+                    write_element(out, id::DOC_TYPE, b"matroska");
+                } else {
+                    out.extend_from_slice(child.bytes);
+                }
+                if !versioned {
+                    write_uint(out, id::DOC_TYPE_VERSION, 4);
+                }
             }
             id::DOC_TYPE_VERSION => {
                 write_uint_like(out, &child, read_uint(child.data)?.max(4));
@@ -3361,7 +3369,7 @@ mod tests {
     }
 
     #[test]
-    fn a_laced_frame_a_second_segment_and_webm_fail_the_copy() {
+    fn a_laced_frame_and_a_second_segment_fail_the_copy() {
         let laced = Element::Data(id::SIMPLE_BLOCK, block(1, 0, 0x82, b"frames"));
         let input = matroska(vec![cluster(0, vec![laced])]);
         let rewritten = copy(&input, &[1], |block| block.frame.to_vec());
@@ -3374,13 +3382,17 @@ mod tests {
         let twice = file(&[ebml_header("matroska", 4, 8), segment.clone(), segment]);
         let copied = copy(&twice, &[], |_| unreachable!("nothing is rewritten"));
         assert!(refused(copied.map(|_| ()), "second Segment"));
+    }
 
+    #[test]
+    fn a_webm_input_is_copied_into_matroska() {
         let webm = file(&[
             ebml_header("webm", 4, 8),
             Element::Wide(id::SEGMENT, Vec::new()),
         ]);
         let copied = copy(&webm, &[], |_| unreachable!("nothing is rewritten"));
-        assert!(refused(copied.map(|_| ()), "not matroska"));
+        let header = ebml_header("matroska", 4, 8).bytes();
+        assert!(copied.unwrap().starts_with(&header));
     }
 
     #[test]

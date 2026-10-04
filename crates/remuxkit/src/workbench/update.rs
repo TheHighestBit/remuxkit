@@ -161,11 +161,10 @@ pub fn update(
             let Some(source) = source.filter(|_| order.contains(&track)) else {
                 return Task::none();
             };
-            let before = extraction_extension(spec, track, &source.common);
             let intents = processing::audio_edited(spec.transform(track), source, edit);
-            set_intents(spec, track, intents);
-            let after = extraction_extension(spec, track, &source.common);
-            replace_extraction_extension(spec, track, before, after);
+            follow_codec(spec, track, &source.common, |spec| {
+                set_intents(spec, track, intents);
+            });
         }
         Message::AddDerived(track) => {
             let base = track.base();
@@ -422,7 +421,13 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                     remove(spec, parked, order, *track);
                 }
                 (TransformChange::AudioEncode { .. }, Some(intents)) => {
-                    set_intents(spec, *track, intents.with_encode(None));
+                    let unencoded = |spec: &mut RemuxSpec| {
+                        set_intents(spec, *track, intents.with_encode(None));
+                    };
+                    match sources.get(track.source).and_then(|p| p.audio(track.id)) {
+                        Some(source) => follow_codec(spec, *track, &source.common, unencoded),
+                        None => unencoded(spec),
+                    }
                 }
                 (TransformChange::TrackSync(_), Some(intents)) => {
                     set_intents(spec, *track, intents.with_sync(None));
@@ -659,6 +664,21 @@ fn extraction_extension(
     common: &TrackCommon,
 ) -> Option<&'static str> {
     output_codec_id(spec, track, common).and_then(extension)
+}
+
+/// Apply `edit` to the spec. The extraction of `track` then takes the
+/// extension of the codec that the edit leaves the track with. `common`
+/// is the track as probed
+fn follow_codec(
+    spec: &mut RemuxSpec,
+    track: TrackRef,
+    common: &TrackCommon,
+    edit: impl FnOnce(&mut RemuxSpec),
+) {
+    let before = extraction_extension(spec, track, common);
+    edit(spec);
+    let after = extraction_extension(spec, track, common);
+    replace_extraction_extension(spec, track, before, after);
 }
 
 /// Give the extraction of `track` the extension `to` when its path ends in
@@ -2448,6 +2468,22 @@ mod tests {
         assert_eq!(extracted_ext(&b).as_deref(), Some("flac"));
         b.send(encode_edit(AudioEdit::Encode(false)));
         assert!(b.edits.spec.transforms.is_empty());
+        assert_eq!(extracted_ext(&b).as_deref(), Some("ac3"));
+
+        // so does the reset of the encode's line
+        b.send(encode_edit(AudioEdit::Encode(true)));
+        b.send(encode_edit(AudioEdit::Codec(AudioCodec::Flac)));
+        let lines = changes(&b.edits.spec, &b.context);
+        let is_encode = |c: &&Change| {
+            matches!(
+                c,
+                Change::Transform {
+                    change: TransformChange::AudioEncode { .. },
+                    ..
+                }
+            )
+        };
+        b.reset(lines.iter().find(is_encode).expect("the encode has a line"));
         assert_eq!(extracted_ext(&b).as_deref(), Some("ac3"));
 
         // a path picked with another extension stays as it is

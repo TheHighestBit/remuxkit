@@ -23,8 +23,7 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
     else {
         return false;
     };
-    // the probe cannot tell a WebM input from Matroska. No WebM file holds
-    // HEVC, and the copy refuses one
+    // the copy writes Matroska, from a WebM input too
     if mkvmerge::wants_webm(path) || !input.container.is_matroska() {
         return false;
     }

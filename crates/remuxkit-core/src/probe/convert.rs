@@ -130,11 +130,14 @@ pub(crate) fn attach_mkv_ident(info: &mut MediaInfo, ident: RawMkvIdent) {
 
 /// Merges audio format intelligence from MediaInfo into the tracks
 pub(crate) fn attach_mediainfo(tracks: &mut [Track], mi: RawMediaInfo) {
+    // MediaInfo gives a bare stream's track no StreamOrder. It is the
+    // file's only track
+    let only = (tracks.len() == 1).then_some(0);
     for mt in mi.media.tracks {
         if mt.track_type.as_deref() != Some("Audio") {
             continue;
         }
-        let Some(order) = mt.stream_order else {
+        let Some(order) = mt.stream_order.or(only) else {
             continue;
         };
         let Some(Track::Audio(a)) = tracks.get_mut(order as usize) else {
@@ -833,6 +836,30 @@ mod tests {
             panic!("expected video track")
         };
         assert!(v.common.title.is_none(), "video untouched");
+    }
+
+    #[test]
+    fn mediainfo_enriches_a_bare_stream_without_a_stream_order() {
+        let mut tracks = vec![Track::from(raw("audio"))];
+        let mi = RawMediaInfo {
+            media: RawMediaInfoMedia {
+                tracks: vec![RawMediaInfoTrack {
+                    track_type: Some("Audio".into()),
+                    extra: RawMediaInfoExtra {
+                        dialnorm: Some(-22),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+            },
+        };
+
+        attach_mediainfo(&mut tracks, mi);
+
+        let Track::Audio(a) = &tracks[0] else {
+            panic!("expected audio track")
+        };
+        assert_eq!(a.dialnorm, Some(-22));
     }
 
     #[test]
