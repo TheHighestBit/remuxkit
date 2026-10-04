@@ -232,6 +232,9 @@ pub(super) struct SplicedBlock {
     pub(super) time: u64,
     /// Its track's number in the output
     pub(super) track: u64,
+    /// Whether it is a keyframe of a video track. Each one gets a cue
+    /// point
+    pub(super) is_video_keyframe: bool,
     /// Its SimpleBlock or BlockGroup
     pub(super) element: Vec<u8>,
 }

@@ -248,6 +248,7 @@ mod tests {
             number: 1,
             uid: Some(uid),
             derived: false,
+            mappings: Vec::new(),
         })
     }
 
@@ -478,6 +479,7 @@ mod tests {
             number: 1,
             uid: None,
             derived: true,
+            mappings: Vec::new(),
         });
         let outputs = [
             EncodeOutput::Stdout {

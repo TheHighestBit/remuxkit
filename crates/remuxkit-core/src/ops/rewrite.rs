@@ -116,6 +116,7 @@ pub(crate) fn add(
                 number: index as u64 + 1,
                 uid: if derived { None } else { common.uid },
                 derived,
+                mappings: Vec::new(),
             }));
             continue;
         }

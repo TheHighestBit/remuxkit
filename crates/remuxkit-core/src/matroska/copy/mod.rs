@@ -31,11 +31,16 @@ const BUFFER: usize = 1 << 20;
 /// so that mkvpropedit has room to change them in place.
 const ROOM: u64 = 1024;
 
-/// The Void after Tracks is this many bytes longer for each spliced track.
-/// The copy writes Tracks before ffmpeg has written the track's entry, and
-/// writes it again into the same bytes at the end. ffmpeg's audio entries
-/// take 70 to 113 bytes
-const SPLICED_ROOM: u64 = 1024;
+/// The Void after Tracks is this many bytes longer for each spliced audio
+/// track. The copy writes Tracks before ffmpeg has written the track's
+/// entry, and writes it again into the same bytes at the end. ffmpeg's
+/// audio entries take 70 to 113 bytes
+const SPLICED_AUDIO_ROOM: u64 = 1024;
+
+/// The Void after Tracks is this many bytes longer for each spliced video
+/// track. ffmpeg's entries of x265 tracks take 2.6 to 2.9 KB. Their
+/// CodecPrivate holds x265's settings
+const SPLICED_VIDEO_ROOM: u64 = 8 * 1024;
 
 /// An element read whole past this size is taken for a damaged size
 const MAX_READ: u64 = 1 << 28;
@@ -517,6 +522,7 @@ impl Copier {
             false => cluster_in_reach(clusters, time),
         };
         let (at, timecode) = self.make_cluster_if_new(into);
+        let is_video_keyframe = output.is_video && is_keyframe(&child(&block.element, 0)?)?;
         let mut written = Vec::with_capacity(block.element.len() + 8);
         write_spliced(&mut written, &block, output.number, timecode, scale)?;
         self.held_bytes += written.len() as u64;
@@ -530,6 +536,7 @@ impl Copier {
             placement,
             time,
             track: output.number,
+            is_video_keyframe,
             element: written,
         };
         cluster.spliced.insert(after, spliced);
@@ -963,8 +970,10 @@ impl Copier {
         match header.id {
             id::INFO => self.room(ROOM).map(|_| ()),
             id::TRACKS => {
-                let spliced = self.tracks.spliced_count() as u64;
-                let room = self.room(ROOM + SPLICED_ROOM * spliced)?;
+                let video = self.tracks.spliced_video_count() as u64;
+                let audio = self.tracks.spliced_count() as u64 - video;
+                let spliced_room = SPLICED_AUDIO_ROOM * audio + SPLICED_VIDEO_ROOM * video;
+                let room = self.room(ROOM + spliced_room)?;
                 if let Some(written) = &mut self.tracks_written {
                     written.reserved += room;
                 }
@@ -1349,7 +1358,7 @@ impl Copier {
         let scale = self.timestamp_scale;
         // without a video track to seek by, the first block each spliced
         // track has in the cluster gets a cue point
-        let cue_spliced = !self.tracks.has_video();
+        let cue_first_blocks = !self.tracks.has_video();
         let mut number = 0;
 
         // each cued block, and where it went
@@ -1358,7 +1367,11 @@ impl Copier {
         // the cue points of the spliced blocks
         let mut added: Vec<(u64, Found)> = Vec::new();
         let mut write_spliced_block = |out: &mut Vec<u8>, block: &SplicedBlock, number| {
-            if cue_spliced && !added.iter().any(|(_, at)| at.track == block.track) {
+            // a spliced video track gets a cue point for each of its
+            // keyframes
+            let cued_as_first =
+                cue_first_blocks && !added.iter().any(|(_, at)| at.track == block.track);
+            if block.is_video_keyframe || cued_as_first {
                 let at = Found {
                     cluster: position,
                     relative: out.len() as u64,
@@ -1670,6 +1683,20 @@ pub(super) fn block_data<'a>(element: &Child<'a>) -> Result<&'a [u8], Error> {
         .ok_or_else(|| Error::Format("a BlockGroup has no Block".to_owned()))
 }
 
+/// Whether `element`, a SimpleBlock or a BlockGroup, holds a keyframe. A
+/// SimpleBlock says so in its flags. A BlockGroup holds a keyframe when
+/// it has no ReferenceBlock
+fn is_keyframe(element: &Child) -> Result<bool, Error> {
+    const KEYFRAME: u8 = 0x80;
+    if element.header.id == id::SIMPLE_BLOCK {
+        return Ok(block_head(element.data)?.flags & KEYFRAME != 0);
+    }
+
+    let fields = children(element.data)?;
+
+    Ok(fields.iter().all(|f| f.header.id != id::REFERENCE_BLOCK))
+}
+
 /// The BlockDuration of `element`, a SimpleBlock or a BlockGroup, in ticks
 fn block_duration(element: &Child) -> Result<Option<u64>, Error> {
     if element.header.id == id::SIMPLE_BLOCK {
@@ -1954,7 +1981,7 @@ mod tests {
     }
 
     /// The data of `file`'s top-level `id`
-    fn element(file: &[u8], id: Id) -> Vec<u8> {
+    pub(super) fn element(file: &[u8], id: Id) -> Vec<u8> {
         let elements = children(segment(file)).unwrap();
         let found = elements.iter().find(|e| e.header.id == id).unwrap();
         found.data.to_vec()
@@ -2794,7 +2821,7 @@ mod tests {
     }
 
     /// An encoded stream at 1 ms a tick: one AC-3 track, then `clusters`
-    fn encoded(clusters: Vec<Element>) -> Vec<u8> {
+    pub(super) fn encoded(clusters: Vec<Element>) -> Vec<u8> {
         let info = vec![Element::uint(id::TIMESTAMP_SCALE, 1_000_000)];
         let fields = vec![
             Element::Data(id::LANGUAGE, b"und".to_vec()),
@@ -2863,7 +2890,11 @@ mod tests {
 
     /// Gives `copier` every entry and every block of `stream`, the encoded
     /// stream of source track `from`
-    fn splice_stream(copier: &mut Copier, from: u64, stream: impl Read) -> Result<(), Error> {
+    pub(super) fn splice_stream(
+        copier: &mut Copier,
+        from: u64,
+        stream: impl Read,
+    ) -> Result<(), Error> {
         let mut stream = EncodedStream::open(stream)?;
         while let Some(found) = stream.next()? {
             match found {
@@ -2885,6 +2916,7 @@ mod tests {
             number: 1,
             uid: (!derived).then(|| uid(2)),
             derived,
+            mappings: Vec::new(),
         };
         let mut edits = kept(order, &[]);
         edits.tracks.insert(at, OutputTrack::Spliced(spliced));
@@ -2892,14 +2924,14 @@ mod tests {
     }
 
     /// The fields of entry `number` of `tracks`, the data of Tracks
-    fn entry_fields(tracks: &[u8], number: usize) -> Vec<(Id, Vec<u8>)> {
+    pub(super) fn entry_fields(tracks: &[u8], number: usize) -> Vec<(Id, Vec<u8>)> {
         let entries = children(tracks).unwrap();
         fields_of(entries[number - 1].data)
     }
 
     /// The ID and the data of each field of `entry`, the data of a
     /// TrackEntry
-    fn fields_of(entry: &[u8]) -> Vec<(Id, Vec<u8>)> {
+    pub(super) fn fields_of(entry: &[u8]) -> Vec<(Id, Vec<u8>)> {
         let fields = children(entry).unwrap();
         fields
             .iter()
@@ -2996,7 +3028,7 @@ mod tests {
         assert_eq!(void.header.id, id::VOID);
         assert_eq!(
             (tracks.bytes.len() + void.bytes.len()) as u64,
-            described_tracks().bytes().len() as u64 + ROOM + SPLICED_ROOM
+            described_tracks().bytes().len() as u64 + ROOM + SPLICED_AUDIO_ROOM
         );
         assert!(void.bytes.len() as u64 >= ROOM);
 
@@ -3746,6 +3778,7 @@ mod tests {
             number: 1,
             uid: Some(audio.uid),
             derived: false,
+            mappings: Vec::new(),
         };
         edits.tracks[1] = OutputTrack::Spliced(replaced);
         let mut copier = Copier::open(Path::new(&input), Path::new(&output), edits).unwrap();
@@ -3789,7 +3822,7 @@ mod tests {
     }
 
     /// Every track of `clip` kept in its order, `rewritten` among them
-    fn every_track(clip: &Path, rewritten: &[u64]) -> CopyEdits {
+    pub(super) fn every_track(clip: &Path, rewritten: &[u64]) -> CopyEdits {
         let (_, tracks) = (Elements::open(clip))
             .find(|(id, _)| *id == id::TRACKS)
             .expect("the clip has Tracks");

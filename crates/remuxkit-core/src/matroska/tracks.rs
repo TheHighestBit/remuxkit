@@ -8,7 +8,7 @@ use super::ebml::{
     write_uint_like,
 };
 use super::flac::{self, FlacTotals};
-use super::id;
+use super::id::{self, Id};
 
 /// The TrackType of a video track
 const VIDEO_TRACK_TYPE: u64 = 1;
@@ -47,6 +47,9 @@ pub(crate) struct SplicedTrack {
     /// instead of replacing it. A derived track has its default flag off
     /// and no name
     pub(crate) derived: bool,
+    /// The block addition mappings of the track's entry. The entry gets
+    /// none of the mappings of the track the encode reads
+    pub(crate) mappings: Vec<BlockAdditionMapping>,
 }
 
 /// What the copy holds of a spliced track
@@ -136,7 +139,8 @@ pub(super) struct TrackSet {
     /// The source's entry of each track an encode reads, by the track's
     /// source number. `None` until Tracks is read
     fed: BTreeMap<u64, Option<Vec<u8>>>,
-    /// Whether a kept track is a video track, once Tracks is read
+    /// Whether the output has a video track, once Tracks is read. A spliced
+    /// track counts when the track its encode reads is a video track
     has_video: bool,
     /// The BlockAddIDs of the removed mappings, once Tracks is
     /// read
@@ -275,7 +279,13 @@ impl TrackSet {
         })
     }
 
-    /// Whether the output has a video track among those it keeps. `false`
+    /// How many spliced tracks are made of a video track. 0 until Tracks
+    /// is read
+    pub(super) fn spliced_video_count(&self) -> usize {
+        self.spliced.values().filter(|s| s.is_video).count()
+    }
+
+    /// Whether the output has a video track, kept or spliced. `false`
     /// until Tracks is read
     pub(super) fn has_video(&self) -> bool {
         self.has_video
@@ -349,6 +359,7 @@ impl TrackSet {
         for ((from, _), spliced) in &mut self.spliced {
             let fields = children(entries[from].data)?;
             spliced.is_video = uint_child(&fields, id::TRACK_TYPE)? == Some(VIDEO_TRACK_TYPE);
+            self.has_video |= spliced.is_video;
         }
 
         for track in &self.tracks {
@@ -436,7 +447,9 @@ impl TrackSet {
     /// ones ffmpeg wrote. Its language, its flags and its name are those
     /// of the source track the encode reads, since ffmpeg writes none. It
     /// is enabled, as mkvmerge writes an encoded track. A derived track has
-    /// its default flag off and no name
+    /// its default flag off and no name. A video track's Video master takes
+    /// fields from both entries. The entry's mappings are `track.mappings`,
+    /// after every other field
     fn write_spliced_entry(
         &self,
         out: &mut Vec<u8>,
@@ -459,7 +472,8 @@ impl TrackSet {
         let mut data = Vec::new();
         write_uint(&mut data, id::TRACK_NUMBER, *place as u64 + 1);
         write_uint(&mut data, id::TRACK_UID, *uid);
-        for field in children(fed)? {
+        let fed_fields = children(fed)?;
+        for field in &fed_fields {
             match field.header.id {
                 id::FLAG_DEFAULT | id::NAME if track.derived => {}
                 id::FLAG_DEFAULT
@@ -481,11 +495,14 @@ impl TrackSet {
             write_uint(&mut data, id::FLAG_DEFAULT, 0);
         }
 
+        let fed_video = fed_fields.iter().find(|f| f.header.id == id::VIDEO);
+        let fed_video = fed_video.map(|video| video.data);
         let fields = children(encoded)?;
         let is_flac = flac::is_flac(&fields);
         let totals = flac_totals.get(uid);
         for field in fields {
             match (field.header.id, totals) {
+                (id::VIDEO, _) => write_spliced_video(&mut data, field.data, fed_video)?,
                 (id::CODEC_PRIVATE, Some(totals)) => {
                     let finished = totals.finished_codec_private(field.data)?;
                     write_element(&mut data, id::CODEC_PRIVATE, &finished);
@@ -513,6 +530,10 @@ impl TrackSet {
                 ) => data.extend_from_slice(field.bytes),
                 _ => {}
             }
+        }
+
+        for mapping in &track.mappings {
+            mapping.write(&mut data);
         }
 
         write_element(out, id::TRACK_ENTRY, &data);
@@ -664,6 +685,61 @@ impl TrackSet {
             }
         }
     }
+}
+
+/// The Video master of a spliced video track's entry. `encoded` is the
+/// data of the master ffmpeg wrote. `fed` is the data of the master of
+/// the track the encode reads.
+///
+/// The pixel size is ffmpeg's. The input's PixelCrop fields are left out,
+/// since ffmpeg took that crop off the picture it encoded. The display
+/// size is the input's when ffmpeg's pixel size is the input's and the
+/// input crops nothing. Otherwise it is ffmpeg's. Every other field is
+/// the input's, so the output keeps the input's colour fields
+fn write_spliced_video(out: &mut Vec<u8>, encoded: &[u8], fed: Option<&[u8]>) -> Result<(), Error> {
+    const PIXEL_SIZE: [Id; 2] = [id::PIXEL_WIDTH, id::PIXEL_HEIGHT];
+    const DISPLAY_SIZE: [Id; 3] = [id::DISPLAY_WIDTH, id::DISPLAY_HEIGHT, id::DISPLAY_UNIT];
+    const PIXEL_CROP: [Id; 4] = [
+        id::PIXEL_CROP_BOTTOM,
+        id::PIXEL_CROP_TOP,
+        id::PIXEL_CROP_LEFT,
+        id::PIXEL_CROP_RIGHT,
+    ];
+
+    let encoded = children(encoded)?;
+    let fed = fed.map(children).transpose()?.unwrap_or_default();
+    let pixel_size = |fields: &[Child]| {
+        let width = uint_child(fields, id::PIXEL_WIDTH)?;
+        let height = uint_child(fields, id::PIXEL_HEIGHT)?;
+        Ok::<_, Error>((width, height))
+    };
+    let mut cropped = false;
+    for field in fed.iter().filter(|f| PIXEL_CROP.contains(&f.header.id)) {
+        cropped |= read_uint(field.data)? > 0;
+    }
+    let kept_size = !cropped && pixel_size(&encoded)? == pixel_size(&fed)?;
+    let display_size_from = if kept_size { &fed } else { &encoded };
+
+    let mut data = Vec::new();
+    let mut copy_fields = |fields: &[Child], ids: &[Id]| {
+        for field in fields.iter().filter(|f| ids.contains(&f.header.id)) {
+            data.extend_from_slice(field.bytes);
+        }
+    };
+    copy_fields(&encoded, &PIXEL_SIZE);
+    copy_fields(display_size_from, &DISPLAY_SIZE);
+    for field in &fed {
+        let field_id = field.header.id;
+        let replaced = PIXEL_SIZE.contains(&field_id) || DISPLAY_SIZE.contains(&field_id);
+        // a CRC-32 of the input's master is not true of the new one
+        if !replaced && !PIXEL_CROP.contains(&field_id) && field_id != id::CRC_32 {
+            data.extend_from_slice(field.bytes);
+        }
+    }
+
+    write_element(out, id::VIDEO, &data);
+
+    Ok(())
 }
 
 /// A track UID no track in `taken` has, drawn at random
@@ -848,6 +924,7 @@ mod tests {
             number: 1,
             uid: Some(uid(2)),
             derived: false,
+            mappings: Vec::new(),
         };
         let set = vec![OutputTrack::Kept(track(1)), OutputTrack::Spliced(replaced)];
         let mut tracks = TrackSet::new(set, &[]).unwrap();
@@ -880,6 +957,7 @@ mod tests {
             number: 1,
             uid: None,
             derived: true,
+            mappings: Vec::new(),
         };
         let set = vec![
             OutputTrack::Kept(track(1)),
@@ -929,6 +1007,7 @@ mod tests {
             number: 1,
             uid: Some(uid(1)),
             derived: false,
+            mappings: Vec::new(),
         };
         let mut tracks = TrackSet::new(vec![OutputTrack::Spliced(replaced)], &[]).unwrap();
         tracks.read_tracks(&source().data()).unwrap();
@@ -958,6 +1037,7 @@ mod tests {
                 number: 1,
                 uid: None,
                 derived: true,
+                mappings: Vec::new(),
             })
         };
         let refused = |result: Result<(), Error>, reason: &str| matches!(result, Err(Error::Format(r)) if r == reason);
