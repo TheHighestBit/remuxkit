@@ -1,0 +1,13 @@
+---
+source: crates/remuxkit-cli/src/commands/extract.rs
+expression: rendered
+---
+Changes:
+  video #0 encode: hevc → av1 · crf 28 · preset 6
+  extract video #0 · in.ivf
+
+Warnings:
+  ! video #0 loses its Dolby Vision: AV1 does not carry it here
+
+Steps:
+  1. encode (ffmpeg)

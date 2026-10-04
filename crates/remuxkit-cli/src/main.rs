@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
-    AudioCodec, AudioEncode, Downmix, DvTarget, ExtractRef, Level6, PeakSource, Rational, TrackRef,
-    TrackSync,
+    AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, Level6, PeakSource,
+    PictureCrop, Preset, Rational, ScaleToFit, TrackRef, TrackSync, VideoCodec, VideoEncode,
+    X265Preset,
 };
 use remuxkit_core::tools::Tools;
 
@@ -307,6 +308,8 @@ impl RemuxOpts {
         let languages = self.languages.iter().map(|(t, _)| ("--language", *t));
         let names = self.names.iter().map(|(t, _)| ("--name", *t));
         let downmixes = self.encode.downmix.iter().map(|(t, _)| ("--downmix", *t));
+        let crops = self.encode.crop.iter().map(|(t, _)| ("--crop", *t));
+        let scales = self.encode.scale.iter().map(|(t, _)| ("--scale", *t));
         let syncs = self.sync.iter().map(|(t, _)| ("--sync", *t));
         let extractions = [
             ("--extract", &self.extract),
@@ -323,6 +326,8 @@ impl RemuxOpts {
             .chain(names)
             .chain(self.dolby_vision.named())
             .chain(downmixes)
+            .chain(crops)
+            .chain(scales)
             .chain(syncs)
             .chain(extracted)
             .collect()
@@ -503,21 +508,64 @@ impl DolbyVisionOpts {
     }
 }
 
-/// The CLI options of an audio track's encode
+/// The CLI options of a track's encode
 #[derive(Debug, Default, clap::Args)]
 struct EncodeOpts {
-    /// Encode an audio track, as `ID:CODEC` or `ID:CODEC,KBPS`. The codecs
-    /// are `flac`, `opus`, `aac`, `eac3` and `ac3`. Every codec but `flac`
-    /// needs a bitrate in kbps: `--encode 1:opus,256`. A derived id adds
-    /// the encode as a new track and leaves its source track as it is:
-    /// `--encode 1.1:ac3,640` (repeatable)
-    #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS]")]
-    encode: Vec<(TrackRef, AudioEncode)>,
+    /// Encode an audio track to a codec at a bitrate, or a video track to
+    /// a codec at a CRF (repeatable)
+    ///
+    /// An audio track takes `ID:CODEC` or `ID:CODEC,KBPS`. The audio
+    /// codecs are `flac`, `opus`, `aac`, `eac3` and `ac3`. Every one but
+    /// `flac` needs a bitrate in kbps: `--encode 1:opus,256`. A derived id
+    /// adds the encode as a new track and leaves its source track as it
+    /// is: `--encode 1.1:ac3,640`.
+    ///
+    /// A video track takes `ID:CODEC,CRF` or `ID:CODEC,CRF,PRESET`. The
+    /// video codecs are `hevc`, encoded by x265, and `av1`, encoded by
+    /// SVT-AV1. A lower CRF keeps more of the picture and makes a larger
+    /// file. The preset is one of x265's names or an SVT-AV1 number from 0
+    /// to 13: `--encode 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a
+    /// preset, x265 encodes at `medium` and SVT-AV1 at 8.
+    #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,CRF[,PRESET]]")]
+    encode: Vec<(TrackRef, Encode)>,
 
-    /// Mix an encoded track down to stereo or to 5.1, as `ID:2.0` or
-    /// `ID:5.1` (repeatable)
+    /// Mix an encoded audio track down to stereo or to 5.1, as `ID:2.0`
+    /// or `ID:5.1` (repeatable)
     #[arg(long = "downmix", value_parser = parse_downmix, value_name = "ID:LAYOUT")]
     downmix: Vec<(TrackRef, Downmix)>,
+
+    /// Cut columns and rows off the picture of an encoded video track, in
+    /// pixels. Each number must be even (repeatable)
+    #[arg(long = "crop", value_parser = parse_crop, value_name = "ID:LEFT,RIGHT,TOP,BOTTOM")]
+    crop: Vec<(TrackRef, PictureCrop)>,
+
+    /// Scale the picture of an encoded video track down until it fits in
+    /// WIDTH by HEIGHT pixels. The picture keeps its shape. `1080p`
+    /// stands for 1920x1080 and `720p` for 1280x720 (repeatable)
+    #[arg(long = "scale", value_parser = parse_scale, value_name = "ID:WIDTHxHEIGHT")]
+    scale: Vec<(TrackRef, ScaleToFit)>,
+}
+
+impl EncodeOpts {
+    /// Each audio encode with its track, in the order given
+    fn audio_encodes(&self) -> impl Iterator<Item = (TrackRef, AudioEncode)> + '_ {
+        self.encode
+            .iter()
+            .filter_map(|(track, encode)| match encode {
+                Encode::Audio(encode) => Some((*track, *encode)),
+                Encode::Video(_) => None,
+            })
+    }
+
+    /// Each video encode with its track, in the order given
+    fn video_encodes(&self) -> impl Iterator<Item = (TrackRef, VideoEncode)> + '_ {
+        self.encode
+            .iter()
+            .filter_map(|(track, encode)| match encode {
+                Encode::Video(encode) => Some((*track, *encode)),
+                Encode::Audio(_) => None,
+            })
+    }
 }
 
 /// A track class as `--kind` names it
@@ -577,7 +625,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --encode 1:flac --encode 2:opus,256
 
   Keep the first audio track and add a named AC-3 made from it:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 1.1:ac3,640 --name \"1.1:AC-3 5.1\"";
+      remuxkit-cli remux in.mkv -o out.mkv --encode 1.1:ac3,640 --name \"1.1:AC-3 5.1\"
+
+  Encode the video to HEVC, cut off its black bars and scale it down to 1080p:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --crop 0:0,0,276,276 --scale 0:1080p";
 
 const EXTRACT_EXAMPLES: &str = "Examples:
   Write the English SDH subtitles beside the input, as in.en.sdh.sup:
@@ -596,7 +647,10 @@ const EXTRACT_EXAMPLES: &str = "Examples:
       remuxkit-cli extract in.mkv --dolby-vision 0:8.1 --extract-rpu 0
 
   The first audio track as stereo AAC at 192 kbps, as in.en.aac beside the input:
-      remuxkit-cli extract in.mkv --encode 1:aac,192 --downmix 1:2.0";
+      remuxkit-cli extract in.mkv --encode 1:aac,192 --downmix 1:2.0
+
+  The video encoded to AV1, as in.ivf beside the input:
+      remuxkit-cli extract in.mkv --encode 0:av1,28";
 
 /// "3:eng" -> (3, "eng"), "A0:en" -> (A0, "en"); the value may be empty
 /// ("3:") and may itself contain colons
@@ -753,19 +807,34 @@ fn parse_sync(s: &str) -> Result<(TrackRef, TrackSync), String> {
     Ok((id, TrackSync { shift_ms, stretch }))
 }
 
-/// "1:flac" -> (1, Flac); "1:opus,256" -> (1, Opus, 256 kbps). The codec
-/// names are ffprobe's
-fn parse_encode(s: &str) -> Result<(TrackRef, AudioEncode), String> {
-    let expected = || format!("expected ID:CODEC or ID:CODEC,KBPS, got `{s}`");
+/// "1:flac" -> (1, FLAC); "1:opus,256" -> (1, Opus at 256 kbps);
+/// "0:hevc,18,slow" -> (0, HEVC at CRF 18 with the preset `slow`). The
+/// codec names are ffprobe's. `hevc` and `av1` make a video encode. Every
+/// other codec makes an audio encode
+fn parse_encode(s: &str) -> Result<(TrackRef, Encode), String> {
+    let expected =
+        || format!("expected ID:CODEC, ID:CODEC,KBPS or ID:CODEC,CRF[,PRESET], got `{s}`");
     let (id, value) = s.split_once(':').ok_or_else(expected)?;
     let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
 
-    let (name, kbps) = match value.split_once(',') {
-        Some((name, kbps)) => (name, Some(kbps)),
-        None => (value, None),
-    };
-    if name.is_empty() || kbps.is_some_and(str::is_empty) {
+    let mut parts = value.split(',');
+    let name = parts.next().unwrap_or_default();
+    let settings: Vec<&str> = parts.collect();
+    if name.is_empty() || settings.contains(&"") {
         return Err(expected());
+    }
+
+    let video_codec = VideoCodec::ALL
+        .into_iter()
+        .find(|codec| codec.probe_name() == name);
+    if let Some(codec) = video_codec {
+        if id.is_derived() {
+            return Err(format!(
+                "track {id} is derived, and only an audio encode adds a track"
+            ));
+        }
+
+        return Ok((id, Encode::Video(parse_video_encode(codec, &settings)?)));
     }
 
     let codec = AudioCodec::ALL
@@ -773,24 +842,113 @@ fn parse_encode(s: &str) -> Result<(TrackRef, AudioEncode), String> {
         .find(|codec| codec.probe_name() == name)
         .ok_or_else(|| {
             format!(
-                "`{name}` is not a codec to encode to; the codecs are flac, opus, aac, eac3 and ac3"
+                "`{name}` is not a codec to encode to; the audio codecs are flac, opus, aac, eac3 and ac3, and the video codecs are hevc and av1"
             )
         })?;
-    let bitrate_kbps = kbps
-        .map(|kbps| {
-            kbps.parse::<u32>()
-                .map_err(|_| format!("`{kbps}` is not a whole number of kbps"))
-        })
-        .transpose()?;
+    let bitrate_kbps = match settings[..] {
+        [] => None,
+        [kbps] => {
+            let kbps = kbps
+                .parse::<u32>()
+                .map_err(|_| format!("`{kbps}` is not a whole number of kbps"))?;
+            Some(kbps)
+        }
+        _ => return Err(expected()),
+    };
 
     Ok((
         id,
-        AudioEncode {
+        Encode::Audio(AudioEncode {
             codec,
             bitrate_kbps,
             downmix: None,
+        }),
+    ))
+}
+
+/// The video encode to `codec`. `settings` holds the CRF and an optional
+/// preset. Whether the encoder takes them is validate's to say
+fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncode, String> {
+    let (crf, preset) = match settings {
+        [crf] => (*crf, None),
+        [crf, preset] => (*crf, Some(*preset)),
+        _ => {
+            let name = codec.probe_name();
+            return Err(format!(
+                "`{name}` takes a CRF and an optional preset, as ID:{name},CRF or ID:{name},CRF,PRESET"
+            ));
+        }
+    };
+    let crf = crf
+        .parse::<u8>()
+        .map_err(|_| format!("`{crf}` is not a CRF; a CRF is a whole number"))?;
+    let preset = match preset {
+        Some(preset) => parse_preset(preset)?,
+        None => codec.default_preset(),
+    };
+
+    Ok(VideoEncode {
+        codec,
+        crf,
+        preset,
+        crop: None,
+        scale: None,
+    })
+}
+
+/// "slow" -> x265's `slow`; "6" -> SVT-AV1's 6
+fn parse_preset(s: &str) -> Result<Preset, String> {
+    if let Ok(number) = s.parse::<u8>() {
+        return Ok(Preset::SvtAv1(number));
+    }
+
+    let named = X265Preset::ALL
+        .into_iter()
+        .find(|preset| preset.name() == s);
+    named.map(Preset::X265).ok_or_else(|| {
+        format!(
+            "`{s}` is not a preset; x265's presets are ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow and placebo, and SVT-AV1's are 0 to 13"
+        )
+    })
+}
+
+/// "0:0,0,276,276" -> (0, 276 rows off the top and off the bottom)
+fn parse_crop(s: &str) -> Result<(TrackRef, PictureCrop), String> {
+    // TODO: `ID:detect` finds the black bars
+    let (id, [left, right, top, bottom]) = parse_four(s, "LEFT,RIGHT,TOP,BOTTOM")?;
+
+    Ok((
+        id,
+        PictureCrop {
+            left,
+            right,
+            top,
+            bottom,
         },
     ))
+}
+
+/// "0:1920x1080" -> (0, 1920 by 1080); "0:1080p" is 1920 by 1080 and
+/// "0:720p" is 1280 by 720
+fn parse_scale(s: &str) -> Result<(TrackRef, ScaleToFit), String> {
+    let expected = || format!("expected ID:WIDTHxHEIGHT, ID:1080p or ID:720p, got `{s}`");
+    let (id, size) = s.split_once(':').ok_or_else(expected)?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+
+    let (width, height) = match size {
+        "1080p" => (1920, 1080),
+        "720p" => (1280, 720),
+        _ => {
+            let (width, height) = size.split_once('x').ok_or_else(expected)?;
+            let parse_side = |side: &str| match side.parse::<u32>() {
+                Ok(pixels) if pixels > 0 => Ok(pixels),
+                _ => Err(format!("`{side}` is not a number of pixels")),
+            };
+            (parse_side(width)?, parse_side(height)?)
+        }
+    };
+
+    Ok((id, ScaleToFit { width, height }))
 }
 
 /// "1:2.0" -> (1, Stereo), "1:5.1" -> (1, Surround51)
@@ -1004,10 +1162,12 @@ mod tests {
 
     #[test]
     fn parses_encodes() {
-        let encode = |codec, bitrate_kbps| AudioEncode {
-            codec,
-            bitrate_kbps,
-            downmix: None,
+        let encode = |codec, bitrate_kbps| {
+            Encode::Audio(AudioEncode {
+                codec,
+                bitrate_kbps,
+                downmix: None,
+            })
         };
         let input = TrackRef::input;
 
@@ -1037,7 +1197,7 @@ mod tests {
         assert_eq!(
             parse_encode("1:mp3,320"),
             Err(
-                "`mp3` is not a codec to encode to; the codecs are flac, opus, aac, eac3 and ac3"
+                "`mp3` is not a codec to encode to; the audio codecs are flac, opus, aac, eac3 and ac3, and the video codecs are hevc and av1"
                     .to_owned()
             )
         );
@@ -1046,10 +1206,110 @@ mod tests {
             Err("`256k` is not a whole number of kbps".to_owned())
         );
         assert!(parse_encode("x:flac").is_err());
-        for bad in ["1", "1:", "1:opus,", "1:,256"] {
+        for bad in ["1", "1:", "1:opus,", "1:,256", "1:opus,256,slow"] {
             assert_eq!(
                 parse_encode(bad),
-                Err(format!("expected ID:CODEC or ID:CODEC,KBPS, got `{bad}`"))
+                Err(format!(
+                    "expected ID:CODEC, ID:CODEC,KBPS or ID:CODEC,CRF[,PRESET], got `{bad}`"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn parses_video_encodes() {
+        let encode = |codec, crf, preset| {
+            Encode::Video(VideoEncode {
+                codec,
+                crf,
+                preset,
+                crop: None,
+                scale: None,
+            })
+        };
+        let input = TrackRef::input;
+        let slow = Preset::X265(X265Preset::Slow);
+
+        assert_eq!(
+            parse_encode("0:hevc,18,slow"),
+            Ok((input(0), encode(VideoCodec::Hevc, 18, slow)))
+        );
+        assert_eq!(
+            parse_encode("0:av1,28,6"),
+            Ok((input(0), encode(VideoCodec::Av1, 28, Preset::SvtAv1(6))))
+        );
+
+        // without a preset the encoder's own is taken
+        let medium = Preset::X265(X265Preset::Medium);
+        assert_eq!(
+            parse_encode("0:hevc,20"),
+            Ok((input(0), encode(VideoCodec::Hevc, 20, medium)))
+        );
+        assert_eq!(
+            parse_encode("0:av1,30"),
+            Ok((input(0), encode(VideoCodec::Av1, 30, Preset::SvtAv1(8))))
+        );
+
+        // the other encoder's preset and a CRF out of range are
+        // validate's to refuse
+        assert_eq!(
+            parse_encode("0:av1,99,slow"),
+            Ok((input(0), encode(VideoCodec::Av1, 99, slow)))
+        );
+
+        assert_eq!(
+            parse_encode("0:hevc"),
+            Err(
+                "`hevc` takes a CRF and an optional preset, as ID:hevc,CRF or ID:hevc,CRF,PRESET"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            parse_encode("0:hevc,high"),
+            Err("`high` is not a CRF; a CRF is a whole number".to_owned())
+        );
+        assert_eq!(
+            parse_encode("0:hevc,18,snail"),
+            Err(
+                "`snail` is not a preset; x265's presets are ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow and placebo, and SVT-AV1's are 0 to 13"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            parse_encode("0.1:hevc,18"),
+            Err("track 0.1 is derived, and only an audio encode adds a track".to_owned())
+        );
+    }
+
+    #[test]
+    fn parses_crops_and_scales() {
+        let input = TrackRef::input;
+        let crop = PictureCrop {
+            left: 0,
+            right: 2,
+            top: 276,
+            bottom: 278,
+        };
+        assert_eq!(parse_crop("0:0,2,276,278"), Ok((input(0), crop)));
+        assert_eq!(
+            parse_crop("0:276"),
+            Err("expected four numbers as LEFT,RIGHT,TOP,BOTTOM, got `276`".to_owned())
+        );
+
+        let fit = |width, height| ScaleToFit { width, height };
+        assert_eq!(parse_scale("0:1280x536"), Ok((input(0), fit(1280, 536))));
+        assert_eq!(parse_scale("0:1080p"), Ok((input(0), fit(1920, 1080))));
+        assert_eq!(parse_scale("0:720p"), Ok((input(0), fit(1280, 720))));
+        assert_eq!(
+            parse_scale("0:0x720"),
+            Err("`0` is not a number of pixels".to_owned())
+        );
+        for bad in ["0", "0:", "0:480p", "0:1280"] {
+            assert_eq!(
+                parse_scale(bad),
+                Err(format!(
+                    "expected ID:WIDTHxHEIGHT, ID:1080p or ID:720p, got `{bad}`"
+                ))
             );
         }
     }
@@ -1091,6 +1351,22 @@ mod tests {
             parse(&["extract", "in.mkv", "--encode", "1:flac"]).is_ok(),
             "the encode alone names what to write"
         );
+
+        let Ok(Cli::Extract { opts, .. }) = parse(&[
+            "extract",
+            "in.mkv",
+            "--encode",
+            "0:hevc,18",
+            "--crop",
+            "0:0,0,276,276",
+            "--scale",
+            "0:1080p",
+        ]) else {
+            panic!("the video encode CLI options parse");
+        };
+        assert_eq!(opts.encode.video_encodes().count(), 1);
+        assert_eq!(opts.encode.crop.len(), 1);
+        assert_eq!(opts.encode.scale.len(), 1);
     }
 
     #[test]

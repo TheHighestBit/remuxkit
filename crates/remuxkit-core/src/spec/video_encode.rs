@@ -42,6 +42,9 @@ pub enum VideoCodec {
 /// SVT-AV1's fastest preset. Its slowest is 0
 const SVT_AV1_FASTEST_PRESET: u8 = 13;
 
+/// The preset SVT-AV1 encodes with when it is given none
+const SVT_AV1_DEFAULT_PRESET: u8 = 8;
+
 /// The pixel formats x265 encodes without converting: 4:2:0, 4:2:2 and
 /// 4:4:4, each at 8, 10 and 12 bits. x265 also lists RGB, grey and alpha
 /// formats. They are left out on purpose
@@ -107,6 +110,14 @@ impl VideoCodec {
                 let numbers = (0..=SVT_AV1_FASTEST_PRESET).rev();
                 numbers.map(Preset::SvtAv1).collect()
             }
+        }
+    }
+
+    /// The preset the encoder encodes with when it is given none
+    pub fn default_preset(self) -> Preset {
+        match self {
+            VideoCodec::Hevc => Preset::X265(X265Preset::Medium),
+            VideoCodec::Av1 => Preset::SvtAv1(SVT_AV1_DEFAULT_PRESET),
         }
     }
 

@@ -284,8 +284,8 @@ fn build_spec(
 
     // the transforms name the metadata files they read, so extraction
     // names don't clash with them
-    super::transform::add(&mut spec, &opts.dolby_vision)?;
-    super::transform::add_encodes(&mut spec, &opts.encode)?;
+    super::transform::add_video_transforms(&mut spec, &opts.dolby_vision, &opts.encode)?;
+    super::transform::add_audio_encodes(&mut spec, &opts.encode)?;
     super::transform::add_syncs(&mut spec, probes, &opts.sync)?;
     let items = [
         ("--extract", &opts.extract),
@@ -577,8 +577,9 @@ mod tests {
     use super::*;
     use remuxkit_core::probe::TrackKind;
     use remuxkit_core::spec::{
-        ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget,
-        ExtractRef, Extraction, Hdr10Plus, Intents, PeakSource, RpuSource, TrackSync,
+        ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
+        ExtractRef, Extraction, Hdr10Plus, Intents, PeakSource, PictureCrop, Preset, RpuSource,
+        ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{fixture, jpeg_file, plan_context, png_file};
 
@@ -1311,12 +1312,12 @@ mod tests {
         );
     }
 
-    fn encode(codec: AudioCodec, bitrate_kbps: Option<u32>) -> AudioEncode {
-        AudioEncode {
+    fn encode(codec: AudioCodec, bitrate_kbps: Option<u32>) -> Encode {
+        Encode::Audio(AudioEncode {
             codec,
             bitrate_kbps,
             downmix: None,
-        }
+        })
     }
 
     #[test]
@@ -1345,8 +1346,9 @@ mod tests {
             Some(&Intents::Audio(AudioIntents {
                 sync: Some(shift(-80)),
                 encode: Some(AudioEncode {
+                    codec: AudioCodec::Opus,
+                    bitrate_kbps: Some(256),
                     downmix: Some(Downmix::Stereo),
-                    ..encode(AudioCodec::Opus, Some(256))
                 }),
             })),
             "the encode, its downmix and the sync are one transform"
@@ -1376,9 +1378,126 @@ mod tests {
         opts.encode.encode = vec![flac, flac];
         assert_eq!(error(&opts), "--encode: track 1 is listed twice");
 
+        // a video encode and an audio encode of one track are two encodes
+        let video = TrackRef::input(0);
+        opts.encode.encode = vec![
+            (video, Encode::Video(svt_av1_encode())),
+            (video, encode(AudioCodec::Flac, None)),
+        ];
+        assert_eq!(error(&opts), "--encode: track 0 is listed twice");
+
         opts.encode.encode = vec![flac];
         opts.encode.downmix = vec![(TrackRef::input(2), Downmix::Stereo)];
         assert_eq!(error(&opts), "--downmix: track 2 has no --encode");
+    }
+
+    fn svt_av1_encode() -> VideoEncode {
+        VideoEncode {
+            codec: VideoCodec::Av1,
+            crf: 28,
+            preset: Preset::SvtAv1(6),
+            crop: None,
+            scale: None,
+        }
+    }
+
+    #[test]
+    fn dry_run_renders_a_video_encode_with_the_track_s_other_cli_options() {
+        let info = fixture("transformers");
+        let video = TrackRef::input(0);
+        let x265 = VideoEncode {
+            codec: VideoCodec::Hevc,
+            crf: 18,
+            preset: Preset::X265(X265Preset::Slow),
+            crop: None,
+            scale: None,
+        };
+        let crop = PictureCrop {
+            left: 0,
+            right: 0,
+            top: 280,
+            bottom: 280,
+        };
+        let scale = ScaleToFit {
+            width: 1920,
+            height: 1080,
+        };
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(x265))];
+        opts.encode.crop = vec![(video, crop)];
+        opts.encode.scale = vec![(video, scale)];
+        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Profile81)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+        assert_eq!(
+            spec.transforms,
+            [TrackTransform {
+                track: video,
+                intents: Intents::Video(VideoIntents {
+                    dolby_vision: Some(DolbyVision {
+                        target: DvTarget::Profile81,
+                        ..DolbyVision::default()
+                    }),
+                    hdr10plus: None,
+                    encode: Some(VideoEncode {
+                        crop: Some(crop),
+                        scale: Some(scale),
+                        ..x265
+                    }),
+                }),
+            }],
+            "the encode, its crop, its scale and the conversion are one transform"
+        );
+
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-transformers-video-encode", rendered);
+    }
+
+    #[test]
+    fn a_crop_a_scale_and_a_downmix_each_need_an_encode_of_their_kind() {
+        let info = fixture("green-mile");
+        let error = |opts: &RemuxOpts| {
+            build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let (video, audio) = (TrackRef::input(0), TrackRef::input(1));
+        let crop = PictureCrop {
+            left: 0,
+            right: 0,
+            top: 20,
+            bottom: 20,
+        };
+        let scale = ScaleToFit {
+            width: 1280,
+            height: 720,
+        };
+
+        let mut opts = remux_opts();
+        opts.encode.crop = vec![(video, crop)];
+        assert_eq!(error(&opts), "--crop: track 0 has no --encode");
+
+        opts.encode.crop.clear();
+        opts.encode.encode = vec![(audio, encode(AudioCodec::Flac, None))];
+        opts.encode.scale = vec![(audio, scale)];
+        assert_eq!(error(&opts), "--scale: track 1 has an audio --encode");
+
+        opts.encode.scale.clear();
+        opts.encode.encode = vec![(video, Encode::Video(svt_av1_encode()))];
+        opts.encode.downmix = vec![(video, Downmix::Stereo)];
+        assert_eq!(error(&opts), "--downmix: track 0 has a video --encode");
     }
 
     #[test]

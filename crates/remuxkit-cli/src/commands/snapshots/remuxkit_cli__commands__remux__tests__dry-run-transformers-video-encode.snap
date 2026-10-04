@@ -1,0 +1,14 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  video #0 encode: hevc → hevc · crf 18 · slow · crop 3840×1600 · 1920×800
+  video #0 Dolby Vision: P7 → P8.1
+
+Steps:
+  1. encode (ffmpeg)
+  2. convert (dolby_vision)
+  3. remux (mkvmerge)
+
+Estimate: 35.1 MiB → ?

@@ -47,8 +47,8 @@ fn build_spec(
     );
     let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, Destination::Untouched);
     spec.overwrite = opts.overwrite;
-    super::transform::add(&mut spec, &opts.dolby_vision)?;
-    super::transform::add_encodes(&mut spec, &opts.encode)?;
+    super::transform::add_video_transforms(&mut spec, &opts.dolby_vision, &opts.encode)?;
+    super::transform::add_audio_encodes(&mut spec, &opts.encode)?;
 
     let mut kinds: Vec<TrackKind> = Vec::new();
     for kind in opts.kind.iter().map(|k| TrackKind::from(*k)) {
@@ -250,7 +250,9 @@ mod tests {
     use crate::theme::Theme;
     use remuxkit_core::plan::plan;
     use remuxkit_core::probe::Track;
-    use remuxkit_core::spec::{AudioCodec, AudioEncode, Downmix, DvTarget};
+    use remuxkit_core::spec::{
+        AudioCodec, AudioEncode, Downmix, DvTarget, Encode, Preset, VideoCodec, VideoEncode,
+    };
     use remuxkit_core::testing::{attachment, audio, fixture, info, plan_context, subtitle, video};
 
     fn extract_opts() -> ExtractOpts {
@@ -570,7 +572,7 @@ mod tests {
             downmix: None,
         };
         let mut opts = extract_opts();
-        opts.encode.encode = vec![(TrackRef::input(1), eac3)];
+        opts.encode.encode = vec![(TrackRef::input(1), Encode::Audio(eac3))];
 
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.en.eac3")]);
@@ -591,7 +593,7 @@ mod tests {
             })
         );
 
-        opts.encode.encode = vec![(TrackRef::input(99), eac3)];
+        opts.encode.encode = vec![(TrackRef::input(99), Encode::Audio(eac3))];
         opts.encode.downmix.clear();
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
         assert!(
@@ -599,6 +601,30 @@ mod tests {
                 .starts_with("--encode: track 99 does not exist"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn a_video_encode_alone_writes_the_encoded_stream() {
+        let green = fixture("green-mile");
+        let av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            crf: 28,
+            preset: Preset::SvtAv1(6),
+            crop: None,
+            scale: None,
+        };
+        let mut opts = extract_opts();
+        opts.encode.encode = vec![(TrackRef::input(0), Encode::Video(av1))];
+
+        let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("in.ivf")]);
+        assert_eq!(spec.validate(&plan_context(&green)), Ok(()));
+        assert_eq!(
+            (spec.transform(TrackRef::input(0))).and_then(Intents::video_encode),
+            Some(av1)
+        );
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-extract-video-encode", rendered);
     }
 
     #[test]
@@ -612,7 +638,7 @@ mod tests {
         };
         let mut opts = extract_opts();
         opts.items = vec![(track(2), None)];
-        opts.encode.encode = vec![(derived, ac3)];
+        opts.encode.encode = vec![(derived, Encode::Audio(ac3))];
         opts.encode.downmix = vec![(derived, Downmix::Stereo)];
 
         // both are AC-3, so the second name takes the derived track's id
@@ -644,7 +670,7 @@ mod tests {
             downmix: None,
         };
         let mut opts = extract_opts();
-        opts.encode.encode = vec![(TrackRef::input(1), flac)];
+        opts.encode.encode = vec![(TrackRef::input(1), Encode::Audio(flac))];
 
         let spec = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.flac")]);

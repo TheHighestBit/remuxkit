@@ -1,14 +1,20 @@
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{
-    ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Hdr10Plus, Intents, RemuxSpec,
-    RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoIntents,
+    ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Encode, Hdr10Plus, Intents,
+    RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
+    VideoIntents,
 };
 
 use crate::{DolbyVisionOpts, EncodeOpts};
 
-/// One transform per track the CLI options name, every CLI option of the
-/// track in its one set
-pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Result<()> {
+/// One transform per video track that a CLI option names. The track's
+/// Dolby Vision, HDR10+ and `--encode` CLI options all go into that one
+/// transform. A video encode gets the track's `--crop` and `--scale`
+pub(super) fn add_video_transforms(
+    spec: &mut RemuxSpec,
+    opts: &DolbyVisionOpts,
+    encodes: &EncodeOpts,
+) -> anyhow::Result<()> {
     twice("--dolby-vision", opts.dolby_vision.iter().map(|(t, _)| *t))?;
     twice("--dv-rpu", opts.dv_rpu.iter().map(|(t, _)| *t))?;
     twice("--dv-generate", opts.dv_generate.iter().map(|(t, _)| *t))?;
@@ -25,8 +31,28 @@ pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Resul
         "--hdr10plus-json",
         opts.hdr10plus_json.iter().map(|(t, _)| *t),
     )?;
+    twice("--crop", encodes.crop.iter().map(|(t, _)| *t))?;
+    twice("--scale", encodes.scale.iter().map(|(t, _)| *t))?;
+    let crops = encodes.crop.iter().map(|(t, _)| ("--crop", *t));
+    let scales = encodes.scale.iter().map(|(t, _)| ("--scale", *t));
+    for (cli_option, track) in crops.chain(scales) {
+        match of(&encodes.encode, track) {
+            Some(Encode::Video(_)) => {}
+            Some(Encode::Audio(_)) => {
+                anyhow::bail!("{cli_option}: track {track} has an audio --encode")
+            }
+            None => anyhow::bail!("{cli_option}: track {track} has no --encode"),
+        }
+    }
 
-    for track in opts.tracks() {
+    let mut tracks = opts.tracks();
+    for (track, _) in encodes.video_encodes() {
+        if !tracks.contains(&track) {
+            tracks.push(track);
+        }
+    }
+
+    for track in tracks {
         let target = of(&opts.dolby_vision, track);
         let rpu_file = of(&opts.dv_rpu, track);
         let generate = of(&opts.dv_generate, track);
@@ -88,13 +114,19 @@ pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Resul
             Some(path) => Some(Hdr10Plus::File(path)),
             None => drop.then_some(Hdr10Plus::Drop),
         };
+        let encode = encodes.video_encodes().find(|(t, _)| *t == track);
+        let encode = encode.map(|(_, encode)| VideoEncode {
+            crop: of(&encodes.crop, track),
+            scale: of(&encodes.scale, track),
+            ..encode
+        });
 
         spec.transforms.push(TrackTransform {
             track,
             intents: Intents::Video(VideoIntents {
                 dolby_vision,
                 hdr10plus,
-                encode: None,
+                encode,
             }),
         });
     }
@@ -102,18 +134,22 @@ pub(super) fn add(spec: &mut RemuxSpec, opts: &DolbyVisionOpts) -> anyhow::Resul
     Ok(())
 }
 
-/// One transform per `--encode`, with the `--downmix` of its track
-pub(super) fn add_encodes(spec: &mut RemuxSpec, opts: &EncodeOpts) -> anyhow::Result<()> {
+/// One transform per audio track with an `--encode`, with the `--downmix`
+/// of the track
+pub(super) fn add_audio_encodes(spec: &mut RemuxSpec, opts: &EncodeOpts) -> anyhow::Result<()> {
     twice("--encode", opts.encode.iter().map(|(t, _)| *t))?;
     twice("--downmix", opts.downmix.iter().map(|(t, _)| *t))?;
-    for (track, _) in &opts.downmix {
-        anyhow::ensure!(
-            opts.encode.iter().any(|(t, _)| t == track),
-            "--downmix: track {track} has no --encode"
-        );
+    for &(track, _) in &opts.downmix {
+        match of(&opts.encode, track) {
+            Some(Encode::Audio(_)) => {}
+            Some(Encode::Video(_)) => {
+                anyhow::bail!("--downmix: track {track} has a video --encode")
+            }
+            None => anyhow::bail!("--downmix: track {track} has no --encode"),
+        }
     }
 
-    for &(track, encode) in &opts.encode {
+    for (track, encode) in opts.audio_encodes() {
         let encode = AudioEncode {
             downmix: of(&opts.downmix, track),
             ..encode
@@ -151,7 +187,8 @@ pub(super) fn keep_derived_tracks(
 
     for &(track, _) in opts.encode.iter().filter(|(t, _)| t.is_derived()) {
         match spec.keep_derived(track, probes) {
-            // a second `--encode` of the track is refused by `add_encodes`
+            // a second `--encode` of the track is refused by
+            // `add_audio_encodes`
             Ok(()) | Err(SpecError::DuplicateTrack { .. }) => {}
             Err(_) => anyhow::bail!(
                 "--encode: track {track} is derived from track {}, which does not exist",
