@@ -148,9 +148,86 @@ impl<R: Read> EncodedStream<R> {
     }
 }
 
+/// How many later blocks of its track a video block waits for before it
+/// is placed. A decoder reorders 16 pictures at most
+const REORDERED_BLOCKS: usize = 16;
+
+/// The blocks of one video track that wait for their place, in the order
+/// the encode returned them.
+///
+/// An encode returns blocks in decode order. A block's time may be later
+/// than the times of the blocks that follow it. Placed by its own time, it
+/// could land in a cluster that starts after those blocks. So a block is
+/// placed by its placement time. That is the earliest time among the
+/// block and the 16 blocks that follow it. A placement time is never
+/// earlier than the one before it
+#[derive(Debug)]
+pub(super) struct PlacementQueue<B> {
+    /// Each waiting block with its time
+    waiting: VecDeque<(u64, B)>,
+    /// The placement time of the block placed last
+    latest_placement: u64,
+}
+
+/// A spliced block with its placement time
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Placed<B> {
+    /// Its placement time, in the output's ticks
+    pub(super) placement: u64,
+    /// The block's own time
+    pub(super) time: u64,
+    pub(super) block: B,
+}
+
+impl<B> Default for PlacementQueue<B> {
+    fn default() -> PlacementQueue<B> {
+        PlacementQueue {
+            waiting: VecDeque::new(),
+            latest_placement: 0,
+        }
+    }
+}
+
+impl<B> PlacementQueue<B> {
+    /// Adds `block`, which the encode returned with `time`. Gives the
+    /// first waiting block once 16 blocks have followed it
+    pub(super) fn push(&mut self, time: u64, block: B) -> Option<Placed<B>> {
+        self.waiting.push_back((time, block));
+        if self.waiting.len() <= REORDERED_BLOCKS {
+            return None;
+        }
+
+        self.pop()
+    }
+
+    /// The first waiting block, whether 16 blocks have followed it or
+    /// not. `None` when no block waits
+    pub(super) fn pop(&mut self) -> Option<Placed<B>> {
+        // the queue holds the first block and at most 16 after it
+        let earliest = self.waiting.iter().map(|(time, _)| *time).min()?;
+        let (time, block) = self.waiting.pop_front()?;
+        self.latest_placement = self.latest_placement.max(earliest);
+
+        Some(Placed {
+            placement: self.latest_placement,
+            time,
+            block,
+        })
+    }
+
+    /// Keeps every later placement time at or after `time`
+    pub(super) fn place_no_earlier_than(&mut self, time: u64) {
+        self.latest_placement = self.latest_placement.max(time);
+    }
+}
+
 /// A block of an encoded stream as the output has it, placed in a cluster
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SplicedBlock {
+    /// Its placement time, in the output's ticks. When the cluster is
+    /// written, the block goes before the first input block that starts
+    /// after this time. An audio block's placement time is its own time
+    pub(super) placement: u64,
     /// Its time in the output's ticks
     pub(super) time: u64,
     /// Its track's number in the output
@@ -164,8 +241,13 @@ pub(super) struct SplicedBlock {
 pub(super) enum SplicedInto {
     /// The held cluster at place `at`, `timecode` ticks after its Timestamp
     Held { at: usize, timecode: i16 },
-    /// A new cluster for the block, inserted at place `at`
-    NewCluster { at: usize },
+    /// A new cluster for the block, inserted at place `at`. `timecode` is
+    /// the block's time after the new cluster's `timestamp`
+    NewCluster {
+        at: usize,
+        timestamp: u64,
+        timecode: i16,
+    },
 }
 
 /// The cluster that takes a spliced block at `time`. `clusters` gives the
@@ -204,7 +286,57 @@ pub(super) fn cluster_in_reach(
 
     let at = before.map_or(0, |(at, _)| at + 1);
 
-    SplicedInto::NewCluster { at }
+    SplicedInto::NewCluster {
+        at,
+        timestamp: time,
+        timecode: 0,
+    }
+}
+
+/// The cluster that takes a video block at `time` whose placement time is
+/// `placement`. `clusters` gives the place and the Timestamp of each held
+/// cluster, in file order.
+///
+/// The block goes into the latest cluster, in file order, that starts at
+/// or before `placement`. A block stores its time in 16 bits, as ticks
+/// after its cluster's Timestamp. When `time` is out of their reach from
+/// that cluster, the block gets a new cluster right after it, at
+/// `placement`. When the ticks are so short that 16 bits do not reach
+/// from `placement` to `time`, the new cluster is at `time`.
+///
+/// Unlike an audio block, a video block never goes into a later cluster.
+/// A later cluster may already hold later blocks of its track
+pub(super) fn cluster_at_or_before(
+    clusters: impl IntoIterator<Item = (usize, u64)>,
+    placement: u64,
+    time: u64,
+) -> SplicedInto {
+    let before = clusters
+        .into_iter()
+        .filter(|(_, timestamp)| *timestamp <= placement)
+        .last();
+    let timecode_after = |timestamp: u64| {
+        let ticks = i128::from(time) - i128::from(timestamp);
+        i16::try_from(ticks).ok()
+    };
+
+    if let Some((at, timestamp)) = before
+        && let Some(timecode) = timecode_after(timestamp)
+    {
+        return SplicedInto::Held { at, timecode };
+    }
+
+    let at = before.map_or(0, |(at, _)| at + 1);
+    let (timestamp, timecode) = match timecode_after(placement) {
+        Some(timecode) => (placement, timecode),
+        None => (time, 0),
+    };
+
+    SplicedInto::NewCluster {
+        at,
+        timestamp,
+        timecode,
+    }
 }
 
 /// `ticks` of `from_scale` nanoseconds each, counted in ticks of
@@ -344,11 +476,30 @@ mod tests {
         assert_eq!(read(&one_cluster).unwrap().len(), 1);
     }
 
+    fn held(at: usize, timecode: i16) -> SplicedInto {
+        SplicedInto::Held { at, timecode }
+    }
+
+    fn new_cluster(at: usize, timestamp: u64, timecode: i16) -> SplicedInto {
+        SplicedInto::NewCluster {
+            at,
+            timestamp,
+            timecode,
+        }
+    }
+
+    /// The placement time and the own time of each block that waits in
+    /// `queue`, in the order the blocks leave it
+    fn placements<B>(queue: &mut PlacementQueue<B>) -> Vec<(u64, u64)> {
+        std::iter::from_fn(|| queue.pop())
+            .map(|placed| (placed.placement, placed.time))
+            .collect()
+    }
+
     #[test]
     fn a_block_goes_into_the_cluster_in_reach_of_its_time() {
         // the places skip the elements held between the clusters
         let placed = |time| cluster_in_reach([(0, 1000), (2, 40_000), (3, 150_000)], time);
-        let held = |at, timecode| SplicedInto::Held { at, timecode };
 
         assert_eq!(placed(1000), held(0, 0));
         assert_eq!(placed(33_767), held(0, 32_767));
@@ -358,9 +509,91 @@ mod tests {
         assert_eq!(placed(117_232), held(3, -32_768));
 
         // between two clusters and in reach of neither, and past the last
-        assert_eq!(placed(100_000), SplicedInto::NewCluster { at: 3 });
-        assert_eq!(placed(182_768), SplicedInto::NewCluster { at: 4 });
-        assert_eq!(cluster_in_reach([], 7), SplicedInto::NewCluster { at: 0 });
+        assert_eq!(placed(100_000), new_cluster(3, 100_000, 0));
+        assert_eq!(placed(182_768), new_cluster(4, 182_768, 0));
+        assert_eq!(cluster_in_reach([], 7), new_cluster(0, 7, 0));
+    }
+
+    #[test]
+    fn a_video_block_waits_for_the_16_blocks_that_follow_it() {
+        let mut queue = PlacementQueue::default();
+        let placed = |placement, time| Placed {
+            placement,
+            time,
+            block: time,
+        };
+
+        // a keyframe at 80, then the frame shown before it, as a stream
+        // that starts on an open GOP has them
+        assert_eq!(queue.push(80, 80), None);
+        assert_eq!(queue.push(40, 40), None);
+        for time in (120..=640).step_by(40) {
+            assert_eq!(queue.push(time, time), None, "{time}");
+        }
+
+        // the 17th block lets the first go, placed by the earliest time
+        assert_eq!(queue.push(680, 680), Some(placed(40, 80)));
+        assert_eq!(queue.push(720, 720), Some(placed(40, 40)));
+        assert_eq!(queue.push(760, 760), Some(placed(120, 120)));
+
+        // a stream's end lets the rest go in the order they came
+        let expected: Vec<_> = (160..=760).step_by(40).map(|time| (time, time)).collect();
+        assert_eq!(placements(&mut queue), expected);
+        assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn a_placement_time_is_never_earlier_than_the_one_before_it() {
+        let mut queue = PlacementQueue::default();
+        for time in [200, 100, 300] {
+            assert_eq!(queue.push(time, ()), None);
+        }
+
+        assert_eq!(placements(&mut queue), [(100, 200), (100, 100), (300, 300)]);
+
+        // a block earlier than the last placement time is placed at that
+        // time
+        assert_eq!(queue.push(250, ()), None);
+        assert_eq!(placements(&mut queue), [(300, 250)]);
+
+        queue.place_no_earlier_than(900);
+        assert_eq!(queue.push(400, ()), None);
+        assert_eq!(placements(&mut queue), [(900, 400)]);
+    }
+
+    #[test]
+    fn a_video_block_goes_into_the_latest_cluster_at_or_before_its_placement() {
+        let placed =
+            |placement, time| cluster_at_or_before([(0, 0), (1, 1000), (3, 2000)], placement, time);
+
+        assert_eq!(placed(1000, 1000), held(1, 0));
+        assert_eq!(placed(1999, 1999), held(1, 999));
+        // a block shown after the next cluster starts stays with the
+        // blocks that follow it, which are shown before that
+        assert_eq!(placed(960, 1080), held(0, 1080));
+        // the place skips the element held between two clusters
+        assert_eq!(placed(2000, 2040), held(3, 40));
+
+        // "the latest" is meant in file order when Timestamps go back
+        let back = [(0, 0), (1, 1000), (2, 500), (3, 2000)];
+        assert_eq!(cluster_at_or_before(back, 1200, 1240), held(2, 740));
+    }
+
+    #[test]
+    fn a_video_block_out_of_reach_gets_a_cluster_at_its_placement_time() {
+        // the cluster before it starts too far back
+        let placed =
+            |placement, time| cluster_at_or_before([(0, 1000), (2, 90_000)], placement, time);
+        assert_eq!(placed(33_700, 33_767), held(0, 32_767));
+        assert_eq!(placed(33_700, 33_768), new_cluster(1, 33_700, 68));
+        // no cluster starts at or before it
+        assert_eq!(placed(500, 620), new_cluster(0, 500, 120));
+        assert_eq!(cluster_at_or_before([], 7, 9), new_cluster(0, 7, 2));
+
+        // ticks so short that 16 bits do not span the frames a block waits
+        // for: the cluster is at the block's own time
+        let short_ticks = |placement, time| cluster_at_or_before([(0, 0)], placement, time);
+        assert_eq!(short_ticks(41_000, 700_000), new_cluster(1, 700_000, 0));
     }
 
     #[test]

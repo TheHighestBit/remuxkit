@@ -61,6 +61,9 @@ struct Spliced {
     /// The DefaultDuration of its entry in the encoded stream. Zero when
     /// the entry has none
     default_duration: Duration,
+    /// Whether the track its encode reads is a video track, once Tracks
+    /// is read
+    is_video: bool,
 }
 
 /// What the copy needs of a spliced track to write one of its blocks
@@ -72,6 +75,7 @@ pub(super) struct SplicedOutput {
     /// How long a block without a BlockDuration lasts. Zero when the
     /// encoded stream does not say
     pub(super) default_duration: Duration,
+    pub(super) is_video: bool,
 }
 
 /// A track the copy keeps
@@ -184,6 +188,7 @@ impl TrackSet {
                 uid,
                 encoded_entry: None,
                 default_duration: Duration::ZERO,
+                is_video: false,
             };
             if spliced.insert((track.from, track.number), held).is_some() {
                 return Err(Error::Format(format!(
@@ -266,6 +271,7 @@ impl TrackSet {
             number: spliced.place as u64 + 1,
             uid: spliced.uid,
             default_duration: spliced.default_duration,
+            is_video: spliced.is_video,
         })
     }
 
@@ -329,7 +335,8 @@ impl TrackSet {
     /// Checks Tracks' `data` against the plan, and notes the rewritten
     /// tracks' DefaultDurations and CodecPrivates, and the BlockAddIDs of
     /// the mappings to remove. The entry of each track an encode reads is
-    /// kept, for its feed and for the spliced tracks made of it
+    /// kept, for its feed and for the spliced tracks made of it. Each
+    /// spliced track notes whether the track its encode reads is video
     pub(super) fn read_tracks(&mut self, data: &[u8]) -> Result<(), Error> {
         let entries = self.entries(data)?;
         for (number, fed_entry) in &mut self.fed {
@@ -337,6 +344,11 @@ impl TrackSet {
                 Error::Format(format!("the source has no track {number} to encode"))
             })?;
             *fed_entry = Some(entry.data.to_vec());
+        }
+
+        for ((from, _), spliced) in &mut self.spliced {
+            let fields = children(entries[from].data)?;
+            spliced.is_video = uint_child(&fields, id::TRACK_TYPE)? == Some(VIDEO_TRACK_TYPE);
         }
 
         for track in &self.tracks {

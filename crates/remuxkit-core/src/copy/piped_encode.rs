@@ -149,7 +149,7 @@ impl PipedEncode {
             Ok(Encoded::Entry { number, data }) => {
                 copier.take_encoded_entry(self.fed, number, &data)?;
             }
-            Ok(Encoded::Block(block)) => copier.splice(self.fed, &block)?,
+            Ok(Encoded::Block(block)) => copier.splice(self.fed, block)?,
             Err(error) => return Err(self.stream_failed(error)),
         }
 
@@ -165,7 +165,7 @@ impl PipedEncode {
         }
 
         self.stream_ended = true;
-        copier.note_encode_ended(self.fed);
+        copier.note_encode_ended(self.fed)?;
 
         Ok(())
     }
