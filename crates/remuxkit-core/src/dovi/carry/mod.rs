@@ -1,5 +1,8 @@
 #[cfg(test)]
 mod carry_tests;
+mod spliced;
+#[cfg(test)]
+mod spliced_tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -21,6 +24,8 @@ use super::{
 };
 use crate::backends::ffmpeg::leading_frames_warning;
 use crate::spec::{DolbyVision, Hdr10Plus};
+
+pub(crate) use spliced::SplicedCarry;
 
 /// What the pass carries across the encode of one track. ffmpeg encodes
 /// the picture and drops the RPUs and the HDR10+ metadata. The pass reads
@@ -250,6 +255,16 @@ impl Carrying {
         };
 
         Ok(())
+    }
+
+    /// Whether `encoded_frame` can take the encoded frame at `time`
+    /// milliseconds. It can once the pass has written the metadata of the
+    /// source frame at that time. Also true when the source has no frame
+    /// at that time. `encoded_frame` then fails for it
+    pub(crate) fn can_take_encoded_frame_at(&self, time: u64) -> bool {
+        let source_decoded = self.unreturned.get(&time).and_then(VecDeque::front);
+
+        source_decoded.is_none_or(|decoded| self.kept.contains_key(decoded))
     }
 
     /// Writes an encoded frame into `out` with the metadata of its source

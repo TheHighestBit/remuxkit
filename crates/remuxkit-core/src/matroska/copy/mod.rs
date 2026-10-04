@@ -21,7 +21,7 @@ use super::splice::{
     cluster_in_reach, retimed, write_spliced,
 };
 use super::tags::{Statistics, TagEdits, Tags};
-use super::tracks::{OutputTrack, TrackSet};
+use super::tracks::{OutputTrack, TrackSet, codec_private};
 use super::{Error, Frame, FrameBuf};
 
 /// The input is read and the output written through buffers this big
@@ -49,6 +49,10 @@ const MAX_READ: u64 = 1 << 28;
 /// since it indicates a malformed file with keyframes too far apart.
 const MAX_HELD: u64 = 1 << 30;
 
+/// The bits of a block's flags that say how its frames are laced. Both
+/// are 0 for a block of one frame
+const LACED: u8 = 0x06;
+
 /// A fed track with no block for this long has ended. The copy then ends
 /// its feed. ffmpeg keeps an encode's last blocks until its feed ends. The
 /// clusters those blocks go into are held until then
@@ -67,6 +71,9 @@ pub(crate) struct CopyEdits {
     pub(crate) fed: Vec<u64>,
     /// How a message names each fed track, by its input number
     pub(crate) names: BTreeMap<u64, String>,
+    /// The input numbers of the fed tracks whose frames the copy hands
+    /// out beside their feed. A carry reads the metadata of each frame
+    pub(crate) carried: Vec<u64>,
     pub(crate) drop_chapters: bool,
 }
 
@@ -216,6 +223,8 @@ pub(crate) struct Copier {
     drop_chapters: bool,
     /// How a message names each fed track, by its input number
     names: BTreeMap<u64, String>,
+    /// The fed tracks whose frames go out with their feed parts
+    carried: Vec<u64>,
     /// Info, Tracks and Chapters met so far. A later copy is left out
     met: Vec<Id>,
     /// The header that ended a cluster of unknown size, and its position
@@ -322,6 +331,7 @@ impl Copier {
             tracks,
             drop_chapters: edits.drop_chapters,
             names: edits.names,
+            carried: edits.carried,
             met: Vec::new(),
             pending: None,
             seek_head_crc: false,
@@ -471,11 +481,13 @@ impl Copier {
             )));
         };
         let scale = self.timestamp_scale;
-        let time = retimed(block.ticks, block.timestamp_scale, scale);
+        let time = match block.exact_time {
+            Some(time) => time,
+            None => retimed(block.ticks, block.timestamp_scale, scale),
+        };
 
         let element = child(&block.element, 0)?;
-        let data = block_data(&element)?;
-        let frame = &data[block_head(data)?.length..];
+        let frame = block.frame()?;
         let duration = match block_duration(&element)? {
             Some(ticks) => Duration::from_nanos(ticks.saturating_mul(block.timestamp_scale)),
             None => output.default_duration,
@@ -649,6 +661,22 @@ impl Copier {
     /// Where the input is read up to, as of the last cluster read
     pub(crate) fn input_position(&self) -> u64 {
         self.input_position
+    }
+
+    /// The nanoseconds one tick of the input lasts. The output's ticks
+    /// last as long
+    pub(crate) fn timestamp_scale(&self) -> u64 {
+        self.timestamp_scale
+    }
+
+    /// The CodecPrivate of the entry of source track `from`, a track an
+    /// encode reads. `None` before Tracks is read, and for an entry
+    /// without one
+    pub(crate) fn fed_codec_private(&self, from: u64) -> Result<Option<&[u8]>, Error> {
+        match self.tracks.fed_entry(from) {
+            Some(entry) => codec_private(entry),
+            None => Ok(None),
+        }
     }
 
     /// Copies what is left and writes the Cues and the Tags, then the
@@ -1228,13 +1256,7 @@ impl Copier {
                     if !self.tracks.rewritten(head.track) {
                         continue;
                     }
-                    // the frames of a laced block are not one access unit
-                    if head.flags & 0x06 != 0 {
-                        return Err(Error::Format(format!(
-                            "a block of track {} is laced",
-                            head.track
-                        )));
-                    }
+                    refuse_laced(&head)?;
                     blocks.push_back(child.at);
                 }
                 _ => {}
@@ -1314,13 +1336,22 @@ impl Copier {
                 encode.feed_started = true;
             }
 
-            if let Some(blocks) = fed_blocks.get(track) {
+            let blocks = fed_blocks.get(track).map(Vec::as_slice).unwrap_or_default();
+            if !blocks.is_empty() {
                 write_feed_cluster(&mut bytes, timestamp, blocks)?;
             }
 
+            let frames = match self.carried.contains(track) {
+                true => carried_frames(timestamp, blocks)?,
+                false => Vec::new(),
+            };
             if !bytes.is_empty() {
-                let from = *track;
-                self.feed_parts.push(FeedPart { from, bytes });
+                self.feed_parts.push(FeedPart {
+                    from: *track,
+                    bytes,
+                    block_count: blocks.len() as u64,
+                    frames,
+                });
             }
         }
 
@@ -1670,6 +1701,34 @@ pub(super) fn block_head(data: &[u8]) -> Result<BlockHead, Error> {
     })
 }
 
+/// Fails for a laced block. The frames of a laced block are not one
+/// access unit
+fn refuse_laced(head: &BlockHead) -> Result<(), Error> {
+    if head.flags & LACED != 0 {
+        return Err(Error::Format(format!(
+            "a block of track {} is laced",
+            head.track
+        )));
+    }
+
+    Ok(())
+}
+
+/// The time in ticks and the frame of each of `blocks`, the blocks of one
+/// track in a cluster at `timestamp`. A laced block fails
+fn carried_frames(timestamp: u64, blocks: &[Child]) -> Result<Vec<(u64, FrameBuf)>, Error> {
+    let mut frames = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let data = block_data(block)?;
+        let head = block_head(data)?;
+        refuse_laced(&head)?;
+        let time = timestamp.saturating_add_signed(head.timecode.into());
+        frames.push((time, data[head.length..].to_vec()));
+    }
+
+    Ok(frames)
+}
+
 /// The block of `element`, a SimpleBlock or a BlockGroup
 pub(super) fn block_data<'a>(element: &Child<'a>) -> Result<&'a [u8], Error> {
     if element.header.id == id::SIMPLE_BLOCK {
@@ -1880,6 +1939,7 @@ mod tests {
             tracks: tracks.collect(),
             fed: Vec::new(),
             names: BTreeMap::new(),
+            carried: Vec::new(),
             drop_chapters: false,
         }
     }
@@ -3340,6 +3400,7 @@ mod tests {
             track: 1,
             ticks,
             timestamp_scale,
+            exact_time: None,
             element: element.bytes(),
         })
     }
@@ -3481,6 +3542,7 @@ mod tests {
             track: 1,
             ticks,
             timestamp_scale: 1_000_000,
+            exact_time: None,
             element: simple_block(1, 0, b"e").bytes(),
         };
 
@@ -3838,6 +3900,7 @@ mod tests {
             tracks: kept.collect(),
             fed: Vec::new(),
             names: BTreeMap::new(),
+            carried: Vec::new(),
             drop_chapters: false,
         }
     }

@@ -742,6 +742,15 @@ fn write_spliced_video(out: &mut Vec<u8>, encoded: &[u8], fed: Option<&[u8]>) ->
     Ok(())
 }
 
+/// The CodecPrivate of `entry`, the data of a TrackEntry. `None` when the
+/// entry has none
+pub(crate) fn codec_private(entry: &[u8]) -> Result<Option<&[u8]>, Error> {
+    let fields = children(entry)?;
+    let found = fields.iter().find(|f| f.header.id == id::CODEC_PRIVATE);
+
+    Ok(found.map(|field| field.data))
+}
+
 /// A track UID no track in `taken` has, drawn at random
 fn new_uid(taken: &HashSet<u64>) -> Result<u64, Error> {
     loop {

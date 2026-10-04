@@ -8,8 +8,8 @@ use super::*;
 use crate::matroska::check::check;
 use crate::matroska::tracks::{BlockAdditionMapping, SplicedTrack};
 use crate::testing::{
-    Element, block, cluster, dev_tool, matroska, mpeg4_ac3_file, run_tool, simple_block,
-    track_entry,
+    Element, block, block_group, cluster, dev_tool, matroska, mpeg4_ac3_file, run_tool,
+    simple_block, track_entry,
 };
 
 /// The source number of the video track of `described_tracks`
@@ -178,6 +178,7 @@ fn a_cluster_waits_until_a_video_block_is_placed_at_or_past_its_end() {
             track: 1,
             ticks: 40 * frame,
             timestamp_scale: 1_000_000,
+            exact_time: None,
             element: simple_block(1, 0, b"e").bytes(),
         };
         copier.splice(VIDEO, block).unwrap();
@@ -559,4 +560,101 @@ fn an_hevc_stream_that_ffmpeg_made_is_spliced_into_a_file_that_mkvmerge_made() {
     assert_eq!(frames, decoded(&stream).0);
     let hashed = frames.lines().filter(|line| !line.starts_with('#'));
     assert_eq!(hashed.count(), 75);
+}
+
+#[test]
+fn the_frames_of_a_carried_track_go_out_with_its_feed() {
+    let input = matroska(vec![
+        info(),
+        room(),
+        described_tracks(),
+        cluster(
+            0,
+            vec![
+                simple_block(1, 0, b"v0"),
+                simple_block(2, 0, b"a0"),
+                simple_block(1, 80, b"v80"),
+                simple_block(1, 40, b"v40"),
+            ],
+        ),
+        cluster(1000, vec![simple_block(2, 0, b"a1000")]),
+        cluster(2000, vec![simple_block(1, 7, b"v2007")]),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
+    fs::write(&from, &input).unwrap();
+    let edits = CopyEdits {
+        fed: vec![2],
+        carried: vec![VIDEO],
+        ..replacing_the_video()
+    };
+    let mut copier = Copier::open(&from, &to, edits).unwrap();
+    assert_eq!(copier.next().unwrap(), None);
+    assert_eq!(copier.timestamp_scale(), 1_000_000);
+
+    // each frame comes with its time, in the order the track has them.
+    // The audio is fed too, and its frames stay in its feed
+    let parts = copier.take_feed_parts();
+    let handed = |from: u64| -> Vec<(u64, Vec<(u64, FrameBuf)>)> {
+        let of_track = parts.iter().filter(|part| part.from == from);
+        of_track
+            .map(|part| (part.block_count, part.frames.clone()))
+            .collect()
+    };
+    let frame = |time: u64, bytes: &[u8]| (time, bytes.to_vec());
+    assert_eq!(
+        handed(VIDEO),
+        [
+            (
+                3,
+                vec![frame(0, b"v0"), frame(80, b"v80"), frame(40, b"v40")]
+            ),
+            (1, vec![frame(2007, b"v2007")]),
+        ]
+    );
+    assert_eq!(handed(2), [(1, Vec::new()), (1, Vec::new())]);
+}
+
+#[test]
+fn a_carried_block_takes_a_new_frame_and_its_source_frames_time() {
+    let input = matroska(vec![
+        info_at(100_000),
+        room(),
+        described_tracks(),
+        video_and_audio_cluster(0),
+        video_and_audio_cluster(10_000),
+    ]);
+    // the encode returns the frames at whole milliseconds. Their source
+    // frames are at 41.7 ms and at 83.4 ms
+    let duration = vec![Element::uint(id::BLOCK_DURATION, 42)];
+    let returned = [
+        simple_block(1, 42, b"e42"),
+        block_group(1, 83, b"e83", duration),
+    ];
+    let source_times = [417, 834];
+
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("in.mkv"), dir.path().join("out.mkv"));
+    fs::write(&from, &input).unwrap();
+    let mut copier = Copier::open(&from, &to, replacing_the_video()).unwrap();
+    assert_eq!(copier.next().unwrap(), None);
+    let entry = track_entry(1, 999, vec![Element::uint(id::TRACK_TYPE, 1)]);
+    copier.take_encoded_entry(VIDEO, 1, &entry.data()).unwrap();
+    for (element, time) in returned.iter().zip(source_times) {
+        let block = EncodedBlock {
+            track: 1,
+            ticks: 0,
+            timestamp_scale: 1_000_000,
+            exact_time: None,
+            element: element.bytes(),
+        };
+        assert!(block.frame().unwrap().starts_with(b"e"));
+        let carried = block.with_frame(b"carried", time).unwrap();
+        copier.splice(VIDEO, carried).unwrap();
+    }
+    copier.finish().unwrap();
+
+    let output = fs::read(&to).unwrap();
+    let expected = ["0 | 2:a@0 1:carried@417 1:carried@834", "10000 | 2:a@0"];
+    assert_eq!(clusters_as_text(&output), expected);
 }

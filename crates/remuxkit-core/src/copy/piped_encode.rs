@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use super::{Encoding, Failure};
-use crate::backends::ffmpeg::{Log, piped_command, read_log_blocking};
-use crate::dovi;
-use crate::matroska::{self, Copier, Encoded, EncodedStream};
-use crate::spec::TrackRef;
+use crate::backends::ffmpeg::{
+    Log, MOST_REORDERED_FRAMES, leading_frames_warning, piped_command, read_log_blocking,
+};
+use crate::dovi::{self, SplicedCarry};
+use crate::matroska::{self, Copier, Encoded, EncodedBlock, EncodedStream, FeedPart};
+use crate::probe::TrackKind;
 
 /// What the reader thread sends. It is the next entry or block of the
 /// encoded stream, or the error that stopped the reading
@@ -25,7 +27,14 @@ type Returned = Result<Encoded, matroska::Error>;
 /// channel. Another thread reads the log on stderr
 pub(super) struct PipedEncode {
     fed: u64,
-    track: TrackRef,
+    /// How a message names the fed track: `video #0`
+    name: String,
+    is_video: bool,
+    /// The carry of the fed track, which writes the track's metadata into
+    /// each returned block before the block is spliced
+    carry: Option<SplicedCarry<EncodedBlock>>,
+    fed_block_count: u64,
+    returned_block_count: u64,
     child: Arc<Mutex<Child>>,
     /// `None` once the feed has ended
     stdin: Option<ChildStdin>,
@@ -46,8 +55,13 @@ impl Killer {
 }
 
 impl PipedEncode {
-    /// Starts the ffmpeg of `encoding`, run from the path `ffmpeg`
-    pub(super) fn spawn(ffmpeg: &Path, encoding: &Encoding) -> Result<PipedEncode, Failure> {
+    /// Starts the ffmpeg of `encoding`, run from the path `ffmpeg`.
+    /// `carry` is the carry of the fed track, when it has one
+    pub(super) fn spawn(
+        ffmpeg: &Path,
+        encoding: &Encoding,
+        carry: Option<SplicedCarry<EncodedBlock>>,
+    ) -> Result<PipedEncode, Failure> {
         let mut child = piped_command(ffmpeg, &encoding.args)
             .spawn()
             .map_err(|error| {
@@ -64,7 +78,11 @@ impl PipedEncode {
 
         Ok(PipedEncode {
             fed: encoding.fed,
-            track: encoding.track,
+            name: encoding.name(),
+            is_video: encoding.kind == TrackKind::Video,
+            carry,
+            fed_block_count: 0,
+            returned_block_count: 0,
             child: Arc::new(Mutex::new(child)),
             stdin: Some(stdin),
             returned,
@@ -83,16 +101,34 @@ impl PipedEncode {
         Killer(Arc::clone(&self.child))
     }
 
-    /// Writes `bytes`, the next part of the feed, to ffmpeg's stdin. Blocks
+    /// Writes `part`, the next part of the feed, to ffmpeg's stdin. Blocks
     /// while ffmpeg is busy. A write fails when ffmpeg has stopped reading,
-    /// and that fails the copy
-    pub(super) fn feed(&mut self, bytes: &[u8]) -> Result<(), Failure> {
+    /// and that fails the copy. The carry takes the part's frames first,
+    /// so it knows each frame before ffmpeg can return it. `copier` is
+    /// the copy the part came from
+    pub(super) fn feed(&mut self, part: &FeedPart, copier: &Copier) -> Result<(), Failure> {
+        self.fed_block_count += part.block_count;
+        if let Some(carry) = &mut self.carry {
+            if !carry.has_source_codec_private() && !part.frames.is_empty() {
+                let Some(hvcc) = copier.fed_codec_private(self.fed)? else {
+                    let missing = format!("{} has no codec private data", self.name);
+                    return Err(dovi::Failure::Stream(missing).into());
+                };
+                carry.source_codec_private(hvcc)?;
+            }
+
+            let tick = copier.timestamp_scale();
+            for (time, frame) in &part.frames {
+                carry.source_frame(time.saturating_mul(tick), frame)?;
+            }
+        }
+
         let Some(stdin) = &mut self.stdin else {
             let ended = format!("track {} has a block after its feed ended", self.fed);
             return Err(dovi::Failure::Stream(ended).into());
         };
 
-        if stdin.write_all(bytes).is_err() {
+        if stdin.write_all(&part.bytes).is_err() {
             return Err(self.stopped_early());
         }
 
@@ -100,8 +136,18 @@ impl PipedEncode {
     }
 
     /// Ends the feed. ffmpeg then writes the blocks it kept back, ends its
-    /// stream and exits
-    pub(super) fn close_feed(&mut self) {
+    /// stream and exits. The carry learns that the source has ended
+    pub(super) fn end_feed(&mut self) -> Result<(), Failure> {
+        self.close_stdin();
+        if let Some(carry) = &mut self.carry {
+            carry.end_source()?;
+        }
+
+        Ok(())
+    }
+
+    /// Closes ffmpeg's stdin. ffmpeg reads that as the end of its feed
+    fn close_stdin(&mut self) {
         self.stdin = None;
     }
 
@@ -116,14 +162,16 @@ impl PipedEncode {
             }
         }
 
-        Ok(())
+        // a frame fed since the last call may have brought the metadata a
+        // returned block waited for
+        self.splice_carried(copier)
     }
 
     /// Ends the feed, gives `copier` the rest of the encoded stream and
     /// waits for ffmpeg to exit. Returns the warnings of the run. An exit
     /// code other than 0 fails
     pub(super) fn finish(mut self, copier: &mut Copier) -> Result<Vec<String>, Failure> {
-        self.close_feed();
+        self.end_feed()?;
         while !self.stream_ended {
             match self.returned.recv() {
                 Ok(returned) => self.splice(returned, copier)?,
@@ -139,18 +187,78 @@ impl PipedEncode {
 
         // several ffmpegs run in one copy, so the warning names its track
         let concealed = log.concealed_warning();
-        let concealed = concealed.map(|warning| format!("audio #{}: {warning}", self.track));
+        let concealed = concealed.map(|warning| format!("{}: {warning}", self.name));
+        let mut warnings: Vec<String> = concealed.into_iter().collect();
+        warnings.extend(log.change_warnings());
 
-        Ok(concealed.into_iter().chain(log.change_warnings()).collect())
+        // a carry gives the leading-frames warning itself, from the
+        // frames' times
+        match self.carry.take() {
+            Some(carry) => warnings.extend(carry.finish()?),
+            None => warnings.extend(self.missing_blocks_warning()),
+        }
+
+        Ok(warnings)
+    }
+
+    /// The warning of a video encode that returned fewer blocks than it
+    /// was fed. A stream that starts on an open GOP has leading frames no
+    /// decoder can show, and the encode leaves them out. More missing
+    /// blocks than a decoder reorders are not leading frames. Verify
+    /// reports them
+    fn missing_blocks_warning(&self) -> Option<String> {
+        let missing = (self.fed_block_count).checked_sub(self.returned_block_count)?;
+        let leading = self.is_video
+            && self.returned_block_count > 0
+            && (1..=MOST_REORDERED_FRAMES).contains(&missing);
+
+        leading.then(|| leading_frames_warning(&self.name, missing))
     }
 
     fn splice(&mut self, returned: Returned, copier: &mut Copier) -> Result<(), Failure> {
         match returned {
             Ok(Encoded::Entry { number, data }) => {
+                if let Some(carry) = &mut self.carry {
+                    let Some(hvcc) = matroska::codec_private(&data)? else {
+                        let name = &self.name;
+                        let missing = format!("the encode of {name} has no codec private data");
+                        return Err(dovi::Failure::Stream(missing).into());
+                    };
+                    carry.encoded_codec_private(hvcc)?;
+                }
+
                 copier.take_encoded_entry(self.fed, number, &data)?;
             }
-            Ok(Encoded::Block(block)) => copier.splice(self.fed, block)?,
+            Ok(Encoded::Block(block)) => {
+                self.returned_block_count += 1;
+                match &mut self.carry {
+                    Some(carry) => {
+                        let time = block.ticks.saturating_mul(block.timestamp_scale);
+                        let frame = block.frame()?.to_vec();
+                        carry.returned_frame(time, frame, block);
+                        self.splice_carried(copier)?;
+                    }
+                    None => copier.splice(self.fed, block)?,
+                }
+            }
             Err(error) => return Err(self.stream_failed(error)),
+        }
+
+        Ok(())
+    }
+
+    /// Gives `copier` each returned block the carry has written its
+    /// metadata into. The block takes its source frame's time, in the
+    /// input's ticks
+    fn splice_carried(&mut self, copier: &mut Copier) -> Result<(), Failure> {
+        let Some(carry) = &mut self.carry else {
+            return Ok(());
+        };
+        let tick = copier.timestamp_scale().max(1);
+        for carried in carry.take_carried()? {
+            let time = carried.source_time / tick;
+            let block = carried.block.with_frame(&carried.frame, time)?;
+            copier.splice(self.fed, block)?;
         }
 
         Ok(())
@@ -165,6 +273,7 @@ impl PipedEncode {
         }
 
         self.stream_ended = true;
+        self.splice_carried(copier)?;
         copier.note_encode_ended(self.fed)?;
 
         Ok(())
@@ -174,15 +283,13 @@ impl PipedEncode {
     /// for ffmpeg to exit. The failure holds ffmpeg's exit code and the
     /// last error lines of its log
     fn stopped_early(&mut self) -> Failure {
-        self.close_feed();
+        self.close_stdin();
         let (code, log) = self.wait();
         let mut errors: Vec<String> = log.errors.into();
         // an exit code of 0 and no error line would say nothing
         if code == Some(0) {
-            let track = self.track;
-            errors.push(format!(
-                "ffmpeg exited before the feed of audio #{track} ended"
-            ));
+            let name = &self.name;
+            errors.push(format!("ffmpeg exited before the feed of {name} ended"));
         }
 
         Failure::Encode { code, errors }
@@ -193,7 +300,7 @@ impl PipedEncode {
     /// the failure is ffmpeg's exit code and error lines. Otherwise the
     /// failure is `error`
     fn stream_failed(&mut self, error: matroska::Error) -> Failure {
-        self.close_feed();
+        self.close_stdin();
         match self.wait() {
             (Some(0), _) => error.into(),
             (code, log) => Failure::Encode {
@@ -228,7 +335,7 @@ impl Drop for PipedEncode {
     /// Kills an ffmpeg that still runs and waits for it to exit. The files
     /// it wrote are closed by then
     fn drop(&mut self) {
-        self.close_feed();
+        self.close_stdin();
         let _ = lock_child(&self.child).kill();
         self.wait();
     }

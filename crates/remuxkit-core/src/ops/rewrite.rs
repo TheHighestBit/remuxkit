@@ -11,7 +11,7 @@ use crate::copy::{Encoding, Rewrite};
 use crate::dovi::{Conversion, mapping_edits};
 use crate::matroska::{CopyEdits, KeptTrack, MappingEdits, OutputTrack, SplicedTrack};
 use crate::plan::PlanContext;
-use crate::probe::MediaInfo;
+use crate::probe::{MediaInfo, TrackKind};
 use crate::spec::{Destination, RemuxSpec, TrackRef, TrackTransform};
 
 /// Whether the Matroska copy writes the output of `spec`, whose chains are
@@ -165,12 +165,15 @@ pub(crate) fn add(
         input: spec.input.clone(),
         output: output.to_owned(),
         conversions,
+        // TODO: the copy takes a carry
+        carries: Vec::new(),
         edits: CopyEdits {
             tracks,
             fed: ffmpegs.iter().map(|encoding| encoding.fed).collect(),
             names: (ffmpegs.iter())
-                .map(|encoding| (encoding.fed, format!("audio #{}", encoding.track)))
+                .map(|encoding| (encoding.fed, encoding.name()))
                 .collect(),
+            carried: Vec::new(),
             drop_chapters: !spec.keep_chapters,
         },
         encodes: ffmpegs,
@@ -239,6 +242,8 @@ fn fed_encodings(encodes: &Encodes, input: &MediaInfo) -> Vec<Encoding> {
         ffmpegs.push(Encoding {
             fed: number,
             track: TrackRef::input(id),
+            // TODO: the copy takes a video encode
+            kind: TrackKind::Audio,
             args: encode_args(&EncodeInput::Feed, &outputs),
             tracks,
         });

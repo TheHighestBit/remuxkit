@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
 use std::io::{self, Read};
 
-use super::Error;
 use super::copy::{
-    block_data, block_head, cut_short, read_data, timestamp_scale, unknown_size, write_frame,
+    block_data, block_head, cut_short, read_data, timestamp_scale, unknown_size, write_block,
+    write_frame,
 };
 use super::ebml::{Header, child, children, read_uint, rebuild, uint_child, write_uint};
 use super::id;
+use super::{Error, Frame};
 
 /// What the reader of an encoded stream finds, in the stream's order
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +32,41 @@ pub(crate) struct EncodedBlock {
     pub(crate) ticks: u64,
     /// The stream's TimestampScale, the nanoseconds one tick lasts
     pub(crate) timestamp_scale: u64,
+    /// Its time in the output's ticks, when a carry has given it one. A
+    /// carried block takes the time of its source frame. `ticks` holds
+    /// that time rounded to the stream's ticks
+    pub(crate) exact_time: Option<u64>,
     /// Its SimpleBlock or BlockGroup, as the stream has it
     pub(crate) element: Vec<u8>,
+}
+
+impl EncodedBlock {
+    pub(crate) fn frame(&self) -> Result<Frame<'_>, Error> {
+        let data = block_data(&child(&self.element, 0)?)?;
+
+        Ok(&data[block_head(data)?.length..])
+    }
+
+    /// The block with `frame` in place of its own frame, at `exact_time`
+    /// ticks of the output
+    pub(crate) fn with_frame(&self, frame: Frame, exact_time: u64) -> Result<EncodedBlock, Error> {
+        let mut element = Vec::with_capacity(frame.len() + 16);
+        write_block(
+            &mut element,
+            &child(&self.element, 0)?,
+            self.track,
+            Some(frame),
+            None,
+        )?;
+
+        Ok(EncodedBlock {
+            track: self.track,
+            ticks: self.ticks,
+            timestamp_scale: self.timestamp_scale,
+            exact_time: Some(exact_time),
+            element,
+        })
+    }
 }
 
 /// A Matroska stream read once from its start to its end, as an encode
@@ -129,6 +163,7 @@ impl<R: Read> EncodedStream<R> {
                 track: head.track,
                 ticks: timestamp.saturating_add_signed(head.timecode.into()),
                 timestamp_scale: self.timestamp_scale,
+                exact_time: None,
                 element: field.bytes.to_vec(),
             }));
         }
@@ -442,6 +477,7 @@ mod tests {
                 track,
                 ticks,
                 timestamp_scale: 500_000,
+                exact_time: None,
                 element: element.bytes(),
             })
         };
@@ -617,6 +653,7 @@ mod tests {
                 track: 1,
                 ticks: 0,
                 timestamp_scale: 1_000_000,
+                exact_time: None,
                 element: element.bytes(),
             };
             let mut out = Vec::new();

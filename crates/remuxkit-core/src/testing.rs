@@ -96,6 +96,13 @@ pub(crate) fn run_encode(
     }
 }
 
+/// Asserts that ffmpeg decodes `file` without an error line
+pub fn assert_decodes(ffmpeg: &Path, file: &Path) {
+    let file = file.to_str().expect("a temporary path is UTF-8");
+    let (_, errors) = run_tool(ffmpeg, &["-v", "error", "-i", file, "-f", "null", "-"]);
+    assert_eq!(errors, "", "{file} decodes without an error");
+}
+
 /// Runs `tool` with `args` and asserts that it succeeds. Returns what it
 /// wrote to stdout and to stderr
 pub fn run_tool(tool: &Path, args: &[&str]) -> (String, String) {

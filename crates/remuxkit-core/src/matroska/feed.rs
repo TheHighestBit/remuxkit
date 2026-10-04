@@ -1,7 +1,7 @@
-use super::Error;
 use super::copy::write_block;
 use super::ebml::{Child, Header, rebuild, write_element, write_uint, write_uint_like};
 use super::id;
+use super::{Error, FrameBuf};
 
 /// The number a fed track has in its feed
 const FED_TRACK_NUMBER: u64 = 1;
@@ -12,6 +12,12 @@ pub(crate) struct FeedPart {
     /// The source track the encode reads
     pub(crate) from: u64,
     pub(crate) bytes: Vec<u8>,
+    /// How many blocks of the track `bytes` holds
+    pub(crate) block_count: u64,
+    /// The time and the frame of each of those blocks, for a track whose
+    /// frames the copy hands out. The time is in the source's ticks. Empty
+    /// for any other track
+    pub(crate) frames: Vec<(u64, FrameBuf)>,
 }
 
 /// Writes the start of a feed. A feed is a Matroska stream of one source

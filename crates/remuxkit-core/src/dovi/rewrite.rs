@@ -252,11 +252,13 @@ mod tests {
             input: input.to_owned(),
             output: output.to_owned(),
             conversions: vec![to_81(input, 1, None, rpus)],
+            carries: Vec::new(),
             encodes: Vec::new(),
             edits: CopyEdits {
                 tracks: vec![kept(1, true), kept(2, false)],
                 fed: Vec::new(),
                 names: Default::default(),
+                carried: Vec::new(),
                 drop_chapters: false,
             },
         }
@@ -462,11 +464,13 @@ mod tests {
             input: clip.clone(),
             output: copy.clone(),
             conversions: vec![conversion.clone()],
+            carries: Vec::new(),
             encodes: Vec::new(),
             edits: CopyEdits {
                 tracks: kept.collect(),
                 fed: Vec::new(),
                 names: Default::default(),
+                carried: Vec::new(),
                 drop_chapters: false,
             },
         };

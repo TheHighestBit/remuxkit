@@ -14,18 +14,18 @@ use crate::testing::{
     video,
 };
 
-const AUD: Nal = &[0x46, 0x01, 0x50];
-const VPS: Nal = &[0x40, 0x01, 0x0C];
-const SPS: Nal = &[0x42, 0x01, 0x01];
-const PPS: Nal = &[0x44, 0x01, 0xC0];
-const IDR: Nal = &[0x26, 0x01, 0xAF];
+pub(super) const AUD: Nal = &[0x46, 0x01, 0x50];
+pub(super) const VPS: Nal = &[0x40, 0x01, 0x0C];
+pub(super) const SPS: Nal = &[0x42, 0x01, 0x01];
+pub(super) const PPS: Nal = &[0x44, 0x01, 0xC0];
+pub(super) const IDR: Nal = &[0x26, 0x01, 0xAF];
 const CRA: Nal = &[0x2A, 0x01, 0xAF];
-const TRAIL: Nal = &[0x02, 0x01, 0xD0];
+pub(super) const TRAIL: Nal = &[0x02, 0x01, 0xD0];
 const RASL: Nal = &[0x10, 0x01, 0xD0];
 
 /// A profile 8 RPU whose L5 offsets are `top` and `bottom`, so each
 /// frame's RPU can be told from the next
-fn rpu(top: u16, bottom: u16) -> NalBuf {
+pub(super) fn rpu(top: u16, bottom: u16) -> NalBuf {
     let offsets = ActiveArea::Offsets {
         left: 0,
         right: 0,
@@ -49,7 +49,7 @@ fn top_and_bottom_offsets(nal: Nal) -> (u16, u16) {
 /// A carry of `source.mkv` across `encoded.mkv` in `dir`. It writes
 /// `carried.hevc` and `times.txt`. It converts no RPU, and the encode
 /// keeps the picture as it was
-fn plain_carry(dir: &TempDir) -> Carry {
+pub(super) fn plain_carry(dir: &TempDir) -> Carry {
     let at = |name: &str| dir.path().join(name);
     Carry {
         source: at("source.mkv"),
@@ -453,7 +453,7 @@ fn a_time_reads_as_a_clock_and_a_timestamp_as_milliseconds() {
 
 /// The time of each block of the HEVC track of `file` in nanoseconds,
 /// the earliest first
-fn block_times(file: &Path) -> Vec<u64> {
+pub(super) fn block_times(file: &Path) -> Vec<u64> {
     let mut source = Source::open(file, None).unwrap();
     let tick = source.timestamp_scale();
     let mut times = Vec::new();
@@ -466,13 +466,96 @@ fn block_times(file: &Path) -> Vec<u64> {
     times
 }
 
+/// The first track of the Matroska file `file`, as its UID and its
+/// DefaultDuration in nanoseconds
+pub(super) fn first_track(file: &Path) -> (u64, Option<u64>) {
+    let reader = std::io::BufReader::new(File::open(file).unwrap());
+    let file = matroska_demuxer::MatroskaFile::open(reader).unwrap();
+    let track = &file.tracks()[0];
+
+    (
+        track.track_uid().get(),
+        track.default_duration().map(|ns| ns.get()),
+    )
+}
+
 /// The DefaultDuration of the first track of the Matroska file `file`,
 /// in nanoseconds
 fn default_duration(file: &Path) -> Option<u64> {
-    let reader = std::io::BufReader::new(File::open(file).unwrap());
-    let file = matroska_demuxer::MatroskaFile::open(reader).unwrap();
+    first_track(file).1
+}
 
-    file.tracks()[0].default_duration().map(|ns| ns.get())
+/// An x265 encode at CRF 30 with the `ultrafast` preset. The picture is
+/// neither cropped nor scaled
+pub(super) fn ultrafast_hevc() -> VideoEncode {
+    VideoEncode {
+        codec: VideoCodec::Hevc,
+        crf: 30,
+        preset: Preset::X265(X265Preset::UltraFast),
+        crop: None,
+        scale: None,
+    }
+}
+
+/// A pass over the HEVC track of the Matroska file `input`, which
+/// writes nothing
+fn reading_pass(input: PathBuf) -> Conversion {
+    Conversion {
+        input,
+        format: StreamFormat::Matroska,
+        track: None,
+        output: None,
+        dolby_vision: None,
+        hdr10plus: None,
+        rpu_in: None,
+        hdr10plus_in: None,
+        rpu_out: None,
+        hdr10plus_out: None,
+        generate: None,
+    }
+}
+
+/// Writes the RPUs and the HDR10+ metadata of the Matroska file `input`
+/// of `dir` into `dir`, as `<name>.rpu.bin` and `<name>.json`
+pub(super) fn extract_metadata(dir: &Path, input: &str, name: &str) {
+    let conversion = Conversion {
+        rpu_out: Some(dir.join(format!("{name}.rpu.bin"))),
+        hdr10plus_out: Some(dir.join(format!("{name}.json"))),
+        ..reading_pass(dir.join(input))
+    };
+    convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+}
+
+/// Writes `source.mkv` into `dir` with ffmpeg and mkvmerge. Its 48
+/// frames have B-frames, and each holds an RPU and an HDR10+ message of
+/// its own. The metadata is also written as `source.rpu.bin` and
+/// `source.json`
+pub(super) fn write_real_source(ffmpeg: &Path, mkvmerge: &Path, dir: &Path) {
+    let at = |name: &str| dir.join(name);
+    let text = |name: &str| at(name).to_string_lossy().into_owned();
+
+    hevc_source(ffmpeg, &[], &["-f", "hevc"], &at("plain.hevc"));
+    run_tool(
+        mkvmerge,
+        &["-q", "-o", &text("plain.mkv"), &text("plain.hevc")],
+    );
+    let rpus: Vec<NalBuf> = (0..48).map(|frame| rpu(frame, 0)).collect();
+    let entries: Vec<Nal> = rpus.iter().map(|rpu| &rpu[2..]).collect();
+    fs::write(at("in.rpu.bin"), annex_b(&entries)).unwrap();
+    let frames: Vec<String> = (0..48).map(hdr10plus_frame).collect();
+    fs::write(at("in.json"), hdr10plus_json(&frames)).unwrap();
+    let inject = Conversion {
+        output: Some(at("source.hevc")),
+        rpu_in: Some(at("in.rpu.bin")),
+        hdr10plus_in: Some(at("in.json")),
+        ..reading_pass(at("plain.mkv"))
+    };
+    convert(&inject, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    run_tool(
+        mkvmerge,
+        &["-q", "-o", &text("source.mkv"), &text("source.hevc")],
+    );
+    extract_metadata(dir, "source.mkv", "source");
 }
 
 /// Runs with ffmpeg and mkvmerge in tools/. A source of 48 frames
@@ -489,69 +572,12 @@ fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let text = |name: &str| at(name).to_string_lossy().into_owned();
-    let cancel = AtomicBool::new(false);
-    // a pass over the HEVC track of the Matroska file `input`
-    let pass = |input: &str| Conversion {
-        input: at(input),
-        format: StreamFormat::Matroska,
-        track: None,
-        output: None,
-        dolby_vision: None,
-        hdr10plus: None,
-        rpu_in: None,
-        hdr10plus_in: None,
-        rpu_out: None,
-        hdr10plus_out: None,
-        generate: None,
-    };
-    // writes `in.rpu.bin` and `in.json` into the frames of `input`
-    let inject = |input: &str, output: &str| {
-        let conversion = Conversion {
-            output: Some(at(output)),
-            rpu_in: Some(at("in.rpu.bin")),
-            hdr10plus_in: Some(at("in.json")),
-            ..pass(input)
-        };
-        convert(&conversion, &mut |_| {}, &cancel).unwrap();
-    };
-    // writes the metadata of `input` as `<name>.rpu.bin` and `<name>.json`
-    let extract = |input: &str, name: &str| {
-        let conversion = Conversion {
-            rpu_out: Some(at(&format!("{name}.rpu.bin"))),
-            hdr10plus_out: Some(at(&format!("{name}.json"))),
-            ..pass(input)
-        };
-        convert(&conversion, &mut |_| {}, &cancel).unwrap();
-    };
     let same =
         |name: &str, other: &str| fs::read(at(name)).unwrap() == fs::read(at(other)).unwrap();
-
-    hevc_source(&ffmpeg, &[], &["-f", "hevc"], &at("plain.hevc"));
-    run_tool(
-        &mkvmerge,
-        &["-q", "-o", &text("plain.mkv"), &text("plain.hevc")],
-    );
-    let rpus: Vec<NalBuf> = (0..48).map(|frame| rpu(frame, 0)).collect();
-    let entries: Vec<Nal> = rpus.iter().map(|rpu| &rpu[2..]).collect();
-    fs::write(at("in.rpu.bin"), annex_b(&entries)).unwrap();
-    let frames: Vec<String> = (0..48).map(hdr10plus_frame).collect();
-    fs::write(at("in.json"), hdr10plus_json(&frames)).unwrap();
-    inject("plain.mkv", "source.hevc");
-    run_tool(
-        &mkvmerge,
-        &["-q", "-o", &text("source.mkv"), &text("source.hevc")],
-    );
-    extract("source.mkv", "source");
+    write_real_source(&ffmpeg, &mkvmerge, dir.path());
 
     let Track::Video(probed) = video(0) else {
         unreachable!()
-    };
-    let encode = VideoEncode {
-        codec: VideoCodec::Hevc,
-        crf: 30,
-        preset: Preset::X265(X265Preset::UltraFast),
-        crop: None,
-        scale: None,
     };
     let (source, scratch) = (at("source.mkv"), at("encoded.mkv"));
     let outputs = [EncodeOutput::Scratch {
@@ -559,7 +585,7 @@ fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
         start_secs: None,
         tracks: vec![EncodedTrack::Video {
             stream: 0,
-            encode,
+            encode: ultrafast_hevc(),
             source: &probed,
         }],
     }];
@@ -584,7 +610,7 @@ fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
     run_tool(&mkvmerge, &args);
     assert_eq!(block_times(&at("carried.mkv")), block_times(&source));
     assert_eq!(default_duration(&at("carried.mkv")), frame_duration);
-    extract("carried.mkv", "read-back");
+    extract_metadata(dir.path(), "carried.mkv", "read-back");
     assert!(same("read-back.rpu.bin", "source.rpu.bin"));
     assert!(same("read-back.json", "source.json"));
 }

@@ -18,8 +18,11 @@ use std::io;
 #[cfg(test)]
 pub(crate) use check::check;
 pub(crate) use copy::{Copier, CopyEdits};
-pub(crate) use splice::{Encoded, EncodedStream};
-pub(crate) use tracks::{BlockAdditionMapping, KeptTrack, MappingEdits, OutputTrack, SplicedTrack};
+pub(crate) use feed::FeedPart;
+pub(crate) use splice::{Encoded, EncodedBlock, EncodedStream};
+pub(crate) use tracks::{
+    BlockAdditionMapping, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, codec_private,
+};
 
 /// The data of one block: one frame as a Matroska block stores it
 pub(crate) type Frame<'a> = &'a [u8];

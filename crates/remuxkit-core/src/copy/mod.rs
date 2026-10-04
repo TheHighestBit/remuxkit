@@ -1,5 +1,6 @@
 mod piped_encode;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -9,10 +10,11 @@ use std::{fs, io, thread};
 
 use piped_encode::{Killer, PipedEncode};
 
-use crate::dovi::{self, Conversion, Conversions, Progress};
+use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::matroska::{self, Copier, CopyEdits};
+use crate::probe::TrackKind;
 use crate::spec::TrackRef;
 
 /// How long the watcher waits between two reads of the cancel flag
@@ -25,6 +27,9 @@ pub(crate) struct Rewrite {
     pub(crate) output: PathBuf,
     /// One per converted track, each with its track number and no output
     pub(crate) conversions: Vec<Conversion>,
+    /// One per carried track, each with its track number, no encoded file
+    /// and no output. The track is fed to one of `encodes`
+    pub(crate) carries: Vec<Carry>,
     /// One per fed track
     pub(crate) encodes: Vec<Encoding>,
     pub(crate) edits: CopyEdits,
@@ -37,13 +42,21 @@ pub(crate) struct Rewrite {
 pub(crate) struct Encoding {
     /// The input number of the track ffmpeg is fed
     pub(crate) fed: u64,
-    /// The track ffmpeg is fed. A message names the track by it
+    /// The track ffmpeg is fed
     pub(crate) track: TrackRef,
+    pub(crate) kind: TrackKind,
     /// ffmpeg's arguments after the global ones
     pub(crate) args: Vec<OsString>,
     /// The track of each output stream, by output then by stream. A
     /// warning names a stream by its track
     pub(crate) tracks: Vec<Vec<TrackRef>>,
+}
+
+impl Encoding {
+    /// How a message names the fed track: `video #0`
+    pub(crate) fn name(&self) -> String {
+        format!("{} #{}", self.kind, self.track)
+    }
 }
 
 /// Why a copy stopped short
@@ -91,13 +104,31 @@ pub(crate) fn rewrite(
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, Failure> {
     let conversions = Conversions::read(&job.conversions)?;
+    // each carry reads its metadata files before the output is created
+    let mut carries = HashMap::new();
+    for carry in &job.carries {
+        let is_fed = (job.encodes.iter()).any(|encoding| encoding.fed == carry.track);
+        if !is_fed {
+            let unfed = format!("the carry of track {} has no encode", carry.track);
+            return Err(dovi::Failure::Stream(unfed).into());
+        }
+
+        carries.insert(carry.track, SplicedCarry::begin(carry)?);
+    }
+
     let len = fs::metadata(&job.input)?.len();
     let mut progress = Progress::new(len, progress);
     let copier = Copier::open(&job.input, &job.output, job.edits.clone())?;
     let encodes = (job.encodes.iter())
-        .map(|encoding| PipedEncode::spawn(ffmpeg, encoding))
+        .map(|encoding| PipedEncode::spawn(ffmpeg, encoding, carries.remove(&encoding.fed)))
         .collect::<Result<Vec<_>, _>>()?;
     let killers: Vec<Killer> = encodes.iter().map(PipedEncode::killer).collect();
+    // an encoder still holds its last frames once the whole input is
+    // read. The progress waits just under its end until they are written
+    let highest_position = match job.encodes.is_empty() {
+        true => len,
+        false => len.saturating_sub(1),
+    };
 
     let (copying, copy_ended) = mpsc::channel::<()>();
     let copied = thread::scope(|scope| {
@@ -105,7 +136,7 @@ pub(crate) fn rewrite(
         scope.spawn(move || kill_at_cancel(killers, cancel, &copy_ended));
         // dropped when the copy ends, also by a panic. That ends the watcher
         let _copying = copying;
-        let mut report = |position| progress.at(position);
+        let mut report = |position: u64| progress.at(position.min(highest_position));
 
         copy_clusters(copier, conversions, encodes, cancel, &mut report)
     });
@@ -174,11 +205,11 @@ fn copy_clusters(
         }
 
         for part in copier.take_feed_parts() {
-            encode_of(&mut encodes, part.from)?.feed(&part.bytes)?;
+            encode_of(&mut encodes, part.from)?.feed(&part, &copier)?;
         }
 
         for fed in copier.take_ended_feeds() {
-            encode_of(&mut encodes, fed)?.close_feed();
+            encode_of(&mut encodes, fed)?.end_feed()?;
         }
 
         conversions.convert_blocks(&mut copier)?;
@@ -192,7 +223,10 @@ fn copy_clusters(
     let mut warnings = conversions.finish(&mut copier)?;
     // each feed ends with the input, so every ffmpeg writes its last
     // blocks while the copy waits for the first one
-    encodes.iter_mut().for_each(PipedEncode::close_feed);
+    for encode in &mut encodes {
+        encode.end_feed()?;
+    }
+
     for encode in encodes {
         warnings.extend(encode.finish(&mut copier)?);
     }
@@ -224,9 +258,9 @@ mod tests {
     };
     use crate::ops::encode;
     use crate::probe::{self, AudioTrack, Track};
-    use crate::spec::{AudioCodec, AudioEncode};
+    use crate::spec::{AudioCodec, AudioEncode, Preset, VideoCodec, VideoEncode, X265Preset};
     use crate::testing::{
-        self, Element, cluster, dev_tool, matroska, mpeg4_ac3_file, run_tool, simple_block,
+        self, Element, assert_decodes, cluster, dev_tool, matroska, mpeg4_ac3_file, simple_block,
         track_entry,
     };
 
@@ -264,10 +298,12 @@ mod tests {
             input: input.to_owned(),
             output: output.to_owned(),
             conversions: Vec::new(),
+            carries: Vec::new(),
             edits: CopyEdits {
                 tracks,
                 fed: encodes.iter().map(|encoding| encoding.fed).collect(),
                 names: Default::default(),
+                carried: Vec::new(),
                 drop_chapters: false,
             },
             encodes,
@@ -374,6 +410,7 @@ mod tests {
         Encoding {
             fed: 2,
             track: TrackRef::input(1),
+            kind: TrackKind::Audio,
             args: encode_args(&EncodeInput::Feed, outputs),
             tracks: Vec::new(),
         }
@@ -413,13 +450,6 @@ mod tests {
         }
 
         blocks
-    }
-
-    /// Asserts that ffmpeg decodes `file` without an error line
-    fn assert_decodes(ffmpeg: &Path, file: &Path) {
-        let file = file.to_str().expect("a temporary path is UTF-8");
-        let (_, errors) = run_tool(ffmpeg, &["-v", "error", "-i", file, "-f", "null", "-"]);
-        assert_eq!(errors, "", "{file} decodes without an error");
     }
 
     #[test]
@@ -578,6 +608,56 @@ mod tests {
     }
 
     #[test]
+    fn a_video_encoder_that_refuses_its_settings_fails_the_copy_with_its_error_line() {
+        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 3, 3);
+
+        // x265 takes a CRF of 51 at most
+        let Track::Video(source) = testing::video(0) else {
+            unreachable!()
+        };
+        let encode = VideoEncode {
+            codec: VideoCodec::Hevc,
+            crf: 99,
+            preset: Preset::X265(X265Preset::UltraFast),
+            crop: None,
+            scale: None,
+        };
+        let refused = EncodedTrack::Video {
+            stream: 0,
+            encode,
+            source: &source,
+        };
+        let stdout = EncodeOutput::Stdout {
+            tracks: vec![refused],
+        };
+        let encoding = Encoding {
+            fed: 1,
+            track: TrackRef::input(0),
+            kind: TrackKind::Video,
+            args: encode_args(&EncodeInput::Feed, &[stdout]),
+            tracks: Vec::new(),
+        };
+        let job = job(
+            &input,
+            &dir.path().join("out.mkv"),
+            vec![replaced(video), kept(audio)],
+            vec![encoding],
+        );
+
+        let failed = rewrite(&job, &ffmpeg, &mut |_| {}, &AtomicBool::new(false));
+        let Err(Failure::Encode { code, errors }) = failed else {
+            panic!("expected ffmpeg's failure, got: {failed:?}");
+        };
+        assert!(code.is_some_and(|code| code != 0), "{code:?}");
+        let own_line = "[x265] Valid quality based range: -qpBDOffsetY to 51";
+        assert!(errors.iter().any(|line| line == own_line), "{errors:?}");
+    }
+
+    #[test]
     fn an_ffmpeg_that_exits_before_its_feed_ends_fails_the_copy() {
         let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
             return;
@@ -628,6 +708,7 @@ mod tests {
         let encoding = Encoding {
             fed: 2,
             track: TrackRef::input(1),
+            kind: TrackKind::Audio,
             args: idle.map(OsString::from).to_vec(),
             tracks: Vec::new(),
         };
@@ -686,6 +767,7 @@ mod tests {
         let encoding = Encoding {
             fed: number,
             track: TrackRef::input(number - 1),
+            kind: TrackKind::Audio,
             args: encode_args(
                 &EncodeInput::Feed,
                 &[EncodeOutput::Stdout { tracks: vec![flac] }],
