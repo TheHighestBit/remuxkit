@@ -102,11 +102,12 @@ pub enum Message {
         PathBuf,
         Result<probe::HdrMetadataFile, probe::HdrMetadataFileError>,
     ),
-    /// What a crop detection of the track found. `None` is a picture
-    /// without bars
+    /// What a crop detection found of the track, read out of the file at
+    /// the path. `None` is a picture without bars
     CropDetected(
         FileId,
         spec::TrackRef,
+        PathBuf,
         Result<Option<spec::PictureCrop>, Arc<Error>>,
     ),
     /// Shown as a thumbnail on the attachment row

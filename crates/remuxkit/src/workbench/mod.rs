@@ -25,6 +25,8 @@ mod tracks;
 mod update;
 
 use header::header;
+#[cfg(test)]
+pub use processing::Side;
 use processing::{AudioEdit, Pane, Scope, SyncField};
 pub use processing::{HdrFilePurpose, VideoEdit, processing};
 use skeleton::skeleton;

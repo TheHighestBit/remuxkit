@@ -447,6 +447,24 @@ impl FileEntry {
         };
     }
 
+    /// Whether a crop detection of one of the file's tracks is running
+    pub fn detecting_crop(&self) -> bool {
+        let mut detections = self.crop_detections.values();
+
+        detections.any(|detection| matches!(detection, CropDetection::Running))
+    }
+
+    /// Forgets how `track`'s last crop detection ended. One that still
+    /// runs stays
+    pub fn forget_ended_crop_detection(&mut self, track: TrackRef) {
+        if !matches!(
+            self.crop_detections.get(&track),
+            Some(CropDetection::Running)
+        ) {
+            self.crop_detections.remove(&track);
+        }
+    }
+
     pub fn name(&self) -> String {
         file_name_from_path(&self.path)
     }

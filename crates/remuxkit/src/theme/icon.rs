@@ -27,7 +27,6 @@ pub const CHEVRON_LEFT: char = '\u{e06e}';
 pub const CHECK: char = '\u{e06c}';
 pub const FOLDER_OPEN: char = '\u{e247}';
 pub const COPY_PLUS: char = '\u{e3fd}';
-pub const SCAN: char = '\u{e257}';
 
 pub fn glyph<'a>(c: char) -> Text<'a, Theme> {
     text(c.to_string()).font(font::ICON)

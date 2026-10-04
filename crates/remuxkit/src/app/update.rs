@@ -224,20 +224,40 @@ impl App {
 
                 let duration = video.common.duration_secs.or(probe.container.duration_secs);
                 let (tools, path, video) = (self.tools.clone(), path.to_owned(), video.clone());
+                let read = path.clone();
                 let detect = async move {
-                    let found = probe::detect_crop(&tools, &path, &video, duration).await;
+                    let found = probe::detect_crop(&tools, &read, &video, duration).await;
                     found.map_err(Arc::new)
                 };
                 if let Some(file) = self.files.get_mut(id) {
                     file.set_crop_detection(track, Some(CropDetection::Running));
                 }
 
-                Task::perform(detect, move |found| Message::CropDetected(id, track, found))
+                Task::perform(detect, move |found| {
+                    Message::CropDetected(id, track, path.clone(), found)
+                })
             }
-            Message::CropDetected(id, track, found) => {
+            Message::CropDetected(id, track, path, found) => {
                 let Some(file) = self.files.get_mut(id) else {
                     return Task::none();
                 };
+                // Reset all forgets a running detection, and the track's
+                // place may since hold a track of another file
+                let running = matches!(
+                    file.crop_detections.get(&track),
+                    Some(CropDetection::Running)
+                );
+                let of_this_source = match &file.probe {
+                    Probe::Ready(session) => {
+                        let source = session.edits().spec.source_path(track.source);
+                        source == Some(path.as_path())
+                    }
+                    _ => false,
+                };
+                if !running || !of_this_source {
+                    return Task::none();
+                }
+
                 let crop = match found {
                     Ok(crop) => crop,
                     Err(error) => {
@@ -369,17 +389,30 @@ impl App {
 
                 Task::none()
             }
-            Message::Workbench(message) => match editing(&mut self.files, self.active) {
-                Some(session) => session
-                    .edit(|context, edits| {
-                        workbench::update(&mut self.workbench, edits, context, message)
-                    })
-                    .map(Message::Workbench),
-                None => match message {
-                    workbench::Message::Scroll(dy) => workbench::scroll(dy).map(Message::Workbench),
-                    _ => Task::none(),
-                },
-            },
+            Message::Workbench(message) => {
+                // a crop typed by hand and a switched encode are newer than
+                // how the track's last detection ended
+                use workbench::VideoEdit::{CropSide, Encode};
+                if let workbench::Message::VideoEdit(track, CropSide(..) | Encode(_)) = &message
+                    && let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
+                {
+                    file.forget_ended_crop_detection(*track);
+                }
+
+                match editing(&mut self.files, self.active) {
+                    Some(session) => session
+                        .edit(|context, edits| {
+                            workbench::update(&mut self.workbench, edits, context, message)
+                        })
+                        .map(Message::Workbench),
+                    None => match message {
+                        workbench::Message::Scroll(dy) => {
+                            workbench::scroll(dy).map(Message::Workbench)
+                        }
+                        _ => Task::none(),
+                    },
+                }
+            }
             Message::Jobs(jobs::Message::ChooseOutput) => {
                 let Some((target, current)) = self.active_file().and_then(|f| match &f.probe {
                     Probe::Ready(session) => {
@@ -424,6 +457,7 @@ impl App {
                 }
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
                     file.picks.retain(|p| p.failure.is_none());
+                    file.crop_detections.clear();
                 }
 
                 Task::none()
@@ -452,6 +486,7 @@ impl App {
                 if !session.plan().errors.is_empty()
                     || matches!(file.job, Some(JobState::Queued | JobState::Running { .. }))
                     || file.picks.iter().any(|p| p.failure.is_none())
+                    || file.detecting_crop()
                 {
                     return Task::none();
                 }
@@ -1092,11 +1127,16 @@ mod tests {
             track, encode_on,
         )));
 
-        let _ = app.handle(Message::Workbench(workbench::Message::DetectCrop(track)));
+        let detect = Message::Workbench(workbench::Message::DetectCrop(track));
+        let detected = |found| Message::CropDetected(id, track, "m/in.mkv".into(), found);
+        let _ = app.handle(detect.clone());
         assert!(matches!(
             detection(&app, id, track),
             Some(CropDetection::Running)
         ));
+        // Apply waits for the detection
+        let _ = app.handle(Message::Jobs(jobs::Message::Remux));
+        assert!(app.files.get(id).unwrap().job.is_none());
 
         let letterbox = spec::PictureCrop {
             left: 0,
@@ -1104,16 +1144,27 @@ mod tests {
             top: 276,
             bottom: 276,
         };
-        let _ = app.handle(Message::CropDetected(id, track, Ok(Some(letterbox))));
+        // the result of a file that is no longer the track's is dropped
+        let elsewhere = Message::CropDetected(id, track, "m/other.mkv".into(), Ok(None));
+        let _ = app.handle(elsewhere);
+        assert!(matches!(
+            detection(&app, id, track),
+            Some(CropDetection::Running)
+        ));
+        let _ = app.handle(detected(Ok(Some(letterbox))));
         assert_eq!(crop(&app), Some(letterbox));
         assert!(detection(&app, id, track).is_none());
+        // a result nobody waits for changes nothing
+        let _ = app.handle(detected(Ok(None)));
+        assert_eq!(crop(&app), Some(letterbox));
 
         // a failed detection leaves the crop
         let failed = Error::CropDetection {
             path: "m/in.mkv".into(),
             reason: "no frame was read".to_owned(),
         };
-        let _ = app.handle(Message::CropDetected(id, track, Err(Arc::new(failed))));
+        let _ = app.handle(detect.clone());
+        let _ = app.handle(detected(Err(Arc::new(failed))));
         assert_eq!(crop(&app), Some(letterbox));
         assert!(matches!(
             detection(&app, id, track),
@@ -1121,12 +1172,30 @@ mod tests {
         ));
 
         // a picture without bars loses the crop it had
-        let _ = app.handle(Message::CropDetected(id, track, Ok(None)));
+        let _ = app.handle(detect.clone());
+        let _ = app.handle(detected(Ok(None)));
         assert_eq!(crop(&app), None);
         assert!(matches!(
             detection(&app, id, track),
             Some(CropDetection::NoBars)
         ));
+
+        // a crop typed by hand is newer than that `none`
+        let typed = workbench::VideoEdit::CropSide(workbench::Side::Top, 20);
+        let typed = workbench::Message::VideoEdit(track, typed);
+        let _ = app.handle(Message::Workbench(typed));
+        assert!(detection(&app, id, track).is_none());
+
+        // Reset all forgets a running detection, and its result
+        let _ = app.handle(Message::Workbench(workbench::Message::VideoEdit(
+            track,
+            workbench::VideoEdit::Encode(true),
+        )));
+        let _ = app.handle(detect);
+        let _ = app.handle(Message::Jobs(jobs::Message::ResetAll));
+        assert!(detection(&app, id, track).is_none());
+        let _ = app.handle(detected(Ok(Some(letterbox))));
+        assert_eq!(crop(&app), None);
     }
 
     /// `probe` as a Matroska file with AC-3 audio, so its tracks extract

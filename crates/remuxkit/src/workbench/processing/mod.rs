@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, pick_list, row, space, text, text_input, toggler};
+use iced::widget::{
+    TextInput, button, column, container, pick_list, row, space, text, text_input, toggler,
+};
 use iced::{Center, Fill, Right};
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTrack};
@@ -49,6 +51,12 @@ pub enum VideoEdit {
     Crop(Option<PictureCrop>),
     /// The size picker. `None` is the cropped picture's own size
     Scale(Option<ScaleToFit>),
+    /// The width field of the size. The picture is scaled down until it is
+    /// no wider
+    ScaleWidth(u16),
+    /// The height field of the size. The picture is scaled down until it
+    /// is no taller
+    ScaleHeight(u16),
     /// The Dolby Vision switch
     DolbyVision(bool),
     /// The RPU source picker. A choice that needs a file comes as
@@ -130,8 +138,11 @@ pub(super) fn edited(
     match edit {
         VideoEdit::Encode(on) => video.encode = on.then(video_encode::starting_encode),
         VideoEdit::Codec(codec) => {
+            // a pick of the codec that is set keeps its CRF and preset
             with_encode(&mut video, |encode| {
-                *encode = video_encode::restart_at_codec(*encode, codec);
+                if encode.codec != codec {
+                    *encode = video_encode::restart_at_codec(*encode, codec);
+                }
             });
             // the pass writes no RPUs and no HDR10+ into this codec, so
             // validation would refuse both sections
@@ -149,6 +160,20 @@ pub(super) fn edited(
             video_encode::set_crop(encode, crop, probed);
         }),
         VideoEdit::Scale(scale) => with_encode(&mut video, |encode| encode.scale = scale),
+        VideoEdit::ScaleWidth(width) => with_encode(&mut video, |encode| {
+            let fit = ScaleToFit {
+                width: width.into(),
+                ..video_encode::size_fields(encode, probed)
+            };
+            video_encode::set_scale(encode, fit, probed);
+        }),
+        VideoEdit::ScaleHeight(height) => with_encode(&mut video, |encode| {
+            let fit = ScaleToFit {
+                height: height.into(),
+                ..video_encode::size_fields(encode, probed)
+            };
+            video_encode::set_scale(encode, fit, probed);
+        }),
         // The switch takes the track's own RPUs when it has them, else RPUs
         // generated from its own HDR10+. A track with neither is set to its
         // own RPUs anyway. It has none, so validation refuses the set until
@@ -658,26 +683,37 @@ fn fact<'a>(s: String) -> Element<'a, Message> {
         .into()
 }
 
-/// A labelled field for one of a section's offsets or luminances. A value
-/// that does not parse leaves the field as it was
+/// A field for a number. An empty field is 0, and 0 shows as an empty
+/// field over a dim `0`. A cleared field then stays empty, and the next
+/// digit typed is the number's first. A value that does not parse leaves
+/// the field as it was
+fn number_input<'a>(value: u16, on: impl Fn(u16) -> Message + 'a) -> TextInput<'a, Message, Theme> {
+    let shown = match value {
+        0 => String::new(),
+        value => value.to_string(),
+    };
+
+    text_input("0", &shown)
+        .on_input(move |s| on(typed_number(&s).unwrap_or(value)))
+        .font(theme::font::MONO)
+        .size(theme::text::MONO)
+        .padding([4, 6])
+        .style(theme::text_input::field)
+}
+
+/// A labelled field for one of a section's offsets or luminances
 fn number<'a>(
     label: &'static str,
     value: u16,
     on: impl Fn(u16) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let field = text_input("", &value.to_string())
-        .on_input(move |s| on(typed_number(&s).unwrap_or(value)))
-        .font(theme::font::MONO)
-        .size(theme::text::MONO)
-        .padding([4, 6])
-        .style(theme::text_input::field);
     // one label width for every row, so the fields of two rows line up
     let label = text(label)
         .size(theme::text::MICRO)
         .style(theme::text::dim)
         .width(28)
         .align_x(Right);
-    row![label, field]
+    row![label, number_input(value, on)]
         .spacing(4)
         .align_y(Center)
         .width(Fill)
@@ -1282,6 +1318,34 @@ mod tests {
 
         let off = apply(None, VideoEdit::CropSide(Side::Top, 276));
         assert_eq!(off.encode, None);
+    }
+
+    #[test]
+    fn a_typed_size_is_the_box_the_picture_is_scaled_down_to_fit_in() {
+        let scale = |video: &VideoIntents| video.encode.and_then(|encode| encode.scale);
+        let fit = |width, height| Some(ScaleToFit { width, height });
+
+        // the fixture's picture is 1920 by 1080, and a field that was not
+        // typed in holds the picture's own side
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let narrower = apply(Some(encoded), VideoEdit::ScaleWidth(1280));
+        assert_eq!(scale(&narrower), fit(1280, 1080));
+        let boxed = apply(Some(narrower), VideoEdit::ScaleHeight(720));
+        assert_eq!(scale(&boxed), fit(1280, 720));
+
+        // a box the picture already fits in scales nothing
+        let wide = apply(Some(boxed), VideoEdit::ScaleWidth(1920));
+        assert_eq!(scale(&wide), fit(1920, 720));
+        let whole = apply(Some(wide), VideoEdit::ScaleHeight(1080));
+        assert_eq!(scale(&whole), None);
+    }
+
+    #[test]
+    fn picking_the_codec_that_is_set_keeps_its_crf_and_preset() {
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let tuned = apply(Some(encoded), VideoEdit::Crf(22));
+        let picked_again = apply(Some(tuned.clone()), VideoEdit::Codec(VideoCodec::Hevc));
+        assert_eq!(picked_again, tuned);
     }
 
     #[test]

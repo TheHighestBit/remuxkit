@@ -1,12 +1,12 @@
 use iced::Center;
-use iced::widget::{column, pick_list, row, text_input};
+use iced::widget::{button, column, pick_list, row, text, text_input};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
     Intents, PictureCrop, Preset, ScaleToFit, TrackRef, VideoCodec, VideoEncode, X265Preset,
 };
 
-use super::{Side, VideoEdit, fact, number};
+use super::{Side, VideoEdit, fact, number, number_input};
 use crate::files::{CropDetection, describe};
 use crate::theme::{self, Element};
 use crate::widgets;
@@ -92,6 +92,21 @@ pub(super) fn set_crop(encode: &mut VideoEncode, crop: Option<PictureCrop>, sour
     encode.scale = encode.scale.filter(|scale| !scale.fits(width, height));
 }
 
+/// The box the two size fields show. It is the scale's, and the cropped
+/// picture's own size while nothing is scaled
+pub(super) fn size_fields(encode: &VideoEncode, source: &VideoTrack) -> ScaleToFit {
+    let (width, height) = cropped_size(source, encode.crop);
+
+    encode.scale.unwrap_or(ScaleToFit { width, height })
+}
+
+/// Sets the box that the cropped picture of `source` is scaled down to fit
+/// in. A box the picture already fits in scales nothing, so it is no scale
+pub(super) fn set_scale(encode: &mut VideoEncode, fit: ScaleToFit, source: &VideoTrack) {
+    let (width, height) = cropped_size(source, encode.crop);
+    encode.scale = Some(fit).filter(|fit| !fit.fits(width, height));
+}
+
 /// The size of `source`'s picture once `crop` is cut off
 fn cropped_size(source: &VideoTrack, crop: Option<PictureCrop>) -> (u32, u32) {
     let (width, height) = source.shown_size();
@@ -133,7 +148,8 @@ impl std::fmt::Display for SizeChoice {
                 let mut named = ScaleToFit::NAMED.iter();
                 match named.find(|(_, named)| *named == scale) {
                     Some((name, _)) => f.write_str(name),
-                    None => write!(f, "{}×{}", scale.width, scale.height),
+                    // the two fields beside the picker show the box
+                    None => f.write_str("custom"),
                 }
             }
         }
@@ -162,9 +178,11 @@ fn crop_detection<'a>(
     detection: Option<&CropDetection>,
 ) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
     let running = matches!(detection, Some(CropDetection::Running));
-    let detect = widgets::glyph_button(theme::icon::SCAN)
-        .on_press_maybe((!running).then_some(Message::DetectCrop(track)));
-    let detect = widgets::tipped(detect.into(), Some("detect crop".to_owned()));
+    let detect = button(text("detect").size(theme::text::SMALL))
+        .on_press_maybe((!running).then_some(Message::DetectCrop(track)))
+        .padding([2, 7])
+        .style(theme::button::secondary);
+    let detect = widgets::tipped(detect.into(), Some("find the black bars".to_owned()));
     let (state, failure) = match detection {
         Some(CropDetection::Running) => (Some(widgets::spinner(10.0, true)), None),
         Some(CropDetection::NoBars) => (Some(fact("none".to_owned())), None),
@@ -203,20 +221,30 @@ fn summary(source: &VideoTrack, encode: Option<VideoEncode>) -> String {
     format!("{was} → {} {width}×{height}", encode.codec)
 }
 
+/// Wide enough for a side of four digits
+const SIZE_FIELD_WIDTH: f32 = 50.0;
+
 /// The CRF field. A typed value the encoder does not take leaves the field
-/// as it was. An empty field is the lowest CRF the encoder takes
+/// as it was. An empty field is the lowest CRF the encoder takes, and that
+/// CRF shows as an empty field over its dim number. A cleared field then
+/// stays empty, and the next digit typed is the CRF's first
 fn crf_field<'a>(encode: VideoEncode, on_crf: impl Fn(u8) -> Message + 'a) -> Element<'a, Message> {
     let crfs = encode.codec.crfs();
+    let lowest = *crfs.start();
     let typed = move |text: String| {
         let crf = match text.is_empty() {
-            true => Some(*crfs.start()),
+            true => Some(lowest),
             false => text.parse().ok().filter(|crf| crfs.contains(crf)),
         };
 
         on_crf(crf.unwrap_or(encode.crf))
     };
+    let shown = match encode.crf == lowest {
+        true => String::new(),
+        false => encode.crf.to_string(),
+    };
 
-    text_input("", &encode.crf.to_string())
+    text_input(&lowest.to_string(), &shown)
         .on_input(typed)
         .font(theme::font::MONO)
         .size(theme::text::MONO)
@@ -279,6 +307,22 @@ pub(super) fn view<'a>(
         Some(SizeChoice::of(encode.scale, width, height)),
         move |size: SizeChoice| edit(VideoEdit::Scale(size.scale())),
     );
+    let fit = size_fields(&encode, source);
+    let shown = |pixels: u32| u16::try_from(pixels).unwrap_or(u16::MAX);
+    let fit_width = number_input(shown(fit.width), move |width| {
+        edit(VideoEdit::ScaleWidth(width))
+    });
+    let fit_height = number_input(shown(fit.height), move |height| {
+        edit(VideoEdit::ScaleHeight(height))
+    });
+    let size_line = row![
+        super::picker(size),
+        fit_width.width(SIZE_FIELD_WIDTH),
+        text("×").size(theme::text::SMALL).style(theme::text::dim),
+        fit_height.width(SIZE_FIELD_WIDTH),
+    ]
+    .spacing(6)
+    .align_y(Center);
 
     let body = column![
         header,
@@ -289,7 +333,7 @@ pub(super) fn view<'a>(
         crop_sides,
     ]
     .extend(failure)
-    .push(super::labelled("Size", super::picker(size)))
+    .push(super::labelled("Size", size_line))
     .spacing(8);
 
     super::section(body, true)
@@ -418,7 +462,25 @@ mod tests {
             width: 2560,
             height: 1440,
         };
-        assert_eq!(SizeChoice::ScaledDown(unnamed).to_string(), "2560×1440");
+        assert_eq!(SizeChoice::ScaledDown(unnamed).to_string(), "custom");
+    }
+
+    #[test]
+    fn the_size_fields_show_the_box_and_a_box_the_picture_fits_in_scales_nothing() {
+        let mut encode = starting_encode();
+        let own = ScaleToFit {
+            width: 3840,
+            height: 2160,
+        };
+        assert_eq!(size_fields(&encode, &source()), own);
+
+        let narrower = ScaleToFit { width: 2560, ..own };
+        set_scale(&mut encode, narrower, &source());
+        assert_eq!(size_fields(&encode, &source()), narrower);
+        assert_eq!(encode.picture_size(3840, 2160), (2560, 1440));
+
+        set_scale(&mut encode, own, &source());
+        assert_eq!(encode.scale, None);
     }
 
     #[test]

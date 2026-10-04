@@ -132,7 +132,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
             &edits.spec,
             plan,
             edits.spec.in_place_possible(session.context()),
-            file.picks.iter().any(|p| p.failure.is_none()),
+            file.picks.iter().any(|p| p.failure.is_none()) || file.detecting_crop(),
         ),
     }
 }
