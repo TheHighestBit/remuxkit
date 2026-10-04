@@ -7,8 +7,9 @@ use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{Level6, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
-    Offer, PeakSource, RemuxSpec, RpuSource, TrackRef, TrackSelection, VideoIntents,
-    carries_hdr10plus, carries_rpu, class_offers, offers, starting_rpu, targets,
+    Offer, PeakSource, Preset, RemuxSpec, RpuSource, TrackRef, TrackSelection, VideoCodec,
+    VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu, class_offers, offers, starting_rpu,
+    targets,
 };
 
 use super::Message;
@@ -21,6 +22,7 @@ mod dolby_vision;
 mod encode;
 mod hdr10plus;
 mod sync;
+mod video_encode;
 
 pub use dolby_vision::{Area, RpuSourceChoice};
 pub use encode::AudioEdit;
@@ -33,6 +35,13 @@ pub use sync::SyncField;
 /// One control of a video section
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoEdit {
+    /// The encode switch
+    Encode(bool),
+    Codec(VideoCodec),
+    /// The CRF field
+    Crf(u8),
+    /// The encode's preset picker
+    Preset(Preset),
     /// The Dolby Vision switch
     DolbyVision(bool),
     /// The RPU source picker. A choice that needs a file comes as
@@ -111,6 +120,12 @@ pub(super) fn edited(
     };
 
     match edit {
+        VideoEdit::Encode(on) => video.encode = on.then(video_encode::starting_encode),
+        VideoEdit::Codec(codec) => with_encode(&mut video, |encode| {
+            *encode = video_encode::restart_at_codec(*encode, codec);
+        }),
+        VideoEdit::Crf(crf) => with_encode(&mut video, |encode| encode.crf = crf),
+        VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = preset),
         // The switch takes the track's own RPUs when it has them, else RPUs
         // generated from its own HDR10+. A track with neither is set to its
         // own RPUs anyway. It has none, so validation refuses the set until
@@ -224,6 +239,14 @@ pub(super) fn edited(
 fn with_dolby_vision(video: &mut VideoIntents, edit: impl FnOnce(&mut DolbyVision)) {
     if let Some(dv) = video.dolby_vision.as_mut() {
         edit(dv);
+    }
+}
+
+/// Apply `edit` to the encode. A section that is off has none, and its
+/// controls are not drawn
+fn with_encode(video: &mut VideoIntents, edit: impl FnOnce(&mut VideoEncode)) {
+    if let Some(encode) = video.encode.as_mut() {
+        edit(encode);
     }
 }
 
@@ -651,8 +674,11 @@ fn widget<'a>(
             let source = sources.get(track.source)?.audio(track.id)?;
             encode::view(track, source, intents)
         }
-        // TODO: the encode box of a video track
-        Offer::VideoEncode { .. } => return None,
+        Offer::VideoEncode { .. } => {
+            let track = track?;
+            let (_, probed) = probed(track)?;
+            video_encode::view(track, probed, intents)
+        }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
                 .map(|&track| spec.transform(track).and_then(Intents::sync))

@@ -6,7 +6,7 @@ use iced::{Center, Fill};
 use remuxkit_core::estimate::encoded_size;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{
-    Encode, ExtractRef, Extraction, Intents, Offer, RemuxSpec, TrackRef, TrackSelection, offers,
+    Encode, ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection, offers,
 };
 use remuxkit_core::warnings::Warning;
 
@@ -84,10 +84,7 @@ pub(super) fn tracks<'a>(
             let track = selection.track_ref();
             row.kind = Some(selection.kind);
             row.extractable = extractable(&edits.spec, sources, selection);
-            // TODO: the encode box of a video track
-            let offered = offers(track, &sources[source]);
-            let shown = |offer: &Offer| !matches!(offer, Offer::VideoEncode { .. });
-            row.transformable = offered.iter().any(shown);
+            row.transformable = !offers(track, &sources[source]).is_empty();
             row.transformed = edits.spec.transform(track).is_some();
             row.extract = edits
                 .spec

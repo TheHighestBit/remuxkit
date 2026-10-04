@@ -154,7 +154,9 @@ pub fn update(
                 return Task::none();
             };
             let intents = processing::edited(spec.transform(track), track, probe, files, edit);
-            set_intents(spec, track, intents);
+            follow_codec(spec, parked, sources, track, |spec| {
+                set_intents(spec, track, intents);
+            });
         }
         Message::AudioEdit(track, edit) => {
             let source = sources.get(track.source).and_then(|p| p.audio(track.id));
@@ -848,8 +850,8 @@ mod tests {
     use remuxkit_core::changes::changes;
     use remuxkit_core::probe::Attachment;
     use remuxkit_core::spec::{
-        AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Offer,
-        SpecError, TrackSync, VideoIntents,
+        AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Offer, Preset,
+        SpecError, TrackSync, VideoCodec, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{self, dolby_vision_7, info, jpeg_file, png_file, subtitle};
 
@@ -2470,16 +2472,19 @@ mod tests {
         Message::AudioEdit(input(2), edit)
     }
 
+    /// The extension of the first extraction's path
+    fn extracted_ext(b: &Bench) -> Option<String> {
+        let path = b.edits.spec.extracts[0].path();
+
+        path.extension().map(|e| e.to_string_lossy().into_owned())
+    }
+
     #[test]
     fn an_audio_edit_sets_the_encode_and_the_extraction_follows_its_codec() {
         let mut b = extractable_file();
         let encode = |b: &Bench| {
             let transform = b.edits.spec.transform(input(2));
             transform.and_then(Intents::audio_encode)
-        };
-        let extracted_ext = |b: &Bench| {
-            let path = b.edits.spec.extracts[0].path();
-            path.extension().map(|e| e.to_string_lossy().into_owned())
         };
         b.send(Message::Extract(input(2)));
         assert_eq!(extracted_ext(&b).as_deref(), Some("ac3"));
@@ -2514,6 +2519,53 @@ mod tests {
         *b.edits.spec.extracts[0].path_mut() = "picked.bin".into();
         b.send(encode_edit(AudioEdit::Encode(true)));
         assert_eq!(extracted_ext(&b).as_deref(), Some("bin"));
+    }
+
+    #[test]
+    fn a_video_edit_sets_the_encode_and_the_extraction_follows_its_codec() {
+        let mut b = Bench::new(vec![info(vec![testing::hdr10(0), audio(1, true)])]);
+        matroska(&mut b.context.sources[0]);
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        let encode = |b: &Bench| {
+            let transform = b.edits.spec.transform(input(0));
+            let encode = transform.and_then(Intents::video_encode);
+            encode.map(|e| (e.codec, e.crf, e.preset))
+        };
+        b.send(Message::Extract(input(0)));
+        assert_eq!(extracted_ext(&b).as_deref(), Some("hevc"));
+
+        b.send(video_edit(VideoEdit::Encode(true)));
+        let slow = Preset::X265(X265Preset::Slow);
+        assert_eq!(encode(&b), Some((VideoCodec::Hevc, 18, slow)));
+        b.send(video_edit(VideoEdit::Crf(22)));
+        let slower = Preset::X265(X265Preset::Slower);
+        b.send(video_edit(VideoEdit::Preset(slower)));
+        assert_eq!(encode(&b), Some((VideoCodec::Hevc, 22, slower)));
+
+        // AV1 starts at its own CRF and preset, and is extracted as IVF
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1)));
+        let preset_4 = Preset::SvtAv1(4);
+        assert_eq!(encode(&b), Some((VideoCodec::Av1, 25, preset_4)));
+        assert_eq!(extracted_ext(&b).as_deref(), Some("ivf"));
+
+        // the reset of the encode's line takes the encode back
+        let lines = changes(&b.edits.spec, &b.context);
+        let is_encode = |c: &&Change| {
+            matches!(
+                c,
+                Change::Transform {
+                    change: TransformChange::VideoEncode { .. },
+                    ..
+                }
+            )
+        };
+        b.reset(lines.iter().find(is_encode).expect("the encode has a line"));
+        assert!(b.edits.spec.transforms.is_empty());
+        assert_eq!(extracted_ext(&b).as_deref(), Some("hevc"));
+
+        // a control of a section that is off changes nothing
+        b.send(video_edit(VideoEdit::Crf(30)));
+        assert!(b.edits.spec.transforms.is_empty());
     }
 
     #[test]
