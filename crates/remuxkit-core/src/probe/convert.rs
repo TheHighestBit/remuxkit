@@ -288,6 +288,8 @@ impl From<RawStream> for Track {
                 (Some(w), Some(h)) => Track::Video(Box::new(VideoTrack {
                     width: w,
                     height: h,
+                    cropping: container_crop(&raw),
+                    sample_aspect: sample_aspect(&raw),
                     pix_fmt: raw.pix_fmt.clone(),
                     bit_depth: raw
                         .bits_per_raw_sample
@@ -300,6 +302,7 @@ impl From<RawStream> for Track {
                         matrix: raw.color_space.clone(),
                         range: raw.color_range.clone(),
                     },
+                    chroma_location: raw.chroma_location.clone(),
                     dovi: dovi_info(&raw),
                     hdr: hdr_format(&raw),
                     hdr10: hdr10_info(&raw),
@@ -426,6 +429,30 @@ fn other(raw: RawStream) -> Track {
         index: raw.index,
         codec_type: raw.codec_type,
     }
+}
+
+fn container_crop(raw: &RawStream) -> Option<ContainerCrop> {
+    raw.side_data_list
+        .iter()
+        .find_map(|sd| match sd {
+            SideData::FrameCropping(c) => Some(ContainerCrop {
+                left: c.crop_left,
+                right: c.crop_right,
+                top: c.crop_top,
+                bottom: c.crop_bottom,
+            }),
+            _ => None,
+        })
+        .filter(|crop| *crop != ContainerCrop::default())
+}
+
+/// The shape of one pixel. ffprobe writes it as a ratio like `853:720`.
+/// It writes `0:1` when it does not know the shape. That ratio is `None`
+fn sample_aspect(raw: &RawStream) -> Option<Rational> {
+    let (num, den) = raw.sample_aspect_ratio.as_deref()?.split_once(':')?;
+    let (num, den) = (num.parse().ok()?, den.parse().ok()?);
+
+    (num > 0 && den > 0).then_some(Rational { num, den })
 }
 
 fn dovi_info(raw: &RawStream) -> Option<DoviInfo> {
@@ -1214,6 +1241,55 @@ mod tests {
             panic!("expected video track")
         };
         assert_eq!(v.bit_depth, Some(12), "explicit field wins");
+    }
+
+    #[test]
+    fn a_containers_crop_is_taken_off_the_shown_size() {
+        let with_record = |record: Option<RawFrameCropping>| {
+            let mut r = raw_video();
+            r.side_data_list = record.map(SideData::FrameCropping).into_iter().collect();
+            video(r)
+        };
+
+        let bars = with_record(Some(RawFrameCropping {
+            crop_top: 276,
+            crop_bottom: 278,
+            crop_left: 2,
+            crop_right: 0,
+        }));
+        let crop = ContainerCrop {
+            left: 2,
+            right: 0,
+            top: 276,
+            bottom: 278,
+        };
+        assert_eq!(bars.cropping, Some(crop));
+        assert_eq!((bars.width, bars.height), (3840, 2160));
+        assert_eq!(bars.shown_size(), (3838, 1606));
+
+        let no_side_cropped = with_record(Some(RawFrameCropping::default()));
+        for uncropped in [with_record(None), no_side_cropped] {
+            assert_eq!(uncropped.cropping, None);
+            assert_eq!(uncropped.shown_size(), (3840, 2160));
+        }
+    }
+
+    #[test]
+    fn a_pixel_shape_is_none_when_ffprobe_does_not_know_it() {
+        let shaped = |ratio: Option<&str>| {
+            let mut r = raw_video();
+            r.sample_aspect_ratio = ratio.map(str::to_owned);
+            video(r).sample_aspect
+        };
+
+        assert_eq!(
+            shaped(Some("853:720")),
+            Some(Rational { num: 853, den: 720 })
+        );
+        assert_eq!(shaped(Some("1:1")), Some(Rational { num: 1, den: 1 }));
+        assert_eq!(shaped(Some("0:1")), None, "ffprobe does not know the shape");
+        assert_eq!(shaped(Some("N/A")), None);
+        assert_eq!(shaped(None), None);
     }
 
     #[test]

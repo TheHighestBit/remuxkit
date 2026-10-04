@@ -39,6 +39,11 @@ expression: json_report(&info)
         },
         "width": 3840,
         "height": 2160,
+        "cropping": null,
+        "sample_aspect": {
+          "num": 1,
+          "den": 1
+        },
         "pix_fmt": "yuv420p10le",
         "bit_depth": 10,
         "frame_rate": {
@@ -51,6 +56,7 @@ expression: json_report(&info)
           "matrix": "bt2020nc",
           "range": "tv"
         },
+        "chroma_location": "topleft",
         "hdr": {
           "DolbyVision": {
             "P8": {

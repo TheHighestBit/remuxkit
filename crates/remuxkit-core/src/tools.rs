@@ -4,7 +4,7 @@ use tokio::process::Command;
 
 use crate::backends::{TOOL_TIMEOUT, command, output_within};
 use crate::error::Error;
-use crate::spec::AudioCodec;
+use crate::spec::{AudioCodec, VideoCodec};
 
 /// Where the external binaries are. Construct one at startup and call
 /// [`Tools::verify`] before doing anything else; the `backends` run them
@@ -116,7 +116,7 @@ async fn launch(mut cmd: Command, path: &Path, tool: &'static str) -> Result<Vec
 }
 
 /// Fails unless `listing`, the `-encoders` run of the ffmpeg at `path`,
-/// names the encoder of every [`AudioCodec`]
+/// names the encoder of every [`AudioCodec`] and every [`VideoCodec`]
 async fn check_encoders(listing: Command, path: &Path) -> Result<(), Error> {
     let listing = launch(listing, path, "ffmpeg").await?;
     let encoders = missing_encoders(&String::from_utf8_lossy(&listing));
@@ -135,20 +135,17 @@ async fn check_encoders(listing: Command, path: &Path) -> Result<(), Error> {
 /// encoder: its flags, its name and its description. A name is matched
 /// whole, since `opus` and `ac3_fixed` are encoders of their own
 fn missing_encoders(listing: &str) -> Vec<&'static str> {
-    let audio: Vec<&str> = listing
+    let listed: Vec<&str> = listing
         .lines()
         .skip_while(|line| line.trim() != "------")
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            fields.next()?.starts_with('A').then(|| fields.next())?
-        })
+        .filter_map(|line| line.split_whitespace().nth(1))
         .collect();
 
-    AudioCodec::ALL
-        .map(AudioCodec::encoder)
-        .into_iter()
-        .filter(|name| !audio.contains(name))
-        .collect()
+    let audio = AudioCodec::ALL.map(AudioCodec::encoder);
+    let video = VideoCodec::ALL.map(VideoCodec::encoder);
+    let asked = audio.into_iter().chain(video);
+
+    asked.filter(|name| !listed.contains(name)).collect()
 }
 
 #[cfg(test)]
@@ -181,6 +178,8 @@ Encoders:
  .....D = Supports direct rendering method 1
  ------
  V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)
+ V....D libx265              libx265 H.265 / HEVC (codec hevc)
+ V..... libsvtav1            SVT-AV1(Scalable Video Technology for AV1) encoder (codec av1)
  A....D aac                  AAC (Advanced Audio Coding)
  A....D aac_mf               AAC via MediaFoundation (codec aac)
  A....D ac3                  ATSC A/52A (AC-3)
@@ -210,8 +209,21 @@ Encoders:
         );
         assert_eq!(missing_encoders(&without("ac3")), ["ac3"]);
         assert_eq!(
+            missing_encoders(&without("libsvtav1")),
+            ["libsvtav1"],
+            "a video line counts too, whatever its flags"
+        );
+        assert_eq!(
             missing_encoders("no listing"),
-            ["flac", "libopus", "aac", "eac3", "ac3"]
+            [
+                "flac",
+                "libopus",
+                "aac",
+                "eac3",
+                "ac3",
+                "libx265",
+                "libsvtav1"
+            ]
         );
     }
 
@@ -226,7 +238,7 @@ Encoders:
         match check_encoders(listing, Path::new("ffmpeg")).await {
             Err(e @ Error::EncodersMissing { .. }) => assert_eq!(
                 e.to_string(),
-                "`ffmpeg` at `ffmpeg` cannot encode with libopus, eac3"
+                "`ffmpeg` at `ffmpeg` cannot encode with libopus, eac3, libx265, libsvtav1"
             ),
             other => panic!("expected EncodersMissing, got: {other:?}"),
         }

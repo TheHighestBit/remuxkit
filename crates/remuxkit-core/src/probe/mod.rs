@@ -229,10 +229,12 @@ mod tests {
         let json = r#"{
             "streams": [
                 {"index": 0, "codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160,
+                 "chroma_location": "topleft",
                  "side_data_list": [
                     {"side_data_type": "Content light level metadata", "max_content": 1114, "max_average": 109},
                     {"side_data_type": "Mastering display metadata", "red_x": "11408507/16777216", "min_luminance": "50/10000", "max_luminance": "4000/1"},
-                    {"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_level": 10, "rpu_present_flag": 1, "el_present_flag": 0, "bl_present_flag": 1, "dv_bl_signal_compatibility_id": 1}
+                    {"side_data_type": "DOVI configuration record", "dv_profile": 8, "dv_level": 10, "rpu_present_flag": 1, "el_present_flag": 0, "bl_present_flag": 1, "dv_bl_signal_compatibility_id": 1},
+                    {"side_data_type": "Frame Cropping", "crop_top": 280, "crop_bottom": 280, "crop_left": 0, "crop_right": 0}
                  ]},
                 {"index": 1, "codec_type": "audio", "codec_name": "dts", "channels": 6}
             ],
@@ -254,6 +256,8 @@ mod tests {
             panic!("expected video track")
         };
         assert_eq!(v.width, 3840);
+        assert_eq!(v.shown_size(), (3840, 1600));
+        assert_eq!(v.chroma_location.as_deref(), Some("topleft"));
         assert!(matches!(v.hdr, HdrFormat::DolbyVision(_)));
         let h = v.hdr10.expect("hdr10 info parsed from side data");
         assert_eq!(h.max_cll, Some(1114));

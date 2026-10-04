@@ -109,6 +109,7 @@ pub enum SideData {
     Dovi(RawDoviConfig),
     MasteringDisplay(Box<RawMasteringDisplay>),
     ContentLight(RawContentLight),
+    FrameCropping(RawFrameCropping),
     Malformed(String),
     Unknown(serde_json::Value),
 }
@@ -116,6 +117,7 @@ pub enum SideData {
 const DOVI_TAG: &str = "DOVI configuration record";
 const MASTERING_TAG: &str = "Mastering display metadata";
 const CONTENT_LIGHT_TAG: &str = "Content light level metadata";
+const FRAME_CROPPING_TAG: &str = "Frame Cropping";
 
 impl<'de> serde::Deserialize<'de> for SideData {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -141,6 +143,7 @@ impl<'de> serde::Deserialize<'de> for SideData {
                 SideData::MasteringDisplay(Box::new(m))
             }),
             Some(CONTENT_LIGHT_TAG) => dispatch(v, CONTENT_LIGHT_TAG, SideData::ContentLight),
+            Some(FRAME_CROPPING_TAG) => dispatch(v, FRAME_CROPPING_TAG, SideData::FrameCropping),
             _ => SideData::Unknown(v),
         })
     }
@@ -187,6 +190,16 @@ pub struct RawMasteringDisplay {
 pub struct RawContentLight {
     pub max_content: Option<u32>, // 1114 (MaxCLL, nits)
     pub max_average: Option<u32>, // 109 (MaxFALL, nits)
+}
+
+/// The crop a container declares, as a side data record
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct RawFrameCropping {
+    pub crop_top: u32,    // 0
+    pub crop_bottom: u32, // 8
+    pub crop_left: u32,   // 0
+    pub crop_right: u32,  // 0
 }
 
 /// One frame element from `-show_frames` output
@@ -540,10 +553,16 @@ pub struct VideoTrack {
     pub common: TrackCommon,
     pub width: u32,
     pub height: u32,
+    /// The crop the container declares. ffmpeg takes it off the picture
+    /// it decodes. `None` when no side is cropped
+    pub cropping: Option<ContainerCrop>,
+    /// The shape of one pixel: its width over its height
+    pub sample_aspect: Option<Rational>,
     pub pix_fmt: Option<String>,
     pub bit_depth: Option<u8>,        // from bits_per_raw_sample
     pub frame_rate: Option<Rational>, // r_frame_rate
     pub color: ColorInfo,
+    pub chroma_location: Option<String>, // "left", "topleft"
     pub hdr: HdrFormat,
     pub hdr10: Option<Hdr10Info>, // static HDR10 metadata, from side data records
     pub dovi: Option<DoviInfo>,   // from the DOVI side data record
@@ -554,6 +573,30 @@ pub struct VideoTrack {
     /// What mkvmerge declares about the track, see `TrackHeader`. `None`
     /// when the identification did not name the track
     pub header: Option<TrackHeader>,
+}
+
+impl VideoTrack {
+    /// The width and height of the picture as the container shows it:
+    /// `width` and `height` less `cropping`
+    pub fn shown_size(&self) -> (u32, u32) {
+        let crop = self.cropping.unwrap_or_default();
+        let columns = crop.left.saturating_add(crop.right);
+        let rows = crop.top.saturating_add(crop.bottom);
+
+        (
+            self.width.saturating_sub(columns),
+            self.height.saturating_sub(rows),
+        )
+    }
+}
+
+/// The pixels a container cuts off each side of a track's picture
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ContainerCrop {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
 }
 
 /// The track header as `mkvmerge -J` reports it. On a Matroska
