@@ -406,6 +406,13 @@ impl ContainerInfo {
             .is_some_and(|f| f.split(',').any(|name| matches!(name, "matroska" | "webm")))
     }
 
+    /// Whether the file is an MP4 or a QuickTime container
+    pub fn is_mp4(&self) -> bool {
+        self.format
+            .as_deref()
+            .is_some_and(|f| f.split(',').any(|name| matches!(name, "mp4" | "mov")))
+    }
+
     /// Whether the file is a bare HEVC stream
     pub fn is_hevc_stream(&self) -> bool {
         self.format.as_deref() == Some("hevc")
@@ -665,6 +672,16 @@ pub enum HdrFormat {
     Hdr10, // PQ transfer, no DV record
     DolbyVision(DvProfile),
     Hdr10Plus,
+}
+
+impl HdrFormat {
+    /// The Dolby Vision profile, when the track is Dolby Vision
+    pub fn dolby_vision_profile(self) -> Option<DvProfile> {
+        match self {
+            HdrFormat::DolbyVision(profile) => Some(profile),
+            HdrFormat::Sdr | HdrFormat::Hdr10 | HdrFormat::Hdr10Plus => None,
+        }
+    }
 }
 
 /// Static HDR10 metadata (SMPTE 2086 mastering display + CTA-861.3 content

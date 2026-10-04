@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::{HdrMetadataFiles, TrackRef, VideoEncode, validate};
 use crate::probe::{
-    ColorInfo, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo,
+    ColorInfo, ContainerInfo, DvProfile, Enhancement, HdrMetadataFile, MediaInfo, RpuInfo,
     SpatialAudio, TrackHeader, TrackKind, VideoTrack,
 };
 pub use crate::probe::{Level6, Rational};
@@ -61,12 +61,26 @@ impl Intents {
         }
     }
 
+    /// The encode the set asks for, of an audio or a video track
+    pub fn encode(&self) -> Option<Encode> {
+        match self {
+            Intents::Audio(audio) => audio.encode.map(Encode::Audio),
+            Intents::Video(video) => video.encode.map(Encode::Video),
+            Intents::Subtitle(_) => None,
+        }
+    }
+
     /// The encode the set asks for, when the track is an audio track
-    pub fn encode(&self) -> Option<AudioEncode> {
+    pub fn audio_encode(&self) -> Option<AudioEncode> {
         match self {
             Intents::Audio(audio) => audio.encode,
             Intents::Video(_) | Intents::Subtitle(_) => None,
         }
+    }
+
+    /// The encode the set asks for, when the track is a video track
+    pub fn video_encode(&self) -> Option<VideoEncode> {
+        self.video().and_then(|video| video.encode)
     }
 
     /// The timestamp correction the set asks for, whatever the kind.
@@ -80,12 +94,27 @@ impl Intents {
         }
     }
 
-    /// The set with its encode replaced, the rest as it was. Only audio is
-    /// encoded, so a set of another kind comes back unchanged
-    pub fn with_encode(self, encode: Option<AudioEncode>) -> Intents {
+    /// The set with its audio encode replaced, the rest as it was. A set
+    /// of another kind comes back unchanged
+    pub fn with_audio_encode(self, encode: Option<AudioEncode>) -> Intents {
         match self {
             Intents::Audio(audio) => Intents::Audio(AudioIntents { encode, ..audio }),
             Intents::Video(_) | Intents::Subtitle(_) => self,
+        }
+    }
+
+    /// The set without its encode, the rest as it was
+    pub fn without_encode(self) -> Intents {
+        match self {
+            Intents::Audio(audio) => Intents::Audio(AudioIntents {
+                encode: None,
+                ..audio
+            }),
+            Intents::Video(video) => Intents::Video(VideoIntents {
+                encode: None,
+                ..video
+            }),
+            Intents::Subtitle(_) => self,
         }
     }
 
@@ -102,6 +131,31 @@ impl Intents {
                 subtitle.sync = sync;
                 Intents::Subtitle(subtitle)
             }
+        }
+    }
+}
+
+/// The encode a set of intents asks for, of an audio or a video track
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encode {
+    Audio(AudioEncode),
+    Video(VideoEncode),
+}
+
+impl Encode {
+    /// The Matroska codec id of the encoded track
+    pub fn codec_id(self) -> &'static str {
+        match self {
+            Encode::Audio(encode) => encode.codec.codec_id(),
+            Encode::Video(encode) => encode.codec.codec_id(),
+        }
+    }
+
+    /// The name ffprobe reports the encoded track by
+    pub fn probe_name(self) -> &'static str {
+        match self {
+            Encode::Audio(encode) => encode.codec.probe_name(),
+            Encode::Video(encode) => encode.codec.probe_name(),
         }
     }
 }
@@ -774,7 +828,15 @@ pub enum Offer {
         sample_rate: Option<u32>,
         spatial: SpatialAudio,
     },
-    // TODO: encode, crop, scale
+    /// A video track, which ffmpeg encodes anew, as it is now. The width
+    /// and the height are of the picture as the container shows it
+    VideoEncode {
+        codec: String,
+        width: u32,
+        height: u32,
+        pix_fmt: Option<String>,
+        interlaced: bool,
+    },
 }
 
 impl Offer {
@@ -825,14 +887,25 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
         return vec![Offer::TrackSync { kind }];
     }
 
-    let mut out = Vec::new();
     let container = &probe.container;
-    if !container.is_matroska() && !container.is_hevc_stream() {
+    let Some(video) = probe.video(track.id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if container.is_matroska() || container.is_mp4() {
+        let (width, height) = video.shown_size();
+        out.push(Offer::VideoEncode {
+            codec: video.common.codec.clone(),
+            width,
+            height,
+            pix_fmt: video.pix_fmt.clone(),
+            interlaced: is_interlaced(video),
+        });
+    }
+    // the pass reads HEVC, and only out of these two containers
+    if (!container.is_matroska() && !container.is_hevc_stream()) || !is_hevc(video) {
         return out;
     }
-    let Some(video) = probe.video(track.id).filter(|v| is_hevc(v)) else {
-        return out;
-    };
 
     // the track's own RPUs
     let own = video
@@ -844,10 +917,7 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
     // a file replaces the RPUs of any PQ or HLG picture
     if own.is_some() || pq || hlg {
         out.push(Offer::DolbyVision {
-            from: match video.hdr {
-                HdrFormat::DolbyVision(profile) => Some(profile),
-                _ => None,
-            },
+            from: video.hdr.dolby_vision_profile(),
             enhancement: own.and_then(|rpu| rpu.enhancement),
             targets: own.map_or_else(Vec::new, |_| track_targets(video)),
             // the frames' own metadata, or a JSON picked for it
@@ -875,9 +945,42 @@ pub(crate) fn has_hdr10plus(video: &VideoTrack) -> bool {
     video.bitstream.as_ref().is_some_and(|b| b.hdr10plus)
 }
 
-/// Whether the output's copy of `video` carries RPUs. The track already has
-/// RPUs or they get added via Intents.
-pub fn carries_rpu(video: &VideoTrack, intents: Option<&VideoIntents>) -> bool {
+/// Whether the first frame of `video` is interlaced
+pub(crate) fn is_interlaced(video: &VideoTrack) -> bool {
+    video.bitstream.as_ref().is_some_and(|b| b.interlaced)
+}
+
+/// Whether the pass can carry RPUs and HDR10+ metadata across the encode
+/// that `intents` asks of `video`. `container` is the file the track is
+/// in. The pass writes the metadata only into HEVC frames. It reads HEVC
+/// frames only out of a Matroska file. True when `intents` asks for no
+/// encode
+pub(crate) fn encode_carries_dynamic_metadata(
+    video: &VideoTrack,
+    intents: Option<&VideoIntents>,
+    container: &ContainerInfo,
+) -> bool {
+    match intents.and_then(|set| set.encode) {
+        Some(encode) => {
+            encode.codec.carries_dynamic_metadata() && container.is_matroska() && is_hevc(video)
+        }
+        None => true,
+    }
+}
+
+/// Whether the output's copy of `video` carries RPUs. The track already
+/// has RPUs or they get added via Intents. `container` is the file the
+/// track is in. False when the track is encoded and the pass cannot carry
+/// RPUs across the encode
+pub fn carries_rpu(
+    video: &VideoTrack,
+    intents: Option<&VideoIntents>,
+    container: &ContainerInfo,
+) -> bool {
+    if !encode_carries_dynamic_metadata(video, intents, container) {
+        return false;
+    }
+
     match intents.and_then(|v| v.dolby_vision.as_ref()) {
         Some(dv) if dv.target == DvTarget::Removed => false,
         Some(dv) if dv.source != RpuSource::Track => true,
@@ -886,8 +989,18 @@ pub fn carries_rpu(video: &VideoTrack, intents: Option<&VideoIntents>) -> bool {
 }
 
 /// Whether the output's copy of `video` carries HDR10+ metadata. The track
-/// already has HDR10+ or it gets added via Intents.
-pub fn carries_hdr10plus(video: &VideoTrack, intents: Option<&VideoIntents>) -> bool {
+/// already has HDR10+ or it gets added via Intents. `container` is the
+/// file the track is in. False when the track is encoded and the pass
+/// cannot carry HDR10+ metadata across the encode
+pub fn carries_hdr10plus(
+    video: &VideoTrack,
+    intents: Option<&VideoIntents>,
+    container: &ContainerInfo,
+) -> bool {
+    if !encode_carries_dynamic_metadata(video, intents, container) {
+        return false;
+    }
+
     match intents.and_then(|v| v.hdr10plus.as_ref()) {
         Some(Hdr10Plus::Drop) => false,
         Some(Hdr10Plus::File(_)) => true,
@@ -957,13 +1070,7 @@ pub fn starting_rpu(
     files: &HdrMetadataFiles,
 ) -> (Option<RpuInfo>, Option<DvProfile>) {
     match &dolby_vision.source {
-        RpuSource::Track => {
-            let profile = match video.hdr {
-                HdrFormat::DolbyVision(profile) => Some(profile),
-                _ => None,
-            };
-            (video.rpu, profile)
-        }
+        RpuSource::Track => (video.rpu, video.hdr.dolby_vision_profile()),
         RpuSource::File(path) => match files.get(path) {
             Some(Ok(HdrMetadataFile::Rpu { first, .. })) => {
                 (Some(*first), Some(file_profile(*first, video)))
@@ -1067,7 +1174,7 @@ fn colour_is(video: &VideoTrack, colour: Colour, code: u64, name: &str) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{RpuInfo, Track};
+    use crate::probe::{HdrFormat, RpuInfo, Track};
     use crate::spec::{Preset, VideoCodec};
     use crate::testing::{dolby_vision_7, info};
 
@@ -1543,8 +1650,16 @@ mod tests {
         probe
     }
 
+    /// The offers of track 0 of `probe`, without its encode offer
+    fn metadata_offers(probe: &MediaInfo) -> Vec<Offer> {
+        let mut offered = offers(TrackRef::input(0), probe);
+        offered.retain(|offer| !matches!(offer, Offer::VideoEncode { .. }));
+
+        offered
+    }
+
     fn offered(probe: &MediaInfo) -> Vec<DvTarget> {
-        match offers(TrackRef::input(0), probe).into_iter().next() {
+        match metadata_offers(probe).into_iter().next() {
             Some(Offer::DolbyVision { targets, .. }) => targets,
             other => panic!("no Dolby Vision offer: {other:?}"),
         }
@@ -1558,7 +1673,7 @@ mod tests {
             offered(&fel),
             [Profile81, Mel, Profile81Mapped, Removed, Keep]
         );
-        let offer = offers(TrackRef::input(0), &fel).remove(0);
+        let offer = metadata_offers(&fel).remove(0);
         assert!(matches!(
             offer,
             Offer::DolbyVision {
@@ -1625,7 +1740,7 @@ mod tests {
 
     #[test]
     fn a_track_without_dolby_vision_is_offered_the_sources_that_bring_it() {
-        let offered = |probe: &MediaInfo| match offers(TrackRef::input(0), probe).remove(0) {
+        let offered = |probe: &MediaInfo| match metadata_offers(probe).remove(0) {
             Offer::DolbyVision {
                 from,
                 targets,
@@ -1639,7 +1754,7 @@ mod tests {
         // brings them, or the frames' own HDR10+ generates them
         assert_eq!(offered(&hdr10plus_track(true)), (None, Vec::new(), true));
         assert_eq!(
-            offers(TrackRef::input(0), &hdr10plus_track(false)),
+            metadata_offers(&hdr10plus_track(false)),
             [
                 Offer::DolbyVision {
                     from: None,
@@ -1660,23 +1775,111 @@ mod tests {
         assert_eq!((from, generate), (Some(DvProfile::P7), false));
         assert_eq!(targets.first(), Some(&DvTarget::Profile81));
 
-        // neither transfer, no RPU, no offer at all
+        // neither transfer, no RPU, no offer but the encode
         let mut sdr = hdr10plus_track(false);
         let crate::probe::Track::Video(video) = &mut sdr.tracks[0] else {
             unreachable!()
         };
         video.color.transfer = None;
         video.hdr = HdrFormat::Sdr;
-        assert!(offers(TrackRef::input(0), &sdr).is_empty());
+        assert!(metadata_offers(&sdr).is_empty());
 
-        // and no HEVC, no offer either
+        // and no HEVC, no offer but the encode either
         let mut avc = hdr10plus_track(true);
         let crate::probe::Track::Video(video) = &mut avc.tracks[0] else {
             unreachable!()
         };
         video.common.codec = "h264".to_owned();
         video.common.codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
-        assert!(offers(TrackRef::input(0), &avc).is_empty());
+        assert!(metadata_offers(&avc).is_empty());
+    }
+
+    #[test]
+    fn a_video_track_of_a_matroska_or_an_mp4_file_is_offered_an_encode() {
+        let video = TrackRef::input(0);
+        let mut probe = hdr10plus_track(false);
+        let Track::Video(track) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        track.pix_fmt = Some("yuv420p10le".to_owned());
+        track.cropping = Some(crate::probe::ContainerCrop {
+            left: 0,
+            right: 0,
+            top: 140,
+            bottom: 140,
+        });
+
+        // the track as it is now, in the size its container shows
+        let encode = Offer::VideoEncode {
+            codec: "hevc".to_owned(),
+            width: 1920,
+            height: 800,
+            pix_fmt: Some("yuv420p10le".to_owned()),
+            interlaced: false,
+        };
+        assert_eq!(offers(video, &probe).first(), Some(&encode));
+        assert!(!encode.class_wide(), "each track has its own picture");
+
+        // the pass reads no MP4 file, so its track has the encode alone
+        probe.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        assert_eq!(offers(video, &probe), [encode]);
+
+        // another container is offered no encode. ffmpeg and mkvmerge give
+        // an AVI's frames different times
+        probe.container.format = Some("avi".to_owned());
+        assert!(offers(video, &probe).is_empty());
+
+        // a bare stream is converted, and never encoded
+        probe.container.format = Some("hevc".to_owned());
+        let bare = offers(video, &probe);
+        assert_eq!(bare, metadata_offers(&probe));
+        assert!(!bare.is_empty());
+    }
+
+    #[test]
+    fn a_set_of_either_kind_names_its_encode() {
+        let ac3 = AudioEncode {
+            codec: AudioCodec::Ac3,
+            bitrate_kbps: Some(640),
+            downmix: None,
+        };
+        let av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            crf: 25,
+            preset: Preset::SvtAv1(4),
+            crop: None,
+            scale: None,
+        };
+        let audio = Intents::of(TrackKind::Audio).with_audio_encode(Some(ac3));
+        let video = Intents::Video(VideoIntents {
+            hdr10plus: Some(Hdr10Plus::Drop),
+            encode: Some(av1),
+            ..VideoIntents::default()
+        });
+
+        assert_eq!(audio.encode(), Some(Encode::Audio(ac3)));
+        assert_eq!(video.encode(), Some(Encode::Video(av1)));
+        assert_eq!(
+            (audio.audio_encode(), audio.video_encode()),
+            (Some(ac3), None)
+        );
+        assert_eq!(
+            (video.audio_encode(), video.video_encode()),
+            (None, Some(av1))
+        );
+        assert_eq!(Intents::of(TrackKind::Subtitle).encode(), None);
+
+        let named = |encode: Encode| (encode.codec_id(), encode.probe_name());
+        assert_eq!(named(Encode::Audio(ac3)), ("A_AC3", "ac3"));
+        assert_eq!(named(Encode::Video(av1)), ("V_AV1", "av1"));
+
+        // a set without its encode keeps its other intents
+        let dropped = Intents::Video(VideoIntents {
+            hdr10plus: Some(Hdr10Plus::Drop),
+            ..VideoIntents::default()
+        });
+        assert_eq!(video.without_encode(), dropped);
+        assert!(audio.without_encode().is_empty());
     }
 
     #[test]
@@ -1767,8 +1970,9 @@ mod tests {
             encode: None,
         };
 
-        assert!(carries_rpu(dv, None));
-        assert!(!carries_rpu(hdr10plus, None));
+        let matroska = &probe.container;
+        assert!(carries_rpu(dv, None, matroska));
+        assert!(!carries_rpu(hdr10plus, None, matroska));
         let removed = set(
             Some(DolbyVision {
                 target: DvTarget::Removed,
@@ -1776,7 +1980,7 @@ mod tests {
             }),
             None,
         );
-        assert!(!carries_rpu(dv, Some(&removed)));
+        assert!(!carries_rpu(dv, Some(&removed), matroska));
         let from_file = set(
             Some(DolbyVision {
                 source: RpuSource::File("other.rpu.bin".into()),
@@ -1784,13 +1988,66 @@ mod tests {
             }),
             None,
         );
-        assert!(carries_rpu(hdr10plus, Some(&from_file)));
+        assert!(carries_rpu(hdr10plus, Some(&from_file), matroska));
 
-        assert!(carries_hdr10plus(hdr10plus, None));
-        assert!(!carries_hdr10plus(dv, None));
+        assert!(carries_hdr10plus(hdr10plus, None, matroska));
+        assert!(!carries_hdr10plus(dv, None, matroska));
         let dropped = set(None, Some(Hdr10Plus::Drop));
-        assert!(!carries_hdr10plus(hdr10plus, Some(&dropped)));
+        assert!(!carries_hdr10plus(hdr10plus, Some(&dropped), matroska));
         let json = set(None, Some(Hdr10Plus::File("other.json".into())));
-        assert!(carries_hdr10plus(dv, Some(&json)));
+        assert!(carries_hdr10plus(dv, Some(&json), matroska));
+    }
+
+    #[test]
+    fn an_encode_carries_dynamic_metadata_only_into_hevc_and_from_hevc_in_matroska() {
+        let probe = file(|_| {});
+        let Track::Video(dv) = &probe.tracks[0] else {
+            unreachable!()
+        };
+        let plus = hdr10plus_track(true);
+        let Track::Video(hdr10plus) = &plus.tracks[0] else {
+            unreachable!()
+        };
+        let encoded_to = |codec: VideoCodec| VideoIntents {
+            encode: Some(VideoEncode {
+                codec,
+                crf: 20,
+                preset: codec.presets()[0],
+                crop: None,
+                scale: None,
+            }),
+            ..VideoIntents::default()
+        };
+        let (hevc, av1) = (encoded_to(VideoCodec::Hevc), encoded_to(VideoCodec::Av1));
+        let matroska = &probe.container;
+
+        assert!(carries_rpu(dv, Some(&hevc), matroska));
+        assert!(carries_hdr10plus(hdr10plus, Some(&hevc), matroska));
+        assert!(!carries_rpu(dv, Some(&av1), matroska));
+        assert!(!carries_hdr10plus(hdr10plus, Some(&av1), matroska));
+        // a file brings nothing into AV1 either
+        let av1_from_file = VideoIntents {
+            hdr10plus: Some(Hdr10Plus::File("other.json".into())),
+            ..av1
+        };
+        assert!(!carries_hdr10plus(
+            hdr10plus,
+            Some(&av1_from_file),
+            matroska
+        ));
+
+        // the pass reads no MP4 file. mkvmerge copies its frames as they are
+        let mp4 = ContainerInfo {
+            format: Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned()),
+            ..ContainerInfo::default()
+        };
+        assert!(!carries_hdr10plus(hdr10plus, Some(&hevc), &mp4));
+        assert!(carries_hdr10plus(hdr10plus, None, &mp4));
+
+        // the pass reads no track of another codec
+        let mut av1_source = hdr10plus.clone();
+        av1_source.common.codec = "av1".to_owned();
+        av1_source.common.codec_id = Some("V_AV1".to_owned());
+        assert!(!carries_hdr10plus(&av1_source, Some(&hevc), matroska));
     }
 }

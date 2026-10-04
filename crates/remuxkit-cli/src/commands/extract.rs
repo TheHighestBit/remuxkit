@@ -584,7 +584,7 @@ mod tests {
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("stereo.eac3")]);
         assert_eq!(
-            spec.transform(TrackRef::input(1)).and_then(Intents::encode),
+            (spec.transform(TrackRef::input(1))).and_then(Intents::audio_encode),
             Some(AudioEncode {
                 downmix: Some(Downmix::Stereo),
                 ..eac3

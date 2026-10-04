@@ -187,7 +187,7 @@ pub fn update(
             order.insert(last.map_or(order.len(), |at| at + 1), derived);
             include(spec, order, selection, sources);
             let encode = Some(processing::starting_derived_encode(audio));
-            let intents = Intents::of(TrackKind::Audio).with_encode(encode);
+            let intents = Intents::of(TrackKind::Audio).with_audio_encode(encode);
             set_intents(spec, derived, intents);
             state.processing = Some(Pane::new(Scope::Track(derived)));
         }
@@ -414,16 +414,19 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
             change,
             ..
         } => {
-            // an audio track's encode and its sync have a line each, and
-            // each line takes back its own intent. A derived track is made
-            // of its encode alone, so its encode line removes the track
+            // a track's encode and its sync have a line each, and each
+            // line takes back its own intent. A derived track is made of
+            // its encode alone, so its encode line removes the track
             match (change, spec.transform(*track).cloned()) {
                 (TransformChange::AudioEncode { .. }, _) if track.is_derived() => {
                     remove(spec, parked, order, *track);
                 }
-                (TransformChange::AudioEncode { .. }, Some(intents)) => {
+                (
+                    TransformChange::AudioEncode { .. } | TransformChange::VideoEncode { .. },
+                    Some(intents),
+                ) => {
                     follow_codec(spec, parked, sources, *track, |spec| {
-                        set_intents(spec, *track, intents.with_encode(None));
+                        set_intents(spec, *track, intents.without_encode());
                     });
                 }
                 (TransformChange::TrackSync(_), Some(intents)) => {
@@ -2470,7 +2473,10 @@ mod tests {
     #[test]
     fn an_audio_edit_sets_the_encode_and_the_extraction_follows_its_codec() {
         let mut b = extractable_file();
-        let encode = |b: &Bench| b.edits.spec.transform(input(2)).and_then(Intents::encode);
+        let encode = |b: &Bench| {
+            let transform = b.edits.spec.transform(input(2));
+            transform.and_then(Intents::audio_encode)
+        };
         let extracted_ext = |b: &Bench| {
             let path = b.edits.spec.extracts[0].path();
             path.extension().map(|e| e.to_string_lossy().into_owned())
@@ -2572,7 +2578,8 @@ mod tests {
         let rows = [input(1), input(2), derived(), input(3)];
         assert_eq!(b.edits.order, rows);
         assert_eq!(refs(&b.edits.spec), rows);
-        let encode = b.edits.spec.transform(derived()).and_then(Intents::encode);
+        let transform = b.edits.spec.transform(derived());
+        let encode = transform.and_then(Intents::audio_encode);
         let encode = encode.expect("a derived track is made of its encode");
         assert_eq!(
             (encode.codec, encode.bitrate_kbps),

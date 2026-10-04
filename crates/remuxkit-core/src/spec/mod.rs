@@ -1,6 +1,8 @@
 mod track;
 mod transform;
 mod validate;
+#[cfg(test)]
+mod validate_video_encode_tests;
 mod video_encode;
 
 use std::borrow::Cow;
@@ -14,11 +16,13 @@ use crate::probe::{
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{
     ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, Downmix, DvTarget,
-    Hdr10Plus, Intents, Level6, Offer, PeakSource, Rates, Rational, RpuSource, SubtitleIntents,
-    Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus, carries_rpu, class_offers,
-    default_layout, kbps_label, offers, starting_rpu, targets,
+    Encode, Hdr10Plus, Intents, Level6, Offer, PeakSource, Rates, Rational, RpuSource,
+    SubtitleIntents, Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus,
+    carries_rpu, class_offers, default_layout, kbps_label, offers, starting_rpu, targets,
 };
-pub(crate) use transform::{has_hdr10plus, is_hlg, is_pq, is_wide_gamut, transfer_is};
+pub(crate) use transform::{
+    encode_carries_dynamic_metadata, has_hdr10plus, is_hlg, is_pq, is_wide_gamut, transfer_is,
+};
 pub use validate::{SpecError, exceeds_flac};
 pub use video_encode::{PictureCrop, Preset, ScaleToFit, VideoCodec, VideoEncode, X265Preset};
 
@@ -562,8 +566,10 @@ impl RemuxSpec {
                     || self.extraction_carries(track, Some(ExtractRef::Rpu(track)));
                 let hdr10plus = set.hdr10plus.is_none()
                     || self.extraction_carries(track, Some(ExtractRef::Hdr10Plus(track)));
+                // only the track's own extraction holds its encode
+                let encode = set.encode.is_none() || self.extraction_carries(track, None);
 
-                dolby_vision && hdr10plus
+                dolby_vision && hdr10plus && encode
             }
             Intents::Audio(_) | Intents::Subtitle(_) => self.extraction_carries(track, None),
         }

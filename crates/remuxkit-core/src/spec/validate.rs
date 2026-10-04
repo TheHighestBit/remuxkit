@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::transform::{file_targets, has_hdr10plus, is_hevc, is_hlg, is_pq, targets};
+use super::transform::{
+    file_targets, has_hdr10plus, is_hevc, is_hlg, is_interlaced, is_pq, targets,
+};
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
-    DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Rates,
-    Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync, carries_hdr10plus,
-    carries_rpu, default_layout, same_path,
+    DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
+    Rates, Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync,
+    TrackTransform, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
+    default_layout, encode_carries_dynamic_metadata, same_path,
 };
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
@@ -126,7 +129,7 @@ pub enum SpecError {
     TransformUnused { track: TrackRef },
 
     #[error(
-        "track {track} cannot be transformed: its source is neither a Matroska file nor a bare HEVC stream"
+        "track {track}: Dolby Vision and HDR10+ are read and written only in a Matroska file or a bare HEVC stream"
     )]
     TransformNotMatroska { track: TrackRef },
 
@@ -215,6 +218,64 @@ pub enum SpecError {
         downmix: Downmix,
         channels: u32,
     },
+
+    #[error(
+        "track {track} cannot be encoded: a video track is encoded only from a Matroska or an MP4 file"
+    )]
+    EncodeVideoContainer { track: TrackRef },
+
+    #[error("track {track} is interlaced, and an encode does not deinterlace it")]
+    EncodeInterlaced { track: TrackRef },
+
+    /// The encoder would convert the picture, or the picture is not YUV
+    #[error("track {track} is {pix_fmt}, a picture the encode to {codec} does not take")]
+    EncodePixelFormat {
+        track: TrackRef,
+        codec: VideoCodec,
+        pix_fmt: String,
+    },
+
+    #[error(
+        "track {track}: {codec} is encoded at a CRF of {} to {}, not {crf}",
+        codec.crfs().start(),
+        codec.crfs().end()
+    )]
+    EncodeCrf {
+        track: TrackRef,
+        codec: VideoCodec,
+        crf: u8,
+    },
+
+    /// A preset of the other codec's encoder, or a number outside this
+    /// encoder's presets
+    #[error("track {track}: {} has no preset {preset}", codec.encoder())]
+    EncodePreset {
+        track: TrackRef,
+        codec: VideoCodec,
+        preset: Preset,
+    },
+
+    /// ffmpeg would round an odd offset without a warning
+    #[error("track {track}: each crop offset must be an even number")]
+    CropNotEven { track: TrackRef },
+
+    #[error("track {track}: the crop offsets leave no picture")]
+    CropExceedsFrame { track: TrackRef },
+
+    #[error("track {track}: the picture already fits the size it is scaled down to")]
+    ScaleNotSmaller { track: TrackRef },
+
+    /// The output would carry profile 7 RPUs, and an encode holds the
+    /// base layer only
+    #[error(
+        "track {track} is encoded, which drops its enhancement layer: convert its Dolby Vision to 8.1 or remove it"
+    )]
+    EncodeDropsEnhancementLayer { track: TrackRef },
+
+    #[error(
+        "track {track} is encoded to {codec}, and nothing writes Dolby Vision or HDR10+ into {codec}"
+    )]
+    EncodeCannotCarry { track: TrackRef, codec: VideoCodec },
 
     #[error("track {track} has no encode, so it would only repeat track {}", track.base())]
     DerivedWithoutEncode { track: TrackRef },
@@ -454,34 +515,35 @@ impl RemuxSpec {
                         errors.push(SpecError::ExtractNotMatroska { subject });
                     }
                 }
-                ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => match known
-                    .get(&track.base())
-                {
-                    None => errors.push(SpecError::UnknownTrack { track }),
-                    // the pass reads the metadata out of the stream, and
-                    // only these two containers hand it over
-                    Some(_)
-                        if !probes[track.source].container.is_matroska()
-                            && !probes[track.source].container.is_hevc_stream() =>
-                    {
-                        errors.push(SpecError::ExtractNotMatroska { subject });
-                    }
-                    Some(_) => {
-                        let intents = self.transform(track).and_then(Intents::video);
-                        let rpu = matches!(subject, ExtractRef::Rpu(_));
-                        let carried = probes[track.source].video(track.id).is_some_and(|video| {
-                            if rpu {
-                                carries_rpu(video, intents)
-                            } else {
-                                carries_hdr10plus(video, intents)
-                            }
-                        });
+                ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
+                    match known.get(&track.base()) {
+                        None => errors.push(SpecError::UnknownTrack { track }),
+                        // the pass reads the metadata out of the stream, and
+                        // only these two containers hand it over
+                        Some(_)
+                            if !probes[track.source].container.is_matroska()
+                                && !probes[track.source].container.is_hevc_stream() =>
+                        {
+                            errors.push(SpecError::ExtractNotMatroska { subject });
+                        }
+                        Some(_) => {
+                            let intents = self.transform(track).and_then(Intents::video);
+                            let rpu = matches!(subject, ExtractRef::Rpu(_));
+                            let probe = &probes[track.source];
+                            let carried = probe.video(track.id).is_some_and(|video| {
+                                if rpu {
+                                    carries_rpu(video, intents, &probe.container)
+                                } else {
+                                    carries_hdr10plus(video, intents, &probe.container)
+                                }
+                            });
 
-                        if !carried {
-                            errors.push(SpecError::NothingToExtract { subject });
+                            if !carried {
+                                errors.push(SpecError::NothingToExtract { subject });
+                            }
                         }
                     }
-                },
+                }
             }
 
             // every file it writes, the twin included
@@ -551,25 +613,44 @@ impl RemuxSpec {
             let probe = &probes[track.source];
             match &t.intents {
                 Intents::Video(set) => {
+                    let container = &probe.container;
+                    let Some(video) = probe.video(track.id) else {
+                        continue;
+                    };
+                    if let Some(encode) = set.encode {
+                        errors.extend(video_encode_blockers(track, set, encode, video, container));
+                    }
+                    if set.dolby_vision.is_none() && set.hdr10plus.is_none() {
+                        continue;
+                    }
+
                     // the conversion reads the stream itself, and only
                     // these two containers hand it over
-                    let container = &probe.container;
                     if !container.is_matroska() && !container.is_hevc_stream() {
                         errors.push(SpecError::TransformNotMatroska { track });
                         continue;
                     }
-                    let Some(video) = probe.video(track.id) else {
+                    let codec = set.encode.map(|encode| encode.codec);
+                    if let Some(codec) = codec.filter(|codec| !codec.carries_dynamic_metadata()) {
+                        errors.push(SpecError::EncodeCannotCarry { track, codec });
                         continue;
-                    };
+                    }
 
                     if let Some(dv) = &set.dolby_vision {
                         if dv.asks_nothing() && set.hdr10plus.is_none() {
                             errors.push(SpecError::DolbyVisionChangesNothing { track });
                         }
+                        // an encode's L5 offsets lie in the encoded picture
+                        let (shown_width, shown_height) = video.shown_size();
+                        let frame = match set.encode {
+                            Some(encode) => encode.picture_size(shown_width, shown_height),
+                            None => (video.width, video.height),
+                        };
                         match rpu_source(track, dv, video, probe, files) {
                             Err(blocker) => errors.push(blocker),
                             Ok(rpu) => {
-                                errors.extend(dolby_vision_gates(track, dv, video, rpu, files));
+                                let gates = dolby_vision_gates(track, dv, video, frame, rpu, files);
+                                errors.extend(gates);
                             }
                         }
                     }
@@ -610,16 +691,34 @@ impl RemuxSpec {
                     }) = t.intents
                         && let Some(audio) = probe.audio(track.id)
                     {
-                        errors.extend(encode_blockers(track, encode, audio, &probe.container));
+                        let container = &probe.container;
+                        let blockers = audio_encode_blockers(track, encode, audio, container);
+                        errors.extend(blockers);
                     }
                 }
             }
         }
 
         // the pass reads each frame as its block stores it, which neither
-        // the copy nor the demuxer decodes
+        // the copy nor the demuxer decodes. ffmpeg decodes the frames of a
+        // track that is only encoded
+        let read_by_the_pass = |t: &&TrackTransform| {
+            let Some(set) = t.intents.video() else {
+                return false;
+            };
+            if set.encode.is_none() {
+                return true;
+            }
+
+            probes.get(t.track.source).is_some_and(|probe| {
+                probe.video(t.track.id).is_some_and(|video| {
+                    carries_rpu(video, Some(set), &probe.container)
+                        || carries_hdr10plus(video, Some(set), &probe.container)
+                })
+            })
+        };
         let converted = (self.transforms.iter())
-            .filter(|t| t.intents.video().is_some())
+            .filter(read_by_the_pass)
             .map(|t| t.track);
         let extracted = self.extracts.iter().filter_map(|e| match e.subject() {
             ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => Some(track),
@@ -690,7 +789,7 @@ fn derived_blockers(
 
 /// What stops `encode` of the audio `track`, by what the probe says of
 /// the track and its container
-fn encode_blockers(
+fn audio_encode_blockers(
     track: TrackRef,
     encode: AudioEncode,
     audio: &AudioTrack,
@@ -765,6 +864,79 @@ fn encode_blockers(
     errors
 }
 
+/// What stops `encode` of the video `track`, by what the probe says of
+/// the track and its container. `set` holds every intent of the track
+fn video_encode_blockers(
+    track: TrackRef,
+    set: &VideoIntents,
+    encode: VideoEncode,
+    video: &VideoTrack,
+    container: &ContainerInfo,
+) -> Vec<SpecError> {
+    let VideoEncode {
+        codec,
+        crf,
+        preset,
+        crop,
+        scale,
+    } = encode;
+    let mut errors = Vec::new();
+
+    if !container.is_matroska() && !container.is_mp4() {
+        errors.push(SpecError::EncodeVideoContainer { track });
+    }
+    if is_interlaced(video) {
+        errors.push(SpecError::EncodeInterlaced { track });
+    }
+    if let Some(pix_fmt) = video.pix_fmt.as_deref().filter(|f| !codec.takes(f)) {
+        errors.push(SpecError::EncodePixelFormat {
+            track,
+            codec,
+            pix_fmt: pix_fmt.to_owned(),
+        });
+    }
+    if !codec.crfs().contains(&crf) {
+        errors.push(SpecError::EncodeCrf { track, codec, crf });
+    }
+    if !codec.presets().contains(&preset) {
+        errors.push(SpecError::EncodePreset {
+            track,
+            codec,
+            preset,
+        });
+    }
+
+    let (shown_width, shown_height) = video.shown_size();
+    let (width, height) = match crop {
+        Some(crop) => crop.cropped_size(shown_width, shown_height),
+        None => (shown_width, shown_height),
+    };
+    if crop.is_some_and(|crop| crop.offsets().iter().any(|offset| offset % 2 != 0)) {
+        errors.push(SpecError::CropNotEven { track });
+    }
+    if width == 0 || height == 0 {
+        errors.push(SpecError::CropExceedsFrame { track });
+    } else if scale.is_some_and(|scale| scale.fits(width, height)) {
+        errors.push(SpecError::ScaleNotSmaller { track });
+    }
+
+    // the track's own profile 7 RPUs name an enhancement layer, which the
+    // encode does not hold. RPUs from a file or generated ones name none
+    let dolby_vision = set.dolby_vision.as_ref();
+    let own_rpus = dolby_vision.is_none_or(|dv| dv.source == RpuSource::Track);
+    let target = dolby_vision.map_or(DvTarget::Keep, |dv| dv.target);
+    let layered = video.rpu.is_some_and(|rpu| rpu.profile == 7);
+    if own_rpus
+        && layered
+        && matches!(target, DvTarget::Keep | DvTarget::Mel)
+        && encode_carries_dynamic_metadata(video, Some(set), container)
+    {
+        errors.push(SpecError::EncodeDropsEnhancementLayer { track });
+    }
+
+    errors
+}
+
 /// The name of the MPEG stream format `container` is
 fn mpeg_stream(container: &ContainerInfo) -> Option<&'static str> {
     let format = container.format.as_deref()?;
@@ -828,11 +1000,13 @@ pub(super) fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option
 }
 
 /// What the target and the edits of `dolby_vision` break, given `rpu`,
-/// the RPU the pass starts from, and `video`, the track it is written into
+/// the RPU the pass starts from, and `video`, the track it is written
+/// into. The frame is the picture the output holds
 fn dolby_vision_gates(
     track: TrackRef,
     dolby_vision: &DolbyVision,
     video: &VideoTrack,
+    (frame_width, frame_height): (u32, u32),
     rpu: Option<RpuInfo>,
     files: &HdrMetadataFiles,
 ) -> Vec<SpecError> {
@@ -853,8 +1027,8 @@ fn dolby_vision_gates(
         top,
         bottom,
     }) = dolby_vision.active_area
-        && (u32::from(left) + u32::from(right) >= video.width
-            || u32::from(top) + u32::from(bottom) >= video.height)
+        && (u32::from(left) + u32::from(right) >= frame_width
+            || u32::from(top) + u32::from(bottom) >= frame_height)
     {
         errors.push(SpecError::ActiveAreaExceedsFrame { track });
     }
@@ -1981,8 +2155,14 @@ mod tests {
         // the pane's offers ask the same gate; an audio track has only its
         // encode and its sync
         let p7 = dolby_vision(DvProfile::P7);
+        let without_the_encode = |probe: &MediaInfo| {
+            let mut offered = offers(video, probe);
+            offered.retain(|offer| !matches!(offer, Offer::VideoEncode { .. }));
+
+            offered
+        };
         assert_eq!(
-            offers(video, &p7),
+            without_the_encode(&p7),
             [Offer::DolbyVision {
                 from: Some(DvProfile::P7),
                 enhancement: Some(Enhancement::Mel),
@@ -2007,8 +2187,8 @@ mod tests {
                 }
             ]
         ));
-        assert!(offers(video, &mp4).is_empty());
-        assert!(offers(video, &matroska()).is_empty());
+        assert!(without_the_encode(&mp4).is_empty());
+        assert!(without_the_encode(&matroska()).is_empty());
 
         // profile 8 has no 8.1 to become
         let already = dolby_vision(DvProfile::P8 { compat_id: 1 });
@@ -2049,7 +2229,7 @@ mod tests {
             with_transform(&unread),
             Err(vec![SpecError::DolbyVisionRpuUnread { track: video }])
         );
-        assert!(offers(video, &unread).is_empty());
+        assert!(without_the_encode(&unread).is_empty());
     }
 
     #[test]

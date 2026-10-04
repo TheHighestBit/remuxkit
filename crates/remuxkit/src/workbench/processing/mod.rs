@@ -630,18 +630,18 @@ fn widget<'a>(
             let pill = metadata_pill(
                 spec,
                 ExtractRef::Rpu(track),
-                carries_rpu(probed, video),
+                carries_rpu(probed, video, &probe.container),
                 Message::ExtractRpu(track),
             );
             dolby_vision::view(track, facts, intents, files, pill)
         }
         Offer::Hdr10Plus { present } => {
             let track = track?;
-            let (_, probed) = probed(track)?;
+            let (probe, probed) = probed(track)?;
             let pill = metadata_pill(
                 spec,
                 ExtractRef::Hdr10Plus(track),
-                carries_hdr10plus(probed, video),
+                carries_hdr10plus(probed, video, &probe.container),
                 Message::ExtractHdr10Plus(track),
             );
             hdr10plus::view(track, present, intents, files, pill)
@@ -651,6 +651,8 @@ fn widget<'a>(
             let source = sources.get(track.source)?.audio(track.id)?;
             encode::view(track, source, intents)
         }
+        // TODO: the encode box of a video track
+        Offer::VideoEncode { .. } => return None,
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
                 .map(|&track| spec.transform(track).and_then(Intents::sync))

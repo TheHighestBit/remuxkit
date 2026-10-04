@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::plan::PlanContext;
 use crate::probe::{MediaInfo, TrackCommon};
-use crate::spec::{AudioEncode, Destination, Intents, RemuxSpec, TrackRef};
+use crate::spec::{Destination, Encode, Intents, RemuxSpec, TrackRef};
 
 /// Estimate of the output size
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -88,9 +88,13 @@ fn encoded<'a>(
 
 /// The size of the track `common` of `probe` once `encode` has encoded
 /// it. It is the encode's bitrate times the track's length. It is `None`
-/// when the codec is lossless or the length is unknown
-pub fn encoded_size(encode: AudioEncode, common: &TrackCommon, probe: &MediaInfo) -> Option<u64> {
-    let kbps = encode.bitrate_kbps?;
+/// when the encode has no bitrate or the length is unknown. A lossless
+/// audio encode has no bitrate, and neither has a video encode
+pub fn encoded_size(encode: Encode, common: &TrackCommon, probe: &MediaInfo) -> Option<u64> {
+    let Encode::Audio(audio) = encode else {
+        return None;
+    };
+    let kbps = audio.bitrate_kbps?;
     // a bare stream's length is its file's
     let secs = (common.duration_secs.or(probe.container.duration_secs))
         .filter(|secs| secs.is_finite() && *secs >= 0.0)?;
@@ -259,6 +263,35 @@ mod tests {
         spec.tracks
             .push(TrackSelection::keeping_from(1, &context.sources[1].tracks[1]).unwrap());
         assert_eq!(estimate(&spec, &context).output_bytes, None);
+    }
+
+    #[test]
+    fn a_video_encode_makes_the_output_size_unknown() {
+        use crate::spec::{Preset, TrackTransform, VideoCodec, VideoEncode, VideoIntents};
+        let input = probe();
+        let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
+        assert!(
+            estimate(&spec, &plan_context(&input))
+                .output_bytes
+                .is_some()
+        );
+
+        let encode = VideoEncode {
+            codec: VideoCodec::Av1,
+            crf: 25,
+            preset: Preset::SvtAv1(4),
+            crop: None,
+            scale: None,
+        };
+        spec.transforms = vec![TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(VideoIntents {
+                encode: Some(encode),
+                ..VideoIntents::default()
+            }),
+        }];
+        let e = estimate(&spec, &plan_context(&input));
+        assert_eq!((e.input_bytes, e.output_bytes), (Some(2_150_000_000), None));
     }
 
     #[test]

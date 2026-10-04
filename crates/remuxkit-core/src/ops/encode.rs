@@ -44,7 +44,8 @@ impl<'a> Encodes<'a> {
     /// track's id
     pub(crate) fn of(spec: &'a RemuxSpec, probe: &'a MediaInfo, source: usize) -> Encodes<'a> {
         let encoded = |track: TrackRef| {
-            let encode = spec.transform(track).and_then(Intents::encode)?;
+            // TODO: the video encodes
+            let encode = spec.transform(track).and_then(Intents::audio_encode)?;
             let made = EncodedTrack::Audio {
                 stream: track.id,
                 encode,

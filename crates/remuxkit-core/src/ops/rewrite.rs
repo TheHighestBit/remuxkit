@@ -12,7 +12,7 @@ use crate::dovi::{Conversion, mapping_edits};
 use crate::matroska::{CopyEdits, KeptTrack, MappingEdits, OutputTrack, SplicedTrack};
 use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
-use crate::spec::{Destination, RemuxSpec, TrackRef};
+use crate::spec::{Destination, RemuxSpec, TrackRef, TrackTransform};
 
 /// Whether the Matroska copy writes the output of `spec`, whose chains are
 /// `chains`, in place of the scratch files and mkvmerge. It does for a new
@@ -46,6 +46,12 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
 
     // mkvmerge moves a synced track's times, and the copy moves none
     if spec.transforms.iter().any(|t| t.intents.sync().is_some()) {
+        return false;
+    }
+
+    // TODO: the copy takes a video encode
+    let encodes_video = |t: &TrackTransform| t.intents.video_encode().is_some();
+    if spec.transforms.iter().any(encodes_video) {
         return false;
     }
 

@@ -4,15 +4,13 @@ use crate::estimate::encoded_size;
 use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::display::{file_name, format_size};
-use crate::probe::{
-    DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack,
-};
+use crate::probe::{DvProfile, Enhancement, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack};
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
-    HdrMetadataFiles, Intents, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    VideoIntents, attachment_name, derived_baseline, has_hdr10plus, kbps_label, kept_values,
-    starting_rpu,
+    HdrMetadataFiles, Intents, Preset, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
+    VideoEncode, VideoIntents, attachment_name, derived_baseline, has_hdr10plus, kbps_label,
+    kept_values, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -158,7 +156,17 @@ pub enum TransformChange {
         from: String,
         to: AudioEncode,
     },
-    // TODO: the other video intents
+    /// The track encoded anew; `from` is its codec as ffprobe names it
+    VideoEncode {
+        from: String,
+        to: VideoEncode,
+        /// The width and height of the cropped picture, when the encode
+        /// crops it
+        cropped: Option<(u32, u32)>,
+        /// The width and height of the scaled picture, when the encode
+        /// scales it down
+        scaled: Option<(u32, u32)>,
+    },
 }
 
 impl TransformChange {
@@ -173,7 +181,9 @@ impl TransformChange {
             | TransformChange::Level6 { .. }
             | TransformChange::CmVersion { .. } => Some(ExtractRef::Rpu(track)),
             TransformChange::Hdr10Plus(_) => Some(ExtractRef::Hdr10Plus(track)),
-            TransformChange::TrackSync(_) | TransformChange::AudioEncode { .. } => None,
+            TransformChange::TrackSync(_)
+            | TransformChange::AudioEncode { .. }
+            | TransformChange::VideoEncode { .. } => None,
         }
     }
 }
@@ -394,6 +404,29 @@ impl Change {
                         .maybe(to.downmix, |line, downmix| {
                             line.joiner(" · ").quiet(downmix.to_string())
                         }),
+                    TransformChange::VideoEncode {
+                        from,
+                        to,
+                        cropped,
+                        scaled,
+                    } => line
+                        .verb("encode")
+                        .joiner(": ")
+                        .span(Role::Strong, from.as_str())
+                        .joiner(" ")
+                        .text("→")
+                        .joiner(" ")
+                        .span(Role::Strong, to.codec.probe_name())
+                        .joiner(" · ")
+                        .quiet(format!("crf {}", to.crf))
+                        .joiner(" · ")
+                        .quiet(preset_label(to.preset))
+                        .maybe(*cropped, |line, (width, height)| {
+                            line.joiner(" · ").quiet(format!("crop {width}×{height}"))
+                        })
+                        .maybe(*scaled, |line, (width, height)| {
+                            line.joiner(" · ").quiet(format!("{width}×{height}"))
+                        }),
                 }
             }
             Change::Extract {
@@ -560,6 +593,14 @@ pub fn cm(dm_version: u8) -> String {
     .to_owned()
 }
 
+/// A preset as a change line names it: `slow`, `preset 6`
+fn preset_label(preset: Preset) -> String {
+    match preset {
+        Preset::X265(_) => preset.to_string(),
+        Preset::SvtAv1(_) => format!("preset {preset}"),
+    }
+}
+
 /// The transform's lines, one per thing it does, when the probe knows
 /// what the track is now. Otherwise there is nothing true to print, and
 /// `validate` reports why
@@ -618,11 +659,20 @@ fn video_changes(
 ) -> Vec<TransformChange> {
     let mut changes = Vec::new();
 
+    if let Some(to) = set.encode {
+        let (width, height) = video.shown_size();
+        let cropped = to.crop.map(|crop| crop.cropped_size(width, height));
+        let unscaled = cropped.unwrap_or((width, height));
+        let encoded = to.picture_size(width, height);
+        changes.push(TransformChange::VideoEncode {
+            from: video.common.codec.clone(),
+            to,
+            cropped,
+            scaled: (encoded != unscaled).then_some(encoded),
+        });
+    }
     if let Some(dv) = &set.dolby_vision {
-        let from = match video.hdr {
-            HdrFormat::DolbyVision(profile) => Some(profile),
-            _ => None,
-        };
+        let from = video.hdr.dolby_vision_profile();
 
         // there is nothing true to print of a file that was not read, and
         // `validate` reports why
@@ -983,7 +1033,7 @@ fn present(value: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{HdrMetadataFile, RpuInfo, Track};
+    use crate::probe::{HdrFormat, HdrMetadataFile, RpuInfo, Track};
     use crate::spec::{
         ActiveArea, AttachmentSelection, CmVersion, DolbyVision, DvTarget, Hdr10Plus, PeakSource,
         RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoIntents,
@@ -1989,6 +2039,110 @@ mod tests {
         );
         let found = changes(&s, &plan_context(&probe));
         assert!(!found.iter().any(Change::touches_container));
+    }
+
+    #[test]
+    fn a_video_encode_line_names_its_crf_its_preset_and_the_sizes_it_makes() {
+        use crate::spec::{PictureCrop, ScaleToFit, VideoCodec, X265Preset};
+        let mut probe = info(vec![hdr10(0)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        (video.width, video.height) = (3840, 2160);
+        let lines = |set: VideoIntents| -> Vec<Change> {
+            let mut s = spec(&probe);
+            s.transforms = vec![TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(set),
+            }];
+            changes(&s, &plan_context(&probe))
+        };
+        let encoded = |encode: VideoEncode| VideoIntents {
+            encode: Some(encode),
+            ..VideoIntents::default()
+        };
+        let x265 = VideoEncode {
+            codec: VideoCodec::Hevc,
+            crf: 18,
+            preset: Preset::X265(X265Preset::Slow),
+            crop: None,
+            scale: None,
+        };
+
+        let plain = lines(encoded(x265));
+        assert_eq!(
+            plain[0].to_string(),
+            "video #0 encode: hevc → hevc · crf 18 · slow"
+        );
+        assert!(plain[0].needs_remux() && plain[0].touches_container());
+        let strong: Vec<String> = (plain[0].spans().into_iter())
+            .filter(|s| s.role == Role::Strong)
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(strong, ["hevc", "hevc"], "the codecs stand out");
+
+        // SVT-AV1's presets are numbers
+        let svt_av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            crf: 28,
+            preset: Preset::SvtAv1(6),
+            ..x265
+        };
+        assert_eq!(
+            lines(encoded(svt_av1))[0].to_string(),
+            "video #0 encode: hevc → av1 · crf 28 · preset 6"
+        );
+
+        // the cropped size, then the scaled one
+        let letterbox = PictureCrop {
+            left: 0,
+            right: 0,
+            top: 276,
+            bottom: 276,
+        };
+        let full_hd = ScaleToFit {
+            width: 1920,
+            height: 1080,
+        };
+        let cropped = VideoEncode {
+            crop: Some(letterbox),
+            ..x265
+        };
+        assert_eq!(
+            lines(encoded(cropped))[0].to_string(),
+            "video #0 encode: hevc → hevc · crf 18 · slow · crop 3840×1608"
+        );
+        let scaled = VideoEncode {
+            scale: Some(full_hd),
+            ..x265
+        };
+        assert_eq!(
+            lines(encoded(scaled))[0].to_string(),
+            "video #0 encode: hevc → hevc · crf 18 · slow · 1920×1080"
+        );
+        let both = VideoEncode {
+            scale: Some(full_hd),
+            ..cropped
+        };
+        assert_eq!(
+            lines(encoded(both))[0].to_string(),
+            "video #0 encode: hevc → hevc · crf 18 · slow · crop 3840×1608 · 1920×804"
+        );
+
+        // an HDR10+ intent keeps its own line, after the encode's
+        let from_json = VideoIntents {
+            hdr10plus: Some(Hdr10Plus::File("other.json".into())),
+            ..encoded(x265)
+        };
+        let printed: Vec<String> = lines(from_json).iter().map(ToString::to_string).collect();
+        assert_eq!(
+            printed,
+            [
+                "video #0 encode: hevc → hevc · crf 18 · slow",
+                "video #0 HDR10+: from other.json"
+            ]
+        );
     }
 
     #[test]

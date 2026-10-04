@@ -6,7 +6,7 @@ use iced::{Center, Fill};
 use remuxkit_core::estimate::encoded_size;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{
-    ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection, offers,
+    Encode, ExtractRef, Extraction, Intents, Offer, RemuxSpec, TrackRef, TrackSelection, offers,
 };
 use remuxkit_core::warnings::Warning;
 
@@ -56,7 +56,7 @@ pub(super) fn tracks<'a>(
         let derived = r.filter(|r| r.is_derived());
         let encode = derived
             .and_then(|r| edits.spec.transform(r))
-            .and_then(Intents::encode);
+            .and_then(Intents::audio_encode);
 
         let mut row = match (track, derived) {
             (Track::Audio(a), Some(_)) => derived_row(a, selection, encode),
@@ -75,7 +75,7 @@ pub(super) fn tracks<'a>(
         // a derived track is as big as its encode is estimated to be
         row.size = track.common().and_then(|c| {
             if derived.is_some() {
-                encoded_size(encode?, c, &sources[source])
+                encoded_size(Encode::Audio(encode?), c, &sources[source])
             } else {
                 sources[source].track_size(c)
             }
@@ -84,7 +84,10 @@ pub(super) fn tracks<'a>(
             let track = selection.track_ref();
             row.kind = Some(selection.kind);
             row.extractable = extractable(&edits.spec, sources, selection);
-            row.transformable = !offers(track, &sources[source]).is_empty();
+            // TODO: the encode box of a video track
+            let offered = offers(track, &sources[source]);
+            let shown = |offer: &Offer| !matches!(offer, Offer::VideoEncode { .. });
+            row.transformable = offered.iter().any(shown);
             row.transformed = edits.spec.transform(track).is_some();
             row.extract = edits
                 .spec

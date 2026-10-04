@@ -219,7 +219,7 @@ pub(super) fn view<'a>(
     source: &AudioTrack,
     intents: Option<&Intents>,
 ) -> Element<'a, Message> {
-    let set = intents.and_then(Intents::encode);
+    let set = intents.and_then(Intents::audio_encode);
     let edit = move |edit| Message::AudioEdit(track, edit);
     let summary = summary(source, set);
     let header = if track.is_derived() {
@@ -303,7 +303,7 @@ mod tests {
             intents = audio_edited(Some(&intents), source, *edit);
         }
 
-        intents.encode().expect("the section is on")
+        intents.audio_encode().expect("the section is on")
     }
 
     fn encode(codec: AudioCodec, kbps: Option<u32>, downmix: Option<Downmix>) -> AudioEncode {

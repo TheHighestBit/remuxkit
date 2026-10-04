@@ -3,8 +3,11 @@ use std::fmt;
 use crate::cover::is_cover_name;
 use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
-use crate::probe::{MediaInfo, SpatialAudio, TrackKind};
-use crate::spec::{AudioCodec, AudioIntents, Intents, RemuxSpec, TrackRef, attachment_name};
+use crate::probe::{DvProfile, HdrFormat, MediaInfo, SpatialAudio, TrackKind};
+use crate::spec::{
+    AudioCodec, AudioIntents, Intents, RemuxSpec, TrackRef, VideoCodec, attachment_name,
+    encode_carries_dynamic_metadata, has_hdr10plus,
+};
 
 /// How far a borrowed track's length may stray from the input's before it
 /// looks like another cut, or the wrong file
@@ -54,6 +57,39 @@ pub enum Warning {
         dialnorm: i8,
         to: AudioCodec,
     },
+    /// A video track with Dolby Vision or HDR10+ encoded where the pass
+    /// cannot carry them across: to AV1, or from a track the pass does
+    /// not read
+    DynamicMetadataLost {
+        track: TrackRef,
+        lost: DynamicMetadata,
+        to: VideoCodec,
+    },
+}
+
+/// The dynamic HDR metadata a video track has
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicMetadata {
+    pub dolby_vision: bool,
+    /// Whether its Dolby Vision is profile 7, which has an enhancement
+    /// layer
+    pub enhancement_layer: bool,
+    pub hdr10plus: bool,
+}
+
+impl DynamicMetadata {
+    /// What the track has, in the order a warning names them
+    fn names(self) -> Vec<&'static str> {
+        let has = [
+            (self.dolby_vision, "Dolby Vision"),
+            (self.enhancement_layer, "enhancement layer"),
+            (self.hdr10plus, "HDR10+"),
+        ];
+
+        (has.into_iter())
+            .filter_map(|(present, name)| present.then_some(name))
+            .collect()
+    }
 }
 
 impl Warning {
@@ -64,7 +100,8 @@ impl Warning {
             | Warning::LossyAgain { track, .. }
             | Warning::SpatialLost { track, .. }
             | Warning::Downmixed { track, .. }
-            | Warning::DialnormLost { track, .. } => Some(*track),
+            | Warning::DialnormLost { track, .. }
+            | Warning::DynamicMetadataLost { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } => None,
         }
     }
@@ -76,7 +113,8 @@ impl Warning {
             | Warning::LossyAgain { .. }
             | Warning::SpatialLost { .. }
             | Warning::Downmixed { .. }
-            | Warning::DialnormLost { .. } => None,
+            | Warning::DialnormLost { .. }
+            | Warning::DynamicMetadataLost { .. } => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
     }
@@ -124,6 +162,29 @@ impl Warning {
                 to.probe_name(),
                 i16::from(*dialnorm) + 31
             ),
+            Warning::DynamicMetadataLost { lost, to, .. } => {
+                let names = lost.names();
+                let list = match &names[..] {
+                    [rest @ .., last] if !rest.is_empty() => {
+                        format!("{} and {last}", rest.join(", "))
+                    }
+                    _ => names.concat(),
+                };
+                let reason = match (to.carries_dynamic_metadata(), names.len()) {
+                    (true, 1) => {
+                        "an encode carries it only from an HEVC track of a Matroska file".to_owned()
+                    }
+                    (true, _) => {
+                        "an encode carries them only from an HEVC track of a Matroska file"
+                            .to_owned()
+                    }
+                    (false, 1) => format!("{to} does not carry it here"),
+                    (false, 2) => format!("{to} carries neither here"),
+                    (false, _) => format!("{to} carries none of them here"),
+                };
+
+                format!("loses its {list}: {reason}")
+            }
         }
     }
 }
@@ -143,6 +204,9 @@ impl fmt::Display for Warning {
             | Warning::DialnormLost { track, .. } => {
                 write!(f, "{} #{track} {}", TrackKind::Audio, self.detail())
             }
+            Warning::DynamicMetadataLost { track, .. } => {
+                write!(f, "{} #{track} {}", TrackKind::Video, self.detail())
+            }
         }
     }
 }
@@ -152,6 +216,7 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
     let probes = &context.sources;
     let mut out = duration_gaps(spec, probes);
     out.extend(encode_losses(spec, probes));
+    out.extend(dynamic_metadata_losses(spec, probes));
     // the attachment set only matters where a container is written
     if spec.destination.writes_container() {
         out.extend(cover_naming(spec, probes));
@@ -236,6 +301,46 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
             out.push(Warning::DialnormLost {
                 track: t.track,
                 dialnorm,
+                to: encode.codec,
+            });
+        }
+    }
+
+    out
+}
+
+/// The Dolby Vision and the HDR10+ each video encode leaves behind. The
+/// pass carries them only into HEVC, and only from an HEVC track of a
+/// Matroska file. The track's HDR format and its first frame say what it
+/// has. The probe reads no RPU out of an MP4 file
+fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let mut out = Vec::new();
+    for t in &spec.transforms {
+        let Some(set) = t.intents.video() else {
+            continue;
+        };
+        let (Some(encode), Some(probe)) = (set.encode, probes.get(t.track.source)) else {
+            continue;
+        };
+        let Some(video) = probe.video(t.track.id) else {
+            continue;
+        };
+        if encode_carries_dynamic_metadata(video, Some(set), &probe.container) {
+            continue;
+        }
+
+        let profile = video.hdr.dolby_vision_profile();
+        let first_frame_has_rpu = video.bitstream.as_ref().is_some_and(|frame| frame.dv_rpu);
+        let lost = DynamicMetadata {
+            dolby_vision: profile.is_some() || video.rpu.is_some() || first_frame_has_rpu,
+            enhancement_layer: profile == Some(DvProfile::P7)
+                || video.rpu.is_some_and(|rpu| rpu.profile == 7),
+            hdr10plus: video.hdr == HdrFormat::Hdr10Plus || has_hdr10plus(video),
+        };
+        if lost.dolby_vision || lost.hdr10plus {
+            out.push(Warning::DynamicMetadataLost {
+                track: t.track,
+                lost,
                 to: encode.codec,
             });
         }
@@ -434,6 +539,88 @@ mod tests {
         }
         spec.transforms = vec![asked];
         assert!(!downmixed(&spec));
+    }
+
+    #[test]
+    fn a_video_encode_is_warned_of_the_dynamic_metadata_it_leaves_behind() {
+        use crate::probe::BitstreamInfo;
+        use crate::spec::{Preset, TrackTransform, VideoEncode, VideoIntents, X265Preset};
+        use crate::testing::{dolby_vision_7, hdr10, matroska_info};
+        let encoded_to = |codec| {
+            let preset = match codec {
+                VideoCodec::Hevc => Preset::X265(X265Preset::Slow),
+                VideoCodec::Av1 => Preset::SvtAv1(4),
+            };
+            let encode = VideoEncode {
+                codec,
+                crf: 20,
+                preset,
+                crop: None,
+                scale: None,
+            };
+            TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(VideoIntents {
+                    encode: Some(encode),
+                    ..VideoIntents::default()
+                }),
+            }
+        };
+        let lines = |probe: &MediaInfo, codec| -> Vec<String> {
+            let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+            spec.transforms = vec![encoded_to(codec)];
+            let found = warnings(&spec, &plan_context(probe));
+            found.iter().map(ToString::to_string).collect()
+        };
+        let with_hdr10plus = |mut track: Track| {
+            if let Track::Video(video) = &mut track {
+                video.bitstream = Some(BitstreamInfo {
+                    hdr10plus: true,
+                    ..BitstreamInfo::default()
+                });
+            }
+            track
+        };
+
+        // the pass carries HDR10+ into HEVC
+        let plus = matroska_info(vec![with_hdr10plus(hdr10(0))]);
+        assert!(lines(&plus, VideoCodec::Hevc).is_empty());
+        assert_eq!(
+            lines(&plus, VideoCodec::Av1),
+            ["video #0 loses its HDR10+: AV1 does not carry it here"]
+        );
+        let p7 = matroska_info(vec![dolby_vision_7(0)]);
+        assert_eq!(
+            lines(&p7, VideoCodec::Av1),
+            ["video #0 loses its Dolby Vision and enhancement layer: AV1 carries neither here"]
+        );
+        let all = matroska_info(vec![with_hdr10plus(dolby_vision_7(0))]);
+        assert_eq!(
+            lines(&all, VideoCodec::Av1),
+            [
+                "video #0 loses its Dolby Vision, enhancement layer and HDR10+: AV1 carries none of them here"
+            ]
+        );
+        // a picture without dynamic metadata loses nothing
+        assert!(lines(&matroska_info(vec![hdr10(0)]), VideoCodec::Av1).is_empty());
+
+        // nothing reads them out of an MP4 file
+        let mut mp4 = plus;
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        assert_eq!(
+            lines(&mp4, VideoCodec::Hevc),
+            [
+                "video #0 loses its HDR10+: an encode carries it only from an HEVC track of a Matroska file"
+            ]
+        );
+        let mut spec = RemuxSpec::keeping_all(&mp4, "in.mp4", "out.mkv");
+        spec.transforms = vec![encoded_to(VideoCodec::Hevc)];
+        let found = warnings(&spec, &plan_context(&mp4));
+        assert_eq!(
+            found[0].track(),
+            Some(TrackRef::input(0)),
+            "its row shows it"
+        );
     }
 
     #[test]

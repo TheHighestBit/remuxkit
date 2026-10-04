@@ -57,7 +57,7 @@ pub fn output_codec_id<'a>(
     common: &'a TrackCommon,
 ) -> Option<&'a str> {
     match spec.transform(track).and_then(Intents::encode) {
-        Some(encode) => Some(encode.codec.codec_id()),
+        Some(encode) => Some(encode.codec_id()),
         None => common.codec_id.as_deref(),
     }
 }
@@ -326,7 +326,8 @@ pub(crate) async fn verify(
         let converted = intents
             .zip(probe.and_then(|p| p.video(track.id)))
             .map(|(intents, source)| Made::Converted(intents, source));
-        let encoded = (intents.and_then(Intents::encode))
+        // TODO: the check of an encoded video extraction
+        let encoded = (intents.and_then(Intents::audio_encode))
             .zip(probe.and_then(|p| p.audio(track.id)))
             .map(|(encode, source)| Made::Encoded(encode, source));
         divergences.extend(track_check(
@@ -372,7 +373,7 @@ fn extracted_codec<'a>(
 
     Some((
         kind,
-        encode.map_or(common.codec.as_str(), |e| e.codec.probe_name()),
+        encode.map_or(common.codec.as_str(), |encode| encode.probe_name()),
     ))
 }
 
@@ -831,6 +832,56 @@ mod tests {
         assert_eq!(extraction.files(&spec, &probes), [named(&spec)]);
         let video = probes[0].tracks[0].common().unwrap();
         assert_eq!(output_codec_id(&spec, TrackRef::input(0), video), None);
+    }
+
+    #[test]
+    fn an_encoded_video_track_is_extracted_as_a_bare_stream_or_as_ivf() {
+        use crate::spec::{Preset, VideoCodec, VideoEncode, VideoIntents, X265Preset};
+
+        let mut source = video(0);
+        let track = source.common_mut().unwrap();
+        track.codec = "h264".to_owned();
+        track.codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
+        let track = track.clone();
+        let probes = [info(vec![source])];
+        let mut spec = RemuxSpec::keeping_all(&probes[0], "movies/in.mkv", "out.mkv");
+        let (r, selection) = (TrackRef::input(0), spec.tracks[0].clone());
+        let dir = Path::new("movies");
+        let mut named_for = |codec, preset| {
+            let encode = VideoEncode {
+                codec,
+                crf: 20,
+                preset,
+                crop: None,
+                scale: None,
+            };
+            spec.transforms = vec![TrackTransform {
+                track: r,
+                intents: Intents::Video(VideoIntents {
+                    encode: Some(encode),
+                    ..VideoIntents::default()
+                }),
+            }];
+            let codec_id = output_codec_id(&spec, r, &track).map(str::to_owned);
+            let probed = extracted_codec(&spec, &probes, r).map(|(_, codec)| codec.to_owned());
+
+            (
+                derived_path(&spec, dir, &track, &selection).unwrap(),
+                codec_id,
+                probed,
+            )
+        };
+
+        let slow = Preset::X265(X265Preset::Slow);
+        let (path, codec_id, probed) = named_for(VideoCodec::Hevc, slow);
+        assert_eq!(path, Path::new("movies/in.hevc"));
+        assert_eq!(codec_id.as_deref(), Some("V_MPEGH/ISO/HEVC"));
+        assert_eq!(probed.as_deref(), Some("hevc"));
+
+        let (path, codec_id, probed) = named_for(VideoCodec::Av1, Preset::SvtAv1(4));
+        assert_eq!(path, Path::new("movies/in.ivf"));
+        assert_eq!(codec_id.as_deref(), Some("V_AV1"));
+        assert_eq!(probed.as_deref(), Some("av1"));
     }
 
     #[test]

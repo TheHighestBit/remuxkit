@@ -223,6 +223,11 @@ pub struct PictureCrop {
 }
 
 impl PictureCrop {
+    /// Left, right, top, bottom
+    pub fn offsets(self) -> [u16; 4] {
+        [self.left, self.right, self.top, self.bottom]
+    }
+
     /// The width and height the crop leaves of a `width` by `height`
     /// picture. A side the offsets use up is 0
     pub fn cropped_size(self, width: u32, height: u32) -> (u32, u32) {
@@ -254,25 +259,30 @@ impl ScaleToFit {
             return (width, height);
         }
 
-        let even_at_most = |side: u32| side & !1;
+        // `side`, at most the even number at or below `limit`. A side is
+        // never under 2 pixels
+        let clamp_to_even_limit = |side: u32, limit: u32| side.min(limit & !1).max(2);
         // `side` scaled by `to / from`, as the nearest even number
         let scaled = |side: u32, to: u32, from: u32| {
             let (side, to, from) = (u64::from(side), u64::from(to), u64::from(from));
             let nearest = 2 * ((side * to + from) / (2 * from));
-            u32::try_from(nearest).unwrap_or(u32::MAX).max(2)
+            u32::try_from(nearest).unwrap_or(u32::MAX)
         };
         // the side that reaches its limit first is scaled to that limit.
         // The other side is scaled by the same ratio
         let width_fills =
             u64::from(self.width) * u64::from(height) <= u64::from(self.height) * u64::from(width);
         if width_fills {
-            let scaled_width = even_at_most(self.width);
+            let scaled_width = clamp_to_even_limit(self.width, self.width);
             let scaled_height = scaled(height, scaled_width, width);
-            (scaled_width, scaled_height.min(even_at_most(self.height)))
+            (
+                scaled_width,
+                clamp_to_even_limit(scaled_height, self.height),
+            )
         } else {
-            let scaled_height = even_at_most(self.height);
+            let scaled_height = clamp_to_even_limit(self.height, self.height);
             let scaled_width = scaled(width, scaled_height, height);
-            (scaled_width.min(even_at_most(self.width)), scaled_height)
+            (clamp_to_even_limit(scaled_width, self.width), scaled_height)
         }
     }
 }
@@ -449,5 +459,6 @@ mod tests {
         assert_eq!(scaled((1920, 541), (1920, 1080)), (960, 540));
         // a side is never scaled away
         assert_eq!(scaled((1280, 720), (3840, 2)), (1280, 2));
+        assert_eq!(scaled((1, 1), (3840, 2160)), (2, 2));
     }
 }

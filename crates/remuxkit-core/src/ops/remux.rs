@@ -114,7 +114,8 @@ pub(crate) fn verify(
             .transform(selected.track_ref())
             .filter(|_| written_anew);
         let converted = intents.zip(probe.and_then(|p| p.video(selected.id)));
-        let encode = intents.and_then(Intents::encode);
+        // TODO: the check of an encoded video track
+        let encode = intents.and_then(Intents::audio_encode);
         let encoded = encode.zip(probe.and_then(|p| p.audio(selected.id)));
         let remade = (converted.map(|(_, source)| &source.common))
             .or(encoded.map(|(_, source)| &source.common));
