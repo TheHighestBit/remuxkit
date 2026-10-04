@@ -30,7 +30,8 @@ impl OutputTrack {
         }
     }
 
-    /// The track, when an encode makes it
+    /// The track, when an encode makes it. Only the debug output asks
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn spliced(&self) -> Option<&SplicedTrack> {
         match self {
             OutputTrack::Spliced(spliced) => Some(spliced),
