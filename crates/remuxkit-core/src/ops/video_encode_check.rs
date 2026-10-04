@@ -17,6 +17,14 @@ const FRAME_RATE_SLACK: f64 = 0.005;
 /// a share of it. AV1 stores the two luminances in other units than HEVC
 const LUMINANCE_SLACK: f64 = 0.01;
 
+/// One step of a mastering display's floor in AV1, in nits. A written
+/// floor may be one step off its source's, however low it is. AV1 stores
+/// a floor of 0.0001 nits as two steps, 0.000122 nits
+const AV1_FLOOR_STEP: f64 = 1.0 / 16384.0;
+
+/// One step of a mastering display's peak in AV1, in nits
+const AV1_PEAK_STEP: f64 = 1.0 / 256.0;
+
 /// What is wrong with `written`, the track ffmpeg made of `source` for
 /// `encode`. The codec, the picture, its colour and its static HDR values
 /// are checked. A track in a container also has its frame rate, its frame
@@ -104,16 +112,18 @@ pub(super) fn check(
                 "mastering display floor",
                 expected.min_luminance,
                 actual.min_luminance,
+                AV1_FLOOR_STEP,
             ),
             (
                 "mastering display peak",
                 expected.max_luminance,
                 actual.max_luminance,
+                AV1_PEAK_STEP,
             ),
         ];
-        for (field, expected, actual) in luminances {
+        for (field, expected, actual, step) in luminances {
             if let (Some(expected), Some(actual)) = (expected, actual)
-                && (actual - expected).abs() > LUMINANCE_SLACK * expected.abs()
+                && (actual - expected).abs() > (LUMINANCE_SLACK * expected.abs()).max(step)
             {
                 let nits = |nits: f64| format!("{nits} nits");
                 out.push(diverged(field, nits(expected), nits(actual)));
@@ -410,6 +420,22 @@ mod tests {
         written.hdr10.as_mut().unwrap().min_luminance = Some(0.005_004_882_812_5);
         written.hdr10.as_mut().unwrap().max_luminance = None;
         assert_eq!(kept(x265_encode(), &written), Vec::<String>::new());
+
+        // a floor of 0.0001 nits is 1.6 of AV1's steps. AV1 stores it as 2
+        // steps, which passes. 4 steps are more than one step off
+        let mut dark = source();
+        dark.hdr10.as_mut().unwrap().min_luminance = Some(0.0001);
+        let floor_of = |steps: f64| {
+            let mut written = dark.clone();
+            written.hdr10.as_mut().unwrap().min_luminance = Some(steps * AV1_FLOOR_STEP);
+            lines(x265_encode(), &dark, &written, Some(0.0))
+        };
+
+        assert_eq!(floor_of(2.0), Vec::<String>::new());
+        assert_eq!(
+            floor_of(4.0),
+            ["mastering display floor: expected 0.0001 nits, got 0.000244140625 nits"]
+        );
 
         // the first frame's values come before the container's
         let mut written = source();
