@@ -9,7 +9,7 @@ use super::{
     DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
     Rates, Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync,
     TrackTransform, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
-    default_layout, encode_carries_dynamic_metadata, same_path,
+    default_layout, encode_rules_out, same_path,
 };
 use crate::backends::mkvextract;
 use crate::changes::{Change, changes};
@@ -920,17 +920,11 @@ fn video_encode_blockers(
         errors.push(SpecError::ScaleNotSmaller { track });
     }
 
-    // the track's own profile 7 RPUs name an enhancement layer, which the
-    // encode does not hold. RPUs from a file or generated ones name none
+    // a track without a set keeps its own RPUs as they are
     let dolby_vision = set.dolby_vision.as_ref();
-    let own_rpus = dolby_vision.is_none_or(|dv| dv.source == RpuSource::Track);
+    let source = dolby_vision.map_or(&RpuSource::Track, |dv| &dv.source);
     let target = dolby_vision.map_or(DvTarget::Keep, |dv| dv.target);
-    let layered = video.rpu.is_some_and(|rpu| rpu.profile == 7);
-    if own_rpus
-        && layered
-        && matches!(target, DvTarget::Keep | DvTarget::Mel)
-        && encode_carries_dynamic_metadata(video, Some(set), container)
-    {
+    if encode_rules_out(source, target, video, Some(set), container) {
         errors.push(SpecError::EncodeDropsEnhancementLayer { track });
     }
 

@@ -212,6 +212,11 @@ pub fn kbps_label(kbps: u32) -> String {
     format!("{kbps} kbps")
 }
 
+/// An encode's CRF as the plan and the row show it: `crf 18`
+pub fn crf_label(crf: u8) -> String {
+    format!("crf {crf}")
+}
+
 /// The channels an encode mixes its track down to
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -966,6 +971,30 @@ pub(crate) fn encode_carries_dynamic_metadata(
         }
         None => true,
     }
+}
+
+/// Whether the encode that `intents` asks of `video` rules `target` out
+/// for RPUs from `source`. `container` is the file the track is in.
+/// Profile 7 RPUs describe an enhancement layer. An encode holds the base
+/// layer only. `Keep` and `Mel` would leave the track's own RPUs at
+/// profile 7. RPUs from a file and generated RPUs name no enhancement
+/// layer, so nothing is ruled out for them. False when `intents` asks for
+/// no encode, and when the pass does not carry RPUs across the encode
+pub fn encode_rules_out(
+    source: &RpuSource,
+    target: DvTarget,
+    video: &VideoTrack,
+    intents: Option<&VideoIntents>,
+    container: &ContainerInfo,
+) -> bool {
+    let encoded = intents.is_some_and(|set| set.encode.is_some());
+    let layered = video.rpu.is_some_and(|rpu| rpu.profile == 7);
+
+    *source == RpuSource::Track
+        && encoded
+        && layered
+        && matches!(target, DvTarget::Keep | DvTarget::Mel)
+        && encode_carries_dynamic_metadata(video, intents, container)
 }
 
 /// Whether the output's copy of `video` carries RPUs. The track already

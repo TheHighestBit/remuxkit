@@ -5,12 +5,12 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, pick_list, row, space, text, text_input, toggler};
 use iced::{Center, Fill, Right};
 use remuxkit_core::plan::PlanContext;
-use remuxkit_core::probe::{Level6, MediaInfo, TrackKind, VideoTrack};
+use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
     Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
     TrackSelection, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
-    class_offers, offers, starting_rpu, targets,
+    class_offers, encode_rules_out, offers, starting_rpu, targets,
 };
 
 use super::Message;
@@ -125,12 +125,20 @@ pub(super) fn edited(
     let Some(probed) = probe.video(track.id) else {
         return Intents::Video(video);
     };
+    let starts_encode = matches!(edit, VideoEdit::Encode(true) | VideoEdit::Codec(_));
 
     match edit {
         VideoEdit::Encode(on) => video.encode = on.then(video_encode::starting_encode),
-        VideoEdit::Codec(codec) => with_encode(&mut video, |encode| {
-            *encode = video_encode::restart_at_codec(*encode, codec);
-        }),
+        VideoEdit::Codec(codec) => {
+            with_encode(&mut video, |encode| {
+                *encode = video_encode::restart_at_codec(*encode, codec);
+            });
+            // the pass writes no RPUs and no HDR10+ into this codec, so
+            // validation would refuse both sections
+            if video.encode.is_some() && !codec.carries_dynamic_metadata() {
+                (video.dolby_vision, video.hdr10plus) = (None, None);
+            }
+        }
         VideoEdit::Crf(crf) => with_encode(&mut video, |encode| encode.crf = crf),
         VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = preset),
         VideoEdit::CropSide(side, pixels) => with_encode(&mut video, |encode| {
@@ -246,7 +254,52 @@ pub(super) fn edited(
         }
     }
 
+    match_dolby_vision_to_encode(&mut video, probed, &probe.container, files, starts_encode);
+
     Intents::Video(video)
+}
+
+/// Make the target of the Dolby Vision set one that the track's encode
+/// allows. A target that the encode rules out is replaced by the first
+/// target the section offers, `Removed` aside. When `starts_encode` is
+/// set, a track without a set gets one. Without that set, the track's
+/// own RPUs would be kept as they are
+fn match_dolby_vision_to_encode(
+    video: &mut VideoIntents,
+    probed: &VideoTrack,
+    container: &ContainerInfo,
+    files: &HdrMetadataFiles,
+    starts_encode: bool,
+) {
+    let set = video.dolby_vision.as_ref();
+    if set.is_none() && !starts_encode {
+        return;
+    }
+    let source = set.map_or(&RpuSource::Track, |dv| &dv.source);
+    let target = set.map_or(DvTarget::Keep, |dv| dv.target);
+    if !encode_rules_out(source, target, probed, Some(video), container) {
+        return;
+    }
+
+    let offered = offered_targets(probed, Some(video), source, container, files);
+    let set = video.dolby_vision.get_or_insert_with(DolbyVision::default);
+    set.target = first_target(&offered);
+}
+
+/// The targets the Dolby Vision section offers for RPUs from `source`.
+/// `video` holds the track's intents. The targets that the track's encode
+/// rules out are left out
+fn offered_targets(
+    probed: &VideoTrack,
+    video: Option<&VideoIntents>,
+    source: &RpuSource,
+    container: &ContainerInfo,
+    files: &HdrMetadataFiles,
+) -> Vec<DvTarget> {
+    let mut targets = targets(probed, source, files);
+    targets.retain(|target| !encode_rules_out(source, *target, probed, video, container));
+
+    targets
 }
 
 /// Apply `edit` to the Dolby Vision set. A section that is off has none,
@@ -703,7 +756,7 @@ fn widget<'a>(
                 rpu_sources: (rpu_sources.into_iter())
                     .filter_map(|(source, offered)| offered.then_some(source))
                     .collect(),
-                targets: targets(probed, &set.source, files),
+                targets: offered_targets(probed, video, &set.source, &probe.container, files),
                 start_profile,
                 start_enhancement: rpu.and_then(|rpu| rpu.enhancement),
                 active_area: rpu.and_then(|rpu| rpu.active_area),
@@ -834,6 +887,13 @@ mod tests {
             video = apply_to(probe, files, Some(video), edit.clone());
         }
         video.dolby_vision.expect("the section is on")
+    }
+
+    /// The source and the target of the set `video` holds
+    fn source_and_target(video: &VideoIntents) -> Option<(RpuSource, DvTarget)> {
+        let dv = video.dolby_vision.as_ref()?;
+
+        Some((dv.source.clone(), dv.target))
     }
 
     /// A Matroska file holding a PQ track without Dolby Vision. Its frames
@@ -1113,6 +1173,89 @@ mod tests {
     fn a_section_that_is_off_takes_no_edit() {
         let off = apply(None, VideoEdit::Target(DvTarget::Mel));
         assert_eq!(off, VideoIntents::default(), "no set to edit");
+    }
+
+    #[test]
+    fn an_encode_converts_the_profile_7_rpus_of_the_track() {
+        let converted = Some((RpuSource::Track, DvTarget::Profile81));
+        let encoded = apply(None, VideoEdit::Encode(true));
+        assert_eq!(source_and_target(&encoded), converted);
+
+        // a set that keeps the enhancement layer moves to 8.1 too
+        let on = apply(None, VideoEdit::DolbyVision(true));
+        let mel = apply(Some(on), VideoEdit::Target(DvTarget::Mel));
+        let encoded_mel = apply(Some(mel), VideoEdit::Encode(true));
+        assert_eq!(source_and_target(&encoded_mel), converted);
+        let picked_mel = apply(Some(encoded_mel), VideoEdit::Target(DvTarget::Mel));
+        assert_eq!(source_and_target(&picked_mel), converted);
+
+        let removed = apply(Some(picked_mel), VideoEdit::Target(DvTarget::Removed));
+        let encoded_again = apply(Some(removed), VideoEdit::Encode(true));
+        assert_eq!(
+            source_and_target(&encoded_again),
+            Some((RpuSource::Track, DvTarget::Removed))
+        );
+
+        // generated RPUs name no enhancement layer, so their `Keep` stays
+        let generated = VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                source: RpuSource::Hdr10Plus {
+                    peak: PeakSource::default(),
+                    file: None,
+                },
+                ..DolbyVision::default()
+            }),
+            ..VideoIntents::default()
+        };
+        let encoded_generated = apply(Some(generated.clone()), VideoEdit::Encode(true));
+        assert_eq!(encoded_generated.dolby_vision, generated.dolby_vision);
+
+        // turning the encode off leaves the set at 8.1
+        let off = apply(Some(encoded), VideoEdit::Encode(false));
+        assert_eq!(source_and_target(&off), converted);
+    }
+
+    #[test]
+    fn the_targets_leave_out_what_the_encode_rules_out() {
+        let (probe, none) = (probe(), HdrMetadataFiles::new());
+        let probed = probe.video(0).expect("track 0 is the video track");
+        let offered = |video: &VideoIntents| {
+            let own = RpuSource::Track;
+            offered_targets(probed, Some(video), &own, &probe.container, &none)
+        };
+        let keeps_layer = [DvTarget::Mel, DvTarget::Keep];
+
+        let plain = offered(&VideoIntents::default());
+        assert!(keeps_layer.iter().all(|target| plain.contains(target)));
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let encoded_targets = offered(&encoded);
+        assert!(
+            !keeps_layer
+                .iter()
+                .any(|target| encoded_targets.contains(target))
+        );
+        assert!(encoded_targets.contains(&DvTarget::Profile81));
+
+        // nothing is written into AV1, so nothing is ruled out
+        let av1 = apply(Some(encoded), VideoEdit::Codec(VideoCodec::Av1));
+        assert_eq!(offered(&av1), plain);
+    }
+
+    #[test]
+    fn picking_av1_takes_back_the_dolby_vision_and_the_hdr10plus() {
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let both = apply(Some(encoded), VideoEdit::Hdr10Plus(true));
+        assert!(both.dolby_vision.is_some() && both.hdr10plus.is_some());
+
+        let av1 = apply(Some(both), VideoEdit::Codec(VideoCodec::Av1));
+        assert!(av1.dolby_vision.is_none() && av1.hdr10plus.is_none());
+
+        // HEVC converts the RPUs again
+        let hevc = apply(Some(av1), VideoEdit::Codec(VideoCodec::Hevc));
+        assert_eq!(
+            source_and_target(&hevc),
+            Some((RpuSource::Track, DvTarget::Profile81))
+        );
     }
 
     #[test]

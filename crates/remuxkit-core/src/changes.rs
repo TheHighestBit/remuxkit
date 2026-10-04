@@ -9,8 +9,8 @@ use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
     HdrMetadataFiles, Intents, Preset, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    VideoEncode, VideoIntents, attachment_name, derived_baseline, has_hdr10plus, kbps_label,
-    kept_values, starting_rpu,
+    VideoEncode, VideoIntents, attachment_name, crf_label, derived_baseline, has_hdr10plus,
+    kbps_label, kept_values, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -418,7 +418,7 @@ impl Change {
                         .joiner(" ")
                         .span(Role::Strong, to.codec.probe_name())
                         .joiner(" · ")
-                        .quiet(format!("crf {}", to.crf))
+                        .quiet(crf_label(to.crf))
                         .joiner(" · ")
                         .quiet(preset_label(to.preset))
                         .maybe(*cropped, |line, (width, height)| {

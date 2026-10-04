@@ -54,14 +54,16 @@ pub(super) fn tracks<'a>(
             None => r.and_then(|r| edits.parked.iter().find(|t| t.track_ref() == r)),
         };
         let derived = r.filter(|r| r.is_derived());
-        let encode = derived
-            .and_then(|r| edits.spec.transform(r))
-            .and_then(Intents::audio_encode);
+        let intents = r.and_then(|r| edits.spec.transform(r));
+        let audio_encode = derived.and(intents).and_then(Intents::audio_encode);
+        let video_encode = intents.and_then(Intents::video_encode);
 
         let mut row = match (track, derived) {
-            (Track::Audio(a), Some(_)) => derived_row(a, selection, encode),
+            (Track::Audio(a), Some(_)) => derived_row(a, selection, audio_encode),
             (Track::Audio(a), None) => audio_row(a, selection),
-            (Track::Video(v), _) => video_row(v, &sources[source].container, selection),
+            (Track::Video(v), _) => {
+                video_row(v, &sources[source].container, selection, video_encode)
+            }
             (Track::Subtitle(s), _) => subtitle_row(s, selection),
             (Track::Other { codec_type, .. }, _) => TrackRow {
                 title: Some(codec_type.clone()),
@@ -72,10 +74,13 @@ pub(super) fn tracks<'a>(
         row.id = r;
         row.derived_from = derived.map(TrackRef::base);
         row.kept = kept.is_some();
-        // a derived track is as big as its encode is estimated to be
+        // a derived track and an encoded video track are as big as their
+        // encodes are estimated to be
         row.size = track.common().and_then(|c| {
             if derived.is_some() {
-                encoded_size(Encode::Audio(encode?), c, &sources[source])
+                encoded_size(Encode::Audio(audio_encode?), c, &sources[source])
+            } else if let Some(video_encode) = video_encode {
+                encoded_size(Encode::Video(video_encode), c, &sources[source])
             } else {
                 sources[source].track_size(c)
             }

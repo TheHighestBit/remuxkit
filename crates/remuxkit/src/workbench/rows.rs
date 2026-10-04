@@ -10,8 +10,8 @@ use remuxkit_core::probe::{
     VideoTrack,
 };
 use remuxkit_core::spec::{
-    AudioEncode, Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection, derived_baseline,
-    kbps_label,
+    AudioEncode, Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection, VideoEncode, crf_label,
+    derived_baseline, kbps_label,
 };
 
 use super::labels::{
@@ -97,21 +97,39 @@ pub(super) struct TrackRow<'a> {
     pub(super) warnings: Vec<String>,
 }
 
+/// The row of the video track `v`. With an `encode`, FORMAT shows what the
+/// encode makes of the track, such as `HEVC · 3840×1608 · crf 18`
 pub(super) fn video_row<'a>(
     v: &'a VideoTrack,
     container: &ContainerInfo,
     selection: Option<&'a TrackSelection>,
+    encode: Option<VideoEncode>,
 ) -> TrackRow<'a> {
-    let mut facts = vec![
-        codec_label(&v.common.codec).to_owned(),
-        format!("{}×{}", v.width, v.height),
-    ];
-    facts.extend(v.bit_depth.map(|d| format!("{d}-bit")));
-    facts.extend(v.frame_rate.map(|r| format!("{} fps", format_fps(r))));
-    facts.extend(v.common.bit_rate.map(format_bitrate));
-    if v.bitstream.as_ref().is_some_and(|b| b.interlaced) {
-        facts.push("interlaced".to_owned());
-    }
+    let facts = match encode {
+        Some(encode) => {
+            let (width, height) = v.shown_size();
+            let (width, height) = encode.picture_size(width, height);
+            vec![
+                encode.codec.to_string(),
+                format!("{width}×{height}"),
+                crf_label(encode.crf),
+            ]
+        }
+        None => {
+            let mut facts = vec![
+                codec_label(&v.common.codec).to_owned(),
+                format!("{}×{}", v.width, v.height),
+            ];
+            facts.extend(v.bit_depth.map(|d| format!("{d}-bit")));
+            facts.extend(v.frame_rate.map(|r| format!("{} fps", format_fps(r))));
+            facts.extend(v.common.bit_rate.map(format_bitrate));
+            if v.bitstream.as_ref().is_some_and(|b| b.interlaced) {
+                facts.push("interlaced".to_owned());
+            }
+
+            facts
+        }
+    };
 
     let mut row = common_row(&v.common, &v.common, selection, facts);
     row.chips.extend(hdr_chips(v));
@@ -631,10 +649,34 @@ fn flag_label(flag: TrackFlag) -> &'static str {
 #[cfg(test)]
 mod tests {
     use remuxkit_core::probe::Track;
-    use remuxkit_core::spec::AudioCodec;
-    use remuxkit_core::testing::audio;
+    use remuxkit_core::spec::{AudioCodec, PictureCrop};
+    use remuxkit_core::testing::{audio, hdr10, x265_encode};
 
     use super::*;
+
+    #[test]
+    fn an_encoded_video_row_shows_what_its_encode_makes() {
+        let Track::Video(mut source) = hdr10(0) else {
+            unreachable!()
+        };
+        (source.width, source.height) = (3840, 2160);
+        let container = ContainerInfo::default();
+        let letterbox = PictureCrop {
+            left: 0,
+            right: 0,
+            top: 276,
+            bottom: 276,
+        };
+        let encode = VideoEncode {
+            crop: Some(letterbox),
+            ..x265_encode()
+        };
+
+        let encoded = video_row(&source, &container, None, Some(encode));
+        assert_eq!(encoded.format, "HEVC · 3840×1608 · crf 18");
+        let kept = video_row(&source, &container, None, None);
+        assert!(kept.format.starts_with("HEVC · 3840×2160"));
+    }
 
     #[test]
     fn a_derived_row_shows_what_its_encode_makes_and_starts_at_its_baseline() {

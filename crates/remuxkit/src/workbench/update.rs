@@ -13,7 +13,7 @@ use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
     AttachmentSelection, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, TrackTransform, kept_values, same_path,
+    TrackSelection, TrackTransform, VideoIntents, kept_values, same_path,
 };
 
 use super::processing::{self, Pane, Scope};
@@ -434,6 +434,15 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                 }
                 (TransformChange::TrackSync(_), Some(intents)) => {
                     set_intents(spec, *track, intents.with_sync(None));
+                }
+                // a Dolby Vision or HDR10+ line takes back every video intent
+                // but the encode
+                (_, Some(Intents::Video(video))) => {
+                    let encode_alone = VideoIntents {
+                        encode: video.encode,
+                        ..VideoIntents::default()
+                    };
+                    set_intents(spec, *track, Intents::Video(encode_alone));
                 }
                 _ => spec.transforms.retain(|t| t.track != *track),
             }
@@ -2520,6 +2529,37 @@ mod tests {
         *b.edits.spec.extracts[0].path_mut() = "picked.bin".into();
         b.send(encode_edit(AudioEdit::Encode(true)));
         assert_eq!(extracted_ext(&b).as_deref(), Some("bin"));
+    }
+
+    #[test]
+    fn the_reset_of_a_dolby_vision_line_keeps_the_encode() {
+        let mut b = Bench::new(vec![info(vec![dolby_vision_7(0), audio(1, true)])]);
+        matroska(&mut b.context.sources[0]);
+        b.send(Message::VideoEdit(input(0), VideoEdit::Encode(true)));
+        let video = |b: &Bench| {
+            let transform = b.edits.spec.transform(input(0));
+            transform.and_then(Intents::video).cloned()
+        };
+        let both = video(&b).expect("the encode is on");
+        assert!(both.encode.is_some() && both.dolby_vision.is_some());
+
+        let lines = changes(&b.edits.spec, &b.context);
+        let is_dolby_vision = |c: &&Change| {
+            matches!(
+                c,
+                Change::Transform {
+                    change: TransformChange::DolbyVision { .. },
+                    ..
+                }
+            )
+        };
+        let line = lines.iter().find(is_dolby_vision);
+        b.reset(line.expect("the conversion has a line"));
+        let encode_alone = VideoIntents {
+            encode: both.encode,
+            ..VideoIntents::default()
+        };
+        assert_eq!(video(&b), Some(encode_alone));
     }
 
     #[test]
