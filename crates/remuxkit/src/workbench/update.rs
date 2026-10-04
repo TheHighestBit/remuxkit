@@ -162,7 +162,7 @@ pub fn update(
                 return Task::none();
             };
             let intents = processing::audio_edited(spec.transform(track), source, edit);
-            follow_codec(spec, track, &source.common, |spec| {
+            follow_codec(spec, parked, sources, track, |spec| {
                 set_intents(spec, track, intents);
             });
         }
@@ -181,8 +181,9 @@ pub fn update(
                 return Task::none();
             };
 
-            // past the source track's row and the rows already derived from it
-            let last = order.iter().rposition(|r| r.base() == base);
+            // past the source track's row and the rows derived from it with
+            // lower numbers
+            let last = order.iter().rposition(|r| r.base() == base && *r < derived);
             order.insert(last.map_or(order.len(), |at| at + 1), derived);
             include(spec, order, selection, sources);
             let encode = Some(processing::starting_derived_encode(audio));
@@ -421,13 +422,9 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                     remove(spec, parked, order, *track);
                 }
                 (TransformChange::AudioEncode { .. }, Some(intents)) => {
-                    let unencoded = |spec: &mut RemuxSpec| {
+                    follow_codec(spec, parked, sources, *track, |spec| {
                         set_intents(spec, *track, intents.with_encode(None));
-                    };
-                    match sources.get(track.source).and_then(|p| p.audio(track.id)) {
-                        Some(source) => follow_codec(spec, *track, &source.common, unencoded),
-                        None => unencoded(spec),
-                    }
+                    });
                 }
                 (TransformChange::TrackSync(_), Some(intents)) => {
                     set_intents(spec, *track, intents.with_sync(None));
@@ -667,18 +664,29 @@ fn extraction_extension(
 }
 
 /// Apply `edit` to the spec. The extraction of `track` then takes the
-/// extension of the codec that the edit leaves the track with. `common`
-/// is the track as probed
+/// extension of the codec that the edit leaves the track with. An
+/// extraction the track can no longer have is dropped
 fn follow_codec(
     spec: &mut RemuxSpec,
+    parked: &[TrackSelection],
+    sources: &[MediaInfo],
     track: TrackRef,
-    common: &TrackCommon,
     edit: impl FnOnce(&mut RemuxSpec),
 ) {
+    let Some(common) = source_track(sources, track) else {
+        edit(spec);
+        return;
+    };
     let before = extraction_extension(spec, track, common);
     edit(spec);
     let after = extraction_extension(spec, track, common);
     replace_extraction_extension(spec, track, before, after);
+
+    let mut selections = spec.tracks.iter().chain(parked);
+    let selection = selections.find(|t| t.track_ref() == track);
+    if selection.is_some_and(|s| !extractable(spec, sources, s)) {
+        drop_extraction(spec, ExtractRef::Track(track));
+    }
 }
 
 /// Give the extraction of `track` the extension `to` when its path ends in
@@ -695,10 +703,19 @@ fn replace_extraction_extension(
         return;
     };
     let subject = ExtractRef::Track(track);
+    let others: Vec<PathBuf> = (spec.extracts.iter())
+        .filter(|e| e.subject() != subject)
+        .map(|e| e.path().to_owned())
+        .collect();
     for extraction in spec.extracts.iter_mut().filter(|e| e.subject() == subject) {
         let path = extraction.path_mut();
         if path.extension().is_some_and(|ext| ext == from) {
             path.set_extension(to);
+            // a taken name gets the track's ref, as a new extraction's does
+            if others.iter().any(|other| same_path(other, path)) {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                path.set_file_name(format!("{stem}.{track}.{to}"));
+            }
         }
     }
 }
@@ -2571,12 +2588,12 @@ mod tests {
             [input(1), input(2), derived(), second, input(3)]
         );
 
-        // a number a removed row leaves free is taken again
+        // a number a removed row leaves free is taken again, in its place
         b.send(Message::Remove(derived()));
         b.send(Message::AddDerived(input(2)));
         assert_eq!(
             b.edits.order,
-            [input(1), input(2), second, derived(), input(3)]
+            [input(1), input(2), derived(), second, input(3)]
         );
     }
 

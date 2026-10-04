@@ -18,7 +18,7 @@ pub use transform::{
     default_layout, kbps_label, offers, starting_rpu, targets,
 };
 pub(crate) use transform::{has_hdr10plus, is_hlg, is_pq, is_wide_gamut, transfer_is};
-pub use validate::SpecError;
+pub use validate::{SpecError, exceeds_flac};
 
 /// What each HDR metadata file a spec names holds, by path
 pub type HdrMetadataFiles = HashMap<PathBuf, Result<HdrMetadataFile, HdrMetadataFileError>>;

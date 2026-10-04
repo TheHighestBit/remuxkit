@@ -275,16 +275,14 @@ impl TrackSet {
         self.has_video
     }
 
-    /// The UIDs drawn for the derived tracks, in output order
-    pub(super) fn derived_uids(&self) -> Vec<u64> {
-        let derived = self.tracks.iter().filter_map(|track| match track {
-            OutputTrack::Spliced(track) if track.derived => {
-                Some(self.spliced[&(track.from, track.number)].uid)
-            }
-            OutputTrack::Kept(_) | OutputTrack::Spliced(_) => None,
+    /// The UIDs of the spliced tracks, in output order
+    pub(super) fn spliced_uids(&self) -> Vec<u64> {
+        let spliced = self.tracks.iter().filter_map(|track| match track {
+            OutputTrack::Spliced(track) => Some(self.spliced[&(track.from, track.number)].uid),
+            OutputTrack::Kept(_) => None,
         });
 
-        derived.collect()
+        spliced.collect()
     }
 
     /// Takes `entry`, the data of the entry that track `number` has in the
@@ -424,8 +422,9 @@ impl TrackSet {
 
     /// The entry of the spliced track `track`. Its codec fields are the
     /// ones ffmpeg wrote. Its language, its flags and its name are those
-    /// of the source track the encode reads, since ffmpeg writes none. A
-    /// derived track has its default flag off and no name
+    /// of the source track the encode reads, since ffmpeg writes none. It
+    /// is enabled, as mkvmerge writes an encoded track. A derived track has
+    /// its default flag off and no name
     fn write_spliced_entry(
         &self,
         out: &mut Vec<u8>,
@@ -451,8 +450,7 @@ impl TrackSet {
         for field in children(fed)? {
             match field.header.id {
                 id::FLAG_DEFAULT | id::NAME if track.derived => {}
-                id::FLAG_ENABLED
-                | id::FLAG_DEFAULT
+                id::FLAG_DEFAULT
                 | id::FLAG_FORCED
                 | id::FLAG_HEARING_IMPAIRED
                 | id::FLAG_VISUAL_IMPAIRED
@@ -855,7 +853,7 @@ mod tests {
         );
         let output = with_spliced(&tracks, &HashMap::new()).unwrap();
         assert_eq!(output, expected.bytes());
-        assert_eq!(tracks.derived_uids(), Vec::<u64>::new());
+        assert_eq!(tracks.spliced_uids(), [uid(2)]);
 
         // when the copy meets Tracks, the kept entries alone go out
         let first = written(|o, h, d| tracks.write_tracks(o, h, d, None), &source());
@@ -881,7 +879,7 @@ mod tests {
         let entry = ffmpeg_entry(ac3_fields(true));
         let (drawn, _) = tracks.take_encoded_entry(2, 1, &entry).unwrap();
         assert!(drawn != 0 && drawn != uid(1) && drawn != uid(2));
-        assert_eq!(tracks.derived_uids(), [drawn]);
+        assert_eq!(tracks.spliced_uids(), [drawn]);
         assert!(tracks.uids().contains(&drawn));
 
         let own = vec![

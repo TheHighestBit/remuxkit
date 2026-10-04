@@ -57,6 +57,13 @@ pub enum JobError {
     #[error("the conversion could not read or write a file")]
     ConversionIo(#[source] std::io::Error),
 
+    #[error("the encode failed{}", error_list(errors))]
+    Encode { errors: Vec<String> },
+
+    /// A copy that only encodes could not read or write one of its files
+    #[error("the encode could not read or write a file")]
+    EncodeIo(#[source] std::io::Error),
+
     #[error("failed to read the tool's output")]
     Io(#[from] std::io::Error),
 

@@ -25,15 +25,23 @@ pub(super) struct Statistics {
     start: Option<Duration>,
     /// The latest block time plus its duration
     end: Duration,
+    /// The time of the block added last
+    last: Option<Duration>,
 }
 
 impl Statistics {
-    /// A block at `time` in the Segment, lasting `duration`
+    /// A block at `time` in the Segment, lasting `duration`. A block of no
+    /// duration lasts as long as the time since the block before it
     pub(super) fn add(&mut self, time: Duration, duration: Duration, bytes: u64) {
         self.frames += 1;
         self.bytes += bytes;
         self.start = Some(self.start.map_or(time, |start| start.min(time)));
+        let since = self
+            .last
+            .map_or(Duration::ZERO, |last| time.saturating_sub(last));
+        let duration = if duration.is_zero() { since } else { duration };
         self.end = self.end.max(time + duration);
+        self.last = Some(time);
     }
 
     fn duration(&self) -> Duration {
@@ -87,9 +95,9 @@ pub(super) struct TagEdits<'a> {
     pub(super) drop_chapters: bool,
     /// Of the rewritten and the spliced tracks, by UID
     pub(super) statistics: HashMap<u64, Statistics>,
-    /// The UIDs of the derived tracks. The source has no Tag for them, so
-    /// each gets one with its statistics
-    pub(super) derived: Vec<u64>,
+    /// The UIDs of the spliced tracks. Each the source has no Tag for gets
+    /// one with its statistics
+    pub(super) spliced: Vec<u64>,
     /// When the statistics are written
     pub(super) date: SystemTime,
 }
@@ -133,10 +141,11 @@ impl Tags {
     /// is written
     pub(super) fn write(&self, out: &mut Vec<u8>, edits: &TagEdits) -> Result<bool, Error> {
         let mut data = Vec::new();
+        let mut counted = Vec::new();
         for tag in &self.tags {
-            write_tag(&mut data, tag, edits)?;
+            counted.extend(write_tag(&mut data, tag, edits)?);
         }
-        for uid in &edits.derived {
+        for uid in edits.spliced.iter().filter(|uid| !counted.contains(uid)) {
             let statistics = edits.statistics.get(uid).copied().unwrap_or_default();
             write_statistics_tag(&mut data, *uid, &statistics, edits.date);
         }
@@ -145,7 +154,7 @@ impl Tags {
             return Ok(false);
         }
 
-        // a source without Tags gets the element for its derived tracks
+        // a source without Tags gets the element for its spliced tracks
         let header = self.header.unwrap_or(Header::new(id::TAGS, 0));
         write_master(out, header, self.crc, &data);
         Ok(true)
@@ -178,8 +187,9 @@ fn write_statistics_tag(out: &mut Vec<u8>, uid: u64, statistics: &Statistics, da
 
 /// `tag` without its dropped targets. A Tag that loses all its targets of
 /// one kind is left out, since without them it would apply to every
-/// track, edition, chapter or attachment
-fn write_tag(out: &mut Vec<u8>, tag: &[u8], edits: &TagEdits) -> Result<(), Error> {
+/// track, edition, chapter or attachment. Returns the UID of the track
+/// whose statistics the Tag holds
+fn write_tag(out: &mut Vec<u8>, tag: &[u8], edits: &TagEdits) -> Result<Option<u64>, Error> {
     let header = Header::parse(tag)?;
     let data = &tag[header.len()..];
     let fields = children(data)?;
@@ -198,16 +208,17 @@ fn write_tag(out: &mut Vec<u8>, tag: &[u8], edits: &TagEdits) -> Result<(), Erro
             .all(|(id, uid)| edits.drops(*id, *uid))
     });
     if emptied {
-        return Ok(());
+        return Ok(None);
     }
 
     let kept: Vec<_> = (targets.iter())
         .filter(|(id, uid)| !edits.drops(*id, *uid))
         .collect();
-    let statistics = match kept[..] {
-        [(id::TAG_TRACK_UID, uid)] => edits.statistics.get(uid),
+    let counted = match kept[..] {
+        [(id::TAG_TRACK_UID, uid)] => edits.statistics.get(uid).map(|s| (*uid, s)),
         _ => None,
     };
+    let statistics = counted.map(|(_, statistics)| statistics);
 
     rebuild(out, header, data, |out, field| {
         match (field.header.id, statistics) {
@@ -224,7 +235,9 @@ fn write_tag(out: &mut Vec<u8>, tag: &[u8], edits: &TagEdits) -> Result<(), Erro
             _ => out.extend_from_slice(field.bytes),
         }
         Ok(())
-    })
+    })?;
+
+    Ok(counted.map(|(uid, _)| uid))
 }
 
 /// `simple_tag` with its value from `statistics` when it names one
@@ -278,7 +291,7 @@ mod tests {
             output_uids: kept,
             drop_chapters,
             statistics: HashMap::new(),
-            derived: Vec::new(),
+            spliced: Vec::new(),
             date: UNIX_EPOCH + Duration::from_secs(2_000_000_000),
         }
     }

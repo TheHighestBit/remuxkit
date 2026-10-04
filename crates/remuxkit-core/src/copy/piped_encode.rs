@@ -9,6 +9,7 @@ use super::{Encoding, Failure};
 use crate::backends::ffmpeg::{Log, piped_command, read_log_blocking};
 use crate::dovi;
 use crate::matroska::{self, Copier, Encoded, EncodedStream};
+use crate::spec::TrackRef;
 
 /// What the reader thread sends. It is the next entry or block of the
 /// encoded stream, or the error that stopped the reading
@@ -24,6 +25,7 @@ type Returned = Result<Encoded, matroska::Error>;
 /// channel. Another thread reads the log on stderr
 pub(super) struct PipedEncode {
     fed: u64,
+    track: TrackRef,
     child: Arc<Mutex<Child>>,
     /// `None` once the feed has ended
     stdin: Option<ChildStdin>,
@@ -62,6 +64,7 @@ impl PipedEncode {
 
         Ok(PipedEncode {
             fed: encoding.fed,
+            track: encoding.track,
             child: Arc::new(Mutex::new(child)),
             stdin: Some(stdin),
             returned,
@@ -136,7 +139,7 @@ impl PipedEncode {
 
         // several ffmpegs run in one copy, so the warning names its track
         let concealed = log.concealed_warning();
-        let concealed = concealed.map(|warning| format!("track {}: {warning}", self.fed));
+        let concealed = concealed.map(|warning| format!("audio #{}: {warning}", self.track));
 
         Ok(concealed.into_iter().chain(log.change_warnings()).collect())
     }
@@ -176,9 +179,9 @@ impl PipedEncode {
         let mut errors: Vec<String> = log.errors.into();
         // an exit code of 0 and no error line would say nothing
         if code == Some(0) {
-            let fed = self.fed;
+            let track = self.track;
             errors.push(format!(
-                "ffmpeg exited before the feed of track {fed} ended"
+                "ffmpeg exited before the feed of audio #{track} ended"
             ));
         }
 

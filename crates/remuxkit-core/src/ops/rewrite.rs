@@ -161,6 +161,9 @@ pub(crate) fn add(
         edits: CopyEdits {
             tracks,
             fed: ffmpegs.iter().map(|encoding| encoding.fed).collect(),
+            names: (ffmpegs.iter())
+                .map(|encoding| (encoding.fed, format!("audio #{}", encoding.track)))
+                .collect(),
             drop_chapters: !spec.keep_chapters,
         },
         encodes: ffmpegs,
@@ -228,6 +231,7 @@ fn fed_encodings(encodes: &Encodes, input: &MediaInfo) -> Vec<Encoding> {
 
         ffmpegs.push(Encoding {
             fed: number,
+            track: TrackRef::input(id),
             args: encode_args(&EncodeInput::Feed, &outputs),
             tracks,
         });

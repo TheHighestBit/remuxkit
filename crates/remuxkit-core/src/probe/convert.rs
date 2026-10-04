@@ -331,6 +331,16 @@ impl From<RawStream> for Track {
     }
 }
 
+/// ffprobe guesses the duration of a Matroska audio track that starts
+/// late. The `DURATION` tag holds the track's own
+fn duration_secs(raw: &RawStream) -> Option<f64> {
+    let tagged = tag(raw, "DURATION").and_then(|s| s.parse::<TagDuration>().ok().map(|d| d.0));
+    match raw.codec_type.as_str() {
+        "audio" => tagged.or(raw.duration),
+        _ => raw.duration.or(tagged),
+    }
+}
+
 fn common(raw: &RawStream) -> TrackCommon {
     TrackCommon {
         index: raw.index,
@@ -350,9 +360,7 @@ fn common(raw: &RawStream) -> TrackCommon {
         original: raw.disposition.original != 0,
         text_descriptions: raw.disposition.descriptions != 0,
         start_secs: raw.start_time,
-        duration_secs: raw.duration.or_else(|| {
-            tag(raw, "DURATION").and_then(|s| s.parse::<TagDuration>().ok().map(|d| d.0))
-        }),
+        duration_secs: duration_secs(raw),
         bit_rate: raw
             .bit_rate
             .or_else(|| tag(raw, "BPS").and_then(|s| s.parse().ok())),

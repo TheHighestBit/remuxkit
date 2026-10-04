@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::Error;
 use super::ebml::Child;
 use super::id;
@@ -41,8 +43,9 @@ pub(super) struct FlacTotals {
 }
 
 impl FlacTotals {
-    /// Counts `frame`, one FLAC frame as a block holds it
-    pub(super) fn add(&mut self, frame: &[u8]) -> Result<(), Error> {
+    /// Counts `frame`, one FLAC frame as a block holds it. Returns how
+    /// long the frame lasts when its header gives its sample rate
+    pub(super) fn add(&mut self, frame: &[u8]) -> Result<Option<Duration>, Error> {
         let samples = block_size(frame)
             .ok_or_else(|| Error::Format("a FLAC frame's header cannot be read".to_owned()))?;
         self.samples += u64::from(samples);
@@ -50,7 +53,8 @@ impl FlacTotals {
         let (shortest, longest) = self.frame_sizes.unwrap_or((length, length));
         self.frame_sizes = Some((shortest.min(length), longest.max(length)));
 
-        Ok(())
+        let rate = sample_rate(frame);
+        Ok(rate.map(|rate| Duration::from_secs_f64(f64::from(samples) / f64::from(rate))))
     }
 
     /// `codec_private` with the totals in its STREAMINFO. The MD5 of the
@@ -115,6 +119,18 @@ fn block_size(frame: &[u8]) -> Option<u32> {
         code @ 8..=15 => Some(256 << (code - 8)),
         _ => None,
     }
+}
+
+/// The sample rate the header of the FLAC frame `frame` gives, in Hz.
+/// `None` when the header leaves it to the STREAMINFO or codes it in the
+/// bytes after the block size
+fn sample_rate(frame: &[u8]) -> Option<u32> {
+    let rates = [
+        0, 88_200, 176_400, 192_000, 8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000,
+    ];
+    let code = usize::from(*frame.get(2)? & 0x0F);
+
+    rates.get(code).copied().filter(|rate| *rate != 0)
 }
 
 #[cfg(test)]

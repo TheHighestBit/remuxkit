@@ -1,7 +1,8 @@
 use iced::widget::{column, pick_list};
 use remuxkit_core::probe::AudioTrack;
 use remuxkit_core::spec::{
-    AudioCodec, AudioEncode, AudioIntents, Downmix, Intents, TrackRef, kbps_label,
+    AudioCodec, AudioEncode, AudioIntents, Downmix, Intents, Takes, TrackRef, exceeds_flac,
+    kbps_label,
 };
 
 use crate::theme::{self, Element};
@@ -55,10 +56,10 @@ pub(in crate::workbench) fn audio_edited(
 }
 
 /// The encode the switch starts `source` at. A lossless track starts at
-/// FLAC. FLAC keeps every sample. A lossy track starts at AC-3. Most
-/// players play AC-3
+/// FLAC. FLAC keeps every sample. A track with samples FLAC cannot hold
+/// starts at AC-3.
 fn starting_encode(source: &AudioTrack) -> AudioEncode {
-    let codec = match source.is_lossless() {
+    let codec = match source.is_lossless() && !exceeds_flac(source) {
         true => AudioCodec::Flac,
         false => AudioCodec::Ac3,
     };
@@ -89,7 +90,8 @@ fn encode_at_highest_rate(codec: AudioCodec, source: &AudioTrack) -> AudioEncode
 /// `source`. A downmix the pickers do not offer is dropped. A rate they do
 /// not offer becomes the highest they do. A lossless codec takes no rate
 fn match_encode_to_pickers(mut encode: AudioEncode, source: &AudioTrack) -> AudioEncode {
-    if !downmixes(encode.codec, source.channels).contains(&encode.downmix) {
+    let layout = source.channel_layout.as_deref();
+    if !downmixes(encode.codec, source.channels, layout).contains(&encode.downmix) {
         encode.downmix = None;
     }
 
@@ -101,14 +103,21 @@ fn match_encode_to_pickers(mut encode: AudioEncode, source: &AudioTrack) -> Audi
 }
 
 /// The channels picker's entries for an encode to `codec` of a track with
-/// `channels` channels, widest first. The first entry is no downmix. It
-/// keeps the track's channels, or the most the encoder writes. Each
-/// downmix to fewer channels follows
-fn downmixes(codec: AudioCodec, channels: Option<u32>) -> Vec<Option<Downmix>> {
+/// `channels` channels in `layout`, widest first. The first entry is no
+/// downmix. It keeps the track's channels, or the most the encoder writes.
+/// Each downmix to fewer channels follows. A layout the encoder refuses
+/// also gets the downmix to as many channels
+fn downmixes(
+    codec: AudioCodec,
+    channels: Option<u32>,
+    layout: Option<&str>,
+) -> Vec<Option<Downmix>> {
     let kept = channels.map(|channels| channels.min(codec.max_channels()));
-    let fewer = Downmix::ALL
-        .into_iter()
-        .filter(|mix| kept.is_none_or(|kept| mix.channels() < kept));
+    let refused = layout.is_some_and(|layout| codec.takes(layout) == Takes::Refused);
+    let fewer = Downmix::ALL.into_iter().filter(|mix| {
+        kept.is_none_or(|kept| mix.channels() < kept)
+            || (refused && Some(mix.channels()) == channels)
+    });
 
     std::iter::once(None).chain(fewer.rev().map(Some)).collect()
 }
@@ -250,7 +259,8 @@ pub(super) fn view<'a>(
         downmix,
         encoded: AudioEncode { downmix, ..encode }.encoded_channels(source.channels),
     };
-    let entries: Vec<Channels> = downmixes(encode.codec, source.channels)
+    let layout = source.channel_layout.as_deref();
+    let entries: Vec<Channels> = downmixes(encode.codec, source.channels, layout)
         .into_iter()
         .map(entry)
         .collect();
@@ -393,18 +403,23 @@ mod tests {
     #[test]
     fn the_channels_picker_offers_each_downmix_to_fewer_channels() {
         let both = [None, Some(Downmix::Surround51), Some(Downmix::Stereo)];
-        assert_eq!(downmixes(AudioCodec::Flac, Some(8)), both);
+        assert_eq!(downmixes(AudioCodec::Flac, Some(8), None), both);
         // AC-3 writes 5.1 at most, so a downmix to 5.1 asks for nothing
         assert_eq!(
-            downmixes(AudioCodec::Ac3, Some(8)),
+            downmixes(AudioCodec::Ac3, Some(8), None),
             [None, Some(Downmix::Stereo)]
         );
         assert_eq!(
-            downmixes(AudioCodec::Flac, Some(6)),
+            downmixes(AudioCodec::Flac, Some(6), None),
             [None, Some(Downmix::Stereo)]
         );
-        assert_eq!(downmixes(AudioCodec::Flac, Some(2)), [None]);
-        assert_eq!(downmixes(AudioCodec::Opus, None), both, "unknown channels");
+        assert_eq!(downmixes(AudioCodec::Ac3, Some(6), Some("hexagonal")), both);
+        assert_eq!(downmixes(AudioCodec::Flac, Some(2), None), [None]);
+        assert_eq!(
+            downmixes(AudioCodec::Opus, None, None),
+            both,
+            "unknown channels"
+        );
 
         // a downmix the new codec does not offer is dropped
         let truehd = source("truehd", 8, "7.1");

@@ -56,6 +56,8 @@ pub(crate) struct CopyEdits {
     /// track a spliced track is made of is fed whether it is listed here
     /// or not
     pub(crate) fed: Vec<u64>,
+    /// How a message names each fed track, by its input number
+    pub(crate) names: BTreeMap<u64, String>,
     pub(crate) drop_chapters: bool,
 }
 
@@ -203,6 +205,8 @@ pub(crate) struct Copier {
     info: InfoFields,
     tracks: TrackSet,
     drop_chapters: bool,
+    /// How a message names each fed track, by its input number
+    names: BTreeMap<u64, String>,
     /// Info, Tracks and Chapters met so far. A later copy is left out
     met: Vec<Id>,
     /// The header that ended a cluster of unknown size, and its position
@@ -303,6 +307,7 @@ impl Copier {
             info: InfoFields::new()?,
             tracks,
             drop_chapters: edits.drop_chapters,
+            names: edits.names,
             met: Vec::new(),
             pending: None,
             seek_head_crc: false,
@@ -532,10 +537,14 @@ impl Copier {
         frame: Frame,
     ) -> Result<(), Error> {
         let counts = self.spliced.entry(uid).or_default();
-        counts.statistics.add(time, duration, frame.len() as u64);
-        if let Some(flac) = &mut counts.flac {
-            flac.add(frame)?;
+        let mut duration = duration;
+        if let Some(flac) = &mut counts.flac
+            && let Some(lasts) = flac.add(frame)?
+            && duration.is_zero()
+        {
+            duration = lasts;
         }
+        counts.statistics.add(time, duration, frame.len() as u64);
 
         Ok(())
     }
@@ -587,7 +596,7 @@ impl Copier {
             output_uids: self.tracks.uids(),
             drop_chapters: self.drop_chapters,
             statistics: rewritten.chain(spliced).collect(),
-            derived: self.tracks.derived_uids(),
+            spliced: self.tracks.spliced_uids(),
             date: self.info.date,
         };
         let mut tags = Vec::new();
@@ -943,8 +952,9 @@ impl Copier {
         );
         Err(Error::Format(match self.awaited_encode() {
             Some(from) if !awaits_frames => format!(
-                "the encode of track {from} is {secs:.1} s behind, with over {megabytes} MB of \
-                 the file held"
+                "the encode of {} is {secs:.1} s behind, with over {megabytes} MB of the file \
+                 held",
+                fed_name(&self.names, from)
             ),
             _ => format!(
                 "frames {secs:.1} s back are still to come, with over {megabytes} MB of the \
@@ -1141,7 +1151,8 @@ impl Copier {
             };
             if encode.feed_ended {
                 return Err(Error::Format(format!(
-                    "track {track} resumes after more than {} s without a block",
+                    "{} resumes after more than {} s without a block",
+                    fed_name(&self.names, track),
                     FEED_END_GAP.as_secs()
                 )));
             }
@@ -1390,6 +1401,11 @@ impl Copier {
 }
 
 /// Info's TimestampScale, nanoseconds per tick
+/// How a message names fed track `number`, of the names in `names`
+fn fed_name(names: &BTreeMap<u64, String>, number: u64) -> String {
+    (names.get(&number).cloned()).unwrap_or_else(|| format!("track {number}"))
+}
+
 pub(super) fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
     match children(info)?
         .into_iter()
@@ -1745,6 +1761,7 @@ mod tests {
         CopyEdits {
             tracks: tracks.collect(),
             fed: Vec::new(),
+            names: BTreeMap::new(),
             drop_chapters: false,
         }
     }
@@ -3684,6 +3701,7 @@ mod tests {
         CopyEdits {
             tracks: kept.collect(),
             fed: Vec::new(),
+            names: BTreeMap::new(),
             drop_chapters: false,
         }
     }

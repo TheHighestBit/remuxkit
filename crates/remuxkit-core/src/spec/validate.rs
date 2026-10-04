@@ -117,7 +117,7 @@ pub enum SpecError {
     #[error("track {track} is transformed, but the transform asks for nothing")]
     TransformEmpty { track: TrackRef },
 
-    #[error("track {track} is not a {kind} track")]
+    #[error("track {track} is not {} {kind} track", if *.kind == TrackKind::Audio { "an" } else { "a" })]
     TransformKind { track: TrackRef, kind: TrackKind },
 
     #[error(
@@ -706,8 +706,12 @@ fn encode_blockers(
     if let Some(format) = mpeg_stream(container) {
         errors.push(SpecError::EncodeContainer { track, format });
     }
+    // a downmix to as many channels moves them to another layout
+    let named = audio.channel_layout.as_deref();
+    let laid_out = named.or_else(|| audio.channels.and_then(default_layout));
     if let (Some(downmix), Some(channels)) = (downmix, audio.channels)
-        && downmix.channels() >= channels
+        && (downmix.channels() > channels
+            || (downmix.channels() == channels && laid_out == Some(downmix.layout())))
     {
         errors.push(SpecError::DownmixNotFewer {
             track,
@@ -773,7 +777,7 @@ fn mpeg_stream(container: &ContainerInfo) -> Option<&'static str> {
 
 /// Whether the samples of `audio` are more than FLAC holds: floats, or
 /// integers of more than 24 bits
-fn exceeds_flac(audio: &AudioTrack) -> bool {
+pub fn exceeds_flac(audio: &AudioTrack) -> bool {
     let codec = audio.common.codec.as_str();
     let wide = ["pcm_f", "pcm_s32", "pcm_u32", "pcm_s64"];
 
@@ -2850,6 +2854,9 @@ mod tests {
             [refused(6, Downmix::Surround51)]
         );
         assert_eq!(mixed(2, Downmix::Stereo), [refused(2, Downmix::Stereo)]);
+        let hexagonal = laid_out(6, Some("hexagonal"));
+        let to_51 = encode(AudioCodec::Ac3, Some(640), Some(Downmix::Surround51));
+        assert!(encode_errors(hexagonal, to_51).is_empty());
         assert_eq!(
             refused(2, Downmix::Stereo).to_string(),
             "track 1: a downmix to 2.0 needs more channels than the track's 2"

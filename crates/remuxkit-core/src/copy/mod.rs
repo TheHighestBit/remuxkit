@@ -37,6 +37,8 @@ pub(crate) struct Rewrite {
 pub(crate) struct Encoding {
     /// The input number of the track ffmpeg is fed
     pub(crate) fed: u64,
+    /// The track ffmpeg is fed. A message names the track by it
+    pub(crate) track: TrackRef,
     /// ffmpeg's arguments after the global ones
     pub(crate) args: Vec<OsString>,
     /// The track of each output stream, by output then by stream. A
@@ -123,6 +125,13 @@ pub(crate) fn rewrite(
 pub(crate) fn run(job: &Rewrite, ffmpeg: &Path, sink: &Sink) -> Result<JobOutcome, JobError> {
     match rewrite(job, ffmpeg, &mut |p| sink.progress(p), sink.cancel()) {
         Ok(warnings) => Ok(dovi::job_outcome(warnings, sink)),
+        Err(Failure::Pass(failure)) if job.conversions.is_empty() => {
+            Err(match dovi::job_error(failure, sink) {
+                JobError::Conversion { errors } => JobError::Encode { errors },
+                JobError::ConversionIo(error) => JobError::EncodeIo(error),
+                error => error,
+            })
+        }
         Err(Failure::Pass(failure)) => Err(dovi::job_error(failure, sink)),
         Err(Failure::Encode { code, errors }) => Err(JobError::Failed { code, errors }),
     }
@@ -257,6 +266,7 @@ mod tests {
             edits: CopyEdits {
                 tracks,
                 fed: encodes.iter().map(|encoding| encoding.fed).collect(),
+                names: Default::default(),
                 drop_chapters: false,
             },
             encodes,
@@ -362,6 +372,7 @@ mod tests {
     fn fed_track_2(outputs: &[EncodeOutput]) -> Encoding {
         Encoding {
             fed: 2,
+            track: TrackRef::input(1),
             args: encode_args(&EncodeInput::Feed, outputs),
             tracks: Vec::new(),
         }
@@ -600,7 +611,7 @@ mod tests {
             panic!("expected ffmpeg's early exit, got: {failed:?}");
         };
         assert_eq!(code, Some(0));
-        assert_eq!(errors, ["ffmpeg exited before the feed of track 2 ended"]);
+        assert_eq!(errors, ["ffmpeg exited before the feed of audio #1 ended"]);
     }
 
     #[test]
@@ -617,6 +628,7 @@ mod tests {
         let idle = ["-re", "-f", "lavfi", "-i", "anullsrc", "-t", "60", "-f", "null", "-"];
         let encoding = Encoding {
             fed: 2,
+            track: TrackRef::input(1),
             args: idle.map(OsString::from).to_vec(),
             tracks: Vec::new(),
         };
@@ -674,6 +686,7 @@ mod tests {
         });
         let encoding = Encoding {
             fed: number,
+            track: TrackRef::input(number - 1),
             args: encode_args(
                 &EncodeInput::Feed,
                 &[EncodeOutput::Stdout { tracks: vec![flac] }],

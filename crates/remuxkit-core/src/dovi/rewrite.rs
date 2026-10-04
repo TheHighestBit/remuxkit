@@ -256,6 +256,7 @@ mod tests {
             edits: CopyEdits {
                 tracks: vec![kept(1, true), kept(2, false)],
                 fed: Vec::new(),
+                names: Default::default(),
                 drop_chapters: false,
             },
         }
@@ -465,6 +466,7 @@ mod tests {
             edits: CopyEdits {
                 tracks: kept.collect(),
                 fed: Vec::new(),
+                names: Default::default(),
                 drop_chapters: false,
             },
         };

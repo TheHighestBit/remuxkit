@@ -234,6 +234,10 @@ fn section<'a>(
 ) -> Element<'a, Message> {
     let selectable = rows.keyed.len();
     let kept = rows.keyed.iter().filter(|(_, r)| r.kept).count();
+    // a derived row is excluded only while it is extracted
+    let excludable = (rows.keyed.iter())
+        .filter(|(t, r)| r.kept && !(t.is_derived() && r.extract.is_none()))
+        .count();
     let extractable = rows.keyed.iter().filter(|(_, r)| r.extractable).count();
     let clear = rows
         .keyed
@@ -259,7 +263,7 @@ fn section<'a>(
             (selectable > 0).then(|| {
                 let actions = all_or_none(
                     (kept < selectable).then_some(Message::KeepAll(kind)),
-                    (kept > 0).then_some(Message::ExcludeAll(kind)),
+                    (excludable > 0).then_some(Message::ExcludeAll(kind)),
                 );
                 let actions = extract_pair(
                     actions,

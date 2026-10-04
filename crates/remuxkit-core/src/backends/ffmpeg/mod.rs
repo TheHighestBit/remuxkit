@@ -119,6 +119,12 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
                 args.extend(["-f", "matroska", "pipe:1"].map(OsString::from));
             }
             EncodeOutput::Extraction { path, track } => {
+                // the feed keeps the input's times. A file of its own starts
+                // at 0
+                let start = track.source.common.start_secs.filter(|start| *start != 0.0);
+                if let (EncodeInput::Feed, Some(start)) = (input, start) {
+                    args.extend(["-output_ts_offset".into(), (-start).to_string().into()]);
+                }
                 args.extend(["-f".into(), muxer(track.encode.codec).into(), file(path)]);
             }
         }

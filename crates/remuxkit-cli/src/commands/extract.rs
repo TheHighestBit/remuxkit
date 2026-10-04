@@ -47,6 +47,8 @@ fn build_spec(
     );
     let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, Destination::Untouched);
     spec.overwrite = opts.overwrite;
+    super::transform::add(&mut spec, &opts.dolby_vision)?;
+    super::transform::add_encodes(&mut spec, &opts.encode)?;
 
     let mut kinds: Vec<TrackKind> = Vec::new();
     for kind in opts.kind.iter().map(|k| TrackKind::from(*k)) {
@@ -73,8 +75,6 @@ fn build_spec(
             kinds.join(" or ")
         );
     }
-    super::transform::add(&mut spec, &opts.dolby_vision)?;
-    super::transform::add_encodes(&mut spec, &opts.encode)?;
     // the metadata files first, since they may carry the conversions
     add_extractions(&mut spec, probes, &metadata, opts.dir.as_deref())?;
 

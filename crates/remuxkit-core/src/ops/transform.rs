@@ -437,7 +437,7 @@ pub(crate) fn lower(
     // from the file starts at 0. An encoded or converted track is read
     // from its scratch file instead. When that track was the MP4's
     // earliest, mkvmerge shifts the MP4's other tracks further than a
-    // plain remux would. A sync on those tracks fixes thtat.
+    // plain remux would. A sync on those tracks fixes that.
     // The scratch files already hold the times of a plain remux
     let mut moved_ms = Vec::new();
     let sources = spec.extras.len() + 1;
