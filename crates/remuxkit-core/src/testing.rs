@@ -59,6 +59,20 @@ pub fn mpeg4_ac3_file(
     input
 }
 
+/// Writes `letterboxed.mkv` into `dir` and returns its path. A picture of
+/// 320 by 180 sits between a black bar of 30 rows above it and one below
+/// it. It lasts 4 seconds
+pub fn letterboxed_file(ffmpeg: &Path, dir: &Path) -> PathBuf {
+    let file = dir.join("letterboxed.mkv");
+    let picture = "testsrc2=size=320x180:rate=25:duration=4,pad=320:240:0:30";
+    let source = ["-v", "error", "-y", "-f", "lavfi", "-i", picture];
+    let encoder = ["-c:v", "libx264", "-preset", "ultrafast"];
+    let file_text = file.to_string_lossy();
+    run_tool(ffmpeg, &[&source[..], &encoder, &[&file_text]].concat());
+
+    file
+}
+
 /// Writes 48 frames of a moving picture as 10-bit HEVC with B-frames, at
 /// 24000/1001 frames a second. `picture_filters` run after the picture's
 /// format. `output_options` come after the encoder's options, ahead of

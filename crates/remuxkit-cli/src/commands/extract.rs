@@ -12,12 +12,15 @@ use remuxkit_core::tools::Tools;
 use super::remux::finish;
 use crate::{ExtractItem, ExtractOpts, progress};
 
-/// Probe, build the extract-only spec, and run it
-pub(crate) async fn run(tools: &Tools, path: PathBuf, opts: &ExtractOpts) -> anyhow::Result<()> {
+/// Probe, detect the crops `--crop ID:detect` asks for, build the
+/// extract-only spec, and run it
+pub(crate) async fn run(tools: &Tools, path: PathBuf, mut opts: ExtractOpts) -> anyhow::Result<()> {
     let probing = progress::spinner("Probing input…");
     let probes = vec![probe::probe_with(tools, &path).await?];
     probing.finish_and_clear();
-    let spec = build_spec(&probes, path, opts)?;
+    let paths = [path.clone()];
+    super::transform::detect_crops(tools, &probes, &paths, &mut opts.encode).await?;
+    let spec = build_spec(&probes, path, &opts)?;
 
     finish(tools, &spec, probes, opts.dry_run).await
 }

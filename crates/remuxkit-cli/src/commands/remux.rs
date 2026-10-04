@@ -19,13 +19,14 @@ use remuxkit_core::tools::Tools;
 use crate::theme::{DIM, Theme, WARN};
 use crate::{RemuxOpts, progress};
 
-/// Probe, build the spec from the CLI options, and run the remux with a
-/// `\r`-updating status line; Ctrl+C cancels
+/// Probe, detect the crops `--crop ID:detect` asks for, build the spec
+/// from the CLI options, and run the remux with a `\r`-updating status
+/// line; Ctrl+C cancels
 pub(crate) async fn run(
     tools: &Tools,
     path: PathBuf,
     output: Option<PathBuf>,
-    opts: &RemuxOpts,
+    mut opts: RemuxOpts,
 ) -> anyhow::Result<()> {
     let adds = added_files(&path, &opts.add)?;
     let probing = progress::spinner("Probing input…");
@@ -38,7 +39,9 @@ pub(crate) async fn run(
     }
     probing.finish_and_clear();
 
-    let spec = build_spec(&probes, path, output, opts)?;
+    let paths: Vec<PathBuf> = [path.clone()].into_iter().chain(adds).collect();
+    super::transform::detect_crops(tools, &probes, &paths, &mut opts.encode).await?;
+    let spec = build_spec(&probes, path, output, &opts)?;
     finish(tools, &spec, probes, opts.dry_run).await
 }
 
@@ -575,13 +578,17 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
+    use crate::Crop;
+    use crate::commands::transform::detect_crops;
     use remuxkit_core::probe::TrackKind;
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
         ExtractRef, Extraction, Hdr10Plus, Intents, PeakSource, PictureCrop, Preset, RpuSource,
         ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
     };
-    use remuxkit_core::testing::{fixture, jpeg_file, plan_context, png_file};
+    use remuxkit_core::testing::{
+        dev_tools, fixture, jpeg_file, letterboxed_file, plan_context, png_file,
+    };
 
     fn remux_opts() -> RemuxOpts {
         RemuxOpts {
@@ -1424,7 +1431,7 @@ mod tests {
         };
         let mut opts = remux_opts();
         opts.encode.encode = vec![(video, Encode::Video(x265))];
-        opts.encode.crop = vec![(video, crop)];
+        opts.encode.crop = vec![(video, Crop::Offsets(crop))];
         opts.encode.scale = vec![(video, scale)];
         opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Profile81)];
 
@@ -1486,7 +1493,7 @@ mod tests {
         };
 
         let mut opts = remux_opts();
-        opts.encode.crop = vec![(video, crop)];
+        opts.encode.crop = vec![(video, Crop::Offsets(crop))];
         assert_eq!(error(&opts), "--crop: track 0 has no --encode");
 
         opts.encode.crop.clear();
@@ -1498,6 +1505,69 @@ mod tests {
         opts.encode.encode = vec![(video, Encode::Video(svt_av1_encode()))];
         opts.encode.downmix = vec![(video, Downmix::Stereo)];
         assert_eq!(error(&opts), "--downmix: track 0 has a video --encode");
+    }
+
+    #[test]
+    fn a_crop_still_to_detect_fails_the_spec() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(svt_av1_encode()))];
+        opts.encode.crop = vec![(video, Crop::Detect)];
+
+        let built = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        );
+        assert_eq!(
+            built.unwrap_err().to_string(),
+            "--crop: the black bars of track 0 were not detected"
+        );
+    }
+
+    /// Runs with ffmpeg and ffprobe in tools/
+    #[tokio::test]
+    async fn the_crop_that_is_detected_takes_the_place_of_detect() {
+        let tools = dev_tools();
+        if !tools.ffmpeg.is_file() || !tools.ffprobe.is_file() {
+            return;
+        }
+        let dir = test_dir("crop-detect");
+        let file = letterboxed_file(&tools.ffmpeg, &dir);
+        let probes = vec![probe::probe_with(&tools, &file).await.unwrap()];
+        let paths = [file];
+        let video = TrackRef::input(0);
+        let bars = PictureCrop {
+            left: 0,
+            right: 0,
+            top: 30,
+            bottom: 30,
+        };
+
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(svt_av1_encode()))];
+        opts.encode.crop = vec![(video, Crop::Detect)];
+        detect_crops(&tools, &probes, &paths, &mut opts.encode)
+            .await
+            .unwrap();
+        assert_eq!(opts.encode.crop, [(video, Crop::Offsets(bars))]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_crop_to_detect_needs_a_video_encode() {
+        let mut opts = remux_opts();
+        opts.encode.crop = vec![(TrackRef::input(0), Crop::Detect)];
+
+        // the detection never runs, so the tools are not asked for
+        let refused = detect_crops(&dev_tools(), &[], &[], &mut opts.encode).await;
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "--crop: track 0 has no --encode"
+        );
     }
 
     #[test]

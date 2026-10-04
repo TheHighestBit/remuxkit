@@ -8,9 +8,10 @@ pub use crate::dovi::{hdr10plus_file, rpu_file};
 
 use std::path::Path;
 
-use crate::backends::{ffprobe, mediainfo, mkvmerge};
+use crate::backends::{ffmpeg, ffprobe, mediainfo, mkvmerge};
 use crate::dovi::{self, StreamFormat};
 use crate::error::{Error, ProbeError};
+use crate::spec::PictureCrop;
 use crate::tools::Tools;
 
 /// Top-level document shape of `ffprobe -print_format json` output
@@ -67,6 +68,27 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
     attach_rpus(input, &mut info).await;
 
     Ok(info)
+}
+
+/// The crop that cuts the black bars off `video`, a track of `input`.
+/// `None` when its picture has no bars. `duration_secs` is how long the
+/// track runs. ffmpeg reads frames at 12 places of the track. That takes
+/// about ten seconds on a film. Without `duration_secs`, ffmpeg reads the
+/// start of the track alone.
+///
+/// The crop leaves the area that holds every picture found. A film with
+/// scenes of a taller picture keeps them whole.
+///
+/// Must be called from within a tokio runtime.
+pub async fn detect_crop(
+    tools: &Tools,
+    input: &Path,
+    video: &VideoTrack,
+    duration_secs: Option<f64>,
+) -> Result<Option<PictureCrop>, Error> {
+    let (stream, shown_size) = (video.common.index, video.shown_size());
+
+    ffmpeg::detect_crop(tools, input, stream, shown_size, duration_secs).await
 }
 
 /// The first RPU of every HEVC video track, the tracks in parallel on

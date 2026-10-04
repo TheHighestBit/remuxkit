@@ -535,9 +535,11 @@ struct EncodeOpts {
     downmix: Vec<(TrackRef, Downmix)>,
 
     /// Cut columns and rows off the picture of an encoded video track, in
-    /// pixels. Each number must be even (repeatable)
-    #[arg(long = "crop", value_parser = parse_crop, value_name = "ID:LEFT,RIGHT,TOP,BOTTOM")]
-    crop: Vec<(TrackRef, PictureCrop)>,
+    /// pixels. Each number must be even. `ID:detect` finds the black bars
+    /// of the picture first, and prints the crop that cuts them off
+    /// (repeatable)
+    #[arg(long = "crop", value_parser = parse_crop, value_name = "ID:LEFT,RIGHT,TOP,BOTTOM|ID:detect")]
+    crop: Vec<(TrackRef, Crop)>,
 
     /// Scale the picture of an encoded video track down until it fits in
     /// WIDTH by HEIGHT pixels. The picture keeps its shape. `1080p`
@@ -566,6 +568,15 @@ impl EncodeOpts {
                 Encode::Audio(_) => None,
             })
     }
+}
+
+/// What `--crop` asks of a track's picture
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Crop {
+    Offsets(PictureCrop),
+    /// The offsets of the picture's black bars. The command finds them
+    /// before it plans the job
+    Detect,
 }
 
 /// A track class as `--kind` names it
@@ -912,20 +923,23 @@ fn parse_preset(s: &str) -> Result<Preset, String> {
     })
 }
 
-/// "0:0,0,276,276" -> (0, 276 rows off the top and off the bottom)
-fn parse_crop(s: &str) -> Result<(TrackRef, PictureCrop), String> {
-    // TODO: `ID:detect` finds the black bars
-    let (id, [left, right, top, bottom]) = parse_four(s, "LEFT,RIGHT,TOP,BOTTOM")?;
+/// "0:0,0,276,276" -> (0, 276 rows off the top and off the bottom);
+/// "0:detect" -> (0, the black bars the detection finds)
+fn parse_crop(s: &str) -> Result<(TrackRef, Crop), String> {
+    if let Some(id) = s.strip_suffix(":detect") {
+        let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+        return Ok((id, Crop::Detect));
+    }
 
-    Ok((
-        id,
-        PictureCrop {
-            left,
-            right,
-            top,
-            bottom,
-        },
-    ))
+    let (id, [left, right, top, bottom]) = parse_four(s, "LEFT,RIGHT,TOP,BOTTOM")?;
+    let offsets = PictureCrop {
+        left,
+        right,
+        top,
+        bottom,
+    };
+
+    Ok((id, Crop::Offsets(offsets)))
 }
 
 /// "0:1920x1080" -> (0, 1920 by 1080); "0:1080p" is 1920 by 1080 and
@@ -1019,7 +1033,7 @@ async fn main() -> anyhow::Result<()> {
             apply_color(color);
             let tools = tools.resolve();
             tools.verify().await?;
-            commands::remux::run(&tools, path, output, &opts).await?;
+            commands::remux::run(&tools, path, output, *opts).await?;
         }
         Cli::Extract {
             path,
@@ -1030,7 +1044,7 @@ async fn main() -> anyhow::Result<()> {
             apply_color(color);
             let tools = tools.resolve();
             tools.verify().await?;
-            commands::extract::run(&tools, path, &opts).await?;
+            commands::extract::run(&tools, path, opts).await?;
         }
     }
 
@@ -1290,7 +1304,12 @@ mod tests {
             top: 276,
             bottom: 278,
         };
-        assert_eq!(parse_crop("0:0,2,276,278"), Ok((input(0), crop)));
+        assert_eq!(
+            parse_crop("0:0,2,276,278"),
+            Ok((input(0), Crop::Offsets(crop)))
+        );
+        assert_eq!(parse_crop("0:detect"), Ok((input(0), Crop::Detect)));
+        assert!(parse_crop("x:detect").is_err());
         assert_eq!(
             parse_crop("0:276"),
             Err("expected four numbers as LEFT,RIGHT,TOP,BOTTOM, got `276`".to_owned())

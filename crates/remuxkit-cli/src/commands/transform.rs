@@ -1,11 +1,83 @@
-use remuxkit_core::probe::{MediaInfo, TrackKind};
+use std::path::PathBuf;
+
+use remuxkit_core::probe::{self, MediaInfo, TrackKind};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Encode, Hdr10Plus, Intents,
     RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
     VideoIntents,
 };
+use remuxkit_core::tools::Tools;
 
-use crate::{DolbyVisionOpts, EncodeOpts};
+use crate::{Crop, DolbyVisionOpts, EncodeOpts, progress};
+
+/// Runs the crop detection for each `--crop ID:detect` and prints what it
+/// finds. The offsets found take the place of `detect`. A track whose
+/// picture has no black bars loses its `--crop`. `paths` holds the file
+/// of each source, the input's first
+pub(super) async fn detect_crops(
+    tools: &Tools,
+    probes: &[MediaInfo],
+    paths: &[PathBuf],
+    encodes: &mut EncodeOpts,
+) -> anyhow::Result<()> {
+    require_video_encodes(encodes)?;
+
+    let mut crops = Vec::with_capacity(encodes.crop.len());
+    for &(track, crop) in &encodes.crop {
+        if crop != Crop::Detect {
+            crops.push((track, crop));
+            continue;
+        }
+
+        let source_video = || {
+            let probe = probes.get(track.source)?;
+            let path = paths.get(track.source)?;
+            Some((probe, path, probe.video(track.id)?))
+        };
+        let Some((probe, path, video)) = source_video() else {
+            anyhow::bail!("--crop: track {track} is not a video track of the job");
+        };
+        let duration = video.common.duration_secs.or(probe.container.duration_secs);
+        let detecting = progress::spinner("Detecting the black bars…");
+        let found = probe::detect_crop(tools, path, video, duration).await;
+        detecting.finish_and_clear();
+
+        match found? {
+            Some(offsets) => {
+                let [left, right, top, bottom] = offsets.offsets();
+                let (shown_width, shown_height) = video.shown_size();
+                let (width, height) = offsets.cropped_size(shown_width, shown_height);
+                anstream::println!(
+                    "video #{track}: black bars found. --crop {track}:{left},{right},{top},{bottom} leaves {width}×{height}"
+                );
+                crops.push((track, Crop::Offsets(offsets)));
+            }
+            None => anstream::println!("video #{track}: no black bars found"),
+        }
+    }
+
+    encodes.crop = crops;
+
+    Ok(())
+}
+
+/// Fails for a `--crop` or a `--scale` of a track without a video
+/// `--encode`
+fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
+    let crops = encodes.crop.iter().map(|(t, _)| ("--crop", *t));
+    let scales = encodes.scale.iter().map(|(t, _)| ("--scale", *t));
+    for (cli_option, track) in crops.chain(scales) {
+        match of(&encodes.encode, track) {
+            Some(Encode::Video(_)) => {}
+            Some(Encode::Audio(_)) => {
+                anyhow::bail!("{cli_option}: track {track} has an audio --encode")
+            }
+            None => anyhow::bail!("{cli_option}: track {track} has no --encode"),
+        }
+    }
+
+    Ok(())
+}
 
 /// One transform per video track that a CLI option names. The track's
 /// Dolby Vision, HDR10+ and `--encode` CLI options all go into that one
@@ -33,17 +105,7 @@ pub(super) fn add_video_transforms(
     )?;
     twice("--crop", encodes.crop.iter().map(|(t, _)| *t))?;
     twice("--scale", encodes.scale.iter().map(|(t, _)| *t))?;
-    let crops = encodes.crop.iter().map(|(t, _)| ("--crop", *t));
-    let scales = encodes.scale.iter().map(|(t, _)| ("--scale", *t));
-    for (cli_option, track) in crops.chain(scales) {
-        match of(&encodes.encode, track) {
-            Some(Encode::Video(_)) => {}
-            Some(Encode::Audio(_)) => {
-                anyhow::bail!("{cli_option}: track {track} has an audio --encode")
-            }
-            None => anyhow::bail!("{cli_option}: track {track} has no --encode"),
-        }
-    }
+    require_video_encodes(encodes)?;
 
     let mut tracks = opts.tracks();
     for (track, _) in encodes.video_encodes() {
@@ -114,9 +176,17 @@ pub(super) fn add_video_transforms(
             Some(path) => Some(Hdr10Plus::File(path)),
             None => drop.then_some(Hdr10Plus::Drop),
         };
+        let crop = match of(&encodes.crop, track) {
+            Some(Crop::Offsets(offsets)) => Some(offsets),
+            // `detect_crops` runs before the spec is built
+            Some(Crop::Detect) => {
+                anyhow::bail!("--crop: the black bars of track {track} were not detected")
+            }
+            None => None,
+        };
         let encode = encodes.video_encodes().find(|(t, _)| *t == track);
         let encode = encode.map(|(_, encode)| VideoEncode {
-            crop: of(&encodes.crop, track),
+            crop,
             scale: of(&encodes.scale, track),
             ..encode
         });

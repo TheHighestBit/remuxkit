@@ -1,3 +1,4 @@
+mod crop_detect;
 #[cfg(test)]
 mod external_ffmpeg_tests;
 mod log;
@@ -13,6 +14,7 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+pub(crate) use crop_detect::detect_crop;
 pub(crate) use log::Log;
 
 use super::{Job, JobHandle, blocking_command, command, pump};

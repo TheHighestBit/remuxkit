@@ -23,6 +23,12 @@ pub enum Error {
         source: ProbeError,
     },
 
+    #[error("Failed to detect the crop of `{}`: {reason}", path.display())]
+    CropDetection {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+
     #[error("Failed to launch {tool}")]
     JobSpawn {
         tool: &'static str,
