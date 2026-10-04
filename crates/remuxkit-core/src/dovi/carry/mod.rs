@@ -44,6 +44,9 @@ pub(crate) struct Carry {
     /// The scratch file ffmpeg wrote, and the encoded track's number
     /// there. `None` in the copy, which hands the frames over
     pub(crate) encoded: Option<(PathBuf, u64)>,
+    /// When the source file starts, in nanoseconds, for a carry that reads
+    /// a scratch file. 0 in the copy, whose feed keeps the source's times
+    pub(crate) file_start: u64,
     /// The bare stream written. `None` in the copy
     pub(crate) output: Option<PathBuf>,
     /// The file of the written frames' times, for mkvmerge. `None` in the
@@ -169,9 +172,11 @@ pub(crate) struct Carrying {
     kept: HashMap<u64, FrameMetadata>,
     /// The time of each source frame in nanoseconds, by decode number
     source_times: Vec<u64>,
+    /// When the source file starts, in nanoseconds. See `encoded_millis`
+    file_start: u64,
     /// The decode numbers of the source frames no encoded frame has taken
-    /// yet, by their time in milliseconds. Frames of one time are in
-    /// stream order
+    /// yet, by the time ffmpeg writes their encodes at, in milliseconds.
+    /// Frames of one time are in stream order
     unreturned: HashMap<u64, VecDeque<u64>>,
     /// The time of the first encoded frame, in milliseconds
     first_returned: Option<u64>,
@@ -207,6 +212,7 @@ impl Carrying {
             display_order: Timestamps::default(),
             kept: HashMap::new(),
             source_times: Vec::new(),
+            file_start: carry.file_start,
             unreturned: HashMap::new(),
             first_returned: None,
             written_times: Vec::new(),
@@ -234,7 +240,8 @@ impl Carrying {
         self.kept.extend(pass.writer().units.drain());
 
         self.source_times.push(time);
-        let at_its_time = self.unreturned.entry(nearest_millis(time)).or_default();
+        let encoded_at = encoded_millis(time, self.file_start);
+        let at_its_time = self.unreturned.entry(encoded_at).or_default();
         at_its_time.push_back(decoded);
 
         Ok(())
@@ -443,6 +450,25 @@ fn nearest_millis(time: u64) -> u64 {
     (time + 500_000) / 1_000_000
 }
 
+/// The time ffmpeg writes the encode of a source frame at, in
+/// milliseconds. `time` is the source frame's, in nanoseconds, and
+/// `file_start` is when its file starts.
+///
+/// ffmpeg counts a file's times from the file's start and rounds them to
+/// milliseconds. It then moves them back by the start, which it rounds on
+/// its own. A file that starts off a whole millisecond can come out one
+/// millisecond beside the source's rounded time. The copy's feed keeps
+/// the source's times, and its `file_start` is 0.
+///
+/// A frame before the file's start is a leading frame of an open GOP.
+/// ffmpeg returns no encode of it, and it keeps its own rounded time
+fn encoded_millis(time: u64, file_start: u64) -> u64 {
+    match time.checked_sub(file_start) {
+        Some(since_start) => nearest_millis(since_start) + nearest_millis(file_start),
+        None => nearest_millis(time),
+    }
+}
+
 /// `0:12:03.456` for a time in milliseconds
 fn clock_text(time: u64) -> String {
     let (hours, minutes) = (time / 3_600_000, time / 60_000 % 60);
@@ -515,17 +541,18 @@ pub(crate) fn carry(
 
 /// Writes `times` as a timestamps file of mkvmerge's format v2: a
 /// millisecond value per frame, the earliest first. `times` are in
-/// nanoseconds, the earliest first. They are written on the frame grid of
-/// `frame_duration` when they lie on one
+/// nanoseconds, the earliest first. They are written on frame grids of
+/// `frame_duration`
 fn write_timestamps(
     path: &Path,
     times: &[u64],
     frame_duration: Option<u64>,
 ) -> Result<(), Failure> {
-    let on_grid = frame_duration.and_then(|duration| on_frame_grid(times, duration));
+    let frame_duration = frame_duration.filter(|duration| *duration > 0);
+    let on_grids = frame_duration.map(|duration| on_frame_grids(times, duration));
     let mut out = BufWriter::new(File::create(path)?);
     writeln!(out, "# timestamp format v2")?;
-    for time in on_grid.as_deref().unwrap_or(times) {
+    for time in on_grids.as_deref().unwrap_or(times) {
         writeln!(out, "{}", millis_text(*time))?;
     }
 
@@ -534,46 +561,114 @@ fn write_timestamps(
     Ok(())
 }
 
-/// `times` moved onto a grid of `frame_duration` nanoseconds. Each new
+/// `times` moved onto grids of `frame_duration` nanoseconds. Each new
 /// time rounds to the millisecond its old time rounds to, so mkvmerge
 /// writes each frame at the time it had. `times` are in nanoseconds, the
-/// earliest first. `None` when the times lie on no such grid, as with a
-/// variable frame rate.
+/// earliest first.
+///
+/// Frames in a row share one grid while each of them fits it. A frame
+/// that fits no point of that grid starts a grid of its own: after a jump
+/// in the times, and at each frame of a variable frame rate.
 ///
 /// mkvmerge sets a track's DefaultDuration to the most common gap in its
 /// timestamps file. Times in whole milliseconds give 42 ms for a frame of
-/// 41.708 ms, which reads as 23.81 frames a second. On the grid every gap
+/// 41.708 ms, which reads as 23.81 frames a second. On a grid every gap
 /// is the frame's own duration
-fn on_frame_grid(times: &[u64], frame_duration: u64) -> Option<Vec<u64>> {
-    let first = *times.first()?;
-    if frame_duration == 0 {
-        return None;
-    }
-
-    // how far the grid may start from the first time, in nanoseconds. A
-    // grid point must stay within the millisecond of its frame, and no
-    // time goes below 0
-    let mut earliest = -i64::try_from(first.min(500_000)).ok()?;
-    let mut latest = 499_999;
-    let mut grid = Vec::with_capacity(times.len());
+fn on_frame_grids(times: &[u64], frame_duration: u64) -> Vec<u64> {
+    let mut on_grids = Vec::with_capacity(times.len());
+    let mut run = GridRun::default();
     for &time in times {
-        let frames = (time.checked_sub(first)? + frame_duration / 2) / frame_duration;
+        if !run.take(time, frame_duration) {
+            run.write_into(&mut on_grids);
+            run = GridRun::starting_at(time);
+        }
+    }
+
+    run.write_into(&mut on_grids);
+
+    on_grids
+}
+
+/// Frames in a row whose times lie on one grid
+#[derive(Default)]
+struct GridRun {
+    /// A grid point per frame, counted from the first frame's own time
+    points: Vec<u64>,
+    /// The least the grid may move, in nanoseconds, with every point
+    /// still in the millisecond of its frame
+    earliest_shift: i64,
+    /// The most the grid may move
+    latest_shift: i64,
+}
+
+impl GridRun {
+    fn starting_at(time: u64) -> GridRun {
+        let (earliest_shift, latest_shift) = shifts_within_millisecond(time, time);
+
+        GridRun {
+            points: vec![time],
+            earliest_shift,
+            latest_shift,
+        }
+    }
+
+    /// Adds the frame at `time` when it lies on the run's grid, and says
+    /// whether it does
+    fn take(&mut self, time: u64, frame_duration: u64) -> bool {
+        let Some((&first, &last)) = self.points.first().zip(self.points.last()) else {
+            return false;
+        };
+
+        let frames = (time.saturating_sub(first) + frame_duration / 2) / frame_duration;
         let point = first + frames * frame_duration;
-        let millisecond = nearest_millis(time) * 1_000_000;
-        let apart = i64::try_from(millisecond).ok()? - i64::try_from(point).ok()?;
-        earliest = earliest.max(apart - 500_000);
-        latest = latest.min(apart + 499_999);
-        grid.push(point);
+        let (earliest, latest) = shifts_within_millisecond(time, point);
+        let earliest = self.earliest_shift.max(earliest);
+        let latest = self.latest_shift.min(latest);
+        if point <= last || earliest > latest {
+            return false;
+        }
+
+        self.points.push(point);
+        (self.earliest_shift, self.latest_shift) = (earliest, latest);
+
+        true
     }
 
-    if earliest > latest {
-        return None;
-    }
+    /// Writes the run's times. A frame alone has no gap to keep, so it is
+    /// written at its own time. No time goes below 0
+    fn write_into(&self, times: &mut Vec<u64>) {
+        let (first, earliest) = match self.points[..] {
+            [] => return,
+            [alone] => {
+                times.push(alone);
+                return;
+            }
+            [first, ..] => (first, self.earliest_shift),
+        };
 
-    let start = (earliest + latest) / 2;
-    grid.iter()
-        .map(|point| point.checked_add_signed(start))
-        .collect()
+        // a grid that can stay at or above 0 does, so its first gap is
+        // the frame's too
+        let above_zero = -(first.min(500_000) as i64);
+        let earliest = match above_zero <= self.latest_shift {
+            true => earliest.max(above_zero),
+            false => earliest,
+        };
+        let shift = (earliest + self.latest_shift) / 2;
+        times.extend(
+            self.points
+                .iter()
+                .map(|point| point.saturating_add_signed(shift)),
+        );
+    }
+}
+
+/// How far the grid point `point` may move, in nanoseconds, and still
+/// round to the millisecond that `time` rounds to: the least and the most
+fn shifts_within_millisecond(time: u64, point: u64) -> (i64, i64) {
+    let millisecond = nearest_millis(time) * 1_000_000;
+    let apart = millisecond as i64 - point as i64;
+
+    (apart - 500_000, apart + 499_999)
 }
 
 /// `time` nanoseconds in milliseconds: `41.708333`, and `42` for a whole

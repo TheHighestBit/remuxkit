@@ -27,6 +27,9 @@ const CUT_START_SLACK_SECS: f64 = 0.15;
 /// The file an encode run writes for the steps after it
 pub(crate) struct Scratch {
     pub(crate) path: PathBuf,
+    /// When the source file starts, in seconds. ffmpeg counted the file's
+    /// times from there
+    pub(crate) file_start_secs: f64,
     /// Each track of the file, in the file's order
     pub(crate) tracks: Vec<(TrackRef, Encode)>,
 }
@@ -193,6 +196,7 @@ pub(crate) fn add(
 
     let scratch = Scratch {
         path: scratch?,
+        file_start_secs: probe.container.start_secs.unwrap_or(0.0),
         tracks: (in_scratch.iter())
             .map(|(track, made)| (*track, made.encode()))
             .collect(),

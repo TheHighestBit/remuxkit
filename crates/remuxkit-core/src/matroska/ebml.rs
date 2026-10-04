@@ -170,6 +170,24 @@ pub(crate) fn read_uint(data: &[u8]) -> Result<u64, Error> {
     Ok(data.iter().fold(0, |value, b| value << 8 | u64::from(*b)))
 }
 
+/// A signed integer element's value. No bytes is 0
+pub(crate) fn read_int(data: &[u8]) -> Result<i64, Error> {
+    if data.len() > 8 {
+        let length = data.len();
+        return Err(Error::Format(format!("a signed integer of {length} bytes")));
+    }
+
+    // the first byte carries the sign into the bytes above it
+    let sign = match data.first() {
+        Some(first) if first & 0x80 != 0 => -1,
+        _ => 0,
+    };
+
+    Ok(data
+        .iter()
+        .fold(sign, |value, b| value << 8 | i64::from(*b)))
+}
+
 /// The value of the first unsigned integer `id` among `children`
 pub(crate) fn uint_child(children: &[Child], id: Id) -> Result<Option<u64>, Error> {
     match children.iter().find(|c| c.header.id == id) {
@@ -188,6 +206,17 @@ pub(crate) fn write_element(out: &mut Vec<u8>, id: Id, data: &[u8]) {
 pub(crate) fn write_uint(out: &mut Vec<u8>, id: Id, value: u64) {
     let zeros = (value.leading_zeros() / 8).min(7) as usize;
     write_element(out, id, &value.to_be_bytes()[zeros..]);
+}
+
+/// Element `id` holding the signed `value` in as few bytes as it takes
+pub(crate) fn write_int(out: &mut Vec<u8>, id: Id, value: i64) {
+    // the bytes that only repeat the sign are left out
+    let sign_bits = match value < 0 {
+        true => value.leading_ones(),
+        false => value.leading_zeros(),
+    };
+    let dropped = ((sign_bits - 1) / 8) as usize;
+    write_element(out, id, &value.to_be_bytes()[dropped..]);
 }
 
 /// `child` with `value`, in as many bytes as its old value took where it

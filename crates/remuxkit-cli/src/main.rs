@@ -660,7 +660,7 @@ const EXTRACT_EXAMPLES: &str = "Examples:
   The first audio track as stereo AAC at 192 kbps, as in.en.aac beside the input:
       remuxkit-cli extract in.mkv --encode 1:aac,192 --downmix 1:2.0
 
-  The video encoded to AV1, as in.ivf beside the input:
+  The video encoded to AV1, as an IVF file beside the input:
       remuxkit-cli extract in.mkv --encode 0:av1,28";
 
 /// "3:eng" -> (3, "eng"), "A0:en" -> (A0, "en"); the value may be empty
@@ -890,9 +890,14 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
             ));
         }
     };
-    let crf = crf
-        .parse::<u8>()
-        .map_err(|_| format!("`{crf}` is not a CRF; a CRF is a whole number"))?;
+    let crf = crf.parse::<u8>().map_err(|_| match crf.parse::<u64>() {
+        Ok(_) => {
+            let (crfs, encoder) = (codec.crfs(), codec.encoder());
+            let (lowest, highest) = (crfs.start(), crfs.end());
+            format!("`{crf}` is not a CRF; {encoder} takes {lowest} to {highest}")
+        }
+        Err(_) => format!("`{crf}` is not a CRF; a CRF is a whole number"),
+    })?;
     let preset = match preset {
         Some(preset) => parse_preset(preset)?,
         None => codec.default_preset(),
@@ -1279,6 +1284,10 @@ mod tests {
         assert_eq!(
             parse_encode("0:hevc,high"),
             Err("`high` is not a CRF; a CRF is a whole number".to_owned())
+        );
+        assert_eq!(
+            parse_encode("0:hevc,300"),
+            Err("`300` is not a CRF; libx265 takes 0 to 51".to_owned())
         );
         assert_eq!(
             parse_encode("0:hevc,18,snail"),

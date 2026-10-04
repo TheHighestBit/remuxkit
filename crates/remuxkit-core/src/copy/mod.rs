@@ -690,7 +690,13 @@ mod tests {
             panic!("expected ffmpeg's early exit, got: {failed:?}");
         };
         assert_eq!(code, Some(0));
-        assert_eq!(errors, ["ffmpeg exited before the feed of audio #1 ended"]);
+        assert_eq!(
+            errors,
+            [
+                "the encode of audio #1 failed",
+                "ffmpeg exited before its feed ended"
+            ]
+        );
     }
 
     #[test]

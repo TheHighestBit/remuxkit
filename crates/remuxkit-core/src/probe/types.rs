@@ -110,6 +110,7 @@ pub enum SideData {
     MasteringDisplay(Box<RawMasteringDisplay>),
     ContentLight(RawContentLight),
     FrameCropping(RawFrameCropping),
+    DisplayMatrix(RawDisplayMatrix),
     Malformed(String),
     Unknown(serde_json::Value),
 }
@@ -118,6 +119,7 @@ const DOVI_TAG: &str = "DOVI configuration record";
 const MASTERING_TAG: &str = "Mastering display metadata";
 const CONTENT_LIGHT_TAG: &str = "Content light level metadata";
 const FRAME_CROPPING_TAG: &str = "Frame Cropping";
+const DISPLAY_MATRIX_TAG: &str = "Display Matrix";
 
 impl<'de> serde::Deserialize<'de> for SideData {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -144,6 +146,7 @@ impl<'de> serde::Deserialize<'de> for SideData {
             }),
             Some(CONTENT_LIGHT_TAG) => dispatch(v, CONTENT_LIGHT_TAG, SideData::ContentLight),
             Some(FRAME_CROPPING_TAG) => dispatch(v, FRAME_CROPPING_TAG, SideData::FrameCropping),
+            Some(DISPLAY_MATRIX_TAG) => dispatch(v, DISPLAY_MATRIX_TAG, SideData::DisplayMatrix),
             _ => SideData::Unknown(v),
         })
     }
@@ -200,6 +203,16 @@ pub struct RawFrameCropping {
     pub crop_bottom: u32, // 8
     pub crop_left: u32,   // 0
     pub crop_right: u32,  // 0
+}
+
+/// The matrix a container turns or flips a picture by, as a side data
+/// record
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct RawDisplayMatrix {
+    /// Three lines of three numbers, each line after an index and a colon
+    pub displaymatrix: Option<String>,
+    pub rotation: Option<f64>, // 90
 }
 
 /// One frame element from `-show_frames` output
@@ -565,6 +578,9 @@ pub struct VideoTrack {
     pub cropping: Option<ContainerCrop>,
     /// The shape of one pixel: its width over its height
     pub sample_aspect: Option<Rational>,
+    /// Whether the container turns or flips the picture with a display
+    /// matrix. ffmpeg applies the matrix to the picture it decodes
+    pub turned_by_container: bool,
     pub pix_fmt: Option<String>,
     pub bit_depth: Option<u8>,        // from bits_per_raw_sample
     pub frame_rate: Option<Rational>, // r_frame_rate
@@ -761,6 +777,18 @@ pub enum DvProfile {
     P7,
     P8 { compat_id: u8 },
     Other(u8),
+}
+
+impl DvProfile {
+    /// The profile's number: 8 for 8.1 and for 8.4
+    pub fn number(self) -> u8 {
+        match self {
+            DvProfile::P5 => 5,
+            DvProfile::P7 => 7,
+            DvProfile::P8 { .. } => 8,
+            DvProfile::Other(number) => number,
+        }
+    }
 }
 
 /// DV info about this video track

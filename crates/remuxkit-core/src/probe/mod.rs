@@ -86,6 +86,14 @@ pub async fn detect_crop(
     video: &VideoTrack,
     duration_secs: Option<f64>,
 ) -> Result<Option<PictureCrop>, Error> {
+    // ffmpeg would turn the picture it measures, and the crop counts the
+    // picture as it is stored
+    if video.turned_by_container {
+        return Err(Error::CropDetection {
+            path: input.to_owned(),
+            reason: "the container rotates or flips the picture".to_owned(),
+        });
+    }
     let (stream, shown_size) = (video.common.index, video.shown_size());
 
     ffmpeg::detect_crop(tools, input, stream, shown_size, duration_secs).await

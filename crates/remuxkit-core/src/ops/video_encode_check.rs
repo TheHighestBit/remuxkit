@@ -166,14 +166,29 @@ pub(super) fn check(
     // the first video track as an audio track's is. This track may be
     // that first video track
     let start = source.common.start_secs.map(|start| start + moved_secs);
+    let late_by = START_SLACK_SECS + left_out_secs(source, written);
     if let (Some(expected), Some(actual)) = (start, written.common.start_secs)
-        && (actual - expected).abs() > START_SLACK_SECS
+        && (actual < expected - START_SLACK_SECS || actual > expected + late_by)
     {
         let secs = |secs: f64| format!("{secs:.3} s");
         out.push(diverged("start", secs(expected), secs(actual)));
     }
 
     out
+}
+
+/// How long the frames last that `written` has fewer than `source`, in
+/// seconds. The encode leaves out the frames before a cut's first
+/// keyframe, and the track then starts that much later at most. 0 when a
+/// frame count or the frame rate is unknown
+fn left_out_secs(source: &VideoTrack, written: &VideoTrack) -> f64 {
+    let frames = (source.common.frames.zip(written.common.frames))
+        .map_or(0, |(source, written)| source.saturating_sub(written));
+    let frame_secs = (source.frame_rate.and_then(Rational::to_f64))
+        .filter(|fps| *fps > 0.0)
+        .map_or(0.0, |fps| 1.0 / fps);
+
+    frames as f64 * frame_secs
 }
 
 fn diverged(field: &str, expected: String, actual: String) -> Divergence {
@@ -473,6 +488,22 @@ mod tests {
         // a video that mkvmerge counted from 0
         let start = divergence_of(|v| v.common.start_secs = Some(0.0));
         assert_eq!(start, "start: expected 0.083 s, got 0.000 s");
+
+        // 9 frames left out of a cut: the track may start their length
+        // later, 0.375 s, and no later
+        let cut = |late_secs: f64| {
+            let mut written = source();
+            written.common.frames = Some(991);
+            written.common.start_secs = Some(0.083 + late_secs);
+            kept(x265_encode(), &written)
+        };
+        assert_eq!(cut(0.292), Vec::<String>::new());
+        assert_eq!(cut(0.5), ["start: expected 0.083 s, got 0.583 s"]);
+        let late = divergence_of(|v| v.common.start_secs = Some(0.375));
+        assert_eq!(
+            late, "start: expected 0.083 s, got 0.375 s",
+            "no frame left out"
+        );
 
         // mkvmerge moves an MP4's times to start at 0
         let mut moved = source();

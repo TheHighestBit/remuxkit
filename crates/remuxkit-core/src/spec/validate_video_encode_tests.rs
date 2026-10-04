@@ -134,6 +134,19 @@ fn a_video_is_encoded_only_from_a_matroska_or_an_mp4_file() {
 }
 
 #[test]
+fn a_picture_the_container_turns_is_not_encoded() {
+    let turned = matroska(hdr10(0), |video| video.turned_by_container = true);
+    let error = SpecError::EncodeTurnedPicture { track: VIDEO };
+
+    assert_eq!(refused(&turned, encoded(x265(18))), from_ref(&error));
+    assert_eq!(refused(&turned, encoded(svt_av1(30))), from_ref(&error));
+    assert_eq!(
+        error.to_string(),
+        "track 0 is rotated or flipped by its container, and an encode does not keep that"
+    );
+}
+
+#[test]
 fn an_interlaced_track_is_not_encoded() {
     let interlaced = matroska(hdr10(0), |video| {
         video.bitstream = Some(BitstreamInfo {
@@ -260,7 +273,7 @@ fn a_crop_has_even_offsets_that_leave_a_picture() {
     let exceeds = SpecError::CropExceedsFrame { track: VIDEO };
     assert_eq!(cropped(&uhd, 0, 0, 1080, 1080), from_ref(&exceeds));
     assert_eq!(cropped(&uhd, 1920, 1920, 0, 0), from_ref(&exceeds));
-    assert_eq!(cropped(&uhd, 0, 0, 1078, 1080), []);
+    assert_eq!(cropped(&uhd, 0, 0, 1072, 1072), []);
 
     // the offsets count in the picture the container shows
     let letterboxed = matroska(hdr10(0), |video| {
@@ -280,6 +293,92 @@ fn a_crop_has_even_offsets_that_leave_a_picture() {
     assert_eq!(
         exceeds.to_string(),
         "track 0: the crop offsets leave no picture"
+    );
+}
+
+#[test]
+fn x265_takes_no_odd_side_and_no_side_under_16_pixels() {
+    let sized = |width, height, pix_fmt: &str| {
+        matroska(hdr10(0), |video| {
+            (video.width, video.height) = (width, height);
+            video.pix_fmt = Some(pix_fmt.to_owned());
+        })
+    };
+    let refuses = |width, height| SpecError::EncodePictureSize {
+        track: VIDEO,
+        codec: VideoCodec::Hevc,
+        width,
+        height,
+    };
+
+    let odd = sized(853, 479, "yuv420p10le");
+    assert_eq!(refused(&odd, encoded(x265(18))), [refuses(853, 479)]);
+    assert_eq!(refused(&odd, encoded(svt_av1(30))), []);
+    // a 4:2:2 picture halves its chroma's width alone
+    let odd_height = sized(852, 479, "yuv422p10le");
+    assert_eq!(refused(&odd_height, encoded(x265(18))), []);
+    let odd_width = sized(853, 478, "yuv422p10le");
+    assert_eq!(refused(&odd_width, encoded(x265(18))), [refuses(853, 478)]);
+
+    let four_rows = VideoEncode {
+        crop: Some(PictureCrop {
+            left: 0,
+            right: 0,
+            top: 1078,
+            bottom: 1078,
+        }),
+        ..x265(18)
+    };
+    assert_eq!(refused(&pq(), encoded(four_rows)), [refuses(3840, 4)]);
+    assert_eq!(
+        refuses(3840, 4).to_string(),
+        "track 0 would be encoded at 3840×4, a size libx265 does not take"
+    );
+}
+
+#[test]
+fn a_container_crop_of_an_odd_number_of_pixels_is_not_encoded() {
+    let cropped = |top: u32| {
+        matroska(hdr10(0), |video| {
+            video.cropping = Some(ContainerCrop {
+                left: 0,
+                right: 0,
+                top,
+                bottom: 0,
+            });
+        })
+    };
+    let error = SpecError::EncodeOddContainerCrop { track: VIDEO };
+
+    // ffmpeg cuts 0 rows for the 1 the container names, so the size
+    // counted here is one the encoder never sees
+    let found = refused(&cropped(1), encoded(svt_av1(30)));
+    assert_eq!(found, from_ref(&error));
+    assert!(refused(&cropped(1), encoded(x265(18))).contains(&error));
+    assert_eq!(refused(&cropped(2), encoded(x265(18))), []);
+    assert_eq!(
+        error.to_string(),
+        "track 0 has a container crop of an odd number of pixels, which an encode rounds"
+    );
+}
+
+#[test]
+fn an_hevc_encode_is_not_kept_in_a_webm_file() {
+    let into_webm = |set: VideoIntents| {
+        let probe = pq();
+        let mut spec = keeping(&probe, set);
+        spec.destination = Destination::new_file("out.webm");
+        spec.validate(&plan_context(&probe))
+            .err()
+            .unwrap_or_default()
+    };
+    let error = SpecError::EncodeHevcInWebm { track: VIDEO };
+
+    assert!(into_webm(encoded(x265(18))).contains(&error));
+    assert!(!into_webm(encoded(svt_av1(30))).contains(&error));
+    assert_eq!(
+        error.to_string(),
+        "track 0 is encoded to HEVC, which a WebM file does not hold"
     );
 }
 
@@ -376,6 +475,30 @@ fn an_rpu_file_on_an_encoded_profile_7_track_names_no_layer() {
 }
 
 #[test]
+fn an_encode_does_not_drop_rpus_the_probe_could_not_read() {
+    // the frames show RPUs, and the probe read none of them
+    let unread = matroska(hdr10(0), |video| {
+        video.bitstream = Some(BitstreamInfo {
+            dv_rpu: true,
+            ..BitstreamInfo::default()
+        });
+    });
+    let error = SpecError::DolbyVisionRpuUnread { track: VIDEO };
+
+    assert_eq!(refused(&unread, encoded(x265(18))), from_ref(&error));
+    assert_eq!(
+        refused(&unread, encoded_to(x265(18), DvTarget::Profile81)),
+        from_ref(&error)
+    );
+    // removing them reads none, and neither does AV1, which carries none
+    assert_eq!(
+        refused(&unread, encoded_to(x265(18), DvTarget::Removed)),
+        []
+    );
+    assert_eq!(refused(&unread, encoded(svt_av1(30))), []);
+}
+
+#[test]
 fn an_av1_encode_takes_no_dolby_vision_or_hdr10plus_intent() {
     let error = SpecError::EncodeCannotCarry {
         track: VIDEO,
@@ -432,6 +555,33 @@ fn only_the_tracks_own_extraction_holds_an_encode_of_a_dropped_track() {
     assert_eq!(
         dropped(vec![track, Extraction::rpu(VIDEO, "in.rpu.bin")]),
         Ok(())
+    );
+}
+
+#[test]
+fn an_extracted_av1_file_holds_square_pixels_only() {
+    let anamorphic = matroska(hdr10(0), |video| {
+        video.sample_aspect = Some(crate::probe::Rational { num: 4, den: 3 });
+    });
+    let extracting = |probe: &MediaInfo, encode: VideoEncode, name: &str| {
+        let mut spec = keeping(probe, encoded(encode));
+        spec.extracts = vec![Extraction::track(VIDEO, name)];
+        spec.validate(&plan_context(probe))
+            .err()
+            .unwrap_or_default()
+    };
+    let error = SpecError::ExtractedAv1PixelShape { track: VIDEO };
+
+    let found = extracting(&anamorphic, svt_av1(30), "in.ivf");
+    assert_eq!(found, from_ref(&error));
+    // HEVC writes the shape into its stream, and the container holds it
+    // for a kept AV1 track
+    assert_eq!(extracting(&anamorphic, x265(18), "in.hevc"), []);
+    assert_eq!(refused(&anamorphic, encoded(svt_av1(30))), []);
+    assert_eq!(extracting(&pq(), svt_av1(30), "in.ivf"), []);
+    assert_eq!(
+        error.to_string(),
+        "track 0 has pixels that are not square, and an extracted AV1 file does not keep their shape"
     );
 }
 

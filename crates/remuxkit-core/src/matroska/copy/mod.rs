@@ -53,9 +53,12 @@ const MAX_HELD: u64 = 1 << 30;
 /// are 0 for a block of one frame
 const LACED: u8 = 0x06;
 
-/// A fed track with no block for this long has ended. The copy then ends
-/// its feed. ffmpeg keeps an encode's last blocks until its feed ends. The
-/// clusters those blocks go into are held until then
+/// A fed audio track with no block for this long has ended. The copy then
+/// ends its feed. ffmpeg keeps an encode's last blocks until its feed
+/// ends. The clusters those blocks go into are held until then.
+///
+/// A video track's feed ends with the file. A still picture or a jump in
+/// the times leaves a video track without a block for longer than this
 const FEED_END_GAP: Duration = Duration::from_secs(10);
 
 /// What the copy changes besides the frames
@@ -1265,7 +1268,6 @@ impl Copier {
 
         let timestamp =
             timestamp.ok_or_else(|| Error::Format("a cluster has no Timestamp".to_owned()))?;
-        self.end_quiet_feeds(timestamp);
         for (track, timecode) in fed_timecodes {
             let time = timestamp.saturating_add_signed(timecode.into());
             let Some(encode) = self.encodes.get_mut(&track) else {
@@ -1282,6 +1284,10 @@ impl Copier {
             encode.first_fed = Some(encode.first_fed.map_or(time, |first| first.min(time)));
             encode.last_fed = Some(encode.last_fed.map_or(time, |last| last.max(time)));
         }
+
+        // after the cluster's own blocks are counted, so a track with a
+        // block in this cluster is not quiet
+        self.end_quiet_feeds(timestamp);
         self.queue_feed_parts(timestamp, &fed_blocks)?;
 
         let number = self.clusters;
@@ -1299,9 +1305,10 @@ impl Copier {
         })
     }
 
-    /// Ends the feed of each track that has had no block for more than
-    /// `FEED_END_GAP`. `timestamp` is the Timestamp of the cluster read
-    /// last. A track with no block yet keeps its feed
+    /// Ends the feed of each audio track that has had no block for more
+    /// than `FEED_END_GAP`. `timestamp` is the Timestamp of the cluster
+    /// read last. A track with no block yet keeps its feed, and so does a
+    /// video track
     fn end_quiet_feeds(&mut self, timestamp: u64) {
         let gap = FEED_END_GAP.as_nanos() / u128::from(self.timestamp_scale.max(1));
         let gap = u64::try_from(gap).unwrap_or(u64::MAX);
@@ -1309,7 +1316,7 @@ impl Copier {
             let quiet = encode
                 .last_fed
                 .is_some_and(|last| timestamp > last.saturating_add(gap));
-            if quiet && !encode.feed_ended {
+            if quiet && !encode.feed_ended && !self.tracks.fed_is_video(*track) {
                 encode.feed_ended = true;
                 self.ended_feeds.push(*track);
             }
@@ -3522,6 +3529,37 @@ mod tests {
         let resumed = copier.read_next_cluster().map(|_| ());
         let reason = "track 2 resumes after more than 10 s without a block";
         assert!(refused(resumed, reason));
+    }
+
+    #[test]
+    fn a_gap_ends_no_video_feed_and_no_feed_whose_track_is_in_the_cluster() {
+        // every track jumps by 15 s between the two clusters. Track 1 is
+        // the video, track 2 an audio track
+        let both = |timestamp| {
+            let blocks = vec![simple_block(1, 0, b"video"), simple_block(2, 5, b"audio")];
+            cluster(timestamp, blocks)
+        };
+        let input = matroska(vec![
+            info(),
+            room(),
+            described_tracks(),
+            both(0),
+            both(15_000),
+            // the audio is quiet from here on, and so is the video until
+            // the last cluster
+            cluster(15_010, vec![simple_block(3, 0, b"other")]),
+            cluster(26_000, vec![simple_block(3, 0, b"other")]),
+            cluster(40_000, vec![simple_block(1, 0, b"video")]),
+        ]);
+        let (_dir, mut copier) = open_feeding(&input, &[1, 2]);
+
+        assert!(copier.read_next_cluster().unwrap());
+        assert!(copier.read_next_cluster().unwrap(), "the jump ends no feed");
+        assert_eq!(copier.take_ended_feeds(), Vec::<u64>::new());
+        assert!(copier.read_next_cluster().unwrap());
+        assert!(copier.read_next_cluster().unwrap());
+        assert_eq!(copier.take_ended_feeds(), [2], "the audio alone");
+        assert!(copier.read_next_cluster().unwrap(), "the video resumes");
     }
 
     #[test]

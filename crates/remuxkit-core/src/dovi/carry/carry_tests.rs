@@ -57,6 +57,7 @@ pub(super) fn plain_carry(dir: &TempDir) -> Carry {
         name: "video #0".to_owned(),
         frame_duration: None,
         encoded: Some((at("encoded.mkv"), 1)),
+        file_start: 0,
         output: Some(at("carried.hevc")),
         timestamps: Some(at("times.txt")),
         dolby_vision: None,
@@ -397,25 +398,25 @@ fn the_times_are_written_on_the_frame_grid_when_they_lie_on_one() {
     let frame = 41_708_333;
     let times = [83, 125, 167, 209, 250, 292].map(|ms| ms * 1_000_000);
     let rounded = |grid: &[u64]| -> Vec<u64> { grid.iter().copied().map(nearest_millis).collect() };
-    let grid = on_frame_grid(&times, frame).expect("the times lie on a grid");
+    let grid = on_frame_grids(&times, frame);
     assert_eq!(rounded(&grid), times.map(nearest_millis));
     let gaps: Vec<u64> = grid.windows(2).map(|pair| pair[1] - pair[0]).collect();
     assert_eq!(gaps, [frame; 5], "every gap is the frame's duration");
 
     // a frame left out keeps the grid, and so do finer times
     let with_a_gap = [0, 42, 125, 167].map(|ms| ms * 1_000_000);
-    let grid = on_frame_grid(&with_a_gap, frame).unwrap();
+    let grid = on_frame_grids(&with_a_gap, frame);
     assert_eq!(grid[2] - grid[1], 2 * frame);
     assert_eq!(rounded(&grid), [0, 42, 125, 167]);
     let finer = [0, 41_700_000, 83_400_000, 125_100_000];
-    let grid = on_frame_grid(&finer, frame).unwrap();
+    let grid = on_frame_grids(&finer, frame);
     assert_eq!(rounded(&grid), [0, 42, 83, 125]);
 
-    // a variable frame rate lies on no grid
+    // each frame of a variable frame rate is a grid of its own, at its
+    // own time
     let variable = [0, 40, 100, 133].map(|ms| ms * 1_000_000);
-    assert_eq!(on_frame_grid(&variable, frame), None);
-    assert_eq!(on_frame_grid(&[], frame), None);
-    assert_eq!(on_frame_grid(&times, 0), None);
+    assert_eq!(on_frame_grids(&variable, frame), variable);
+    assert!(on_frame_grids(&[], frame).is_empty());
 
     // the file holds the grid, or the times as they are
     let dir = tempfile::tempdir().unwrap();
@@ -432,6 +433,50 @@ fn the_times_are_written_on_the_frame_grid_when_they_lie_on_one() {
     write_timestamps(&file, &variable, Some(frame)).unwrap();
     let written = fs::read_to_string(&file).unwrap();
     assert_eq!(written, "# timestamp format v2\n0\n40\n100\n133\n");
+    write_timestamps(&file, &variable, Some(0)).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), written);
+}
+
+#[test]
+fn a_file_that_starts_off_a_millisecond_is_matched_as_ffmpeg_rounds_it() {
+    // the file starts at 125.13 ms. ffmpeg writes its frame of 208.54 ms
+    // at 83 + 125 ms, and the frame's own time rounds to 209
+    let (start, frame) = (125_130_000, 208_540_000);
+    assert_eq!(encoded_millis(frame, start), 208);
+    assert_eq!(encoded_millis(frame, 0), 209);
+    assert_eq!(encoded_millis(start, start), 125);
+
+    // a file that starts on a whole millisecond is rounded once
+    assert_eq!(encoded_millis(208_540_000, 125_000_000), 209);
+
+    // a leading frame lies before the start, and shares no time with the
+    // first frame ffmpeg returns
+    assert_eq!(encoded_millis(83_420_000, start), 83);
+    assert_eq!(encoded_millis(41_710_000, start), 42);
+}
+
+#[test]
+fn a_grid_may_start_before_the_first_time_and_a_jump_starts_a_new_grid() {
+    let frame = 41_708_333;
+    let rounded = |grid: &[u64]| -> Vec<u64> { grid.iter().copied().map(nearest_millis).collect() };
+    let gaps =
+        |grid: &[u64]| -> Vec<u64> { grid.windows(2).map(|pair| pair[1] - pair[0]).collect() };
+
+    // these times fit a grid only when it starts 0.2 ms before 0: the
+    // frames at 208 and 333 ms sit below their grid points
+    let early = [0, 42, 83, 125, 167, 208, 250, 292, 333].map(|ms| ms * 1_000_000);
+    let grid = on_frame_grids(&early, frame);
+    assert_eq!(rounded(&grid), early.map(nearest_millis));
+    assert_eq!(grid[0], 0, "no time goes below 0");
+    assert_eq!(gaps(&grid)[1..], [frame; 7]);
+
+    // a jump of 10 ms after the fourth frame: the frames after it lie on
+    // a second grid, and one gap alone is not the frame's
+    let jumped = [0, 42, 83, 125, 177, 219, 260, 302].map(|ms| ms * 1_000_000);
+    let grid = on_frame_grids(&jumped, frame);
+    assert_eq!(rounded(&grid), jumped.map(nearest_millis));
+    let odd_gaps = gaps(&grid).into_iter().filter(|gap| *gap != frame);
+    assert_eq!(odd_gaps.count(), 1);
 }
 
 #[test]

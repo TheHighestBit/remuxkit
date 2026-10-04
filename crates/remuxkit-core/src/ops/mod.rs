@@ -168,8 +168,11 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
 
         // a carry reads its track's encode out of the source's scratch file
         let encoded = scratches.iter().find_map(|scratch| {
-            let number = scratch.number_of(c.track)?;
-            Some((scratch.path.as_path(), number))
+            Some(transform::ScratchEncode {
+                path: &scratch.path,
+                number: scratch.number_of(c.track)?,
+                file_start: (scratch.file_start_secs.max(0.0) * 1e9).round() as u64,
+            })
         });
         if let Some(written) = c.add(&mut graph, source, format, number, kept, encoded)
             && kept

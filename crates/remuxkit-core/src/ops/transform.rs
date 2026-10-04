@@ -83,6 +83,16 @@ pub(crate) enum Pass {
     },
 }
 
+/// A track's encode in the scratch file ffmpeg wrote
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScratchEncode<'a> {
+    pub(crate) path: &'a Path,
+    /// The encode's Matroska number in the file
+    pub(crate) number: u64,
+    /// When the source file starts, in nanoseconds
+    pub(crate) file_start: u64,
+}
+
 impl Pass {
     /// The carry of `video` across `encode`, with the Dolby Vision and
     /// HDR10+ intents of `set`
@@ -175,6 +185,7 @@ impl Pass {
             name,
             frame_duration: *frame_duration,
             encoded: None,
+            file_start: 0,
             output: None,
             timestamps: None,
             dolby_vision: dolby_vision.clone(),
@@ -363,8 +374,8 @@ impl Chain {
     /// keeps the track, and no stream otherwise. It also writes the
     /// metadata extractions.
     ///
-    /// A carry also reads the track's encode. `encoded` is the scratch
-    /// file ffmpeg wrote and the encode's number there
+    /// A carry also reads the track's encode out of the scratch file
+    /// ffmpeg wrote, `encoded`
     pub(crate) fn add(
         &self,
         graph: &mut Graph,
@@ -372,7 +383,7 @@ impl Chain {
         format: StreamFormat,
         number: Option<u64>,
         kept: bool,
-        encoded: Option<(&Path, u64)>,
+        encoded: Option<ScratchEncode<'_>>,
     ) -> Option<Converted> {
         let generated = self.generated(graph, source, format, number);
         let (mut input, mut format, mut number) = (source.to_owned(), format, number);
@@ -409,7 +420,8 @@ impl Chain {
                     // only mkvmerge reads the timestamps file
                     timestamps = kept.then(|| graph.scratch_path("txt"));
                     carrying(Carry {
-                        encoded: encoded.map(|(path, number)| (path.to_owned(), number)),
+                        encoded: encoded.map(|e| (e.path.to_owned(), e.number)),
+                        file_start: encoded.map_or(0, |e| e.file_start),
                         output: output.clone(),
                         timestamps: timestamps.clone(),
                         rpu_out,
@@ -832,7 +844,7 @@ pub(crate) fn check(
                 other => other.to_string(),
             };
             match expected {
-                Some(profile) if video.hdr != HdrFormat::DolbyVision(profile) => {
+                Some(profile) if !is_profile(video.hdr, profile) => {
                     out.push(diverged("Dolby Vision", changes::profile(profile), actual));
                 }
                 Some(_) => {
@@ -893,6 +905,17 @@ pub(crate) fn check_rpu_file(
     rpu_check(dv, from.and_then(|p| dv.target.profile(p)), Some(first))
 }
 
+/// Whether `written` is the profile `expected`. A source without a
+/// configuration record names no compatibility id, so its profile 8 is
+/// `Other(8)`. The record the job writes names one. There the profile's
+/// number alone is compared
+fn is_profile(written: HdrFormat, expected: DvProfile) -> bool {
+    match (written, expected) {
+        (HdrFormat::DolbyVision(written), DvProfile::Other(number)) => written.number() == number,
+        _ => written == HdrFormat::DolbyVision(expected),
+    }
+}
+
 /// The disagreements between `rpu`, the first RPU a conversion wrote, and
 /// what `dolby_vision` asked: the `expected` profile, the layer and the
 /// edits
@@ -910,12 +933,7 @@ fn rpu_check(
         return out;
     }
 
-    let number = expected.map(|p| match p {
-        DvProfile::P5 => 5,
-        DvProfile::P7 => 7,
-        DvProfile::P8 { .. } => 8,
-        DvProfile::Other(n) => n,
-    });
+    let number = expected.map(DvProfile::number);
     if let Some(number) = number
         && rpu.map(|r| r.profile) != Some(number)
     {
@@ -1185,6 +1203,7 @@ mod tests {
         }];
         let scratch = encode::Scratch {
             path: "out.mkv.remuxkit-tmp.0.mka".into(),
+            file_start_secs: 0.0,
             tracks: vec![(derived, Encode::Audio(ac3))],
         };
 
@@ -1248,6 +1267,7 @@ mod tests {
         spec.transforms = vec![encoding(1, ac3, Some(sync)), encoding(2, flac, None)];
         let scratch = encode::Scratch {
             path: "out.mkv.remuxkit-tmp.0.mka".into(),
+            file_start_secs: 0.0,
             tracks: vec![
                 (TrackRef::input(2), Encode::Audio(flac)),
                 (TrackRef::input(1), Encode::Audio(ac3)),
@@ -1330,6 +1350,16 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect()
+    }
+
+    #[test]
+    fn a_source_without_a_record_is_compared_by_its_profile_number() {
+        let written = HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 });
+        assert!(is_profile(written, DvProfile::Other(8)));
+        assert!(is_profile(written, DvProfile::P8 { compat_id: 1 }));
+        assert!(!is_profile(written, DvProfile::P8 { compat_id: 4 }));
+        assert!(!is_profile(written, DvProfile::Other(5)));
+        assert!(!is_profile(HdrFormat::Hdr10, DvProfile::Other(8)));
     }
 
     #[test]

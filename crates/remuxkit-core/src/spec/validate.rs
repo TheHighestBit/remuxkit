@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 use super::transform::{
     file_targets, has_hdr10plus, is_hevc, is_hlg, is_interlaced, is_pq, targets,
 };
+use super::video_encode::chroma_halved;
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
     DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
     Rates, Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync,
     TrackTransform, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
-    default_layout, encode_rules_out, same_path,
+    default_layout, encode_carries_dynamic_metadata, encode_rules_out, same_path,
 };
-use crate::backends::mkvextract;
+use crate::backends::{mkvextract, mkvmerge};
 use crate::changes::{Change, changes};
 use crate::ops;
 use crate::plan::PlanContext;
@@ -227,6 +228,13 @@ pub enum SpecError {
     #[error("track {track} is interlaced, and an encode does not deinterlace it")]
     EncodeInterlaced { track: TrackRef },
 
+    /// ffmpeg would turn the picture itself, and the sizes, the crop and
+    /// verify count the picture as it is stored
+    #[error(
+        "track {track} is rotated or flipped by its container, and an encode does not keep that"
+    )]
+    EncodeTurnedPicture { track: TrackRef },
+
     /// The encoder would convert the picture, or the picture is not YUV
     #[error("track {track} is {pix_fmt}, a picture the encode to {codec} does not take")]
     EncodePixelFormat {
@@ -264,6 +272,35 @@ pub enum SpecError {
 
     #[error("track {track}: the picture already fits the size it is scaled down to")]
     ScaleNotSmaller { track: TrackRef },
+
+    #[error(
+        "track {track} would be encoded at {width}×{height}, a size {} does not take",
+        codec.encoder()
+    )]
+    EncodePictureSize {
+        track: TrackRef,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+    },
+
+    /// ffmpeg rounds such a crop to whole chroma samples, and the picture
+    /// comes out a pixel off
+    #[error(
+        "track {track} has a container crop of an odd number of pixels, which an encode rounds"
+    )]
+    EncodeOddContainerCrop { track: TrackRef },
+
+    /// An IVF file has no field for the shape of a pixel, and neither has
+    /// the AV1 stream in it
+    #[error(
+        "track {track} has pixels that are not square, and an extracted AV1 file does not keep their shape"
+    )]
+    ExtractedAv1PixelShape { track: TrackRef },
+
+    /// mkvmerge writes WebM for the output's name, and refuses HEVC there
+    #[error("track {track} is encoded to HEVC, which a WebM file does not hold")]
+    EncodeHevcInWebm { track: TrackRef },
 
     /// The output would carry profile 7 RPUs, and an encode holds the
     /// base layer only
@@ -619,6 +656,20 @@ impl RemuxSpec {
                     };
                     if let Some(encode) = set.encode {
                         errors.extend(video_encode_blockers(track, set, encode, video, container));
+                        if kept
+                            && encode.codec == VideoCodec::Hevc
+                            && mkvmerge::wants_webm(self.target())
+                        {
+                            errors.push(SpecError::EncodeHevcInWebm { track });
+                        }
+                        let own_file = ExtractRef::Track(track);
+                        let extracted = self.extracts.iter().any(|e| e.subject() == own_file);
+                        let square = video
+                            .sample_aspect
+                            .is_none_or(|shape| shape.num == shape.den);
+                        if extracted && encode.codec == VideoCodec::Av1 && !square {
+                            errors.push(SpecError::ExtractedAv1PixelShape { track });
+                        }
                     }
                     if set.dolby_vision.is_none() && set.hdr10plus.is_none() {
                         continue;
@@ -646,7 +697,12 @@ impl RemuxSpec {
                             Some(encode) => encode.picture_size(shown_width, shown_height),
                             None => (video.width, video.height),
                         };
+                        // an encode leaves the RPUs out on its own, so
+                        // removing them reads none
+                        let removed_by_encode =
+                            set.encode.is_some() && dv.target == DvTarget::Removed;
                         match rpu_source(track, dv, video, probe, files) {
+                            _ if removed_by_encode => {}
                             Err(blocker) => errors.push(blocker),
                             Ok(rpu) => {
                                 let gates = dolby_vision_gates(track, dv, video, frame, rpu, files);
@@ -888,6 +944,18 @@ fn video_encode_blockers(
     if is_interlaced(video) {
         errors.push(SpecError::EncodeInterlaced { track });
     }
+    if video.turned_by_container {
+        errors.push(SpecError::EncodeTurnedPicture { track });
+    }
+    // without a set, the encode carries the track's own RPUs, and the
+    // pass has to read them. With one, the set's own rules say so
+    let rpus_unread = video.rpu.is_none() && video.bitstream.as_ref().is_some_and(|b| b.dv_rpu);
+    if set.dolby_vision.is_none()
+        && rpus_unread
+        && encode_carries_dynamic_metadata(video, Some(set), container)
+    {
+        errors.push(SpecError::DolbyVisionRpuUnread { track });
+    }
     if let Some(pix_fmt) = video.pix_fmt.as_deref().filter(|f| !codec.takes(f)) {
         errors.push(SpecError::EncodePixelFormat {
             track,
@@ -911,13 +979,38 @@ fn video_encode_blockers(
         Some(crop) => crop.cropped_size(shown_width, shown_height),
         None => (shown_width, shown_height),
     };
-    if crop.is_some_and(|crop| crop.offsets().iter().any(|offset| offset % 2 != 0)) {
+    let crop_is_odd = crop.is_some_and(|crop| crop.offsets().iter().any(|offset| offset % 2 != 0));
+    if crop_is_odd {
         errors.push(SpecError::CropNotEven { track });
     }
+    // a picture of an unknown format is taken as 4:2:0, as nearly all are
+    let pix_fmt = video.pix_fmt.as_deref().unwrap_or("yuv420p");
     if width == 0 || height == 0 {
         errors.push(SpecError::CropExceedsFrame { track });
     } else if scale.is_some_and(|scale| scale.fits(width, height)) {
         errors.push(SpecError::ScaleNotSmaller { track });
+    } else if !crop_is_odd {
+        // an odd crop is named above, and the odd size it leaves is its
+        // doing
+        let (width, height) = encode.picture_size(shown_width, shown_height);
+        if !codec.takes_size(width, height, pix_fmt) {
+            errors.push(SpecError::EncodePictureSize {
+                track,
+                codec,
+                width,
+                height,
+            });
+        }
+    }
+
+    let (halved_width, halved_height) = chroma_halved(pix_fmt);
+    let odd_container_crop = video.cropping.is_some_and(|crop| {
+        let odd = |pixels: u32| pixels % 2 == 1;
+        (halved_width && (odd(crop.left) || odd(crop.right)))
+            || (halved_height && (odd(crop.top) || odd(crop.bottom)))
+    });
+    if odd_container_crop {
+        errors.push(SpecError::EncodeOddContainerCrop { track });
     }
 
     // a track without a set keeps its own RPUs as they are

@@ -262,6 +262,16 @@ impl TrackSet {
         self.fed.get(&number)?.as_deref()
     }
 
+    /// Whether fed track `number` is a video track. False until Tracks is
+    /// read
+    pub(super) fn fed_is_video(&self, number: u64) -> bool {
+        let track_type = (self.fed_entry(number))
+            .and_then(|entry| children(entry).ok())
+            .and_then(|fields| uint_child(&fields, id::TRACK_TYPE).ok().flatten());
+
+        track_type == Some(VIDEO_TRACK_TYPE)
+    }
+
     /// How many tracks of encoded streams the output has
     pub(super) fn spliced_count(&self) -> usize {
         self.spliced.len()

@@ -44,6 +44,7 @@ expression: json_report(&info)
           "num": 1,
           "den": 1
         },
+        "turned_by_container": false,
         "pix_fmt": "yuv420p",
         "bit_depth": 8,
         "frame_rate": {

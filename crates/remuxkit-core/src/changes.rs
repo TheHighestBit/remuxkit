@@ -770,6 +770,15 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
 
     let derived_tracks = spec.derived_tracks();
     for &(track, kind, common, size) in &source {
+        // an encoded track has the encode's estimated size, not the
+        // track's
+        let probe = &probes[track.source];
+        let encode_size = |track: TrackRef| {
+            let encode = spec.transform(track).and_then(Intents::encode);
+            encode.map(|encode| encoded_size(encode, common, probe))
+        };
+        let file_size = encode_size(track).unwrap_or(size);
+
         let selected = spec.tracks.iter().find(|t| t.track_ref() == track);
         match (selected, track.source) {
             (None, 0) => out.push(Change::Drop {
@@ -780,19 +789,15 @@ pub fn changes(spec: &RemuxSpec, context: &PlanContext) -> Vec<Change> {
             (None, _) => {}
             (Some(selected), 0) => track_changes(&mut out, selected, kind, common),
             (Some(selected), _) => {
-                out.push(Change::Add { track, kind, size });
+                out.push(Change::Add {
+                    track,
+                    kind,
+                    size: file_size,
+                });
                 track_changes(&mut out, selected, kind, common);
             }
         }
 
-        // an encoded track's file has the encode's estimated size, not
-        // the track's
-        let probe = &probes[track.source];
-        let encode_size = |track: TrackRef| {
-            let encode = spec.transform(track).and_then(Intents::encode);
-            encode.map(|encode| encoded_size(encode, common, probe))
-        };
-        let file_size = encode_size(track).unwrap_or(size);
         out.extend(transform_and_extraction_changes(
             spec, context, track, kind, file_size,
         ));

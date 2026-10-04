@@ -181,8 +181,7 @@ impl PipedEncode {
 
         let (code, log) = self.wait();
         if code != Some(0) {
-            let errors = log.errors.into();
-            return Err(Failure::Encode { code, errors });
+            return Err(self.failure(code, log.errors.into()));
         }
 
         // several ffmpegs run in one copy, so the warning names its track
@@ -288,9 +287,18 @@ impl PipedEncode {
         let mut errors: Vec<String> = log.errors.into();
         // an exit code of 0 and no error line would say nothing
         if code == Some(0) {
-            let name = &self.name;
-            errors.push(format!("ffmpeg exited before the feed of {name} ended"));
+            errors.push("ffmpeg exited before its feed ended".to_owned());
         }
+
+        self.failure(code, errors)
+    }
+
+    /// The failure of this encode's ffmpeg, with its exit code and the
+    /// last error lines of its log. Several ffmpegs run in one copy, so
+    /// the first line names the encode's track
+    fn failure(&self, code: Option<i32>, log_errors: Vec<String>) -> Failure {
+        let mut errors = vec![format!("the encode of {} failed", self.name)];
+        errors.extend(log_errors);
 
         Failure::Encode { code, errors }
     }
@@ -303,10 +311,7 @@ impl PipedEncode {
         self.close_stdin();
         match self.wait() {
             (Some(0), _) => error.into(),
-            (code, log) => Failure::Encode {
-                code,
-                errors: log.errors.into(),
-            },
+            (code, log) => self.failure(code, log.errors.into()),
         }
     }
 

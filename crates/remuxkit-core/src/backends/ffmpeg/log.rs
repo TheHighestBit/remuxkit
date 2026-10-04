@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use crate::spec::TrackRef;
 
@@ -20,6 +20,12 @@ const PARAMETERS_CHANGED: &str = "Reconfiguring filter graph because audio param
 /// `[error]`. The kept error starts with the name in brackets
 const ENCODER_ERRORS: [(&str, &str); 2] = [("x265 [error]: ", "x265"), ("Svt[error]: ", "SVT-AV1")];
 
+/// How the warning starts that follows the error line of a slice ffmpeg
+/// skips. A stream that starts on an open GOP has leading pictures no
+/// decoder can show. ffmpeg prints an error line and this line for each
+/// of their slices, and leaves the pictures out
+const SKIPPED_NAL: &str = "Skipping invalid undecodable NALU";
+
 /// What ffmpeg's log says of a run
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Log {
@@ -28,6 +34,9 @@ pub(crate) struct Log {
     pub(crate) errors: VecDeque<String>,
     /// How many error lines there were
     pub(crate) error_count: usize,
+    /// The latest kept error line of each context, by the context's tag
+    /// with its address
+    latest_error_of: HashMap<String, String>,
     /// Each output stream whose audio parameters changed mid-track, and
     /// what they first changed to: `0:1` and `48000 Hz, 5.1(side)`
     pub(crate) changes: Vec<(String, String)>,
@@ -58,6 +67,7 @@ impl Log {
 
         // contexts like `[ac3 @ 000002a19ed4b400]`, then the level
         let mut contexts = Vec::new();
+        let mut first_context = None;
         let mut rest = line;
         let level = loop {
             let Some((tag, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) else {
@@ -67,13 +77,28 @@ impl Log {
             if LEVELS.contains(&tag) {
                 break tag;
             }
+            first_context.get_or_insert(tag);
             contexts.push(tag.split_once(" @ ").map_or(tag, |(name, _)| name));
         };
 
         match level {
             "error" | "fatal" | "panic" => {
                 let contexts: String = contexts.iter().map(|name| format!("[{name}] ")).collect();
-                self.keep_error(format!("{contexts}{rest}"));
+                let error = format!("{contexts}{rest}");
+                if let Some(context) = first_context {
+                    self.latest_error_of
+                        .insert(context.to_owned(), error.clone());
+                }
+                self.keep_error(error);
+            }
+            // the error line before it was of a skipped slice, and nothing
+            // was concealed
+            "warning" if rest.starts_with(SKIPPED_NAL) => {
+                let skipped =
+                    first_context.and_then(|context| self.latest_error_of.remove(context));
+                if let Some(error) = skipped {
+                    self.take_back_error(&error);
+                }
             }
             "info" => {
                 let Some(parameters) = rest.strip_prefix(PARAMETERS_CHANGED) else {
@@ -100,6 +125,15 @@ impl Log {
             self.errors.pop_front();
         }
         self.errors.push_back(error);
+    }
+
+    /// Takes the error line `error` back out of the count and the kept
+    /// lines
+    fn take_back_error(&mut self, error: &str) {
+        self.error_count = self.error_count.saturating_sub(1);
+        if let Some(at) = self.errors.iter().rposition(|kept| kept == error) {
+            self.errors.remove(at);
+        }
     }
 
     /// Warnings emitted by a successful run
@@ -211,6 +245,23 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
         lines.lines().for_each(|line| log.read(line));
 
         log
+    }
+
+    #[test]
+    fn the_error_line_of_a_skipped_leading_slice_is_no_concealed_error() {
+        let mut log = Log::default();
+        // two decoder threads, each skipping a slice of a leading picture
+        log.read("[hevc @ 000002c1a34df800] [error] PPS changed between slices.");
+        log.read("[hevc @ 000002c1a34dff40] [error] PPS changed between slices.");
+        log.read("[hevc @ 000002c1a34df800] [warning] Skipping invalid undecodable NALU: 8");
+        log.read("[hevc @ 000002c1a34dff40] [warning] Skipping invalid undecodable NALU: 8");
+        assert_eq!(log.warnings(), Vec::<String>::new());
+        assert!(log.errors.is_empty());
+
+        // an error that no skip follows stays
+        log.read("[hevc @ 000002c1a34df800] [error] Could not find ref with POC 12");
+        log.read("[hevc @ 000002c1a34dff40] [warning] Skipping invalid undecodable NALU: 8");
+        assert_eq!(log.warnings(), ["ffmpeg concealed 1 decode error"]);
     }
 
     #[test]

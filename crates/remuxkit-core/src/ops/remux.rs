@@ -73,8 +73,18 @@ pub(crate) fn verify(
                 let start = p.track(selection.id)?.1.start_secs?;
                 Some(start + encode::mkvmerge_shift_secs(spec, p, selection.source))
             });
-            let written = actual.iter().find(|(kind, _)| is_video(*kind));
-            source.zip(written.and_then(|(_, common)| common.start_secs))
+            // an encode may leave out a cut's first frames, and the rest
+            // keep their times. The others are measured from where the
+            // picture was, and the encode's own start is checked apart
+            let transform = spec.transform(selection.track_ref());
+            let written = match transform.and_then(Intents::video_encode) {
+                Some(_) => source,
+                None => {
+                    let written = actual.iter().find(|(kind, _)| is_video(*kind));
+                    written.and_then(|(_, common)| common.start_secs)
+                }
+            };
+            source.zip(written)
         }
     };
 

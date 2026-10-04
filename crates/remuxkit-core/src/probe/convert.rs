@@ -290,6 +290,7 @@ impl From<RawStream> for Track {
                     height: h,
                     cropping: container_crop(&raw),
                     sample_aspect: sample_aspect(&raw),
+                    turned_by_container: turned_by_container(&raw),
                     pix_fmt: raw.pix_fmt.clone(),
                     bit_depth: raw
                         .bits_per_raw_sample
@@ -453,6 +454,35 @@ fn sample_aspect(raw: &RawStream) -> Option<Rational> {
     let (num, den) = (num.parse().ok()?, den.parse().ok()?);
 
     (num > 0 && den > 0).then_some(Rational { num, den })
+}
+
+/// The display matrix that leaves a picture as it is
+const IDENTITY_MATRIX: [i64; 9] = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
+
+/// Whether the stream has a display matrix that turns or flips its
+/// picture. A matrix whose numbers cannot be read counts by its rotation
+fn turned_by_container(raw: &RawStream) -> bool {
+    raw.side_data_list.iter().any(|sd| match sd {
+        SideData::DisplayMatrix(matrix) => {
+            let numbers = matrix.displaymatrix.as_deref().and_then(matrix_numbers);
+            match numbers {
+                Some(numbers) => numbers != IDENTITY_MATRIX,
+                None => matrix.rotation.is_some_and(|degrees| degrees.abs() >= 1.0),
+            }
+        }
+        _ => false,
+    })
+}
+
+/// The nine numbers of a display matrix as ffprobe prints it
+fn matrix_numbers(printed: &str) -> Option<[i64; 9]> {
+    let rows = printed.lines().filter_map(|line| line.split_once(':'));
+    let numbers: Option<Vec<i64>> = rows
+        .flat_map(|(_, row)| row.split_whitespace())
+        .map(|number| number.parse().ok())
+        .collect();
+
+    numbers?.try_into().ok()
 }
 
 fn dovi_info(raw: &RawStream) -> Option<DoviInfo> {
@@ -1272,6 +1302,29 @@ mod tests {
             assert_eq!(uncropped.cropping, None);
             assert_eq!(uncropped.shown_size(), (3840, 2160));
         }
+    }
+
+    #[test]
+    fn a_display_matrix_that_is_not_the_identity_turns_the_picture() {
+        let with_matrix = |displaymatrix: Option<&str>, rotation: Option<f64>| {
+            let mut r = raw_video();
+            r.side_data_list = vec![SideData::DisplayMatrix(RawDisplayMatrix {
+                displaymatrix: displaymatrix.map(str::to_owned),
+                rotation,
+            })];
+            video(r).turned_by_container
+        };
+        let quarter_turn = "\n00000000:            0       65536           0\n00000001:       -65536           0           0\n00000002:            0           0  1073741824\n";
+        let identity = "\n00000000:        65536           0           0\n00000001:            0       65536           0\n00000002:            0           0  1073741824\n";
+        // a flip has no rotation, and ffmpeg applies it all the same
+        let flip = "\n00000000:        65536           0           0\n00000001:            0      -65536           0\n00000002:            0           0  1073741824\n";
+
+        assert!(with_matrix(Some(quarter_turn), Some(-90.0)));
+        assert!(with_matrix(Some(flip), Some(0.0)));
+        assert!(!with_matrix(Some(identity), Some(0.0)));
+        assert!(with_matrix(None, Some(180.0)), "the rotation alone");
+        assert!(!with_matrix(None, None));
+        assert!(!video(raw_video()).turned_by_container);
     }
 
     #[test]

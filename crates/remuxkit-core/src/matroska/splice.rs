@@ -5,7 +5,9 @@ use super::copy::{
     block_data, block_head, cut_short, read_data, timestamp_scale, unknown_size, write_block,
     write_frame,
 };
-use super::ebml::{Header, child, children, read_uint, rebuild, uint_child, write_uint};
+use super::ebml::{
+    Header, child, children, read_int, read_uint, rebuild, uint_child, write_int, write_uint,
+};
 use super::id;
 use super::{Error, Frame};
 
@@ -388,8 +390,8 @@ pub(super) fn retimed(ticks: u64, from_scale: u64, to_scale: u64) -> u64 {
 
 /// `block` as a block of output track `track`, `timecode` ticks after its
 /// cluster's Timestamp. The output's ticks last `timestamp_scale`
-/// nanoseconds. A BlockDuration counts ticks, so it is counted anew. A
-/// DiscardPadding counts nanoseconds, so it stays
+/// nanoseconds. A BlockDuration and a ReferenceBlock count ticks, so they
+/// are counted anew. A DiscardPadding counts nanoseconds, so it stays
 pub(super) fn write_spliced(
     out: &mut Vec<u8>,
     block: &EncodedBlock,
@@ -409,6 +411,14 @@ pub(super) fn write_spliced(
                 let ticks = read_uint(field.data)?;
                 let duration = retimed(ticks, block.timestamp_scale, timestamp_scale);
                 write_uint(out, id::BLOCK_DURATION, duration);
+            }
+            // how far the referenced block lies from this one, before it
+            // or after it
+            id::REFERENCE_BLOCK => {
+                let ticks = read_int(field.data)?;
+                let apart = retimed(ticks.unsigned_abs(), block.timestamp_scale, timestamp_scale);
+                let apart = i64::try_from(apart).unwrap_or(i64::MAX);
+                write_int(out, id::REFERENCE_BLOCK, apart * ticks.signum());
             }
             _ => out.extend_from_slice(field.bytes),
         }
@@ -677,5 +687,33 @@ mod tests {
             block_group(track, timecode, b"last", rest)
         };
         assert_eq!(written(group(1, 20, 6), 3, 100), group(3, 100, 288).bytes());
+
+        // a block 42 ms before this one is 2016 ticks before it
+        let referring = |track, timecode, ticks: &[u8]| {
+            let reference = Element::Data(id::REFERENCE_BLOCK, ticks.to_vec());
+            block_group(track, timecode, b"later", vec![reference])
+        };
+        assert_eq!(
+            written(referring(1, 20, &[0xD6]), 3, 100),
+            referring(3, 100, &[0xF8, 0x20]).bytes()
+        );
+    }
+
+    #[test]
+    fn a_signed_integer_is_written_in_as_few_bytes_as_it_takes() {
+        let written = |value: i64| {
+            let mut out = Vec::new();
+            write_int(&mut out, id::REFERENCE_BLOCK, value);
+            out
+        };
+        assert_eq!(written(-42), [0xFB, 0x81, 0xD6]);
+        assert_eq!(written(127), [0xFB, 0x81, 0x7F]);
+        assert_eq!(written(128), [0xFB, 0x82, 0x00, 0x80]);
+        assert_eq!(written(-129), [0xFB, 0x82, 0xFF, 0x7F]);
+        for value in [0, -1, 1, -128, 300, -2016, i64::MIN, i64::MAX] {
+            let element = written(value);
+            assert_eq!(read_int(&element[2..]).unwrap(), value);
+        }
+        assert_eq!(read_int(&[]).unwrap(), 0);
     }
 }

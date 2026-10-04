@@ -140,11 +140,34 @@ impl VideoCodec {
         }
     }
 
+    /// Whether the encoder takes a picture of `width` by `height` pixels
+    /// in `pix_fmt`. x265 takes no side under 16 pixels. It takes no odd
+    /// side that the picture's chroma halves. SVT-AV1 takes every size
+    pub fn takes_size(self, width: u32, height: u32, pix_fmt: &str) -> bool {
+        let (halved_width, halved_height) = chroma_halved(pix_fmt);
+        let odd = |side: u32, halved: bool| halved && side % 2 == 1;
+
+        match self {
+            VideoCodec::Hevc => {
+                width.min(height) >= 16 && !odd(width, halved_width) && !odd(height, halved_height)
+            }
+            VideoCodec::Av1 => true,
+        }
+    }
+
     /// Whether the pass can write RPUs and HDR10+ metadata into the
     /// codec's frames
     pub fn carries_dynamic_metadata(self) -> bool {
         self == VideoCodec::Hevc
     }
+}
+
+/// Whether a `pix_fmt` picture stores its chroma at half the width, and
+/// at half the height
+pub(crate) fn chroma_halved(pix_fmt: &str) -> (bool, bool) {
+    let (half_both, half_width) = (pix_fmt.contains("420"), pix_fmt.contains("422"));
+
+    (half_both || half_width, half_both)
 }
 
 impl std::fmt::Display for VideoCodec {
