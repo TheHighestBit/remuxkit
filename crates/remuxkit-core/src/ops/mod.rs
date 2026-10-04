@@ -4,6 +4,7 @@ pub(crate) mod graph;
 pub(crate) mod remux;
 pub(crate) mod rewrite;
 pub(crate) mod transform;
+mod video_encode_check;
 #[cfg(test)]
 mod video_encode_tests;
 

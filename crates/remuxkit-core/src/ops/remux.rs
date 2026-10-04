@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::{STAGING_SUFFIX, encode, transform};
+use super::{STAGING_SUFFIX, encode, transform, video_encode_check};
 use crate::backends::mkvmerge;
 use crate::job::Divergence;
 use crate::languages;
@@ -113,11 +113,12 @@ pub(crate) fn verify(
         let intents = spec
             .transform(selected.track_ref())
             .filter(|_| written_anew);
-        let converted = intents.zip(probe.and_then(|p| p.video(selected.id)));
-        // TODO: the check of an encoded video track
+        let converted = intents
+            .zip(probe)
+            .and_then(|(intents, probe)| Some((intents, probe.video(selected.id)?, probe)));
         let encode = intents.and_then(Intents::audio_encode);
         let encoded = encode.zip(probe.and_then(|p| p.audio(selected.id)));
-        let remade = (converted.map(|(_, source)| &source.common))
+        let remade = (converted.map(|(_, source, _)| &source.common))
             .or(encoded.map(|(_, source)| &source.common));
         let resolved = remade.map(|source| {
             let mut selection = selected.clone();
@@ -184,14 +185,22 @@ pub(crate) fn verify(
             }
         }
 
-        if let Some((intents, source)) = converted
+        if let Some((intents, source, source_probe)) = converted
             && let Some(video) = output.video(u64::from(common.index))
         {
-            // each header element the lowering passed on must be back
+            // each header element the lowering passed on must be back.
+            // The lowering does not pass on an encoded track's
+            // DefaultDuration. `video_encode_check::check` checks its
+            // frame rate instead
+            let video_encode = intents.video_encode();
             let found = video.header.as_ref().map(mkvmerge::header_elements);
             let found = found.unwrap_or_default();
             let passed = source.header.as_ref().map(mkvmerge::header_elements);
             for (option, expected) in passed.unwrap_or_default() {
+                if video_encode.is_some() && option == "default-duration" {
+                    continue;
+                }
+
                 let actual = found
                     .iter()
                     .find(|(o, _)| *o == option)
@@ -202,7 +211,18 @@ pub(crate) fn verify(
                 }
             }
 
-            let short = transform::check(intents, source, video, &output.container, files);
+            let moved_secs = encode::mkvmerge_shift_secs(spec, source_probe, selected.source);
+            let mut short = video_encode
+                .map(|encode| video_encode_check::check(&encode, source, video, Some(moved_secs)))
+                .unwrap_or_default();
+            short.extend(transform::check(
+                intents,
+                source,
+                &source_probe.container,
+                video,
+                &output.container,
+                files,
+            ));
             out.extend(short.into_iter().map(|d| Divergence {
                 track: Some(position),
                 ..d

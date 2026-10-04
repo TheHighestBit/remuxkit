@@ -731,26 +731,38 @@ pub(crate) fn resolve(selection: &mut TrackSelection, kept: &TrackCommon) {
     }
 }
 
-/// The disagreements between `video`, a track a conversion wrote, and
-/// what `intents` asked of `source`. `container` is the file the track
-/// is in. A bare stream has no configuration record, so there only the
-/// RPU speaks. `files` holds what the intents' metadata files hold
+/// The disagreements between `video`, a track a conversion or an encode
+/// wrote, and what `intents` asked of `source`. `source_container` is
+/// the file the source track is in. `container` is the file `video` is
+/// in. A bare stream has no configuration record, so there only the RPU
+/// speaks. `files` holds what the intents' metadata files hold.
+///
+/// An encoded track without a Dolby Vision intent must keep its RPUs
+/// when `carries_rpu` says the encode carries them. Otherwise it must
+/// hold none. An encoded track without an HDR10+ intent must hold HDR10+
+/// metadata when `carries_hdr10plus` says the encode carries it.
+/// Otherwise it must hold none
 pub(crate) fn check(
     intents: &Intents,
     source: &VideoTrack,
+    source_container: &ContainerInfo,
     video: &VideoTrack,
     container: &ContainerInfo,
     files: &HdrMetadataFiles,
 ) -> Vec<Divergence> {
-    let Intents::Video(VideoIntents {
-        dolby_vision,
-        hdr10plus,
-        ..
-    }) = intents
-    else {
+    let Intents::Video(set) = intents else {
         // nothing to check for sync
         return Vec::new();
     };
+    let encoded = set.encode.is_some();
+    let implied = (encoded && set.dolby_vision.is_none()).then(|| DolbyVision {
+        target: match carries_rpu(source, Some(set), source_container) {
+            true => DvTarget::Keep,
+            false => DvTarget::Removed,
+        },
+        ..DolbyVision::default()
+    });
+    let dolby_vision = set.dolby_vision.as_ref().or(implied.as_ref());
     let mut out = Vec::new();
 
     if let Some(dv) = dolby_vision {
@@ -792,15 +804,17 @@ pub(crate) fn check(
         out.extend(rpu_check(dv, expected, video.rpu));
     }
 
-    let carried = video.bitstream.as_ref().map(|b| b.hdr10plus);
-    match hdr10plus {
-        Some(Hdr10Plus::Drop) if carried == Some(true) => {
-            out.push(diverged("HDR10+", none(), "present".to_owned()));
-        }
-        Some(Hdr10Plus::File(_)) if carried == Some(false) => {
-            out.push(diverged("HDR10+", "present".to_owned(), none()));
-        }
-        Some(Hdr10Plus::Drop | Hdr10Plus::File(_)) | None => {}
+    let expected = match &set.hdr10plus {
+        Some(Hdr10Plus::Drop) => Some(false),
+        Some(Hdr10Plus::File(_)) => Some(true),
+        None if encoded => Some(carries_hdr10plus(source, Some(set), source_container)),
+        None => None,
+    };
+    let found = video.bitstream.as_ref().map(|b| b.hdr10plus);
+    match (expected, found) {
+        (Some(false), Some(true)) => out.push(diverged("HDR10+", none(), "present".to_owned())),
+        (Some(true), Some(false)) => out.push(diverged("HDR10+", "present".to_owned(), none())),
+        _ => {}
     }
 
     out
@@ -923,7 +937,7 @@ mod tests {
     use crate::backends::mkvmerge;
     use crate::probe::{BitstreamInfo, HdrMetadataFile, TrackHeader};
     use crate::spec::{ActiveArea, AudioCodec, AudioEncode, AudioIntents, Extraction, TrackSync};
-    use crate::testing::{audio, dolby_vision_7, hdr10, info, video};
+    use crate::testing::{audio, dolby_vision_7, hdr10, info, matroska_info, video};
 
     fn dolby_vision(track: TrackRef, dolby_vision: Option<DolbyVision>) -> TrackTransform {
         TrackTransform {
@@ -1253,7 +1267,9 @@ mod tests {
             hdr10plus: None,
             encode: None,
         });
-        check(&intents, &source, &written, &bare, &HdrMetadataFiles::new())
+        let matroska = matroska_info(Vec::new()).container;
+        let files = HdrMetadataFiles::new();
+        check(&intents, &source, &matroska, &written, &bare, &files)
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -1355,12 +1371,10 @@ mod tests {
             PathBuf::from("other.rpu.bin"),
             Ok(HdrMetadataFile::Rpu { count: 10, first }),
         );
-        let matroska = ContainerInfo {
-            format: Some("matroska,webm".to_owned()),
-            ..ContainerInfo::default()
-        };
+        let matroska = matroska_info(Vec::new()).container;
         let lines = |set: VideoIntents, video: &VideoTrack| -> Vec<String> {
-            check(&Intents::Video(set), &source, video, &matroska, &files)
+            let intents = Intents::Video(set);
+            check(&intents, &source, &matroska, video, &matroska, &files)
                 .iter()
                 .map(ToString::to_string)
                 .collect()

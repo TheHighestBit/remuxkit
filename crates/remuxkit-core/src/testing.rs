@@ -8,7 +8,7 @@ use crate::probe::{
     HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track,
     TrackCommon, VideoTrack,
 };
-use crate::spec::HdrMetadataFiles;
+use crate::spec::{HdrMetadataFiles, Preset, VideoCodec, VideoEncode, X265Preset};
 use crate::tools::Tools;
 
 pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
@@ -199,6 +199,18 @@ pub fn hdr10(index: u32) -> Track {
         v.color.transfer = Some("smpte2084".to_owned());
     }
     track
+}
+
+/// An x265 encode at CRF 18 with the `slow` preset. The picture is
+/// neither cropped nor scaled
+pub fn x265_encode() -> VideoEncode {
+    VideoEncode {
+        codec: VideoCodec::Hevc,
+        crf: 18,
+        preset: Preset::X265(X265Preset::Slow),
+        crop: None,
+        scale: None,
+    }
 }
 
 pub fn audio(index: u32) -> Track {

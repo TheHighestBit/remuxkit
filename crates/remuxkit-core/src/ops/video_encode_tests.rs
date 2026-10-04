@@ -1,15 +1,18 @@
 use std::path::PathBuf;
 
 use super::tests::{paths, render};
-use super::{Step, compile, graph};
+use super::{Step, compile, graph, remux};
 use crate::ops::graph::Graph;
-use crate::probe::{BitstreamInfo, ContainerCrop, MediaInfo, RpuInfo, Track, TrackHeader};
+use crate::probe::{
+    BitstreamInfo, ContainerCrop, DoviInfo, DvProfile, HdrFormat, MediaInfo, RpuInfo, Track,
+    TrackHeader, VideoTrack,
+};
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, Extraction, Intents,
     PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef, TrackTransform,
-    VideoCodec, VideoEncode, VideoIntents, X265Preset,
+    VideoCodec, VideoEncode, VideoIntents,
 };
-use crate::testing::{audio, hdr10, matroska_info, plan_context};
+use crate::testing::{audio, hdr10, matroska_info, plan_context, x265_encode};
 
 const VIDEO: TrackRef = TrackRef::input(0);
 
@@ -18,44 +21,57 @@ const VIDEO: TrackRef = TrackRef::input(0);
 /// declares the frame rate and the colour
 fn film() -> MediaInfo {
     let mut film = matroska_info(vec![hdr10(0), audio(1)]);
-    let Track::Video(video) = &mut film.tracks[0] else {
-        unreachable!("track 0 is the video");
-    };
-    (video.width, video.height) = (3840, 2160);
-    video.common.frames = Some(1000);
-    video.common.duration_secs = Some(41.7);
-    video.rpu = Some(RpuInfo {
-        profile: 8,
-        enhancement: None,
-        dm_version: 2,
-        active_area: None,
-        level6: None,
-        mapped: false,
-    });
-    video.bitstream = Some(BitstreamInfo {
-        hdr10plus: true,
-        dv_rpu: true,
-        ..BitstreamInfo::default()
-    });
-    video.header = Some(TrackHeader {
-        default_duration: Some(41_708_333),
-        color_primaries: Some(9),
-        color_transfer_characteristics: Some(16),
-        color_matrix_coefficients: Some(9),
-        ..TrackHeader::default()
+    edit_video(&mut film, |video| {
+        (video.width, video.height) = (3840, 2160);
+        video.common.frames = Some(1000);
+        video.common.duration_secs = Some(41.7);
+        video.hdr = HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 });
+        video.dovi = Some(DoviInfo {
+            profile: 8,
+            level: 6,
+            rpu_present: true,
+            el_present: false,
+            bl_present: true,
+            compat_id: 1,
+        });
+        video.rpu = Some(RpuInfo {
+            profile: 8,
+            enhancement: None,
+            dm_version: 2,
+            active_area: None,
+            level6: None,
+            mapped: false,
+        });
+        video.bitstream = Some(BitstreamInfo {
+            hdr10plus: true,
+            dv_rpu: true,
+            ..BitstreamInfo::default()
+        });
+        video.header = Some(TrackHeader {
+            default_duration: Some(41_708_333),
+            color_primaries: Some(9),
+            color_transfer_characteristics: Some(16),
+            color_matrix_coefficients: Some(9),
+            ..TrackHeader::default()
+        });
     });
 
     film
 }
 
-fn x265() -> VideoEncode {
-    VideoEncode {
-        codec: VideoCodec::Hevc,
-        crf: 18,
-        preset: Preset::X265(X265Preset::Slow),
-        crop: None,
-        scale: None,
-    }
+fn edit_video(file: &mut MediaInfo, edit: impl FnOnce(&mut VideoTrack)) {
+    let Track::Video(video) = &mut file.tracks[0] else {
+        unreachable!("track 0 is the video");
+    };
+    edit(video);
+}
+
+/// Takes the Dolby Vision and the HDR10+ metadata off `video`
+fn without_dynamic_metadata(video: &mut VideoTrack) {
+    video.hdr = HdrFormat::Hdr10;
+    video.dovi = None;
+    video.rpu = None;
+    video.bitstream = Some(BitstreamInfo::default());
 }
 
 fn svt_av1() -> VideoEncode {
@@ -104,6 +120,14 @@ fn steps(graph: &Graph) -> Vec<String> {
         .collect()
 }
 
+/// What `remux::verify` reports of `output`, written for `spec` from
+/// `probe`
+fn verified(spec: &RemuxSpec, probe: &MediaInfo, output: &MediaInfo) -> Vec<String> {
+    let divergences = remux::verify(spec, &plan_context(probe), output);
+
+    divergences.iter().map(ToString::to_string).collect()
+}
+
 #[test]
 fn a_kept_encode_without_a_carry_is_taken_from_the_scratch_file() {
     let probe = film();
@@ -135,7 +159,7 @@ fn a_kept_encode_without_a_carry_is_taken_from_the_scratch_file() {
 #[test]
 fn a_kept_encode_with_a_carry_is_taken_from_the_carried_stream() {
     let probe = film();
-    let graph = compiled(&encoding(&probe, x265()), &probe);
+    let graph = compiled(&encoding(&probe, x265_encode()), &probe);
     let expected = [
         "encode (ffmpeg)",
         "convert (dolby_vision)",
@@ -168,14 +192,13 @@ fn a_kept_encode_with_a_carry_is_taken_from_the_carried_stream() {
 #[test]
 fn a_carry_knows_what_the_encode_and_the_container_cut_off_the_picture() {
     let mut probe = film();
-    let Track::Video(video) = &mut probe.tracks[0] else {
-        unreachable!()
-    };
-    video.cropping = Some(ContainerCrop {
-        left: 0,
-        right: 0,
-        top: 4,
-        bottom: 4,
+    edit_video(&mut probe, |video| {
+        video.cropping = Some(ContainerCrop {
+            left: 0,
+            right: 0,
+            top: 4,
+            bottom: 4,
+        });
     });
     let cropped = VideoEncode {
         crop: Some(PictureCrop {
@@ -188,7 +211,7 @@ fn a_carry_knows_what_the_encode_and_the_container_cut_off_the_picture() {
             width: 1920,
             height: 1080,
         }),
-        ..x265()
+        ..x265_encode()
     };
     let graph = compiled(&encoding(&probe, cropped), &probe);
     let order = graph.order().unwrap();
@@ -224,7 +247,7 @@ fn a_kept_and_extracted_encode_is_made_once() {
     insta::assert_snapshot!("video-kept-and-extracted", render(&graph));
 
     // the carry writes the extraction, and mkvmerge reads it
-    let mut spec = encoding(&probe, x265());
+    let mut spec = encoding(&probe, x265_encode());
     spec.extracts = vec![Extraction::track(VIDEO, "in.hevc")];
     let graph = compiled(&spec, &probe);
     let expected = [
@@ -259,7 +282,7 @@ fn an_extracted_encode_of_an_untouched_container_needs_no_remux() {
 
     // the carry reads the encode out of a scratch file, and needs no
     // times for mkvmerge
-    let graph = extracting(x265(), "in.hevc");
+    let graph = extracting(x265_encode(), "in.hevc");
     assert_eq!(steps(&graph), ["encode (ffmpeg)", "convert (dolby_vision)"]);
     let order = graph.order().unwrap();
     assert_eq!(graph[order[1]].writes, paths(&["in.hevc"]));
@@ -303,7 +326,7 @@ fn an_encode_takes_the_rpus_generated_before_it() {
             level6: Some(Default::default()),
             ..DolbyVision::default()
         }),
-        encode: Some(x265()),
+        encode: Some(x265_encode()),
         ..VideoIntents::default()
     };
     let graph = compiled(&keeping(&probe, generated), &probe);
@@ -326,13 +349,106 @@ fn an_encode_takes_the_rpus_generated_before_it() {
 #[test]
 fn an_encode_that_carries_nothing_has_no_chain() {
     let mut probe = film();
-    let Track::Video(video) = &mut probe.tracks[0] else {
-        unreachable!()
-    };
-    video.rpu = None;
-    video.bitstream = None;
+    edit_video(&mut probe, |video| {
+        video.rpu = None;
+        video.bitstream = None;
+    });
 
     // a picture without dynamic metadata, encoded to HEVC
-    let graph = compiled(&encoding(&probe, x265()), &probe);
+    let graph = compiled(&encoding(&probe, x265_encode()), &probe);
     assert_eq!(steps(&graph), ["encode (ffmpeg)", "remux (mkvmerge)"]);
+}
+
+#[test]
+fn a_kept_encode_is_verified_against_its_source_and_its_encode() {
+    let mut probe = film();
+    edit_video(&mut probe, |video| video.common.start_secs = Some(0.083));
+    let scaled = VideoEncode {
+        scale: Some(ScaleToFit {
+            width: 1920,
+            height: 1080,
+        }),
+        ..x265_encode()
+    };
+    let spec = encoding(&probe, scaled);
+
+    // mkvmerge gives the encoded track a UID of its own and works out its
+    // DefaultDuration from the frame times. The picture is the scaled one
+    let mut done = probe.clone();
+    edit_video(&mut done, |video| {
+        video.common.uid = Some(999);
+        (video.width, video.height) = (1920, 1080);
+        video.header.as_mut().unwrap().default_duration = Some(41_708_000);
+    });
+    assert_eq!(verified(&spec, &probe, &done), Vec::<String>::new());
+
+    // the track as it was
+    assert_eq!(
+        verified(&spec, &probe, &probe),
+        ["track 0 picture size: expected 1920x1080, got 3840x2160"]
+    );
+
+    // 16 leading frames may be left out, and no more
+    let mut short = done.clone();
+    edit_video(&mut short, |video| video.common.frames = Some(984));
+    assert_eq!(verified(&spec, &probe, &short), Vec::<String>::new());
+    edit_video(&mut short, |video| video.common.frames = Some(983));
+    assert_eq!(
+        verified(&spec, &probe, &short),
+        ["track 0 frames: expected 1000, got 983"]
+    );
+
+    // a video that was moved to 0 no longer sits where its audio does
+    let mut moved = done.clone();
+    edit_video(&mut moved, |video| video.common.start_secs = Some(0.0));
+    assert_eq!(
+        verified(&spec, &probe, &moved),
+        ["track 0 start: expected 0.083 s, got 0.000 s"]
+    );
+
+    // the colour the lowering passes on, and the metadata the carry
+    // writes
+    let mut bare = done.clone();
+    edit_video(&mut bare, |video| {
+        video.header = Some(TrackHeader::default());
+        without_dynamic_metadata(video);
+    });
+    assert_eq!(
+        verified(&spec, &probe, &bare),
+        [
+            "track 0 colour primaries: expected 9, got (none)",
+            "track 0 colour transfer characteristics: expected 16, got (none)",
+            "track 0 colour matrix coefficients: expected 9, got (none)",
+            "track 0 Dolby Vision: expected P8.1, got HDR10",
+            "track 0 RPU profile: expected 8, got (none)",
+            "track 0 HDR10+: expected present, got (none)",
+        ]
+    );
+}
+
+#[test]
+fn an_encode_the_pass_cannot_carry_across_is_verified_to_hold_no_dynamic_metadata() {
+    let probe = film();
+    let carried = [
+        "track 0 Dolby Vision: expected (none), got P8.1",
+        "track 0 RPU: expected (none), got present",
+        "track 0 HDR10+: expected (none), got present",
+    ];
+
+    // AV1 holds neither RPUs nor HDR10+ metadata
+    let spec = encoding(&probe, svt_av1());
+    let mut av1 = probe.clone();
+    edit_video(&mut av1, |video| video.common.codec = "av1".to_owned());
+    assert_eq!(verified(&spec, &probe, &av1), carried);
+    edit_video(&mut av1, without_dynamic_metadata);
+    assert_eq!(verified(&spec, &probe, &av1), Vec::<String>::new());
+
+    // the pass reads no MP4 file, so nothing is carried from one
+    let mut mp4 = probe.clone();
+    mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+    let spec = encoding(&mp4, x265_encode());
+    assert_eq!(verified(&spec, &mp4, &probe), carried);
+    let mut hevc = probe.clone();
+    edit_video(&mut hevc, without_dynamic_metadata);
+    assert_eq!(verified(&spec, &mp4, &hevc), Vec::<String>::new());
 }

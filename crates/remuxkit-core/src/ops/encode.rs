@@ -12,10 +12,10 @@ use crate::spec::{
 };
 
 /// How far an encoded track's length may be from its source's, in seconds
-const LENGTH_SLACK_SECS: f64 = 1.0;
+pub(super) const LENGTH_SLACK_SECS: f64 = 1.0;
 
 /// How far an encoded track's start may be from its source's, in seconds
-const START_SLACK_SECS: f64 = 0.05;
+pub(super) const START_SLACK_SECS: f64 = 0.05;
 
 /// How late an encoded track may start when its sync moves its start
 /// before 0, in seconds. mkvmerge drops every frame that begins before 0.
@@ -371,7 +371,7 @@ pub(crate) fn check(
 /// counts from the track's start when mkvmerge wrote the file, and from 0
 /// when ffmpeg did. The probe does not say which. So a track that starts
 /// late is only known to be between the two
-fn length_bounds(source: &TrackCommon) -> Option<(f64, f64)> {
+pub(super) fn length_bounds(source: &TrackCommon) -> Option<(f64, f64)> {
     let length = source.duration_secs?;
     let start = source.start_secs.unwrap_or(0.0).max(0.0);
 

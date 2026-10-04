@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use super::{STAGING_SUFFIX, encode, transform};
+use super::{STAGING_SUFFIX, encode, transform, video_encode_check};
+use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
 use crate::backends::mkvextract;
 use crate::job::{Divergence, Extracted};
 use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::{
-    self, Attachment, AudioTrack, HdrMetadataFile, MediaInfo, TrackCommon, TrackKind, VideoTrack,
+    self, Attachment, AudioTrack, ContainerInfo, HdrMetadataFile, MediaInfo, TrackCommon,
+    TrackKind, VideoTrack,
 };
 use crate::spec::{
     AudioEncode, Destination, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec,
@@ -323,10 +325,10 @@ pub(crate) async fn verify(
         };
         let probe = probes.get(track.source);
         let intents = spec.transform(track);
-        let converted = intents
-            .zip(probe.and_then(|p| p.video(track.id)))
-            .map(|(intents, source)| Made::Converted(intents, source));
-        // TODO: the check of an encoded video extraction
+        let converted = intents.zip(probe).and_then(|(intents, probe)| {
+            let source = probe.video(track.id)?;
+            Some(Made::FromVideoIntents(intents, source, &probe.container))
+        });
         let encoded = (intents.and_then(Intents::audio_encode))
             .zip(probe.and_then(|p| p.audio(track.id)))
             .map(|(encode, source)| Made::Encoded(encode, source));
@@ -345,8 +347,9 @@ pub(crate) async fn verify(
 
 /// The step that made an extracted file's stream out of its source track
 enum Made<'a> {
-    /// A conversion that follows the video track's intents
-    Converted(&'a Intents, &'a VideoTrack),
+    /// A conversion or an encode that follows the video track's intents.
+    /// The container is the one the source track is in
+    FromVideoIntents(&'a Intents, &'a VideoTrack, &'a ContainerInfo),
     /// An encode of the audio track
     Encoded(AudioEncode, &'a AudioTrack),
 }
@@ -398,9 +401,25 @@ fn track_check(
                 [(k, c)] if k == kind && same_codec(codec, &c.codec) => {
                     let id = u64::from(c.index);
                     let short = match made {
-                        Some(Made::Converted(intents, source)) => file.video(id).map(|video| {
-                            transform::check(intents, source, video, &file.container, files)
-                        }),
+                        Some(Made::FromVideoIntents(intents, source, source_container)) => {
+                            file.video(id).map(|video| {
+                                let mut short = (intents.video_encode())
+                                    .map(|encode| {
+                                        video_encode_check::check(&encode, source, video, None)
+                                    })
+                                    .unwrap_or_default();
+                                short.extend(transform::check(
+                                    intents,
+                                    source,
+                                    source_container,
+                                    video,
+                                    &file.container,
+                                    files,
+                                ));
+
+                                short
+                            })
+                        }
                         Some(Made::Encoded(encode, source)) => file
                             .audio(id)
                             .map(|audio| encode::check(&encode, source, audio, None)),
@@ -430,8 +449,10 @@ fn track_check(
 /// An extracted RPU or HDR10+ file against `source`, the video track it
 /// came from. `read` is what the file holds, or what stands in for it when
 /// it could not be read. The file must hold one entry per frame where the
-/// track's frame count is known. An RPU file's first RPU is checked as the
-/// output track's would be, against the track's `intents`
+/// track's frame count is known. An encoded track's file may hold up to
+/// 16 fewer. An encode leaves out the leading frames no decoder can show.
+/// An RPU file's first RPU is checked as the output track's would be,
+/// against the track's `intents`
 fn metadata_check(
     name: &str,
     read: Result<HdrMetadataFile, &str>,
@@ -455,8 +476,13 @@ fn metadata_check(
     };
 
     let mut out = Vec::new();
+    let encoded = intents.and_then(Intents::video_encode).is_some();
+    let fewest = |frames: u64| match encoded {
+        true => frames.saturating_sub(MOST_REORDERED_FRAMES),
+        false => frames,
+    };
     if let Some(frames) = source.and_then(|v| v.common.frames)
-        && count != frames
+        && !(fewest(frames)..=frames).contains(&count)
     {
         let field = format!("extracted {name} {entries}");
         out.push(diverged(field, frames.to_string(), count.to_string()));
@@ -511,7 +537,7 @@ mod tests {
     use super::*;
     use crate::probe::{RpuInfo, Track};
     use crate::spec::{DolbyVision, DvTarget, PeakSource, RpuSource, TrackTransform, VideoIntents};
-    use crate::testing::{attachment, common, dolby_vision_7, info, subtitle, video};
+    use crate::testing::{attachment, common, dolby_vision_7, info, subtitle, video, x265_encode};
 
     /// A spec with no transform
     fn plain() -> RemuxSpec {
@@ -1013,8 +1039,9 @@ mod tests {
             });
             Found::Probed(file)
         };
+        let matroska = crate::testing::matroska_info(Vec::new()).container;
         let check = |intents: Option<&Intents>, found: Found| {
-            let converted = intents.map(|i| Made::Converted(i, &source));
+            let converted = intents.map(|i| Made::FromVideoIntents(i, &source, &matroska));
             track_check(
                 "clip.hevc",
                 TrackKind::Video,
@@ -1077,6 +1104,49 @@ mod tests {
         assert_eq!(
             check("truehd", 8).as_deref(),
             Some("extracted clip.en.flac: expected audio (flac), got audio (truehd)")
+        );
+    }
+
+    #[test]
+    fn an_encoded_stream_must_be_the_picture_its_encode_asks_for() {
+        use crate::spec::{ScaleToFit, VideoEncode};
+
+        let Track::Video(source) = crate::testing::hdr10(0) else {
+            unreachable!()
+        };
+        let intents = Intents::Video(VideoIntents {
+            encode: Some(VideoEncode {
+                scale: Some(ScaleToFit {
+                    width: 1280,
+                    height: 720,
+                }),
+                ..x265_encode()
+            }),
+            ..VideoIntents::default()
+        });
+        let matroska = crate::testing::matroska_info(Vec::new()).container;
+        let check = |width: u32, height: u32| {
+            let mut file = info(vec![crate::testing::hdr10(0)]);
+            file.container.format = Some("hevc".to_owned());
+            let Track::Video(video) = &mut file.tracks[0] else {
+                unreachable!()
+            };
+            (video.width, video.height) = (width, height);
+            track_check(
+                "clip.hevc",
+                TrackKind::Video,
+                "hevc",
+                Some(Made::FromVideoIntents(&intents, &source, &matroska)),
+                Found::Probed(file),
+                &HdrMetadataFiles::new(),
+            )
+            .map(|d| d.to_string())
+        };
+
+        assert_eq!(check(1280, 720), None);
+        assert_eq!(
+            check(1920, 1080).as_deref(),
+            Some("extracted clip.hevc picture size: expected 1280x720, got 1920x1080")
         );
     }
 
@@ -1150,6 +1220,41 @@ mod tests {
         assert_eq!(
             check("in.rpu.bin", rpus(100), Some(&to81)),
             ["extracted in.rpu.bin RPU profile: expected 8, got 7"]
+        );
+    }
+
+    #[test]
+    fn the_metadata_file_of_an_encoded_track_may_lack_its_leading_frames() {
+        let Track::Video(mut source) = crate::testing::hdr10(0) else {
+            unreachable!()
+        };
+        source.common.frames = Some(100);
+        let encoded = Intents::Video(VideoIntents {
+            encode: Some(x265_encode()),
+            ..VideoIntents::default()
+        });
+        let check = |count: u64| -> Vec<String> {
+            let read = Ok(HdrMetadataFile::Hdr10Plus {
+                count,
+                scenes_cover_frames: true,
+            });
+            let files = HdrMetadataFiles::new();
+            metadata_check("in.json", read, Some(&source), Some(&encoded), &files)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+
+        assert_eq!(check(100), Vec::<String>::new());
+        assert_eq!(check(98), Vec::<String>::new(), "two leading frames");
+        assert_eq!(check(84), Vec::<String>::new(), "as many as are reordered");
+        assert_eq!(
+            check(83),
+            ["extracted in.json entries: expected 100, got 83"]
+        );
+        assert_eq!(
+            check(101),
+            ["extracted in.json entries: expected 100, got 101"]
         );
     }
 }

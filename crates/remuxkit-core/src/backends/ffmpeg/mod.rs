@@ -43,7 +43,7 @@ const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
 /// The most pictures a decoder holds back to put them in display order.
 /// A stream that starts on an open GOP has at most as many leading
 /// frames that no decoder can show
-const MOST_REORDERED_FRAMES: u64 = 16;
+pub(crate) const MOST_REORDERED_FRAMES: u64 = 16;
 
 /// What an encode run reads
 pub(crate) enum EncodeInput<'a> {
