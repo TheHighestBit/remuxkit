@@ -357,7 +357,7 @@ mod tests {
 
     /// The encode of `source` to `codec`, read from the feed
     fn encoded(source: &AudioTrack, codec: AudioCodec, kbps: Option<u32>) -> EncodedTrack<'_> {
-        EncodedTrack {
+        EncodedTrack::Audio {
             stream: 0,
             encode: AudioEncode {
                 codec,
@@ -554,10 +554,7 @@ mod tests {
 
         // the feed has one stream, and the run maps a sixth
         let source = sample_audio();
-        let missing = EncodedTrack {
-            stream: 5,
-            ..encoded(&source, AudioCodec::Flac, None)
-        };
+        let missing = encoded(&source, AudioCodec::Flac, None).reading_stream(5);
         let stdout = EncodeOutput::Stdout {
             tracks: vec![missing],
         };
@@ -704,7 +701,14 @@ mod tests {
         let copied = probe::probe_with(&tools, &output).await.unwrap();
         let written = copied.tracks.iter().find_map(audio_of);
         let written = written.expect("the copy has the FLAC");
-        let diverged = encode::check(&flac.encode, source, written, None);
+        let EncodedTrack::Audio {
+            encode: flac_encode,
+            ..
+        } = flac
+        else {
+            unreachable!()
+        };
+        let diverged = encode::check(&flac_encode, source, written, None);
         assert!(diverged.is_empty(), "{diverged:?}");
     }
 }

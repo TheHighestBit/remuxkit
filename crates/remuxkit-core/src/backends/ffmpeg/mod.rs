@@ -18,8 +18,8 @@ pub(crate) use log::Log;
 use super::{Job, JobHandle, blocking_command, command, pump};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
-use crate::probe::{AudioTrack, ExtendedSurround};
-use crate::spec::{AudioCodec, AudioEncode, Downmix, Takes, TrackRef};
+use crate::probe::{AudioTrack, ExtendedSurround, TrackCommon, VideoTrack};
+use crate::spec::{AudioCodec, AudioEncode, Downmix, Takes, TrackRef, VideoCodec, VideoEncode};
 use crate::tools::Tools;
 
 /// Ahead of a run's own arguments: no prompt and no banner, the log down
@@ -63,12 +63,44 @@ pub(crate) enum EncodeOutput<'a> {
 
 /// One encode of a source track
 #[derive(Clone, Copy)]
-pub(crate) struct EncodedTrack<'a> {
-    /// ffmpeg's index of the source track in the input
-    pub(crate) stream: u64,
-    pub(crate) encode: AudioEncode,
-    /// The source track as probed
-    pub(crate) source: &'a AudioTrack,
+pub(crate) enum EncodedTrack<'a> {
+    Audio {
+        /// ffmpeg's index of the source track in the input
+        stream: u64,
+        encode: AudioEncode,
+        /// The source track as probed
+        source: &'a AudioTrack,
+    },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the planner, still to come, encodes video")
+    )]
+    Video {
+        /// ffmpeg's index of the source track in the input
+        stream: u64,
+        encode: VideoEncode,
+        /// The source track as probed
+        source: &'a VideoTrack,
+    },
+}
+
+impl<'a> EncodedTrack<'a> {
+    /// The encode, reading its track as stream `stream` of the input
+    pub(crate) fn reading_stream(mut self, stream: u64) -> EncodedTrack<'a> {
+        let (EncodedTrack::Audio { stream: index, .. } | EncodedTrack::Video { stream: index, .. }) =
+            &mut self;
+        *index = stream;
+
+        self
+    }
+
+    /// What the probe says of the source track, whatever its kind
+    pub(crate) fn source_common(&self) -> &'a TrackCommon {
+        match self {
+            EncodedTrack::Audio { source, .. } => &source.common,
+            EncodedTrack::Video { source, .. } => &source.common,
+        }
+    }
 }
 
 /// The arguments of one run that reads `input` once and writes each of
@@ -97,8 +129,16 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
             EncodeOutput::Scratch { tracks, .. } | EncodeOutput::Stdout { tracks } => &tracks[..],
             EncodeOutput::Extraction { track, .. } => std::slice::from_ref(track),
         };
-        for (n, track) in tracks.iter().enumerate() {
-            args.extend(track_args(track, n).into_iter().map(OsString::from));
+        // ffmpeg numbers a per-stream option within the output's streams
+        // of one type
+        let (mut audio_encodes, mut video_encodes) = (0, 0);
+        for track in tracks {
+            let n = match track {
+                EncodedTrack::Audio { .. } => &mut audio_encodes,
+                EncodedTrack::Video { .. } => &mut video_encodes,
+            };
+            args.extend(track_args(track, *n).into_iter().map(OsString::from));
+            *n += 1;
         }
 
         // the two apply to the next output only. Without them the source's
@@ -121,11 +161,12 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
             EncodeOutput::Extraction { path, track } => {
                 // the feed keeps the input's times. A file of its own starts
                 // at 0
-                let start = track.source.common.start_secs.filter(|start| *start != 0.0);
+                let start = track.source_common().start_secs;
+                let start = start.filter(|start| *start != 0.0);
                 if let (EncodeInput::Feed, Some(start)) = (input, start) {
                     args.extend(["-output_ts_offset".into(), (-start).to_string().into()]);
                 }
-                args.extend(["-f".into(), muxer(track.encode.codec).into(), file(path)]);
+                args.extend(["-f".into(), muxer(track).into(), file(path)]);
             }
         }
     }
@@ -133,13 +174,26 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
     args
 }
 
-/// The arguments of the `n`th encode of an output
+/// The arguments of one encode of an output. It is the output's `n`th
+/// encode of its type, audio or video
 fn track_args(track: &EncodedTrack, n: usize) -> Vec<String> {
-    let EncodedTrack {
-        stream,
-        encode,
-        source,
-    } = *track;
+    match *track {
+        EncodedTrack::Audio {
+            stream,
+            encode,
+            source,
+        } => audio_args(stream, encode, source, n),
+        EncodedTrack::Video {
+            stream,
+            encode,
+            source,
+        } => video_args(stream, encode, source, n),
+    }
+}
+
+/// The arguments of the `n`th audio encode of an output. It encodes
+/// stream `stream` of the input, which the probe has as `source`
+fn audio_args(stream: u64, encode: AudioEncode, source: &AudioTrack, n: usize) -> Vec<String> {
     let codec = encode.codec;
     let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
     args.extend([format!("-c:a:{n}"), codec.encoder().to_owned()]);
@@ -191,14 +245,96 @@ fn track_args(track: &EncodedTrack, n: usize) -> Vec<String> {
     args
 }
 
-/// The muxer of the file format an extraction of `codec` is written in
-fn muxer(codec: AudioCodec) -> &'static str {
-    match codec {
-        AudioCodec::Flac => "flac",
-        AudioCodec::Opus => "opus",
-        AudioCodec::Aac => "adts",
-        AudioCodec::Eac3 => "eac3",
-        AudioCodec::Ac3 => "ac3",
+/// The arguments of the `n`th video encode of an output. It encodes
+/// stream `stream` of the input, which the probe has as `source`
+fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -> Vec<String> {
+    let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
+    args.extend([format!("-c:v:{n}"), encode.codec.encoder().to_owned()]);
+    args.extend([format!("-crf:v:{n}"), encode.crf.to_string()]);
+    args.extend([format!("-preset:v:{n}"), encode.preset.to_string()]);
+    // each frame keeps its time. Without the two, ffmpeg counts the frames
+    // by the frame rate and rounds their times again
+    args.extend([format!("-fps_mode:v:{n}"), "passthrough".to_owned()]);
+    args.extend([format!("-enc_time_base:v:{n}"), "demux".to_owned()]);
+    // the encoder writes no RPUs of its own, whatever its default is
+    args.extend([format!("-dolbyvision:v:{n}"), "0".to_owned()]);
+
+    let filters = video_filters(encode, source);
+    if !filters.is_empty() {
+        args.extend([format!("-filter:v:{n}"), filters.join(",")]);
+    }
+
+    args
+}
+
+/// The filters of an encode of `source`, in the order they run. The sizes
+/// of the crop and the scale are in pixels of the picture as the
+/// container shows it. ffmpeg takes a container's own crop off the
+/// picture it decodes
+fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
+    let mut filters: Vec<String> = container_colour_filter(source).into_iter().collect();
+    let (shown_width, shown_height) = source.shown_size();
+    let cropped = match encode.crop {
+        Some(crop) => {
+            let (width, height) = crop.cropped_size(shown_width, shown_height);
+            filters.push(format!("crop={width}:{height}:{}:{}", crop.left, crop.top));
+            (width, height)
+        }
+        None => (shown_width, shown_height),
+    };
+
+    let (width, height) = encode.picture_size(shown_width, shown_height);
+    if (width, height) != cropped {
+        // `scale` would move the chroma siting, and zscale keeps it
+        filters.push(format!("zscale={width}:{height}:filter=spline36"));
+    }
+
+    filters
+}
+
+/// The setparams filter that gives the frames of `source` the colour only
+/// its container declares. A decoded frame has only the colour its stream
+/// declares. The encoder writes the colour its frames have. `None` when
+/// the stream declares every value the container declares. `None` too
+/// when the probe read no first frame. Nothing then says what the stream
+/// lacks
+fn container_colour_filter(source: &VideoTrack) -> Option<String> {
+    fn known(value: &Option<String>) -> Option<&str> {
+        value.as_deref().filter(|value| *value != "unknown")
+    }
+
+    let frame = &source.bitstream.as_ref()?.color;
+    let container = &source.color;
+    let declared = [
+        ("color_primaries", &container.primaries, &frame.primaries),
+        ("color_trc", &container.transfer, &frame.transfer),
+        ("colorspace", &container.matrix, &frame.matrix),
+        ("range", &container.range, &frame.range),
+    ];
+    let params: Vec<String> = declared
+        .into_iter()
+        .filter(|(_, _, frame)| known(frame).is_none())
+        .filter_map(|(param, container, _)| Some(format!("{param}={}", known(container)?)))
+        .collect();
+
+    (!params.is_empty()).then(|| format!("setparams={}", params.join(":")))
+}
+
+/// The muxer of the file format an extraction of the encode `track` is
+/// written in
+fn muxer(track: &EncodedTrack) -> &'static str {
+    match track {
+        EncodedTrack::Audio { encode, .. } => match encode.codec {
+            AudioCodec::Flac => "flac",
+            AudioCodec::Opus => "opus",
+            AudioCodec::Aac => "adts",
+            AudioCodec::Eac3 => "eac3",
+            AudioCodec::Ac3 => "ac3",
+        },
+        EncodedTrack::Video { encode, .. } => match encode.codec {
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => "ivf",
+        },
     }
 }
 
@@ -396,7 +532,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::probe::Track;
+    use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track};
+    use crate::spec::{PictureCrop, Preset, ScaleToFit, X265Preset};
 
     /// The first and last blocks of a 6 s FLAC encode, as ffmpeg 8.1
     /// printed them
@@ -460,11 +597,255 @@ progress=end
         encode: AudioEncode,
         source: &AudioTrack,
     ) -> EncodedTrack<'_> {
-        EncodedTrack {
+        EncodedTrack::Audio {
             stream,
             encode,
             source,
         }
+    }
+
+    /// A probed video track of 3840 by 2160 pixels
+    fn uhd_picture() -> VideoTrack {
+        let Track::Video(video) = crate::testing::video(0) else {
+            unreachable!()
+        };
+
+        VideoTrack {
+            width: 3840,
+            height: 2160,
+            ..*video
+        }
+    }
+
+    fn x265(crf: u8, preset: X265Preset) -> VideoEncode {
+        VideoEncode {
+            codec: VideoCodec::Hevc,
+            crf,
+            preset: Preset::X265(preset),
+            crop: None,
+            scale: None,
+        }
+    }
+
+    #[test]
+    fn a_video_encode_keeps_each_frames_time_and_writes_no_dolby_vision() {
+        let source = uhd_picture();
+        let hevc = EncodedTrack::Video {
+            stream: 0,
+            encode: x265(18, X265Preset::Slow),
+            source: &source,
+        };
+        let outputs = [EncodeOutput::Scratch {
+            path: Path::new("scratch.mkv"),
+            start_secs: Some(0.083),
+            tracks: vec![hevc],
+        }];
+        let args = encode_args(&EncodeInput::File(Path::new("in.mkv")), &outputs);
+        #[rustfmt::skip]
+        assert_eq!(
+            strs(&args),
+            [
+                "-drc_scale", "0", "-i", "file:in.mkv",
+                "-map", "0:0", "-c:v:0", "libx265", "-crf:v:0", "18", "-preset:v:0", "slow",
+                "-fps_mode:v:0", "passthrough", "-enc_time_base:v:0", "demux",
+                "-dolbyvision:v:0", "0",
+                "-map_metadata", "-1", "-map_chapters", "-1",
+                "-output_ts_offset", "0.083", "-f", "matroska", "file:scratch.mkv",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_encodes_of_an_output_are_numbered_within_their_type() {
+        let (picture, truehd) = (uhd_picture(), source("truehd", 6, "5.1", 48_000));
+        let svt_av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            crf: 25,
+            preset: Preset::SvtAv1(4),
+            crop: None,
+            scale: None,
+        };
+        let av1 = EncodedTrack::Video {
+            stream: 0,
+            encode: svt_av1,
+            source: &picture,
+        };
+        let flac = encoded(1, encoding(AudioCodec::Flac, None), &truehd);
+        let ac3 = encoded(1, encoding(AudioCodec::Ac3, Some(640)), &truehd);
+
+        let outputs = [
+            EncodeOutput::Scratch {
+                path: Path::new("scratch.mkv"),
+                start_secs: None,
+                tracks: vec![flac, av1, ac3],
+            },
+            EncodeOutput::Extraction {
+                path: Path::new("out.ivf"),
+                track: av1,
+            },
+        ];
+        let args = encode_args(&EncodeInput::File(Path::new("in.mkv")), &outputs);
+        #[rustfmt::skip]
+        assert_eq!(
+            strs(&args),
+            [
+                "-drc_scale", "0", "-i", "file:in.mkv",
+                "-map", "0:1", "-c:a:0", "flac",
+                // the output's first video encode, after an audio encode
+                "-map", "0:0", "-c:v:0", "libsvtav1", "-crf:v:0", "25", "-preset:v:0", "4",
+                "-fps_mode:v:0", "passthrough", "-enc_time_base:v:0", "demux",
+                "-dolbyvision:v:0", "0",
+                // its second audio encode, after a video encode
+                "-map", "0:1", "-c:a:1", "ac3", "-b:a:1", "640k",
+                "-map_metadata", "-1", "-map_chapters", "-1", "-f", "matroska", "file:scratch.mkv",
+                "-map", "0:0", "-c:v:0", "libsvtav1", "-crf:v:0", "25", "-preset:v:0", "4",
+                "-fps_mode:v:0", "passthrough", "-enc_time_base:v:0", "demux",
+                "-dolbyvision:v:0", "0",
+                "-map_metadata", "-1", "-map_chapters", "-1", "-f", "ivf", "file:out.ivf",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_video_extraction_is_written_in_its_codecs_own_format() {
+        let picture = uhd_picture();
+        let extraction_of = |encode| {
+            muxer(&EncodedTrack::Video {
+                stream: 0,
+                encode,
+                source: &picture,
+            })
+        };
+        let hevc = x265(18, X265Preset::Slow);
+        let av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            preset: Preset::SvtAv1(4),
+            ..hevc
+        };
+
+        assert_eq!(extraction_of(hevc), "hevc");
+        assert_eq!(extraction_of(av1), "ivf");
+    }
+
+    #[test]
+    fn a_video_encode_is_cropped_and_scaled_in_the_picture_its_container_shows() {
+        let filters = |crop, scale, source: &VideoTrack| {
+            let encode = VideoEncode {
+                crop,
+                scale,
+                ..x265(18, X265Preset::Slow)
+            };
+            video_filters(encode, source)
+        };
+        let scope = PictureCrop {
+            left: 0,
+            right: 0,
+            top: 276,
+            bottom: 276,
+        };
+        let full_hd = ScaleToFit {
+            width: 1920,
+            height: 1080,
+        };
+        let uhd = uhd_picture();
+
+        assert!(filters(None, None, &uhd).is_empty());
+        assert_eq!(filters(Some(scope), None, &uhd), ["crop=3840:1608:0:276"]);
+        assert_eq!(
+            filters(Some(scope), Some(full_hd), &uhd),
+            ["crop=3840:1608:0:276", "zscale=1920:804:filter=spline36"]
+        );
+        assert_eq!(
+            filters(None, Some(full_hd), &uhd),
+            ["zscale=1920:1080:filter=spline36"]
+        );
+
+        // a picture that fits is not scaled
+        let hd = VideoTrack {
+            width: 1280,
+            height: 720,
+            ..uhd_picture()
+        };
+        assert!(filters(None, Some(full_hd), &hd).is_empty());
+
+        // ffmpeg has taken the container's crop off the picture it decodes
+        let letterboxed = VideoTrack {
+            cropping: Some(ContainerCrop {
+                left: 0,
+                right: 0,
+                top: 280,
+                bottom: 280,
+            }),
+            ..uhd_picture()
+        };
+        let sides = PictureCrop {
+            left: 240,
+            right: 240,
+            top: 0,
+            bottom: 0,
+        };
+        assert_eq!(
+            filters(Some(sides), Some(full_hd), &letterboxed),
+            ["crop=3360:1600:240:0", "zscale=1920:914:filter=spline36"]
+        );
+    }
+
+    #[test]
+    fn the_frames_are_given_the_colour_only_the_container_declares() {
+        let colour = |primaries: &str, transfer: &str, matrix: &str, range: &str| {
+            let known = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+            ColorInfo {
+                primaries: known(primaries),
+                transfer: known(transfer),
+                matrix: known(matrix),
+                range: known(range),
+            }
+        };
+        let first_frame = |color: ColorInfo| {
+            Some(BitstreamInfo {
+                color,
+                ..BitstreamInfo::default()
+            })
+        };
+        let pq = colour("bt2020", "smpte2084", "bt2020nc", "tv");
+        let mut source = VideoTrack {
+            color: pq.clone(),
+            ..uhd_picture()
+        };
+
+        // no first frame was read, so nothing says what the stream lacks
+        assert_eq!(container_colour_filter(&source), None);
+
+        source.bitstream = first_frame(colour("", "", "", "tv"));
+        let params = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+        assert_eq!(container_colour_filter(&source).as_deref(), Some(params));
+        source.bitstream = first_frame(colour("unknown", "smpte2084", "bt2020nc", ""));
+        let params = "setparams=color_primaries=bt2020:range=tv";
+        assert_eq!(container_colour_filter(&source).as_deref(), Some(params));
+
+        // the crop works on frames that have their colour
+        let crop = PictureCrop {
+            left: 0,
+            right: 0,
+            top: 276,
+            bottom: 276,
+        };
+        let cropped = VideoEncode {
+            crop: Some(crop),
+            ..x265(18, X265Preset::Slow)
+        };
+        assert_eq!(
+            video_filters(cropped, &source),
+            [params, "crop=3840:1608:0:276"]
+        );
+
+        // a stream that declares every value its container declares
+        source.bitstream = first_frame(pq);
+        assert_eq!(container_colour_filter(&source), None);
+        // a container that declares nothing
+        source.color = ColorInfo::default();
+        source.bitstream = first_frame(ColorInfo::default());
+        assert_eq!(container_colour_filter(&source), None);
     }
 
     #[test]

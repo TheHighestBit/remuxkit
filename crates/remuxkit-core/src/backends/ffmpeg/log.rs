@@ -15,6 +15,11 @@ const LEVELS: [&str; 8] = [
 /// mid-track, up to the parameters
 const PARAMETERS_CHANGED: &str = "Reconfiguring filter graph because audio parameters changed to ";
 
+/// How an error line that x265 or SVT-AV1 prints itself starts, and the
+/// encoder's name. Such a line has no level tag of ffmpeg's, like
+/// `[error]`. The kept error starts with the name in brackets
+const ENCODER_ERRORS: [(&str, &str); 2] = [("x265 [error]: ", "x265"), ("Svt[error]: ", "SVT-AV1")];
+
 /// What ffmpeg's log says of a run
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Log {
@@ -42,9 +47,18 @@ impl Log {
 
     /// Takes one line of the log at `level+info`
     pub(crate) fn read(&mut self, line: &str) {
+        let line = line.trim();
+        let encoder_error = ENCODER_ERRORS
+            .iter()
+            .find_map(|(start, encoder)| Some((encoder, line.strip_prefix(start)?)));
+        if let Some((encoder, message)) = encoder_error {
+            self.keep_error(format!("[{encoder}] {message}"));
+            return;
+        }
+
         // contexts like `[ac3 @ 000002a19ed4b400]`, then the level
         let mut contexts = Vec::new();
-        let mut rest = line.trim();
+        let mut rest = line;
         let level = loop {
             let Some((tag, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) else {
                 return;
@@ -58,12 +72,8 @@ impl Log {
 
         match level {
             "error" | "fatal" | "panic" => {
-                self.error_count += 1;
-                if self.errors.len() == KEPT_ERRORS {
-                    self.errors.pop_front();
-                }
                 let contexts: String = contexts.iter().map(|name| format!("[{name}] ")).collect();
-                self.errors.push_back(format!("{contexts}{rest}"));
+                self.keep_error(format!("{contexts}{rest}"));
             }
             "info" => {
                 let Some(parameters) = rest.strip_prefix(PARAMETERS_CHANGED) else {
@@ -81,6 +91,15 @@ impl Log {
             }
             _ => {}
         }
+    }
+
+    /// Counts the error line `error` and keeps it among the last ones
+    fn keep_error(&mut self, error: String) {
+        self.error_count += 1;
+        if self.errors.len() == KEPT_ERRORS {
+            self.errors.pop_front();
+        }
+        self.errors.push_back(error);
     }
 
     /// Warnings emitted by a successful run
@@ -169,14 +188,57 @@ mod tests {
 [info] Conversion failed!
 ";
 
+    /// Its log of a CRF x265 refuses. x265 prints the first two lines
+    /// itself
+    const REFUSED_BY_X265: &str = "\
+x265 [info]: HEVC encoder version 4.2+37
+x265 [error]: Valid quality based range: -qpBDOffsetY to 51
+[libx265 @ 000001ed8357adc0] [error] Cannot open libx265 encoder.
+[vost#0:0/libx265 @ 000001ed83579b40] [enc:libx265 @ 000001ed8356d9c0] [error] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.
+";
+
+    /// Its log of a setting SVT-AV1 refuses. SVT-AV1 prints the first two
+    /// lines itself
+    const REFUSED_BY_SVT_AV1: &str = "\
+Svt[warn]: TPL is disabled for aq_mode 0
+Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ, 4 for MS_SSIM, and 5 for VMAF], your input: 9
+[libsvtav1 @ 0000016491acac00] [error] Error setting encoder parameters: bad parameter (0x80001005)
+";
+
+    /// The log of `lines`, read one line at a time
+    fn read(lines: &str) -> Log {
+        let mut log = Log::default();
+        lines.lines().for_each(|line| log.read(line));
+
+        log
+    }
+
+    #[test]
+    fn an_encoders_own_error_line_is_kept_under_the_encoders_name() {
+        let x265 = read(REFUSED_BY_X265);
+        assert_eq!(
+            x265.errors,
+            [
+                "[x265] Valid quality based range: -qpBDOffsetY to 51",
+                "[libx265] Cannot open libx265 encoder.",
+                "[vost#0:0/libx265] [enc:libx265] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.",
+            ]
+        );
+        assert_eq!(x265.error_count, 3);
+
+        // a warning of the encoder's is passed over
+        let svt_av1 = read(REFUSED_BY_SVT_AV1);
+        assert_eq!(
+            svt_av1.errors,
+            [
+                "[SVT-AV1] Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ, 4 for MS_SSIM, and 5 for VMAF], your input: 9",
+                "[libsvtav1] Error setting encoder parameters: bad parameter (0x80001005)",
+            ]
+        );
+    }
+
     #[test]
     fn the_log_gives_its_error_lines_and_the_streams_that_changed() {
-        let read = |lines: &str| {
-            let mut log = Log::default();
-            lines.lines().for_each(|line| log.read(line));
-            log
-        };
-
         let turning = read(TURNING);
         let changed = [("0:0".to_owned(), "44100 Hz, 5.1(side)".to_owned())];
         assert_eq!(turning.changes, changed);

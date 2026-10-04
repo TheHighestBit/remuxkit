@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use super::tests::{encoded, encoding, source};
 use super::*;
-use crate::spec::{Rates, VideoCodec};
+use crate::probe::MediaInfo;
+use crate::spec::Rates;
 
 const RATE: usize = 48_000;
 
@@ -202,7 +203,7 @@ fn keeps_the_channels_of_every_layout_a_codec_takes() {
             let name = format!("{}-{case}.{extension}", codec.encoder());
             dir.path().join(name)
         };
-        let (scratch, extracted) = (at("mka"), at(muxer(codec)));
+        let (scratch, extracted) = (at("mka"), at(muxer(&track)));
         let outputs = [
             EncodeOutput::Scratch {
                 path: &scratch,
@@ -658,4 +659,236 @@ fn keeps_every_picture_a_video_encoder_takes() {
             }
         }
     });
+}
+
+/// Writes 48 frames of a moving picture as 10-bit HEVC with B-frames, at
+/// 24000/1001 frames a second. `picture_filters` run after the picture's
+/// format. `output_options` come after the encoder's options, ahead of
+/// the file
+fn hevc_source(ffmpeg: &Path, picture_filters: &[&str], output_options: &[&str], to: &Path) {
+    let picture = "testsrc2=size=128x72:rate=24000/1001,format=yuv420p10le";
+    let picture = [&[picture][..], picture_filters].concat().join(",");
+    let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", &picture];
+    args.extend(["-frames:v", "48", "-c:v", "libx265", "-preset", "ultrafast"]);
+    args.extend(output_options);
+    args.push(utf8(to));
+    output(ffmpeg, &args).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+}
+
+/// The probe of `file` by the tools in tools/
+fn probed(file: &Path) -> MediaInfo {
+    let tools = crate::testing::dev_tools();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    runtime
+        .block_on(crate::probe::probe_with(&tools, file))
+        .unwrap()
+}
+
+/// The encode of `source`, stream 0 of its file, at the fastest preset of
+/// `codec`
+fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
+    let encode = VideoEncode {
+        codec,
+        crf: 30,
+        preset: codec.presets()[0],
+        crop: None,
+        scale: None,
+    };
+
+    EncodedTrack::Video {
+        stream: 0,
+        encode,
+        source,
+    }
+}
+
+/// The time of each video frame of `file` in milliseconds, the earliest
+/// first
+fn frame_times(ffprobe: &Path, file: &Path) -> Vec<i64> {
+    let mut args = vec!["-v", "error", "-select_streams", "v:0", "-show_entries"];
+    args.extend(["packet=pts_time", "-of", "default=nw=1:nk=1", utf8(file)]);
+    let seconds = lines(ffprobe, &args);
+    let mut times: Vec<i64> = seconds
+        .iter()
+        .map(|time| (time.parse::<f64>().unwrap() * 1000.0).round() as i64)
+        .collect();
+    times.sort_unstable();
+
+    times
+}
+
+/// Runs with the tools in tools/. A file whose first frame is at 83 ms
+/// is encoded by each video encoder, read as a file and as a feed. Each
+/// encoded frame has the time of its source frame
+#[test]
+fn keeps_the_time_of_each_frame_from_a_file_and_from_a_feed() {
+    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("late.mkv");
+    hevc_source(&ffmpeg, &[], &["-output_ts_offset", "0.083"], &source);
+    let info = probed(&source);
+    let video = info.video(0).expect("the source has its video track");
+    let times = frame_times(&ffprobe, &source);
+    assert_eq!((times.len(), times[0]), (48, 83));
+
+    for codec in VideoCodec::ALL {
+        let track = fast_encode(codec, video);
+        let scratch = dir.path().join(format!("{codec}.mkv"));
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: info.container.start_secs,
+            tracks: vec![track],
+        }];
+        run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
+        assert_eq!(
+            frame_times(&ffprobe, &scratch),
+            times,
+            "{codec} from the file"
+        );
+
+        let fed = dir.path().join(format!("{codec}-fed.mkv"));
+        let outputs = [EncodeOutput::Stdout {
+            tracks: vec![track],
+        }];
+        let run = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error"])
+            .args(encode_args(&EncodeInput::Feed, &outputs))
+            .stdin(fs::File::open(&source).unwrap())
+            .stdout(fs::File::create(&fed).unwrap())
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{codec} from a feed: {printed}");
+        assert_eq!(frame_times(&ffprobe, &fed), times, "{codec} from a feed");
+    }
+}
+
+/// Runs with the tools in tools/. A PQ source with a mastering display,
+/// MaxCLL and MaxFALL and top-left chroma is encoded by each video
+/// encoder. The encode declares the colour, the chroma siting and the
+/// static values of its source
+#[test]
+fn keeps_the_colour_and_the_static_hdr_values_of_its_source() {
+    let Some(ffmpeg) = external_tool("ffmpeg") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("pq.mkv");
+    let colour = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+    let display = "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)";
+    let x265_params = format!("{display}L(10000000,50):max-cll=1000,400:chromaloc=2");
+    hevc_source(&ffmpeg, &[colour], &["-x265-params", &x265_params], &source);
+    let info = probed(&source);
+    let video = info.video(0).expect("the source has its video track");
+    let hdr10 = video.hdr10.expect("the source has its static values");
+    assert_eq!((hdr10.max_cll, hdr10.max_fall), (Some(1000), Some(400)));
+    assert_eq!(video.color.transfer.as_deref(), Some("smpte2084"));
+    assert_eq!(video.chroma_location.as_deref(), Some("topleft"));
+
+    for codec in VideoCodec::ALL {
+        let scratch = dir.path().join(format!("{codec}.mkv"));
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: None,
+            tracks: vec![fast_encode(codec, video)],
+        }];
+        run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
+
+        let encoded = probed(&scratch);
+        let encoded = encoded.video(0).expect("the encode has its video track");
+        assert_eq!(encoded.color, video.color, "{codec}");
+        assert_eq!(encoded.chroma_location, video.chroma_location, "{codec}");
+        let written = encoded.hdr10.expect("the encode has its static values");
+        assert_eq!(
+            (written.max_cll, written.max_fall, written.max_luminance),
+            (hdr10.max_cll, hdr10.max_fall, hdr10.max_luminance),
+            "{codec}"
+        );
+        // AV1 stores the luminance in other units than HEVC
+        let (floor, source_floor) = (written.min_luminance.unwrap(), hdr10.min_luminance.unwrap());
+        assert!((floor - source_floor).abs() < 0.0001, "{codec}: {floor}");
+    }
+}
+
+/// Runs with the tools in tools/. A video and an audio track of one
+/// source are encoded into one output. Each comes out in the codec it
+/// was asked in
+#[test]
+fn encodes_a_video_and_an_audio_track_into_one_output() {
+    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (source, scratch) = (dir.path().join("in.mkv"), dir.path().join("scratch.mkv"));
+    let picture = "testsrc2=size=128x72:rate=24:duration=2";
+    let tone = "sine=frequency=440:duration=2";
+    let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", picture];
+    args.extend(["-f", "lavfi", "-i", tone, "-c:v", "mpeg4", "-c:a", "ac3"]);
+    args.push(utf8(&source));
+    output(&ffmpeg, &args).unwrap();
+    let info = probed(&source);
+    let (video, audio) = (info.video(0).unwrap(), info.audio(1).unwrap());
+
+    let flac = encoded(1, encoding(AudioCodec::Flac, None), audio);
+    for codec in VideoCodec::ALL {
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: None,
+            tracks: vec![fast_encode(codec, video), flac],
+        }];
+        run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
+
+        let mut args = vec!["-v", "error", "-show_entries", "stream=codec_name"];
+        args.extend(["-of", "default=nw=1:nk=1", utf8(&scratch)]);
+        assert_eq!(lines(&ffprobe, &args), [codec.probe_name(), "flac"]);
+    }
+}
+
+/// Runs with the tools in tools/. The stream of the source declares no
+/// colour, and its container declares a PQ picture. Each video encoder
+/// writes a stream that declares the container's colour
+#[test]
+fn writes_the_colour_only_the_container_declares_into_the_stream() {
+    let (Some(ffmpeg), Some(mkvmerge)) = (external_tool("ffmpeg"), external_tool("mkvmerge"))
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (bare, source) = (dir.path().join("bare.hevc"), dir.path().join("in.mkv"));
+    hevc_source(&ffmpeg, &[], &["-f", "hevc"], &bare);
+    let mut args = vec!["-q", "-o", utf8(&source)];
+    args.extend(["--colour-matrix-coefficients", "0:9"]);
+    args.extend(["--colour-transfer-characteristics", "0:16"]);
+    args.extend(["--colour-primaries", "0:9", utf8(&bare)]);
+    output(&mkvmerge, &args).unwrap();
+
+    let info = probed(&source);
+    let video = info.video(0).expect("the source has its video track");
+    let frame = video.bitstream.as_ref().expect("its first frame was read");
+    assert_eq!(video.color.transfer.as_deref(), Some("smpte2084"));
+    assert_eq!(frame.color.transfer, None, "the stream declares no colour");
+
+    for codec in VideoCodec::ALL {
+        let scratch = dir.path().join(format!("{codec}.mkv"));
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: None,
+            tracks: vec![fast_encode(codec, video)],
+        }];
+        run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
+
+        let encoded = probed(&scratch);
+        let encoded = encoded.video(0).expect("the encode has its video track");
+        let frame = encoded
+            .bitstream
+            .as_ref()
+            .expect("its first frame was read");
+        assert_eq!(frame.color, video.color, "{codec}");
+    }
 }

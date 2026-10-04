@@ -45,7 +45,7 @@ impl<'a> Encodes<'a> {
     pub(crate) fn of(spec: &'a RemuxSpec, probe: &'a MediaInfo, source: usize) -> Encodes<'a> {
         let encoded = |track: TrackRef| {
             let encode = spec.transform(track).and_then(Intents::encode)?;
-            let made = EncodedTrack {
+            let made = EncodedTrack::Audio {
                 stream: track.id,
                 encode,
                 source: probe.audio(track.id)?,
@@ -114,7 +114,7 @@ pub(crate) fn add(
     let kept_encodes = kept.iter().map(|(_, made)| made);
     let made = kept_encodes.chain(extracted.iter().map(|(_, _, made)| made));
     let length = |made: &EncodedTrack| {
-        let own = made.source.common.duration_secs;
+        let own = made.source_common().duration_secs;
         own.or(probe.container.duration_secs)
     };
     let files = extracted.iter().map(|(path, ..)| path.to_path_buf());
@@ -133,7 +133,11 @@ pub(crate) fn add(
         path: scratch?,
         tracks: kept
             .into_iter()
-            .map(|(track, made)| (track, made.encode))
+            .filter_map(|(track, made)| match made {
+                EncodedTrack::Audio { encode, .. } => Some((track, encode)),
+                // TODO: the scratch's encoded video tracks
+                EncodedTrack::Video { .. } => None,
+            })
             .collect(),
     })
 }

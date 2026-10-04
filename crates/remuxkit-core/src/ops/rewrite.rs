@@ -243,5 +243,5 @@ fn fed_encodings(encodes: &Encodes, input: &MediaInfo) -> Vec<Encoding> {
 /// The encode `made`, reading its track from the copy's feed. The feed
 /// holds one track. ffmpeg numbers that track 0
 fn reading_the_feed(made: EncodedTrack) -> EncodedTrack {
-    EncodedTrack { stream: 0, ..made }
+    made.reading_stream(0)
 }
