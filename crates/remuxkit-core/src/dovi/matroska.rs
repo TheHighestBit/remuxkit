@@ -173,6 +173,26 @@ impl Source {
         })
     }
 
+    /// The length of the file in bytes
+    pub(super) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// How many bytes of the file have been read
+    pub(super) fn bytes_read(&self) -> u64 {
+        self.position.load(Relaxed)
+    }
+
+    /// The nanoseconds one tick of a block's timestamp lasts
+    pub(super) fn timestamp_scale(&self) -> u64 {
+        self.file.info().timestamp_scale().get()
+    }
+
+    /// The VPS, SPS and PPS of the track's configuration record
+    pub(super) fn parameter_sets(&self) -> &[NalBuf] {
+        &self.record.parameter_sets
+    }
+
     /// The next block of the track. `None` at the end
     pub(crate) fn next(&mut self) -> Result<Option<Block<'_>>, Failure> {
         loop {
@@ -289,10 +309,33 @@ fn is_aud(nal: Nal) -> bool {
     nal.first().is_some_and(|b| b >> 1 == NAL_AUD)
 }
 
+/// The NAL units of a stream's first access unit, with the parameter sets
+/// a decoder needs before it. A unit that carries its own comes back as
+/// it is. Otherwise `parameter_sets`, the configuration record's, go in
+/// front of it, behind its access unit delimiter if it opens with one
+pub(super) fn with_parameter_sets<'a>(
+    nals: Vec<Nal<'a>>,
+    parameter_sets: &'a [NalBuf],
+) -> Vec<Nal<'a>> {
+    if nals.iter().any(|nal| is_parameter_set(nal)) {
+        return nals;
+    }
+
+    let (delimiter, rest) = match nals.as_slice() {
+        [aud, rest @ ..] if is_aud(aud) => (Some(*aud), rest),
+        rest => (None, rest),
+    };
+    let sets = parameter_sets.iter().map(Vec::as_slice);
+
+    (delimiter.into_iter())
+        .chain(sets)
+        .chain(rest.iter().copied())
+        .collect()
+}
+
 /// One pass over the HEVC track `track` of the Matroska file `input`.
 /// When the first block carries no parameter sets, the record's go out
-/// in front of it, behind its access unit delimiter if it opens with one.
-/// Each block is one access unit
+/// in front of it. Each block is one access unit
 pub(crate) fn matroska<W: NalWriter>(
     input: &Path,
     track: Option<u64>,
@@ -301,8 +344,8 @@ pub(crate) fn matroska<W: NalWriter>(
     cancel: &AtomicBool,
 ) -> Result<(Summary, W), Failure> {
     let mut source = Source::open(input, track)?;
-    let mut progress = Progress::new(source.len, progress);
-    let parameter_sets = source.record.parameter_sets.clone();
+    let mut progress = Progress::new(source.len(), progress);
+    let parameter_sets = source.parameter_sets().to_vec();
     let mut timestamps = Timestamps::default();
     let mut decoded = 0;
 
@@ -313,28 +356,20 @@ pub(crate) fn matroska<W: NalWriter>(
         pass.placed(timestamps.push(timestamp, is_irap(&nals)))?;
         pass.begin_unit(decoded)?;
 
-        let mut nals = nals.as_slice();
-        if decoded == 0 && !nals.iter().any(|n| is_parameter_set(n)) {
-            if let [aud, rest @ ..] = nals
-                && is_aud(aud)
-            {
-                pass.nal(aud)?;
-                nals = rest;
-            }
-            for set in &parameter_sets {
-                pass.nal(set)?;
-            }
-        }
+        let nals = match decoded {
+            0 => with_parameter_sets(nals, &parameter_sets),
+            _ => nals,
+        };
         for nal in nals {
             pass.nal(nal)?;
         }
         pass.end_unit()?;
 
         decoded += 1;
-        progress.at(source.position.load(Relaxed));
+        progress.at(source.bytes_read());
     }
     pass.placed(timestamps.finish())?;
-    progress.at(source.len);
+    progress.at(source.len());
 
     pass.finish()
 }

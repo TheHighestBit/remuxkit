@@ -3,7 +3,7 @@ use super::display_order::{Timestamps, is_irap};
 use super::inject::Injection;
 use super::matroska::{Record, units};
 use super::writer::FrameWriter;
-use super::{Conversion, Failure, summary_warnings};
+use super::{Conversion, Failure, require_rpus, summary_warnings};
 use crate::matroska::{Copier, Frame};
 
 /// The conversions of a Matroska copy, one per converted track. The copy
@@ -126,7 +126,7 @@ impl<'a> Conversions<'a> {
                 copier.replace(track.number, decoded, frame)?;
             }
 
-            track.conversion.require_rpus(&summary)?;
+            require_rpus(track.conversion.requires_rpus(), &summary)?;
             warnings.extend(summary_warnings(&summary));
         }
 

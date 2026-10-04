@@ -60,6 +60,28 @@ pub(crate) fn hdr10plus_payload(nal: Nal) -> Option<PayloadBuf> {
         .map(<[u8]>::to_vec)
 }
 
+/// An SEI prefix NAL that holds the ST 2094-40 message of `nal` and no
+/// other message. `nal` is an SEI prefix NAL, header included. `None`
+/// without the message
+pub(crate) fn hdr10plus_alone(nal: Nal) -> Option<NalBuf> {
+    let payload = clear_start_code_emulation_prevention_3_byte(nal);
+    if payload.len() < 4 {
+        return None;
+    }
+    let messages = SeiMessage::parse_sei_rbsp(&payload).ok()?;
+    let found = messages.iter().find(|m| is_hdr10plus(m, &payload))?;
+    if messages.len() == 1 {
+        return Some(nal.to_vec());
+    }
+
+    // the NAL header, the message, and the bit that ends the payload
+    let message = payload.get(found.msg_offset..found.payload_offset + found.payload_size)?;
+    let mut alone = [&payload[..2], message, &[0x80]].concat();
+    add_start_code_emulation_prevention_3_byte(&mut alone);
+
+    Some(alone)
+}
+
 /// `unescaped` is the SEI NAL the message was parsed from, without
 /// prevention bytes
 fn is_hdr10plus(message: &SeiMessage, unescaped: Nal) -> bool {
@@ -144,6 +166,22 @@ mod tests {
             Sei::Dropped
         );
         assert_eq!(without_hdr10plus(&escaped(sei(&[other]))), Sei::Kept);
+    }
+
+    #[test]
+    fn the_hdr10plus_message_comes_out_in_a_nal_of_its_own() {
+        let hdr10plus: PayloadBuf = HDR10PLUS.iter().copied().chain([0, 0, 1, 7]).collect();
+        let other = (5, &b"0123456789abcdef-user-data"[..]);
+        let alone = escaped(sei(&[(4, &hdr10plus)]));
+
+        assert_eq!(hdr10plus_alone(&alone), Some(alone.clone()));
+        let beside = escaped(sei(&[other, (4, &hdr10plus)]));
+        assert_eq!(hdr10plus_alone(&beside), Some(alone.clone()));
+        let ahead = escaped(sei(&[(4, &hdr10plus), other]));
+        assert_eq!(hdr10plus_alone(&ahead), Some(alone));
+
+        assert_eq!(hdr10plus_alone(&sei(&[other])), None);
+        assert_eq!(hdr10plus_alone(&[0x4E, 0x01, 0x05, 0x20, 0, 0]), None);
     }
 
     #[test]

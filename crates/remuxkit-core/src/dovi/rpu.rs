@@ -74,13 +74,61 @@ fn mapped(mapping: &RpuDataMapping) -> bool {
     })
 }
 
+/// What an encode does to the picture of a track
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PictureChange {
+    /// The pixels cut off each side of the source picture: left, right,
+    /// top, bottom. They are the container's crop and the encode's, added
+    pub(crate) cut: [u32; 4],
+    /// The width and height of the source picture, before the cut
+    pub(crate) source: (u32, u32),
+    /// The width and height of the encoded picture
+    pub(crate) encoded: (u32, u32),
+}
+
+impl PictureChange {
+    /// Whether the encode moves the area an RPU's L5 offsets describe
+    fn moves_the_active_area(&self) -> bool {
+        self.cut != [0; 4] || self.encoded != self.source
+    }
+
+    /// L5 offsets of the source picture, as they lie in the encoded
+    /// picture. `offsets` and the result are in the order left, right,
+    /// top, bottom. An offset loses what the cut takes off its side, and
+    /// is then scaled with the picture
+    fn moved_offsets(&self, offsets: [u16; 4]) -> [u16; 4] {
+        let [cut_left, cut_right, cut_top, cut_bottom] = self.cut;
+        let inner_width = (self.source.0).saturating_sub(cut_left.saturating_add(cut_right));
+        let inner_height = (self.source.1).saturating_sub(cut_top.saturating_add(cut_bottom));
+        let moved = |offset: u16, cut: u32, encoded: u32, inner_side: u32| {
+            let inside = u64::from(u32::from(offset).saturating_sub(cut));
+            let (encoded, inner_side) = (u64::from(encoded), u64::from(inner_side.max(1)));
+            // to the nearest pixel
+            let scaled = (inside * encoded + inner_side / 2) / inner_side;
+
+            u16::try_from(scaled).unwrap_or(u16::MAX)
+        };
+        let [left, right, top, bottom] = offsets;
+        let (width, height) = self.encoded;
+
+        [
+            moved(left, cut_left, width, inner_width),
+            moved(right, cut_right, width, inner_width),
+            moved(top, cut_top, height, inner_height),
+            moved(bottom, cut_bottom, height, inner_height),
+        ]
+    }
+}
+
 /// The edits of one pass on every RPU, in the order dovi_tool's editor
 /// applies them
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Edits {
     cm29: bool,
     mode: Option<ConversionMode>,
     level6: Option<Level6>,
+    /// What an encode does to the picture the L5 offsets lie in
+    picture: Option<PictureChange>,
     active_area: Option<ActiveArea>,
 }
 
@@ -99,6 +147,7 @@ impl Edits {
             cm29: dolby_vision.cm_version == Some(CmVersion::V29),
             mode,
             level6: dolby_vision.level6,
+            picture: None,
             active_area: dolby_vision.active_area,
         };
         let noop = !edits.cm29
@@ -107,6 +156,25 @@ impl Edits {
             && edits.active_area.is_none();
 
         (!noop).then_some(edits)
+    }
+
+    /// `edits` with the L5 offsets of every RPU moved into the picture an
+    /// encode makes. `picture` says what the encode does to the picture.
+    /// An active area the edits set is written after that, so it stays as
+    /// it was asked. `edits` comes back as it is when the encode leaves
+    /// the picture as it was
+    pub(crate) fn moving_active_area(
+        edits: Option<Edits>,
+        picture: PictureChange,
+    ) -> Option<Edits> {
+        if !picture.moves_the_active_area() {
+            return edits;
+        }
+
+        Some(Edits {
+            picture: Some(picture),
+            ..edits.unwrap_or_default()
+        })
     }
 
     /// The RPU NAL `nal` with the edits applied, as a NAL again
@@ -134,6 +202,21 @@ impl Edits {
             }))?;
             // the writer keeps the old CRC unless told the RPU changed
             rpu.modified = true;
+        }
+        // an RPU without an L5 block says nothing of the active area, and
+        // gets no block
+        if let Some(picture) = &self.picture
+            && let Some(dm) = rpu.vdr_dm_data.as_ref()
+            && let Some(ExtMetadataBlock::Level5(l5)) = dm.get_block(5)
+        {
+            let offsets = [
+                l5.active_area_left_offset,
+                l5.active_area_right_offset,
+                l5.active_area_top_offset,
+                l5.active_area_bottom_offset,
+            ];
+            let [left, right, top, bottom] = picture.moved_offsets(offsets);
+            rpu.set_active_area_offsets(left, right, top, bottom)?;
         }
         match self.active_area {
             Some(ActiveArea::Crop) => rpu.crop()?,
@@ -249,5 +332,66 @@ mod tests {
         );
         assert_eq!(Edits::of(&target(DvTarget::Removed)), None, "Removed drops");
         assert!(edits.rewrite(b"junk").is_err());
+    }
+
+    #[test]
+    fn the_l5_offsets_move_into_the_picture_an_encode_makes() {
+        let cropped = PictureChange {
+            cut: [0, 0, 276, 276],
+            source: (3840, 2160),
+            encoded: (3840, 1608),
+        };
+        // a crop of less than the offsets, and of more
+        assert_eq!(cropped.moved_offsets([0, 0, 280, 280]), [0, 0, 4, 4]);
+        assert_eq!(cropped.moved_offsets([0, 0, 276, 100]), [0; 4]);
+        let scaled = PictureChange {
+            encoded: (1920, 804),
+            ..cropped
+        };
+        assert_eq!(scaled.moved_offsets([0, 0, 280, 281]), [0, 0, 2, 3]);
+        assert_eq!(scaled.moved_offsets([240, 100, 276, 276]), [120, 50, 0, 0]);
+        assert!(cropped.moves_the_active_area() && scaled.moves_the_active_area());
+
+        // the profile 7 fixture has 280 rows above and below its picture
+        let nal = rpu_nal("transformers");
+        let moving = |edits: Option<Edits>| Edits::moving_active_area(edits, cropped).unwrap();
+
+        let moved = rpu_info(&moving(None).rewrite(&nal).unwrap()).unwrap();
+        assert_eq!(moved.active_area, Some([0, 0, 4, 4]));
+        assert_eq!(moved.profile, 7, "nothing else changes");
+
+        // the offsets move after the conversion
+        let to_81 = Edits::of(&DolbyVision {
+            target: DvTarget::Profile81,
+            ..DolbyVision::default()
+        });
+        let converted = rpu_info(&moving(to_81.clone()).rewrite(&nal).unwrap()).unwrap();
+        assert_eq!(
+            (converted.profile, converted.active_area),
+            (8, Some([0, 0, 4, 4]))
+        );
+
+        // an RPU without an L5 block gets none
+        let mut without = DoviRpu::parse_unspec62_nalu(&nal).unwrap();
+        without
+            .vdr_dm_data
+            .as_mut()
+            .unwrap()
+            .remove_metadata_level(5);
+        without.modified = true;
+        let without = without.write_hevc_unspec62_nalu().unwrap();
+        assert_eq!(rpu_info(&without).unwrap().active_area, None);
+        let moved = rpu_info(&moving(None).rewrite(&without).unwrap()).unwrap();
+        assert_eq!(moved.active_area, None);
+
+        // an encode that leaves the picture as it was moves nothing
+        let unchanged = PictureChange {
+            cut: [0; 4],
+            source: (3840, 2160),
+            encoded: (3840, 2160),
+        };
+        assert!(!unchanged.moves_the_active_area());
+        assert_eq!(Edits::moving_active_area(None, unchanged), None);
+        assert_eq!(Edits::moving_active_area(to_81.clone(), unchanged), to_81);
     }
 }

@@ -7,6 +7,7 @@ use super::tests::{encoded, encoding, source};
 use super::*;
 use crate::probe::MediaInfo;
 use crate::spec::Rates;
+use crate::testing::{hevc_source, run_encode};
 
 const RATE: usize = 48_000;
 
@@ -81,14 +82,6 @@ fn lines(tool: &Path, args: &[&str]) -> Vec<String> {
 
 fn utf8(path: &Path) -> &str {
     path.to_str().unwrap()
-}
-
-/// Runs the encode of `input` into `outputs`, with errors alone in
-/// the log
-fn run_encode(ffmpeg: &Path, input: &Path, outputs: &[EncodeOutput]) -> Result<(), String> {
-    let mut args: Vec<OsString> = ["-v", "error", "-y"].map(OsString::from).to_vec();
-    args.extend(encode_args(&EncodeInput::File(input), outputs));
-    output(ffmpeg, &args).map(drop)
 }
 
 /// Writes the 16-bit PCM in `pcm` as a FLAC track in Matroska, read as
@@ -659,20 +652,6 @@ fn keeps_every_picture_a_video_encoder_takes() {
             }
         }
     });
-}
-
-/// Writes 48 frames of a moving picture as 10-bit HEVC with B-frames, at
-/// 24000/1001 frames a second. `picture_filters` run after the picture's
-/// format. `output_options` come after the encoder's options, ahead of
-/// the file
-fn hevc_source(ffmpeg: &Path, picture_filters: &[&str], output_options: &[&str], to: &Path) {
-    let picture = "testsrc2=size=128x72:rate=24000/1001,format=yuv420p10le";
-    let picture = [&[picture][..], picture_filters].concat().join(",");
-    let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", &picture];
-    args.extend(["-frames:v", "48", "-c:v", "libx265", "-preset", "ultrafast"]);
-    args.extend(output_options);
-    args.push(utf8(to));
-    output(ffmpeg, &args).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
 }
 
 /// The probe of `file` by the tools in tools/

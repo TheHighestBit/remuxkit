@@ -7,7 +7,7 @@ use hevc_parser::hevc::NALUnit;
 
 use super::display_order::Placed;
 use super::files::{RpuFileError, read_hdr10plus_json, read_rpu_file};
-use super::{Failure, Nal, NalBuf};
+use super::{Failure, Nal, NalBuf, plural};
 
 /// A metadata file held in memory, one NAL unit per frame in display order
 struct FileNals {
@@ -250,14 +250,6 @@ impl Injection {
 
 fn failed(message: &str) -> Failure {
     Failure::Stream(message.to_owned())
-}
-
-/// `1 entry`, `2 entries`
-fn plural(count: u64, (one, many): (&str, &str)) -> String {
-    match count {
-        1 => format!("1 {one}"),
-        n => format!("{n} {many}"),
-    }
 }
 
 #[cfg(test)]

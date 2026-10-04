@@ -13,7 +13,7 @@ use hevc_parser::io::{IoFormat, IoProcessor};
 use super::display_order::{Placed, presented};
 use super::extract::{Extracts, Repeated};
 use super::inject::Injection;
-use super::rpu::Edits;
+use super::rpu::{Edits, PictureChange};
 use super::sei::{self, Sei};
 use super::writer::NalWriter;
 use super::{CHUNK, Failure, Nal, Progress};
@@ -46,7 +46,7 @@ pub(crate) struct Pass<W: NalWriter> {
 }
 
 /// What the pass counted
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub(crate) rpus: u64,
     pub(crate) duplicates: u64,
@@ -100,6 +100,14 @@ impl<W: NalWriter> Pass<W> {
         }
 
         self.injection = injection;
+        self
+    }
+
+    /// The pass with the L5 offsets of the RPUs it writes moved into the
+    /// picture an encode makes. `picture` says what the encode does to the
+    /// picture
+    pub(crate) fn moving_active_area(mut self, picture: PictureChange) -> Pass<W> {
+        self.edits = Edits::moving_active_area(self.edits, picture);
         self
     }
 

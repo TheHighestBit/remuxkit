@@ -1,3 +1,4 @@
+mod carry;
 mod convert;
 mod display_order;
 mod extract;
@@ -17,6 +18,7 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+pub(crate) use carry::Carry;
 pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::Generate;
 pub(crate) use probe::first_rpu;
@@ -146,13 +148,28 @@ impl Conversion {
             .injecting(injection)
     }
 
-    /// The track must have RPUs if the pass uses them.
-    fn require_rpus(&self, summary: &convert::Summary) -> Result<(), Failure> {
-        if self.dolby_vision.is_some() && self.rpu_in.is_none() && summary.rpus == 0 {
-            return Err(Failure::Stream("the stream carries no RPU".to_owned()));
-        }
+    /// Whether the pass uses the track's own RPUs, so the track must have
+    /// them
+    fn requires_rpus(&self) -> bool {
+        self.dolby_vision.is_some() && self.rpu_in.is_none()
+    }
+}
 
-        Ok(())
+/// Fails when a pass that used the track's own RPUs found none.
+/// `required` says whether it used them, and `summary` what it counted
+fn require_rpus(required: bool, summary: &convert::Summary) -> Result<(), Failure> {
+    if required && summary.rpus == 0 {
+        return Err(Failure::Stream("the stream carries no RPU".to_owned()));
+    }
+
+    Ok(())
+}
+
+/// `1 entry`, `2 entries`
+fn plural(count: u64, (one, many): (&str, &str)) -> String {
+    match count {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
     }
 }
 
@@ -210,7 +227,7 @@ pub(crate) fn convert(
         }
     }?;
     out.finish()?;
-    conversion.require_rpus(&summary)?;
+    require_rpus(conversion.requires_rpus(), &summary)?;
 
     Ok(summary)
 }
@@ -219,6 +236,15 @@ pub(crate) fn convert(
 pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, JobError> {
     match convert(conversion, &mut |p| sink.progress(p), sink.cancel()) {
         Ok(summary) => Ok(job_outcome(summary_warnings(&summary), sink)),
+        Err(failure) => Err(job_error(failure, sink)),
+    }
+}
+
+/// `carry::carry` as a job's work
+#[expect(dead_code, reason = "the planner, still to come, plans the carry")]
+pub(crate) fn run_carry(carry: &Carry, sink: &Sink) -> Result<JobOutcome, JobError> {
+    match carry::carry(carry, &mut |p| sink.progress(p), sink.cancel()) {
+        Ok(warnings) => Ok(job_outcome(warnings, sink)),
         Err(failure) => Err(job_error(failure, sink)),
     }
 }

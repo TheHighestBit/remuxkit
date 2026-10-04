@@ -59,6 +59,43 @@ pub fn mpeg4_ac3_file(
     input
 }
 
+/// Writes 48 frames of a moving picture as 10-bit HEVC with B-frames, at
+/// 24000/1001 frames a second. `picture_filters` run after the picture's
+/// format. `output_options` come after the encoder's options, ahead of
+/// the file
+pub fn hevc_source(ffmpeg: &Path, picture_filters: &[&str], output_options: &[&str], to: &Path) {
+    let picture = "testsrc2=size=128x72:rate=24000/1001,format=yuv420p10le";
+    let picture = [&[picture][..], picture_filters].concat().join(",");
+    let to = to.to_string_lossy();
+    let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", &picture];
+    args.extend(["-frames:v", "48", "-c:v", "libx265", "-preset", "ultrafast"]);
+    args.extend(output_options);
+    args.push(&to);
+    run_tool(ffmpeg, &args);
+}
+
+/// Runs the encode of `input` into `outputs`, with errors alone in the
+/// log. Returns the log when ffmpeg fails
+#[cfg(test)]
+pub(crate) fn run_encode(
+    ffmpeg: &Path,
+    input: &Path,
+    outputs: &[crate::backends::ffmpeg::EncodeOutput],
+) -> Result<(), String> {
+    use crate::backends::ffmpeg::{EncodeInput, encode_args};
+
+    let run = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-y"])
+        .args(encode_args(&EncodeInput::File(input), outputs))
+        .output()
+        .unwrap();
+
+    match run.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8_lossy(&run.stderr).into_owned()),
+    }
+}
+
 /// Runs `tool` with `args` and asserts that it succeeds. Returns what it
 /// wrote to stdout and to stderr
 pub fn run_tool(tool: &Path, args: &[&str]) -> (String, String) {
@@ -388,8 +425,19 @@ pub fn matroska_hevc(parameter_sets: &[Nal], blocks: &[Unit]) -> Vec<u8> {
 }
 
 /// `matroska_hevc` with each block's timecode given. The cluster's
-/// timestamp is 0, so a timecode is the block's timestamp
+/// timestamp is 0, so a timecode is the block's timestamp. A tick lasts
+/// a millisecond
 pub fn matroska_hevc_timed(parameter_sets: &[Nal], blocks: &[(i16, Unit)]) -> Vec<u8> {
+    matroska_hevc_with_timestamp_scale(parameter_sets, 1_000_000, blocks)
+}
+
+/// `matroska_hevc_timed` in a file whose ticks last `timestamp_scale`
+/// nanoseconds
+pub fn matroska_hevc_with_timestamp_scale(
+    parameter_sets: &[Nal],
+    timestamp_scale: u64,
+    blocks: &[(i16, Unit)],
+) -> Vec<u8> {
     fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
         let mut out = id.to_vec();
         // an eight-byte size, whatever the length
@@ -411,7 +459,7 @@ pub fn matroska_hevc_timed(parameter_sets: &[Nal], blocks: &[(i16, Unit)]) -> Ve
     ]
     .concat();
     let info = [
-        uint(&[0x2A, 0xD7, 0xB1], 1_000_000),
+        uint(&[0x2A, 0xD7, 0xB1], timestamp_scale),
         element(&[0x4D, 0x80], b"test"),
         element(&[0x57, 0x41], b"test"),
     ]

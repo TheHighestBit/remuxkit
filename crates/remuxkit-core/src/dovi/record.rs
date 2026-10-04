@@ -82,12 +82,7 @@ pub(crate) fn mapping_edits(
     };
 
     edits.remove.extend([DVCC, DVVC, DVWC]);
-    let profile = match dolby_vision.target {
-        DvTarget::Keep => Some(written_profile(dolby_vision, video, files)?),
-        DvTarget::Mel => Some(7),
-        DvTarget::Profile81 | DvTarget::Profile81Mapped | DvTarget::Profile84 => Some(8),
-        DvTarget::Removed => None,
-    };
+    let profile = target_profile(dolby_vision, video, files)?;
     let record = profile.map(|profile| Record::new(profile, video));
     if !record.is_some_and(|record| record.enhancement) {
         edits.remove.push(HVCE);
@@ -98,6 +93,55 @@ pub(crate) fn mapping_edits(
     }
 
     Some(edits)
+}
+
+/// The block addition mappings of the track that a carry of `video`
+/// writes. The track gets the Dolby Vision record of the RPUs the carry
+/// writes, and no mapping when it writes none. The record's level is
+/// counted in the encoded picture, whose width and height are given.
+/// `None` when the profile of the RPUs is unknown, which an RPU file that
+/// was not read leaves
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the copy's planner, still to come, plans the carry"
+    )
+)]
+pub(crate) fn carried_mappings(
+    dolby_vision: Option<&DolbyVision>,
+    video: &VideoTrack,
+    (width, height): (u32, u32),
+    files: &HdrMetadataFiles,
+) -> Option<Vec<BlockAdditionMapping>> {
+    let profile = match dolby_vision {
+        Some(dolby_vision) => target_profile(dolby_vision, video, files)?,
+        None => video.rpu.map(|rpu| rpu.profile),
+    };
+    let encoded = VideoTrack {
+        width,
+        height,
+        ..video.clone()
+    };
+    let record = profile.map(|profile| Record::new(profile, &encoded).mapping());
+
+    Some(record.into_iter().collect())
+}
+
+/// The profile of the RPUs a pass with `dolby_vision` writes into
+/// `video`. `Some(None)` when it writes none. `None` when the profile is
+/// unknown, which an RPU file that was not read leaves
+fn target_profile(
+    dolby_vision: &DolbyVision,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+) -> Option<Option<u8>> {
+    Some(match dolby_vision.target {
+        DvTarget::Keep => Some(written_profile(dolby_vision, video, files)?),
+        DvTarget::Mel => Some(7),
+        DvTarget::Profile81 | DvTarget::Profile81Mapped | DvTarget::Profile84 => Some(8),
+        DvTarget::Removed => None,
+    })
 }
 
 /// The profile of the RPUs `Keep` writes.
@@ -252,6 +296,47 @@ mod tests {
         let mapping = Record::new(7, &clip).mapping();
         assert_eq!(mapping.id_type, DVCC);
         assert_eq!(mapping.extra_data, record([1, 0, 0x0E, 0x37, 0x60]));
+    }
+
+    #[test]
+    fn a_carried_track_gets_the_record_of_its_rpus_at_the_encodes_size() {
+        let files = HdrMetadataFiles::new();
+        let mappings = |dolby_vision: Option<&DolbyVision>, video: &VideoTrack, size| {
+            carried_mappings(dolby_vision, video, size, &files).unwrap()
+        };
+        let mut source = uhd(PQ);
+        source.rpu = Some(rpu(8));
+
+        // the track's own RPUs, written as they are
+        let own = mappings(None, &source, (3840, 2160));
+        assert_eq!(own, [Record::new(8, &source).mapping()]);
+        // a smaller picture has a lower level
+        let scaled = mappings(None, &source, (1920, 804));
+        assert_eq!(
+            scaled,
+            [Record::new(8, &picture(1920, 804, 41_708_333, PQ)).mapping()]
+        );
+        assert_ne!(scaled, own);
+
+        // a profile 7 track converted on the way
+        let p7 = uhd(PQ);
+        let converted = mappings(Some(&target(DvTarget::Profile81)), &p7, (3840, 2160));
+        assert_eq!(converted, [Record::new(8, &p7).mapping()]);
+        assert!(mappings(Some(&target(DvTarget::Removed)), &p7, (3840, 2160)).is_empty());
+
+        // a track without RPUs gets no mapping
+        source.rpu = None;
+        assert!(mappings(None, &source, (3840, 2160)).is_empty());
+
+        // an RPU file that was not read
+        let from_file = DolbyVision {
+            source: RpuSource::File(PathBuf::from("other.rpu.bin")),
+            ..DolbyVision::default()
+        };
+        assert_eq!(
+            carried_mappings(Some(&from_file), &source, (3840, 2160), &files),
+            None
+        );
     }
 
     #[test]

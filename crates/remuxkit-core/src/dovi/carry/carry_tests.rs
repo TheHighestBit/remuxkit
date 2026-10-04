@@ -1,0 +1,590 @@
+use std::fs;
+
+use tempfile::TempDir;
+
+use super::super::rpu::{Edits, rpu_info};
+use super::super::{Conversion, StreamFormat, convert};
+use super::*;
+use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
+use crate::probe::Track;
+use crate::spec::{ActiveArea, Preset, VideoCodec, VideoEncode, X265Preset};
+use crate::testing::{
+    annex_b, dev_tool, hdr10plus_frame, hdr10plus_json, hdr10plus_sei, hevc_source,
+    matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal, run_encode, run_tool,
+    video,
+};
+
+const AUD: Nal = &[0x46, 0x01, 0x50];
+const VPS: Nal = &[0x40, 0x01, 0x0C];
+const SPS: Nal = &[0x42, 0x01, 0x01];
+const PPS: Nal = &[0x44, 0x01, 0xC0];
+const IDR: Nal = &[0x26, 0x01, 0xAF];
+const CRA: Nal = &[0x2A, 0x01, 0xAF];
+const TRAIL: Nal = &[0x02, 0x01, 0xD0];
+const RASL: Nal = &[0x10, 0x01, 0xD0];
+
+/// A profile 8 RPU whose L5 offsets are `top` and `bottom`, so each
+/// frame's RPU can be told from the next
+fn rpu(top: u16, bottom: u16) -> NalBuf {
+    let offsets = ActiveArea::Offsets {
+        left: 0,
+        right: 0,
+        top,
+        bottom,
+    };
+    let edits = Edits::of(&DolbyVision {
+        active_area: Some(offsets),
+        ..DolbyVision::default()
+    });
+
+    edits.unwrap().rewrite(&rpu_nal("pianist")).unwrap()
+}
+
+/// The top and bottom L5 offsets of the RPU `nal`
+fn top_and_bottom_offsets(nal: Nal) -> (u16, u16) {
+    let [_, _, top, bottom] = rpu_info(nal).unwrap().active_area.unwrap();
+    (top, bottom)
+}
+
+/// A carry of `source.mkv` across `encoded.mkv` in `dir`. It writes
+/// `carried.hevc` and `times.txt`. It converts no RPU, and the encode
+/// keeps the picture as it was
+fn plain_carry(dir: &TempDir) -> Carry {
+    let at = |name: &str| dir.path().join(name);
+    Carry {
+        source: at("source.mkv"),
+        track: 1,
+        name: "video #0".to_owned(),
+        frame_duration: None,
+        encoded: Some((at("encoded.mkv"), 1)),
+        output: Some(at("carried.hevc")),
+        timestamps: Some(at("times.txt")),
+        dolby_vision: None,
+        hdr10plus: None,
+        rpu_in: None,
+        hdr10plus_in: None,
+        rpu_out: None,
+        hdr10plus_out: None,
+        picture: PictureChange {
+            cut: [0; 4],
+            source: (3840, 2160),
+            encoded: (3840, 2160),
+        },
+    }
+}
+
+/// Writes the source and the encoded file of `carry`. Each block is
+/// its time in milliseconds and its NAL units
+fn write_files(carry: &Carry, source: &[(i16, Unit)], encoded: &[(i16, Unit)]) {
+    let sets = [VPS, SPS, PPS];
+    fs::write(&carry.source, matroska_hevc_timed(&sets, source)).unwrap();
+    let (encoded_file, _) = carry.encoded.as_ref().unwrap();
+    fs::write(encoded_file, matroska_hevc_timed(&sets, encoded)).unwrap();
+}
+
+fn run(carry: &Carry) -> Result<Vec<String>, Failure> {
+    super::carry(carry, &mut |_| {}, &AtomicBool::new(false))
+}
+
+/// The reason `carry` fails
+fn failure(carry: &Carry) -> String {
+    match run(carry) {
+        Err(Failure::Stream(reason)) => reason,
+        other => panic!("expected a stream failure, got: {other:?}"),
+    }
+}
+
+/// The access units of the bare stream `carry` wrote. Each unit of
+/// the tests opens with an access unit delimiter
+fn written_units(carry: &Carry) -> Vec<Vec<NalBuf>> {
+    let stream = fs::read(carry.output.as_ref().unwrap()).unwrap();
+    let mut units: Vec<Vec<NalBuf>> = Vec::new();
+    for nal in nals(&stream) {
+        if nal == AUD {
+            units.push(Vec::new());
+        }
+
+        units.last_mut().unwrap().push(nal.to_vec());
+    }
+
+    units
+}
+
+/// The top and bottom L5 offsets of the RPU that ends each written unit
+fn written_offsets(carry: &Carry) -> Vec<(u16, u16)> {
+    let units = written_units(carry);
+    let last_nals = units.iter().map(|unit| unit.last().unwrap());
+
+    last_nals.map(|rpu| top_and_bottom_offsets(rpu)).collect()
+}
+
+/// The lines of the timestamps file `carry` wrote, after its header
+fn written_times(carry: &Carry) -> Vec<String> {
+    let text = fs::read_to_string(carry.timestamps.as_ref().unwrap()).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("# timestamp format v2"));
+
+    lines.map(str::to_owned).collect()
+}
+
+#[test]
+fn an_encoded_frame_takes_the_metadata_of_the_source_frame_at_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let carry = plain_carry(&dir);
+    let rpus = [0, 40, 80, 120].map(|time| rpu(time, 0));
+    let seis = [0, 40, 80, 120].map(hdr10plus_sei);
+    // the source is shown as 0, 2, 1, 3, and ffmpeg returns its frames
+    // in another order
+    write_files(
+        &carry,
+        &[
+            (0, &[AUD, &seis[0], IDR, &rpus[0]]),
+            (80, &[AUD, &seis[2], TRAIL, &rpus[2]]),
+            (40, &[AUD, &seis[1], TRAIL, &rpus[1]]),
+            (120, &[AUD, &seis[3], TRAIL, &rpus[3]]),
+        ],
+        &[
+            (0, &[AUD, IDR]),
+            (120, &[AUD, TRAIL]),
+            (40, &[AUD, TRAIL]),
+            (80, &[AUD, TRAIL, TRAIL]),
+        ],
+    );
+
+    assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
+    let expected: [Vec<Nal>; 4] = [
+        // the record's parameter sets, since the frame has none
+        vec![AUD, VPS, SPS, PPS, &seis[0], IDR, &rpus[0]],
+        vec![AUD, &seis[3], TRAIL, &rpus[3]],
+        vec![AUD, &seis[1], TRAIL, &rpus[1]],
+        // the message before the first slice, the RPU after the last
+        vec![AUD, &seis[2], TRAIL, TRAIL, &rpus[2]],
+    ];
+    assert_eq!(written_units(&carry), expected);
+    assert_eq!(written_times(&carry), ["0", "40", "80", "120"]);
+}
+
+#[test]
+fn the_frames_before_the_first_keyframe_that_never_return_are_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut carry = plain_carry(&dir);
+    carry.rpu_out = Some(dir.path().join("out.rpu.bin"));
+    let rpus = [0, 42, 83, 125, 167].map(|time| rpu(time, 0));
+    // a cut that starts on an open GOP. The two frames shown first
+    // need a frame from before the cut
+    write_files(
+        &carry,
+        &[
+            (83, &[AUD, CRA, &rpus[2]]),
+            (0, &[AUD, RASL, &rpus[0]]),
+            (42, &[AUD, RASL, &rpus[1]]),
+            (167, &[AUD, TRAIL, &rpus[4]]),
+            (125, &[AUD, TRAIL, &rpus[3]]),
+        ],
+        &[
+            (83, &[AUD, IDR]),
+            (167, &[AUD, TRAIL]),
+            (125, &[AUD, TRAIL]),
+        ],
+    );
+
+    assert_eq!(
+        run(&carry).unwrap(),
+        [
+            "video #0: 2 frames before the first keyframe cannot be decoded, and the encode leaves them out"
+        ]
+    );
+    assert_eq!(written_offsets(&carry), [(83, 0), (167, 0), (125, 0)]);
+    assert_eq!(written_times(&carry), ["83", "125", "167"]);
+
+    // the RPU file holds one RPU per encoded frame, in display order
+    let extracted = fs::read(carry.rpu_out.as_ref().unwrap()).unwrap();
+    let shown = [&rpus[2], &rpus[3], &rpus[4]].map(|rpu| &rpu[2..]);
+    assert_eq!(extracted, annex_b(&shown));
+
+    // with one leading frame, the warning says 1 frame
+    write_files(
+        &carry,
+        &[(42, &[AUD, CRA, &rpus[1]]), (0, &[AUD, RASL, &rpus[0]])],
+        &[(42, &[AUD, IDR])],
+    );
+    assert_eq!(
+        run(&carry).unwrap(),
+        [
+            "video #0: 1 frame before the first keyframe cannot be decoded, and the encode leaves it out"
+        ]
+    );
+}
+
+#[test]
+fn a_frame_the_source_does_not_have_or_one_the_encode_left_out_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let carry = plain_carry(&dir);
+    let rpu = rpu(0, 0);
+    let source: [(i16, Unit); 3] = [
+        (0, &[AUD, IDR, &rpu]),
+        (40, &[AUD, TRAIL, &rpu]),
+        (80, &[AUD, TRAIL, &rpu]),
+    ];
+
+    write_files(&carry, &source, &[(0, &[AUD, IDR]), (999, &[AUD, TRAIL])]);
+    assert_eq!(
+        failure(&carry),
+        "the encode returned a frame at 0:00:00.999 that the source does not have"
+    );
+    // a time is taken once
+    write_files(&carry, &source, &[(0, &[AUD, IDR]), (0, &[AUD, TRAIL])]);
+    assert_eq!(
+        failure(&carry),
+        "the encode returned a frame at 0:00:00.000 that the source does not have"
+    );
+
+    write_files(&carry, &source, &[(0, &[AUD, IDR]), (80, &[AUD, TRAIL])]);
+    assert_eq!(failure(&carry), "the encode left out 1 frame of video #0");
+    write_files(&carry, &source, &[(0, &[AUD, IDR])]);
+    assert_eq!(failure(&carry), "the encode left out 2 frames of video #0");
+    write_files(&carry, &source, &[]);
+    assert_eq!(failure(&carry), "the encode returned no frame of video #0");
+}
+
+#[test]
+fn a_source_with_finer_ticks_is_matched_in_milliseconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let carry = plain_carry(&dir);
+    let rpus = [0, 1, 2, 3].map(|frame| rpu(frame, 0));
+    // ticks of 100 µs: frames at 0, 83.4, 41.7 and 125.1 ms
+    let source: [(i16, Unit); 4] = [
+        (0, &[AUD, IDR, &rpus[0]]),
+        (834, &[AUD, TRAIL, &rpus[2]]),
+        (417, &[AUD, TRAIL, &rpus[1]]),
+        (1251, &[AUD, TRAIL, &rpus[3]]),
+    ];
+    let sets = [VPS, SPS, PPS];
+    let file = matroska_hevc_with_timestamp_scale(&sets, 100_000, &source);
+    fs::write(&carry.source, file).unwrap();
+    // ffmpeg's Matroska counts in milliseconds
+    let encoded: [(i16, Unit); 4] = [
+        (0, &[AUD, IDR]),
+        (83, &[AUD, TRAIL]),
+        (42, &[AUD, TRAIL]),
+        (125, &[AUD, TRAIL]),
+    ];
+    let (encoded_file, _) = carry.encoded.as_ref().unwrap();
+    fs::write(encoded_file, matroska_hevc_timed(&sets, &encoded)).unwrap();
+
+    assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
+    assert_eq!(written_offsets(&carry), [(0, 0), (2, 0), (1, 0), (3, 0)]);
+    // the frames keep the times of their source frames
+    assert_eq!(written_times(&carry), ["0", "41.7", "83.4", "125.1"]);
+}
+
+#[test]
+fn a_source_frame_without_an_rpu_gets_the_rpu_of_the_frame_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let carry = plain_carry(&dir);
+    let (first, last) = (rpu(1, 0), rpu(3, 0));
+    write_files(
+        &carry,
+        &[
+            (0, &[AUD, IDR, &first]),
+            (40, &[AUD, TRAIL]),
+            (80, &[AUD, TRAIL, &last]),
+        ],
+        &[(0, &[AUD, IDR]), (40, &[AUD, TRAIL]), (80, &[AUD, TRAIL])],
+    );
+
+    assert_eq!(
+        run(&carry).unwrap(),
+        ["1 frame without an RPU gets a copy of the previous frame's: 1"]
+    );
+    assert_eq!(written_offsets(&carry), [(1, 0), (1, 0), (3, 0)]);
+}
+
+#[test]
+fn the_l5_offsets_follow_the_crop_and_the_scale_of_the_encode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut carry = plain_carry(&dir);
+    carry.picture = PictureChange {
+        cut: [0, 0, 276, 276],
+        source: (3840, 2160),
+        encoded: (1920, 804),
+    };
+    let letterboxed = rpu(280, 284);
+    let source: [(i16, Unit); 1] = [(0, &[AUD, IDR, &letterboxed])];
+    write_files(&carry, &source, &[(0, &[AUD, IDR])]);
+    run(&carry).unwrap();
+    assert_eq!(written_offsets(&carry), [(2, 4)]);
+
+    // an active area that was asked for is written as it was asked
+    carry.dolby_vision = Some(DolbyVision {
+        active_area: Some(ActiveArea::Offsets {
+            left: 0,
+            right: 0,
+            top: 10,
+            bottom: 12,
+        }),
+        ..DolbyVision::default()
+    });
+    run(&carry).unwrap();
+    assert_eq!(written_offsets(&carry), [(10, 12)]);
+}
+
+#[test]
+fn a_metadata_file_gives_each_source_frame_its_entry_in_display_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut carry = plain_carry(&dir);
+    let rpus = [0, 1, 2, 3].map(|frame| rpu(frame, 0));
+    let file = dir.path().join("in.rpu.bin");
+    fs::write(&file, annex_b(&rpus.each_ref().map(|rpu| &rpu[2..]))).unwrap();
+    carry.rpu_in = Some(file);
+    carry.hdr10plus = Some(Hdr10Plus::Drop);
+    let own = hdr10plus_sei(7);
+    // shown as 0, 2, 1, 3: the frame at 80 ms is the file's third
+    write_files(
+        &carry,
+        &[
+            (0, &[AUD, &own, IDR]),
+            (80, &[AUD, &own, TRAIL]),
+            (40, &[AUD, &own, TRAIL]),
+            (120, &[AUD, &own, IDR]),
+        ],
+        &[
+            (0, &[AUD, IDR]),
+            (120, &[AUD, IDR]),
+            (80, &[AUD, TRAIL]),
+            (40, &[AUD, TRAIL]),
+        ],
+    );
+
+    assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
+    let expected: [Vec<Nal>; 4] = [
+        vec![AUD, VPS, SPS, PPS, IDR, &rpus[0]],
+        vec![AUD, IDR, &rpus[3]],
+        vec![AUD, TRAIL, &rpus[2]],
+        vec![AUD, TRAIL, &rpus[1]],
+    ];
+    assert_eq!(
+        written_units(&carry),
+        expected,
+        "the dropped HDR10+ stays out"
+    );
+
+    // a file for another number of frames fails before the output
+    let short = [&rpus[0], &rpus[1]].map(|rpu| &rpu[2..]);
+    fs::write(carry.rpu_in.as_ref().unwrap(), annex_b(&short)).unwrap();
+    assert!(failure(&carry).contains("the RPU file holds 2 RPUs for"));
+}
+
+#[test]
+fn a_carry_that_was_asked_for_rpus_fails_on_a_source_without_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut carry = plain_carry(&dir);
+    let sei = hdr10plus_sei(7);
+    write_files(&carry, &[(0, &[AUD, &sei, IDR])], &[(0, &[AUD, IDR])]);
+
+    // HDR10+ alone is carried without a warning
+    assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
+    let expected: [Vec<Nal>; 1] = [vec![AUD, VPS, SPS, PPS, &sei, IDR]];
+    assert_eq!(written_units(&carry), expected);
+
+    carry.dolby_vision = Some(DolbyVision::default());
+    assert_eq!(failure(&carry), "the stream carries no RPU");
+}
+
+#[test]
+fn the_times_are_written_on_the_frame_grid_when_they_lie_on_one() {
+    // 23.976 frames a second, from 83 ms on, as whole milliseconds
+    let frame = 41_708_333;
+    let times = [83, 125, 167, 209, 250, 292].map(|ms| ms * 1_000_000);
+    let rounded = |grid: &[u64]| -> Vec<u64> { grid.iter().copied().map(nearest_millis).collect() };
+    let grid = on_frame_grid(&times, frame).expect("the times lie on a grid");
+    assert_eq!(rounded(&grid), times.map(nearest_millis));
+    let gaps: Vec<u64> = grid.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(gaps, [frame; 5], "every gap is the frame's duration");
+
+    // a frame left out keeps the grid, and so do finer times
+    let with_a_gap = [0, 42, 125, 167].map(|ms| ms * 1_000_000);
+    let grid = on_frame_grid(&with_a_gap, frame).unwrap();
+    assert_eq!(grid[2] - grid[1], 2 * frame);
+    assert_eq!(rounded(&grid), [0, 42, 125, 167]);
+    let finer = [0, 41_700_000, 83_400_000, 125_100_000];
+    let grid = on_frame_grid(&finer, frame).unwrap();
+    assert_eq!(rounded(&grid), [0, 42, 83, 125]);
+
+    // a variable frame rate lies on no grid
+    let variable = [0, 40, 100, 133].map(|ms| ms * 1_000_000);
+    assert_eq!(on_frame_grid(&variable, frame), None);
+    assert_eq!(on_frame_grid(&[], frame), None);
+    assert_eq!(on_frame_grid(&times, 0), None);
+
+    // the file holds the grid, or the times as they are
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("times.txt");
+    write_timestamps(&file, &times[..2], Some(frame)).unwrap();
+    let written = fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = written.lines().collect();
+    assert_eq!(lines[0], "# timestamp format v2");
+    let values = [lines[1], lines[2]].map(|line| line.parse::<f64>().unwrap());
+    assert!(
+        (values[1] - values[0] - 41.708333).abs() < 1e-9,
+        "{values:?}"
+    );
+    write_timestamps(&file, &variable, Some(frame)).unwrap();
+    let written = fs::read_to_string(&file).unwrap();
+    assert_eq!(written, "# timestamp format v2\n0\n40\n100\n133\n");
+}
+
+#[test]
+fn a_time_reads_as_a_clock_and_a_timestamp_as_milliseconds() {
+    assert_eq!(clock_text(723_456), "0:12:03.456");
+    assert_eq!(clock_text(3_600_000 + 61_001), "1:01:01.001");
+    assert_eq!(nearest_millis(41_708_333), 42);
+    assert_eq!(nearest_millis(83_400_000), 83);
+    assert_eq!(
+        nearest_millis(41_500_000),
+        42,
+        "a half rounds up, as ffmpeg's does"
+    );
+    assert_eq!(millis_text(42_000_000), "42");
+    assert_eq!(millis_text(41_708_333), "41.708333");
+    assert_eq!(millis_text(83_400_000), "83.4");
+    assert_eq!(millis_text(0), "0");
+}
+
+/// The time of each block of the HEVC track of `file` in nanoseconds,
+/// the earliest first
+fn block_times(file: &Path) -> Vec<u64> {
+    let mut source = Source::open(file, None).unwrap();
+    let tick = source.timestamp_scale();
+    let mut times = Vec::new();
+    while let Some(block) = source.next().unwrap() {
+        times.push(block.timestamp * tick);
+    }
+
+    times.sort_unstable();
+
+    times
+}
+
+/// The DefaultDuration of the first track of the Matroska file `file`,
+/// in nanoseconds
+fn default_duration(file: &Path) -> Option<u64> {
+    let reader = std::io::BufReader::new(File::open(file).unwrap());
+    let file = matroska_demuxer::MatroskaFile::open(reader).unwrap();
+
+    file.tracks()[0].default_duration().map(|ns| ns.get())
+}
+
+/// Runs with ffmpeg and mkvmerge in tools/. A source of 48 frames
+/// with B-frames holds an RPU and an HDR10+ message of its own in
+/// each frame. x265 encodes it, and the carry writes the metadata
+/// into the encode. The RPUs and the HDR10+ metadata read out of the
+/// carried stream are the source's, byte for byte. Each frame keeps its
+/// time, and the track its frame rate
+#[test]
+fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
+    let (Some(ffmpeg), Some(mkvmerge)) = (dev_tool("ffmpeg"), dev_tool("mkvmerge")) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let text = |name: &str| at(name).to_string_lossy().into_owned();
+    let cancel = AtomicBool::new(false);
+    // a pass over the HEVC track of the Matroska file `input`
+    let pass = |input: &str| Conversion {
+        input: at(input),
+        format: StreamFormat::Matroska,
+        track: None,
+        output: None,
+        dolby_vision: None,
+        hdr10plus: None,
+        rpu_in: None,
+        hdr10plus_in: None,
+        rpu_out: None,
+        hdr10plus_out: None,
+        generate: None,
+    };
+    // writes `in.rpu.bin` and `in.json` into the frames of `input`
+    let inject = |input: &str, output: &str| {
+        let conversion = Conversion {
+            output: Some(at(output)),
+            rpu_in: Some(at("in.rpu.bin")),
+            hdr10plus_in: Some(at("in.json")),
+            ..pass(input)
+        };
+        convert(&conversion, &mut |_| {}, &cancel).unwrap();
+    };
+    // writes the metadata of `input` as `<name>.rpu.bin` and `<name>.json`
+    let extract = |input: &str, name: &str| {
+        let conversion = Conversion {
+            rpu_out: Some(at(&format!("{name}.rpu.bin"))),
+            hdr10plus_out: Some(at(&format!("{name}.json"))),
+            ..pass(input)
+        };
+        convert(&conversion, &mut |_| {}, &cancel).unwrap();
+    };
+    let same =
+        |name: &str, other: &str| fs::read(at(name)).unwrap() == fs::read(at(other)).unwrap();
+
+    hevc_source(&ffmpeg, &[], &["-f", "hevc"], &at("plain.hevc"));
+    run_tool(
+        &mkvmerge,
+        &["-q", "-o", &text("plain.mkv"), &text("plain.hevc")],
+    );
+    let rpus: Vec<NalBuf> = (0..48).map(|frame| rpu(frame, 0)).collect();
+    let entries: Vec<Nal> = rpus.iter().map(|rpu| &rpu[2..]).collect();
+    fs::write(at("in.rpu.bin"), annex_b(&entries)).unwrap();
+    let frames: Vec<String> = (0..48).map(hdr10plus_frame).collect();
+    fs::write(at("in.json"), hdr10plus_json(&frames)).unwrap();
+    inject("plain.mkv", "source.hevc");
+    run_tool(
+        &mkvmerge,
+        &["-q", "-o", &text("source.mkv"), &text("source.hevc")],
+    );
+    extract("source.mkv", "source");
+
+    let Track::Video(probed) = video(0) else {
+        unreachable!()
+    };
+    let encode = VideoEncode {
+        codec: VideoCodec::Hevc,
+        crf: 30,
+        preset: Preset::X265(X265Preset::UltraFast),
+        crop: None,
+        scale: None,
+    };
+    let (source, scratch) = (at("source.mkv"), at("encoded.mkv"));
+    let outputs = [EncodeOutput::Scratch {
+        path: &scratch,
+        start_secs: None,
+        tracks: vec![EncodedTrack::Video {
+            stream: 0,
+            encode,
+            source: &probed,
+        }],
+    }];
+    run_encode(&ffmpeg, &source, &outputs).unwrap();
+
+    let frame_duration = default_duration(&source);
+    assert_eq!(frame_duration, Some(41_708_333));
+    let carry = Carry {
+        frame_duration,
+        rpu_out: Some(at("carried.rpu.bin")),
+        hdr10plus_out: Some(at("carried.json")),
+        ..plain_carry(&dir)
+    };
+    assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
+    assert!(same("carried.rpu.bin", "source.rpu.bin"));
+    assert!(same("carried.json", "source.json"));
+
+    // mkvmerge gives the carried stream the times of the timestamps file
+    let (carried, stream) = (text("carried.mkv"), text("carried.hevc"));
+    let times = format!("0:{}", text("times.txt"));
+    let args = ["-q", "-o", &carried, "--timestamps", &times, &stream];
+    run_tool(&mkvmerge, &args);
+    assert_eq!(block_times(&at("carried.mkv")), block_times(&source));
+    assert_eq!(default_duration(&at("carried.mkv")), frame_duration);
+    extract("carried.mkv", "read-back");
+    assert!(same("read-back.rpu.bin", "source.rpu.bin"));
+    assert!(same("read-back.json", "source.json"));
+}

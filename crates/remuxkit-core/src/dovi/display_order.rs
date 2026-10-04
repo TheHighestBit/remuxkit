@@ -54,6 +54,17 @@ impl Timestamps {
     }
 }
 
+/// The display number of each access unit by decode number. `order` holds
+/// the decode number of the unit shown at each display number
+pub(crate) fn display_numbers(order: &[usize]) -> Vec<u64> {
+    let mut display = vec![0; order.len()];
+    for (shown, &decoded) in order.iter().enumerate() {
+        display[decoded] = shown as u64;
+    }
+
+    display
+}
+
 /// Whether an access unit is an IRAP picture: it has a base-layer slice of
 /// type BLA, IDR or CRA. hevc_parser starts a segment at the same slices
 pub(crate) fn is_irap(nals: Unit) -> bool {

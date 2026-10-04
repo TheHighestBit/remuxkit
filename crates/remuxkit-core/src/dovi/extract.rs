@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use hdr10plus::metadata::Hdr10PlusMetadata;
 use hdr10plus::metadata_json::generate_json;
 
-use super::display_order::Placed;
+use super::display_order::{Placed, display_numbers};
 use super::generate::Generate;
 use super::sei;
 use super::writer::START_CODE;
@@ -98,10 +98,7 @@ impl Extracts {
     /// the metadata of the frame before them
     pub(crate) fn write(&self) -> Result<Repeated, Failure> {
         let order = self.order()?;
-        let mut display = vec![0; order.len()];
-        for (shown, &decoded) in order.iter().enumerate() {
-            display[decoded] = shown as u64;
-        }
+        let display = display_numbers(&order);
         let displayed = |decoded: Vec<usize>| {
             let mut frames: Vec<u64> = decoded.into_iter().map(|n| display[n]).collect();
             frames.sort_unstable();
