@@ -258,6 +258,24 @@ pub struct ScaleToFit {
 }
 
 impl ScaleToFit {
+    /// The sizes that have a name, the larger first
+    pub const NAMED: [(&'static str, ScaleToFit); 2] = [
+        (
+            "1080p",
+            ScaleToFit {
+                width: 1920,
+                height: 1080,
+            },
+        ),
+        (
+            "720p",
+            ScaleToFit {
+                width: 1280,
+                height: 720,
+            },
+        ),
+    ];
+
     /// Whether a `width` by `height` picture fits without scaling
     pub fn fits(self, width: u32, height: u32) -> bool {
         width <= self.width && height <= self.height

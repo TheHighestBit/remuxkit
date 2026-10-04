@@ -206,6 +206,8 @@ pub enum Message {
     ChooseExtract(ExtractRef),
     /// Pick a hdr metadata file for a video section
     PickFile(TrackRef, HdrFilePurpose),
+    /// Find the black bars of a video track. The app runs the detection
+    DetectCrop(TrackRef),
     /// A track's intents as edited; an empty set takes the entry out
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),

@@ -1,20 +1,21 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, pick_list, row, space, text, toggler};
-use iced::{Center, Fill};
+use iced::widget::{button, column, container, pick_list, row, space, text, text_input, toggler};
+use iced::{Center, Fill, Right};
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{Level6, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
-    Offer, PeakSource, Preset, RemuxSpec, RpuSource, TrackRef, TrackSelection, VideoCodec,
-    VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu, class_offers, offers, starting_rpu,
-    targets,
+    Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
+    TrackSelection, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
+    class_offers, offers, starting_rpu, targets,
 };
 
 use super::Message;
 use super::rows::extract_pill;
-use crate::files::{Edits, short_name};
+use crate::files::{CropDetection, Edits, short_name};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, hairline, mono};
 
@@ -42,6 +43,12 @@ pub enum VideoEdit {
     Crf(u8),
     /// The encode's preset picker
     Preset(Preset),
+    /// One field of the encode's crop
+    CropSide(Side, u16),
+    /// What a crop detection found. `None` is a picture without bars
+    Crop(Option<PictureCrop>),
+    /// The size picker. `None` is the cropped picture's own size
+    Scale(Option<ScaleToFit>),
     /// The Dolby Vision switch
     DolbyVision(bool),
     /// The RPU source picker. A choice that needs a file comes as
@@ -80,7 +87,7 @@ pub enum HdrFilePurpose {
     Hdr10Plus,
 }
 
-/// The side of the frame an offset holds back
+/// A side of the picture, for an active area offset or a crop
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,
@@ -126,6 +133,14 @@ pub(super) fn edited(
         }),
         VideoEdit::Crf(crf) => with_encode(&mut video, |encode| encode.crf = crf),
         VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = preset),
+        VideoEdit::CropSide(side, pixels) => with_encode(&mut video, |encode| {
+            let crop = video_encode::with_crop_side(encode.crop, side, pixels);
+            video_encode::set_crop(encode, crop, probed);
+        }),
+        VideoEdit::Crop(crop) => with_encode(&mut video, |encode| {
+            video_encode::set_crop(encode, crop, probed);
+        }),
+        VideoEdit::Scale(scale) => with_encode(&mut video, |encode| encode.scale = scale),
         // The switch takes the track's own RPUs when it has them, else RPUs
         // generated from its own HDR10+. A track with neither is set to its
         // own RPUs anyway. It has none, so validation refuses the set until
@@ -373,11 +388,13 @@ impl Pane {
 
 /// The right pane while a track or a class is being edited: `‹ back · #0
 /// VIDEO · PROCESSING` or `‹ back · all SUBTITLES · PROCESSING`, then
-/// every transform it is offered, in one frame
+/// every transform it is offered, in one frame. `crop_detections` holds
+/// the file's crop detections, by track
 pub fn processing<'a>(
     pane: &Pane,
     context: &'a PlanContext,
     edits: &'a Edits,
+    crop_detections: &HashMap<TrackRef, CropDetection>,
 ) -> Element<'a, Message> {
     let PlanContext { sources, files } = context;
     let spec = &edits.spec;
@@ -418,7 +435,7 @@ pub fn processing<'a>(
 
     let mut sections: Vec<Element<'_, Message>> = offered
         .into_iter()
-        .filter_map(|offer| widget(pane, offer, spec, &tracks, sources, files))
+        .filter_map(|offer| widget(pane, offer, spec, &tracks, sources, files, crop_detections))
         .flat_map(|widget| [widget, hairline(|t| t.border)])
         .collect();
     sections.pop();
@@ -571,6 +588,49 @@ where
         .into()
 }
 
+/// A typed number. An empty field is zero
+fn typed_number(s: &str) -> Option<u16> {
+    if s.is_empty() {
+        Some(0)
+    } else {
+        s.parse().ok()
+    }
+}
+
+/// A value the track has now
+fn fact<'a>(s: String) -> Element<'a, Message> {
+    mono(s)
+        .size(theme::text::SMALL)
+        .style(theme::text::dim)
+        .into()
+}
+
+/// A labelled field for one of a section's offsets or luminances. A value
+/// that does not parse leaves the field as it was
+fn number<'a>(
+    label: &'static str,
+    value: u16,
+    on: impl Fn(u16) -> Message + 'a,
+) -> Element<'a, Message> {
+    let field = text_input("", &value.to_string())
+        .on_input(move |s| on(typed_number(&s).unwrap_or(value)))
+        .font(theme::font::MONO)
+        .size(theme::text::MONO)
+        .padding([4, 6])
+        .style(theme::text_input::field);
+    // one label width for every row, so the fields of two rows line up
+    let label = text(label)
+        .size(theme::text::MICRO)
+        .style(theme::text::dim)
+        .width(28)
+        .align_x(Right);
+    row![label, field]
+        .spacing(4)
+        .align_y(Center)
+        .width(Fill)
+        .into()
+}
+
 /// A field in a picker's place for a choice that only opens a file dialog
 fn file_field<'a>(label: String, pick: Message) -> Element<'a, Message> {
     let content = row![
@@ -606,6 +666,7 @@ fn widget<'a>(
     tracks: &[TrackRef],
     sources: &[MediaInfo],
     files: &'a HdrMetadataFiles,
+    crop_detections: &HashMap<TrackRef, CropDetection>,
 ) -> Option<Element<'a, Message>> {
     let track = match pane.scope {
         Scope::Track(track) => Some(track),
@@ -677,7 +738,7 @@ fn widget<'a>(
         Offer::VideoEncode { .. } => {
             let track = track?;
             let (_, probed) = probed(track)?;
-            video_encode::view(track, probed, intents)
+            video_encode::view(track, probed, intents, crop_detections.get(&track))
         }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
@@ -1052,5 +1113,39 @@ mod tests {
     fn a_section_that_is_off_takes_no_edit() {
         let off = apply(None, VideoEdit::Target(DvTarget::Mel));
         assert_eq!(off, VideoIntents::default(), "no set to edit");
+    }
+
+    #[test]
+    fn the_crop_and_the_size_are_set_on_an_encode_that_is_on() {
+        let hd = ScaleToFit {
+            width: 1280,
+            height: 720,
+        };
+        let edits = [
+            VideoEdit::Encode(true),
+            VideoEdit::CropSide(Side::Top, 276),
+            VideoEdit::CropSide(Side::Bottom, 276),
+            VideoEdit::Scale(Some(hd)),
+        ];
+        let video = (edits.into_iter()).fold(None, |video, edit| Some(apply(video, edit)));
+        let encode = video.as_ref().and_then(|video| video.encode);
+        let crop = encode.and_then(|encode| encode.crop);
+        assert_eq!(crop.map(PictureCrop::offsets), Some([0, 0, 276, 276]));
+        assert_eq!(encode.and_then(|encode| encode.scale), Some(hd));
+
+        // a detection that finds no bars takes the crop back
+        let detected = apply(video, VideoEdit::Crop(None));
+        assert_eq!(detected.encode.map(|encode| encode.crop), Some(None));
+
+        let off = apply(None, VideoEdit::CropSide(Side::Top, 276));
+        assert_eq!(off.encode, None);
+    }
+
+    #[test]
+    fn a_number_field_reads_a_number_and_an_empty_field_as_zero() {
+        assert_eq!(typed_number("280"), Some(280));
+        assert_eq!(typed_number(""), Some(0));
+        assert_eq!(typed_number("x"), None);
+        assert_eq!(typed_number("70000"), None);
     }
 }

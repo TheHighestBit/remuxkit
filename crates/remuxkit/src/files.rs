@@ -125,6 +125,19 @@ pub struct FileEntry {
     /// or failed and waiting to be dismissed. Just a temporary type until
     /// the probe succeeds and the file becomes a source.
     pub picks: Vec<Pick>,
+    /// The crop detections of the file's video tracks that are running,
+    /// or that ended without a crop
+    pub crop_detections: HashMap<TrackRef, CropDetection>,
+}
+
+/// A crop detection of a video track, until one finds a crop. A found
+/// crop goes into the track's encode, and the detection is forgotten
+#[derive(Debug)]
+pub enum CropDetection {
+    Running,
+    /// The picture has no black bars
+    NoBars,
+    Failed(Arc<Error>),
 }
 
 /// A file picked for a section, until its probe makes it a source
@@ -425,6 +438,15 @@ fn elide(name: &str, max: usize) -> String {
 }
 
 impl FileEntry {
+    /// Replaces what is known of `track`'s crop detection. `None` forgets
+    /// the detection
+    pub fn set_crop_detection(&mut self, track: TrackRef, detection: Option<CropDetection>) {
+        match detection {
+            Some(detection) => self.crop_detections.insert(track, detection),
+            None => self.crop_detections.remove(&track),
+        };
+    }
+
     pub fn name(&self) -> String {
         file_name_from_path(&self.path)
     }
@@ -460,6 +482,7 @@ impl Files {
             probe: Probe::Waiting,
             job: None,
             picks: Vec::new(),
+            crop_detections: HashMap::new(),
         });
         (id, true)
     }

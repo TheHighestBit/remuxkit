@@ -949,18 +949,16 @@ fn parse_scale(s: &str) -> Result<(TrackRef, ScaleToFit), String> {
     let (id, size) = s.split_once(':').ok_or_else(expected)?;
     let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
 
-    let (width, height) = match size {
-        "1080p" => (1920, 1080),
-        "720p" => (1280, 720),
-        _ => {
-            let (width, height) = size.split_once('x').ok_or_else(expected)?;
-            let parse_side = |side: &str| match side.parse::<u32>() {
-                Ok(pixels) if pixels > 0 => Ok(pixels),
-                _ => Err(format!("`{side}` is not a number of pixels")),
-            };
-            (parse_side(width)?, parse_side(height)?)
-        }
+    if let Some((_, named)) = ScaleToFit::NAMED.iter().find(|(name, _)| *name == size) {
+        return Ok((id, *named));
+    }
+
+    let (width, height) = size.split_once('x').ok_or_else(expected)?;
+    let parse_side = |side: &str| match side.parse::<u32>() {
+        Ok(pixels) if pixels > 0 => Ok(pixels),
+        _ => Err(format!("`{side}` is not a number of pixels")),
     };
+    let (width, height) = (parse_side(width)?, parse_side(height)?);
 
     Ok((id, ScaleToFit { width, height }))
 }

@@ -123,7 +123,8 @@ pub fn update(
         | Message::AddAttachment
         | Message::Dismiss(..)
         | Message::ChooseExtract(_)
-        | Message::PickFile(..) => {}
+        | Message::PickFile(..)
+        | Message::DetectCrop(_) => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
             state.close_missing(order);

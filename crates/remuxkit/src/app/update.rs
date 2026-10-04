@@ -19,7 +19,7 @@ use super::dialogs::{
 use super::{App, JobUpdate, Message};
 use crate::covers::{self, CoverKey};
 use crate::files::{
-    self, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run, Session,
+    self, CropDetection, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run, Session,
 };
 use crate::jobs;
 use crate::workbench;
@@ -198,6 +198,59 @@ impl App {
                         .edit(|context, edits| {
                             context.files.insert(path.clone(), read);
                             let edit = workbench::VideoEdit::FileRead(path);
+                            let message = workbench::Message::VideoEdit(track, edit);
+                            workbench::update(&mut self.workbench, edits, context, message)
+                        })
+                        .map(Message::Workbench),
+                    None => Task::none(),
+                }
+            }
+            Message::Workbench(workbench::Message::DetectCrop(track)) => {
+                let Some(id) = self.active else {
+                    return Task::none();
+                };
+                let Some(session) = editing(&mut self.files, Some(id)) else {
+                    return Task::none();
+                };
+                let (sources, spec) = (&session.context().sources, &session.edits().spec);
+                let source_video = || {
+                    let probe = sources.get(track.source)?;
+                    let path = spec.source_path(track.source)?;
+                    Some((probe, path, probe.video(track.id)?))
+                };
+                let Some((probe, path, video)) = source_video() else {
+                    return Task::none();
+                };
+
+                let duration = video.common.duration_secs.or(probe.container.duration_secs);
+                let (tools, path, video) = (self.tools.clone(), path.to_owned(), video.clone());
+                let detect = async move {
+                    let found = probe::detect_crop(&tools, &path, &video, duration).await;
+                    found.map_err(Arc::new)
+                };
+                if let Some(file) = self.files.get_mut(id) {
+                    file.set_crop_detection(track, Some(CropDetection::Running));
+                }
+
+                Task::perform(detect, move |found| Message::CropDetected(id, track, found))
+            }
+            Message::CropDetected(id, track, found) => {
+                let Some(file) = self.files.get_mut(id) else {
+                    return Task::none();
+                };
+                let crop = match found {
+                    Ok(crop) => crop,
+                    Err(error) => {
+                        file.set_crop_detection(track, Some(CropDetection::Failed(error)));
+                        return Task::none();
+                    }
+                };
+                file.set_crop_detection(track, crop.is_none().then_some(CropDetection::NoBars));
+
+                match editing(&mut self.files, Some(id)) {
+                    Some(session) => session
+                        .edit(|context, edits| {
+                            let edit = workbench::VideoEdit::Crop(crop);
                             let message = workbench::Message::VideoEdit(track, edit);
                             workbench::update(&mut self.workbench, edits, context, message)
                         })
@@ -957,7 +1010,7 @@ fn walk(dirs: Vec<PathBuf>) -> Task<Message> {
 mod tests {
     use remuxkit_core::changes;
     use remuxkit_core::job::JobOutcome;
-    use remuxkit_core::testing::{audio, dolby_vision_7, info, plan_context, png_header};
+    use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, info, plan_context, png_header};
 
     use super::*;
     use crate::app::panes::Pane;
@@ -1012,6 +1065,68 @@ mod tests {
         });
         assert!(session.edits().spec.in_place_possible(session.context()));
         assert!(!session.edits().spec.in_place());
+    }
+
+    #[test]
+    fn a_crop_detection_sets_the_crop_or_tells_how_it_ended() {
+        fn detection(app: &App, id: FileId, track: spec::TrackRef) -> Option<&CropDetection> {
+            app.files.get(id)?.crop_detections.get(&track)
+        }
+
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("m/in.mkv".into());
+        let probe = info(vec![hdr10(0)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
+        app.active = Some(id);
+        let track = spec::TrackRef::input(0);
+        let crop = |app: &App| {
+            let Probe::Ready(session) = &app.files.get(id).unwrap().probe else {
+                unreachable!()
+            };
+            let encode = session.edits().spec.transform(track);
+            let encode = encode.and_then(spec::Intents::video_encode);
+            encode.and_then(|encode| encode.crop)
+        };
+        let encode_on = workbench::VideoEdit::Encode(true);
+        let _ = app.handle(Message::Workbench(workbench::Message::VideoEdit(
+            track, encode_on,
+        )));
+
+        let _ = app.handle(Message::Workbench(workbench::Message::DetectCrop(track)));
+        assert!(matches!(
+            detection(&app, id, track),
+            Some(CropDetection::Running)
+        ));
+
+        let letterbox = spec::PictureCrop {
+            left: 0,
+            right: 0,
+            top: 276,
+            bottom: 276,
+        };
+        let _ = app.handle(Message::CropDetected(id, track, Ok(Some(letterbox))));
+        assert_eq!(crop(&app), Some(letterbox));
+        assert!(detection(&app, id, track).is_none());
+
+        // a failed detection leaves the crop
+        let failed = Error::CropDetection {
+            path: "m/in.mkv".into(),
+            reason: "no frame was read".to_owned(),
+        };
+        let _ = app.handle(Message::CropDetected(id, track, Err(Arc::new(failed))));
+        assert_eq!(crop(&app), Some(letterbox));
+        assert!(matches!(
+            detection(&app, id, track),
+            Some(CropDetection::Failed(_))
+        ));
+
+        // a picture without bars loses the crop it had
+        let _ = app.handle(Message::CropDetected(id, track, Ok(None)));
+        assert_eq!(crop(&app), None);
+        assert!(matches!(
+            detection(&app, id, track),
+            Some(CropDetection::NoBars)
+        ));
     }
 
     /// `probe` as a Matroska file with AC-3 audio, so its tracks extract

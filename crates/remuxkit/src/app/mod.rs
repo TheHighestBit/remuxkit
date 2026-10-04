@@ -102,6 +102,13 @@ pub enum Message {
         PathBuf,
         Result<probe::HdrMetadataFile, probe::HdrMetadataFileError>,
     ),
+    /// What a crop detection of the track found. `None` is a picture
+    /// without bars
+    CropDetected(
+        FileId,
+        spec::TrackRef,
+        Result<Option<spec::PictureCrop>, Arc<Error>>,
+    ),
     /// Shown as a thumbnail on the attachment row
     CoverLoaded(CoverKey, Option<Cover>),
     Select(FileId),
@@ -273,10 +280,17 @@ impl App {
 
     fn job_rail(&self) -> Element<'_, Message> {
         let file = self.active_file();
-        let content = match (self.workbench.pane(), file.map(|f| &f.probe)) {
-            (Some(pane), Some(Probe::Ready(session))) => {
-                workbench::processing(pane, session.context(), session.edits())
-                    .map(Message::Workbench)
+        let content = match (self.workbench.pane(), file) {
+            (
+                Some(pane),
+                Some(FileEntry {
+                    probe: Probe::Ready(session),
+                    crop_detections,
+                    ..
+                }),
+            ) => {
+                let (context, edits) = (session.context(), session.edits());
+                workbench::processing(pane, context, edits, crop_detections).map(Message::Workbench)
             }
             _ => jobs::view(file, &self.theme).map(Message::Jobs),
         };

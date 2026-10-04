@@ -1,5 +1,5 @@
-use iced::widget::{column, pick_list, row, text, text_input};
-use iced::{Center, Fill, Right};
+use iced::Center;
+use iced::widget::{column, pick_list, row};
 use remuxkit_core::changes::{area, enhancement, level6, profile};
 use remuxkit_core::probe::{DvProfile, Enhancement};
 use remuxkit_core::spec::{
@@ -7,10 +7,9 @@ use remuxkit_core::spec::{
     TrackRef,
 };
 
-use super::{HdrFilePurpose, Luminance, Side, VideoEdit};
+use super::{HdrFilePurpose, Luminance, Side, VideoEdit, fact, number};
 
-use crate::theme::{self, Element};
-use crate::widgets::mono;
+use crate::theme::Element;
 use crate::workbench::Message;
 
 /// What the section shows and offers: the track's profile now, the RPU
@@ -341,49 +340,6 @@ fn named(p: DvProfile, layer: Option<Enhancement>) -> String {
     }
 }
 
-/// A typed number. An empty field is zero
-fn parse(s: &str) -> Option<u16> {
-    if s.is_empty() {
-        Some(0)
-    } else {
-        s.parse().ok()
-    }
-}
-
-/// A value the track has now
-fn fact<'a>(s: String) -> Element<'a, Message> {
-    mono(s)
-        .size(theme::text::SMALL)
-        .style(theme::text::dim)
-        .into()
-}
-
-/// A labelled field for one of the offsets or luminances. A value that
-/// does not parse leaves the field as it was
-fn number<'a>(
-    label: &'static str,
-    value: u16,
-    on: impl Fn(u16) -> Message + 'a,
-) -> Element<'a, Message> {
-    let field = text_input("", &value.to_string())
-        .on_input(move |s| on(parse(&s).unwrap_or(value)))
-        .font(theme::font::MONO)
-        .size(theme::text::MONO)
-        .padding([4, 6])
-        .style(theme::text_input::field);
-    // one label width for every row, so the fields of two rows line up
-    let label = text(label)
-        .size(theme::text::MICRO)
-        .style(theme::text::dim)
-        .width(28)
-        .align_x(Right);
-    row![label, field]
-        .spacing(4)
-        .align_y(Center)
-        .width(Fill)
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_reads_the_area_and_a_field_reads_a_number() {
+    fn the_picker_reads_the_area() {
         assert_eq!(
             Area::of(Some(ActiveArea::Offsets {
                 left: 0,
@@ -456,9 +412,5 @@ mod tests {
         );
         assert_eq!(Area::of(Some(ActiveArea::Crop)), Area::Crop);
         assert_eq!(Area::of(None), Area::Keep);
-        assert_eq!(parse("280"), Some(280));
-        assert_eq!(parse(""), Some(0));
-        assert_eq!(parse("x"), None);
-        assert_eq!(parse("70000"), None);
     }
 }

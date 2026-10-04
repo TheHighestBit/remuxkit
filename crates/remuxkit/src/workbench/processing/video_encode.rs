@@ -1,9 +1,15 @@
-use iced::widget::{column, pick_list, text_input};
+use iced::Center;
+use iced::widget::{column, pick_list, row, text_input};
+use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
-use remuxkit_core::spec::{Intents, Preset, TrackRef, VideoCodec, VideoEncode, X265Preset};
+use remuxkit_core::spec::{
+    Intents, PictureCrop, Preset, ScaleToFit, TrackRef, VideoCodec, VideoEncode, X265Preset,
+};
 
-use super::VideoEdit;
+use super::{Side, VideoEdit, fact, number};
+use crate::files::{CropDetection, describe};
 use crate::theme::{self, Element};
+use crate::widgets;
 use crate::workbench::Message;
 use crate::workbench::labels::codec_label;
 
@@ -59,6 +65,129 @@ fn offered_presets(codec: VideoCodec) -> Vec<Preset> {
     }
 }
 
+/// `crop` with `side` set to `pixels`. A crop that cuts nothing off is
+/// `None`
+pub(super) fn with_crop_side(
+    crop: Option<PictureCrop>,
+    side: Side,
+    pixels: u16,
+) -> Option<PictureCrop> {
+    let mut offsets = crop.map_or([0; 4], PictureCrop::offsets);
+    offsets[side as usize] = pixels;
+    let [left, right, top, bottom] = offsets;
+
+    (offsets != [0; 4]).then_some(PictureCrop {
+        left,
+        right,
+        top,
+        bottom,
+    })
+}
+
+/// Sets the crop of an encode of `source`. A scale the cropped picture
+/// fits in is taken back, since the size picker no longer offers it
+pub(super) fn set_crop(encode: &mut VideoEncode, crop: Option<PictureCrop>, source: &VideoTrack) {
+    encode.crop = crop;
+    let (width, height) = cropped_size(source, crop);
+    encode.scale = encode.scale.filter(|scale| !scale.fits(width, height));
+}
+
+/// The size of `source`'s picture once `crop` is cut off
+fn cropped_size(source: &VideoTrack, crop: Option<PictureCrop>) -> (u32, u32) {
+    let (width, height) = source.shown_size();
+
+    crop.map_or((width, height), |crop| crop.cropped_size(width, height))
+}
+
+/// A size the size picker offers
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeChoice {
+    /// The cropped picture's own size
+    Own {
+        width: u32,
+        height: u32,
+    },
+    ScaledDown(ScaleToFit),
+}
+
+impl SizeChoice {
+    /// The choice that stands for `scale`, for a cropped picture of
+    /// `width` by `height`
+    fn of(scale: Option<ScaleToFit>, width: u32, height: u32) -> SizeChoice {
+        scale.map_or(SizeChoice::Own { width, height }, SizeChoice::ScaledDown)
+    }
+
+    fn scale(self) -> Option<ScaleToFit> {
+        match self {
+            SizeChoice::Own { .. } => None,
+            SizeChoice::ScaledDown(scale) => Some(scale),
+        }
+    }
+}
+
+impl std::fmt::Display for SizeChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            SizeChoice::Own { width, height } => write!(f, "{width}×{height}"),
+            SizeChoice::ScaledDown(scale) => {
+                let mut named = ScaleToFit::NAMED.iter();
+                match named.find(|(_, named)| *named == scale) {
+                    Some((name, _)) => f.write_str(name),
+                    None => write!(f, "{}×{}", scale.width, scale.height),
+                }
+            }
+        }
+    }
+}
+
+/// The sizes the size picker offers for a cropped picture of `width` by
+/// `height`: its own size, then each named size it does not fit in
+fn offered_sizes(width: u32, height: u32) -> Vec<SizeChoice> {
+    let smaller = (ScaleToFit::NAMED.iter())
+        .map(|(_, scale)| *scale)
+        .filter(|scale| !scale.fits(width, height))
+        .map(SizeChoice::ScaledDown);
+
+    std::iter::once(SizeChoice::Own { width, height })
+        .chain(smaller)
+        .collect()
+}
+
+/// The button that detects the track's black bars, and the state of its
+/// detection beside it. A spinner shows while the detection runs. `none`
+/// shows for a picture without bars. A failed detection comes with a strip
+/// that gives the reason
+fn crop_detection<'a>(
+    track: TrackRef,
+    detection: Option<&CropDetection>,
+) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
+    let running = matches!(detection, Some(CropDetection::Running));
+    let detect = widgets::glyph_button(theme::icon::SCAN)
+        .on_press_maybe((!running).then_some(Message::DetectCrop(track)));
+    let detect = widgets::tipped(detect.into(), Some("detect crop".to_owned()));
+    let (state, failure) = match detection {
+        Some(CropDetection::Running) => (Some(widgets::spinner(10.0, true)), None),
+        Some(CropDetection::NoBars) => (Some(fact("none".to_owned())), None),
+        Some(CropDetection::Failed(error)) => {
+            let failure = widgets::strip(failure_reason(error), |t| t.danger);
+            (None, Some(failure))
+        }
+        None => (None, None),
+    };
+    let line = row![detect].extend(state).spacing(6).align_y(Center);
+
+    (line.into(), failure)
+}
+
+/// Why a crop detection failed. The pane names the track, so the reason
+/// goes without the file's path
+fn failure_reason(error: &Error) -> String {
+    match error {
+        Error::CropDetection { reason, .. } => reason.clone(),
+        other => describe(other),
+    }
+}
+
 /// What the track is, and what it becomes while the section is on:
 /// `HEVC 3840×2160 → AV1 3840×2160`. The first size is the picture as its
 /// container shows it. The second is what the crop and the scale leave of
@@ -97,11 +226,13 @@ fn crf_field<'a>(encode: VideoEncode, on_crf: impl Fn(u8) -> Message + 'a) -> El
 }
 
 /// The encode section of a video track: the switch, then the codec, the
-/// CRF and the preset
+/// CRF, the preset, the crop and the size. `detection` is the track's crop
+/// detection that is running, or that ended without a crop
 pub(super) fn view<'a>(
     track: TrackRef,
     source: &VideoTrack,
     intents: Option<&Intents>,
+    detection: Option<&CropDetection>,
 ) -> Element<'a, Message> {
     let set = intents.and_then(Intents::video_encode);
     let edit = move |edit| Message::VideoEdit(track, edit);
@@ -130,12 +261,35 @@ pub(super) fn view<'a>(
         edit(VideoEdit::Preset(preset))
     });
 
+    let [left, right, top, bottom] = encode.crop.map_or([0; 4], PictureCrop::offsets);
+    let side = move |side| move |pixels| edit(VideoEdit::CropSide(side, pixels));
+    let crop_sides = row![
+        number("L", left, side(Side::Left)),
+        number("R", right, side(Side::Right)),
+        number("T", top, side(Side::Top)),
+        number("B", bottom, side(Side::Bottom)),
+    ]
+    .spacing(8);
+
+    let (detection_line, failure) = crop_detection(track, detection);
+
+    let (width, height) = cropped_size(source, encode.crop);
+    let size = pick_list(
+        offered_sizes(width, height),
+        Some(SizeChoice::of(encode.scale, width, height)),
+        move |size: SizeChoice| edit(VideoEdit::Scale(size.scale())),
+    );
+
     let body = column![
         header,
         super::labelled("Codec", super::picker(codec)),
         super::labelled("CRF", crf),
         super::labelled("Preset", super::picker(preset)),
+        super::labelled("Crop", detection_line),
+        crop_sides,
     ]
+    .extend(failure)
+    .push(super::labelled("Size", super::picker(size)))
     .spacing(8);
 
     super::section(body, true)
@@ -156,6 +310,23 @@ mod tests {
         (video.width, video.height) = (3840, 2160);
 
         *video
+    }
+
+    fn full_hd() -> ScaleToFit {
+        ScaleToFit {
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    /// The crop that cuts `rows` off the top and off the bottom
+    fn letterbox(rows: u16) -> Option<PictureCrop> {
+        Some(PictureCrop {
+            left: 0,
+            right: 0,
+            top: rows,
+            bottom: rows,
+        })
     }
 
     #[test]
@@ -196,5 +367,80 @@ mod tests {
             summary(&source(), Some(av1)),
             "HEVC 3840×2160 → AV1 3840×2160"
         );
+
+        let cropped_and_scaled = VideoEncode {
+            crop: letterbox(276),
+            scale: Some(full_hd()),
+            ..starting_encode()
+        };
+        assert_eq!(
+            summary(&source(), Some(cropped_and_scaled)),
+            "HEVC 3840×2160 → HEVC 1920×804"
+        );
+    }
+
+    #[test]
+    fn a_typed_side_sets_the_crop_and_a_crop_of_nothing_is_none() {
+        let top = with_crop_side(None, Side::Top, 276);
+        let both = with_crop_side(top, Side::Bottom, 276);
+        assert_eq!(both, letterbox(276));
+
+        let bottom = with_crop_side(both, Side::Top, 0);
+        assert_eq!(bottom.map(PictureCrop::offsets), Some([0, 0, 0, 276]));
+        assert_eq!(with_crop_side(bottom, Side::Bottom, 0), None);
+    }
+
+    #[test]
+    fn the_size_picker_offers_the_pictures_own_size_then_each_smaller_named_size() {
+        let shown = |width, height| {
+            let sizes = offered_sizes(width, height);
+            sizes.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(3840, 1608), ["3840×1608", "1080p", "720p"]);
+        assert_eq!(shown(1920, 1080), ["1920×1080", "720p"]);
+        assert_eq!(shown(1280, 536), ["1280×536"]);
+        // an upright picture is taller than both sizes
+        assert_eq!(shown(1080, 1920), ["1080×1920", "1080p", "720p"]);
+    }
+
+    #[test]
+    fn the_size_picker_shows_the_scale_that_is_set() {
+        let own = SizeChoice::of(None, 3840, 1608);
+        assert_eq!((own.to_string().as_str(), own.scale()), ("3840×1608", None));
+
+        let scaled = SizeChoice::of(Some(full_hd()), 3840, 1608);
+        assert_eq!(
+            (scaled.to_string().as_str(), scaled.scale()),
+            ("1080p", Some(full_hd()))
+        );
+
+        let unnamed = ScaleToFit {
+            width: 2560,
+            height: 1440,
+        };
+        assert_eq!(SizeChoice::ScaledDown(unnamed).to_string(), "2560×1440");
+    }
+
+    #[test]
+    fn a_crop_takes_back_a_scale_the_cropped_picture_fits_in() {
+        let mut encode = VideoEncode {
+            scale: Some(full_hd()),
+            ..starting_encode()
+        };
+        set_crop(&mut encode, letterbox(276), &source());
+        assert_eq!(
+            (encode.crop, encode.scale),
+            (letterbox(276), Some(full_hd()))
+        );
+
+        // 1920 by 1080 is left of the picture
+        let quarter = PictureCrop {
+            left: 960,
+            right: 960,
+            top: 540,
+            bottom: 540,
+        };
+        set_crop(&mut encode, Some(quarter), &source());
+        assert_eq!((encode.crop, encode.scale), (Some(quarter), None));
     }
 }
