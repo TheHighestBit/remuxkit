@@ -5,7 +5,7 @@ use petgraph::dot::Dot;
 
 use super::{Graph, Node};
 use crate::dovi::{Carry, Conversion, Generate};
-use crate::matroska::{MappingEdits, OutputTrack};
+use crate::matroska::{BlockAdditionMapping, MappingEdits, OutputTrack};
 use crate::ops::Step;
 use crate::probe::Level6;
 use crate::spec::{DolbyVision, Hdr10Plus, RpuSource};
@@ -49,6 +49,15 @@ impl fmt::Display for Node {
                     let mut kept = edits.tracks.iter().filter_map(OutputTrack::kept);
                     if let Some(track) = kept.find(|t| Some(t.number) == c.track) {
                         field(f, "mappings", mapping_lines(&track.mappings))?;
+                    }
+                }
+
+                for carry in &rewrite.carries {
+                    carry_fields(f, carry)?;
+                    let mut spliced = edits.tracks.iter().filter_map(OutputTrack::spliced);
+                    if let Some(track) = spliced.find(|t| t.from == carry.track) {
+                        let added = track.mappings.iter().map(added_mapping_line);
+                        field(f, "mappings", added)?;
                     }
                 }
 
@@ -200,21 +209,21 @@ fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
         let removed: Vec<String> = mappings.remove.iter().map(|t| id_type(*t)).collect();
         lines.push(format!("remove {}", removed.join(", ")));
     }
-    for mapping in &mappings.add {
-        let data = &mapping.extra_data;
-        let end = data.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1);
-        let bytes: Vec<String> = data[..end].iter().map(|b| format!("{b:02X}")).collect();
-        lines.push(format!(
-            "add {} {}",
-            id_type(mapping.id_type),
-            bytes.join(" ")
-        ));
-    }
+    lines.extend(mappings.add.iter().map(added_mapping_line));
     if let Some(max) = mappings.max_block_addition_id {
         lines.push(format!("max block addition id {max}"));
     }
 
     lines
+}
+
+/// `add dvvC 01 00 10 35 10`
+fn added_mapping_line(mapping: &BlockAdditionMapping) -> String {
+    let data = &mapping.extra_data;
+    let end = data.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1);
+    let bytes: Vec<String> = data[..end].iter().map(|b| format!("{b:02X}")).collect();
+
+    format!("add {} {}", id_type(mapping.id_type), bytes.join(" "))
 }
 
 /// A BlockAddIDType as its four characters where it has them

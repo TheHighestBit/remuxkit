@@ -101,13 +101,6 @@ pub(crate) fn mapping_edits(
 /// counted in the encoded picture, whose width and height are given.
 /// `None` when the profile of the RPUs is unknown, which an RPU file that
 /// was not read leaves
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the copy's planner, still to come, plans the carry"
-    )
-)]
 pub(crate) fn carried_mappings(
     dolby_vision: Option<&DolbyVision>,
     video: &VideoTrack,

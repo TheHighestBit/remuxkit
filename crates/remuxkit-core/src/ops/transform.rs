@@ -43,6 +43,26 @@ pub(crate) struct Generated {
     pub(crate) cm_version: Option<CmVersion>,
 }
 
+/// What the Matroska copy makes of a kept track's chain
+pub(crate) enum Rewritten {
+    /// The copy converts the track's frames as it copies them
+    Conversion(Conversion),
+    /// The copy carries the track's metadata across the track's encode
+    Carry(Carry),
+}
+
+impl Rewritten {
+    /// The metadata files it reads, then the ones it writes
+    pub(crate) fn metadata_files(&self) -> ([&Option<PathBuf>; 2], [&Option<PathBuf>; 2]) {
+        match self {
+            Rewritten::Conversion(c) => {
+                ([&c.rpu_in, &c.hdr10plus_in], [&c.rpu_out, &c.hdr10plus_out])
+            }
+            Rewritten::Carry(c) => ([&c.rpu_in, &c.hdr10plus_in], [&c.rpu_out, &c.hdr10plus_out]),
+        }
+    }
+}
+
 /// One pass over the stream
 pub(crate) enum Pass {
     /// The in-process pass over the RPUs and the HDR10+ SEI messages
@@ -123,6 +143,48 @@ impl Pass {
             } => dolby_vision.is_some() || hdr10plus.is_some(),
             Pass::Carry { .. } => true,
         }
+    }
+
+    /// The carry of the track numbered `track` in `source`. `None` for a
+    /// pass that is not a carry.
+    ///
+    /// `name` is how a message names the track. `generated` is the RPU
+    /// file a step before the pass writes. The carry reads no encode and
+    /// writes no file. The caller sets those fields
+    fn carry_of(
+        &self,
+        name: String,
+        source: PathBuf,
+        track: u64,
+        generated: Option<&Path>,
+    ) -> Option<Carry> {
+        let Pass::Carry {
+            dolby_vision,
+            hdr10plus,
+            picture,
+            frame_duration,
+        } = self
+        else {
+            return None;
+        };
+        let (rpu_in, hdr10plus_in) = self.metadata_files_read(generated);
+
+        Some(Carry {
+            source,
+            track,
+            name,
+            frame_duration: *frame_duration,
+            encoded: None,
+            output: None,
+            timestamps: None,
+            dolby_vision: dolby_vision.clone(),
+            hdr10plus: hdr10plus.clone(),
+            rpu_in,
+            hdr10plus_in,
+            rpu_out: None,
+            hdr10plus_out: None,
+            picture: *picture,
+        })
     }
 
     /// The Dolby Vision and the HDR10+ intents of the pass
@@ -337,33 +399,22 @@ impl Chain {
                         ..pass.conversion(input, format, number, written, generated)
                     })
                 }
-                Pass::Carry {
-                    picture,
-                    frame_duration,
-                    ..
-                } => {
-                    let (Some(track), Some(_)) = (number, &output) else {
+                Pass::Carry { .. } => {
+                    let generated = generated.as_deref();
+                    let carry = number
+                        .and_then(|track| pass.carry_of(self.name(), input, track, generated));
+                    let (Some(carry), Some(_)) = (carry, &output) else {
                         break;
                     };
                     // only mkvmerge reads the timestamps file
                     timestamps = kept.then(|| graph.scratch_path("txt"));
-                    let (dolby_vision, hdr10plus) = pass.intents();
-                    let (rpu_in, hdr10plus_in) = pass.metadata_files_read(generated.as_deref());
                     carrying(Carry {
-                        source: input,
-                        track,
-                        name: format!("video #{}", self.track),
-                        frame_duration: *frame_duration,
                         encoded: encoded.map(|(path, number)| (path.to_owned(), number)),
                         output: output.clone(),
                         timestamps: timestamps.clone(),
-                        dolby_vision: dolby_vision.clone(),
-                        hdr10plus: hdr10plus.clone(),
-                        rpu_in,
-                        hdr10plus_in,
                         rpu_out,
                         hdr10plus_out,
-                        picture: *picture,
+                        ..carry
                     })
                 }
             };
@@ -385,28 +436,34 @@ impl Chain {
         converted
     }
 
-    /// The conversion the Matroska copy makes of the track numbered
-    /// `number` in `source`. The step that generates its RPUs is inserted
-    /// into `graph`. `None` for a chain the copy does not run
-    pub(crate) fn rewritten(
-        &self,
-        graph: &mut Graph,
-        source: &Path,
-        number: u64,
-    ) -> Option<Conversion> {
-        // TODO: the copy takes a carry
-        let pass @ Pass::Dovi { .. } = self.passes.first()? else {
-            return None;
-        };
+    /// What the Matroska copy makes of the track numbered `number` in
+    /// `source`. It converts the frames of a track that is not encoded,
+    /// and carries the metadata of an encoded one. The step that
+    /// generates the track's RPUs is inserted into `graph`
+    pub(crate) fn rewritten(&self, graph: &mut Graph, source: &Path, number: u64) -> Rewritten {
+        let pass = &self.passes[0];
         let format = StreamFormat::Matroska;
         let generated = self.generated(graph, source, format, Some(number));
-        let input = source.to_owned();
+        let generated = generated.as_deref();
+        let (rpu_out, hdr10plus_out) = (self.rpu_out.clone(), self.hdr10plus_out.clone());
 
-        Some(Conversion {
-            rpu_out: self.rpu_out.clone(),
-            hdr10plus_out: self.hdr10plus_out.clone(),
-            ..pass.conversion(input, format, Some(number), None, generated.as_deref())
-        })
+        match pass.carry_of(self.name(), source.to_owned(), number, generated) {
+            Some(carry) => Rewritten::Carry(Carry {
+                rpu_out,
+                hdr10plus_out,
+                ..carry
+            }),
+            None => Rewritten::Conversion(Conversion {
+                rpu_out,
+                hdr10plus_out,
+                ..pass.conversion(source.to_owned(), format, Some(number), None, generated)
+            }),
+        }
+    }
+
+    /// How a message names the chain's track: `video #0`
+    fn name(&self) -> String {
+        format!("video #{}", self.track)
     }
 
     /// The RPU file the chain generates before its passes, with its step

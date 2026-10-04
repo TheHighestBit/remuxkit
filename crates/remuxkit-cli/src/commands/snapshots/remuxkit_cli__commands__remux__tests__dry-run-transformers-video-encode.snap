@@ -8,7 +8,5 @@ Changes:
 
 Steps:
   1. encode (ffmpeg)
-  2. convert (dolby_vision)
-  3. remux (mkvmerge)
 
 Estimate: 35.1 MiB → ?

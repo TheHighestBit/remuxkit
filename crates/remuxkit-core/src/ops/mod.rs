@@ -139,7 +139,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         .collect();
 
     // the chains' steps, each reading the track out of its source file.
-    // The copy converts the kept tracks as it writes the output
+    // The copy converts or carries the kept tracks as it writes the output
     let mut converted: Vec<transform::Converted> = Vec::new();
     let mut rewritten = Vec::new();
     for c in &chains {
@@ -161,9 +161,8 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         if copying
             && kept
             && let Some(number) = number
-            && let Some(conversion) = c.rewritten(&mut graph, source, number)
         {
-            rewritten.push(conversion);
+            rewritten.push(c.rewritten(&mut graph, source, number));
             continue;
         }
 
@@ -638,6 +637,9 @@ mod tests {
                     }
                     for c in &rewrite.conversions {
                         line.push_str(&format!(" · {}", conversion_line(c)));
+                    }
+                    for carry in &rewrite.carries {
+                        line.push_str(&format!(" · carry {}", carry_line(carry)));
                     }
                     for e in &rewrite.encodes {
                         line.push_str(&format!(" · fed {}: {}", e.fed, joined(&e.args)));

@@ -29,6 +29,14 @@ impl OutputTrack {
             OutputTrack::Spliced(_) => None,
         }
     }
+
+    /// The track, when an encode makes it
+    pub(crate) fn spliced(&self) -> Option<&SplicedTrack> {
+        match self {
+            OutputTrack::Spliced(spliced) => Some(spliced),
+            OutputTrack::Kept(_) => None,
+        }
+    }
 }
 
 /// A track that an encode makes of an input track. The copy adds it to the

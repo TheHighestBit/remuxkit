@@ -6,8 +6,8 @@ use remuxkit_core::plan::{PlanContext, plan};
 use remuxkit_core::probe;
 use remuxkit_core::spec::{
     AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination, Edit, Extraction,
-    Intents, RemuxSpec, SpecError, SubtitleIntents, TrackRef, TrackSelection, TrackSync,
-    TrackTransform,
+    Intents, Preset, RemuxSpec, ScaleToFit, SpecError, SubtitleIntents, TrackRef, TrackSelection,
+    TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
 };
 use remuxkit_core::tools::Tools;
 
@@ -853,6 +853,79 @@ async fn an_encoded_track_is_kept_and_extracted_on_both_routes() {
             std::fs::read_dir(&dir).unwrap().count(),
             3,
             "{route}: the input, the output and the extraction; no scratch left behind"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The encode of `track` to HEVC, scaled down to fit in 160 by 120 pixels
+fn to_small_hevc(track: TrackRef) -> TrackTransform {
+    let encode = VideoEncode {
+        codec: VideoCodec::Hevc,
+        crf: 30,
+        preset: Preset::X265(X265Preset::UltraFast),
+        crop: None,
+        scale: Some(ScaleToFit {
+            width: 160,
+            height: 120,
+        }),
+    };
+
+    TrackTransform {
+        track,
+        intents: Intents::Video(VideoIntents {
+            encode: Some(encode),
+            ..VideoIntents::default()
+        }),
+    }
+}
+
+#[tokio::test]
+async fn an_encoded_video_track_is_kept_on_both_routes() {
+    let Some(tools) = available().await else {
+        return;
+    };
+
+    // the copy runs ffmpeg itself. With a synced track, ffmpeg runs first
+    // and mkvmerge writes the container
+    let routes = [("copy", false, vec![0]), ("mkvmerge", true, vec![0, 1])];
+    for (route, synced, steps) in routes {
+        let dir = test_dir(&format!("video-encode-{route}"));
+        // 320 by 240 pixels of AVC at 25 frames a second
+        let input = synthesize(&tools.ffmpeg, &dir).await;
+        let output = dir.join("out.mkv");
+
+        let info = probe::probe_with(&tools, &input).await.unwrap();
+        let mut spec = RemuxSpec::keeping_all(&info, input.clone(), output.clone());
+        spec.transforms = vec![to_small_hevc(TrackRef::input(0))];
+        if synced {
+            spec.transforms.push(english_shifted());
+        }
+
+        let mut running = job::run(&tools, &spec);
+        let mut events = Vec::new();
+        while let Some(event) = running.events.recv().await {
+            events.push(event);
+        }
+        let report = running.wait().await.unwrap();
+
+        assert_eq!(report.outcome, JobOutcome::Success, "{route}");
+        assert_eq!(steps_announced(&events), steps, "{route}");
+        assert!(events.contains(&JobEvent::Progress(1.0)), "{route}");
+        match &report.verification {
+            Verification::Clean => {}
+            other => panic!("{route}: expected clean verification, got: {other:?}"),
+        }
+
+        let written = report.output.as_ref().expect("the output was probed");
+        let video = written.video(0).expect("the output keeps the video");
+        let picture = (video.common.codec.as_str(), video.width, video.height);
+        assert_eq!(picture, ("hevc", 160, 120), "{route}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            2,
+            "{route}: the input and the output; no scratch left behind"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
