@@ -174,8 +174,11 @@ fn a_kept_encode_with_a_carry_is_taken_from_the_carried_stream() {
     assert_eq!(encode.writes, paths(&[scratch]));
     assert_eq!(carry.reads, paths(&["in.mkv", scratch]));
     assert_eq!(carry.writes, paths(&[stream, times]));
-    // mkvmerge reads the stream, and never the scratch file
-    assert_eq!(remux.reads, paths(&["in.mkv", stream]));
+    // mkvmerge reads the stream and its times, and never the scratch
+    // file. The times are kept until it has run
+    assert_eq!(remux.reads, paths(&["in.mkv", stream, times]));
+    assert_eq!(graph.freed_by(&order, 1), paths(&[scratch]));
+    assert_eq!(graph.freed_by(&order, 2), paths(&[stream, times]));
     let Step::Encode { counted, .. } = &encode.step else {
         panic!("an encode");
     };
@@ -259,7 +262,7 @@ fn a_kept_and_extracted_encode_is_made_once() {
     let order = graph.order().unwrap();
     let times = "out.mkv.remuxkit-tmp.1.txt";
     assert_eq!(graph[order[1]].writes, paths(&["in.hevc", times]));
-    assert_eq!(graph[order[2]].reads, paths(&["in.mkv", "in.hevc"]));
+    assert_eq!(graph[order[2]].reads, paths(&["in.mkv", "in.hevc", times]));
     insta::assert_snapshot!("video-kept-and-extracted-with-carry", render(&graph));
 }
 

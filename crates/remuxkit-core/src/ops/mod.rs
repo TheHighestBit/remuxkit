@@ -188,13 +188,15 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             let lowered = transform::lower(spec, probes, &converted, &scratches);
             let kept = &lowered.spec.tracks;
             // mkvmerge opens the input and every extra with a kept track,
-            // the converted streams and the encoded tracks among them
+            // the converted streams and the encoded tracks among them. It
+            // also opens the timestamps file of each carried stream
             let sources = lowered
                 .spec
                 .sources()
                 .enumerate()
                 .filter(|(source, _)| *source == 0 || kept.iter().any(|t| t.source == *source))
                 .map(|(_, path)| path.to_owned());
+            let timestamps = lowered.timestamps.iter().map(|(_, file)| file.clone());
 
             graph.add(Node {
                 step: Step::Remux {
@@ -206,7 +208,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
                         &lowered.timestamps,
                     ),
                 },
-                reads: sources.chain(attached).collect(),
+                reads: sources.chain(timestamps).chain(attached).collect(),
                 writes: vec![path.clone()],
                 rewrites: None,
             });
