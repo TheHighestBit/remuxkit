@@ -701,12 +701,14 @@ fn output_section<'a>(
         .spacing(6)
         .align_y(Center);
     if controls && writes_container && (can_in_place || spec.in_place()) {
-        header = header.push(
+        header = header.push(tipped(
             button(text("in place").size(theme::text::SMALL))
                 .on_press(Message::InPlace(!spec.in_place()))
                 .padding([2, 7])
-                .style(theme::button::pill(spec.in_place())),
-        );
+                .style(theme::button::in_place(spec.in_place()))
+                .into(),
+            Some("edit the source file instead of writing a copy".to_owned()),
+        ));
     }
 
     // Show the appropriate buttons depending on what the spec does

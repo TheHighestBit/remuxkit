@@ -193,6 +193,34 @@ pub fn pill(set: bool) -> impl Fn(&Theme, Status) -> Style {
     toggle(|t| t.accent, set)
 }
 
+/// The `in place` toggle, solid accent while set
+///
+/// It shows only when the job can run in place. Unset, it is lit in the
+/// accent, since a grey outline beside `overwrite` is easy to miss.
+pub fn in_place(set: bool) -> impl Fn(&Theme, Status) -> Style {
+    let solid = pill(true);
+    move |theme, status| {
+        let hovered = matches!(status, Status::Hovered | Status::Pressed);
+        if set {
+            solid(theme, status)
+        } else {
+            Style {
+                background: Some(
+                    theme
+                        .accent
+                        .scale_alpha(if hovered { 0.16 } else { 0.08 })
+                        .into(),
+                ),
+                text_color: theme.accent,
+                border: border::rounded(3)
+                    .width(1)
+                    .color(theme.accent.scale_alpha(if hovered { 1.0 } else { 0.6 })),
+                ..Style::default()
+            }
+        }
+    }
+}
+
 fn toggle(fill: fn(&Theme) -> Color, set: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
