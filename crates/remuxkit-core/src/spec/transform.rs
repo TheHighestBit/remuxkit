@@ -669,6 +669,11 @@ impl PeakSource {
         PeakSource::MaxScl,
         PeakSource::MaxSclLuminance,
     ];
+
+    /// The peak of RPUs generated from measured HDR10+ when none is
+    /// picked. `Histogram` would take a measured scene's 99.98 % point,
+    /// below its largest maxRGB
+    pub const MEASUREMENT_DEFAULT: PeakSource = PeakSource::MaxScl;
 }
 
 /// dovi_tool's own names for them

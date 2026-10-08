@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use remuxkit_core::probe::{self, MediaInfo, TrackKind};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Encode, Hdr10Plus, Intents,
-    RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
+    PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
     VideoIntents,
 };
 use remuxkit_core::tools::Tools;
@@ -90,6 +90,10 @@ pub(super) fn add_video_transforms(
     twice("--dolby-vision", opts.dolby_vision.iter().map(|(t, _)| *t))?;
     twice("--dv-rpu", opts.dv_rpu.iter().map(|(t, _)| *t))?;
     twice("--dv-generate", opts.dv_generate.iter().map(|(t, _)| *t))?;
+    twice(
+        "--dv-generate-measured",
+        opts.dv_generate_measured.iter().copied(),
+    )?;
     twice("--dv-peak", opts.dv_peak.iter().map(|(t, _)| *t))?;
     twice("--dv-crop", opts.dv_crop.iter().copied())?;
     twice(
@@ -102,6 +106,10 @@ pub(super) fn add_video_transforms(
     twice(
         "--hdr10plus-json",
         opts.hdr10plus_json.iter().map(|(t, _)| *t),
+    )?;
+    twice(
+        "--measure-hdr10plus",
+        opts.measure_hdr10plus.iter().copied(),
     )?;
     twice("--crop", encodes.crop.iter().map(|(t, _)| *t))?;
     twice("--scale", encodes.scale.iter().map(|(t, _)| *t))?;
@@ -118,14 +126,23 @@ pub(super) fn add_video_transforms(
         let target = of(&opts.dolby_vision, track);
         let rpu_file = of(&opts.dv_rpu, track);
         let generate = of(&opts.dv_generate, track);
+        let generate_measured = opts.dv_generate_measured.contains(&track);
         let peak = of(&opts.dv_peak, track);
         anyhow::ensure!(
             !(rpu_file.is_some() && generate.is_some()),
             "--dv-rpu: track {track} also has --dv-generate"
         );
         anyhow::ensure!(
-            peak.is_none() || generate.is_some(),
-            "--dv-peak: track {track} has no --dv-generate"
+            !(rpu_file.is_some() && generate_measured),
+            "--dv-rpu: track {track} also has --dv-generate-measured"
+        );
+        anyhow::ensure!(
+            !(generate.is_some() && generate_measured),
+            "--dv-generate: track {track} also has --dv-generate-measured"
+        );
+        anyhow::ensure!(
+            peak.is_none() || generate.is_some() || generate_measured,
+            "--dv-peak: track {track} has no --dv-generate or --dv-generate-measured"
         );
         let crop = opts.dv_crop.contains(&track);
         let offsets = of(&opts.dv_active_area, track);
@@ -137,9 +154,18 @@ pub(super) fn add_video_transforms(
         let cm29 = opts.dv_cm29.contains(&track);
         let json = of(&opts.hdr10plus_json, track);
         let drop = opts.drop_hdr10plus.contains(&track);
+        let measure = opts.measure_hdr10plus.contains(&track);
         anyhow::ensure!(
             !(json.is_some() && drop),
             "--hdr10plus-json: track {track} also has --drop-hdr10plus"
+        );
+        anyhow::ensure!(
+            !(measure && json.is_some()),
+            "--measure-hdr10plus: track {track} also has --hdr10plus-json"
+        );
+        anyhow::ensure!(
+            !(measure && drop),
+            "--measure-hdr10plus: track {track} also has --drop-hdr10plus"
         );
 
         let active_area = if crop {
@@ -158,6 +184,9 @@ pub(super) fn add_video_transforms(
                 peak: peak.unwrap_or_default(),
                 file,
             },
+            (None, None) if generate_measured => RpuSource::MeasuredHdr10Plus {
+                peak: peak.unwrap_or(PeakSource::MEASUREMENT_DEFAULT),
+            },
             (None, None) => RpuSource::Track,
         };
         let edited = source != RpuSource::Track
@@ -174,6 +203,7 @@ pub(super) fn add_video_transforms(
         });
         let hdr10plus = match json {
             Some(path) => Some(Hdr10Plus::File(path)),
+            None if measure => Some(Hdr10Plus::Measured),
             None => drop.then_some(Hdr10Plus::Drop),
         };
         let crop = match of(&encodes.crop, track) {

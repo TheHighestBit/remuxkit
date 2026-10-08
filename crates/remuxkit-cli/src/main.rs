@@ -346,8 +346,9 @@ struct ExtractOpts {
         value_parser = parse_extract_item,
         required_unless_present_any = [
             "kind", "attachments", "extract_rpus", "extract_hdr10plus", "dolby_vision",
-            "dv_rpu", "dv_generate", "dv_crop", "dv_active_area", "dv_level6", "dv_cm29",
-            "drop_hdr10plus", "hdr10plus_json", "encode"
+            "dv_rpu", "dv_generate", "dv_generate_measured", "dv_crop", "dv_active_area",
+            "dv_level6", "dv_cm29", "drop_hdr10plus", "hdr10plus_json", "measure_hdr10plus",
+            "encode"
         ]
     )]
     items: Vec<ExtractItem>,
@@ -424,8 +425,16 @@ struct DolbyVisionOpts {
     #[arg(long = "dv-generate", value_parser = parse_optional_path, value_name = "ID[:PATH]")]
     dv_generate: Vec<(TrackRef, Option<PathBuf>)>,
 
+    /// Generate profile 8.1 Dolby Vision from HDR10+ measured from the
+    /// track's decoded picture, one shot per measured scene. Decoding the
+    /// track with ffmpeg takes a while (repeatable)
+    #[arg(long = "dv-generate-measured", value_name = "ID")]
+    dv_generate_measured: Vec<TrackRef>,
+
     /// Which HDR10+ value gives a generated shot its peak: `histogram`,
-    /// the default, `histogram99`, `max-scl` or `max-scl-luminance`
+    /// `histogram99`, `max-scl` or `max-scl-luminance`. It needs
+    /// `--dv-generate` or `--dv-generate-measured` on the track. The
+    /// default is `histogram`, and `max-scl` with `--dv-generate-measured`
     /// (repeatable)
     #[arg(long = "dv-peak", value_parser = parse_peak, value_name = "ID:SOURCE")]
     dv_peak: Vec<(TrackRef, PeakSource)>,
@@ -458,6 +467,12 @@ struct DolbyVisionOpts {
     /// frame in display order. The track's own is removed (repeatable)
     #[arg(long = "hdr10plus-json", value_parser = parse_ref_path, value_name = "ID:PATH")]
     hdr10plus_json: Vec<(TrackRef, PathBuf)>,
+
+    /// Measure a video track's HDR10+ metadata from its decoded picture,
+    /// one scene per shot found in the picture. The track's own is removed.
+    /// Decoding the track with ffmpeg takes a while (repeatable)
+    #[arg(long = "measure-hdr10plus", value_name = "ID")]
+    measure_hdr10plus: Vec<TrackRef>,
 }
 
 impl DolbyVisionOpts {
@@ -467,14 +482,17 @@ impl DolbyVisionOpts {
         let targets = self.dolby_vision.iter().map(|(t, _)| *t);
         let files = self.dv_rpu.iter().map(|(t, _)| *t);
         let generated = self.dv_generate.iter().map(|(t, _)| *t);
+        let generated_measured = self.dv_generate_measured.iter().copied();
         let peaks = self.dv_peak.iter().map(|(t, _)| *t);
         let areas = self.dv_active_area.iter().map(|(t, _)| *t);
         let level6 = self.dv_level6.iter().map(|(t, _)| *t);
         let jsons = self.hdr10plus_json.iter().map(|(t, _)| *t);
+        let measured = self.measure_hdr10plus.iter().copied();
         targets
             .map(with("--dolby-vision"))
             .chain(files.map(with("--dv-rpu")))
             .chain(generated.map(with("--dv-generate")))
+            .chain(generated_measured.map(with("--dv-generate-measured")))
             .chain(peaks.map(with("--dv-peak")))
             .chain(self.dv_crop.iter().copied().map(with("--dv-crop")))
             .chain(areas.map(with("--dv-active-area")))
@@ -487,6 +505,7 @@ impl DolbyVisionOpts {
                     .map(with("--drop-hdr10plus")),
             )
             .chain(jsons.map(with("--hdr10plus-json")))
+            .chain(measured.map(with("--measure-hdr10plus")))
     }
 
     /// The first CLI option that names `track`
@@ -1656,5 +1675,7 @@ mod tests {
             [TrackRef::input(2), TrackRef::input(0), TrackRef::input(1)]
         );
         assert!(parse(&["extract", "in.mkv", "--dv-generate", "0"]).is_ok());
+        assert!(parse(&["extract", "in.mkv", "--measure-hdr10plus", "0"]).is_ok());
+        assert!(parse(&["extract", "in.mkv", "--dv-generate-measured", "0"]).is_ok());
     }
 }

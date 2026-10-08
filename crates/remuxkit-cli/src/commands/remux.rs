@@ -1826,6 +1826,74 @@ mod tests {
         );
         opts = remux_opts();
         opts.dolby_vision.dv_peak = vec![(video, PeakSource::Histogram99)];
-        assert_eq!(refused(&opts), "--dv-peak: track 0 has no --dv-generate");
+        assert_eq!(
+            refused(&opts),
+            "--dv-peak: track 0 has no --dv-generate or --dv-generate-measured"
+        );
+    }
+
+    #[test]
+    fn a_measurement_excludes_the_other_sources() {
+        let info = fixture("expanse-s02e01");
+        let video = TrackRef::input(0);
+        let built = |opts: &RemuxOpts| {
+            build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            )
+        };
+        let intents = |opts: &RemuxOpts| {
+            let spec = built(opts).unwrap();
+            let set = spec.transform(video).and_then(Intents::video).cloned();
+            set.map(|set| (set.dolby_vision.map(|dv| dv.source), set.hdr10plus))
+        };
+
+        let mut opts = remux_opts();
+        opts.dolby_vision.measure_hdr10plus = vec![video];
+        opts.dolby_vision.dv_generate_measured = vec![video];
+        let measured = RpuSource::MeasuredHdr10Plus {
+            peak: PeakSource::MaxScl,
+        };
+        assert_eq!(
+            intents(&opts),
+            Some((Some(measured), Some(Hdr10Plus::Measured)))
+        );
+        opts.dolby_vision.dv_peak = vec![(video, PeakSource::Histogram99)];
+        let peaked = RpuSource::MeasuredHdr10Plus {
+            peak: PeakSource::Histogram99,
+        };
+        assert_eq!(
+            intents(&opts),
+            Some((Some(peaked), Some(Hdr10Plus::Measured)))
+        );
+
+        let refused = |opts: &RemuxOpts| built(opts).unwrap_err().to_string();
+        opts.dolby_vision.dv_generate = vec![(video, None)];
+        assert_eq!(
+            refused(&opts),
+            "--dv-generate: track 0 also has --dv-generate-measured"
+        );
+        opts = remux_opts();
+        opts.dolby_vision.dv_generate_measured = vec![video];
+        opts.dolby_vision.dv_rpu = vec![(video, "other.rpu.bin".into())];
+        assert_eq!(
+            refused(&opts),
+            "--dv-rpu: track 0 also has --dv-generate-measured"
+        );
+        opts = remux_opts();
+        opts.dolby_vision.measure_hdr10plus = vec![video];
+        opts.dolby_vision.hdr10plus_json = vec![(video, "other.json".into())];
+        assert_eq!(
+            refused(&opts),
+            "--measure-hdr10plus: track 0 also has --hdr10plus-json"
+        );
+        opts.dolby_vision.hdr10plus_json.clear();
+        opts.dolby_vision.drop_hdr10plus = vec![video];
+        assert_eq!(
+            refused(&opts),
+            "--measure-hdr10plus: track 0 also has --drop-hdr10plus"
+        );
     }
 }
