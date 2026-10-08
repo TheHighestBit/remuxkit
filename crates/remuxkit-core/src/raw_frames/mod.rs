@@ -176,7 +176,7 @@ pub(crate) fn decode(
         // watcher
         let _decoding = decoding;
 
-        let decoded = receive_frames(received, &handed_back, cancel, frame);
+        let decoded = receive_frames(received, handed_back, cancel, frame);
         if decoded.is_err() {
             kill_child(child);
         }
@@ -427,12 +427,14 @@ fn feed_stream(
     Ok(())
 }
 
-/// Hands each frame of `received` to `frame`, then hands its buffer back.
-/// Returns how many frames came. Once this returns, the thread that reads
-/// the frames stops at its next frame
+/// Hands each frame of `received` to `frame`, then hands its buffer back
+/// on `handed_back`. Returns how many frames came.
+///
+/// Both channels close when this returns. The thread that reads the
+/// frames then stops, also while it waits for a buffer to come back
 fn receive_frames(
     received: Receiver<Result<RawFrame, Failure>>,
-    handed_back: &Sender<Vec<u8>>,
+    handed_back: Sender<Vec<u8>>,
     cancel: &AtomicBool,
     frame: &mut ReceiveFrame,
 ) -> Result<u64, FramesFailure> {
