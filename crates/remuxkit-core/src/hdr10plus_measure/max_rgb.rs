@@ -26,7 +26,7 @@ const B_CB: f64 = 2.0 * (1.0 - KB);
 const CHROMA_ZERO: f64 = 512.0 * 16.0;
 
 /// How many codes a 10-bit sample has
-const TEN_BIT_CODES: u16 = 1 << 10;
+pub(super) const TEN_BIT_CODES: u16 = 1 << 10;
 
 /// ST 2084's m1
 const M1: f64 = 2610.0 / 16384.0;

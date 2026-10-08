@@ -1,4 +1,5 @@
 mod max_rgb;
+mod shot_cuts;
 
 use hdr10plus::metadata::Hdr10PlusMetadata;
 use hdr10plus::metadata_json::{
