@@ -306,6 +306,30 @@ fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
     filters
 }
 
+/// Whether ffmpeg decodes the picture of `source` as full range. The
+/// decoded frame's own range wins over the container's, as in
+/// `container_colour_filter`
+pub(crate) fn decodes_full_range(source: &VideoTrack) -> bool {
+    let frame = source
+        .bitstream
+        .as_ref()
+        .and_then(|b| known(&b.color.range));
+
+    frame.or(known(&source.color.range)) == Some("pc")
+}
+
+/// A colour value a probe gives, unless it is `unknown`
+fn known(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| *value != "unknown")
+}
+
+/// The filters on the picture that a measurement of `source` reads. They
+/// are the filters of the track's `encode`. The measured picture is then
+/// the output's. A track without an encode gets no filters
+pub(crate) fn measure_filters(encode: Option<VideoEncode>, source: &VideoTrack) -> Vec<String> {
+    encode.map_or_else(Vec::new, |encode| video_filters(encode, source))
+}
+
 /// The setparams filter that gives the frames of `source` the colour only
 /// its container declares. A decoded frame has only the colour its stream
 /// declares. The encoder writes the colour its frames have. `None` when
@@ -313,10 +337,6 @@ fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
 /// when the probe read no first frame. Nothing then says what the stream
 /// lacks
 fn container_colour_filter(source: &VideoTrack) -> Option<String> {
-    fn known(value: &Option<String>) -> Option<&str> {
-        value.as_deref().filter(|value| *value != "unknown")
-    }
-
     let frame = &source.bitstream.as_ref()?.color;
     let container = &source.color;
     let declared = [
@@ -461,10 +481,6 @@ pub(crate) fn decode_args(format: StreamFormat, filters: &[String]) -> Vec<OsStr
 /// ffmpeg with `args` after the global ones, and with its stdin and stderr
 /// on pipes. The caller gives it its stdout. It is a std command, since a
 /// decode spawns it from a blocking thread
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the plan, still to come, runs the measuring step")
-)]
 pub(crate) fn decode_command(ffmpeg: &Path, args: &[OsString]) -> std::process::Command {
     let mut cmd = blocking_command(ffmpeg);
     cmd.args(GLOBAL).args(args);

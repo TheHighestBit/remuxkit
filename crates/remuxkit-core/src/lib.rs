@@ -5,10 +5,6 @@ pub mod cover;
 pub(crate) mod dovi;
 pub mod error;
 pub mod estimate;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the plan, still to come, runs the measuring step")
-)]
 pub(crate) mod hdr10plus_measure;
 pub mod job;
 pub mod languages;
@@ -17,10 +13,6 @@ pub(crate) mod matroska;
 pub mod ops;
 pub mod plan;
 pub mod probe;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the plan, still to come, runs the measuring step")
-)]
 pub(crate) mod raw_frames;
 pub mod span;
 pub mod spec;

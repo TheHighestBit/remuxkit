@@ -639,8 +639,7 @@ impl RemuxSpec {
             // the container carries the transformed track only when it is
             // written anew. In place it keeps its own, and the in-place
             // blockers ask for the remux
-            let kept = matches!(self.destination, Destination::NewFile { .. })
-                && self.tracks.iter().any(|s| s.track_ref() == track);
+            let kept = self.new_file_keeps(track);
             // an extraction of the track carries the transform as well, and
             // a metadata extraction the intents that show in it
             if !kept && !self.in_place() && !self.extractions_carry(track, &t.intents) {

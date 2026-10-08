@@ -507,7 +507,7 @@ fn read_frames(
 }
 
 /// How many bytes a yuv420p10le frame of `width` by `height` takes
-fn frame_len(width: usize, height: usize) -> usize {
+pub(crate) fn frame_len(width: usize, height: usize) -> usize {
     let chroma_plane = width.div_ceil(2) * height.div_ceil(2);
 
     2 * (width * height + 2 * chroma_plane)

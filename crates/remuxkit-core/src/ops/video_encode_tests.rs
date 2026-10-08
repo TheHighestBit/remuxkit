@@ -10,9 +10,9 @@ use crate::probe::{
     TrackHeader, TrackKind, VideoTrack,
 };
 use crate::spec::{
-    AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, Extraction, Intents,
-    PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef, TrackSync,
-    TrackTransform, VideoCodec, VideoEncode, VideoIntents,
+    AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, Extraction, Hdr10Plus,
+    Intents, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
+    TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents,
 };
 use crate::testing::{audio, hdr10, matroska_info, plan_context, x265_encode};
 
@@ -354,6 +354,44 @@ fn the_video_and_the_audio_of_one_source_share_its_run() {
     };
     assert_eq!(*tracks, [[VIDEO, AUDIO]]);
     insta::assert_snapshot!("video-and-audio", render(&graph));
+}
+
+#[test]
+fn a_measurement_of_an_encoded_track_reads_the_picture_the_encode_makes() {
+    let probe = film();
+    let crop = PictureCrop {
+        left: 0,
+        right: 0,
+        top: 140,
+        bottom: 140,
+    };
+    let measured = VideoIntents {
+        hdr10plus: Some(Hdr10Plus::Measured),
+        encode: Some(VideoEncode {
+            crop: Some(crop),
+            ..x265_encode()
+        }),
+        ..VideoIntents::default()
+    };
+    let graph = compiled(&through_mkvmerge(keeping(&probe, measured)), &probe);
+    let expected = [
+        "encode (ffmpeg)",
+        "measure (ffmpeg)",
+        "convert (dolby_vision)",
+        "remux (mkvmerge)",
+    ];
+    assert_eq!(steps(&graph), expected);
+    let order = graph.order().unwrap();
+    let Step::MeasureHdr10Plus(measurement) = &graph[order[1]].step else {
+        panic!("a measurement");
+    };
+    // the encode's own filters, its colour among them
+    let filters = ["setparams=color_trc=smpte2084", "crop=3840:1880:0:140"];
+    assert_eq!(measurement.filters, filters);
+    let Step::Carry(carry) = &graph[order[2]].step else {
+        panic!("a carry");
+    };
+    assert_eq!(carry.hdr10plus_in, Some(measurement.output.clone()));
 }
 
 #[test]

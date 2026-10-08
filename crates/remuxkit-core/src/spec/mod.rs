@@ -560,6 +560,12 @@ impl RemuxSpec {
     }
 
     /// Whether the extractions carry every intent of `intents`
+    /// Whether the container written anew keeps `track`
+    pub(crate) fn new_file_keeps(&self, track: TrackRef) -> bool {
+        matches!(self.destination, Destination::NewFile { .. })
+            && self.tracks.iter().any(|t| t.track_ref() == track)
+    }
+
     pub fn extractions_carry(&self, track: TrackRef, intents: &Intents) -> bool {
         match intents {
             Intents::Video(set) => {

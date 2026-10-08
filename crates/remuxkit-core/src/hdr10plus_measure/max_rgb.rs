@@ -172,11 +172,6 @@ impl YcbcrToRgb {
         }
     }
 
-    /// How many bytes one frame takes
-    pub(crate) fn frame_len(&self) -> usize {
-        self.luma_plane_len() + 2 * self.chroma_plane_len()
-    }
-
     /// How many bytes the luma plane of a frame takes. A frame starts with
     /// it
     pub(crate) fn luma_plane_len(&self) -> usize {
@@ -344,6 +339,7 @@ fn pq_eotf_slope(e: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::raw_frames::frame_len;
 
     /// The bytes of a plane whose samples are `codes`
     fn plane_bytes(codes: &[u16]) -> Vec<u8> {
@@ -357,7 +353,7 @@ mod tests {
         let chroma = to_rgb.chroma_width() * to_rgb.chroma_height();
         let codes = [vec![y; luma], vec![cb; chroma], vec![cr; chroma]].concat();
         let frame = plane_bytes(&codes);
-        assert_eq!(frame.len(), to_rgb.frame_len());
+        assert_eq!(frame.len(), frame_len(to_rgb.width, to_rgb.height));
 
         frame
     }

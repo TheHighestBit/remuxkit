@@ -5,6 +5,7 @@ use petgraph::dot::Dot;
 
 use super::{Graph, Node};
 use crate::dovi::{Carry, Conversion, Generate};
+use crate::hdr10plus_measure::Measurement;
 use crate::matroska::{BlockAdditionMapping, MappingEdits, OutputTrack};
 use crate::ops::Step;
 use crate::probe::Level6;
@@ -69,6 +70,7 @@ impl fmt::Display for Node {
                 Ok(())
             }
             Step::Generate { generate, .. } => field(f, "generate", generate_lines(generate)),
+            Step::MeasureHdr10Plus(measurement) => measurement_fields(f, measurement),
             #[cfg(test)]
             Step::Script { script } => field(f, "script", [script]),
         }
@@ -279,6 +281,24 @@ fn dolby_vision_lines(dolby_vision: &DolbyVision) -> Vec<String> {
             .map(|version| format!("cm version {version:?}")),
     );
     lines
+}
+
+fn measurement_fields(f: &mut fmt::Formatter<'_>, measurement: &Measurement) -> fmt::Result {
+    let track = measurement.track.map(|number| format!(", track {number}"));
+    let stream = format!("{:?}{}", measurement.format, track.unwrap_or_default());
+    field(f, "stream", [stream])?;
+    field(f, "filters", &measurement.filters)?;
+    let range = if measurement.full_range {
+        "full"
+    } else {
+        "limited"
+    };
+
+    field(
+        f,
+        "picture",
+        [format!("{range} range, chroma {:?}", measurement.siting)],
+    )
 }
 
 fn generate_lines(generate: &Generate) -> [String; 3] {

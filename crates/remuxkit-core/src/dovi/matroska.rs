@@ -126,10 +126,6 @@ pub(crate) struct Block<'a> {
     pub(crate) timestamp: u64,
     pub(crate) nals: Vec<Nal<'a>>,
     /// The block's frame as the file stores it
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the plan, still to come, runs the measuring step")
-    )]
     pub(crate) frame: crate::matroska::Frame<'a>,
 }
 
@@ -190,10 +186,6 @@ impl Source {
     }
 
     /// The number of the picked track
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the plan, still to come, runs the measuring step")
-    )]
     pub(crate) fn track_number(&self) -> u64 {
         self.number
     }

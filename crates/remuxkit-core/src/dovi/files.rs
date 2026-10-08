@@ -310,20 +310,12 @@ pub(super) fn scenes(summary: &SceneInfoSummary, frames: usize) -> Option<Vec<(u
 
 /// Writes an HDR10+ JSON of profile A one scene at a time, without holding
 /// it whole. Each frame takes a line
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the plan, still to come, runs the measuring step")
-)]
 pub(crate) struct Hdr10PlusJsonWriter<W: Write> {
     out: W,
     summary: SceneInfoSummary,
     frames_written: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the plan, still to come, runs the measuring step")
-)]
 impl<W: Write> Hdr10PlusJsonWriter<W> {
     /// Writes the start of the JSON into `out`
     pub(crate) fn new(mut out: W) -> io::Result<Hdr10PlusJsonWriter<W>> {
@@ -399,10 +391,6 @@ impl<W: Write> Hdr10PlusJsonWriter<W> {
 
 /// One frame of an HDR10+ JSON of profile A. It has no `BezierCurveData`
 /// key. `Hdr10PlusJsonMetadata` would write that key as null
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the plan, still to come, runs the measuring step")
-)]
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct WrittenFrame<'a> {

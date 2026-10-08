@@ -19,6 +19,7 @@ use crate::backends::{Job, ffmpeg, mkvextract, mkvmerge, mkvpropedit};
 use crate::copy;
 use crate::dovi::{self, StreamFormat};
 use crate::error::Error;
+use crate::hdr10plus_measure;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
 use crate::plan::{PlanContext, StepInfo, StepKind};
@@ -43,6 +44,9 @@ pub(crate) enum Step {
         json: PathBuf,
         generate: dovi::Generate,
     },
+    /// Decodes a video track with ffmpeg and writes the HDR10+ measured
+    /// from its picture as a JSON
+    MeasureHdr10Plus(Box<hdr10plus_measure::Measurement>),
     /// One encoding/transcoding run of a source
     Encode {
         args: Vec<OsString>,
@@ -155,9 +159,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         // only a container written anew carries the converted stream. A
         // chain that only reads converts nothing, so the container takes
         // the track from its source
-        let kept = matches!(spec.destination, Destination::NewFile { .. })
-            && spec.tracks.iter().any(|t| t.track_ref() == c.track)
-            && c.changes_stream();
+        let kept = spec.new_file_keeps(c.track) && c.changes_stream();
         if copying
             && kept
             && let Some(number) = number
@@ -259,6 +261,7 @@ impl Step {
                 ("convert", "converting", dovi::ENGINE, StepKind::Transform)
             }
             Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
+            Step::MeasureHdr10Plus(_) => ("measure", "measuring", "ffmpeg", StepKind::Transform),
             Step::Encode { .. } => ("encode", "encoding", "ffmpeg", StepKind::Transform),
             Step::Remux { .. } => ("remux", "remuxing", "mkvmerge", StepKind::Remux),
             Step::EditInPlace { .. } => (
@@ -359,6 +362,12 @@ impl Step {
             Step::Rewrite(rewrite) => {
                 let (rewrite, ffmpeg) = (rewrite.clone(), tools.ffmpeg.clone());
                 Ok(local::spawn(move |sink| copy::run(&rewrite, &ffmpeg, sink)))
+            }
+            Step::MeasureHdr10Plus(measurement) => {
+                let (measurement, ffmpeg) = (measurement.clone(), tools.ffmpeg.clone());
+                Ok(local::spawn(move |sink| {
+                    hdr10plus_measure::run(&measurement, &ffmpeg, sink)
+                }))
             }
             Step::Encode {
                 args,
@@ -651,6 +660,10 @@ mod tests {
                 }
                 Step::Generate { json, generate } => {
                     format!("{} -> {}", json.display(), generate.path.display())
+                }
+                Step::MeasureHdr10Plus(m) => {
+                    let (input, output) = (m.input.display(), m.output.display());
+                    format!("{input} {:?} track {:?} -> {output}", m.format, m.track)
                 }
                 Step::Script { .. } => unreachable!(),
             };
@@ -1039,6 +1052,143 @@ mod tests {
         assert_eq!(graph[order[1]].writes, paths(&["out.mkv", "in.rpu.bin"]));
         assert_eq!(graph.freed_by(&order, 1), [rpus.as_path()]);
         insta::assert_snapshot!("copy-generated", render(&graph));
+    }
+
+    /// What the measured HDR10+ of a test track is for
+    #[derive(Clone, Copy)]
+    enum MeasurementFor {
+        Hdr10Plus,
+        Rpus,
+        Both,
+    }
+
+    /// The transform of `track` that measures its HDR10+. `used_for` says
+    /// whether the output's HDR10+, its generated RPUs or both come from it
+    fn measuring(track: TrackRef, used_for: MeasurementFor) -> TrackTransform {
+        let hdr10plus = matches!(used_for, MeasurementFor::Hdr10Plus | MeasurementFor::Both);
+        let generated = matches!(used_for, MeasurementFor::Rpus | MeasurementFor::Both);
+        let dolby_vision = DolbyVision {
+            source: RpuSource::MeasuredHdr10Plus {
+                peak: PeakSource::MaxScl,
+            },
+            ..DolbyVision::default()
+        };
+
+        TrackTransform {
+            track,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: generated.then_some(dolby_vision),
+                hdr10plus: hdr10plus.then_some(Hdr10Plus::Measured),
+                encode: None,
+            }),
+        }
+    }
+
+    /// The places of `graph`'s measuring steps in the order the steps run
+    fn measuring_steps(graph: &Graph) -> Vec<usize> {
+        let order = graph.order().unwrap();
+        let measures = |at: &usize| matches!(graph[order[*at]].step, Step::MeasureHdr10Plus(_));
+
+        (0..order.len()).filter(measures).collect()
+    }
+
+    #[test]
+    fn a_measurement_is_scratch_that_the_pass_and_generate_read() {
+        let probe = info(vec![hdr10(0)]);
+        let track = TrackRef::input(0);
+        let compiled = |transform| {
+            let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+            spec.transforms.push(transform);
+            compile(&spec, &plan_context(&probe), graph::anchor(&spec))
+        };
+
+        let graph = compiled(measuring(track, MeasurementFor::Hdr10Plus));
+        let order = graph.order().unwrap();
+        let &[measure, convert, _] = order.as_slice() else {
+            panic!("three steps, got {}", order.len());
+        };
+        let json = PathBuf::from("out.mkv.remuxkit-tmp.0.json");
+        assert!(matches!(graph[measure].step, Step::MeasureHdr10Plus(_)));
+        assert_eq!(graph[measure].reads, paths(&["in.mkv"]));
+        assert_eq!(graph[measure].writes, from_ref(&json));
+        assert_eq!(
+            graph[convert].reads,
+            [PathBuf::from("in.mkv"), json.clone()]
+        );
+        assert_eq!(graph.freed_by(&order, 1), [json.as_path()]);
+        insta::assert_snapshot!("chain-measured", render(&graph));
+
+        let generated = compiled(measuring(track, MeasurementFor::Rpus));
+        let order = generated.order().unwrap();
+        let &[_, generate, _, _] = order.as_slice() else {
+            panic!("four steps, got {}", order.len());
+        };
+        assert!(matches!(generated[generate].step, Step::Generate { .. }));
+        assert_eq!(generated[generate].reads, from_ref(&json));
+        insta::assert_snapshot!("chain-generated-from-measurement", render(&generated));
+
+        let both = compiled(measuring(track, MeasurementFor::Both));
+        assert_eq!(
+            measuring_steps(&both),
+            [0],
+            "the pass and generate read one measurement"
+        );
+        insta::assert_snapshot!("chain-measured-and-generated", render(&both));
+    }
+
+    #[test]
+    fn a_measured_extraction_alone_reads_the_stream_once() {
+        let probe = info(vec![hdr10(0)]);
+        let track = TrackRef::input(0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.destination = Destination::Untouched;
+        spec.tracks.clear();
+        spec.transforms
+            .push(measuring(track, MeasurementFor::Hdr10Plus));
+        spec.extracts = vec![Extraction::hdr10plus(track, "in.hdr10plus.json")];
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
+
+        let order = graph.order().unwrap();
+        let &[measure] = order.as_slice() else {
+            panic!("the measurement alone, got {} steps", order.len());
+        };
+        assert_eq!(graph[measure].writes, paths(&["in.hdr10plus.json"]));
+        insta::assert_snapshot!("chain-measured-only", render(&graph));
+
+        // with RPUs generated from it, the pass writes the extraction
+        spec.transforms = vec![measuring(track, MeasurementFor::Both)];
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+        let last = &graph[*order.last().unwrap()];
+        assert!(last.writes.contains(&PathBuf::from("in.hdr10plus.json")));
+        assert_eq!(measuring_steps(&graph), [0]);
+    }
+
+    #[test]
+    fn the_copy_reads_the_measurement_made_before_it() {
+        let mut probe = film();
+        probe.tracks[0] = hdr10(0);
+        probe = matroska_info(probe.tracks);
+        let track = TrackRef::input(0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms.push(measuring(track, MeasurementFor::Both));
+        spec.extracts
+            .push(Extraction::hdr10plus(track, "in.hdr10plus.json"));
+        let graph = compile(&spec, &plan_context(&probe), graph::anchor(&spec));
+        let order = graph.order().unwrap();
+
+        let &[measure, _, copy] = order.as_slice() else {
+            panic!("three steps, got {}", order.len());
+        };
+        let json = PathBuf::from("out.mkv.remuxkit-tmp.0.json");
+        assert!(matches!(graph[measure].step, Step::MeasureHdr10Plus(_)));
+        assert!(graph[copy].reads.contains(&json));
+        assert!(
+            graph[copy]
+                .writes
+                .contains(&PathBuf::from("in.hdr10plus.json"))
+        );
+        insta::assert_snapshot!("copy-measured", render(&graph));
     }
 
     /// The encode of `track` to `codec` at `bitrate_kbps`

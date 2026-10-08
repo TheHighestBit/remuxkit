@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 
 use super::graph::{Graph, Node};
 use super::{Step, encode};
+use crate::backends::ffmpeg;
 use crate::changes;
 use crate::dovi::{self, Carry, Conversion, Generate, PictureChange, StreamFormat};
+use crate::hdr10plus_measure::{ChromaSiting, Measurement};
 use crate::job::Divergence;
 use crate::probe::{
     ContainerInfo, DoviInfo, DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, RpuInfo, Track,
@@ -20,27 +22,66 @@ use crate::spec::{
 /// asks for. Each pass reads the previous pass's output
 pub(crate) struct Chain {
     pub(crate) track: TrackRef,
+    /// What the step that measures the track's HDR10+ needs of its
+    /// picture. A chain has it when the output's HDR10+ or its generated
+    /// RPUs come from the measurement
+    pub(crate) hdr10plus_measure: Option<Hdr10PlusMeasure>,
     /// Where the RPUs come from when the Dolby Vision pass takes them from
     /// HDR10+ metadata. A step before the passes writes them to a file, and
     /// the pass reads that file
     pub(crate) generate: Option<Generated>,
-    /// In the order the stream goes through them; never empty
+    /// In the order the stream goes through them. Empty only for a chain
+    /// whose one product is a measured HDR10+ extraction
     pub(crate) passes: Vec<Pass>,
     /// The track's own extraction, when the passes change the stream. The
     /// last pass writes that file
     pub(crate) extraction: Option<PathBuf>,
     /// The track's RPU extraction. The last pass writes it
     pub(crate) rpu_out: Option<PathBuf>,
-    /// The track's HDR10+ extraction. The last pass writes it
+    /// The track's HDR10+ extraction. The last pass writes it. A chain with
+    /// no pass has its measuring step write it
     pub(crate) hdr10plus_out: Option<PathBuf>,
 }
 
-/// RPUs generated from HDR10+ metadata: the track's own, or `file`
+/// RPUs generated from HDR10+ metadata
 pub(crate) struct Generated {
-    pub(crate) file: Option<PathBuf>,
+    pub(crate) origin: Hdr10PlusOrigin,
     pub(crate) peak: PeakSource,
     pub(crate) level6: Level6,
     pub(crate) cm_version: Option<CmVersion>,
+}
+
+/// The source of the HDR10+ metadata that RPUs are generated from
+pub(crate) enum Hdr10PlusOrigin {
+    /// The track's own HDR10+ metadata
+    Track,
+    /// A picked JSON
+    File(PathBuf),
+    /// The JSON the chain's measuring step writes
+    Measured,
+}
+
+/// What the measuring step needs of a chain's picture. `chain` takes it
+/// from the probe
+pub(crate) struct Hdr10PlusMeasure {
+    /// ffmpeg's filters on the decoded picture. An encoded track gets the
+    /// encode's crop and scale
+    pub(crate) filters: Vec<String>,
+    /// Whether the picture's black is at code 0 and its white at 1023
+    pub(crate) full_range: bool,
+    pub(crate) siting: ChromaSiting,
+}
+
+impl Hdr10PlusMeasure {
+    /// What measuring the picture of `video` needs. `encode` is the track's
+    /// encode. Its crop and scale make the picture the output shows
+    fn of(video: &VideoTrack, encode: Option<VideoEncode>) -> Hdr10PlusMeasure {
+        Hdr10PlusMeasure {
+            filters: ffmpeg::measure_filters(encode, video),
+            full_range: ffmpeg::decodes_full_range(video),
+            siting: ChromaSiting::from_ffprobe(video.chroma_location.as_deref()),
+        }
+    }
 }
 
 /// What the Matroska copy makes of a kept track's chain
@@ -81,6 +122,14 @@ pub(crate) enum Pass {
         /// The nanoseconds one frame of the source track lasts
         frame_duration: Option<u64>,
     },
+}
+
+/// The metadata files that the steps before a chain's passes write
+struct MadeBefore {
+    /// The RPU file generated from HDR10+ metadata
+    generated: Option<PathBuf>,
+    /// The HDR10+ JSON measured from the picture
+    measured: Option<PathBuf>,
 }
 
 /// A track's encode in the scratch file ffmpeg wrote
@@ -158,15 +207,15 @@ impl Pass {
     /// The carry of the track numbered `track` in `source`. `None` for a
     /// pass that is not a carry.
     ///
-    /// `name` is how a message names the track. `generated` is the RPU
-    /// file a step before the pass writes. The carry reads no encode and
-    /// writes no file. The caller sets those fields
+    /// `name` is how a message names the track. `made_before` holds the
+    /// metadata files that the steps before the passes write. The carry
+    /// reads no encode and writes no file. The caller sets those fields
     fn carry_of(
         &self,
         name: String,
         source: PathBuf,
         track: u64,
-        generated: Option<&Path>,
+        made_before: &MadeBefore,
     ) -> Option<Carry> {
         let Pass::Carry {
             dolby_vision,
@@ -177,7 +226,7 @@ impl Pass {
         else {
             return None;
         };
-        let (rpu_in, hdr10plus_in) = self.metadata_files_read(generated);
+        let (rpu_in, hdr10plus_in) = self.metadata_files_read(made_before);
 
         Some(Carry {
             source,
@@ -215,18 +264,18 @@ impl Pass {
 
     /// The Dolby Vision pass from `input` to `output`, with the intents
     /// of this pass and the metadata files it writes into the frames. It
-    /// writes no metadata file. `generated` is the RPU file made before
-    /// the passes
+    /// writes no metadata file. `made_before` holds the metadata files that
+    /// the steps before the passes write
     fn conversion(
         &self,
         input: PathBuf,
         format: StreamFormat,
         track: Option<u64>,
         output: Option<PathBuf>,
-        generated: Option<&Path>,
+        made_before: &MadeBefore,
     ) -> Conversion {
         let (dolby_vision, hdr10plus) = self.intents();
-        let (rpu_in, hdr10plus_in) = self.metadata_files_read(generated);
+        let (rpu_in, hdr10plus_in) = self.metadata_files_read(made_before);
 
         Conversion {
             input,
@@ -244,20 +293,24 @@ impl Pass {
     }
 
     /// The RPU file and the HDR10+ JSON the pass writes into the frames.
-    /// `generated` is the RPU file made before the passes
-    fn metadata_files_read(&self, generated: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
+    /// `made_before` holds the metadata files that the steps before the
+    /// passes write
+    fn metadata_files_read(&self, made_before: &MadeBefore) -> (Option<PathBuf>, Option<PathBuf>) {
         let (dolby_vision, hdr10plus) = self.intents();
         let rpus = dolby_vision.as_ref().and_then(|dv| match &dv.source {
             RpuSource::Track => None,
-            RpuSource::File(path) => Some(path.clone()),
+            RpuSource::File(path) => Some(path.as_path()),
             RpuSource::Hdr10Plus { .. } | RpuSource::MeasuredHdr10Plus { .. } => {
-                generated.map(Path::to_owned)
+                made_before.generated.as_deref()
             }
         });
-        // TODO: the measured JSON for `Hdr10Plus::Measured`
-        let json = hdr10plus.as_ref().and_then(Hdr10Plus::file);
+        let json = hdr10plus.as_ref().and_then(|hdr10plus| match hdr10plus {
+            Hdr10Plus::Drop => None,
+            Hdr10Plus::File(path) => Some(path.as_path()),
+            Hdr10Plus::Measured => made_before.measured.as_deref(),
+        });
 
-        (rpus, json.map(Path::to_owned))
+        (rpus.map(Path::to_owned), json.map(Path::to_owned))
     }
 }
 
@@ -283,7 +336,8 @@ pub(crate) fn chains(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Chain> {
 }
 
 /// The chain of `track`. A track whose metadata is extracted but whose
-/// stream stays as it is gets a pass that only reads
+/// stream stays as it is gets a pass that only reads. A track whose
+/// measured HDR10+ alone is extracted gets no pass
 fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chain> {
     let probe = probes.get(track.source)?;
     let video = probe.video(track.id)?;
@@ -300,10 +354,39 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
     };
     let rpu_out = extracted(ExtractRef::Rpu(track));
     let hdr10plus_out = extracted(ExtractRef::Hdr10Plus(track));
+    let track_out = extracted(ExtractRef::Track(track));
 
     let container = &probe.container;
+    let encode = set.and_then(|set| set.encode);
+    let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
+    let measures_hdr10plus = set.is_some_and(|set| set.hdr10plus == Some(Hdr10Plus::Measured));
+    let generates_from_measurement =
+        dolby_vision.is_some_and(|dv| matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. }));
+    let hdr10plus_measure = (measures_hdr10plus || generates_from_measurement)
+        .then(|| Hdr10PlusMeasure::of(video, encode));
+    // nothing but the measured HDR10+ is extracted: the measuring step
+    // writes it, and no pass reads the stream
+    let measured_only = measures_hdr10plus
+        && hdr10plus_out.is_some()
+        && dolby_vision.is_none()
+        && rpu_out.is_none()
+        && !spec.new_file_keeps(track)
+        && track_out.is_none()
+        && encode.is_none();
+    if measured_only {
+        return Some(Chain {
+            track,
+            hdr10plus_measure,
+            generate: None,
+            passes: Vec::new(),
+            extraction: None,
+            rpu_out: None,
+            hdr10plus_out,
+        });
+    }
+
     let carried = carries_rpu(video, set, container) || carries_hdr10plus(video, set, container);
-    let mut passes = match (set, set.and_then(|set| set.encode)) {
+    let mut passes = match (set, encode) {
         (Some(set), Some(encode)) if carried => vec![Pass::carry(set, encode, video)],
         // nothing is carried across the encode, so the encode run alone
         // makes the track
@@ -322,26 +405,33 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
         // mkvextract writes the track's own extraction
         None
     } else {
-        extracted(ExtractRef::Track(track))
+        track_out
     };
 
-    let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
-    let generate = dolby_vision.and_then(|dv| match &dv.source {
-        RpuSource::Hdr10Plus { peak, file } => Some(Generated {
-            file: file.clone(),
-            peak: *peak,
+    let generate = dolby_vision.and_then(|dv| {
+        let (origin, peak) = match &dv.source {
+            RpuSource::Hdr10Plus { peak, file: None } => (Hdr10PlusOrigin::Track, *peak),
+            RpuSource::Hdr10Plus {
+                peak,
+                file: Some(file),
+            } => (Hdr10PlusOrigin::File(file.clone()), *peak),
+            RpuSource::MeasuredHdr10Plus { peak } => (Hdr10PlusOrigin::Measured, *peak),
+            RpuSource::Track | RpuSource::File(_) => return None,
+        };
+
+        Some(Generated {
+            origin,
+            peak,
             // validate refuses a generated RPU without L6 values, so such a
             // spec is planned but never run
             level6: dv.level6.or_else(|| video.level6()).unwrap_or_default(),
             cm_version: dv.cm_version,
-        }),
-        RpuSource::Track | RpuSource::File(_) => None,
-        // TODO: RPUs generated from the measured JSON
-        RpuSource::MeasuredHdr10Plus { .. } => None,
+        })
     });
 
     Some(Chain {
         track,
+        hdr10plus_measure,
         generate,
         passes,
         extraction,
@@ -390,7 +480,7 @@ impl Chain {
         kept: bool,
         encoded: Option<ScratchEncode<'_>>,
     ) -> Option<Converted> {
-        let generated = self.generated(graph, source, format, number);
+        let made_before = self.made_before(graph, source, format, number);
         let (mut input, mut format, mut number) = (source.to_owned(), format, number);
         let mut converted = None;
         for (i, pass) in self.passes.iter().enumerate() {
@@ -408,17 +498,15 @@ impl Chain {
             let node = match pass {
                 Pass::Dovi { .. } => {
                     let written = output.clone();
-                    let generated = generated.as_deref();
                     converting(Conversion {
                         rpu_out,
                         hdr10plus_out,
-                        ..pass.conversion(input, format, number, written, generated)
+                        ..pass.conversion(input, format, number, written, &made_before)
                     })
                 }
                 Pass::Carry { .. } => {
-                    let generated = generated.as_deref();
                     let carry = number
-                        .and_then(|track| pass.carry_of(self.name(), input, track, generated));
+                        .and_then(|track| pass.carry_of(self.name(), input, track, &made_before));
                     let (Some(carry), Some(_)) = (carry, &output) else {
                         break;
                     };
@@ -455,16 +543,15 @@ impl Chain {
 
     /// What the Matroska copy makes of the track numbered `number` in
     /// `source`. It converts the frames of a track that is not encoded,
-    /// and carries the metadata of an encoded one. The step that
-    /// generates the track's RPUs is inserted into `graph`
+    /// and carries the metadata of an encoded one. The steps that measure
+    /// the track's HDR10+ and that generate its RPUs are added to `graph`
     pub(crate) fn rewritten(&self, graph: &mut Graph, source: &Path, number: u64) -> Rewritten {
-        let pass = &self.passes[0];
+        let pass = (self.passes.first()).expect("a chain with no pass keeps no track");
         let format = StreamFormat::Matroska;
-        let generated = self.generated(graph, source, format, Some(number));
-        let generated = generated.as_deref();
+        let made_before = self.made_before(graph, source, format, Some(number));
         let (rpu_out, hdr10plus_out) = (self.rpu_out.clone(), self.hdr10plus_out.clone());
 
-        match pass.carry_of(self.name(), source.to_owned(), number, generated) {
+        match pass.carry_of(self.name(), source.to_owned(), number, &made_before) {
             Some(carry) => Rewritten::Carry(Carry {
                 rpu_out,
                 hdr10plus_out,
@@ -473,7 +560,7 @@ impl Chain {
             None => Rewritten::Conversion(Conversion {
                 rpu_out,
                 hdr10plus_out,
-                ..pass.conversion(source.to_owned(), format, Some(number), None, generated)
+                ..pass.conversion(source.to_owned(), format, Some(number), None, &made_before)
             }),
         }
     }
@@ -483,51 +570,124 @@ impl Chain {
         format!("video #{}", self.track)
     }
 
+    /// Adds the steps before the passes to `graph` and returns the metadata
+    /// files they write. They read the track numbered `number` in
+    /// `source`, whose `format` numbers it
+    fn made_before(
+        &self,
+        graph: &mut Graph,
+        source: &Path,
+        format: StreamFormat,
+        number: Option<u64>,
+    ) -> MadeBefore {
+        let measured = self.measured(graph, source, format, number);
+        let generated = self.generated(graph, source, format, number, measured.as_deref());
+
+        MadeBefore {
+            generated,
+            measured,
+        }
+    }
+
     /// The RPU file the chain generates before its passes, with its step
-    /// added to `graph`
+    /// added to `graph`. `measured` is the JSON the chain's measuring step
+    /// writes
     fn generated(
         &self,
         graph: &mut Graph,
         source: &Path,
         format: StreamFormat,
         number: Option<u64>,
+        measured: Option<&Path>,
     ) -> Option<PathBuf> {
         let generated = self.generate.as_ref()?;
         let path = graph.scratch_path("rpu.bin");
-        graph.add(generated.node(source, format, number, path.clone()));
+        graph.add(generated.node(source, format, number, path.clone(), measured));
 
         Some(path)
+    }
+
+    /// The HDR10+ JSON the chain measures before its passes, with its step
+    /// added to `graph`. The step reads the track numbered `number` in
+    /// `source`, whose `format` numbers it. A chain with no pass writes the
+    /// JSON as the track's HDR10+ extraction. Any other chain writes it to
+    /// scratch. Its last pass writes the extraction from the output's
+    /// frames
+    fn measured(
+        &self,
+        graph: &mut Graph,
+        source: &Path,
+        format: StreamFormat,
+        number: Option<u64>,
+    ) -> Option<PathBuf> {
+        let measure = self.hdr10plus_measure.as_ref()?;
+        let output = match &self.hdr10plus_out {
+            Some(extraction) if self.passes.is_empty() => extraction.clone(),
+            _ => graph.scratch_path("json"),
+        };
+        let measurement = Measurement {
+            input: source.to_owned(),
+            format,
+            track: number,
+            name: self.name(),
+            filters: measure.filters.clone(),
+            full_range: measure.full_range,
+            siting: measure.siting,
+            output: output.clone(),
+        };
+        graph.add(Node {
+            step: Step::MeasureHdr10Plus(Box::new(measurement)),
+            reads: vec![source.to_owned()],
+            writes: vec![output.clone()],
+            rewrites: None,
+        });
+
+        Some(output)
     }
 }
 
 impl Generated {
     /// The step that writes the RPU file `path`. It reads the HDR10+
-    /// metadata of the track numbered `track` in `source`, or the picked
-    /// file
-    fn node(&self, source: &Path, format: StreamFormat, track: Option<u64>, path: PathBuf) -> Node {
+    /// metadata of the track numbered `track` in `source`, the picked JSON,
+    /// or `measured`. `measured` is the JSON the chain's measuring step
+    /// writes
+    fn node(
+        &self,
+        source: &Path,
+        format: StreamFormat,
+        track: Option<u64>,
+        path: PathBuf,
+        measured: Option<&Path>,
+    ) -> Node {
         let generate = Generate::new(path.clone(), self.peak, self.level6, self.cm_version);
-        let Some(json) = &self.file else {
-            return converting(Conversion {
-                input: source.to_owned(),
-                format,
-                track,
-                output: None,
-                dolby_vision: None,
-                hdr10plus: None,
-                rpu_in: None,
-                hdr10plus_in: None,
-                rpu_out: None,
-                hdr10plus_out: None,
-                generate: Some(generate),
-            });
+        let json = match &self.origin {
+            Hdr10PlusOrigin::File(json) => json.as_path(),
+            Hdr10PlusOrigin::Measured => {
+                measured.expect("a chain that generates from a measurement measures")
+            }
+            Hdr10PlusOrigin::Track => {
+                return converting(Conversion {
+                    input: source.to_owned(),
+                    format,
+                    track,
+                    output: None,
+                    dolby_vision: None,
+                    hdr10plus: None,
+                    rpu_in: None,
+                    hdr10plus_in: None,
+                    rpu_out: None,
+                    hdr10plus_out: None,
+                    generate: Some(generate),
+                });
+            }
         };
 
         Node {
             step: Step::Generate {
-                json: json.clone(),
+                json: json.to_owned(),
                 generate,
             },
-            reads: vec![json.clone()],
+            reads: vec![json.to_owned()],
             writes: vec![path],
             rewrites: None,
         }
