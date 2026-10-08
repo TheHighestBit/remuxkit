@@ -1,10 +1,13 @@
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use hdr10plus::hevc::encode_hevc_from_json;
-use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, JsonInfo, SceneInfoSummary};
+use hdr10plus::metadata_json::{
+    Hdr10PlusJsonMetadata, JsonInfo, LuminanceParameters, SceneInfoSummary, ToolInfo,
+};
+use serde::Serialize;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::rpu::describe;
@@ -305,9 +308,126 @@ pub(super) fn scenes(summary: &SceneInfoSummary, frames: usize) -> Option<Vec<(u
     (next == frames).then_some(scenes)
 }
 
+/// Writes an HDR10+ JSON of profile A one scene at a time, without holding
+/// it whole. Each frame takes a line
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the measuring step, still to come, writes its JSON"
+    )
+)]
+pub(crate) struct Hdr10PlusJsonWriter<W: Write> {
+    out: W,
+    summary: SceneInfoSummary,
+    frames_written: usize,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the measuring step, still to come, writes its JSON"
+    )
+)]
+impl<W: Write> Hdr10PlusJsonWriter<W> {
+    /// Writes the start of the JSON into `out`
+    pub(crate) fn new(mut out: W) -> io::Result<Hdr10PlusJsonWriter<W>> {
+        let info = JsonInfo {
+            profile: "A".to_owned(),
+            version: "1.0".to_owned(),
+        };
+        out.write_all(br#"{"JSONInfo":"#)?;
+        serde_json::to_writer(&mut out, &info)?;
+        out.write_all(br#","SceneInfo":["#)?;
+
+        Ok(Hdr10PlusJsonWriter {
+            out,
+            summary: SceneInfoSummary::default(),
+            frames_written: 0,
+        })
+    }
+
+    /// Writes the next scene as `frames` frames that each carry
+    /// `luminance_parameters`
+    pub(crate) fn write_scene(
+        &mut self,
+        luminance_parameters: &LuminanceParameters,
+        frames: usize,
+    ) -> io::Result<()> {
+        let scene_id = self.summary.scene_first_frame_index.len();
+        for scene_frame_index in 0..frames {
+            let sequence_frame_index = self.frames_written + scene_frame_index;
+            let separator: &[u8] = if sequence_frame_index == 0 {
+                b"\n"
+            } else {
+                b",\n"
+            };
+            self.out.write_all(separator)?;
+            let frame = WrittenFrame {
+                luminance_parameters,
+                number_of_windows: 1,
+                targeted_system_display_maximum_luminance: 0,
+                scene_frame_index,
+                scene_id,
+                sequence_frame_index,
+            };
+            serde_json::to_writer(&mut self.out, &frame)?;
+        }
+
+        self.summary
+            .scene_first_frame_index
+            .push(self.frames_written);
+        self.summary.scene_frame_numbers.push(frames);
+        self.frames_written += frames;
+
+        Ok(())
+    }
+
+    /// Writes the scene summary and the end of the JSON. Returns `out`,
+    /// flushed
+    pub(crate) fn finish(mut self) -> io::Result<W> {
+        let tool = ToolInfo {
+            tool: "remuxkit".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        };
+        self.out.write_all(b"\n]")?;
+        self.out.write_all(br#","SceneInfoSummary":"#)?;
+        serde_json::to_writer(&mut self.out, &self.summary)?;
+        self.out.write_all(br#","ToolInfo":"#)?;
+        serde_json::to_writer(&mut self.out, &tool)?;
+        self.out.write_all(b"}\n")?;
+        self.out.flush()?;
+
+        Ok(self.out)
+    }
+}
+
+/// One frame of an HDR10+ JSON of profile A. It has no `BezierCurveData`
+/// key. `Hdr10PlusJsonMetadata` would write that key as null
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the measuring step, still to come, writes its JSON"
+    )
+)]
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct WrittenFrame<'a> {
+    luminance_parameters: &'a LuminanceParameters,
+    number_of_windows: u8,
+    targeted_system_display_maximum_luminance: u32,
+    scene_frame_index: usize,
+    scene_id: usize,
+    sequence_frame_index: usize,
+}
+
 #[cfg(test)]
 mod tests {
-    use hdr10plus::metadata_json::MetadataJsonRoot;
+    use std::io::BufWriter;
+
+    use hdr10plus::metadata_json::{LuminanceDistributions, MetadataJsonRoot};
 
     use super::*;
     use crate::dovi::rpu_info;
@@ -405,5 +525,62 @@ mod tests {
         let unframed = hdr10plus_json(&[r#"{"SceneId": 0}"#.to_owned()]);
         assert!(reason(unframed).contains("missing field"));
         assert!(reason("[]".to_owned()).contains("expected"));
+    }
+
+    #[test]
+    fn a_written_json_reads_back_as_the_passes_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("measured.json");
+        let luminance_parameters = |average| LuminanceParameters {
+            average_rgb: average,
+            luminance_distributions: LuminanceDistributions {
+                distribution_index: vec![1, 5, 10, 25, 50, 75, 90, 95, 99],
+                distribution_values: vec![10, 0, 255, 40, 50, 60, 70, 80, 90],
+            },
+            max_scl: vec![4000, 3900, 3800],
+        };
+        let out = BufWriter::new(File::create(&path).unwrap());
+        let mut writer = Hdr10PlusJsonWriter::new(out).unwrap();
+        writer.write_scene(&luminance_parameters(100), 3).unwrap();
+        writer.write_scene(&luminance_parameters(200), 2).unwrap();
+        writer.finish().unwrap();
+
+        assert_eq!(
+            hdr10plus_file(&path).unwrap(),
+            HdrMetadataFile::Hdr10Plus {
+                count: 5,
+                scenes_cover_frames: true,
+            }
+        );
+        let mut frames = Vec::new();
+        let summary = read_hdr10plus_json(File::open(&path).unwrap(), |_, frame| {
+            let average = frame.luminance_parameters.average_rgb;
+            let indices = (
+                frame.scene_id,
+                frame.scene_frame_index,
+                frame.sequence_frame_index,
+            );
+            frames.push((average, indices));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(scenes(&summary, 5), Some(vec![(0, 3), (3, 2)]));
+        assert_eq!(
+            frames,
+            [
+                (100, (0, 0, 0)),
+                (100, (0, 1, 1)),
+                (100, (0, 2, 2)),
+                (200, (1, 0, 3)),
+                (200, (1, 1, 4)),
+            ]
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let root = MetadataJsonRoot::parse(&text).unwrap();
+        assert_eq!(
+            (root.info.profile.as_str(), root.tool_info.tool.as_str()),
+            ("A", "remuxkit")
+        );
+        assert!(!text.contains("BezierCurveData"), "profile A has no curve");
     }
 }
