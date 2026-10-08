@@ -16,7 +16,7 @@ use super::convert::{Pass, Summary};
 use super::display_order::{Placed, Timestamps, display_numbers, is_irap};
 use super::extract::{Extracts, Repeated};
 use super::inject::Injection;
-use super::matroska::{Block, Source, with_parameter_sets};
+use super::matroska::{Source, with_parameter_sets};
 use super::rpu::PictureChange;
 use super::writer::{AnnexBWriter, NalWriter};
 use super::{
@@ -503,9 +503,9 @@ pub(crate) fn carry(
     let mut progress = Progress::new(source_len + encoded.len(), progress);
 
     let tick = source.timestamp_scale();
-    while let Some(Block { timestamp, nals }) = source.next()? {
+    while let Some(block) = source.next()? {
         cancelled()?;
-        carrying.source_frame(timestamp * tick, &nals)?;
+        carrying.source_frame(block.timestamp * tick, &block.nals)?;
         progress.at(source.bytes_read());
     }
 
@@ -515,13 +515,13 @@ pub(crate) fn carry(
     let tick = encoded.timestamp_scale();
     let parameter_sets = encoded.parameter_sets().to_vec();
     let mut decoded = 0;
-    while let Some(Block { timestamp, nals }) = encoded.next()? {
+    while let Some(block) = encoded.next()? {
         cancelled()?;
         let nals = match decoded {
-            0 => with_parameter_sets(nals, &parameter_sets),
-            _ => nals,
+            0 => with_parameter_sets(block.nals, &parameter_sets),
+            _ => block.nals,
         };
-        carrying.encoded_frame(nearest_millis(timestamp * tick), &nals, &mut out)?;
+        carrying.encoded_frame(nearest_millis(block.timestamp * tick), &nals, &mut out)?;
 
         decoded += 1;
         progress.at(source_len + encoded.bytes_read());

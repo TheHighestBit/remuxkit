@@ -20,6 +20,14 @@ pub(crate) mod matroska;
 pub mod ops;
 pub mod plan;
 pub mod probe;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the measuring step, still to come, decodes the frames"
+    )
+)]
+pub(crate) mod raw_frames;
 pub mod span;
 pub mod spec;
 #[cfg(feature = "test-util")]

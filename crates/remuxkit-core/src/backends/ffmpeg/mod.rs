@@ -18,6 +18,7 @@ pub(crate) use crop_detect::detect_crop;
 pub(crate) use log::Log;
 
 use super::{Job, JobHandle, blocking_command, command, pump};
+use crate::dovi::StreamFormat;
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::probe::{AudioTrack, ExtendedSurround, TrackCommon, VideoTrack};
@@ -409,6 +410,58 @@ fn missing_leading_frames_warning(
     leading.then(|| leading_frames_warning(&format!("video #{track}"), left_out))
 }
 
+/// The arguments, after the global ones, of a decode into raw frames. The
+/// stream comes on stdin. `format` says whether it is Matroska or a bare
+/// HEVC stream. `filters` run on the decoded picture. The frames go to
+/// stdout in YUV4MPEG2, one per decoded frame, in display order.
+///
+/// YUV4MPEG2's header gives the frames' size. ffmpeg may round a crop, so
+/// the size is unknown beforehand. `-strict -1` lets YUV4MPEG2 carry
+/// 10-bit samples
+pub(crate) fn decode_args(format: StreamFormat, filters: &[String]) -> Vec<OsString> {
+    let demuxer = match format {
+        StreamFormat::Matroska => "matroska",
+        StreamFormat::Raw => "hevc",
+    };
+    let mut args: Vec<OsString> = ["-f", demuxer, "-i", "pipe:0", "-map", "0:v:0"]
+        .map(OsString::from)
+        .into();
+    if !filters.is_empty() {
+        args.extend(["-vf".into(), filters.join(",").into()]);
+    }
+
+    let output = [
+        "-fps_mode",
+        "passthrough",
+        "-strict",
+        "-1",
+        "-f",
+        "yuv4mpegpipe",
+    ];
+    args.extend(output.map(OsString::from));
+    args.extend(["-pix_fmt", "yuv420p10le", "pipe:1"].map(OsString::from));
+
+    args
+}
+
+/// ffmpeg with `args` after the global ones, and with its stdin and stderr
+/// on pipes. The caller gives it its stdout. It is a std command, since a
+/// decode spawns it from a blocking thread
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the measuring step, still to come, decodes the frames"
+    )
+)]
+pub(crate) fn decode_command(ffmpeg: &Path, args: &[OsString]) -> std::process::Command {
+    let mut cmd = blocking_command(ffmpeg);
+    cmd.args(GLOBAL).args(args);
+    cmd.stdin(Stdio::piped()).stderr(Stdio::piped());
+
+    cmd
+}
+
 /// ffmpeg with `args` after the global ones, and with its stdin, stdout
 /// and stderr on pipes. It prints no progress. It is a std command, since
 /// the copy spawns it from a blocking thread
@@ -618,6 +671,33 @@ drop_frames=0
 speed=4.36x
 progress=end
 ";
+
+    #[test]
+    fn a_decode_reads_its_feed_and_writes_10_bit_frames_with_their_size() {
+        let args = |format, filters: &[&str]| {
+            let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
+            let args = decode_args(format, &filters);
+            args.iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        let output = "-fps_mode passthrough -strict -1 -f yuv4mpegpipe -pix_fmt yuv420p10le pipe:1";
+
+        assert_eq!(
+            args(StreamFormat::Matroska, &[]),
+            format!("-f matroska -i pipe:0 -map 0:v:0 {output}")
+        );
+        let filters = ["crop=3840:1600:0:280", "zscale=1920:800"];
+        assert_eq!(
+            args(StreamFormat::Raw, &filters),
+            format!(
+                "-f hevc -i pipe:0 -map 0:v:0 -vf {} {output}",
+                filters.join(",")
+            )
+        );
+    }
 
     #[test]
     fn progress_is_the_share_of_the_source_written() {

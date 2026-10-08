@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 pub(crate) use carry::{Carry, SplicedCarry};
+pub(crate) use display_order::is_irap;
 pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::Generate;
+pub(crate) use matroska::Source;
 pub(crate) use probe::first_rpu;
 pub(crate) use record::frame_duration;
 pub(crate) use record::{carried_mappings, mapping_edits};

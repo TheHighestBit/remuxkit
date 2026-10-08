@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use hevc_parser::hevc::{NAL_CRA_NUT, NAL_SEI_PREFIX, NAL_VPS, NALUnit};
+
 use crate::matroska::ebml::{Header, vint_length, write_element, write_master, write_vint};
 use crate::matroska::{FrameBuf, id};
 use crate::plan::PlanContext;
@@ -129,6 +131,81 @@ pub fn run_tool(tool: &Path, args: &[&str]) -> (String, String) {
     assert!(output.status.success(), "{args:?}: {stdout}{stderr}");
 
     (stdout, stderr)
+}
+
+/// Writes a lossless HEVC encode of `frames` to `to`. `muxer` is ffmpeg's
+/// name of the container, `matroska` or `hevc`. Each frame is yuv420p10le
+/// of `width` by `height`. The stream is tagged with BT.2020 colour and PQ
+pub fn lossless_hevc(
+    ffmpeg: &Path,
+    frames: &[Vec<u8>],
+    (width, height): (usize, usize),
+    muxer: &str,
+    to: &Path,
+) {
+    let raw = to.with_extension("yuv");
+    std::fs::write(&raw, frames.concat()).unwrap();
+    let size = format!("{width}x{height}");
+    let (raw, to) = (raw.to_string_lossy(), to.to_string_lossy());
+    let mut args = vec![
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p10le",
+    ];
+    args.extend(["-s", &size, "-r", "24", "-i", &raw, "-c:v", "libx265"]);
+    // the colour goes into the stream's VUI alone. ffmpeg's own colour
+    // options would convert the picture to it
+    let x265 =
+        "lossless=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error";
+    args.extend([
+        "-x265-params",
+        x265,
+        "-pix_fmt",
+        "yuv420p10le",
+        "-f",
+        muxer,
+        &to,
+    ]);
+    run_tool(ffmpeg, &args);
+}
+
+/// Writes a bare HEVC stream of open GOPs to `to`, cut at its first CRA
+/// picture. That picture's RASL pictures reference the GOP before it, so
+/// no decoder can show them
+pub fn open_gop_cut_at_cra(ffmpeg: &Path, to: &Path) {
+    let whole = to.with_extension("whole.hevc");
+    let x265 = "keyint=24:min-keyint=24:open-gop=1:bframes=4:repeat-headers=1:log-level=error";
+    hevc_source(ffmpeg, &[], &["-x265-params", x265, "-f", "hevc"], &whole);
+    let stream = std::fs::read(&whole).unwrap();
+
+    // where each unit's NAL header starts, and its type
+    let units: Vec<(usize, u8)> = (2..stream.len())
+        .filter(|&at| stream[at - 2..=at] == [0, 0, 1] && at + 3 < stream.len())
+        .map(|at| (at + 1, stream[at + 1] >> 1))
+        .collect();
+    let starts_picture =
+        |&(at, kind): &(usize, u8)| NALUnit::is_type_slice(kind) && stream[at + 2] & 0x80 != 0;
+    let first_picture = units.iter().find(|unit| starts_picture(unit)).unwrap().0;
+    let cra = (units.iter())
+        .find(|unit| unit.1 == NAL_CRA_NUT && unit.0 > first_picture && starts_picture(unit))
+        .unwrap();
+    // the parameter sets, the delimiter and the SEI x265 writes in front of
+    // it belong to its access unit
+    let before = units.iter().take_while(|unit| unit.0 < cra.0).count();
+    let first_of_unit = units[..before]
+        .iter()
+        .rev()
+        .take_while(|(_, kind)| (NAL_VPS..=NAL_SEI_PREFIX).contains(kind))
+        .last()
+        .unwrap_or(cra);
+    // the start code before the header
+    let start = first_of_unit.0 - 3;
+
+    std::fs::write(to, &stream[start..]).unwrap();
 }
 
 pub fn common(index: u32) -> TrackCommon {

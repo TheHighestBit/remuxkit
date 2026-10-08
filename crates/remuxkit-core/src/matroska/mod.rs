@@ -18,7 +18,7 @@ use std::io;
 #[cfg(test)]
 pub(crate) use check::check;
 pub(crate) use copy::{Copier, CopyEdits};
-pub(crate) use feed::FeedPart;
+pub(crate) use feed::{FeedPart, read_track_entry, write_feed_frame, write_feed_start};
 pub(crate) use splice::{Encoded, EncodedBlock, EncodedStream};
 pub(crate) use tracks::{
     BlockAdditionMapping, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, codec_private,

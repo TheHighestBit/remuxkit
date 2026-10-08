@@ -125,6 +125,15 @@ pub(crate) struct Source {
 pub(crate) struct Block<'a> {
     pub(crate) timestamp: u64,
     pub(crate) nals: Vec<Nal<'a>>,
+    /// The block's frame as the file stores it
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the measuring step, still to come, decodes the frames"
+        )
+    )]
+    pub(crate) frame: crate::matroska::Frame<'a>,
 }
 
 impl Source {
@@ -174,17 +183,29 @@ impl Source {
     }
 
     /// The length of the file in bytes
-    pub(super) fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         self.len
     }
 
     /// How many bytes of the file have been read
-    pub(super) fn bytes_read(&self) -> u64 {
+    pub(crate) fn bytes_read(&self) -> u64 {
         self.position.load(Relaxed)
     }
 
+    /// The number of the picked track
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the measuring step, still to come, decodes the frames"
+        )
+    )]
+    pub(crate) fn track_number(&self) -> u64 {
+        self.number
+    }
+
     /// The nanoseconds one tick of a block's timestamp lasts
-    pub(super) fn timestamp_scale(&self) -> u64 {
+    pub(crate) fn timestamp_scale(&self) -> u64 {
         self.file.info().timestamp_scale().get()
     }
 
@@ -211,6 +232,7 @@ impl Source {
                 return Ok(Some(Block {
                     timestamp: self.frame.timestamp,
                     nals: units(&self.frame.data, self.record.length_size),
+                    frame: &self.frame.data,
                 }));
             }
         }
@@ -349,16 +371,16 @@ pub(crate) fn matroska<W: NalWriter>(
     let mut timestamps = Timestamps::default();
     let mut decoded = 0;
 
-    while let Some(Block { timestamp, nals }) = source.next()? {
+    while let Some(block) = source.next()? {
         if cancel.load(Relaxed) {
             return Err(Failure::Cancelled);
         }
-        pass.placed(timestamps.push(timestamp, is_irap(&nals)))?;
+        pass.placed(timestamps.push(block.timestamp, is_irap(&block.nals)))?;
         pass.begin_unit(decoded)?;
 
         let nals = match decoded {
-            0 => with_parameter_sets(nals, &parameter_sets),
-            _ => nals,
+            0 => with_parameter_sets(block.nals, &parameter_sets),
+            _ => block.nals,
         };
         for nal in nals {
             pass.nal(nal)?;
