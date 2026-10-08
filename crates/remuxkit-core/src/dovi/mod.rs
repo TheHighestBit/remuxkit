@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicBool;
 
 pub(crate) use carry::{Carry, SplicedCarry};
 pub(crate) use display_order::is_irap;
+pub(crate) use files::Hdr10PlusJsonWriter;
 pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::Generate;
 pub(crate) use matroska::Source;

@@ -394,6 +394,20 @@ pub(crate) fn leading_frames_warning(name: &str, frames: u64) -> String {
     )
 }
 
+/// The warning of a measurement whose decode left out the first `frames`
+/// frames of a track. `name` is the track as the message names it:
+/// `video #0`
+pub(crate) fn measured_leading_frames_warning(name: &str, frames: u64) -> String {
+    let (frames, take) = match frames {
+        1 => ("1 frame".to_owned(), "takes"),
+        n => (format!("{n} frames"), "take"),
+    };
+
+    format!(
+        "{name}: {frames} before the first keyframe cannot be decoded, and {take} the HDR10+ measured for the first scene"
+    )
+}
+
 /// The warning of a run that encoded fewer frames than the source track
 /// holds. `counted` is the track and its source's frame count. `encoded`
 /// is the last frame count of the progress. More than
@@ -449,10 +463,7 @@ pub(crate) fn decode_args(format: StreamFormat, filters: &[String]) -> Vec<OsStr
 /// decode spawns it from a blocking thread
 #[cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "the measuring step, still to come, decodes the frames"
-    )
+    expect(dead_code, reason = "the plan, still to come, runs the measuring step")
 )]
 pub(crate) fn decode_command(ffmpeg: &Path, args: &[OsString]) -> std::process::Command {
     let mut cmd = blocking_command(ffmpeg);

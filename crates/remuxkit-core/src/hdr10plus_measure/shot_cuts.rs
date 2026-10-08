@@ -63,6 +63,16 @@ impl LumaBlocks {
         self.rows
     }
 
+    /// How many blocks a row of blocks has
+    pub(crate) fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// The rows of luma samples that `block_rows` cover
+    pub(crate) fn luma_rows(&self, block_rows: Range<usize>) -> Range<usize> {
+        block_rows.start * self.side..block_rows.end * self.side
+    }
+
     /// How many luma samples the blocks cover
     fn samples(&self) -> usize {
         self.len() * self.side * self.side

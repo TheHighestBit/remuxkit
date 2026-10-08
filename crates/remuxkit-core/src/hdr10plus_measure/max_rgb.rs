@@ -177,7 +177,9 @@ impl YcbcrToRgb {
         self.luma_plane_len() + 2 * self.chroma_plane_len()
     }
 
-    fn luma_plane_len(&self) -> usize {
+    /// How many bytes the luma plane of a frame takes. A frame starts with
+    /// it
+    pub(crate) fn luma_plane_len(&self) -> usize {
         2 * self.width * self.height
     }
 
@@ -193,13 +195,22 @@ impl YcbcrToRgb {
         self.height.div_ceil(2)
     }
 
-    /// Converts each pixel of `rows` in `frame` to its R', G' and B', row by
-    /// row. `pixel` receives the three values. Each is clipped to [0, 1]
-    pub(crate) fn each_pixel(
+    /// Converts the pixels of `rows` in `frame` to R', G' and B', a row at a
+    /// time. Each value is clipped to [0, 1]. `row` is called once per row.
+    /// Its first argument holds each pixel's largest of the three. Its
+    /// second is the row's largest R', G' and B'.
+    ///
+    /// A whole row is converted before `row` is called. A loop with no call
+    /// in it runs about twice as fast as one call per pixel
+    #[expect(
+        clippy::manual_clamp,
+        reason = "clamp keeps a NaN, and that makes the conversion 8 % slower"
+    )]
+    pub(crate) fn each_row(
         &self,
         frame: &[u8],
         rows: Range<usize>,
-        mut pixel: impl FnMut([f64; 3]),
+        mut row: impl FnMut(&[f64], [f64; 3]),
     ) {
         let chroma_len = self.chroma_plane_len();
         let (luma_plane, chroma_planes) = frame.split_at(self.luma_plane_len());
@@ -207,21 +218,27 @@ impl YcbcrToRgb {
         let mut blend = vec![0; self.chroma_width()];
         let mut cb_row = vec![0; self.width];
         let mut cr_row = vec![0; self.width];
+        let mut max_e = vec![0.0; self.width];
 
-        for row in rows {
-            self.interpolate_chroma_row(cb_plane, row, &mut blend, &mut cb_row);
-            self.interpolate_chroma_row(cr_plane, row, &mut blend, &mut cr_row);
-            let (luma_row, _) = luma_plane[2 * row * self.width..][..2 * self.width].as_chunks();
-            for ((&luma, &cb), &cr) in luma_row.iter().zip(&cb_row).zip(&cr_row) {
+        for row_index in rows {
+            self.interpolate_chroma_row(cb_plane, row_index, &mut blend, &mut cb_row);
+            self.interpolate_chroma_row(cr_plane, row_index, &mut blend, &mut cr_row);
+            let luma_row = &luma_plane[2 * row_index * self.width..][..2 * self.width];
+            let (luma_row, _) = luma_row.as_chunks();
+            let mut largest = [0.0_f64; 3];
+            let pixels = luma_row.iter().zip(&cb_row).zip(&cr_row).zip(&mut max_e);
+            for (((&luma, &cb), &cr), pixel_max_e) in pixels {
                 let y = self.luma_of_code[usize::from(sample_code(luma))];
                 let cb = (f64::from(cb) - CHROMA_ZERO) * self.chroma_scale;
                 let cr = (f64::from(cr) - CHROMA_ZERO) * self.chroma_scale;
-                pixel([
-                    (y + R_CR * cr).clamp(0.0, 1.0),
-                    (y - G_CB * cb - G_CR * cr).clamp(0.0, 1.0),
-                    (y + B_CB * cb).clamp(0.0, 1.0),
-                ]);
+                let r = (y + R_CR * cr).max(0.0).min(1.0);
+                let g = (y - G_CB * cb - G_CR * cr).max(0.0).min(1.0);
+                let b = (y + B_CB * cb).max(0.0).min(1.0);
+                largest = super::larger_per_channel(largest, [r, g, b]);
+                *pixel_max_e = r.max(g).max(b);
             }
+
+            row(&max_e, largest);
         }
     }
 
@@ -253,8 +270,10 @@ fn sample_code(sample: [u8; 2]) -> u16 {
 /// ST 2084's EOTF over [0, 1], as a cubic Hermite table of exact values
 /// and slopes. Its largest error is under 2e-12
 pub(crate) struct PqEotf {
-    /// Each node's value and its slope over one step
-    nodes: Vec<(f64, f64)>,
+    /// The cubic of each step, in powers of how far into the step `e` is.
+    /// The step's value at its start comes first. Then come the factors of
+    /// the first, second and third power
+    steps: Vec<[f64; 4]>,
     /// The E' up to which the EOTF is 0. Below it, the table's cubic is a
     /// few 1e-15 off 0. A statistic rounded up would be one unit too high
     black: f64,
@@ -263,13 +282,23 @@ pub(crate) struct PqEotf {
 impl PqEotf {
     pub(crate) fn new() -> PqEotf {
         let step = 1.0 / EOTF_STEPS as f64;
+        // the value and the slope over one step at each node
         let node = |index: usize| {
             let e = index as f64 * step;
             (pq_eotf(e), pq_eotf_slope(e) * step)
         };
+        let cubic = |index: usize| {
+            let ((value, slope), (next_value, next_slope)) = (node(index), node(index + 1));
+            [
+                value,
+                slope,
+                3.0 * (next_value - value) - 2.0 * slope - next_slope,
+                2.0 * (value - next_value) + slope + next_slope,
+            ]
+        };
 
         PqEotf {
-            nodes: (0..=EOTF_STEPS).map(node).collect(),
+            steps: (0..EOTF_STEPS).map(cubic).collect(),
             black: C1.powf(M2),
         }
     }
@@ -284,14 +313,9 @@ impl PqEotf {
         let x = e * EOTF_STEPS as f64;
         let index = (x as usize).min(EOTF_STEPS - 1);
         let t = x - index as f64;
-        let (t2, t3) = (t * t, t * t * t);
-        let (value, slope) = self.nodes[index];
-        let (next_value, next_slope) = self.nodes[index + 1];
+        let [value, first, second, third] = self.steps[index];
 
-        (2.0 * t3 - 3.0 * t2 + 1.0) * value
-            + (t3 - 2.0 * t2 + t) * slope
-            + (-2.0 * t3 + 3.0 * t2) * next_value
-            + (t3 - t2) * next_slope
+        value + t * (first + t * (second + t * third))
     }
 }
 
@@ -342,8 +366,8 @@ mod tests {
     fn max_rgb(to_rgb: &YcbcrToRgb, frame: &[u8]) -> Vec<f64> {
         let eotf = PqEotf::new();
         let mut values = Vec::new();
-        to_rgb.each_pixel(frame, 0..to_rgb.height, |[r, g, b]| {
-            values.push(eotf.linear(r.max(g).max(b)));
+        to_rgb.each_row(frame, 0..to_rgb.height, |max_e, _| {
+            values.extend(max_e.iter().map(|&e| eotf.linear(e)));
         });
 
         values

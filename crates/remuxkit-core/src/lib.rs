@@ -7,10 +7,7 @@ pub mod error;
 pub mod estimate;
 #[cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "the measuring step, still to come, measures the frames"
-    )
+    expect(dead_code, reason = "the plan, still to come, runs the measuring step")
 )]
 pub(crate) mod hdr10plus_measure;
 pub mod job;
@@ -22,10 +19,7 @@ pub mod plan;
 pub mod probe;
 #[cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "the measuring step, still to come, decodes the frames"
-    )
+    expect(dead_code, reason = "the plan, still to come, runs the measuring step")
 )]
 pub(crate) mod raw_frames;
 pub mod span;

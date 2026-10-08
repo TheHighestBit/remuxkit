@@ -64,6 +64,13 @@ pub enum JobError {
     #[error("the encode could not read or write a file")]
     EncodeIo(#[source] std::io::Error),
 
+    #[error("the measurement failed{}", error_list(errors))]
+    Measure { errors: Vec<String> },
+
+    /// A measurement could not read its source or write its JSON
+    #[error("the measurement could not read or write a file")]
+    MeasureIo(#[source] std::io::Error),
+
     #[error("failed to read the tool's output")]
     Io(#[from] std::io::Error),
 
