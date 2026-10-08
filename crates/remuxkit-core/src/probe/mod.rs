@@ -5,6 +5,7 @@ mod types;
 pub use types::*;
 
 pub use crate::dovi::{hdr10plus_file, rpu_file};
+pub(crate) use convert::pix_fmt_bit_depth;
 
 use std::path::Path;
 

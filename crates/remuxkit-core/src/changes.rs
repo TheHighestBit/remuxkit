@@ -2402,6 +2402,29 @@ mod tests {
     }
 
     #[test]
+    fn a_measured_hdr10plus_and_the_rpus_generated_from_it_have_lines() {
+        let measured = VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                source: RpuSource::MeasuredHdr10Plus {
+                    peak: PeakSource::MaxScl,
+                },
+                ..DolbyVision::default()
+            }),
+            hdr10plus: Some(Hdr10Plus::Measured),
+            encode: None,
+        };
+
+        assert_eq!(
+            video_lines(&pq(), measured, &HdrMetadataFiles::new()),
+            [
+                "video #0 Dolby Vision: none → P8.1",
+                "video #0 RPU: from measured HDR10+ · max-scl",
+                "video #0 HDR10+: measured",
+            ]
+        );
+    }
+
+    #[test]
     fn hdr10plus_from_a_file_and_the_metadata_extractions_have_lines() {
         let probe = pq();
         let video = TrackRef::input(0);

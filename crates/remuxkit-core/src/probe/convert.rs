@@ -544,7 +544,7 @@ fn hdr_format(raw: &RawStream) -> HdrFormat {
 /// ffprobe omits `bits_per_raw_sample` (common for HEVC). Trailing digits
 /// after a planar `p` marker are the depth ("yuv420p10le" -> 10); `None`
 /// when the name cannot be interpreted confidently
-fn pix_fmt_bit_depth(pix_fmt: &str) -> Option<u8> {
+pub(crate) fn pix_fmt_bit_depth(pix_fmt: &str) -> Option<u8> {
     let s = pix_fmt
         .strip_suffix("le")
         .or_else(|| pix_fmt.strip_suffix("be"))

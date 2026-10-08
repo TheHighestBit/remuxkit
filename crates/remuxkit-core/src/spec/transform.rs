@@ -831,10 +831,17 @@ pub enum Offer {
         level6: Option<Level6>,
         /// Whether the RPU is CM v4.0, so `CmVersion::V29` has blocks to remove
         cm_v40: bool,
+        /// Whether RPUs can be generated from HDR10+ measured from the
+        /// picture
+        measurable: bool,
     },
-    /// The track can carry ST 2094-40 metadata. `present` says whether
-    /// its frames carry it now
-    Hdr10Plus { present: bool },
+    /// The track can carry ST 2094-40 metadata
+    Hdr10Plus {
+        /// Whether the track's frames carry ST 2094-40 metadata now
+        present: bool,
+        /// Whether the picture can be measured for HDR10+
+        measurable: bool,
+    },
     /// A subtitle, which mkvmerge shifts and stretches as it writes it
     /// An audio or subtitle track, which mkvmerge shifts as it writes it,
     /// and stretches when it is a subtitle
@@ -931,6 +938,7 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
         .filter(|_| validate::dolby_vision_blocker(track, probe).is_none());
     let hdr10plus = has_hdr10plus(video);
     let (pq, hlg) = (is_pq(video), is_hlg(video));
+    let measurable = pq && validate::measure_blocker(video).is_none();
 
     // a file replaces the RPUs of any PQ or HLG picture
     if own.is_some() || pq || hlg {
@@ -943,10 +951,14 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
             active_area: own.and_then(|rpu| rpu.active_area),
             level6: own.and_then(|rpu| rpu.level6),
             cm_v40: own.is_some_and(|rpu| rpu.dm_version == 2),
+            measurable,
         });
     }
     if pq || hdr10plus {
-        out.push(Offer::Hdr10Plus { present: hdr10plus });
+        out.push(Offer::Hdr10Plus {
+            present: hdr10plus,
+            measurable,
+        });
     }
 
     out
@@ -1166,6 +1178,11 @@ pub(crate) fn is_pq(video: &VideoTrack) -> bool {
 pub(crate) fn is_wide_gamut(video: &VideoTrack) -> bool {
     colour_is(video, Colour::Primaries, 9, "bt2020")
         && colour_is(video, Colour::Matrix, 9, "bt2020nc")
+}
+
+/// Whether the base layer has the BT.2020 non-constant luminance matrix
+pub(super) fn is_bt2020_matrix(video: &VideoTrack) -> bool {
+    colour_is(video, Colour::Matrix, 9, "bt2020nc")
 }
 
 /// Whether the track's transfer is the one `code` and `name` stand for
@@ -1780,7 +1797,10 @@ mod tests {
         let plus = hdr10plus_track(true);
         assert_eq!(
             offers(TrackRef::input(0), &plus).pop(),
-            Some(Offer::Hdr10Plus { present: true })
+            Some(Offer::Hdr10Plus {
+                present: true,
+                measurable: false
+            })
         );
         assert!(offers(TrackRef::input(1), &plus).is_empty());
     }
@@ -1825,8 +1845,12 @@ mod tests {
                     active_area: None,
                     level6: None,
                     cm_v40: false,
+                    measurable: false,
                 },
-                Offer::Hdr10Plus { present: false },
+                Offer::Hdr10Plus {
+                    present: false,
+                    measurable: false
+                },
             ],
             "a PQ track takes a file, or a JSON to generate from"
         );
@@ -1853,6 +1877,35 @@ mod tests {
         video.common.codec = "h264".to_owned();
         video.common.codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
         assert!(metadata_offers(&avc).is_empty());
+    }
+
+    #[test]
+    fn a_pq_picture_that_can_be_measured_is_offered_a_measurement() {
+        let measurable = |present: bool, pix_fmt: &str| {
+            let mut probe = hdr10plus_track(present);
+            let Track::Video(video) = &mut probe.tracks[0] else {
+                unreachable!()
+            };
+            video.pix_fmt = Some(pix_fmt.to_owned());
+            video.color.matrix = Some("bt2020nc".to_owned());
+            metadata_offers(&probe)
+                .into_iter()
+                .map(|offer| match offer {
+                    Offer::DolbyVision { measurable, .. } | Offer::Hdr10Plus { measurable, .. } => {
+                        measurable
+                    }
+                    other => panic!("not a metadata offer: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(measurable(false, "yuv420p10le"), [true, true]);
+        assert_eq!(
+            measurable(true, "yuv420p10le"),
+            [true, true],
+            "its own HDR10+ too"
+        );
+        assert_eq!(measurable(false, "yuv422p10le"), [false, false]);
     }
 
     #[test]

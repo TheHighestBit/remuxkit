@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::transform::{
-    file_targets, has_hdr10plus, is_hevc, is_hlg, is_interlaced, is_pq, targets,
+    file_targets, has_hdr10plus, is_bt2020_matrix, is_hevc, is_hlg, is_interlaced, is_pq, targets,
 };
 use super::video_encode::chroma_halved;
 use super::{
@@ -17,8 +17,8 @@ use crate::changes::{Change, changes};
 use crate::ops;
 use crate::plan::PlanContext;
 use crate::probe::{
-    AudioTrack, ContainerInfo, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo, TrackCommon,
-    TrackKind, VideoTrack,
+    AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo,
+    TrackCommon, TrackKind, VideoTrack, pix_fmt_bit_depth,
 };
 
 /// A problem with a [`RemuxSpec`]
@@ -378,6 +378,12 @@ pub enum SpecError {
     #[error("track {track}: a generated RPU needs an L6 mastering display peak above 0 nits")]
     GeneratedLevel6WithoutPeak { track: TrackRef },
 
+    #[error("track {track} {blocker}")]
+    MeasureBlocked {
+        track: TrackRef,
+        blocker: MeasureBlocker,
+    },
+
     #[error("{subject} cannot be extracted: the output carries none")]
     NothingToExtract { subject: ExtractRef },
 }
@@ -687,6 +693,7 @@ impl RemuxSpec {
                         continue;
                     }
 
+                    let encoded = set.encode.is_some();
                     if let Some(dv) = &set.dolby_vision {
                         if dv.asks_nothing() && set.hdr10plus.is_none() {
                             errors.push(SpecError::DolbyVisionChangesNothing { track });
@@ -699,9 +706,8 @@ impl RemuxSpec {
                         };
                         // an encode leaves the RPUs out on its own, so
                         // removing them reads none
-                        let removed_by_encode =
-                            set.encode.is_some() && dv.target == DvTarget::Removed;
-                        match rpu_source(track, dv, video, probe, files) {
+                        let removed_by_encode = encoded && dv.target == DvTarget::Removed;
+                        match rpu_source(track, dv, video, probe, files, encoded) {
                             _ if removed_by_encode => {}
                             Err(blocker) => errors.push(blocker),
                             Ok(rpu) => {
@@ -719,9 +725,18 @@ impl RemuxSpec {
                                 .and_then(|()| checked_json(track, path, video, files, false));
                             errors.extend(checked.err());
                         }
+                        Some(Hdr10Plus::Measured) => {
+                            let checked = require_hevc(track, video)
+                                .and_then(|()| require_measurable(track, video, encoded));
+                            // RPUs generated from the measurement may have
+                            // reported this error already
+                            if let Err(error) = checked
+                                && !errors.contains(&error)
+                            {
+                                errors.push(error);
+                            }
+                        }
                         Some(Hdr10Plus::Drop) | None => {}
-                        // TODO: the measure gate
-                        Some(Hdr10Plus::Measured) => {}
                     }
                 }
                 Intents::Audio(_) | Intents::Subtitle(_) => {
@@ -1070,6 +1085,115 @@ fn in_place_blockers(spec: &RemuxSpec, context: &PlanContext) -> Vec<SpecError> 
     errors
 }
 
+/// Why the picture of a video track cannot be measured for HDR10+. Each
+/// message reads as the end of a sentence about the track
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+pub enum MeasureBlocker {
+    #[error("is {0}-bit: HDR10+ is measured only on a 10-bit picture")]
+    BitDepth(u8),
+
+    /// The chroma layout, such as `4:2:2`, or the pixel format when its
+    /// layout is not known. `None` when the track has no pixel format
+    #[error(
+        "is {}: HDR10+ is measured only on a 4:2:0 picture",
+        .0.as_deref().unwrap_or("of an unknown pixel format")
+    )]
+    Subsampling(Option<String>),
+
+    /// The matrix the track declares, or else the one its frames carry.
+    /// `None` when neither names a known one
+    #[error(
+        "{}: HDR10+ is measured only with the BT.2020 non-constant matrix",
+        matrix_phrase(.0.as_deref())
+    )]
+    Matrix(Option<String>),
+
+    #[error("is interlaced: HDR10+ is measured only on a progressive picture")]
+    Interlaced,
+
+    #[error("is turned by its container: the picture measured would not be the one shown")]
+    Turned,
+
+    #[error("is Dolby Vision profile 5: its picture is not HDR10")]
+    DolbyVisionProfile5,
+}
+
+/// How a message says which matrix a track has, such as `has the bt709
+/// matrix`
+fn matrix_phrase(matrix: Option<&str>) -> String {
+    match matrix {
+        Some(matrix) => format!("has the {matrix} matrix"),
+        None => "declares no matrix".to_owned(),
+    }
+}
+
+/// Why the picture of `video` cannot be measured for HDR10+. The transfer
+/// is not checked here
+pub(super) fn measure_blocker(video: &VideoTrack) -> Option<MeasureBlocker> {
+    if video.hdr.dolby_vision_profile() == Some(DvProfile::P5)
+        || video.rpu.is_some_and(|rpu| rpu.profile == 5)
+    {
+        return Some(MeasureBlocker::DolbyVisionProfile5);
+    }
+
+    let pix_fmt = video.pix_fmt.as_deref();
+    let depth =
+        (pix_fmt.filter(|pix_fmt| pix_fmt.starts_with("yuv420p"))).and_then(pix_fmt_bit_depth);
+    match depth {
+        Some(10) => {}
+        Some(depth) => return Some(MeasureBlocker::BitDepth(depth)),
+        None => {
+            let layout = pix_fmt.map(|pix_fmt| chroma_layout(pix_fmt).to_owned());
+            return Some(MeasureBlocker::Subsampling(layout));
+        }
+    }
+
+    if !is_bt2020_matrix(video) {
+        let declared = video.color.matrix.as_deref();
+        let decoded = (video.bitstream.as_ref()).and_then(|b| b.color.matrix.as_deref());
+        let matrix = declared.or(decoded).filter(|&matrix| matrix != "unknown");
+        return Some(MeasureBlocker::Matrix(matrix.map(str::to_owned)));
+    }
+
+    if is_interlaced(video) {
+        return Some(MeasureBlocker::Interlaced);
+    }
+
+    video.turned_by_container.then_some(MeasureBlocker::Turned)
+}
+
+/// The chroma layout of the pixel format `pix_fmt`, such as `4:2:2`, or
+/// `pix_fmt` itself when its layout is not known
+fn chroma_layout(pix_fmt: &str) -> &str {
+    let layouts = [
+        ("yuv422", "4:2:2"),
+        ("yuv444", "4:4:4"),
+        ("yuv440", "4:4:0"),
+    ];
+    layouts
+        .iter()
+        .find_map(|&(prefix, layout)| pix_fmt.starts_with(prefix).then_some(layout))
+        .unwrap_or(pix_fmt)
+}
+
+/// Refuse `video` unless its picture can be measured for HDR10+. Only a
+/// PQ picture can be. An encode refuses an interlaced or turned picture
+/// itself. Those two blockers are skipped when `encoded`
+fn require_measurable(track: TrackRef, video: &VideoTrack, encoded: bool) -> Result<(), SpecError> {
+    if !is_pq(video) {
+        return Err(SpecError::Hdr10PlusNeedsPq {
+            track,
+            found: video.hdr,
+        });
+    }
+
+    match measure_blocker(video) {
+        Some(MeasureBlocker::Interlaced | MeasureBlocker::Turned) if encoded => Ok(()),
+        Some(blocker) => Err(SpecError::MeasureBlocked { track, blocker }),
+        None => Ok(()),
+    }
+}
+
 /// Why the video `track` of `probe` has no Dolby Vision to work on
 pub(super) fn dolby_vision_blocker(track: TrackRef, probe: &MediaInfo) -> Option<SpecError> {
     let video = probe.video(track.id)?;
@@ -1130,13 +1254,14 @@ fn dolby_vision_gates(
 }
 
 /// The RPU the pass starts from: the track's own, the file's first, or
-/// `None` for a generated one.
+/// `None` for a generated one
 fn rpu_source(
     track: TrackRef,
     dolby_vision: &DolbyVision,
     video: &VideoTrack,
     probe: &MediaInfo,
     files: &HdrMetadataFiles,
+    encoded: bool,
 ) -> Result<Option<RpuInfo>, SpecError> {
     match &dolby_vision.source {
         RpuSource::Track => match dolby_vision_blocker(track, probe) {
@@ -1163,18 +1288,33 @@ fn rpu_source(
                 }
                 None => {}
             }
-            match dolby_vision.level6.or_else(|| video.level6()) {
-                None => return Err(SpecError::GeneratedWithoutLevel6 { track }),
-                Some(l6) if l6.max_display_mastering_luminance == 0 => {
-                    return Err(SpecError::GeneratedLevel6WithoutPeak { track });
-                }
-                Some(_) => {}
-            }
+            require_generated_level6(track, dolby_vision, video)?;
 
             Ok(None)
         }
-        // TODO: the measure gate and the L6 rules of a generated RPU
-        RpuSource::MeasuredHdr10Plus { .. } => Ok(None),
+        RpuSource::MeasuredHdr10Plus { .. } => {
+            require_hevc(track, video)?;
+            require_measurable(track, video, encoded)?;
+            require_generated_level6(track, dolby_vision, video)?;
+
+            Ok(None)
+        }
+    }
+}
+
+/// Refuse a generated RPU without the L6 values it needs. They come from
+/// the edit, or else from the track's mastering display
+fn require_generated_level6(
+    track: TrackRef,
+    dolby_vision: &DolbyVision,
+    video: &VideoTrack,
+) -> Result<(), SpecError> {
+    match dolby_vision.level6.or_else(|| video.level6()) {
+        None => Err(SpecError::GeneratedWithoutLevel6 { track }),
+        Some(l6) if l6.max_display_mastering_luminance == 0 => {
+            Err(SpecError::GeneratedLevel6WithoutPeak { track })
+        }
+        Some(_) => Ok(()),
     }
 }
 
@@ -1297,7 +1437,7 @@ mod tests {
         CmVersion, DolbyVision, DvTarget, Extraction, Hdr10Plus, Offer, PeakSource,
         SubtitleIntents, TrackSelection, TrackSync, TrackTransform, VideoIntents, offers,
     };
-    use crate::testing::{attachment, hdr10, info, plan_context, subtitle, video};
+    use crate::testing::{attachment, hdr10, info, plan_context, subtitle, video, x265_encode};
     use std::path::Path;
     use std::slice::from_ref;
 
@@ -2267,6 +2407,7 @@ mod tests {
                 active_area: None,
                 level6: None,
                 cm_v40: false,
+                measurable: false,
             }]
         );
         assert!(matches!(
@@ -3460,6 +3601,155 @@ mod tests {
                 found: HdrFormat::Sdr,
             }])
         );
+    }
+
+    /// A PQ track whose picture can be measured: 10-bit 4:2:0 with the
+    /// BT.2020 matrix and a mastering display
+    fn measurable_pq() -> MediaInfo {
+        let mut probe = pq(Some(10));
+        let video = video_of(&mut probe);
+        video.pix_fmt = Some("yuv420p10le".to_owned());
+        video.color.matrix = Some("bt2020nc".to_owned());
+        video.hdr10 = Some(Hdr10Info {
+            min_luminance: Some(0.005),
+            max_luminance: Some(1000.0),
+            ..Hdr10Info::default()
+        });
+        probe
+    }
+
+    /// Track 0 of `probe`
+    fn video_of(probe: &mut MediaInfo) -> &mut VideoTrack {
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        video
+    }
+
+    /// Intents of HDR10+ measured from the picture, and of `dolby_vision`
+    fn measured(dolby_vision: Option<DolbyVision>) -> VideoIntents {
+        VideoIntents {
+            dolby_vision,
+            hdr10plus: Some(Hdr10Plus::Measured),
+            encode: None,
+        }
+    }
+
+    /// RPUs generated from HDR10+ measured from the picture
+    fn generated_from_measurement() -> DolbyVision {
+        DolbyVision {
+            source: RpuSource::MeasuredHdr10Plus {
+                peak: PeakSource::MaxScl,
+            },
+            ..DolbyVision::default()
+        }
+    }
+
+    #[test]
+    fn each_measure_blocker_says_what_the_picture_is() {
+        let message = |edit: fn(&mut VideoTrack)| {
+            let mut probe = measurable_pq();
+            edit(video_of(&mut probe));
+            let errors = with_video(&probe, measured(None), &HdrMetadataFiles::new()).unwrap_err();
+            assert!(
+                matches!(errors[..], [SpecError::MeasureBlocked { .. }]),
+                "{errors:?}"
+            );
+            errors[0].to_string()
+        };
+
+        assert_eq!(
+            message(|v| v.pix_fmt = Some("yuv420p12le".to_owned())),
+            "track 0 is 12-bit: HDR10+ is measured only on a 10-bit picture"
+        );
+        assert_eq!(
+            message(|v| v.pix_fmt = Some("yuv420p".to_owned())),
+            "track 0 is 8-bit: HDR10+ is measured only on a 10-bit picture"
+        );
+        assert_eq!(
+            message(|v| v.pix_fmt = Some("yuv444p10le".to_owned())),
+            "track 0 is 4:4:4: HDR10+ is measured only on a 4:2:0 picture"
+        );
+        assert_eq!(
+            message(|v| v.pix_fmt = None),
+            "track 0 is of an unknown pixel format: HDR10+ is measured only on a 4:2:0 picture"
+        );
+        assert_eq!(
+            message(|v| v.color.matrix = Some("bt709".to_owned())),
+            "track 0 has the bt709 matrix: HDR10+ is measured only with the BT.2020 non-constant matrix"
+        );
+        assert_eq!(
+            message(|v| v.color.matrix = None),
+            "track 0 declares no matrix: HDR10+ is measured only with the BT.2020 non-constant matrix"
+        );
+        assert_eq!(
+            message(|v| v.bitstream = Some(BitstreamInfo {
+                interlaced: true,
+                ..BitstreamInfo::default()
+            })),
+            "track 0 is interlaced: HDR10+ is measured only on a progressive picture"
+        );
+        assert_eq!(
+            message(|v| v.turned_by_container = true),
+            "track 0 is turned by its container: the picture measured would not be the one shown"
+        );
+        assert_eq!(
+            message(|v| v.hdr = HdrFormat::DolbyVision(DvProfile::P5)),
+            "track 0 is Dolby Vision profile 5: its picture is not HDR10"
+        );
+    }
+
+    #[test]
+    fn a_measurement_needs_a_pq_picture_it_can_measure() {
+        let video = TrackRef::input(0);
+        let none = HdrMetadataFiles::new();
+        let generated = || Some(generated_from_measurement());
+
+        assert_eq!(with_video(&measurable_pq(), measured(None), &none), Ok(()));
+        assert_eq!(
+            with_video(&measurable_pq(), measured(generated()), &none),
+            Ok(())
+        );
+        let not_pq = Err(vec![SpecError::Hdr10PlusNeedsPq {
+            track: video,
+            found: HdrFormat::Sdr,
+        }]);
+        assert_eq!(
+            with_video(&on_hlg(measurable_pq()), measured(None), &none),
+            not_pq
+        );
+
+        // RPUs generated from the measurement add no second blocker error
+        let mut deep = measurable_pq();
+        video_of(&mut deep).pix_fmt = Some("yuv420p12le".to_owned());
+        let too_deep = Err(vec![SpecError::MeasureBlocked {
+            track: video,
+            blocker: MeasureBlocker::BitDepth(12),
+        }]);
+        assert_eq!(with_video(&deep, measured(generated()), &none), too_deep);
+
+        // generated RPUs need L6 values, from the track or an edit
+        let mut unmastered = measurable_pq();
+        video_of(&mut unmastered).hdr10 = None;
+        assert_eq!(
+            with_dv(&unmastered, generated_from_measurement(), &none),
+            Err(vec![SpecError::GeneratedWithoutLevel6 { track: video }])
+        );
+
+        // an encode refuses an interlaced picture itself
+        let mut interlaced = measurable_pq();
+        video_of(&mut interlaced).bitstream = Some(BitstreamInfo {
+            interlaced: true,
+            ..BitstreamInfo::default()
+        });
+        let encoded = VideoIntents {
+            encode: Some(x265_encode()),
+            ..measured(None)
+        };
+        let errors = with_video(&interlaced, encoded, &none).unwrap_err();
+        assert!(errors.contains(&SpecError::EncodeInterlaced { track: video }));
+        let blocked = |e: &SpecError| matches!(e, SpecError::MeasureBlocked { .. });
+        assert!(!errors.iter().any(blocked), "{errors:?}");
     }
 
     #[test]
