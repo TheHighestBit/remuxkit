@@ -176,19 +176,24 @@ pub(super) fn edited(
             };
             video_encode::set_scale(encode, fit, probed);
         }),
-        // The switch takes the track's own RPUs when it has them, else RPUs
-        // generated from its own HDR10+. A track with neither is set to its
-        // own RPUs anyway. It has none, so validation refuses the set until
-        // a file is picked. The target is the source's first that is not
-        // `Removed`. `Keep` is last, so a source with nothing to convert
-        // starts at `Keep`
+        // A track with no RPUs, no HDR10+ and a picture that cannot be
+        // measured is set to its own RPUs anyway. Validation refuses that
+        // set until a file is picked. The target is the source's first that
+        // is not `Removed`. `Keep` is last, so a source with nothing to
+        // convert starts at `Keep`
         VideoEdit::DolbyVision(on) => {
             video.dolby_vision = on.then(|| {
                 let own = targets(probed, &RpuSource::Track, files);
-                let source = if own.is_empty() && hdr10plus_present(track, probe) {
+                let source = if !own.is_empty() {
+                    RpuSource::Track
+                } else if hdr10plus_present(track, probe) {
                     RpuSource::Hdr10Plus {
                         peak: PeakSource::default(),
                         file: None,
+                    }
+                } else if hdr10plus_measurable(track, probe) {
+                    RpuSource::MeasuredHdr10Plus {
+                        peak: PeakSource::MEASUREMENT_DEFAULT,
                     }
                 } else {
                     RpuSource::Track
@@ -204,11 +209,11 @@ pub(super) fn edited(
             dv.source = match source {
                 RpuSourceChoice::Track => RpuSource::Track,
                 RpuSourceChoice::Generated => RpuSource::Hdr10Plus {
-                    peak: peak_of(&dv.source),
+                    peak: peak_for_hdr10plus(&dv.source),
                     file: None,
                 },
                 RpuSourceChoice::GeneratedMeasured => RpuSource::MeasuredHdr10Plus {
-                    peak: peak_of(&dv.source),
+                    peak: peak_for_measurement(&dv.source),
                 },
                 RpuSourceChoice::File | RpuSourceChoice::GeneratedFile => return,
             };
@@ -221,7 +226,7 @@ pub(super) fn edited(
         VideoEdit::FilePicked(HdrFilePurpose::Generate, path) => {
             with_dolby_vision(&mut video, |dv| {
                 dv.source = RpuSource::Hdr10Plus {
-                    peak: peak_of(&dv.source),
+                    peak: peak_for_hdr10plus(&dv.source),
                     file: Some(path),
                 };
                 match_target_to_source(dv, probed, files);
@@ -242,7 +247,17 @@ pub(super) fn edited(
                 *set = peak;
             }
         }),
-        VideoEdit::Hdr10Plus(on) => video.hdr10plus = on.then_some(Hdr10Plus::Drop),
+        // On a track whose frames carry no HDR10+, a drop is refused until a
+        // file is picked. A measurement needs no file
+        VideoEdit::Hdr10Plus(on) => {
+            video.hdr10plus = on.then(|| {
+                if !hdr10plus_present(track, probe) && hdr10plus_measurable(track, probe) {
+                    Hdr10Plus::Measured
+                } else {
+                    Hdr10Plus::Drop
+                }
+            });
+        }
         VideoEdit::MeasureHdr10Plus => video.hdr10plus = Some(Hdr10Plus::Measured),
         // `Removed` drops the RPU, so the edits go with it
         VideoEdit::Target(target) => with_dolby_vision(&mut video, |dv| {
@@ -369,13 +384,27 @@ fn match_target_to_source(dv: &mut DolbyVision, video: &VideoTrack, files: &HdrM
     }
 }
 
-/// The peak source of generated RPUs, kept when the source changes
-/// between the track's HDR10+, a JSON and a measurement. Other sources
-/// give the default
-fn peak_of(source: &RpuSource) -> PeakSource {
+/// The peak of RPUs generated from the track's HDR10+ or a JSON, after a
+/// change from `source`. A change between those two keeps the peak. Other
+/// sources give the default
+fn peak_for_hdr10plus(source: &RpuSource) -> PeakSource {
     match source {
-        RpuSource::Hdr10Plus { peak, .. } | RpuSource::MeasuredHdr10Plus { peak } => *peak,
-        RpuSource::Track | RpuSource::File(_) => PeakSource::default(),
+        RpuSource::Hdr10Plus { peak, .. } => *peak,
+        RpuSource::Track | RpuSource::File(_) | RpuSource::MeasuredHdr10Plus { .. } => {
+            PeakSource::default()
+        }
+    }
+}
+
+/// The peak of RPUs generated from a measurement, after a change from
+/// `source`. A measurement keeps its own peak. Other sources give
+/// `max-scl`
+fn peak_for_measurement(source: &RpuSource) -> PeakSource {
+    match source {
+        RpuSource::MeasuredHdr10Plus { peak } => *peak,
+        RpuSource::Track | RpuSource::File(_) | RpuSource::Hdr10Plus { .. } => {
+            PeakSource::MEASUREMENT_DEFAULT
+        }
     }
 }
 
@@ -384,6 +413,13 @@ fn hdr10plus_present(track: TrackRef, probe: &MediaInfo) -> bool {
     offers(track, probe)
         .iter()
         .any(|offer| matches!(offer, Offer::Hdr10Plus { present: true, .. }))
+}
+
+/// Whether the picture of `track` can be measured for HDR10+
+fn hdr10plus_measurable(track: TrackRef, probe: &MediaInfo) -> bool {
+    offers(track, probe)
+        .iter()
+        .any(|offer| matches!(offer, Offer::Hdr10Plus { measurable, .. } if *measurable))
 }
 
 /// The offsets an edit starts from: the set's own, else those of the RPU
@@ -784,6 +820,7 @@ fn widget<'a>(
             enhancement,
             targets: own,
             generate,
+            measurable,
             ..
         } => {
             let track = track?;
@@ -791,12 +828,12 @@ fn widget<'a>(
             let set = video.and_then(|v| v.dolby_vision.clone());
             let set = set.unwrap_or_default();
             let (rpu, start_profile) = starting_rpu(&set, probed, files);
-            // TODO: `GeneratedMeasured` on a track whose picture can be measured
             let rpu_sources = [
                 (RpuSourceChoice::Track, !own.is_empty()),
                 (RpuSourceChoice::File, true),
                 (RpuSourceChoice::Generated, hdr10plus_present(track, probe)),
                 (RpuSourceChoice::GeneratedFile, generate),
+                (RpuSourceChoice::GeneratedMeasured, measurable),
             ];
             let facts = dolby_vision::Facts {
                 from,
@@ -820,7 +857,10 @@ fn widget<'a>(
             );
             dolby_vision::view(track, facts, intents, files, pill)
         }
-        Offer::Hdr10Plus { present, .. } => {
+        Offer::Hdr10Plus {
+            present,
+            measurable,
+        } => {
             let track = track?;
             let (probe, probed) = probed(track)?;
             let pill = metadata_pill(
@@ -829,7 +869,7 @@ fn widget<'a>(
                 carries_hdr10plus(probed, video, &probe.container),
                 Message::ExtractHdr10Plus(track),
             );
-            hdr10plus::view(track, present, intents, files, pill)
+            hdr10plus::view(track, present, measurable, intents, files, pill)
         }
         Offer::AudioEncode { .. } => {
             let track = track?;
@@ -965,6 +1005,89 @@ mod tests {
         probe
     }
 
+    /// `hdr10_probe` with a picture that can be measured: 10-bit 4:2:0
+    /// with the BT.2020 matrix
+    fn measurable_probe(hdr10plus: bool) -> MediaInfo {
+        let mut probe = hdr10_probe(hdr10plus);
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        video.pix_fmt = Some("yuv420p10le".to_owned());
+        video.color.matrix = Some("bt2020nc".to_owned());
+        probe
+    }
+
+    #[test]
+    fn a_measurable_track_without_hdr10plus_starts_at_a_measurement() {
+        let none = HdrMetadataFiles::new();
+        let switched = |probe: &MediaInfo| {
+            let video = apply_to(probe, &none, None, VideoEdit::Hdr10Plus(true));
+            let dolby_vision = switched_on(probe, &none, &[]);
+            (video.hdr10plus, dolby_vision.source)
+        };
+
+        assert_eq!(
+            switched(&measurable_probe(false)),
+            (
+                Some(Hdr10Plus::Measured),
+                RpuSource::MeasuredHdr10Plus {
+                    peak: PeakSource::MaxScl
+                }
+            )
+        );
+        // the frames' own HDR10+ comes first
+        assert_eq!(
+            switched(&measurable_probe(true)),
+            (
+                Some(Hdr10Plus::Drop),
+                RpuSource::Hdr10Plus {
+                    peak: PeakSource::Histogram,
+                    file: None
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn a_measurement_starts_at_max_scl_and_keeps_its_own_peak() {
+        let none = HdrMetadataFiles::new();
+        let probe = measurable_probe(true);
+        let source = |edits: &[VideoEdit]| switched_on(&probe, &none, edits).source;
+        let measured = VideoEdit::RpuSource(RpuSourceChoice::GeneratedMeasured);
+        let histogram99 = VideoEdit::Peak(PeakSource::Histogram99);
+
+        assert_eq!(
+            source(std::slice::from_ref(&measured)),
+            RpuSource::MeasuredHdr10Plus {
+                peak: PeakSource::MaxScl
+            }
+        );
+        assert_eq!(
+            source(&[measured.clone(), histogram99.clone(), measured.clone()]),
+            RpuSource::MeasuredHdr10Plus {
+                peak: PeakSource::Histogram99
+            }
+        );
+        // the track's HDR10+ starts at its own default
+        assert_eq!(
+            source(&[measured, VideoEdit::RpuSource(RpuSourceChoice::Generated)]),
+            RpuSource::Hdr10Plus {
+                peak: PeakSource::Histogram,
+                file: None
+            }
+        );
+        // a JSON keeps the peak of the track's HDR10+
+        let json = PathBuf::from("in.json");
+        let picked_json = VideoEdit::FilePicked(HdrFilePurpose::Generate, json.clone());
+        assert_eq!(
+            source(&[histogram99, picked_json]),
+            RpuSource::Hdr10Plus {
+                peak: PeakSource::Histogram99,
+                file: Some(json)
+            }
+        );
+    }
+
     #[test]
     fn a_track_without_dolby_vision_starts_at_its_own_hdr10plus() {
         let none = HdrMetadataFiles::new();
@@ -1023,7 +1146,8 @@ mod tests {
             })
         );
 
-        // with neither, no source is chosen until a file is picked
+        // with neither and a picture that cannot be measured, no source is
+        // chosen until a file is picked
         let unchosen = switched_on(&hdr10_probe(false), &none, &[]);
         assert_eq!(unchosen.source, RpuSource::Track);
     }

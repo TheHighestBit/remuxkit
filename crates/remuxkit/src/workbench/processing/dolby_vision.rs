@@ -182,8 +182,8 @@ pub(super) fn view<'a>(
         return super::section(body, on);
     }
 
-    // a track with neither RPUs nor HDR10+ of its own starts with none
-    // chosen
+    // a track with no RPUs, no HDR10+ and a picture that cannot be measured
+    // starts with none chosen
     let chosen = Some(RpuSourceChoice::of(&dv.source)).filter(|s| facts.rpu_sources.contains(s));
     let source = pick_list(
         facts.rpu_sources.clone(),
