@@ -551,7 +551,9 @@ impl VideoIntents {
     pub fn rpu_file(&self) -> Option<&Path> {
         match &self.dolby_vision.as_ref()?.source {
             RpuSource::File(path) => Some(path),
-            RpuSource::Track | RpuSource::Hdr10Plus { .. } => None,
+            RpuSource::Track
+            | RpuSource::Hdr10Plus { .. }
+            | RpuSource::MeasuredHdr10Plus { .. } => None,
         }
     }
 
@@ -559,11 +561,12 @@ impl VideoIntents {
     pub fn generate_file(&self) -> Option<&Path> {
         match &self.dolby_vision.as_ref()?.source {
             RpuSource::Hdr10Plus { file, .. } => file.as_deref(),
-            RpuSource::Track | RpuSource::File(_) => None,
+            RpuSource::Track | RpuSource::File(_) | RpuSource::MeasuredHdr10Plus { .. } => None,
         }
     }
 
-    /// The HDR10+ JSON written in place of the track's metadata
+    /// The HDR10+ JSON written in place of the track's metadata, when one
+    /// is picked
     pub fn hdr10plus_file(&self) -> Option<&Path> {
         self.hdr10plus.as_ref().and_then(Hdr10Plus::file)
     }
@@ -622,6 +625,13 @@ pub enum RpuSource {
         #[serde(default)]
         file: Option<PathBuf>,
     },
+    /// Generated from HDR10+ measured from the decoded picture, one shot
+    /// per measured scene
+    #[serde(rename = "measured_hdr10plus")]
+    MeasuredHdr10Plus {
+        #[serde(default)]
+        peak: PeakSource,
+    },
 }
 
 impl RpuSource {
@@ -629,7 +639,7 @@ impl RpuSource {
     /// HDR10+ JSON they are generated from
     pub fn file(&self) -> Option<&Path> {
         match self {
-            RpuSource::Track => None,
+            RpuSource::Track | RpuSource::MeasuredHdr10Plus { .. } => None,
             RpuSource::File(path) => Some(path),
             RpuSource::Hdr10Plus { file, .. } => file.as_deref(),
         }
@@ -788,13 +798,16 @@ pub enum Hdr10Plus {
     /// One metadata entry per frame in display order. The track's own
     /// messages are removed
     File(PathBuf),
+    /// Measured from the decoded picture, one entry per frame in display
+    /// order. The track's own messages are removed
+    Measured,
 }
 
 impl Hdr10Plus {
     /// The file the metadata is taken from, when it comes from one
     pub fn file(&self) -> Option<&Path> {
         match self {
-            Hdr10Plus::Drop => None,
+            Hdr10Plus::Drop | Hdr10Plus::Measured => None,
             Hdr10Plus::File(path) => Some(path),
         }
     }
@@ -1032,7 +1045,7 @@ pub fn carries_hdr10plus(
 
     match intents.and_then(|v| v.hdr10plus.as_ref()) {
         Some(Hdr10Plus::Drop) => false,
-        Some(Hdr10Plus::File(_)) => true,
+        Some(Hdr10Plus::File(_) | Hdr10Plus::Measured) => true,
         None => has_hdr10plus(video),
     }
 }
@@ -1049,7 +1062,7 @@ pub fn targets(video: &VideoTrack, source: &RpuSource, files: &HdrMetadataFiles)
             Some(Ok(HdrMetadataFile::Hdr10Plus { .. }) | Err(_)) | None => Vec::new(),
         },
         // generated RPUs are written at 8.1, so nothing converts them
-        RpuSource::Hdr10Plus { .. } => vec![DvTarget::Keep],
+        RpuSource::Hdr10Plus { .. } | RpuSource::MeasuredHdr10Plus { .. } => vec![DvTarget::Keep],
     }
 }
 
@@ -1106,7 +1119,9 @@ pub fn starting_rpu(
             }
             _ => (None, None),
         },
-        RpuSource::Hdr10Plus { .. } => (None, Some(DvProfile::P8 { compat_id: 1 })),
+        RpuSource::Hdr10Plus { .. } | RpuSource::MeasuredHdr10Plus { .. } => {
+            (None, Some(DvProfile::P8 { compat_id: 1 }))
+        }
     }
 }
 
@@ -1614,6 +1629,23 @@ mod tests {
         assert_eq!(
             plus.hdr10plus.as_ref().and_then(Hdr10Plus::file),
             Some(Path::new("other.json"))
+        );
+    }
+
+    #[test]
+    fn measured_hdr10plus_reads_by_its_names() {
+        let intents: VideoIntents = serde_json::from_str(
+            r#"{"hdr10plus": "measured",
+                "dolby_vision": {"source": {"measured_hdr10plus": {"peak": "max_scl"}}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(intents.hdr10plus, Some(Hdr10Plus::Measured));
+        assert_eq!(
+            intents.dolby_vision.map(|dv| dv.source),
+            Some(RpuSource::MeasuredHdr10Plus {
+                peak: PeakSource::MaxScl,
+            })
         );
     }
 

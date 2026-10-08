@@ -362,6 +362,10 @@ impl Change {
                                     .joiner(" · ")
                                     .quiet(peak.to_string())
                             }
+                            RpuSource::MeasuredHdr10Plus { peak } => line
+                                .text("from measured HDR10+")
+                                .joiner(" · ")
+                                .quiet(peak.to_string()),
                         }
                     }
                     TransformChange::ActiveArea { from, to } => line
@@ -386,6 +390,9 @@ impl Change {
                         .verb("HDR10+")
                         .joiner(": ")
                         .text(format!("from {}", file_name(path))),
+                    TransformChange::Hdr10Plus(Hdr10Plus::Measured) => {
+                        line.verb("HDR10+").joiner(": ").span(Role::Hdr, "measured")
+                    }
                     TransformChange::TrackSync(sync) => {
                         line.verb("sync").joiner(": ").text(sync.to_string())
                     }

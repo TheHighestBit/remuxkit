@@ -11,9 +11,11 @@ use crate::workbench::Message;
 enum Hdr10PlusChoice {
     Drop,
     File,
+    Measure,
 }
 
 impl Hdr10PlusChoice {
+    // TODO: `Measure` on a track whose picture can be measured
     const ALL: [Hdr10PlusChoice; 2] = [Hdr10PlusChoice::Drop, Hdr10PlusChoice::File];
 }
 
@@ -23,12 +25,13 @@ impl std::fmt::Display for Hdr10PlusChoice {
         f.write_str(match self {
             Hdr10PlusChoice::Drop => "drop",
             Hdr10PlusChoice::File => "file…",
+            Hdr10PlusChoice::Measure => "measure",
         })
     }
 }
 
 /// The HDR10+ section: the switch, what the output carries, and the
-/// extraction. While on, the metadata is dropped or taken from a file. On
+/// extraction. While on, the metadata is dropped, taken from a file or measured. On
 /// a track whose frames carry none, the switch sets a drop. Validation
 /// refuses that drop until a file is picked
 pub(super) fn view<'a>(
@@ -47,8 +50,8 @@ pub(super) fn view<'a>(
         (None | Some(Hdr10Plus::Drop), false) => "none",
         (None, true) => "kept",
         (Some(Hdr10Plus::Drop), true) => "dropped",
-        (Some(Hdr10Plus::File(_)), true) => "replaced",
-        (Some(Hdr10Plus::File(_)), false) => "added",
+        (Some(Hdr10Plus::File(_) | Hdr10Plus::Measured), true) => "replaced",
+        (Some(Hdr10Plus::File(_) | Hdr10Plus::Measured), false) => "added",
     };
     let header = super::header(
         "HDR10+",
@@ -66,6 +69,7 @@ pub(super) fn view<'a>(
         let chosen = match set {
             Hdr10Plus::Drop => Hdr10PlusChoice::Drop,
             Hdr10Plus::File(_) => Hdr10PlusChoice::File,
+            Hdr10Plus::Measured => Hdr10PlusChoice::Measure,
         };
         let choice =
             pick_list(
@@ -74,6 +78,9 @@ pub(super) fn view<'a>(
                 move |choice| match choice {
                     Hdr10PlusChoice::Drop => Message::VideoEdit(track, VideoEdit::Hdr10Plus(true)),
                     Hdr10PlusChoice::File => Message::PickFile(track, HdrFilePurpose::Hdr10Plus),
+                    Hdr10PlusChoice::Measure => {
+                        Message::VideoEdit(track, VideoEdit::MeasureHdr10Plus)
+                    }
                 },
             );
         line = line.push(super::picker(choice));

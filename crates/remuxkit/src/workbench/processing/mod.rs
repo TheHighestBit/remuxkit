@@ -77,6 +77,8 @@ pub enum VideoEdit {
     CmVersion(bool),
     /// The HDR10+ switch, and its picker's `drop`
     Hdr10Plus(bool),
+    /// The HDR10+ picker's `measure`
+    MeasureHdr10Plus,
     /// A file picked for a section, before it is read
     FilePicked(HdrFilePurpose, PathBuf),
     /// A picked file was read. A set whose source is that file moves to
@@ -205,6 +207,9 @@ pub(super) fn edited(
                     peak: peak_of(&dv.source),
                     file: None,
                 },
+                RpuSourceChoice::GeneratedMeasured => RpuSource::MeasuredHdr10Plus {
+                    peak: peak_of(&dv.source),
+                },
                 RpuSourceChoice::File | RpuSourceChoice::GeneratedFile => return,
             };
             match_target_to_source(dv, probed, files);
@@ -231,11 +236,14 @@ pub(super) fn edited(
             }
         }),
         VideoEdit::Peak(peak) => with_dolby_vision(&mut video, |dv| {
-            if let RpuSource::Hdr10Plus { peak: set, .. } = &mut dv.source {
+            if let RpuSource::Hdr10Plus { peak: set, .. }
+            | RpuSource::MeasuredHdr10Plus { peak: set } = &mut dv.source
+            {
                 *set = peak;
             }
         }),
         VideoEdit::Hdr10Plus(on) => video.hdr10plus = on.then_some(Hdr10Plus::Drop),
+        VideoEdit::MeasureHdr10Plus => video.hdr10plus = Some(Hdr10Plus::Measured),
         // `Removed` drops the RPU, so the edits go with it
         VideoEdit::Target(target) => with_dolby_vision(&mut video, |dv| {
             dv.target = target;
@@ -361,18 +369,21 @@ fn match_target_to_source(dv: &mut DolbyVision, video: &VideoTrack, files: &HdrM
     }
 }
 
-/// The peak source of generated RPUs, so it stays when the section moves
-/// between the track's HDR10+ and a JSON. Other sources give the default
+/// The peak source of generated RPUs, kept when the source changes
+/// between the track's HDR10+, a JSON and a measurement. Other sources
+/// give the default
 fn peak_of(source: &RpuSource) -> PeakSource {
     match source {
-        RpuSource::Hdr10Plus { peak, .. } => *peak,
+        RpuSource::Hdr10Plus { peak, .. } | RpuSource::MeasuredHdr10Plus { peak } => *peak,
         RpuSource::Track | RpuSource::File(_) => PeakSource::default(),
     }
 }
 
 /// Whether the frames of `track` carry HDR10+ metadata
 fn hdr10plus_present(track: TrackRef, probe: &MediaInfo) -> bool {
-    offers(track, probe).contains(&Offer::Hdr10Plus { present: true })
+    offers(track, probe)
+        .iter()
+        .any(|offer| matches!(offer, Offer::Hdr10Plus { present: true, .. }))
 }
 
 /// The offsets an edit starts from: the set's own, else those of the RPU
@@ -390,7 +401,7 @@ fn area_of(dv: &DolbyVision, video: &VideoTrack, files: &HdrMetadataFiles) -> [u
 /// starts from, or for generated RPUs the track's HDR10 metadata
 fn level6_of(dv: &DolbyVision, video: &VideoTrack, files: &HdrMetadataFiles) -> Option<Level6> {
     match dv.source {
-        RpuSource::Hdr10Plus { .. } => video.level6(),
+        RpuSource::Hdr10Plus { .. } | RpuSource::MeasuredHdr10Plus { .. } => video.level6(),
         RpuSource::Track | RpuSource::File(_) => {
             starting_rpu(dv, video, files).0.and_then(|rpu| rpu.level6)
         }
@@ -780,6 +791,7 @@ fn widget<'a>(
             let set = video.and_then(|v| v.dolby_vision.clone());
             let set = set.unwrap_or_default();
             let (rpu, start_profile) = starting_rpu(&set, probed, files);
+            // TODO: `GeneratedMeasured` on a track whose picture can be measured
             let rpu_sources = [
                 (RpuSourceChoice::Track, !own.is_empty()),
                 (RpuSourceChoice::File, true),
@@ -808,7 +820,7 @@ fn widget<'a>(
             );
             dolby_vision::view(track, facts, intents, files, pill)
         }
-        Offer::Hdr10Plus { present } => {
+        Offer::Hdr10Plus { present, .. } => {
             let track = track?;
             let (probe, probed) = probed(track)?;
             let pill = metadata_pill(

@@ -720,6 +720,8 @@ impl RemuxSpec {
                             errors.extend(checked.err());
                         }
                         Some(Hdr10Plus::Drop) | None => {}
+                        // TODO: the measure gate
+                        Some(Hdr10Plus::Measured) => {}
                     }
                 }
                 Intents::Audio(_) | Intents::Subtitle(_) => {
@@ -1171,6 +1173,8 @@ fn rpu_source(
 
             Ok(None)
         }
+        // TODO: the measure gate and the L6 rules of a generated RPU
+        RpuSource::MeasuredHdr10Plus { .. } => Ok(None),
     }
 }
 

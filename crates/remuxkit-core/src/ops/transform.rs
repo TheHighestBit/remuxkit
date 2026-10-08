@@ -250,8 +250,11 @@ impl Pass {
         let rpus = dolby_vision.as_ref().and_then(|dv| match &dv.source {
             RpuSource::Track => None,
             RpuSource::File(path) => Some(path.clone()),
-            RpuSource::Hdr10Plus { .. } => generated.map(Path::to_owned),
+            RpuSource::Hdr10Plus { .. } | RpuSource::MeasuredHdr10Plus { .. } => {
+                generated.map(Path::to_owned)
+            }
         });
+        // TODO: the measured JSON for `Hdr10Plus::Measured`
         let json = hdr10plus.as_ref().and_then(Hdr10Plus::file);
 
         (rpus, json.map(Path::to_owned))
@@ -333,6 +336,8 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
             cm_version: dv.cm_version,
         }),
         RpuSource::Track | RpuSource::File(_) => None,
+        // TODO: RPUs generated from the measured JSON
+        RpuSource::MeasuredHdr10Plus { .. } => None,
     });
 
     Some(Chain {
@@ -875,7 +880,7 @@ pub(crate) fn check(
 
     let expected = match &set.hdr10plus {
         Some(Hdr10Plus::Drop) => Some(false),
-        Some(Hdr10Plus::File(_)) => Some(true),
+        Some(Hdr10Plus::File(_) | Hdr10Plus::Measured) => Some(true),
         None if encoded => Some(carries_hdr10plus(source, Some(set), source_container)),
         None => None,
     };

@@ -42,6 +42,8 @@ pub enum RpuSourceChoice {
     Generated,
     /// Generated from a picked HDR10+ JSON
     GeneratedFile,
+    /// Generated from HDR10+ measured from the picture
+    GeneratedMeasured,
 }
 
 impl RpuSourceChoice {
@@ -51,13 +53,16 @@ impl RpuSourceChoice {
             RpuSource::File(_) => RpuSourceChoice::File,
             RpuSource::Hdr10Plus { file: None, .. } => RpuSourceChoice::Generated,
             RpuSource::Hdr10Plus { file: Some(_), .. } => RpuSourceChoice::GeneratedFile,
+            RpuSource::MeasuredHdr10Plus { .. } => RpuSourceChoice::GeneratedMeasured,
         }
     }
 
     /// What the choice needs a file for. `None` when it needs no file
     fn file_purpose(self) -> Option<HdrFilePurpose> {
         match self {
-            RpuSourceChoice::Track | RpuSourceChoice::Generated => None,
+            RpuSourceChoice::Track
+            | RpuSourceChoice::Generated
+            | RpuSourceChoice::GeneratedMeasured => None,
             RpuSourceChoice::File => Some(HdrFilePurpose::Rpu),
             RpuSourceChoice::GeneratedFile => Some(HdrFilePurpose::Generate),
         }
@@ -72,6 +77,7 @@ impl std::fmt::Display for RpuSourceChoice {
             RpuSourceChoice::File => "file…",
             RpuSourceChoice::Generated => "HDR10+",
             RpuSourceChoice::GeneratedFile => "HDR10+ file…",
+            RpuSourceChoice::GeneratedMeasured => "HDR10+ measured",
         })
     }
 }
@@ -198,7 +204,7 @@ pub(super) fn view<'a>(
     body = body
         .push(super::labelled("RPU source", line))
         .extend(failure);
-    if let RpuSource::Hdr10Plus { peak, .. } = dv.source {
+    if let RpuSource::Hdr10Plus { peak, .. } | RpuSource::MeasuredHdr10Plus { peak } = dv.source {
         let peak = pick_list(PeakSource::ALL.to_vec(), Some(peak), move |peak| {
             edit(VideoEdit::Peak(peak))
         });

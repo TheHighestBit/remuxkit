@@ -194,11 +194,12 @@ fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
     }
 }
 
-/// `drop`, `from other.json`
+/// `drop`, `from other.json`, `measured`
 fn hdr10plus_line(hdr10plus: &Hdr10Plus) -> String {
     match hdr10plus {
         Hdr10Plus::Drop => "drop".to_owned(),
         Hdr10Plus::File(path) => format!("from {}", path.display()),
+        Hdr10Plus::Measured => "measured".to_owned(),
     }
 }
 
@@ -258,6 +259,7 @@ fn dolby_vision_lines(dolby_vision: &DolbyVision) -> Vec<String> {
             Some(path) => format!("hdr10+ from {}, peak {peak:?}", path.display()),
             None => format!("hdr10+, peak {peak:?}"),
         },
+        RpuSource::MeasuredHdr10Plus { peak } => format!("measured hdr10+, peak {peak:?}"),
     };
 
     let mut lines = vec![
