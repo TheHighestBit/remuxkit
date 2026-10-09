@@ -431,11 +431,12 @@ struct DolbyVisionOpts {
     #[arg(long = "dv-generate-measured", value_name = "ID")]
     dv_generate_measured: Vec<TrackRef>,
 
-    /// Which HDR10+ value gives a generated shot its peak: `histogram`,
-    /// `histogram99`, `max-scl` or `max-scl-luminance`. It needs
-    /// `--dv-generate` or `--dv-generate-measured` on the track. The
-    /// default is `histogram`, and `max-scl` with `--dv-generate-measured`
-    /// (repeatable)
+    /// What gives a generated shot its peak: an HDR10+ value (`histogram`,
+    /// `histogram99`, `max-scl` or `max-scl-luminance`) or the measured
+    /// `brightest-block`. It needs `--dv-generate` or
+    /// `--dv-generate-measured` on the track. `brightest-block` needs
+    /// `--dv-generate-measured`. The default is `histogram`, and
+    /// `brightest-block` with `--dv-generate-measured` (repeatable)
     #[arg(long = "dv-peak", value_parser = parse_peak, value_name = "ID:SOURCE")]
     dv_peak: Vec<(TrackRef, PeakSource)>,
 
@@ -754,7 +755,7 @@ fn parse_optional_path(s: &str) -> Result<(TrackRef, Option<PathBuf>), String> {
     Ok((id, path))
 }
 
-/// "0:max-scl" -> (0, MaxScl), by dovi_tool's names
+/// "0:max-scl" -> (0, MaxScl)
 fn parse_peak(s: &str) -> Result<(TrackRef, PeakSource), String> {
     let (id, name) = s
         .split_once(':')
@@ -765,7 +766,7 @@ fn parse_peak(s: &str) -> Result<(TrackRef, PeakSource), String> {
         .find(|p| p.to_string() == name)
         .ok_or_else(|| {
             format!(
-                "`{name}` is not a peak source; the sources are histogram, histogram99, max-scl and max-scl-luminance"
+                "`{name}` is not a peak source; the sources are histogram, histogram99, max-scl, max-scl-luminance and brightest-block"
             )
         })?;
 

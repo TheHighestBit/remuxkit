@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
@@ -400,6 +400,32 @@ struct WrittenFrame<'a> {
     scene_frame_index: usize,
     scene_id: usize,
     sequence_frame_index: usize,
+}
+
+/// A measured scene's brightest block. It gives the scene's generated
+/// shot its L1 maximum
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BlockPeak {
+    /// How many frames the scene has
+    pub(crate) frames: usize,
+    /// The largest block mean of the pixels' largest of R', G' and B', as a
+    /// 12-bit PQ code
+    pub(crate) max_pq: u16,
+}
+
+/// Writes `peaks` to `path` as a JSON list
+pub(crate) fn write_block_peaks(path: &Path, peaks: &[BlockPeak]) -> io::Result<()> {
+    let mut out = BufWriter::new(File::create(path)?);
+    serde_json::to_writer(&mut out, peaks)?;
+
+    out.flush()
+}
+
+/// The block peaks `write_block_peaks` wrote to `path`
+pub(crate) fn read_block_peaks(path: &Path) -> io::Result<Vec<BlockPeak>> {
+    let reader = BufReader::new(File::open(path)?);
+
+    Ok(serde_json::from_reader(reader)?)
 }
 
 #[cfg(test)]

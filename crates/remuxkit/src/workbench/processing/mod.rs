@@ -398,7 +398,7 @@ fn peak_for_hdr10plus(source: &RpuSource) -> PeakSource {
 
 /// The peak of RPUs generated from a measurement, after a change from
 /// `source`. A measurement keeps its own peak. Other sources give
-/// `max-scl`
+/// `PeakSource::MEASUREMENT_DEFAULT`
 fn peak_for_measurement(source: &RpuSource) -> PeakSource {
     match source {
         RpuSource::MeasuredHdr10Plus { peak } => *peak,
@@ -1031,7 +1031,7 @@ mod tests {
             (
                 Some(Hdr10Plus::Measured),
                 RpuSource::MeasuredHdr10Plus {
-                    peak: PeakSource::MaxScl
+                    peak: PeakSource::BrightestBlock
                 }
             )
         );
@@ -1049,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn a_measurement_starts_at_max_scl_and_keeps_its_own_peak() {
+    fn a_measurement_starts_at_brightest_block_and_keeps_its_own_peak() {
         let none = HdrMetadataFiles::new();
         let probe = measurable_probe(true);
         let source = |edits: &[VideoEdit]| switched_on(&probe, &none, edits).source;
@@ -1059,7 +1059,7 @@ mod tests {
         assert_eq!(
             source(std::slice::from_ref(&measured)),
             RpuSource::MeasuredHdr10Plus {
-                peak: PeakSource::MaxScl
+                peak: PeakSource::BrightestBlock
             }
         );
         assert_eq!(

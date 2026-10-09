@@ -1854,7 +1854,7 @@ mod tests {
         opts.dolby_vision.measure_hdr10plus = vec![video];
         opts.dolby_vision.dv_generate_measured = vec![video];
         let measured = RpuSource::MeasuredHdr10Plus {
-            peak: PeakSource::MaxScl,
+            peak: PeakSource::BrightestBlock,
         };
         assert_eq!(
             intents(&opts),

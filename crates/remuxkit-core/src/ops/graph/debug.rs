@@ -4,7 +4,7 @@ use std::fmt;
 use petgraph::dot::Dot;
 
 use super::{Graph, Node};
-use crate::dovi::{Carry, Conversion, Generate};
+use crate::dovi::{Carry, Conversion, Generate, ShotPeakSource};
 use crate::hdr10plus_measure::Measurement;
 use crate::matroska::{BlockAdditionMapping, MappingEdits, OutputTrack};
 use crate::ops::Step;
@@ -302,8 +302,12 @@ fn measurement_fields(f: &mut fmt::Formatter<'_>, measurement: &Measurement) -> 
 }
 
 fn generate_lines(generate: &Generate) -> [String; 3] {
+    let peak = match &generate.peak {
+        ShotPeakSource::Hdr10Plus(source) => format!("peak {source:?}"),
+        ShotPeakSource::BlockPeaks(_) => "peak BrightestBlock".to_owned(),
+    };
     [
-        format!("peak {:?}", generate.peak),
+        peak,
         level6_line(&generate.level6),
         format!("cm version {:?}", generate.cm_version),
     ]

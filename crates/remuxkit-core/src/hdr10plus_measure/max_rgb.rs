@@ -229,7 +229,7 @@ impl YcbcrToRgb {
                 let r = (y + R_CR * cr).max(0.0).min(1.0);
                 let g = (y - G_CB * cb - G_CR * cr).max(0.0).min(1.0);
                 let b = (y + B_CB * cb).max(0.0).min(1.0);
-                largest = super::larger_per_channel(largest, [r, g, b]);
+                largest = super::scene_statistics::larger_per_channel(largest, [r, g, b]);
                 *pixel_max_e = r.max(g).max(b);
             }
 

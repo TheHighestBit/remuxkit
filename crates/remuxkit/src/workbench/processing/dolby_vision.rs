@@ -205,9 +205,12 @@ pub(super) fn view<'a>(
         .push(super::labelled("RPU source", line))
         .extend(failure);
     if let RpuSource::Hdr10Plus { peak, .. } | RpuSource::MeasuredHdr10Plus { peak } = dv.source {
-        let peak = pick_list(PeakSource::ALL.to_vec(), Some(peak), move |peak| {
-            edit(VideoEdit::Peak(peak))
-        });
+        let measured = matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. });
+        let peaks = PeakSource::ALL
+            .into_iter()
+            .filter(|peak| measured || !peak.needs_measurement())
+            .collect::<Vec<_>>();
+        let peak = pick_list(peaks, Some(peak), move |peak| edit(VideoEdit::Peak(peak)));
         body = body.push(super::labelled("Peak source", super::picker(peak)));
     }
 

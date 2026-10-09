@@ -646,8 +646,9 @@ impl RpuSource {
     }
 }
 
-/// Which HDR10+ value gives a shot its maximum brightness. dovi_tool's
-/// `--hdr10plus-peak-source`
+/// What gives a generated shot its maximum brightness. All but
+/// `BrightestBlock` are HDR10+ values, as dovi_tool's
+/// `--hdr10plus-peak-source` names them
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeakSource {
@@ -660,21 +661,30 @@ pub enum PeakSource {
     MaxScl,
     /// The three MaxSCL components as one BT.2020 luminance
     MaxSclLuminance,
+    /// The scene's largest block mean of the pixels' largest of R', G' and
+    /// B', in PQ. A block's side is about 1/960 of the picture's width. Only
+    /// a measurement has it
+    BrightestBlock,
 }
 
 impl PeakSource {
-    pub const ALL: [PeakSource; 4] = [
+    pub const ALL: [PeakSource; 5] = [
         PeakSource::Histogram,
         PeakSource::Histogram99,
         PeakSource::MaxScl,
         PeakSource::MaxSclLuminance,
+        PeakSource::BrightestBlock,
     ];
 
     /// The peak of RPUs generated from measured HDR10+ when none is
-    /// picked. `Histogram` takes the largest distribution value. In a
-    /// measured scene that is the 99.98 % point, below the scene's largest
-    /// maxRGB. In a scene darker than 25.5 cd/m² it is V2's fixed 0.00255
-    pub const MEASUREMENT_DEFAULT: PeakSource = PeakSource::MaxScl;
+    /// picked. On two Dolby Vision discs its median distance from the
+    /// disc's own L1 maximum was within 20 PQ codes
+    pub const MEASUREMENT_DEFAULT: PeakSource = PeakSource::BrightestBlock;
+
+    /// Whether only RPUs generated from a measurement can take the peak
+    pub fn needs_measurement(self) -> bool {
+        self == PeakSource::BrightestBlock
+    }
 }
 
 /// The peak of a measured source that names none
@@ -682,7 +692,7 @@ fn measurement_peak() -> PeakSource {
     PeakSource::MEASUREMENT_DEFAULT
 }
 
-/// dovi_tool's own names for them
+/// The CLI's names. The HDR10+ values take dovi_tool's names
 impl std::fmt::Display for PeakSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -690,6 +700,7 @@ impl std::fmt::Display for PeakSource {
             PeakSource::Histogram99 => "histogram99",
             PeakSource::MaxScl => "max-scl",
             PeakSource::MaxSclLuminance => "max-scl-luminance",
+            PeakSource::BrightestBlock => "brightest-block",
         })
     }
 }
@@ -1664,7 +1675,7 @@ mod tests {
     fn measured_hdr10plus_reads_by_its_names() {
         let intents: VideoIntents = serde_json::from_str(
             r#"{"hdr10plus": "measured",
-                "dolby_vision": {"source": {"measured_hdr10plus": {"peak": "max_scl"}}}}"#,
+                "dolby_vision": {"source": {"measured_hdr10plus": {"peak": "brightest_block"}}}}"#,
         )
         .unwrap();
 
@@ -1672,7 +1683,7 @@ mod tests {
         assert_eq!(
             intents.dolby_vision.map(|dv| dv.source),
             Some(RpuSource::MeasuredHdr10Plus {
-                peak: PeakSource::MaxScl,
+                peak: PeakSource::BrightestBlock,
             })
         );
 

@@ -659,11 +659,20 @@ mod tests {
                     line
                 }
                 Step::Generate { json, generate } => {
-                    format!("{} -> {}", json.display(), generate.path.display())
+                    let mut line = format!("{} -> {}", json.display(), generate.path.display());
+                    if let dovi::ShotPeakSource::BlockPeaks(peaks) = &generate.peak {
+                        line.push_str(&format!(" · block peaks in {}", peaks.display()));
+                    }
+                    line
                 }
                 Step::MeasureHdr10Plus(m) => {
                     let (input, output) = (m.input.display(), m.output.display());
-                    format!("{input} {:?} track {:?} -> {output}", m.format, m.track)
+                    let mut line =
+                        format!("{input} {:?} track {:?} -> {output}", m.format, m.track);
+                    if let Some(peaks) = &m.block_peaks {
+                        line.push_str(&format!(" · block peaks out {}", peaks.display()));
+                    }
+                    line
                 }
                 Step::Script { .. } => unreachable!(),
             };
@@ -1069,7 +1078,7 @@ mod tests {
         let generated = matches!(used_for, MeasurementFor::Rpus | MeasurementFor::Both);
         let dolby_vision = DolbyVision {
             source: RpuSource::MeasuredHdr10Plus {
-                peak: PeakSource::MaxScl,
+                peak: PeakSource::MEASUREMENT_DEFAULT,
             },
             ..DolbyVision::default()
         };
@@ -1120,11 +1129,17 @@ mod tests {
 
         let generated = compiled(measuring(track, MeasurementFor::Rpus));
         let order = generated.order().unwrap();
-        let &[_, generate, _, _] = order.as_slice() else {
+        let &[measure, generate, _, _] = order.as_slice() else {
             panic!("four steps, got {}", order.len());
         };
+        // the brightest blocks give the generated shots their peaks
+        let measured = [
+            json.clone(),
+            PathBuf::from("out.mkv.remuxkit-tmp.0.peaks.json"),
+        ];
+        assert_eq!(generated[measure].writes, measured);
         assert!(matches!(generated[generate].step, Step::Generate { .. }));
-        assert_eq!(generated[generate].reads, from_ref(&json));
+        assert_eq!(generated[generate].reads, measured);
         insta::assert_snapshot!("chain-generated-from-measurement", render(&generated));
 
         let both = compiled(measuring(track, MeasurementFor::Both));

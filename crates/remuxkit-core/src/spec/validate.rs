@@ -378,6 +378,11 @@ pub enum SpecError {
     #[error("track {track}: a generated RPU needs an L6 mastering display peak above 0 nits")]
     GeneratedLevel6WithoutPeak { track: TrackRef },
 
+    #[error(
+        "track {track}: the brightest-block peak needs Dolby Vision generated from a measurement"
+    )]
+    BrightestBlockWithoutMeasurement { track: TrackRef },
+
     #[error("track {track} {blocker}")]
     MeasureBlocked {
         track: TrackRef,
@@ -1281,8 +1286,12 @@ fn rpu_source(
 
             checked_rpu_file(track, path, video, files).map(Some)
         }
-        RpuSource::Hdr10Plus { file, .. } => {
+        RpuSource::Hdr10Plus { peak, file } => {
             require_hevc(track, video)?;
+            if peak.needs_measurement() {
+                return Err(SpecError::BrightestBlockWithoutMeasurement { track });
+            }
+
             match file {
                 Some(path) => checked_json(track, path, video, files, true)?,
                 None if !has_hdr10plus(video) => {
@@ -3521,6 +3530,20 @@ mod tests {
             max_luminance: Some(1000.0),
         });
         assert_eq!(with_dv(&mastered, generate(None), &none), Ok(()));
+        // the frames' HDR10+ has no blocks to take a peak from
+        let blocks = DolbyVision {
+            source: RpuSource::Hdr10Plus {
+                peak: PeakSource::BrightestBlock,
+                file: None,
+            },
+            ..DolbyVision::default()
+        };
+        assert_eq!(
+            with_dv(&mastered, blocks, &none),
+            Err(vec![SpecError::BrightestBlockWithoutMeasurement {
+                track: video
+            }])
+        );
 
         // a generated RPU is 8.1 and CM v4.0: nothing converts it, v2.9
         // can be asked
