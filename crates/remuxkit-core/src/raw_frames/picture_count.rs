@@ -1,6 +1,6 @@
 use hevc_parser::hevc::{
-    NAL_BLA_N_LP, NAL_BLA_W_LP, NAL_CRA_NUT, NAL_EOS_NUT, NAL_RADL_N, NAL_RADL_R, NAL_RASL_N,
-    NAL_RASL_R, NALUnit,
+    NAL_BLA_N_LP, NAL_BLA_W_LP, NAL_CRA_NUT, NAL_EOB_NUT, NAL_EOS_NUT, NAL_RADL_N, NAL_RADL_R,
+    NAL_RASL_N, NAL_RASL_R, NALUnit,
 };
 
 use crate::dovi::Failure;
@@ -56,16 +56,16 @@ enum FirstLeading {
 /// ffmpeg cannot decode the RASL pictures of a CRA or BLA picture that
 /// starts the decode, and leaves them out without a word. The stream's
 /// first picture starts the decode. So does a BLA picture, or a CRA
-/// picture after an end of sequence. Leading pictures come before every
-/// other picture of their IRAP picture in decode order
+/// picture after an end of sequence or of the bitstream. Leading pictures
+/// come before every other picture of their IRAP picture in decode order
 #[derive(Debug, Default)]
 pub(super) struct PictureCount {
     pub(super) pictures: u64,
     /// The RASL pictures of the stream's first picture
     pub(super) leading: u64,
     first_leading: FirstLeading,
-    /// An end of sequence came, so the next IRAP picture starts the decode
-    /// anew
+    /// An end of sequence or of the bitstream came, so the next IRAP
+    /// picture starts the decode anew
     after_end_of_sequence: bool,
     /// The index and the type, `CRA` or `BLA`, of the picture that started
     /// the decode anew in mid-stream. It is kept while its leading pictures
@@ -86,7 +86,7 @@ impl PictureCount {
             return Ok(());
         }
 
-        if kind == NAL_EOS_NUT {
+        if matches!(kind, NAL_EOS_NUT | NAL_EOB_NUT) {
             self.after_end_of_sequence = true;
         }
 
@@ -154,6 +154,7 @@ mod tests {
     const RASL: u8 = NAL_RASL_N;
     const RADL: u8 = NAL_RADL_N;
     const EOS: u8 = NAL_EOS_NUT;
+    const EOB: u8 = NAL_EOB_NUT;
 
     /// The first bytes of a NAL unit of `kind` in layer 0. A slice starts
     /// its picture
@@ -202,11 +203,13 @@ mod tests {
             after_bla.contains("a BLA picture at frame 2"),
             "{after_bla}"
         );
-        let after_end = reason(&[IDR, TRAIL, EOS, CRA, RASL]);
-        assert!(
-            after_end.contains("a CRA picture at frame 2"),
-            "{after_end}"
-        );
+        for end in [EOS, EOB] {
+            let after_end = reason(&[IDR, TRAIL, end, CRA, RASL]);
+            assert!(
+                after_end.contains("a CRA picture at frame 2"),
+                "{after_end}"
+            );
+        }
         assert!(
             count(&[IDR, TRAIL, BLA, TRAIL, RASL]).is_ok(),
             "the BLA's leading pictures ended"

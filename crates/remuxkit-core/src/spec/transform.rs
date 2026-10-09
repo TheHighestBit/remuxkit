@@ -629,7 +629,7 @@ pub enum RpuSource {
     /// per measured scene
     #[serde(rename = "measured_hdr10plus")]
     MeasuredHdr10Plus {
-        #[serde(default)]
+        #[serde(default = "measurement_peak")]
         peak: PeakSource,
     },
 }
@@ -671,9 +671,15 @@ impl PeakSource {
     ];
 
     /// The peak of RPUs generated from measured HDR10+ when none is
-    /// picked. `Histogram` would take a measured scene's 99.98 % point,
-    /// below its largest maxRGB
+    /// picked. `Histogram` takes the largest distribution value. In a
+    /// measured scene that is the 99.98 % point, below the scene's largest
+    /// maxRGB. In a scene darker than 25.5 cd/m² it is V2's fixed 0.00255
     pub const MEASUREMENT_DEFAULT: PeakSource = PeakSource::MaxScl;
+}
+
+/// The peak of a measured source that names none
+fn measurement_peak() -> PeakSource {
+    PeakSource::MEASUREMENT_DEFAULT
 }
 
 /// dovi_tool's own names for them
@@ -1668,6 +1674,17 @@ mod tests {
             Some(RpuSource::MeasuredHdr10Plus {
                 peak: PeakSource::MaxScl,
             })
+        );
+
+        let unpeaked: VideoIntents =
+            serde_json::from_str(r#"{"dolby_vision": {"source": {"measured_hdr10plus": {}}}}"#)
+                .unwrap();
+        assert_eq!(
+            unpeaked.dolby_vision.map(|dv| dv.source),
+            Some(RpuSource::MeasuredHdr10Plus {
+                peak: PeakSource::MEASUREMENT_DEFAULT,
+            }),
+            "a measurement's own default"
         );
     }
 

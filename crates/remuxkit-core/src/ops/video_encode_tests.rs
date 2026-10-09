@@ -373,7 +373,7 @@ fn a_measurement_of_an_encoded_track_reads_the_picture_the_encode_makes() {
         }),
         ..VideoIntents::default()
     };
-    let graph = compiled(&through_mkvmerge(keeping(&probe, measured)), &probe);
+    let graph = compiled(&through_mkvmerge(keeping(&probe, measured.clone())), &probe);
     let expected = [
         "encode (ffmpeg)",
         "measure (ffmpeg)",
@@ -390,6 +390,23 @@ fn a_measurement_of_an_encoded_track_reads_the_picture_the_encode_makes() {
     assert_eq!(measurement.filters, filters);
     let Step::Carry(carry) = &graph[order[2]].step else {
         panic!("a carry");
+    };
+    assert_eq!(carry.hdr10plus_in, Some(measurement.output.clone()));
+
+    // the copy measures the same picture, and its carry reads the JSON
+    let graph = compiled(&keeping(&probe, measured), &probe);
+    assert_eq!(steps(&graph), ["measure (ffmpeg)", "encode (ffmpeg)"]);
+    let order = graph.order().unwrap();
+    let Step::MeasureHdr10Plus(measurement) = &graph[order[0]].step else {
+        panic!("a measurement");
+    };
+    assert_eq!(measurement.filters, filters);
+    assert!(graph[order[1]].reads.contains(&measurement.output));
+    let Step::Rewrite(copy) = &graph[order[1]].step else {
+        panic!("a copy");
+    };
+    let [carry] = &copy.carries[..] else {
+        panic!("one carry");
     };
     assert_eq!(carry.hdr10plus_in, Some(measurement.output.clone()));
 }

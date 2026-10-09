@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::mem;
 use std::ops::Range;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -279,7 +280,17 @@ pub(crate) fn run(
     ffmpeg: &Path,
     sink: &Sink,
 ) -> Result<JobOutcome, JobError> {
-    match measure(measurement, ffmpeg, &|p| sink.progress(p), sink.cancel()) {
+    let progress = |p| sink.progress(p);
+    // the job would report a panic as a failed conversion
+    let measured = panic::catch_unwind(AssertUnwindSafe(|| {
+        measure(measurement, ffmpeg, &progress, sink.cancel())
+    }));
+    let Ok(measured) = measured else {
+        let errors = vec![format!("the measurement of {} panicked", measurement.name)];
+        return Err(JobError::Measure { errors });
+    };
+
+    match measured {
         Ok(warnings) => Ok(dovi::job_outcome(warnings, sink)),
         Err(DecodeFailure::Pass(failure)) => Err(match dovi::job_error(failure, sink) {
             JobError::Conversion { errors } => JobError::Measure { errors },
@@ -349,7 +360,7 @@ fn measure(
     let leading =
         (decoded.leading > 0).then(|| measured_leading_frames_warning(name, decoded.leading));
 
-    Ok(leading.into_iter().collect())
+    Ok(decoded.concealed.into_iter().chain(leading).collect())
 }
 
 /// The frames measured so far, and the workers that measure them
@@ -538,7 +549,7 @@ impl MeasuredScenes {
 
         let values = self.scene.hdr10plus_values(eotf).map_err(|reason| {
             let (name, first) = (&self.name, self.placed - self.scene_frames);
-            let failed = format!("the HDR10+ of the scene at frame {first} fails a check");
+            let failed = format!("the HDR10+ of the scene at decoded frame {first} fails a check");
             Failure::Stream(format!("{name}: {failed}: {reason}"))
         })?;
         self.ended.push(EndedScene {
@@ -605,6 +616,23 @@ mod tests {
         }
 
         scene.hdr10plus_values(eotf).unwrap()
+    }
+
+    #[test]
+    fn the_bands_hold_every_row_once_in_order() {
+        for (width, height) in [(3840, 1634), (1920, 1081), (64, 48), (7, 3)] {
+            let blocks = LumaBlocks::new(width, height);
+            let bands = bands(&blocks, height);
+            let (mut luma_row, mut block_row) = (0, 0);
+
+            for band in &bands {
+                assert_eq!(band.luma_rows.start, luma_row, "{width}x{height}");
+                assert_eq!(band.block_rows.start, block_row, "{width}x{height}");
+                (luma_row, block_row) = (band.luma_rows.end, band.block_rows.end);
+            }
+            assert_eq!(luma_row, height, "{width}x{height}");
+            assert_eq!(block_row, blocks.rows(), "{width}x{height}");
+        }
     }
 
     #[test]

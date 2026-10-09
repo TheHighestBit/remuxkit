@@ -703,9 +703,12 @@ impl RemuxSpec {
                             Some(encode) => encode.picture_size(shown_width, shown_height),
                             None => (video.width, video.height),
                         };
-                        // an encode leaves the RPUs out on its own, so
-                        // removing them reads none
-                        let removed_by_encode = encoded && dv.target == DvTarget::Removed;
+                        // an encode leaves the track's own RPUs out on its
+                        // own, so removing them reads none. RPUs from
+                        // elsewhere are refused as without an encode
+                        let removed_by_encode = encoded
+                            && dv.target == DvTarget::Removed
+                            && dv.source == RpuSource::Track;
                         match rpu_source(track, dv, video, probe, files, encoded) {
                             _ if removed_by_encode => {}
                             Err(blocker) => errors.push(blocker),

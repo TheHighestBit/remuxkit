@@ -470,6 +470,67 @@ mod tests {
     }
 
     #[test]
+    fn an_odd_sized_frame_converts_each_pixel_by_its_neighbours() {
+        let (width, height) = (5, 3);
+        let siting = ChromaSiting::Center;
+        let to_rgb = YcbcrToRgb::new(width, height, false, siting);
+        let (chroma_width, chroma_height) = (to_rgb.chroma_width(), to_rgb.chroma_height());
+        let chroma_len = chroma_width * chroma_height;
+        let luma: Vec<u16> = (0..width * height).map(|i| 200 + 41 * i as u16).collect();
+        let cb: Vec<u16> = (0..chroma_len).map(|i| 380 + 53 * i as u16).collect();
+        let cr: Vec<u16> = (0..chroma_len).map(|i| 640 - 47 * i as u16).collect();
+        let frame = plane_bytes(&[&luma[..], &cb[..], &cr[..]].concat());
+        // where chroma sample 0 sits, in luma samples
+        let (across, down) = siting.offsets();
+        let (across, down) = (across as f64 / 2.0, down as f64 / 2.0);
+        // The chroma of `plane` at luma sample `x`, `y`, interpolated in
+        // f64. A sample past an edge is the edge sample
+        let chroma = |plane: &[u16], x: usize, y: usize| {
+            let between = |position: usize, offset: f64, count: usize| {
+                let place = (position as f64 - offset) / 2.0;
+                let first = place.floor();
+                let index = |i: f64| (i.max(0.0) as usize).min(count - 1);
+                (index(first), index(first + 1.0), place - first)
+            };
+            let (left, right, tx) = between(x, across, chroma_width);
+            let (top, bottom, ty) = between(y, down, chroma_height);
+            let sample = |column: usize, row: usize| f64::from(plane[row * chroma_width + column]);
+            let row_value = |row| (1.0 - tx) * sample(left, row) + tx * sample(right, row);
+            (1.0 - ty) * row_value(top) + ty * row_value(bottom)
+        };
+        let mut expected = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let luma_value = (f64::from(luma[y * width + x]) - 64.0) / 876.0;
+                let cb_value = (chroma(&cb, x, y) - 512.0) / 896.0;
+                let cr_value = (chroma(&cr, x, y) - 512.0) / 896.0;
+                let rgb = [
+                    luma_value + R_CR * cr_value,
+                    luma_value - G_CB * cb_value - G_CR * cr_value,
+                    luma_value + B_CB * cb_value,
+                ];
+                expected.push(
+                    rgb.map(|v| v.clamp(0.0, 1.0))
+                        .into_iter()
+                        .fold(0.0, f64::max),
+                );
+            }
+        }
+
+        let mut converted = Vec::new();
+        to_rgb.each_row(&frame, 0..height, |max_e, _| {
+            converted.extend_from_slice(max_e)
+        });
+        assert_eq!(converted.len(), expected.len());
+        for (pixel, (got, want)) in converted.iter().zip(&expected).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-12,
+                "pixel {pixel}: {got} against {want}"
+            );
+        }
+    }
+
+    #[test]
     fn a_sample_past_an_edge_is_the_edge_sample() {
         let to_rgb = YcbcrToRgb::new(4, 4, false, ChromaSiting::Center);
         let plane = plane_bytes(&[500, 600, 700, 800]);

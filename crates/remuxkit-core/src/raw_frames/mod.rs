@@ -44,7 +44,7 @@ pub(crate) struct DecodedTrack<'a> {
 }
 
 /// What a decode that ran to its end counted
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Decoded {
     /// How many frames the source holds
     pub(crate) frames: u64,
@@ -52,6 +52,9 @@ pub(crate) struct Decoded {
     /// pictures of the CRA or BLA picture that starts the stream. They come
     /// first in display order
     pub(crate) leading: u64,
+    /// The warning of the decode errors ffmpeg concealed. It names the
+    /// track. `None` when ffmpeg concealed none
+    pub(crate) concealed: Option<String>,
 }
 
 /// Why a decode stopped short
@@ -159,7 +162,7 @@ pub(crate) fn decode(
     let (decoding, decode_ended) = mpsc::channel::<()>();
     let (read, received) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
     let (handed_back, empty) = mpsc::channel();
-    let (fed, log, decoded) = thread::scope(|scope| {
+    let (fed, log, decoded, killed) = thread::scope(|scope| {
         let child = &child;
         scope.spawn(move || kill_at_cancel(child, cancel, &decode_ended));
         let feeder = scope.spawn(move || {
@@ -177,13 +180,11 @@ pub(crate) fn decode(
         let _decoding = decoding;
 
         let decoded = receive_frames(received, handed_back, cancel, frame);
-        if decoded.is_err() {
-            kill_child(child);
-        }
+        let killed = decoded.is_err() && kill_running(child);
 
         let fed = feeder.join().expect("the feeder does not panic");
         let log = log.join().expect("the log reader does not panic");
-        (fed, log, decoded)
+        (fed, log, decoded, killed)
     });
 
     let code = lock_child(&child).wait()?.code();
@@ -195,6 +196,10 @@ pub(crate) fn decode(
         return Err(failure.into());
     }
     if let Err(FeedFailure::Source(failure)) = fed {
+        return Err(failure.into());
+    }
+    // ffmpeg's exit code is then the kill's
+    if killed && let Err(FramesFailure::Stream(failure)) = decoded {
         return Err(failure.into());
     }
     if code != Some(0) {
@@ -220,9 +225,11 @@ pub(crate) fn decode(
         return Err(Failure::Stream(short).into());
     }
 
+    let concealed = log.concealed_warning();
     Ok(Decoded {
         frames: count.pictures,
         leading: count.leading,
+        concealed: concealed.map(|warning| format!("{}: {warning}", track.name)),
     })
 }
 
@@ -336,6 +343,13 @@ fn kill_at_cancel(child: &Mutex<Child>, cancel: &AtomicBool, decode_ended: &Rece
 /// Kills ffmpeg. An ffmpeg that has exited already is left as it is
 fn kill_child(child: &Mutex<Child>) {
     let _ = lock_child(child).kill();
+}
+
+/// Kills ffmpeg while it runs. Returns whether it was killed
+fn kill_running(child: &Mutex<Child>) -> bool {
+    let mut child = lock_child(child);
+
+    matches!(child.try_wait(), Ok(None)) && child.kill().is_ok()
 }
 
 /// The child, also after a thread panicked with the lock held
@@ -588,7 +602,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::testing::{dev_tool, lossless_hevc, open_gop_cut_at_cra};
+    use crate::testing::{dev_tool, lossless_hevc, open_gop_cut_at_cra, run_tool};
 
     const NAME: &str = "video #0";
 
@@ -683,6 +697,7 @@ mod tests {
             let all = Decoded {
                 frames: 4,
                 leading: 0,
+                concealed: None,
             };
             assert_eq!(counted, all);
         }
@@ -690,35 +705,81 @@ mod tests {
 
     #[test]
     fn a_stream_cut_at_a_cra_leaves_out_its_rasl_pictures_alone() {
+        let (Some(ffmpeg), Some(mkvmerge)) = (dev_tool("ffmpeg"), dev_tool("mkvmerge")) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let stream = dir.path().join("cut.hevc");
+        open_gop_cut_at_cra(&ffmpeg, &stream);
+        let matroska = dir.path().join("cut.mkv");
+        let (to, from) = (matroska.to_str().unwrap(), stream.to_str().unwrap());
+        run_tool(&mkvmerge, &["--quiet", "-o", to, from]);
+        let not_cancelled = AtomicBool::new(false);
+
+        for (input, format) in [
+            (&stream, StreamFormat::Raw),
+            (&matroska, StreamFormat::Matroska),
+        ] {
+            let track = DecodedTrack {
+                input,
+                format,
+                track: None,
+                name: NAME,
+            };
+            let mut decoded = 0;
+            let counted = decode(
+                &ffmpeg,
+                &track,
+                &[],
+                &not_cancelled,
+                &|_| {},
+                &mut |_, _| {
+                    decoded += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(counted.leading > 0, "{format:?}: {counted:?}");
+            assert_eq!(decoded, counted.frames - counted.leading, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_receiver_that_fails_ends_the_decode_with_its_failure() {
         let Some(ffmpeg) = dev_tool("ffmpeg") else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("cut.hevc");
-        open_gop_cut_at_cra(&ffmpeg, &input);
+        let input = dir.path().join("in.mkv");
+        lossless_hevc(&ffmpeg, &distinct_sample_frames(), SIZE, "matroska", &input);
         let track = DecodedTrack {
             input: &input,
-            format: StreamFormat::Raw,
+            format: StreamFormat::Matroska,
             track: None,
             name: NAME,
         };
-        let not_cancelled = AtomicBool::new(false);
-        let mut decoded = 0;
+        let mut frames = 0;
 
-        let counted = decode(
+        let failed = decode(
             &ffmpeg,
             &track,
             &[],
-            &not_cancelled,
+            &AtomicBool::new(false),
             &|_| {},
             &mut |_, _| {
-                decoded += 1;
-                Ok(())
+                frames += 1;
+                match frames {
+                    2 => Err(Failure::Stream("the second frame".to_owned())),
+                    _ => Ok(()),
+                }
             },
         )
-        .unwrap();
-        assert!(counted.leading > 0, "{counted:?}");
-        assert_eq!(decoded, counted.frames - counted.leading);
+        .unwrap_err();
+        assert!(
+            matches!(failed, DecodeFailure::Pass(Failure::Stream(ref m)) if m == "the second frame"),
+            "{failed:?}"
+        );
+        assert_eq!(frames, 2);
     }
 
     #[test]
