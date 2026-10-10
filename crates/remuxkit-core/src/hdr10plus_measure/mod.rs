@@ -9,7 +9,6 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
 use std::ops::Range;
-use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -24,14 +23,11 @@ use pq::PqEotf;
 use scene_statistics::{BlockMeans, FrameStatistics, Hdr10PlusValues, SceneStatistics};
 use shot_cuts::{LumaBlocks, ShotCuts};
 
-use crate::backends::ffmpeg::{
-    HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
-    measured_leading_frames_warning,
-};
+use crate::backends::ffmpeg::{HardwareDecoder, measured_leading_frames_warning};
 use crate::dovi::{self, Failure, Hdr10PlusJsonWriter, MeasuredLevel1, StreamFormat};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
-use crate::raw_frames::{self, DecodeFailure, DecodedTrack};
+use crate::raw_frames::{self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep};
 
 /// How many bands of rows a frame is cut into for the workers. More bands
 /// than workers keep each worker busy to the frame's end
@@ -64,71 +60,30 @@ pub(crate) struct Measurement {
     pub(crate) level1: Option<PathBuf>,
 }
 
-/// `measure` as a job's work. ffmpeg runs from the path `ffmpeg`. The
-/// decode runs on the GPU named `gpu`, else on the first GPU whose name
-/// holds it. Without `gpu` it runs on the platform's default. The job names the decoder. It names it again when ffmpeg falls
-/// back to software, or when the decode's device fails to open and the
-/// measurement runs again in software
+/// The measurement's work and errors, as a job names them
+const MEASURING: DecodingStep = DecodingStep {
+    work: "measurement",
+    failed: |errors| JobError::Measure { errors },
+    io: JobError::MeasureIo,
+};
+
+/// `measure` as a job's work, on the decoder that `run_on_decoder` picks
+/// by `gpu`. ffmpeg runs from the path `ffmpeg`
 pub(crate) fn run(
     measurement: &Measurement,
     ffmpeg: &Path,
     gpu: Option<&str>,
     sink: &Sink,
 ) -> Result<JobOutcome, JobError> {
-    let hardware =
-        hardware_decoder(ffmpeg, gpu, sink.cancel()).map_err(|reason| JobError::Measure {
-            errors: vec![format!("the decode of {}: {reason}", measurement.name)],
-        })?;
-    let decoder = hardware
-        .as_ref()
-        .map_or(SOFTWARE_DECODER, |hardware| &hardware.name);
-    sink.decoder(decoder.to_owned());
-
     let progress = |p| sink.progress(p);
-    // the job would report a panic as a failed conversion
-    let attempt = |hardware: Option<&HardwareDecoder>| {
-        panic::catch_unwind(AssertUnwindSafe(|| {
-            measure(measurement, ffmpeg, hardware, &progress, sink.cancel())
-        }))
-    };
-    let mut measured = attempt(hardware.as_ref());
-    // the probe opened the GPU, and the decode could not: a driver reset,
-    // or the GPUs listed in another order
-    if let (Some(hardware), Ok(Err(DecodeFailure::Ffmpeg { errors, .. }))) = (&hardware, &measured)
-        && device_setup_failed(errors)
-    {
-        sink.decoder(hardware.fallback_name());
-        measured = attempt(None);
-    }
-    let Ok(measured) = measured else {
-        let errors = vec![format!("the measurement of {} panicked", measurement.name)];
-        return Err(JobError::Measure { errors });
-    };
-
-    match measured {
-        Ok(measured) => {
-            if measured.software_fallback
-                && let Some(hardware) = &hardware
-            {
-                sink.decoder(hardware.fallback_name());
-            }
-
-            Ok(dovi::job_outcome(measured.warnings, sink))
-        }
-        Err(DecodeFailure::Pass(failure)) => Err(match dovi::job_error(failure, sink) {
-            JobError::Conversion { errors } => JobError::Measure { errors },
-            JobError::ConversionIo(error) => JobError::MeasureIo(error),
-            error => error,
-        }),
-        Err(DecodeFailure::Ffmpeg { code, errors }) => Err(JobError::Failed { code, errors }),
-    }
-}
-
-/// What a measurement that ran to its end reports
-struct Measured {
-    warnings: Vec<String>,
-    /// Whether ffmpeg left the hardware decoder for its own software one
-    software_fallback: bool,
+    raw_frames::run_on_decoder(
+        ffmpeg,
+        gpu,
+        MEASURING,
+        &measurement.name,
+        sink,
+        |hardware| measure(measurement, ffmpeg, hardware, &progress, sink.cancel()),
+    )
 }
 
 /// Measures the HDR10+ of `measurement`'s track and writes it as a JSON.
@@ -147,13 +102,14 @@ fn measure(
     hardware: Option<&HardwareDecoder>,
     progress: &(dyn Fn(f32) + Sync),
     cancel: &AtomicBool,
-) -> Result<Measured, DecodeFailure> {
+) -> Result<DecodedWork, DecodeFailure> {
     let name = &measurement.name;
     let track = DecodedTrack {
         input: &measurement.input,
         format: measurement.format,
         track: measurement.track,
         name,
+        uncropped: false,
     };
     let filters = &measurement.filters;
     // the frames' size comes with the first frame
@@ -198,7 +154,7 @@ fn measure(
     let leading =
         (decoded.leading > 0).then(|| measured_leading_frames_warning(name, decoded.leading));
 
-    Ok(Measured {
+    Ok(DecodedWork {
         warnings: decoded.concealed.into_iter().chain(leading).collect(),
         software_fallback: decoded.software_fallback,
     })
@@ -625,6 +581,7 @@ mod tests {
             format: StreamFormat::Raw,
             track: None,
             name: NAME,
+            uncropped: false,
         };
         let decoded = raw_frames::decode(
             &ffmpeg,

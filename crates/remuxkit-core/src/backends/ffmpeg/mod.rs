@@ -1,3 +1,8 @@
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "planning, still to come, builds a bake's encode")
+)]
+pub(crate) mod bake;
 mod crop_detect;
 #[cfg(test)]
 mod external_ffmpeg_tests;
@@ -25,7 +30,7 @@ use super::{Job, JobHandle, blocking_command, command, pump};
 use crate::dovi::StreamFormat;
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
-use crate::probe::{AudioTrack, ExtendedSurround, TrackCommon, VideoTrack};
+use crate::probe::{AudioTrack, ColorInfo, ExtendedSurround, TrackCommon, VideoTrack};
 use crate::spec::{
     AudioCodec, AudioEncode, Downmix, Encode, Takes, TrackRef, VideoCodec, VideoEncode,
 };
@@ -43,8 +48,9 @@ const GLOBAL: [&str; 6] = [
     "-y",
 ];
 
-/// The chroma sitings zscale takes by ffprobe's names
-const ZSCALE_SITINGS: [&str; 6] = ["left", "center", "topleft", "top", "bottomleft", "bottom"];
+/// The chroma sitings by ffprobe's names. zscale and ffmpeg's
+/// `-chroma_sample_location` take the same names
+const KNOWN_SITINGS: [&str; 6] = ["left", "center", "topleft", "top", "bottomleft", "bottom"];
 
 /// After [`GLOBAL`], the progress blocks on stdout. The copy's ffmpeg
 /// runs without them, since its stdout carries the encoded stream
@@ -294,24 +300,14 @@ fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -
 /// picture it decodes
 fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
     let mut filters: Vec<String> = container_colour_filter(source).into_iter().collect();
-    let (shown_width, shown_height) = source.shown_size();
-    let cropped = match encode.crop {
-        Some(crop) => {
-            let (width, height) = crop.cropped_size(shown_width, shown_height);
-            filters.push(format!("crop={width}:{height}:{}:{}", crop.left, crop.top));
-            (width, height)
-        }
-        None => (shown_width, shown_height),
-    };
-
-    let (width, height) = encode.picture_size(shown_width, shown_height);
-    if (width, height) != cropped {
+    let (crop, scale) = crop_and_scale(encode, source);
+    filters.extend(crop);
+    if let Some((width, height)) = scale {
         // `scale` would move the chroma siting, and zscale keeps it. A frame
         // a GPU decoded loses its siting when ffmpeg converts it from p010,
         // so zscale is told the source's
-        let siting = (source.chroma_location.as_deref())
-            .filter(|siting| ZSCALE_SITINGS.contains(siting))
-            .map(|siting| format!(":chromalin={siting}:chromal={siting}"));
+        let siting =
+            known_siting(source).map(|siting| format!(":chromalin={siting}:chromal={siting}"));
         let siting = siting.unwrap_or_default();
         filters.push(format!("zscale={width}:{height}:filter=spline36{siting}"));
     }
@@ -319,16 +315,53 @@ fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
     filters
 }
 
+/// The crop filter of an encode of `source`, and the width and height the
+/// encode scales the cropped picture to. Both are in pixels of the picture
+/// as the container shows it. `None` for a crop or a scale the encode
+/// leaves out
+fn crop_and_scale(
+    encode: VideoEncode,
+    source: &VideoTrack,
+) -> (Option<String>, Option<(u32, u32)>) {
+    let (shown_width, shown_height) = source.shown_size();
+    let (crop, cropped) = match encode.crop {
+        Some(crop) => {
+            let (width, height) = crop.cropped_size(shown_width, shown_height);
+            let filter = crop_filter((width, height), crop.left.into(), crop.top.into());
+            (Some(filter), (width, height))
+        }
+        None => (None, (shown_width, shown_height)),
+    };
+    let scaled = encode.picture_size(shown_width, shown_height);
+
+    (crop, (scaled != cropped).then_some(scaled))
+}
+
+/// The filter that keeps `width` by `height` pixels of the picture, from
+/// `left` pixels across and `top` pixels down
+fn crop_filter((width, height): (u32, u32), left: u32, top: u32) -> String {
+    format!("crop={width}:{height}:{left}:{top}")
+}
+
+/// The chroma siting of `source` by ffprobe's name. `None` when it is
+/// unknown or unspecified
+fn known_siting(source: &VideoTrack) -> Option<&str> {
+    (source.chroma_location.as_deref()).filter(|siting| KNOWN_SITINGS.contains(siting))
+}
+
+/// A colour value of `source`: the stream's, else the container's.
+/// `value` picks it out of either. `None` when neither knows it
+fn declared(source: &VideoTrack, value: fn(&ColorInfo) -> &Option<String>) -> Option<&str> {
+    let stream = (source.bitstream.as_ref()).and_then(|bitstream| known(value(&bitstream.color)));
+
+    stream.or(known(value(&source.color)))
+}
+
 /// Whether ffmpeg decodes the picture of `source` as full range. The
 /// decoded frame's own range wins over the container's, as in
 /// `container_colour_filter`
 pub(crate) fn decodes_full_range(source: &VideoTrack) -> bool {
-    let frame = source
-        .bitstream
-        .as_ref()
-        .and_then(|b| known(&b.color.range));
-
-    frame.or(known(&source.color.range)) == Some("pc")
+    declared(source, |colour| &colour.range) == Some("pc")
 }
 
 /// A colour value a probe gives, unless it is `unknown`
@@ -461,13 +494,15 @@ fn missing_leading_frames_warning(
 /// stream comes on stdin. `format` says whether it is Matroska or a bare
 /// HEVC stream. `filters` run on the decoded picture. The frames go to
 /// stdout in YUV4MPEG2, one per decoded frame, in display order.
-/// `hardware` decodes the stream when it is set.
+/// `hardware` decodes the stream when it is set. ffmpeg takes a Matroska
+/// track's crop off the picture, unless `uncropped` is set.
 ///
 /// YUV4MPEG2's header gives the frames' size. ffmpeg may round a crop, so
 /// the size is unknown beforehand. `-strict -1` lets YUV4MPEG2 carry
 /// 10-bit samples
 pub(crate) fn decode_args(
     format: StreamFormat,
+    uncropped: bool,
     filters: &[String],
     hardware: Option<&HardwareDecoder>,
 ) -> Vec<OsString> {
@@ -476,6 +511,11 @@ pub(crate) fn decode_args(
         StreamFormat::Raw => "hevc",
     };
     let mut args = hardware.map(HardwareDecoder::args).unwrap_or_default();
+    // the codec's own crop, its conformance window, still comes off
+    if uncropped {
+        args.extend(["-apply_cropping", "codec"].map(OsString::from));
+    }
+
     args.extend(["-f", demuxer, "-i", "pipe:0", "-map", "0:v:0"].map(OsString::from));
     if !filters.is_empty() {
         args.extend(["-vf".into(), filters.join(",").into()]);
@@ -497,8 +537,8 @@ pub(crate) fn decode_args(
 
 /// ffmpeg with `args` after the global ones, and with its stdin and stderr
 /// on pipes. The caller gives it its stdout. It is a std command, since a
-/// decode spawns it from a blocking thread
-pub(crate) fn decode_command(ffmpeg: &Path, args: &[OsString]) -> std::process::Command {
+/// decode or a bake spawns it from a blocking thread
+pub(crate) fn fed_command(ffmpeg: &Path, args: &[OsString]) -> std::process::Command {
     let mut cmd = blocking_command(ffmpeg);
     cmd.args(GLOBAL).args(args);
     cmd.stdin(Stdio::piped()).stderr(Stdio::piped());
@@ -718,9 +758,9 @@ progress=end
 
     #[test]
     fn a_decode_reads_its_feed_and_writes_10_bit_frames_with_their_size() {
-        let args = |format, filters: &[&str]| {
+        let args = |format, uncropped, filters: &[&str]| {
             let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
-            let args = decode_args(format, &filters, None);
+            let args = decode_args(format, uncropped, &filters, None);
             args.iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -730,16 +770,20 @@ progress=end
         let output = "-fps_mode passthrough -strict -1 -f yuv4mpegpipe -pix_fmt yuv420p10le pipe:1";
 
         assert_eq!(
-            args(StreamFormat::Matroska, &[]),
+            args(StreamFormat::Matroska, false, &[]),
             format!("-f matroska -i pipe:0 -map 0:v:0 {output}")
         );
         let filters = ["crop=3840:1600:0:280", "zscale=1920:800"];
         assert_eq!(
-            args(StreamFormat::Raw, &filters),
+            args(StreamFormat::Raw, false, &filters),
             format!(
                 "-f hevc -i pipe:0 -map 0:v:0 -vf {} {output}",
                 filters.join(",")
             )
+        );
+        assert_eq!(
+            args(StreamFormat::Matroska, true, &[]),
+            format!("-apply_cropping codec -f matroska -i pipe:0 -map 0:v:0 {output}")
         );
     }
 
@@ -752,7 +796,7 @@ progress=end
         assert_eq!(share("out_time_us=7000000", 6e6), Some(1.0));
     }
 
-    fn strs(args: &[OsString]) -> Vec<&str> {
+    pub(super) fn strs(args: &[OsString]) -> Vec<&str> {
         args.iter().map(|a| a.to_str().unwrap()).collect()
     }
 
@@ -790,7 +834,7 @@ progress=end
     }
 
     /// A probed video track of 3840 by 2160 pixels
-    fn uhd_picture() -> VideoTrack {
+    pub(super) fn uhd_picture() -> VideoTrack {
         let Track::Video(video) = crate::testing::video(0) else {
             unreachable!()
         };
@@ -802,7 +846,7 @@ progress=end
         }
     }
 
-    fn x265(crf: u8, preset: X265Preset) -> VideoEncode {
+    pub(super) fn x265(crf: u8, preset: X265Preset) -> VideoEncode {
         VideoEncode {
             codec: VideoCodec::Hevc,
             crf,

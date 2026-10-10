@@ -543,7 +543,7 @@ pub(crate) fn carry(
 /// millisecond value per frame, the earliest first. `times` are in
 /// nanoseconds, the earliest first. They are written on frame grids of
 /// `frame_duration`
-fn write_timestamps(
+pub(crate) fn write_timestamps(
     path: &Path,
     times: &[u64],
     frame_duration: Option<u64>,

@@ -1,0 +1,362 @@
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, mpsc};
+use std::thread;
+
+use super::compose_track;
+use crate::backends::ffmpeg::{
+    HardwareDecoder, fed_command, leading_frames_warning, read_log_blocking,
+};
+use crate::dovi::{self, Failure, StreamFormat};
+use crate::job::{JobError, JobOutcome};
+use crate::local::Sink;
+use crate::raw_frames::{
+    self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep, kill_at_cancel, kill_running,
+    lock_child,
+};
+
+/// What a bake reads and writes. A bake composes the frames of a profile 7
+/// track and encodes them as one layer
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Bake {
+    /// The Matroska file the track is in
+    pub(crate) input: PathBuf,
+    /// The track's number there. `None` is the file's first HEVC video
+    /// track
+    pub(crate) track: Option<u64>,
+    /// How a message names the track: `video #0`
+    pub(crate) name: String,
+    /// The width and height of the track's whole coded picture
+    pub(crate) size: (usize, usize),
+    /// The encode's arguments after ffmpeg's global ones. The encode reads
+    /// the composed frames on stdin and writes a bare stream
+    pub(crate) encode_args: Vec<OsString>,
+    /// The file of the encoded frames' times the bake writes, for mkvmerge
+    pub(crate) timestamps: PathBuf,
+    /// The nanoseconds one frame of the track lasts. `None` when the track
+    /// declares no frame rate
+    pub(crate) frame_duration: Option<u64>,
+}
+
+/// The bake's work and errors, as a job names them
+const BAKING: DecodingStep = DecodingStep {
+    work: "bake",
+    failed: |errors| JobError::Encode { errors },
+    io: JobError::EncodeIo,
+};
+
+/// `bake_track` as a job's work, on the decoder that `run_on_decoder`
+/// picks by `gpu`. ffmpeg runs from the path `ffmpeg`
+pub(crate) fn run(
+    bake: &Bake,
+    ffmpeg: &Path,
+    gpu: Option<&str>,
+    sink: &Sink,
+) -> Result<JobOutcome, JobError> {
+    let progress = |p| sink.progress(p);
+    raw_frames::run_on_decoder(ffmpeg, gpu, BAKING, &bake.name, sink, |hardware| {
+        bake_track(bake, ffmpeg, hardware, &progress, sink.cancel())
+    })
+}
+
+/// Composes the frames of `bake`'s track and encodes them. ffmpeg runs
+/// from the path `ffmpeg`. `hardware` decodes both layers when it is set.
+/// `progress` receives the share of the source the BL's decode read. Once
+/// `cancel` is set, the decodes and the encode are killed. The file of the
+/// frames' times is written once the encode has ended
+fn bake_track(
+    bake: &Bake,
+    ffmpeg: &Path,
+    hardware: Option<&HardwareDecoder>,
+    progress: &(dyn Fn(f32) + Sync),
+    cancel: &AtomicBool,
+) -> Result<DecodedWork, DecodeFailure> {
+    let track = DecodedTrack {
+        input: &bake.input,
+        format: StreamFormat::Matroska,
+        track: bake.track,
+        name: &bake.name,
+        uncropped: true,
+    };
+    let mut command = fed_command(ffmpeg, &bake.encode_args);
+    command.stdout(Stdio::null());
+    let mut child = command.spawn().map_err(|e| {
+        Failure::Stream(format!(
+            "the encode of {} could not be started: {e}",
+            bake.name
+        ))
+    })?;
+    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let child = Mutex::new(child);
+
+    let mut times = Vec::new();
+    let mut encode_stopped = false;
+    let (encoding, encode_ended) = mpsc::channel::<()>();
+    let (composed, killed, log) = thread::scope(|scope| {
+        let child = &child;
+        scope.spawn(move || kill_at_cancel(child, cancel, &encode_ended));
+        let log = scope.spawn(move || read_log_blocking(stderr, Vec::new()));
+        // dropped when the bake ends, also by a panic. That ends the watcher
+        let _encoding = encoding;
+
+        let mut encode = |time, frame: &[u8]| {
+            times.push(time);
+            stdin.write_all(frame).map_err(|_| {
+                encode_stopped = true;
+                Failure::Stream(format!("the encode of {} stopped taking frames", bake.name))
+            })
+        };
+        let composed = compose_track(
+            ffmpeg,
+            &track,
+            bake.size,
+            hardware,
+            cancel,
+            progress,
+            &mut encode,
+        );
+        // the encode ends once its frames do
+        drop(stdin);
+        // an encode that stopped taking frames is exiting with its own error
+        let killed = composed.is_err() && !encode_stopped && kill_running(child);
+
+        let log = log.join().expect("the log reader does not panic");
+        (composed, killed, log)
+    });
+
+    let code = lock_child(&child).wait()?.code();
+    if cancel.load(Relaxed) {
+        return Err(Failure::Cancelled.into());
+    }
+
+    // an encode that exited on its own says in its log why the bake stopped
+    if !killed && code != Some(0) {
+        let mut errors = vec![format!("the encode of {} failed", bake.name)];
+        errors.extend(log.errors);
+        return Err(DecodeFailure::Ffmpeg { code, errors });
+    }
+
+    let composed = composed?;
+    dovi::write_timestamps(&bake.timestamps, &times, bake.frame_duration)?;
+    let leading =
+        (composed.leading > 0).then(|| leading_frames_warning(&bake.name, composed.leading));
+    let warnings = (composed.concealed.into_iter())
+        .chain(log.warnings())
+        .chain(leading)
+        .collect();
+
+    Ok(DecodedWork {
+        warnings,
+        software_fallback: composed.software_fallback,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::backends::ffmpeg::bake::tests::P3_1000;
+    use crate::backends::ffmpeg::bake::{ContentLightLevel, StaticHdr10, bake_args};
+    use crate::fel::compose_track_tests::{BL_SIZE, DualLayerSource, FRAMES, NANOS_PER_MILLI};
+    use crate::probe::{ColorInfo, Rational, Track, VideoTrack};
+    use crate::spec::{Preset, VideoCodec, VideoEncode, X265Preset};
+    use crate::testing::{dev_tool, run_tool};
+
+    /// The colour of the synthetic source, as ffmpeg's options name it
+    const PQ_COLOUR: [&str; 10] = [
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "smpte2084",
+        "-colorspace",
+        "bt2020nc",
+        "-color_range",
+        "tv",
+        "-chroma_sample_location",
+        "topleft",
+    ];
+
+    /// Each frame of a decode as raw 10-bit 4:2:0 samples, after
+    /// ffmpeg's input arguments
+    const RAW_10_BIT_OUTPUT: [&str; 4] = ["-f", "rawvideo", "-pix_fmt", "yuv420p10le"];
+
+    /// What ffprobe says of the encoded stream
+    const STREAM_ENTRIES: &str = "stream=profile,pix_fmt,color_range,color_space,color_transfer,\
+                                  color_primaries,chroma_location,nb_read_frames";
+
+    /// The static HDR metadata ffprobe reads off each frame
+    const STATIC_HDR_ENTRIES: &str = "frame_side_data=side_data_type,max_luminance,max_content";
+
+    /// The synthetic source as the probe would have it
+    fn probed_source() -> VideoTrack {
+        let Track::Video(video) = crate::testing::video(0) else {
+            unreachable!()
+        };
+        let (width, height) = BL_SIZE;
+
+        VideoTrack {
+            width: width as u32,
+            height: height as u32,
+            frame_rate: Some(Rational { num: 24, den: 1 }),
+            color: ColorInfo {
+                primaries: Some("bt2020".to_owned()),
+                transfer: Some("smpte2084".to_owned()),
+                matrix: Some("bt2020nc".to_owned()),
+                range: Some("tv".to_owned()),
+            },
+            chroma_location: Some("topleft".to_owned()),
+            ..*video
+        }
+    }
+
+    /// The bake of `source` into `dir`. x265 encodes losslessly, so the
+    /// encoded picture is the dithered one
+    fn lossless_bake(source: &DualLayerSource, dir: &Path) -> Bake {
+        let encode = VideoEncode {
+            codec: VideoCodec::Hevc,
+            crf: 18,
+            preset: Preset::X265(X265Preset::UltraFast),
+            crop: None,
+            scale: None,
+        };
+        let hdr10 = StaticHdr10 {
+            mastering_display: Some(P3_1000),
+            light_level: Some(ContentLightLevel {
+                max_cll: 1000,
+                max_fall: 400,
+            }),
+        };
+        let output = dir.join("baked.hevc");
+        let mut encode_args = bake_args(encode, &probed_source(), hdr10, &output);
+        let params = encode_args.iter().position(|arg| arg == "-x265-params");
+        encode_args[params.unwrap() + 1].push(":lossless=1");
+
+        Bake {
+            input: source.path.clone(),
+            track: None,
+            name: "video #0".to_owned(),
+            size: BL_SIZE,
+            encode_args,
+            timestamps: dir.join("baked.txt"),
+            frame_duration: None,
+        }
+    }
+
+    #[test]
+    fn a_baked_track_holds_its_composed_frames_dithered_to_10_bits_at_their_times() {
+        let (Some(ffmpeg), Some(ffprobe)) = (dev_tool("ffmpeg"), dev_tool("ffprobe")) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = DualLayerSource::write(&ffmpeg, dir.path());
+        let bake = lossless_bake(&source, dir.path());
+
+        let not_cancelled = AtomicBool::new(false);
+        let baked = bake_track(&bake, &ffmpeg, None, &|_| {}, &not_cancelled).unwrap();
+        assert_eq!(baked.warnings, Vec::<String>::new());
+
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let (composed, dithered) = (path("composed.yuv"), path("dithered.yuv"));
+        let (encoded, decoded) = (path("baked.hevc"), path("decoded.yuv"));
+        // the composed frames, dithered by ffmpeg on their own
+        fs::write(&composed, source.composed_frames().concat()).unwrap();
+        let size = format!("{}x{}", BL_SIZE.0, BL_SIZE.1);
+        let mut dither = vec!["-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p12le"];
+        dither.extend(["-video_size", &size]);
+        dither.extend(PQ_COLOUR);
+        dither.extend(["-i", &composed, "-vf", "zscale=dither=error_diffusion"]);
+        dither.extend(RAW_10_BIT_OUTPUT);
+        dither.push(&dithered);
+        run_tool(&ffmpeg, &dither);
+        let mut decode = vec!["-v", "error", "-i", &encoded];
+        decode.extend(RAW_10_BIT_OUTPUT);
+        decode.push(&decoded);
+        run_tool(&ffmpeg, &decode);
+        assert!(
+            fs::read(&decoded).unwrap() == fs::read(&dithered).unwrap(),
+            "the encoded frames are not the composed ones dithered"
+        );
+
+        let probe_entries = |entries| {
+            let args = ["-v", "error", "-count_frames", "-show_entries", entries];
+            let args = [&args[..], &["-of", "default=nw=1", &encoded]].concat();
+            let (lines, _) = run_tool(&ffprobe, &args);
+            lines.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            probe_entries(STREAM_ENTRIES),
+            [
+                "profile=Main 10",
+                "pix_fmt=yuv420p10le",
+                "color_range=tv",
+                "color_space=bt2020nc",
+                "color_transfer=smpte2084",
+                "color_primaries=bt2020",
+                "chroma_location=topleft",
+                &format!("nb_read_frames={FRAMES}"),
+            ]
+        );
+        // x265 writes its version into a message of its own. The first
+        // frame's metadata comes first
+        let first_static_hdr: Vec<String> = (probe_entries(STATIC_HDR_ENTRIES).into_iter())
+            .filter(|line| !line.contains("User Data Unregistered"))
+            .take(4)
+            .collect();
+        assert_eq!(
+            first_static_hdr,
+            [
+                "side_data_type=Mastering display metadata",
+                "max_luminance=10000000/10000",
+                "side_data_type=Content light level metadata",
+                "max_content=1000",
+            ]
+        );
+
+        let timestamps = fs::read_to_string(&bake.timestamps).unwrap();
+        let millis = (source.times.iter()).map(|time| (time / NANOS_PER_MILLI).to_string());
+        let expected: Vec<String> = ["# timestamp format v2".to_owned()]
+            .into_iter()
+            .chain(millis)
+            .collect();
+        assert_eq!(timestamps.lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[tokio::test]
+    async fn a_failed_encode_fails_the_job_as_ffmpegs_and_an_unread_source_as_the_encodes() {
+        let Some(ffmpeg) = dev_tool("ffmpeg") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = DualLayerSource::write(&ffmpeg, dir.path());
+        let outcome = |bake: Bake| {
+            let ffmpeg = ffmpeg.clone();
+            crate::local::spawn(move |sink| run(&bake, &ffmpeg, None, sink))
+                .handle
+                .wait()
+        };
+
+        let mut unknown_preset = lossless_bake(&source, dir.path());
+        let args = &mut unknown_preset.encode_args;
+        let preset = args.iter().position(|arg| arg == "-preset").unwrap() + 1;
+        args[preset] = "not-a-preset".into();
+        let failed = outcome(unknown_preset.clone()).await;
+        let Err(JobError::Failed { errors, .. }) = failed else {
+            panic!("the encode did not fail the job: {failed:?}");
+        };
+        assert_eq!(errors[0], "the encode of video #0 failed");
+        assert!(errors.len() > 1, "the encode's log says nothing");
+        assert!(!unknown_preset.timestamps.exists());
+
+        let missing = Bake {
+            input: dir.path().join("missing.mkv"),
+            ..lossless_bake(&source, dir.path())
+        };
+        let unread = outcome(missing).await;
+        assert!(matches!(unread, Err(JobError::EncodeIo(_))), "{unread:?}");
+    }
+}

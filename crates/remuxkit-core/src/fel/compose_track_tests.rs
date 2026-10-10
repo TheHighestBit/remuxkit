@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use dolby_vision::rpu::rpu_data_nlq::RpuDataNlq;
 use hevc_parser::hevc::{NAL_PPS, NAL_SPS, NAL_VPS};
@@ -10,13 +12,13 @@ use crate::testing::{
 };
 
 /// The BL's width and height
-const BL_SIZE: (usize, usize) = (128, 64);
+pub(super) const BL_SIZE: (usize, usize) = (128, 64);
 
 /// The EL's width and height: half the BL's
 const EL_SIZE: (usize, usize) = (BL_SIZE.0 / 2, BL_SIZE.1 / 2);
 
 /// How many frames the source holds
-const FRAMES: usize = 12;
+pub(super) const FRAMES: usize = 12;
 
 /// x265's options for both layers. Their B-frames follow a fixed pattern,
 /// so both layers hold their frames in one order
@@ -25,6 +27,114 @@ const X265_OPTIONS: &str = "bframes=2:b-adapt=0:keyint=6:min-keyint=6:scenecut=0
 
 /// The header of an EL unit wrapped in a type 63 unit
 const EL_WRAPPER: [u8; 2] = [0x7E, 0x01];
+
+/// The nanoseconds of a millisecond. `matroska_hevc_timed` writes times
+/// in milliseconds
+pub(super) const NANOS_PER_MILLI: u64 = 1_000_000;
+
+/// A profile 7 Matroska source of `FRAMES` frames, and what it was made of
+pub(super) struct DualLayerSource {
+    pub(super) path: PathBuf,
+    /// The BL's frames in display order, yuv420p10le
+    bl_frames: Vec<Vec<u8>>,
+    /// The EL's frames in display order, yuv420p10le
+    el_frames: Vec<Vec<u8>>,
+    /// The frames' times in display order, in nanoseconds
+    pub(super) times: Vec<u64>,
+}
+
+impl DualLayerSource {
+    /// Writes the source into `dir`. Each layer is a lossless x265 encode
+    /// whose GOP shows its frames out of decode order. Each block holds the
+    /// BL's units, then the RPU of the frame's place in display order,
+    /// then the EL's units
+    pub(super) fn write(ffmpeg: &Path, dir: &Path) -> DualLayerSource {
+        let bl_frames: Vec<Vec<u8>> = (0..FRAMES)
+            .map(|index| {
+                patterned_frame(BL_SIZE, |plane, x, y| {
+                    64 + ((x * 7 + y * 13 + index * 31 + plane * 100) % 860) as u16
+                })
+            })
+            .collect();
+        let el_frames: Vec<Vec<u8>> = (0..FRAMES)
+            .map(|index| {
+                patterned_frame(EL_SIZE, |plane, x, y| {
+                    508 + ((x + 2 * y + index + plane) % 9) as u16
+                })
+            })
+            .collect();
+        let (bl_path, el_path) = (dir.join("bl.mkv"), dir.join("el.mkv"));
+        let encode = |frames: &[Vec<u8>], size, to: &Path| {
+            lossless_hevc_with_options(ffmpeg, frames, size, "matroska", X265_OPTIONS, to);
+        };
+        encode(&bl_frames, BL_SIZE, &bl_path);
+        encode(&el_frames, EL_SIZE, &el_path);
+
+        let (bl_blocks, el_blocks) = (blocks(&bl_path), blocks(&el_path));
+        let decode_order: Vec<u64> = bl_blocks.iter().map(|(time, _)| *time).collect();
+        let mut times = decode_order.clone();
+        times.sort_unstable();
+        assert_ne!(decode_order, times, "the GOP reorders no frame");
+        let shown_at = |time: u64| times.binary_search(&time).unwrap();
+        let units: Vec<(i16, Vec<NalBuf>)> = (bl_blocks.into_iter().zip(el_blocks))
+            .map(|((time, bl), (el_time, el))| {
+                assert_eq!(time, el_time, "the layers' GOPs differ");
+                let rpu = rpu_shown_at(shown_at(time));
+                let rpu = rpu.write_hevc_unspec62_nalu().unwrap();
+                let el = el.into_iter().map(|nal| [&EL_WRAPPER[..], &nal].concat());
+                (time as i16, bl.into_iter().chain([rpu]).chain(el).collect())
+            })
+            .collect();
+        let parameter_sets: Vec<Nal> = (units[0].1.iter())
+            .filter(|nal| matches!(nal[0] >> 1, NAL_VPS | NAL_SPS | NAL_PPS))
+            .map(Vec::as_slice)
+            .collect();
+        let unit_nals: Vec<Vec<Nal>> = (units.iter())
+            .map(|(_, nals)| nals.iter().map(Vec::as_slice).collect())
+            .collect();
+        let timed: Vec<(i16, Unit)> = (units.iter().zip(&unit_nals))
+            .map(|((time, _), nals)| (*time, nals.as_slice()))
+            .collect();
+        let path = dir.join("dual.mkv");
+        std::fs::write(&path, matroska_hevc_timed(&parameter_sets, &timed)).unwrap();
+
+        DualLayerSource {
+            path,
+            bl_frames,
+            el_frames,
+            times: times.iter().map(|time| time * NANOS_PER_MILLI).collect(),
+        }
+    }
+
+    /// The track as a decode reads it
+    pub(super) fn track(&self) -> DecodedTrack<'_> {
+        DecodedTrack {
+            input: &self.path,
+            format: StreamFormat::Matroska,
+            track: None,
+            name: "video #0",
+            uncropped: true,
+        }
+    }
+
+    /// The source's frames composed one by one, in display order
+    pub(super) fn composed_frames(&self) -> Vec<Vec<u8>> {
+        let mut composer = Composer::new(BL_SIZE.0, BL_SIZE.1).unwrap();
+        let layers = self.bl_frames.iter().zip(&self.el_frames);
+
+        (layers.enumerate())
+            .map(|(index, (bl, el))| {
+                let rpu = rpu_shown_at(index);
+                let rpu_mapping = rpu.rpu_data_mapping.as_ref();
+                let mut composed = vec![0; composer.frame_len()];
+                composer
+                    .compose(&rpu.header, rpu_mapping, bl, Some(el), &mut composed)
+                    .unwrap();
+                composed
+            })
+            .collect()
+    }
+}
 
 /// A yuv420p10le frame of `width` by `height`. Each sample is `sample` of
 /// its plane, column and row
@@ -90,69 +200,15 @@ fn a_dual_layer_track_composes_in_display_order() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let bl_frames: Vec<Vec<u8>> = (0..FRAMES)
-        .map(|index| {
-            patterned_frame(BL_SIZE, |plane, x, y| {
-                64 + ((x * 7 + y * 13 + index * 31 + plane * 100) % 860) as u16
-            })
-        })
-        .collect();
-    let el_frames: Vec<Vec<u8>> = (0..FRAMES)
-        .map(|index| {
-            patterned_frame(EL_SIZE, |plane, x, y| {
-                508 + ((x + 2 * y + index + plane) % 9) as u16
-            })
-        })
-        .collect();
-    let (bl_path, el_path) = (dir.path().join("bl.mkv"), dir.path().join("el.mkv"));
-    let encode = |frames: &[Vec<u8>], size, to: &Path| {
-        lossless_hevc_with_options(&ffmpeg, frames, size, "matroska", X265_OPTIONS, to);
-    };
-    encode(&bl_frames, BL_SIZE, &bl_path);
-    encode(&el_frames, EL_SIZE, &el_path);
+    let source = DualLayerSource::write(&ffmpeg, dir.path());
 
-    let (bl_blocks, el_blocks) = (blocks(&bl_path), blocks(&el_path));
-    let decode_order: Vec<u64> = bl_blocks.iter().map(|(time, _)| *time).collect();
-    let mut times = decode_order.clone();
-    times.sort_unstable();
-    assert_ne!(decode_order, times, "the GOP reorders no frame");
-    let shown_at = |time: u64| times.binary_search(&time).unwrap();
-    // each block holds the BL's units, then the RPU of the frame's place in
-    // display order, then the EL's units
-    let units: Vec<(i16, Vec<NalBuf>)> = (bl_blocks.into_iter().zip(el_blocks))
-        .map(|((time, bl), (el_time, el))| {
-            assert_eq!(time, el_time, "the layers' GOPs differ");
-            let rpu = rpu_shown_at(shown_at(time));
-            let rpu = rpu.write_hevc_unspec62_nalu().unwrap();
-            let el = el.into_iter().map(|nal| [&EL_WRAPPER[..], &nal].concat());
-            (time as i16, bl.into_iter().chain([rpu]).chain(el).collect())
-        })
-        .collect();
-    let parameter_sets: Vec<Nal> = (units[0].1.iter())
-        .filter(|nal| matches!(nal[0] >> 1, NAL_VPS | NAL_SPS | NAL_PPS))
-        .map(Vec::as_slice)
-        .collect();
-    let unit_nals: Vec<Vec<Nal>> = (units.iter())
-        .map(|(_, nals)| nals.iter().map(Vec::as_slice).collect())
-        .collect();
-    let timed: Vec<(i16, Unit)> = (units.iter().zip(&unit_nals))
-        .map(|((time, _), nals)| (*time, nals.as_slice()))
-        .collect();
-    let source = dir.path().join("dual.mkv");
-    std::fs::write(&source, matroska_hevc_timed(&parameter_sets, &timed)).unwrap();
-
-    let track = DecodedTrack {
-        input: &source,
-        format: StreamFormat::Matroska,
-        track: None,
-        name: "video #0",
-    };
     let mut composed = Vec::new();
-    let mut keep = |frame: &[u8]| {
-        composed.push(frame.to_vec());
+    let mut keep = |time, frame: &[u8]| {
+        composed.push((time, frame.to_vec()));
         Ok(())
     };
     let not_cancelled = AtomicBool::new(false);
+    let track = source.track();
     let counted = compose_track(
         &ffmpeg,
         &track,
@@ -171,15 +227,11 @@ fn a_dual_layer_track_composes_in_display_order() {
     };
     assert_eq!(counted, expected_count);
 
-    let mut composer = Composer::new(BL_SIZE.0, BL_SIZE.1).unwrap();
-    for (index, frame) in composed.iter().enumerate() {
-        let rpu = rpu_shown_at(index);
-        let mut expected = vec![0; composer.frame_len()];
-        let rpu_mapping = rpu.rpu_data_mapping.as_ref();
-        let (bl, el) = (&bl_frames[index], &el_frames[index]);
-        composer
-            .compose(&rpu.header, rpu_mapping, bl, Some(el), &mut expected)
-            .unwrap();
+    let expected = source.times.iter().zip(source.composed_frames());
+    for (index, ((time, frame), (expected_time, expected))) in
+        composed.iter().zip(expected).enumerate()
+    {
+        assert_eq!(time, expected_time, "the time of frame {index}");
         assert!(frame == &expected, "frame {index}");
     }
 }

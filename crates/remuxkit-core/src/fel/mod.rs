@@ -1,3 +1,4 @@
+mod bake;
 #[cfg(test)]
 mod compose_track_tests;
 mod layers;
@@ -50,8 +51,8 @@ const FRAMES_IN_FLIGHT: usize = 3;
 /// The most frames' EL units that wait to be fed to the EL's decode
 const EL_UNITS_IN_FLIGHT: usize = 64;
 
-/// What receives each composed frame
-pub(crate) type ReceiveComposedFrame<'a> = dyn FnMut(&[u8]) -> Result<(), Failure> + 'a;
+/// What receives each composed frame, with its time in nanoseconds
+pub(crate) type ReceiveComposedFrame<'a> = dyn FnMut(u64, &[u8]) -> Result<(), Failure> + 'a;
 
 /// What composing a track counted
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,11 +128,13 @@ struct BandOutput<'a> {
 }
 
 /// Composes the frames of the profile 7 track `track` (5.4). ffmpeg
-/// decodes its BL and its EL, on `hardware` when it is set. The RPUs come
-/// from the track. `frame` receives each composed frame in display order:
-/// 12-bit 4:2:0, `width` by `height`. `progress` receives the share of the
-/// source the BL's decode read. Once `cancel` is set, the decodes stop.
-/// Only a Matroska track is composed
+/// decodes its BL and its EL, on `hardware` when it is set. The EL covers
+/// the BL's whole coded picture, so `track` is decoded uncropped. The RPUs
+/// come from the track. `frame` receives each
+/// composed frame in display order with its time: 12-bit 4:2:0, `width`
+/// by `height`. `progress` receives the share of the source the BL's
+/// decode read. Once `cancel` is set, the decodes stop. Only a Matroska
+/// track is composed
 pub(crate) fn compose_track(
     ffmpeg: &Path,
     track: &DecodedTrack,
@@ -231,11 +234,11 @@ fn compose_frames(
             (Err(_), Err(_)) => return Ok(count),
             _ => return Err(ComposeFailure::LayersDiffer),
         };
-        let rpu = rpus.take_earliest().ok_or(ComposeFailure::LayersDiffer)?;
+        let (time, rpu) = rpus.take_earliest().ok_or(ComposeFailure::LayersDiffer)?;
         let mapping = rpu.rpu_data_mapping.as_ref();
         (composer.compose(&rpu.header, mapping, &bl, Some(&el), &mut out))
             .map_err(|reason| ComposeFailure::Failed(Failure::Stream(reason)))?;
-        frame(&out).map_err(ComposeFailure::Failed)?;
+        frame(time, &out).map_err(ComposeFailure::Failed)?;
         count += 1;
     }
 }

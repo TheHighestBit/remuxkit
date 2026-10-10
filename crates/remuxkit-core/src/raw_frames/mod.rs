@@ -2,6 +2,7 @@ mod picture_count;
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -13,8 +14,13 @@ use std::time::Duration;
 pub(crate) use picture_count::FirstLeading;
 use picture_count::{NalScanner, PictureCount};
 
-use crate::backends::ffmpeg::{HardwareDecoder, decode_args, decode_command, read_log_blocking};
-use crate::dovi::{Failure, Progress, Source, StreamBuf, StreamFormat, is_irap};
+use crate::backends::ffmpeg::{
+    HardwareDecoder, SOFTWARE_DECODER, decode_args, device_setup_failed, fed_command,
+    hardware_decoder, read_log_blocking,
+};
+use crate::dovi::{self, Failure, Progress, Source, StreamBuf, StreamFormat, is_irap};
+use crate::job::{JobError, JobOutcome};
+use crate::local::Sink;
 use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
 
 /// The most frames that are read and not yet handed back
@@ -42,6 +48,9 @@ pub(crate) struct DecodedTrack<'a> {
     pub(crate) track: Option<u64>,
     /// How a message names the track: `video #0`
     pub(crate) name: &'a str,
+    /// Whether ffmpeg leaves the container's crop on the picture. It takes
+    /// it off otherwise
+    pub(crate) uncropped: bool,
 }
 
 /// What a decode that ran to its end counted
@@ -150,6 +159,7 @@ pub(crate) fn decode(
     let source = FedSource {
         name: track.name,
         format: track.format,
+        uncropped: track.uncropped,
     };
 
     decode_fed(ffmpeg, source, filters, hardware, cancel, feed_stdin, frame)
@@ -170,16 +180,19 @@ pub(crate) fn decode_sent_stream(
     let source = FedSource {
         name,
         format: StreamFormat::Raw,
+        uncropped: false,
     };
 
     decode_fed(ffmpeg, source, &[], hardware, cancel, feed_stdin, frame)
 }
 
-/// The name and the format of the stream a decode is fed
+/// The stream a decode is fed, and how ffmpeg reads it
 struct FedSource<'a> {
     /// How a message names the stream
     name: &'a str,
     format: StreamFormat,
+    /// Whether ffmpeg leaves the container's crop on the picture
+    uncropped: bool,
 }
 
 /// `decode` of the stream `source`. `feed_stdin` writes the stream to
@@ -193,7 +206,8 @@ fn decode_fed(
     feed_stdin: impl FnOnce(ChildStdin) -> Result<PictureCount, FeedFailure> + Send,
     frame: &mut ReceiveFrame,
 ) -> Result<Decoded, DecodeFailure> {
-    let mut command = decode_command(ffmpeg, &decode_args(source.format, filters, hardware));
+    let args = decode_args(source.format, source.uncropped, filters, hardware);
+    let mut command = fed_command(ffmpeg, &args);
     let pipe_read_end = set_frame_stdout(&mut command)?;
     let mut child = command
         .spawn()
@@ -283,6 +297,84 @@ fn decode_fed(
         concealed: concealed.map(|warning| format!("{}: {warning}", source.name)),
         software_fallback: log.software_fallback,
     })
+}
+
+/// What a step's work on a track's decodes reports once it ran to its end
+pub(crate) struct DecodedWork {
+    pub(crate) warnings: Vec<String>,
+    /// Whether a decode left the hardware decoder for ffmpeg's software one
+    pub(crate) software_fallback: bool,
+}
+
+/// How a step whose work decodes a track names the work and its errors
+#[derive(Clone, Copy)]
+pub(crate) struct DecodingStep {
+    /// How a message names the work: `measurement`
+    pub(crate) work: &'static str,
+    /// The step's error that carries messages
+    pub(crate) failed: fn(Vec<String>) -> JobError,
+    /// The step's error for a file it could not read or write
+    pub(crate) io: fn(io::Error) -> JobError,
+}
+
+/// `attempt` as a job's work, the work of `step` on the track `name`.
+/// ffmpeg runs from the path `ffmpeg`. The decodes run on the GPU named
+/// `gpu`, else on the first GPU whose name holds it. Without `gpu` they
+/// run on the platform's default. The job names the decoder. It names it
+/// again when ffmpeg falls back to software.
+///
+/// When the decoder's device fails to open, `attempt` runs once more in
+/// software, and the job names that too. The probe here has opened the
+/// device already. A driver reset, or the GPUs listed in another order,
+/// can make it fail to open again
+pub(crate) fn run_on_decoder(
+    ffmpeg: &Path,
+    gpu: Option<&str>,
+    step: DecodingStep,
+    name: &str,
+    sink: &Sink,
+    attempt: impl Fn(Option<&HardwareDecoder>) -> Result<DecodedWork, DecodeFailure>,
+) -> Result<JobOutcome, JobError> {
+    let hardware = hardware_decoder(ffmpeg, gpu, sink.cancel())
+        .map_err(|reason| (step.failed)(vec![format!("the decode of {name}: {reason}")]))?;
+    let decoder = hardware
+        .as_ref()
+        .map_or(SOFTWARE_DECODER, |hardware| &hardware.name);
+    sink.decoder(decoder.to_owned());
+
+    let caught = |hardware| panic::catch_unwind(AssertUnwindSafe(|| attempt(hardware)));
+    let mut attempted = caught(hardware.as_ref());
+    if let (Some(hardware), Ok(Err(DecodeFailure::Ffmpeg { errors, .. }))) = (&hardware, &attempted)
+        && device_setup_failed(errors)
+    {
+        sink.decoder(hardware.fallback_name());
+        attempted = caught(None);
+    }
+
+    // the job would report a panic as a failed conversion
+    let Ok(attempted) = attempted else {
+        return Err((step.failed)(vec![format!(
+            "the {} of {name} panicked",
+            step.work
+        )]));
+    };
+    match attempted {
+        Ok(done) => {
+            if done.software_fallback
+                && let Some(hardware) = &hardware
+            {
+                sink.decoder(hardware.fallback_name());
+            }
+
+            Ok(dovi::job_outcome(done.warnings, sink))
+        }
+        Err(DecodeFailure::Pass(failure)) => Err(match dovi::job_error(failure, sink) {
+            JobError::Conversion { errors } => (step.failed)(errors),
+            JobError::ConversionIo(error) => (step.io)(error),
+            error => error,
+        }),
+        Err(DecodeFailure::Ffmpeg { code, errors }) => Err(JobError::Failed { code, errors }),
+    }
 }
 
 /// Sets the stdout of `command`, where ffmpeg writes its frames. On
@@ -382,9 +474,9 @@ mod named_pipe {
 
 /// Kills ffmpeg once `cancel` is set. A feeder that waits on a write to
 /// ffmpeg's stdin never reads the flag itself. Returns once the sender of
-/// `decode_ended` is dropped
-fn kill_at_cancel(child: &Mutex<Child>, cancel: &AtomicBool, decode_ended: &Receiver<()>) {
-    while let Err(RecvTimeoutError::Timeout) = decode_ended.recv_timeout(CANCEL_POLL) {
+/// `ended` is dropped
+pub(crate) fn kill_at_cancel(child: &Mutex<Child>, cancel: &AtomicBool, ended: &Receiver<()>) {
+    while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(CANCEL_POLL) {
         if cancel.load(Relaxed) {
             kill_child(child);
             return;
@@ -398,14 +490,14 @@ fn kill_child(child: &Mutex<Child>) {
 }
 
 /// Kills ffmpeg while it runs. Returns whether it was killed
-fn kill_running(child: &Mutex<Child>) -> bool {
+pub(crate) fn kill_running(child: &Mutex<Child>) -> bool {
     let mut child = lock_child(child);
 
     matches!(child.try_wait(), Ok(None)) && child.kill().is_ok()
 }
 
 /// The child, also after a thread panicked with the lock held
-fn lock_child(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
+pub(crate) fn lock_child(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
     child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -781,6 +873,7 @@ mod tests {
                 format,
                 track: None,
                 name: NAME,
+                uncropped: false,
             };
 
             let (decoded, counted) = decode_all(&ffmpeg, &track, &not_cancelled).unwrap();
@@ -816,6 +909,7 @@ mod tests {
             format: StreamFormat::Raw,
             track: None,
             name: NAME,
+            uncropped: false,
         };
         let decode_by = |hardware: Option<&HardwareDecoder>| {
             let mut frames = Vec::new();
@@ -867,6 +961,7 @@ mod tests {
                 format,
                 track: None,
                 name: NAME,
+                uncropped: false,
             };
             let mut decoded = 0;
             let counted = decode(
@@ -900,6 +995,7 @@ mod tests {
             format: StreamFormat::Matroska,
             track: None,
             name: NAME,
+            uncropped: false,
         };
         let mut frames = 0;
 
@@ -939,6 +1035,7 @@ mod tests {
             format: StreamFormat::Raw,
             track: None,
             name: NAME,
+            uncropped: false,
         };
 
         let failed = decode_all(&ffmpeg, &track, &AtomicBool::new(false)).unwrap_err();
@@ -963,6 +1060,7 @@ mod tests {
             format: StreamFormat::Matroska,
             track: None,
             name: NAME,
+            uncropped: false,
         };
 
         let cancelled = AtomicBool::new(true);

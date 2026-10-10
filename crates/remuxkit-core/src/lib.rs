@@ -7,7 +7,7 @@ pub mod error;
 pub mod estimate;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the bake, still to come, composes the frames")
+    expect(dead_code, reason = "planning, still to come, runs a bake")
 )]
 pub(crate) mod fel;
 pub(crate) mod hdr10plus_measure;

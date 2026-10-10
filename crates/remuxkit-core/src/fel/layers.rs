@@ -13,24 +13,25 @@ use crate::raw_frames::{DecodedTrack, FirstLeading};
 /// follows it
 const EL_WRAPPER_LEN: usize = 2;
 
-/// The RPUs of a profile 7 track, by the time of their frame
+/// The RPUs of a profile 7 track, by the time of their frame in
+/// nanoseconds
 #[derive(Default)]
 pub(crate) struct RpusByTime {
     pending: Mutex<BTreeMap<u64, DoviRpu>>,
 }
 
 impl RpusByTime {
-    fn add(&self, timestamp: u64, rpu: DoviRpu) {
-        self.locked().insert(timestamp, rpu);
+    fn add(&self, time: u64, rpu: DoviRpu) {
+        self.locked().insert(time, rpu);
     }
 
-    /// The RPU of the earliest frame whose RPU was not taken yet. A decoder
-    /// hands back a frame only after every frame before it in display
-    /// order was fed to it. The reader adds a frame's RPU before it feeds
-    /// the frame's EL. So the RPU of each frame the EL decode hands back is
-    /// here
-    pub(crate) fn take_earliest(&self) -> Option<DoviRpu> {
-        self.locked().pop_first().map(|(_, rpu)| rpu)
+    /// The earliest frame whose RPU was not taken yet: its time and its
+    /// RPU. A decoder hands back a frame only after every frame before it
+    /// in display order was fed to it. The reader adds a frame's RPU before
+    /// it feeds the frame's EL. So the RPU of each frame the EL decode
+    /// hands back is here
+    pub(crate) fn take_earliest(&self) -> Option<(u64, DoviRpu)> {
+        self.locked().pop_first()
     }
 
     /// How many RPUs were not taken
@@ -57,6 +58,7 @@ pub(crate) fn read_el_and_rpus(
     rpus: &RpusByTime,
 ) -> Result<(), Failure> {
     let mut source = Source::open(track.input, track.track)?;
+    let tick = source.timestamp_scale();
     let mut first_leading = FirstLeading::default();
     while let Some(block) = source.next()? {
         let mut el_units = StreamBuf::new();
@@ -87,7 +89,7 @@ pub(crate) fn read_el_and_rpus(
             Failure::Stream(missing)
         })?;
         if !left_out {
-            rpus.add(block.timestamp, rpu);
+            rpus.add(block.timestamp * tick, rpu);
         }
         if !el_units.is_empty() && el.send(el_units).is_err() {
             let stopped = format!("the decode of the EL of {} stopped", track.name);
