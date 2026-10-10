@@ -298,8 +298,7 @@ fn measurement_fields(f: &mut fmt::Formatter<'_>, measurement: &Measurement) -> 
         f,
         "picture",
         [format!("{range} range, chroma {:?}", measurement.siting)],
-    )?;
-    field(f, "bars", [measurement.bars])
+    )
 }
 
 fn generate_lines(generate: &Generate) -> [String; 3] {

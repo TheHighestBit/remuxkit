@@ -168,7 +168,6 @@ pub(super) fn view<'a>(
     let dv = video
         .and_then(|v| v.dolby_vision.clone())
         .unwrap_or_default();
-    let bars = video.map(|v| v.measured_bars).unwrap_or_default();
     let edit = move |edit| Message::VideoEdit(track, edit);
 
     let mut body = column![super::header(
@@ -213,9 +212,6 @@ pub(super) fn view<'a>(
             .collect::<Vec<_>>();
         let peak = pick_list(peaks, Some(peak), move |peak| edit(VideoEdit::Peak(peak)));
         body = body.push(super::labelled("Peak source", super::picker(peak)));
-        if measured {
-            body = body.push(super::bars_line(track, bars));
-        }
     }
 
     let target = pick_list(facts.targets.clone(), Some(dv.target), move |target| {

@@ -7,8 +7,8 @@ use super::transform::{
 use super::video_encode::chroma_halved;
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
-    DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, MeasuredBars,
-    Preset, Rates, Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync,
+    DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
+    Rates, Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync,
     TrackTransform, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
     default_layout, encode_carries_dynamic_metadata, encode_rules_out, same_path,
 };
@@ -383,9 +383,6 @@ pub enum SpecError {
     )]
     BrightestBlockWithoutMeasurement { track: TrackRef },
 
-    #[error("track {track}: counting the black bars needs a measurement of the picture")]
-    CountedBarsWithoutMeasurement { track: TrackRef },
-
     #[error("track {track} {blocker}")]
     MeasureBlocked {
         track: TrackRef,
@@ -667,9 +664,6 @@ impl RemuxSpec {
                     let Some(video) = probe.video(track.id) else {
                         continue;
                     };
-                    if set.measured_bars == MeasuredBars::Counted && !set.measures_picture() {
-                        errors.push(SpecError::CountedBarsWithoutMeasurement { track });
-                    }
                     if let Some(encode) = set.encode {
                         errors.extend(video_encode_blockers(track, set, encode, video, container));
                         if kept
@@ -2226,7 +2220,6 @@ mod tests {
                 }),
                 hdr10plus: None,
                 encode: None,
-                ..VideoIntents::default()
             }),
         }
     }
@@ -2546,7 +2539,6 @@ mod tests {
                     dolby_vision: Some(dv),
                     hdr10plus: None,
                     encode: None,
-                    ..VideoIntents::default()
                 }),
             });
             spec.validate(&plan_context(&probe))
@@ -2622,7 +2614,6 @@ mod tests {
                 dolby_vision: None,
                 hdr10plus: Some(Hdr10Plus::Drop),
                 encode: None,
-                ..VideoIntents::default()
             }),
         });
         assert_eq!(
@@ -3375,7 +3366,6 @@ mod tests {
             dolby_vision: Some(dolby_vision),
             hdr10plus: None,
             encode: None,
-            ..VideoIntents::default()
         };
         with_video(probe, video, files)
     }
@@ -3667,7 +3657,6 @@ mod tests {
             dolby_vision,
             hdr10plus: Some(Hdr10Plus::Measured),
             encode: None,
-            ..VideoIntents::default()
         }
     }
 
@@ -3789,40 +3778,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_measurement_counts_the_bars() {
-        let video = TrackRef::input(0);
-        let none = HdrMetadataFiles::new();
-        let counted = |set: VideoIntents| VideoIntents {
-            measured_bars: MeasuredBars::Counted,
-            ..set
-        };
-
-        let generated = measured(Some(generated_from_measurement()));
-        let rpus_alone = VideoIntents {
-            hdr10plus: None,
-            ..generated
-        };
-        assert_eq!(
-            with_video(&measurable_pq(), counted(rpus_alone), &none),
-            Ok(())
-        );
-        assert_eq!(
-            with_video(&measurable_pq(), counted(measured(None)), &none),
-            Ok(())
-        );
-        let encoded = VideoIntents {
-            encode: Some(x265_encode()),
-            ..VideoIntents::default()
-        };
-        assert_eq!(
-            with_video(&measurable_pq(), counted(encoded), &none),
-            Err(vec![SpecError::CountedBarsWithoutMeasurement {
-                track: video
-            }])
-        );
-    }
-
-    #[test]
     fn hdr10plus_from_a_file_goes_onto_a_pq_picture_one_entry_per_frame() {
         let video = TrackRef::input(0);
         let json = "other.hdr10plus.json";
@@ -3830,7 +3785,6 @@ mod tests {
             dolby_vision: None,
             hdr10plus: Some(Hdr10Plus::File(json.into())),
             encode: None,
-            ..VideoIntents::default()
         };
         // injecting does not read the scene summary
         let entries = |count| {
@@ -3922,7 +3876,6 @@ mod tests {
                 }),
                 hdr10plus: Some(Hdr10Plus::File(json.into())),
                 encode: None,
-                ..VideoIntents::default()
             }),
         });
         let context = PlanContext {
@@ -3962,7 +3915,6 @@ mod tests {
                 dolby_vision: None,
                 hdr10plus: Some(Hdr10Plus::Drop),
                 encode: None,
-                ..VideoIntents::default()
             }),
         });
         assert_eq!(
@@ -3985,7 +3937,6 @@ mod tests {
                 }),
                 hdr10plus: None,
                 encode: None,
-                ..VideoIntents::default()
             }),
         });
         assert_eq!(

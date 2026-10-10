@@ -583,9 +583,8 @@ mod tests {
     use remuxkit_core::probe::TrackKind;
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
-        ExtractRef, Extraction, Hdr10Plus, Intents, MeasuredBars, PeakSource, PictureCrop, Preset,
-        RpuSource, ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents,
-        X265Preset,
+        ExtractRef, Extraction, Hdr10Plus, Intents, PeakSource, PictureCrop, Preset, RpuSource,
+        ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
         dev_tools, fixture, jpeg_file, letterboxed_file, plan_context, png_file,
@@ -1459,7 +1458,6 @@ mod tests {
                         scale: Some(scale),
                         ..x265
                     }),
-                    ..VideoIntents::default()
                 }),
             }],
             "the encode, its crop, its scale and the conversion are one transform"
@@ -1897,30 +1895,5 @@ mod tests {
             refused(&opts),
             "--measure-hdr10plus: track 0 also has --drop-hdr10plus"
         );
-    }
-
-    #[test]
-    fn the_bars_are_counted_in_a_measurement_of_the_track() {
-        let info = fixture("expanse-s02e01");
-        let video = TrackRef::input(0);
-        let built = |opts: &RemuxOpts| {
-            build_spec(
-                from_ref(&info),
-                "in.mkv".into(),
-                Some("out.mkv".into()),
-                opts,
-            )
-        };
-
-        let mut opts = remux_opts();
-        opts.dolby_vision.measure_with_bars = vec![video];
-        assert_eq!(
-            built(&opts).unwrap_err().to_string(),
-            "--measure-with-bars: track 0 has no --measure-hdr10plus or --dv-generate-measured"
-        );
-        opts.dolby_vision.dv_generate_measured = vec![video];
-        let spec = built(&opts).unwrap();
-        let set = spec.transform(video).and_then(Intents::video).unwrap();
-        assert_eq!(set.measured_bars, MeasuredBars::Counted);
     }
 }

@@ -620,7 +620,6 @@ mod tests {
                 }),
                 hdr10plus: None,
                 encode: None,
-                ..VideoIntents::default()
             }),
         });
         assert_eq!(
@@ -1019,7 +1018,6 @@ mod tests {
             }),
             hdr10plus: None,
             encode: None,
-            ..VideoIntents::default()
         });
         let Track::Video(source) = crate::testing::dolby_vision_7(0) else {
             unreachable!()
@@ -1218,7 +1216,6 @@ mod tests {
             }),
             hdr10plus: None,
             encode: None,
-            ..VideoIntents::default()
         });
         assert_eq!(
             check("in.rpu.bin", rpus(100), Some(&to81)),

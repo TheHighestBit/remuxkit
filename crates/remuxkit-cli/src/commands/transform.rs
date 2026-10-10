@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use remuxkit_core::probe::{self, MediaInfo, TrackKind};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Encode, Hdr10Plus, Intents,
-    MeasuredBars, PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform,
-    VideoEncode, VideoIntents,
+    PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
+    VideoIntents,
 };
 use remuxkit_core::tools::Tools;
 
@@ -111,10 +111,6 @@ pub(super) fn add_video_transforms(
         "--measure-hdr10plus",
         opts.measure_hdr10plus.iter().copied(),
     )?;
-    twice(
-        "--measure-with-bars",
-        opts.measure_with_bars.iter().copied(),
-    )?;
     twice("--crop", encodes.crop.iter().map(|(t, _)| *t))?;
     twice("--scale", encodes.scale.iter().map(|(t, _)| *t))?;
     require_video_encodes(encodes)?;
@@ -171,11 +167,6 @@ pub(super) fn add_video_transforms(
             !(measure && drop),
             "--measure-hdr10plus: track {track} also has --drop-hdr10plus"
         );
-        let with_bars = opts.measure_with_bars.contains(&track);
-        anyhow::ensure!(
-            !with_bars || measure || generate_measured,
-            "--measure-with-bars: track {track} has no --measure-hdr10plus or --dv-generate-measured"
-        );
 
         let active_area = if crop {
             Some(ActiveArea::Crop)
@@ -215,11 +206,6 @@ pub(super) fn add_video_transforms(
             None if measure => Some(Hdr10Plus::Measured),
             None => drop.then_some(Hdr10Plus::Drop),
         };
-        let measured_bars = if with_bars {
-            MeasuredBars::Counted
-        } else {
-            MeasuredBars::LeftOut
-        };
         let crop = match of(&encodes.crop, track) {
             Some(Crop::Offsets(offsets)) => Some(offsets),
             // `detect_crops` runs before the spec is built
@@ -241,7 +227,6 @@ pub(super) fn add_video_transforms(
                 dolby_vision,
                 hdr10plus,
                 encode,
-                measured_bars,
             }),
         });
     }

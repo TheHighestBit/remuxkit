@@ -666,7 +666,6 @@ mod tests {
                 }),
                 hdr10plus: None,
                 encode: None,
-                ..VideoIntents::default()
             }),
         });
         let graph = compiled(&spec, &probe);

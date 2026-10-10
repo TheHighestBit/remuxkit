@@ -3,7 +3,7 @@ use super::scene_statistics::BlackPixels;
 
 /// The black rows of a band of a frame's rows, and the black columns at the
 /// band's sides. A frame's bars come from the edges of all its bands
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct BandEdges {
     /// Each row's pixels when every one of them is black. `None` for a row
     /// with a pixel that is not black
@@ -44,7 +44,7 @@ impl BandEdges {
 
 /// The black columns at one side of a band, in the band's rows that are not
 /// black throughout
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct SideColumns {
     /// The black pixels of each column, counted from the side. It holds one
     /// column more than the widest pillar, so a wider run shows
