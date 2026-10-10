@@ -10,9 +10,9 @@ use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
-    Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
-    TrackSelection, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
-    class_offers, encode_rules_out, offers, starting_rpu, targets,
+    MeasuredBars, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit,
+    TrackRef, TrackSelection, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus,
+    carries_rpu, class_offers, encode_rules_out, offers, starting_rpu, targets,
 };
 
 use super::Message;
@@ -79,6 +79,8 @@ pub enum VideoEdit {
     Hdr10Plus(bool),
     /// The HDR10+ picker's `measure`
     MeasureHdr10Plus,
+    /// The bars picker of a measurement
+    MeasuredBars(MeasuredBars),
     /// A file picked for a section, before it is read
     FilePicked(HdrFilePurpose, PathBuf),
     /// A picked file was read. A set whose source is that file moves to
@@ -259,6 +261,7 @@ pub(super) fn edited(
             });
         }
         VideoEdit::MeasureHdr10Plus => video.hdr10plus = Some(Hdr10Plus::Measured),
+        VideoEdit::MeasuredBars(bars) => video.measured_bars = bars,
         // `Removed` drops the RPU, so the edits go with it
         VideoEdit::Target(target) => with_dolby_vision(&mut video, |dv| {
             dv.target = target;
@@ -300,6 +303,11 @@ pub(super) fn edited(
                 dv.cm_version = on.then_some(CmVersion::V29)
             });
         }
+    }
+
+    // validation refuses counted bars without a measurement
+    if !video.measures_picture() {
+        video.measured_bars = MeasuredBars::default();
     }
 
     match_dolby_vision_to_encode(&mut video, probed, &probe.container, files, starts_encode);
@@ -660,6 +668,16 @@ fn picked_file<'a>(
         }
         Some(Ok(_)) => (name.into(), None),
     }
+}
+
+/// The bars picker of the measurement of `track`. The HDR10+ and the Dolby
+/// Vision sections both show it, since they share the measurement
+fn bars_line<'a>(track: TrackRef, bars: MeasuredBars) -> Element<'a, Message> {
+    let choice = pick_list(MeasuredBars::ALL.to_vec(), Some(bars), move |bars| {
+        Message::VideoEdit(track, VideoEdit::MeasuredBars(bars))
+    });
+
+    labelled("Bars", picker(choice))
 }
 
 fn section<'a>(body: impl Into<Element<'a, Message>>, on: bool) -> Element<'a, Message> {
@@ -1046,6 +1064,19 @@ mod tests {
                 }
             )
         );
+    }
+
+    #[test]
+    fn a_set_that_stops_measuring_leaves_the_bars_out() {
+        let none = HdrMetadataFiles::new();
+        let probe = measurable_probe(false);
+        let measured = apply_to(&probe, &none, None, VideoEdit::Hdr10Plus(true));
+        let count_bars = VideoEdit::MeasuredBars(MeasuredBars::Counted);
+        let counted = apply_to(&probe, &none, Some(measured), count_bars);
+        assert_eq!(counted.measured_bars, MeasuredBars::Counted);
+
+        let dropped = apply_to(&probe, &none, Some(counted), VideoEdit::Hdr10Plus(false));
+        assert_eq!(dropped.measured_bars, MeasuredBars::LeftOut);
     }
 
     #[test]

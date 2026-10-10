@@ -861,6 +861,19 @@ pub enum MeasuredBars {
     Counted,
 }
 
+impl MeasuredBars {
+    pub const ALL: [MeasuredBars; 2] = [MeasuredBars::LeftOut, MeasuredBars::Counted];
+}
+
+impl std::fmt::Display for MeasuredBars {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MeasuredBars::LeftOut => "left out",
+            MeasuredBars::Counted => "counted",
+        })
+    }
+}
+
 /// A transform the probe allows for a track, with what it can produce
 #[derive(Debug, Clone, PartialEq)]
 pub enum Offer {

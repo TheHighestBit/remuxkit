@@ -47,9 +47,9 @@ pub(super) fn view<'a>(
     files: &HdrMetadataFiles,
     extract: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let set = intents
-        .and_then(Intents::video)
-        .and_then(|video| video.hdr10plus.clone());
+    let video = intents.and_then(Intents::video);
+    let set = video.and_then(|video| video.hdr10plus.clone());
+    let bars = video.map(|video| video.measured_bars).unwrap_or_default();
     let on = set.is_some();
     let pick = Message::PickFile(track, HdrFilePurpose::Hdr10Plus);
     let summary = match (&set, present) {
@@ -104,6 +104,10 @@ pub(super) fn view<'a>(
     }
 
     let line = super::labelled("Metadata", line);
+    let mut body = column![header, line].extend(failure).spacing(8);
+    if set == Hdr10Plus::Measured {
+        body = body.push(super::bars_line(track, bars));
+    }
 
-    super::section(column![header, line].extend(failure).spacing(8), on)
+    super::section(body, on)
 }
