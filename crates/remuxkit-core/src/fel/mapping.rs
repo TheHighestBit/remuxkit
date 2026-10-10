@@ -39,7 +39,7 @@ const MMR_TERMS: usize = 1 + MMR_TERMS_PER_ORDER * MMR_MAX_ORDER;
 
 /// The smallest `coefficient_log2_denom` that 5.3.2 allows: the EL's bit
 /// depth plus 5. NLQ's last shift goes negative below it
-const MIN_COEFFICIENT_LOG2_DENOM: u64 = EL_BIT_DEPTH as u64 + 5;
+pub(super) const MIN_COEFFICIENT_LOG2_DENOM: u64 = EL_BIT_DEPTH as u64 + 5;
 
 /// The mapping of one RPU's BL to the HDR domain (5.4.2). It takes 10-bit
 /// BL samples to 16-bit samples
@@ -64,6 +64,23 @@ impl ChromaComponent {
         match self {
             ChromaComponent::Cb => 1,
             ChromaComponent::Cr => 2,
+        }
+    }
+}
+
+/// One of a picture's three components
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PictureComponent {
+    Luma,
+    Chroma(ChromaComponent),
+}
+
+impl PictureComponent {
+    /// The component's index among luma, Cb and Cr
+    pub(super) fn sample_index(self) -> usize {
+        match self {
+            PictureComponent::Luma => 0,
+            PictureComponent::Chroma(chroma) => chroma.sample_index(),
         }
     }
 }
@@ -356,7 +373,7 @@ fn piece_index(pivots: &[i64], s: i64) -> usize {
 }
 
 /// A fixed-point coefficient from its integer and fractional parts
-fn fixed_point(integer: i64, fraction: u64, log2_denom: u32) -> i64 {
+pub(super) fn fixed_point(integer: i64, fraction: u64, log2_denom: u32) -> i64 {
     (integer << log2_denom) + fraction as i64
 }
 
