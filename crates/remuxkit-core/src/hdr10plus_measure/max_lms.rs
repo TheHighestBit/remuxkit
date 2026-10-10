@@ -9,6 +9,24 @@ const RGB_TO_LMS: [[f64; 3]; 3] = [
     [0.0, 422.0 / 16384.0, 15962.0 / 16384.0],
 ];
 
+/// How many pixels apart the L1 average's samples in a row are. Converting
+/// every pixel to L', M' and S' doubled the measurement's CPU time
+pub(super) const LMS_SAMPLE_STEP: usize = 4;
+
+/// The first column the L1 average samples in each row, by the row's index
+/// modulo 4. Over 4 rows the samples take each corner of a 2 by 2 square
+/// once. 4:2:0 chroma is exact at some corners and interpolated at the
+/// others. Each corner then weighs a quarter, as it does in the mean of
+/// every pixel. Sampling even rows and columns alone moved the L1 average
+/// of 27 shots in 56 by a code against every pixel's mean, 24 of them up.
+/// This pattern moved none
+const FIRST_SAMPLED_COLUMNS: [usize; 4] = [0, 1, 3, 2];
+
+/// The first column of the row at `row_index` that the L1 average samples
+pub(super) fn first_sampled_column(row_index: usize) -> usize {
+    FIRST_SAMPLED_COLUMNS[row_index % FIRST_SAMPLED_COLUMNS.len()]
+}
+
 /// The conversion of linear R, G and B to the largest of L', M' and S' in
 /// Dolby's LMS. The mean of the largest over the picture inside the bars is
 /// Dolby Vision's L1 average
@@ -56,5 +74,21 @@ mod tests {
         assert!((red - PqInverseEotf::new().encode(l)).abs() < 1e-12);
         let blue = lms.max_lms_e([0.0, 0.0, linear(0.6)]);
         assert!(blue > red, "S keeps 97 % of blue, L 44 % of red");
+    }
+
+    #[test]
+    fn four_rows_sample_each_corner_of_a_square_once() {
+        let mut corners: Vec<(usize, usize)> = (0..4)
+            .map(|row| (first_sampled_column(row) % 2, row % 2))
+            .collect();
+        corners.sort_unstable();
+
+        assert_eq!(corners, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+        // a first column of LMS_SAMPLE_STEP or more is never sampled
+        assert!(
+            FIRST_SAMPLED_COLUMNS
+                .iter()
+                .all(|&column| column < LMS_SAMPLE_STEP)
+        );
     }
 }

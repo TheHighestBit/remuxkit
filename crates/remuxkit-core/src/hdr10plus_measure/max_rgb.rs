@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::max_lms::MaxLms;
+use super::max_lms::{LMS_SAMPLE_STEP, MaxLms, first_sampled_column};
 use super::pq::PqEotf;
 
 /// BT.2020's luma weight of red
@@ -110,17 +110,35 @@ impl ChromaNeighbours {
     }
 }
 
-/// Each pixel's maxima in a row, and the row's largest R', G' and B'. Each
-/// slice holds one value per pixel
+/// A row's maxima, and the row's largest R', G' and B'. `max_e` and
+/// `max_linear` hold one value per pixel
 pub(crate) struct RowMaxima<'a> {
     /// Each pixel's largest of R', G' and B'
     pub(crate) max_e: &'a [f64],
     /// The linear value of each pixel's largest of R', G' and B'
     pub(crate) max_linear: &'a [f64],
-    /// Each pixel's largest of L', M' and S'
+    /// The largest of L', M' and S' of every `lms_sample_step`th pixel,
+    /// from the pixel in column `lms_first_column`
     pub(crate) max_lms_e: &'a [f64],
+    /// The column of the first pixel of `max_lms_e`
+    pub(crate) lms_first_column: usize,
+    /// How many pixels apart the pixels of `max_lms_e` are
+    pub(crate) lms_sample_step: usize,
     /// The row's largest R', G' and B'
     pub(crate) largest: [f64; 3],
+}
+
+impl RowMaxima<'_> {
+    /// The largest of L', M' and S' of the pixel in `column`. `None` when
+    /// the pixel is not sampled
+    pub(crate) fn max_lms_e_at(&self, column: usize) -> Option<f64> {
+        let offset = column.checked_sub(self.lms_first_column)?;
+        if !offset.is_multiple_of(self.lms_sample_step) {
+            return None;
+        }
+
+        self.max_lms_e.get(offset / self.lms_sample_step).copied()
+    }
 }
 
 /// The conversion of a decoded 4:2:0 frame's 10-bit codes into R', G' and
@@ -189,9 +207,11 @@ impl YcbcrToRgb {
     }
 
     /// Converts the pixels of `rows` in `frame` to R', G' and B', a row at a
-    /// time. Each value is clipped to [0, 1]. `eotf` makes them linear. `lms`
-    /// takes the linear values to L', M' and S'. `row` is called once per
-    /// row with the row's maxima.
+    /// time. Each value is clipped to [0, 1]. `eotf` makes each pixel's
+    /// largest E' linear. `lms` takes the linear R, G and B of every
+    /// `LMS_SAMPLE_STEP`th pixel of each row to L', M' and S'.
+    /// `first_sampled_column` gives a row's first sampled pixel. `row` is
+    /// called once per row with the row's maxima.
     ///
     /// A whole row is converted before `row` is called. A loop with no call
     /// in it runs about twice as fast as one call per pixel
@@ -215,17 +235,19 @@ impl YcbcrToRgb {
         let mut cr_row = vec![0; self.width];
         let mut max_e = vec![0.0; self.width];
         let mut max_linear = vec![0.0; self.width];
-        let mut max_lms_e = vec![0.0; self.width];
+        let mut max_lms_e = Vec::with_capacity(self.width.div_ceil(LMS_SAMPLE_STEP));
 
         for row_index in rows {
+            max_lms_e.clear();
             self.interpolate_chroma_row(cb_plane, row_index, &mut blend, &mut cb_row);
             self.interpolate_chroma_row(cr_plane, row_index, &mut blend, &mut cr_row);
             let luma_row = &luma_plane[2 * row_index * self.width..][..2 * self.width];
             let (luma_row, _) = luma_row.as_chunks();
+            let lms_first_column = first_sampled_column(row_index);
             let mut largest = [0.0_f64; 3];
-            let maxima = max_e.iter_mut().zip(&mut max_linear).zip(&mut max_lms_e);
+            let maxima = max_e.iter_mut().zip(&mut max_linear);
             let pixels = luma_row.iter().zip(&cb_row).zip(&cr_row).zip(maxima);
-            for (((&luma, &cb), &cr), ((out_e, out_linear), out_lms_e)) in pixels {
+            for (column, (((&luma, &cb), &cr), (out_e, out_linear))) in pixels.enumerate() {
                 let y = self.luma_of_code[usize::from(sample_code(luma))];
                 let cb = (f64::from(cb) - CHROMA_ZERO) * self.chroma_scale;
                 let cr = (f64::from(cr) - CHROMA_ZERO) * self.chroma_scale;
@@ -233,16 +255,21 @@ impl YcbcrToRgb {
                 let g = (y - G_CB * cb - G_CR * cr).max(0.0).min(1.0);
                 let b = (y + B_CB * cb).max(0.0).min(1.0);
                 largest = super::scene_statistics::larger_per_channel(largest, [r, g, b]);
-                let linear = [r, g, b].map(|e| eotf.linear(e));
                 *out_e = r.max(g).max(b);
-                *out_linear = linear[0].max(linear[1]).max(linear[2]);
-                *out_lms_e = lms.max_lms_e(linear);
+                // the EOTF rises, so the linear largest E' is the largest
+                // linear value
+                *out_linear = eotf.linear(*out_e);
+                if column % LMS_SAMPLE_STEP == lms_first_column {
+                    max_lms_e.push(lms.max_lms_e([r, g, b].map(|e| eotf.linear(e))));
+                }
             }
 
             row(&RowMaxima {
                 max_e: &max_e,
                 max_linear: &max_linear,
                 max_lms_e: &max_lms_e,
+                lms_first_column,
+                lms_sample_step: LMS_SAMPLE_STEP,
                 largest,
             });
         }
@@ -433,19 +460,29 @@ mod tests {
         }
 
         let (eotf, lms) = (PqEotf::new(), MaxLms::new());
-        let mut converted = Vec::new();
+        let (mut converted, mut sampled) = (Vec::new(), Vec::new());
+        let mut y = 0;
         to_rgb.each_row(&frame, 0..height, &eotf, &lms, |row| {
-            converted.extend(row.max_e.iter().copied().zip(row.max_lms_e.iter().copied()));
+            converted.extend_from_slice(row.max_e);
+            let sample_at = |x| row.max_lms_e_at(x).map(|max_lms_e| (x, y, max_lms_e));
+            sampled.extend((0..width).filter_map(sample_at));
+            y += 1;
         });
         assert_eq!(converted.len(), expected.len());
-        for (pixel, (&(max_e, max_lms_e), &rgb)) in converted.iter().zip(&expected).enumerate() {
+        for (pixel, (&max_e, &rgb)) in converted.iter().zip(&expected).enumerate() {
             let want = rgb.into_iter().fold(0.0, f64::max);
             assert!(
                 (max_e - want).abs() < 1e-12,
                 "pixel {pixel}: {max_e} against {want}"
             );
-            let want = lms.max_lms_e(rgb.map(|e| eotf.linear(e)));
-            assert!((max_lms_e - want).abs() < 1e-9, "pixel {pixel}");
+        }
+
+        // every 4th pixel, from columns 0, 1 and 3 of rows 0, 1 and 2
+        let positions: Vec<(usize, usize)> = sampled.iter().map(|&(x, y, _)| (x, y)).collect();
+        assert_eq!(positions, [(0, 0), (4, 0), (1, 1), (3, 2)]);
+        for (x, y, max_lms_e) in sampled {
+            let want = lms.max_lms_e(expected[y * width + x].map(|e| eotf.linear(e)));
+            assert!((max_lms_e - want).abs() < 1e-9, "pixel {x},{y}");
         }
     }
 

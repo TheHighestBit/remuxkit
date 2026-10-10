@@ -47,8 +47,10 @@ pub(crate) struct FrameStatistics {
     pixels: u64,
     /// The sum of the pixels' linear maxRGB
     sum: f64,
-    /// The sum of the pixels' largest of L', M' and S'
+    /// The sum of the sampled pixels' largest of L', M' and S'
     max_lms_sum: f64,
+    /// How many sampled pixels `max_lms_sum` holds
+    max_lms_samples: u64,
     /// The largest R', G' and B'
     largest: [f64; 3],
     /// The largest block mean of the pixels' largest of R', G' and B'
@@ -62,6 +64,7 @@ impl FrameStatistics {
             pixels: 0,
             sum: 0.0,
             max_lms_sum: 0.0,
+            max_lms_samples: 0,
             largest: [0.0; 3],
             brightest_block: 0.0,
         }
@@ -83,9 +86,11 @@ impl FrameStatistics {
 
         row_pixels.pixels = row.max_linear.len() as u64;
         row_pixels.max_lms_sum = row.max_lms_e.iter().sum();
+        row_pixels.max_lms_samples = row.max_lms_e.len() as u64;
         self.pixels += row_pixels.pixels;
         self.sum += row_pixels.sum;
         self.max_lms_sum += row_pixels.max_lms_sum;
+        self.max_lms_samples += row_pixels.max_lms_samples;
 
         (brightest_units <= BLACK_UNITS).then_some(row_pixels)
     }
@@ -98,6 +103,7 @@ impl FrameStatistics {
         self.pixels -= black.pixels;
         self.sum -= black.sum;
         self.max_lms_sum -= black.max_lms_sum;
+        self.max_lms_samples -= black.max_lms_samples;
     }
 
     /// Takes the largest block mean out of `means`. The band's rows are
@@ -116,6 +122,7 @@ impl FrameStatistics {
         self.pixels += mem::take(&mut band.pixels);
         self.sum += mem::take(&mut band.sum);
         self.max_lms_sum += mem::take(&mut band.max_lms_sum);
+        self.max_lms_samples += mem::take(&mut band.max_lms_samples);
         self.largest = larger_per_channel(self.largest, mem::take(&mut band.largest));
         self.brightest_block = self
             .brightest_block
@@ -132,14 +139,17 @@ pub(crate) struct BlackPixels {
     in_unit_one: u64,
     /// The sum of the pixels' linear maxRGB
     sum: f64,
-    /// The sum of the pixels' largest of L', M' and S'
+    /// The sum of the sampled pixels' largest of L', M' and S'
     max_lms_sum: f64,
+    /// How many sampled pixels `max_lms_sum` holds
+    max_lms_samples: u64,
 }
 
 impl BlackPixels {
     /// Counts the pixel of linear maxRGB `linear` when it is black. Returns
-    /// whether it is. `max_lms_e` is the pixel's largest of L', M' and S'
-    pub(crate) fn add_if_black(&mut self, linear: f64, max_lms_e: f64) -> bool {
+    /// whether it is. `max_lms_e` is the pixel's largest of L', M' and S'.
+    /// `max_lms_e` is `None` for a pixel that is not sampled
+    pub(crate) fn add_if_black(&mut self, linear: f64, max_lms_e: Option<f64>) -> bool {
         let units = units_up(linear);
         if units > BLACK_UNITS {
             return false;
@@ -148,7 +158,10 @@ impl BlackPixels {
         self.pixels += 1;
         self.in_unit_one += u64::from(units == 1);
         self.sum += linear;
-        self.max_lms_sum += max_lms_e;
+        if let Some(max_lms_e) = max_lms_e {
+            self.max_lms_sum += max_lms_e;
+            self.max_lms_samples += 1;
+        }
 
         true
     }
@@ -160,6 +173,7 @@ impl AddAssign for BlackPixels {
         self.in_unit_one += other.in_unit_one;
         self.sum += other.sum;
         self.max_lms_sum += other.max_lms_sum;
+        self.max_lms_samples += other.max_lms_samples;
     }
 }
 
@@ -171,8 +185,10 @@ pub(crate) struct SceneStatistics {
     pixels: u64,
     /// The sum of the pixels' linear maxRGB
     sum: f64,
-    /// The sum of the pixels' largest of L', M' and S'
+    /// The sum of the sampled pixels' largest of L', M' and S'
     max_lms_sum: f64,
+    /// How many sampled pixels `max_lms_sum` holds
+    max_lms_samples: u64,
     /// The largest R', G' and B'
     largest: [f64; 3],
     /// The largest 99.98 % point of a frame, in units
@@ -188,6 +204,7 @@ impl SceneStatistics {
             pixels: 0,
             sum: 0.0,
             max_lms_sum: 0.0,
+            max_lms_samples: 0,
             largest: [0.0; 3],
             largest_frame_point: 0,
             brightest_block: 0.0,
@@ -206,6 +223,7 @@ impl SceneStatistics {
         self.pixels += mem::take(&mut frame.pixels);
         self.sum += mem::take(&mut frame.sum);
         self.max_lms_sum += mem::take(&mut frame.max_lms_sum);
+        self.max_lms_samples += mem::take(&mut frame.max_lms_samples);
         self.largest = larger_per_channel(self.largest, mem::take(&mut frame.largest));
         self.brightest_block = self
             .brightest_block
@@ -217,9 +235,9 @@ impl SceneStatistics {
         self.brightest_block
     }
 
-    /// The mean of the pixels' largest of L', M' and S'
+    /// The mean of the sampled pixels' largest of L', M' and S'
     pub(crate) fn mean_max_lms(&self) -> f64 {
-        self.max_lms_sum / self.pixels.max(1) as f64
+        self.max_lms_sum / self.max_lms_samples.max(1) as f64
     }
 
     /// Forgets every frame taken
@@ -228,6 +246,7 @@ impl SceneStatistics {
         self.pixels = 0;
         self.sum = 0.0;
         self.max_lms_sum = 0.0;
+        self.max_lms_samples = 0;
         self.largest = [0.0; 3];
         self.largest_frame_point = 0;
         self.brightest_block = 0.0;
@@ -419,7 +438,7 @@ impl BlockMeans {
 
 #[cfg(test)]
 mod tests {
-    use super::super::max_lms::MaxLms;
+    use super::super::max_lms::{LMS_SAMPLE_STEP, MaxLms};
     use super::*;
 
     /// A dark frame's pixels. Each pixel is its R', G' and B'
@@ -455,6 +474,8 @@ mod tests {
                 max_e: &[max_e],
                 max_linear: &[eotf.linear(max_e)],
                 max_lms_e: &[lms.max_lms_e(rgb.map(|e| eotf.linear(e)))],
+                lms_first_column: 0,
+                lms_sample_step: 1,
                 largest: rgb,
             });
         }
@@ -567,11 +588,21 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_lms_is_averaged_over_every_pixel_of_the_scene() {
+    fn the_largest_lms_is_averaged_over_the_sampled_pixels_of_the_scene() {
         let (eotf, lms) = (PqEotf::new(), MaxLms::new());
         let mut scene = SceneStatistics::new();
         scene.take_frame(&mut frame(&DARK, &eotf));
-        scene.take_frame(&mut frame(&BRIGHT, &eotf));
+        let mut bright = frame(&BRIGHT, &eotf);
+        // a row whose pixel is not sampled
+        bright.count_row(&RowMaxima {
+            max_e: &[1.0],
+            max_linear: &[1.0],
+            max_lms_e: &[],
+            lms_first_column: 1,
+            lms_sample_step: LMS_SAMPLE_STEP,
+            largest: [1.0; 3],
+        });
+        scene.take_frame(&mut bright);
 
         let pixels = DARK.iter().chain(&BRIGHT);
         let sum: f64 = pixels

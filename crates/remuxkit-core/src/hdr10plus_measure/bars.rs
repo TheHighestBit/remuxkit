@@ -27,10 +27,8 @@ impl BandEdges {
     pub(crate) fn add_row(&mut self, black_row: Option<BlackPixels>, row: &RowMaxima<'_>) {
         if black_row.is_none() {
             let pixels = || {
-                row.max_linear
-                    .iter()
-                    .copied()
-                    .zip(row.max_lms_e.iter().copied())
+                (row.max_linear.iter().enumerate())
+                    .map(|(column, &linear)| (linear, row.max_lms_e_at(column)))
             };
             self.left.add_row(pixels());
             self.right.add_row(pixels().rev());
@@ -78,8 +76,9 @@ impl SideColumns {
 
     /// Counts the black pixels of a row up to its first pixel that is not
     /// black. `pixels` runs from the side inward. Each pixel is its linear
-    /// maxRGB and its largest of L', M' and S'
-    fn add_row(&mut self, pixels: impl Iterator<Item = (f64, f64)>) {
+    /// maxRGB and its largest of L', M' and S'. The largest of L', M' and S'
+    /// is `None` for a pixel that is not sampled
+    fn add_row(&mut self, pixels: impl Iterator<Item = (f64, Option<f64>)>) {
         let mut black_run = 0;
         for (column, (linear, max_lms_e)) in self.columns[..self.black_run].iter_mut().zip(pixels) {
             if !column.add_if_black(linear, max_lms_e) {
@@ -155,8 +154,8 @@ mod tests {
     const PICTURE: f64 = 0.5;
 
     /// The bars of a frame of `rows`, cut into bands of `band_rows` rows.
-    /// Each row holds the E' of its grey pixels. A grey pixel's largest of
-    /// L', M' and S' is taken to be its E'
+    /// Each row holds the E' of its grey pixels. Every pixel is sampled. A
+    /// grey pixel's largest of L', M' and S' is taken to be its E'
     fn bars(rows: &[Vec<f64>], band_rows: usize) -> BlackPixels {
         let eotf = PqEotf::new();
         let mut statistics = FrameStatistics::new();
@@ -170,6 +169,8 @@ mod tests {
                         max_e: row,
                         max_linear: &max_linear,
                         max_lms_e: row,
+                        lms_first_column: 0,
+                        lms_sample_step: 1,
                         largest: [row.iter().copied().fold(0.0, f64::max); 3],
                     };
                     let black_row = statistics.count_row(&maxima);
@@ -189,7 +190,7 @@ mod tests {
         let eotf = PqEotf::new();
         let mut black = BlackPixels::default();
         for e in pixels {
-            assert!(black.add_if_black(eotf.linear(e), e), "{e} is black");
+            assert!(black.add_if_black(eotf.linear(e), Some(e)), "{e} is black");
         }
 
         black
