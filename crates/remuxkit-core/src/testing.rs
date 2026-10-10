@@ -35,6 +35,7 @@ pub fn dev_tools() -> Tools {
         mkvpropedit: tool("mkvpropedit"),
         mkvextract: tool("mkvextract"),
         mediainfo: tool("mediainfo"),
+        decode_gpu: None,
     }
 }
 

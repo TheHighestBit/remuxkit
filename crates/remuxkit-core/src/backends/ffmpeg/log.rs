@@ -26,6 +26,10 @@ const ENCODER_ERRORS: [(&str, &str); 2] = [("x265 [error]: ", "x265"), ("Svt[err
 /// of their slices, and leaves the pictures out
 const SKIPPED_NAL: &str = "Skipping invalid undecodable NALU";
 
+/// How the error line starts that ffmpeg prints when a hardware decoder
+/// cannot take the stream. ffmpeg then decodes it in software
+const FAILED_HARDWARE_SETUP: &str = "Failed setup for format ";
+
 /// What ffmpeg's log says of a run
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Log {
@@ -43,6 +47,9 @@ pub(crate) struct Log {
     /// The source track of each output stream. Sorted by output and
     /// then by stream.
     tracks: Vec<Vec<TrackRef>>,
+    /// Whether a hardware decoder failed to start. ffmpeg then decoded in
+    /// software
+    pub(crate) software_fallback: bool,
 }
 
 impl Log {
@@ -82,6 +89,7 @@ impl Log {
         };
 
         match level {
+            "error" if rest.starts_with(FAILED_HARDWARE_SETUP) => self.software_fallback = true,
             "error" | "fatal" | "panic" => {
                 let contexts: String = contexts.iter().map(|name| format!("[{name}] ")).collect();
                 let error = format!("{contexts}{rest}");
@@ -262,6 +270,17 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
         log.read("[hevc @ 000002c1a34df800] [error] Could not find ref with POC 12");
         log.read("[hevc @ 000002c1a34dff40] [warning] Skipping invalid undecodable NALU: 8");
         assert_eq!(log.warnings(), ["ffmpeg concealed 1 decode error"]);
+    }
+
+    #[test]
+    fn a_hardware_decoder_that_fails_to_start_is_no_concealed_error() {
+        let mut log = Log::default();
+        log.read(
+            "[hevc @ 000001a4f34d1a80] [error] Failed setup for format vulkan: hwaccel initialisation returned error.",
+        );
+
+        assert!(log.software_fallback);
+        assert_eq!(log.warnings(), Vec::<String>::new());
     }
 
     #[test]

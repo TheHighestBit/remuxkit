@@ -16,6 +16,10 @@ pub struct Tools {
     pub mkvpropedit: PathBuf,
     pub mkvextract: PathBuf,
     pub mediainfo: PathBuf,
+    /// The GPU that decodes a measured track. It is matched against the
+    /// names of the GPUs ffmpeg's Vulkan lists, by a part of the name.
+    /// `None` leaves the choice to remuxkit's default
+    pub decode_gpu: Option<String>,
 }
 
 impl Default for Tools {
@@ -28,6 +32,7 @@ impl Default for Tools {
             mkvpropedit: "mkvpropedit".into(),
             mkvextract: "mkvextract".into(),
             mediainfo: "mediainfo".into(),
+            decode_gpu: None,
         }
     }
 }
@@ -46,6 +51,7 @@ impl Tools {
             mkvpropedit: locate("mkvpropedit"),
             mkvextract: locate("mkvextract"),
             mediainfo: locate("mediainfo"),
+            decode_gpu: None,
         }
     }
 

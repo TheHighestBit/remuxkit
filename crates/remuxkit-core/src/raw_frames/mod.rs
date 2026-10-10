@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use picture_count::{NalScanner, PictureCount};
 
-use crate::backends::ffmpeg::{decode_args, decode_command, read_log_blocking};
+use crate::backends::ffmpeg::{HardwareDecoder, decode_args, decode_command, read_log_blocking};
 use crate::dovi::{Failure, Progress, Source, StreamFormat, is_irap};
 use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
 
@@ -55,6 +55,8 @@ pub(crate) struct Decoded {
     /// The warning of the decode errors ffmpeg concealed. It names the
     /// track. `None` when ffmpeg concealed none
     pub(crate) concealed: Option<String>,
+    /// Whether ffmpeg left the hardware decoder for its own software one
+    pub(crate) software_fallback: bool,
 }
 
 /// Why a decode stopped short
@@ -126,10 +128,10 @@ struct RawFrame {
 }
 
 /// Decodes `track` with ffmpeg into raw frames. ffmpeg reads the track on
-/// its stdin and runs `filters` on the decoded picture. `frame` receives
-/// each frame in display order with its width and height. The frame is
-/// yuv420p10le. It holds the Y' plane, then the Cb plane, then the Cr
-/// plane.
+/// its stdin and runs `filters` on the decoded picture. `hardware` decodes
+/// the track when it is set. `frame` receives each frame in display order
+/// with its width and height. The frame is yuv420p10le. It holds the Y'
+/// plane, then the Cb plane, then the Cr plane.
 ///
 /// `progress` receives the share of the source read. Once `cancel` is
 /// set, ffmpeg is killed. Fails unless every frame of the source but
@@ -138,11 +140,12 @@ pub(crate) fn decode(
     ffmpeg: &Path,
     track: &DecodedTrack,
     filters: &[String],
+    hardware: Option<&HardwareDecoder>,
     cancel: &AtomicBool,
     progress: &(dyn Fn(f32) + Sync),
     frame: &mut ReceiveFrame,
 ) -> Result<Decoded, DecodeFailure> {
-    let mut command = decode_command(ffmpeg, &decode_args(track.format, filters));
+    let mut command = decode_command(ffmpeg, &decode_args(track.format, filters, hardware));
     let pipe_read_end = set_frame_stdout(&mut command)?;
     let mut child = command
         .spawn()
@@ -230,6 +233,7 @@ pub(crate) fn decode(
         frames: count.pictures,
         leading: count.leading,
         concealed: concealed.map(|warning| format!("{}: {warning}", track.name)),
+        software_fallback: log.software_fallback,
     })
 }
 
@@ -602,7 +606,8 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::testing::{dev_tool, lossless_hevc, open_gop_cut_at_cra, run_tool};
+    use crate::backends::ffmpeg::hardware_decoder;
+    use crate::testing::{dev_tool, hevc_source, lossless_hevc, open_gop_cut_at_cra, run_tool};
 
     const NAME: &str = "video #0";
 
@@ -661,11 +666,19 @@ mod tests {
         cancel: &AtomicBool,
     ) -> Result<(Vec<Vec<u8>>, Decoded), DecodeFailure> {
         let mut frames = Vec::new();
-        let decoded = decode(ffmpeg, track, &[], cancel, &|_| {}, &mut |size, frame| {
-            assert_eq!(size, SIZE);
-            frames.push(frame.to_vec());
-            Ok(())
-        })?;
+        let decoded = decode(
+            ffmpeg,
+            track,
+            &[],
+            None,
+            cancel,
+            &|_| {},
+            &mut |size, frame| {
+                assert_eq!(size, SIZE);
+                frames.push(frame.to_vec());
+                Ok(())
+            },
+        )?;
 
         Ok((frames, decoded))
     }
@@ -698,9 +711,57 @@ mod tests {
                 frames: 4,
                 leading: 0,
                 concealed: None,
+                software_fallback: false,
             };
             assert_eq!(counted, all);
         }
+    }
+
+    #[test]
+    fn a_hardware_decode_gives_the_same_frames_as_software() {
+        let Some(ffmpeg) = dev_tool("ffmpeg") else {
+            return;
+        };
+        let Some(hardware) = hardware_decoder(&ffmpeg, None).unwrap() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.hevc");
+        // an open GOP, larger than the smallest picture a hardware decoder
+        // takes
+        let x265 = "keyint=24:min-keyint=24:open-gop=1:bframes=4:log-level=error";
+        let options = ["-x265-params", x265, "-f", "hevc"];
+        hevc_source(&ffmpeg, &["scale=384:216"], &options, &input);
+        let track = DecodedTrack {
+            input: &input,
+            format: StreamFormat::Raw,
+            track: None,
+            name: NAME,
+        };
+        let not_cancelled = AtomicBool::new(false);
+        let decode_by = |hardware: Option<&HardwareDecoder>| {
+            let mut frames = Vec::new();
+            let mut keep = |_, frame: &[u8]| {
+                frames.push(frame.to_vec());
+                Ok(())
+            };
+            let decoded = decode(
+                &ffmpeg,
+                &track,
+                &[],
+                hardware,
+                &not_cancelled,
+                &|_| {},
+                &mut keep,
+            );
+            (frames, decoded.unwrap())
+        };
+
+        let (software, _) = decode_by(None);
+        let (frames, decoded) = decode_by(Some(&hardware));
+        assert!(!decoded.software_fallback, "{} fell back", hardware.name);
+        assert_eq!(frames.len(), software.len());
+        assert!(frames == software, "{} decodes other frames", hardware.name);
     }
 
     #[test]
@@ -731,6 +792,7 @@ mod tests {
                 &ffmpeg,
                 &track,
                 &[],
+                None,
                 &not_cancelled,
                 &|_| {},
                 &mut |_, _| {
@@ -764,6 +826,7 @@ mod tests {
             &ffmpeg,
             &track,
             &[],
+            None,
             &AtomicBool::new(false),
             &|_| {},
             &mut |_, _| {
@@ -829,7 +892,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let mut frames = 0;
-        let failed = decode(&ffmpeg, &track, &[], &cancel, &|_| {}, &mut |_, _| {
+        let failed = decode(&ffmpeg, &track, &[], None, &cancel, &|_| {}, &mut |_, _| {
             frames += 1;
             cancel.store(true, Relaxed);
             Ok(())

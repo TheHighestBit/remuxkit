@@ -18,6 +18,10 @@ impl Sink {
         let _ = self.events.try_send(JobEvent::Progress(share));
     }
 
+    pub(crate) fn decoder(&self, decoder: String) {
+        let _ = self.events.blocking_send(JobEvent::Decoder(decoder));
+    }
+
     pub(crate) fn warning(&self, message: String) {
         let _ = self.events.blocking_send(JobEvent::Warning(message));
     }

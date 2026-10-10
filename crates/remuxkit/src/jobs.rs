@@ -569,7 +569,9 @@ fn step_list(steps: &JobSteps, verify: String, now: Instant) -> Element<'_, Mess
     };
     let rows = steps.steps().iter().enumerate().map(|(i, s)| {
         let state = steps.state(i);
-        let label = format!("{}  {} · {}", i + 1, s.title, s.engine);
+        let decoder = steps.decoder(i).map(|decoder| format!(" · {decoder}"));
+        let decoder = decoder.unwrap_or_default();
+        let label = format!("{}  {} · {}{decoder}", i + 1, s.title, s.engine);
         step_row(label, state, time(state, steps.took(i)))
     });
     let state = steps.verify_state();

@@ -1,6 +1,7 @@
 mod crop_detect;
 #[cfg(test)]
 mod external_ffmpeg_tests;
+mod hardware;
 mod log;
 
 use std::ffi::OsString;
@@ -15,6 +16,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub(crate) use crop_detect::detect_crop;
+pub(crate) use hardware::{HardwareDecoder, SOFTWARE_DECODER, hardware_decoder};
 pub(crate) use log::Log;
 
 use super::{Job, JobHandle, blocking_command, command, pump};
@@ -448,18 +450,22 @@ fn missing_leading_frames_warning(
 /// stream comes on stdin. `format` says whether it is Matroska or a bare
 /// HEVC stream. `filters` run on the decoded picture. The frames go to
 /// stdout in YUV4MPEG2, one per decoded frame, in display order.
+/// `hardware` decodes the stream when it is set.
 ///
 /// YUV4MPEG2's header gives the frames' size. ffmpeg may round a crop, so
 /// the size is unknown beforehand. `-strict -1` lets YUV4MPEG2 carry
 /// 10-bit samples
-pub(crate) fn decode_args(format: StreamFormat, filters: &[String]) -> Vec<OsString> {
+pub(crate) fn decode_args(
+    format: StreamFormat,
+    filters: &[String],
+    hardware: Option<&HardwareDecoder>,
+) -> Vec<OsString> {
     let demuxer = match format {
         StreamFormat::Matroska => "matroska",
         StreamFormat::Raw => "hevc",
     };
-    let mut args: Vec<OsString> = ["-f", demuxer, "-i", "pipe:0", "-map", "0:v:0"]
-        .map(OsString::from)
-        .into();
+    let mut args = hardware.map(HardwareDecoder::args).unwrap_or_default();
+    args.extend(["-f", demuxer, "-i", "pipe:0", "-map", "0:v:0"].map(OsString::from));
     if !filters.is_empty() {
         args.extend(["-vf".into(), filters.join(",").into()]);
     }
@@ -703,7 +709,7 @@ progress=end
     fn a_decode_reads_its_feed_and_writes_10_bit_frames_with_their_size() {
         let args = |format, filters: &[&str]| {
             let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
-            let args = decode_args(format, &filters);
+            let args = decode_args(format, &filters, None);
             args.iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()

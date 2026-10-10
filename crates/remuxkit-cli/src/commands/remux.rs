@@ -387,6 +387,10 @@ async fn execute(
                         progress::set(bar, p);
                     }
                 }
+                Some(JobEvent::Decoder(decoder)) => {
+                    let line = th.paint(DIM, format!("  decoding: {decoder}"));
+                    step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
+                }
                 Some(JobEvent::Warning(w)) => {
                     let line = th.paint(WARN, format!("! {w}"));
                     step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
@@ -552,8 +556,15 @@ fn render_steps(steps: &JobSteps, verification: Option<&Verification>, th: &Them
     let mut out = label(th, "Steps");
     for (i, s) in steps.steps().iter().enumerate() {
         let engine = th.paint(DIM, format!("({})", s.engine));
+        let decoder = (steps.decoder(i))
+            .map(|decoder| th.paint(DIM, format!(" · {decoder}")))
+            .unwrap_or_default();
         let state = describe(steps.state(i), steps.took(i), "done".to_owned());
-        out.push_str(&format!("  {}. {} {engine} · {state}\n", i + 1, s.title));
+        out.push_str(&format!(
+            "  {}. {} {engine}{decoder} · {state}\n",
+            i + 1,
+            s.title
+        ));
     }
     let found = match verification {
         Some(Verification::Clean) => "clean".to_owned(),

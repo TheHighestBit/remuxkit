@@ -92,7 +92,8 @@ enum Cli {
     },
 }
 
-/// Explicit tool locations, overriding discovery
+/// Explicit tool locations, overriding discovery. Also the GPU that
+/// decodes a measured track
 #[derive(clap::Args)]
 struct ToolArgs {
     /// The ffprobe executable to use
@@ -118,6 +119,11 @@ struct ToolArgs {
     /// The mediainfo executable to use
     #[arg(long)]
     mediainfo: Option<PathBuf>,
+
+    /// The GPU that decodes a track for a measurement. Any part of its name
+    /// picks it. By default the first discrete GPU decodes
+    #[arg(long, value_name = "NAME")]
+    decode_gpu: Option<String>,
 }
 
 impl ToolArgs {
@@ -141,6 +147,7 @@ impl ToolArgs {
         if let Some(p) = self.mediainfo {
             tools.mediainfo = p;
         }
+        tools.decode_gpu = self.decode_gpu;
 
         tools
     }

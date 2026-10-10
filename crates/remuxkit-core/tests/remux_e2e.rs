@@ -28,6 +28,7 @@ async fn available() -> Option<Tools> {
         mkvpropedit: tool_path("mkvpropedit"),
         mkvextract: tool_path("mkvextract"),
         mediainfo: tool_path("mediainfo"),
+        decode_gpu: None,
     };
 
     if let Err(e) = tools.verify().await {

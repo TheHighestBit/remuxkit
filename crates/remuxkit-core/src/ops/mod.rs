@@ -364,9 +364,13 @@ impl Step {
                 Ok(local::spawn(move |sink| copy::run(&rewrite, &ffmpeg, sink)))
             }
             Step::MeasureHdr10Plus(measurement) => {
-                let (measurement, ffmpeg) = (measurement.clone(), tools.ffmpeg.clone());
+                let (measurement, ffmpeg, gpu) = (
+                    measurement.clone(),
+                    tools.ffmpeg.clone(),
+                    tools.decode_gpu.clone(),
+                );
                 Ok(local::spawn(move |sink| {
-                    hdr10plus_measure::run(&measurement, &ffmpeg, sink)
+                    hdr10plus_measure::run(&measurement, &ffmpeg, gpu.as_deref(), sink)
                 }))
             }
             Step::Encode {

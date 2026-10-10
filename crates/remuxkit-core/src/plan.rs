@@ -95,6 +95,8 @@ pub struct JobSteps {
     ended: Option<Ending>,
     /// How long each step took, in plan order
     took: Vec<Option<Duration>>,
+    /// What decoded each step's picture, for the steps that decode one
+    decoders: Vec<Option<String>>,
     verify_took: Option<Duration>,
     /// When the running step or the verify began
     since: Option<Instant>,
@@ -126,6 +128,7 @@ impl JobSteps {
     pub fn new(steps: Vec<StepInfo>) -> JobSteps {
         JobSteps {
             took: vec![None; steps.len()],
+            decoders: vec![None; steps.len()],
             steps,
             phase: Phase::Preparing,
             ended: None,
@@ -148,6 +151,11 @@ impl JobSteps {
             JobEvent::Progress(share) => {
                 if matches!(self.phase, Phase::Step(_)) {
                     self.progress = Some(share);
+                }
+            }
+            JobEvent::Decoder(ref decoder) => {
+                if let Phase::Step(step) = self.phase {
+                    self.decoders[step] = Some(decoder.clone());
                 }
             }
             JobEvent::Step(_) | JobEvent::Warning(_) | JobEvent::Error(_) => {}
@@ -253,6 +261,12 @@ impl JobSteps {
     /// How long the step at `step` took. `None` until it has finished
     pub fn took(&self, step: usize) -> Option<Duration> {
         self.took.get(step).copied().flatten()
+    }
+
+    /// What decodes the picture of the step at `step`. `None` for a step
+    /// that decodes none, and until the step says
+    pub fn decoder(&self, step: usize) -> Option<&str> {
+        self.decoders.get(step)?.as_deref()
     }
 
     /// Where the verify is

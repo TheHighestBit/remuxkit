@@ -24,7 +24,9 @@ use pq::PqEotf;
 use scene_statistics::{BlockMeans, FrameStatistics, Hdr10PlusValues, SceneStatistics};
 use shot_cuts::{LumaBlocks, ShotCuts};
 
-use crate::backends::ffmpeg::measured_leading_frames_warning;
+use crate::backends::ffmpeg::{
+    HardwareDecoder, SOFTWARE_DECODER, hardware_decoder, measured_leading_frames_warning,
+};
 use crate::dovi::{self, Failure, Hdr10PlusJsonWriter, MeasuredLevel1, StreamFormat};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
@@ -61,16 +63,34 @@ pub(crate) struct Measurement {
     pub(crate) level1: Option<PathBuf>,
 }
 
-/// `measure` as a job's work. ffmpeg runs from the path `ffmpeg`
+/// `measure` as a job's work. ffmpeg runs from the path `ffmpeg`. The
+/// decode runs on the GPU whose name holds `gpu`, or on the platform's
+/// default. The job names the decoder, and names it again when ffmpeg
+/// falls back to software
 pub(crate) fn run(
     measurement: &Measurement,
     ffmpeg: &Path,
+    gpu: Option<&str>,
     sink: &Sink,
 ) -> Result<JobOutcome, JobError> {
+    let hardware = hardware_decoder(ffmpeg, gpu).map_err(|reason| JobError::Measure {
+        errors: vec![format!("the decode of {}: {reason}", measurement.name)],
+    })?;
+    let decoder = hardware
+        .as_ref()
+        .map_or(SOFTWARE_DECODER, |hardware| &hardware.name);
+    sink.decoder(decoder.to_owned());
+
     let progress = |p| sink.progress(p);
     // the job would report a panic as a failed conversion
     let measured = panic::catch_unwind(AssertUnwindSafe(|| {
-        measure(measurement, ffmpeg, &progress, sink.cancel())
+        measure(
+            measurement,
+            ffmpeg,
+            hardware.as_ref(),
+            &progress,
+            sink.cancel(),
+        )
     }));
     let Ok(measured) = measured else {
         let errors = vec![format!("the measurement of {} panicked", measurement.name)];
@@ -78,7 +98,15 @@ pub(crate) fn run(
     };
 
     match measured {
-        Ok(warnings) => Ok(dovi::job_outcome(warnings, sink)),
+        Ok(measured) => {
+            if measured.software_fallback
+                && let Some(hardware) = &hardware
+            {
+                sink.decoder(hardware.fallback_name());
+            }
+
+            Ok(dovi::job_outcome(measured.warnings, sink))
+        }
         Err(DecodeFailure::Pass(failure)) => Err(match dovi::job_error(failure, sink) {
             JobError::Conversion { errors } => JobError::Measure { errors },
             JobError::ConversionIo(error) => JobError::MeasureIo(error),
@@ -88,10 +116,17 @@ pub(crate) fn run(
     }
 }
 
+/// What a measurement that ran to its end reports
+struct Measured {
+    warnings: Vec<String>,
+    /// Whether ffmpeg left the hardware decoder for its own software one
+    software_fallback: bool,
+}
+
 /// Measures the HDR10+ of `measurement`'s track and writes it as a JSON.
-/// ffmpeg runs from the path `ffmpeg`. `progress` receives the share of
-/// the source read. Once `cancel` is set, the decode stops. Returns the
-/// warnings.
+/// ffmpeg runs from the path `ffmpeg`. `hardware` decodes the track when
+/// it is set. `progress` receives the share of the source read. Once
+/// `cancel` is set, the decode stops.
 ///
 /// The JSON has an entry for each frame of the source. The decode leaves
 /// out the RASL pictures of a CRA that starts the stream. Their entries
@@ -101,9 +136,10 @@ pub(crate) fn run(
 fn measure(
     measurement: &Measurement,
     ffmpeg: &Path,
+    hardware: Option<&HardwareDecoder>,
     progress: &(dyn Fn(f32) + Sync),
     cancel: &AtomicBool,
-) -> Result<Vec<String>, DecodeFailure> {
+) -> Result<Measured, DecodeFailure> {
     let name = &measurement.name;
     let track = DecodedTrack {
         input: &measurement.input,
@@ -118,6 +154,7 @@ fn measure(
         ffmpeg,
         &track,
         filters,
+        hardware,
         cancel,
         progress,
         &mut |size, frame| {
@@ -153,7 +190,10 @@ fn measure(
     let leading =
         (decoded.leading > 0).then(|| measured_leading_frames_warning(name, decoded.leading));
 
-    Ok(decoded.concealed.into_iter().chain(leading).collect())
+    Ok(Measured {
+        warnings: decoded.concealed.into_iter().chain(leading).collect(),
+        software_fallback: decoded.software_fallback,
+    })
 }
 
 /// The frames measured so far, and the workers that measure them
@@ -530,8 +570,8 @@ mod tests {
         let mut source = measurement(&input, StreamFormat::Matroska, &output);
         let level1 = dir.path().join("level1.json");
         source.level1 = Some(level1.clone());
-        let warnings = measure(&source, &ffmpeg, &|_| {}, &AtomicBool::new(false)).unwrap();
-        assert_eq!(warnings, Vec::<String>::new());
+        let measured = measure(&source, &ffmpeg, None, &|_| {}, &AtomicBool::new(false)).unwrap();
+        assert_eq!(measured.warnings, Vec::<String>::new());
 
         // the first grey is just below 100 cd/m²
         let grey = vec![1_000, 1_000, 100, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000];
@@ -582,6 +622,7 @@ mod tests {
             &ffmpeg,
             &track,
             &[],
+            None,
             &not_cancelled,
             &|_| {},
             &mut |_, _| Ok(()),
@@ -589,9 +630,9 @@ mod tests {
         .unwrap();
 
         let source = measurement(&input, StreamFormat::Raw, &output);
-        let warnings = measure(&source, &ffmpeg, &|_| {}, &not_cancelled).unwrap();
+        let measured = measure(&source, &ffmpeg, None, &|_| {}, &not_cancelled).unwrap();
         assert_eq!(
-            warnings,
+            measured.warnings,
             [measured_leading_frames_warning(NAME, decoded.leading)]
         );
         let frames = json_frames(&output);
@@ -618,7 +659,7 @@ mod tests {
         let outcome = |input: PathBuf| {
             let (ffmpeg, output) = (ffmpeg.clone(), output.clone());
             let measurement = measurement(&input, StreamFormat::Raw, &output);
-            crate::local::spawn(move |sink| run(&measurement, &ffmpeg, sink))
+            crate::local::spawn(move |sink| run(&measurement, &ffmpeg, None, sink))
                 .handle
                 .wait()
         };
