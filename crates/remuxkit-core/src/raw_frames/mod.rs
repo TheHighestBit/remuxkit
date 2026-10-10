@@ -10,10 +10,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+pub(crate) use picture_count::FirstLeading;
 use picture_count::{NalScanner, PictureCount};
 
 use crate::backends::ffmpeg::{HardwareDecoder, decode_args, decode_command, read_log_blocking};
-use crate::dovi::{Failure, Progress, Source, StreamFormat, is_irap};
+use crate::dovi::{Failure, Progress, Source, StreamBuf, StreamFormat, is_irap};
 use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
 
 /// The most frames that are read and not yet handed back
@@ -145,7 +146,54 @@ pub(crate) fn decode(
     progress: &(dyn Fn(f32) + Sync),
     frame: &mut ReceiveFrame,
 ) -> Result<Decoded, DecodeFailure> {
-    let mut command = decode_command(ffmpeg, &decode_args(track.format, filters, hardware));
+    let feed_stdin = |stdin| feed(track, stdin, progress);
+    let source = FedSource {
+        name: track.name,
+        format: track.format,
+    };
+
+    decode_fed(ffmpeg, source, filters, hardware, cancel, feed_stdin, frame)
+}
+
+/// `decode` of a bare HEVC stream that another thread sends in `chunks`.
+/// The stream ends when the sender of `chunks` is dropped. `name` is how a
+/// message names the stream
+pub(crate) fn decode_sent_stream(
+    ffmpeg: &Path,
+    name: &str,
+    chunks: Receiver<StreamBuf>,
+    hardware: Option<&HardwareDecoder>,
+    cancel: &AtomicBool,
+    frame: &mut ReceiveFrame,
+) -> Result<Decoded, DecodeFailure> {
+    let feed_stdin = |stdin| feed_sent_stream(name, chunks, stdin);
+    let source = FedSource {
+        name,
+        format: StreamFormat::Raw,
+    };
+
+    decode_fed(ffmpeg, source, &[], hardware, cancel, feed_stdin, frame)
+}
+
+/// The name and the format of the stream a decode is fed
+struct FedSource<'a> {
+    /// How a message names the stream
+    name: &'a str,
+    format: StreamFormat,
+}
+
+/// `decode` of the stream `source`. `feed_stdin` writes the stream to
+/// ffmpeg's stdin and counts its pictures
+fn decode_fed(
+    ffmpeg: &Path,
+    source: FedSource<'_>,
+    filters: &[String],
+    hardware: Option<&HardwareDecoder>,
+    cancel: &AtomicBool,
+    feed_stdin: impl FnOnce(ChildStdin) -> Result<PictureCount, FeedFailure> + Send,
+    frame: &mut ReceiveFrame,
+) -> Result<Decoded, DecodeFailure> {
+    let mut command = decode_command(ffmpeg, &decode_args(source.format, filters, hardware));
     let pipe_read_end = set_frame_stdout(&mut command)?;
     let mut child = command
         .spawn()
@@ -169,7 +217,7 @@ pub(crate) fn decode(
         let child = &child;
         scope.spawn(move || kill_at_cancel(child, cancel, &decode_ended));
         let feeder = scope.spawn(move || {
-            let fed = feed(track, stdin, progress);
+            let fed = feed_stdin(stdin);
             // a source that cannot be fed whole is not decoded to its end
             if let Err(FeedFailure::Source(_)) = fed {
                 kill_child(child);
@@ -206,13 +254,13 @@ pub(crate) fn decode(
         return Err(failure.into());
     }
     if code != Some(0) {
-        let mut errors = vec![format!("the decode of {} failed", track.name)];
+        let mut errors = vec![format!("the decode of {} failed", source.name)];
         errors.extend(log.errors);
         return Err(DecodeFailure::Ffmpeg { code, errors });
     }
 
     let Ok(count) = fed else {
-        let early = format!("ffmpeg exited before the feed of {} ended", track.name);
+        let early = format!("ffmpeg exited before the feed of {} ended", source.name);
         return Err(Failure::Stream(early).into());
     };
     let decoded = match decoded {
@@ -223,7 +271,7 @@ pub(crate) fn decode(
     };
     let expected = count.pictures - count.leading;
     if decoded != expected {
-        let name = track.name;
+        let name = source.name;
         let short = format!("the decode of {name} returned {decoded} frames of {expected}");
         return Err(Failure::Stream(short).into());
     }
@@ -232,7 +280,7 @@ pub(crate) fn decode(
     Ok(Decoded {
         frames: count.pictures,
         leading: count.leading,
-        concealed: concealed.map(|warning| format!("{}: {warning}", track.name)),
+        concealed: concealed.map(|warning| format!("{}: {warning}", source.name)),
         software_fallback: log.software_fallback,
     })
 }
@@ -428,13 +476,7 @@ fn feed_stream(
             break;
         }
 
-        let mut counted = Ok(());
-        scanner.scan(&chunk[..n], |nal| {
-            if counted.is_ok() {
-                counted = count.nal(nal, track.name);
-            }
-        });
-        counted?;
+        count_pictures(&mut scanner, count, &chunk[..n], track.name)?;
         stdin
             .write_all(&chunk[..n])
             .map_err(|_| FeedFailure::Write)?;
@@ -443,6 +485,42 @@ fn feed_stream(
     }
 
     Ok(())
+}
+
+/// Feeds the bare stream sent in `chunks` and counts its pictures. The
+/// stream ends when the sender of `chunks` is dropped. `name` is how a
+/// message names the stream
+fn feed_sent_stream(
+    name: &str,
+    chunks: Receiver<StreamBuf>,
+    mut stdin: ChildStdin,
+) -> Result<PictureCount, FeedFailure> {
+    let mut count = PictureCount::default();
+    let mut scanner = NalScanner::default();
+    for chunk in chunks {
+        count_pictures(&mut scanner, &mut count, &chunk, name)?;
+        stdin.write_all(&chunk).map_err(|_| FeedFailure::Write)?;
+    }
+
+    Ok(count)
+}
+
+/// Counts the pictures of `chunk`, the next bytes of a bare stream that
+/// `scanner` reads. `name` is how a message names the stream
+fn count_pictures(
+    scanner: &mut NalScanner,
+    count: &mut PictureCount,
+    chunk: &[u8],
+    name: &str,
+) -> Result<(), Failure> {
+    let mut counted = Ok(());
+    scanner.scan(chunk, |nal| {
+        if counted.is_ok() {
+            counted = count.nal(nal, name);
+        }
+    });
+
+    counted
 }
 
 /// Hands each frame of `received` to `frame`, then hands its buffer back

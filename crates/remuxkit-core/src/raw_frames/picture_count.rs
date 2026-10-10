@@ -41,13 +41,31 @@ impl NalScanner {
 /// Where a count is among the leading pictures of the stream's first
 /// picture
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum FirstLeading {
+pub(crate) enum FirstLeading {
     #[default]
     NoPictureYet,
     /// Among the leading pictures of the CRA or BLA picture that starts
     /// the stream
     Among,
     Past,
+}
+
+impl FirstLeading {
+    /// Where a count is after a picture whose first slice is of NAL unit
+    /// type `kind`. Leading pictures come before every other picture of
+    /// their IRAP picture in decode order
+    pub(crate) fn after_picture(self, kind: u8) -> FirstLeading {
+        let leading = (NAL_RADL_N..=NAL_RASL_R).contains(&kind);
+        let bla = (NAL_BLA_W_LP..=NAL_BLA_N_LP).contains(&kind);
+        let cra = kind == NAL_CRA_NUT;
+        match self {
+            FirstLeading::NoPictureYet if bla || cra => FirstLeading::Among,
+            FirstLeading::Among if leading => FirstLeading::Among,
+            FirstLeading::NoPictureYet | FirstLeading::Among | FirstLeading::Past => {
+                FirstLeading::Past
+            }
+        }
+    }
 }
 
 /// The pictures of a stream counted in decode order, with the leading
@@ -114,13 +132,13 @@ impl PictureCount {
             self.after_end_of_sequence = false;
         }
 
-        match self.first_leading {
-            FirstLeading::NoPictureYet if bla || cra => self.first_leading = FirstLeading::Among,
-            FirstLeading::NoPictureYet => self.first_leading = FirstLeading::Past,
+        let first_leading = self.first_leading;
+        self.first_leading = first_leading.after_picture(kind);
+        match first_leading {
+            FirstLeading::NoPictureYet => {}
             FirstLeading::Among if rasl => self.leading += 1,
             FirstLeading::Among if leading => {}
             FirstLeading::Among | FirstLeading::Past => {
-                self.first_leading = FirstLeading::Past;
                 if rasl && let Some((at, irap)) = self.restart {
                     return Err(Failure::Stream(format!(
                         "{name} has frames after a {irap} picture at frame {at} that cannot be \

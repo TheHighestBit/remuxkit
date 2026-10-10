@@ -140,8 +140,21 @@ pub fn run_tool(tool: &Path, args: &[&str]) -> (String, String) {
 pub fn lossless_hevc(
     ffmpeg: &Path,
     frames: &[Vec<u8>],
+    size: (usize, usize),
+    muxer: &str,
+    to: &Path,
+) {
+    lossless_hevc_with_options(ffmpeg, frames, size, muxer, "", to);
+}
+
+/// `lossless_hevc` with `x265_options` added to x265's options. They take
+/// x265's `-x265-params` form, `name=value` joined by `:`
+pub fn lossless_hevc_with_options(
+    ffmpeg: &Path,
+    frames: &[Vec<u8>],
     (width, height): (usize, usize),
     muxer: &str,
+    x265_options: &str,
     to: &Path,
 ) {
     let raw = to.with_extension("yuv");
@@ -160,11 +173,15 @@ pub fn lossless_hevc(
     args.extend(["-s", &size, "-r", "24", "-i", &raw, "-c:v", "libx265"]);
     // the colour goes into the stream's VUI alone. ffmpeg's own colour
     // options would convert the picture to it
-    let x265 =
-        "lossless=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error";
+    let mut x265 =
+        "lossless=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:log-level=error"
+            .to_owned();
+    if !x265_options.is_empty() {
+        x265 = format!("{x265}:{x265_options}");
+    }
     args.extend([
         "-x265-params",
-        x265,
+        &x265,
         "-pix_fmt",
         "yuv420p10le",
         "-f",

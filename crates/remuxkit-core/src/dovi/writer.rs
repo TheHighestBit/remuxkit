@@ -5,7 +5,7 @@ use super::{Failure, Nal};
 use crate::matroska::FrameBuf;
 
 /// The four-byte start code every NAL unit of a bare stream goes out with
-pub(super) const START_CODE: [u8; 4] = [0, 0, 0, 1];
+pub(crate) const START_CODE: [u8; 4] = [0, 0, 0, 1];
 
 /// Where a pass writes the NAL units it keeps. Each access unit is begun
 /// and ended exactly once, in decode order

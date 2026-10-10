@@ -30,6 +30,7 @@ pub(crate) use record::{carried_mappings, mapping_edits};
 pub(crate) use rewrite::Conversions;
 pub(crate) use rpu::PictureChange;
 pub(crate) use rpu::rpu_info;
+pub(crate) use writer::START_CODE;
 use writer::{AnnexBWriter, NalWriter};
 
 use crate::job::{JobError, JobOutcome};
@@ -58,8 +59,6 @@ pub type Unit<'a> = &'a [Nal<'a>];
 pub type Stream<'a> = &'a [u8];
 
 /// A `Stream` held on its own
-// only the tests use it at the moment
-#[allow(dead_code)]
 pub type StreamBuf = Vec<u8>;
 
 /// The body of one frame's metadata: an RPU after its NAL header, as RPU

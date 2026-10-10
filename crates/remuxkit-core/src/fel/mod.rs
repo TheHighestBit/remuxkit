@@ -1,18 +1,30 @@
+#[cfg(test)]
+mod compose_track_tests;
+mod layers;
 mod mapping;
 mod residual;
 
 use std::ops::Range;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread;
 
 use dolby_vision::rpu::rpu_data_header::RpuDataHeader;
 use dolby_vision::rpu::rpu_data_mapping::RpuDataMapping;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
+use layers::{RpusByTime, read_el_and_rpus};
 use mapping::{
     BL_BIT_DEPTH, BlMapping, ChromaComponent, HDR_BIT_DEPTH, MAPPED_BIT_DEPTH, PictureComponent,
     downsampled_luma_row,
 };
 use residual::{ElDequantization, ElPlane, upsampled_el_row};
+
+use crate::backends::ffmpeg::HardwareDecoder;
+use crate::dovi::{Failure, StreamBuf, StreamFormat};
+use crate::raw_frames::{self, DecodeFailure, DecodedTrack};
 
 /// How many bands of rows a frame is composed in. The workers take a band
 /// at a time
@@ -31,6 +43,38 @@ const COMPOSED_MAX: i32 = (1 << HDR_BIT_DEPTH) - 1;
 /// The shift from a sum of the mapped BL and the residual to a composed
 /// sample (5.4.3.3). The sum has the mapped bit depth
 const COMPOSED_SHIFT: u32 = MAPPED_BIT_DEPTH - HDR_BIT_DEPTH;
+
+/// The most decoded frames of a layer that wait for the composer
+const FRAMES_IN_FLIGHT: usize = 3;
+
+/// The most frames' EL units that wait to be fed to the EL's decode
+const EL_UNITS_IN_FLIGHT: usize = 64;
+
+/// What receives each composed frame
+pub(crate) type ReceiveComposedFrame<'a> = dyn FnMut(&[u8]) -> Result<(), Failure> + 'a;
+
+/// What composing a track counted
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ComposedTrack {
+    /// How many frames were composed
+    pub(crate) frames: u64,
+    /// How many frames each decode left out at the start. They are the RASL
+    /// pictures of the CRA or BLA picture that starts the track
+    pub(crate) leading: u64,
+    /// The warnings of the decode errors ffmpeg concealed. The BL's come
+    /// before the EL's
+    pub(crate) concealed: Vec<String>,
+    /// Whether a decode left the hardware decoder for ffmpeg's software
+    /// decoder
+    pub(crate) software_fallback: bool,
+}
+
+/// Why the composer's loop stopped short
+enum ComposeFailure {
+    /// One layer ended before the other, or the RPUs ran out
+    LayersDiffer,
+    Failed(Failure),
+}
 
 /// Composes profile 7 frames: each BL frame with its EL frame, by its RPU,
 /// into one 12-bit frame (5.4). A frame is 4:2:0. Its planes come one after
@@ -80,6 +124,120 @@ struct BandOutput<'a> {
     luma: &'a mut [u8],
     cb: &'a mut [u8],
     cr: &'a mut [u8],
+}
+
+/// Composes the frames of the profile 7 track `track` (5.4). ffmpeg
+/// decodes its BL and its EL, on `hardware` when it is set. The RPUs come
+/// from the track. `frame` receives each composed frame in display order:
+/// 12-bit 4:2:0, `width` by `height`. `progress` receives the share of the
+/// source the BL's decode read. Once `cancel` is set, the decodes stop.
+/// Only a Matroska track is composed
+pub(crate) fn compose_track(
+    ffmpeg: &Path,
+    track: &DecodedTrack,
+    (width, height): (usize, usize),
+    hardware: Option<&HardwareDecoder>,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(f32) + Sync),
+    frame: &mut ReceiveComposedFrame,
+) -> Result<ComposedTrack, DecodeFailure> {
+    // TODO: a bare profile 7 stream
+    if track.format != StreamFormat::Matroska {
+        let bare = format!(
+            "{} is a bare stream. Only a Matroska track is composed",
+            track.name
+        );
+        return Err(Failure::Stream(bare).into());
+    }
+
+    let mut composer = Composer::new(width, height).map_err(Failure::Stream)?;
+    let rpus = &RpusByTime::default();
+    let el_name = &format!("the EL of {}", track.name);
+    let (bl_sender, bl_frames) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
+    let (el_sender, el_frames) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
+    let (el_units_sender, el_units) = mpsc::sync_channel::<StreamBuf>(EL_UNITS_IN_FLIGHT);
+    let (composed, bl, el, el_reader) = thread::scope(|scope| {
+        let bl = scope.spawn(move || {
+            let mut hand = |_: (usize, usize), bytes: &[u8]| hand_over(&bl_sender, bytes);
+            raw_frames::decode(ffmpeg, track, &[], hardware, cancel, progress, &mut hand)
+        });
+        let el = scope.spawn(move || {
+            let mut hand = |_: (usize, usize), bytes: &[u8]| hand_over(&el_sender, bytes);
+            raw_frames::decode_sent_stream(ffmpeg, el_name, el_units, hardware, cancel, &mut hand)
+        });
+        let el_reader = scope.spawn(move || read_el_and_rpus(track, &el_units_sender, rpus));
+        let composed = compose_frames(&mut composer, &bl_frames, &el_frames, rpus, frame);
+        // the decodes stop once nothing takes their frames
+        drop((bl_frames, el_frames));
+
+        (
+            composed,
+            bl.join().expect("the BL's decode does not panic"),
+            el.join().expect("the EL's decode does not panic"),
+            el_reader.join().expect("the EL reader does not panic"),
+        )
+    });
+
+    if cancel.load(Relaxed) {
+        return Err(Failure::Cancelled.into());
+    }
+    // the composer stopped first, so the decodes failed after it
+    if let Err(ComposeFailure::Failed(failure)) = composed {
+        return Err(failure.into());
+    }
+
+    let (bl, el) = (bl?, el?);
+    el_reader?;
+    let Ok(frames) = composed else {
+        let differ = format!("the BL and the EL of {} hold different frames", track.name);
+        return Err(Failure::Stream(differ).into());
+    };
+    if bl.leading != el.leading || rpus.untaken() > 0 {
+        let differ = format!("the frames and the RPUs of {} do not pair", track.name);
+        return Err(Failure::Stream(differ).into());
+    }
+
+    Ok(ComposedTrack {
+        frames,
+        leading: bl.leading,
+        concealed: bl.concealed.into_iter().chain(el.concealed).collect(),
+        software_fallback: bl.software_fallback || el.software_fallback,
+    })
+}
+
+/// Hands a copy of the decoded frame `bytes` to the composer on `sender`
+fn hand_over(sender: &SyncSender<Vec<u8>>, bytes: &[u8]) -> Result<(), Failure> {
+    sender
+        .send(bytes.to_vec())
+        .map_err(|_| Failure::Stream("the composer stopped".to_owned()))
+}
+
+/// Composes each BL frame of `bl_frames` with the EL frame of `el_frames`
+/// beside it. Both come in display order. Each pair is composed by the
+/// earliest RPU left in `rpus`. Hands each composed frame to `frame`.
+/// Returns how many frames were composed
+fn compose_frames(
+    composer: &mut Composer,
+    bl_frames: &Receiver<Vec<u8>>,
+    el_frames: &Receiver<Vec<u8>>,
+    rpus: &RpusByTime,
+    frame: &mut ReceiveComposedFrame,
+) -> Result<u64, ComposeFailure> {
+    let mut out = vec![0; composer.frame_len()];
+    let mut count = 0;
+    loop {
+        let (bl, el) = match (bl_frames.recv(), el_frames.recv()) {
+            (Ok(bl), Ok(el)) => (bl, el),
+            (Err(_), Err(_)) => return Ok(count),
+            _ => return Err(ComposeFailure::LayersDiffer),
+        };
+        let rpu = rpus.take_earliest().ok_or(ComposeFailure::LayersDiffer)?;
+        let mapping = rpu.rpu_data_mapping.as_ref();
+        (composer.compose(&rpu.header, mapping, &bl, Some(&el), &mut out))
+            .map_err(|reason| ComposeFailure::Failed(Failure::Stream(reason)))?;
+        frame(&out).map_err(ComposeFailure::Failed)?;
+        count += 1;
+    }
 }
 
 impl Composer {
