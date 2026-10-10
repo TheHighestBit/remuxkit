@@ -363,6 +363,36 @@ mod tests {
         assert_eq!(planned.steps.len(), 3, "every step is still listed");
     }
 
+    #[test]
+    fn a_measured_peak_without_a_measurement_is_planned_and_refused() {
+        let mut probe = info(vec![hdr10(0)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        let track = TrackRef::input(0);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track,
+            intents: Intents::Video(VideoIntents {
+                dolby_vision: Some(DolbyVision {
+                    source: RpuSource::Hdr10Plus {
+                        peak: PeakSource::BrightestBlock,
+                        file: None,
+                    },
+                    ..DolbyVision::default()
+                }),
+                hdr10plus: None,
+                encode: None,
+            }),
+        });
+
+        let planned = plan(&spec, &plan_context(&probe));
+        let refused = SpecError::BrightestBlockWithoutMeasurement { track };
+        assert!(
+            planned.errors.contains(&refused),
+            "got: {:?}",
+            planned.errors
+        );
+    }
+
     fn two_steps() -> JobSteps {
         let step = |title: &str, kind| StepInfo {
             title: title.to_owned(),

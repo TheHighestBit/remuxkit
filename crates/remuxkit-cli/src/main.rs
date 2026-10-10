@@ -120,8 +120,9 @@ struct ToolArgs {
     #[arg(long)]
     mediainfo: Option<PathBuf>,
 
-    /// The GPU that decodes a track for a measurement. Any part of its name
-    /// picks it. By default the first discrete GPU decodes
+    /// The GPU that decodes a track for a measurement, on Windows and
+    /// Linux. Any part of its name picks it. By default the first discrete
+    /// GPU decodes
     #[arg(long, value_name = "NAME")]
     decode_gpu: Option<String>,
 }

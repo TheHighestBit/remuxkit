@@ -89,7 +89,13 @@ impl Log {
         };
 
         match level {
-            "error" if rest.starts_with(FAILED_HARDWARE_SETUP) => self.software_fallback = true,
+            // the error lines before it came from the decoder failing to start
+            "error" if rest.starts_with(FAILED_HARDWARE_SETUP) => {
+                self.software_fallback = true;
+                self.errors.clear();
+                self.error_count = 0;
+                self.latest_error_of.clear();
+            }
             "error" | "fatal" | "panic" => {
                 let contexts: String = contexts.iter().map(|name| format!("[{name}] ")).collect();
                 let error = format!("{contexts}{rest}");
@@ -275,6 +281,9 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
     #[test]
     fn a_hardware_decoder_that_fails_to_start_is_no_concealed_error() {
         let mut log = Log::default();
+        log.read(
+            "[AVHWFramesContext @ 0000020c5a4f2a00] [error] Could not create the texture (8007000e)",
+        );
         log.read(
             "[hevc @ 000001a4f34d1a80] [error] Failed setup for format vulkan: hwaccel initialisation returned error.",
         );

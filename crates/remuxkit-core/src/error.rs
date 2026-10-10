@@ -23,6 +23,9 @@ pub enum Error {
         source: ProbeError,
     },
 
+    #[error("The GPU to decode on: {reason}")]
+    DecodeGpu { reason: String },
+
     #[error("Failed to detect the crop of `{}`: {reason}", path.display())]
     CropDetection {
         path: std::path::PathBuf,

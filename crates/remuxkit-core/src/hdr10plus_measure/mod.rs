@@ -25,7 +25,8 @@ use scene_statistics::{BlockMeans, FrameStatistics, Hdr10PlusValues, SceneStatis
 use shot_cuts::{LumaBlocks, ShotCuts};
 
 use crate::backends::ffmpeg::{
-    HardwareDecoder, SOFTWARE_DECODER, hardware_decoder, measured_leading_frames_warning,
+    HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
+    measured_leading_frames_warning,
 };
 use crate::dovi::{self, Failure, Hdr10PlusJsonWriter, MeasuredLevel1, StreamFormat};
 use crate::job::{JobError, JobOutcome};
@@ -65,17 +66,19 @@ pub(crate) struct Measurement {
 
 /// `measure` as a job's work. ffmpeg runs from the path `ffmpeg`. The
 /// decode runs on the GPU whose name holds `gpu`, or on the platform's
-/// default. The job names the decoder, and names it again when ffmpeg
-/// falls back to software
+/// default. The job names the decoder. It names it again when ffmpeg falls
+/// back to software, or when the decode's device fails to open and the
+/// measurement runs again in software
 pub(crate) fn run(
     measurement: &Measurement,
     ffmpeg: &Path,
     gpu: Option<&str>,
     sink: &Sink,
 ) -> Result<JobOutcome, JobError> {
-    let hardware = hardware_decoder(ffmpeg, gpu).map_err(|reason| JobError::Measure {
-        errors: vec![format!("the decode of {}: {reason}", measurement.name)],
-    })?;
+    let hardware =
+        hardware_decoder(ffmpeg, gpu, sink.cancel()).map_err(|reason| JobError::Measure {
+            errors: vec![format!("the decode of {}: {reason}", measurement.name)],
+        })?;
     let decoder = hardware
         .as_ref()
         .map_or(SOFTWARE_DECODER, |hardware| &hardware.name);
@@ -83,15 +86,20 @@ pub(crate) fn run(
 
     let progress = |p| sink.progress(p);
     // the job would report a panic as a failed conversion
-    let measured = panic::catch_unwind(AssertUnwindSafe(|| {
-        measure(
-            measurement,
-            ffmpeg,
-            hardware.as_ref(),
-            &progress,
-            sink.cancel(),
-        )
-    }));
+    let attempt = |hardware: Option<&HardwareDecoder>| {
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            measure(measurement, ffmpeg, hardware, &progress, sink.cancel())
+        }))
+    };
+    let mut measured = attempt(hardware.as_ref());
+    // the probe opened the GPU, and the decode could not: a driver reset,
+    // or the GPUs listed in another order
+    if let (Some(hardware), Ok(Err(DecodeFailure::Ffmpeg { errors, .. }))) = (&hardware, &measured)
+        && device_setup_failed(errors)
+    {
+        sink.decoder(hardware.fallback_name());
+        measured = attempt(None);
+    }
     let Ok(measured) = measured else {
         let errors = vec![format!("the measurement of {} panicked", measurement.name)];
         return Err(JobError::Measure { errors });

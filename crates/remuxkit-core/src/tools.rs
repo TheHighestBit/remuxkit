@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use tokio::process::Command;
 
+use crate::backends::ffmpeg::hardware_decoder;
 use crate::backends::{TOOL_TIMEOUT, command, output_within};
 use crate::error::Error;
 use crate::spec::{AudioCodec, VideoCodec};
@@ -66,7 +68,26 @@ impl Tools {
         check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         check(&self.mkvextract, "mkvextract", &["--version"]).await?;
         check(&self.mediainfo, "mediainfo", &["--Version"]).await?;
+        if let Some(gpu) = &self.decode_gpu {
+            check_decode_gpu(&self.ffmpeg, gpu).await?;
+        }
+
         Ok(())
+    }
+}
+
+/// Fails when ffmpeg at `ffmpeg` cannot decode on the GPU named `gpu`. A
+/// probe that panicked leaves the question to the measurement
+async fn check_decode_gpu(ffmpeg: &Path, gpu: &str) -> Result<(), Error> {
+    let (ffmpeg, gpu) = (ffmpeg.to_owned(), gpu.to_owned());
+    let chosen = tokio::task::spawn_blocking(move || {
+        hardware_decoder(&ffmpeg, Some(&gpu), &AtomicBool::new(false)).map(drop)
+    })
+    .await;
+
+    match chosen {
+        Ok(Err(reason)) => Err(Error::DecodeGpu { reason }),
+        Ok(Ok(())) | Err(_) => Ok(()),
     }
 }
 

@@ -1,5 +1,10 @@
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::backends::blocking_command;
 
@@ -8,6 +13,17 @@ const VULKAN_HEVC_DECODE: &str = "VK_KHR_video_decode_h265";
 
 /// How a job names ffmpeg's own decoder
 pub(crate) const SOFTWARE_DECODER: &str = "software";
+
+/// How long a probe may run before it counts as failed. A hung driver
+/// would otherwise hold the job
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How often a probe's wait looks at the clock and the cancel flag
+const PROBE_POLL: Duration = Duration::from_millis(20);
+
+/// How the error line starts that ffmpeg prints when the decode's own
+/// device fails to open. ffmpeg then stops
+const DEVICE_SETUP_FAILED: &str = "Hardware device setup failed";
 
 /// A hardware API that ffmpeg decodes HEVC through
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,24 +111,33 @@ impl HardwareDecoder {
 /// `gpu`. Without `gpu` it runs on the first discrete GPU, else on the
 /// first GPU. Without a Vulkan GPU that decodes HEVC, it is Direct3D 11 on
 /// Windows and VA-API on Linux. The API then picks the GPU. On macOS it is
-/// VideoToolbox. Fails when `gpu` names no GPU Vulkan lists
+/// VideoToolbox, which ignores `gpu`. Fails when `gpu` names no GPU Vulkan
+/// lists, or one whose Vulkan does not decode HEVC. Once `cancel` is set,
+/// a running probe stops and counts as failed
 pub(crate) fn hardware_decoder(
     ffmpeg: &Path,
     gpu: Option<&str>,
+    cancel: &AtomicBool,
 ) -> Result<Option<HardwareDecoder>, String> {
     if cfg!(target_os = "macos") {
-        return Ok(platform_decoder(ffmpeg, HardwareApi::VideoToolbox));
+        return Ok(platform_decoder(ffmpeg, HardwareApi::VideoToolbox, cancel));
     }
 
-    let listed = run_vulkan_probe(ffmpeg, None);
+    let listed = run_vulkan_probe(ffmpeg, None, cancel);
     if let Some(listed) = &listed {
         let chosen = chosen_gpu(&listed.gpus, gpu)?;
         let decodes_hevc = if chosen.index == listed.opened {
             listed.decodes_hevc
         } else {
-            run_vulkan_probe(ffmpeg, Some(chosen.index)).is_some_and(|probe| probe.decodes_hevc)
+            let probe = run_vulkan_probe(ffmpeg, Some(chosen.index), cancel);
+            probe.is_some_and(|probe| probe.decodes_hevc)
         };
 
+        if !decodes_hevc && let Some(gpu) = gpu {
+            return Err(format!(
+                "the GPU named {gpu:?} decodes no HEVC through Vulkan"
+            ));
+        }
         if decodes_hevc {
             let api = HardwareApi::Vulkan;
             return Ok(Some(HardwareDecoder {
@@ -128,18 +153,30 @@ pub(crate) fn hardware_decoder(
     }
 
     if cfg!(windows) {
-        Ok(platform_decoder(ffmpeg, HardwareApi::D3d11va))
+        Ok(platform_decoder(ffmpeg, HardwareApi::D3d11va, cancel))
     } else if cfg!(target_os = "linux") {
-        Ok(platform_decoder(ffmpeg, HardwareApi::Vaapi))
+        Ok(platform_decoder(ffmpeg, HardwareApi::Vaapi, cancel))
     } else {
         Ok(None)
     }
 }
 
+/// Whether ffmpeg's `errors` say that the decode's own device failed to
+/// open, though its probe opened
+pub(crate) fn device_setup_failed(errors: &[String]) -> bool {
+    errors
+        .iter()
+        .any(|error| error.contains(DEVICE_SETUP_FAILED))
+}
+
 /// The decoder of `api`, which picks its own GPU. `None` when ffmpeg opens
 /// no device of `api`
-fn platform_decoder(ffmpeg: &Path, api: HardwareApi) -> Option<HardwareDecoder> {
-    let opens = probe_log(ffmpeg, api.ffmpeg_name(), "error").is_some();
+fn platform_decoder(
+    ffmpeg: &Path,
+    api: HardwareApi,
+    cancel: &AtomicBool,
+) -> Option<HardwareDecoder> {
+    let opens = probe_log(ffmpeg, api.ffmpeg_name(), "error", cancel).is_some();
 
     opens.then(|| HardwareDecoder {
         api,
@@ -169,16 +206,21 @@ fn chosen_gpu<'a>(gpus: &'a [VulkanGpu], wanted: Option<&str>) -> Result<&'a Vul
 
 /// Runs ffmpeg's Vulkan on the GPU at `index`. Without `index` Vulkan picks
 /// the GPU. `None` when Vulkan opens no GPU
-fn run_vulkan_probe(ffmpeg: &Path, index: Option<usize>) -> Option<VulkanProbe> {
+fn run_vulkan_probe(
+    ffmpeg: &Path,
+    index: Option<usize>,
+    cancel: &AtomicBool,
+) -> Option<VulkanProbe> {
     let device = index.map_or_else(|| "vulkan=gpu".to_owned(), |i| format!("vulkan=gpu:{i}"));
-    let log = probe_log(ffmpeg, &device, "verbose")?;
+    let log = probe_log(ffmpeg, &device, "verbose", cancel)?;
 
     vulkan_probe_of_log(&log)
 }
 
 /// ffmpeg's log at `level` when it opens the device `device` and runs one
-/// blank frame. `None` when the run fails
-fn probe_log(ffmpeg: &Path, device: &str, level: &str) -> Option<String> {
+/// blank frame. `None` when the run fails, outlasts `PROBE_TIMEOUT` or is
+/// cancelled
+fn probe_log(ffmpeg: &Path, device: &str, level: &str, cancel: &AtomicBool) -> Option<String> {
     let probe = [
         "-nostdin",
         "-hide_banner",
@@ -198,16 +240,38 @@ fn probe_log(ffmpeg: &Path, device: &str, level: &str) -> Option<String> {
         "null",
         "-",
     ];
-    let output = blocking_command(ffmpeg)
+    let mut child = blocking_command(ffmpeg)
         .args(probe)
         .args(blank_frame)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .ok()?;
+    // read on a thread, so a full pipe cannot stall ffmpeg
+    let mut stderr = child.stderr.take()?;
+    let reader = thread::spawn(move || {
+        let mut log = Vec::new();
+        stderr.read_to_end(&mut log).map(|_| log)
+    });
 
-    output
-        .status
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break Some(status);
+        }
+        if cancel.load(Relaxed) || started.elapsed() > PROBE_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(PROBE_POLL);
+    };
+    let log = reader.join().ok()?.ok()?;
+
+    status?
         .success()
-        .then(|| String::from_utf8_lossy(&output.stderr).into_owned())
+        .then(|| String::from_utf8_lossy(&log).into_owned())
 }
 
 /// What ffmpeg's verbose log of opening a Vulkan GPU says. `None` when the
@@ -305,6 +369,18 @@ mod tests {
             unknown,
             "no GPU is named \"Arc\". ffmpeg's Vulkan lists AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090"
         );
+    }
+
+    #[test]
+    fn a_device_that_fails_at_the_decode_is_told_by_its_error_line() {
+        let failed = [
+            "[vist#0:0/hevc] [dec:hevc] Hardware device setup failed for decoder: No such device"
+                .to_owned(),
+        ];
+        assert!(device_setup_failed(&failed));
+        assert!(!device_setup_failed(&[
+            "[hevc] Could not find ref with POC 12".to_owned()
+        ]));
     }
 
     #[test]

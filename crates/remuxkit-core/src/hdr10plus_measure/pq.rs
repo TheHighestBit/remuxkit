@@ -91,6 +91,8 @@ impl PqEotf {
 pub(crate) struct PqInverseEotf {
     /// The E' at each piece's start, and how far E' rises over the piece
     pieces: Vec<[f64; 2]>,
+    /// The E' of a linear 0. Black bars hold many such pixels
+    black: f64,
 }
 
 impl PqInverseEotf {
@@ -107,6 +109,7 @@ impl PqInverseEotf {
 
         PqInverseEotf {
             pieces: (0..OCTAVES << PIECE_BITS).map(piece).collect(),
+            black: pq_inverse_eotf(0.0),
         }
     }
 
@@ -115,6 +118,9 @@ impl PqInverseEotf {
     pub(crate) fn encode(&self, linear: f64) -> f64 {
         if linear >= 1.0 {
             return 1.0;
+        }
+        if linear <= 0.0 {
+            return self.black;
         }
 
         let bits = linear.to_bits();

@@ -16,7 +16,9 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub(crate) use crop_detect::detect_crop;
-pub(crate) use hardware::{HardwareDecoder, SOFTWARE_DECODER, hardware_decoder};
+pub(crate) use hardware::{
+    HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
+};
 pub(crate) use log::Log;
 
 use super::{Job, JobHandle, blocking_command, command, pump};
@@ -40,6 +42,9 @@ const GLOBAL: [&str; 6] = [
     "-nostats",
     "-y",
 ];
+
+/// The chroma sitings zscale takes by ffprobe's names
+const ZSCALE_SITINGS: [&str; 6] = ["left", "center", "topleft", "top", "bottomleft", "bottom"];
 
 /// After [`GLOBAL`], the progress blocks on stdout. The copy's ffmpeg
 /// runs without them, since its stdout carries the encoded stream
@@ -301,8 +306,14 @@ fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
 
     let (width, height) = encode.picture_size(shown_width, shown_height);
     if (width, height) != cropped {
-        // `scale` would move the chroma siting, and zscale keeps it
-        filters.push(format!("zscale={width}:{height}:filter=spline36"));
+        // `scale` would move the chroma siting, and zscale keeps it. A frame
+        // a GPU decoded loses its siting when ffmpeg converts it from p010,
+        // so zscale is told the source's
+        let siting = (source.chroma_location.as_deref())
+            .filter(|siting| ZSCALE_SITINGS.contains(siting))
+            .map(|siting| format!(":chromalin={siting}:chromal={siting}"));
+        let siting = siting.unwrap_or_default();
+        filters.push(format!("zscale={width}:{height}:filter=spline36{siting}"));
     }
 
     filters
@@ -932,6 +943,16 @@ progress=end
         assert_eq!(
             filters(None, Some(full_hd), &uhd),
             ["zscale=1920:1080:filter=spline36"]
+        );
+
+        // the source's siting goes to zscale, which a GPU's frame has lost
+        let topleft = VideoTrack {
+            chroma_location: Some("topleft".to_owned()),
+            ..uhd_picture()
+        };
+        assert_eq!(
+            filters(None, Some(full_hd), &topleft),
+            ["zscale=1920:1080:filter=spline36:chromalin=topleft:chromal=topleft"]
         );
 
         // a picture that fits is not scaled

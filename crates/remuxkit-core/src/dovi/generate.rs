@@ -68,7 +68,8 @@ struct Shot {
 impl Generate {
     /// The RPU file at `path`. The RPUs are CM v4.0 unless `cm_version` asks
     /// for v2.9. `measured_level1` is the file of a measurement's L1 values.
-    /// The `brightest-block` peak panics without it
+    /// Validate refuses the `brightest-block` peak without one, and a write
+    /// fails without it
     pub(crate) fn new(
         path: PathBuf,
         peak: ShotPeakSource,
@@ -76,11 +77,6 @@ impl Generate {
         level6: Level6,
         cm_version: Option<spec::CmVersion>,
     ) -> Generate {
-        assert!(
-            peak != ShotPeakSource::BrightestBlock || measured_level1.is_some(),
-            "a measured peak comes with its measurement"
-        );
-
         Generate {
             path,
             peak,
@@ -118,9 +114,12 @@ impl Generate {
             progress: Progress::new(len, progress),
             cancel,
         };
-        let hdr10plus_source = match self.peak {
-            ShotPeakSource::Hdr10Plus(source) => Some(source),
-            ShotPeakSource::BrightestBlock => None,
+        let hdr10plus_source = match (self.peak, &self.measured_level1) {
+            (ShotPeakSource::Hdr10Plus(source), _) => Some(source),
+            (ShotPeakSource::BrightestBlock, Some(_)) => None,
+            (ShotPeakSource::BrightestBlock, None) => {
+                return Err(failed("the brightest-block peak needs a measurement"));
+            }
         };
         let mut frames = Vec::new();
         let read = read_hdr10plus_json(watched, |_, frame| {
