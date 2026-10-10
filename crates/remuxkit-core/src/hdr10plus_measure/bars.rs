@@ -1,4 +1,4 @@
-use super::max_rgb::PqEotf;
+use super::max_rgb::RowMaxima;
 use super::scene_statistics::BlackPixels;
 
 /// The black rows of a band of a frame's rows, and the black columns at the
@@ -23,12 +23,17 @@ impl BandEdges {
     }
 
     /// Adds the band's next row. `black_row` holds the row's pixels when
-    /// every one of them is black. `max_e` holds each pixel's largest of
-    /// R', G' and B'
-    pub(crate) fn add_row(&mut self, black_row: Option<BlackPixels>, max_e: &[f64], eotf: &PqEotf) {
+    /// every one of them is black
+    pub(crate) fn add_row(&mut self, black_row: Option<BlackPixels>, row: &RowMaxima<'_>) {
         if black_row.is_none() {
-            self.left.add_row(max_e.iter().copied(), eotf);
-            self.right.add_row(max_e.iter().rev().copied(), eotf);
+            let pixels = || {
+                row.max_linear
+                    .iter()
+                    .copied()
+                    .zip(row.max_lms_e.iter().copied())
+            };
+            self.left.add_row(pixels());
+            self.right.add_row(pixels().rev());
         }
 
         self.rows.push(black_row);
@@ -72,11 +77,12 @@ impl SideColumns {
     }
 
     /// Counts the black pixels of a row up to its first pixel that is not
-    /// black. `max_e` runs from the side inward
-    fn add_row(&mut self, max_e: impl Iterator<Item = f64>, eotf: &PqEotf) {
+    /// black. `pixels` runs from the side inward. Each pixel is its linear
+    /// maxRGB and its largest of L', M' and S'
+    fn add_row(&mut self, pixels: impl Iterator<Item = (f64, f64)>) {
         let mut black_run = 0;
-        for (column, e) in self.columns[..self.black_run].iter_mut().zip(max_e) {
-            if !column.add_if_black(eotf.linear(e)) {
+        for (column, (linear, max_lms_e)) in self.columns[..self.black_run].iter_mut().zip(pixels) {
+            if !column.add_if_black(linear, max_lms_e) {
                 break;
             }
 
@@ -138,6 +144,7 @@ pub(crate) fn frame_bars(bands: &[&BandEdges]) -> BlackPixels {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pq::PqEotf;
     use super::super::scene_statistics::FrameStatistics;
     use super::*;
 
@@ -148,7 +155,8 @@ mod tests {
     const PICTURE: f64 = 0.5;
 
     /// The bars of a frame of `rows`, cut into bands of `band_rows` rows.
-    /// Each row holds its pixels' largest of R', G' and B'
+    /// Each row holds the E' of its grey pixels. A grey pixel's largest of
+    /// L', M' and S' is taken to be its E'
     fn bars(rows: &[Vec<f64>], band_rows: usize) -> BlackPixels {
         let eotf = PqEotf::new();
         let mut statistics = FrameStatistics::new();
@@ -157,9 +165,15 @@ mod tests {
             .map(|band| {
                 let mut edges = BandEdges::new(rows[0].len());
                 for row in band {
-                    let largest = [row.iter().copied().fold(0.0, f64::max); 3];
-                    let black_row = statistics.count_row(row, largest, &eotf);
-                    edges.add_row(black_row, row, &eotf);
+                    let max_linear: Vec<f64> = row.iter().map(|&e| eotf.linear(e)).collect();
+                    let maxima = RowMaxima {
+                        max_e: row,
+                        max_linear: &max_linear,
+                        max_lms_e: row,
+                        largest: [row.iter().copied().fold(0.0, f64::max); 3],
+                    };
+                    let black_row = statistics.count_row(&maxima);
+                    edges.add_row(black_row, &maxima);
                 }
 
                 edges
@@ -169,12 +183,13 @@ mod tests {
         frame_bars(&bands.iter().collect::<Vec<_>>())
     }
 
-    /// The `BlackPixels` of `pixels`. Each pixel is given as its E'
+    /// The `BlackPixels` of `pixels`. Each pixel is given as its E', like
+    /// the rows of `bars`
     fn black(pixels: impl IntoIterator<Item = f64>) -> BlackPixels {
         let eotf = PqEotf::new();
         let mut black = BlackPixels::default();
         for e in pixels {
-            assert!(black.add_if_black(eotf.linear(e)), "{e} is black");
+            assert!(black.add_if_black(eotf.linear(e), e), "{e} is black");
         }
 
         black

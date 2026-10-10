@@ -1,5 +1,8 @@
 use std::ops::Range;
 
+use super::max_lms::MaxLms;
+use super::pq::PqEotf;
+
 /// BT.2020's luma weight of red
 const KR: f64 = 0.2627;
 
@@ -27,24 +30,6 @@ const CHROMA_ZERO: f64 = 512.0 * 16.0;
 
 /// How many codes a 10-bit sample has
 pub(super) const TEN_BIT_CODES: u16 = 1 << 10;
-
-/// ST 2084's m1
-const M1: f64 = 2610.0 / 16384.0;
-
-/// ST 2084's m2
-const M2: f64 = 2523.0 / 4096.0 * 128.0;
-
-/// ST 2084's c1
-const C1: f64 = 3424.0 / 4096.0;
-
-/// ST 2084's c2
-const C2: f64 = 2413.0 / 4096.0 * 32.0;
-
-/// ST 2084's c3
-const C3: f64 = 2392.0 / 4096.0 * 32.0;
-
-/// How many steps of equal width the EOTF's table splits [0, 1] into
-const EOTF_STEPS: usize = 4096;
 
 /// Where the chroma samples of a 4:2:0 picture sit among its luma samples.
 /// The variants are HEVC's `chroma_sample_loc_type` 0 to 5
@@ -125,6 +110,19 @@ impl ChromaNeighbours {
     }
 }
 
+/// Each pixel's maxima in a row, and the row's largest R', G' and B'. Each
+/// slice holds one value per pixel
+pub(crate) struct RowMaxima<'a> {
+    /// Each pixel's largest of R', G' and B'
+    pub(crate) max_e: &'a [f64],
+    /// The linear value of each pixel's largest of R', G' and B'
+    pub(crate) max_linear: &'a [f64],
+    /// Each pixel's largest of L', M' and S'
+    pub(crate) max_lms_e: &'a [f64],
+    /// The row's largest R', G' and B'
+    pub(crate) largest: [f64; 3],
+}
+
 /// The conversion of a decoded 4:2:0 frame's 10-bit codes into R', G' and
 /// B'. A frame holds the Y' plane, then the Cb plane, then the Cr plane.
 /// Each sample is two bytes, little-endian
@@ -191,9 +189,9 @@ impl YcbcrToRgb {
     }
 
     /// Converts the pixels of `rows` in `frame` to R', G' and B', a row at a
-    /// time. Each value is clipped to [0, 1]. `row` is called once per row.
-    /// Its first argument holds each pixel's largest of the three. Its
-    /// second is the row's largest R', G' and B'.
+    /// time. Each value is clipped to [0, 1]. `eotf` makes them linear. `lms`
+    /// takes the linear values to L', M' and S'. `row` is called once per
+    /// row with the row's maxima.
     ///
     /// A whole row is converted before `row` is called. A loop with no call
     /// in it runs about twice as fast as one call per pixel
@@ -205,7 +203,9 @@ impl YcbcrToRgb {
         &self,
         frame: &[u8],
         rows: Range<usize>,
-        mut row: impl FnMut(&[f64], [f64; 3]),
+        eotf: &PqEotf,
+        lms: &MaxLms,
+        mut row: impl FnMut(&RowMaxima<'_>),
     ) {
         let chroma_len = self.chroma_plane_len();
         let (luma_plane, chroma_planes) = frame.split_at(self.luma_plane_len());
@@ -214,6 +214,8 @@ impl YcbcrToRgb {
         let mut cb_row = vec![0; self.width];
         let mut cr_row = vec![0; self.width];
         let mut max_e = vec![0.0; self.width];
+        let mut max_linear = vec![0.0; self.width];
+        let mut max_lms_e = vec![0.0; self.width];
 
         for row_index in rows {
             self.interpolate_chroma_row(cb_plane, row_index, &mut blend, &mut cb_row);
@@ -221,8 +223,9 @@ impl YcbcrToRgb {
             let luma_row = &luma_plane[2 * row_index * self.width..][..2 * self.width];
             let (luma_row, _) = luma_row.as_chunks();
             let mut largest = [0.0_f64; 3];
-            let pixels = luma_row.iter().zip(&cb_row).zip(&cr_row).zip(&mut max_e);
-            for (((&luma, &cb), &cr), pixel_max_e) in pixels {
+            let maxima = max_e.iter_mut().zip(&mut max_linear).zip(&mut max_lms_e);
+            let pixels = luma_row.iter().zip(&cb_row).zip(&cr_row).zip(maxima);
+            for (((&luma, &cb), &cr), ((out_e, out_linear), out_lms_e)) in pixels {
                 let y = self.luma_of_code[usize::from(sample_code(luma))];
                 let cb = (f64::from(cb) - CHROMA_ZERO) * self.chroma_scale;
                 let cr = (f64::from(cr) - CHROMA_ZERO) * self.chroma_scale;
@@ -230,10 +233,18 @@ impl YcbcrToRgb {
                 let g = (y - G_CB * cb - G_CR * cr).max(0.0).min(1.0);
                 let b = (y + B_CB * cb).max(0.0).min(1.0);
                 largest = super::scene_statistics::larger_per_channel(largest, [r, g, b]);
-                *pixel_max_e = r.max(g).max(b);
+                let linear = [r, g, b].map(|e| eotf.linear(e));
+                *out_e = r.max(g).max(b);
+                *out_linear = linear[0].max(linear[1]).max(linear[2]);
+                *out_lms_e = lms.max_lms_e(linear);
             }
 
-            row(&max_e, largest);
+            row(&RowMaxima {
+                max_e: &max_e,
+                max_linear: &max_linear,
+                max_lms_e: &max_lms_e,
+                largest,
+            });
         }
     }
 
@@ -262,80 +273,6 @@ fn sample_code(sample: [u8; 2]) -> u16 {
     u16::from_le_bytes(sample) & (TEN_BIT_CODES - 1)
 }
 
-/// ST 2084's EOTF over [0, 1], as a cubic Hermite table of exact values
-/// and slopes. Its largest error is under 2e-12
-pub(crate) struct PqEotf {
-    /// The cubic of each step, in powers of how far into the step `e` is.
-    /// The step's value at its start comes first. Then come the factors of
-    /// the first, second and third power
-    steps: Vec<[f64; 4]>,
-    /// The E' up to which the EOTF is 0. Below it, the table's cubic is a
-    /// few 1e-15 off 0. A statistic rounded up would be one unit too high
-    black: f64,
-}
-
-impl PqEotf {
-    pub(crate) fn new() -> PqEotf {
-        let step = 1.0 / EOTF_STEPS as f64;
-        // the value and the slope over one step at each node
-        let node = |index: usize| {
-            let e = index as f64 * step;
-            (pq_eotf(e), pq_eotf_slope(e) * step)
-        };
-        let cubic = |index: usize| {
-            let ((value, slope), (next_value, next_slope)) = (node(index), node(index + 1));
-            [
-                value,
-                slope,
-                3.0 * (next_value - value) - 2.0 * slope - next_slope,
-                2.0 * (value - next_value) + slope + next_slope,
-            ]
-        };
-
-        PqEotf {
-            steps: (0..EOTF_STEPS).map(cubic).collect(),
-            black: C1.powf(M2),
-        }
-    }
-
-    /// The linear value of `e`. `e` lies in [0, 1]. A linear value of 1 is
-    /// 10 000 cd/m²
-    pub(crate) fn linear(&self, e: f64) -> f64 {
-        if e <= self.black {
-            return 0.0;
-        }
-
-        let x = e * EOTF_STEPS as f64;
-        let index = (x as usize).min(EOTF_STEPS - 1);
-        let t = x - index as f64;
-        let [value, first, second, third] = self.steps[index];
-
-        value + t * (first + t * (second + t * third))
-    }
-}
-
-/// ST 2084's EOTF of `e`. `e` lies in [0, 1]. A linear value of 1 is
-/// 10 000 cd/m²
-fn pq_eotf(e: f64) -> f64 {
-    let p = e.powf(1.0 / M2);
-
-    ((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1)
-}
-
-/// The slope of `pq_eotf` at `e`. It is 0 where the EOTF is 0
-fn pq_eotf_slope(e: f64) -> f64 {
-    let p = e.powf(1.0 / M2);
-    if p <= C1 {
-        return 0.0;
-    }
-
-    let ratio = (p - C1) / (C2 - C3 * p);
-    let ratio_slope = (C2 - C1 * C3) / (C2 - C3 * p).powi(2);
-    let p_slope = e.powf(1.0 / M2 - 1.0) / M2;
-
-    ratio.powf(1.0 / M1 - 1.0) / M1 * ratio_slope * p_slope
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,10 +297,10 @@ mod tests {
 
     /// The linear maxRGB of each pixel of `frame`
     fn max_rgb(to_rgb: &YcbcrToRgb, frame: &[u8]) -> Vec<f64> {
-        let eotf = PqEotf::new();
         let mut values = Vec::new();
-        to_rgb.each_row(frame, 0..to_rgb.height, |max_e, _| {
-            values.extend(max_e.iter().map(|&e| eotf.linear(e)));
+        let (eotf, lms) = (PqEotf::new(), MaxLms::new());
+        to_rgb.each_row(frame, 0..to_rgb.height, &eotf, &lms, |row| {
+            values.extend_from_slice(row.max_linear);
         });
 
         values
@@ -400,24 +337,6 @@ mod tests {
                 assert!((value - linear).abs() < 1e-12, "{code}: {value}");
             }
         }
-    }
-
-    #[test]
-    fn the_table_holds_the_eotf_to_two_trillionths() {
-        let eotf = PqEotf::new();
-        // a prime, so the samples fall between the nodes
-        let samples = 1_000_003;
-        let worst = (0..=samples)
-            .map(|i| f64::from(i) / f64::from(samples))
-            .map(|e| (eotf.linear(e) - pq_eotf(e)).abs())
-            .fold(0.0, f64::max);
-
-        assert!(worst < 2e-12, "{worst}");
-        assert_eq!(eotf.linear(0.0), 0.0);
-        assert_eq!(eotf.linear(1.0), 1.0);
-        // 7e-7 lies just under the E' where the EOTF leaves 0
-        assert_eq!(pq_eotf(7e-7), 0.0);
-        assert_eq!(eotf.linear(7e-7), 0.0, "the EOTF's black is exactly 0");
     }
 
     #[test]
@@ -509,24 +428,24 @@ mod tests {
                     luma_value - G_CB * cb_value - G_CR * cr_value,
                     luma_value + B_CB * cb_value,
                 ];
-                expected.push(
-                    rgb.map(|v| v.clamp(0.0, 1.0))
-                        .into_iter()
-                        .fold(0.0, f64::max),
-                );
+                expected.push(rgb.map(|v| v.clamp(0.0, 1.0)));
             }
         }
 
+        let (eotf, lms) = (PqEotf::new(), MaxLms::new());
         let mut converted = Vec::new();
-        to_rgb.each_row(&frame, 0..height, |max_e, _| {
-            converted.extend_from_slice(max_e)
+        to_rgb.each_row(&frame, 0..height, &eotf, &lms, |row| {
+            converted.extend(row.max_e.iter().copied().zip(row.max_lms_e.iter().copied()));
         });
         assert_eq!(converted.len(), expected.len());
-        for (pixel, (got, want)) in converted.iter().zip(&expected).enumerate() {
+        for (pixel, (&(max_e, max_lms_e), &rgb)) in converted.iter().zip(&expected).enumerate() {
+            let want = rgb.into_iter().fold(0.0, f64::max);
             assert!(
-                (got - want).abs() < 1e-12,
-                "pixel {pixel}: {got} against {want}"
+                (max_e - want).abs() < 1e-12,
+                "pixel {pixel}: {max_e} against {want}"
             );
+            let want = lms.max_lms_e(rgb.map(|e| eotf.linear(e)));
+            assert!((max_lms_e - want).abs() < 1e-9, "pixel {pixel}");
         }
     }
 

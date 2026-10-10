@@ -2,6 +2,6 @@
 source: crates/remuxkit-core/src/ops/mod.rs
 expression: render(&graph)
 ---
-measure (ffmpeg): in.mkv Matroska track Some(1) -> out.mkv.remuxkit-tmp.0.json · block peaks out out.mkv.remuxkit-tmp.0.peaks.json
-generate (dolby_vision): out.mkv.remuxkit-tmp.0.json -> out.mkv.remuxkit-tmp.1.rpu.bin · block peaks in out.mkv.remuxkit-tmp.0.peaks.json
+measure (ffmpeg): in.mkv Matroska track Some(1) -> out.mkv.remuxkit-tmp.0.json · L1 out out.mkv.remuxkit-tmp.0.level1.json
+generate (dolby_vision): out.mkv.remuxkit-tmp.0.json -> out.mkv.remuxkit-tmp.1.rpu.bin · L1 in out.mkv.remuxkit-tmp.0.level1.json
 convert (dolby_vision): in.mkv -> out.mkv · tracks 1* 2 3 4 · in.mkv Matroska track Some(1) -> (none) Some(Keep) Some(Measured) · rpu in out.mkv.remuxkit-tmp.1.rpu.bin · hdr10+ in out.mkv.remuxkit-tmp.0.json · hdr10+ out in.hdr10plus.json

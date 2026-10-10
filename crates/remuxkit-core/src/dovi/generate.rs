@@ -16,7 +16,7 @@ use dolby_vision::utils::nits_to_pq_12_bit;
 use hdr10plus::metadata::{Hdr10PlusMetadata, PeakBrightnessSource, VariablePeakBrightness};
 
 use super::extract::hdr10plus_metadata;
-use super::files::{BlockPeak, read_block_peaks, read_hdr10plus_json, scenes};
+use super::files::{MeasuredLevel1, read_hdr10plus_json, read_measured_level1, scenes};
 use super::writer::START_CODE;
 use super::{CHUNK, Failure, NalBuf, Payload, Progress};
 use crate::probe::Level6;
@@ -28,36 +28,34 @@ use crate::spec::{self, PeakSource};
 pub(crate) struct Generate {
     pub(crate) path: PathBuf,
     pub(crate) peak: ShotPeakSource,
+    /// The file of a measurement's `MeasuredLevel1`s, one per scene. Each
+    /// shot takes its average from it. `None` when the HDR10+ was not
+    /// measured
+    pub(crate) measured_level1: Option<PathBuf>,
     pub(crate) level6: Level6,
     pub(crate) cm_version: CmVersion,
 }
 
 /// What gives a generated shot its maximum brightness
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ShotPeakSource {
     /// A value of the shot's HDR10+ metadata
     Hdr10Plus(PeakBrightnessSource),
-    /// The file of a measurement's `BlockPeak`s, one per scene
-    BlockPeaks(PathBuf),
+    /// The brightest block of the measurement's `MeasuredLevel1`
+    BrightestBlock,
 }
 
 impl ShotPeakSource {
-    /// The spec's `peak`, with the library's names for the HDR10+ values.
-    /// `block_peaks` is the file of a measurement's block peaks.
-    /// `BrightestBlock` panics without it
-    pub(crate) fn new(peak: PeakSource, block_peaks: Option<PathBuf>) -> ShotPeakSource {
-        let source = match peak {
-            PeakSource::Histogram => PeakBrightnessSource::Histogram,
-            PeakSource::Histogram99 => PeakBrightnessSource::Histogram99,
-            PeakSource::MaxScl => PeakBrightnessSource::MaxScl,
-            PeakSource::MaxSclLuminance => PeakBrightnessSource::MaxSclLuminance,
-            PeakSource::BrightestBlock => {
-                let file = block_peaks.expect("a measurement writes its block peaks");
-                return ShotPeakSource::BlockPeaks(file);
-            }
-        };
-
-        ShotPeakSource::Hdr10Plus(source)
+    /// The spec's `peak`, with the library's names for the HDR10+ values
+    pub(crate) fn new(peak: PeakSource) -> ShotPeakSource {
+        let hdr10plus = ShotPeakSource::Hdr10Plus;
+        match peak {
+            PeakSource::Histogram => hdr10plus(PeakBrightnessSource::Histogram),
+            PeakSource::Histogram99 => hdr10plus(PeakBrightnessSource::Histogram99),
+            PeakSource::MaxScl => hdr10plus(PeakBrightnessSource::MaxScl),
+            PeakSource::MaxSclLuminance => hdr10plus(PeakBrightnessSource::MaxSclLuminance),
+            PeakSource::BrightestBlock => ShotPeakSource::BrightestBlock,
+        }
     }
 }
 
@@ -69,16 +67,24 @@ struct Shot {
 
 impl Generate {
     /// The RPU file at `path`. The RPUs are CM v4.0 unless `cm_version` asks
-    /// for v2.9
+    /// for v2.9. `measured_level1` is the file of a measurement's L1 values.
+    /// The `brightest-block` peak panics without it
     pub(crate) fn new(
         path: PathBuf,
         peak: ShotPeakSource,
+        measured_level1: Option<PathBuf>,
         level6: Level6,
         cm_version: Option<spec::CmVersion>,
     ) -> Generate {
+        assert!(
+            peak != ShotPeakSource::BrightestBlock || measured_level1.is_some(),
+            "a measured peak comes with its measurement"
+        );
+
         Generate {
             path,
             peak,
+            measured_level1,
             level6,
             cm_version: match cm_version {
                 Some(spec::CmVersion::V29) => CmVersion::V29,
@@ -95,8 +101,9 @@ impl Generate {
 
     /// Writes the RPU file for the HDR10+ JSON at `json`. Each scene of the file's
     /// summary is a shot, with the L1 block of the scene's first frame. A
-    /// measurement's block peak replaces the frame's peak. `cancel` is read
-    /// once per chunk
+    /// measurement's average replaces the frame's. With the
+    /// `brightest-block` peak, the measurement's block peak replaces the
+    /// frame's peak. `cancel` is read once per chunk
     pub(crate) fn write_from_json(
         &self,
         json: &Path,
@@ -111,9 +118,9 @@ impl Generate {
             progress: Progress::new(len, progress),
             cancel,
         };
-        let (hdr10plus_source, block_peaks) = match &self.peak {
-            ShotPeakSource::Hdr10Plus(source) => (Some(*source), None),
-            ShotPeakSource::BlockPeaks(path) => (None, Some(path)),
+        let hdr10plus_source = match self.peak {
+            ShotPeakSource::Hdr10Plus(source) => Some(source),
+            ShotPeakSource::BrightestBlock => None,
         };
         let mut frames = Vec::new();
         let read = read_hdr10plus_json(watched, |_, frame| {
@@ -137,18 +144,25 @@ impl Generate {
             ));
         };
 
-        let block_peaks = (block_peaks.map(|path| scene_block_peaks(path, &scenes))).transpose()?;
+        let measured_scenes = (self.measured_level1.as_deref())
+            .map(|path| scene_level1(path, &scenes))
+            .transpose()?;
         let shots = scenes
             .iter()
             .enumerate()
             .map(|(scene, &(first, length))| {
-                let max_pq = match &block_peaks {
-                    Some(peaks) => peaks[scene].max_pq,
-                    None => hdr10plus_max_pq(frames[first].peak, first)?,
+                let level1 = measured_scenes.as_ref().map(|scenes| scenes[scene]);
+                let max_pq = match (self.peak, level1) {
+                    (ShotPeakSource::BrightestBlock, Some(level1)) => level1.max_pq,
+                    _ => hdr10plus_max_pq(frames[first].peak, first)?,
+                };
+                let avg_pq = match level1 {
+                    Some(level1) => level1.avg_pq,
+                    None => hdr10plus_avg_pq(frames[first].average),
                 };
                 Ok(Shot {
                     frames: length,
-                    level1: self.level1(frames[first].average, max_pq),
+                    level1: self.level1(avg_pq, max_pq),
                 })
             })
             .collect::<Result<Vec<Shot>, Failure>>()?;
@@ -193,7 +207,7 @@ impl Generate {
     /// scene ends where the metadata differs from the frame before
     fn shots(&self, frames: &[Payload]) -> Result<Vec<Shot>, Failure> {
         let ShotPeakSource::Hdr10Plus(source) = self.peak else {
-            unreachable!("block peaks come with a measurement's HDR10+ file");
+            unreachable!("a measured peak comes with a measurement's HDR10+ file");
         };
         let mut profiles = HashSet::new();
         for (display, payload) in frames.iter().enumerate() {
@@ -221,7 +235,7 @@ impl Generate {
                     let max_pq = hdr10plus_max_pq(frame.peak_brightness_nits(source), display)?;
                     shots.push(Shot {
                         frames: 1,
-                        level1: self.level1(frame.average_maxrgb, max_pq),
+                        level1: self.level1(hdr10plus_avg_pq(frame.average_maxrgb), max_pq),
                     });
                 }
             }
@@ -232,19 +246,18 @@ impl Generate {
         Ok(shots)
     }
 
-    /// A shot's L1 block. `average` is the maxRGB average in tenths of a
-    /// nit. The block holds it rounded to whole nits, as dovi_tool does.
-    /// `max_pq` is the L1 maximum as a 12-bit PQ code. The minimum is 0
-    fn level1(&self, average: u32, max_pq: u16) -> ExtMetadataBlockLevel1 {
-        let average = f64::from(average) / 10.0;
-
-        ExtMetadataBlockLevel1::from_stats_cm_version(
-            0,
-            max_pq,
-            nits_to_pq_12_bit(average.round()),
-            self.cm_version,
-        )
+    /// A shot's L1 block. `avg_pq` and `max_pq` are the L1 average and
+    /// maximum as 12-bit PQ codes. The minimum is 0
+    fn level1(&self, avg_pq: u16, max_pq: u16) -> ExtMetadataBlockLevel1 {
+        ExtMetadataBlockLevel1::from_stats_cm_version(0, max_pq, avg_pq, self.cm_version)
     }
+}
+
+/// The L1 average, as a 12-bit PQ code, of a frame whose HDR10+ maxRGB
+/// average is `average` tenths of a nit. The average is rounded to whole
+/// nits, as dovi_tool does
+fn hdr10plus_avg_pq(average: u32) -> u16 {
+    nits_to_pq_12_bit((f64::from(average) / 10.0).round())
 }
 
 /// The L1 maximum, as a 12-bit PQ code, of a frame whose HDR10+ peak is
@@ -260,19 +273,19 @@ fn hdr10plus_max_pq(peak: Option<f64>, display: usize) -> Result<u16, Failure> {
     Ok(nits_to_pq_12_bit(peak.round()))
 }
 
-/// The block peaks a measurement wrote to `path`. They must give the
-/// lengths of `scenes`, in order
-fn scene_block_peaks(path: &Path, scenes: &[(usize, usize)]) -> Result<Vec<BlockPeak>, Failure> {
-    let peaks = read_block_peaks(path)
-        .map_err(|e| failed(format!("the measured block peaks cannot be read: {e}")))?;
-    let lengths = peaks.iter().map(|peak| peak.frames);
+/// The L1 values a measurement wrote to `path`. They must give the lengths
+/// of `scenes`, in order
+fn scene_level1(path: &Path, scenes: &[(usize, usize)]) -> Result<Vec<MeasuredLevel1>, Failure> {
+    let level1 = read_measured_level1(path)
+        .map_err(|e| failed(format!("the measured L1 values cannot be read: {e}")))?;
+    let lengths = level1.iter().map(|scene| scene.frames);
     if !lengths.eq(scenes.iter().map(|&(_, length)| length)) {
         return Err(failed(
-            "the measured block peaks do not match the measured scenes",
+            "the measured L1 values do not match the measured scenes",
         ));
     }
 
-    Ok(peaks)
+    Ok(level1)
 }
 
 /// What a frame's L1 block is made from
@@ -281,8 +294,8 @@ struct Level1Stats {
     /// The average maxRGB in tenths of a nit
     average: u32,
     /// In nits, by the HDR10+ peak source. `None` when the frame has no
-    /// value for it. Always `None` when the shot's peak comes from block
-    /// peaks
+    /// value for it. Always `None` when the shot's peak comes from the
+    /// measurement
     peak: Option<f64>,
 }
 
@@ -428,6 +441,7 @@ mod tests {
         let mut generate = Generate {
             path: dir.path().join("out.bin"),
             peak: ShotPeakSource::Hdr10Plus(PeakBrightnessSource::Histogram),
+            measured_level1: None,
             level6: LEVEL6,
             cm_version: CmVersion::V40,
         };
@@ -483,6 +497,7 @@ mod tests {
         let generate = Generate {
             path: dir.path().join("out.bin"),
             peak: ShotPeakSource::Hdr10Plus(PeakBrightnessSource::Histogram),
+            measured_level1: None,
             level6: LEVEL6,
             cm_version: CmVersion::V40,
         };
@@ -529,7 +544,8 @@ mod tests {
         let json = dir.path().join("scenes.json");
         let generate = Generate::new(
             dir.path().join("out.bin"),
-            ShotPeakSource::new(PeakSource::Histogram, None),
+            ShotPeakSource::new(PeakSource::Histogram),
+            None,
             LEVEL6,
             None,
         );
@@ -576,33 +592,55 @@ mod tests {
     }
 
     #[test]
-    fn a_measurements_block_peaks_give_its_shots_their_maximum() {
+    fn a_measurements_l1_values_give_its_shots_their_average_and_maximum() {
         let dir = tempfile::tempdir().unwrap();
         let json = dir.path().join("scenes.json");
-        let peaks = dir.path().join("peaks.json");
+        let level1 = dir.path().join("level1.json");
         std::fs::write(&json, scenes_json(&[100, 100, 300], &[0, 2], &[2, 1])).unwrap();
-        let generate = Generate::new(
-            dir.path().join("out.bin"),
-            ShotPeakSource::new(PeakSource::BrightestBlock, Some(peaks.clone())),
-            LEVEL6,
-            None,
-        );
-        let write = |measured: &[(usize, u16)]| {
-            let measured: Vec<BlockPeak> = measured
+        let generate_with = |peak: PeakSource| {
+            Generate::new(
+                dir.path().join("out.bin"),
+                ShotPeakSource::new(peak),
+                Some(level1.clone()),
+                LEVEL6,
+                None,
+            )
+        };
+        // each scene's frames, maximum and average
+        let write = |generate: &Generate, scenes: &[(usize, u16, u16)]| {
+            let scenes: Vec<MeasuredLevel1> = scenes
                 .iter()
-                .map(|&(frames, max_pq)| BlockPeak { frames, max_pq })
+                .map(|&(frames, max_pq, avg_pq)| MeasuredLevel1 {
+                    frames,
+                    max_pq,
+                    avg_pq,
+                })
                 .collect();
-            std::fs::write(&peaks, serde_json::to_string(&measured).unwrap()).unwrap();
+            std::fs::write(&level1, serde_json::to_string(&scenes).unwrap()).unwrap();
             generate.write_from_json(&json, &mut |_| {}, &AtomicBool::new(false))
         };
+        let level1_of_shots = |generate: &Generate| -> Vec<(u16, u16)> {
+            let shots = rpus(&generate.path).into_iter().map(|nal| shot(&nal));
+            shots.map(|(_, max_pq, avg_pq)| (max_pq, avg_pq)).collect()
+        };
+        let scenes = [(2, 3_000, 1_500), (1, 2_500, 1_300)];
 
-        write(&[(2, 3_000), (1, 2_500)]).unwrap();
-        let shots: Vec<_> = rpus(&generate.path).iter().map(|nal| shot(nal)).collect();
-        let maxima: Vec<u16> = shots.iter().map(|s| s.1).collect();
-        assert_eq!(maxima, [3_000, 3_000, 2_500]);
-        assert!(shots[2].2 > shots[0].2, "the average stays the JSON's");
+        let brightest = generate_with(PeakSource::BrightestBlock);
+        write(&brightest, &scenes).unwrap();
+        let expected = [(3_000, 1_500), (3_000, 1_500), (2_500, 1_300)];
+        assert_eq!(level1_of_shots(&brightest), expected);
 
-        let failed = write(&[(1, 3_000), (2, 2_500)]);
+        // another peak comes from the JSON, and the average from the
+        // measurement
+        let histogram = generate_with(PeakSource::Histogram);
+        write(&histogram, &scenes).unwrap();
+        let shots = level1_of_shots(&histogram);
+        let averages: Vec<u16> = shots.iter().map(|&(_, avg_pq)| avg_pq).collect();
+        assert_eq!(averages, [1_500, 1_500, 1_300]);
+        let (first_max, _) = shots[0];
+        assert_ne!(first_max, 3_000);
+
+        let failed = write(&brightest, &[(1, 3_000, 1_500), (2, 2_500, 1_300)]);
         assert!(
             matches!(failed, Err(Failure::Stream(ref m)) if m.contains("do not match")),
             "got: {failed:?}"
@@ -679,6 +717,7 @@ mod tests {
             let generate = Generate {
                 path: path("ours.bin"),
                 peak: ShotPeakSource::Hdr10Plus(peak),
+                measured_level1: None,
                 level6: LEVEL6,
                 cm_version,
             };

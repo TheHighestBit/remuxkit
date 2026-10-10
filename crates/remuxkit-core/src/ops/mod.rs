@@ -660,8 +660,8 @@ mod tests {
                 }
                 Step::Generate { json, generate } => {
                     let mut line = format!("{} -> {}", json.display(), generate.path.display());
-                    if let dovi::ShotPeakSource::BlockPeaks(peaks) = &generate.peak {
-                        line.push_str(&format!(" · block peaks in {}", peaks.display()));
+                    if let Some(level1) = &generate.measured_level1 {
+                        line.push_str(&format!(" · L1 in {}", level1.display()));
                     }
                     line
                 }
@@ -669,8 +669,8 @@ mod tests {
                     let (input, output) = (m.input.display(), m.output.display());
                     let mut line =
                         format!("{input} {:?} track {:?} -> {output}", m.format, m.track);
-                    if let Some(peaks) = &m.block_peaks {
-                        line.push_str(&format!(" · block peaks out {}", peaks.display()));
+                    if let Some(level1) = &m.level1 {
+                        line.push_str(&format!(" · L1 out {}", level1.display()));
                     }
                     line
                 }
@@ -1132,10 +1132,10 @@ mod tests {
         let &[measure, generate, _, _] = order.as_slice() else {
             panic!("four steps, got {}", order.len());
         };
-        // the brightest blocks give the generated shots their peaks
+        // the measured L1 values give the generated shots their averages
         let measured = [
             json.clone(),
-            PathBuf::from("out.mkv.remuxkit-tmp.0.peaks.json"),
+            PathBuf::from("out.mkv.remuxkit-tmp.0.level1.json"),
         ];
         assert_eq!(generated[measure].writes, measured);
         assert!(matches!(generated[generate].step, Step::Generate { .. }));

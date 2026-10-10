@@ -1,5 +1,7 @@
 mod bars;
+mod max_lms;
 mod max_rgb;
+mod pq;
 mod scene_statistics;
 mod shot_cuts;
 
@@ -15,13 +17,15 @@ use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use bars::BandEdges;
+use max_lms::MaxLms;
 pub(crate) use max_rgb::ChromaSiting;
-use max_rgb::{PqEotf, YcbcrToRgb};
+use max_rgb::YcbcrToRgb;
+use pq::PqEotf;
 use scene_statistics::{BlockMeans, FrameStatistics, Hdr10PlusValues, SceneStatistics};
 use shot_cuts::{LumaBlocks, ShotCuts};
 
 use crate::backends::ffmpeg::measured_leading_frames_warning;
-use crate::dovi::{self, BlockPeak, Failure, Hdr10PlusJsonWriter, StreamFormat};
+use crate::dovi::{self, Failure, Hdr10PlusJsonWriter, MeasuredLevel1, StreamFormat};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::raw_frames::{self, DecodeFailure, DecodedTrack};
@@ -52,10 +56,9 @@ pub(crate) struct Measurement {
     pub(crate) siting: ChromaSiting,
     /// The HDR10+ JSON the measurement writes
     pub(crate) output: PathBuf,
-    /// Where the measurement writes each scene's `BlockPeak`, for RPUs
-    /// generated with the `brightest-block` peak. `None` when no RPUs are
-    /// generated with it
-    pub(crate) block_peaks: Option<PathBuf>,
+    /// Where the measurement writes each scene's `MeasuredLevel1`, for RPUs
+    /// generated from it. `None` when no RPUs are generated from it
+    pub(crate) level1: Option<PathBuf>,
 }
 
 /// `measure` as a job's work. ffmpeg runs from the path `ffmpeg`
@@ -94,8 +97,7 @@ pub(crate) fn run(
 /// out the RASL pictures of a CRA that starts the stream. Their entries
 /// come first and take the first scene's values. The JSON is written
 /// once every frame is measured, so a failed measurement leaves none. The
-/// block peaks are written after the JSON when `measurement.block_peaks`
-/// is set
+/// L1 values are written after the JSON when `measurement.level1` is set
 fn measure(
     measurement: &Measurement,
     ffmpeg: &Path,
@@ -143,9 +145,9 @@ fn measure(
     }
 
     json.finish()?;
-    if let Some(path) = &measurement.block_peaks {
-        let peaks: Vec<BlockPeak> = scenes.iter().map(EndedScene::block_peak).collect();
-        dovi::write_block_peaks(path, &peaks)?;
+    if let Some(path) = &measurement.level1 {
+        let level1: Vec<MeasuredLevel1> = scenes.iter().map(EndedScene::level1).collect();
+        dovi::write_measured_level1(path, &level1)?;
     }
 
     let leading =
@@ -158,6 +160,7 @@ fn measure(
 struct MeasuringLoop {
     to_rgb: YcbcrToRgb,
     eotf: PqEotf,
+    lms: MaxLms,
     blocks: LumaBlocks,
     shot_cuts: ShotCuts,
     bands: Vec<Band>,
@@ -183,6 +186,7 @@ impl MeasuringLoop {
         Ok(MeasuringLoop {
             to_rgb,
             eotf: PqEotf::new(),
+            lms: MaxLms::new(),
             blocks,
             shot_cuts: ShotCuts::new(blocks),
             bands: bands(&blocks, width, height),
@@ -198,6 +202,7 @@ impl MeasuringLoop {
         let MeasuringLoop {
             to_rgb,
             eotf,
+            lms,
             blocks,
             shot_cuts,
             bands,
@@ -208,10 +213,10 @@ impl MeasuringLoop {
         workers.install(|| {
             bands.par_iter_mut().for_each(|band| {
                 band.edges.clear();
-                to_rgb.each_row(frame, band.luma_rows.clone(), |max_e, largest| {
-                    let black_row = band.statistics.count_row(max_e, largest, eotf);
-                    band.block_means.add_row(max_e);
-                    band.edges.add_row(black_row, max_e, eotf);
+                to_rgb.each_row(frame, band.luma_rows.clone(), eotf, lms, |row| {
+                    let black_row = band.statistics.count_row(row);
+                    band.block_means.add_row(row.max_e);
+                    band.edges.add_row(black_row, row);
                 });
                 band.statistics.take_brightest_block(&mut band.block_means);
                 blocks.sum_block_rows(luma_plane, band.block_rows.clone(), &mut band.sums);
@@ -290,21 +295,26 @@ fn bands(blocks: &LumaBlocks, width: usize, height: usize) -> Vec<Band> {
     (0..count).map(band).collect()
 }
 
-/// A scene's HDR10+ values, its brightest block and how many frames it
-/// has
+/// A scene's HDR10+ values, the values its L1 takes and how many frames
+/// it has
 struct EndedScene {
     values: Hdr10PlusValues,
     /// The largest block mean of the pixels' largest of R', G' and B'
     brightest_block: f64,
+    /// The mean of the pixels' largest of L', M' and S'
+    mean_max_lms: f64,
     frames: usize,
 }
 
 impl EndedScene {
-    /// The scene's brightest block as the generated shot takes it
-    fn block_peak(&self) -> BlockPeak {
-        BlockPeak {
+    /// The scene's L1 values as the generated shot takes them
+    fn level1(&self) -> MeasuredLevel1 {
+        let code = |e: f64| (e * LARGEST_PQ_CODE).round() as u16;
+
+        MeasuredLevel1 {
             frames: self.frames,
-            max_pq: (self.brightest_block * LARGEST_PQ_CODE).round() as u16,
+            max_pq: code(self.brightest_block),
+            avg_pq: code(self.mean_max_lms),
         }
     }
 }
@@ -370,6 +380,7 @@ impl MeasuredScenes {
         self.ended.push(EndedScene {
             values,
             brightest_block: self.scene.brightest_block(),
+            mean_max_lms: self.scene.mean_max_lms(),
             frames: self.scene_frames,
         });
         self.scene.clear();
@@ -433,7 +444,7 @@ mod tests {
             full_range: false,
             siting: ChromaSiting::TopLeft,
             output: output.to_owned(),
-            block_peaks: None,
+            level1: None,
         }
     }
 
@@ -468,8 +479,8 @@ mod tests {
             .collect()
     }
 
-    /// The values of each scene of `frames`, measured at `size`
-    fn scene_values(frames: &[Vec<u8>], size: (usize, usize)) -> Vec<Hdr10PlusValues> {
+    /// Each scene of `frames`, measured at `size`
+    fn scenes(frames: &[Vec<u8>], size: (usize, usize)) -> Vec<EndedScene> {
         let unread = Path::new("in.mkv");
         let source = measurement(unread, StreamFormat::Matroska, Path::new("out.json"));
         let mut measuring = MeasuringLoop::new(size, &source).unwrap();
@@ -477,8 +488,7 @@ mod tests {
             measuring.add_frame(frame).unwrap();
         }
 
-        let scenes = measuring.finish().unwrap();
-        scenes.into_iter().map(|scene| scene.values).collect()
+        measuring.finish().unwrap()
     }
 
     #[test]
@@ -493,10 +503,12 @@ mod tests {
         let frames = vec![frame_of(64, 48, boxed); 4];
         let cropped = vec![frame_of(48, 32, picture); 4];
 
-        assert_eq!(
-            scene_values(&frames, (64, 48)),
-            scene_values(&cropped, (48, 32))
-        );
+        let boxed_scenes = scenes(&frames, (64, 48));
+        let cropped_scenes = scenes(&cropped, (48, 32));
+        assert_eq!((boxed_scenes.len(), cropped_scenes.len()), (1, 1));
+        assert_eq!(boxed_scenes[0].values, cropped_scenes[0].values);
+        let means = (boxed_scenes[0].mean_max_lms, cropped_scenes[0].mean_max_lms);
+        assert!((means.0 - means.1).abs() < 1e-12, "{means:?}");
     }
 
     #[test]
@@ -516,8 +528,8 @@ mod tests {
         lossless_hevc(&ffmpeg, &frames, SIZE, "matroska", &input);
 
         let mut source = measurement(&input, StreamFormat::Matroska, &output);
-        let block_peaks = dir.path().join("peaks.json");
-        source.block_peaks = Some(block_peaks.clone());
+        let level1 = dir.path().join("level1.json");
+        source.level1 = Some(level1.clone());
         let warnings = measure(&source, &ffmpeg, &|_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(warnings, Vec::<String>::new());
 
@@ -533,20 +545,22 @@ mod tests {
         assert_eq!(json_frames(&output), (0..12).map(frame).collect::<Vec<_>>());
 
         // a block of the 64-wide picture is one pixel. Code 509 is E' 0.508,
-        // 769 is 0.805
-        let peaks: Vec<BlockPeak> =
-            serde_json::from_slice(&std::fs::read(&block_peaks).unwrap()).unwrap();
+        // 769 is 0.805. A grey's largest of L', M' and S' is its E'
+        let measured: Vec<MeasuredLevel1> =
+            serde_json::from_slice(&std::fs::read(&level1).unwrap()).unwrap();
         let expected = [
-            BlockPeak {
+            MeasuredLevel1 {
                 frames: 6,
                 max_pq: 2_080,
+                avg_pq: 2_080,
             },
-            BlockPeak {
+            MeasuredLevel1 {
                 frames: 6,
                 max_pq: 3_296,
+                avg_pq: 2_688,
             },
         ];
-        assert_eq!(peaks, expected);
+        assert_eq!(measured, expected);
     }
 
     #[test]

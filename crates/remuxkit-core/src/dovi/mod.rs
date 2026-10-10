@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicBool;
 
 pub(crate) use carry::{Carry, SplicedCarry};
 pub(crate) use display_order::is_irap;
-pub(crate) use files::{BlockPeak, Hdr10PlusJsonWriter, write_block_peaks};
+pub(crate) use files::{Hdr10PlusJsonWriter, MeasuredLevel1, write_measured_level1};
 pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::{Generate, ShotPeakSource};
 pub(crate) use matroska::Source;

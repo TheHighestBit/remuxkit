@@ -402,27 +402,30 @@ struct WrittenFrame<'a> {
     sequence_frame_index: usize,
 }
 
-/// A measured scene's brightest block. It gives the scene's generated
-/// shot its L1 maximum
+/// A measured scene's values for the L1 of its generated shot
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct BlockPeak {
+pub(crate) struct MeasuredLevel1 {
     /// How many frames the scene has
     pub(crate) frames: usize,
     /// The largest block mean of the pixels' largest of R', G' and B', as a
-    /// 12-bit PQ code
+    /// 12-bit PQ code. It is the shot's maximum with the `brightest-block`
+    /// peak
     pub(crate) max_pq: u16,
+    /// The mean of the pixels' largest of L', M' and S', as a 12-bit PQ
+    /// code. It is the shot's average
+    pub(crate) avg_pq: u16,
 }
 
-/// Writes `peaks` to `path` as a JSON list
-pub(crate) fn write_block_peaks(path: &Path, peaks: &[BlockPeak]) -> io::Result<()> {
+/// Writes `level1` to `path` as a JSON list
+pub(crate) fn write_measured_level1(path: &Path, level1: &[MeasuredLevel1]) -> io::Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
-    serde_json::to_writer(&mut out, peaks)?;
+    serde_json::to_writer(&mut out, level1)?;
 
     out.flush()
 }
 
-/// The block peaks `write_block_peaks` wrote to `path`
-pub(crate) fn read_block_peaks(path: &Path) -> io::Result<Vec<BlockPeak>> {
+/// The values `write_measured_level1` wrote to `path`
+pub(crate) fn read_measured_level1(path: &Path) -> io::Result<Vec<MeasuredLevel1>> {
     let reader = BufReader::new(File::open(path)?);
 
     Ok(serde_json::from_reader(reader)?)

@@ -6,7 +6,8 @@ use hdr10plus::metadata_json::{
     Hdr10PlusJsonMetadata, LuminanceDistributions, LuminanceParameters,
 };
 
-use super::max_rgb::PqEotf;
+use super::max_rgb::RowMaxima;
+use super::pq::PqEotf;
 use super::shot_cuts::LumaBlocks;
 
 /// The largest HDR10+ value in units of 0.00001. It stands for
@@ -46,6 +47,8 @@ pub(crate) struct FrameStatistics {
     pixels: u64,
     /// The sum of the pixels' linear maxRGB
     sum: f64,
+    /// The sum of the pixels' largest of L', M' and S'
+    max_lms_sum: f64,
     /// The largest R', G' and B'
     largest: [f64; 3],
     /// The largest block mean of the pixels' largest of R', G' and B'
@@ -58,37 +61,33 @@ impl FrameStatistics {
             histogram: vec![0; UNIT_COUNT],
             pixels: 0,
             sum: 0.0,
+            max_lms_sum: 0.0,
             largest: [0.0; 3],
             brightest_block: 0.0,
         }
     }
 
-    /// Counts the pixels of one row. `max_e` holds each pixel's largest of
-    /// R', G' and B'. `largest` is the row's largest R', G' and B'. Returns
-    /// the row's pixels when every one of them is black
-    pub(crate) fn count_row(
-        &mut self,
-        max_e: &[f64],
-        largest: [f64; 3],
-        eotf: &PqEotf,
-    ) -> Option<BlackPixels> {
-        self.largest = larger_per_channel(self.largest, largest);
+    /// Counts the pixels of one row. Returns the row's pixels when every one
+    /// of them is black
+    pub(crate) fn count_row(&mut self, row: &RowMaxima<'_>) -> Option<BlackPixels> {
+        self.largest = larger_per_channel(self.largest, row.largest);
         let mut brightest_units = 0;
-        let mut row = BlackPixels::default();
-        for &e in max_e {
-            let linear = eotf.linear(e);
+        let mut row_pixels = BlackPixels::default();
+        for &linear in row.max_linear {
             let units = units_up(linear);
             self.histogram[units as usize] += 1;
             brightest_units = brightest_units.max(units);
-            row.in_unit_one += u64::from(units == 1);
-            row.sum += linear;
+            row_pixels.in_unit_one += u64::from(units == 1);
+            row_pixels.sum += linear;
         }
 
-        row.pixels = max_e.len() as u64;
-        self.pixels += row.pixels;
-        self.sum += row.sum;
+        row_pixels.pixels = row.max_linear.len() as u64;
+        row_pixels.max_lms_sum = row.max_lms_e.iter().sum();
+        self.pixels += row_pixels.pixels;
+        self.sum += row_pixels.sum;
+        self.max_lms_sum += row_pixels.max_lms_sum;
 
-        (brightest_units <= BLACK_UNITS).then_some(row)
+        (brightest_units <= BLACK_UNITS).then_some(row_pixels)
     }
 
     /// Takes `black` out of the frame's counts. Every one of its pixels was
@@ -98,6 +97,7 @@ impl FrameStatistics {
         self.histogram[1] -= black.in_unit_one as u32;
         self.pixels -= black.pixels;
         self.sum -= black.sum;
+        self.max_lms_sum -= black.max_lms_sum;
     }
 
     /// Takes the largest block mean out of `means`. The band's rows are
@@ -115,6 +115,7 @@ impl FrameStatistics {
 
         self.pixels += mem::take(&mut band.pixels);
         self.sum += mem::take(&mut band.sum);
+        self.max_lms_sum += mem::take(&mut band.max_lms_sum);
         self.largest = larger_per_channel(self.largest, mem::take(&mut band.largest));
         self.brightest_block = self
             .brightest_block
@@ -131,12 +132,14 @@ pub(crate) struct BlackPixels {
     in_unit_one: u64,
     /// The sum of the pixels' linear maxRGB
     sum: f64,
+    /// The sum of the pixels' largest of L', M' and S'
+    max_lms_sum: f64,
 }
 
 impl BlackPixels {
     /// Counts the pixel of linear maxRGB `linear` when it is black. Returns
-    /// whether it is
-    pub(crate) fn add_if_black(&mut self, linear: f64) -> bool {
+    /// whether it is. `max_lms_e` is the pixel's largest of L', M' and S'
+    pub(crate) fn add_if_black(&mut self, linear: f64, max_lms_e: f64) -> bool {
         let units = units_up(linear);
         if units > BLACK_UNITS {
             return false;
@@ -145,6 +148,7 @@ impl BlackPixels {
         self.pixels += 1;
         self.in_unit_one += u64::from(units == 1);
         self.sum += linear;
+        self.max_lms_sum += max_lms_e;
 
         true
     }
@@ -155,6 +159,7 @@ impl AddAssign for BlackPixels {
         self.pixels += other.pixels;
         self.in_unit_one += other.in_unit_one;
         self.sum += other.sum;
+        self.max_lms_sum += other.max_lms_sum;
     }
 }
 
@@ -166,6 +171,8 @@ pub(crate) struct SceneStatistics {
     pixels: u64,
     /// The sum of the pixels' linear maxRGB
     sum: f64,
+    /// The sum of the pixels' largest of L', M' and S'
+    max_lms_sum: f64,
     /// The largest R', G' and B'
     largest: [f64; 3],
     /// The largest 99.98 % point of a frame, in units
@@ -180,6 +187,7 @@ impl SceneStatistics {
             histogram: vec![0; UNIT_COUNT],
             pixels: 0,
             sum: 0.0,
+            max_lms_sum: 0.0,
             largest: [0.0; 3],
             largest_frame_point: 0,
             brightest_block: 0.0,
@@ -197,6 +205,7 @@ impl SceneStatistics {
 
         self.pixels += mem::take(&mut frame.pixels);
         self.sum += mem::take(&mut frame.sum);
+        self.max_lms_sum += mem::take(&mut frame.max_lms_sum);
         self.largest = larger_per_channel(self.largest, mem::take(&mut frame.largest));
         self.brightest_block = self
             .brightest_block
@@ -208,11 +217,17 @@ impl SceneStatistics {
         self.brightest_block
     }
 
+    /// The mean of the pixels' largest of L', M' and S'
+    pub(crate) fn mean_max_lms(&self) -> f64 {
+        self.max_lms_sum / self.pixels.max(1) as f64
+    }
+
     /// Forgets every frame taken
     pub(crate) fn clear(&mut self) {
         self.histogram.fill(0);
         self.pixels = 0;
         self.sum = 0.0;
+        self.max_lms_sum = 0.0;
         self.largest = [0.0; 3];
         self.largest_frame_point = 0;
         self.brightest_block = 0.0;
@@ -404,6 +419,7 @@ impl BlockMeans {
 
 #[cfg(test)]
 mod tests {
+    use super::super::max_lms::MaxLms;
     use super::*;
 
     /// A dark frame's pixels. Each pixel is its R', G' and B'
@@ -431,9 +447,16 @@ mod tests {
     /// The statistics of a frame of `pixels`. Each pixel is its R', G' and
     /// B'
     fn frame(pixels: &[[f64; 3]], eotf: &PqEotf) -> FrameStatistics {
+        let lms = MaxLms::new();
         let mut frame = FrameStatistics::new();
-        for &e in pixels {
-            frame.count_row(&[e[0].max(e[1]).max(e[2])], e, eotf);
+        for &rgb in pixels {
+            let max_e = rgb[0].max(rgb[1]).max(rgb[2]);
+            frame.count_row(&RowMaxima {
+                max_e: &[max_e],
+                max_linear: &[eotf.linear(max_e)],
+                max_lms_e: &[lms.max_lms_e(rgb.map(|e| eotf.linear(e)))],
+                largest: rgb,
+            });
         }
 
         frame
@@ -541,6 +564,21 @@ mod tests {
         let largest = [0.75, 0.6, 0.58, 0.5];
         let average = largest.into_iter().map(|e| eotf.linear(e)).sum::<f64>() / 4.0;
         assert_eq!(values.average_max_rgb, units_half_up(average));
+    }
+
+    #[test]
+    fn the_largest_lms_is_averaged_over_every_pixel_of_the_scene() {
+        let (eotf, lms) = (PqEotf::new(), MaxLms::new());
+        let mut scene = SceneStatistics::new();
+        scene.take_frame(&mut frame(&DARK, &eotf));
+        scene.take_frame(&mut frame(&BRIGHT, &eotf));
+
+        let pixels = DARK.iter().chain(&BRIGHT);
+        let sum: f64 = pixels
+            .map(|rgb| lms.max_lms_e(rgb.map(|e| eotf.linear(e))))
+            .sum();
+        let count = (DARK.len() + BRIGHT.len()) as f64;
+        assert!((scene.mean_max_lms() - sum / count).abs() < 1e-12);
     }
 
     #[test]

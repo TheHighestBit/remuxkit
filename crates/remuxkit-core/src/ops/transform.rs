@@ -128,9 +128,9 @@ pub(crate) enum Pass {
 struct MeasuredFiles {
     /// The HDR10+ JSON
     json: PathBuf,
-    /// The scenes' block peaks, when the chain generates RPUs with the
-    /// `brightest-block` peak
-    block_peaks: Option<PathBuf>,
+    /// The scenes' L1 values, when the chain generates RPUs from the
+    /// measurement
+    level1: Option<PathBuf>,
 }
 
 /// The metadata files that the steps before a chain's passes write
@@ -621,8 +621,8 @@ impl Chain {
     /// whose `format` numbers it. A chain with no pass writes the JSON as
     /// the track's HDR10+ extraction. Any other chain writes it to scratch.
     /// Its last pass writes the extraction from the output's frames. The
-    /// block peaks are written to scratch when the chain generates RPUs
-    /// with the `brightest-block` peak
+    /// L1 values are written to scratch when the chain generates RPUs from
+    /// the measurement
     fn measured(
         &self,
         graph: &mut Graph,
@@ -635,9 +635,9 @@ impl Chain {
             Some(extraction) if self.passes.is_empty() => extraction.clone(),
             _ => graph.scratch_path("json"),
         };
-        let generated_with_blocks =
-            (self.generate.as_ref()).is_some_and(|generated| generated.peak.needs_measurement());
-        let block_peaks = generated_with_blocks.then(|| graph.scratch_path("peaks.json"));
+        let generates_from_measurement = (self.generate.as_ref())
+            .is_some_and(|generated| matches!(generated.origin, Hdr10PlusOrigin::Measured));
+        let level1 = generates_from_measurement.then(|| graph.scratch_path("level1.json"));
         let measurement = Measurement {
             input: source.to_owned(),
             format,
@@ -647,21 +647,18 @@ impl Chain {
             full_range: measure.full_range,
             siting: measure.siting,
             output: output.clone(),
-            block_peaks: block_peaks.clone(),
+            level1: level1.clone(),
         };
         graph.add(Node {
             step: Step::MeasureHdr10Plus(Box::new(measurement)),
             reads: vec![source.to_owned()],
-            writes: [output.clone()]
-                .into_iter()
-                .chain(block_peaks.clone())
-                .collect(),
+            writes: [output.clone()].into_iter().chain(level1.clone()).collect(),
             rewrites: None,
         });
 
         Some(MeasuredFiles {
             json: output,
-            block_peaks,
+            level1,
         })
     }
 }
@@ -669,8 +666,8 @@ impl Chain {
 impl Generated {
     /// The step that writes the RPU file `path`. It reads the HDR10+
     /// metadata of the track numbered `track` in `source`, the picked JSON,
-    /// or the JSON in `measured`. With the `brightest-block` peak it also
-    /// reads the block peaks in `measured`
+    /// or the JSON in `measured`. With a measurement it also reads the L1
+    /// values in `measured`
     fn node(
         &self,
         source: &Path,
@@ -679,9 +676,14 @@ impl Generated {
         path: PathBuf,
         measured: Option<&MeasuredFiles>,
     ) -> Node {
-        let block_peaks = measured.and_then(|measured| measured.block_peaks.clone());
-        let peak = ShotPeakSource::new(self.peak, block_peaks.clone());
-        let generate = Generate::new(path.clone(), peak, self.level6, self.cm_version);
+        let level1 = measured.and_then(|measured| measured.level1.clone());
+        let generate = Generate::new(
+            path.clone(),
+            ShotPeakSource::new(self.peak),
+            level1.clone(),
+            self.level6,
+            self.cm_version,
+        );
         let json = match &self.origin {
             Hdr10PlusOrigin::File(json) => json.as_path(),
             Hdr10PlusOrigin::Measured => {
@@ -711,7 +713,7 @@ impl Generated {
                 json: json.to_owned(),
                 generate,
             },
-            reads: [json.to_owned()].into_iter().chain(block_peaks).collect(),
+            reads: [json.to_owned()].into_iter().chain(level1).collect(),
             writes: vec![path],
             rewrites: None,
         }

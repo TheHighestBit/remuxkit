@@ -301,13 +301,19 @@ fn measurement_fields(f: &mut fmt::Formatter<'_>, measurement: &Measurement) -> 
     )
 }
 
-fn generate_lines(generate: &Generate) -> [String; 3] {
-    let peak = match &generate.peak {
+fn generate_lines(generate: &Generate) -> [String; 4] {
+    let peak = match generate.peak {
         ShotPeakSource::Hdr10Plus(source) => format!("peak {source:?}"),
-        ShotPeakSource::BlockPeaks(_) => "peak BrightestBlock".to_owned(),
+        ShotPeakSource::BrightestBlock => "peak BrightestBlock".to_owned(),
+    };
+    let average = if generate.measured_level1.is_some() {
+        "average measured"
+    } else {
+        "average AverageMaxRGB"
     };
     [
         peak,
+        average.to_owned(),
         level6_line(&generate.level6),
         format!("cm version {:?}", generate.cm_version),
     ]
