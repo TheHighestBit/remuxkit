@@ -16,7 +16,7 @@ pub(super) const HDR_BIT_DEPTH: u32 = 12;
 const BL_CODES: usize = 1 << BL_BIT_DEPTH;
 
 /// The bit depth of a mapped sample
-const MAPPED_BIT_DEPTH: u32 = 16;
+pub(super) const MAPPED_BIT_DEPTH: u32 = 16;
 
 /// The largest mapped sample
 const MAPPED_MAX: i64 = (1 << MAPPED_BIT_DEPTH) - 1;
@@ -477,19 +477,19 @@ fn mmr_has_pieces(mmr: &DoviMMRCurve, pieces: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::iter;
 
     use super::*;
 
     /// One fixed-point coefficient: its integer and fractional parts
-    type Coefficient = (i64, u64);
+    pub(in crate::fel) type Coefficient = (i64, u64);
 
     /// The `coefficient_log2_denom` of the tests' RPUs
     const LOG2_DENOM: u32 = 23;
 
     /// A header as profile 7 writes it
-    fn header() -> RpuDataHeader {
+    pub(in crate::fel) fn header() -> RpuDataHeader {
         RpuDataHeader {
             coefficient_log2_denom: u64::from(LOG2_DENOM),
             bl_bit_depth_minus8: 2,
@@ -508,7 +508,10 @@ mod tests {
 
     /// A curve of polynomial pieces between `pivots`. Each piece is its
     /// coefficients, lowest power first
-    fn polynomial(pivots: &[u16], pieces: &[&[Coefficient]]) -> DoviReshapingCurve {
+    pub(in crate::fel) fn polynomial(
+        pivots: &[u16],
+        pieces: &[&[Coefficient]],
+    ) -> DoviReshapingCurve {
         DoviReshapingCurve {
             num_pivots_minus2: pivots.len() as u64 - 2,
             pivots: pivot_deltas(pivots),
@@ -528,13 +531,13 @@ mod tests {
     }
 
     /// One piece over every code: 0 plus 1 times the sample
-    fn identity() -> DoviReshapingCurve {
+    pub(in crate::fel) fn identity() -> DoviReshapingCurve {
         polynomial(&[0, 1023], &[&[(0, 0), (1, 0)]])
     }
 
     /// One MMR piece over every code, of `order`. Each of `coefficients`
     /// sets the coefficient of a term of `tt`, by its index
-    fn mmr(
+    pub(in crate::fel) fn mmr(
         order: u8,
         constant: Coefficient,
         coefficients: &[(usize, Coefficient)],
@@ -570,7 +573,9 @@ mod tests {
         }
     }
 
-    fn mapping(curves: [DoviReshapingCurve; 3]) -> RpuDataMapping {
+    /// An RPU mapping of `curves` for luma, Cb and Cr, its other fields
+    /// default
+    pub(in crate::fel) fn mapping(curves: [DoviReshapingCurve; 3]) -> RpuDataMapping {
         RpuDataMapping {
             curves,
             ..RpuDataMapping::default()
@@ -578,7 +583,7 @@ mod tests {
     }
 
     /// `1 / 2^shift` as the fractional part of a coefficient
-    fn fraction(shift: u32) -> u64 {
+    pub(in crate::fel) fn fraction(shift: u32) -> u64 {
         1 << (LOG2_DENOM - shift)
     }
 
