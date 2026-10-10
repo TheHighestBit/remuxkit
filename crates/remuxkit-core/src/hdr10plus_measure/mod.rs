@@ -65,8 +65,8 @@ pub(crate) struct Measurement {
 }
 
 /// `measure` as a job's work. ffmpeg runs from the path `ffmpeg`. The
-/// decode runs on the GPU whose name holds `gpu`, or on the platform's
-/// default. The job names the decoder. It names it again when ffmpeg falls
+/// decode runs on the GPU named `gpu`, else on the first GPU whose name
+/// holds it. Without `gpu` it runs on the platform's default. The job names the decoder. It names it again when ffmpeg falls
 /// back to software, or when the decode's device fails to open and the
 /// measurement runs again in software
 pub(crate) fn run(

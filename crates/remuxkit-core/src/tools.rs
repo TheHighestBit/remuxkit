@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::process::Command;
 
-use crate::backends::ffmpeg::hardware_decoder;
+use crate::backends::ffmpeg::{hardware_decoder, vulkan_decode_gpus};
 use crate::backends::{TOOL_TIMEOUT, command, output_within};
 use crate::error::Error;
 use crate::spec::{AudioCodec, VideoCodec};
@@ -18,9 +18,10 @@ pub struct Tools {
     pub mkvpropedit: PathBuf,
     pub mkvextract: PathBuf,
     pub mediainfo: PathBuf,
-    /// The GPU that decodes a measured track. It is matched against the
-    /// names of the GPUs ffmpeg's Vulkan lists, by a part of the name.
-    /// `None` leaves the choice to remuxkit's default
+    /// The GPU that decodes a measured track. It picks the GPU ffmpeg's
+    /// Vulkan lists by that name, ignoring case. Else it picks the first
+    /// GPU whose name holds it. `None` leaves the choice to remuxkit's
+    /// default
     pub decode_gpu: Option<String>,
 }
 
@@ -74,6 +75,25 @@ impl Tools {
 
         Ok(())
     }
+
+    /// The GPUs a measured track can decode on, in the order ffmpeg's
+    /// Vulkan lists them. Empty on macOS, where VideoToolbox picks the GPU.
+    /// Empty too when no GPU's Vulkan decodes HEVC
+    pub async fn decode_gpus(&self) -> Vec<DecodeGpu> {
+        let ffmpeg = self.ffmpeg.clone();
+        tokio::task::spawn_blocking(move || vulkan_decode_gpus(&ffmpeg, &AtomicBool::new(false)))
+            .await
+            .unwrap_or_default()
+    }
+}
+
+/// A GPU a measured track can decode on
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeGpu {
+    /// The GPU's name, as `Tools::decode_gpu` takes it
+    pub name: String,
+    /// Whether a decode runs on it when `Tools::decode_gpu` is `None`
+    pub decodes_by_default: bool,
 }
 
 /// Fails when ffmpeg at `ffmpeg` cannot decode on the GPU named `gpu`. A

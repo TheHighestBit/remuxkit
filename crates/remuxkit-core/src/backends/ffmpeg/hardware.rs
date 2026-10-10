@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::backends::blocking_command;
+use crate::tools::DecodeGpu;
 
 /// The extension a Vulkan GPU decodes HEVC with
 const VULKAN_HEVC_DECODE: &str = "VK_KHR_video_decode_h265";
@@ -107,8 +108,8 @@ impl HardwareDecoder {
 /// The hardware decoder of this platform for HEVC, or `None` for ffmpeg's
 /// software decoder. ffmpeg runs from the path `ffmpeg`.
 ///
-/// On Windows and Linux it is Vulkan. It runs on the GPU whose name holds
-/// `gpu`. Without `gpu` it runs on the first discrete GPU, else on the
+/// On Windows and Linux it is Vulkan. It runs on the GPU named `gpu`. Else
+/// it runs on the first GPU whose name holds `gpu`. Without `gpu` it runs on the first discrete GPU, else on the
 /// first GPU. Without a Vulkan GPU that decodes HEVC, it is Direct3D 11 on
 /// Windows and VA-API on Linux. The API then picks the GPU. On macOS it is
 /// VideoToolbox, which ignores `gpu`. Fails when `gpu` names no GPU Vulkan
@@ -126,12 +127,7 @@ pub(crate) fn hardware_decoder(
     let listed = run_vulkan_probe(ffmpeg, None, cancel);
     if let Some(listed) = &listed {
         let chosen = chosen_gpu(&listed.gpus, gpu)?;
-        let decodes_hevc = if chosen.index == listed.opened {
-            listed.decodes_hevc
-        } else {
-            let probe = run_vulkan_probe(ffmpeg, Some(chosen.index), cancel);
-            probe.is_some_and(|probe| probe.decodes_hevc)
-        };
+        let decodes_hevc = vulkan_decodes_hevc(ffmpeg, listed, chosen, cancel);
 
         if !decodes_hevc && let Some(gpu) = gpu {
             return Err(format!(
@@ -161,6 +157,43 @@ pub(crate) fn hardware_decoder(
     }
 }
 
+/// The GPUs whose Vulkan decodes HEVC, in the order ffmpeg's Vulkan lists
+/// them. Empty on macOS, where VideoToolbox picks the GPU
+pub(crate) fn vulkan_decode_gpus(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<DecodeGpu> {
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+
+    let Some(listed) = run_vulkan_probe(ffmpeg, None, cancel) else {
+        return Vec::new();
+    };
+
+    let default_index = chosen_gpu(&listed.gpus, None).ok().map(|gpu| gpu.index);
+    (listed.gpus.iter())
+        .filter(|gpu| vulkan_decodes_hevc(ffmpeg, &listed, gpu, cancel))
+        .map(|gpu| DecodeGpu {
+            name: gpu.name.clone(),
+            decodes_by_default: Some(gpu.index) == default_index,
+        })
+        .collect()
+}
+
+/// Whether the Vulkan of `gpu` decodes HEVC. `listed` is the probe whose
+/// list holds `gpu`
+fn vulkan_decodes_hevc(
+    ffmpeg: &Path,
+    listed: &VulkanProbe,
+    gpu: &VulkanGpu,
+    cancel: &AtomicBool,
+) -> bool {
+    if gpu.index == listed.opened {
+        return listed.decodes_hevc;
+    }
+
+    let probe = run_vulkan_probe(ffmpeg, Some(gpu.index), cancel);
+    probe.is_some_and(|probe| probe.decodes_hevc)
+}
+
 /// Whether ffmpeg's `errors` say that the decode's own device failed to
 /// open, though its probe opened
 pub(crate) fn device_setup_failed(errors: &[String]) -> bool {
@@ -185,8 +218,9 @@ fn platform_decoder(
     })
 }
 
-/// The GPU whose name holds `wanted`, ignoring case. Without `wanted` it
-/// is the first discrete GPU, else the first GPU
+/// The GPU named `wanted`, ignoring case. Else it is the first GPU whose
+/// name holds `wanted`. Without `wanted` it is the first discrete GPU,
+/// else the first GPU
 fn chosen_gpu<'a>(gpus: &'a [VulkanGpu], wanted: Option<&str>) -> Result<&'a VulkanGpu, String> {
     let Some(wanted) = wanted else {
         let default_gpu = gpus.iter().find(|gpu| gpu.discrete).or(gpus.first());
@@ -194,8 +228,10 @@ fn chosen_gpu<'a>(gpus: &'a [VulkanGpu], wanted: Option<&str>) -> Result<&'a Vul
     };
 
     let wanted_lowercase = wanted.to_lowercase();
-    let named = |gpu: &&VulkanGpu| gpu.name.to_lowercase().contains(&wanted_lowercase);
-    gpus.iter().find(named).ok_or_else(|| {
+    let named = |gpu: &&VulkanGpu| gpu.name.to_lowercase() == wanted_lowercase;
+    let holds = |gpu: &&VulkanGpu| gpu.name.to_lowercase().contains(&wanted_lowercase);
+    let found = gpus.iter().find(named).or_else(|| gpus.iter().find(holds));
+    found.ok_or_else(|| {
         let names: Vec<&str> = gpus.iter().map(|gpu| gpu.name.as_str()).collect();
         format!(
             "no GPU is named {wanted:?}. ffmpeg's Vulkan lists {}",
@@ -363,6 +399,11 @@ mod tests {
             chosen_gpu(&integrated_first, Some("radeon")).unwrap().index,
             0
         );
+
+        // the first name holds the second
+        let twins = [gpu(0, "GPU X1 Pro", true), gpu(1, "GPU X1", true)];
+        assert_eq!(chosen_gpu(&twins, Some("GPU X1")).unwrap().index, 1);
+        assert_eq!(chosen_gpu(&twins, Some("x1")).unwrap().index, 0);
 
         let unknown = chosen_gpu(&integrated_first, Some("Arc")).unwrap_err();
         assert_eq!(

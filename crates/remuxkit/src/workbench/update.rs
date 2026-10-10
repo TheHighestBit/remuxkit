@@ -124,7 +124,8 @@ pub fn update(
         | Message::Dismiss(..)
         | Message::ChooseExtract(_)
         | Message::PickFile(..)
-        | Message::DetectCrop(_) => {}
+        | Message::DetectCrop(_)
+        | Message::PickDecodeGpu(_) => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
             state.close_missing(order);

@@ -28,7 +28,7 @@ use header::header;
 #[cfg(test)]
 pub use processing::Side;
 use processing::{AudioEdit, Pane, Scope, SyncField};
-pub use processing::{HdrFilePurpose, VideoEdit, processing};
+pub use processing::{DecodeGpuChoice, HdrFilePurpose, VideoEdit, processing};
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
@@ -210,6 +210,9 @@ pub enum Message {
     PickFile(TrackRef, HdrFilePurpose),
     /// Find the black bars of a video track. The app runs the detection
     DetectCrop(TrackRef),
+    /// Decode measured tracks on the GPU of this name. Every job that
+    /// starts after the pick uses it. The app holds the choice
+    PickDecodeGpu(String),
     /// A track's intents as edited; an empty set takes the entry out
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),

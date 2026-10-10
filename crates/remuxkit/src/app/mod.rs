@@ -10,7 +10,7 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec;
-use remuxkit_core::tools::Tools;
+use remuxkit_core::tools::{DecodeGpu, Tools};
 use tokio::sync::Semaphore;
 
 use crate::covers::{Cover, CoverKey, Covers};
@@ -43,6 +43,9 @@ pub struct App {
     tools: Tools,
     /// `None` until the boot-time check returns
     tools_check: Option<Result<(), Arc<Error>>>,
+    /// The GPUs a measured track can decode on. Empty until they are
+    /// listed
+    decode_gpus: Vec<DecodeGpu>,
     probe_limit: Arc<Semaphore>,
     files: Files,
     /// Files whose jobs wait for the single job slot, in start order
@@ -67,6 +70,7 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub enum Message {
     ToolsChecked(Result<(), Arc<Error>>),
+    DecodeGpusListed(Vec<DecodeGpu>),
     AddFiles,
     /// The dialog closed with these paths, or none if the user cancelled
     FilesPicked(Vec<PathBuf>),
@@ -147,11 +151,18 @@ impl App {
                 Message::ToolsChecked(r.map_err(Arc::new))
             })
         };
+        let gpus = {
+            let tools = app.tools.clone();
+            Task::perform(
+                async move { tools.decode_gpus().await },
+                Message::DecodeGpusListed,
+            )
+        };
 
         // files given on the command line ("Open with…")
         // does not work on mac when launced via finder
         let open = app.open_all(std::env::args_os().skip(1).map(PathBuf::from).collect());
-        (app, Task::batch([check, open]))
+        (app, Task::batch([check, gpus, open]))
     }
 
     fn new(tools: Tools) -> App {
@@ -174,6 +185,7 @@ impl App {
             width: WINDOW_SIZE.width,
             tools,
             tools_check: None,
+            decode_gpus: Vec::new(),
             probe_limit: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
             files: Files::default(),
             queue: VecDeque::new(),
@@ -291,7 +303,12 @@ impl App {
                 }),
             ) => {
                 let (context, edits) = (session.context(), session.edits());
-                workbench::processing(pane, context, edits, crop_detections).map(Message::Workbench)
+                let decode_gpu = workbench::DecodeGpuChoice {
+                    gpus: &self.decode_gpus,
+                    picked: self.tools.decode_gpu.as_deref(),
+                };
+                workbench::processing(pane, context, edits, crop_detections, decode_gpu)
+                    .map(Message::Workbench)
             }
             _ => jobs::view(file, &self.theme).map(Message::Jobs),
         };

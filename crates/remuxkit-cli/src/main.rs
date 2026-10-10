@@ -90,6 +90,19 @@ enum Cli {
         #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
         color: ColorMode,
     },
+
+    /// List the GPUs a track can decode on for a measurement
+    ///
+    /// `--decode-gpu` takes any part of a listed name.
+    #[cfg(not(target_os = "macos"))]
+    Gpus {
+        #[command(flatten)]
+        tools: ToolArgs,
+
+        /// When to color the output
+        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        color: ColorMode,
+    },
 }
 
 /// Explicit tool locations, overriding discovery. Also the GPU that
@@ -120,9 +133,11 @@ struct ToolArgs {
     #[arg(long)]
     mediainfo: Option<PathBuf>,
 
-    /// The GPU that decodes a track for a measurement, on Windows and
-    /// Linux. Any part of its name picks it. By default the first discrete
-    /// GPU decodes
+    /// The GPU that decodes a track for a measurement. Any part of its name
+    /// picks it. The `gpus` command lists the names. By default the first
+    /// discrete GPU decodes
+    // macOS picks the GPU itself
+    #[cfg(not(target_os = "macos"))]
     #[arg(long, value_name = "NAME")]
     decode_gpu: Option<String>,
 }
@@ -148,7 +163,10 @@ impl ToolArgs {
         if let Some(p) = self.mediainfo {
             tools.mediainfo = p;
         }
-        tools.decode_gpu = self.decode_gpu;
+        #[cfg(not(target_os = "macos"))]
+        {
+            tools.decode_gpu = self.decode_gpu;
+        }
 
         tools
     }
@@ -1076,6 +1094,13 @@ async fn main() -> anyhow::Result<()> {
             let tools = tools.resolve();
             tools.verify().await?;
             commands::extract::run(&tools, path, opts).await?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        Cli::Gpus { tools, color } => {
+            apply_color(color);
+            let tools = tools.resolve();
+            tools.verify().await?;
+            commands::gpus::run(&tools).await;
         }
     }
 

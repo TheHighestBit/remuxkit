@@ -31,6 +31,10 @@ impl App {
                 self.tools_check = Some(result);
                 Task::none()
             }
+            Message::DecodeGpusListed(gpus) => {
+                self.decode_gpus = gpus;
+                Task::none()
+            }
             Message::AddFiles => self.dialog(pick_files, Message::FilesPicked),
             Message::FilesPicked(paths) => {
                 self.dialog_open = false;
@@ -204,6 +208,10 @@ impl App {
                         .map(Message::Workbench),
                     None => Task::none(),
                 }
+            }
+            Message::Workbench(workbench::Message::PickDecodeGpu(name)) => {
+                self.tools.decode_gpu = Some(name);
+                Task::none()
             }
             Message::Workbench(workbench::Message::DetectCrop(track)) => {
                 let Some(id) = self.active else {
