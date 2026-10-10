@@ -391,7 +391,7 @@ fn a_measurement_of_an_encoded_track_reads_the_picture_the_encode_makes() {
     let Step::Carry(carry) = &graph[order[2]].step else {
         panic!("a carry");
     };
-    assert_eq!(carry.hdr10plus_in, Some(measurement.output.clone()));
+    assert_eq!(carry.hdr10plus_in, Some(measurement.files.json.clone()));
 
     // the copy measures the same picture, and its carry reads the JSON
     let graph = compiled(&keeping(&probe, measured), &probe);
@@ -401,14 +401,14 @@ fn a_measurement_of_an_encoded_track_reads_the_picture_the_encode_makes() {
         panic!("a measurement");
     };
     assert_eq!(measurement.filters, filters);
-    assert!(graph[order[1]].reads.contains(&measurement.output));
+    assert!(graph[order[1]].reads.contains(&measurement.files.json));
     let Step::Rewrite(copy) = &graph[order[1]].step else {
         panic!("a copy");
     };
     let [carry] = &copy.carries[..] else {
         panic!("one carry");
     };
-    assert_eq!(carry.hdr10plus_in, Some(measurement.output.clone()));
+    assert_eq!(carry.hdr10plus_in, Some(measurement.files.json.clone()));
 }
 
 #[test]

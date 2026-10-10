@@ -5,7 +5,7 @@ use super::{Step, encode};
 use crate::backends::ffmpeg;
 use crate::changes;
 use crate::dovi::{self, Carry, Conversion, Generate, PictureChange, ShotPeakSource, StreamFormat};
-use crate::hdr10plus_measure::{ChromaSiting, Measurement};
+use crate::hdr10plus_measure::{ChromaSiting, MeasuredFiles, MeasuredPicture, Measurement};
 use crate::job::Divergence;
 use crate::probe::{
     ContainerInfo, DoviInfo, DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, RpuInfo, Track,
@@ -67,9 +67,7 @@ pub(crate) struct Hdr10PlusMeasure {
     /// ffmpeg's filters on the decoded picture. An encoded track gets the
     /// encode's crop and scale
     pub(crate) filters: Vec<String>,
-    /// Whether the picture's black is at code 0 and its white at 1023
-    pub(crate) full_range: bool,
-    pub(crate) siting: ChromaSiting,
+    pub(crate) picture: MeasuredPicture,
 }
 
 impl Hdr10PlusMeasure {
@@ -78,8 +76,10 @@ impl Hdr10PlusMeasure {
     fn of(video: &VideoTrack, encode: Option<VideoEncode>) -> Hdr10PlusMeasure {
         Hdr10PlusMeasure {
             filters: ffmpeg::measure_filters(encode, video),
-            full_range: ffmpeg::decodes_full_range(video),
-            siting: ChromaSiting::from_ffprobe(video.chroma_location.as_deref()),
+            picture: MeasuredPicture {
+                full_range: ffmpeg::decodes_full_range(video),
+                siting: ChromaSiting::from_ffprobe(video.chroma_location.as_deref()),
+            },
         }
     }
 }
@@ -122,15 +122,6 @@ pub(crate) enum Pass {
         /// The nanoseconds one frame of the source track lasts
         frame_duration: Option<u64>,
     },
-}
-
-/// The files the chain's measuring step writes
-struct MeasuredFiles {
-    /// The HDR10+ JSON
-    json: PathBuf,
-    /// The scenes' L1 values, when the chain generates RPUs from the
-    /// measurement
-    level1: Option<PathBuf>,
 }
 
 /// The metadata files that the steps before a chain's passes write
@@ -644,10 +635,11 @@ impl Chain {
             track: number,
             name: self.name(),
             filters: measure.filters.clone(),
-            full_range: measure.full_range,
-            siting: measure.siting,
-            output: output.clone(),
-            level1: level1.clone(),
+            picture: measure.picture,
+            files: MeasuredFiles {
+                json: output.clone(),
+                level1: level1.clone(),
+            },
         };
         graph.add(Node {
             step: Step::MeasureHdr10Plus(Box::new(measurement)),

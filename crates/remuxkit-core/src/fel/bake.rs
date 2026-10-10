@@ -6,16 +6,17 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 
-use super::compose_track;
+use super::{ComposedTrack, compose_track};
 use crate::backends::ffmpeg::{
     HardwareDecoder, fed_command, leading_frames_warning, read_log_blocking,
 };
 use crate::dovi::{self, Failure, StreamFormat};
+use crate::hdr10plus_measure::{FrameMeasurement, MeasuredFiles, MeasuredPicture};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::raw_frames::{
-    self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep, kill_at_cancel, kill_running,
-    lock_child,
+    self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep, FramesFailure, frame_reader,
+    kill_at_cancel, kill_running, lock_child, receive_frames_off_stdout, set_frame_stdout,
 };
 
 /// What a bake reads and writes. A bake composes the frames of a profile 7
@@ -32,13 +33,24 @@ pub(crate) struct Bake {
     /// The width and height of the track's whole coded picture
     pub(crate) size: (usize, usize),
     /// The encode's arguments after ffmpeg's global ones. The encode reads
-    /// the composed frames on stdin and writes a bare stream
+    /// the composed frames on stdin and writes a bare stream. A measured
+    /// bake's encode also writes the dithered picture's frames on stdout
     pub(crate) encode_args: Vec<OsString>,
     /// The file of the encoded frames' times the bake writes, for mkvmerge
     pub(crate) timestamps: PathBuf,
     /// The nanoseconds one frame of the track lasts. `None` when the track
     /// declares no frame rate
     pub(crate) frame_duration: Option<u64>,
+    /// How the bake measures the HDR10+ of the dithered picture, and where
+    /// it writes it. `None` when it measures none
+    pub(crate) hdr10plus_measurement: Option<BakeMeasurement>,
+}
+
+/// The HDR10+ a bake measures on the picture it encodes
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BakeMeasurement {
+    pub(crate) picture: MeasuredPicture,
+    pub(crate) files: MeasuredFiles,
 }
 
 /// The bake's work and errors, as a job names them
@@ -65,8 +77,10 @@ pub(crate) fn run(
 /// Composes the frames of `bake`'s track and encodes them. ffmpeg runs
 /// from the path `ffmpeg`. `hardware` decodes both layers when it is set.
 /// `progress` receives the share of the source the BL's decode read. Once
-/// `cancel` is set, the decodes and the encode are killed. The file of the
-/// frames' times is written once the encode has ended
+/// `cancel` is set, the decodes and the encode are killed. A measured bake
+/// measures the dithered frames the encode writes on stdout. The
+/// measurement and the file of the frames' times are written once the
+/// encode has ended
 fn bake_track(
     bake: &Bake,
     ffmpeg: &Path,
@@ -82,24 +96,45 @@ fn bake_track(
         uncropped: true,
     };
     let mut command = fed_command(ffmpeg, &bake.encode_args);
-    command.stdout(Stdio::null());
+    let pipe_read_end = match bake.hdr10plus_measurement {
+        Some(_) => set_frame_stdout(&mut command)?,
+        None => {
+            command.stdout(Stdio::null());
+            None
+        }
+    };
     let mut child = command.spawn().map_err(|e| {
         Failure::Stream(format!(
             "the encode of {} could not be started: {e}",
             bake.name
         ))
     })?;
+    // on Windows `command` holds the named pipe's write end. Once it is
+    // dropped, ffmpeg holds the only one, and the frames end when ffmpeg
+    // exits
+    drop(command);
     let mut stdin = child.stdin.take().expect("stdin was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
+    let measured_frames = (bake.hdr10plus_measurement.as_ref()).map(|measured| {
+        let measurement = FrameMeasurement::new(&bake.name, measured.picture, &measured.files);
+        (measurement, frame_reader(&mut child, pipe_read_end))
+    });
     let child = Mutex::new(child);
 
     let mut times = Vec::new();
     let mut encode_stopped = false;
     let (encoding, encode_ended) = mpsc::channel::<()>();
-    let (composed, killed, log) = thread::scope(|scope| {
+    let (composed, killed, log, measured) = thread::scope(|scope| {
         let child = &child;
         scope.spawn(move || kill_at_cancel(child, cancel, &encode_ended));
         let log = scope.spawn(move || read_log_blocking(stderr, Vec::new()));
+        let measuring = measured_frames.map(|(mut measurement, stdout)| {
+            scope.spawn(move || {
+                let mut measure = |size, frame: &[u8]| measurement.add_frame(size, frame);
+                let received = receive_frames_off_stdout(child, stdout, cancel, &mut measure);
+                (measurement, received.frames, received.killed)
+            })
+        });
         // dropped when the bake ends, also by a panic. That ends the watcher
         let _encoding = encoding;
 
@@ -125,7 +160,9 @@ fn bake_track(
         let killed = composed.is_err() && !encode_stopped && kill_running(child);
 
         let log = log.join().expect("the log reader does not panic");
-        (composed, killed, log)
+        let measured =
+            measuring.map(|thread| thread.join().expect("the measurement does not panic"));
+        (composed, killed, log, measured)
     });
 
     let code = lock_child(&child).wait()?.code();
@@ -133,6 +170,14 @@ fn bake_track(
         return Err(Failure::Cancelled.into());
     }
 
+    // a measurement that failed, or that killed the encode, says why the
+    // bake stopped
+    let measured = match measured {
+        Some((_, Err(FramesFailure::Receiver(failure)), _))
+        | Some((_, Err(FramesFailure::Stream(failure)), true)) => return Err(failure.into()),
+        measured => measured,
+    };
+    let killed = killed || measured.as_ref().is_some_and(|(_, _, killed)| *killed);
     // an encode that exited on its own says in its log why the bake stopped
     if !killed && code != Some(0) {
         let mut errors = vec![format!("the encode of {} failed", bake.name)];
@@ -141,6 +186,10 @@ fn bake_track(
     }
 
     let composed = composed?;
+    if let Some((measurement, frames, _)) = measured {
+        write_measurement(&bake.name, measurement, frames, &composed)?;
+    }
+
     dovi::write_timestamps(&bake.timestamps, &times, bake.frame_duration)?;
     let leading =
         (composed.leading > 0).then(|| leading_frames_warning(&bake.name, composed.leading));
@@ -155,6 +204,28 @@ fn bake_track(
     })
 }
 
+/// Writes `measurement`, the HDR10+ of the track `name`. `frames` is how
+/// the encode's frames on stdout ended. Fails unless every
+/// frame of `composed` came. The frames the decodes left out at the start
+/// take the first scene's values
+fn write_measurement(
+    name: &str,
+    measurement: FrameMeasurement,
+    frames: Result<u64, FramesFailure>,
+    composed: &ComposedTrack,
+) -> Result<(), Failure> {
+    let measured = frames?;
+    if measured != composed.frames {
+        let short = format!(
+            "the measurement of {name} got {measured} frames of {}",
+            composed.frames
+        );
+        return Err(Failure::Stream(short));
+    }
+
+    measurement.write(composed.leading)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -163,7 +234,9 @@ mod tests {
     use crate::backends::ffmpeg::bake::tests::P3_1000;
     use crate::backends::ffmpeg::bake::{ContentLightLevel, StaticHdr10, bake_args};
     use crate::fel::compose_track_tests::{BL_SIZE, DualLayerSource, FRAMES, NANOS_PER_MILLI};
+    use crate::hdr10plus_measure::ChromaSiting;
     use crate::probe::{ColorInfo, Rational, Track, VideoTrack};
+    use crate::raw_frames::frame_len;
     use crate::spec::{Preset, VideoCodec, VideoEncode, X265Preset};
     use crate::testing::{dev_tool, run_tool};
 
@@ -214,9 +287,23 @@ mod tests {
         }
     }
 
+    /// The synthetic source's picture
+    const SOURCE_PICTURE: MeasuredPicture = MeasuredPicture {
+        full_range: false,
+        siting: ChromaSiting::TopLeft,
+    };
+
+    /// The files of a measurement into `dir`, named after `stem`
+    fn measured_files(dir: &Path, stem: &str) -> MeasuredFiles {
+        MeasuredFiles {
+            json: dir.join(format!("{stem}.json")),
+            level1: Some(dir.join(format!("{stem}.level1.json"))),
+        }
+    }
+
     /// The bake of `source` into `dir`. x265 encodes losslessly, so the
-    /// encoded picture is the dithered one
-    fn lossless_bake(source: &DualLayerSource, dir: &Path) -> Bake {
+    /// encoded picture is the dithered one. A `measured` bake measures it
+    fn lossless_bake(source: &DualLayerSource, dir: &Path, measured: bool) -> Bake {
         let encode = VideoEncode {
             codec: VideoCodec::Hevc,
             crf: 18,
@@ -232,7 +319,7 @@ mod tests {
             }),
         };
         let output = dir.join("baked.hevc");
-        let mut encode_args = bake_args(encode, &probed_source(), hdr10, &output);
+        let mut encode_args = bake_args(encode, &probed_source(), hdr10, measured, &output);
         let params = encode_args.iter().position(|arg| arg == "-x265-params");
         encode_args[params.unwrap() + 1].push(":lossless=1");
 
@@ -244,17 +331,21 @@ mod tests {
             encode_args,
             timestamps: dir.join("baked.txt"),
             frame_duration: None,
+            hdr10plus_measurement: measured.then(|| BakeMeasurement {
+                picture: SOURCE_PICTURE,
+                files: measured_files(dir, "baked"),
+            }),
         }
     }
 
     #[test]
-    fn a_baked_track_holds_its_composed_frames_dithered_to_10_bits_at_their_times() {
+    fn a_baked_track_holds_its_composed_frames_dithered_to_10_bits_at_their_times_and_measured() {
         let (Some(ffmpeg), Some(ffprobe)) = (dev_tool("ffmpeg"), dev_tool("ffprobe")) else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
         let source = DualLayerSource::write(&ffmpeg, dir.path());
-        let bake = lossless_bake(&source, dir.path());
+        let bake = lossless_bake(&source, dir.path(), true);
 
         let not_cancelled = AtomicBool::new(false);
         let baked = bake_track(&bake, &ffmpeg, None, &|_| {}, &not_cancelled).unwrap();
@@ -277,9 +368,27 @@ mod tests {
         decode.extend(RAW_10_BIT_OUTPUT);
         decode.push(&decoded);
         run_tool(&ffmpeg, &decode);
+        let dithered = fs::read(&dithered).unwrap();
         assert!(
-            fs::read(&decoded).unwrap() == fs::read(&dithered).unwrap(),
+            fs::read(&decoded).unwrap() == dithered,
             "the encoded frames are not the composed ones dithered"
+        );
+
+        // the dithered frames, measured on their own
+        let expected = measured_files(dir.path(), "expected");
+        let mut measurement = FrameMeasurement::new(&bake.name, SOURCE_PICTURE, &expected);
+        for frame in dithered.chunks_exact(frame_len(BL_SIZE.0, BL_SIZE.1)) {
+            measurement.add_frame(BL_SIZE, frame).unwrap();
+        }
+        measurement.write(0).unwrap();
+        let written = |files: &MeasuredFiles| {
+            let level1 = files.level1.as_ref().unwrap();
+            [fs::read(&files.json).unwrap(), fs::read(level1).unwrap()]
+        };
+        let baked = &bake.hdr10plus_measurement.as_ref().unwrap().files;
+        assert!(
+            written(baked) == written(&expected),
+            "the measurements differ"
         );
 
         let probe_entries = |entries| {
@@ -340,7 +449,7 @@ mod tests {
                 .wait()
         };
 
-        let mut unknown_preset = lossless_bake(&source, dir.path());
+        let mut unknown_preset = lossless_bake(&source, dir.path(), false);
         let args = &mut unknown_preset.encode_args;
         let preset = args.iter().position(|arg| arg == "-preset").unwrap() + 1;
         args[preset] = "not-a-preset".into();
@@ -354,7 +463,7 @@ mod tests {
 
         let missing = Bake {
             input: dir.path().join("missing.mkv"),
-            ..lossless_bake(&source, dir.path())
+            ..lossless_bake(&source, dir.path(), false)
         };
         let unread = outcome(missing).await;
         assert!(matches!(unread, Err(JobError::EncodeIo(_))), "{unread:?}");

@@ -36,7 +36,7 @@ const BANDS: usize = 32;
 /// The largest 12-bit PQ code. It stands for 10 000 cd/m² in L1
 const LARGEST_PQ_CODE: f64 = 4_095.0;
 
-/// What a measurement reads, and how the codes of its picture are read
+/// What a measurement decodes, and how it measures the decoded picture
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Measurement {
     pub(crate) input: PathBuf,
@@ -49,14 +49,26 @@ pub(crate) struct Measurement {
     /// ffmpeg's filters on the decoded picture. An encoded track gets the
     /// encode's crop and scale. The picture measured is then the output's
     pub(crate) filters: Vec<String>,
+    pub(crate) picture: MeasuredPicture,
+    pub(crate) files: MeasuredFiles,
+}
+
+/// How a measured picture's codes are read
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MeasuredPicture {
     /// Whether the picture's black is at code 0 and its white at 1023. A
     /// limited range picture has them at 64 and 940
     pub(crate) full_range: bool,
     pub(crate) siting: ChromaSiting,
-    /// The HDR10+ JSON the measurement writes
-    pub(crate) output: PathBuf,
-    /// Where the measurement writes each scene's `MeasuredLevel1`, for RPUs
-    /// generated from it. `None` when no RPUs are generated from it
+}
+
+/// The files a measurement writes
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MeasuredFiles {
+    /// The HDR10+ JSON
+    pub(crate) json: PathBuf,
+    /// Each scene's `MeasuredLevel1`, for RPUs generated from the
+    /// measurement. `None` when no RPUs are generated from it
     pub(crate) level1: Option<PathBuf>,
 }
 
@@ -93,9 +105,7 @@ pub(crate) fn run(
 ///
 /// The JSON has an entry for each frame of the source. The decode leaves
 /// out the RASL pictures of a CRA that starts the stream. Their entries
-/// come first and take the first scene's values. The JSON is written
-/// once every frame is measured, so a failed measurement leaves none. The
-/// L1 values are written after the JSON when `measurement.level1` is set
+/// come first and take the first scene's values
 fn measure(
     measurement: &Measurement,
     ffmpeg: &Path,
@@ -111,45 +121,17 @@ fn measure(
         name,
         uncropped: false,
     };
-    let filters = &measurement.filters;
-    // the frames' size comes with the first frame
-    let mut started: Option<MeasuringLoop> = None;
+    let mut measuring = FrameMeasurement::new(name, measurement.picture, &measurement.files);
     let decoded = raw_frames::decode(
         ffmpeg,
         &track,
-        filters,
+        &measurement.filters,
         hardware,
         cancel,
         progress,
-        &mut |size, frame| {
-            let measuring = match &mut started {
-                Some(measuring) => measuring,
-                None => started.insert(MeasuringLoop::new(size, measurement)?),
-            };
-            measuring.add_frame(frame)
-        },
+        &mut |size, frame| measuring.add_frame(size, frame),
     )?;
-
-    let mut scenes = match started {
-        Some(measuring) => measuring.finish()?,
-        None => Vec::new(),
-    };
-    let Some(first) = scenes.first_mut() else {
-        return Err(Failure::Stream(format!("the decode of {name} returned no frames")).into());
-    };
-    first.frames += decoded.leading as usize;
-
-    let out = BufWriter::new(File::create(&measurement.output)?);
-    let mut json = Hdr10PlusJsonWriter::new(out)?;
-    for scene in &scenes {
-        json.write_scene(&scene.values.luminance_parameters(), scene.frames)?;
-    }
-
-    json.finish()?;
-    if let Some(path) = &measurement.level1 {
-        let level1: Vec<MeasuredLevel1> = scenes.iter().map(EndedScene::level1).collect();
-        dovi::write_measured_level1(path, &level1)?;
-    }
+    measuring.write(decoded.leading)?;
 
     let leading =
         (decoded.leading > 0).then(|| measured_leading_frames_warning(name, decoded.leading));
@@ -158,6 +140,74 @@ fn measure(
         warnings: decoded.concealed.into_iter().chain(leading).collect(),
         software_fallback: decoded.software_fallback,
     })
+}
+
+/// A measurement of frames handed to it one at a time, in display order.
+/// It writes nothing before `write`, so a failed measurement leaves no JSON
+pub(crate) struct FrameMeasurement<'a> {
+    /// How a message names the track: `video #0`
+    name: &'a str,
+    picture: MeasuredPicture,
+    files: &'a MeasuredFiles,
+    /// `None` until the first frame gives the frames' size
+    started: Option<MeasuringLoop>,
+}
+
+impl<'a> FrameMeasurement<'a> {
+    pub(crate) fn new(
+        name: &'a str,
+        picture: MeasuredPicture,
+        files: &'a MeasuredFiles,
+    ) -> FrameMeasurement<'a> {
+        FrameMeasurement {
+            name,
+            picture,
+            files,
+            started: None,
+        }
+    }
+
+    /// Measures the next frame. `size` is its width and height
+    pub(crate) fn add_frame(&mut self, size: (usize, usize), frame: &[u8]) -> Result<(), Failure> {
+        let measuring = match &mut self.started {
+            Some(measuring) => measuring,
+            None => (self.started).insert(MeasuringLoop::new(size, self.name, self.picture)?),
+        };
+
+        measuring.add_frame(frame)
+    }
+
+    /// Writes the HDR10+ JSON of the frames measured. The `leading` frames
+    /// before the first measured one take the first scene's values. Each
+    /// scene's L1 values are written after the JSON when the files name one
+    /// for them. Fails when no frame came
+    pub(crate) fn write(self, leading: u64) -> Result<(), Failure> {
+        let name = self.name;
+        let mut scenes = match self.started {
+            Some(measuring) => measuring.finish()?,
+            None => Vec::new(),
+        };
+        let Some(first) = scenes.first_mut() else {
+            return Err(Failure::Stream(format!(
+                "the measurement of {name} got no frames"
+            )));
+        };
+        first.frames += leading as usize;
+
+        let out = BufWriter::new(File::create(&self.files.json)?);
+        let mut json = Hdr10PlusJsonWriter::new(out)?;
+        for scene in &scenes {
+            json.write_scene(&scene.values.luminance_parameters(), scene.frames)?;
+        }
+
+        json.finish()?;
+        if let Some(path) = &self.files.level1 {
+            let level1: Vec<MeasuredLevel1> = scenes.iter().map(EndedScene::level1).collect();
+            dovi::write_measured_level1(path, &level1)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// The frames measured so far, and the workers that measure them
@@ -173,12 +223,14 @@ struct MeasuringLoop {
 }
 
 impl MeasuringLoop {
-    /// The measurement of frames of `width` by `height`
+    /// The measurement of `picture`'s frames of `width` by `height`.
+    /// `name` is how a message names the track
     fn new(
         (width, height): (usize, usize),
-        measurement: &Measurement,
+        name: &str,
+        picture: MeasuredPicture,
     ) -> Result<MeasuringLoop, Failure> {
-        let to_rgb = YcbcrToRgb::new(width, height, measurement.full_range, measurement.siting);
+        let to_rgb = YcbcrToRgb::new(width, height, picture.full_range, picture.siting);
         let blocks = LumaBlocks::new(width, height);
         let workers = ThreadPoolBuilder::new()
             .thread_name(|worker| format!("measure {worker}"))
@@ -195,7 +247,7 @@ impl MeasuringLoop {
             shot_cuts: ShotCuts::new(blocks),
             bands: bands(&blocks, width, height),
             workers,
-            scenes: MeasuredScenes::new(&measurement.name),
+            scenes: MeasuredScenes::new(name),
         })
     }
 
@@ -445,10 +497,14 @@ mod tests {
             track: None,
             name: NAME.to_owned(),
             filters: Vec::new(),
-            full_range: false,
-            siting: ChromaSiting::TopLeft,
-            output: output.to_owned(),
-            level1: None,
+            picture: MeasuredPicture {
+                full_range: false,
+                siting: ChromaSiting::TopLeft,
+            },
+            files: MeasuredFiles {
+                json: output.to_owned(),
+                level1: None,
+            },
         }
     }
 
@@ -487,7 +543,7 @@ mod tests {
     fn scenes(frames: &[Vec<u8>], size: (usize, usize)) -> Vec<EndedScene> {
         let unread = Path::new("in.mkv");
         let source = measurement(unread, StreamFormat::Matroska, Path::new("out.json"));
-        let mut measuring = MeasuringLoop::new(size, &source).unwrap();
+        let mut measuring = MeasuringLoop::new(size, NAME, source.picture).unwrap();
         for frame in frames {
             measuring.add_frame(frame).unwrap();
         }
@@ -533,7 +589,7 @@ mod tests {
 
         let mut source = measurement(&input, StreamFormat::Matroska, &output);
         let level1 = dir.path().join("level1.json");
-        source.level1 = Some(level1.clone());
+        source.files.level1 = Some(level1.clone());
         let measured = measure(&source, &ffmpeg, None, &|_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(measured.warnings, Vec::<String>::new());
 

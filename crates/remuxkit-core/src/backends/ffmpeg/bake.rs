@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use super::{crop_and_scale, crop_filter, declared, file, known_siting};
+use super::{FRAMES_ON_STDOUT, crop_and_scale, crop_filter, declared, file, known_siting};
 use crate::probe::VideoTrack;
 use crate::spec::{VideoCodec, VideoEncode};
 
@@ -52,11 +52,13 @@ pub(crate) struct StaticHdr10 {
 /// still on them. ffmpeg takes it off, then crops and scales the picture
 /// as `encode` asks, and dithers it to 10 bits. x265 encodes the picture
 /// at `encode`'s rate factor and preset, with `hdr10`. The bare stream
-/// goes to `output`
+/// goes to `output`. With `measured`, ffmpeg also writes the dithered
+/// picture's frames on stdout in YUV4MPEG2, for the HDR10+ measurement
 pub(crate) fn bake_args(
     encode: VideoEncode,
     source: &VideoTrack,
     hdr10: StaticHdr10,
+    measured: bool,
     output: &Path,
 ) -> Vec<OsString> {
     // a bake is offered with x265 alone
@@ -78,10 +80,16 @@ pub(crate) fn bake_args(
     args.extend(["-preset".to_owned(), encode.preset.to_string()]);
     // the encoder writes no RPUs of its own, whatever its default is
     args.extend(["-dolbyvision", "0"].map(str::to_owned));
-    args.extend([
-        "-filter:v".to_owned(),
-        bake_filters(encode, source).join(","),
-    ]);
+    let filters = bake_filters(encode, source).join(",");
+    if measured {
+        // one picture, split between the encode and the measurement
+        let graph = format!("[0:v]{filters},split=2[encoded][measured]");
+        args.extend(["-filter_complex".to_owned(), graph]);
+        args.extend(["-map", "[encoded]"].map(str::to_owned));
+    } else {
+        args.extend(["-filter:v".to_owned(), filters]);
+    }
+
     args.extend(["-pix_fmt", ENCODED_PIXEL_FORMAT].map(str::to_owned));
     if let Some(params) = x265_params(hdr10) {
         args.extend(["-x265-params".to_owned(), params]);
@@ -89,6 +97,10 @@ pub(crate) fn bake_args(
 
     let mut args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
     args.extend(["-f".into(), "hevc".into(), file(output)]);
+    if measured {
+        args.extend(["-map", "[measured]"].map(OsString::from));
+        args.extend(FRAMES_ON_STDOUT.map(OsString::from));
+    }
 
     args
 }
@@ -213,7 +225,8 @@ pub(crate) mod tests {
             }),
         };
         let encode = x265(18, X265Preset::Slow);
-        let args = bake_args(encode, &disc_picture(), hdr10, Path::new("baked.hevc"));
+        let output = Path::new("baked.hevc");
+        let args = bake_args(encode, &disc_picture(), hdr10, false, output);
 
         #[rustfmt::skip]
         assert_eq!(
@@ -256,12 +269,8 @@ pub(crate) mod tests {
             ..disc_picture()
         };
         let encode = x265(18, X265Preset::Slow);
-        let args = bake_args(
-            encode,
-            &tagged_stream,
-            StaticHdr10::default(),
-            Path::new("b"),
-        );
+        let no_hdr10 = StaticHdr10::default();
+        let args = bake_args(encode, &tagged_stream, no_hdr10, false, Path::new("b"));
         let args = strs(&args);
         let input_end = args.iter().position(|arg| *arg == "-i").unwrap();
 
@@ -274,6 +283,37 @@ pub(crate) mod tests {
             ]
         );
         assert!(!args.contains(&"-x265-params"));
+    }
+
+    #[test]
+    fn a_measured_bake_splits_its_picture_to_the_encode_and_to_stdout() {
+        let encode = x265(18, X265Preset::Slow);
+        let no_hdr10 = StaticHdr10::default();
+        let args = bake_args(encode, &disc_picture(), no_hdr10, true, Path::new("b"));
+        let args = strs(&args);
+        let output_end = args.iter().position(|arg| *arg == "file:b").unwrap() + 1;
+        let graph_start = (args.iter()).position(|arg| *arg == "-filter_complex");
+        let graph_start = graph_start.unwrap();
+
+        assert_eq!(
+            args[graph_start..graph_start + 4],
+            [
+                "-filter_complex",
+                "[0:v]zscale=dither=error_diffusion,split=2[encoded][measured]",
+                "-map",
+                "[encoded]",
+            ]
+        );
+        assert!(!args.contains(&"-filter:v"));
+        #[rustfmt::skip]
+        assert_eq!(
+            args[output_end..],
+            [
+                "-map", "[measured]",
+                "-fps_mode", "passthrough", "-strict", "-1", "-f", "yuv4mpegpipe",
+                "-pix_fmt", "yuv420p10le", "pipe:1",
+            ]
+        );
     }
 
     #[test]

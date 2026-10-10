@@ -288,7 +288,8 @@ fn measurement_fields(f: &mut fmt::Formatter<'_>, measurement: &Measurement) -> 
     let stream = format!("{:?}{}", measurement.format, track.unwrap_or_default());
     field(f, "stream", [stream])?;
     field(f, "filters", &measurement.filters)?;
-    let range = if measurement.full_range {
+    let picture = &measurement.picture;
+    let range = if picture.full_range {
         "full"
     } else {
         "limited"
@@ -297,7 +298,7 @@ fn measurement_fields(f: &mut fmt::Formatter<'_>, measurement: &Measurement) -> 
     field(
         f,
         "picture",
-        [format!("{range} range, chroma {:?}", measurement.siting)],
+        [format!("{range} range, chroma {:?}", picture.siting)],
     )
 }
 

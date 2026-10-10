@@ -1,16 +1,23 @@
+mod frame_stdout;
 mod picture_count;
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command};
+use std::process::{Child, ChildStdin};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use frame_stdout::ReceivedFrames;
+#[cfg(test)]
+pub(crate) use frame_stdout::frame_len;
+pub(crate) use frame_stdout::{
+    FramesFailure, frame_reader, receive_frames_off_stdout, set_frame_stdout,
+};
 pub(crate) use picture_count::FirstLeading;
 use picture_count::{NalScanner, PictureCount};
 
@@ -23,20 +30,14 @@ use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
 
-/// The most frames that are read and not yet handed back
-const FRAMES_IN_FLIGHT: usize = 3;
-
 /// How long the watcher waits between two reads of the cancel flag
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 
 /// Bytes per read of a bare stream and of ffmpeg's frames
 const CHUNK: usize = 1 << 20;
 
-/// The most bytes a YUV4MPEG2 header line may take, the stream's or a
-/// frame's
-const LONGEST_HEADER_LINE: u64 = 1024;
-
-/// What receives each decoded frame, with the frame's width and height
+/// What receives each frame of ffmpeg's stdout, with the frame's width and
+/// height
 pub(crate) type ReceiveFrame<'a> = dyn FnMut((usize, usize), &[u8]) -> Result<(), Failure> + 'a;
 
 /// The track a decode reads
@@ -121,22 +122,6 @@ impl From<matroska::Error> for FeedFailure {
     }
 }
 
-/// Why the frames stopped short
-enum FramesFailure {
-    /// ffmpeg's output broke off or broke the format, or the decode was
-    /// cancelled
-    Stream(Failure),
-    /// The receiver of the frames failed
-    Receiver(Failure),
-}
-
-/// One frame read off ffmpeg's stdout
-struct RawFrame {
-    width: usize,
-    height: usize,
-    bytes: Vec<u8>,
-}
-
 /// Decodes `track` with ffmpeg into raw frames. ffmpeg reads the track on
 /// its stdin and runs `filters` on the decoded picture. `hardware` decodes
 /// the track when it is set. `frame` receives each frame in display order
@@ -218,15 +203,10 @@ fn decode_fed(
     drop(command);
     let stdin = child.stdin.take().expect("stdin was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
-    let stdout: Box<dyn Read + Send> = match pipe_read_end {
-        Some(read_end) => Box::new(read_end),
-        None => Box::new(child.stdout.take().expect("stdout was piped")),
-    };
+    let stdout = frame_reader(&mut child, pipe_read_end);
     let child = Mutex::new(child);
 
     let (decoding, decode_ended) = mpsc::channel::<()>();
-    let (read, received) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
-    let (handed_back, empty) = mpsc::channel();
     let (fed, log, decoded, killed) = thread::scope(|scope| {
         let child = &child;
         scope.spawn(move || kill_at_cancel(child, cancel, &decode_ended));
@@ -239,13 +219,14 @@ fn decode_fed(
             fed
         });
         let log = scope.spawn(move || read_log_blocking(stderr, Vec::new()));
-        scope.spawn(move || read_frames(stdout, &read, &empty));
         // dropped when the decode ends, also by a panic. That ends the
         // watcher
         let _decoding = decoding;
 
-        let decoded = receive_frames(received, handed_back, cancel, frame);
-        let killed = decoded.is_err() && kill_running(child);
+        let ReceivedFrames {
+            frames: decoded,
+            killed,
+        } = receive_frames_off_stdout(child, stdout, cancel, frame);
 
         let fed = feeder.join().expect("the feeder does not panic");
         let log = log.join().expect("the log reader does not panic");
@@ -277,12 +258,7 @@ fn decode_fed(
         let early = format!("ffmpeg exited before the feed of {} ended", source.name);
         return Err(Failure::Stream(early).into());
     };
-    let decoded = match decoded {
-        Ok(decoded) => decoded,
-        Err(FramesFailure::Stream(failure) | FramesFailure::Receiver(failure)) => {
-            return Err(failure.into());
-        }
-    };
+    let decoded = decoded.map_err(Failure::from)?;
     let expected = count.pictures - count.leading;
     if decoded != expected {
         let name = source.name;
@@ -374,101 +350,6 @@ pub(crate) fn run_on_decoder(
             error => error,
         }),
         Err(DecodeFailure::Ffmpeg { code, errors }) => Err(JobError::Failed { code, errors }),
-    }
-}
-
-/// Sets the stdout of `command`, where ffmpeg writes its frames. On
-/// Windows it is a named pipe of 1 MB, and its read end is returned. std's
-/// pipe holds 4 KB there, and that slows a 4K decode to 76 frames a
-/// second. Elsewhere it is std's pipe, and `None` is returned
-#[cfg(windows)]
-fn set_frame_stdout(command: &mut Command) -> io::Result<Option<File>> {
-    let (read_end, write_end) = named_pipe::create()?;
-    command.stdout(write_end);
-
-    Ok(Some(read_end))
-}
-
-#[cfg(not(windows))]
-fn set_frame_stdout(command: &mut Command) -> io::Result<Option<File>> {
-    command.stdout(std::process::Stdio::piped());
-
-    Ok(None)
-}
-
-#[cfg(windows)]
-mod named_pipe {
-    use std::fs::File;
-    use std::io;
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    use std::ptr;
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
-    };
-    use windows_sys::Win32::System::Pipes::{
-        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
-    };
-
-    /// The bytes the pipe holds
-    const BUFFER: u32 = 1 << 20;
-
-    /// Tells the pipes of one process apart
-    static NEXT_PIPE_NUMBER: AtomicU64 = AtomicU64::new(0);
-
-    /// Creates a named pipe of `BUFFER` bytes. Returns its read end, then
-    /// its write end. The write end is opened here, so nothing waits for a
-    /// client
-    pub(super) fn create() -> io::Result<(File, File)> {
-        let number = NEXT_PIPE_NUMBER.fetch_add(1, Relaxed);
-        let name = format!(r"\\.\pipe\remuxkit-frames-{}-{number}", std::process::id());
-        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-
-        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives
-        // the call. A null security-attributes pointer is allowed
-        let read_end = unsafe {
-            CreateNamedPipeW(
-                name.as_ptr(),
-                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                BUFFER,
-                BUFFER,
-                0,
-                ptr::null(),
-            )
-        };
-        if read_end == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `read_end` is not INVALID_HANDLE_VALUE, so it is an open
-        // handle. It was created above, and nothing else owns it
-        let read_end = unsafe { OwnedHandle::from_raw_handle(read_end) };
-
-        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives
-        // the call. The security attributes and the template file may be
-        // null
-        let write_end = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_WRITE,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                0,
-                ptr::null_mut(),
-            )
-        };
-        if write_end == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `write_end` is not INVALID_HANDLE_VALUE, so it is an open
-        // handle. It was opened above, and nothing else owns it
-        let write_end = unsafe { OwnedHandle::from_raw_handle(write_end) };
-
-        Ok((File::from(read_end), File::from(write_end)))
     }
 }
 
@@ -615,162 +496,6 @@ fn count_pictures(
     counted
 }
 
-/// Hands each frame of `received` to `frame`, then hands its buffer back
-/// on `handed_back`. Returns how many frames came.
-///
-/// Both channels close when this returns. The thread that reads the
-/// frames then stops, also while it waits for a buffer to come back
-fn receive_frames(
-    received: Receiver<Result<RawFrame, Failure>>,
-    handed_back: Sender<Vec<u8>>,
-    cancel: &AtomicBool,
-    frame: &mut ReceiveFrame,
-) -> Result<u64, FramesFailure> {
-    let mut count = 0;
-    for raw in received {
-        if cancel.load(Relaxed) {
-            return Err(FramesFailure::Stream(Failure::Cancelled));
-        }
-
-        let raw = raw.map_err(FramesFailure::Stream)?;
-        frame((raw.width, raw.height), &raw.bytes).map_err(FramesFailure::Receiver)?;
-        count += 1;
-        let _ = handed_back.send(raw.bytes);
-    }
-
-    Ok(count)
-}
-
-/// Reads the frames in YUV4MPEG2 off `stdout` into `read`. At most
-/// `FRAMES_IN_FLIGHT` frames are read and not yet handed back. A frame's
-/// buffer is one handed back on `empty`, or a new one while fewer than
-/// `FRAMES_IN_FLIGHT` exist. Ends at the end of `stdout`, at the first
-/// failure, or once the receiver stops taking frames
-fn read_frames(
-    stdout: Box<dyn Read + Send>,
-    read: &SyncSender<Result<RawFrame, Failure>>,
-    empty: &Receiver<Vec<u8>>,
-) {
-    let mut stdout = BufReader::with_capacity(CHUNK, stdout);
-    let (width, height) = match read_header(&mut stdout) {
-        Ok(Some(size)) => size,
-        // ffmpeg wrote nothing, and its log says why
-        Ok(None) => return,
-        Err(failure) => {
-            let _ = read.send(Err(failure));
-            return;
-        }
-    };
-    let mut buffers = 0;
-
-    loop {
-        let mut bytes = match empty.try_recv() {
-            Ok(bytes) => bytes,
-            Err(_) if buffers < FRAMES_IN_FLIGHT => {
-                buffers += 1;
-                vec![0; frame_len(width, height)]
-            }
-            Err(_) => match empty.recv() {
-                Ok(bytes) => bytes,
-                Err(_) => return,
-            },
-        };
-
-        let frame = match read_frame(&mut stdout, &mut bytes) {
-            Ok(true) => RawFrame {
-                width,
-                height,
-                bytes,
-            },
-            Ok(false) => return,
-            Err(failure) => {
-                let _ = read.send(Err(failure));
-                return;
-            }
-        };
-        if read.send(Ok(frame)).is_err() {
-            return;
-        }
-    }
-}
-
-/// How many bytes a yuv420p10le frame of `width` by `height` takes
-pub(crate) fn frame_len(width: usize, height: usize) -> usize {
-    let chroma_plane = width.div_ceil(2) * height.div_ceil(2);
-
-    2 * (width * height + 2 * chroma_plane)
-}
-
-/// Reads the header of the frames ffmpeg writes. Returns their width and
-/// height. `None` when ffmpeg wrote nothing
-fn read_header(stdout: &mut impl BufRead) -> Result<Option<(usize, usize)>, Failure> {
-    let Some(line) = read_line(stdout)? else {
-        return Ok(None);
-    };
-    let mut words = line.split(' ');
-    let not_y4m = || Failure::Stream(format!("ffmpeg's frames start with {line:?}"));
-    if words.next() != Some("YUV4MPEG2") {
-        return Err(not_y4m());
-    }
-
-    let (mut width, mut height, mut colour_space) = (None, None, None);
-    for word in words {
-        match word.split_at_checked(1) {
-            Some(("W", value)) => width = value.parse().ok(),
-            Some(("H", value)) => height = value.parse().ok(),
-            Some(("C", value)) => colour_space = Some(value),
-            _ => {}
-        }
-    }
-
-    match (width, height, colour_space) {
-        (Some(width), Some(height), Some("420p10")) => Ok(Some((width, height))),
-        _ => Err(not_y4m()),
-    }
-}
-
-/// Reads one frame into `bytes`, which is as long as a frame. Returns
-/// false at the end of the frames
-fn read_frame(stdout: &mut impl BufRead, bytes: &mut [u8]) -> Result<bool, Failure> {
-    let Some(line) = read_line(stdout)? else {
-        return Ok(false);
-    };
-    if line.split(' ').next() != Some("FRAME") {
-        return Err(Failure::Stream(format!(
-            "a frame of ffmpeg's starts with {line:?}"
-        )));
-    }
-
-    stdout.read_exact(bytes).map_err(|e| match e.kind() {
-        io::ErrorKind::UnexpectedEof => {
-            Failure::Stream("ffmpeg's last frame is cut short".to_owned())
-        }
-        _ => Failure::Io(e),
-    })?;
-
-    Ok(true)
-}
-
-/// The next line of `stdout`, without its line feed. `None` at the end
-fn read_line(stdout: &mut impl BufRead) -> Result<Option<String>, Failure> {
-    let mut line = Vec::new();
-    stdout
-        .take(LONGEST_HEADER_LINE)
-        .read_until(b'\n', &mut line)?;
-    if line.is_empty() {
-        return Ok(None);
-    }
-
-    if line.pop() != Some(b'\n') {
-        let line = String::from_utf8_lossy(&line);
-        return Err(Failure::Stream(format!(
-            "ffmpeg's frames hold a line {line:?} with no end"
-        )));
-    }
-
-    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -783,36 +508,6 @@ mod tests {
 
     /// The width and height of the test frames
     const SIZE: (usize, usize) = (64, 48);
-
-    #[test]
-    fn the_frames_header_gives_their_size() {
-        let header = |text: &str| read_header(&mut text.as_bytes());
-
-        let size = header("YUV4MPEG2 W64 H48 F24:1 Ip A1:1 C420p10 XYSCSS=420P10\n");
-        assert_eq!(size.unwrap(), Some(SIZE));
-        assert_eq!(header("").unwrap(), None);
-        assert!(
-            header("YUV4MPEG2 W64 H48 C420jpeg\n").is_err(),
-            "8-bit frames"
-        );
-        assert!(header("RIFF W64 H48 C420p10\n").is_err());
-    }
-
-    #[test]
-    fn a_frame_cut_short_fails() {
-        let mut bytes = [0; 4];
-        let mut whole: &[u8] = b"FRAME\n0123";
-        let mut cut: &[u8] = b"FRAME\n012";
-
-        assert!(read_frame(&mut whole, &mut bytes).unwrap());
-        assert_eq!(&bytes, b"0123");
-        assert!(!read_frame(&mut whole, &mut bytes).unwrap());
-        let failed = read_frame(&mut cut, &mut bytes).unwrap_err();
-        assert!(
-            matches!(failed, Failure::Stream(ref m) if m.contains("cut short")),
-            "{failed:?}"
-        );
-    }
 
     /// Four frames of `SIZE`, yuv420p10le. Every sample differs from its
     /// neighbours

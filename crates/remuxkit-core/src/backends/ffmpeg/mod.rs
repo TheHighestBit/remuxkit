@@ -52,6 +52,21 @@ const GLOBAL: [&str; 6] = [
 /// `-chroma_sample_location` take the same names
 const KNOWN_SITINGS: [&str; 6] = ["left", "center", "topleft", "top", "bottomleft", "bottom"];
 
+/// After a picture's filters, its frames on stdout in YUV4MPEG2, 10-bit
+/// 4:2:0. `-fps_mode passthrough` writes each frame once, none dropped or
+/// repeated. `-strict -1` lets YUV4MPEG2 carry 10-bit samples
+const FRAMES_ON_STDOUT: [&str; 9] = [
+    "-fps_mode",
+    "passthrough",
+    "-strict",
+    "-1",
+    "-f",
+    "yuv4mpegpipe",
+    "-pix_fmt",
+    "yuv420p10le",
+    "pipe:1",
+];
+
 /// After [`GLOBAL`], the progress blocks on stdout. The copy's ffmpeg
 /// runs without them, since its stdout carries the encoded stream
 const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
@@ -498,8 +513,7 @@ fn missing_leading_frames_warning(
 /// track's crop off the picture, unless `uncropped` is set.
 ///
 /// YUV4MPEG2's header gives the frames' size. ffmpeg may round a crop, so
-/// the size is unknown beforehand. `-strict -1` lets YUV4MPEG2 carry
-/// 10-bit samples
+/// the size is unknown beforehand
 pub(crate) fn decode_args(
     format: StreamFormat,
     uncropped: bool,
@@ -521,16 +535,7 @@ pub(crate) fn decode_args(
         args.extend(["-vf".into(), filters.join(",").into()]);
     }
 
-    let output = [
-        "-fps_mode",
-        "passthrough",
-        "-strict",
-        "-1",
-        "-f",
-        "yuv4mpegpipe",
-    ];
-    args.extend(output.map(OsString::from));
-    args.extend(["-pix_fmt", "yuv420p10le", "pipe:1"].map(OsString::from));
+    args.extend(FRAMES_ON_STDOUT.map(OsString::from));
 
     args
 }

@@ -670,10 +670,10 @@ mod tests {
                     line
                 }
                 Step::MeasureHdr10Plus(m) => {
-                    let (input, output) = (m.input.display(), m.output.display());
+                    let (input, output) = (m.input.display(), m.files.json.display());
                     let mut line =
                         format!("{input} {:?} track {:?} -> {output}", m.format, m.track);
-                    if let Some(level1) = &m.level1 {
+                    if let Some(level1) = &m.files.level1 {
                         line.push_str(&format!(" · L1 out {}", level1.display()));
                     }
                     line
