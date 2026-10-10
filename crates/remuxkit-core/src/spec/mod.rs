@@ -16,8 +16,8 @@ use crate::probe::{
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{
     ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, Downmix, DvTarget,
-    Encode, Hdr10Plus, Intents, Level6, Offer, PeakSource, Rates, Rational, RpuSource,
-    SubtitleIntents, Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus,
+    Encode, Hdr10Plus, Intents, Level6, MeasuredBars, Offer, PeakSource, Rates, Rational,
+    RpuSource, SubtitleIntents, Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus,
     carries_rpu, class_offers, crf_label, default_layout, encode_rules_out, kbps_label, offers,
     starting_rpu, targets,
 };
@@ -861,6 +861,7 @@ mod tests {
                 }),
                 hdr10plus: None,
                 encode: None,
+                ..VideoIntents::default()
             }),
         });
         spec.transforms.push(TrackTransform {
@@ -1281,6 +1282,7 @@ mod tests {
                 }),
                 hdr10plus: Some(Hdr10Plus::File("other.json".into())),
                 encode: None,
+                ..VideoIntents::default()
             }),
         });
         assert_eq!(spec.rpu_files().count(), 0);

@@ -1,3 +1,4 @@
+mod bars;
 mod max_rgb;
 mod scene_statistics;
 mod shot_cuts;
@@ -13,6 +14,7 @@ use std::sync::atomic::AtomicBool;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
+use bars::BandEdges;
 pub(crate) use max_rgb::ChromaSiting;
 use max_rgb::{PqEotf, YcbcrToRgb};
 use scene_statistics::{BlockMeans, FrameStatistics, Hdr10PlusValues, SceneStatistics};
@@ -23,6 +25,7 @@ use crate::dovi::{self, BlockPeak, Failure, Hdr10PlusJsonWriter, StreamFormat};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::raw_frames::{self, DecodeFailure, DecodedTrack};
+use crate::spec::MeasuredBars;
 
 /// How many bands of rows a frame is cut into for the workers. More bands
 /// than workers keep each worker busy to the frame's end
@@ -48,6 +51,7 @@ pub(crate) struct Measurement {
     /// limited range picture has them at 64 and 940
     pub(crate) full_range: bool,
     pub(crate) siting: ChromaSiting,
+    pub(crate) bars: MeasuredBars,
     /// The HDR10+ JSON the measurement writes
     pub(crate) output: PathBuf,
     /// Where the measurement writes each scene's `BlockPeak`, for RPUs
@@ -171,6 +175,7 @@ impl MeasuringLoop {
     ) -> Result<MeasuringLoop, Failure> {
         let to_rgb = YcbcrToRgb::new(width, height, measurement.full_range, measurement.siting);
         let blocks = LumaBlocks::new(width, height);
+        let edges = (measurement.bars == MeasuredBars::LeftOut).then(|| BandEdges::new(width));
         let workers = ThreadPoolBuilder::new()
             .thread_name(|worker| format!("measure {worker}"))
             .build()
@@ -183,14 +188,15 @@ impl MeasuringLoop {
             eotf: PqEotf::new(),
             blocks,
             shot_cuts: ShotCuts::new(blocks),
-            bands: bands(&blocks, height),
+            bands: bands(&blocks, height, edges),
             workers,
             scenes: MeasuredScenes::new(&measurement.name),
         })
     }
 
-    /// Counts the pixels of the next frame and sums its blocks. Places the
-    /// frame the detector has decided on into its scene
+    /// Counts the pixels of the next frame and sums its blocks. Takes the
+    /// frame's bars out of its counts when the measurement leaves them out.
+    /// Places the frame the detector has decided on into its scene
     fn add_frame(&mut self, frame: &[u8]) -> Result<(), Failure> {
         let MeasuringLoop {
             to_rgb,
@@ -204,9 +210,16 @@ impl MeasuringLoop {
         let luma_plane = &frame[..to_rgb.luma_plane_len()];
         workers.install(|| {
             bands.par_iter_mut().for_each(|band| {
+                if let Some(edges) = &mut band.edges {
+                    edges.clear();
+                }
+
                 to_rgb.each_row(frame, band.luma_rows.clone(), |max_e, largest| {
-                    band.statistics.count_row(max_e, largest, eotf);
+                    let black_row = band.statistics.count_row(max_e, largest, eotf);
                     band.block_means.add_row(max_e);
+                    if let Some(edges) = &mut band.edges {
+                        edges.add_row(black_row, max_e, eotf);
+                    }
                 });
                 band.statistics.take_brightest_block(&mut band.block_means);
                 blocks.sum_block_rows(luma_plane, band.block_rows.clone(), &mut band.sums);
@@ -218,6 +231,14 @@ impl MeasuringLoop {
         for band in bands.iter_mut() {
             statistics.take_band(&mut band.statistics);
             sums.extend_from_slice(&band.sums);
+        }
+
+        let edges: Vec<&BandEdges> = bands
+            .iter()
+            .filter_map(|band| band.edges.as_ref())
+            .collect();
+        if !edges.is_empty() {
+            statistics.leave_out(bars::frame_bars(&edges));
         }
 
         scenes.undecided.push_back(statistics);
@@ -251,14 +272,16 @@ struct Band {
     block_rows: Range<usize>,
     statistics: FrameStatistics,
     block_means: BlockMeans,
+    /// The band's black edges, when the frame's bars are left out
+    edges: Option<BandEdges>,
     /// The luma sums of the band's blocks
     sums: Vec<u32>,
 }
 
 /// The bands a frame of `blocks` and `height` rows is cut into. A band
 /// holds whole rows of blocks. The last band also holds the rows that fill
-/// no block
-fn bands(blocks: &LumaBlocks, height: usize) -> Vec<Band> {
+/// no block. Each band holds its own clone of `edges`
+fn bands(blocks: &LumaBlocks, height: usize, edges: Option<BandEdges>) -> Vec<Band> {
     let block_row_count = blocks.rows();
     let count = BANDS.min(block_row_count).max(1);
     let band = |index: usize| {
@@ -274,6 +297,7 @@ fn bands(blocks: &LumaBlocks, height: usize) -> Vec<Band> {
             block_rows,
             statistics: FrameStatistics::new(),
             block_means: BlockMeans::new(blocks),
+            edges: edges.clone(),
             sums,
         }
     };
@@ -386,7 +410,7 @@ mod tests {
     fn the_bands_hold_every_row_once_in_order() {
         for (width, height) in [(3840, 1634), (1920, 1081), (64, 48), (7, 3)] {
             let blocks = LumaBlocks::new(width, height);
-            let bands = bands(&blocks, height);
+            let bands = bands(&blocks, height, None);
             let (mut luma_row, mut block_row) = (0, 0);
 
             for band in &bands {
@@ -403,10 +427,11 @@ mod tests {
     /// columns of a frame have luma `left_code`, the rest `right_code`
     fn grey_frames(count: usize, left: usize, (left_code, right_code): (u16, u16)) -> Vec<Vec<u8>> {
         let (width, height) = SIZE;
-        let codes = |_| (0..width).map(|x| if x < left { left_code } else { right_code });
-        let luma = (0..height).flat_map(codes);
-        let chroma = std::iter::repeat_n(512_u16, 2 * width.div_ceil(2) * height.div_ceil(2));
-        let frame: Vec<u8> = luma.chain(chroma).flat_map(u16::to_le_bytes).collect();
+        let frame = frame_of(
+            width,
+            height,
+            |x, _| if x < left { left_code } else { right_code },
+        );
 
         vec![frame; count]
     }
@@ -422,6 +447,7 @@ mod tests {
             filters: Vec::new(),
             full_range: false,
             siting: ChromaSiting::TopLeft,
+            bars: MeasuredBars::LeftOut,
             output: output.to_owned(),
             block_peaks: None,
         }
@@ -443,6 +469,56 @@ mod tests {
         };
 
         json.scene_info.into_iter().map(entry).collect()
+    }
+
+    /// A frame of `width` by `height`, yuv420p10le with grey chroma. `luma`
+    /// gives each pixel's code from its column and row
+    fn frame_of(width: usize, height: usize, luma: impl Fn(usize, usize) -> u16) -> Vec<u8> {
+        let positions = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+        let luma_codes = positions.map(|(x, y)| luma(x, y));
+        let chroma = std::iter::repeat_n(512_u16, 2 * width.div_ceil(2) * height.div_ceil(2));
+
+        luma_codes
+            .chain(chroma)
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    /// The values of each scene of `frames`, measured at `size` with `bars`
+    fn scene_values(
+        frames: &[Vec<u8>],
+        size: (usize, usize),
+        bars: MeasuredBars,
+    ) -> Vec<Hdr10PlusValues> {
+        let unread = Path::new("in.mkv");
+        let mut source = measurement(unread, StreamFormat::Matroska, Path::new("out.json"));
+        source.bars = bars;
+        let mut measuring = MeasuringLoop::new(size, &source).unwrap();
+        for frame in frames {
+            measuring.add_frame(frame).unwrap();
+        }
+
+        let scenes = measuring.finish().unwrap();
+        scenes.into_iter().map(|scene| scene.values).collect()
+    }
+
+    #[test]
+    fn a_frame_without_its_bars_measures_as_its_picture_cropped() {
+        let picture = |x: usize, y: usize| 400 + ((7 * x + 13 * y) % 300) as u16;
+        // bars of 8 rows and pillars of 8 columns, black at code 64 and
+        // at 65, which is in unit 1
+        let boxed = |x: usize, y: usize| match (x.checked_sub(8), y.checked_sub(8)) {
+            (Some(x), Some(y)) if x < 48 && y < 32 => picture(x, y),
+            _ => 64 + u16::from((x + y).is_multiple_of(5)),
+        };
+        let frames = vec![frame_of(64, 48, boxed); 4];
+        let cropped = vec![frame_of(48, 32, picture); 4];
+
+        let left_out = scene_values(&frames, (64, 48), MeasuredBars::LeftOut);
+        let picture_alone = scene_values(&cropped, (48, 32), MeasuredBars::Counted);
+        assert_eq!(left_out, picture_alone);
+        let counted = scene_values(&frames, (64, 48), MeasuredBars::Counted);
+        assert_ne!(counted, picture_alone);
     }
 
     #[test]

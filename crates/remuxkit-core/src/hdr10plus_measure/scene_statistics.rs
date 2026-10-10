@@ -1,4 +1,5 @@
 use std::mem;
+use std::ops::AddAssign;
 
 use hdr10plus::metadata::Hdr10PlusMetadata;
 use hdr10plus::metadata_json::{
@@ -34,6 +35,9 @@ const FRAME_POINT_SHARE: u64 = PERCENTILE_SHARES[8];
 /// 100 cd/m² in units of 0.00001. V2 counts the pixels at or below it
 const DIM_UNITS: usize = 1_000;
 
+/// 0.1 cd/m² in units of 0.00001. A pixel at or below it is black
+const BLACK_UNITS: u32 = 1;
+
 /// The pixels of a frame, or of a band of its rows, counted for HDR10+
 #[derive(Debug)]
 pub(crate) struct FrameStatistics {
@@ -60,16 +64,40 @@ impl FrameStatistics {
     }
 
     /// Counts the pixels of one row. `max_e` holds each pixel's largest of
-    /// R', G' and B'. `largest` is the row's largest R', G' and B'
-    pub(crate) fn count_row(&mut self, max_e: &[f64], largest: [f64; 3], eotf: &PqEotf) {
+    /// R', G' and B'. `largest` is the row's largest R', G' and B'. Returns
+    /// the row's pixels when every one of them is black
+    pub(crate) fn count_row(
+        &mut self,
+        max_e: &[f64],
+        largest: [f64; 3],
+        eotf: &PqEotf,
+    ) -> Option<BlackPixels> {
         self.largest = larger_per_channel(self.largest, largest);
+        let mut brightest_units = 0;
+        let mut row = BlackPixels::default();
         for &e in max_e {
             let linear = eotf.linear(e);
-            self.histogram[units_up(linear) as usize] += 1;
-            self.sum += linear;
+            let units = units_up(linear);
+            self.histogram[units as usize] += 1;
+            brightest_units = brightest_units.max(units);
+            row.in_unit_one += u64::from(units == 1);
+            row.sum += linear;
         }
 
-        self.pixels += max_e.len() as u64;
+        row.pixels = max_e.len() as u64;
+        self.pixels += row.pixels;
+        self.sum += row.sum;
+
+        (brightest_units <= BLACK_UNITS).then_some(row)
+    }
+
+    /// Takes `black` out of the frame's counts. Every one of its pixels was
+    /// counted in the frame
+    pub(crate) fn leave_out(&mut self, black: BlackPixels) {
+        self.histogram[0] -= (black.pixels - black.in_unit_one) as u32;
+        self.histogram[1] -= black.in_unit_one as u32;
+        self.pixels -= black.pixels;
+        self.sum -= black.sum;
     }
 
     /// Takes the largest block mean out of `means`. The band's rows are
@@ -91,6 +119,42 @@ impl FrameStatistics {
         self.brightest_block = self
             .brightest_block
             .max(mem::take(&mut band.brightest_block));
+    }
+}
+
+/// Black pixels, counted apart so a frame can leave them out. A black pixel
+/// is in unit 0 or 1
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct BlackPixels {
+    pixels: u64,
+    /// How many of the pixels are in unit 1
+    in_unit_one: u64,
+    /// The sum of the pixels' linear maxRGB
+    sum: f64,
+}
+
+impl BlackPixels {
+    /// Counts the pixel of linear maxRGB `linear` when it is black. Returns
+    /// whether it is
+    pub(crate) fn add_if_black(&mut self, linear: f64) -> bool {
+        let units = units_up(linear);
+        if units > BLACK_UNITS {
+            return false;
+        }
+
+        self.pixels += 1;
+        self.in_unit_one += u64::from(units == 1);
+        self.sum += linear;
+
+        true
+    }
+}
+
+impl AddAssign for BlackPixels {
+    fn add_assign(&mut self, other: BlackPixels) {
+        self.pixels += other.pixels;
+        self.in_unit_one += other.in_unit_one;
+        self.sum += other.sum;
     }
 }
 

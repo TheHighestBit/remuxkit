@@ -474,6 +474,13 @@ struct DolbyVisionOpts {
     /// Decoding the track with ffmpeg takes a while (repeatable)
     #[arg(long = "measure-hdr10plus", value_name = "ID")]
     measure_hdr10plus: Vec<TrackRef>,
+
+    /// Count the black bars of a video track's picture in its
+    /// measurement. A measurement leaves them out by default. It needs
+    /// `--measure-hdr10plus` or `--dv-generate-measured` on the track
+    /// (repeatable)
+    #[arg(long = "measure-with-bars", value_name = "ID")]
+    measure_with_bars: Vec<TrackRef>,
 }
 
 impl DolbyVisionOpts {
@@ -489,6 +496,7 @@ impl DolbyVisionOpts {
         let level6 = self.dv_level6.iter().map(|(t, _)| *t);
         let jsons = self.hdr10plus_json.iter().map(|(t, _)| *t);
         let measured = self.measure_hdr10plus.iter().copied();
+        let with_bars = self.measure_with_bars.iter().copied();
         targets
             .map(with("--dolby-vision"))
             .chain(files.map(with("--dv-rpu")))
@@ -507,6 +515,7 @@ impl DolbyVisionOpts {
             )
             .chain(jsons.map(with("--hdr10plus-json")))
             .chain(measured.map(with("--measure-hdr10plus")))
+            .chain(with_bars.map(with("--measure-with-bars")))
     }
 
     /// The first CLI option that names `track`

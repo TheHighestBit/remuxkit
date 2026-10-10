@@ -13,9 +13,9 @@ use crate::probe::{
 };
 use crate::spec::{
     CmVersion, DolbyVision, DvTarget, Edit, Encode, ExtractRef, Hdr10Plus, HdrMetadataFiles,
-    Intents, PeakSource, PictureCrop, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    TrackTransform, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu, kept_values,
-    starting_rpu,
+    Intents, MeasuredBars, PeakSource, PictureCrop, RemuxSpec, RpuSource, TrackFlag, TrackRef,
+    TrackSelection, TrackTransform, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
+    kept_values, starting_rpu,
 };
 
 /// One track's conversion: the passes that make its stream what the spec
@@ -62,7 +62,7 @@ pub(crate) enum Hdr10PlusOrigin {
 }
 
 /// What the measuring step needs of a chain's picture. `chain` takes it
-/// from the probe
+/// from the probe and the track's intents
 pub(crate) struct Hdr10PlusMeasure {
     /// ffmpeg's filters on the decoded picture. An encoded track gets the
     /// encode's crop and scale
@@ -70,16 +70,18 @@ pub(crate) struct Hdr10PlusMeasure {
     /// Whether the picture's black is at code 0 and its white at 1023
     pub(crate) full_range: bool,
     pub(crate) siting: ChromaSiting,
+    pub(crate) bars: MeasuredBars,
 }
 
 impl Hdr10PlusMeasure {
-    /// What measuring the picture of `video` needs. `encode` is the track's
-    /// encode. Its crop and scale make the picture the output shows
-    fn of(video: &VideoTrack, encode: Option<VideoEncode>) -> Hdr10PlusMeasure {
+    /// What measuring the picture of `video` with the intents `set` needs.
+    /// The set's encode crops and scales the picture the output shows
+    fn of(video: &VideoTrack, set: &VideoIntents) -> Hdr10PlusMeasure {
         Hdr10PlusMeasure {
-            filters: ffmpeg::measure_filters(encode, video),
+            filters: ffmpeg::measure_filters(set.encode, video),
             full_range: ffmpeg::decodes_full_range(video),
             siting: ChromaSiting::from_ffprobe(video.chroma_location.as_deref()),
+            bars: set.measured_bars,
         }
     }
 }
@@ -369,10 +371,9 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
     let encode = set.and_then(|set| set.encode);
     let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
     let measures_hdr10plus = set.is_some_and(|set| set.hdr10plus == Some(Hdr10Plus::Measured));
-    let generates_from_measurement =
-        dolby_vision.is_some_and(|dv| matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. }));
-    let hdr10plus_measure = (measures_hdr10plus || generates_from_measurement)
-        .then(|| Hdr10PlusMeasure::of(video, encode));
+    let hdr10plus_measure = set
+        .filter(|set| set.measures_picture())
+        .map(|set| Hdr10PlusMeasure::of(video, set));
     // nothing but the measured HDR10+ is extracted: the measuring step
     // writes it, and no pass reads the stream
     let measured_only = measures_hdr10plus
@@ -646,6 +647,7 @@ impl Chain {
             filters: measure.filters.clone(),
             full_range: measure.full_range,
             siting: measure.siting,
+            bars: measure.bars,
             output: output.clone(),
             block_peaks: block_peaks.clone(),
         };
@@ -1210,6 +1212,7 @@ mod tests {
                 dolby_vision,
                 hdr10plus: None,
                 encode: None,
+                ..VideoIntents::default()
             }),
         }
     }
@@ -1257,6 +1260,7 @@ mod tests {
                 dolby_vision: None,
                 hdr10plus: Some(Hdr10Plus::Drop),
                 encode: None,
+                ..VideoIntents::default()
             }),
         }];
         assert_eq!(chains(&spec, &[info(vec![audio(0), video(1)])]).len(), 1);
@@ -1532,6 +1536,7 @@ mod tests {
             dolby_vision: Some(dv),
             hdr10plus: None,
             encode: None,
+            ..VideoIntents::default()
         });
         let matroska = matroska_info(Vec::new()).container;
         let files = HdrMetadataFiles::new();
@@ -1662,6 +1667,7 @@ mod tests {
             }),
             hdr10plus: None,
             encode: None,
+            ..VideoIntents::default()
         };
         let file = from(RpuSource::File("other.rpu.bin".into()));
         let generated = from(RpuSource::Hdr10Plus {
@@ -1696,6 +1702,7 @@ mod tests {
             dolby_vision: None,
             hdr10plus: Some(hdr10plus),
             encode: None,
+            ..VideoIntents::default()
         };
         let carrying = |carries: bool| VideoTrack {
             bitstream: Some(BitstreamInfo {

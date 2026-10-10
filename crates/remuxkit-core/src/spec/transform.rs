@@ -535,7 +535,7 @@ impl std::fmt::Display for TrackSync {
     }
 }
 
-/// A set: each field is one intent, at most once, in no order
+/// A set: each `Option` field is one intent, at most once, in no order
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VideoIntents {
     #[serde(default)]
@@ -544,6 +544,11 @@ pub struct VideoIntents {
     pub hdr10plus: Option<Hdr10Plus>,
     #[serde(default)]
     pub encode: Option<VideoEncode>,
+    /// What the track's measurement does with the picture's black bars.
+    /// The measured HDR10+ and the RPUs generated from it share the one
+    /// measurement
+    #[serde(default)]
+    pub measured_bars: MeasuredBars,
 }
 
 impl VideoIntents {
@@ -569,6 +574,15 @@ impl VideoIntents {
     /// is picked
     pub fn hdr10plus_file(&self) -> Option<&Path> {
         self.hdr10plus.as_ref().and_then(Hdr10Plus::file)
+    }
+
+    /// Whether the set measures the picture, for its HDR10+ or for RPUs
+    /// generated from it
+    pub fn measures_picture(&self) -> bool {
+        let generates = (self.dolby_vision.as_ref())
+            .is_some_and(|dv| matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. }));
+
+        self.hdr10plus == Some(Hdr10Plus::Measured) || generates
     }
 }
 
@@ -833,6 +847,18 @@ impl Hdr10Plus {
             Hdr10Plus::File(path) => Some(path),
         }
     }
+}
+
+/// What a measurement of a picture does with its black bars
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasuredBars {
+    /// Left out, so the picture inside the bars is measured. The bars are
+    /// found frame by frame
+    #[default]
+    LeftOut,
+    /// Measured as part of the picture
+    Counted,
 }
 
 /// A transform the probe allows for a track, with what it can produce
@@ -1606,6 +1632,7 @@ mod tests {
                 }),
                 hdr10plus: None,
                 encode: None,
+                ..VideoIntents::default()
             })
         );
         assert_eq!(transform.intents.kind(), TrackKind::Video);
@@ -2115,6 +2142,7 @@ mod tests {
             dolby_vision,
             hdr10plus,
             encode: None,
+            ..VideoIntents::default()
         };
 
         let matroska = &probe.container;

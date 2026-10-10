@@ -9,7 +9,7 @@ use crate::hdr10plus_measure::Measurement;
 use crate::matroska::{BlockAdditionMapping, MappingEdits, OutputTrack};
 use crate::ops::Step;
 use crate::probe::Level6;
-use crate::spec::{DolbyVision, Hdr10Plus, RpuSource};
+use crate::spec::{DolbyVision, Hdr10Plus, MeasuredBars, RpuSource};
 
 /// Verbose Node representation for debugging purposes.
 impl fmt::Display for Node {
@@ -293,12 +293,17 @@ fn measurement_fields(f: &mut fmt::Formatter<'_>, measurement: &Measurement) -> 
     } else {
         "limited"
     };
+    let bars = match measurement.bars {
+        MeasuredBars::LeftOut => "left out",
+        MeasuredBars::Counted => "counted",
+    };
 
     field(
         f,
         "picture",
         [format!("{range} range, chroma {:?}", measurement.siting)],
-    )
+    )?;
+    field(f, "bars", [bars])
 }
 
 fn generate_lines(generate: &Generate) -> [String; 3] {

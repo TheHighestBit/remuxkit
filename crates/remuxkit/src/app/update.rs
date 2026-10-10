@@ -1525,6 +1525,7 @@ mod tests {
                 }),
                 hdr10plus: None,
                 encode: None,
+                ..spec::VideoIntents::default()
             }),
         });
         let plan = plan::plan(&spec, &plan_context(&probe));

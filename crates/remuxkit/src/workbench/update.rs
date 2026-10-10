@@ -998,6 +998,7 @@ mod tests {
             }),
             hdr10plus: None,
             encode: None,
+            ..VideoIntents::default()
         })
     }
 

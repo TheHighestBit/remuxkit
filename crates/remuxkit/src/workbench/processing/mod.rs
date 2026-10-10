@@ -1203,6 +1203,7 @@ mod tests {
             dolby_vision: Some(picked),
             hdr10plus: None,
             encode: None,
+            ..VideoIntents::default()
         };
         let target = |edit| {
             let video = apply_to(&pq, &p8, Some(video.clone()), edit);
