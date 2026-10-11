@@ -392,8 +392,7 @@ impl Frame<'_> {
 
         let (mut cb, mut cr) = (vec![0; chroma_width], vec![0; chroma_width]);
         let mut downsampled = vec![0; chroma_width];
-        let mut mapped = vec![0; chroma_width];
-        let sums = &mut sums[..chroma_width];
+        let (cb_sums, cr_sums) = sums.split_at_mut(chroma_width);
         let el_row = &mut el_row[..chroma_width];
         let chroma_rows = rows.start / 2..rows.end / 2;
         let outputs = (output.cb.chunks_exact_mut(2 * chroma_width))
@@ -407,13 +406,12 @@ impl Frame<'_> {
                 downsampled_luma_row(&luma_codes, &lower_luma_codes, &mut downsampled);
             }
 
-            for (chroma, out) in [(ChromaComponent::Cb, cb_out), (ChromaComponent::Cr, cr_out)] {
-                self.mapping
-                    .mapped_chroma_row(chroma, &downsampled, &cb, &cr, &mut mapped);
-                for (sum, &value) in sums.iter_mut().zip(&mapped) {
-                    *sum = i32::from(value);
-                }
-
+            (self.mapping).mapped_chroma_rows(&downsampled, &cb, &cr, cb_sums, cr_sums);
+            let components = [
+                (ChromaComponent::Cb, &mut *cb_sums, cb_out),
+                (ChromaComponent::Cr, &mut *cr_sums, cr_out),
+            ];
+            for (chroma, sums, out) in components {
                 let component = PictureComponent::Chroma(chroma);
                 self.add_residual(component, row, &mut vertical, el_row, sums);
                 composed_row(sums, out);

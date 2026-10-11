@@ -34,8 +34,11 @@ const MMR_TERMS_PER_ORDER: usize = 7;
 /// `mmr_order_minus1` reaches 2 (5.3.3.3)
 const MMR_MAX_ORDER: usize = 3;
 
+/// How many terms MMR has past the constant's
+const MMR_TERMS_PAST_CONSTANT: usize = MMR_TERMS_PER_ORDER * MMR_MAX_ORDER;
+
 /// How many terms MMR has at its highest order, the constant's among them
-const MMR_TERMS: usize = 1 + MMR_TERMS_PER_ORDER * MMR_MAX_ORDER;
+const MMR_TERMS: usize = 1 + MMR_TERMS_PAST_CONSTANT;
 
 /// The smallest `coefficient_log2_denom` that 5.3.2 allows: the EL's bit
 /// depth plus 5. NLQ's last shift goes negative below it
@@ -90,8 +93,11 @@ impl PictureComponent {
 enum ChromaMapping {
     /// The mapped value of each code, from polynomial pieces
     Table(Vec<u16>),
-    /// MMR pieces, which take all three components of a chroma sample
+    /// MMR pieces that `SinglePieceMmr::of` refuses. They take all three
+    /// components of a chroma sample
     Mmr(Mmr),
+    /// One MMR piece whose sums fit an i64, as most RPUs have
+    SinglePieceMmr(SinglePieceMmr),
 }
 
 /// A chroma component's MMR mapping (5.4.2.3.3)
@@ -116,6 +122,23 @@ struct MmrPiece {
     coefficients: [[i64; MMR_TERMS_PER_ORDER]; MMR_MAX_ORDER],
 }
 
+/// An MMR mapping of one piece whose sums fit an i64. Its terms are u32 and
+/// its sums i64, so its loops vectorize. It maps every sample to the value
+/// `Mmr` gives it
+#[derive(Debug, Clone)]
+struct SinglePieceMmr {
+    order: usize,
+    /// The constant times its term, `1 << TERM_SHIFT`
+    constant: i64,
+    /// The coefficients of the terms past the constant's. Those past the
+    /// order are 0
+    coefficients: [i64; MMR_TERMS_PAST_CONSTANT],
+    /// The first and last pivots of luma, Cb and Cr, within 10 bits
+    ranges: [(u32, u32); 3],
+    /// The shift that takes a sum to a mapped sample
+    shift: u32,
+}
+
 impl BlMapping {
     /// The mapping of the RPU with `header` and `mapping`. It fails for a
     /// field that ETSI GS CCM 001 leaves undefined or that remuxkit does
@@ -136,12 +159,18 @@ impl BlMapping {
         let chroma =
             |curve: &DoviReshapingCurve, pivots: &[i64]| -> Result<ChromaMapping, String> {
                 match curve.mapping_idc {
-                    DoviMappingMethod::MMR => Ok(ChromaMapping::Mmr(Mmr {
-                        pivots: pivots.to_vec(),
-                        pieces: mmr_pieces(curve, log2_denom)?,
-                        ranges,
-                        coefficient_log2_denom: log2_denom,
-                    })),
+                    DoviMappingMethod::MMR => {
+                        let mmr = Mmr {
+                            pivots: pivots.to_vec(),
+                            pieces: mmr_pieces(curve, log2_denom)?,
+                            ranges,
+                            coefficient_log2_denom: log2_denom,
+                        };
+                        Ok(match SinglePieceMmr::of(&mmr) {
+                            Some(single) => ChromaMapping::SinglePieceMmr(single),
+                            None => ChromaMapping::Mmr(mmr),
+                        })
+                    }
                     DoviMappingMethod::Polynomial | DoviMappingMethod::Invalid => {
                         let table = polynomial_table(curve, pivots, log2_denom)?;
                         Ok(ChromaMapping::Table(table))
@@ -166,19 +195,49 @@ impl BlMapping {
     pub(crate) fn needs_downsampled_luma(&self) -> bool {
         [&self.cb, &self.cr]
             .iter()
-            .any(|chroma| matches!(chroma, ChromaMapping::Mmr(_)))
+            .any(|chroma| !matches!(chroma, ChromaMapping::Table(_)))
     }
 
-    /// Maps a row of chroma samples of `component` into `out`. `luma` is
+    /// Maps a row of chroma samples into `cb_sums` and `cr_sums`. `luma` is
     /// the row's luma downsampled to the chroma grid. It may be empty when
-    /// `needs_downsampled_luma` is false
-    pub(crate) fn mapped_chroma_row(
+    /// `needs_downsampled_luma` is false. Two single-piece MMR mappings of
+    /// one order share each sample's terms
+    pub(crate) fn mapped_chroma_rows(
+        &self,
+        luma: &[u16],
+        cb: &[u16],
+        cr: &[u16],
+        cb_sums: &mut [i32],
+        cr_sums: &mut [i32],
+    ) {
+        if let (ChromaMapping::SinglePieceMmr(cb_mmr), ChromaMapping::SinglePieceMmr(cr_mmr)) =
+            (&self.cb, &self.cr)
+            && cb_mmr.order == cr_mmr.order
+            && cb_mmr.ranges == cr_mmr.ranges
+        {
+            let samples = [luma, cb, cr];
+            match cb_mmr.order {
+                1 => mapped_cb_and_cr_rows::<1>(cb_mmr, cr_mmr, samples, cb_sums, cr_sums),
+                2 => mapped_cb_and_cr_rows::<2>(cb_mmr, cr_mmr, samples, cb_sums, cr_sums),
+                3 => mapped_cb_and_cr_rows::<3>(cb_mmr, cr_mmr, samples, cb_sums, cr_sums),
+                _ => unreachable!("an MMR order is 1 to 3"),
+            }
+
+            return;
+        }
+
+        self.mapped_chroma_row(ChromaComponent::Cb, luma, cb, cr, cb_sums);
+        self.mapped_chroma_row(ChromaComponent::Cr, luma, cb, cr, cr_sums);
+    }
+
+    /// Maps a row of chroma samples of `component` into `sums`
+    fn mapped_chroma_row(
         &self,
         component: ChromaComponent,
         luma: &[u16],
         cb: &[u16],
         cr: &[u16],
-        out: &mut [u16],
+        sums: &mut [i32],
     ) {
         let (mapping, codes) = match component {
             ChromaComponent::Cb => (&self.cb, cb),
@@ -186,17 +245,121 @@ impl BlMapping {
         };
         match mapping {
             ChromaMapping::Table(table) => {
-                for (mapped, &code) in out.iter_mut().zip(codes) {
-                    *mapped = table[usize::from(code)];
+                for (sum, &code) in sums.iter_mut().zip(codes) {
+                    *sum = i32::from(table[usize::from(code)]);
                 }
             }
+            ChromaMapping::SinglePieceMmr(mmr) => match mmr.order {
+                1 => mmr.mapped_row::<1>([luma, cb, cr], sums),
+                2 => mmr.mapped_row::<2>([luma, cb, cr], sums),
+                3 => mmr.mapped_row::<3>([luma, cb, cr], sums),
+                _ => unreachable!("an MMR order is 1 to 3"),
+            },
             ChromaMapping::Mmr(mmr) => {
                 let samples = luma.iter().zip(cb).zip(cr);
-                for (mapped, ((&s0, &s1), &s2)) in out.iter_mut().zip(samples) {
-                    *mapped = mmr.mapped_chroma(component, [s0, s1, s2]);
+                for (sum, ((&s0, &s1), &s2)) in sums.iter_mut().zip(samples) {
+                    *sum = i32::from(mmr.mapped_chroma(component, [s0, s1, s2]));
                 }
             }
         }
+    }
+}
+
+impl SinglePieceMmr {
+    /// The single-piece form of `mmr`. `None` for more than one piece, for
+    /// a range past 10 bits, and for coefficients whose sums may not fit an
+    /// i64
+    fn of(mmr: &Mmr) -> Option<SinglePieceMmr> {
+        let [piece] = &mmr.pieces[..] else {
+            return None;
+        };
+        let within_ten_bits = |(first, last): (i64, i64)| {
+            (0 <= first && last < BL_CODES as i64).then_some((first as u32, last as u32))
+        };
+        let [Some(luma), Some(cb), Some(cr)] = mmr.ranges.map(within_ten_bits) else {
+            return None;
+        };
+
+        let mut coefficients = [0; MMR_TERMS_PAST_CONSTANT];
+        coefficients.copy_from_slice(piece.coefficients.as_flattened());
+        // each term is at most 2^20. No partial sum is larger than this in
+        // magnitude
+        let coefficient_magnitudes = coefficients
+            .iter()
+            .map(|&c| i128::from(c).abs())
+            .sum::<i128>();
+        let largest_sum = (i128::from(piece.constant).abs() + coefficient_magnitudes) << TERM_SHIFT;
+        if largest_sum > i128::from(i64::MAX) {
+            return None;
+        }
+
+        Some(SinglePieceMmr {
+            order: piece.order,
+            constant: piece.constant << TERM_SHIFT,
+            coefficients,
+            ranges: [luma, cb, cr],
+            shift: mapped_sample_shift(mmr.coefficient_log2_denom),
+        })
+    }
+
+    /// Maps a row of one chroma component into `sums`. `samples` holds the
+    /// row's downsampled luma, its Cb and its Cr. `ORDER` is the mapping's
+    /// order
+    #[inline(always)]
+    fn mapped_row<const ORDER: usize>(&self, [luma, cb, cr]: [&[u16]; 3], sums: &mut [i32]) {
+        let samples = luma.iter().zip(cb).zip(cr);
+        for (((&s0, &s1), &s2), sum) in samples.zip(sums) {
+            *sum = self.mapped::<ORDER>(&self.clamped_terms::<ORDER>([s0, s1, s2]));
+        }
+    }
+
+    /// The mapped sample of the terms `terms` of order `ORDER`
+    #[inline(always)]
+    fn mapped<const ORDER: usize>(&self, terms: &[u32; MMR_TERMS_PAST_CONSTANT]) -> i32 {
+        let mut sum = self.constant;
+        let used = MMR_TERMS_PER_ORDER * ORDER;
+        for (&coefficient, &term) in self.coefficients[..used].iter().zip(&terms[..used]) {
+            sum += coefficient * i64::from(term);
+        }
+
+        (sum.max(0) >> self.shift).min(MAPPED_MAX) as i32
+    }
+
+    /// The terms of the chroma sample whose luma, Cb and Cr are `samples`.
+    /// Each sample is first clamped to its component's range
+    #[inline(always)]
+    fn clamped_terms<const ORDER: usize>(
+        &self,
+        [s0, s1, s2]: [u16; 3],
+    ) -> [u32; MMR_TERMS_PAST_CONSTANT] {
+        let [r0, r1, r2] = self.ranges;
+        let s0 = u32::from(s0).clamp(r0.0, r0.1);
+        let s1 = u32::from(s1).clamp(r1.0, r1.1);
+        let s2 = u32::from(s2).clamp(r2.0, r2.1);
+
+        ten_bit_mmr_terms::<ORDER>(s0, s1, s2)
+    }
+}
+
+/// Maps a row of Cb by `cb_mmr` into `cb_sums`, and a row of Cr by
+/// `cr_mmr` into `cr_sums`. Both mappings are of order `ORDER`. `samples`
+/// holds the row's downsampled luma, its Cb and its Cr. Each sample's terms
+/// are worked out once for both mappings. Their terms are equal because
+/// both clamp to the same ranges
+#[inline(always)]
+fn mapped_cb_and_cr_rows<const ORDER: usize>(
+    cb_mmr: &SinglePieceMmr,
+    cr_mmr: &SinglePieceMmr,
+    [luma, cb, cr]: [&[u16]; 3],
+    cb_sums: &mut [i32],
+    cr_sums: &mut [i32],
+) {
+    let samples = luma.iter().zip(cb).zip(cr);
+    let sums = cb_sums.iter_mut().zip(cr_sums);
+    for (((&s0, &s1), &s2), (cb_sum, cr_sum)) in samples.zip(sums) {
+        let terms = cb_mmr.clamped_terms::<ORDER>([s0, s1, s2]);
+        *cb_sum = cb_mmr.mapped::<ORDER>(&terms);
+        *cr_sum = cr_mmr.mapped::<ORDER>(&terms);
     }
 }
 
@@ -225,14 +388,20 @@ impl Mmr {
 
 /// A polynomial's or MMR's sum, shifted and clamped to a mapped sample
 fn mapped_sample(sum: impl Into<i128>, log2_denom: u32) -> u16 {
-    let shift = TERM_SHIFT - MAPPED_BIT_DEPTH + log2_denom;
+    let shift = mapped_sample_shift(log2_denom);
 
     (sum.into().max(0) >> shift).min(i128::from(MAPPED_MAX)) as u16
 }
 
+/// The shift that takes a polynomial's or MMR's sum to a mapped sample
+fn mapped_sample_shift(log2_denom: u32) -> u32 {
+    TERM_SHIFT - MAPPED_BIT_DEPTH + log2_denom
+}
+
 /// The terms MMR multiplies its coefficients by, `tt` of 5.4.2.3.3. The
 /// constant's term comes first. Then come 7 terms for each order up to
-/// `order`. Terms past `order` are 0
+/// `order`. Terms past `order` are 0. `ten_bit_mmr_terms` computes these
+/// terms in u32 for `SinglePieceMmr`
 fn mmr_terms(s0: i64, s1: i64, s2: i64, order: usize) -> [i64; MMR_TERMS] {
     let single_shift = TERM_SHIFT - BL_BIT_DEPTH;
     let pair_shift = TERM_SHIFT - 2 * BL_BIT_DEPTH;
@@ -255,6 +424,7 @@ fn mmr_terms(s0: i64, s1: i64, s2: i64, order: usize) -> [i64; MMR_TERMS] {
             tt[i] = (tt[i - 7] * tt[i - 7]) >> TERM_SHIFT;
         }
     }
+
     if order >= 3 {
         for i in 15..22 {
             tt[i] = (tt[i - 14] * tt[i - 7]) >> TERM_SHIFT;
@@ -262,6 +432,44 @@ fn mmr_terms(s0: i64, s1: i64, s2: i64, order: usize) -> [i64; MMR_TERMS] {
     }
 
     tt
+}
+
+/// The terms of `mmr_terms` past the constant's, for samples within 10
+/// bits. Its `tt[i]` is `tt[i + 1]` of `mmr_terms`. Each term is at most
+/// 2^20. A u32 holds it. u32 terms vectorize wider than the i64 ones of
+/// `mmr_terms`. `ORDER` is the MMR order. Terms past it are 0
+#[inline(always)]
+fn ten_bit_mmr_terms<const ORDER: usize>(
+    s0: u32,
+    s1: u32,
+    s2: u32,
+) -> [u32; MMR_TERMS_PAST_CONSTANT] {
+    let single_shift = TERM_SHIFT - BL_BIT_DEPTH;
+    let mut tt = [0; MMR_TERMS_PAST_CONSTANT];
+    tt[0..3].copy_from_slice(&[s0 << single_shift, s1 << single_shift, s2 << single_shift]);
+    // the product of two 10-bit samples is already at the terms' shift
+    tt[3..6].copy_from_slice(&[s0 * s1, s0 * s2, s1 * s2]);
+    tt[6] = term_product(tt[3], tt[2]);
+    if ORDER >= 2 {
+        tt[7..10].copy_from_slice(&[s0 * s0, s1 * s1, s2 * s2]);
+        for i in 10..14 {
+            tt[i] = term_product(tt[i - 7], tt[i - 7]);
+        }
+    }
+
+    if ORDER >= 3 {
+        for i in 14..21 {
+            tt[i] = term_product(tt[i - 14], tt[i - 7]);
+        }
+    }
+
+    tt
+}
+
+/// The product of two terms, back at the terms' shift
+#[inline(always)]
+fn term_product(a: u32, b: u32) -> u32 {
+    ((u64::from(a) * u64::from(b)) >> TERM_SHIFT) as u32
 }
 
 /// The luma of a BL frame downsampled to the chroma grid for MMR, one
@@ -582,6 +790,14 @@ pub(super) mod tests {
         }
     }
 
+    /// The mapped Cb and Cr of a row of `luma`, `cb` and `cr`
+    fn mapped_chroma(bl: &BlMapping, luma: &[u16], cb: &[u16], cr: &[u16]) -> (Vec<i32>, Vec<i32>) {
+        let (mut cb_sums, mut cr_sums) = (vec![0; cb.len()], vec![0; cb.len()]);
+        bl.mapped_chroma_rows(luma, cb, cr, &mut cb_sums, &mut cr_sums);
+
+        (cb_sums, cr_sums)
+    }
+
     /// `1 / 2^shift` as the fractional part of a coefficient
     pub(in crate::fel) fn fraction(shift: u32) -> u64 {
         1 << (LOG2_DENOM - shift)
@@ -592,12 +808,15 @@ pub(super) mod tests {
         let identity = mapping([identity(), identity(), identity()]);
         let bl = BlMapping::new(&header(), &identity).unwrap();
         let codes: Vec<u16> = (0..1024).collect();
-        let mut chroma = vec![0; 1024];
 
         assert!((0..1024).all(|code| bl.mapped_luma(code) == code << 6));
         assert!(!bl.needs_downsampled_luma());
-        bl.mapped_chroma_row(ChromaComponent::Cr, &[], &codes, &codes, &mut chroma);
-        assert!(chroma.iter().zip(&codes).all(|(&v, &code)| v == code << 6));
+        let (_, cr) = mapped_chroma(&bl, &[], &codes, &codes);
+        assert!(
+            cr.iter()
+                .zip(&codes)
+                .all(|(&v, &code)| v == i32::from(code) << 6)
+        );
     }
 
     #[test]
@@ -643,19 +862,115 @@ pub(super) mod tests {
         let bl = BlMapping::new(&header(), &mapping([identity(), linear, cross])).unwrap();
         assert!(bl.needs_downsampled_luma());
 
-        let mut cb = [0; 2];
-        bl.mapped_chroma_row(ChromaComponent::Cb, &[100, 512], &[0, 0], &[0, 0], &mut cb);
+        let (cb, _) = mapped_chroma(&bl, &[100, 512], &[0, 0], &[0, 0]);
         assert_eq!(cb, [32_768 + 1_600, 32_768 + 8_192]);
-        let mut cr = [0; 1];
-        bl.mapped_chroma_row(ChromaComponent::Cr, &[512], &[512], &[512], &mut cr);
+        let (_, cr) = mapped_chroma(&bl, &[512], &[512], &[512]);
         assert_eq!(cr, [8_192]);
 
         // the square of the luma over 2^10, which adds s0^2 / 2^14
         let square = mmr(2, (0, 0), &[(8, (0, fraction(10)))]);
         let bl = BlMapping::new(&header(), &mapping([identity(), square, identity()])).unwrap();
-        let mut cb = [0; 1];
-        bl.mapped_chroma_row(ChromaComponent::Cb, &[512], &[0], &[0], &mut cb);
+        let (cb, _) = mapped_chroma(&bl, &[512], &[0], &[0]);
         assert_eq!(cb, [16]);
+    }
+
+    /// An MMR mapping of one piece, of order 1 to 3, with random
+    /// coefficients within ±1 at `LOG2_DENOM`, as real curves have them.
+    /// Each sample is clamped to `range`
+    fn random_mmr(next: &mut impl FnMut() -> u64, range: (i64, i64)) -> Mmr {
+        let order = 1 + (next() % 3) as usize;
+        let mut coefficient = || (next() % (1 << 24)) as i64 - (1 << 23);
+        let constant = coefficient();
+        let mut coefficients = [[0; MMR_TERMS_PER_ORDER]; MMR_MAX_ORDER];
+        for row in coefficients.iter_mut().take(order) {
+            row.fill_with(&mut coefficient);
+        }
+
+        Mmr {
+            pivots: vec![range.0, range.1],
+            pieces: vec![MmrPiece {
+                order,
+                constant,
+                coefficients,
+            }],
+            ranges: [range; 3],
+            coefficient_log2_denom: LOG2_DENOM,
+        }
+    }
+
+    #[test]
+    fn the_single_piece_form_maps_as_the_general_mmr_does() {
+        // xorshift, for coefficients and samples
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let single_piece = |mmr: &Mmr| {
+            ChromaMapping::SinglePieceMmr(SinglePieceMmr::of(mmr).expect("one piece in bounds"))
+        };
+
+        for _ in 0..600 {
+            let range = ((next() % 300) as i64, 700 + (next() % 324) as i64);
+            let (cb, cr) = (random_mmr(&mut next, range), random_mmr(&mut next, range));
+            // about one Cr in four keeps the general form
+            let cr_mapping = match next() % 4 {
+                0 => ChromaMapping::Mmr(cr.clone()),
+                _ => single_piece(&cr),
+            };
+            let bl = BlMapping {
+                luma: Vec::new(),
+                cb: single_piece(&cb),
+                cr: cr_mapping,
+            };
+            let rows: [Vec<u16>; 3] =
+                [(); 3].map(|_| (0..50).map(|_| (next() % 1024) as u16).collect());
+
+            let (cb_sums, cr_sums) = mapped_chroma(&bl, &rows[0], &rows[1], &rows[2]);
+            for (x, (&cb_sum, &cr_sum)) in cb_sums.iter().zip(&cr_sums).enumerate() {
+                let samples = [rows[0][x], rows[1][x], rows[2][x]];
+                let general_cb = cb.mapped_chroma(ChromaComponent::Cb, samples);
+                let general_cr = cr.mapped_chroma(ChromaComponent::Cr, samples);
+                assert_eq!(cb_sum, i32::from(general_cb), "Cb of {samples:?}");
+                assert_eq!(cr_sum, i32::from(general_cr), "Cr of {samples:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_mmr_of_more_pieces_wider_ranges_or_larger_sums_keeps_the_general_form() {
+        let piece = MmrPiece {
+            order: 1,
+            constant: 0,
+            coefficients: [[0; MMR_TERMS_PER_ORDER]; MMR_MAX_ORDER],
+        };
+        let general_mmr = |pieces: usize, last: i64| Mmr {
+            pivots: (0..=pieces as i64)
+                .map(|i| i * last / pieces as i64)
+                .collect(),
+            pieces: vec![piece.clone(); pieces],
+            ranges: [(0, last); 3],
+            coefficient_log2_denom: LOG2_DENOM,
+        };
+        assert!(SinglePieceMmr::of(&general_mmr(1, 1023)).is_some());
+        assert!(SinglePieceMmr::of(&general_mmr(2, 1023)).is_none());
+        assert!(SinglePieceMmr::of(&general_mmr(1, 1024)).is_none());
+
+        // the constant's term is 2^20, so a constant of 2^43 may overflow
+        let with_constant = |constant| {
+            let pieces = vec![MmrPiece {
+                constant,
+                ..piece.clone()
+            }];
+            SinglePieceMmr::of(&Mmr {
+                pieces,
+                ..general_mmr(1, 1023)
+            })
+        };
+        assert!(with_constant((1 << 43) - 1).is_some());
+        assert!(with_constant(1 << 43).is_none());
     }
 
     #[test]
