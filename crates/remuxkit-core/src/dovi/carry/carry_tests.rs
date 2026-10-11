@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 
 use tempfile::TempDir;
 
@@ -394,51 +395,6 @@ fn a_carry_that_was_asked_for_rpus_fails_on_a_source_without_them() {
 }
 
 #[test]
-fn the_times_are_written_on_the_frame_grid_when_they_lie_on_one() {
-    // 23.976 frames a second, from 83 ms on, as whole milliseconds
-    let frame = 41_708_333;
-    let times = [83, 125, 167, 209, 250, 292].map(|ms| ms * 1_000_000);
-    let rounded = |grid: &[u64]| -> Vec<u64> { grid.iter().copied().map(nearest_millis).collect() };
-    let grid = on_frame_grids(&times, frame);
-    assert_eq!(rounded(&grid), times.map(nearest_millis));
-    let gaps: Vec<u64> = grid.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    assert_eq!(gaps, [frame; 5], "every gap is the frame's duration");
-
-    // a frame left out keeps the grid, and so do finer times
-    let with_a_gap = [0, 42, 125, 167].map(|ms| ms * 1_000_000);
-    let grid = on_frame_grids(&with_a_gap, frame);
-    assert_eq!(grid[2] - grid[1], 2 * frame);
-    assert_eq!(rounded(&grid), [0, 42, 125, 167]);
-    let finer = [0, 41_700_000, 83_400_000, 125_100_000];
-    let grid = on_frame_grids(&finer, frame);
-    assert_eq!(rounded(&grid), [0, 42, 83, 125]);
-
-    // each frame of a variable frame rate is a grid of its own, at its
-    // own time
-    let variable = [0, 40, 100, 133].map(|ms| ms * 1_000_000);
-    assert_eq!(on_frame_grids(&variable, frame), variable);
-    assert!(on_frame_grids(&[], frame).is_empty());
-
-    // the file holds the grid, or the times as they are
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("times.txt");
-    write_timestamps(&file, &times[..2], Some(frame)).unwrap();
-    let written = fs::read_to_string(&file).unwrap();
-    let lines: Vec<&str> = written.lines().collect();
-    assert_eq!(lines[0], "# timestamp format v2");
-    let values = [lines[1], lines[2]].map(|line| line.parse::<f64>().unwrap());
-    assert!(
-        (values[1] - values[0] - 41.708333).abs() < 1e-9,
-        "{values:?}"
-    );
-    write_timestamps(&file, &variable, Some(frame)).unwrap();
-    let written = fs::read_to_string(&file).unwrap();
-    assert_eq!(written, "# timestamp format v2\n0\n40\n100\n133\n");
-    write_timestamps(&file, &variable, Some(0)).unwrap();
-    assert_eq!(fs::read_to_string(&file).unwrap(), written);
-}
-
-#[test]
 fn a_file_that_starts_off_a_millisecond_is_matched_as_ffmpeg_rounds_it() {
     // the file starts at 125.13 ms. ffmpeg writes its frame of 208.54 ms
     // at 83 + 125 ms, and the frame's own time rounds to 209
@@ -457,44 +413,9 @@ fn a_file_that_starts_off_a_millisecond_is_matched_as_ffmpeg_rounds_it() {
 }
 
 #[test]
-fn a_grid_may_start_before_the_first_time_and_a_jump_starts_a_new_grid() {
-    let frame = 41_708_333;
-    let rounded = |grid: &[u64]| -> Vec<u64> { grid.iter().copied().map(nearest_millis).collect() };
-    let gaps =
-        |grid: &[u64]| -> Vec<u64> { grid.windows(2).map(|pair| pair[1] - pair[0]).collect() };
-
-    // these times fit a grid only when it starts 0.2 ms before 0: the
-    // frames at 208 and 333 ms sit below their grid points
-    let early = [0, 42, 83, 125, 167, 208, 250, 292, 333].map(|ms| ms * 1_000_000);
-    let grid = on_frame_grids(&early, frame);
-    assert_eq!(rounded(&grid), early.map(nearest_millis));
-    assert_eq!(grid[0], 0, "no time goes below 0");
-    assert_eq!(gaps(&grid)[1..], [frame; 7]);
-
-    // a jump of 10 ms after the fourth frame: the frames after it lie on
-    // a second grid, and one gap alone is not the frame's
-    let jumped = [0, 42, 83, 125, 177, 219, 260, 302].map(|ms| ms * 1_000_000);
-    let grid = on_frame_grids(&jumped, frame);
-    assert_eq!(rounded(&grid), jumped.map(nearest_millis));
-    let odd_gaps = gaps(&grid).into_iter().filter(|gap| *gap != frame);
-    assert_eq!(odd_gaps.count(), 1);
-}
-
-#[test]
-fn a_time_reads_as_a_clock_and_a_timestamp_as_milliseconds() {
+fn a_time_reads_as_a_clock() {
     assert_eq!(clock_text(723_456), "0:12:03.456");
     assert_eq!(clock_text(3_600_000 + 61_001), "1:01:01.001");
-    assert_eq!(nearest_millis(41_708_333), 42);
-    assert_eq!(nearest_millis(83_400_000), 83);
-    assert_eq!(
-        nearest_millis(41_500_000),
-        42,
-        "a half rounds up, as ffmpeg's does"
-    );
-    assert_eq!(millis_text(42_000_000), "42");
-    assert_eq!(millis_text(41_708_333), "41.708333");
-    assert_eq!(millis_text(83_400_000), "83.4");
-    assert_eq!(millis_text(0), "0");
 }
 
 /// The time of each block of the HEVC track of `file` in nanoseconds,

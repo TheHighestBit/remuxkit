@@ -18,7 +18,7 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-pub(crate) use carry::{Carry, SplicedCarry, write_timestamps};
+pub(crate) use carry::{Carry, SplicedCarry};
 pub(crate) use display_order::is_irap;
 pub(crate) use files::{Hdr10PlusJsonWriter, MeasuredLevel1, write_measured_level1};
 pub use files::{hdr10plus_file, rpu_file};

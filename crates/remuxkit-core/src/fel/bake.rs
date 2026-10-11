@@ -10,7 +10,8 @@ use super::{ComposedTrack, compose_track};
 use crate::backends::ffmpeg::{
     HardwareDecoder, fed_command, leading_frames_warning, read_log_blocking,
 };
-use crate::dovi::{self, Failure, StreamFormat};
+use crate::backends::mkvmerge;
+use crate::dovi::{Failure, StreamFormat};
 use crate::hdr10plus_measure::{FrameMeasurement, MeasuredFiles, MeasuredPicture};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
@@ -190,7 +191,7 @@ fn bake_track(
         write_measurement(&bake.name, measurement, frames, &composed)?;
     }
 
-    dovi::write_timestamps(&bake.timestamps, &times, bake.frame_duration)?;
+    mkvmerge::write_timestamps(&bake.timestamps, &times, bake.frame_duration)?;
     let leading =
         (composed.leading > 0).then(|| leading_frames_warning(&bake.name, composed.leading));
     let warnings = (composed.concealed.into_iter())

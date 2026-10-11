@@ -1,5 +1,9 @@
+mod timestamps;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+pub(crate) use timestamps::{nearest_millis, write_timestamps};
 
 use super::mkvtoolnix;
 use super::{Job, TOOL_TIMEOUT, absolute_input, command, output_within};
