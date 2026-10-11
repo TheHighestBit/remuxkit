@@ -9,8 +9,8 @@ use iced::{Center, Fill, Right};
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
-    ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents,
-    Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
+    ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, FelUse, Hdr10Plus, HdrMetadataFiles,
+    Intents, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
     TrackSelection, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
     class_offers, encode_rules_out, offers, starting_rpu, targets,
 };
@@ -58,6 +58,8 @@ pub enum VideoEdit {
     /// The height field of the size. The picture is scaled down until it
     /// is no taller
     ScaleHeight(u16),
+    /// The Bake FEL switch. `true` is `FelUse::Composed`
+    BakeFel(bool),
     /// The Dolby Vision switch
     DolbyVision(bool),
     /// The RPU source picker. A choice that needs a file comes as
@@ -176,6 +178,13 @@ pub(super) fn edited(
                 ..video_encode::size_fields(encode, probed)
             };
             video_encode::set_scale(encode, fit, probed);
+        }),
+        VideoEdit::BakeFel(on) => with_encode(&mut video, |encode| {
+            encode.fel = Some(if on {
+                FelUse::Composed
+            } else {
+                FelUse::BaseLayer
+            });
         }),
         // A track with no RPUs, no HDR10+ and a picture that cannot be
         // measured is set to its own RPUs anyway. Validation refuses that
@@ -619,12 +628,16 @@ fn header<'a>(
     summary: String,
     action: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let switch = toggler(on)
+    header_line(Some(switch(on, toggle)), name, on, summary, action)
+}
+
+/// A switch at the size of a section header's
+fn switch<'a>(on: bool, toggle: impl Fn(bool) -> Message + 'a) -> Element<'a, Message> {
+    toggler(on)
         .on_toggle(toggle)
         .size(14)
-        .style(theme::toggler::switch);
-
-    header_line(Some(switch.into()), name, on, summary, action)
+        .style(theme::toggler::switch)
+        .into()
 }
 
 /// The first line of a transform that cannot be off. It shows the
@@ -910,10 +923,11 @@ fn widget<'a>(
             let source = sources.get(track.source)?.audio(track.id)?;
             encode::view(track, source, intents)
         }
-        Offer::VideoEncode { .. } => {
+        Offer::VideoEncode { fel_default, .. } => {
             let track = track?;
             let (_, probed) = probed(track)?;
-            video_encode::view(track, probed, intents, crop_detections.get(&track))
+            let detection = crop_detections.get(&track);
+            video_encode::view(track, probed, intents, detection, fel_default)
         }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
@@ -956,7 +970,7 @@ fn dot<'a>() -> text::Text<'a, Theme> {
 mod tests {
     use super::*;
     use remuxkit_core::probe::{BitstreamInfo, Hdr10Info, HdrMetadataFile, RpuInfo, Track};
-    use remuxkit_core::testing::{dolby_vision_7, hdr10, info};
+    use remuxkit_core::testing::{brighter_fel, dolby_vision_7, hdr10, info, matroska_info};
 
     /// A Matroska file holding the profile 7 FEL track
     fn probe() -> MediaInfo {
@@ -1422,6 +1436,40 @@ mod tests {
         // turning the encode off leaves the set at 8.1
         let off = apply(Some(encoded), VideoEdit::Encode(false));
         assert_eq!(source_and_target(&off), converted);
+    }
+
+    #[test]
+    fn the_dolby_vision_target_follows_the_bake_fel_switch() {
+        // a FEL that brightens the picture, which an HEVC encode bakes by
+        // default
+        let probe = matroska_info(vec![brighter_fel(0)]);
+        let none = HdrMetadataFiles::new();
+        let apply = |current, edit| apply_to(&probe, &none, current, edit);
+        let target = |video: &VideoIntents| video.dolby_vision.as_ref().map(|dv| dv.target);
+        let fel = |video: &VideoIntents| video.encode.and_then(|encode| encode.fel);
+
+        // the bake leaves one layer, so the RPUs are converted to 8.1
+        let encoded = apply(None, VideoEdit::Encode(true));
+        assert_eq!(
+            (fel(&encoded), target(&encoded)),
+            (None, Some(DvTarget::Profile81))
+        );
+
+        // the base layer alone may keep its mapping
+        let base_layer = apply(Some(encoded), VideoEdit::BakeFel(false));
+        assert_eq!(fel(&base_layer), Some(FelUse::BaseLayer));
+        let mapped = apply(
+            Some(base_layer),
+            VideoEdit::Target(DvTarget::Profile81Mapped),
+        );
+        assert_eq!(target(&mapped), Some(DvTarget::Profile81Mapped));
+
+        // a baked picture is already mapped
+        let baked = apply(Some(mapped), VideoEdit::BakeFel(true));
+        assert_eq!(
+            (fel(&baked), target(&baked)),
+            (Some(FelUse::Composed), Some(DvTarget::Profile81))
+        );
     }
 
     #[test]

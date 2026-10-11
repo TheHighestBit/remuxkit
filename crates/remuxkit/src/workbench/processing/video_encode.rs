@@ -3,7 +3,7 @@ use iced::widget::{button, column, pick_list, row, text, text_input};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
-    Intents, PictureCrop, Preset, ScaleToFit, TrackRef, VideoCodec, VideoEncode, X265Preset,
+    FelUse, Intents, PictureCrop, Preset, ScaleToFit, TrackRef, VideoCodec, VideoEncode, X265Preset,
 };
 
 use super::{Side, VideoEdit, fact, number, number_input};
@@ -254,14 +254,18 @@ fn crf_field<'a>(encode: VideoEncode, on_crf: impl Fn(u8) -> Message + 'a) -> El
         .into()
 }
 
-/// The encode section of a video track: the switch, then the codec, the
-/// CRF, the preset, the crop and the size. `detection` is the track's crop
-/// detection that is running, or that ended without a crop
+/// The encode section of a video track: its switch, then the codec, the
+/// CRF, the preset, the crop, the size and the Bake FEL switch.
+/// `detection` is the track's crop detection that is running, or that
+/// ended without a crop. `fel_default` is the FEL use of an encode whose
+/// `fel` is `None`. A track without both layers has no `fel_default`, and
+/// no Bake FEL switch
 pub(super) fn view<'a>(
     track: TrackRef,
     source: &VideoTrack,
     intents: Option<&Intents>,
     detection: Option<&CropDetection>,
+    fel_default: Option<FelUse>,
 ) -> Element<'a, Message> {
     let set = intents.and_then(Intents::video_encode);
     let edit = move |edit| Message::VideoEdit(track, edit);
@@ -325,6 +329,17 @@ pub(super) fn view<'a>(
     .spacing(6)
     .align_y(Center);
 
+    // the switch is for an encode that carries Dolby Vision
+    let fel_default = fel_default.filter(|_| encode.codec.carries_dynamic_metadata());
+    let bake_fel = fel_default.map(|default| {
+        let baked = encode.fel.unwrap_or(default) == FelUse::Composed;
+        let switch = super::switch(baked, move |bake| edit(VideoEdit::BakeFel(bake)));
+        let tip = "encode with the FEL composed in · composing every frame takes a while";
+        let switch = widgets::tipped(switch, Some(tip.to_owned()));
+
+        super::labelled("Bake FEL", switch)
+    });
+
     let body = column![
         header,
         super::labelled("Codec", super::picker(codec)),
@@ -335,6 +350,7 @@ pub(super) fn view<'a>(
     ]
     .extend(failure)
     .push(super::labelled("Size", size_line))
+    .extend(bake_fel)
     .spacing(8);
 
     super::section(body, true)
