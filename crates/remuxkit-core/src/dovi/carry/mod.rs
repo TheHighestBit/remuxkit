@@ -56,6 +56,9 @@ pub(crate) struct Carry {
     /// are
     pub(crate) dolby_vision: Option<DolbyVision>,
     pub(crate) hdr10plus: Option<Hdr10Plus>,
+    /// Whether the carry only adds metadata the source track lacks: RPUs
+    /// to a track without them, or HDR10+ to one without it
+    pub(crate) injects: bool,
     /// The RPU file written in place of the track's RPUs
     pub(crate) rpu_in: Option<PathBuf>,
     /// The HDR10+ JSON written in place of the track's metadata

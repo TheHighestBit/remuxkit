@@ -955,6 +955,7 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
         preset,
         crop: None,
         scale: None,
+        fel: None,
     })
 }
 
@@ -1295,6 +1296,7 @@ mod tests {
                 preset,
                 crop: None,
                 scale: None,
+                fel: None,
             })
         };
         let input = TrackRef::input;

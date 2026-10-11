@@ -1,5 +1,7 @@
 use std::ops::RangeInclusive;
 
+use super::FelUse;
+
 /// The track encoded anew by ffmpeg
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VideoEncode {
@@ -13,6 +15,10 @@ pub struct VideoEncode {
     /// The size the cropped picture is scaled down to fit in
     #[serde(default)]
     pub scale: Option<ScaleToFit>,
+    /// What a track with an enhancement layer is encoded from. `None`
+    /// takes the track's default
+    #[serde(default)]
+    pub fel: Option<FelUse>,
 }
 
 impl VideoEncode {
@@ -350,6 +356,7 @@ mod tests {
             preset: Preset::X265(X265Preset::Slow),
             crop,
             scale,
+            fel: None,
         }
     }
 
@@ -378,6 +385,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
             }),
+            fel: None,
         };
         assert_eq!(av1, expected);
 

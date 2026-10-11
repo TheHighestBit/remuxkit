@@ -2,14 +2,15 @@ use std::slice::from_ref;
 
 use crate::plan::PlanContext;
 use crate::probe::{
-    BitstreamInfo, ContainerCrop, HdrMetadataFile, MediaInfo, RpuInfo, Track, VideoTrack,
+    BitstreamInfo, ContainerCrop, Enhancement, HdrMetadataFile, MediaInfo, RpuInfo, Track,
+    VideoTrack,
 };
 use crate::spec::{
-    ActiveArea, Destination, DolbyVision, DvTarget, ExtractRef, Extraction, Hdr10Plus,
+    ActiveArea, Destination, DolbyVision, DvTarget, ExtractRef, Extraction, FelUse, Hdr10Plus,
     HdrMetadataFiles, Intents, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, SpecError,
     TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
 };
-use crate::testing::{audio, dolby_vision_7, hdr10, matroska_info, plan_context};
+use crate::testing::{audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, plan_context};
 
 const VIDEO: TrackRef = TrackRef::input(0);
 
@@ -53,6 +54,7 @@ fn x265(crf: u8) -> VideoEncode {
         preset: Preset::X265(X265Preset::Slow),
         crop: None,
         scale: None,
+        fel: None,
     }
 }
 
@@ -63,6 +65,7 @@ fn svt_av1(crf: u8) -> VideoEncode {
         preset: Preset::SvtAv1(4),
         crop: None,
         scale: None,
+        fel: None,
     }
 }
 
@@ -457,6 +460,7 @@ fn an_rpu_file_on_an_encoded_profile_7_track_names_no_layer() {
             active_area: None,
             level6: None,
             mapped: false,
+            el_units: false,
         },
     };
     let from_file = VideoIntents {
@@ -472,6 +476,119 @@ fn an_rpu_file_on_an_encoded_profile_7_track_names_no_layer() {
     };
 
     assert_eq!(keeping(&p7, from_file).validate(&context), Ok(()));
+}
+
+/// `matroska` with `testing::brighter_fel` on a PQ picture, which an HEVC
+/// encode bakes by default
+fn baked_by_default() -> MediaInfo {
+    matroska(brighter_fel(0), |video| {
+        video.color.transfer = Some("smpte2084".to_owned());
+    })
+}
+
+/// `encode` with `fel` chosen
+fn choosing(encode: VideoEncode, fel: FelUse) -> VideoEncode {
+    VideoEncode {
+        fel: Some(fel),
+        ..encode
+    }
+}
+
+#[test]
+fn a_bake_writes_the_tracks_rpus_at_8_1_or_none() {
+    let fel = baked_by_default();
+    for target in [DvTarget::Profile81, DvTarget::Removed] {
+        assert_eq!(refused(&fel, encoded_to(x265(18), target)), [], "{target}");
+    }
+
+    // RPUs left at profile 7 name a layer the bake leaves out, and a
+    // mapping would map the baked picture again
+    let error = SpecError::BakeDolbyVisionTarget { track: VIDEO };
+    assert_eq!(refused(&fel, encoded(x265(18))), from_ref(&error));
+    for target in [DvTarget::Mel, DvTarget::Profile81Mapped] {
+        let set = encoded_to(x265(18), target);
+        assert_eq!(refused(&fel, set), from_ref(&error), "{target}");
+    }
+
+    // an encode of the base layer alone drops the enhancement layer
+    let base_layer = choosing(x265(18), FelUse::BaseLayer);
+    assert_eq!(
+        refused(&fel, encoded(base_layer)),
+        [SpecError::EncodeDropsEnhancementLayer { track: VIDEO }]
+    );
+    let set = encoded_to(base_layer, DvTarget::Profile81Mapped);
+    assert_eq!(refused(&fel, set), []);
+
+    assert_eq!(
+        error.to_string(),
+        "track 0 bakes its FEL into one layer: convert its Dolby Vision to 8.1 or remove it"
+    );
+}
+
+#[test]
+fn a_bake_composes_by_the_tracks_own_rpus() {
+    let fel = baked_by_default();
+    let rpus = HdrMetadataFile::Rpu {
+        count: 100,
+        first: RpuInfo {
+            profile: 7,
+            enhancement: Some(Enhancement::Fel),
+            dm_version: 2,
+            active_area: None,
+            level6: None,
+            mapped: true,
+            el_units: false,
+        },
+    };
+    let from_file = |encode| VideoIntents {
+        dolby_vision: Some(DolbyVision {
+            source: RpuSource::File("other.rpu.bin".into()),
+            target: DvTarget::Profile81,
+            ..DolbyVision::default()
+        }),
+        ..encoded(encode)
+    };
+    let context = PlanContext {
+        sources: vec![fel.clone()],
+        files: HdrMetadataFiles::from([("other.rpu.bin".into(), Ok(rpus))]),
+    };
+    let checked = |encode| keeping(&fel, from_file(encode)).validate(&context);
+    let error = SpecError::BakeForeignRpus { track: VIDEO };
+
+    assert_eq!(checked(x265(18)), Err(vec![error.clone()]));
+    assert_eq!(checked(choosing(x265(18), FelUse::BaseLayer)), Ok(()));
+    assert_eq!(
+        error.to_string(),
+        "track 0 bakes its FEL, which needs the track's own RPUs, not RPUs from a file or generated ones"
+    );
+}
+
+#[test]
+fn a_bake_needs_both_layers_in_the_frames_and_an_hevc_encode() {
+    // the fixture's RPU alone, with no enhancement layer beside it
+    let composed = choosing(x265(18), FelUse::Composed);
+    let set = encoded_to(composed, DvTarget::Profile81);
+    let error = SpecError::BakeWithoutLayers { track: VIDEO };
+    assert_eq!(refused(&profile_7(), set), from_ref(&error));
+    let from_mp4 = refused(&in_mp4(baked_by_default()), encoded(composed));
+    assert_eq!(from_mp4, from_ref(&error));
+    assert_eq!(
+        error.to_string(),
+        "track 0 bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska file"
+    );
+
+    // AV1 is baked only when asked to, and then refused
+    assert_eq!(refused(&baked_by_default(), encoded(svt_av1(25))), []);
+    let av1 = choosing(svt_av1(25), FelUse::Composed);
+    let error = SpecError::BakeCodec {
+        track: VIDEO,
+        codec: VideoCodec::Av1,
+    };
+    assert_eq!(refused(&baked_by_default(), encoded(av1)), from_ref(&error));
+    assert_eq!(
+        error.to_string(),
+        "track 0 bakes its FEL into AV1, and only an HEVC encode takes a bake"
+    );
 }
 
 #[test]

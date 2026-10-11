@@ -268,6 +268,7 @@ mod tests {
             max_fall: Some(400),
             min_luminance: Some(0.005),
             max_luminance: Some(1000.0),
+            mastering_primaries: None,
         });
         video.common.frames = Some(1000);
         video.common.duration_secs = Some(41.7);

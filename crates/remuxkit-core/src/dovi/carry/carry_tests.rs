@@ -71,6 +71,7 @@ pub(super) fn plain_carry(dir: &TempDir) -> Carry {
             source: (3840, 2160),
             encoded: (3840, 2160),
         },
+        injects: false,
     }
 }
 
@@ -539,6 +540,7 @@ pub(super) fn ultrafast_hevc() -> VideoEncode {
         preset: Preset::X265(X265Preset::UltraFast),
         crop: None,
         scale: None,
+        fel: None,
     }
 }
 
@@ -557,6 +559,7 @@ fn reading_pass(input: PathBuf) -> Conversion {
         rpu_out: None,
         hdr10plus_out: None,
         generate: None,
+        injects: false,
     }
 }
 

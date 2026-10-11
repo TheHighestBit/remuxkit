@@ -53,6 +53,7 @@ fn green_mile_dv_and_atmos() {
                 max_frame_average_light_level: 0,
             }),
             mapped: false,
+            el_units: false,
         })
     );
 

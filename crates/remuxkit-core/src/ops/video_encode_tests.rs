@@ -44,6 +44,7 @@ fn film() -> MediaInfo {
             active_area: None,
             level6: None,
             mapped: false,
+            el_units: false,
         });
         video.bitstream = Some(BitstreamInfo {
             hdr10plus: true,
@@ -84,6 +85,7 @@ fn svt_av1() -> VideoEncode {
         preset: Preset::SvtAv1(4),
         crop: None,
         scale: None,
+        fel: None,
     }
 }
 

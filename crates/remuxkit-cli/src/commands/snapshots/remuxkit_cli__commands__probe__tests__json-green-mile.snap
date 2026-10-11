@@ -69,7 +69,25 @@ expression: json_report(&info)
           "max_cll": 1114,
           "max_fall": 109,
           "min_luminance": 0.004999999888241291,
-          "max_luminance": 4000.0
+          "max_luminance": 4000.0,
+          "mastering_primaries": {
+            "red": [
+              0.6800000071525574,
+              0.3199999928474426
+            ],
+            "green": [
+              0.26499998569488525,
+              0.6899999976158142
+            ],
+            "blue": [
+              0.15000000596046448,
+              0.05999999865889549
+            ],
+            "white_point": [
+              0.3127000033855438,
+              0.32899999618530273
+            ]
+          }
         },
         "dovi": {
           "profile": 8,
@@ -86,7 +104,25 @@ expression: json_report(&info)
             "max_cll": 1114,
             "max_fall": 109,
             "min_luminance": 0.005,
-            "max_luminance": 4000.0
+            "max_luminance": 4000.0,
+            "mastering_primaries": {
+              "red": [
+                0.68,
+                0.32
+              ],
+              "green": [
+                0.265,
+                0.69
+              ],
+              "blue": [
+                0.15,
+                0.06
+              ],
+              "white_point": [
+                0.3127,
+                0.329
+              ]
+            }
           },
           "color": {
             "primaries": "bt2020",
@@ -112,7 +148,8 @@ expression: json_report(&info)
             "max_content_light_level": 0,
             "max_frame_average_light_level": 0
           },
-          "mapped": false
+          "mapped": false,
+          "el_units": false
         },
         "header": {
           "default_duration": 41708333,

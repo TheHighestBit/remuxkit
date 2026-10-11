@@ -397,6 +397,7 @@ mod tests {
                         max_frame_average_light_level: 1180,
                     }),
                     mapped: true,
+                    el_units: false,
                 }),
                 HdrFormat::DolbyVision(DvProfile::P7)
             )

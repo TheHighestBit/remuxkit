@@ -238,10 +238,9 @@ pub struct RawFrameSideData {
 
     pub max_content: Option<u32>, // 1114 (MaxCLL, nits)
     pub max_average: Option<u32>, // 109 (MaxFALL, nits)
-    #[serde(default, deserialize_with = "de_from_str")]
-    pub min_luminance: Option<Rational>, // "5368709/1073741824" (nits)
-    #[serde(default, deserialize_with = "de_from_str")]
-    pub max_luminance: Option<Rational>, // "4000/1" (nits)
+    /// The mastering display's fields, when the side data is one
+    #[serde(flatten)]
+    pub mastering: RawMasteringDisplay,
 }
 
 /// Root of `mkvmerge -J` identification output
@@ -708,6 +707,19 @@ pub struct Hdr10Info {
     pub max_fall: Option<u32>,      // brightest frame average, nits
     pub min_luminance: Option<f64>, // mastering display floor, nits
     pub max_luminance: Option<f64>, // mastering display peak, nits
+    /// The mastering display's primaries. `None` when the metadata leaves
+    /// out one of them
+    pub mastering_primaries: Option<MasteringPrimaries>,
+}
+
+/// The CIE 1931 x and y of a mastering display's primaries and of its
+/// white point
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct MasteringPrimaries {
+    pub red: (f64, f64),
+    pub green: (f64, f64),
+    pub blue: (f64, f64),
+    pub white_point: (f64, f64),
 }
 
 impl Hdr10Info {
@@ -766,6 +778,7 @@ impl VideoTrack {
             max_fall: record.max_fall.or(sei.max_fall),
             min_luminance: record.min_luminance.or(sei.min_luminance),
             max_luminance: record.max_luminance.or(sei.max_luminance),
+            mastering_primaries: record.mastering_primaries.or(sei.mastering_primaries),
         }
         .partial_level6()
     }
@@ -817,6 +830,9 @@ pub struct RpuInfo {
     /// Whether the mapping curves change the picture. Profile 8.1 carries
     /// an identity mapping
     pub mapped: bool,
+    /// Whether the access unit of the RPU also holds NAL units of the
+    /// enhancement layer, of type 63. An RPU read from an RPU file has none
+    pub el_units: bool,
 }
 
 /// The L6 ST 2086 fallback values of an RPU. The luminances are in nits,
@@ -1142,6 +1158,7 @@ mod tests {
             max_fall: None,
             min_luminance: Some(0.005),
             max_luminance: Some(4000.0),
+            mastering_primaries: None,
         };
         assert_eq!(
             hdr10.level6(),
@@ -1266,6 +1283,7 @@ mod tests {
             max_fall: None,
             min_luminance: Some(0.005),
             max_luminance: Some(4000.0),
+            mastering_primaries: None,
         };
         video.bitstream = Some(BitstreamInfo {
             hdr10: Some(sei),
@@ -1292,6 +1310,7 @@ mod tests {
             max_fall: Some(400),
             min_luminance: None,
             max_luminance: None,
+            mastering_primaries: None,
         });
         video.bitstream = Some(BitstreamInfo {
             hdr10: Some(Hdr10Info {

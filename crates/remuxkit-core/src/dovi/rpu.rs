@@ -54,6 +54,7 @@ pub(crate) fn describe(rpu: &DoviRpu) -> RpuInfo {
         active_area,
         level6,
         mapped: rpu.rpu_data_mapping.as_ref().is_some_and(mapped),
+        el_units: false,
     }
 }
 
@@ -126,6 +127,10 @@ impl PictureChange {
 pub(crate) struct Edits {
     cm29: bool,
     mode: Option<ConversionMode>,
+    /// Whether every RPU's mapping becomes the identity after the
+    /// conversion. The conversion to 8.1 removes the mapping of a FEL's
+    /// RPUs and keeps a MEL's
+    remove_mapping: bool,
     level6: Option<Level6>,
     /// What an encode does to the picture the L5 offsets lie in
     picture: Option<PictureChange>,
@@ -146,6 +151,7 @@ impl Edits {
         let edits = Edits {
             cm29: dolby_vision.cm_version == Some(CmVersion::V29),
             mode,
+            remove_mapping: false,
             level6: dolby_vision.level6,
             picture: None,
             active_area: dolby_vision.active_area,
@@ -177,6 +183,19 @@ impl Edits {
         })
     }
 
+    /// `edits` with every RPU's mapping removed after the conversion. A
+    /// baked picture is already mapped, so its RPUs map by the identity
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "planning, still to come, bakes a track")
+    )]
+    pub(crate) fn removing_every_mapping(edits: Option<Edits>) -> Edits {
+        Edits {
+            remove_mapping: true,
+            ..edits.unwrap_or_default()
+        }
+    }
+
     /// The RPU NAL `nal` with the edits applied, as a NAL again
     pub(crate) fn rewrite(&self, nal: Nal) -> Result<NalBuf, String> {
         let mut rpu = DoviRpu::parse_unspec62_nalu(nal).map_err(|e| e.to_string())?;
@@ -190,6 +209,9 @@ impl Edits {
         }
         if let Some(mode) = self.mode {
             rpu.convert_with_mode(mode)?;
+        }
+        if self.remove_mapping {
+            rpu.remove_mapping();
         }
         if let Some(l6) = self.level6
             && let Some(dm) = rpu.vdr_dm_data.as_mut()
@@ -255,6 +277,7 @@ mod tests {
                     max_frame_average_light_level: 1180,
                 }),
                 mapped: true,
+                el_units: false,
             }
         );
 
@@ -332,6 +355,30 @@ mod tests {
         );
         assert_eq!(Edits::of(&target(DvTarget::Removed)), None, "Removed drops");
         assert!(edits.rewrite(b"junk").is_err());
+    }
+
+    #[test]
+    fn a_bake_removes_the_mapping_of_every_rpu() {
+        let edits_to = |target| {
+            Edits::of(&DolbyVision {
+                target,
+                ..DolbyVision::default()
+            })
+        };
+        // the fixture's FEL, made a MEL, keeps its mapping at 8.1
+        let fel = rpu_nal("transformers");
+        let mel = edits_to(DvTarget::Mel).unwrap().rewrite(&fel).unwrap();
+        let converted = edits_to(DvTarget::Profile81)
+            .unwrap()
+            .rewrite(&mel)
+            .unwrap();
+        assert!(rpu_info(&converted).unwrap().mapped);
+
+        let baked = Edits::removing_every_mapping(edits_to(DvTarget::Profile81));
+        let info = rpu_info(&baked.rewrite(&mel).unwrap()).unwrap();
+        assert_eq!((info.profile, info.mapped), (8, false));
+        let unconverted = Edits::removing_every_mapping(None).rewrite(&mel).unwrap();
+        assert!(!rpu_info(&unconverted).unwrap().mapped);
     }
 
     #[test]

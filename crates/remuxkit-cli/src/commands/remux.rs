@@ -1416,6 +1416,7 @@ mod tests {
             preset: Preset::SvtAv1(6),
             crop: None,
             scale: None,
+            fel: None,
         }
     }
 
@@ -1429,6 +1430,7 @@ mod tests {
             preset: Preset::X265(X265Preset::Slow),
             crop: None,
             scale: None,
+            fel: None,
         };
         let crop = PictureCrop {
             left: 0,

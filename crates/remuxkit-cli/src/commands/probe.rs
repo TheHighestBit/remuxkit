@@ -312,6 +312,7 @@ mod tests {
                 max_fall: Some(109),
                 min_luminance: Some(0.005),
                 max_luminance: Some(4000.0),
+                mastering_primaries: None,
             }),
             dovi: None,
             bitstream: None,

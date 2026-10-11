@@ -33,6 +33,16 @@ pub(crate) const STAGING_SUFFIX: &str = ".remuxkit-tmp";
 /// The engine words of a copy that converts a track and encodes another
 const CONVERTING_AND_ENCODING_ENGINES: &str = "dolby_vision, ffmpeg";
 
+/// The title and the verb of a pass over the frames' metadata. A pass that
+/// only adds metadata the track lacks injects it. Any other converts
+fn pass_title(injects: bool) -> (&'static str, &'static str) {
+    if injects {
+        ("inject", "injecting")
+    } else {
+        ("convert", "converting")
+    }
+}
+
 /// One tool run of a job; the frontends only ever see its [`StepInfo`]
 pub(crate) enum Step {
     /// Extracts tracks and attachments from one source file
@@ -251,14 +261,26 @@ impl Step {
             Step::Rewrite(rewrite) if rewrite.conversions.is_empty() => {
                 ("encode", "encoding", "ffmpeg", StepKind::Transform)
             }
-            Step::Rewrite(rewrite) if !rewrite.encodes.is_empty() => (
-                "convert",
-                "converting",
-                CONVERTING_AND_ENCODING_ENGINES,
-                StepKind::Transform,
-            ),
-            Step::Convert(_) | Step::Rewrite(_) | Step::Carry(_) => {
-                ("convert", "converting", dovi::ENGINE, StepKind::Transform)
+            Step::Rewrite(rewrite) if !rewrite.encodes.is_empty() => {
+                let (title, verb) = pass_title(rewrite.injects());
+                (
+                    title,
+                    verb,
+                    CONVERTING_AND_ENCODING_ENGINES,
+                    StepKind::Transform,
+                )
+            }
+            Step::Rewrite(rewrite) => {
+                let (title, verb) = pass_title(rewrite.injects());
+                (title, verb, dovi::ENGINE, StepKind::Transform)
+            }
+            Step::Convert(conversion) => {
+                let (title, verb) = pass_title(conversion.injects);
+                (title, verb, dovi::ENGINE, StepKind::Transform)
+            }
+            Step::Carry(carry) => {
+                let (title, verb) = pass_title(carry.injects);
+                (title, verb, dovi::ENGINE, StepKind::Transform)
             }
             Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
             Step::MeasureHdr10Plus(_) => ("measure", "measuring", "ffmpeg", StepKind::Transform),

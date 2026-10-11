@@ -270,6 +270,7 @@ mod tests {
             active_area: None,
             level6: None,
             mapped: false,
+            el_units: false,
         }
     }
 

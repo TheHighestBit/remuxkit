@@ -615,6 +615,7 @@ mod tests {
             preset: Preset::SvtAv1(6),
             crop: None,
             scale: None,
+            fel: None,
         };
         let mut opts = extract_opts();
         opts.encode.encode = vec![(TrackRef::input(0), Encode::Video(av1))];

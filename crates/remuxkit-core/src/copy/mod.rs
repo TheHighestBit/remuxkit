@@ -35,6 +35,17 @@ pub(crate) struct Rewrite {
     pub(crate) edits: CopyEdits,
 }
 
+impl Rewrite {
+    /// Whether every converted and carried track only gets metadata it
+    /// lacks
+    pub(crate) fn injects(&self) -> bool {
+        let conversions = self.conversions.iter().map(|c| c.injects);
+        let carries = self.carries.iter().map(|c| c.injects);
+
+        conversions.chain(carries).all(|injects| injects)
+    }
+}
+
 /// One ffmpeg of the copy. It reads the feed of one source track on its
 /// stdin. It writes the track's kept encodes on its stdout as one Matroska
 /// stream. It writes each encoded extraction of the track to a file
@@ -625,6 +636,7 @@ mod tests {
             preset: Preset::X265(X265Preset::UltraFast),
             crop: None,
             scale: None,
+            fel: None,
         };
         let refused = EncodedTrack::Video {
             stream: 0,

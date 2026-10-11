@@ -2080,6 +2080,7 @@ mod tests {
             preset: Preset::X265(X265Preset::Slow),
             crop: None,
             scale: None,
+            fel: None,
         };
 
         let plain = lines(encoded(x265));
@@ -2308,6 +2309,7 @@ mod tests {
                         active_area: Some([0, 0, 280, 280]),
                         level6: None,
                         mapped,
+                        el_units: false,
                     },
                 }),
             )])
@@ -2370,6 +2372,7 @@ mod tests {
             active_area: None,
             level6: None,
             mapped: false,
+            el_units: false,
         });
         assert_eq!(
             video_lines(&p81, dv(from_file(DvTarget::Keep)), &holding(8, false)),

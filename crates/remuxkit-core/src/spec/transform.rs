@@ -1,7 +1,9 @@
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
-use super::{HdrMetadataFiles, TrackRef, VideoEncode, validate};
+use super::{
+    FelUse, HdrMetadataFiles, TrackRef, VideoEncode, bakes_fel, default_fel_use, validate,
+};
 use crate::probe::{
     ColorInfo, ContainerInfo, DvProfile, Enhancement, HdrMetadataFile, MediaInfo, RpuInfo,
     SpatialAudio, TrackHeader, TrackKind, VideoTrack,
@@ -883,6 +885,9 @@ pub enum Offer {
         height: u32,
         pix_fmt: Option<String>,
         interlaced: bool,
+        /// What the encode starts from when its `fel` is `None`. `None`
+        /// for a track without both layers of a bake
+        fel_default: Option<FelUse>,
     },
 }
 
@@ -947,6 +952,7 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
             height,
             pix_fmt: video.pix_fmt.clone(),
             interlaced: is_interlaced(video),
+            fel_default: default_fel_use(video, container),
         });
     }
     // the pass reads HEVC, and only out of these two containers
@@ -1022,11 +1028,15 @@ pub(crate) fn encode_carries_dynamic_metadata(
 
 /// Whether the encode that `intents` asks of `video` rules `target` out
 /// for RPUs from `source`. `container` is the file the track is in.
-/// Profile 7 RPUs describe an enhancement layer. An encode holds the base
-/// layer only. `Keep` and `Mel` would leave the track's own RPUs at
+///
+/// Without a bake, profile 7 RPUs describe an enhancement layer that the
+/// encode drops. `Keep` and `Mel` would leave the track's own RPUs at
 /// profile 7. RPUs from a file and generated RPUs name no enhancement
-/// layer, so nothing is ruled out for them. False when `intents` asks for
-/// no encode, and when the pass does not carry RPUs across the encode
+/// layer, so nothing is ruled out for them.
+///
+/// A bake rules out every target but the track's own RPUs at 8.1, and
+/// `Removed`. False when `intents` asks for no encode, and when the pass
+/// does not carry RPUs across the encode
 pub fn encode_rules_out(
     source: &RpuSource,
     target: DvTarget,
@@ -1034,11 +1044,17 @@ pub fn encode_rules_out(
     intents: Option<&VideoIntents>,
     container: &ContainerInfo,
 ) -> bool {
-    let encoded = intents.is_some_and(|set| set.encode.is_some());
+    let Some(encode) = intents.and_then(|set| set.encode) else {
+        return false;
+    };
+    if bakes_fel(encode, video, container) {
+        let own_rpus_at_8_1 = *source == RpuSource::Track && target == DvTarget::Profile81;
+        return !own_rpus_at_8_1 && target != DvTarget::Removed;
+    }
+
     let layered = video.rpu.is_some_and(|rpu| rpu.profile == 7);
 
     *source == RpuSource::Track
-        && encoded
         && layered
         && matches!(target, DvTarget::Keep | DvTarget::Mel)
         && encode_carries_dynamic_metadata(video, intents, container)
@@ -1259,7 +1275,7 @@ mod tests {
     use super::*;
     use crate::probe::{HdrFormat, RpuInfo, Track};
     use crate::spec::{Preset, VideoCodec};
-    use crate::testing::{dolby_vision_7, info};
+    use crate::testing::{brighter_fel, dolby_vision_7, info, matroska_info, x265_encode};
 
     #[test]
     fn every_audio_and_subtitle_track_is_offered_a_sync_whatever_its_container() {
@@ -1710,6 +1726,7 @@ mod tests {
             preset: Preset::SvtAv1(4),
             crop: None,
             scale: None,
+            fel: None,
         };
         assert_eq!(
             set,
@@ -1963,6 +1980,7 @@ mod tests {
             height: 800,
             pix_fmt: Some("yuv420p10le".to_owned()),
             interlaced: false,
+            fel_default: None,
         };
         assert_eq!(offers(video, &probe).first(), Some(&encode));
         assert!(!encode.class_wide(), "each track has its own picture");
@@ -1983,6 +2001,50 @@ mod tests {
         assert!(!bare.is_empty());
     }
 
+    /// A Matroska file whose track 0 is `testing::brighter_fel`, which an
+    /// HEVC encode bakes by default
+    fn baked_by_default() -> MediaInfo {
+        matroska_info(vec![brighter_fel(0)])
+    }
+
+    #[test]
+    fn an_encode_of_both_layers_is_offered_with_what_it_starts_from() {
+        let offered = offers(TrackRef::input(0), &baked_by_default());
+        let Some(Offer::VideoEncode { fel_default, .. }) = offered.first() else {
+            panic!("an encode is offered first: {offered:?}");
+        };
+        assert_eq!(*fel_default, Some(FelUse::Composed));
+    }
+
+    #[test]
+    fn a_bake_rules_out_every_target_but_the_tracks_own_rpus_at_8_1_and_none() {
+        let probe = baked_by_default();
+        let video = probe.video(0).unwrap();
+        let encoded = VideoIntents {
+            encode: Some(x265_encode()),
+            ..VideoIntents::default()
+        };
+        let rules_out = |source: &RpuSource, target| {
+            encode_rules_out(source, target, video, Some(&encoded), &probe.container)
+        };
+
+        let own = RpuSource::Track;
+        assert!(!rules_out(&own, DvTarget::Profile81));
+        assert!(!rules_out(&own, DvTarget::Removed));
+        for target in [
+            DvTarget::Keep,
+            DvTarget::Mel,
+            DvTarget::Profile81Mapped,
+            DvTarget::Profile84,
+        ] {
+            assert!(rules_out(&own, target), "{target}");
+        }
+
+        let file = RpuSource::File("other.rpu.bin".into());
+        assert!(rules_out(&file, DvTarget::Profile81));
+        assert!(!rules_out(&file, DvTarget::Removed));
+    }
+
     #[test]
     fn a_set_of_either_kind_names_its_encode() {
         let ac3 = AudioEncode {
@@ -1996,6 +2058,7 @@ mod tests {
             preset: Preset::SvtAv1(4),
             crop: None,
             scale: None,
+            fel: None,
         };
         let audio = Intents::of(TrackKind::Audio).with_audio_encode(Some(ac3));
         let video = Intents::Video(VideoIntents {
@@ -2057,6 +2120,7 @@ mod tests {
                         active_area: None,
                         level6: None,
                         mapped,
+                        el_units: false,
                     },
                 }),
             );
@@ -2162,6 +2226,7 @@ mod tests {
                 preset: codec.presets()[0],
                 crop: None,
                 scale: None,
+                fel: None,
             }),
             ..VideoIntents::default()
         };

@@ -27,6 +27,7 @@ fn starting_encode_to(codec: VideoCodec) -> VideoEncode {
         preset,
         crop: None,
         scale: None,
+        fel: None,
     }
 }
 

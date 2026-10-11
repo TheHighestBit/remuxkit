@@ -310,6 +310,7 @@ mod tests {
             preset: Preset::X265(X265Preset::UltraFast),
             crop: None,
             scale: None,
+            fel: None,
         };
         let hdr10 = StaticHdr10 {
             mastering_display: Some(P3_1000),

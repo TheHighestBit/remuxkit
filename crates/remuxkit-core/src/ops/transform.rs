@@ -14,8 +14,8 @@ use crate::probe::{
 use crate::spec::{
     CmVersion, DolbyVision, DvTarget, Edit, Encode, ExtractRef, Hdr10Plus, HdrMetadataFiles,
     Intents, PeakSource, PictureCrop, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    TrackTransform, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu, kept_values,
-    starting_rpu,
+    TrackTransform, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu, has_hdr10plus,
+    kept_values, starting_rpu,
 };
 
 /// One track's conversion: the passes that make its stream what the spec
@@ -41,6 +41,8 @@ pub(crate) struct Chain {
     /// The track's HDR10+ extraction. The last pass writes it. A chain with
     /// no pass has its measuring step write it
     pub(crate) hdr10plus_out: Option<PathBuf>,
+    /// Whether the passes only add metadata the track lacks
+    pub(crate) injects: bool,
 }
 
 /// RPUs generated from HDR10+ metadata
@@ -209,7 +211,8 @@ impl Pass {
     ///
     /// `name` is how a message names the track. `made_before` holds the
     /// metadata files that the steps before the passes write. The carry
-    /// reads no encode and writes no file. The caller sets those fields
+    /// reads no encode, writes no file and is not marked as injecting. The
+    /// caller sets those fields
     fn carry_of(
         &self,
         name: String,
@@ -244,6 +247,7 @@ impl Pass {
             rpu_out: None,
             hdr10plus_out: None,
             picture: *picture,
+            injects: false,
         })
     }
 
@@ -264,8 +268,9 @@ impl Pass {
 
     /// The Dolby Vision pass from `input` to `output`, with the intents
     /// of this pass and the metadata files it writes into the frames. It
-    /// writes no metadata file. `made_before` holds the metadata files that
-    /// the steps before the passes write
+    /// writes no metadata file, and is not marked as injecting. The caller
+    /// sets those fields. `made_before` holds the metadata files that the
+    /// steps before the passes write
     fn conversion(
         &self,
         input: PathBuf,
@@ -289,6 +294,7 @@ impl Pass {
             rpu_out: None,
             hdr10plus_out: None,
             generate: None,
+            injects: false,
         }
     }
 
@@ -357,9 +363,11 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
     let track_out = extracted(ExtractRef::Track(track));
 
     let container = &probe.container;
+    // TODO: an encode that bakes the FEL is planned as a Step::Bake
     let encode = set.and_then(|set| set.encode);
     let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
     let measures_hdr10plus = set.is_some_and(|set| set.hdr10plus == Some(Hdr10Plus::Measured));
+    let injects = set.is_some_and(|set| only_adds_metadata(video, set));
     let generates_from_measurement =
         dolby_vision.is_some_and(|dv| matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. }));
     let hdr10plus_measure = (measures_hdr10plus || generates_from_measurement)
@@ -382,6 +390,7 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
             extraction: None,
             rpu_out: None,
             hdr10plus_out,
+            injects,
         });
     }
 
@@ -437,7 +446,28 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
         extraction,
         rpu_out,
         hdr10plus_out,
+        injects,
     })
+}
+
+/// Whether the passes that `set` asks of `video` only add metadata it
+/// lacks: RPUs to a track without them, or HDR10+ to one without it. They
+/// then change none of the track's own metadata
+fn only_adds_metadata(video: &VideoTrack, set: &VideoIntents) -> bool {
+    let (has_rpus, has_hdr10plus) = (video.rpu.is_some(), has_hdr10plus(video));
+    let dolby_vision = set.dolby_vision.as_ref();
+    let changes_rpus = has_rpus && dolby_vision.is_some_and(|dv| !dv.asks_nothing());
+    let adds_rpus = !has_rpus
+        && dolby_vision
+            .is_some_and(|dv| dv.source != RpuSource::Track && dv.target != DvTarget::Removed);
+    let changes_hdr10plus = has_hdr10plus && set.hdr10plus.is_some();
+    let adds_hdr10plus = !has_hdr10plus
+        && matches!(
+            set.hdr10plus,
+            Some(Hdr10Plus::File(_) | Hdr10Plus::Measured)
+        );
+
+    (adds_rpus || adds_hdr10plus) && !changes_rpus && !changes_hdr10plus
 }
 
 /// The bare stream a chain wrote for the remux
@@ -501,6 +531,7 @@ impl Chain {
                     converting(Conversion {
                         rpu_out,
                         hdr10plus_out,
+                        injects: self.injects,
                         ..pass.conversion(input, format, number, written, &made_before)
                     })
                 }
@@ -519,6 +550,7 @@ impl Chain {
                         timestamps: timestamps.clone(),
                         rpu_out,
                         hdr10plus_out,
+                        injects: self.injects,
                         ..carry
                     })
                 }
@@ -555,11 +587,13 @@ impl Chain {
             Some(carry) => Rewritten::Carry(Carry {
                 rpu_out,
                 hdr10plus_out,
+                injects: self.injects,
                 ..carry
             }),
             None => Rewritten::Conversion(Conversion {
                 rpu_out,
                 hdr10plus_out,
+                injects: self.injects,
                 ..pass.conversion(source.to_owned(), format, Some(number), None, &made_before)
             }),
         }
@@ -696,6 +730,7 @@ impl Generated {
                     rpu_out: None,
                     hdr10plus_out: None,
                     generate: Some(generate),
+                    injects: false,
                 });
             }
         };
@@ -1635,6 +1670,7 @@ mod tests {
             active_area: None,
             level6: None,
             mapped: false,
+            el_units: false,
         };
         let mut files = HdrMetadataFiles::new();
         files.insert(

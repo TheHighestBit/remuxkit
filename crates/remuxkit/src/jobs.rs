@@ -878,8 +878,18 @@ fn parts<'a>(c: &Change, nested: bool) -> Parts<'a> {
     let mut verb = String::new();
     let mut subject = Vec::new();
     let mut detail = Vec::new();
+    // every transform shares the wand, so its line names the transform
+    let names_verb = matches!(c, Change::Transform { .. });
     for s in c.spans() {
         let into = match s.part {
+            Part::Verb if names_verb => {
+                let name = text(s.text.clone())
+                    .size(theme::text::SMALL)
+                    .style(theme::text::dim);
+                detail.push(name.into());
+                verb = s.text;
+                continue;
+            }
             Part::Verb => {
                 verb = s.text;
                 continue;

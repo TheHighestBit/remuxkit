@@ -9,8 +9,9 @@ use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
     DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
     Rates, Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync,
-    TrackTransform, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
-    default_layout, encode_carries_dynamic_metadata, encode_rules_out, same_path,
+    TrackTransform, VideoCodec, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus,
+    carries_rpu, default_layout, encode_carries_dynamic_metadata, encode_rules_out,
+    has_bakeable_layers, same_path,
 };
 use crate::backends::{mkvextract, mkvmerge};
 use crate::changes::{Change, changes};
@@ -308,6 +309,28 @@ pub enum SpecError {
         "track {track} is encoded, which drops its enhancement layer: convert its Dolby Vision to 8.1 or remove it"
     )]
     EncodeDropsEnhancementLayer { track: TrackRef },
+
+    /// The bake reads both layers out of the frames of a profile 7 HEVC
+    /// track in a Matroska file
+    #[error(
+        "track {track} bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska file"
+    )]
+    BakeWithoutLayers { track: TrackRef },
+
+    #[error("track {track} bakes its FEL into {codec}, and only an HEVC encode takes a bake")]
+    BakeCodec { track: TrackRef, codec: VideoCodec },
+
+    /// The bake composes each frame by its own RPU
+    #[error(
+        "track {track} bakes its FEL, which needs the track's own RPUs, not RPUs from a file or generated ones"
+    )]
+    BakeForeignRpus { track: TrackRef },
+
+    /// A baked track has one layer. Its picture is already mapped
+    #[error(
+        "track {track} bakes its FEL into one layer: convert its Dolby Vision to 8.1 or remove it"
+    )]
+    BakeDolbyVisionTarget { track: TrackRef },
 
     #[error(
         "track {track} is encoded to {codec}, and nothing writes Dolby Vision or HDR10+ into {codec}"
@@ -959,6 +982,7 @@ fn video_encode_blockers(
         preset,
         crop,
         scale,
+        fel: _,
     } = encode;
     let mut errors = Vec::new();
 
@@ -1041,8 +1065,45 @@ fn video_encode_blockers(
     let dolby_vision = set.dolby_vision.as_ref();
     let source = dolby_vision.map_or(&RpuSource::Track, |dv| &dv.source);
     let target = dolby_vision.map_or(DvTarget::Keep, |dv| dv.target);
-    if encode_rules_out(source, target, video, Some(set), container) {
+    if bakes_fel(encode, video, container) {
+        errors.extend(bake_blockers(
+            track, codec, source, target, video, container,
+        ));
+    } else if encode_rules_out(source, target, video, Some(set), container) {
         errors.push(SpecError::EncodeDropsEnhancementLayer { track });
+    }
+
+    errors
+}
+
+/// What stops an encode to `codec` from baking the layers of the video
+/// `track`. Its RPUs come from `source` and are written as `target`.
+/// `container` is the file the track is in
+fn bake_blockers(
+    track: TrackRef,
+    codec: VideoCodec,
+    source: &RpuSource,
+    target: DvTarget,
+    video: &VideoTrack,
+    container: &ContainerInfo,
+) -> Vec<SpecError> {
+    // either one stops the bake, so its RPUs are not checked
+    if !has_bakeable_layers(video, container) {
+        return vec![SpecError::BakeWithoutLayers { track }];
+    }
+    if !codec.carries_dynamic_metadata() {
+        return vec![SpecError::BakeCodec { track, codec }];
+    }
+
+    let mut errors = Vec::new();
+    // removed RPUs are written nowhere, wherever they come from
+    if target != DvTarget::Removed {
+        if *source != RpuSource::Track {
+            errors.push(SpecError::BakeForeignRpus { track });
+        }
+        if target != DvTarget::Profile81 {
+            errors.push(SpecError::BakeDolbyVisionTarget { track });
+        }
     }
 
     errors
@@ -2207,6 +2268,7 @@ mod tests {
             active_area: None,
             level6: None,
             mapped: true,
+            el_units: false,
         }
     }
 
@@ -3335,6 +3397,7 @@ mod tests {
                 active_area: Some([0, 0, 280, 280]),
                 level6: None,
                 mapped,
+                el_units: false,
             },
         }
     }
@@ -3528,6 +3591,7 @@ mod tests {
             max_fall: Some(400),
             min_luminance: Some(0.005),
             max_luminance: Some(1000.0),
+            mastering_primaries: None,
         });
         assert_eq!(with_dv(&mastered, generate(None), &none), Ok(()));
         // the frames' HDR10+ has no blocks to take a peak from

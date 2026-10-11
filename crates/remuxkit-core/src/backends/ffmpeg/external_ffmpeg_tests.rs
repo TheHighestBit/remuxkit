@@ -676,6 +676,7 @@ fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
         preset: codec.presets()[0],
         crop: None,
         scale: None,
+        fel: None,
     };
 
     EncodedTrack::Video {

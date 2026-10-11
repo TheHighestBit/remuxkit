@@ -282,6 +282,7 @@ mod tests {
             preset: Preset::SvtAv1(4),
             crop: None,
             scale: None,
+            fel: None,
         };
         spec.transforms = vec![TrackTransform {
             track: TrackRef::input(0),

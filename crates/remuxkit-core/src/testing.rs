@@ -7,8 +7,8 @@ use crate::matroska::{FrameBuf, id};
 use crate::plan::PlanContext;
 use crate::probe::{
     self, Attachment, AudioTrack, ColorInfo, ContainerInfo, DoviInfo, DvProfile, Enhancement,
-    HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack, Track,
-    TrackCommon, VideoTrack,
+    Hdr10Info, HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack,
+    Track, TrackCommon, VideoTrack,
 };
 use crate::spec::{HdrMetadataFiles, Preset, VideoCodec, VideoEncode, X265Preset};
 use crate::tools::Tools;
@@ -300,6 +300,25 @@ pub fn dolby_vision_7(index: u32) -> Track {
                 max_frame_average_light_level: 1180,
             }),
             mapped: true,
+            el_units: false,
+        });
+    }
+    track
+}
+
+/// `dolby_vision_7` with NAL units of the enhancement layer beside its
+/// first RPU. The base layer's HDR10 metadata says 1000 nits. The FEL's
+/// L6 says a 4000-nit master, so an HEVC encode bakes it by default
+pub fn brighter_fel(index: u32) -> Track {
+    let mut track = dolby_vision_7(index);
+    if let Track::Video(v) = &mut track {
+        v.rpu.as_mut().expect("the track has an RPU").el_units = true;
+        v.hdr10 = Some(Hdr10Info {
+            max_cll: Some(1000),
+            max_fall: Some(400),
+            min_luminance: Some(0.005),
+            max_luminance: Some(1000.0),
+            mastering_primaries: None,
         });
     }
     track
@@ -327,6 +346,7 @@ pub fn x265_encode() -> VideoEncode {
         preset: Preset::X265(X265Preset::Slow),
         crop: None,
         scale: None,
+        fel: None,
     }
 }
 

@@ -110,6 +110,9 @@ pub(crate) struct Conversion {
     /// The RPU file made from the HDR10+ metadata, for the pass that reads
     /// it as `rpu_in`
     pub(crate) generate: Option<Generate>,
+    /// Whether the pass only adds metadata the track lacks: RPUs to a track
+    /// without them, or HDR10+ to one without it
+    pub(crate) injects: bool,
 }
 
 /// Why a pass stopped short
@@ -375,6 +378,7 @@ mod tests {
             rpu_out: None,
             hdr10plus_out: None,
             generate: None,
+            injects: false,
         };
 
         convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
@@ -420,6 +424,7 @@ mod tests {
             rpu_out: None,
             hdr10plus_out: None,
             generate: None,
+            injects: false,
         };
 
         let mut seen = Vec::new();
@@ -484,6 +489,7 @@ mod tests {
             rpu_out: None,
             hdr10plus_out: None,
             generate: None,
+            injects: false,
         };
         convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         let ours = std::fs::read(conversion.output.as_ref().unwrap()).unwrap();

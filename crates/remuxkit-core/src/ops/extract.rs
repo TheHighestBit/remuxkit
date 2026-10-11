@@ -880,6 +880,7 @@ mod tests {
                 preset,
                 crop: None,
                 scale: None,
+                fel: None,
             };
             spec.transforms = vec![TrackTransform {
                 track: r,
@@ -1036,6 +1037,7 @@ mod tests {
                 active_area: None,
                 level6: None,
                 mapped: false,
+                el_units: false,
             });
             Found::Probed(file)
         };

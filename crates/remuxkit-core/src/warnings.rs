@@ -557,6 +557,7 @@ mod tests {
                 preset,
                 crop: None,
                 scale: None,
+                fel: None,
             };
             TrackTransform {
                 track: TrackRef::input(0),

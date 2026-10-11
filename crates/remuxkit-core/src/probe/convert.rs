@@ -55,14 +55,29 @@ fn frame_hdr10(f: &RawFrame) -> Option<Hdr10Info> {
             }
             Some("Mastering display metadata") => {
                 present = true;
-                info.min_luminance = sd.min_luminance.and_then(Rational::to_f64);
-                info.max_luminance = sd.max_luminance.and_then(Rational::to_f64);
+                let m = &sd.mastering;
+                info.min_luminance = m.min_luminance.and_then(Rational::to_f64);
+                info.max_luminance = m.max_luminance.and_then(Rational::to_f64);
+                info.mastering_primaries = mastering_primaries(m);
             }
             _ => {}
         }
     }
 
     present.then_some(info)
+}
+
+/// The primaries of the mastering display `m`. `None` when `m` leaves
+/// out one of them
+fn mastering_primaries(m: &RawMasteringDisplay) -> Option<MasteringPrimaries> {
+    let coordinate = |value: Option<Rational>| value.and_then(Rational::to_f64);
+
+    Some(MasteringPrimaries {
+        red: (coordinate(m.red_x)?, coordinate(m.red_y)?),
+        green: (coordinate(m.green_x)?, coordinate(m.green_y)?),
+        blue: (coordinate(m.blue_x)?, coordinate(m.blue_y)?),
+        white_point: (coordinate(m.white_point_x)?, coordinate(m.white_point_y)?),
+    })
 }
 
 /// Merges container-native data from `mkvmerge -J`: track enrichment and
@@ -514,6 +529,7 @@ fn hdr10_info(raw: &RawStream) -> Option<Hdr10Info> {
                 present = true;
                 info.min_luminance = m.min_luminance.and_then(Rational::to_f64);
                 info.max_luminance = m.max_luminance.and_then(Rational::to_f64);
+                info.mastering_primaries = mastering_primaries(m);
             }
             _ => {}
         }
@@ -1038,7 +1054,10 @@ mod tests {
             },
             RawFrameSideData {
                 side_data_type: Some("Mastering display metadata".into()),
-                max_luminance: Some("4000/1".parse().unwrap()),
+                mastering: RawMasteringDisplay {
+                    max_luminance: Some("4000/1".parse().unwrap()),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         ];
@@ -1223,6 +1242,31 @@ mod tests {
         assert_eq!(h.max_fall, Some(109));
         assert_eq!(h.max_luminance, Some(4000.0));
         assert!((h.min_luminance.unwrap() - 0.005).abs() < 1e-6);
+        assert_eq!(h.mastering_primaries, None, "the record names no primaries");
+
+        // P3 in a BT.2020 container, the white point D65
+        let coordinate = |text: &str| Some(text.parse().unwrap());
+        let mut display = RawMasteringDisplay {
+            red_x: coordinate("34000/50000"),
+            red_y: coordinate("16000/50000"),
+            green_x: coordinate("13250/50000"),
+            green_y: coordinate("34500/50000"),
+            blue_x: coordinate("7500/50000"),
+            blue_y: coordinate("3000/50000"),
+            white_point_x: coordinate("15635/50000"),
+            white_point_y: coordinate("16450/50000"),
+            ..Default::default()
+        };
+        let p3 = MasteringPrimaries {
+            red: (0.68, 0.32),
+            green: (0.265, 0.69),
+            blue: (0.15, 0.06),
+            white_point: (0.3127, 0.329),
+        };
+        assert_eq!(mastering_primaries(&display), Some(p3));
+        // without the white point's y
+        display.white_point_y = None;
+        assert_eq!(mastering_primaries(&display), None);
 
         let plain = raw("audio");
         assert!(hdr10_info(&plain).is_none(), "no side data, no info");

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use hevc_parser::HevcParser;
 use hevc_parser::hevc::{
-    NAL_AUD, NAL_PPS, NAL_SEI_PREFIX, NAL_SPS, NAL_UNSPEC62, NAL_VPS, NALUnit,
+    NAL_AUD, NAL_PPS, NAL_SEI_PREFIX, NAL_SPS, NAL_UNSPEC62, NAL_UNSPEC63, NAL_VPS, NALUnit,
 };
 use hevc_parser::io::IoProcessor;
 
@@ -16,24 +16,33 @@ use crate::probe::RpuInfo;
 /// How far into a bare stream the first access unit is looked for
 const LIMIT: usize = 64 << 20;
 
-/// The first RPU of the stream, out of its first access unit. `None`
-/// when there is none, or the file cannot be read
+/// The first RPU of the stream, out of its first access unit. Its
+/// `el_units` says whether that access unit holds NAL units of the
+/// enhancement layer. `None` when there is no RPU, or the file cannot be
+/// read
 pub(crate) fn first_rpu(input: &Path, format: StreamFormat, track: Option<u64>) -> Option<RpuInfo> {
     match format {
         StreamFormat::Raw => raw(input),
         StreamFormat::Matroska => {
             let mut source = Source::open(input, track).ok()?;
             let block = source.next().ok()??;
-            block
-                .nals
-                .into_iter()
-                .find_map(|nal| is_rpu(nal).then(|| rpu_info(nal))?)
+            let rpu = (block.nals.iter().copied())
+                .filter(|&nal| is_rpu(nal))
+                .find_map(rpu_info)?;
+            let el_units = block.nals.iter().copied().any(is_el_unit);
+
+            Some(RpuInfo { el_units, ..rpu })
         }
     }
 }
 
 fn is_rpu(nal: Nal) -> bool {
     nal.first().is_some_and(|b| b >> 1 == NAL_UNSPEC62)
+}
+
+/// Whether `nal` is a unit of the enhancement layer, wrapped in NAL type 63
+fn is_el_unit(nal: Nal) -> bool {
+    nal.first().is_some_and(|b| b >> 1 == NAL_UNSPEC63)
 }
 
 fn raw(input: &Path) -> Option<RpuInfo> {
@@ -43,20 +52,27 @@ fn raw(input: &Path) -> Option<RpuInfo> {
         input: input.to_owned(),
         slices: 0,
         bytes: 0,
-        found: None,
+        rpu: None,
+        el_units: false,
     };
-    // the finder stops the read with an error once it knows
+    // the finder stops the read with an error at the end of the first
+    // access unit
     let _ = convert::split(&mut reader, &mut finder, false);
-    finder.found.flatten()
+    let el_units = finder.el_units;
+
+    finder.rpu.map(|rpu| RpuInfo { el_units, ..rpu })
 }
 
-/// Stops at the first RPU, or at the end of the first access unit
+/// Reads the first access unit of a bare stream for its RPU and its
+/// enhancement layer's NAL units. It stops at the end of that access unit
 struct Finder {
     input: PathBuf,
     slices: u32,
     bytes: usize,
-    /// `Some` once the search is over, with the RPU when there was one
-    found: Option<Option<RpuInfo>>,
+    /// The first RPU of the access unit
+    rpu: Option<RpuInfo>,
+    /// Whether the access unit holds NAL units of the enhancement layer
+    el_units: bool,
 }
 
 impl IoProcessor for Finder {
@@ -83,17 +99,19 @@ impl IoProcessor for Finder {
             let next_unit = self.slices > 0
                 && ((NALUnit::is_type_slice(kind) && data.get(2).is_some_and(|b| b & 0x80 != 0))
                     || matches!(kind, NAL_AUD | NAL_VPS | NAL_SPS | NAL_PPS | NAL_SEI_PREFIX));
-            if kind == NAL_UNSPEC62 || next_unit {
-                self.found = Some((kind == NAL_UNSPEC62).then(|| rpu_info(data)).flatten());
+            if next_unit {
                 anyhow::bail!("done");
             }
-            if NALUnit::is_type_slice(kind) {
-                self.slices += 1;
+
+            match kind {
+                NAL_UNSPEC62 if self.rpu.is_none() => self.rpu = rpu_info(data),
+                NAL_UNSPEC63 => self.el_units = true,
+                _ if NALUnit::is_type_slice(kind) => self.slices += 1,
+                _ => {}
             }
         }
         self.bytes += chunk.len();
         if self.bytes > LIMIT {
-            self.found = Some(None);
             anyhow::bail!("done");
         }
         Ok(())
@@ -127,8 +145,27 @@ mod tests {
         let with = write("dv.hevc", &annex_b(&[IDR, &rpu, EL, TRAIL, &rpu, EL]));
         let info = first_rpu(&with, StreamFormat::Raw, None).unwrap();
         assert_eq!(
-            (info.profile, info.enhancement),
-            (7, Some(Enhancement::Fel))
+            (info.profile, info.enhancement, info.el_units),
+            (7, Some(Enhancement::Fel), true)
+        );
+
+        // the EL's units count anywhere in the first access unit, and only
+        // there
+        let el_units = |name, nals: &[Nal]| {
+            let path = write(name, &annex_b(nals));
+            first_rpu(&path, StreamFormat::Raw, None).map(|info| info.el_units)
+        };
+        assert_eq!(
+            el_units("el-first.hevc", &[IDR, EL, &rpu, TRAIL]),
+            Some(true)
+        );
+        assert_eq!(
+            el_units("no-el.hevc", &[IDR, &rpu, TRAIL, &rpu]),
+            Some(false)
+        );
+        assert_eq!(
+            el_units("late-el.hevc", &[IDR, &rpu, TRAIL, EL]),
+            Some(false)
         );
 
         // two access units without an RPU, then one: the search ends
@@ -161,6 +198,15 @@ mod tests {
         assert_eq!(profile(Some(1)), Some(7));
         assert_eq!(profile(None), Some(7));
         assert_eq!(profile(Some(2)), None);
+
+        // the EL's units count anywhere in the first block, and only there
+        let el_units = |blocks: &[&[Nal]]| {
+            std::fs::write(&path, matroska_hevc(&[], blocks)).unwrap();
+            first_rpu(&path, StreamFormat::Matroska, None).map(|info| info.el_units)
+        };
+        assert_eq!(el_units(&[&[IDR, &rpu, EL], &[TRAIL]]), Some(true));
+        assert_eq!(el_units(&[&[IDR, EL, &rpu], &[TRAIL]]), Some(true));
+        assert_eq!(el_units(&[&[IDR, &rpu], &[TRAIL, EL]]), Some(false));
 
         // the search ends with the first block
         std::fs::write(&path, matroska_hevc(&[], &[&[IDR], &[TRAIL, &rpu]])).unwrap();

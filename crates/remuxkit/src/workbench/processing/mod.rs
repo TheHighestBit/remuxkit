@@ -1033,6 +1033,7 @@ mod tests {
                 max_fall: Some(300),
                 min_luminance: Some(0.005),
                 max_luminance: Some(1000.0),
+                mastering_primaries: None,
             }),
             ..BitstreamInfo::default()
         });
@@ -1167,6 +1168,7 @@ mod tests {
                 max_fall: Some(300),
                 min_luminance: None,
                 max_luminance: None,
+                mastering_primaries: None,
             });
         }
         let edited = switched_on(&unmastered, &none, &[VideoEdit::Level6(true)]);
@@ -1203,6 +1205,7 @@ mod tests {
                 active_area: None,
                 level6,
                 mapped: false,
+                el_units: false,
             };
             let file = Ok(HdrMetadataFile::Rpu { count: 10, first });
             HdrMetadataFiles::from([(path.clone(), file)])

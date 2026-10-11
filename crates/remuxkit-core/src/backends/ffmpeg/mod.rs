@@ -858,6 +858,7 @@ progress=end
             preset: Preset::X265(preset),
             crop: None,
             scale: None,
+            fel: None,
         }
     }
 
@@ -898,6 +899,7 @@ progress=end
             preset: Preset::SvtAv1(4),
             crop: None,
             scale: None,
+            fel: None,
         };
         let av1 = EncodedTrack::Video {
             stream: 0,

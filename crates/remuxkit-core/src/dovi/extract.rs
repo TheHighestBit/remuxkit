@@ -268,6 +268,7 @@ mod tests {
             rpu_out,
             hdr10plus_out,
             generate: None,
+            injects: false,
         }
     }
 
