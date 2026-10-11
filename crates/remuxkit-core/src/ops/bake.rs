@@ -142,10 +142,11 @@ pub(crate) fn baked_hdr10(source: &VideoTrack) -> Hdr10Info {
 }
 
 /// Gives `video` the static HDR10 metadata of its bake, in the container's
-/// record, in the frames' SEI and in mkvmerge's header. The steps after a
-/// bake describe the baked track by it. Verify checks the output's track
-/// against it. Plan no bake from it. Its HDR10 metadata already holds the
-/// L6 values, so its FEL no longer reads as brighter
+/// record, in the frames' SEI and in mkvmerge's header. The header gets
+/// only the values it already holds. The steps after a bake describe the
+/// baked track by it. Verify checks the output's track against it. Plan
+/// no bake from it. Its HDR10 metadata already holds the L6 values, so its
+/// FEL no longer reads as brighter
 pub(crate) fn describe_as_baked(video: &mut VideoTrack) {
     let hdr10 = baked_hdr10(video);
     video.hdr10 = Some(hdr10);
@@ -156,10 +157,17 @@ pub(crate) fn describe_as_baked(video: &mut VideoTrack) {
     if let Some(header) = &mut video.header {
         // Matroska stores a luminance as a 32-bit float
         let stored = |nits: f64| f64::from(nits as f32);
-        header.max_content_light = hdr10.max_cll.map(u64::from);
-        header.max_frame_light = hdr10.max_fall.map(u64::from);
-        header.min_luminance = hdr10.min_luminance.map(stored);
-        header.max_luminance = hdr10.max_luminance.map(stored);
+        replace_if_set(&mut header.max_content_light, hdr10.max_cll.map(u64::from));
+        replace_if_set(&mut header.max_frame_light, hdr10.max_fall.map(u64::from));
+        replace_if_set(&mut header.min_luminance, hdr10.min_luminance.map(stored));
+        replace_if_set(&mut header.max_luminance, hdr10.max_luminance.map(stored));
+    }
+}
+
+/// Sets `field` to `value` when `field` holds a value
+fn replace_if_set<T>(field: &mut Option<T>, value: Option<T>) {
+    if field.is_some() {
+        *field = value;
     }
 }
 

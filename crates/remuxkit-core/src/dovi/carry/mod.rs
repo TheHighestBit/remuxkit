@@ -200,6 +200,9 @@ pub(crate) struct Carrying {
     extracts: Option<Extracts>,
     /// Whether the carry fails when the source frames hold no RPU
     requires_rpus: bool,
+    /// Whether the encoded frames are a bake's. The bake has already
+    /// warned of the frames it left out before the first keyframe
+    baked: bool,
 }
 
 impl Carrying {
@@ -228,6 +231,7 @@ impl Carrying {
             repeated_hdr10plus: Vec::new(),
             extracts: Extracts::new(carry.rpu_out.clone(), carry.hdr10plus_out.clone(), None),
             requires_rpus: carry.dolby_vision.is_some() && carry.rpu_in.is_none(),
+            baked: carry.baked,
         })
     }
 
@@ -392,7 +396,7 @@ impl Carrying {
         }
 
         let mut warnings = Vec::new();
-        if leading > 0 {
+        if leading > 0 && !self.baked {
             warnings.push(leading_frames_warning(&self.name, leading));
         }
 
