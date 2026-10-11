@@ -61,12 +61,13 @@ pub(super) async fn detect_crops(
     Ok(())
 }
 
-/// Fails for a `--crop` or a `--scale` of a track without a video
-/// `--encode`
+/// Fails for a `--crop`, a `--scale` or a `--fel` of a track without a
+/// video `--encode`
 fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
     let crops = encodes.crop.iter().map(|(t, _)| ("--crop", *t));
     let scales = encodes.scale.iter().map(|(t, _)| ("--scale", *t));
-    for (cli_option, track) in crops.chain(scales) {
+    let fel_uses = encodes.fel.iter().map(|(t, _)| ("--fel", *t));
+    for (cli_option, track) in crops.chain(scales).chain(fel_uses) {
         match of(&encodes.encode, track) {
             Some(Encode::Video(_)) => {}
             Some(Encode::Audio(_)) => {
@@ -81,7 +82,8 @@ fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
 
 /// One transform per video track that a CLI option names. The track's
 /// Dolby Vision, HDR10+ and `--encode` CLI options all go into that one
-/// transform. A video encode gets the track's `--crop` and `--scale`
+/// transform. A video encode gets the track's `--crop`, `--scale` and
+/// `--fel`
 pub(super) fn add_video_transforms(
     spec: &mut RemuxSpec,
     opts: &DolbyVisionOpts,
@@ -113,6 +115,7 @@ pub(super) fn add_video_transforms(
     )?;
     twice("--crop", encodes.crop.iter().map(|(t, _)| *t))?;
     twice("--scale", encodes.scale.iter().map(|(t, _)| *t))?;
+    twice("--fel", encodes.fel.iter().map(|(t, _)| *t))?;
     require_video_encodes(encodes)?;
 
     let mut tracks = opts.tracks();
@@ -218,6 +221,7 @@ pub(super) fn add_video_transforms(
         let encode = encode.map(|(_, encode)| VideoEncode {
             crop,
             scale: of(&encodes.scale, track),
+            fel: of(&encodes.fel, track),
             ..encode
         });
 

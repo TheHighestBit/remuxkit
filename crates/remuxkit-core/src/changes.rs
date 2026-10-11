@@ -4,13 +4,15 @@ use crate::estimate::encoded_size;
 use crate::languages;
 use crate::plan::PlanContext;
 use crate::probe::display::{file_name, format_size};
-use crate::probe::{DvProfile, Enhancement, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack};
+use crate::probe::{
+    ContainerInfo, DvProfile, Enhancement, Level6, MediaInfo, TrackCommon, TrackKind, VideoTrack,
+};
 use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
     HdrMetadataFiles, Intents, Preset, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    VideoEncode, VideoIntents, attachment_name, crf_label, derived_baseline, has_hdr10plus,
-    kbps_label, kept_values, starting_rpu,
+    VideoEncode, VideoIntents, attachment_name, bakes_fel, crf_label, derived_baseline,
+    has_hdr10plus, kbps_label, kept_values, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -166,6 +168,8 @@ pub enum TransformChange {
         /// The width and height of the scaled picture, when the encode
         /// scales it down
         scaled: Option<(u32, u32)>,
+        /// Whether the encode bakes the track's two layers into one
+        baked: bool,
     },
 }
 
@@ -416,6 +420,7 @@ impl Change {
                         to,
                         cropped,
                         scaled,
+                        baked,
                     } => line
                         .verb("encode")
                         .joiner(": ")
@@ -433,6 +438,9 @@ impl Change {
                         })
                         .maybe(*scaled, |line, (width, height)| {
                             line.joiner(" · ").quiet(format!("{width}×{height}"))
+                        })
+                        .maybe(baked.then_some(()), |line, ()| {
+                            line.joiner(" · ").quiet("FEL baked")
                         }),
                 }
             }
@@ -642,7 +650,7 @@ fn transform_changes(
     if let Some(set) = intents.video()
         && let Some(video) = probe.video(track.id)
     {
-        changes.extend(video_changes(set, video, files));
+        changes.extend(video_changes(set, video, &probe.container, files));
     }
 
     changes
@@ -658,10 +666,12 @@ fn transform_changes(
 }
 
 /// What the set intents do to `video`, the track as the probe saw it.
-/// `files` holds what a picked RPU and/or HDR10+ file was read to hold
+/// `container` is the file the track is in. `files` holds what a picked
+/// RPU and/or HDR10+ file was read to hold
 fn video_changes(
     set: &VideoIntents,
     video: &VideoTrack,
+    container: &ContainerInfo,
     files: &HdrMetadataFiles,
 ) -> Vec<TransformChange> {
     let mut changes = Vec::new();
@@ -676,6 +686,7 @@ fn video_changes(
             to,
             cropped,
             scaled: (encoded != unscaled).then_some(encoded),
+            baked: bakes_fel(to, video, container),
         });
     }
     if let Some(dv) = &set.dolby_vision {

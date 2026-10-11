@@ -591,11 +591,12 @@ mod tests {
     use super::*;
     use crate::Crop;
     use crate::commands::transform::detect_crops;
-    use remuxkit_core::probe::TrackKind;
+    use remuxkit_core::probe::{Track, TrackKind};
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
-        ExtractRef, Extraction, Hdr10Plus, Intents, PeakSource, PictureCrop, Preset, RpuSource,
-        ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
+        ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, PeakSource, PictureCrop, Preset,
+        RpuSource, ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents,
+        X265Preset,
     };
     use remuxkit_core::testing::{
         dev_tools, fixture, jpeg_file, letterboxed_file, plan_context, png_file,
@@ -1481,7 +1482,50 @@ mod tests {
     }
 
     #[test]
-    fn a_crop_a_scale_and_a_downmix_each_need_an_encode_of_their_kind() {
+    fn dry_run_renders_an_encode_that_bakes_the_fel() {
+        let mut info = fixture("transformers");
+        // the fixture records its first RPU without the NAL units of the
+        // enhancement layer beside it
+        let Track::Video(probed) = &mut info.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        probed.rpu.as_mut().unwrap().el_units = true;
+        let video = TrackRef::input(0);
+        let x265 = VideoEncode {
+            codec: VideoCodec::Hevc,
+            crf: 18,
+            preset: Preset::X265(X265Preset::Slow),
+            crop: None,
+            scale: None,
+            fel: None,
+        };
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(x265))];
+        opts.encode.fel = vec![(video, FelUse::Composed)];
+        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Profile81)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+        assert_eq!(
+            spec.transforms[0].intents.video_encode(),
+            Some(VideoEncode {
+                fel: Some(FelUse::Composed),
+                ..x265
+            })
+        );
+
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-transformers-baked", rendered);
+    }
+
+    #[test]
+    fn a_crop_a_scale_a_fel_and_a_downmix_each_need_an_encode_of_their_kind() {
         let info = fixture("green-mile");
         let error = |opts: &RemuxOpts| {
             build_spec(
@@ -1510,6 +1554,10 @@ mod tests {
         assert_eq!(error(&opts), "--crop: track 0 has no --encode");
 
         opts.encode.crop.clear();
+        opts.encode.fel = vec![(video, FelUse::Composed)];
+        assert_eq!(error(&opts), "--fel: track 0 has no --encode");
+
+        opts.encode.fel.clear();
         opts.encode.encode = vec![(audio, encode(AudioCodec::Flac, None))];
         opts.encode.scale = vec![(audio, scale)];
         assert_eq!(error(&opts), "--scale: track 1 has an audio --encode");

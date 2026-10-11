@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
-    AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, Level6, PeakSource,
+    AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, FelUse, Level6, PeakSource,
     PictureCrop, Preset, Rational, ScaleToFit, TrackRef, TrackSync, VideoCodec, VideoEncode,
     X265Preset,
 };
@@ -336,6 +336,7 @@ impl RemuxOpts {
         let downmixes = self.encode.downmix.iter().map(|(t, _)| ("--downmix", *t));
         let crops = self.encode.crop.iter().map(|(t, _)| ("--crop", *t));
         let scales = self.encode.scale.iter().map(|(t, _)| ("--scale", *t));
+        let fel_uses = self.encode.fel.iter().map(|(t, _)| ("--fel", *t));
         let syncs = self.sync.iter().map(|(t, _)| ("--sync", *t));
         let extractions = [
             ("--extract", &self.extract),
@@ -354,6 +355,7 @@ impl RemuxOpts {
             .chain(downmixes)
             .chain(crops)
             .chain(scales)
+            .chain(fel_uses)
             .chain(syncs)
             .chain(extracted)
             .collect()
@@ -592,6 +594,15 @@ struct EncodeOpts {
     /// stands for 1920x1080 and `720p` for 1280x720 (repeatable)
     #[arg(long = "scale", value_parser = parse_scale, value_name = "ID:WIDTHxHEIGHT")]
     scale: Vec<(TrackRef, ScaleToFit)>,
+
+    /// What the encode of a profile 7 FEL track starts from, as
+    /// `ID:composed` or `ID:base-layer`. `composed` bakes the picture the
+    /// two layers compose into one layer. `base-layer` encodes the base
+    /// layer alone. Without `--fel`, an HEVC encode bakes a FEL that makes
+    /// the picture brighter than its base layer. Composing every frame
+    /// takes a while (repeatable)
+    #[arg(long = "fel", value_parser = parse_fel, value_name = "ID:composed|ID:base-layer")]
+    fel: Vec<(TrackRef, FelUse)>,
 }
 
 impl EncodeOpts {
@@ -685,7 +696,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --encode 1.1:ac3,640 --name \"1.1:AC-3 5.1\"
 
   Encode the video to HEVC, cut off its black bars and scale it down to 1080p:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --crop 0:0,0,276,276 --scale 0:1080p";
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --crop 0:0,0,276,276 --scale 0:1080p
+
+  Encode a profile 7 video with its FEL baked in, as profile 8.1:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --fel 0:composed --dolby-vision 0:8.1";
 
 const EXTRACT_EXAMPLES: &str = "Examples:
   Write the English SDH subtitles beside the input, as in.en.sdh.sup:
@@ -992,6 +1006,21 @@ fn parse_crop(s: &str) -> Result<(TrackRef, Crop), String> {
     };
 
     Ok((id, Crop::Offsets(offsets)))
+}
+
+/// "0:composed" -> (0, the composed picture); "0:base-layer" -> (0, the
+/// base layer alone)
+fn parse_fel(s: &str) -> Result<(TrackRef, FelUse), String> {
+    let expected = || format!("expected ID:composed or ID:base-layer, got `{s}`");
+    let (id, name) = s.split_once(':').ok_or_else(expected)?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+    let fel = match name {
+        "composed" => FelUse::Composed,
+        "base-layer" => FelUse::BaseLayer,
+        _ => return Err(expected()),
+    };
+
+    Ok((id, fel))
 }
 
 /// "0:1920x1080" -> (0, 1920 by 1080); "0:1080p" is 1920 by 1080 and
@@ -1396,6 +1425,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_fel_uses() {
+        let input = TrackRef::input;
+        assert_eq!(parse_fel("0:composed"), Ok((input(0), FelUse::Composed)));
+        assert_eq!(parse_fel("0:base-layer"), Ok((input(0), FelUse::BaseLayer)));
+        assert!(parse_fel("x:composed").is_err());
+        for bad in ["0", "0:", "0:baked", "0:base_layer"] {
+            assert_eq!(
+                parse_fel(bad),
+                Err(format!(
+                    "expected ID:composed or ID:base-layer, got `{bad}`"
+                ))
+            );
+        }
+    }
+
+    #[test]
     fn parses_downmixes() {
         let input = TrackRef::input;
 
@@ -1442,12 +1487,15 @@ mod tests {
             "0:0,0,276,276",
             "--scale",
             "0:1080p",
+            "--fel",
+            "0:composed",
         ]) else {
             panic!("the video encode CLI options parse");
         };
         assert_eq!(opts.encode.video_encodes().count(), 1);
         assert_eq!(opts.encode.crop.len(), 1);
         assert_eq!(opts.encode.scale.len(), 1);
+        assert_eq!(opts.encode.fel, [(input(0), FelUse::Composed)]);
     }
 
     #[test]
