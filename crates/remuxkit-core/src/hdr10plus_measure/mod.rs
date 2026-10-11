@@ -217,6 +217,9 @@ struct MeasuringLoop {
     lms: MaxLms,
     blocks: LumaBlocks,
     shot_cuts: ShotCuts,
+    /// The block sums of the frame being added. The detector hands back
+    /// the buffer of the frame before
+    block_sums: Vec<u32>,
     bands: Vec<Band>,
     workers: ThreadPool,
     scenes: MeasuredScenes,
@@ -245,6 +248,7 @@ impl MeasuringLoop {
             lms: MaxLms::new(),
             blocks,
             shot_cuts: ShotCuts::new(blocks),
+            block_sums: Vec::with_capacity(blocks.len()),
             bands: bands(&blocks, width, height),
             workers,
             scenes: MeasuredScenes::new(name),
@@ -261,6 +265,7 @@ impl MeasuringLoop {
             lms,
             blocks,
             shot_cuts,
+            block_sums,
             bands,
             workers,
             scenes,
@@ -280,17 +285,17 @@ impl MeasuringLoop {
         });
 
         let mut statistics = scenes.spare.pop().unwrap_or_else(FrameStatistics::new);
-        let mut sums = Vec::with_capacity(blocks.len());
+        block_sums.clear();
         for band in bands.iter_mut() {
             statistics.take_band(&mut band.statistics);
-            sums.extend_from_slice(&band.sums);
+            block_sums.extend_from_slice(&band.sums);
         }
 
         let edges: Vec<&BandEdges> = bands.iter().map(|band| &band.edges).collect();
         statistics.leave_out(bars::frame_bars(&edges));
 
         scenes.undecided.push_back(statistics);
-        match shot_cuts.add_frame(sums) {
+        match shot_cuts.add_frame(block_sums) {
             Some(opens_scene) => scenes.place_oldest(opens_scene, eotf),
             None => Ok(()),
         }

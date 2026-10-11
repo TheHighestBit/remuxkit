@@ -44,6 +44,8 @@ const BLACK_UNITS: u32 = 1;
 pub(crate) struct FrameStatistics {
     /// How many pixels have each maxRGB, rounded up to a unit
     histogram: Vec<u32>,
+    /// The brightest unit counted. The histogram holds no pixel above it
+    brightest_unit: u32,
     pixels: u64,
     /// The sum of the pixels' linear maxRGB
     sum: f64,
@@ -61,6 +63,7 @@ impl FrameStatistics {
     pub(crate) fn new() -> FrameStatistics {
         FrameStatistics {
             histogram: vec![0; UNIT_COUNT],
+            brightest_unit: 0,
             pixels: 0,
             sum: 0.0,
             max_lms_sum: 0.0,
@@ -84,6 +87,7 @@ impl FrameStatistics {
             row_pixels.sum += linear;
         }
 
+        self.brightest_unit = self.brightest_unit.max(brightest_units);
         row_pixels.pixels = row.max_linear.len() as u64;
         row_pixels.max_lms_sum = row.max_lms_e.iter().sum();
         row_pixels.max_lms_samples = row.max_lms_e.len() as u64;
@@ -115,10 +119,13 @@ impl FrameStatistics {
     /// Moves every pixel counted in `band` into the frame. `band` is left
     /// with none
     pub(crate) fn take_band(&mut self, band: &mut FrameStatistics) {
-        for (count, taken) in self.histogram.iter_mut().zip(&mut band.histogram) {
+        let counted = ..=band.brightest_unit as usize;
+        let band_counts = &mut band.histogram[counted];
+        for (count, taken) in self.histogram[counted].iter_mut().zip(band_counts) {
             *count += mem::take(taken);
         }
 
+        self.brightest_unit = self.brightest_unit.max(mem::take(&mut band.brightest_unit));
         self.pixels += mem::take(&mut band.pixels);
         self.sum += mem::take(&mut band.sum);
         self.max_lms_sum += mem::take(&mut band.max_lms_sum);
@@ -216,10 +223,13 @@ impl SceneStatistics {
     pub(crate) fn take_frame(&mut self, frame: &mut FrameStatistics) {
         let [frame_point] = percentiles(&frame.histogram, frame.pixels, [FRAME_POINT_SHARE]);
         self.largest_frame_point = self.largest_frame_point.max(frame_point);
-        for (count, taken) in self.histogram.iter_mut().zip(&mut frame.histogram) {
+        let counted = ..=frame.brightest_unit as usize;
+        let frame_counts = &mut frame.histogram[counted];
+        for (count, taken) in self.histogram[counted].iter_mut().zip(frame_counts) {
             *count += u64::from(mem::take(taken));
         }
 
+        frame.brightest_unit = 0;
         self.pixels += mem::take(&mut frame.pixels);
         self.sum += mem::take(&mut frame.sum);
         self.max_lms_sum += mem::take(&mut frame.max_lms_sum);
@@ -376,9 +386,15 @@ fn percentiles<const N: usize>(
 
 /// `linear` rounded up to a unit. Every pixel at or below `linear` stays
 /// at or below the unit. 8.5.2 asks for at least J % of the pixels at or
-/// below each percentile
+/// below each percentile. The rounding up avoids `f64::ceil`. On baseline
+/// x86-64, `f64::ceil` is a call into the C runtime
 fn units_up(linear: f64) -> u32 {
-    ((linear * f64::from(LARGEST_UNIT)).ceil() as u32).min(LARGEST_UNIT)
+    let units = linear * f64::from(LARGEST_UNIT);
+    let whole = units as u32;
+
+    whole
+        .saturating_add(u32::from(f64::from(whole) < units))
+        .min(LARGEST_UNIT)
 }
 
 fn units_half_up(linear: f64) -> u32 {
@@ -412,10 +428,7 @@ impl BlockMeans {
     /// Adds the next row of pixels. `max_e` holds each pixel's largest of
     /// R', G' and B'. Columns that fill no block are left out
     pub(crate) fn add_row(&mut self, max_e: &[f64]) {
-        for (sum, block) in self.sums.iter_mut().zip(max_e.chunks_exact(self.side)) {
-            *sum += block.iter().sum::<f64>();
-        }
-
+        add_row_to_block_sums(self.side, &mut self.sums, max_e);
         self.rows += 1;
         if self.rows == self.side {
             let largest = self.sums.iter().copied().fold(0.0, f64::max);
@@ -433,6 +446,29 @@ impl BlockMeans {
         self.rows = 0;
 
         mem::take(&mut self.brightest)
+    }
+}
+
+/// Adds each block of `side` values of `max_e` to its sum in `sums`
+fn add_row_to_block_sums(side: usize, sums: &mut [f64], max_e: &[f64]) {
+    // a 4K picture's side is 4, a 1080p picture's 2
+    match side {
+        4 => add_row_to_sums_of_blocks::<4>(sums, max_e),
+        2 => add_row_to_sums_of_blocks::<2>(sums, max_e),
+        _ => {
+            for (sum, block) in sums.iter_mut().zip(max_e.chunks_exact(side)) {
+                *sum += block.iter().sum::<f64>();
+            }
+        }
+    }
+}
+
+/// Adds each block of `SIDE` values of `max_e` to its sum in `sums`. A side
+/// known when compiling lets the loop vectorize across blocks
+fn add_row_to_sums_of_blocks<const SIDE: usize>(sums: &mut [f64], max_e: &[f64]) {
+    let (blocks, _) = max_e.as_chunks::<SIDE>();
+    for (sum, block) in sums.iter_mut().zip(blocks) {
+        *sum += block.iter().sum::<f64>();
     }
 }
 

@@ -152,8 +152,6 @@ pub(crate) struct YcbcrToRgb {
     luma_of_code: Vec<f64>,
     /// The size in Cb or Cr of one unit of the interpolated chroma
     chroma_scale: f64,
-    /// The chroma neighbours of each luma column
-    column_neighbours: Vec<ChromaNeighbours>,
 }
 
 impl YcbcrToRgb {
@@ -173,10 +171,6 @@ impl YcbcrToRgb {
         };
         let luma_of_code =
             (0..TEN_BIT_CODES).map(|code| (f64::from(code) - luma_black) / luma_span);
-        let (across, _) = siting.offsets();
-        let chroma_width = width.div_ceil(2);
-        let column_neighbours =
-            (0..width).map(|column| ChromaNeighbours::new(column, across, chroma_width));
 
         YcbcrToRgb {
             width,
@@ -184,7 +178,6 @@ impl YcbcrToRgb {
             siting,
             luma_of_code: luma_of_code.collect(),
             chroma_scale: 1.0 / (16.0 * chroma_span),
-            column_neighbours: column_neighbours.collect(),
         }
     }
 
@@ -279,7 +272,7 @@ impl YcbcrToRgb {
     /// The chroma is kept times 16. `blend` is scratch space for the
     /// weighted sum of the two chroma rows
     fn interpolate_chroma_row(&self, plane: &[u8], row: usize, blend: &mut [u16], out: &mut [u16]) {
-        let (_, down) = self.siting.offsets();
+        let (across, down) = self.siting.offsets();
         let row_neighbours = ChromaNeighbours::new(row, down, self.chroma_height());
         let row_len = 2 * self.chroma_width();
         let (first_row, _) = plane[row_neighbours.first * row_len..][..row_len].as_chunks();
@@ -288,9 +281,53 @@ impl YcbcrToRgb {
             *blended = row_neighbours.weighted_sum(sample_code(first), sample_code(second));
         }
 
-        for (chroma, column) in out.iter_mut().zip(&self.column_neighbours) {
-            *chroma = column.weighted_sum(blend[column.first], blend[column.second]);
+        interpolate_chroma_columns(blend, across, out);
+    }
+}
+
+/// Writes the chroma of `blend` at each luma column into `out`. Each value
+/// is 4 times the interpolated chroma. Chroma sample `k` sits `across`
+/// halves of a luma column past luma column `2k`. `across` is 0 or 1. A
+/// neighbour past an edge is the edge's sample. The columns away from the
+/// edges are written by a loop with no clamp. That loop vectorizes
+fn interpolate_chroma_columns(blend: &[u16], across: usize, out: &mut [u16]) {
+    let last = blend.len() - 1;
+    let at = |k: usize| blend[k.min(last)];
+    // the chroma at luma columns 2k and 2k + 1
+    let pair_at = |k: usize| match across {
+        0 => [4 * at(k), 2 * at(k) + 2 * at(k + 1)],
+        1 => [at(k.saturating_sub(1)) + 3 * at(k), 3 * at(k) + at(k + 1)],
+        _ => unreachable!("chroma sits at most half a column across"),
+    };
+    let (pairs, odd_column) = out.as_chunks_mut::<2>();
+    let count = pairs.len();
+    // the pairs from 1 up to `inner_end` have both neighbours in the row
+    let inner_end = count.min(last);
+    if inner_end > 1 {
+        let inner = pairs[1..inner_end].iter_mut();
+        let neighbours = blend.iter().zip(&blend[1..]).zip(&blend[2..]);
+        match across {
+            0 => {
+                for (pair, ((_, &here), &next)) in inner.zip(neighbours) {
+                    *pair = [4 * here, 2 * here + 2 * next];
+                }
+            }
+            1 => {
+                for (pair, ((&before, &here), &next)) in inner.zip(neighbours) {
+                    *pair = [before + 3 * here, 3 * here + next];
+                }
+            }
+            _ => unreachable!("chroma sits at most half a column across"),
         }
+    }
+
+    // pair 0 and, for an even width, the last pair go through the clamp
+    for k in (0..count.min(1)).chain(inner_end.max(1)..count) {
+        pairs[k] = pair_at(k);
+    }
+
+    if let [column] = odd_column {
+        *column = pair_at(count)[0];
     }
 }
 
@@ -483,6 +520,25 @@ mod tests {
         for (x, y, max_lms_e) in sampled {
             let want = lms.max_lms_e(expected[y * width + x].map(|e| eotf.linear(e)));
             assert!((max_lms_e - want).abs() < 1e-9, "pixel {x},{y}");
+        }
+    }
+
+    #[test]
+    fn each_luma_column_takes_the_chroma_of_its_two_neighbours() {
+        for width in 1_usize..=19 {
+            let chroma_width = width.div_ceil(2);
+            let blend: Vec<u16> = (0..chroma_width).map(|k| 1_000 + 337 * k as u16).collect();
+            for across in [0, 1] {
+                let mut out = vec![0; width];
+                interpolate_chroma_columns(&blend, across, &mut out);
+                let expected: Vec<u16> = (0..width)
+                    .map(|column| {
+                        let neighbours = ChromaNeighbours::new(column, across, chroma_width);
+                        neighbours.weighted_sum(blend[neighbours.first], blend[neighbours.second])
+                    })
+                    .collect();
+                assert_eq!(out, expected, "width {width}, across {across}");
+            }
         }
     }
 

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::mem;
 use std::ops::Range;
 
 use super::max_rgb::TEN_BIT_CODES;
@@ -98,15 +99,39 @@ impl LumaBlocks {
             let first = block_row * self.side;
             for row in first..first + self.side {
                 let (samples, _) = luma_plane[row * row_len..][..row_len].as_chunks();
-                for (sum, block) in row_sums.iter_mut().zip(samples.chunks_exact(self.side)) {
-                    *sum += block
-                        .iter()
-                        .map(|&s| u32::from(u16::from_le_bytes(s)))
-                        .sum::<u32>();
-                }
+                add_row_to_block_sums(self.side, row_sums, samples);
             }
         }
     }
+}
+
+/// Adds each block of `side` luma samples of `samples` to its sum in `sums`
+fn add_row_to_block_sums(side: usize, sums: &mut [u32], samples: &[[u8; 2]]) {
+    // a 4K picture's side is 4, a 1080p picture's 2
+    match side {
+        4 => add_row_to_sums_of_blocks::<4>(sums, samples),
+        2 => add_row_to_sums_of_blocks::<2>(sums, samples),
+        _ => {
+            for (sum, block) in sums.iter_mut().zip(samples.chunks_exact(side)) {
+                *sum += block.iter().map(|&s| sample_value(s)).sum::<u32>();
+            }
+        }
+    }
+}
+
+/// Adds each block of `SIDE` luma samples of `samples` to its sum in
+/// `sums`. A side known when compiling lets the loop vectorize across
+/// blocks
+fn add_row_to_sums_of_blocks<const SIDE: usize>(sums: &mut [u32], samples: &[[u8; 2]]) {
+    let (blocks, _) = samples.as_chunks::<SIDE>();
+    for (sum, block) in sums.iter_mut().zip(blocks) {
+        *sum += block.iter().map(|&s| sample_value(s)).sum::<u32>();
+    }
+}
+
+/// The value of a luma sample's two bytes, little-endian
+fn sample_value(sample: [u8; 2]) -> u32 {
+    u32::from(u16::from_le_bytes(sample))
 }
 
 /// Finds the frames that open a scene, one frame at a time in display
@@ -147,17 +172,19 @@ impl ShotCuts {
     }
 
     /// Adds the next frame. `sums` holds the sum of each of its blocks.
-    /// Returns whether the frame `NEIGHBOURS` frames before it opens a
-    /// scene. The result is `None` until that frame exists
-    pub(crate) fn add_frame(&mut self, sums: Vec<u32>) -> Option<bool> {
-        let change = (self.last_sums.as_ref()).map_or(0.0, |before| self.change(before, &sums));
+    /// Afterwards `sums` holds the block sums of the frame before. It is
+    /// empty after the first frame. Returns whether the frame `NEIGHBOURS`
+    /// frames before it opens a scene. The result is `None` until that frame
+    /// exists
+    pub(crate) fn add_frame(&mut self, sums: &mut Vec<u32>) -> Option<bool> {
+        let change = (self.last_sums.as_ref()).map_or(0.0, |before| self.change(before, sums));
         if self.changes.len() == KEPT_CHANGES {
             self.changes.pop_front();
             self.first_in_changes += 1;
         }
 
         self.changes.push_back(change);
-        self.last_sums = Some(sums);
+        mem::swap(self.last_sums.get_or_insert_default(), sums);
         self.frames += 1;
         let decided = self.frames.checked_sub(NEIGHBOURS + 1)?;
 
@@ -226,7 +253,7 @@ mod tests {
         let mut shot_cuts = ShotCuts::new(LumaBlocks::new(sums[0].len(), 1));
         let mut opens = Vec::new();
         for frame in sums {
-            opens.extend(shot_cuts.add_frame(frame.clone()));
+            opens.extend(shot_cuts.add_frame(&mut frame.clone()));
         }
 
         opens.extend(shot_cuts.finish());
