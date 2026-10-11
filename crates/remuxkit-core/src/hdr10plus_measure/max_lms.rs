@@ -1,3 +1,5 @@
+use fearless_simd::{Simd, SimdBase, f64x4};
+
 use super::pq::PqInverseEotf;
 
 /// The matrix from linear BT.2020 R, G and B to Dolby's L, M and S. Each
@@ -49,6 +51,19 @@ impl MaxLms {
             RGB_TO_LMS.map(|[from_r, from_g, from_b]| from_r * r + from_g * g + from_b * b);
 
         self.inverse_eotf.encode(l.max(m).max(s))
+    }
+
+    /// `max_lms_e` of each of four pixels. `r`, `g` and `b` hold the four
+    /// pixels' linear R, G and B. The results are `max_lms_e`'s bit for
+    /// bit: the same operations in the same order
+    #[inline(always)]
+    pub(super) fn max_lms_e_x4<S: Simd>(&self, [r, g, b]: [f64x4<S>; 3]) -> f64x4<S> {
+        let [l_row, m_row, s_row] = RGB_TO_LMS;
+        let l = r * l_row[0] + g * l_row[1] + b * l_row[2];
+        let m = r * m_row[0] + g * m_row[1] + b * m_row[2];
+        let s = r * s_row[0] + g * s_row[1] + b * s_row[2];
+
+        self.inverse_eotf.encode_x4(l.max(m).max(s))
     }
 }
 

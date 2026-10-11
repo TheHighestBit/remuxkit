@@ -79,8 +79,7 @@ impl FrameStatistics {
         self.largest = larger_per_channel(self.largest, row.largest);
         let mut brightest_units = 0;
         let mut row_pixels = BlackPixels::default();
-        for &linear in row.max_linear {
-            let units = units_up(linear);
+        for (&linear, &units) in row.max_linear.iter().zip(row.units) {
             self.histogram[units as usize] += 1;
             brightest_units = brightest_units.max(units);
             row_pixels.in_unit_one += u64::from(units == 1);
@@ -388,7 +387,7 @@ fn percentiles<const N: usize>(
 /// at or below the unit. 8.5.2 asks for at least J % of the pixels at or
 /// below each percentile. The rounding up avoids `f64::ceil`. On baseline
 /// x86-64, `f64::ceil` is a call into the C runtime
-fn units_up(linear: f64) -> u32 {
+pub(super) fn units_up(linear: f64) -> u32 {
     let units = linear * f64::from(LARGEST_UNIT);
     let whole = units as u32;
 
@@ -509,6 +508,7 @@ mod tests {
             frame.count_row(&RowMaxima {
                 max_e: &[max_e],
                 max_linear: &[eotf.linear(max_e)],
+                units: &[units_up(eotf.linear(max_e))],
                 max_lms_e: &[lms.max_lms_e(rgb.map(|e| eotf.linear(e)))],
                 lms_first_column: 0,
                 lms_sample_step: 1,
@@ -633,6 +633,7 @@ mod tests {
         bright.count_row(&RowMaxima {
             max_e: &[1.0],
             max_linear: &[1.0],
+            units: &[units_up(1.0)],
             max_lms_e: &[],
             lms_first_column: 1,
             lms_sample_step: LMS_SAMPLE_STEP,

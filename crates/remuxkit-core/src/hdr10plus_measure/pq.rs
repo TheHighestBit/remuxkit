@@ -1,3 +1,8 @@
+use fearless_simd::{
+    Bytes, Select, Simd, SimdBase, SimdCombine, SimdCvtFloat, SimdFloat, SimdFrom, SimdMask, f64x2,
+    f64x4, u64x4,
+};
+
 /// ST 2084's m1
 const M1: f64 = 2610.0 / 16384.0;
 
@@ -81,6 +86,33 @@ impl PqEotf {
 
         value + t * (first + t * (second + t * third))
     }
+    /// `linear` of each of the four values of `e`. The results are
+    /// `linear`'s bit for bit: the same operations in the same order
+    #[inline(always)]
+    pub(super) fn linear_x4<S: Simd>(&self, e: f64x4<S>) -> f64x4<S> {
+        let simd = e.simd;
+        let x = e * EOTF_STEPS as f64;
+        // `linear` picks the step with `x as usize`. That truncates `x`, as
+        // `trunc` does
+        let last_step = f64x4::splat(simd, (EOTF_STEPS - 1) as f64);
+        let index = x.trunc().min(last_step);
+        let t = x - index;
+        let index = <[f64; 4]>::from(index);
+        let s0 = f64x4::from_slice(simd, &self.steps[index[0] as usize]);
+        let s1 = f64x4::from_slice(simd, &self.steps[index[1] as usize]);
+        let s2 = f64x4::from_slice(simd, &self.steps[index[2] as usize]);
+        let s3 = f64x4::from_slice(simd, &self.steps[index[3] as usize]);
+        // `s0` to `s3` hold one lane's cubic each. The deinterleaves
+        // transpose them into one vector per factor
+        let (even_01, odd_01) = s0.deinterleave(s1);
+        let (even_23, odd_23) = s2.deinterleave(s3);
+        let (value, second) = even_01.deinterleave(even_23);
+        let (first, third) = odd_01.deinterleave(odd_23);
+        let linear = value + t * (first + t * (second + t * third));
+        let black = e.simd_le(f64x4::splat(simd, self.black));
+
+        black.select(f64x4::splat(simd, 0.0), linear)
+    }
 }
 
 /// ST 2084's inverse EOTF over [0, 1], as a table of straight pieces. Each
@@ -136,6 +168,54 @@ impl PqInverseEotf {
 
         start + fraction * rise
     }
+
+    /// `encode` of each of the four values of `linear`. The results are
+    /// `encode`'s bit for bit: the same operations in the same order. A
+    /// value below the table's first octave, or a NaN, takes `encode`
+    /// itself
+    #[inline(always)]
+    pub(super) fn encode_x4<S: Simd>(&self, linear: f64x4<S>) -> f64x4<S> {
+        let simd = linear.simd;
+        let bits: u64x4<S> = linear.bitcast();
+        // the exponent and the top bits of the mantissa pick the piece,
+        // counted from the table's first
+        let first_piece = u64x4::splat(simd, (EXPONENT_BIAS - OCTAVES) << PIECE_BITS);
+        let shifted = bits >> FRACTION_BITS;
+        let (zero, one) = (f64x4::splat(simd, 0.0), f64x4::splat(simd, 1.0));
+        let white = linear.simd_ge(one);
+        let black = linear.simd_le(zero);
+        let below_table = shifted.simd_lt(first_piece);
+        let on_table = linear.simd_gt(zero) & linear.simd_lt(one) & !below_table;
+        let piece = on_table.select(shifted - first_piece, u64x4::splat(simd, 0));
+
+        let fraction_bits = bits & u64x4::splat(simd, (1 << FRACTION_BITS) - 1);
+        let fraction = f64x4::float_from(fraction_bits) / (1_u64 << FRACTION_BITS) as f64;
+        let piece = <[u64; 4]>::from(piece);
+        let p0 = f64x2::from_slice(simd, &self.pieces[piece[0] as usize]);
+        let p1 = f64x2::from_slice(simd, &self.pieces[piece[1] as usize]);
+        let p2 = f64x2::from_slice(simd, &self.pieces[piece[2] as usize]);
+        let p3 = f64x2::from_slice(simd, &self.pieces[piece[3] as usize]);
+        // `p0` to `p3` hold one lane's piece each. The deinterleave
+        // transposes them into the starts and the rises
+        let (start, rise) = p0.combine(p1).deinterleave(p2.combine(p3));
+        let e = start + fraction * rise;
+        let e = white.select(one, e);
+        let e = black.select(f64x4::splat(simd, self.black), e);
+
+        let exact_lanes = (!(on_table | white | black)).to_bitmask();
+        if exact_lanes == 0 {
+            return e;
+        }
+
+        let (mut values, inputs) = (<[f64; 4]>::from(e), <[f64; 4]>::from(linear));
+        for (lane, (value, input)) in values.iter_mut().zip(inputs).enumerate() {
+            if exact_lanes & (1 << lane) != 0 {
+                *value = self.encode(input);
+            }
+        }
+
+        f64x4::simd_from(simd, values)
+    }
 }
 
 /// ST 2084's EOTF of `e`. `e` lies in [0, 1]. A linear value of 1 is
@@ -169,7 +249,52 @@ fn pq_inverse_eotf(linear: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use fearless_simd::dispatch;
+
     use super::*;
+
+    #[test]
+    fn four_at_a_time_the_tables_give_the_same_bits_on_every_simd_level() {
+        let (eotf, inverse) = (PqEotf::new(), PqInverseEotf::new());
+        // the nodes, the values between them, and the edges of black
+        let samples = 40_960;
+        let e_values: Vec<f64> = (0..=samples)
+            .map(|i| f64::from(i) / f64::from(samples))
+            .chain([eotf.black, eotf.black.next_up(), eotf.black.next_down()])
+            .collect();
+        // every octave of the table, the octaves below it, and its edges
+        let linear_values: Vec<f64> = (0..=4_400)
+            .map(|i| 2_f64.powf(-44.0 * f64::from(i) / 4_400.0))
+            .chain([0.0, 1.0, 1.5, 2_f64.powi(-40), 2_f64.powi(-40).next_down()])
+            .chain([1.0_f64.next_down(), 1e-300, -0.5, f64::NAN])
+            .collect();
+
+        // each value in every lane
+        let fours = |values: &[f64]| -> Vec<[f64; 4]> {
+            values
+                .windows(4)
+                .map(|window| window.try_into().unwrap())
+                .collect()
+        };
+        let (e_fours, linear_fours) = (fours(&e_values), fours(&linear_values));
+        for level in super::super::simd_levels() {
+            for &four in &e_fours {
+                let scalar = four.map(|e| eotf.linear(e).to_bits());
+                let vector = dispatch!(level, simd => {
+                    <[f64; 4]>::from(eotf.linear_x4(f64x4::simd_from(simd, four)))
+                });
+                assert_eq!(vector.map(f64::to_bits), scalar, "{level:?} {four:?}");
+            }
+
+            for &four in &linear_fours {
+                let scalar = four.map(|linear| inverse.encode(linear).to_bits());
+                let vector = dispatch!(level, simd => {
+                    <[f64; 4]>::from(inverse.encode_x4(f64x4::simd_from(simd, four)))
+                });
+                assert_eq!(vector.map(f64::to_bits), scalar, "{level:?} {four:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_table_holds_the_eotf_to_two_trillionths() {

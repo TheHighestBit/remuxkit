@@ -1,7 +1,10 @@
 use std::ops::Range;
 
+use fearless_simd::{Level, Simd, SimdBase, SimdFrom, dispatch, f64x4};
+
 use super::max_lms::{LMS_SAMPLE_STEP, MaxLms, first_sampled_column};
 use super::pq::PqEotf;
+use super::scene_statistics::{larger_per_channel, units_up};
 
 /// BT.2020's luma weight of red
 const KR: f64 = 0.2627;
@@ -110,13 +113,15 @@ impl ChromaNeighbours {
     }
 }
 
-/// A row's maxima, and the row's largest R', G' and B'. `max_e` and
-/// `max_linear` hold one value per pixel
+/// A row's maxima, and the row's largest R', G' and B'. `max_e`,
+/// `max_linear` and `units` hold one value per pixel
 pub(crate) struct RowMaxima<'a> {
     /// Each pixel's largest of R', G' and B'
     pub(crate) max_e: &'a [f64],
     /// The linear value of each pixel's largest of R', G' and B'
     pub(crate) max_linear: &'a [f64],
+    /// Each pixel's linear value in units of 0.00001, rounded up
+    pub(crate) units: &'a [u32],
     /// The largest of L', M' and S' of every `lms_sample_step`th pixel,
     /// from the pixel in column `lms_first_column`
     pub(crate) max_lms_e: &'a [f64],
@@ -141,6 +146,17 @@ impl RowMaxima<'_> {
     }
 }
 
+/// The code that converts the pixels of a row. The SIMD kernel gives the
+/// scalar loop's results bit for bit
+#[derive(Debug, Clone, Copy)]
+enum RowKernel {
+    /// The reference the SIMD kernel is tested against
+    #[cfg(test)]
+    Scalar,
+    /// 4 pixels at a time, on the instructions of the level
+    Simd(Level),
+}
+
 /// The conversion of a decoded 4:2:0 frame's 10-bit codes into R', G' and
 /// B'. A frame holds the Y' plane, then the Cb plane, then the Cr plane.
 /// Each sample is two bytes, little-endian
@@ -152,6 +168,51 @@ pub(crate) struct YcbcrToRgb {
     luma_of_code: Vec<f64>,
     /// The size in Cb or Cr of one unit of the interpolated chroma
     chroma_scale: f64,
+    kernel: RowKernel,
+}
+
+/// A row's samples: each luma sample's two bytes, and the chroma at each
+/// luma sample, times 16
+struct RowPixels<'a> {
+    luma: &'a [[u8; 2]],
+    cb: &'a [u16],
+    cr: &'a [u16],
+    /// The first column the L1 average samples
+    lms_first_column: usize,
+}
+
+/// A row's pixels as `each_row` converts them, kept from row to row
+struct ConvertedRow {
+    max_e: Vec<f64>,
+    max_linear: Vec<f64>,
+    units: Vec<u32>,
+    max_lms_e: Vec<f64>,
+    /// The R', G' and B' of each pixel the SIMD kernel samples, before their
+    /// L', M' and S' are worked out
+    sampled_rgb: [Vec<f64>; 3],
+}
+
+impl ConvertedRow {
+    /// The buffers for rows of `width` pixels
+    fn new(width: usize) -> ConvertedRow {
+        let sampled = width.div_ceil(LMS_SAMPLE_STEP);
+
+        ConvertedRow {
+            max_e: vec![0.0; width],
+            max_linear: vec![0.0; width],
+            units: vec![0; width],
+            max_lms_e: Vec::with_capacity(sampled),
+            sampled_rgb: std::array::from_fn(|_| Vec::with_capacity(sampled)),
+        }
+    }
+
+    /// Empties the samples of the row before
+    fn clear_samples(&mut self) {
+        self.max_lms_e.clear();
+        for sampled in &mut self.sampled_rgb {
+            sampled.clear();
+        }
+    }
 }
 
 impl YcbcrToRgb {
@@ -178,7 +239,14 @@ impl YcbcrToRgb {
             siting,
             luma_of_code: luma_of_code.collect(),
             chroma_scale: 1.0 / (16.0 * chroma_span),
+            kernel: RowKernel::Simd(Level::new()),
         }
+    }
+
+    /// The conversion with `kernel` in place of the CPU's best SIMD level
+    #[cfg(test)]
+    fn with_kernel(self, kernel: RowKernel) -> YcbcrToRgb {
+        YcbcrToRgb { kernel, ..self }
     }
 
     /// How many bytes the luma plane of a frame takes. A frame starts with
@@ -208,10 +276,6 @@ impl YcbcrToRgb {
     ///
     /// A whole row is converted before `row` is called. A loop with no call
     /// in it runs about twice as fast as one call per pixel
-    #[expect(
-        clippy::manual_clamp,
-        reason = "clamp keeps a NaN, and that makes the conversion 8 % slower"
-    )]
     pub(crate) fn each_row(
         &self,
         frame: &[u8],
@@ -226,46 +290,176 @@ impl YcbcrToRgb {
         let mut blend = vec![0; self.chroma_width()];
         let mut cb_row = vec![0; self.width];
         let mut cr_row = vec![0; self.width];
-        let mut max_e = vec![0.0; self.width];
-        let mut max_linear = vec![0.0; self.width];
-        let mut max_lms_e = Vec::with_capacity(self.width.div_ceil(LMS_SAMPLE_STEP));
+        let mut converted = ConvertedRow::new(self.width);
 
         for row_index in rows {
-            max_lms_e.clear();
             self.interpolate_chroma_row(cb_plane, row_index, &mut blend, &mut cb_row);
             self.interpolate_chroma_row(cr_plane, row_index, &mut blend, &mut cr_row);
             let luma_row = &luma_plane[2 * row_index * self.width..][..2 * self.width];
-            let (luma_row, _) = luma_row.as_chunks();
-            let lms_first_column = first_sampled_column(row_index);
-            let mut largest = [0.0_f64; 3];
-            let maxima = max_e.iter_mut().zip(&mut max_linear);
-            let pixels = luma_row.iter().zip(&cb_row).zip(&cr_row).zip(maxima);
-            for (column, (((&luma, &cb), &cr), (out_e, out_linear))) in pixels.enumerate() {
-                let y = self.luma_of_code[usize::from(sample_code(luma))];
-                let cb = (f64::from(cb) - CHROMA_ZERO) * self.chroma_scale;
-                let cr = (f64::from(cr) - CHROMA_ZERO) * self.chroma_scale;
-                let r = (y + R_CR * cr).max(0.0).min(1.0);
-                let g = (y - G_CB * cb - G_CR * cr).max(0.0).min(1.0);
-                let b = (y + B_CB * cb).max(0.0).min(1.0);
-                largest = super::scene_statistics::larger_per_channel(largest, [r, g, b]);
-                *out_e = r.max(g).max(b);
-                // the EOTF rises, so the linear largest E' is the largest
-                // linear value
-                *out_linear = eotf.linear(*out_e);
-                if column % LMS_SAMPLE_STEP == lms_first_column {
-                    max_lms_e.push(lms.max_lms_e([r, g, b].map(|e| eotf.linear(e))));
+            let pixels = RowPixels {
+                luma: luma_row.as_chunks().0,
+                cb: &cb_row,
+                cr: &cr_row,
+                lms_first_column: first_sampled_column(row_index),
+            };
+            converted.clear_samples();
+            let largest = match self.kernel {
+                #[cfg(test)]
+                RowKernel::Scalar => {
+                    self.convert_columns(&pixels, 0..self.width, eotf, lms, &mut converted)
                 }
-            }
+                RowKernel::Simd(level) => dispatch!(level, simd => {
+                    self.convert_row_simd(simd, &pixels, eotf, lms, &mut converted)
+                }),
+            };
 
             row(&RowMaxima {
-                max_e: &max_e,
-                max_linear: &max_linear,
-                max_lms_e: &max_lms_e,
-                lms_first_column,
+                max_e: &converted.max_e,
+                max_linear: &converted.max_linear,
+                units: &converted.units,
+                max_lms_e: &converted.max_lms_e,
+                lms_first_column: pixels.lms_first_column,
                 lms_sample_step: LMS_SAMPLE_STEP,
                 largest,
             });
         }
+    }
+
+    /// Converts the pixels of `columns` into `converted`. Returns their
+    /// largest R', G' and B'. The largest L', M' and S' of each sampled
+    /// pixel goes on the end of `converted.max_lms_e`
+    #[expect(
+        clippy::manual_clamp,
+        reason = "clamp keeps a NaN, and that makes the conversion 8 % slower"
+    )]
+    fn convert_columns(
+        &self,
+        pixels: &RowPixels<'_>,
+        columns: Range<usize>,
+        eotf: &PqEotf,
+        lms: &MaxLms,
+        converted: &mut ConvertedRow,
+    ) -> [f64; 3] {
+        let ConvertedRow {
+            max_e,
+            max_linear,
+            units,
+            max_lms_e,
+            ..
+        } = converted;
+        let samples = (pixels.luma[columns.clone()].iter())
+            .zip(&pixels.cb[columns.clone()])
+            .zip(&pixels.cr[columns.clone()]);
+        let outputs = (max_e[columns.clone()].iter_mut())
+            .zip(&mut max_linear[columns.clone()])
+            .zip(&mut units[columns.clone()]);
+        let mut largest = [0.0_f64; 3];
+        for (column, (((&luma, &cb), &cr), ((out_e, out_linear), out_units))) in
+            columns.zip(samples.zip(outputs))
+        {
+            let y = self.luma_of_code[usize::from(sample_code(luma))];
+            let cb = (f64::from(cb) - CHROMA_ZERO) * self.chroma_scale;
+            let cr = (f64::from(cr) - CHROMA_ZERO) * self.chroma_scale;
+            let r = (y + R_CR * cr).max(0.0).min(1.0);
+            let g = (y - G_CB * cb - G_CR * cr).max(0.0).min(1.0);
+            let b = (y + B_CB * cb).max(0.0).min(1.0);
+            largest = larger_per_channel(largest, [r, g, b]);
+            *out_e = r.max(g).max(b);
+            // the EOTF rises, so the linear largest E' is the largest
+            // linear value
+            *out_linear = eotf.linear(*out_e);
+            *out_units = units_up(*out_linear);
+            if column % LMS_SAMPLE_STEP == pixels.lms_first_column {
+                max_lms_e.push(lms.max_lms_e([r, g, b].map(|e| eotf.linear(e))));
+            }
+        }
+
+        largest
+    }
+
+    /// Converts a row's pixels into `converted` 4 at a time, on the SIMD
+    /// level of `simd`. Returns their largest R', G' and B'. Its results are
+    /// `convert_columns`'s bit for bit: the same operations in the same
+    /// order, and no fused multiply-add. Each group of 4 pixels holds one
+    /// sampled pixel. The sampled pixels' L', M' and S' are worked out after
+    /// the groups, 4 at a time. The columns past the last group go through
+    /// `convert_columns`.
+    ///
+    /// No closure here holds a SIMD operation. A closure does not take the
+    /// target features of `dispatch!`, so its operations are called, not
+    /// inlined
+    #[inline(always)]
+    fn convert_row_simd<S: Simd>(
+        &self,
+        simd: S,
+        pixels: &RowPixels<'_>,
+        eotf: &PqEotf,
+        lms: &MaxLms,
+        converted: &mut ConvertedRow,
+    ) -> [f64; 3] {
+        // each group of 4 pixels holds one sampled pixel
+        const { assert!(LMS_SAMPLE_STEP == 4) };
+        let width = pixels.luma.len();
+        let tail_start = width / 4 * 4;
+        let (zero, one) = (f64x4::splat(simd, 0.0), f64x4::splat(simd, 1.0));
+        let sampled_lane = pixels.lms_first_column;
+
+        let ConvertedRow {
+            max_e,
+            max_linear,
+            units,
+            max_lms_e,
+            sampled_rgb,
+        } = &mut *converted;
+        let [sampled_r, sampled_g, sampled_b] = sampled_rgb;
+        let samples = (pixels.luma.as_chunks::<4>().0.iter())
+            .zip(pixels.cb.as_chunks::<4>().0)
+            .zip(pixels.cr.as_chunks::<4>().0);
+        let outputs = (max_e.as_chunks_mut::<4>().0.iter_mut())
+            .zip(max_linear.as_chunks_mut::<4>().0)
+            .zip(units.as_chunks_mut::<4>().0);
+        let (mut largest_r, mut largest_g, mut largest_b) = (zero, zero, zero);
+        for (((luma, cb), cr), ((out_e, out_linear), out_units)) in samples.zip(outputs) {
+            let y = luma.map(|sample| self.luma_of_code[usize::from(sample_code(sample))]);
+            let y = f64x4::simd_from(simd, y);
+            let cb = (f64x4::simd_from(simd, cb.map(f64::from)) - CHROMA_ZERO) * self.chroma_scale;
+            let cr = (f64x4::simd_from(simd, cr.map(f64::from)) - CHROMA_ZERO) * self.chroma_scale;
+            let r = (y + cr * R_CR).max(zero).min(one);
+            let g = (y - cb * G_CB - cr * G_CR).max(zero).min(one);
+            let b = (y + cb * B_CB).max(zero).min(one);
+            largest_r = largest_r.max(r);
+            largest_g = largest_g.max(g);
+            largest_b = largest_b.max(b);
+
+            let e = r.max(g).max(b);
+            let linear = eotf.linear_x4(e);
+            e.store_slice(out_e);
+            linear.store_slice(out_linear);
+            *out_units = <[f64; 4]>::from(linear).map(units_up);
+            sampled_r.push(r[sampled_lane]);
+            sampled_g.push(g[sampled_lane]);
+            sampled_b.push(b[sampled_lane]);
+        }
+
+        let (r_fours, r_rest) = sampled_r.as_chunks::<4>();
+        let (g_fours, g_rest) = sampled_g.as_chunks::<4>();
+        let (b_fours, b_rest) = sampled_b.as_chunks::<4>();
+        for ((&r, &g), &b) in r_fours.iter().zip(g_fours).zip(b_fours) {
+            let r = eotf.linear_x4(f64x4::simd_from(simd, r));
+            let g = eotf.linear_x4(f64x4::simd_from(simd, g));
+            let b = eotf.linear_x4(f64x4::simd_from(simd, b));
+            max_lms_e.extend_from_slice(&<[f64; 4]>::from(lms.max_lms_e_x4([r, g, b])));
+        }
+
+        for ((&r, &g), &b) in r_rest.iter().zip(g_rest).zip(b_rest) {
+            max_lms_e.push(lms.max_lms_e([r, g, b].map(|e| eotf.linear(e))));
+        }
+
+        let groups_largest = [largest_r, largest_g, largest_b]
+            .map(|largest| <[f64; 4]>::from(largest).into_iter().fold(0.0, f64::max));
+        let tail_largest = self.convert_columns(pixels, tail_start..width, eotf, lms, converted);
+
+        larger_per_channel(groups_largest, tail_largest)
     }
 
     /// Writes the chroma of `plane` at each luma sample of `row` into `out`.
@@ -342,6 +536,39 @@ mod tests {
     use super::*;
     use crate::raw_frames::frame_len;
 
+    const SITINGS: [ChromaSiting; 6] = [
+        ChromaSiting::Left,
+        ChromaSiting::Center,
+        ChromaSiting::TopLeft,
+        ChromaSiting::Top,
+        ChromaSiting::BottomLeft,
+        ChromaSiting::Bottom,
+    ];
+
+    /// A row's maxima as bits, to compare them exactly
+    #[derive(Debug, PartialEq)]
+    struct RowBits {
+        max_e: Vec<u64>,
+        max_linear: Vec<u64>,
+        units: Vec<u32>,
+        max_lms_e: Vec<u64>,
+        largest: [u64; 3],
+    }
+
+    impl RowBits {
+        fn of(row: &RowMaxima<'_>) -> RowBits {
+            let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect();
+
+            RowBits {
+                max_e: bits(row.max_e),
+                max_linear: bits(row.max_linear),
+                units: row.units.to_vec(),
+                max_lms_e: bits(row.max_lms_e),
+                largest: row.largest.map(f64::to_bits),
+            }
+        }
+    }
+
     /// The bytes of a plane whose samples are `codes`
     fn plane_bytes(codes: &[u16]) -> Vec<u8> {
         codes.iter().flat_map(|code| code.to_le_bytes()).collect()
@@ -414,16 +641,8 @@ mod tests {
             let distance = (2 * position).abs_diff(4 * place + offset);
             4_usize.saturating_sub(distance) as u16
         };
-        let sitings = [
-            ChromaSiting::Left,
-            ChromaSiting::Center,
-            ChromaSiting::TopLeft,
-            ChromaSiting::Top,
-            ChromaSiting::BottomLeft,
-            ChromaSiting::Bottom,
-        ];
 
-        for siting in sitings {
+        for siting in SITINGS {
             let to_rgb = YcbcrToRgb::new(width, height, false, siting);
             let chroma_width = to_rgb.chroma_width();
             let mut plane = vec![512_u16; chroma_width * to_rgb.chroma_height()];
@@ -538,6 +757,60 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(out, expected, "width {width}, across {across}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_simd_level_converts_a_row_bit_for_bit_as_the_scalar_loop_does() {
+        let (eotf, lms) = (PqEotf::new(), MaxLms::new());
+        // xorshift, for samples anywhere in 16 bits: junk in the top six
+        // bits, and codes past white that clip
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next_sample = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u16
+        };
+        // 71 holds 17 sampled pixels, 4 groups of 4 and one more, then a
+        // tail of 3 columns
+        let sizes = [
+            (1, 1),
+            (3, 2),
+            (4, 4),
+            (5, 3),
+            (8, 2),
+            (9, 9),
+            (71, 6),
+            (130, 4),
+        ];
+
+        for (width, height) in sizes {
+            let samples = frame_len(width, height) / 2;
+            let frame = plane_bytes(&(0..samples).map(|_| next_sample()).collect::<Vec<_>>());
+            for siting in SITINGS {
+                for full_range in [false, true] {
+                    let converted_rows = |kernel| {
+                        let to_rgb =
+                            YcbcrToRgb::new(width, height, full_range, siting).with_kernel(kernel);
+                        let mut rows = Vec::new();
+                        to_rgb.each_row(&frame, 0..height, &eotf, &lms, |row| {
+                            rows.push(RowBits::of(row));
+                        });
+                        rows
+                    };
+                    let scalar = converted_rows(RowKernel::Scalar);
+                    for level in super::super::simd_levels() {
+                        let simd = converted_rows(RowKernel::Simd(level));
+                        for (index, (simd, scalar)) in simd.iter().zip(&scalar).enumerate() {
+                            assert_eq!(
+                                simd, scalar,
+                                "row {index}, {width}x{height} {siting:?} full {full_range} {level:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

@@ -144,7 +144,7 @@ pub(crate) fn frame_bars(bands: &[&BandEdges]) -> BlackPixels {
 #[cfg(test)]
 mod tests {
     use super::super::pq::PqEotf;
-    use super::super::scene_statistics::FrameStatistics;
+    use super::super::scene_statistics::{FrameStatistics, units_up};
     use super::*;
 
     /// E' of a black pixel in unit 1
@@ -165,9 +165,11 @@ mod tests {
                 let mut edges = BandEdges::new(rows[0].len());
                 for row in band {
                     let max_linear: Vec<f64> = row.iter().map(|&e| eotf.linear(e)).collect();
+                    let units: Vec<u32> = max_linear.iter().map(|&l| units_up(l)).collect();
                     let maxima = RowMaxima {
                         max_e: row,
                         max_linear: &max_linear,
+                        units: &units,
                         max_lms_e: row,
                         lms_first_column: 0,
                         lms_sample_step: 1,

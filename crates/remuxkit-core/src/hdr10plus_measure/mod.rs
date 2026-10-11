@@ -451,6 +451,29 @@ impl MeasuredScenes {
     }
 }
 
+/// Every SIMD level the CPU runs. The tests compare each with the scalar
+/// code
+#[cfg(test)]
+fn simd_levels() -> Vec<fearless_simd::Level> {
+    use fearless_simd::Level;
+
+    let best = Level::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let levels = [
+        best.as_avx512().map(Level::Avx512),
+        best.as_avx2().map(Level::Avx2),
+        best.as_sse4_2().map(Level::Sse4_2),
+        best.as_sse2().map(Level::Sse2),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let levels = vec![best];
+
+    levels
+}
+
 #[cfg(test)]
 mod tests {
     use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, MetadataJsonRoot};
