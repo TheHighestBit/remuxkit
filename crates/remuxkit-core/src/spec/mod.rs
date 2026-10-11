@@ -14,7 +14,7 @@ use crate::probe::{
     self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackCommon, TrackKind,
 };
 
-pub use fel::FelUse;
+pub use fel::{FelUse, bake_measures_hdr10plus};
 pub(crate) use fel::{bakes_fel, default_fel_use, has_bakeable_layers};
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{

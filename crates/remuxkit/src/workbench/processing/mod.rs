@@ -11,8 +11,8 @@ use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTra
 use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, FelUse, Hdr10Plus, HdrMetadataFiles,
     Intents, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
-    TrackSelection, VideoCodec, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu,
-    class_offers, encode_rules_out, offers, starting_rpu, targets,
+    TrackSelection, VideoCodec, VideoEncode, VideoIntents, bake_measures_hdr10plus,
+    carries_hdr10plus, carries_rpu, class_offers, encode_rules_out, offers, starting_rpu, targets,
 };
 use remuxkit_core::tools::DecodeGpu;
 
@@ -139,6 +139,7 @@ pub(super) fn edited(
         return Intents::Video(video);
     };
     let starts_encode = matches!(edit, VideoEdit::Encode(true) | VideoEdit::Codec(_));
+    let may_start_bake = starts_encode || matches!(edit, VideoEdit::BakeFel(true));
 
     match edit {
         VideoEdit::Encode(on) => video.encode = on.then(video_encode::starting_encode),
@@ -313,8 +314,31 @@ pub(super) fn edited(
     }
 
     match_dolby_vision_to_encode(&mut video, probed, &probe.container, files, starts_encode);
+    match_hdr10plus_to_bake(&mut video, probed, &probe.container, may_start_bake);
 
     Intents::Video(video)
+}
+
+/// Set the HDR10+ section to a measurement when a bake starts and the
+/// track's frames carry HDR10+. That HDR10+ describes the base layer
+/// alone. A section that is set keeps its choice. Only an edit that may
+/// start a bake sets the measurement. A section switched off after the
+/// bake then stays off
+fn match_hdr10plus_to_bake(
+    video: &mut VideoIntents,
+    probed: &VideoTrack,
+    container: &ContainerInfo,
+    may_start_bake: bool,
+) {
+    if !may_start_bake || video.hdr10plus.is_some() {
+        return;
+    }
+
+    let bake_measures =
+        (video.encode).is_some_and(|encode| bake_measures_hdr10plus(encode, probed, container));
+    if bake_measures {
+        video.hdr10plus = Some(Hdr10Plus::Measured);
+    }
 }
 
 /// Make the target of the Dolby Vision set one that the track's encode
@@ -1061,9 +1085,15 @@ mod tests {
         let Track::Video(video) = &mut probe.tracks[0] else {
             unreachable!()
         };
+        measurable(video);
+        probe
+    }
+
+    /// Makes `video` a picture that can be measured for HDR10+: 10-bit
+    /// 4:2:0 with the BT.2020 matrix
+    fn measurable(video: &mut VideoTrack) {
         video.pix_fmt = Some("yuv420p10le".to_owned());
         video.color.matrix = Some("bt2020nc".to_owned());
-        probe
     }
 
     #[test]
@@ -1470,6 +1500,34 @@ mod tests {
             (fel(&baked), target(&baked)),
             (Some(FelUse::Composed), Some(DvTarget::Profile81))
         );
+    }
+
+    #[test]
+    fn a_bake_that_starts_measures_the_tracks_own_hdr10plus() {
+        // a FEL that brightens the picture. The picture can be measured. Its
+        // frames carry HDR10+
+        let mut probe = matroska_info(vec![brighter_fel(0)]);
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        measurable(video);
+        video.bitstream = Some(BitstreamInfo {
+            hdr10plus: true,
+            ..BitstreamInfo::default()
+        });
+        let none = HdrMetadataFiles::new();
+        let apply = |current, edit| apply_to(&probe, &none, current, edit);
+
+        let encoded = apply(None, VideoEdit::Encode(true));
+        assert_eq!(encoded.hdr10plus, Some(Hdr10Plus::Measured));
+
+        // with the HDR10+ switch off, the track keeps its own HDR10+ until a
+        // bake starts
+        let kept = apply(Some(encoded), VideoEdit::Hdr10Plus(false));
+        let base_layer = apply(Some(kept), VideoEdit::BakeFel(false));
+        assert_eq!(base_layer.hdr10plus, None);
+        let baked = apply(Some(base_layer), VideoEdit::BakeFel(true));
+        assert_eq!(baked.hdr10plus, Some(Hdr10Plus::Measured));
     }
 
     #[test]

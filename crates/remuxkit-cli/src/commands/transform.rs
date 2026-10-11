@@ -4,7 +4,7 @@ use remuxkit_core::probe::{self, MediaInfo, TrackKind};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Encode, Hdr10Plus, Intents,
     PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
-    VideoIntents,
+    VideoIntents, bake_measures_hdr10plus,
 };
 use remuxkit_core::tools::Tools;
 
@@ -83,9 +83,13 @@ fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
 /// One transform per video track that a CLI option names. The track's
 /// Dolby Vision, HDR10+ and `--encode` CLI options all go into that one
 /// transform. A video encode gets the track's `--crop`, `--scale` and
-/// `--fel`
+/// `--fel`. When an encode bakes the FEL of a track with HDR10+ of its
+/// own, new HDR10+ is measured from the composed picture. An HDR10+ CLI
+/// option of the track holds over that. `probes` holds the probe of each
+/// source, the input's first
 pub(super) fn add_video_transforms(
     spec: &mut RemuxSpec,
+    probes: &[MediaInfo],
     opts: &DolbyVisionOpts,
     encodes: &EncodeOpts,
 ) -> anyhow::Result<()> {
@@ -204,11 +208,6 @@ pub(super) fn add_video_transforms(
             level6,
             cm_version: cm29.then_some(CmVersion::V29),
         });
-        let hdr10plus = match json {
-            Some(path) => Some(Hdr10Plus::File(path)),
-            None if measure => Some(Hdr10Plus::Measured),
-            None => drop.then_some(Hdr10Plus::Drop),
-        };
         let crop = match of(&encodes.crop, track) {
             Some(Crop::Offsets(offsets)) => Some(offsets),
             // `detect_crops` runs before the spec is built
@@ -224,6 +223,22 @@ pub(super) fn add_video_transforms(
             fel: of(&encodes.fel, track),
             ..encode
         });
+        let source_video = || {
+            let probe = probes.get(track.source)?;
+            Some((probe.video(track.id)?, &probe.container))
+        };
+        let bake_measures = match (encode, source_video()) {
+            (Some(encode), Some((video, container))) => {
+                bake_measures_hdr10plus(encode, video, container)
+            }
+            _ => false,
+        };
+        let hdr10plus = match json {
+            Some(path) => Some(Hdr10Plus::File(path)),
+            None if measure => Some(Hdr10Plus::Measured),
+            None if drop => Some(Hdr10Plus::Drop),
+            None => bake_measures.then_some(Hdr10Plus::Measured),
+        };
 
         spec.transforms.push(TrackTransform {
             track,

@@ -287,7 +287,7 @@ fn build_spec(
 
     // the transforms name the metadata files they read, so extraction
     // names don't clash with them
-    super::transform::add_video_transforms(&mut spec, &opts.dolby_vision, &opts.encode)?;
+    super::transform::add_video_transforms(&mut spec, probes, &opts.dolby_vision, &opts.encode)?;
     super::transform::add_audio_encodes(&mut spec, &opts.encode)?;
     super::transform::add_syncs(&mut spec, probes, &opts.sync)?;
     let items = [
@@ -599,7 +599,7 @@ mod tests {
         X265Preset,
     };
     use remuxkit_core::testing::{
-        dev_tools, fixture, jpeg_file, letterboxed_file, plan_context, png_file,
+        dev_tools, fixture, jpeg_file, letterboxed_file, plan_context, png_file, x265_encode,
     };
 
     fn remux_opts() -> RemuxOpts {
@@ -1522,6 +1522,39 @@ mod tests {
 
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-transformers-baked", rendered);
+    }
+
+    #[test]
+    fn a_bake_measures_the_hdr10plus_unless_an_hdr10plus_cli_option_names_the_track() {
+        let mut info = fixture("transformers");
+        // the fixture records its first RPU without the NAL units of the
+        // enhancement layer beside it. Its frames carry no HDR10+
+        let Track::Video(probed) = &mut info.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        probed.rpu.as_mut().unwrap().el_units = true;
+        probed.bitstream.get_or_insert_default().hdr10plus = true;
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(x265_encode()))];
+        opts.encode.fel = vec![(video, FelUse::Composed)];
+        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Profile81)];
+        let hdr10plus = |opts: &RemuxOpts| {
+            let spec = build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            )
+            .unwrap();
+            assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+            spec.transforms[0].intents.video()?.hdr10plus.clone()
+        };
+        assert_eq!(hdr10plus(&opts), Some(Hdr10Plus::Measured));
+
+        // an HDR10+ CLI option holds
+        opts.dolby_vision.drop_hdr10plus = vec![video];
+        assert_eq!(hdr10plus(&opts), Some(Hdr10Plus::Drop));
     }
 
     #[test]

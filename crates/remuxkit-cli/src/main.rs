@@ -599,8 +599,10 @@ struct EncodeOpts {
     /// `ID:composed` or `ID:base-layer`. `composed` bakes the picture the
     /// two layers compose into one layer. `base-layer` encodes the base
     /// layer alone. Without `--fel`, an HEVC encode bakes a FEL that makes
-    /// the picture brighter than its base layer. Composing every frame
-    /// takes a while (repeatable)
+    /// the picture brighter than its base layer. A bake of a track with
+    /// HDR10+ of its own measures new HDR10+ from the composed picture.
+    /// `--drop-hdr10plus` and `--hdr10plus-json` take the place of that
+    /// measurement. Composing every frame takes a while (repeatable)
     #[arg(long = "fel", value_parser = parse_fel, value_name = "ID:composed|ID:base-layer")]
     fel: Vec<(TrackRef, FelUse)>,
 }

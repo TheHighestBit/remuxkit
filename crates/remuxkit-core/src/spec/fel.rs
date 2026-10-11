@@ -1,7 +1,7 @@
 use crate::probe::{ContainerInfo, Enhancement, VideoTrack};
 
-use super::VideoEncode;
-use super::transform::is_hevc;
+use super::transform::{has_hdr10plus, is_hevc};
+use super::{VideoEncode, validate};
 
 /// What the encode of a track with an enhancement layer starts from
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -92,6 +92,23 @@ pub(crate) fn bakes_fel(
                 && default_fel_use(video, container) == Some(FelUse::Composed)
         }
     }
+}
+
+/// Whether a bake of `video` by `encode` should measure HDR10+ from the
+/// composed picture. The frontends set `Hdr10Plus::Measured` from it when
+/// no HDR10+ is chosen. It does when the encode bakes the FEL and the
+/// track's frames carry HDR10+. That HDR10+ describes the base layer
+/// alone. The FEL can make the picture brighter than the base layer. A
+/// picture that cannot be measured for HDR10+ keeps the track's own.
+/// `container` is the file the track is in
+pub fn bake_measures_hdr10plus(
+    encode: VideoEncode,
+    video: &VideoTrack,
+    container: &ContainerInfo,
+) -> bool {
+    bakes_fel(encode, video, container)
+        && has_hdr10plus(video)
+        && validate::measure_blocker(video).is_none()
 }
 
 #[cfg(test)]
@@ -207,6 +224,39 @@ mod tests {
         assert!(bakes_fel(choosing(FelUse::Composed), &precise, &matroska));
         assert!(bakes_fel(choosing(FelUse::Composed), &rpu_alone, &matroska));
         assert!(!bakes_fel(choosing(FelUse::BaseLayer), &fel, &matroska));
+    }
+
+    #[test]
+    fn a_bake_measures_the_hdr10plus_a_track_has_of_its_own() {
+        // a picture that can be measured, with HDR10+ in its frames
+        let measurable_with_hdr10plus = |video: &mut VideoTrack| {
+            video.pix_fmt = Some("yuv420p10le".to_owned());
+            video.color.matrix = Some("bt2020nc".to_owned());
+            video.bitstream = Some(BitstreamInfo {
+                hdr10plus: true,
+                ..BitstreamInfo::default()
+            });
+        };
+        let (fel, matroska) = fel_in_matroska(measurable_with_hdr10plus);
+        let x265 = x265_encode();
+        assert!(bake_measures_hdr10plus(x265, &fel, &matroska));
+
+        let base_layer = VideoEncode {
+            fel: Some(FelUse::BaseLayer),
+            ..x265
+        };
+        assert!(!bake_measures_hdr10plus(base_layer, &fel, &matroska));
+        let (no_hdr10plus, _) = fel_in_matroska(|video| {
+            measurable_with_hdr10plus(video);
+            video.bitstream = None;
+        });
+        assert!(!bake_measures_hdr10plus(x265, &no_hdr10plus, &matroska));
+        // a picture that cannot be measured keeps its own HDR10+
+        let (eight_bit, _) = fel_in_matroska(|video| {
+            measurable_with_hdr10plus(video);
+            video.pix_fmt = Some("yuv420p".to_owned());
+        });
+        assert!(!bake_measures_hdr10plus(x265, &eight_bit, &matroska));
     }
 
     #[test]

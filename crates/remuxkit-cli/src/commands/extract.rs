@@ -50,7 +50,7 @@ fn build_spec(
     );
     let mut spec = RemuxSpec::keeping_all_to(&probes[0], input, Destination::Untouched);
     spec.overwrite = opts.overwrite;
-    super::transform::add_video_transforms(&mut spec, &opts.dolby_vision, &opts.encode)?;
+    super::transform::add_video_transforms(&mut spec, probes, &opts.dolby_vision, &opts.encode)?;
     super::transform::add_audio_encodes(&mut spec, &opts.encode)?;
 
     let mut kinds: Vec<TrackKind> = Vec::new();
