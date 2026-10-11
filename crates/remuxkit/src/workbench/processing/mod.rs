@@ -139,7 +139,7 @@ pub(super) fn edited(
         return Intents::Video(video);
     };
     let starts_encode = matches!(edit, VideoEdit::Encode(true) | VideoEdit::Codec(_));
-    let may_start_bake = starts_encode || matches!(edit, VideoEdit::BakeFel(true));
+    let encode_before = video.encode;
 
     match edit {
         VideoEdit::Encode(on) => video.encode = on.then(video_encode::starting_encode),
@@ -314,30 +314,31 @@ pub(super) fn edited(
     }
 
     match_dolby_vision_to_encode(&mut video, probed, &probe.container, files, starts_encode);
-    match_hdr10plus_to_bake(&mut video, probed, &probe.container, may_start_bake);
+    match_hdr10plus_to_bake(&mut video, probed, &probe.container, encode_before);
 
     Intents::Video(video)
 }
 
-/// Set the HDR10+ section to a measurement when a bake starts and the
-/// track's frames carry HDR10+. That HDR10+ describes the base layer
-/// alone. A section that is set keeps its choice. Only an edit that may
-/// start a bake sets the measurement. A section switched off after the
-/// bake then stays off
+/// Match the HDR10+ section to a bake that starts or stops measuring.
+/// `encode_before` is the track's encode before the edit.
+/// `bake_measures_hdr10plus` says whether an encode's bake measures the
+/// composed picture. A bake that starts measuring sets an unset section
+/// to `Measured`. A bake that stops measuring sets a `Measured` section
+/// back to `None`. `None` keeps the track's own HDR10+. A section set to
+/// anything else stays
 fn match_hdr10plus_to_bake(
     video: &mut VideoIntents,
     probed: &VideoTrack,
     container: &ContainerInfo,
-    may_start_bake: bool,
+    encode_before: Option<VideoEncode>,
 ) {
-    if !may_start_bake || video.hdr10plus.is_some() {
-        return;
-    }
-
-    let bake_measures =
-        (video.encode).is_some_and(|encode| bake_measures_hdr10plus(encode, probed, container));
-    if bake_measures {
-        video.hdr10plus = Some(Hdr10Plus::Measured);
+    let bake_measures = |encode: Option<VideoEncode>| {
+        encode.is_some_and(|encode| bake_measures_hdr10plus(encode, probed, container))
+    };
+    match (bake_measures(encode_before), bake_measures(video.encode)) {
+        (false, true) if video.hdr10plus.is_none() => video.hdr10plus = Some(Hdr10Plus::Measured),
+        (true, false) if video.hdr10plus == Some(Hdr10Plus::Measured) => video.hdr10plus = None,
+        _ => {}
     }
 }
 
@@ -1049,6 +1050,11 @@ mod tests {
         video.dolby_vision.expect("the section is on")
     }
 
+    /// The FEL use of the encode `video` holds
+    fn fel_use(video: &VideoIntents) -> Option<FelUse> {
+        video.encode.and_then(|encode| encode.fel)
+    }
+
     /// The source and the target of the set `video` holds
     fn source_and_target(video: &VideoIntents) -> Option<(RpuSource, DvTarget)> {
         let dv = video.dolby_vision.as_ref()?;
@@ -1476,18 +1482,17 @@ mod tests {
         let none = HdrMetadataFiles::new();
         let apply = |current, edit| apply_to(&probe, &none, current, edit);
         let target = |video: &VideoIntents| video.dolby_vision.as_ref().map(|dv| dv.target);
-        let fel = |video: &VideoIntents| video.encode.and_then(|encode| encode.fel);
 
         // the bake leaves one layer, so the RPUs are converted to 8.1
         let encoded = apply(None, VideoEdit::Encode(true));
         assert_eq!(
-            (fel(&encoded), target(&encoded)),
+            (fel_use(&encoded), target(&encoded)),
             (None, Some(DvTarget::Profile81))
         );
 
         // the base layer alone may keep its mapping
         let base_layer = apply(Some(encoded), VideoEdit::BakeFel(false));
-        assert_eq!(fel(&base_layer), Some(FelUse::BaseLayer));
+        assert_eq!(fel_use(&base_layer), Some(FelUse::BaseLayer));
         let mapped = apply(
             Some(base_layer),
             VideoEdit::Target(DvTarget::Profile81Mapped),
@@ -1497,13 +1502,13 @@ mod tests {
         // a baked picture is already mapped
         let baked = apply(Some(mapped), VideoEdit::BakeFel(true));
         assert_eq!(
-            (fel(&baked), target(&baked)),
+            (fel_use(&baked), target(&baked)),
             (Some(FelUse::Composed), Some(DvTarget::Profile81))
         );
     }
 
     #[test]
-    fn a_bake_that_starts_measures_the_tracks_own_hdr10plus() {
+    fn the_hdr10plus_section_follows_a_bake_that_starts_or_stops() {
         // a FEL that brightens the picture. The picture can be measured. Its
         // frames carry HDR10+
         let mut probe = matroska_info(vec![brighter_fel(0)]);
@@ -1521,13 +1526,51 @@ mod tests {
         let encoded = apply(None, VideoEdit::Encode(true));
         assert_eq!(encoded.hdr10plus, Some(Hdr10Plus::Measured));
 
+        // a bake that stops keeps the track's own HDR10+
+        let stopped = apply(Some(encoded.clone()), VideoEdit::BakeFel(false));
+        assert_eq!(stopped.hdr10plus, None);
+        let unencoded = apply(Some(encoded.clone()), VideoEdit::Encode(false));
+        assert_eq!(unencoded.hdr10plus, None);
+
+        // a section set to drop the HDR10+ stays when a bake stops or starts.
+        // The frames carry HDR10+, so the switch drops it
+        let dropped = apply(Some(encoded.clone()), VideoEdit::Hdr10Plus(true));
+        let dropped_base_layer = apply(Some(dropped), VideoEdit::BakeFel(false));
+        assert_eq!(dropped_base_layer.hdr10plus, Some(Hdr10Plus::Drop));
+        let dropped_baked = apply(Some(dropped_base_layer), VideoEdit::BakeFel(true));
+        assert_eq!(dropped_baked.hdr10plus, Some(Hdr10Plus::Drop));
+
         // with the HDR10+ switch off, the track keeps its own HDR10+ until a
         // bake starts
         let kept = apply(Some(encoded), VideoEdit::Hdr10Plus(false));
+        let repicked = apply(Some(kept.clone()), VideoEdit::Codec(VideoCodec::Hevc));
+        let starts_no_bake = "a pick of the codec that is set starts no bake";
+        assert_eq!(repicked.hdr10plus, None, "{starts_no_bake}");
         let base_layer = apply(Some(kept), VideoEdit::BakeFel(false));
         assert_eq!(base_layer.hdr10plus, None);
         let baked = apply(Some(base_layer), VideoEdit::BakeFel(true));
         assert_eq!(baked.hdr10plus, Some(Hdr10Plus::Measured));
+    }
+
+    #[test]
+    fn a_change_of_codec_keeps_the_base_layer_and_takes_back_a_bake() {
+        // a FEL that brightens the picture, which an HEVC encode bakes by
+        // default
+        let probe = matroska_info(vec![brighter_fel(0)]);
+        let none = HdrMetadataFiles::new();
+        let apply = |current, edit| apply_to(&probe, &none, current, edit);
+
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let base_layer = apply(Some(encoded), VideoEdit::BakeFel(false));
+        let av1 = apply(Some(base_layer), VideoEdit::Codec(VideoCodec::Av1));
+        assert_eq!(fel_use(&av1), Some(FelUse::BaseLayer));
+        let hevc = apply(Some(av1), VideoEdit::Codec(VideoCodec::Hevc));
+        assert_eq!(fel_use(&hevc), Some(FelUse::BaseLayer));
+
+        // only HEVC bakes, so a bake that is switched on goes
+        let baked = apply(Some(hevc), VideoEdit::BakeFel(true));
+        let baked_then_av1 = apply(Some(baked), VideoEdit::Codec(VideoCodec::Av1));
+        assert_eq!(fel_use(&baked_then_av1), None);
     }
 
     #[test]

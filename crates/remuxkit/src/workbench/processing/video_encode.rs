@@ -38,11 +38,14 @@ pub(super) fn starting_encode() -> VideoEncode {
 
 /// `encode` with `codec` picked. The CRF and the preset go back to the
 /// codec's starting values. Each encoder has its own CRF range and its own
-/// presets. The crop and the size stay
+/// presets. The crop and the size stay. A choice of the base layer alone
+/// stays. A choice to bake goes back to the track's default. Only an HEVC
+/// encode bakes
 pub(super) fn restart_at_codec(encode: VideoEncode, codec: VideoCodec) -> VideoEncode {
     VideoEncode {
         crop: encode.crop,
         scale: encode.scale,
+        fel: encode.fel.filter(|&fel| fel == FelUse::BaseLayer),
         ..starting_encode_to(codec)
     }
 }
