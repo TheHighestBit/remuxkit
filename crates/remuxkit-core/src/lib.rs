@@ -5,10 +5,6 @@ pub mod cover;
 pub(crate) mod dovi;
 pub mod error;
 pub mod estimate;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "planning, still to come, runs a bake")
-)]
 pub(crate) mod fel;
 pub(crate) mod hdr10plus_measure;
 pub mod job;

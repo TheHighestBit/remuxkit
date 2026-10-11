@@ -1,3 +1,6 @@
+pub(crate) mod bake;
+#[cfg(test)]
+mod bake_tests;
 pub(crate) mod encode;
 pub mod extract;
 pub(crate) mod graph;
@@ -19,6 +22,7 @@ use crate::backends::{Job, ffmpeg, mkvextract, mkvmerge, mkvpropedit};
 use crate::copy;
 use crate::dovi::{self, StreamFormat};
 use crate::error::Error;
+use crate::fel;
 use crate::hdr10plus_measure;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
@@ -71,6 +75,9 @@ pub(crate) enum Step {
         /// frame count is unknown
         counted: Option<(TrackRef, u64)>,
     },
+    /// Composes a profile 7 track's layers and encodes the composed
+    /// picture, outside the copy
+    Bake(Box<fel::bake::Bake>),
     /// The carry of one encoded track, outside the copy
     Carry(Box<dovi::Carry>),
     /// The conversion written directly into the output, without a
@@ -284,6 +291,7 @@ impl Step {
             }
             Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
             Step::MeasureHdr10Plus(_) => ("measure", "measuring", "ffmpeg", StepKind::Transform),
+            Step::Bake(_) => ("bake", "baking", "ffmpeg", StepKind::Transform),
             Step::Encode { .. } => ("encode", "encoding", "ffmpeg", StepKind::Transform),
             Step::Remux { .. } => ("remux", "remuxing", "mkvmerge", StepKind::Remux),
             Step::EditInPlace { .. } => (
@@ -401,6 +409,13 @@ impl Step {
                 tracks,
                 counted,
             } => ffmpeg::spawn(tools, args, *duration, tracks.clone(), *counted),
+            Step::Bake(bake) => {
+                let (bake, ffmpeg, gpu) =
+                    (bake.clone(), tools.ffmpeg.clone(), tools.decode_gpu.clone());
+                Ok(local::spawn(move |sink| {
+                    fel::bake::run(&bake, &ffmpeg, gpu.as_deref(), sink)
+                }))
+            }
             Step::Carry(carry) => {
                 let carry = carry.clone();
                 Ok(local::spawn(move |sink| dovi::run_carry(&carry, sink)))
@@ -700,6 +715,19 @@ mod tests {
                     }
                     line
                 }
+                Step::Bake(bake) => {
+                    let mut line = format!(
+                        "{} track {:?} · times {} · {}",
+                        bake.input.display(),
+                        bake.track,
+                        bake.timestamps.display(),
+                        joined(&bake.encode_args)
+                    );
+                    if let Some(measured) = &bake.hdr10plus_measurement {
+                        line.push_str(&format!(" · hdr10+ out {}", measured.files.json.display()));
+                    }
+                    line
+                }
                 Step::Script { .. } => unreachable!(),
             };
             out.push_str(&format!("{} ({}): {}\n", info.title, info.engine, args));
@@ -769,6 +797,10 @@ mod tests {
                 " · cut {:?} {:?} to {:?}",
                 picture.cut, picture.source, picture.encoded
             ));
+        }
+
+        if carry.baked {
+            line.push_str(" · unmapped");
         }
 
         let files = [

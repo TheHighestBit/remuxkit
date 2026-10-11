@@ -8,7 +8,7 @@ use super::super::{Conversion, StreamFormat, convert};
 use super::*;
 use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
 use crate::probe::Track;
-use crate::spec::{ActiveArea, Preset, VideoCodec, VideoEncode, X265Preset};
+use crate::spec::{ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, X265Preset};
 use crate::testing::{
     annex_b, dev_tool, hdr10plus_frame, hdr10plus_json, hdr10plus_sei, hevc_source,
     matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal, run_encode, run_tool,
@@ -73,6 +73,7 @@ pub(super) fn plain_carry(dir: &TempDir) -> Carry {
             encoded: (3840, 2160),
         },
         injects: false,
+        baked: false,
     }
 }
 
@@ -376,6 +377,33 @@ fn a_metadata_file_gives_each_source_frame_its_entry_in_display_order() {
     let short = [&rpus[0], &rpus[1]].map(|rpu| &rpu[2..]);
     fs::write(carry.rpu_in.as_ref().unwrap(), annex_b(&short)).unwrap();
     assert!(failure(&carry).contains("the RPU file holds 2 RPUs for"));
+}
+
+#[test]
+fn a_baked_carry_removes_the_mapping_that_the_conversion_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let targeting = |target| DolbyVision {
+        target,
+        ..DolbyVision::default()
+    };
+    // the fixture's FEL made a MEL, whose 8.1 conversion keeps the mapping
+    let to_mel = Edits::of(&targeting(DvTarget::Mel)).unwrap();
+    let mel = to_mel.rewrite(&rpu_nal("transformers")).unwrap();
+    let mut carry = Carry {
+        dolby_vision: Some(targeting(DvTarget::Profile81)),
+        ..plain_carry(&dir)
+    };
+    write_files(&carry, &[(0, &[AUD, IDR, &mel])], &[(0, &[AUD, IDR])]);
+    let written_rpu = |carry: &Carry| {
+        run(carry).unwrap();
+        let units = written_units(carry);
+        rpu_info(units[0].last().unwrap()).unwrap()
+    };
+
+    assert!(written_rpu(&carry).mapped);
+    carry.baked = true;
+    let baked = written_rpu(&carry);
+    assert_eq!((baked.profile, baked.mapped), (8, false));
 }
 
 #[test]

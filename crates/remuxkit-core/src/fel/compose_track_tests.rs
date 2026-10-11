@@ -33,8 +33,8 @@ const EL_WRAPPER: [u8; 2] = [0x7E, 0x01];
 pub(super) const NANOS_PER_MILLI: u64 = 1_000_000;
 
 /// A profile 7 Matroska source of `FRAMES` frames, and what it was made of
-pub(super) struct DualLayerSource {
-    pub(super) path: PathBuf,
+pub(crate) struct DualLayerSource {
+    pub(crate) path: PathBuf,
     /// The BL's frames in display order, yuv420p10le
     bl_frames: Vec<Vec<u8>>,
     /// The EL's frames in display order, yuv420p10le
@@ -48,7 +48,7 @@ impl DualLayerSource {
     /// whose GOP shows its frames out of decode order. Each block holds the
     /// BL's units, then the RPU of the frame's place in display order,
     /// then the EL's units
-    pub(super) fn write(ffmpeg: &Path, dir: &Path) -> DualLayerSource {
+    pub(crate) fn write(ffmpeg: &Path, dir: &Path) -> DualLayerSource {
         let bl_frames: Vec<Vec<u8>> = (0..FRAMES)
             .map(|index| {
                 patterned_frame(BL_SIZE, |plane, x, y| {

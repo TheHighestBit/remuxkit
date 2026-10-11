@@ -5,7 +5,8 @@ use petgraph::dot::Dot;
 
 use super::{Graph, Node};
 use crate::dovi::{Carry, Conversion, Generate, ShotPeakSource};
-use crate::hdr10plus_measure::Measurement;
+use crate::fel::bake::Bake;
+use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
 use crate::matroska::{BlockAdditionMapping, MappingEdits, OutputTrack};
 use crate::ops::Step;
 use crate::probe::Level6;
@@ -71,6 +72,7 @@ impl fmt::Display for Node {
             }
             Step::Generate { generate, .. } => field(f, "generate", generate_lines(generate)),
             Step::MeasureHdr10Plus(measurement) => measurement_fields(f, measurement),
+            Step::Bake(bake) => bake_fields(f, self, bake),
             #[cfg(test)]
             Step::Script { script } => field(f, "script", [script]),
         }
@@ -165,10 +167,29 @@ fn conversion_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Result 
     }
 }
 
+fn bake_fields(f: &mut fmt::Formatter<'_>, node: &Node, bake: &Bake) -> fmt::Result {
+    let source =
+        (bake.track).map_or_else(|| "first HEVC track".to_owned(), |n| format!("track {n}"));
+    field(f, "source", [source])?;
+    field(f, "encode", node.encode_lines(&bake.encode_args))?;
+    if let Some(duration) = bake.frame_duration {
+        field(f, "frame", [format!("{duration} ns")])?;
+    }
+
+    match &bake.hdr10plus_measurement {
+        Some(measured) => field(f, "measured", [picture_line(&measured.picture)]),
+        None => Ok(()),
+    }
+}
+
 fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
     field(f, "source", [format!("track {}", carry.track)])?;
     if let Some((_, number)) = &carry.encoded {
         field(f, "encode", [format!("track {number}")])?;
+    }
+
+    if carry.baked {
+        field(f, "mapping", ["removed from every RPU"])?;
     }
 
     let picture = &carry.picture;
@@ -288,18 +309,18 @@ fn measurement_fields(f: &mut fmt::Formatter<'_>, measurement: &Measurement) -> 
     let stream = format!("{:?}{}", measurement.format, track.unwrap_or_default());
     field(f, "stream", [stream])?;
     field(f, "filters", &measurement.filters)?;
-    let picture = &measurement.picture;
+    field(f, "picture", [picture_line(&measurement.picture)])
+}
+
+/// `limited range, chroma TopLeft`
+fn picture_line(picture: &MeasuredPicture) -> String {
     let range = if picture.full_range {
         "full"
     } else {
         "limited"
     };
 
-    field(
-        f,
-        "picture",
-        [format!("{range} range, chroma {:?}", picture.siting)],
-    )
+    format!("{range} range, chroma {:?}", picture.siting)
 }
 
 fn generate_lines(generate: &Generate) -> [String; 4] {

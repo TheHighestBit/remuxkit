@@ -42,8 +42,8 @@ pub(crate) struct Carry {
     /// The nanoseconds one frame of the source track lasts. `None` when
     /// the track declares no frame rate
     pub(crate) frame_duration: Option<u64>,
-    /// The scratch file ffmpeg wrote, and the encoded track's number
-    /// there. `None` in the copy, which hands the frames over
+    /// The scratch Matroska file that holds the encode, and the encoded
+    /// track's number there. `None` in the copy, which hands the frames over
     pub(crate) encoded: Option<(PathBuf, u64)>,
     /// When the source file starts, in nanoseconds, for a carry that reads
     /// a scratch file. 0 in the copy, whose feed keeps the source's times
@@ -68,6 +68,9 @@ pub(crate) struct Carry {
     pub(crate) hdr10plus_out: Option<PathBuf>,
     /// What the encode does to the picture, for the L5 offsets
     pub(crate) picture: PictureChange,
+    /// Whether the encoded frames are a bake's. Their picture is already
+    /// mapped, so the mapping of every RPU is removed
+    pub(crate) baked: bool,
 }
 
 /// The RPU and the HDR10+ message of one access unit
@@ -208,7 +211,8 @@ impl Carrying {
         let (dolby_vision, hdr10plus) = (carry.dolby_vision.as_ref(), carry.hdr10plus.as_ref());
         let pass = Pass::new(KeptMetadata::default(), dolby_vision, hdr10plus)
             .injecting(injection)
-            .moving_active_area(carry.picture);
+            .moving_active_area(carry.picture)
+            .removing_every_mapping_if(carry.baked);
 
         Ok(Carrying {
             name: carry.name.clone(),

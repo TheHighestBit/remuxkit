@@ -741,7 +741,10 @@ impl Hdr10Info {
 
         Level6 {
             max_display_mastering_luminance: whole(self.max_luminance),
-            min_display_mastering_luminance: whole(self.min_luminance.map(|min| min * 10_000.0)),
+            min_display_mastering_luminance: whole(
+                self.min_luminance
+                    .map(|min| min * L6_MIN_LUMINANCE_STEPS_PER_NIT),
+            ),
             max_content_light_level: light(self.max_cll),
             max_frame_average_light_level: light(self.max_fall),
         }
@@ -758,6 +761,17 @@ impl VideoTrack {
             .as_ref()
             .and_then(Hdr10Info::level6)
             .or_else(|| sei.and_then(Hdr10Info::level6))
+    }
+
+    /// The primaries of the track's mastering display: the container's
+    /// record first, else the SEI of the frames
+    pub fn mastering_primaries(&self) -> Option<MasteringPrimaries> {
+        let sei = self.bitstream.as_ref().and_then(|b| b.hdr10);
+
+        [self.hdr10, sei]
+            .into_iter()
+            .flatten()
+            .find_map(|hdr10| hdr10.mastering_primaries)
     }
 
     /// Every L6 value the track's HDR10 static metadata gives, 0 for the
@@ -835,6 +849,10 @@ pub struct RpuInfo {
     pub el_units: bool,
 }
 
+/// How many of L6's steps make 1 nit of the mastering display's minimum
+/// luminance. A step is 0.0001 nits
+pub(crate) const L6_MIN_LUMINANCE_STEPS_PER_NIT: f64 = 10_000.0;
+
 /// The L6 ST 2086 fallback values of an RPU. The luminances are in nits,
 /// the minimum in ten-thousandths of a nit
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -843,6 +861,33 @@ pub struct Level6 {
     pub min_display_mastering_luminance: u16,
     pub max_content_light_level: u16,
     pub max_frame_average_light_level: u16,
+}
+
+impl Level6 {
+    /// These values, each 0 among them taken from `fallback`. 0 is the
+    /// value for unknown
+    pub fn filled_from(self, fallback: Level6) -> Level6 {
+        let filled = |own: u16, fallback: u16| if own > 0 { own } else { fallback };
+
+        Level6 {
+            max_display_mastering_luminance: filled(
+                self.max_display_mastering_luminance,
+                fallback.max_display_mastering_luminance,
+            ),
+            min_display_mastering_luminance: filled(
+                self.min_display_mastering_luminance,
+                fallback.min_display_mastering_luminance,
+            ),
+            max_content_light_level: filled(
+                self.max_content_light_level,
+                fallback.max_content_light_level,
+            ),
+            max_frame_average_light_level: filled(
+                self.max_frame_average_light_level,
+                fallback.max_frame_average_light_level,
+            ),
+        }
+    }
 }
 
 /// The enhancement layer of a profile 7 stream

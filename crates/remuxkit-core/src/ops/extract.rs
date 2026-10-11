@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::bake::source_of_encode;
 use super::{STAGING_SUFFIX, encode, transform, video_encode_check};
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
 use crate::backends::mkvextract;
@@ -402,10 +403,16 @@ fn track_check(
                     let id = u64::from(c.index);
                     let short = match made {
                         Some(Made::FromVideoIntents(intents, source, source_container)) => {
+                            let encoded_from = source_of_encode(intents, source, source_container);
                             file.video(id).map(|video| {
                                 let mut short = (intents.video_encode())
                                     .map(|encode| {
-                                        video_encode_check::check(&encode, source, video, None)
+                                        video_encode_check::check(
+                                            &encode,
+                                            &encoded_from,
+                                            video,
+                                            None,
+                                        )
                                     })
                                     .unwrap_or_default();
                                 short.extend(transform::check(

@@ -1,0 +1,399 @@
+use std::path::PathBuf;
+
+use super::bake::baked_hdr10;
+use super::graph::{self, Graph};
+use super::tests::{paths, render};
+use super::{Step, compile, remux};
+use crate::backends::ffmpeg::bake::tests::P3_D65;
+use crate::fel::compose_track_tests::DualLayerSource;
+use crate::job::{self, JobOutcome, Verification};
+use crate::probe::{
+    self, BitstreamInfo, ColorInfo, DoviInfo, DvProfile, Hdr10Info, HdrFormat, MediaInfo, Track,
+    TrackHeader, VideoTrack,
+};
+use crate::spec::{
+    DolbyVision, DvTarget, FelUse, Hdr10Plus, Intents, Preset, RemuxSpec, TrackRef, TrackTransform,
+    VideoEncode, VideoIntents, X265Preset,
+};
+use crate::testing::{
+    audio, brighter_fel, dev_tools, matroska_info, plan_context, run_tool, x265_encode,
+};
+
+const VIDEO: TrackRef = TrackRef::input(0);
+
+/// The steps of a job that bakes the film's video and carries its
+/// metadata, in the order they run
+const BAKED_AND_CARRIED: [&str; 4] = [
+    "bake (ffmpeg)",
+    "remux (mkvmerge)",
+    "convert (dolby_vision)",
+    "remux (mkvmerge)",
+];
+
+/// A Matroska film of 1000 frames: `testing::brighter_fel` as a 3840 by
+/// 2160 PQ picture with P3 primaries, and an audio track. Its video's
+/// header declares the frame rate, the colour and the base layer's HDR10
+/// metadata
+fn film() -> MediaInfo {
+    let mut film = matroska_info(vec![brighter_fel(0), audio(1)]);
+    edit_video(&mut film, |video| {
+        (video.width, video.height) = (3840, 2160);
+        video.common.codec = "hevc".to_owned();
+        video.common.frames = Some(1000);
+        video.common.duration_secs = Some(41.7);
+        video.pix_fmt = Some("yuv420p10le".to_owned());
+        video.color = ColorInfo {
+            primaries: Some("bt2020".to_owned()),
+            transfer: Some("smpte2084".to_owned()),
+            matrix: Some("bt2020nc".to_owned()),
+            range: Some("tv".to_owned()),
+        };
+        video.hdr10.as_mut().unwrap().mastering_primaries = Some(P3_D65);
+        video.header = Some(TrackHeader {
+            default_duration: Some(41_708_333),
+            color_primaries: Some(9),
+            color_transfer_characteristics: Some(16),
+            color_matrix_coefficients: Some(9),
+            max_content_light: Some(1000),
+            max_frame_light: Some(400),
+            // Matroska stores a luminance as a 32-bit float
+            min_luminance: Some(f64::from(0.005_f32)),
+            max_luminance: Some(1000.0),
+            ..TrackHeader::default()
+        });
+    });
+
+    film
+}
+
+fn edit_video(file: &mut MediaInfo, edit: impl FnOnce(&mut VideoTrack)) {
+    let Track::Video(video) = &mut file.tracks[0] else {
+        unreachable!("track 0 is the video");
+    };
+    edit(video);
+}
+
+/// The film kept whole in `out.mkv`. Its video is encoded with x265, which
+/// bakes its FEL by default. Its Dolby Vision is written as `target` and
+/// its HDR10+ as `hdr10plus` says
+fn baking(probe: &MediaInfo, target: DvTarget, hdr10plus: Option<Hdr10Plus>) -> RemuxSpec {
+    let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+    spec.transforms = vec![TrackTransform {
+        track: VIDEO,
+        intents: Intents::Video(VideoIntents {
+            encode: Some(x265_encode()),
+            dolby_vision: Some(DolbyVision {
+                target,
+                ..DolbyVision::default()
+            }),
+            hdr10plus,
+        }),
+    }];
+
+    spec
+}
+
+fn compiled(spec: &RemuxSpec, probe: &MediaInfo) -> Graph {
+    compile(spec, &plan_context(probe), graph::anchor(spec))
+}
+
+/// The title and the engine of each step, in the order they run
+fn steps(graph: &Graph) -> Vec<String> {
+    let order = graph.order().unwrap();
+    let infos = order.iter().map(|&node| graph[node].step.info());
+
+    infos
+        .map(|info| format!("{} ({})", info.title, info.engine))
+        .collect()
+}
+
+#[test]
+fn a_baked_tracks_hdr10_is_the_l6_of_its_fel_with_the_sources_primaries() {
+    let mut source = film().video(0).unwrap().clone();
+    // L6 says a 4000-nit master, MaxCLL 5183 and MaxFALL 1180. The base
+    // layer's metadata says 1000 nits
+    let expected = Hdr10Info {
+        max_cll: Some(5183),
+        max_fall: Some(1180),
+        min_luminance: Some(0.005),
+        max_luminance: Some(4000.0),
+        mastering_primaries: Some(P3_D65),
+    };
+    assert_eq!(baked_hdr10(&source), expected);
+
+    // a value L6 leaves out is the track's own
+    let level6 = source.rpu.as_mut().unwrap().level6.as_mut().unwrap();
+    level6.max_content_light_level = 0;
+    assert_eq!(baked_hdr10(&source).max_cll, Some(1000));
+
+    // the frames' SEI gives primaries the container's record leaves out
+    let record = source.hdr10.as_mut().unwrap();
+    let primaries = record.mastering_primaries.take();
+    assert_eq!(baked_hdr10(&source).mastering_primaries, None);
+    source.bitstream = Some(BitstreamInfo {
+        hdr10: Some(Hdr10Info {
+            mastering_primaries: primaries,
+            ..Hdr10Info::default()
+        }),
+        ..BitstreamInfo::default()
+    });
+    assert_eq!(baked_hdr10(&source).mastering_primaries, Some(P3_D65));
+}
+
+#[test]
+fn a_baked_track_is_muxed_with_its_times_and_carried_like_an_encode() {
+    let probe = film();
+    let graph = compiled(&baking(&probe, DvTarget::Profile81, None), &probe);
+    let steps = steps(&graph);
+    assert_eq!(steps, BAKED_AND_CARRIED, "no ffmpeg encodes the track");
+    let order = graph.order().unwrap();
+    let [bake, mux, carry, output_remux] = [0, 1, 2, 3].map(|at| &graph[order[at]]);
+
+    let (baked, baked_times) = ("out.mkv.remuxkit-tmp.0.hevc", "out.mkv.remuxkit-tmp.0.txt");
+    let muxed = "out.mkv.remuxkit-tmp.1.mkv";
+    let (stream, times) = ("out.mkv.remuxkit-tmp.2.hevc", "out.mkv.remuxkit-tmp.2.txt");
+    assert_eq!(bake.reads, paths(&["in.mkv"]));
+    assert_eq!(bake.writes, paths(&[baked, baked_times]));
+    assert_eq!(mux.reads, paths(&[baked, baked_times]));
+    assert_eq!(mux.writes, paths(&[muxed]));
+    assert_eq!(carry.reads, paths(&["in.mkv", muxed]));
+    assert_eq!(carry.writes, paths(&[stream, times]));
+    assert_eq!(output_remux.reads, paths(&["in.mkv", stream, times]));
+
+    let Step::Bake(bake) = &bake.step else {
+        panic!("a bake");
+    };
+    assert_eq!((bake.track, bake.size), (Some(1), (3840, 2160)));
+    assert_eq!(bake.frame_duration, Some(41_708_333));
+    assert_eq!(bake.hdr10plus_measurement, None);
+    let Step::Carry(carry) = &carry.step else {
+        panic!("a carry");
+    };
+    assert_eq!(carry.encoded, Some((PathBuf::from(muxed), 1)));
+    assert_eq!(carry.file_start, 0, "the bake's times are the source's");
+    assert!(carry.baked);
+    insta::assert_snapshot!("baked", render(&graph));
+}
+
+#[test]
+fn a_bake_measures_the_hdr10plus_that_its_carry_writes() {
+    let probe = film();
+    let spec = baking(&probe, DvTarget::Profile81, Some(Hdr10Plus::Measured));
+    let graph = compiled(&spec, &probe);
+    let steps = steps(&graph);
+    assert_eq!(
+        steps, BAKED_AND_CARRIED,
+        "the bake measures in its own pass"
+    );
+    let order = graph.order().unwrap();
+
+    let json = PathBuf::from("out.mkv.remuxkit-tmp.0.json");
+    let bake = &graph[order[0]];
+    assert!(bake.writes.contains(&json));
+    let Step::Bake(bake) = &bake.step else {
+        panic!("a bake");
+    };
+    let measured = bake.hdr10plus_measurement.as_ref().unwrap();
+    assert_eq!(
+        (&measured.files.json, &measured.files.level1),
+        (&json, &None)
+    );
+    let Step::Carry(carry) = &graph[order[2]].step else {
+        panic!("a carry");
+    };
+    assert_eq!(carry.hdr10plus_in, Some(json));
+}
+
+#[test]
+fn a_bake_that_carries_nothing_is_the_tracks_stream() {
+    let probe = film();
+    let graph = compiled(&baking(&probe, DvTarget::Removed, None), &probe);
+    assert_eq!(steps(&graph), ["bake (ffmpeg)", "remux (mkvmerge)"]);
+    let order = graph.order().unwrap();
+
+    let (baked, baked_times) = ("out.mkv.remuxkit-tmp.0.hevc", "out.mkv.remuxkit-tmp.0.txt");
+    assert_eq!(graph[order[0]].writes, paths(&[baked, baked_times]));
+    assert_eq!(
+        graph[order[1]].reads,
+        paths(&["in.mkv", baked, baked_times])
+    );
+    insta::assert_snapshot!("baked-alone", render(&graph));
+}
+
+#[test]
+fn a_base_layer_encode_runs_no_bake() {
+    let probe = film();
+    let mut spec = baking(&probe, DvTarget::Profile81, None);
+    let Intents::Video(set) = &mut spec.transforms[0].intents else {
+        unreachable!("the video's intents");
+    };
+    set.encode.as_mut().unwrap().fel = Some(FelUse::BaseLayer);
+
+    let steps = steps(&compiled(&spec, &probe));
+    assert_eq!(steps[0], "encode (ffmpeg)");
+    assert!(!steps.contains(&"bake (ffmpeg)".to_owned()));
+}
+
+/// `film` as its bake writes it: profile 8.1 with one layer and an
+/// unmapped RPU, its HDR10 metadata the L6 of its FEL. mkvmerge gives
+/// it a UID of its own and works out its DefaultDuration
+fn baked_film() -> MediaInfo {
+    let mut baked = film();
+    let hdr10_of_l6 = Hdr10Info {
+        max_cll: Some(5183),
+        max_fall: Some(1180),
+        min_luminance: Some(0.005),
+        max_luminance: Some(4000.0),
+        mastering_primaries: Some(P3_D65),
+    };
+    edit_video(&mut baked, |video| {
+        video.common.uid = Some(999);
+        video.hdr = HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 });
+        video.dovi = Some(DoviInfo {
+            profile: 8,
+            level: 6,
+            rpu_present: true,
+            el_present: false,
+            bl_present: true,
+            compat_id: 1,
+        });
+        let rpu = video.rpu.as_mut().unwrap();
+        (rpu.profile, rpu.enhancement) = (8, None);
+        (rpu.mapped, rpu.el_units) = (false, false);
+        video.hdr10 = Some(hdr10_of_l6);
+        video.bitstream = Some(BitstreamInfo {
+            dv_rpu: true,
+            hdr10: Some(hdr10_of_l6),
+            ..BitstreamInfo::default()
+        });
+        let header = video.header.as_mut().unwrap();
+        header.default_duration = Some(41_708_000);
+        (header.max_content_light, header.max_frame_light) = (Some(5183), Some(1180));
+        header.max_luminance = Some(4000.0);
+    });
+
+    baked
+}
+
+#[test]
+fn a_baked_track_is_described_and_verified_by_the_l6_of_its_fel() {
+    let probe = film();
+    let spec = baking(&probe, DvTarget::Profile81, None);
+    let verified = |output: &MediaInfo| {
+        let divergences = remux::verify(&spec, &plan_context(&probe), output);
+        divergences
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    // mkvmerge is given the L6 values for the header
+    let graph = compiled(&spec, &probe);
+    let order = graph.order().unwrap();
+    let Step::Remux { args } = &graph[order[3]].step else {
+        panic!("a remux");
+    };
+    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into()).collect();
+    let header = [
+        ["--max-content-light", "0:5183"],
+        ["--max-luminance", "0:4000"],
+    ];
+    for pair in header {
+        assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
+    }
+
+    let done = baked_film();
+    assert_eq!(verified(&done), Vec::<String>::new());
+
+    // a mapping left on would map the baked picture again
+    let mut mapped = done.clone();
+    edit_video(&mut mapped, |video| {
+        video.rpu.as_mut().unwrap().mapped = true
+    });
+    assert_eq!(
+        verified(&mapped),
+        ["track 0 RPU mapping: expected identity, got mapped"]
+    );
+
+    // the base layer's HDR10 metadata is not the composed picture's
+    let mut as_the_base_layer = done.clone();
+    edit_video(&mut as_the_base_layer, |video| {
+        video.header = probe.video(0).unwrap().header.clone();
+        video.header.as_mut().unwrap().default_duration = Some(41_708_000);
+    });
+    assert_eq!(
+        verified(&as_the_base_layer),
+        [
+            "track 0 max content light: expected 5183, got 1000",
+            "track 0 max frame light: expected 1180, got 400",
+            "track 0 max luminance: expected 4000, got 1000",
+        ]
+    );
+}
+
+/// Runs with the tools in tools/. The synthetic profile 7 source is baked
+/// through a whole job, its RPUs written at 8.1. The output passes the
+/// job's verify, and its RPU maps by the identity
+#[tokio::test]
+async fn a_bake_runs_through_a_whole_job() {
+    let tools = dev_tools();
+    let needed = [
+        &tools.ffmpeg,
+        &tools.ffprobe,
+        &tools.mkvmerge,
+        &tools.mediainfo,
+    ];
+    if !needed.iter().all(|tool| tool.is_file()) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
+    // mkvmerge reads no track of the hand-written file. ffmpeg writes it
+    // again, every packet as it was
+    let source = dir.path().join("source.mkv");
+    let (from, to) = (written.path.to_str().unwrap(), source.to_str().unwrap());
+    run_tool(
+        &tools.ffmpeg,
+        &["-v", "error", "-i", from, "-map", "0", "-c", "copy", to],
+    );
+    let probe = probe::probe_with(&tools, &source).await.unwrap();
+    let output = dir.path().join("baked.mkv");
+    let mut spec = RemuxSpec::keeping_all(&probe, &source, &output);
+    spec.transforms = vec![TrackTransform {
+        track: VIDEO,
+        intents: Intents::Video(VideoIntents {
+            encode: Some(VideoEncode {
+                preset: Preset::X265(X265Preset::UltraFast),
+                fel: Some(FelUse::Composed),
+                ..x265_encode()
+            }),
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
+        }),
+    }];
+    spec.validate(&plan_context(&probe)).unwrap();
+
+    let mut running = job::run(&tools, &spec);
+    while running.events.recv().await.is_some() {}
+    let report = running.wait().await.unwrap();
+    assert!(
+        matches!(report.outcome, JobOutcome::Success),
+        "{:?}",
+        report.outcome
+    );
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{:?}",
+        report.verification
+    );
+
+    let baked = probe::probe_with(&tools, &output).await.unwrap();
+    let rpu = baked.video(0).and_then(|video| video.rpu).unwrap();
+    assert_eq!(
+        (rpu.profile, rpu.enhancement, rpu.mapped, rpu.el_units),
+        (8, None, false, false)
+    );
+}

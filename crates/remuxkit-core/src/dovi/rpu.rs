@@ -185,10 +185,6 @@ impl Edits {
 
     /// `edits` with every RPU's mapping removed after the conversion. A
     /// baked picture is already mapped, so its RPUs map by the identity
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "planning, still to come, bakes a track")
-    )]
     pub(crate) fn removing_every_mapping(edits: Option<Edits>) -> Edits {
         Edits {
             remove_mapping: true,

@@ -51,6 +51,11 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
         return false;
     }
 
+    // a bake composes and encodes its track in a step of its own
+    if chains.iter().any(|c| c.bake.is_some()) {
+        return false;
+    }
+
     // an extracted video encode is a bare stream. The copy's ffmpeg writes
     // no bare stream beside its Matroska stream
     let extracted = |track| (spec.extracts.iter()).any(|e| e.subject() == ExtractRef::Track(track));

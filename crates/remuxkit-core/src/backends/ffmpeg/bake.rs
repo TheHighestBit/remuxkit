@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use super::{FRAMES_ON_STDOUT, crop_and_scale, crop_filter, declared, file, known_siting};
-use crate::probe::VideoTrack;
+use crate::probe::{Hdr10Info, MasteringPrimaries, VideoTrack};
 use crate::spec::{VideoCodec, VideoEncode};
 
 /// The pixel format of the composed frames: 12-bit 4:2:0, little-endian
@@ -19,14 +19,11 @@ const CHROMATICITY_STEPS_PER_UNIT: f64 = 50_000.0;
 /// luminance. A step is 0.0001 cd/m²
 const LUMINANCE_STEPS_PER_NIT: f64 = 10_000.0;
 
-/// A mastering display, as SMPTE ST 2086 describes it. Each primary and
-/// the white point is a CIE 1931 x and y. Each luminance is in cd/m²
+/// A mastering display, as SMPTE ST 2086 describes it. Each luminance is
+/// in cd/m²
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MasteringDisplay {
-    pub(crate) green: (f64, f64),
-    pub(crate) blue: (f64, f64),
-    pub(crate) red: (f64, f64),
-    pub(crate) white_point: (f64, f64),
+    pub(crate) primaries: MasteringPrimaries,
     pub(crate) max_luminance: f64,
     pub(crate) min_luminance: f64,
 }
@@ -44,6 +41,30 @@ pub(crate) struct ContentLightLevel {
 pub(crate) struct StaticHdr10 {
     pub(crate) mastering_display: Option<MasteringDisplay>,
     pub(crate) light_level: Option<ContentLightLevel>,
+}
+
+/// The values of `hdr10` that x265 writes. A mastering display needs its
+/// primaries and its peak. A missing floor is 0. A missing MaxCLL or
+/// MaxFALL is 0, the value for unknown
+impl From<Hdr10Info> for StaticHdr10 {
+    fn from(hdr10: Hdr10Info) -> StaticHdr10 {
+        let display = hdr10.mastering_primaries.zip(hdr10.max_luminance);
+        let mastering_display = display.map(|(primaries, max_luminance)| MasteringDisplay {
+            primaries,
+            max_luminance,
+            min_luminance: hdr10.min_luminance.unwrap_or(0.0),
+        });
+        let lit = hdr10.max_cll.is_some() || hdr10.max_fall.is_some();
+        let light_level = lit.then(|| ContentLightLevel {
+            max_cll: hdr10.max_cll.unwrap_or(0),
+            max_fall: hdr10.max_fall.unwrap_or(0),
+        });
+
+        StaticHdr10 {
+            mastering_display,
+            light_level,
+        }
+    }
 }
 
 /// The arguments, after the global ones, of the encode of a baked track.
@@ -164,8 +185,12 @@ fn master_display(display: MasteringDisplay) -> String {
         let y = in_steps(y, CHROMATICITY_STEPS_PER_UNIT);
         format!("({x},{y})")
     };
-    let (green, blue) = (chromaticity(display.green), chromaticity(display.blue));
-    let (red, white) = (chromaticity(display.red), chromaticity(display.white_point));
+    let primaries = display.primaries;
+    let (green, blue) = (chromaticity(primaries.green), chromaticity(primaries.blue));
+    let (red, white) = (
+        chromaticity(primaries.red),
+        chromaticity(primaries.white_point),
+    );
     let max = in_steps(display.max_luminance, LUMINANCE_STEPS_PER_NIT);
     let min = in_steps(display.min_luminance, LUMINANCE_STEPS_PER_NIT);
 
@@ -185,12 +210,17 @@ pub(crate) mod tests {
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Rational};
     use crate::spec::{PictureCrop, ScaleToFit, X265Preset};
 
-    /// A display with P3's primaries and D65's white, of 1000 cd/m²
-    pub(crate) const P3_1000: MasteringDisplay = MasteringDisplay {
+    /// P3's primaries and D65's white
+    pub(crate) const P3_D65: MasteringPrimaries = MasteringPrimaries {
+        red: (0.68, 0.32),
         green: (0.265, 0.69),
         blue: (0.15, 0.06),
-        red: (0.68, 0.32),
         white_point: (0.3127, 0.329),
+    };
+
+    /// A display with P3's primaries and D65's white, of 1000 cd/m²
+    pub(crate) const P3_1000: MasteringDisplay = MasteringDisplay {
+        primaries: P3_D65,
         max_luminance: 1000.0,
         min_luminance: 0.005,
     };
@@ -348,6 +378,38 @@ pub(crate) mod tests {
                 "crop=3360:1600:240:0",
                 "zscale=1920:914:filter=spline36:dither=error_diffusion",
             ]
+        );
+    }
+
+    #[test]
+    fn x265_writes_a_mastering_display_with_its_primaries_and_its_peak() {
+        let hdr10 = Hdr10Info {
+            max_cll: Some(1000),
+            max_fall: None,
+            min_luminance: None,
+            max_luminance: Some(1000.0),
+            mastering_primaries: Some(P3_D65),
+        };
+        let written = StaticHdr10::from(hdr10);
+        let display = MasteringDisplay {
+            min_luminance: 0.0,
+            ..P3_1000
+        };
+        assert_eq!(written.mastering_display, Some(display));
+        let light = ContentLightLevel {
+            max_cll: 1000,
+            max_fall: 0,
+        };
+        assert_eq!(written.light_level, Some(light), "0 is unknown");
+
+        let no_primaries = Hdr10Info {
+            mastering_primaries: None,
+            ..hdr10
+        };
+        assert_eq!(StaticHdr10::from(no_primaries).mastering_display, None);
+        assert_eq!(
+            StaticHdr10::from(Hdr10Info::default()),
+            StaticHdr10::default()
         );
     }
 }

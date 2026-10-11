@@ -1,6 +1,6 @@
-mod bake;
+pub(crate) mod bake;
 #[cfg(test)]
-mod compose_track_tests;
+pub(crate) mod compose_track_tests;
 mod layers;
 mod mapping;
 mod residual;

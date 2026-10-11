@@ -187,6 +187,12 @@ fn level(video: &VideoTrack) -> u8 {
     }
 }
 
+/// The nanoseconds one frame of `video` lasts, as `frame_duration` gives
+/// them
+pub(crate) fn frame_nanos(video: &VideoTrack) -> Option<u64> {
+    frame_duration(video).and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+}
+
 /// The track's DefaultDuration, or else its frame rate's
 pub(crate) fn frame_duration(video: &VideoTrack) -> Option<Duration> {
     let header = video.header.as_ref().and_then(|h| h.default_duration);

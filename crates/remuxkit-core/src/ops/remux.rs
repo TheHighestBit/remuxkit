@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::bake::source_of_encode;
 use super::{STAGING_SUFFIX, encode, transform, video_encode_check};
 use crate::backends::mkvmerge;
 use crate::job::Divergence;
@@ -198,6 +199,7 @@ pub(crate) fn verify(
         if let Some((intents, source, source_probe)) = converted
             && let Some(video) = output.video(u64::from(common.index))
         {
+            let encoded_from = source_of_encode(intents, source, &source_probe.container);
             // each header element the lowering passed on must be back.
             // The lowering does not pass on an encoded track's
             // DefaultDuration. `video_encode_check::check` checks its
@@ -205,7 +207,7 @@ pub(crate) fn verify(
             let video_encode = intents.video_encode();
             let found = video.header.as_ref().map(mkvmerge::header_elements);
             let found = found.unwrap_or_default();
-            let passed = source.header.as_ref().map(mkvmerge::header_elements);
+            let passed = encoded_from.header.as_ref().map(mkvmerge::header_elements);
             for (option, expected) in passed.unwrap_or_default() {
                 if video_encode.is_some() && option == "default-duration" {
                     continue;
@@ -223,7 +225,9 @@ pub(crate) fn verify(
 
             let moved_secs = encode::mkvmerge_shift_secs(spec, source_probe, selected.source);
             let mut short = video_encode
-                .map(|encode| video_encode_check::check(&encode, source, video, Some(moved_secs)))
+                .map(|encode| {
+                    video_encode_check::check(&encode, &encoded_from, video, Some(moved_secs))
+                })
                 .unwrap_or_default();
             short.extend(transform::check(
                 intents,

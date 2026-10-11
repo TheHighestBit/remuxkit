@@ -103,12 +103,9 @@ pub fn args(
             args.push("--no-track-tags".into());
         }
 
-        // the stream is the file's only track, numbered 0
         let timed = timestamps.iter().find(|(source, _)| *source == source_id);
         if let Some((_, file)) = timed {
-            let mut times_of_track_0 = OsString::from("0:");
-            times_of_track_0.push(file);
-            args.extend(["--timestamps".into(), times_of_track_0]);
+            args.extend(timestamps_of_track_0(file));
         }
 
         args.push(safe_path(path));
@@ -128,6 +125,26 @@ pub fn args(
     }
 
     args
+}
+
+/// The arguments that mux the bare stream `stream` into the Matroska file
+/// `output`. Its frames take their times from the timestamps file
+/// `timestamps`
+pub(crate) fn timed_stream_args(stream: &Path, timestamps: &Path, output: &Path) -> Vec<OsString> {
+    let mut args = vec!["--output".into(), safe_path(output)];
+    args.extend(timestamps_of_track_0(timestamps));
+    args.push(safe_path(stream));
+
+    args
+}
+
+/// The option that reads the times of a bare stream's frames from the
+/// timestamps file `file`. The stream is its file's only track, numbered 0
+fn timestamps_of_track_0(file: &Path) -> [OsString; 2] {
+    let mut times_of_track_0 = OsString::from("0:");
+    times_of_track_0.push(file);
+
+    ["--timestamps".into(), times_of_track_0]
 }
 
 /// One file's block ahead of its path: its selected tracks by class.
@@ -420,6 +437,25 @@ mod tests {
             Ok(_) => panic!("expected JobSpawn error, got a running job"),
             Err(other) => panic!("expected JobSpawn, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_bare_stream_is_muxed_with_its_times() {
+        let args = timed_stream_args(
+            Path::new("baked.hevc"),
+            Path::new("times.txt"),
+            Path::new("baked.mkv"),
+        );
+        assert_eq!(
+            strs(&args),
+            [
+                "--output",
+                "baked.mkv",
+                "--timestamps",
+                "0:times.txt",
+                "baked.hevc"
+            ]
+        );
     }
 
     #[test]

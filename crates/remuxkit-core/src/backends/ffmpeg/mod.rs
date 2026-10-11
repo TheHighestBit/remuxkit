@@ -1,7 +1,3 @@
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "planning, still to come, builds a bake's encode")
-)]
 pub(crate) mod bake;
 mod crop_detect;
 #[cfg(test)]

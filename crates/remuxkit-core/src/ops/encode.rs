@@ -8,7 +8,7 @@ use crate::job::Divergence;
 use crate::probe::{AudioTrack, MediaInfo, TrackCommon};
 use crate::spec::{
     AudioCodec, AudioEncode, Destination, Encode, Extraction, Intents, RemuxSpec, TrackRef,
-    TrackSelection,
+    TrackSelection, bakes_fel,
 };
 
 /// How far an encoded track's length may be from its source's, in seconds
@@ -56,7 +56,8 @@ impl<'a> Encodes<'a> {
     /// The encodes `spec` asks of the tracks of mkvmerge file `source`.
     /// `probe` is the probe of that file. Each encode reads its track as
     /// the stream that an ffmpeg reading the whole file numbers by the
-    /// track's id
+    /// track's id. A baked track has no encode here, since its bake runs
+    /// its own
     pub(crate) fn of(spec: &'a RemuxSpec, probe: &'a MediaInfo, source: usize) -> Encodes<'a> {
         let encoded = |track: TrackRef| {
             let made = match spec.transform(track).and_then(Intents::encode)? {
@@ -65,11 +66,19 @@ impl<'a> Encodes<'a> {
                     encode,
                     source: probe.audio(track.id)?,
                 },
-                Encode::Video(encode) => EncodedTrack::Video {
-                    stream: track.id,
-                    encode,
-                    source: probe.video(track.id)?,
-                },
+                Encode::Video(encode) => {
+                    let source = probe.video(track.id)?;
+                    // a bake runs its own encode
+                    if bakes_fel(encode, source, &probe.container) {
+                        return None;
+                    }
+
+                    EncodedTrack::Video {
+                        stream: track.id,
+                        encode,
+                        source,
+                    }
+                }
             };
 
             Some((track, made))

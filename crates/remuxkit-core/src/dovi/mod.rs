@@ -25,7 +25,7 @@ pub use files::{hdr10plus_file, rpu_file};
 pub(crate) use generate::{Generate, ShotPeakSource};
 pub(crate) use matroska::Source;
 pub(crate) use probe::first_rpu;
-pub(crate) use record::frame_duration;
+pub(crate) use record::frame_nanos;
 pub(crate) use record::{carried_mappings, mapping_edits};
 pub(crate) use rewrite::Conversions;
 pub(crate) use rpu::PictureChange;

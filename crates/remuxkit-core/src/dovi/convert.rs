@@ -111,6 +111,16 @@ impl<W: NalWriter> Pass<W> {
         self
     }
 
+    /// The pass with the mapping of every RPU it writes removed when
+    /// `baked`. A baked picture is already mapped
+    pub(crate) fn removing_every_mapping_if(mut self, baked: bool) -> Pass<W> {
+        if baked {
+            self.edits = Some(Edits::removing_every_mapping(self.edits));
+        }
+
+        self
+    }
+
     /// The writer, for a driver that takes what was written as the pass goes
     pub(crate) fn writer(&mut self) -> &mut W {
         &mut self.out

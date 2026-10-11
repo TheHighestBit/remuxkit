@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::bake::{Baked, MUXED_TRACK_NUMBER, describe_as_baked};
 use super::graph::{Graph, Node};
 use super::{Step, encode};
 use crate::backends::ffmpeg;
@@ -14,8 +15,8 @@ use crate::probe::{
 use crate::spec::{
     CmVersion, DolbyVision, DvTarget, Edit, Encode, ExtractRef, Hdr10Plus, HdrMetadataFiles,
     Intents, PeakSource, PictureCrop, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    TrackTransform, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu, has_hdr10plus,
-    kept_values, starting_rpu,
+    TrackTransform, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus, carries_rpu,
+    has_hdr10plus, kept_values, starting_rpu,
 };
 
 /// One track's conversion: the passes that make its stream what the spec
@@ -24,17 +25,22 @@ pub(crate) struct Chain {
     pub(crate) track: TrackRef,
     /// What the step that measures the track's HDR10+ needs of its
     /// picture. A chain has it when the output's HDR10+ or its generated
-    /// RPUs come from the measurement
+    /// RPUs come from the measurement, and the track is not baked
     pub(crate) hdr10plus_measure: Option<Hdr10PlusMeasure>,
+    /// The bake that encodes the track. When the chain measures the track's
+    /// HDR10+, the bake measures it on the picture it encodes
+    pub(crate) bake: Option<Baked>,
     /// Where the RPUs come from when the Dolby Vision pass takes them from
     /// HDR10+ metadata. A step before the passes writes them to a file, and
     /// the pass reads that file
     pub(crate) generate: Option<Generated>,
-    /// In the order the stream goes through them. Empty only for a chain
-    /// whose one product is a measured HDR10+ extraction
+    /// In the order the stream goes through them. Empty for a chain whose
+    /// one product is a measured HDR10+ extraction, and for a bake that
+    /// carries no metadata
     pub(crate) passes: Vec<Pass>,
-    /// The track's own extraction, when the passes change the stream. The
-    /// last pass writes that file
+    /// The track's own extraction, when the chain changes the stream. The
+    /// last pass writes that file. A bake writes it when the chain has no
+    /// pass
     pub(crate) extraction: Option<PathBuf>,
     /// The track's RPU extraction. The last pass writes it
     pub(crate) rpu_out: Option<PathBuf>,
@@ -78,11 +84,16 @@ impl Hdr10PlusMeasure {
     fn of(video: &VideoTrack, encode: Option<VideoEncode>) -> Hdr10PlusMeasure {
         Hdr10PlusMeasure {
             filters: ffmpeg::measure_filters(encode, video),
-            picture: MeasuredPicture {
-                full_range: ffmpeg::decodes_full_range(video),
-                siting: ChromaSiting::from_ffprobe(video.chroma_location.as_deref()),
-            },
+            picture: measured_picture(video),
         }
+    }
+}
+
+/// How a measurement reads the codes of the picture of `video`
+fn measured_picture(video: &VideoTrack) -> MeasuredPicture {
+    MeasuredPicture {
+        full_range: ffmpeg::decodes_full_range(video),
+        siting: ChromaSiting::from_ffprobe(video.chroma_location.as_deref()),
     }
 }
 
@@ -134,7 +145,7 @@ struct MadeBefore {
     measured: Option<PathBuf>,
 }
 
-/// A track's encode in the scratch file ffmpeg wrote
+/// A track's encode in a scratch Matroska file
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScratchEncode<'a> {
     pub(crate) path: &'a Path,
@@ -154,7 +165,6 @@ impl Pass {
         let crop = encode.crop.map_or([0; 4], PictureCrop::offsets);
         let [left, right, top, bottom] = crop.map(u32::from);
         let (shown_width, shown_height) = video.shown_size();
-        let frame_duration = dovi::frame_duration(video);
 
         Pass::Carry {
             dolby_vision: set.dolby_vision.clone(),
@@ -169,7 +179,7 @@ impl Pass {
                 source: (video.width, video.height),
                 encoded: encode.picture_size(shown_width, shown_height),
             },
-            frame_duration: frame_duration.and_then(|d| u64::try_from(d.as_nanos()).ok()),
+            frame_duration: dovi::frame_nanos(video),
         }
     }
 
@@ -248,6 +258,7 @@ impl Pass {
             hdr10plus_out: None,
             picture: *picture,
             injects: false,
+            baked: false,
         })
     }
 
@@ -363,15 +374,18 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
     let track_out = extracted(ExtractRef::Track(track));
 
     let container = &probe.container;
-    // TODO: an encode that bakes the FEL is planned as a Step::Bake
     let encode = set.and_then(|set| set.encode);
     let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
     let measures_hdr10plus = set.is_some_and(|set| set.hdr10plus == Some(Hdr10Plus::Measured));
     let injects = set.is_some_and(|set| only_adds_metadata(video, set));
     let generates_from_measurement =
         dolby_vision.is_some_and(|dv| matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. }));
-    let hdr10plus_measure = (measures_hdr10plus || generates_from_measurement)
-        .then(|| Hdr10PlusMeasure::of(video, encode));
+    let measures = measures_hdr10plus || generates_from_measurement;
+    // a bake measures the picture it encodes, in its own pass
+    let bake = (encode.filter(|&encode| bakes_fel(encode, video, container)))
+        .map(|encode| Baked::new(video, encode, measures.then(|| measured_picture(video))));
+    let hdr10plus_measure =
+        (measures && bake.is_none()).then(|| Hdr10PlusMeasure::of(video, encode));
     // nothing but the measured HDR10+ is extracted: the measuring step
     // writes it, and no pass reads the stream
     let measured_only = measures_hdr10plus
@@ -385,6 +399,7 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
         return Some(Chain {
             track,
             hdr10plus_measure,
+            bake: None,
             generate: None,
             passes: Vec::new(),
             extraction: None,
@@ -397,12 +412,14 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
     let carried = carries_rpu(video, set, container) || carries_hdr10plus(video, set, container);
     let mut passes = match (set, encode) {
         (Some(set), Some(encode)) if carried => vec![Pass::carry(set, encode, video)],
+        // a bake with nothing to carry writes the track's stream itself
+        (_, Some(_)) if bake.is_some() => Vec::new(),
         // nothing is carried across the encode, so the encode run alone
         // makes the track
         (_, Some(_)) => return None,
         (set, None) => set.map(Pass::all).unwrap_or_default(),
     };
-    let extraction = if passes.is_empty() {
+    let extraction = if passes.is_empty() && bake.is_none() {
         if rpu_out.is_none() && hdr10plus_out.is_none() {
             return None;
         }
@@ -441,6 +458,7 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
     Some(Chain {
         track,
         hdr10plus_measure,
+        bake,
         generate,
         passes,
         extraction,
@@ -481,10 +499,10 @@ pub(crate) struct Converted {
 }
 
 impl Chain {
-    /// Whether a pass rewrites the stream. A chain that only reads leaves
-    /// the track as its source has it
+    /// Whether a bake or a pass rewrites the stream. A chain that only
+    /// reads leaves the track as its source has it
     pub(crate) fn changes_stream(&self) -> bool {
-        self.passes.iter().any(Pass::changes_stream)
+        self.bake.is_some() || self.passes.iter().any(Pass::changes_stream)
     }
 
     /// Whether the chain is the carry of an encoded track
@@ -500,7 +518,9 @@ impl Chain {
     /// metadata extractions.
     ///
     /// A carry also reads the track's encode out of the scratch file
-    /// ffmpeg wrote, `encoded`
+    /// ffmpeg wrote, `encoded`. A baked track's carry reads the bake's
+    /// encode instead. A bake without a carry writes the track's stream
+    /// itself
     pub(crate) fn add(
         &self,
         graph: &mut Graph,
@@ -510,15 +530,43 @@ impl Chain {
         kept: bool,
         encoded: Option<ScratchEncode<'_>>,
     ) -> Option<Converted> {
-        let made_before = self.made_before(graph, source, format, number);
+        let mut made_before = self.made_before(graph, source, format, number);
+        let mut muxed_bake = None;
+        match &self.bake {
+            Some(bake) if self.passes.is_empty() => {
+                let stream = self.stream_output(graph, kept, "hevc")?;
+                let baked = bake.add(graph, source, number, self.name(), stream);
+                return kept.then_some(Converted {
+                    track: self.track,
+                    stream: baked.stream,
+                    timestamps: Some(baked.timestamps),
+                });
+            }
+            Some(bake) => {
+                let stream = graph.scratch_path("hevc");
+                let baked = bake.add(graph, source, number, self.name(), stream);
+                muxed_bake = Some(baked.muxed(graph));
+                made_before.measured = baked.hdr10plus;
+            }
+            None => {}
+        }
+
+        // the bake's times are the source's own
+        let encoded = match &muxed_bake {
+            Some(path) => Some(ScratchEncode {
+                path,
+                number: MUXED_TRACK_NUMBER,
+                file_start: 0,
+            }),
+            None => encoded,
+        };
         let (mut input, mut format, mut number) = (source.to_owned(), format, number);
         let mut converted = None;
         for (i, pass) in self.passes.iter().enumerate() {
             let last = i + 1 == self.passes.len();
-            let output = match &self.extraction {
-                Some(extraction) if last => Some(extraction.clone()),
-                None if last && !kept => None,
-                _ => Some(graph.scratch_path(pass.extension())),
+            let output = match last {
+                true => self.stream_output(graph, kept, pass.extension()),
+                false => Some(graph.scratch_path(pass.extension())),
             };
             let (rpu_out, hdr10plus_out) = match last {
                 true => (self.rpu_out.clone(), self.hdr10plus_out.clone()),
@@ -551,6 +599,7 @@ impl Chain {
                         rpu_out,
                         hdr10plus_out,
                         injects: self.injects,
+                        baked: self.bake.is_some(),
                         ..carry
                     })
                 }
@@ -596,6 +645,18 @@ impl Chain {
                 injects: self.injects,
                 ..pass.conversion(source.to_owned(), format, Some(number), None, &made_before)
             }),
+        }
+    }
+
+    /// Where the chain's last step writes the track's stream: the track's
+    /// own extraction, scratch for the remux when the container keeps the
+    /// track, and nowhere otherwise. A scratch stream gets the extension
+    /// `extension`
+    fn stream_output(&self, graph: &mut Graph, kept: bool, extension: &str) -> Option<PathBuf> {
+        match &self.extraction {
+            Some(extraction) => Some(extraction.clone()),
+            None if !kept => None,
+            None => Some(graph.scratch_path(extension)),
         }
     }
 
@@ -847,6 +908,11 @@ pub(crate) fn lower(
 
         lowered.extras.push(converted.stream.clone());
         if let Some(encode) = spec.transform(track).and_then(Intents::video_encode) {
+            let container = &probes[track.source].container;
+            if bakes_fel(encode, &video, container) {
+                describe_as_baked(&mut video);
+            }
+
             describe_as_encoded(&mut video, encode);
         }
 
@@ -1028,7 +1094,8 @@ pub(crate) fn resolve(selection: &mut TrackSelection, kept: &TrackCommon) {
 /// when `carries_rpu` says the encode carries them. Otherwise it must
 /// hold none. An encoded track without an HDR10+ intent must hold HDR10+
 /// metadata when `carries_hdr10plus` says the encode carries it.
-/// Otherwise it must hold none
+/// Otherwise it must hold none. A baked track's RPUs must map by the
+/// identity, since its picture is already mapped
 pub(crate) fn check(
     intents: &Intents,
     source: &VideoTrack,
@@ -1089,6 +1156,15 @@ pub(crate) fn check(
         }
 
         out.extend(rpu_check(dv, expected, video.rpu));
+        // a baked picture is already mapped
+        let baked = (set.encode).is_some_and(|encode| bakes_fel(encode, source, source_container));
+        if baked && video.rpu.is_some_and(|rpu| rpu.mapped) {
+            out.push(diverged(
+                "RPU mapping",
+                "identity".to_owned(),
+                "mapped".to_owned(),
+            ));
+        }
     }
 
     let expected = match &set.hdr10plus {
