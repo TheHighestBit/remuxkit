@@ -8,12 +8,12 @@ use crate::backends::ffmpeg::bake::tests::P3_D65;
 use crate::fel::compose_track_tests::DualLayerSource;
 use crate::job::{self, JobOutcome, Verification};
 use crate::probe::{
-    self, BitstreamInfo, ColorInfo, DoviInfo, DvProfile, Hdr10Info, HdrFormat, MediaInfo, Track,
-    TrackHeader, VideoTrack,
+    self, BitstreamInfo, ColorInfo, DoviInfo, DvProfile, Hdr10Info, HdrFormat, Level6, MediaInfo,
+    Track, TrackHeader, VideoTrack,
 };
 use crate::spec::{
-    DolbyVision, DvTarget, FelUse, Hdr10Plus, Intents, Preset, RemuxSpec, TrackRef, TrackTransform,
-    VideoEncode, VideoIntents, X265Preset,
+    DolbyVision, DvTarget, FelUse, Hdr10Plus, Intents, PeakSource, Preset, RemuxSpec, RpuSource,
+    SpecError, TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
 };
 use crate::testing::{
     audio, brighter_fel, dev_tools, matroska_info, plan_context, run_tool, x265_encode,
@@ -73,6 +73,13 @@ fn edit_video(file: &mut MediaInfo, edit: impl FnOnce(&mut VideoTrack)) {
     edit(video);
 }
 
+fn edit_video_intents(spec: &mut RemuxSpec, edit: impl FnOnce(&mut VideoIntents)) {
+    let Intents::Video(set) = &mut spec.transforms[0].intents else {
+        unreachable!("the video's intents");
+    };
+    edit(set);
+}
+
 /// The film kept whole in `out.mkv`. Its video is encoded with x265, which
 /// bakes its FEL by default. Its Dolby Vision is written as `target` and
 /// its HDR10+ as `hdr10plus` says
@@ -119,17 +126,17 @@ fn a_baked_tracks_hdr10_is_the_l6_of_its_fel_with_the_sources_primaries() {
         max_luminance: Some(4000.0),
         mastering_primaries: Some(P3_D65),
     };
-    assert_eq!(baked_hdr10(&source), expected);
+    assert_eq!(baked_hdr10(&source, None), expected);
 
     // a value L6 leaves out is the track's own
     let level6 = source.rpu.as_mut().unwrap().level6.as_mut().unwrap();
     level6.max_content_light_level = 0;
-    assert_eq!(baked_hdr10(&source).max_cll, Some(1000));
+    assert_eq!(baked_hdr10(&source, None).max_cll, Some(1000));
 
     // the frames' SEI gives primaries the container's record leaves out
     let record = source.hdr10.as_mut().unwrap();
     let primaries = record.mastering_primaries.take();
-    assert_eq!(baked_hdr10(&source).mastering_primaries, None);
+    assert_eq!(baked_hdr10(&source, None).mastering_primaries, None);
     source.bitstream = Some(BitstreamInfo {
         hdr10: Some(Hdr10Info {
             mastering_primaries: primaries,
@@ -137,7 +144,7 @@ fn a_baked_tracks_hdr10_is_the_l6_of_its_fel_with_the_sources_primaries() {
         }),
         ..BitstreamInfo::default()
     });
-    assert_eq!(baked_hdr10(&source).mastering_primaries, Some(P3_D65));
+    assert_eq!(baked_hdr10(&source, None).mastering_primaries, Some(P3_D65));
 }
 
 #[test]
@@ -224,14 +231,96 @@ fn a_bake_that_carries_nothing_is_the_tracks_stream() {
 fn a_base_layer_encode_runs_no_bake() {
     let probe = film();
     let mut spec = baking(&probe, DvTarget::Profile81, None);
-    let Intents::Video(set) = &mut spec.transforms[0].intents else {
-        unreachable!("the video's intents");
-    };
-    set.encode.as_mut().unwrap().fel = Some(FelUse::BaseLayer);
+    edit_video_intents(&mut spec, |set| {
+        set.encode.as_mut().unwrap().fel = Some(FelUse::BaseLayer);
+    });
 
     let steps = steps(&compiled(&spec, &probe));
     assert_eq!(steps[0], "encode (ffmpeg)");
     assert!(!steps.contains(&"bake (ffmpeg)".to_owned()));
+}
+
+#[test]
+fn a_bake_into_av1_is_planned_as_a_plain_encode() {
+    let probe = film();
+    let mut spec = baking(&probe, DvTarget::Removed, None);
+    edit_video_intents(&mut spec, |set| {
+        set.encode = Some(VideoEncode {
+            codec: VideoCodec::Av1,
+            preset: Preset::SvtAv1(4),
+            fel: Some(FelUse::Composed),
+            ..x265_encode()
+        });
+    });
+
+    let refused = spec.validate(&plan_context(&probe)).unwrap_err();
+    let bake_codec = SpecError::BakeCodec {
+        track: VIDEO,
+        codec: VideoCodec::Av1,
+    };
+    assert!(refused.contains(&bake_codec));
+    let graph = compiled(&spec, &probe);
+    let order = graph.order().unwrap();
+    assert_eq!(order.len(), 1);
+    let Step::Rewrite(rewrite) = &graph[order[0]].step else {
+        panic!("a rewrite");
+    };
+    assert_eq!(rewrite.encodes.len(), 1, "the video's encode");
+}
+
+#[test]
+fn a_bake_of_generated_rpus_is_planned_without_the_generate() {
+    let probe = film();
+    let mut spec = baking(&probe, DvTarget::Keep, None);
+    edit_video_intents(&mut spec, |set| {
+        set.dolby_vision.as_mut().unwrap().source = RpuSource::MeasuredHdr10Plus {
+            peak: PeakSource::default(),
+        };
+    });
+
+    let refused = spec.validate(&plan_context(&probe)).unwrap_err();
+    assert!(refused.contains(&SpecError::BakeForeignRpus { track: VIDEO }));
+    assert_eq!(steps(&compiled(&spec, &probe)), BAKED_AND_CARRIED);
+}
+
+#[test]
+fn a_bake_takes_its_hdr10_from_the_l6_the_spec_writes() {
+    let probe = film();
+    let mut spec = baking(&probe, DvTarget::Profile81, None);
+    let written = Level6 {
+        max_display_mastering_luminance: 2000,
+        min_display_mastering_luminance: 1,
+        max_content_light_level: 1900,
+        max_frame_average_light_level: 600,
+    };
+    edit_video_intents(&mut spec, |set| {
+        set.dolby_vision.as_mut().unwrap().level6 = Some(written);
+    });
+
+    let graph = compiled(&spec, &probe);
+    let order = graph.order().unwrap();
+    let Step::Bake(bake) = &graph[order[0]].step else {
+        panic!("a bake");
+    };
+    let args: Vec<_> = bake
+        .encode_args
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .collect();
+    let x265_params = args.iter().find(|arg| arg.starts_with("master-display="));
+    let x265_params = x265_params.expect("the bake's x265 parameters");
+    // x265 counts the luminances in units of 0.0001 nits: 2000 nits and
+    // 0.0001 nits
+    let hdr10 = "L(20000000,1):max-cll=1900,600";
+    assert!(x265_params.ends_with(hdr10), "{x265_params}");
+
+    // mkvmerge is given the written L6 for the header
+    let Step::Remux { args } = &graph[order[3]].step else {
+        panic!("a remux");
+    };
+    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into()).collect();
+    let max_content_light = ["--max-content-light", "0:1900"];
+    assert!(args.windows(2).any(|w| w == max_content_light), "{args:?}");
 }
 
 /// `film` as its bake writes it: profile 8.1 with one layer and an

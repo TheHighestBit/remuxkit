@@ -179,6 +179,19 @@ mod tests {
                 ..BitstreamInfo::default()
             });
         }));
+        // the frames' SEI gives the light levels that the container's
+        // record leaves out
+        assert!(expands(|video| {
+            video.hdr10 = Some(Hdr10Info {
+                max_cll: None,
+                max_fall: None,
+                ..static_hdr10(4000.0, 0, 0).unwrap()
+            });
+            video.bitstream = Some(BitstreamInfo {
+                hdr10: static_hdr10(4000.0, 1000, 400),
+                ..BitstreamInfo::default()
+            });
+        }));
 
         // a FEL that only adds precision: its L6 and the HDR10 metadata
         // give the same values

@@ -775,13 +775,9 @@ impl VideoTrack {
     }
 
     /// Every L6 value the track's HDR10 static metadata gives, 0 for the
-    /// rest. These are `level6`'s values when it has them. Otherwise each
-    /// value comes from the container's record, else from the SEI of the
-    /// frames
+    /// rest. Each value comes from the container's record, else from the
+    /// SEI of the frames
     pub fn partial_level6(&self) -> Level6 {
-        if let Some(level6) = self.level6() {
-            return level6;
-        }
         let record = self.hdr10.unwrap_or_default();
         let sei = (self.bitstream.as_ref())
             .and_then(|b| b.hdr10)
@@ -1348,6 +1344,14 @@ mod tests {
         });
         assert_eq!(peak(&video), Some(4000));
         assert_eq!(video.partial_level6(), video.level6().unwrap());
+        // a record with the range takes `level6` whole. `partial_level6`
+        // takes the MaxCLL it leaves out from the frames
+        video.hdr10 = Some(Hdr10Info {
+            max_cll: None,
+            ..sei
+        });
+        assert_eq!(video.level6().unwrap().max_content_light_level, 0);
+        assert_eq!(video.partial_level6().max_content_light_level, 1114);
 
         // neither has the range: each known value comes from either
         video.hdr10 = Some(Hdr10Info {

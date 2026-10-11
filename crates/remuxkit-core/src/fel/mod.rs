@@ -31,9 +31,6 @@ use crate::raw_frames::{self, DecodeFailure, DecodedTrack};
 /// at a time
 const BAND_COUNT: usize = 32;
 
-/// `vdr_rpu_id` lies in [0, 15] (5.3)
-const RPU_IDS: usize = 16;
-
 /// The bits a BL code keeps of its two bytes. Dropping the top six keeps
 /// the code inside a mapping's table
 const BL_CODE_MASK: u16 = (1 << BL_BIT_DEPTH) - 1;
@@ -72,8 +69,12 @@ pub(crate) struct ComposedTrack {
 
 /// Why the composer's loop stopped short
 enum ComposeFailure {
-    /// One layer ended before the other, or the RPUs ran out
-    LayersDiffer,
+    /// The BL's frames ended before the EL's
+    BlEnded,
+    /// The EL's frames ended before the BL's
+    ElEnded,
+    /// The RPUs ran out before the frames
+    RpusEnded,
     Failed(Failure),
 }
 
@@ -85,8 +86,6 @@ enum ComposeFailure {
 pub(crate) struct Composer {
     width: usize,
     height: usize,
-    /// The composition of the last RPU that set each `vdr_rpu_id`
-    compositions: [Option<Composition>; RPU_IDS],
     band_count: usize,
     workers: ThreadPool,
 }
@@ -153,7 +152,7 @@ pub(crate) fn compose_track(
         return Err(Failure::Stream(bare).into());
     }
 
-    let mut composer = Composer::new(width, height).map_err(Failure::Stream)?;
+    let composer = Composer::new(width, height).map_err(Failure::Stream)?;
     let rpus = &RpusByTime::default();
     let el_name = &format!("the EL of {}", track.name);
     let (bl_sender, bl_frames) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
@@ -169,7 +168,7 @@ pub(crate) fn compose_track(
             raw_frames::decode_sent_stream(ffmpeg, el_name, el_units, hardware, cancel, &mut hand)
         });
         let el_reader = scope.spawn(move || read_el_and_rpus(track, &el_units_sender, rpus));
-        let composed = compose_frames(&mut composer, &bl_frames, &el_frames, rpus, frame);
+        let composed = compose_frames(&composer, &bl_frames, &el_frames, rpus, frame);
         // the decodes stop once nothing takes their frames
         drop((bl_frames, el_frames));
 
@@ -184,20 +183,43 @@ pub(crate) fn compose_track(
     if cancel.load(Relaxed) {
         return Err(Failure::Cancelled.into());
     }
-    // the composer stopped first, so the decodes failed after it
-    if let Err(ComposeFailure::Failed(failure)) = composed {
-        return Err(failure.into());
-    }
+
+    let layers_differ = || -> DecodeFailure {
+        let differ = format!("the BL and the EL of {} hold different frames", track.name);
+        Failure::Stream(differ).into()
+    };
+    let unpaired = || -> DecodeFailure {
+        let unpaired = format!("the frames and the RPUs of {} do not pair", track.name);
+        Failure::Stream(unpaired).into()
+    };
+    // what stopped the composer's loop failed first. A decode that still
+    // ran then failed at its next frame, since the composer no longer takes
+    // its frames
+    let frames = match composed {
+        Ok(frames) => frames,
+        Err(ComposeFailure::Failed(failure)) => return Err(failure.into()),
+        Err(ComposeFailure::BlEnded) => {
+            bl?;
+            return Err(layers_differ());
+        }
+        // the EL's decode ends without an error once the reader stops
+        // feeding it. A failed decode makes the reader fail too, so the
+        // decode's own error comes first
+        Err(ComposeFailure::ElEnded) => {
+            el?;
+            el_reader?;
+            return Err(layers_differ());
+        }
+        Err(ComposeFailure::RpusEnded) => {
+            el_reader?;
+            return Err(unpaired());
+        }
+    };
 
     let (bl, el) = (bl?, el?);
     el_reader?;
-    let Ok(frames) = composed else {
-        let differ = format!("the BL and the EL of {} hold different frames", track.name);
-        return Err(Failure::Stream(differ).into());
-    };
     if bl.leading != el.leading || rpus.untaken() > 0 {
-        let differ = format!("the frames and the RPUs of {} do not pair", track.name);
-        return Err(Failure::Stream(differ).into());
+        return Err(unpaired());
     }
 
     Ok(ComposedTrack {
@@ -220,7 +242,7 @@ fn hand_over(sender: &SyncSender<Vec<u8>>, bytes: &[u8]) -> Result<(), Failure> 
 /// earliest RPU left in `rpus`. Hands each composed frame to `frame`.
 /// Returns how many frames were composed
 fn compose_frames(
-    composer: &mut Composer,
+    composer: &Composer,
     bl_frames: &Receiver<Vec<u8>>,
     el_frames: &Receiver<Vec<u8>>,
     rpus: &RpusByTime,
@@ -232,12 +254,14 @@ fn compose_frames(
         let (bl, el) = match (bl_frames.recv(), el_frames.recv()) {
             (Ok(bl), Ok(el)) => (bl, el),
             (Err(_), Err(_)) => return Ok(count),
-            _ => return Err(ComposeFailure::LayersDiffer),
+            (Err(_), Ok(_)) => return Err(ComposeFailure::BlEnded),
+            (Ok(_), Err(_)) => return Err(ComposeFailure::ElEnded),
         };
-        let (time, rpu) = rpus.take_earliest().ok_or(ComposeFailure::LayersDiffer)?;
-        let mapping = rpu.rpu_data_mapping.as_ref();
-        (composer.compose(&rpu.header, mapping, &bl, Some(&el), &mut out))
-            .map_err(|reason| ComposeFailure::Failed(Failure::Stream(reason)))?;
+        let (time, rpu) = rpus.take_earliest().ok_or(ComposeFailure::RpusEnded)?;
+        let failed = |reason: String| ComposeFailure::Failed(Failure::Stream(reason));
+        let mapping = (rpu.rpu_data_mapping.as_ref())
+            .ok_or_else(|| failed("the RPU carries no mapping".to_owned()))?;
+        (composer.compose(&rpu.header, mapping, &bl, Some(&el), &mut out)).map_err(failed)?;
         frame(time, &out).map_err(ComposeFailure::Failed)?;
         count += 1;
     }
@@ -258,7 +282,6 @@ impl Composer {
         Ok(Composer {
             width,
             height,
-            compositions: Default::default(),
             band_count,
             workers,
         })
@@ -270,23 +293,21 @@ impl Composer {
     }
 
     /// Composes the BL frame `bl` and the EL frame `el` by the RPU with
-    /// `header` and `mapping` into `out`. `mapping` is `None` for an RPU
-    /// that takes an earlier one's (`use_prev_vdr_rpu_flag`). `el` may be
-    /// `None` when the RPU leaves the residual out. It fails for an RPU that
-    /// cannot be composed and for a frame of the wrong size. The error says
-    /// why
+    /// `header` and `mapping` into `out`. `el` may be `None` when the RPU
+    /// leaves the residual out. It fails for an RPU that cannot be composed
+    /// and for a frame of the wrong size. The error says why
     pub(crate) fn compose(
-        &mut self,
+        &self,
         header: &RpuDataHeader,
-        mapping: Option<&RpuDataMapping>,
+        mapping: &RpuDataMapping,
         bl: &[u8],
         el: Option<&[u8]>,
         out: &mut [u8],
     ) -> Result<(), String> {
-        let id = self.keep_composition(header, mapping)?;
-        let composition = self.compositions[id]
-            .as_ref()
-            .ok_or("the RPU takes an earlier RPU's mapping, which never came")?;
+        let composition = Composition {
+            mapping: BlMapping::new(header, mapping)?,
+            dequantization: (mapping.nlq.as_ref()).map(|nlq| ElDequantization::new(header, nlq)),
+        };
         if bl.len() != self.frame_len() || out.len() != self.frame_len() {
             return Err("a frame is not the composer's size".to_owned());
         }
@@ -332,29 +353,6 @@ impl Composer {
         });
 
         Ok(())
-    }
-
-    /// Keeps the composition of the RPU with `header` and `mapping` under
-    /// its `vdr_rpu_id`. Returns the id the frame is composed by. An RPU
-    /// that takes an earlier one's keeps nothing. Its id is then
-    /// `prev_vdr_rpu_id`
-    fn keep_composition(
-        &mut self,
-        header: &RpuDataHeader,
-        mapping: Option<&RpuDataMapping>,
-    ) -> Result<usize, String> {
-        if header.use_prev_vdr_rpu_flag {
-            return Ok(header.prev_vdr_rpu_id as usize % RPU_IDS);
-        }
-
-        let mapping = mapping.ok_or("the RPU carries no mapping")?;
-        let id = mapping.vdr_rpu_id as usize % RPU_IDS;
-        self.compositions[id] = Some(Composition {
-            mapping: BlMapping::new(header, mapping)?,
-            dequantization: (mapping.nlq.as_ref()).map(|nlq| ElDequantization::new(header, nlq)),
-        });
-
-        Ok(id)
     }
 }
 
@@ -552,7 +550,7 @@ fn composed_row(sums: &[i32], out: &mut [u8]) {
 mod tests {
     use dolby_vision::rpu::rpu_data_nlq::RpuDataNlq;
 
-    use super::mapping::tests::{fraction, header, identity, mapping, mmr, polynomial};
+    use super::mapping::tests::{fraction, header, identity, mapping, mmr};
     use super::*;
 
     /// The width of the tests' frames. Their chroma and a half-size EL are
@@ -623,11 +621,9 @@ mod tests {
         bl: &[u8],
         el: Option<&[u8]>,
     ) -> Vec<u16> {
-        let mut composer = Composer::with_band_count(WIDTH, HEIGHT, band_count).unwrap();
+        let composer = Composer::with_band_count(WIDTH, HEIGHT, band_count).unwrap();
         let mut out = vec![0; composer.frame_len()];
-        composer
-            .compose(header, Some(mapping), bl, el, &mut out)
-            .unwrap();
+        composer.compose(header, mapping, bl, el, &mut out).unwrap();
 
         little_endian_samples(&out)
     }
@@ -708,47 +704,5 @@ mod tests {
         };
 
         assert_eq!(compose(1), compose(BAND_COUNT));
-    }
-
-    #[test]
-    fn an_rpu_that_reuses_an_earlier_one_takes_its_composition() {
-        // the luma halved
-        let halved = polynomial(&[0, 1023], &[&[(0, 0), (0, fraction(1))]]);
-        let mut earlier = mapping([halved, identity(), identity()]);
-        earlier.vdr_rpu_id = 3;
-        let header = RpuDataHeader {
-            disable_residual_flag: true,
-            ..header()
-        };
-        let reusing = |id| RpuDataHeader {
-            use_prev_vdr_rpu_flag: true,
-            prev_vdr_rpu_id: id,
-            ..header.clone()
-        };
-
-        let mut composer = Composer::new(WIDTH, HEIGHT).unwrap();
-        let bl = flat_frame(WIDTH, HEIGHT, 200);
-        let mut out = vec![0; composer.frame_len()];
-        assert!(
-            composer
-                .compose(&reusing(3), None, &bl, None, &mut out)
-                .is_err()
-        );
-        composer
-            .compose(&header, Some(&earlier), &bl, None, &mut out)
-            .unwrap();
-        let first = out.clone();
-
-        out.fill(0);
-        composer
-            .compose(&reusing(3), None, &bl, None, &mut out)
-            .unwrap();
-        assert_eq!(out, first);
-        assert_eq!(little_endian_samples(&out)[0], 200 * 2);
-        assert!(
-            composer
-                .compose(&reusing(5), None, &bl, None, &mut out)
-                .is_err()
-        );
     }
 }

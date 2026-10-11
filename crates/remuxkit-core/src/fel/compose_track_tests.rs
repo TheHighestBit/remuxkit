@@ -119,13 +119,13 @@ impl DualLayerSource {
 
     /// The source's frames composed one by one, in display order
     pub(super) fn composed_frames(&self) -> Vec<Vec<u8>> {
-        let mut composer = Composer::new(BL_SIZE.0, BL_SIZE.1).unwrap();
+        let composer = Composer::new(BL_SIZE.0, BL_SIZE.1).unwrap();
         let layers = self.bl_frames.iter().zip(&self.el_frames);
 
         (layers.enumerate())
             .map(|(index, (bl, el))| {
                 let rpu = rpu_shown_at(index);
-                let rpu_mapping = rpu.rpu_data_mapping.as_ref();
+                let rpu_mapping = rpu.rpu_data_mapping.as_ref().unwrap();
                 let mut composed = vec![0; composer.frame_len()];
                 composer
                     .compose(&rpu.header, rpu_mapping, bl, Some(el), &mut composed)

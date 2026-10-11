@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::Step;
+use super::bake::plans_fel_bake;
 use super::graph::{Graph, Node};
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
 use crate::backends::mkvextract;
@@ -8,7 +9,7 @@ use crate::job::Divergence;
 use crate::probe::{AudioTrack, MediaInfo, TrackCommon};
 use crate::spec::{
     AudioCodec, AudioEncode, Destination, Encode, Extraction, Intents, RemuxSpec, TrackRef,
-    TrackSelection, bakes_fel,
+    TrackSelection,
 };
 
 /// How far an encoded track's length may be from its source's, in seconds
@@ -69,7 +70,7 @@ impl<'a> Encodes<'a> {
                 Encode::Video(encode) => {
                     let source = probe.video(track.id)?;
                     // a bake runs its own encode
-                    if bakes_fel(encode, source, &probe.container) {
+                    if plans_fel_bake(encode, source, &probe.container) {
                         return None;
                     }
 

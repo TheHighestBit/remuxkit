@@ -8,8 +8,8 @@ use crate::backends::mkvmerge;
 use crate::dovi;
 use crate::fel::bake::{Bake, BakeMeasurement};
 use crate::hdr10plus_measure::{MeasuredFiles, MeasuredPicture};
-use crate::probe::{ContainerInfo, Hdr10Info, L6_MIN_LUMINANCE_STEPS_PER_NIT, VideoTrack};
-use crate::spec::{Intents, VideoEncode, bakes_fel};
+use crate::probe::{ContainerInfo, Hdr10Info, L6_MIN_LUMINANCE_STEPS_PER_NIT, Level6, VideoTrack};
+use crate::spec::{Intents, VideoEncode, VideoIntents, bakes_fel};
 
 /// The Matroska number of the track that `BakeOutput::muxed` writes, its
 /// file's only track
@@ -20,6 +20,8 @@ pub(crate) struct Baked {
     /// The track as the probe describes it
     video: Box<VideoTrack>,
     encode: VideoEncode,
+    /// The L6 the spec writes into the track's RPUs. `None` keeps their own
+    written_level6: Option<Level6>,
     /// How the bake reads the codes of the picture whose HDR10+ it
     /// measures. `None` when it measures none
     measured: Option<MeasuredPicture>,
@@ -37,16 +39,19 @@ pub(crate) struct BakeOutput {
 }
 
 impl Baked {
-    /// The bake of `video` that `encode` asks for. With `measured`, the
-    /// bake measures the HDR10+ of the picture it encodes
+    /// The bake of `video` that `encode` asks for. `written_level6` is the
+    /// L6 the spec writes into the track's RPUs. With `measured`, the bake
+    /// measures the HDR10+ of the picture it encodes
     pub(crate) fn new(
         video: &VideoTrack,
         encode: VideoEncode,
+        written_level6: Option<Level6>,
         measured: Option<MeasuredPicture>,
     ) -> Baked {
         Baked {
             video: Box::new(video.clone()),
             encode,
+            written_level6,
             measured,
         }
     }
@@ -70,7 +75,7 @@ impl Baked {
                 level1: None,
             },
         });
-        let hdr10 = StaticHdr10::from(baked_hdr10(&self.video));
+        let hdr10 = StaticHdr10::from(baked_hdr10(&self.video, self.written_level6));
         let measures = measurement.is_some();
         let hdr10plus = measurement.as_ref().map(|m| m.files.json.clone());
         let bake = Bake {
@@ -122,11 +127,13 @@ impl BakeOutput {
 }
 
 /// The static HDR10 metadata of `source` once it is baked. Each luminance
-/// and light level is the first RPU's L6 value. L6 describes the master,
-/// which the bake composes. A value L6 leaves out is the track's own. The
-/// primaries are the track's own, since L6 has none
-pub(crate) fn baked_hdr10(source: &VideoTrack) -> Hdr10Info {
-    let master = source.rpu.and_then(|rpu| rpu.level6).unwrap_or_default();
+/// and light level is an L6 value. L6 describes the master, which the bake
+/// composes. `written_level6` is the L6 the spec writes into the track's
+/// RPUs. Without it, the first RPU's L6 counts. A value L6 leaves out is
+/// the track's own. The primaries are the track's own, since L6 has none
+pub(crate) fn baked_hdr10(source: &VideoTrack, written_level6: Option<Level6>) -> Hdr10Info {
+    let first_rpu_level6 = source.rpu.and_then(|rpu| rpu.level6);
+    let master = written_level6.or(first_rpu_level6).unwrap_or_default();
     let baked = master.filled_from(source.partial_level6());
     // 0 is the value for unknown
     let known = |value: u16| (value > 0).then_some(value);
@@ -142,13 +149,14 @@ pub(crate) fn baked_hdr10(source: &VideoTrack) -> Hdr10Info {
 }
 
 /// Gives `video` the static HDR10 metadata of its bake, in the container's
-/// record, in the frames' SEI and in mkvmerge's header. The header gets
-/// only the values it already holds. The steps after a bake describe the
-/// baked track by it. Verify checks the output's track against it. Plan
-/// no bake from it. Its HDR10 metadata already holds the L6 values, so its
+/// record, in the frames' SEI and in mkvmerge's header. `written_level6`
+/// is the L6 the spec writes into the track's RPUs. The header gets only
+/// the values it already holds. The steps after a bake describe the baked
+/// track by `video`. Verify checks the output's track against it. Plan no
+/// bake from it. Its HDR10 metadata already holds the L6 values, so its
 /// FEL no longer reads as brighter
-pub(crate) fn describe_as_baked(video: &mut VideoTrack) {
-    let hdr10 = baked_hdr10(video);
+fn describe_as_baked(video: &mut VideoTrack, written_level6: Option<Level6>) {
+    let hdr10 = baked_hdr10(video, written_level6);
     video.hdr10 = Some(hdr10);
     if let Some(bitstream) = &mut video.bitstream {
         bitstream.hdr10 = Some(hdr10);
@@ -180,11 +188,28 @@ pub(crate) fn source_of_encode<'a>(
     container: &ContainerInfo,
 ) -> Cow<'a, VideoTrack> {
     match intents.video_encode() {
-        Some(encode) if bakes_fel(encode, source, container) => {
+        Some(encode) if plans_fel_bake(encode, source, container) => {
             let mut baked = source.clone();
-            describe_as_baked(&mut baked);
+            describe_as_baked(&mut baked, intents.video().and_then(written_level6));
             Cow::Owned(baked)
         }
         _ => Cow::Borrowed(source),
     }
+}
+
+/// Whether `encode` of `video` is planned as a bake. It is when the encode
+/// bakes the FEL into a codec that carries Dolby Vision. Validate refuses
+/// a bake into any other codec, and such a spec plans a plain encode.
+/// `container` is the file the track is in
+pub(crate) fn plans_fel_bake(
+    encode: VideoEncode,
+    video: &VideoTrack,
+    container: &ContainerInfo,
+) -> bool {
+    encode.codec.carries_dynamic_metadata() && bakes_fel(encode, video, container)
+}
+
+/// The L6 that `set` writes into the track's RPUs, in place of their own
+pub(crate) fn written_level6(set: &VideoIntents) -> Option<Level6> {
+    set.dolby_vision.as_ref()?.level6
 }

@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use super::bake::{Baked, MUXED_TRACK_NUMBER, describe_as_baked};
+use super::bake::{Baked, MUXED_TRACK_NUMBER, plans_fel_bake, source_of_encode, written_level6};
 use super::graph::{Graph, Node};
 use super::{Step, encode};
 use crate::backends::ffmpeg;
@@ -15,8 +16,8 @@ use crate::probe::{
 use crate::spec::{
     CmVersion, DolbyVision, DvTarget, Edit, Encode, ExtractRef, Hdr10Plus, HdrMetadataFiles,
     Intents, PeakSource, PictureCrop, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    TrackTransform, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus, carries_rpu,
-    has_hdr10plus, kept_values, starting_rpu,
+    TrackTransform, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu, has_hdr10plus,
+    kept_values, starting_rpu,
 };
 
 /// One track's conversion: the passes that make its stream what the spec
@@ -382,8 +383,11 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
         dolby_vision.is_some_and(|dv| matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. }));
     let measures = measures_hdr10plus || generates_from_measurement;
     // a bake measures the picture it encodes, in its own pass
-    let bake = (encode.filter(|&encode| bakes_fel(encode, video, container)))
-        .map(|encode| Baked::new(video, encode, measures.then(|| measured_picture(video))));
+    let bake = (encode.filter(|&encode| plans_fel_bake(encode, video, container))).map(|encode| {
+        let written_level6 = set.and_then(written_level6);
+        let measured = measures.then(|| measured_picture(video));
+        Baked::new(video, encode, written_level6, measured)
+    });
     let hdr10plus_measure =
         (measures && bake.is_none()).then(|| Hdr10PlusMeasure::of(video, encode));
     // nothing but the measured HDR10+ is extracted: the measuring step
@@ -434,7 +438,9 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
         track_out
     };
 
-    let generate = dolby_vision.and_then(|dv| {
+    // validate refuses a bake of generated RPUs. A baking chain plans no
+    // generate
+    let generate = dolby_vision.filter(|_| bake.is_none()).and_then(|dv| {
         let (origin, peak) = match &dv.source {
             RpuSource::Hdr10Plus { peak, file: None } => (Hdr10PlusOrigin::Track, *peak),
             RpuSource::Hdr10Plus {
@@ -907,10 +913,12 @@ pub(crate) fn lower(
         }
 
         lowered.extras.push(converted.stream.clone());
-        if let Some(encode) = spec.transform(track).and_then(Intents::video_encode) {
+        if let Some(intents) = spec.transform(track)
+            && let Some(encode) = intents.video_encode()
+        {
             let container = &probes[track.source].container;
-            if bakes_fel(encode, &video, container) {
-                describe_as_baked(&mut video);
+            if let Cow::Owned(baked) = source_of_encode(intents, &video, container) {
+                video = baked;
             }
 
             describe_as_encoded(&mut video, encode);
@@ -1157,7 +1165,8 @@ pub(crate) fn check(
 
         out.extend(rpu_check(dv, expected, video.rpu));
         // a baked picture is already mapped
-        let baked = (set.encode).is_some_and(|encode| bakes_fel(encode, source, source_container));
+        let baked =
+            (set.encode).is_some_and(|encode| plans_fel_bake(encode, source, source_container));
         if baked && video.rpu.is_some_and(|rpu| rpu.mapped) {
             out.push(diverged(
                 "RPU mapping",
