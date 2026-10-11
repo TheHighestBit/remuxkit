@@ -39,11 +39,19 @@ const HORIZONTAL_TAP_SHIFT: u32 = 12;
 /// zone's threshold and limit shift one further
 const NLQ_SHIFT: u32 = 10 - EL_BIT_DEPTH;
 
+/// How many EL samples each component's residual table holds. An
+/// upsampled 10-bit EL sample is at most 1405. A sample past the table
+/// takes the dead zone's formula
+const RESIDUAL_TABLE_LEN: usize = 2048;
+
 /// The EL's dequantization of one RPU (5.4.3.2, `NLQ_LINEAR_DZ`)
 #[derive(Debug, Clone)]
 pub(crate) struct ElDequantization {
     /// The dead zone of luma, Cb and Cr
     dead_zones: [LinearDeadZone; 3],
+    /// The residual of each EL sample below `RESIDUAL_TABLE_LEN`, for luma,
+    /// Cb and Cr
+    residuals: Box<[[i32; RESIDUAL_TABLE_LEN]; 3]>,
 }
 
 /// One component's linear dead zone. Its slope, threshold and limit are in
@@ -82,8 +90,13 @@ impl ElDequantization {
             shift: (header.coefficient_log2_denom - MIN_COEFFICIENT_LOG2_DENOM) as u32,
         };
 
+        let dead_zones: [LinearDeadZone; 3] = std::array::from_fn(dead_zone);
+        let residuals =
+            Box::new(dead_zones.map(|zone| std::array::from_fn(|e| zone.residual(e as u16))));
+
         ElDequantization {
-            dead_zones: std::array::from_fn(dead_zone),
+            dead_zones,
+            residuals,
         }
     }
 
@@ -96,9 +109,13 @@ impl ElDequantization {
         el: &[u16],
         sums: &mut [i32],
     ) {
+        let residuals = &self.residuals[component.sample_index()];
         let dead_zone = &self.dead_zones[component.sample_index()];
         for (sum, &e) in sums.iter_mut().zip(el) {
-            *sum += dead_zone.residual(e);
+            *sum += match residuals.get(usize::from(e)) {
+                Some(&residual) => residual,
+                None => dead_zone.residual(e),
+            };
         }
     }
 }
@@ -173,8 +190,10 @@ fn vertically_upsampled<const TAPS: usize>(
     shift: u32,
     out: &mut [u16],
 ) {
+    // rows as long as `out` let the loop index them unchecked
+    let rows = rows.map(|row| &row[..out.len()]);
     for (x, sample) in out.iter_mut().enumerate() {
-        let sum: i32 = (taps.iter().zip(rows))
+        let sum: i32 = (taps.iter().zip(&rows))
             .map(|(&tap, row)| tap * i32::from(row[x]))
             .sum();
         *sample = upsampled_sample(sum, shift);
@@ -185,17 +204,45 @@ fn vertically_upsampled<const TAPS: usize>(
 /// sample. An odd one takes 8 taps. Past either edge the input is the edge
 /// sample
 fn horizontally_upsampled(row: &[u16], out: &mut [u16]) {
+    let (pairs, _) = out.as_chunks_mut::<2>();
+    let pairs = &mut pairs[..row.len()];
+
+    // the taps of input n's pair reach from n - 3 to n + 4. For n in
+    // `interior` they stay within `row`
+    let interior = 3..3 + row.len().saturating_sub(7);
+    for n in (0..row.len()).filter(|n| !interior.contains(n)) {
+        pairs[n] = upsampled_edge_pair(row, n);
+    }
+
+    if interior.is_empty() {
+        return;
+    }
+
+    // `inputs[k]` holds the input under tap k of each interior pair
+    let inputs: [&[u16]; 8] = std::array::from_fn(|k| &row[k..][..interior.len()]);
+    for (i, pair) in pairs[interior].iter_mut().enumerate() {
+        // the taps are symmetric, so each of the first 4 taps multiplies the
+        // sum of two inputs
+        let mut sum = 0;
+        for k in 0..4 {
+            sum += HORIZONTAL_TAPS[k] * (i32::from(inputs[k][i]) + i32::from(inputs[7 - k][i]));
+        }
+
+        *pair = [inputs[3][i], upsampled_sample(sum, HORIZONTAL_TAP_SHIFT)];
+    }
+}
+
+/// The output pair of input sample `n` of `row`. A tap past either edge
+/// takes the edge sample
+fn upsampled_edge_pair(row: &[u16], n: usize) -> [u16; 2] {
     let last = row.len() as isize - 1;
     let at = |index: isize| i32::from(row[index.clamp(0, last) as usize]);
-    let (pairs, _) = out.as_chunks_mut::<2>();
-    for (n, pair) in pairs.iter_mut().enumerate() {
-        let first = n as isize - 3;
-        let sum: i32 = (HORIZONTAL_TAPS.iter().enumerate())
-            .map(|(k, &tap)| tap * at(first + k as isize))
-            .sum();
-        pair[0] = row[n];
-        pair[1] = upsampled_sample(sum, HORIZONTAL_TAP_SHIFT);
-    }
+    let first = n as isize - 3;
+    let sum: i32 = (HORIZONTAL_TAPS.iter().enumerate())
+        .map(|(k, &tap)| tap * at(first + k as isize))
+        .sum();
+
+    [row[n], upsampled_sample(sum, HORIZONTAL_TAP_SHIFT)]
 }
 
 /// A filter's sum, rounded, shifted and clamped to an upsampled sample
@@ -264,11 +311,11 @@ mod tests {
     #[test]
     fn the_threshold_moves_away_from_zero_and_the_limit_clamps() {
         // a threshold of 2^-11, doubled, adds 32 away from zero. A limit
-        // of 2^-9, doubled, stops at 128
+        // of 2^-9, doubled, stops at 128. 3000 is past the residual table
         let nlq = dead_zone(1 << (LOG2_DENOM - 11), 1 << (LOG2_DENOM - 9));
         assert_eq!(
-            residuals(&nlq, &[512, 513, 511, 520, 500]),
-            [0, 64, -64, 128, -128]
+            residuals(&nlq, &[512, 513, 511, 520, 500, 3000]),
+            [0, 64, -64, 128, -128, 128]
         );
     }
 
@@ -329,5 +376,17 @@ mod tests {
         // 1200, 1300 and 1400, then 1500 five times
         let sum = 22 * 1200 + 94 * 1300 - 524 * 1400 + (2456 + 2456 - 524 + 94 + 22) * 1500;
         assert_eq!(i32::from(out[31]), (sum + 2048) >> 12);
+    }
+
+    #[test]
+    fn an_interior_pair_is_what_the_edge_formula_gives() {
+        let row: Vec<u16> = (0..40).map(|x| (x * 7919) as u16).collect();
+        let mut out = vec![0; 80];
+        horizontally_upsampled(&row, &mut out);
+
+        let (pairs, _) = out.as_chunks::<2>();
+        for (n, &pair) in pairs.iter().enumerate() {
+            assert_eq!(pair, upsampled_edge_pair(&row, n), "{n}");
+        }
     }
 }

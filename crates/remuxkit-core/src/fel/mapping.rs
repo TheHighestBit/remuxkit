@@ -477,17 +477,37 @@ fn term_product(a: u32, b: u32) -> u32 {
 /// rows of the chroma row. Each output sample takes 3 luma samples across
 /// and 2 down. A sample past an edge takes the edge sample's value
 pub(crate) fn downsampled_luma_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
+    // sample i past the first takes the second luma sample of pair i - 1
+    // and both luma samples of pair i. Below `paired` these stay within
+    // both rows
+    let (top_pairs, _) = top.as_chunks::<2>();
+    let (bottom_pairs, _) = bottom.as_chunks::<2>();
+    let paired = out.len().min(top_pairs.len()).min(bottom_pairs.len());
+    let samples = out.iter_mut().take(paired).skip(1);
+    let windows = top_pairs.windows(2).zip(bottom_pairs.windows(2));
+    let window_across =
+        |window: &[[u16; 2]]| luma_filtered_across(window[0][1], window[1][0], window[1][1]);
+    for (sample, (top_window, bottom_window)) in samples.zip(windows) {
+        *sample = ((window_across(top_window) + window_across(bottom_window) + 1) >> 1) as u16;
+    }
+
     let last = top.len() - 1;
-    let across = |row: &[u16], i: usize| {
-        let left = u32::from(row[(2 * i).saturating_sub(1)]);
-        let centre = u32::from(row[2 * i]);
-        let right = u32::from(row[(2 * i + 1).min(last)]);
-        (left + 2 * centre + right + 2) >> 2
+    let edge_across = |row: &[u16], i: usize| {
+        let left = row[(2 * i).saturating_sub(1)];
+        let right = row[(2 * i + 1).min(last)];
+        luma_filtered_across(left, row[2 * i], right)
     };
 
-    for (i, sample) in out.iter_mut().enumerate() {
-        *sample = ((across(top, i) + across(bottom, i) + 1) >> 1) as u16;
+    for i in (0..out.len()).filter(|&i| i == 0 || i >= paired) {
+        out[i] = ((edge_across(top, i) + edge_across(bottom, i) + 1) >> 1) as u16;
     }
+}
+
+/// `centre` filtered with its neighbours `left` and `right`. The taps are
+/// 1, 2 and 1. The sum is rounded and divided by 4
+#[inline(always)]
+fn luma_filtered_across(left: u16, centre: u16, right: u16) -> u32 {
+    (u32::from(left) + 2 * u32::from(centre) + u32::from(right) + 2) >> 2
 }
 
 /// Fails for header fields that ETSI GS CCM 001 does not define for this
