@@ -63,6 +63,21 @@ const FRAMES_ON_STDOUT: [&str; 9] = [
     "pipe:1",
 ];
 
+/// After a hardware decode, its frames on stdout raw in P010. A hardware
+/// decoder gives P010, so ffmpeg converts nothing. `-avioflags direct`
+/// writes each frame in one go
+const P010_ON_STDOUT: [&str; 9] = [
+    "-fps_mode",
+    "passthrough",
+    "-f",
+    "rawvideo",
+    "-pix_fmt",
+    "p010le",
+    "-avioflags",
+    "direct",
+    "pipe:1",
+];
+
 /// After [`GLOBAL`], the progress blocks on stdout. The copy's ffmpeg
 /// runs without them, since its stdout carries the encoded stream
 const PROGRESS: [&str; 2] = ["-progress", "pipe:1"];
@@ -504,17 +519,19 @@ fn missing_leading_frames_warning(
 /// The arguments, after the global ones, of a decode into raw frames. The
 /// stream comes on stdin. `format` says whether it is Matroska or a bare
 /// HEVC stream. `filters` run on the decoded picture. The frames go to
-/// stdout in YUV4MPEG2, one per decoded frame, in display order.
-/// `hardware` decodes the stream when it is set. ffmpeg takes a Matroska
-/// track's crop off the picture, unless `uncropped` is set.
+/// stdout one per decoded frame, in display order. `hardware` decodes the
+/// stream when it is set. ffmpeg takes a Matroska track's crop off the
+/// picture, unless `uncropped` is set.
 ///
-/// YUV4MPEG2's header gives the frames' size. ffmpeg may round a crop, so
-/// the size is unknown beforehand
+/// The frames are YUV4MPEG2. Its header gives the frames' size. ffmpeg may
+/// round a crop, so the size is unknown beforehand. With `p010` the frames
+/// are raw P010 instead. Set it only for a hardware decode with no filters
 pub(crate) fn decode_args(
     format: StreamFormat,
     uncropped: bool,
     filters: &[String],
     hardware: Option<&HardwareDecoder>,
+    p010: bool,
 ) -> Vec<OsString> {
     let demuxer = match format {
         StreamFormat::Matroska => "matroska",
@@ -531,7 +548,12 @@ pub(crate) fn decode_args(
         args.extend(["-vf".into(), filters.join(",").into()]);
     }
 
-    args.extend(FRAMES_ON_STDOUT.map(OsString::from));
+    let frames = if p010 {
+        P010_ON_STDOUT
+    } else {
+        FRAMES_ON_STDOUT
+    };
+    args.extend(frames.map(OsString::from));
 
     args
 }
@@ -761,7 +783,7 @@ progress=end
     fn a_decode_reads_its_feed_and_writes_10_bit_frames_with_their_size() {
         let args = |format, uncropped, filters: &[&str]| {
             let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
-            let args = decode_args(format, uncropped, &filters, None);
+            let args = decode_args(format, uncropped, &filters, None, false);
             args.iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()

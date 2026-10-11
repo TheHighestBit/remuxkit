@@ -49,6 +49,9 @@ pub(crate) struct Measurement {
     /// ffmpeg's filters on the decoded picture. An encoded track gets the
     /// encode's crop and scale. The picture measured is then the output's
     pub(crate) filters: Vec<String>,
+    /// The track's width and height. `None` when the container crops the
+    /// track
+    pub(crate) size: Option<(usize, usize)>,
     pub(crate) picture: MeasuredPicture,
     pub(crate) files: MeasuredFiles,
 }
@@ -120,6 +123,7 @@ fn measure(
         track: measurement.track,
         name,
         uncropped: false,
+        size: measurement.size,
     };
     let mut measuring = FrameMeasurement::new(name, measurement.picture, &measurement.files);
     let decoded = raw_frames::decode(
@@ -525,6 +529,7 @@ mod tests {
             track: None,
             name: NAME.to_owned(),
             filters: Vec::new(),
+            size: None,
             picture: MeasuredPicture {
                 full_range: false,
                 siting: ChromaSiting::TopLeft,
@@ -666,6 +671,7 @@ mod tests {
             track: None,
             name: NAME,
             uncropped: false,
+            size: None,
         };
         let decoded = raw_frames::decode(
             &ffmpeg,

@@ -114,6 +114,7 @@ impl DualLayerSource {
             track: None,
             name: "video #0",
             uncropped: true,
+            size: None,
         }
     }
 

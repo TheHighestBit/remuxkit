@@ -16,8 +16,9 @@ use crate::hdr10plus_measure::{FrameMeasurement, MeasuredFiles, MeasuredPicture}
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::raw_frames::{
-    self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep, FramesFailure, frame_reader,
-    kill_at_cancel, kill_running, lock_child, receive_frames_off_stdout, set_frame_stdout,
+    self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep, FrameFormat, FramesFailure,
+    frame_reader, kill_at_cancel, kill_running, lock_child, receive_frames_off_stdout,
+    set_frame_stdout,
 };
 
 /// What a bake reads and writes. A bake composes the frames of a profile 7
@@ -95,6 +96,7 @@ fn bake_track(
         track: bake.track,
         name: &bake.name,
         uncropped: true,
+        size: None,
     };
     let mut command = fed_command(ffmpeg, &bake.encode_args);
     let pipe_read_end = match bake.hdr10plus_measurement {
@@ -132,7 +134,13 @@ fn bake_track(
         let measuring = measured_frames.map(|(mut measurement, stdout)| {
             scope.spawn(move || {
                 let mut measure = |size, frame: &[u8]| measurement.add_frame(size, frame);
-                let received = receive_frames_off_stdout(child, stdout, cancel, &mut measure);
+                let received = receive_frames_off_stdout(
+                    child,
+                    stdout,
+                    FrameFormat::Y4m,
+                    cancel,
+                    &mut measure,
+                );
                 (measurement, received.frames, received.killed)
             })
         });

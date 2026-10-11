@@ -16,6 +16,15 @@ const FRAMES_IN_FLIGHT: usize = 3;
 /// frame's
 const LONGEST_HEADER_LINE: u64 = 1024;
 
+/// How ffmpeg writes its frames on stdout
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FrameFormat {
+    /// YUV4MPEG2 of yuv420p10le. Its header gives the frames' size
+    Y4m,
+    /// Raw P010 frames of this width and height. Both are even
+    P010 { width: usize, height: usize },
+}
+
 /// Why the frames stopped short
 pub(crate) enum FramesFailure {
     /// ffmpeg's output broke off or broke the format, or `cancel` was set
@@ -156,19 +165,21 @@ pub(crate) struct ReceivedFrames {
 }
 
 /// Hands each frame of ffmpeg's `stdout` to `frame`, in the order ffmpeg
-/// writes them. Once `cancel` is set, the frames stop. Frames that stop
-/// short while `child` runs kill it. Returns once `stdout` is no longer
-/// read. The kill ends a read that waits on it
+/// writes them, as yuv420p10le. `format` is how ffmpeg writes them. Once
+/// `cancel` is set, the frames stop. Frames that stop short while `child`
+/// runs kill it. Returns once `stdout` is no longer read. The kill ends a
+/// read that waits on it
 pub(crate) fn receive_frames_off_stdout(
     child: &Mutex<Child>,
     stdout: Box<dyn Read + Send>,
+    format: FrameFormat,
     cancel: &AtomicBool,
     frame: &mut ReceiveFrame,
 ) -> ReceivedFrames {
     let (read, received) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
     let (handed_back, empty) = mpsc::channel();
     thread::scope(|scope| {
-        scope.spawn(move || read_frames(stdout, &read, &empty));
+        scope.spawn(move || read_frames(stdout, format, &read, &empty));
         let frames = receive_frames(received, handed_back, cancel, frame);
         let killed = frames.is_err() && kill_running(child);
 
@@ -202,18 +213,25 @@ fn receive_frames(
     Ok(count)
 }
 
-/// Reads the frames in YUV4MPEG2 off `stdout` into `read`. At most
-/// `FRAMES_IN_FLIGHT` frames are read and not yet handed back. A frame's
-/// buffer is one handed back on `empty`, or a new one while fewer than
-/// `FRAMES_IN_FLIGHT` exist. Ends at the end of `stdout`, at the first
-/// failure, or once the receiver stops taking frames
+/// Reads the frames off `stdout` into `read`, as yuv420p10le. `format` is
+/// how ffmpeg writes them. At most `FRAMES_IN_FLIGHT` frames are read and
+/// not yet handed back. A frame's buffer is one handed back on `empty`, or
+/// a new one while fewer than `FRAMES_IN_FLIGHT` exist. Ends at the end of
+/// `stdout`, at the first failure, or once the receiver stops taking
+/// frames
 fn read_frames(
     stdout: Box<dyn Read + Send>,
+    format: FrameFormat,
     read: &SyncSender<Result<RawFrame, Failure>>,
     empty: &Receiver<Vec<u8>>,
 ) {
     let mut stdout = BufReader::with_capacity(CHUNK, stdout);
-    let (width, height) = match read_header(&mut stdout) {
+    // the P010 frames are read a staging buffer at a time
+    let (header, mut staging) = match format {
+        FrameFormat::Y4m => (read_header(&mut stdout), Vec::new()),
+        FrameFormat::P010 { width, height } => (Ok(Some((width, height))), vec![0; CHUNK]),
+    };
+    let (width, height) = match header {
         Ok(Some(size)) => size,
         // ffmpeg wrote nothing, and its log says why
         Ok(None) => return,
@@ -237,7 +255,13 @@ fn read_frames(
             },
         };
 
-        let frame = match read_frame(&mut stdout, &mut bytes) {
+        let frame_read = match format {
+            FrameFormat::Y4m => read_frame(&mut stdout, &mut bytes),
+            FrameFormat::P010 { width, height } => {
+                read_p010_frame(&mut stdout, (width, height), &mut staging, &mut bytes)
+            }
+        };
+        let frame = match frame_read {
             Ok(true) => RawFrame {
                 width,
                 height,
@@ -302,14 +326,72 @@ fn read_frame(stdout: &mut impl BufRead, bytes: &mut [u8]) -> Result<bool, Failu
         )));
     }
 
+    read_frame_bytes(stdout, bytes)?;
+
+    Ok(true)
+}
+
+/// Reads `bytes` whole off `stdout`. Fails for a frame cut short
+fn read_frame_bytes(stdout: &mut impl Read, bytes: &mut [u8]) -> Result<(), Failure> {
     stdout.read_exact(bytes).map_err(|e| match e.kind() {
         io::ErrorKind::UnexpectedEof => {
             Failure::Stream("ffmpeg's last frame is cut short".to_owned())
         }
         _ => Failure::Io(e),
-    })?;
+    })
+}
+
+/// Reads one raw P010 frame off `stdout` into `bytes` as yuv420p10le.
+/// The frame is `width` by `height`, and both are even. `bytes` is as long
+/// as a frame. P010 holds each 10-bit code in a sample's top bits. Its
+/// chroma plane holds Cb and Cr in turn. `staging` takes one read at a
+/// time. Its length is a multiple of 4. Returns false at the end of the
+/// frames
+fn read_p010_frame(
+    stdout: &mut impl BufRead,
+    (width, height): (usize, usize),
+    staging: &mut [u8],
+    bytes: &mut [u8],
+) -> Result<bool, Failure> {
+    if stdout.fill_buf()?.is_empty() {
+        return Ok(false);
+    }
+
+    let (luma, chroma) = bytes.split_at_mut(2 * width * height);
+    let (cb, cr) = chroma.split_at_mut(chroma.len() / 2);
+    for luma_part in luma.chunks_mut(staging.len()) {
+        let p010 = &mut staging[..luma_part.len()];
+        read_frame_bytes(stdout, p010)?;
+        let samples = luma_part.as_chunks_mut().0.iter_mut();
+        for (sample, &p010_sample) in samples.zip(p010.as_chunks().0) {
+            *sample = ten_bit_sample(p010_sample);
+        }
+    }
+
+    // 4 bytes of P010 chroma give one Cb and one Cr sample. A read of
+    // `staging` so fills half its length of `cb` and of `cr`
+    let part_len = staging.len() / 2;
+    for (cb_part, cr_part) in cb.chunks_mut(part_len).zip(cr.chunks_mut(part_len)) {
+        let p010 = &mut staging[..2 * cb_part.len()];
+        read_frame_bytes(stdout, p010)?;
+        let parts = cb_part
+            .as_chunks_mut()
+            .0
+            .iter_mut()
+            .zip(cr_part.as_chunks_mut().0);
+        for ((cb_sample, cr_sample), pair) in parts.zip(p010.as_chunks::<4>().0) {
+            let [cb_low, cb_high, cr_low, cr_high] = *pair;
+            *cb_sample = ten_bit_sample([cb_low, cb_high]);
+            *cr_sample = ten_bit_sample([cr_low, cr_high]);
+        }
+    }
 
     Ok(true)
+}
+
+/// The little-endian yuv420p10le sample of the P010 sample `sample`
+fn ten_bit_sample(sample: [u8; 2]) -> [u8; 2] {
+    (u16::from_le_bytes(sample) >> 6).to_le_bytes()
 }
 
 /// The next line of `stdout`, without its line feed. `None` at the end
@@ -351,6 +433,51 @@ mod tests {
             "8-bit frames"
         );
         assert!(header("RIFF W64 H48 C420p10\n").is_err());
+    }
+
+    #[test]
+    fn a_p010_frame_is_read_as_planar_ten_bit_samples() {
+        // a 4 by 2 frame: 8 luma samples, then 2 pairs of Cb and Cr
+        let codes: [u16; 12] = [64, 65, 940, 1023, 0, 1, 2, 3, 512, 300, 700, 1000];
+        let p010: Vec<u8> = codes
+            .iter()
+            .flat_map(|code| (code << 6).to_le_bytes())
+            .collect();
+        let planar: Vec<u8> = [&codes[..8], &[512, 700], &[300, 1000]]
+            .concat()
+            .iter()
+            .flat_map(|code| code.to_le_bytes())
+            .collect();
+        let frames = [p010.clone(), p010].concat();
+
+        // a staging buffer smaller than a plane reads it in parts
+        for staging_len in [4, 8, 1024] {
+            let mut stdout: &[u8] = &frames;
+            let mut staging = vec![0; staging_len];
+            let mut bytes = vec![0; frame_len(4, 2)];
+            for _ in 0..2 {
+                let read = read_p010_frame(&mut stdout, (4, 2), &mut staging, &mut bytes);
+                assert!(read.unwrap());
+                assert_eq!(bytes, planar, "staging {staging_len}");
+            }
+
+            let ended = read_p010_frame(&mut stdout, (4, 2), &mut staging, &mut bytes);
+            assert!(!ended.unwrap());
+        }
+
+        // after a whole frame, the next cut inside a read, at the end of a
+        // read, and between its luma and chroma
+        for cut_at in [30, 32, 40] {
+            let mut cut: &[u8] = &frames[..cut_at];
+            let mut bytes = vec![0; frame_len(4, 2)];
+            let mut read = || read_p010_frame(&mut cut, (4, 2), &mut [0; 8], &mut bytes);
+            assert!(read().unwrap());
+            let failed = read().unwrap_err();
+            assert!(
+                matches!(failed, Failure::Stream(ref m) if m.contains("cut short")),
+                "{cut_at}: {failed:?}"
+            );
+        }
     }
 
     #[test]

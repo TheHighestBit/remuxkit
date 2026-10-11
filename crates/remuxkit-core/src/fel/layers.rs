@@ -247,6 +247,7 @@ mod tests {
             track: None,
             name: "video #0",
             uncropped: true,
+            size: None,
         };
 
         let (sender, units) = mpsc::sync_channel(blocks.len());

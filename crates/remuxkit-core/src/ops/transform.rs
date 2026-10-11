@@ -76,6 +76,9 @@ pub(crate) struct Hdr10PlusMeasure {
     /// ffmpeg's filters on the decoded picture. An encoded track gets the
     /// encode's crop and scale
     pub(crate) filters: Vec<String>,
+    /// The track's width and height. `None` when the container crops the
+    /// track
+    pub(crate) size: Option<(usize, usize)>,
     pub(crate) picture: MeasuredPicture,
 }
 
@@ -83,8 +86,11 @@ impl Hdr10PlusMeasure {
     /// What measuring the picture of `video` needs. `encode` is the track's
     /// encode. Its crop and scale make the picture the output shows
     fn of(video: &VideoTrack, encode: Option<VideoEncode>) -> Hdr10PlusMeasure {
+        let size = (video.width as usize, video.height as usize);
+
         Hdr10PlusMeasure {
             filters: ffmpeg::measure_filters(encode, video),
+            size: video.cropping.is_none().then_some(size),
             picture: measured_picture(video),
         }
     }
@@ -736,6 +742,7 @@ impl Chain {
             track: number,
             name: self.name(),
             filters: measure.filters.clone(),
+            size: measure.size,
             picture: measure.picture,
             files: MeasuredFiles {
                 json: output.clone(),

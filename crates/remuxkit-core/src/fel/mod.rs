@@ -128,12 +128,12 @@ struct BandOutput<'a> {
 
 /// Composes the frames of the profile 7 track `track` (5.4). ffmpeg
 /// decodes its BL and its EL, on `hardware` when it is set. The EL covers
-/// the BL's whole coded picture, so `track` is decoded uncropped. The RPUs
-/// come from the track. `frame` receives each
-/// composed frame in display order with its time: 12-bit 4:2:0, `width`
-/// by `height`. `progress` receives the share of the source the BL's
-/// decode read. Once `cancel` is set, the decodes stop. Only a Matroska
-/// track is composed
+/// the BL's whole coded picture, so `track` is decoded uncropped. The BL
+/// decodes `width` by `height`. The RPUs come from the track. `frame`
+/// receives each composed frame in display order with its time: 12-bit
+/// 4:2:0, `width` by `height`. `progress` receives the share of the source
+/// the BL's decode read. Once `cancel` is set, the decodes stop. Only a
+/// Matroska track is composed
 pub(crate) fn compose_track(
     ffmpeg: &Path,
     track: &DecodedTrack,
@@ -158,10 +158,14 @@ pub(crate) fn compose_track(
     let (bl_sender, bl_frames) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
     let (el_sender, el_frames) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
     let (el_units_sender, el_units) = mpsc::sync_channel::<StreamBuf>(EL_UNITS_IN_FLIGHT);
+    let bl_track = &DecodedTrack {
+        size: Some((width, height)),
+        ..*track
+    };
     let (composed, bl, el, el_reader) = thread::scope(|scope| {
         let bl = scope.spawn(move || {
             let mut hand = |_: (usize, usize), bytes: &[u8]| hand_over(&bl_sender, bytes);
-            raw_frames::decode(ffmpeg, track, &[], hardware, cancel, progress, &mut hand)
+            raw_frames::decode(ffmpeg, bl_track, &[], hardware, cancel, progress, &mut hand)
         });
         let el = scope.spawn(move || {
             let mut hand = |_: (usize, usize), bytes: &[u8]| hand_over(&el_sender, bytes);

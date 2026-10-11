@@ -16,7 +16,7 @@ use frame_stdout::ReceivedFrames;
 #[cfg(test)]
 pub(crate) use frame_stdout::frame_len;
 pub(crate) use frame_stdout::{
-    FramesFailure, frame_reader, receive_frames_off_stdout, set_frame_stdout,
+    FrameFormat, FramesFailure, frame_reader, receive_frames_off_stdout, set_frame_stdout,
 };
 pub(crate) use picture_count::FirstLeading;
 use picture_count::{NalScanner, PictureCount};
@@ -52,6 +52,10 @@ pub(crate) struct DecodedTrack<'a> {
     /// Whether ffmpeg leaves the container's crop on the picture. It takes
     /// it off otherwise
     pub(crate) uncropped: bool,
+    /// The width and height of the picture ffmpeg decodes, when the caller
+    /// knows them. A hardware decode with no filters then hands its frames
+    /// over raw in P010
+    pub(crate) size: Option<(usize, usize)>,
 }
 
 /// What a decode that ran to its end counted
@@ -145,6 +149,7 @@ pub(crate) fn decode(
         name: track.name,
         format: track.format,
         uncropped: track.uncropped,
+        size: track.size,
     };
 
     decode_fed(ffmpeg, source, filters, hardware, cancel, feed_stdin, frame)
@@ -166,6 +171,7 @@ pub(crate) fn decode_sent_stream(
         name,
         format: StreamFormat::Raw,
         uncropped: false,
+        size: None,
     };
 
     decode_fed(ffmpeg, source, &[], hardware, cancel, feed_stdin, frame)
@@ -178,6 +184,8 @@ struct FedSource<'a> {
     format: StreamFormat,
     /// Whether ffmpeg leaves the container's crop on the picture
     uncropped: bool,
+    /// The width and height of the picture ffmpeg decodes, when known
+    size: Option<(usize, usize)>,
 }
 
 /// `decode` of the stream `source`. `feed_stdin` writes the stream to
@@ -191,7 +199,20 @@ fn decode_fed(
     feed_stdin: impl FnOnce(ChildStdin) -> Result<PictureCount, FeedFailure> + Send,
     frame: &mut ReceiveFrame,
 ) -> Result<Decoded, DecodeFailure> {
-    let args = decode_args(source.format, source.uncropped, filters, hardware);
+    // a hardware decoder gives P010, so ffmpeg sends it unconverted. Raw
+    // P010 has no header, so the frames' size must be known. Filters
+    // change the size. `read_p010_frame` reads an even width and height
+    // only
+    let p010_size = (source.size).filter(|&(width, height)| {
+        let even = width > 0 && height > 0 && width % 2 == 0 && height % 2 == 0;
+        hardware.is_some() && filters.is_empty() && even
+    });
+    let p010 = p010_size.is_some();
+    let frame_format = match p010_size {
+        Some((width, height)) => FrameFormat::P010 { width, height },
+        None => FrameFormat::Y4m,
+    };
+    let args = decode_args(source.format, source.uncropped, filters, hardware, p010);
     let mut command = fed_command(ffmpeg, &args);
     let pipe_read_end = set_frame_stdout(&mut command)?;
     let mut child = command
@@ -226,7 +247,7 @@ fn decode_fed(
         let ReceivedFrames {
             frames: decoded,
             killed,
-        } = receive_frames_off_stdout(child, stdout, cancel, frame);
+        } = receive_frames_off_stdout(child, stdout, frame_format, cancel, frame);
 
         let fed = feeder.join().expect("the feeder does not panic");
         let log = log.join().expect("the log reader does not panic");
@@ -569,6 +590,7 @@ mod tests {
                 track: None,
                 name: NAME,
                 uncropped: false,
+                size: None,
             };
 
             let (decoded, counted) = decode_all(&ffmpeg, &track, &not_cancelled).unwrap();
@@ -598,15 +620,23 @@ mod tests {
         // takes
         let x265 = "keyint=24:min-keyint=24:open-gop=1:bframes=4:log-level=error";
         let options = ["-x265-params", x265, "-f", "hevc"];
-        hevc_source(&ffmpeg, &["scale=384:216"], &options, &input);
+        let (width, height) = (384, 216);
+        hevc_source(
+            &ffmpeg,
+            &[&format!("scale={width}:{height}")],
+            &options,
+            &input,
+        );
         let track = DecodedTrack {
             input: &input,
             format: StreamFormat::Raw,
             track: None,
             name: NAME,
             uncropped: false,
+            size: None,
         };
-        let decode_by = |hardware: Option<&HardwareDecoder>| {
+        let decode_by = |hardware: Option<&HardwareDecoder>, size| {
+            let track = DecodedTrack { size, ..track };
             let mut frames = Vec::new();
             let mut keep = |_, frame: &[u8]| {
                 frames.push(frame.to_vec());
@@ -624,14 +654,22 @@ mod tests {
             (frames, decoded.unwrap())
         };
 
-        let (software, _) = decode_by(None);
-        let (frames, decoded) = decode_by(Some(&hardware));
+        let (software, _) = decode_by(None, None);
+        let (frames, decoded) = decode_by(Some(&hardware), None);
         // a GPU that cannot take the stream proves nothing here
         if decoded.software_fallback {
             return;
         }
         assert_eq!(frames.len(), software.len());
         assert!(frames == software, "{} decodes other frames", hardware.name);
+
+        // with the size known, the frames come over as P010
+        let (p010_frames, _) = decode_by(Some(&hardware), Some((width, height)));
+        assert!(
+            p010_frames == software,
+            "{}'s P010 frames differ",
+            hardware.name
+        );
     }
 
     #[test]
@@ -657,6 +695,7 @@ mod tests {
                 track: None,
                 name: NAME,
                 uncropped: false,
+                size: None,
             };
             let mut decoded = 0;
             let counted = decode(
@@ -691,6 +730,7 @@ mod tests {
             track: None,
             name: NAME,
             uncropped: false,
+            size: None,
         };
         let mut frames = 0;
 
@@ -731,6 +771,7 @@ mod tests {
             track: None,
             name: NAME,
             uncropped: false,
+            size: None,
         };
 
         let failed = decode_all(&ffmpeg, &track, &AtomicBool::new(false)).unwrap_err();
@@ -756,6 +797,7 @@ mod tests {
             track: None,
             name: NAME,
             uncropped: false,
+            size: None,
         };
 
         let cancelled = AtomicBool::new(true);
