@@ -127,9 +127,10 @@ impl DualLayerSource {
             .map(|(index, (bl, el))| {
                 let rpu = rpu_shown_at(index);
                 let rpu_mapping = rpu.rpu_data_mapping.as_ref().unwrap();
+                let el: Vec<u16> = little_endian_samples(el).collect();
                 let mut composed = vec![0; composer.frame_len()];
                 composer
-                    .compose(&rpu.header, rpu_mapping, bl, Some(el), &mut composed)
+                    .compose(&rpu.header, rpu_mapping, bl, Some(&el), &mut composed)
                     .unwrap();
                 composed
             })

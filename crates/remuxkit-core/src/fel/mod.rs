@@ -8,7 +8,7 @@ mod residual;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread;
 
 use dolby_vision::rpu::rpu_data_header::RpuDataHeader;
@@ -157,6 +157,9 @@ pub(crate) fn compose_track(
     let el_name = &format!("the EL of {}", track.name);
     let (bl_sender, bl_frames) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
     let (el_sender, el_frames) = mpsc::sync_channel(FRAMES_IN_FLIGHT);
+    // the composer hands each frame's buffer back to its decode
+    let (bl_handed_back, empty_bl_buffers) = mpsc::channel();
+    let (el_handed_back, empty_el_buffers) = mpsc::channel();
     let (el_units_sender, el_units) = mpsc::sync_channel::<StreamBuf>(EL_UNITS_IN_FLIGHT);
     let bl_track = &DecodedTrack {
         size: Some((width, height)),
@@ -164,15 +167,31 @@ pub(crate) fn compose_track(
     };
     let (composed, bl, el, el_reader) = thread::scope(|scope| {
         let bl = scope.spawn(move || {
-            let mut hand = |_: (usize, usize), bytes: &[u8]| hand_over(&bl_sender, bytes);
+            let mut hand = |_: (usize, usize), bytes: &[u8]| {
+                hand_over(&bl_sender, &empty_bl_buffers, |buffer| {
+                    buffer.extend_from_slice(bytes)
+                })
+            };
             raw_frames::decode(ffmpeg, bl_track, &[], hardware, cancel, progress, &mut hand)
         });
         let el = scope.spawn(move || {
-            let mut hand = |_: (usize, usize), bytes: &[u8]| hand_over(&el_sender, bytes);
+            let mut hand = |_: (usize, usize), bytes: &[u8]| {
+                hand_over(&el_sender, &empty_el_buffers, |samples| {
+                    samples.extend(little_endian_samples(bytes))
+                })
+            };
             raw_frames::decode_sent_stream(ffmpeg, el_name, el_units, hardware, cancel, &mut hand)
         });
         let el_reader = scope.spawn(move || read_el_and_rpus(track, &el_units_sender, rpus));
-        let composed = compose_frames(&composer, &bl_frames, &el_frames, rpus, frame);
+        let composed = compose_frames(
+            &composer,
+            &bl_frames,
+            &el_frames,
+            &bl_handed_back,
+            &el_handed_back,
+            rpus,
+            frame,
+        );
         // the decodes stop once nothing takes their frames
         drop((bl_frames, el_frames));
 
@@ -234,21 +253,35 @@ pub(crate) fn compose_track(
     })
 }
 
-/// Hands a copy of the decoded frame `bytes` to the composer on `sender`
-fn hand_over(sender: &SyncSender<Vec<u8>>, bytes: &[u8]) -> Result<(), Failure> {
+/// Hands a decoded frame to the composer on `sender`. `fill` writes the
+/// frame into a cleared buffer. The buffer is one the composer handed back
+/// on `empty`, or a new one when none has come back. At most
+/// `FRAMES_IN_FLIGHT` + 2 buffers of a layer exist
+fn hand_over<T>(
+    sender: &SyncSender<Vec<T>>,
+    empty: &Receiver<Vec<T>>,
+    fill: impl FnOnce(&mut Vec<T>),
+) -> Result<(), Failure> {
+    let mut buffer = empty.try_recv().unwrap_or_default();
+    buffer.clear();
+    fill(&mut buffer);
+
     sender
-        .send(bytes.to_vec())
+        .send(buffer)
         .map_err(|_| Failure::Stream("the composer stopped".to_owned()))
 }
 
 /// Composes each BL frame of `bl_frames` with the EL frame of `el_frames`
 /// beside it. Both come in display order. Each pair is composed by the
-/// earliest RPU left in `rpus`. Hands each composed frame to `frame`.
+/// earliest RPU left in `rpus`. Hands each composed frame to `frame`, then
+/// hands the pair's buffers back on `bl_handed_back` and `el_handed_back`.
 /// Returns how many frames were composed
 fn compose_frames(
     composer: &Composer,
     bl_frames: &Receiver<Vec<u8>>,
-    el_frames: &Receiver<Vec<u8>>,
+    el_frames: &Receiver<Vec<u16>>,
+    bl_handed_back: &Sender<Vec<u8>>,
+    el_handed_back: &Sender<Vec<u16>>,
     rpus: &RpusByTime,
     frame: &mut ReceiveComposedFrame,
 ) -> Result<u64, ComposeFailure> {
@@ -268,6 +301,9 @@ fn compose_frames(
         (composer.compose(&rpu.header, mapping, &bl, Some(&el), &mut out)).map_err(failed)?;
         frame(time, &out).map_err(ComposeFailure::Failed)?;
         count += 1;
+        // a decode that has ended takes no buffer back
+        let _ = bl_handed_back.send(bl);
+        let _ = el_handed_back.send(el);
     }
 }
 
@@ -296,16 +332,16 @@ impl Composer {
         frame_len(self.width, self.height)
     }
 
-    /// Composes the BL frame `bl` and the EL frame `el` by the RPU with
-    /// `header` and `mapping` into `out`. `el` may be `None` when the RPU
-    /// leaves the residual out. It fails for an RPU that cannot be composed
-    /// and for a frame of the wrong size. The error says why
+    /// Composes the BL frame `bl` and the EL frame's samples `el` by the RPU
+    /// with `header` and `mapping` into `out`. `el` may be `None` when the RPU
+    /// leaves the residual out. It fails for an RPU that cannot be composed and
+    /// for a frame of the wrong size. The error says why
     pub(crate) fn compose(
         &self,
         header: &RpuDataHeader,
         mapping: &RpuDataMapping,
         bl: &[u8],
-        el: Option<&[u8]>,
+        el: Option<&[u16]>,
         out: &mut [u8],
     ) -> Result<(), String> {
         let composition = Composition {
@@ -316,7 +352,6 @@ impl Composer {
             return Err("a frame is not the composer's size".to_owned());
         }
 
-        let el_samples;
         let residual = if header.disable_residual_flag {
             None
         } else {
@@ -329,14 +364,13 @@ impl Composer {
                 (self.width, self.height)
             };
             let el = el.ok_or("the frame keeps the residual but has no EL frame")?;
-            if el.len() != frame_len(el_width, el_height) {
+            if 2 * el.len() != frame_len(el_width, el_height) {
                 return Err("an EL frame is not the size the RPU gives it".to_owned());
             }
 
-            el_samples = little_endian_samples(el);
             Some(Residual {
                 dequantization,
-                planes: el_planes(&el_samples, el_width, el_height),
+                planes: el_planes(el, el_width, el_height),
                 upsampled,
             })
         };
@@ -506,9 +540,9 @@ fn bl_codes(plane: &[u8], width: usize, row: usize, out: &mut [u16]) {
 }
 
 /// Every sample of a frame's bytes
-fn little_endian_samples(frame: &[u8]) -> Vec<u16> {
+fn little_endian_samples(frame: &[u8]) -> impl Iterator<Item = u16> + '_ {
     let (pairs, _) = frame.as_chunks::<2>();
-    pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect()
+    pairs.iter().map(|&pair| u16::from_le_bytes(pair))
 }
 
 /// The luma, Cb and Cr planes of an EL frame's samples, `width` by
@@ -621,13 +655,13 @@ mod tests {
         header: &RpuDataHeader,
         mapping: &RpuDataMapping,
         bl: &[u8],
-        el: Option<&[u8]>,
+        el: Option<&[u16]>,
     ) -> Vec<u16> {
         let composer = Composer::with_band_count(WIDTH, HEIGHT, band_count).unwrap();
         let mut out = vec![0; composer.frame_len()];
         composer.compose(header, mapping, bl, el, &mut out).unwrap();
 
-        little_endian_samples(&out)
+        little_endian_samples(&out).collect()
     }
 
     #[test]
@@ -640,9 +674,7 @@ mod tests {
         let identities = mapping([identity(), identity(), identity()]);
         let out = composed(BAND_COUNT, &header, &identities, &bl, None);
 
-        let expected: Vec<u16> = (little_endian_samples(&bl).iter())
-            .map(|code| code * 4)
-            .collect();
+        let expected: Vec<u16> = little_endian_samples(&bl).map(|code| code * 4).collect();
         assert_eq!(out, expected);
     }
 
@@ -651,7 +683,7 @@ mod tests {
         // 513 is a step of 1 from the offset: a residual of 32, which
         // composes as 2 more in 12 bits
         let bl = rising_bl();
-        let el = flat_frame(WIDTH / 2, HEIGHT / 2, 513);
+        let el = vec![513; frame_len(WIDTH / 2, HEIGHT / 2) / 2];
         let out = composed(
             BAND_COUNT,
             &residual_header(),
@@ -660,7 +692,7 @@ mod tests {
             Some(&el),
         );
 
-        let expected: Vec<u16> = (little_endian_samples(&bl).iter())
+        let expected: Vec<u16> = little_endian_samples(&bl)
             .map(|code| code * 4 + 2)
             .collect();
         assert_eq!(out, expected);
@@ -692,8 +724,8 @@ mod tests {
             ..identity_with_nlq()
         };
         let el_samples = frame_len(WIDTH / 2, HEIGHT / 2) / 2;
-        let el: Vec<u8> = (0..el_samples)
-            .flat_map(|i| (500 + (i * 13 % 29) as u16).to_le_bytes())
+        let el: Vec<u16> = (0..el_samples)
+            .map(|i| 500 + (i * 13 % 29) as u16)
             .collect();
         let compose = |band_count| {
             composed(
