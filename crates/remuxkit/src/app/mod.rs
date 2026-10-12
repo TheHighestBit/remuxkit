@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use iced::widget::container;
 use iced::widget::pane_grid::{self, PaneGrid};
-use iced::{Event, Fill, Size, Subscription, Task, event, padding, window};
+use iced::{Event, Fill, Padding, Size, Subscription, Task, event, padding, window};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
@@ -28,6 +28,16 @@ use panes::{DIVIDER_INSET, PANE_MIN_SIZE, PANE_SPACING, Pane, QUEUE_RATIO, RESIZ
 
 pub const WINDOW_SIZE: Size = Size::new(1920.0, 1160.0);
 pub const MIN_WINDOW_SIZE: Size = Size::new(1180.0, 640.0);
+
+/// Above every pane's content, so the three panes start on one line
+const PANE_TOP: f32 = 16.0;
+/// Around a rail's content
+const RAIL_PADDING: Padding = Padding {
+    top: PANE_TOP,
+    right: 14.0,
+    bottom: 14.0,
+    left: 14.0,
+};
 
 /// Probes running at once; each one is four child processes and a 4K
 /// frame decode, so a dropped season must not start them all together
@@ -286,7 +296,7 @@ impl App {
         )
         .width(Fill)
         .height(Fill)
-        .padding(padding::top(16).right(DIVIDER_INSET))
+        .padding(padding::top(PANE_TOP).right(DIVIDER_INSET))
         .style(theme::container::workbench)
         .into()
     }
@@ -316,7 +326,7 @@ impl App {
         container(content)
             .width(Fill)
             .height(Fill)
-            .padding([16, 14])
+            .padding(RAIL_PADDING)
             .style(theme::container::rail)
             .into()
     }
@@ -324,10 +334,11 @@ impl App {
     fn queue_pane(&self) -> Element<'_, Message> {
         let queue = jobs::queue(&self.lineup(), self.active, self.paused, &self.theme);
 
+        // under the jobs pane, so less above
         container(queue.map(Message::Jobs))
             .width(Fill)
             .height(Fill)
-            .padding([12, 14])
+            .padding(RAIL_PADDING.top(12))
             .style(theme::container::rail)
             .into()
     }

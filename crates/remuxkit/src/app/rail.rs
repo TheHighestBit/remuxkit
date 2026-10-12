@@ -6,7 +6,7 @@ use remuxkit_core::plan::StepKind;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 
-use super::{App, Message};
+use super::{App, Message, RAIL_PADDING};
 use crate::files::{FileEntry, JobState, Probe, describe};
 use crate::jobs;
 use crate::theme::{self, Element, Theme};
@@ -14,16 +14,20 @@ use crate::widgets::{self, mono};
 
 impl App {
     pub(super) fn files_rail(&self) -> Element<'_, Message> {
-        let drop_zone = button(
+        let invite = row![
+            theme::icon::glyph(theme::icon::FOLDER_PLUS).size(theme::text::SMALL),
             text("Drop files or folders here, or click to add")
                 .size(theme::text::SMALL)
-                .width(Fill)
-                .center(),
-        )
-        .on_press(Message::AddFiles)
-        .width(Fill)
-        .padding([12, 10])
-        .style(theme::button::drop_zone(self.drag_over));
+                .wrapping(Wrapping::WordOrGlyph),
+        ]
+        .spacing(8)
+        .align_y(Center);
+        // as high as the title box beside it
+        let drop_zone = button(container(invite).center_x(Fill))
+            .on_press(Message::AddFiles)
+            .width(Fill)
+            .padding([9, 10])
+            .style(theme::button::drop_zone(self.drag_over));
 
         let rows = self
             .files
@@ -39,7 +43,7 @@ impl App {
         container(column![drop_zone, list, self.tools_footer()].spacing(12))
             .width(Fill)
             .height(Fill)
-            .padding([14, 12])
+            .padding(RAIL_PADDING)
             .style(theme::container::rail)
             .into()
     }
@@ -50,7 +54,8 @@ impl App {
         let (status, style): (String, fn(&Theme) -> text::Style) = match (&file.probe, &file.job) {
             (Probe::Waiting, _) => ("waiting…".to_owned(), theme::text::dim),
             (Probe::Pending, _) => ("probing…".to_owned(), theme::text::dim),
-            (Probe::Failed(e), _) => (describe(e.as_ref()), theme::text::danger),
+            // the centre pane holds the error
+            (Probe::Failed(_), _) => ("probe failed".to_owned(), theme::text::danger),
             (Probe::Ready(session), None) => {
                 (summary(&session.context().sources[0]), theme::text::dim)
             }
@@ -127,16 +132,26 @@ impl App {
             .into()
     }
 
+    /// Under a hairline at the rail's foot: the tools, a spinner while they
+    /// are checked, and why they cannot be used
     fn tools_footer(&self) -> Element<'_, Message> {
-        let line = match &self.tools_check {
-            None => "checking tools…".to_owned(),
-            Some(Ok(())) => "ffprobe · ffmpeg · mkvmerge · mediainfo".to_owned(),
-            Some(Err(e)) => return widgets::strip(describe(e), |t| t.warning),
+        let line = |s: &str| {
+            mono(s.to_owned())
+                .size(theme::text::SMALL)
+                .wrapping(Wrapping::WordOrGlyph)
+                .style(theme::text::dim)
         };
-        mono(line)
-            .size(theme::text::SMALL)
-            .wrapping(Wrapping::WordOrGlyph)
-            .style(theme::text::dim)
+        let status: Element<'_, Message> = match &self.tools_check {
+            None => row![widgets::spinner(10.0, true), line("checking tools…")]
+                .spacing(6)
+                .align_y(Center)
+                .into(),
+            Some(Ok(())) => line("ffprobe · ffmpeg · mkvmerge · mediainfo").into(),
+            Some(Err(e)) => widgets::strip(describe(e), |t| t.warning),
+        };
+
+        column![widgets::hairline(|t| t.border_subtle), status]
+            .spacing(10)
             .into()
     }
 }

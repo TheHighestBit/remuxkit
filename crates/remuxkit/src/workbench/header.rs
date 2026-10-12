@@ -1,17 +1,17 @@
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, text, text_input};
+use iced::widget::{button, column, container, row, text_input};
 use iced::{Center, Fill, FillPortion, Right};
 use remuxkit_core::probe::display::{format_bitrate, format_duration, format_size};
 use remuxkit_core::probe::{AudioTrack, MediaInfo, SpatialAudio, Track, VideoTrack};
 use remuxkit_core::spec::{Edit, RemuxSpec};
 
-use super::Message;
 use super::labels::{
     audio_format, codec_label, extended_surround_tip, hdr_chips, layout, short_layout, spatial_tip,
 };
+use super::{Message, TITLE_PADDING};
 use crate::files::FileEntry;
 use crate::theme::{self, Element};
-use crate::widgets::{Chip, fact, mono};
+use crate::widgets::{self, Chip, fact, mono};
 
 /// The title box; the file name is the usual title and fits this
 const TITLE_WIDTH: f32 = 480.0;
@@ -40,7 +40,7 @@ pub(super) fn header<'a>(
         } else {
             theme::font::UI_SEMIBOLD
         })
-        .padding([4, 9])
+        .padding(TITLE_PADDING)
         .style(theme::text_input::title(empty));
 
     let mut line = row![
@@ -67,9 +67,8 @@ pub(super) fn header<'a>(
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned());
             line = line.push(
-                button(text("use file name").size(theme::text::SMALL))
+                widgets::small_button("use file name")
                     .on_press_maybe(stem.map(Message::Title))
-                    .padding([2, 7])
                     .style(theme::button::secondary),
             );
         }

@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, column, container, operation, progress_bar, row, scrollable, space, text,
+    Row, button, column, container, operation, progress_bar, row, scrollable, space, text,
 };
-use iced::{Center, Color, Fill, Task};
+use iced::{Center, Color, Fill, Padding, Right, Task};
 use remuxkit_core::changes::Change;
 use remuxkit_core::error::Error;
 use remuxkit_core::estimate::Estimate;
@@ -20,7 +20,7 @@ use remuxkit_core::spec::{RemuxSpec, SpecError};
 use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::sortable::sortable;
-use crate::widgets::{self, hairline, mono, strip, tipped};
+use crate::widgets::{self, hairline, hinted, mono, strip};
 
 /// The grip zone in front of a queued row
 const HANDLE: f32 = 18.0;
@@ -29,6 +29,14 @@ const QUEUE: &str = "jobs.queue";
 const VERB_COLUMN: f32 = 30.0;
 /// A fact grid's labels
 const LABEL_COLUMN: f32 = 52.0;
+/// The column of a step's number. It fits two digits
+const STEP_NUMBER: f32 = 16.0;
+/// The advance of every mono glyph, in em
+const MONO_ADVANCE: f32 = 0.6;
+/// Between a section's heading and what the section holds
+const SECTION_GAP: f32 = 6.0;
+/// Between stacked strips, and between a heading and the first of them
+const STRIP_GAP: f32 = 6.0;
 
 /// The job pane: what the active file's spec will do, before it runs
 #[derive(Debug, Clone)]
@@ -71,14 +79,15 @@ pub fn scroll(dy: f32) -> Task<Message> {
 
 /// The right most pane
 pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
+    // the centre pane says why there is no job
     let Some(file) = file else {
-        return empty("No file chosen".to_owned());
+        return nothing_to_run();
     };
 
     let session = match &file.probe {
         Probe::Waiting => return probing(false),
         Probe::Pending => return probing(true),
-        Probe::Failed(_) => return empty("nothing to run: the probe failed".to_owned()),
+        Probe::Failed(_) => return nothing_to_run(),
         Probe::Ready(session) => session,
     };
     let (sources, edits, plan) = (&session.context().sources, session.edits(), session.plan());
@@ -92,7 +101,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         }) => {
             let mut details = Vec::new();
             if !run.warnings.is_empty() {
-                details.push(title(format!("WARNINGS · {}", run.warnings.len())).into());
+                details.push(heading(format!("WARNINGS · {}", run.warnings.len())).into());
                 details.extend(run.warnings.iter().map(|w| strip(w.clone(), |t| t.warning)));
             }
 
@@ -180,9 +189,8 @@ pub fn queue<'a>(
                 .size(theme::text::SMALL)
                 .style(theme::text::dim),
             space::horizontal(),
-            button(text("paused").size(theme::text::SMALL))
+            widgets::small_button("paused")
                 .on_press(Message::Pause(!paused))
-                .padding([2, 7])
                 .style(theme::button::pill(paused)),
         ]
         .spacing(6)
@@ -244,23 +252,29 @@ fn queue_row<'a>(file: &'a FileEntry, active: bool, palette: &Theme) -> Element<
         .spacing(8)
         .align_y(Center);
 
+    // the grip's gutter is the row's left padding
     column![
         button(line)
             .on_press(Message::Select(file.id))
             .width(Fill)
-            .padding([5, 0])
+            .padding(Padding {
+                top: 6.0,
+                right: 8.0,
+                bottom: 6.0,
+                left: 0.0,
+            })
             .style(theme::button::rail_row(active)),
         hairline(|t| t.border_subtle),
     ]
     .into()
 }
 
-fn empty<'a>(status: String) -> Element<'a, Message> {
+/// The pane without a job to show
+fn nothing_to_run<'a>() -> Element<'a, Message> {
     container(
-        text(status)
+        text("nothing to run")
             .size(theme::text::SMALL)
-            .style(theme::text::dim)
-            .wrapping(Wrapping::WordOrGlyph),
+            .style(theme::text::dim),
     )
     .center(Fill)
     .into()
@@ -382,23 +396,20 @@ fn finished<'a>(
         }
     }
 
-    let result_section = column![
-        title("RESULT".to_owned()),
-        headline,
-        facts_grid(facts),
-        column![title("STEPS".to_owned()), finished_steps(run, result)].spacing(6),
-    ]
-    .spacing(8);
+    let result_section =
+        column![heading("RESULT".to_owned()), headline, facts_grid(facts)].spacing(SECTION_GAP);
+    let steps_section =
+        column![heading("STEPS".to_owned()), finished_steps(run, result)].spacing(SECTION_GAP);
 
     let mut details: Vec<Element<'a, Message>> = Vec::new();
     match result {
         Err(e) => {
-            details.push(title("ERROR".to_owned()).into());
+            details.push(heading("ERROR".to_owned()).into());
             details.push(strip(describe(e), |t| t.danger));
         }
         Ok(report) => match &report.verification {
             Verification::Diverged(divergences) => {
-                details.push(title(format!("DIVERGENCES · {}", divergences.len())).into());
+                details.push(heading(format!("DIVERGENCES · {}", divergences.len())).into());
                 details.extend(
                     divergences
                         .iter()
@@ -406,14 +417,14 @@ fn finished<'a>(
                 );
             }
             Verification::Failed(e) => {
-                details.push(title("VERIFICATION".to_owned()).into());
+                details.push(heading("VERIFICATION".to_owned()).into());
                 details.push(strip(describe(e), |t| t.danger));
             }
             Verification::Clean => {}
         },
     }
     if !run.warnings.is_empty() {
-        details.push(title(format!("WARNINGS · {}", run.warnings.len())).into());
+        details.push(heading(format!("WARNINGS · {}", run.warnings.len())).into());
         details.extend(run.warnings.iter().map(|w| strip(w.clone(), |t| t.warning)));
     }
 
@@ -442,6 +453,7 @@ fn finished<'a>(
     let mut pane = column![
         output_section(&run.spec, false, false),
         result_section,
+        steps_section,
         middle(details)
     ]
     .spacing(18);
@@ -499,7 +511,7 @@ fn middle<'a>(details: Vec<Element<'a, Message>>) -> Element<'a, Message> {
         return space().height(Fill).into();
     }
 
-    scrollable(column(details).spacing(6))
+    scrollable(column(details).spacing(STRIP_GAP))
         .direction(scrollable::Direction::Vertical(
             theme::scrollable::thin_scrollbar(),
         ))
@@ -513,13 +525,13 @@ fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
     let steps = &run.steps;
     let now = Instant::now();
     let running = steps.running().map(|(_, step)| step);
-    let heading = match running {
+    let phase = match running {
         _ if steps.verifying() => "VERIFYING".to_owned(),
         Some(step) => step.verb.to_uppercase(),
         // the driver probes and validates the sources first
         None => "STARTING".to_owned(),
     };
-    let heading = title(heading).style(theme::text::color(|t| t.running));
+    let phase = heading_of(title(phase).style(theme::text::color(|t| t.running)));
     let bar = progress_bar(0.0..=1.0, bar_share(steps)).girth(6);
 
     let elapsed = format_duration(now.duration_since(started).as_secs_f64());
@@ -545,7 +557,7 @@ fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
     };
 
     column![
-        heading,
+        phase,
         bar,
         mono(status)
             .size(theme::text::SMALL)
@@ -571,11 +583,11 @@ fn step_list(steps: &JobSteps, verify: String, now: Instant) -> Element<'_, Mess
         let state = steps.state(i);
         let decoder = steps.decoder(i).map(|decoder| format!(" · {decoder}"));
         let decoder = decoder.unwrap_or_default();
-        let label = format!("{}  {} · {}{decoder}", i + 1, s.title, s.engine);
-        step_row(label, state, time(state, steps.took(i)))
+        let label = format!("{} · {}{decoder}", s.title, s.engine);
+        step_row(Some(i + 1), label, state, time(state, steps.took(i)))
     });
     let state = steps.verify_state();
-    let verify = step_row(verify, state, time(state, steps.verify_took()));
+    let verify = step_row(None, verify, state, time(state, steps.verify_took()));
 
     column(rows.chain([verify])).spacing(2).into()
 }
@@ -597,8 +609,15 @@ fn finished_steps<'a>(
     step_list(&run.steps, verify, Instant::now())
 }
 
-/// One step of a job, with its glyph, title, engine, and how long it has run or took
-fn step_row<'a>(label: String, state: StepState, time: Option<String>) -> Element<'a, Message> {
+/// One step of a job, with its glyph, its number, title and engine, and how
+/// long it has run or took. The verify has no number, and its word stands
+/// in line with the steps' titles
+fn step_row<'a>(
+    number: Option<usize>,
+    label: String,
+    state: StepState,
+    time: Option<String>,
+) -> Element<'a, Message> {
     let marker: Element<'a, Message> = match state {
         StepState::Done => theme::icon::glyph(theme::icon::CHECK)
             .size(theme::text::SMALL)
@@ -617,8 +636,14 @@ fn step_row<'a>(label: String, state: StepState, time: Option<String>) -> Elemen
         StepState::Failed => theme::text::danger,
         StepState::Pending => theme::text::faint,
     };
+    let number = mono(number.map(|n| n.to_string()).unwrap_or_default())
+        .size(theme::text::SMALL)
+        .style(ink)
+        .width(STEP_NUMBER)
+        .align_x(Right);
     let mut line = row![
-        container(marker).width(12).center_x(12),
+        container(marker).center_x(12),
+        number,
         mono(label).size(theme::text::SMALL).style(ink),
     ]
     .spacing(8)
@@ -628,11 +653,14 @@ fn step_row<'a>(label: String, state: StepState, time: Option<String>) -> Elemen
         let time = mono(time).size(theme::text::SMALL).style(ink);
         line = line.push(space().width(Fill)).push(time);
     }
+    let padding = Padding::from([4, 8]);
     match state {
-        StepState::Running => widgets::strip_with(line.into(), |t| t.running, [4, 8]),
-        StepState::Failed => widgets::strip_with(line.into(), |t| t.danger, [4, 8]),
-        // the strip's rule is 2px wide, so the rows line up
-        StepState::Done | StepState::Pending => container(line).padding([4, 10]).into(),
+        StepState::Running => widgets::strip_with(line.into(), |t| t.running, padding),
+        StepState::Failed => widgets::strip_with(line.into(), |t| t.danger, padding),
+        // in line with a strip's text, past its rule
+        StepState::Done | StepState::Pending => container(line)
+            .padding(padding.left(8.0 + widgets::STRIP_RULE))
+            .into(),
     }
 }
 
@@ -673,8 +701,16 @@ fn cancel_section<'a>(
 /// A label, its value, and the value's colour
 type Fact = (&'static str, String, fn(&Theme) -> Color);
 
-/// `in  4.6 GiB` / `out  4.2 GiB`, labels in one column
+/// `in  4.6 GiB` / `out  4.2 GiB`, labels in one column and values
+/// right-aligned in the next, so their units line up
 fn facts_grid<'a>(facts: Vec<Fact>) -> Element<'a, Message> {
+    // as wide as the longest value; every mono glyph has the same advance
+    let longest = (facts.iter())
+        .map(|(_, value, _)| value.chars().count())
+        .max()
+        .unwrap_or(0);
+    let values = (longest as f32 * MONO_ADVANCE * theme::text::SMALL).ceil();
+
     column(facts.into_iter().map(|(label, value, color)| {
         row![
             mono(label.to_owned())
@@ -684,6 +720,8 @@ fn facts_grid<'a>(facts: Vec<Fact>) -> Element<'a, Message> {
             mono(value)
                 .size(theme::text::SMALL)
                 .style(theme::text::color(color))
+                .width(values)
+                .align_x(Right)
         ]
         .spacing(8)
         .into()
@@ -699,51 +737,45 @@ fn output_section<'a>(
     can_in_place: bool,
 ) -> Element<'a, Message> {
     let writes_container = spec.destination.writes_container();
-    let mut header = row![title("OUTPUT".to_owned()), space().width(Fill)]
-        .spacing(6)
-        .align_y(Center);
+    let mut header = heading("OUTPUT".to_owned()).push(space().width(Fill));
     if controls && writes_container && (can_in_place || spec.in_place()) {
-        header = header.push(tipped(
-            button(text("in place").size(theme::text::SMALL))
+        header = header.push(hinted(
+            widgets::small_button("in place")
                 .on_press(Message::InPlace(!spec.in_place()))
-                .padding([2, 7])
-                .style(theme::button::in_place(spec.in_place()))
-                .into(),
-            Some("edit the source file instead of writing a copy".to_owned()),
+                .style(theme::button::in_place(spec.in_place())),
+            "edit the source file instead of writing a copy",
         ));
     }
 
     // Show the appropriate buttons depending on what the spec does
     if controls && (!spec.in_place() || !spec.extracts.is_empty()) {
         header = header.push(
-            button(text("overwrite").size(theme::text::SMALL))
+            widgets::small_button("overwrite")
                 .on_press(Message::Overwrite(!spec.overwrite))
-                .padding([2, 7])
                 .style(theme::button::pill(spec.overwrite)),
         );
     }
     if controls && writes_container && !spec.in_place() {
         header = header.push(
-            button(text("Choose…").size(theme::text::SMALL))
+            widgets::small_button("Choose…")
                 .on_press(Message::ChooseOutput)
-                .padding([2, 9])
                 .style(theme::button::secondary),
         );
     }
 
-    let mut section = column![header].spacing(4);
+    let mut target = column![].spacing(2);
     if writes_container {
         // in place, the source is the target
-        let target = spec.target();
-        let name = target
+        let path = spec.target();
+        let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| target.display().to_string());
-        let directory = target
+            .unwrap_or_else(|| path.display().to_string());
+        let directory = path
             .parent()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        section = section
+        target = target
             .push(
                 text(name)
                     .font(theme::font::UI_MEDIUM)
@@ -755,13 +787,15 @@ fn output_section<'a>(
                     .wrapping(Wrapping::WordOrGlyph),
             );
     } else {
-        section = section.push(
+        target = target.push(
             text("none — extractions only")
                 .size(theme::text::SMALL)
                 .style(theme::text::dim)
                 .wrapping(Wrapping::WordOrGlyph),
         );
     }
+
+    let mut section = column![header, target].spacing(SECTION_GAP);
     if spec.in_place() {
         section = section.push(
             text("edits the source file directly — no copy is written")
@@ -778,21 +812,15 @@ fn changes_section<'a>(
     changes: &'a [Change],
     editable: bool,
 ) -> iced::widget::Column<'a, Message, Theme> {
-    let mut header = row![title(match changes.len() {
+    let mut header = heading(match changes.len() {
         0 => "CHANGES".to_owned(),
         n => format!("CHANGES · {n}"),
-    })]
-    .align_y(Center);
+    });
     if editable && !changes.is_empty() {
         header = header.push(space().width(Fill)).push(
-            button(
-                text("reset all")
-                    .size(theme::text::SMALL)
-                    .wrapping(Wrapping::None),
-            )
-            .on_press(Message::ResetAll)
-            .padding([2, 9])
-            .style(theme::button::secondary),
+            widgets::small_button("reset all")
+                .on_press(Message::ResetAll)
+                .style(theme::button::secondary),
         );
     }
 
@@ -826,19 +854,18 @@ fn changes_section<'a>(
             .into()
     };
 
-    column![header, body].spacing(8)
+    column![header, body].spacing(SECTION_GAP)
 }
 
 /// One change as glyph · subject · detail, and its `↺`, which undoes the
 /// edit behind it. A nested line leaves the subject to the line above it.
 fn change_line<'a>(c: &'a Change, nested: bool, editable: bool) -> Element<'a, Message> {
     let (word, subject, detail) = parts(c, nested);
-    let verb = tipped(
+    let verb = hinted(
         theme::icon::glyph(theme::icon::verb(c))
             .size(theme::text::SMALL)
-            .style(theme::text::dim)
-            .into(),
-        Some(word),
+            .style(theme::text::dim),
+        word,
     );
     // a change on the same track as the line above hangs off it
     let verb: Element<'_, Message> = if nested {
@@ -917,7 +944,7 @@ fn parts<'a>(c: &Change, nested: bool) -> Parts<'a> {
 /// Why the job cannot run yet
 fn blockers<'a>(errors: &'a [SpecError]) -> Element<'a, Message> {
     column(errors.iter().map(|e| strip(e.to_string(), |t| t.danger)))
-        .spacing(4)
+        .spacing(STRIP_GAP)
         .into()
 }
 
@@ -935,13 +962,15 @@ fn steps<'a>(steps: &'a [StepInfo]) -> Element<'a, Message> {
     let line = |s: String| mono(s).size(theme::text::SMALL).style(theme::text::dim);
     match steps {
         [step] => line(format!("{} · {}", step.title, step.engine)).into(),
-        many => column(std::iter::once(title("PLAN".to_owned()).into()).chain(
-            many.iter().enumerate().map(|(i, step)| {
+        many => {
+            let lines = many.iter().enumerate().map(|(i, step)| {
                 line(format!("{}. {} · {}", i + 1, step.title, step.engine)).into()
-            }),
-        ))
-        .spacing(3)
-        .into(),
+            });
+
+            column![heading("PLAN".to_owned()), column(lines).spacing(3)]
+                .spacing(SECTION_GAP)
+                .into()
+        }
     }
 }
 
@@ -977,6 +1006,21 @@ fn title<'a>(s: String) -> text::Text<'a, Theme> {
         .font(theme::font::UI_SEMIBOLD)
         .wrapping(Wrapping::None)
         .style(theme::text::dim)
+}
+
+/// A section's first line: its title, and the section's buttons when it
+/// has any
+fn heading<'a>(s: String) -> Row<'a, Message, Theme> {
+    heading_of(title(s))
+}
+
+/// A heading line around `title`. It is as high as a small button whether
+/// it holds buttons or not
+fn heading_of<'a>(title: text::Text<'a, Theme>) -> Row<'a, Message, Theme> {
+    row![title]
+        .height(theme::CONTROL_HEIGHT)
+        .spacing(6)
+        .align_y(Center)
 }
 
 #[cfg(test)]

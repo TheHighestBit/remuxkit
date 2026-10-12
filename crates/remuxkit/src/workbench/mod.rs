@@ -253,6 +253,11 @@ const TRACKS: &str = "workbench.tracks";
 
 /// The pane's side padding, where the table's rows bring their own
 const SIDE: f32 = 18.0;
+/// The film over the empty pane's words
+const EMPTY_GLYPH: f32 = 28.0;
+/// Inside the title box, so a name shown in its place sits where the
+/// box's text does
+const TITLE_PADDING: [f32; 2] = [4.0, 9.0];
 
 pub fn scroll(dy: f32) -> Task<Message> {
     operation::scroll_by(TRACKS, AbsoluteOffset { x: 0.0, y: dy })
@@ -265,18 +270,23 @@ pub fn view<'a>(
     covers: &'a Covers,
 ) -> Element<'a, Message> {
     let Some(file) = file else {
-        return container(
-            column![
-                text("No file open").style(theme::text::dim),
-                text("Drop video files anywhere on the window, or use the card on the left")
-                    .size(theme::text::SMALL)
-                    .style(theme::text::dim),
-            ]
-            .spacing(6)
-            .align_x(Center),
-        )
-        .center(Fill)
-        .into();
+        let words = column![
+            text("No file open")
+                .font(theme::font::UI_MEDIUM)
+                .style(theme::text::soft),
+            text("Drop video files anywhere on the window, or use the card on the left")
+                .size(theme::text::SMALL)
+                .style(theme::text::dim),
+        ]
+        .spacing(6)
+        .align_x(Center);
+        let film = theme::icon::glyph(theme::icon::FILM)
+            .size(EMPTY_GLYPH)
+            .style(theme::text::dim);
+
+        return container(column![film, words].spacing(12).align_x(Center))
+            .center(Fill)
+            .into();
     };
 
     match &file.probe {
@@ -285,19 +295,25 @@ pub fn view<'a>(
             // line of facts will take, so the table does not move once
             // they come
             let facts = space().height(theme::text::SMALL * 1.3);
-            let header = column![container(heading(file.name())).padding([4, 9]), facts].spacing(9);
+            let header = column![
+                container(heading(file.name())).padding(TITLE_PADDING),
+                facts
+            ]
+            .spacing(9);
             column![
                 container(header).padding(padding::bottom(14).left(SIDE).right(SIDE)),
                 skeleton(matches!(file.probe, Probe::Pending)),
             ]
             .into()
         }
+        // the name where the title box would be, and the error where the
+        // line of facts would start
         Probe::Failed(e) => container(
             column![
-                heading(file.name()),
+                container(heading(file.name())).padding(TITLE_PADDING),
                 widgets::strip(files::describe(e), |t| t.danger)
             ]
-            .spacing(10),
+            .spacing(9),
         )
         .padding([0.0, SIDE])
         .into(),
