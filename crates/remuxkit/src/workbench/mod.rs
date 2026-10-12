@@ -3,21 +3,24 @@ use std::path::PathBuf;
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text::Wrapping;
 use iced::widget::{column, combo_box, container, operation, responsive, space, text};
-use iced::{Center, Event, Fill, Subscription, Task, event, keyboard, mouse, padding, touch};
+use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection};
 
 use crate::covers::Covers;
 use crate::files::{self, FileEntry, FileId, JobState, Probe};
+use crate::focus::{Area, Focus, TABLE};
 use crate::theme::{self, Element, Theme};
 use crate::widgets;
-use crate::workbench::languages::Entry;
+pub(crate) use crate::workbench::languages::Entry;
 
 mod attachments;
 mod header;
+mod keys;
 mod labels;
 mod languages;
+mod output_map;
 mod processing;
 mod rows;
 mod skeleton;
@@ -25,10 +28,15 @@ mod tracks;
 mod update;
 
 use header::header;
+pub use keys::{
+    CursorRow, TableKey, add_for_cursor, move_cursor, only_moves_cursor, pressed_row, table_key,
+};
+use output_map::output_map;
+pub use processing::Scope;
 #[cfg(test)]
 pub use processing::Side;
-use processing::{AudioEdit, Pane, Scope, SyncField};
-pub use processing::{DecodeGpuChoice, HdrFilePurpose, VideoEdit, processing};
+use processing::{AudioEdit, Pane, SyncField};
+pub use processing::{BACK, DecodeGpuChoice, HdrFilePurpose, VideoEdit, processing};
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
@@ -49,6 +57,24 @@ pub struct State {
     naming: Option<TrackRef>,
     /// The PROCESSING view the right pane shows, if any
     processing: Option<Pane>,
+    /// The track whose row or block on the output map the pointer is
+    /// over. Both light up
+    hovered: Option<TrackRef>,
+    /// The file takes edits: it is open and no job holds it
+    editing: bool,
+    /// The row the table's keys act on. A press on a row moves it there
+    cursor: Option<CursorRow>,
+    /// The cursor shows once a key has been pressed, and until Escape
+    cursor_shown: bool,
+    /// The track whose language box L opened. The box gets a press of its
+    /// own, since iced cannot focus it by id
+    language_open: Option<TrackRef>,
+    /// A language box is open and takes the typing. iced's walks do not
+    /// see its text input
+    language_typing: bool,
+    /// The cursor's place among the table's rows. A cursor whose row is
+    /// gone goes to the row at this place
+    cursor_place: usize,
 }
 
 impl Default for State {
@@ -60,48 +86,51 @@ impl Default for State {
             flags_open: None,
             naming: None,
             processing: None,
+            hovered: None,
+            editing: false,
+            cursor: None,
+            cursor_shown: false,
+            language_open: None,
+            language_typing: false,
+            cursor_place: 0,
         }
     }
 }
 
 /// While a name is being typed, every press is reported so the edit can
-/// end once one has taken the focus away. While a track's PROCESSING is
-/// open, Escape closes it
+/// end once one has taken the focus away
 pub fn subscription(state: &State) -> Subscription<Message> {
-    let presses = if state.naming.is_some() {
-        event::listen_with(|event, _status, _window| match event {
-            Event::Mouse(mouse::Event::ButtonPressed(_))
-            | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Message::Pressed),
-            _ => None,
-        })
-    } else {
-        Subscription::none()
-    };
+    if state.naming.is_none() {
+        return Subscription::none();
+    }
 
-    let escape = if state.processing.is_some() {
-        event::listen_with(|event, status, _window| match event {
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                ..
-            }) if status == event::Status::Ignored => Some(Message::Processing(None)),
-            _ => None,
-        })
-    } else {
-        Subscription::none()
-    };
-
-    Subscription::batch([presses, escape])
+    event::listen_with(|event, _status, _window| match event {
+        Event::Mouse(mouse::Event::ButtonPressed(_))
+        | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Message::Pressed),
+        _ => None,
+    })
 }
 
 impl State {
     /// `editing` is off while the file is locked
     pub fn set_file(&mut self, file: Option<FileId>, editing: bool, tags: Vec<String>) {
         if file != self.file || !editing {
-            self.file = file;
             self.flags_open = None;
             self.naming = None;
             self.processing = None;
         }
+
+        if file != self.file {
+            self.file = file;
+            self.hovered = None;
+            self.cursor = None;
+            self.cursor_shown = false;
+            self.language_open = None;
+            self.language_typing = false;
+            self.cursor_place = 0;
+        }
+
+        self.editing = editing;
 
         if tags != self.file_tags {
             self.file_tags = tags;
@@ -109,16 +138,54 @@ impl State {
         }
     }
 
+    /// The table's keys act: the file takes edits and no name is being
+    /// typed
+    pub fn takes_keys(&self) -> bool {
+        self.editing && self.naming.is_none() && !self.language_typing
+    }
+
+    /// Sets whether the row under the cursor shows its ring
+    pub fn ring_cursor(&mut self, shown: bool) {
+        self.cursor_shown = shown;
+    }
+
+    /// Ends the typing of a name, as a press elsewhere does
+    pub fn end_naming(&mut self) {
+        self.naming = None;
+    }
+
     fn reset_picker(&mut self) {
         self.language_picker = combo_box::State::new(languages::entries(&self.file_tags));
+    }
+
+    /// Orders the language picker's list for what is typed in it, the best
+    /// fits first. The typed text stays in the box
+    pub fn rank_picker(&mut self, typed: &str) {
+        let entries = languages::ranked(&self.file_tags, typed);
+        let typed = Entry::bare(typed);
+        self.language_picker = combo_box::State::with_selection(entries, Some(&typed));
     }
 
     pub fn pane(&self) -> Option<&Pane> {
         self.processing.as_ref()
     }
 
-    /// What the open PROCESSING pane edits
-    fn processing(&self) -> Option<Scope> {
+    /// The pointer entered the row or the block of `track`, or left it.
+    /// A late leave of one track never clears the next one's light
+    pub fn hover(&mut self, track: TrackRef, entered: bool) {
+        if entered {
+            self.hovered = Some(track);
+        } else if self.hovered == Some(track) {
+            self.hovered = None;
+        }
+    }
+
+    pub fn clear_hover(&mut self) {
+        self.hovered = None;
+    }
+
+    /// What PROCESSING edits while it is open
+    pub fn processing(&self) -> Option<Scope> {
         self.processing.as_ref().map(|p| p.scope)
     }
 
@@ -246,6 +313,23 @@ pub enum Message {
     Language(TrackRef, Entry),
     /// A language picker lost focus without a pick
     LanguagePickerClosed,
+    /// A language picker opened its list and takes the typing
+    LanguagePickerOpened,
+    /// The text typed in a language picker
+    LanguageTyped(String),
+    /// The pointer entered (`true`) or left a track's row or its block on
+    /// the output map. The app passes it to [`State::hover`] without a
+    /// replan
+    Hover(TrackRef, bool),
+    /// The pointer left the output map, which clears the hover. A block
+    /// keeps its hover state by its place in the bar. A press can move
+    /// another track into that place
+    PointerLeftMap,
+    /// A key of the track table. It acts on the row under the cursor
+    TableKey(TableKey),
+    /// The focus came to the table. A cursor on no row goes to the first
+    /// row. The cursor's row scrolls into view
+    PlaceCursor,
 }
 
 /// The track list's scrollable, so a drag can scroll it
@@ -259,6 +343,9 @@ const EMPTY_GLYPH: f32 = 28.0;
 /// box's text does
 const TITLE_PADDING: [f32; 2] = [4.0, 9.0];
 
+/// Between the line of facts and the output map under it
+const MAP_GAP: f32 = 14.0;
+
 pub fn scroll(dy: f32) -> Task<Message> {
     operation::scroll_by(TRACKS, AbsoluteOffset { x: 0.0, y: dy })
 }
@@ -268,6 +355,7 @@ pub fn view<'a>(
     file: Option<&'a FileEntry>,
     state: &'a State,
     covers: &'a Covers,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let Some(file) = file else {
         let words = column![
@@ -300,6 +388,7 @@ pub fn view<'a>(
                 facts
             ]
             .spacing(9);
+            let header = column![header, output_map::placeholder()].spacing(MAP_GAP);
             column![
                 container(header).padding(padding::bottom(14).left(SIDE).right(SIDE)),
                 skeleton(matches!(file.probe, Probe::Pending)),
@@ -321,8 +410,12 @@ pub fn view<'a>(
             let (sources, edits, plan) =
                 (&session.context().sources, session.edits(), session.plan());
             let locked = file.job.is_some();
-            let header = container(header(file, &sources[0], &edits.spec, locked))
-                .padding(padding::bottom(14).left(SIDE).right(SIDE));
+            let header = column![
+                header(file, &sources[0], &edits.spec, locked, focus),
+                output_map(sources, edits, &plan.estimate, state, locked),
+            ]
+            .spacing(MAP_GAP);
+            let header = container(header).padding(padding::bottom(14).left(SIDE).right(SIDE));
             let table = responsive(move |size| {
                 tracks(
                     sources,
@@ -346,10 +439,12 @@ pub fn view<'a>(
                     }
                 };
 
-                return column![header, widgets::cover(line, widgets::inert(table))].into();
+                let table = widgets::cover(line, widgets::inert(table));
+                let table = focus.region(Area::Workbench, TABLE, false, table);
+                return column![header, table].into();
             }
 
-            column![header, table].into()
+            column![header, focus.region(Area::Workbench, TABLE, false, table)].into()
         }
     }
 }

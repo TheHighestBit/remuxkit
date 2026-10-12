@@ -2962,6 +2962,7 @@ name = "remuxkit"
 version = "0.0.0"
 dependencies = [
  "iced",
+ "iced_tiny_skia",
  "image",
  "remuxkit-core",
  "rfd",

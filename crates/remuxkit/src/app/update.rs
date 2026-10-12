@@ -27,6 +27,13 @@ use crate::workbench;
 impl App {
     pub(super) fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Key(press, captured) => self.on_key(press, captured),
+            Message::KeyAmongStops(key, modifiers, stops) => {
+                self.on_key_among_stops(key, modifiers, stops)
+            }
+            Message::Pressed => self.on_press(),
+            Message::Placed(found) => self.on_placed(found),
+            Message::EnterProcessing(stops) => self.on_enter_processing(stops),
             Message::ToolsChecked(result) => {
                 self.tools_check = Some(result);
                 Task::none()
@@ -390,12 +397,39 @@ impl App {
 
                 Task::none()
             }
+            // a hover edits nothing, so there is no replan. It is taken
+            // while a job holds the file too
+            Message::Workbench(workbench::Message::Hover(track, entered)) => {
+                self.workbench.hover(track, entered);
+                Task::none()
+            }
+            // typing in a language box edits nothing until a pick
+            Message::Workbench(workbench::Message::LanguageTyped(typed)) => {
+                self.workbench.rank_picker(&typed);
+                Task::none()
+            }
+            Message::Workbench(workbench::Message::PointerLeftMap) => {
+                self.workbench.clear_hover();
+                Task::none()
+            }
             Message::Workbench(workbench::Message::Dismiss(kind, path)) => {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id)) {
                     file.picks.retain(|p| !(p.kind == kind && p.path == path));
                 }
 
                 Task::none()
+            }
+            // a move of the cursor edits nothing, so it needs no new plan
+            Message::Workbench(message) if workbench::only_moves_cursor(&message) => {
+                let session = self.active.and_then(|id| self.files.get(id));
+                match session.map(|file| &file.probe) {
+                    Some(Probe::Ready(session)) => {
+                        let (edits, context) = (session.edits(), session.context());
+                        workbench::move_cursor(&mut self.workbench, edits, context, message)
+                            .map(Message::Workbench)
+                    }
+                    _ => Task::none(),
+                }
             }
             Message::Workbench(message) => {
                 // a crop typed by hand and a switched encode are newer than

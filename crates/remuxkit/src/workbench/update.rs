@@ -16,6 +16,7 @@ use remuxkit_core::spec::{
     TrackSelection, TrackTransform, VideoIntents, kept_values, same_path,
 };
 
+use super::keys;
 use super::processing::{self, Pane, Scope};
 use super::rows::name_id;
 use super::{Message, State, scroll};
@@ -27,6 +28,21 @@ pub fn update(
     context: &PlanContext,
     message: Message,
 ) -> Task<Message> {
+    match message {
+        Message::TableKey(key) => return keys::on_key(state, edits, context, key),
+        Message::PlaceCursor => {
+            return match context.sources.first() {
+                Some(info) => keys::place_cursor(state, edits, info),
+                None => Task::none(),
+            };
+        }
+        _ => {}
+    }
+
+    if let (Some(row), Some(info)) = (keys::pressed_row(&message), context.sources.first()) {
+        keys::point_cursor(state, edits, info, row);
+    }
+
     let PlanContext { sources, files } = context;
     let Edits {
         spec,
@@ -37,7 +53,12 @@ pub fn update(
     // the field lost focus
     if !matches!(
         message,
-        Message::EditName(_) | Message::Name(..) | Message::Pressed | Message::NameFocus(true)
+        Message::EditName(_)
+            | Message::Name(..)
+            | Message::Pressed
+            | Message::NameFocus(true)
+            | Message::Hover(..)
+            | Message::PointerLeftMap
     ) {
         state.naming = None;
     }
@@ -125,7 +146,10 @@ pub fn update(
         | Message::ChooseExtract(_)
         | Message::PickFile(..)
         | Message::DetectCrop(_)
-        | Message::PickDecodeGpu(_) => {}
+        | Message::PickDecodeGpu(_)
+        // a key is the message of the row it acts on, sent above
+        | Message::TableKey(_)
+        | Message::PlaceCursor => {}
         Message::Remove(track) => {
             remove(spec, parked, order, track);
             state.close_missing(order);
@@ -344,6 +368,8 @@ pub fn update(
             }
         }
         Message::Language(track, language) => {
+            state.language_open = None;
+            state.language_typing = false;
             let Some(source) = source_track(sources, track) else {
                 return Task::none();
             };
@@ -357,7 +383,15 @@ pub fn update(
             }
         }
         // drop whatever was typed so the next picker opens clean
-        Message::LanguagePickerClosed => state.reset_picker(),
+        Message::LanguagePickerClosed => {
+            state.language_open = None;
+            state.language_typing = false;
+            state.reset_picker();
+        }
+        Message::LanguagePickerOpened => state.language_typing = true,
+        Message::LanguageTyped(typed) => state.rank_picker(&typed),
+        Message::Hover(track, entered) => state.hover(track, entered),
+        Message::PointerLeftMap => state.clear_hover(),
     }
 
     keep_unextracted_derived(spec, parked, order, sources);
@@ -1045,6 +1079,115 @@ mod tests {
             path: path.into(),
             name: None,
         }
+    }
+
+    #[test]
+    fn the_cursor_walks_the_group_rows_and_the_tracks() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file();
+        let key = |b: &mut Bench, key| b.send(Message::TableKey(key));
+        key(&mut b, TableKey::Keep);
+        assert_eq!(ids(&b.edits.spec), [1, 2, 3], "nothing acts unseen");
+        assert_eq!(
+            b.state.cursor,
+            Some(CursorRow::Group(TrackKind::Video)),
+            "the first row"
+        );
+
+        key(&mut b, TableKey::Down);
+        key(&mut b, TableKey::Down);
+        key(&mut b, TableKey::Down);
+        assert_eq!(b.state.cursor, Some(CursorRow::Track(input(2))));
+        key(&mut b, TableKey::Keep);
+        assert_eq!(ids(&b.edits.spec), [1, 3]);
+        key(&mut b, TableKey::Last);
+        key(&mut b, TableKey::Down);
+        assert_eq!(
+            b.state.cursor,
+            Some(CursorRow::Attachments),
+            "the last row holds"
+        );
+
+        // a press on a row moves the cursor there
+        b.send(Message::Toggle(input(1)));
+        assert_eq!(b.state.cursor, Some(CursorRow::Track(input(1))));
+        key(&mut b, TableKey::Flag(TrackFlag::Forced));
+        assert_eq!(ids(&b.edits.spec), [3], "an excluded row has no flags");
+
+        // the group row keeps all, then excludes all
+        key(&mut b, TableKey::Up);
+        assert_eq!(b.state.cursor, Some(CursorRow::Group(TrackKind::Audio)));
+        key(&mut b, TableKey::Keep);
+        assert_eq!(ids(&b.edits.spec), [1, 2, 3]);
+        key(&mut b, TableKey::Keep);
+        assert_eq!(ids(&b.edits.spec), [] as [u64; 0]);
+    }
+
+    #[test]
+    fn the_keys_reach_the_attachments_and_open_a_language_box() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file_with_attachments();
+        let key = |b: &mut Bench, key| b.send(Message::TableKey(key));
+        b.send(Message::ToggleAttachment(2));
+        assert_eq!(b.state.cursor, Some(CursorRow::Attachment(2)));
+        assert_eq!(kept_attachments(&b.edits.spec), [1, 3]);
+        key(&mut b, TableKey::Keep);
+        assert_eq!(kept_attachments(&b.edits.spec), [1, 2, 3]);
+
+        // the attachments' group row excludes all once all are kept
+        key(&mut b, TableKey::Up);
+        key(&mut b, TableKey::Up);
+        assert_eq!(b.state.cursor, Some(CursorRow::Attachments));
+        key(&mut b, TableKey::Keep);
+        assert_eq!(kept_attachments(&b.edits.spec), [] as [u64; 0]);
+
+        // L on a kept track arms its language box
+        b.send(Message::Toggle(input(1)));
+        b.send(Message::Toggle(input(1)));
+        key(&mut b, TableKey::Language);
+        assert_eq!(b.state.language_open, Some(input(1)));
+        b.send(Message::LanguagePickerClosed);
+        assert_eq!(b.state.language_open, None);
+    }
+
+    #[test]
+    fn delete_takes_a_borrowed_row_away_and_the_cursor_stays_in_its_place() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file();
+        b.add(TrackKind::Audio, "x.mkv", info(vec![audio(0, false)]));
+        b.send(Message::Flags(borrowed(0)));
+        assert_eq!(b.state.cursor, Some(CursorRow::Track(borrowed(0))));
+
+        b.send(Message::TableKey(TableKey::Remove));
+        assert!(!b.edits.order.contains(&borrowed(0)));
+        assert_eq!(
+            b.state.cursor,
+            Some(CursorRow::Group(TrackKind::Subtitle)),
+            "the row in its place"
+        );
+
+        // an input track has no ×
+        b.send(Message::Flags(input(1)));
+        b.send(Message::TableKey(TableKey::Remove));
+        assert!(b.edits.order.contains(&input(1)));
+    }
+
+    #[test]
+    fn alt_and_an_arrow_move_the_track_in_its_class() {
+        use crate::workbench::{CursorRow, TableKey};
+
+        let mut b = file();
+        b.send(Message::Toggle(input(1)));
+        b.send(Message::Toggle(input(1)));
+        assert_eq!(b.state.cursor, Some(CursorRow::Track(input(1))));
+        b.send(Message::TableKey(TableKey::MoveDown));
+        assert_eq!(b.edits.order, [2, 1, 3].map(input));
+        b.send(Message::TableKey(TableKey::MoveUp));
+        b.send(Message::TableKey(TableKey::MoveUp));
+        assert_eq!(b.edits.order, [1, 2, 3].map(input), "the first place holds");
     }
 
     #[test]

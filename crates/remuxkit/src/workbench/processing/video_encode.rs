@@ -1,5 +1,5 @@
 use iced::Center;
-use iced::widget::{column, pick_list, row, text, text_input};
+use iced::widget::{Id, column, row, text, text_input};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
@@ -8,6 +8,7 @@ use remuxkit_core::spec::{
 
 use super::{Side, VideoEdit, fact, number, number_input};
 use crate::files::{CropDetection, describe};
+use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::Message;
@@ -173,11 +174,26 @@ fn offered_sizes(width: u32, height: u32) -> Vec<SizeChoice> {
         .collect()
 }
 
+const SWITCH: Id = Id::new("processing.video_encode");
+const CODEC: Id = Id::new("processing.video_encode.codec");
+const CRF: Id = Id::new("processing.video_encode.crf");
+const PRESET: Id = Id::new("processing.video_encode.preset");
+const DETECT: Id = Id::new("processing.video_encode.detect");
+const LEFT: Id = Id::new("processing.video_encode.left");
+const RIGHT: Id = Id::new("processing.video_encode.right");
+const TOP: Id = Id::new("processing.video_encode.top");
+const BOTTOM: Id = Id::new("processing.video_encode.bottom");
+const SIZE: Id = Id::new("processing.video_encode.size");
+const WIDTH: Id = Id::new("processing.video_encode.width");
+const HEIGHT: Id = Id::new("processing.video_encode.height");
+const BAKE_FEL: Id = Id::new("processing.video_encode.bake_fel");
+
 /// The button that detects the track's black bars, and the state of its
 /// detection beside it. A spinner shows while the detection runs. `none`
 /// shows for a picture without bars. A failed detection comes with a strip
 /// that gives the reason
 fn crop_detection<'a>(
+    focus: &Focus,
     track: TrackRef,
     detection: Option<&CropDetection>,
 ) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
@@ -186,6 +202,7 @@ fn crop_detection<'a>(
         .on_press_maybe((!running).then_some(Message::DetectCrop(track)))
         .style(theme::button::secondary);
     let detect = widgets::hinted(detect, "find the black bars");
+    let detect = focus.control_if(!running, FocusArea::Right, DETECT, detect);
     let (state, failure) = match detection {
         Some(CropDetection::Running) => (Some(widgets::spinner(10.0, true)), None),
         Some(CropDetection::NoBars) => (Some(fact("none".to_owned())), None),
@@ -231,7 +248,11 @@ const SIZE_FIELD_WIDTH: f32 = 50.0;
 /// as it was. An empty field is the lowest CRF the encoder takes, and that
 /// CRF shows as an empty field over its dim number. A cleared field then
 /// stays empty, and the next digit typed is the CRF's first
-fn crf_field<'a>(encode: VideoEncode, on_crf: impl Fn(u8) -> Message + 'a) -> Element<'a, Message> {
+fn crf_field<'a>(
+    focus: &Focus,
+    encode: VideoEncode,
+    on_crf: impl Fn(u8) -> Message + 'a,
+) -> Element<'a, Message> {
     let crfs = encode.codec.crfs();
     let lowest = *crfs.start();
     let typed = move |text: String| {
@@ -247,13 +268,14 @@ fn crf_field<'a>(encode: VideoEncode, on_crf: impl Fn(u8) -> Message + 'a) -> El
         false => encode.crf.to_string(),
     };
 
-    text_input(&lowest.to_string(), &shown)
+    let field = text_input(&lowest.to_string(), &shown)
         .on_input(typed)
         .font(theme::font::MONO)
         .size(theme::text::MONO)
         .padding([4, 6])
-        .style(theme::text_input::field)
-        .into()
+        .style(theme::text_input::field);
+
+    focus.field(FocusArea::Right, CRF, field)
 }
 
 /// The encode section of a video track: its switch, then the codec, the
@@ -268,10 +290,13 @@ pub(super) fn view<'a>(
     intents: Option<&Intents>,
     detection: Option<&CropDetection>,
     fel_default: Option<FelUse>,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let set = intents.and_then(Intents::video_encode);
     let edit = move |edit| Message::VideoEdit(track, edit);
     let header = super::header(
+        focus,
+        SWITCH,
         "Encode",
         set.is_some(),
         move |on| edit(VideoEdit::Encode(on)),
@@ -282,34 +307,40 @@ pub(super) fn view<'a>(
         return super::section(header, false);
     };
 
-    let codec = pick_list(VideoCodec::ALL.to_vec(), Some(encode.codec), move |codec| {
-        edit(VideoEdit::Codec(codec))
-    });
-    let crf = crf_field(encode, move |crf| edit(VideoEdit::Crf(crf)));
+    let codec = super::picker(
+        focus,
+        CODEC,
+        VideoCodec::ALL.to_vec(),
+        Some(encode.codec),
+        move |codec| edit(VideoEdit::Codec(codec)),
+    );
+    let crf = crf_field(focus, encode, move |crf| edit(VideoEdit::Crf(crf)));
     // a preset set outside the picker is listed too, so the picker shows it
     let mut presets = offered_presets(encode.codec);
     if !presets.contains(&encode.preset) {
         presets.push(encode.preset);
     }
 
-    let preset = pick_list(presets, Some(encode.preset), move |preset| {
+    let preset = super::picker(focus, PRESET, presets, Some(encode.preset), move |preset| {
         edit(VideoEdit::Preset(preset))
     });
 
     let [left, right, top, bottom] = encode.crop.map_or([0; 4], PictureCrop::offsets);
     let side = move |side| move |pixels| edit(VideoEdit::CropSide(side, pixels));
     let crop_sides = row![
-        number("L", left, side(Side::Left)),
-        number("R", right, side(Side::Right)),
-        number("T", top, side(Side::Top)),
-        number("B", bottom, side(Side::Bottom)),
+        number(focus, LEFT, "L", left, side(Side::Left)),
+        number(focus, RIGHT, "R", right, side(Side::Right)),
+        number(focus, TOP, "T", top, side(Side::Top)),
+        number(focus, BOTTOM, "B", bottom, side(Side::Bottom)),
     ]
     .spacing(8);
 
-    let (detection_line, failure) = crop_detection(track, detection);
+    let (detection_line, failure) = crop_detection(focus, track, detection);
 
     let (width, height) = cropped_size(source, encode.crop);
-    let size = pick_list(
+    let size = super::picker(
+        focus,
+        SIZE,
         offered_sizes(width, height),
         Some(SizeChoice::of(encode.scale, width, height)),
         move |size: SizeChoice| edit(VideoEdit::Scale(size.scale())),
@@ -322,11 +353,13 @@ pub(super) fn view<'a>(
     let fit_height = number_input(shown(fit.height), move |height| {
         edit(VideoEdit::ScaleHeight(height))
     });
+    let fit_width = fit_width.width(SIZE_FIELD_WIDTH);
+    let fit_height = fit_height.width(SIZE_FIELD_WIDTH);
     let size_line = row![
-        super::picker(size),
-        fit_width.width(SIZE_FIELD_WIDTH),
+        size,
+        focus.field(FocusArea::Right, WIDTH, fit_width),
         text("×").size(theme::text::SMALL).style(theme::text::dim),
-        fit_height.width(SIZE_FIELD_WIDTH),
+        focus.field(FocusArea::Right, HEIGHT, fit_height),
     ]
     .spacing(6)
     .align_y(Center);
@@ -335,7 +368,9 @@ pub(super) fn view<'a>(
     let fel_default = fel_default.filter(|_| encode.codec.carries_dynamic_metadata());
     let bake_fel = fel_default.map(|default| {
         let baked = encode.fel.unwrap_or(default) == FelUse::Composed;
-        let switch = super::switch(baked, move |bake| edit(VideoEdit::BakeFel(bake)));
+        let switch = super::switch(focus, BAKE_FEL, baked, move |bake| {
+            edit(VideoEdit::BakeFel(bake))
+        });
         let tip = "encode with the FEL composed in · composing every frame takes a while";
         let switch = widgets::hinted(switch, tip);
 
@@ -344,9 +379,9 @@ pub(super) fn view<'a>(
 
     let body = column![
         header,
-        super::labelled("Codec", super::picker(codec)),
+        super::labelled("Codec", codec),
         super::labelled("CRF", crf),
-        super::labelled("Preset", super::picker(preset)),
+        super::labelled("Preset", preset),
         super::labelled("Crop", detection_line),
         crop_sides,
     ]

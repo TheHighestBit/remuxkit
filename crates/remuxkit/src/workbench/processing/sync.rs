@@ -1,9 +1,10 @@
-use iced::widget::{column, pick_list, row, text, text_input};
+use iced::widget::{Id, column, row, text, text_input};
 use iced::{Center, Fill};
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{Rational, TrackSync};
 
 use super::Scope;
+use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::workbench::Message;
 
@@ -173,6 +174,11 @@ impl std::fmt::Display for Preset {
     }
 }
 
+const SWITCH: Id = Id::new("processing.sync");
+const SHIFT: Id = Id::new("processing.sync.shift");
+const STRETCH: Id = Id::new("processing.sync.stretch");
+const FRAME_RATE: Id = Id::new("processing.sync.frame_rate");
+
 /// The sync section: the switch, then the shift and the stretch. `syncs`
 /// are the tracks' in scope, one for a track's pane, each kept one for a
 /// class's
@@ -181,9 +187,12 @@ pub(super) fn view<'a>(
     kind: TrackKind,
     syncs: &[Option<TrackSync>],
     drafts: &Drafts,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let shared = Shared::of(syncs);
     let header = super::header(
+        focus,
+        SWITCH,
         "Sync",
         shared.on,
         move |on| Message::SyncSwitch(scope, on),
@@ -199,6 +208,8 @@ pub(super) fn view<'a>(
     let placeholder = |alike: bool, example| if alike { example } else { "mixed" };
     let shift = row![
         field(
+            focus,
+            SHIFT,
             shift,
             placeholder(shared.shift.is_some(), "0"),
             move |typed| { Message::SyncDraft(scope, SyncField::Shift, typed) }
@@ -216,10 +227,12 @@ pub(super) fn view<'a>(
     // an empty stretch is none; its placeholder shows the format with the
     // case it is for, a 25 fps subtitle on a 23.976 fps video
     let example = placeholder(shared.stretch.is_some(), "25/23.976");
-    let stretch = field(stretch, example, move |typed| {
+    let stretch = field(focus, STRETCH, stretch, example, move |typed| {
         Message::SyncDraft(scope, SyncField::Stretch, typed)
     });
-    let presets = pick_list(
+    let presets = super::picker(
+        focus,
+        FRAME_RATE,
         PRESETS.to_vec(),
         shared.stretch.and_then(Preset::of),
         move |p: Preset| Message::SyncDraft(scope, SyncField::Stretch, p.typed()),
@@ -230,25 +243,29 @@ pub(super) fn view<'a>(
         header,
         shift,
         super::labelled("Stretch", stretch),
-        super::labelled("Frame rate", super::picker(presets)),
+        super::labelled("Frame rate", presets),
     ]
     .spacing(8);
     super::section(body, true)
 }
 
+/// A field that the keys reach as stop `id`
 fn field<'a>(
+    focus: &Focus,
+    id: Id,
     value: String,
     placeholder: &str,
     on: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
-    text_input(placeholder, &value)
+    let input = text_input(placeholder, &value)
         .on_input(on)
         .font(theme::font::MONO)
         .size(theme::text::MONO)
         .padding([4, 6])
         .width(Fill)
-        .style(theme::text_input::field)
-        .into()
+        .style(theme::text_input::field);
+
+    focus.field(FocusArea::Right, id, input)
 }
 
 fn unit<'a>(s: &'static str) -> Element<'a, Message> {

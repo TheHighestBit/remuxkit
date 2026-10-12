@@ -19,4 +19,6 @@ tokio = { version = "1", features = ["rt", "sync"] }
 winresource = "0.1"
 
 [dev-dependencies]
+# a headless renderer, so tests can lay out and drive custom widgets
+iced_tiny_skia = "0.14"
 remuxkit-core = { version = "0.0.0", path = "../remuxkit-core", features = ["test-util"] }

@@ -1,0 +1,204 @@
+use iced::advanced::clipboard;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Id, Tree};
+use iced::advanced::{Shell, mouse};
+use iced::keyboard::key::Named;
+use iced::keyboard::{self, Key, Location, Modifiers, key};
+use iced::widget::{button, text, text_input, toggler};
+use iced::{Event, Font, Pixels, Point, Rectangle, Renderer, Size};
+
+use super::stop::{Choices, StopFlags, StopKind, picker_stop, stop};
+use crate::focus::Area;
+use crate::theme::Element;
+
+/// A stop laid out on its own, which takes events as the window would
+/// hand them to it
+struct Lone<M: 'static> {
+    element: Element<'static, M>,
+    tree: Tree,
+    node: layout::Node,
+    renderer: Renderer,
+}
+
+impl<M: 'static> Lone<M> {
+    fn new(element: Element<'static, M>) -> Lone<M> {
+        let mut element = element;
+        let renderer =
+            Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::default(), Pixels(14.0)));
+        let mut tree = Tree::new(&element);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 100.0));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+
+        Lone {
+            element,
+            tree,
+            node,
+            renderer,
+        }
+    }
+
+    /// The messages `named` sends, and whether the stop took it
+    fn key(&mut self, named: Named, modifiers: Modifiers) -> (Vec<M>, bool) {
+        self.send(Key::Named(named), modifiers, None)
+    }
+
+    /// The messages that typing `c` sends, and whether a widget took it
+    fn type_char(&mut self, c: &str) -> (Vec<M>, bool) {
+        self.send(Key::Character(c.into()), Modifiers::empty(), Some(c))
+    }
+
+    fn send(&mut self, key: Key, modifiers: Modifiers, text: Option<&str>) -> (Vec<M>, bool) {
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat: false,
+        });
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 100.0));
+        self.element.as_widget_mut().update(
+            &mut self.tree,
+            &event,
+            Layout::new(&self.node),
+            mouse::Cursor::Unavailable,
+            &self.renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        let captured = shell.is_event_captured();
+
+        (messages, captured)
+    }
+
+    fn press(&mut self, named: Named) -> (Vec<M>, bool) {
+        self.key(named, Modifiers::empty())
+    }
+
+    /// Builds the stop again, as the window does after its messages
+    fn redraw(&mut self) {
+        self.element.as_widget().diff(&mut self.tree);
+    }
+}
+
+fn flags(holds: bool) -> StopFlags {
+    StopFlags {
+        takes_keys: holds,
+        ring: holds,
+        listed: true,
+        region_ring: false,
+    }
+}
+
+fn control<M: Clone + 'static>(holds: bool, content: Element<'static, M>) -> Lone<M> {
+    let id = Id::new("control");
+    Lone::new(stop(
+        id,
+        Area::Right,
+        StopKind::Control,
+        flags(holds),
+        content,
+    ))
+}
+
+#[test]
+fn space_and_enter_press_a_control_that_holds_the_focus() {
+    let switch = || toggler(false).on_toggle(|on| on).into();
+    assert_eq!(
+        control(true, switch()).press(Named::Space),
+        (vec![true], true)
+    );
+    assert_eq!(
+        control(false, switch()).press(Named::Space),
+        (vec![], false)
+    );
+
+    // through the tooltip a hint puts around it
+    let hinted = crate::widgets::hinted(button(text("go")).on_press(7), "go");
+    assert_eq!(control(true, hinted).press(Named::Enter), (vec![7], true));
+    let disabled = button(text("go")).into();
+    assert_eq!(
+        control::<i32>(true, disabled).press(Named::Enter),
+        (vec![], true),
+        "a disabled button takes the key and does nothing"
+    );
+    assert_eq!(
+        control(true, switch()).key(Named::Enter, Modifiers::CTRL),
+        (vec![], false),
+        "Ctrl+Enter is the window's"
+    );
+}
+
+#[test]
+fn a_key_that_moves_the_focus_stops_the_keys_until_the_next_drawing() {
+    let mut switch = control(true, toggler(false).on_toggle(|on| on).into());
+    assert_eq!(switch.press(Named::Tab), (vec![], false));
+    assert_eq!(
+        switch.press(Named::Space),
+        (vec![], false),
+        "the focus is on its way elsewhere"
+    );
+    switch.redraw();
+    assert_eq!(switch.press(Named::Space), (vec![true], true));
+}
+
+#[test]
+fn enter_gives_a_field_its_typing_back() {
+    let id = Id::new("field");
+    let input = text_input("", "").id(id.clone()).on_input(|typed| typed);
+    let mut field = Lone::new(stop(id, Area::Right, StopKind::Field, flags(true), input));
+    assert_eq!(field.type_char("4"), (vec![], false), "not typing yet");
+    assert_eq!(field.press(Named::Enter), (vec![], true));
+    assert_eq!(field.type_char("4"), (vec!["4".to_owned()], true));
+}
+
+#[test]
+fn a_picker_steps_opens_marks_and_picks() {
+    let choices = Choices {
+        labels: vec!["a".into(), "file…".into(), "c".into()],
+        chosen: Some(0),
+        opens_dialog: vec![false, true, false],
+        on_pick: Box::new(|index| index),
+    };
+    let id = Id::new("picker");
+    let mut picker = Lone::new(picker_stop(
+        id,
+        Area::Right,
+        flags(true),
+        text("a"),
+        choices,
+    ));
+
+    assert_eq!(
+        picker.press(Named::ArrowRight),
+        (vec![2], true),
+        "past the dialog"
+    );
+    assert_eq!(
+        picker.press(Named::ArrowDown),
+        (vec![], false),
+        "the focus moves"
+    );
+    picker.redraw();
+    assert_eq!(picker.press(Named::Enter), (vec![], true), "opens");
+    assert_eq!(picker.press(Named::ArrowDown), (vec![], true));
+    assert_eq!(
+        picker.press(Named::Enter),
+        (vec![1], true),
+        "the list reaches it"
+    );
+    assert_eq!(
+        picker.press(Named::ArrowDown),
+        (vec![], false),
+        "closed again"
+    );
+    picker.redraw();
+    assert_eq!(picker.press(Named::Space), (vec![], true));
+    assert_eq!(picker.press(Named::Escape), (vec![], true), "closes");
+}

@@ -1,0 +1,669 @@
+use std::collections::HashMap;
+
+use iced::widget::{button, column, container, mouse_area, responsive, row, space};
+use iced::{Center, Fill};
+use remuxkit_core::estimate::Estimate;
+use remuxkit_core::probe::display::format_size;
+use remuxkit_core::probe::{Attachment, MediaInfo, Track, TrackKind};
+use remuxkit_core::spec::{
+    Destination, Edit, Encode, ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection,
+};
+
+use super::labels::{audio_format, codec_label};
+use super::tracks::output_bytes;
+use super::update::track;
+use super::{CursorRow, Message, State};
+use crate::files::{Edits, file_name_from_path};
+use crate::theme::button::Block as Look;
+use crate::theme::{self, Element};
+use crate::widgets::{mono, tipped};
+
+/// The map's height, with its edges
+const HEIGHT: f32 = 24.0;
+/// The narrowest block, so the smallest track can still be pointed at
+const MIN_WIDTH: f32 = 5.0;
+/// A block whose size is not known at all
+const UNKNOWN_WIDTH: f32 = 44.0;
+/// Between two blocks of a part
+const GAP: f32 = 1.0;
+/// Between the output and what it sheds
+const SHED_GAP: f32 = 10.0;
+/// The column of the total at the right end. It fits
+/// `≈ 31.9 GiB  saves ≈ 774.9 MiB`
+const TOTAL_WIDTH: f32 = 210.0;
+const TOTAL_GAP: f32 = 12.0;
+/// The room a label keeps on either side inside its block
+const LABEL_PAD: f32 = 6.0;
+/// A mono glyph's advance at the label size, 0.6 em
+const ADVANCE: f32 = 0.6 * theme::text::MICRO;
+/// The thickness of a block's top and bottom edges
+const EDGE: f32 = 2.0;
+
+/// The output file drawn to scale: a block per kept track in output
+/// order, then a grey tail of what the output sheds. A press on a block
+/// keeps or excludes its track as a press on its row does. The total and
+/// what the remux saves stand at the right end
+pub(super) fn output_map<'a>(
+    sources: &'a [MediaInfo],
+    edits: &'a Edits,
+    estimate: &Estimate,
+    state: &State,
+    locked: bool,
+) -> Element<'a, Message> {
+    let spec = &edits.spec;
+    let measures: Vec<HashMap<u64, Size>> = sources.iter().map(measures).collect();
+    let block = |r: TrackRef| track_block(sources, &measures, edits, r, locked);
+    let kept: Vec<Block> = (spec.tracks.iter())
+        .filter_map(|s| block(s.track_ref()))
+        .chain(attachments_block(&sources[0], spec, true, locked))
+        .collect();
+    let shed: Vec<Block> = (edits.order.iter())
+        .filter(|r| !spec.tracks.iter().any(|s| s.track_ref() == **r))
+        .filter_map(|r| block(*r))
+        .chain(unsupported_blocks(&sources[0], &measures[0]))
+        .chain(attachments_block(&sources[0], spec, false, locked))
+        .collect();
+    let total = total(spec, estimate, &kept, &shed);
+    let written = if spec.destination.writes_container() {
+        Look::Written
+    } else {
+        Look::Unwritten
+    };
+    let hovered = state.hovered;
+    // the cursor's block is ringed as its row is
+    let cursor = match &state.cursor {
+        Some(CursorRow::Track(track)) if state.cursor_shown => Some(*track),
+        _ => None,
+    };
+
+    let bar = responsive(move |size| bar(&kept, &shed, size.width, written, hovered, cursor));
+    let bar =
+        mouse_area(container(bar).width(Fill).height(HEIGHT)).on_exit(Message::PointerLeftMap);
+    // the total hugs the bar's end in a column of its own, so a longer
+    // total never moves the blocks
+    row![bar, container(total).width(TOTAL_WIDTH)]
+        .spacing(TOTAL_GAP)
+        .align_y(Center)
+        .into()
+}
+
+/// Where the map will be while the probe is out, so the table below it
+/// does not move once it comes
+pub(super) fn placeholder<'a>() -> Element<'a, Message> {
+    row![
+        container(space())
+            .width(Fill)
+            .height(HEIGHT)
+            .style(theme::container::map_placeholder),
+        space().width(TOTAL_WIDTH),
+    ]
+    .spacing(TOTAL_GAP)
+    .into()
+}
+
+/// What the map knows of a block's bytes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Size {
+    /// As the table's SIZE column has it
+    Known(u64),
+    /// The map's own guess. Its label is marked with `≈`
+    Guessed(u64),
+    /// What an encode makes, whose size is not known
+    Encoded,
+    Unknown,
+}
+
+impl Size {
+    fn bytes(self) -> Option<u64> {
+        match self {
+            Size::Known(bytes) | Size::Guessed(bytes) => Some(bytes),
+            Size::Encoded | Size::Unknown => None,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Size::Known(bytes) => format_size(bytes),
+            Size::Guessed(bytes) => format!("≈ {}", format_size(bytes)),
+            Size::Encoded | Size::Unknown => "?".to_owned(),
+        }
+    }
+}
+
+/// One track's share of the map, or the attachments'
+#[derive(Debug, Clone)]
+struct Block {
+    /// `None` for the attachments and for a track mkvmerge cannot select
+    track: Option<TrackRef>,
+    kind: Option<TrackKind>,
+    /// What the block's width stands for. `None` draws it at
+    /// [`UNKNOWN_WIDTH`]
+    room: Option<u64>,
+    size: Size,
+    /// The bytes are not the input's: the track is borrowed or derived
+    added: bool,
+    /// The block's label, longest first. The first that fits is shown
+    labels: Vec<String>,
+    /// What a hover shows
+    tip: String,
+    /// The track is also written to a file of its own
+    extracted: bool,
+    on_press: Option<Message>,
+}
+
+impl Block {
+    /// The bytes a total counts for the block. A subtitle or another
+    /// small stream of unknown size counts as nothing beside a film
+    fn counted(&self) -> Option<u64> {
+        match self.size {
+            Size::Known(bytes) | Size::Guessed(bytes) => Some(bytes),
+            Size::Unknown if !matches!(self.kind, Some(TrackKind::Video | TrackKind::Audio)) => {
+                Some(0)
+            }
+            Size::Unknown | Size::Encoded => None,
+        }
+    }
+}
+
+/// What each track of `info` takes in its file, by track id, as far as
+/// the map can tell. A size the probe has is known. A track without one
+/// is guessed at its bitrate over the file's length. When one audio or
+/// video track is still unknown, it is guessed at the rest of the file
+fn measures(info: &MediaInfo) -> HashMap<u64, Size> {
+    let mut measures = HashMap::new();
+    let mut unknown = Vec::new();
+    for found in &info.tracks {
+        let Some(common) = found.common() else {
+            continue;
+        };
+
+        let id = u64::from(common.index);
+        let length = (common.duration_secs.or(info.container.duration_secs))
+            .filter(|secs| secs.is_finite() && *secs >= 0.0);
+
+        if let Some(bytes) = info.track_size(common) {
+            measures.insert(id, Size::Known(bytes));
+        } else if let (Some(rate), Some(secs)) = (common.bit_rate, length) {
+            let bytes = (rate as f64 * secs / 8.0).round() as u64;
+            measures.insert(id, Size::Guessed(bytes));
+        } else if matches!(found, Track::Video(_) | Track::Audio(_)) {
+            unknown.push(id);
+        }
+    }
+
+    if let ([id], Some(size)) = (unknown.as_slice(), info.container.size_bytes) {
+        let measured: u64 = measures.values().filter_map(|s| s.bytes()).sum();
+        let attachments: u64 = info.attachments.iter().filter_map(|a| a.size).sum();
+        if let Some(rest) = size.checked_sub(measured + attachments).filter(|r| *r > 0) {
+            measures.insert(*id, Size::Guessed(rest));
+        }
+    }
+
+    measures
+}
+
+/// The block of the selectable track `r`. Its press is the row's
+fn track_block(
+    sources: &[MediaInfo],
+    measures: &[HashMap<u64, Size>],
+    edits: &Edits,
+    r: TrackRef,
+    locked: bool,
+) -> Option<Block> {
+    let spec = &edits.spec;
+    let found = track(sources, r)?;
+    let measure = measures.get(r.source).and_then(|m| m.get(&r.id)).copied();
+    let encodes = r.is_derived() || spec.transform(r).and_then(Intents::video_encode).is_some();
+    let size = match output_bytes(found, Some(r), spec, &sources[r.source]) {
+        Some(bytes) => Size::Known(bytes),
+        None if encodes => Size::Encoded,
+        None => measure.unwrap_or(Size::Unknown),
+    };
+    // an encode of unknown size is drawn as big as what it encodes, and a
+    // subtitle of unknown size as small as a block can be
+    let room = match size {
+        Size::Encoded => measure.and_then(Size::bytes),
+        size => size.bytes(),
+    }
+    .or((found.kind() == Some(TrackKind::Subtitle)).then_some(0));
+
+    let extract = (spec.extracts.iter())
+        .find(|e| e.subject() == ExtractRef::Track(r))
+        .map(Extraction::path);
+    // a derived track is made of its encode alone, so it is excluded only
+    // while an extraction carries it
+    let toggles = !r.is_derived() || extract.is_some();
+    let selection = (spec.tracks.iter())
+        .chain(&edits.parked)
+        .find(|s| s.track_ref() == r);
+
+    let id = format!("#{r}");
+    let codec = codec(found, r, spec);
+    let mut tip: Vec<String> = vec![id.clone()];
+    tip.extend(title(found, r, selection));
+    tip.push(codec.clone());
+    tip.push(match size {
+        Size::Encoded | Size::Unknown => "size unknown".to_owned(),
+        size => size.label(),
+    });
+
+    let mut tip = tip.join(" · ");
+    if let Some(path) = extract {
+        tip.push_str(&format!(" → {}", file_name_from_path(path)));
+    }
+
+    Some(Block {
+        track: Some(r),
+        kind: found.kind(),
+        room,
+        size,
+        added: r.source != 0 || r.is_derived(),
+        labels: vec![
+            format!("{id} {codec} · {}", size.label()),
+            format!("{id} · {}", size.label()),
+            id,
+        ],
+        tip,
+        extracted: extract.is_some(),
+        on_press: (toggles && !locked).then_some(Message::Toggle(r)),
+    })
+}
+
+/// The codec the output carries the track in, after its encode
+fn codec(found: &Track, r: TrackRef, spec: &RemuxSpec) -> String {
+    match spec.transform(r).and_then(Intents::encode) {
+        Some(Encode::Audio(encode)) if r.is_derived() => return encode.codec.to_string(),
+        Some(Encode::Video(encode)) => return encode.codec.to_string(),
+        _ => {}
+    }
+
+    match found {
+        Track::Video(v) => codec_label(&v.common.codec).to_owned(),
+        Track::Audio(a) => audio_format(a).to_owned(),
+        Track::Subtitle(s) => codec_label(&s.common.codec).to_owned(),
+        Track::Other { codec_type, .. } => codec_type.clone(),
+    }
+}
+
+/// The track's name as the spec leaves it
+fn title(found: &Track, r: TrackRef, selection: Option<&TrackSelection>) -> Option<String> {
+    match selection.map(|s| &s.name) {
+        Some(Edit::Set(name)) => Some(name.clone()),
+        Some(Edit::Clear) => None,
+        // a derived track starts unnamed
+        Some(Edit::Keep) | None if r.is_derived() => None,
+        Some(Edit::Keep) | None => found.common()?.title.clone(),
+    }
+}
+
+/// The input's streams mkvmerge cannot select, which never reach the
+/// output
+fn unsupported_blocks<'a>(
+    info: &'a MediaInfo,
+    measures: &'a HashMap<u64, Size>,
+) -> impl Iterator<Item = Block> + 'a {
+    (info.tracks.iter())
+        .filter(|t| TrackSelection::keeping(t).is_none())
+        .map(|t| {
+            let codec = match t {
+                Track::Other { codec_type, .. } => codec_type.clone(),
+                _ => "unsupported".to_owned(),
+            };
+            let size = (t.common())
+                .and_then(|c| measures.get(&u64::from(c.index)))
+                .copied()
+                .unwrap_or(Size::Unknown);
+
+            Block {
+                track: None,
+                kind: t.kind(),
+                room: size.bytes().or(Some(0)),
+                size,
+                added: false,
+                labels: vec![format!("#· {codec}"), "#·".to_owned()],
+                tip: format!("{codec} · unsupported"),
+                extracted: false,
+                on_press: None,
+            }
+        })
+}
+
+/// One block for every attachment of the input the output keeps (`kept`)
+/// or sheds. A file attached by hand counts among the kept, without a
+/// size. A press excludes the input's kept attachments, or keeps the shed
+/// ones
+fn attachments_block(
+    info: &MediaInfo,
+    spec: &RemuxSpec,
+    kept: bool,
+    locked: bool,
+) -> Option<Block> {
+    let is_kept = |a: &&Attachment| spec.kept_attachments().any(|id| id == a.id);
+    let input: Vec<&Attachment> = (info.attachments.iter())
+        .filter(|a| is_kept(a) == kept)
+        .collect();
+    let attached = if kept {
+        spec.attached_files().count()
+    } else {
+        0
+    };
+
+    let count = input.len() + attached;
+    if count == 0 {
+        return None;
+    }
+
+    let bytes: u64 = input.iter().filter_map(|a| a.size).sum();
+    let noun = if count == 1 {
+        "attachment"
+    } else {
+        "attachments"
+    };
+
+    let line = format!("{count} {noun} · {}", format_size(bytes));
+    let press = if kept {
+        Message::ExcludeAllAttachments
+    } else {
+        Message::KeepAllAttachments
+    };
+
+    Some(Block {
+        track: None,
+        kind: None,
+        room: Some(bytes),
+        size: Size::Known(bytes),
+        added: false,
+        labels: vec![line.clone(), noun.to_owned()],
+        tip: line,
+        extracted: false,
+        // files attached by hand leave through their own rows' ×
+        on_press: (!input.is_empty() && !locked).then_some(press),
+    })
+}
+
+/// The blocks laid out in a bar `width` wide
+fn bar<'a>(
+    kept: &[Block],
+    shed: &[Block],
+    width: f32,
+    written: Look,
+    hovered: Option<TrackRef>,
+    cursor: Option<TrackRef>,
+) -> Element<'a, Message> {
+    let between = |n: usize| n.saturating_sub(1) as f32 * GAP;
+    let mut available = width - between(kept.len()) - between(shed.len());
+    if !kept.is_empty() && !shed.is_empty() {
+        available -= SHED_GAP;
+    }
+
+    let rooms: Vec<Option<u64>> = kept.iter().chain(shed).map(|b| b.room).collect();
+    let widths = widths(&rooms, available.max(0.0));
+    let (kept_widths, shed_widths) = widths.split_at(kept.len());
+    let part = |blocks: &[Block], widths: &[f32], look: Look| {
+        row(blocks
+            .iter()
+            .zip(widths)
+            .map(|(b, w)| block(b.clone(), *w, look, hovered, cursor)))
+        .spacing(GAP)
+        .height(Fill)
+    };
+
+    let mut parts = row![].spacing(SHED_GAP).height(Fill);
+    if !kept.is_empty() {
+        parts = parts.push(part(kept, kept_widths, written));
+    }
+
+    if !shed.is_empty() {
+        parts = parts.push(part(shed, shed_widths, Look::Shed));
+    }
+
+    container(parts).clip(true).into()
+}
+
+/// One block, `width` wide, lit while its row is hovered and ringed while
+/// the table's cursor is on its row
+fn block<'a>(
+    b: Block,
+    width: f32,
+    look: Look,
+    hovered: Option<TrackRef>,
+    cursor: Option<TrackRef>,
+) -> Element<'a, Message> {
+    let lit = b.track.is_some() && b.track == hovered;
+    let ringed = b.track.is_some() && b.track == cursor;
+    let room = width - 2.0 * LABEL_PAD;
+    let label = (b.labels.into_iter()).find(|l| l.chars().count() as f32 * ADVANCE <= room);
+    let edge = |shown: bool| -> Element<'a, Message> {
+        if shown {
+            container(space())
+                .width(Fill)
+                .height(EDGE)
+                .style(theme::container::map_edge(b.kind))
+                .into()
+        } else {
+            space().height(EDGE).into()
+        }
+    };
+
+    let middle = container(label.map(|l| mono(l).size(theme::text::MICRO)))
+        .height(Fill)
+        .padding([0.0, LABEL_PAD])
+        .align_y(Center)
+        .clip(true);
+
+    let body = button(column![
+        edge(look == Look::Written),
+        middle,
+        edge(b.extracted)
+    ])
+    .on_press_maybe(b.on_press)
+    .width(width)
+    .height(Fill)
+    .padding(0)
+    .style(theme::button::map_block(b.kind, look, lit, ringed));
+    let body = tipped(body.into(), Some(b.tip));
+
+    match b.track {
+        Some(track) => mouse_area(body)
+            .on_enter(Message::Hover(track, true))
+            .on_exit(Message::Hover(track, false))
+            .into(),
+        None => body,
+    }
+}
+
+/// The output's estimated size and what the remux saves. Only a new file
+/// has a size to estimate. Where the estimate has none, the map's own
+/// sizes stand in, marked with `≈`
+fn total<'a>(
+    spec: &RemuxSpec,
+    estimate: &Estimate,
+    kept: &[Block],
+    shed: &[Block],
+) -> Element<'a, Message> {
+    if !matches!(spec.destination, Destination::NewFile { .. }) {
+        return space().into();
+    }
+
+    let output = match (estimate.output_bytes, estimate.input_bytes) {
+        (Some(output), _) => Some(Size::Known(output)),
+        (None, Some(input)) => approximate(input, kept, shed).map(Size::Guessed),
+        (None, None) => None,
+    };
+    let Some(output) = output else {
+        return mono("size unknown".to_owned())
+            .style(theme::text::dim)
+            .into();
+    };
+
+    let mut line = row![mono(output.label()).style(theme::text::soft)].spacing(8);
+    let saves = estimate
+        .input_bytes
+        .zip(output.bytes())
+        .map(|(input, output)| input.saturating_sub(output))
+        .filter(|saves| *saves > 0);
+    if let Some(saves) = saves {
+        let saves = match output {
+            Size::Guessed(_) => Size::Guessed(saves),
+            _ => Size::Known(saves),
+        };
+
+        line = line.push(
+            mono(format!("saves {}", saves.label())).style(theme::text::color(|t| t.success)),
+        );
+    }
+
+    line.into()
+}
+
+/// The output's size from the map's own sizes: the `input`, less what it
+/// sheds, plus what is added to it. `None` while a kept encode, or an
+/// audio or video track that counts, has no size
+fn approximate(input: u64, kept: &[Block], shed: &[Block]) -> Option<u64> {
+    let mut output = input;
+    for b in kept {
+        if b.size == Size::Encoded {
+            return None;
+        }
+
+        if b.added {
+            output += b.counted()?;
+        }
+    }
+
+    for b in shed.iter().filter(|b| !b.added) {
+        output = output.saturating_sub(b.counted()?);
+    }
+
+    Some(output)
+}
+
+/// The widths of blocks whose rooms are `rooms`, sharing `available`
+/// pixels. A block of unknown room is [`UNKNOWN_WIDTH`] wide. The others
+/// share the rest by their rooms, none narrower than [`MIN_WIDTH`]. Every
+/// edge lands on a whole pixel
+fn widths(rooms: &[Option<u64>], available: f32) -> Vec<f32> {
+    let unknown = rooms.iter().filter(|r| r.is_none()).count() as f64 * f64::from(UNKNOWN_WIDTH);
+    let mut narrow = vec![false; rooms.len()];
+    // a block too small for the minimum is held at it, which leaves the
+    // rest less to share, so others may fall under it in turn
+    let per_byte = loop {
+        let held = narrow.iter().filter(|n| **n).count() as f64 * f64::from(MIN_WIDTH);
+        let shared: u64 = (rooms.iter().zip(&narrow))
+            .filter(|(_, narrow)| !**narrow)
+            .filter_map(|(room, _)| *room)
+            .sum();
+        let left = (f64::from(available) - unknown - held).max(0.0);
+        let per_byte = if shared > 0 {
+            left / shared as f64
+        } else {
+            0.0
+        };
+
+        let mut changed = false;
+        for (room, narrow) in rooms.iter().zip(&mut narrow) {
+            if let Some(room) = room
+                && !*narrow
+                && (*room as f64 * per_byte) < f64::from(MIN_WIDTH)
+            {
+                *narrow = true;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break per_byte;
+        }
+    };
+
+    let mut edge = 0.0_f64;
+    (rooms.iter().zip(&narrow))
+        .map(|(room, narrow)| {
+            let width = match room {
+                None => f64::from(UNKNOWN_WIDTH),
+                Some(_) if *narrow => f64::from(MIN_WIDTH),
+                Some(room) => *room as f64 * per_byte,
+            };
+            let start = edge.round();
+            edge += width;
+
+            (edge.round() - start) as f32
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::probe::TrackCommon;
+    use remuxkit_core::testing::{audio, info, subtitle, video};
+
+    use super::*;
+
+    #[test]
+    fn blocks_share_the_bar_by_their_bytes() {
+        assert_eq!(widths(&[Some(300), Some(100)], 400.0), [300.0, 100.0]);
+    }
+
+    #[test]
+    fn a_tiny_block_keeps_the_minimum_and_the_rest_give_way() {
+        let widths = widths(&[Some(1_000_000), Some(1), Some(0)], 100.0);
+        assert_eq!(widths, [90.0, MIN_WIDTH, MIN_WIDTH]);
+    }
+
+    #[test]
+    fn a_block_of_unknown_size_takes_a_fixed_width() {
+        let widths = widths(&[None, Some(10), Some(30)], 200.0);
+        assert_eq!(widths[0], UNKNOWN_WIDTH);
+        assert_eq!(widths.iter().sum::<f32>(), 200.0);
+    }
+
+    #[test]
+    fn every_edge_lands_on_a_whole_pixel_and_the_bar_is_filled() {
+        let widths = widths(&[Some(7), Some(11), Some(13), Some(17)], 333.0);
+        assert!(widths.iter().all(|w| w.fract() == 0.0), "{widths:?}");
+        assert_eq!(widths.iter().sum::<f32>(), 333.0);
+    }
+
+    fn common(t: &mut Track) -> &mut TrackCommon {
+        match t {
+            Track::Video(v) => &mut v.common,
+            Track::Audio(a) => &mut a.common,
+            Track::Subtitle(s) => &mut s.common,
+            Track::Other { .. } => unreachable!("the tests make no other track"),
+        }
+    }
+
+    /// A file without statistics: a video with nothing, an audio track
+    /// with a bitrate, a subtitle with neither
+    fn bare_web_file() -> MediaInfo {
+        let mut probe = info(vec![video(0), audio(1), subtitle(2)]);
+        for t in &mut probe.tracks {
+            let c = common(t);
+            (c.size_bytes, c.bit_rate, c.duration_secs) = (None, None, None);
+        }
+
+        common(&mut probe.tracks[1]).bit_rate = Some(640_000);
+        probe.container.duration_secs = Some(100.0);
+        probe.container.size_bytes = Some(10_000_000);
+        probe
+    }
+
+    #[test]
+    fn a_track_without_statistics_is_guessed_at_its_bitrate_over_the_length() {
+        let measures = measures(&bare_web_file());
+        assert_eq!(measures.get(&1), Some(&Size::Guessed(8_000_000)));
+        assert_eq!(measures.get(&2), None, "a subtitle stays unknown");
+    }
+
+    #[test]
+    fn the_one_unknown_video_track_is_guessed_at_the_rest_of_the_file() {
+        let measures = measures(&bare_web_file());
+        assert_eq!(measures.get(&0), Some(&Size::Guessed(2_000_000)));
+
+        // with two unknown, neither can be told apart
+        let mut probe = bare_web_file();
+        common(&mut probe.tracks[1]).bit_rate = None;
+        let measures = super::measures(&probe);
+        assert_eq!((measures.get(&0), measures.get(&1)), (None, None));
+    }
+}

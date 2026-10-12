@@ -13,7 +13,7 @@ pub mod text_input;
 pub mod toggler;
 
 use iced::theme::{self, Palette};
-use iced::{Color, Shadow, Vector, color};
+use iced::{Color, Padding, Shadow, Vector, color};
 use remuxkit_core::probe::TrackKind;
 
 use crate::files::JobState;
@@ -26,6 +26,19 @@ pub const CONTROL_RADIUS: f32 = 3.0;
 /// The corners of what holds or floats over controls: a frame, a menu,
 /// a tooltip
 pub const SURFACE_RADIUS: f32 = 4.0;
+/// The corners of a block of the output map. A block can be 5 px wide
+pub const MAP_RADIUS: f32 = 2.0;
+/// How far the focus ring stands out from its control
+pub const FOCUS_RING_GAP: f32 = 2.0;
+/// The width of the focus ring and of the table cursor's ring
+pub const FOCUS_RING_WIDTH: f32 = 1.5;
+/// Inside a picker, around its value, and around each entry of its list
+pub const PICKER_PADDING: Padding = Padding {
+    top: 4.0,
+    right: 8.0,
+    bottom: 4.0,
+    left: 8.0,
+};
 /// The height of a small control: a text button, a flag, a glyph button,
 /// a row's language box
 pub const CONTROL_HEIGHT: f32 = 20.0;

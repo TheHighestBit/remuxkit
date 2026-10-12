@@ -1,30 +1,28 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iced::widget::scrollable::AbsoluteOffset;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Row, button, column, container, operation, progress_bar, row, scrollable, space, text,
+    Id, Row, button, column, container, progress_bar, row, scrollable, space, text,
 };
-use iced::{Center, Color, Fill, Padding, Right, Task};
+use iced::{Center, Color, Fill, Padding, Right};
 use remuxkit_core::changes::Change;
 use remuxkit_core::error::Error;
-use remuxkit_core::estimate::Estimate;
 use remuxkit_core::job::{Extracted, JobReport, Verification};
 use remuxkit_core::plan::{JobSteps, Plan, StepInfo, StepKind, StepState};
-use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::span::{Part, Role};
 use remuxkit_core::spec::{RemuxSpec, SpecError};
 
-use crate::files::{Edits, FileEntry, FileId, JobState, Probe, Run, describe};
+use crate::files::{FileEntry, FileId, JobState, Probe, Run, Session, describe};
+use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Theme};
-use crate::widgets::sortable::sortable;
 use crate::widgets::{self, hairline, hinted, mono, strip};
 
-/// The grip zone in front of a queued row
-const HANDLE: f32 = 18.0;
-const QUEUE: &str = "jobs.queue";
+mod queue;
+
+pub use queue::{queue, queue_row_id, scroll};
+
 /// A change's glyph, behind a nested line's `↳`
 const VERB_COLUMN: f32 = 30.0;
 /// A fact grid's labels
@@ -37,6 +35,22 @@ const MONO_ADVANCE: f32 = 0.6;
 const SECTION_GAP: f32 = 6.0;
 /// Between stacked strips, and between a heading and the first of them
 const STRIP_GAP: f32 = 6.0;
+
+const IN_PLACE: Id = Id::new("jobs.in_place");
+const OVERWRITE: Id = Id::new("jobs.overwrite");
+const CHOOSE_OUTPUT: Id = Id::new("jobs.choose_output");
+const RESET_ALL: Id = Id::new("jobs.reset_all");
+const APPLY: Id = Id::new("jobs.apply");
+const DEQUEUE: Id = Id::new("jobs.dequeue");
+const CANCEL: Id = Id::new("jobs.cancel");
+const OPEN_FOLDER: Id = Id::new("jobs.open_folder");
+const RETRY: Id = Id::new("jobs.retry");
+const EDIT_AS_NEW: Id = Id::new("jobs.edit_as_new");
+
+/// The stop of the `↺` of the change at `index` in CHANGES
+fn reset_id(index: usize) -> Id {
+    Id::from(format!("jobs.reset.{index}"))
+}
 
 /// The job pane: what the active file's spec will do, before it runs
 #[derive(Debug, Clone)]
@@ -73,12 +87,12 @@ pub enum Message {
     Scroll(f32),
 }
 
-pub fn scroll(dy: f32) -> Task<Message> {
-    operation::scroll_by(QUEUE, AbsoluteOffset { x: 0.0, y: dy })
-}
-
 /// The right most pane
-pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Message> {
+pub fn view<'a>(
+    file: Option<&'a FileEntry>,
+    palette: &Theme,
+    focus: &Focus,
+) -> Element<'a, Message> {
     // the centre pane says why there is no job
     let Some(file) = file else {
         return nothing_to_run();
@@ -90,7 +104,7 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
         Probe::Failed(_) => return nothing_to_run(),
         Probe::Ready(session) => session,
     };
-    let (sources, edits, plan) = (&session.context().sources, session.edits(), session.plan());
+    let (edits, plan) = (session.edits(), session.plan());
 
     match &file.job {
         Some(JobState::Running {
@@ -106,167 +120,34 @@ pub fn view<'a>(file: Option<&'a FileEntry>, palette: &Theme) -> Element<'a, Mes
             }
 
             column![
-                output_section(&run.spec, false, false),
+                output_section(&run.spec, false, false, focus),
                 progress_section(run, *started),
                 middle(details),
                 cancel_section(
                     run.steps.running().is_none_or(|(_, s)| s.interruptible),
                     canceller.is_some() && !cancelling,
-                    *cancelling
+                    *cancelling,
+                    focus,
                 ),
             ]
             .spacing(18)
             .into()
         }
-        Some(JobState::Queued) => queued(&edits.spec, plan),
-        Some(JobState::Done { run, report, took }) => finished(
-            &sources[0],
-            edits,
-            run,
-            Ok(report.as_ref()),
-            *took,
-            plan,
-            palette,
-        ),
-        Some(JobState::Failed { run, error, took }) => finished(
-            &sources[0],
-            edits,
-            run,
-            Err(error.as_ref()),
-            *took,
-            plan,
-            palette,
-        ),
+        Some(JobState::Queued) => queued(&edits.spec, plan, focus),
+        Some(JobState::Done { run, report, took }) => {
+            finished(session, run, Ok(report.as_ref()), *took, palette, focus)
+        }
+        Some(JobState::Failed { run, error, took }) => {
+            finished(session, run, Err(error.as_ref()), *took, palette, focus)
+        }
         None => preview(
             &edits.spec,
             plan,
             edits.spec.in_place_possible(session.context()),
             file.picks.iter().any(|p| p.failure.is_none()) || file.detecting_crop(),
+            focus,
         ),
     }
-}
-
-/// The QUEUE pane: `queue` is the running job, then the queued ones in
-/// start order; a row selects its file
-pub fn queue<'a>(
-    queue: &[&'a FileEntry],
-    active: Option<FileId>,
-    paused: bool,
-    palette: &Theme,
-) -> Element<'a, Message> {
-    let (running, queued): (Vec<&'a FileEntry>, Vec<&'a FileEntry>) = queue
-        .iter()
-        .copied()
-        .partition(|f| matches!(f.job, Some(JobState::Running { .. })));
-    let summary = match (running.len(), queued.len()) {
-        (r, 0) => format!("{r} running"),
-        (0, q) => format!("{q} queued"),
-        (r, q) => format!("{r} running · {q} queued"),
-    };
-
-    // the running job keeps its place; the queued ones can be dragged
-    let mut rows = column(
-        running
-            .iter()
-            .map(|file| queue_row(file, active == Some(file.id), palette)),
-    );
-    if !queued.is_empty() {
-        rows = rows.push(
-            sortable(
-                queued
-                    .iter()
-                    .map(|file| (file.id, queue_row(file, active == Some(file.id), palette))),
-                Message::Move,
-            )
-            .on_scroll(Message::Scroll)
-            .handle(HANDLE),
-        );
-    }
-
-    column![
-        row![
-            mono(summary)
-                .size(theme::text::SMALL)
-                .style(theme::text::dim),
-            space::horizontal(),
-            widgets::small_button("paused")
-                .on_press(Message::Pause(!paused))
-                .style(theme::button::pill(paused)),
-        ]
-        .spacing(6)
-        .align_y(Center),
-        scrollable(rows)
-            .id(QUEUE)
-            .direction(scrollable::Direction::Vertical(
-                theme::scrollable::thin_scrollbar(),
-            ))
-            .height(Fill),
-    ]
-    .spacing(6)
-    .into()
-}
-
-/// A status dot, the file name, the percentage while it runs
-fn queue_row<'a>(file: &'a FileEntry, active: bool, palette: &Theme) -> Element<'a, Message> {
-    let dot = file.job.as_ref().map(|job| {
-        container(space())
-            .width(6)
-            .height(6)
-            .style(theme::container::dot(palette.job_color(job)))
-    });
-    let progress = match &file.job {
-        Some(JobState::Running {
-            cancelling: true, ..
-        }) => Some("cancelling…".to_owned()),
-        Some(JobState::Running { run, .. }) => {
-            run.steps.progress().map(|p| match step_count(&run.steps) {
-                Some(count) => format!("{count} · {:.0}%", p * 100.0),
-                None => format!("{:.0}%", p * 100.0),
-            })
-        }
-        _ => None,
-    };
-
-    let line = row![space().width(HANDLE)]
-        .extend(dot.map(Element::from))
-        .push(
-            container(
-                text(file.name())
-                    .size(theme::text::SMALL)
-                    .wrapping(Wrapping::None)
-                    .style(theme::text::color(if active {
-                        |t| t.text
-                    } else {
-                        |t| t.text_soft
-                    })),
-            )
-            .width(Fill)
-            .clip(true),
-        )
-        .extend(progress.map(|p| {
-            mono(p)
-                .size(theme::text::SMALL)
-                .style(theme::text::color(|t| t.running))
-                .into()
-        }))
-        .spacing(8)
-        .align_y(Center);
-
-    // the grip's gutter is the row's left padding
-    column![
-        button(line)
-            .on_press(Message::Select(file.id))
-            .width(Fill)
-            .padding(Padding {
-                top: 6.0,
-                right: 8.0,
-                bottom: 6.0,
-                left: 0.0,
-            })
-            .style(theme::button::rail_row(active)),
-        hairline(|t| t.border_subtle),
-    ]
-    .into()
 }
 
 /// The pane without a job to show
@@ -300,10 +181,11 @@ fn preview<'a>(
     plan: &'a Plan,
     can_in_place: bool,
     probing: bool,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let mut pane = column![
-        output_section(spec, true, can_in_place),
-        changes_section(&plan.changes, true).height(Fill),
+        output_section(spec, true, can_in_place, focus),
+        changes_section(&plan.changes, true, focus).height(Fill),
         footer(plan),
     ]
     .spacing(18);
@@ -317,33 +199,40 @@ fn preview<'a>(
         .on_press_maybe(ready.then_some(Message::Remux))
         .style(theme::button::primary);
 
-    pane.push(remux).into()
+    pane.push(focus.control_if(ready, Area::Right, APPLY, remux))
+        .into()
 }
 
 /// The job as it waits its turn: the preview, read-only, and Remove
-fn queued<'a>(spec: &'a RemuxSpec, plan: &'a Plan) -> Element<'a, Message> {
+fn queued<'a>(spec: &'a RemuxSpec, plan: &'a Plan, focus: &Focus) -> Element<'a, Message> {
+    let dequeue = widgets::action("Remove from queue")
+        .on_press(Message::Dequeue)
+        .style(theme::button::secondary);
+
     column![
-        output_section(spec, false, false),
-        changes_section(&plan.changes, false).height(Fill),
+        output_section(spec, false, false, focus),
+        changes_section(&plan.changes, false, focus).height(Fill),
         footer(plan),
-        widgets::action("Remove from queue")
-            .on_press(Message::Dequeue)
-            .style(theme::button::secondary),
+        focus.control(Area::Right, DEQUEUE, dequeue),
     ]
     .spacing(18)
     .into()
 }
 
-/// The last run's report
+/// The last run's report. `session` is the file's, as it is edited now
 fn finished<'a>(
-    info: &'a MediaInfo,
-    edits: &'a Edits,
+    session: &'a Session,
     run: &'a Run,
     result: Result<&'a JobReport, &'a Error>,
     took: Duration,
-    plan: &'a Plan,
     palette: &Theme,
+    focus: &Focus,
 ) -> Element<'a, Message> {
+    let (info, edits, plan) = (
+        &session.context().sources[0],
+        session.edits(),
+        session.plan(),
+    );
     let in_place = run.spec.in_place();
     let (word, color) = match result {
         Ok(_) => ("Success", palette.success),
@@ -429,29 +318,29 @@ fn finished<'a>(
     }
 
     let retry = result.is_err() && edits.spec == run.spec;
-    let mut secondary = row![
-        widgets::action("Open folder")
-            .on_press(Message::OpenFolder)
-            .style(theme::button::secondary)
-    ]
-    .spacing(6);
+    let open_folder = widgets::action("Open folder")
+        .on_press(Message::OpenFolder)
+        .style(theme::button::secondary);
+    let mut secondary = row![focus.control(Area::Right, OPEN_FOLDER, open_folder)].spacing(6);
     if retry {
-        secondary = secondary.push(
-            widgets::action("Retry")
-                .on_press_maybe(plan.errors.is_empty().then_some(Message::Remux))
-                .style(theme::button::secondary),
-        );
+        let ready = plan.errors.is_empty();
+        let retry = widgets::action("Retry")
+            .on_press_maybe(ready.then_some(Message::Remux))
+            .style(theme::button::secondary);
+        secondary = secondary.push(focus.control_if(ready, Area::Right, RETRY, retry));
     }
+
+    let edit_as_new = widgets::action("Edit as new job")
+        .on_press(Message::EditAsNew)
+        .style(theme::button::primary);
     let actions = column![
         secondary,
-        widgets::action("Edit as new job")
-            .on_press(Message::EditAsNew)
-            .style(theme::button::primary),
+        focus.control(Area::Right, EDIT_AS_NEW, edit_as_new),
     ]
     .spacing(6);
 
     let mut pane = column![
-        output_section(&run.spec, false, false),
+        output_section(&run.spec, false, false, focus),
         result_section,
         steps_section,
         middle(details)
@@ -670,6 +559,7 @@ fn cancel_section<'a>(
     interruptible: bool,
     can_cancel: bool,
     cancelling: bool,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let caption = |s: &'static str| {
         text(s)
@@ -691,7 +581,7 @@ fn cancel_section<'a>(
     .style(theme::button::secondary);
 
     column![
-        cancel,
+        focus.control_if(can_cancel, Area::Right, CANCEL, cancel),
         caption("stops the job and removes the partial output")
     ]
     .spacing(6)
@@ -735,32 +625,32 @@ fn output_section<'a>(
     spec: &'a RemuxSpec,
     controls: bool,
     can_in_place: bool,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let writes_container = spec.destination.writes_container();
     let mut header = heading("OUTPUT".to_owned()).push(space().width(Fill));
     if controls && writes_container && (can_in_place || spec.in_place()) {
-        header = header.push(hinted(
+        let in_place = hinted(
             widgets::small_button("in place")
                 .on_press(Message::InPlace(!spec.in_place()))
                 .style(theme::button::in_place(spec.in_place())),
             "edit the source file instead of writing a copy",
-        ));
+        );
+        header = header.push(focus.control(Area::Right, IN_PLACE, in_place));
     }
 
     // Show the appropriate buttons depending on what the spec does
     if controls && (!spec.in_place() || !spec.extracts.is_empty()) {
-        header = header.push(
-            widgets::small_button("overwrite")
-                .on_press(Message::Overwrite(!spec.overwrite))
-                .style(theme::button::pill(spec.overwrite)),
-        );
+        let overwrite = widgets::small_button("overwrite")
+            .on_press(Message::Overwrite(!spec.overwrite))
+            .style(theme::button::pill(spec.overwrite));
+        header = header.push(focus.control(Area::Right, OVERWRITE, overwrite));
     }
     if controls && writes_container && !spec.in_place() {
-        header = header.push(
-            widgets::small_button("Choose…")
-                .on_press(Message::ChooseOutput)
-                .style(theme::button::secondary),
-        );
+        let choose = widgets::small_button("Choose…")
+            .on_press(Message::ChooseOutput)
+            .style(theme::button::secondary);
+        header = header.push(focus.control(Area::Right, CHOOSE_OUTPUT, choose));
     }
 
     let mut target = column![].spacing(2);
@@ -811,17 +701,20 @@ fn output_section<'a>(
 fn changes_section<'a>(
     changes: &'a [Change],
     editable: bool,
+    focus: &Focus,
 ) -> iced::widget::Column<'a, Message, Theme> {
     let mut header = heading(match changes.len() {
         0 => "CHANGES".to_owned(),
         n => format!("CHANGES · {n}"),
     });
     if editable && !changes.is_empty() {
-        header = header.push(space().width(Fill)).push(
-            widgets::small_button("reset all")
-                .on_press(Message::ResetAll)
-                .style(theme::button::secondary),
-        );
+        let reset_all = widgets::small_button("reset all")
+            .on_press(Message::ResetAll)
+            .style(theme::button::secondary);
+        header =
+            header
+                .push(space().width(Fill))
+                .push(focus.control(Area::Right, RESET_ALL, reset_all));
     }
 
     let body: Element<'a, Message> = if changes.is_empty() {
@@ -835,14 +728,14 @@ fn changes_section<'a>(
         let mut previous = None;
         let mut lines: Vec<Element<'a, Message>> = changes
             .iter()
-            .flat_map(|c| {
+            .enumerate()
+            .flat_map(|(index, c)| {
                 let track = c.track();
                 let nested = track.is_some() && track == previous;
                 previous = track;
-                [
-                    change_line(c, nested, editable),
-                    hairline(|t| t.border_subtle),
-                ]
+                // the ↺ keeps its place in the list as lines come and go
+                let reset = editable.then(|| (focus, reset_id(index)));
+                [change_line(c, nested, reset), hairline(|t| t.border_subtle)]
             })
             .collect();
         lines.pop();
@@ -859,7 +752,13 @@ fn changes_section<'a>(
 
 /// One change as glyph · subject · detail, and its `↺`, which undoes the
 /// edit behind it. A nested line leaves the subject to the line above it.
-fn change_line<'a>(c: &'a Change, nested: bool, editable: bool) -> Element<'a, Message> {
+/// The `↺` shows while `reset` is set. `reset` holds where the keys go and
+/// the id of the `↺`'s stop
+fn change_line<'a>(
+    c: &'a Change,
+    nested: bool,
+    reset: Option<(&Focus, Id)>,
+) -> Element<'a, Message> {
     let (word, subject, detail) = parts(c, nested);
     let verb = hinted(
         theme::icon::glyph(theme::icon::verb(c))
@@ -885,13 +784,12 @@ fn change_line<'a>(c: &'a Change, nested: bool, editable: bool) -> Element<'a, M
     let mut line = row![verb, container(content).width(Fill)]
         .spacing(6)
         .align_y(Center);
-    if editable {
-        line = line.push(
-            button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
-                .on_press_with(|| Message::Reset(c.clone()))
-                .padding([2, 4])
-                .style(theme::button::ghost),
-        );
+    if let Some((focus, id)) = reset {
+        let reset = button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
+            .on_press_with(|| Message::Reset(c.clone()))
+            .padding([2, 4])
+            .style(theme::button::ghost);
+        line = line.push(focus.control(Area::Right, id, reset));
     }
 
     container(line).padding([5, 0]).into()
@@ -948,13 +846,9 @@ fn blockers<'a>(errors: &'a [SpecError]) -> Element<'a, Message> {
         .into()
 }
 
+/// The plan's steps. The output's size stands on the workbench's map
 fn footer<'a>(plan: &'a Plan) -> Element<'a, Message> {
-    let mut footer = column![steps(&plan.steps)].spacing(4);
-    if let Some(estimate) = estimate(&plan.estimate) {
-        footer = footer.push(estimate);
-    }
-
-    footer.into()
+    steps(&plan.steps)
 }
 
 /// `remux · mkvmerge`; a numbered PLAN only when there is more than one step
@@ -972,31 +866,6 @@ fn steps<'a>(steps: &'a [StepInfo]) -> Element<'a, Message> {
                 .into()
         }
     }
-}
-
-/// `31.9 GiB → 31.1 GiB · saves 774.9 MiB`, with whatever is known
-fn estimate<'a>(estimate: &Estimate) -> Option<Element<'a, Message>> {
-    let input = estimate.input_bytes?;
-    let output = match estimate.output_bytes {
-        Some(bytes) => format_size(bytes),
-        None => "?".to_owned(),
-    };
-
-    let mut parts = row![
-        mono(format!("{} → {output}", format_size(input)))
-            .size(theme::text::SMALL)
-            .style(theme::text::soft)
-    ]
-    .spacing(8);
-    if let Some(saves) = estimate.saves().filter(|s| *s > 0) {
-        parts = parts.push(
-            mono(format!("saves {}", format_size(saves)))
-                .size(theme::text::SMALL)
-                .style(theme::text::color(|t| t.success)),
-        );
-    }
-
-    Some(parts.wrap().into())
 }
 
 /// Section headers, like the centre pane's but without a class colour

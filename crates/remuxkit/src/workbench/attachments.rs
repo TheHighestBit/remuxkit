@@ -1,13 +1,13 @@
 use std::path::Path;
 use std::time::Duration;
 
-use iced::widget::{Row, column, container, image, row, space, tooltip};
+use iced::widget::{Id, Row, column, container, image, row, space, tooltip};
 use iced::{Center, ContentFit};
 use remuxkit_core::probe::{Attachment, MediaInfo};
 use remuxkit_core::spec::{ExtractRef, Extraction, RemuxSpec, attachment_name};
 use remuxkit_core::warnings::Warning;
 
-use super::Message;
+use super::keys::CursorRow;
 use super::rows::{
     CLOSE, FLAGS, GAP, HANDLE, LANG, OUT, OptionalColumns, SIZE, extract_cell, extract_pill,
     extract_strip, format_cell, name_text, op_cell, row_strip, size_cell, table_row,
@@ -15,10 +15,46 @@ use super::rows::{
 use super::tracks::{
     add_button, all_or_none, extract_pair, group_row, kept_count, section_heading,
 };
+use super::{Message, State};
 use crate::covers::{self, Cover, Covers};
 use crate::files;
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, Chip, chip, lead, mono};
+
+/// What the attachments hold, for their group row's buttons and keys
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AttachmentCounts {
+    /// The input's attachments
+    pub(super) input: usize,
+    /// The input's attachments that are kept
+    pub(super) kept: usize,
+    /// The files attached to the output. Each is always in the output
+    pub(super) added: usize,
+    /// The attachments can be extracted, as the input is Matroska
+    pub(super) extractable: bool,
+    /// An input attachment is not extracted
+    pub(super) clear: bool,
+    /// An input attachment is extracted
+    pub(super) set: bool,
+}
+
+/// Counts the attachments of `info` that `spec` keeps, adds and extracts
+pub(super) fn attachment_counts(info: &MediaInfo, spec: &RemuxSpec) -> AttachmentCounts {
+    let is_kept = |a: &Attachment| spec.kept_attachments().any(|id| id == a.id);
+    let extracted = |a: &Attachment| {
+        (spec.extracts.iter()).any(|e| e.subject() == ExtractRef::Attachment(a.id))
+    };
+
+    AttachmentCounts {
+        input: info.attachments.len(),
+        kept: info.attachments.iter().filter(|a| is_kept(a)).count(),
+        added: spec.attached_files().count(),
+        // mkvextract reads only Matroska
+        extractable: info.container.is_matroska(),
+        clear: info.attachments.iter().any(|a| !extracted(a)),
+        set: info.attachments.iter().any(extracted),
+    }
+}
 
 /// The attachments under their group row: the input's, a row per item,
 /// then the files attached to the output
@@ -27,23 +63,25 @@ pub(super) fn attachments_section<'a>(
     spec: &'a RemuxSpec,
     warnings: &'a [Warning],
     covers: &'a Covers,
+    state: &State,
     columns: OptionalColumns,
 ) -> Element<'a, Message> {
     let is_kept = |a: &Attachment| spec.kept_attachments().any(|id| id == a.id);
-    let input = info.attachments.len();
-    let kept = info.attachments.iter().filter(|a| is_kept(a)).count();
-    // an added file is always in the output; it leaves through its ×
-    let added = spec.attached_files().count();
-    // mkvextract reads only Matroska
-    let extractable = info.container.is_matroska();
+    let AttachmentCounts {
+        input,
+        kept,
+        added,
+        extractable,
+        clear,
+        set,
+    } = attachment_counts(info, spec);
     let extract = |a: &Attachment| {
         spec.extracts
             .iter()
             .find(|e| e.subject() == ExtractRef::Attachment(a.id))
             .map(Extraction::path)
     };
-    let clear = info.attachments.iter().any(|a| extract(a).is_none());
-    let set = info.attachments.iter().any(|a| extract(a).is_some());
+    let ringed = |row: &CursorRow| state.cursor_shown && state.cursor.as_ref() == Some(row);
 
     let heading = section_heading(
         "attachments",
@@ -73,6 +111,7 @@ pub(super) fn attachments_section<'a>(
         }),
         None,
         columns,
+        Some((CursorRow::Attachments.id(), ringed(&CursorRow::Attachments))),
     );
 
     let rows = info
@@ -81,34 +120,49 @@ pub(super) fn attachments_section<'a>(
         .map(|a| {
             let cover =
                 covers::key_for(info, a).map(|key| cover_slot(covers.get(&key), is_kept(a)));
-            attachment_row(
-                a,
-                is_kept(a),
-                warnings,
-                cover,
+            let row = CursorRow::Attachment(a.id);
+            let cursor = (row.id(), ringed(&row));
+            let place = Place {
+                kept: is_kept(a),
+                cursor,
                 columns,
                 extractable,
-                extract(a),
-            )
+            };
+            attachment_row(a, place, warnings, cover, extract(a))
         })
-        .chain(
-            spec.attached_files()
-                .map(|(path, name)| attached_row(path, name, covers, columns)),
-        );
+        .chain(spec.attached_files().map(|(path, name)| {
+            let row = CursorRow::Attached(path.to_owned());
+            let cursor = (row.id(), ringed(&row));
+            attached_row(path, name, covers, columns, cursor)
+        }));
 
     column([group].into_iter().chain(rows)).into()
+}
+
+/// Where an input attachment's row stands in the table
+struct Place {
+    kept: bool,
+    /// The row's id, and whether the table's cursor is on it
+    cursor: (Id, bool),
+    columns: OptionalColumns,
+    /// The input is Matroska, so its attachments can be extracted
+    extractable: bool,
 }
 
 /// One input attachment
 fn attachment_row<'a>(
     a: &'a Attachment,
-    kept: bool,
+    place: Place,
     warnings: &'a [Warning],
     cover: Option<Element<'a, Message>>,
-    columns: OptionalColumns,
-    extractable: bool,
     extract: Option<&'a Path>,
 ) -> Element<'a, Message> {
+    let Place {
+        kept,
+        cursor,
+        columns,
+        extractable,
+    } = place;
     let out: fn(&Theme) -> iced::Color = if kept { |t| t.accent } else { |t| t.text_faint };
     let ink: fn(&Theme) -> iced::widget::text::Style = if kept {
         theme::text::soft
@@ -158,6 +212,8 @@ fn attachment_row<'a>(
         Some(Message::ToggleAttachment(a.id)),
         kept,
         false,
+        false,
+        Some(cursor),
         strips,
     )
 }
@@ -168,6 +224,7 @@ fn attached_row<'a>(
     name: Option<&'a str>,
     covers: &'a Covers,
     columns: OptionalColumns,
+    cursor: (Id, bool),
 ) -> Element<'a, Message> {
     let source = Chip::new(files::short_name(path, 40), |t| t.accent_alt)
         .tip(Some(path.display().to_string()));
@@ -188,7 +245,15 @@ fn attached_row<'a>(
     )
     .push(remove);
 
-    table_row(cells.into(), None, true, true, Vec::new())
+    table_row(
+        cells.into(),
+        None,
+        true,
+        true,
+        false,
+        Some(cursor),
+        Vec::new(),
+    )
 }
 
 /// The cells on the table's columns; LANG and FLAGS stay empty, and so

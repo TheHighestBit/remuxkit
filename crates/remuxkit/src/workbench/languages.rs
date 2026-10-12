@@ -78,6 +78,32 @@ pub fn entries(file_tags: &[String]) -> Vec<Entry> {
     entries
 }
 
+/// `entries`, with those that best fit what is typed first: the tag
+/// itself, then tags and names that start with it, then the rest in their
+/// order. The picker's search keeps that order, and Enter takes the first
+pub fn ranked(file_tags: &[String], typed: &str) -> Vec<Entry> {
+    let typed = typed.trim().to_lowercase();
+    let rank = |entry: &Entry| {
+        let tag = entry.tag.to_lowercase();
+        let name = entry.name.to_lowercase();
+        let word_starts = name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.starts_with(&typed));
+        match () {
+            _ if typed.is_empty() => 4,
+            _ if tag == typed => 0,
+            _ if tag.starts_with(&typed) => 1,
+            _ if name.starts_with(&typed) => 2,
+            _ if word_starts => 3,
+            _ => 4,
+        }
+    };
+
+    let mut entries = entries(file_tags);
+    entries.sort_by_key(rank);
+    entries
+}
+
 /// A name for a tag the table does not list: the base language's name
 /// with the rest of the tag in brackets, `bg-BG` → `Bulgarian (BG)`
 fn describe(tag: &str) -> String {
@@ -93,6 +119,24 @@ fn describe(tag: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_tag_comes_before_names_that_hold_it() {
+        let tags = |typed: &str| -> Vec<String> {
+            ranked(&[], typed)
+                .into_iter()
+                .take(3)
+                .map(|e| e.tag)
+                .collect()
+        };
+        assert_eq!(tags("fr"), ["fr", "fr-CA", "fy"], "not af, Afrikaans");
+        assert_eq!(tags("ger")[0], "de", "German by its name");
+        assert_eq!(
+            ranked(&[], "")[0].tag,
+            "und",
+            "nothing typed keeps the order"
+        );
+    }
 
     #[test]
     fn the_list_offers_what_the_file_uses() {

@@ -29,6 +29,7 @@ pub const FOLDER_OPEN: char = '\u{e247}';
 pub const COPY_PLUS: char = '\u{e3fd}';
 pub const FOLDER_PLUS: char = '\u{e0d9}';
 pub const FILM: char = '\u{e0d0}';
+pub const KEYBOARD: char = '\u{e284}';
 
 pub fn glyph<'a>(c: char) -> Text<'a, Theme> {
     text(c.to_string()).font(font::ICON)

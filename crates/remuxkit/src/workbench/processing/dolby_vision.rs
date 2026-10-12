@@ -1,5 +1,5 @@
 use iced::Center;
-use iced::widget::{column, pick_list, row};
+use iced::widget::{Id, column, row};
 use remuxkit_core::changes::{area, enhancement, level6, profile};
 use remuxkit_core::probe::{DvProfile, Enhancement};
 use remuxkit_core::spec::{
@@ -9,6 +9,7 @@ use remuxkit_core::spec::{
 
 use super::{HdrFilePurpose, Luminance, Side, VideoEdit, fact, number};
 
+use crate::focus::Focus;
 use crate::theme::Element;
 use crate::workbench::Message;
 
@@ -154,6 +155,24 @@ impl std::fmt::Display for Area {
     }
 }
 
+/// The stop of the section's extract pill
+pub(super) const EXTRACT: Id = Id::new("processing.dolby_vision.extract");
+const SWITCH: Id = Id::new("processing.dolby_vision");
+const SOURCE: Id = Id::new("processing.dolby_vision.source");
+const PEAK: Id = Id::new("processing.dolby_vision.peak");
+const TARGET: Id = Id::new("processing.dolby_vision.target");
+const CM_VERSION: Id = Id::new("processing.dolby_vision.cm_version");
+const ACTIVE_AREA: Id = Id::new("processing.dolby_vision.active_area");
+const LEFT: Id = Id::new("processing.dolby_vision.left");
+const RIGHT: Id = Id::new("processing.dolby_vision.right");
+const TOP: Id = Id::new("processing.dolby_vision.top");
+const BOTTOM: Id = Id::new("processing.dolby_vision.bottom");
+const LEVEL6: Id = Id::new("processing.dolby_vision.level6");
+const MAX: Id = Id::new("processing.dolby_vision.max");
+const MIN: Id = Id::new("processing.dolby_vision.min");
+const CLL: Id = Id::new("processing.dolby_vision.cll");
+const FALL: Id = Id::new("processing.dolby_vision.fall");
+
 /// The Dolby Vision section: the switch, the name, the profile the track
 /// has or becomes, and the RPU extraction.
 pub(super) fn view<'a>(
@@ -162,6 +181,7 @@ pub(super) fn view<'a>(
     intents: Option<&Intents>,
     files: &HdrMetadataFiles,
     extract: Option<Element<'a, Message>>,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let video = intents.and_then(Intents::video);
     let on = video.is_some_and(|v| v.dolby_vision.is_some());
@@ -171,6 +191,8 @@ pub(super) fn view<'a>(
     let edit = move |edit| Message::VideoEdit(track, edit);
 
     let mut body = column![super::header(
+        focus,
+        SWITCH,
         "Dolby Vision",
         on,
         move |on| edit(VideoEdit::DolbyVision(on)),
@@ -185,7 +207,9 @@ pub(super) fn view<'a>(
     // a track with no RPUs, no HDR10+ and a picture that cannot be measured
     // starts with none chosen
     let chosen = Some(RpuSourceChoice::of(&dv.source)).filter(|s| facts.rpu_sources.contains(s));
-    let source = pick_list(
+    let source = super::picker(
+        focus,
+        SOURCE,
         facts.rpu_sources.clone(),
         chosen,
         move |source| match source.file_purpose() {
@@ -193,8 +217,9 @@ pub(super) fn view<'a>(
             None => edit(VideoEdit::RpuSource(source)),
         },
     )
-    .placeholder("none");
-    let mut line = row![super::picker(source)].spacing(8).align_y(Center);
+    .placeholder("none")
+    .opens_dialog(|source| source.file_purpose().is_some());
+    let mut line = row![source].spacing(8).align_y(Center);
     let mut failure = None;
     if let Some(path) = dv.source.file() {
         let (name, failed) = super::picked_file(path, files);
@@ -210,14 +235,19 @@ pub(super) fn view<'a>(
             .into_iter()
             .filter(|peak| measured || !peak.needs_measurement())
             .collect::<Vec<_>>();
-        let peak = pick_list(peaks, Some(peak), move |peak| edit(VideoEdit::Peak(peak)));
-        body = body.push(super::labelled("Peak source", super::picker(peak)));
+        let on_peak = move |peak| edit(VideoEdit::Peak(peak));
+        let peak = super::picker(focus, PEAK, peaks, Some(peak), on_peak);
+        body = body.push(super::labelled("Peak source", peak));
     }
 
-    let target = pick_list(facts.targets.clone(), Some(dv.target), move |target| {
-        edit(VideoEdit::Target(target))
-    });
-    body = body.push(super::labelled("Profile", super::picker(target)));
+    let target = super::picker(
+        focus,
+        TARGET,
+        facts.targets.clone(),
+        Some(dv.target),
+        move |target| edit(VideoEdit::Target(target)),
+    );
+    body = body.push(super::labelled("Profile", target));
     // none leaves nothing to edit
     if dv.target == DvTarget::Removed {
         return super::section(body, on);
@@ -227,14 +257,20 @@ pub(super) fn view<'a>(
             Some(_) => CmChoice::V29,
             None => CmChoice::V40,
         };
-        let cm = pick_list(CmChoice::ALL.to_vec(), Some(chosen), move |cm| {
-            edit(VideoEdit::CmVersion(cm == CmChoice::V29))
-        });
-        body = body.push(super::labelled("CM version", super::picker(cm)));
+        let cm = super::picker(
+            focus,
+            CM_VERSION,
+            CmChoice::ALL.to_vec(),
+            Some(chosen),
+            move |cm| edit(VideoEdit::CmVersion(cm == CmChoice::V29)),
+        );
+        body = body.push(super::labelled("CM version", cm));
     }
 
     let current = facts.active_area;
-    let choice = pick_list(
+    let choice = super::picker(
+        focus,
+        ACTIVE_AREA,
         Area::ALL.to_vec(),
         Some(Area::of(dv.active_area)),
         move |area| edit(VideoEdit::Area(area)),
@@ -247,21 +283,20 @@ pub(super) fn view<'a>(
             bottom,
         }) => {
             let offset = move |side| move |n| edit(VideoEdit::Offset(side, n));
-            body.push(super::labelled("Active area", super::picker(choice)))
-                .push(
-                    row![
-                        number("L", left, offset(Side::Left)),
-                        number("R", right, offset(Side::Right)),
-                        number("T", top, offset(Side::Top)),
-                        number("B", bottom, offset(Side::Bottom)),
-                    ]
-                    .spacing(8),
-                )
+            body.push(super::labelled("Active area", choice)).push(
+                row![
+                    number(focus, LEFT, "L", left, offset(Side::Left)),
+                    number(focus, RIGHT, "R", right, offset(Side::Right)),
+                    number(focus, TOP, "T", top, offset(Side::Top)),
+                    number(focus, BOTTOM, "B", bottom, offset(Side::Bottom)),
+                ]
+                .spacing(8),
+            )
         }
         _ => body.push(super::labelled(
             "Active area",
             row![
-                super::picker(choice),
+                choice,
                 fact(current.map_or_else(|| "none".to_owned(), area))
             ]
             .spacing(8)
@@ -273,39 +308,54 @@ pub(super) fn view<'a>(
         Some(_) => Level6Choice::Edit,
         None => Level6Choice::Keep,
     };
-    let choice = pick_list(Level6Choice::ALL.to_vec(), Some(chosen), move |l6| {
-        edit(VideoEdit::Level6(l6 == Level6Choice::Edit))
-    });
+    let choice = super::picker(
+        focus,
+        LEVEL6,
+        Level6Choice::ALL.to_vec(),
+        Some(chosen),
+        move |l6| edit(VideoEdit::Level6(l6 == Level6Choice::Edit)),
+    );
     body = match dv.level6 {
         Some(l6) => {
             let value = move |field| move |n| edit(VideoEdit::Luminance(field, n));
-            body.push(super::labelled("L6", super::picker(choice)))
-                .push(
-                    row![
-                        number(
-                            "MAX",
-                            l6.max_display_mastering_luminance,
-                            value(Luminance::Max)
-                        ),
-                        number(
-                            "MIN",
-                            l6.min_display_mastering_luminance,
-                            value(Luminance::Min)
-                        ),
-                        number("CLL", l6.max_content_light_level, value(Luminance::Cll)),
-                        number(
-                            "FALL",
-                            l6.max_frame_average_light_level,
-                            value(Luminance::Fall)
-                        ),
-                    ]
-                    .spacing(8),
-                )
+            body.push(super::labelled("L6", choice)).push(
+                row![
+                    number(
+                        focus,
+                        MAX,
+                        "MAX",
+                        l6.max_display_mastering_luminance,
+                        value(Luminance::Max)
+                    ),
+                    number(
+                        focus,
+                        MIN,
+                        "MIN",
+                        l6.min_display_mastering_luminance,
+                        value(Luminance::Min)
+                    ),
+                    number(
+                        focus,
+                        CLL,
+                        "CLL",
+                        l6.max_content_light_level,
+                        value(Luminance::Cll)
+                    ),
+                    number(
+                        focus,
+                        FALL,
+                        "FALL",
+                        l6.max_frame_average_light_level,
+                        value(Luminance::Fall)
+                    ),
+                ]
+                .spacing(8),
+            )
         }
         None => body.push(super::labelled(
             "L6",
             row![
-                super::picker(choice),
+                choice,
                 fact(
                     facts
                         .level6

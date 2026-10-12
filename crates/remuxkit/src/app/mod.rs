@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use iced::keyboard::{self, Key, Modifiers};
 use iced::widget::container;
 use iced::widget::pane_grid::{self, PaneGrid};
-use iced::{Event, Fill, Padding, Size, Subscription, Task, event, padding, window};
+use iced::{Event, Fill, Padding, Size, Subscription, Task, event, mouse, padding, touch, window};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
@@ -15,15 +16,19 @@ use tokio::sync::Semaphore;
 
 use crate::covers::{Cover, CoverKey, Covers};
 use crate::files::{FileEntry, FileId, Files, JobState, Probe};
+use crate::focus::{Focus, Seen};
 use crate::jobs;
 use crate::theme::{self, Element, Theme};
+use crate::widgets::stop::{DrawnStop, StopWalk};
 use crate::workbench;
 
 mod dialogs;
+mod keys;
 mod panes;
 mod rail;
 mod update;
 
+use keys::KeyPress;
 use panes::{DIVIDER_INSET, PANE_MIN_SIZE, PANE_SPACING, Pane, QUEUE_RATIO, RESIZE_LEEWAY};
 
 pub const WINDOW_SIZE: Size = Size::new(1920.0, 1160.0);
@@ -38,6 +43,12 @@ const RAIL_PADDING: Padding = Padding {
     bottom: 14.0,
     left: 14.0,
 };
+
+/// The id of the rail's row of the file `file`, which the keys scroll into
+/// view
+fn rail_row_id(file: FileId) -> iced::widget::Id {
+    iced::widget::Id::from(format!("rail.{file:?}"))
+}
 
 /// Probes running at once; each one is four child processes and a 4K
 /// frame decode, so a dropped season must not start them all together
@@ -75,6 +86,7 @@ pub struct App {
     closing: bool,
     workbench: workbench::State,
     covers: Covers,
+    focus: Focus,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +153,16 @@ pub enum Message {
     CloseRequested,
     /// The window came to the front
     Focused,
+    /// A key went down. The flag is set when a widget took it
+    Key(KeyPress, bool),
+    /// A key no widget took, with the window's stops as drawn
+    KeyAmongStops(Key, Modifiers, StopWalk),
+    /// A mouse button or a finger went down
+    Pressed,
+    /// The stop that press landed on, if any
+    Placed(Option<DrawnStop>),
+    /// PROCESSING opened from the keys, with the window's stops as drawn
+    EnterProcessing(StopWalk),
 }
 
 #[derive(Debug, Clone)]
@@ -208,10 +230,13 @@ impl App {
             closing: false,
             workbench: workbench::State::default(),
             covers: Covers::default(),
+            focus: Focus::default(),
         }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let processing = self.workbench.processing();
+        self.before_message(&message);
         let task = self.handle(message);
         self.sync_queue_pane();
         // the language picker offers the active file's own tags
@@ -221,11 +246,31 @@ impl App {
         };
         let editing = self.active_file().is_some_and(|f| f.job.is_none());
         self.workbench.set_file(self.active, editing, tags);
+        // after the file is set, which closes PROCESSING when a job starts
+        let task = self.after_processing_changed(processing, task);
+        self.workbench
+            .ring_cursor(self.focus.on_table() && self.focus.seen == Seen::Shown);
+
         task
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let events = event::listen_with(|event, _status, _window| match event {
+        let events = event::listen_with(|event, status, _window| match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+                ..
+            }) => {
+                let press = KeyPress {
+                    key,
+                    modifiers,
+                    repeat,
+                };
+                Some(Message::Key(press, status == event::Status::Captured))
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => Some(Message::Pressed),
             Event::Window(window::Event::FileHovered(_)) => Some(Message::DragOver(true)),
             Event::Window(window::Event::FilesHoveredLeft) => Some(Message::DragOver(false)),
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
@@ -291,8 +336,13 @@ impl App {
 
     fn workbench(&self) -> Element<'_, Message> {
         container(
-            workbench::view(self.active_file(), &self.workbench, &self.covers)
-                .map(Message::Workbench),
+            workbench::view(
+                self.active_file(),
+                &self.workbench,
+                &self.covers,
+                &self.focus,
+            )
+            .map(Message::Workbench),
         )
         .width(Fill)
         .height(Fill)
@@ -317,10 +367,17 @@ impl App {
                     gpus: &self.decode_gpus,
                     picked: self.tools.decode_gpu.as_deref(),
                 };
-                workbench::processing(pane, context, edits, crop_detections, decode_gpu)
-                    .map(Message::Workbench)
+                workbench::processing(
+                    pane,
+                    context,
+                    edits,
+                    crop_detections,
+                    decode_gpu,
+                    &self.focus,
+                )
+                .map(Message::Workbench)
             }
-            _ => jobs::view(file, &self.theme).map(Message::Jobs),
+            _ => jobs::view(file, &self.theme, &self.focus).map(Message::Jobs),
         };
 
         container(content)
@@ -332,7 +389,13 @@ impl App {
     }
 
     fn queue_pane(&self) -> Element<'_, Message> {
-        let queue = jobs::queue(&self.lineup(), self.active, self.paused, &self.theme);
+        let queue = jobs::queue(
+            &self.lineup(),
+            self.active,
+            self.paused,
+            &self.theme,
+            &self.focus,
+        );
 
         // under the jobs pane, so less above
         container(queue.map(Message::Jobs))

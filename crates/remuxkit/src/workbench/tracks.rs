@@ -1,5 +1,5 @@
 use iced::widget::text::Wrapping;
-use iced::widget::{Row, column, container, row, scrollable, space, text};
+use iced::widget::{Id, Row, column, container, row, scrollable, space, text};
 use iced::{Center, Fill, Padding, Right};
 use remuxkit_core::estimate::encoded_size;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
@@ -16,7 +16,7 @@ use super::rows::{
     op_cell, subtitle_row, track_row, video_row,
 };
 use super::update::{extractable, track};
-use super::{Message, State, TRACKS};
+use super::{Message, State, TRACKS, keys};
 use crate::covers::Covers;
 use crate::files::{self, Edits};
 use crate::theme::{self, Element, Theme};
@@ -74,19 +74,11 @@ pub(super) fn tracks<'a>(
             },
         };
         row.id = r;
+        row.cursor = state.cursor_shown
+            && r.is_some_and(|r| state.cursor == Some(keys::CursorRow::Track(r)));
         row.derived_from = derived.map(TrackRef::base);
         row.kept = kept.is_some();
-        // a derived track and an encoded video track are as big as their
-        // encodes are estimated to be
-        row.size = track.common().and_then(|c| {
-            if derived.is_some() {
-                encoded_size(Encode::Audio(audio_encode?), c, &sources[source])
-            } else if let Some(video_encode) = video_encode {
-                encoded_size(Encode::Video(video_encode), c, &sources[source])
-            } else {
-                sources[source].track_size(c)
-            }
-        });
+        row.size = output_bytes(track, r, &edits.spec, &sources[source]);
         if let Some(selection) = selection {
             let track = selection.track_ref();
             row.kind = Some(selection.kind);
@@ -156,13 +148,15 @@ pub(super) fn tracks<'a>(
             let gear = kind
                 .filter(|&kind| class_wide(&edits.spec, sources, kind))
                 .map(|kind| class_gear(kind, &edits.spec, state));
-            section(name, rows, kind, gear, picks, state, columns)
+            let class = kind.map(|kind| (kind, class_counts(edits, sources, kind)));
+            section(name, rows, class, gear, picks, state, columns)
         })
         .chain([attachments_section(
             &sources[0],
             &edits.spec,
             warnings,
             covers,
+            state,
             columns,
         )]);
 
@@ -176,6 +170,28 @@ pub(super) fn tracks<'a>(
     column![column_labels(columns), list].into()
 }
 
+/// How many bytes `track` takes in the output. `r` is its ref, and `None`
+/// for a track mkvmerge cannot select. A derived track and an encoded
+/// video track are as big as their encodes are estimated to be. `None`
+/// when that is not known
+pub(super) fn output_bytes(
+    track: &Track,
+    r: Option<TrackRef>,
+    spec: &RemuxSpec,
+    source: &MediaInfo,
+) -> Option<u64> {
+    let common = track.common()?;
+    let intents = r.and_then(|r| spec.transform(r));
+    if r.is_some_and(TrackRef::is_derived) {
+        let encode = intents.and_then(Intents::audio_encode)?;
+        encoded_size(Encode::Audio(encode), common, source)
+    } else if let Some(encode) = intents.and_then(Intents::video_encode) {
+        encoded_size(Encode::Video(encode), common, source)
+    } else {
+        source.track_size(common)
+    }
+}
+
 /// The column labels, outside the scrollable so they never scroll away.
 /// Each sits over its column's values as they are aligned
 pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message> {
@@ -185,8 +201,16 @@ pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message
             .wrapping(Wrapping::None)
             .style(theme::text::dim)
     };
+    // the keys' legend sits over the grips, where a row is taken hold of
+    let keys = theme::icon::glyph(theme::icon::KEYBOARD)
+        .size(theme::text::SMALL)
+        .style(theme::text::dim);
+    let keys = widgets::tipped(
+        container(keys).center_x(HANDLE).into(),
+        Some(keys::LEGEND.to_owned()),
+    );
     let mut line = row![
-        space().width(HANDLE),
+        keys,
         label("OUT").width(OUT).center(),
         label("NAME").width(Fill),
     ]
@@ -234,62 +258,109 @@ impl Rows<'_> {
     }
 }
 
-/// A class of tracks under its group row; `kind` brings the `+`, the
+/// What a class's rows hold, for its group row's buttons and keys
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ClassCounts {
+    /// The rows mkvmerge can select
+    pub(super) selectable: usize,
+    pub(super) kept: usize,
+    /// The kept rows that can be excluded. A derived row is excluded only
+    /// while it is extracted
+    pub(super) excludable: usize,
+    pub(super) extractable: usize,
+    /// The rows that can be extracted and are not
+    pub(super) clear: usize,
+}
+
+/// Counts the rows of the class `kind`
+pub(super) fn class_counts(edits: &Edits, sources: &[MediaInfo], kind: TrackKind) -> ClassCounts {
+    let spec = &edits.spec;
+    let mut counts = ClassCounts::default();
+    for &r in &edits.order {
+        let kept = spec.tracks.iter().find(|t| t.track_ref() == r);
+        let Some(selection) = kept.or_else(|| edits.parked.iter().find(|t| t.track_ref() == r))
+        else {
+            continue;
+        };
+        if selection.kind != kind {
+            continue;
+        }
+
+        let extracted = (spec.extracts.iter()).any(|e| e.subject() == ExtractRef::Track(r));
+        let extractable = extractable(spec, sources, selection);
+        counts.selectable += 1;
+        counts.kept += usize::from(kept.is_some());
+        counts.excludable += usize::from(kept.is_some() && !(r.is_derived() && !extracted));
+        counts.extractable += usize::from(extractable);
+        counts.clear += usize::from(extractable && !extracted);
+    }
+
+    counts
+}
+
+/// A class of tracks under its group row. `class` brings the `+`, the
 /// keep-all and exclude-all buttons and the picks for the classes mkvmerge
-/// can select, and `gear` the class's PROCESSING
+/// can select, with what the class's rows hold. `gear` is the class's
+/// PROCESSING
 fn section<'a>(
     name: &str,
     rows: Rows<'a>,
-    kind: Option<TrackKind>,
+    class: Option<(TrackKind, ClassCounts)>,
     gear: Option<Element<'a, Message>>,
     picks: &'a [files::Pick],
     state: &'a State,
     columns: OptionalColumns,
 ) -> Element<'a, Message> {
-    let selectable = rows.keyed.len();
-    let kept = rows.keyed.iter().filter(|(_, r)| r.kept).count();
-    // a derived row is excluded only while it is extracted
-    let excludable = (rows.keyed.iter())
-        .filter(|(t, r)| r.kept && !(t.is_derived() && r.extract.is_none()))
-        .count();
-    let extractable = rows.keyed.iter().filter(|(_, r)| r.extractable).count();
-    let clear = rows
-        .keyed
-        .iter()
-        .filter(|(_, r)| r.extractable && r.extract.is_none())
-        .count();
+    let kind = class.map(|(kind, _)| kind);
+    let counts = class.map(|(_, counts)| counts).unwrap_or_default();
     let heading = section_heading(
         name,
-        kept_count(kept, selectable, rows.keyed.len() + rows.rest.len()),
+        kept_count(
+            counts.kept,
+            counts.selectable,
+            rows.keyed.len() + rows.rest.len(),
+        ),
         kind,
     );
 
     let mut body = column![match kind {
-        Some(kind) => group_row(
-            heading,
-            Some(add_button(
-                Some(kind),
-                Message::Add(kind),
-                "add from another file"
-            )),
-            picks.iter().any(|p| p.kind == kind && p.failure.is_none()),
-            // the extract pair only where a row can be extracted at all
-            (selectable > 0).then(|| {
-                let actions = all_or_none(
-                    (kept < selectable).then_some(Message::KeepAll(kind)),
-                    (excludable > 0).then_some(Message::ExcludeAll(kind)),
-                );
-                extract_pair(
-                    actions,
-                    extractable > 0,
-                    (clear > 0).then_some(Message::ExtractAll(kind)),
-                    (clear < extractable).then_some(Message::ExtractNone(kind)),
-                )
-            }),
-            gear,
-            columns,
-        ),
-        None => group_row(heading, None, false, None, None, columns),
+        Some(kind) => {
+            let row = keys::CursorRow::Group(kind);
+            let ringed = state.cursor_shown && state.cursor.as_ref() == Some(&row);
+            let ClassCounts {
+                selectable,
+                kept,
+                excludable,
+                extractable,
+                clear,
+            } = counts;
+            group_row(
+                heading,
+                Some(add_button(
+                    Some(kind),
+                    Message::Add(kind),
+                    "add from another file",
+                )),
+                picks.iter().any(|p| p.kind == kind && p.failure.is_none()),
+                // the extract pair only where a row can be extracted at all
+                (selectable > 0).then(|| {
+                    let actions = all_or_none(
+                        (kept < selectable).then_some(Message::KeepAll(kind)),
+                        (excludable > 0).then_some(Message::ExcludeAll(kind)),
+                    );
+                    extract_pair(
+                        actions,
+                        extractable > 0,
+                        (clear > 0).then_some(Message::ExtractAll(kind)),
+                        (clear < extractable).then_some(Message::ExtractNone(kind)),
+                    )
+                }),
+                gear,
+                columns,
+                Some((row.id(), ringed)),
+            )
+        }
+        None => group_row(heading, None, false, None, None, columns, None),
     }];
     let failed = picks
         .iter()
@@ -315,7 +386,9 @@ fn section<'a>(
 
 /// A section's heading row, in the table's grid: the class and count and
 /// its `+` over NAME, then keep all and exclude all ending where EXTRACT
-/// ends, and the class's gear in OP
+/// ends, and the class's gear in OP. `cursor` holds the row's id and
+/// whether the table's cursor is on the row
+#[allow(clippy::too_many_arguments)]
 pub(super) fn group_row<'a>(
     heading: text::Text<'a, Theme>,
     add: Option<Element<'a, Message>>,
@@ -323,6 +396,7 @@ pub(super) fn group_row<'a>(
     actions: Option<Element<'a, Message>>,
     gear: Option<Element<'a, Message>>,
     columns: OptionalColumns,
+    cursor: Option<(Id, bool)>,
 ) -> Element<'a, Message> {
     let mut left = row![heading].extend(add).spacing(8).align_y(Center);
     if probing {
@@ -351,16 +425,18 @@ pub(super) fn group_row<'a>(
         }
     }
 
-    column![
-        container(line)
-            .width(Fill)
-            .height(GROUP_HEIGHT)
-            .padding([0.0, ROW_PAD.right])
-            .align_y(Center)
-            .style(theme::container::rail),
-        widgets::hairline(|t| t.border_subtle),
-    ]
-    .into()
+    let (id, ringed) = cursor.map_or((None, false), |(id, ringed)| (Some(id), ringed));
+    let mut card = container(line)
+        .width(Fill)
+        .height(GROUP_HEIGHT)
+        .padding([0.0, ROW_PAD.right])
+        .align_y(Center)
+        .style(theme::container::group_row(ringed));
+    if let Some(id) = id {
+        card = card.id(id);
+    }
+
+    column![card, widgets::hairline(|t| t.border_subtle)].into()
 }
 
 /// A class's gear: the PROCESSING view for every kept track of it, lit

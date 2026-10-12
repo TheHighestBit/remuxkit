@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    TextInput, button, column, container, pick_list, row, space, text, text_input, toggler,
+    Id, TextInput, button, column, container, pick_list, row, space, text, text_input, toggler,
 };
 use iced::{Center, Fill, Right};
 use remuxkit_core::plan::PlanContext;
@@ -19,7 +20,9 @@ use remuxkit_core::tools::DecodeGpu;
 use super::Message;
 use super::rows::extract_pill;
 use crate::files::{CropDetection, Edits, short_name};
+use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element, Theme};
+use crate::widgets::stop::Choices;
 use crate::widgets::{self, hairline, mono};
 
 mod dolby_vision;
@@ -35,6 +38,10 @@ use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
 pub use sync::SyncField;
+
+/// The stop of `‹ back`
+pub const BACK: Id = Id::new("processing.back");
+const DECODE_GPU: Id = Id::new("processing.decode_gpu");
 
 /// One control of a video section
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -568,6 +575,7 @@ pub fn processing<'a>(
     edits: &'a Edits,
     crop_detections: &HashMap<TrackRef, CropDetection>,
     decode_gpu: DecodeGpuChoice<'_>,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let PlanContext { sources, files } = context;
     let spec = &edits.spec;
@@ -594,7 +602,7 @@ pub fn processing<'a>(
         }
     };
     let heading = row![
-        back(),
+        back(focus),
         dot(),
         mono(subject)
             .size(theme::text::SMALL)
@@ -606,16 +614,25 @@ pub fn processing<'a>(
     .spacing(6)
     .align_y(Center);
 
+    let inputs = SectionInputs {
+        pane,
+        spec,
+        tracks: &tracks,
+        sources,
+        files,
+        crop_detections,
+        focus,
+    };
     let mut sections: Vec<Element<'_, Message>> = offered
         .into_iter()
-        .filter_map(|offer| widget(pane, offer, spec, &tracks, sources, files, crop_detections))
+        .filter_map(|offer| widget(inputs, offer))
         .flat_map(|widget| [widget, hairline(|t| t.border)])
         .collect();
     sections.pop();
 
     let mut body = column![heading, panel(column(sections))].spacing(12);
     if kind == Some(TrackKind::Video) && !decode_gpu.gpus.is_empty() {
-        body = body.push(panel(decode_gpu_picker(decode_gpu)));
+        body = body.push(panel(decode_gpu_picker(focus, decode_gpu)));
     }
 
     body.into()
@@ -631,38 +648,56 @@ fn panel<'a>(body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
 
 /// The picker of the GPU that decodes measured tracks. It shows the
 /// default GPU until one is picked
-fn decode_gpu_picker<'a>(choice: DecodeGpuChoice<'_>) -> Element<'a, Message> {
+fn decode_gpu_picker<'a>(focus: &Focus, choice: DecodeGpuChoice<'_>) -> Element<'a, Message> {
     let names: Vec<String> = choice.gpus.iter().map(|gpu| gpu.name.clone()).collect();
     let default = choice.gpus.iter().find(|gpu| gpu.decodes_by_default);
     let shown = choice.picked.or(default.map(|gpu| gpu.name.as_str()));
-    let list = pick_list(names, shown.map(str::to_owned), Message::PickDecodeGpu);
+    let list = picker(
+        focus,
+        DECODE_GPU,
+        names,
+        shown.map(str::to_owned),
+        Message::PickDecodeGpu,
+    );
 
-    section(
-        labelled("Decode on", picker(list.placeholder("automatic"))),
-        true,
-    )
+    section(labelled("Decode on", list.placeholder("automatic")), true)
 }
 
 /// A transform's first line: its switch, its name, its summary, and the
 /// control at its end. That control is the pill that extracts what the
 /// transform edits, or the encode's `copy-plus`
 fn header<'a>(
+    focus: &Focus,
+    id: Id,
     name: &'static str,
     on: bool,
     toggle: impl Fn(bool) -> Message + 'a,
     summary: String,
     action: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    header_line(Some(switch(on, toggle)), name, on, summary, action)
+    header_line(
+        Some(switch(focus, id, on, toggle)),
+        name,
+        on,
+        summary,
+        action,
+    )
 }
 
-/// A switch at the size of a section header's
-fn switch<'a>(on: bool, toggle: impl Fn(bool) -> Message + 'a) -> Element<'a, Message> {
-    toggler(on)
+/// A switch at the size of a section header's. The keys reach it as stop
+/// `id`
+fn switch<'a>(
+    focus: &Focus,
+    id: Id,
+    on: bool,
+    toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    let switch = toggler(on)
         .on_toggle(toggle)
         .size(14)
-        .style(theme::toggler::switch)
-        .into()
+        .style(theme::toggler::switch);
+
+    focus.control(FocusArea::Right, id, switch)
 }
 
 /// The first line of a transform that cannot be off. It shows the
@@ -699,13 +734,19 @@ fn header_line<'a>(
 /// class's colour. It is offered while the output carries the metadata,
 /// and stays while set so it can be cleared
 fn metadata_pill<'a>(
+    focus: &Focus,
+    id: Id,
     spec: &RemuxSpec,
     subject: ExtractRef,
     carried: bool,
     message: Message,
 ) -> Option<Element<'a, Message>> {
     let set = spec.extracts.iter().any(|e| e.subject() == subject);
-    (carried || set).then(|| extract_pill(Some(TrackKind::Video), set, message))
+
+    (carried || set).then(|| {
+        let pill = extract_pill(Some(TrackKind::Video), set, message);
+        focus.control(FocusArea::Right, id, pill)
+    })
 }
 
 /// A picked file's name, for the right of its picker, and a strip with
@@ -763,26 +804,99 @@ fn labelled<'a>(
 /// Wide enough for the longest name, `Active area`
 const LABEL_WIDTH: f32 = 76.0;
 
-/// A picker that shares its line with the rest
-fn picker<'a, T>(
-    list: pick_list::PickList<'a, T, Vec<T>, T, Message, Theme>,
-) -> Element<'a, Message>
+/// A picker that shares its line with the rest. The keys reach it as stop
+/// `id`, and pick from `options` as its list does
+fn picker<'a, 'f, T>(
+    focus: &'f Focus,
+    id: Id,
+    options: Vec<T>,
+    chosen: Option<T>,
+    on_pick: impl Fn(T) -> Message + 'a,
+) -> Picker<'a, 'f, T> {
+    Picker {
+        focus,
+        id,
+        options,
+        chosen,
+        on_pick: Rc::new(on_pick),
+        placeholder: None,
+        opens_dialog: |_| false,
+    }
+}
+
+/// A pick list's settings until `Element::from` builds the pick list and
+/// its stop
+struct Picker<'a, 'f, T> {
+    focus: &'f Focus,
+    id: Id,
+    options: Vec<T>,
+    chosen: Option<T>,
+    on_pick: Rc<dyn Fn(T) -> Message + 'a>,
+    /// What shows while no option is chosen
+    placeholder: Option<&'a str>,
+    /// The options that open a file dialog. The arrows step over them
+    opens_dialog: fn(&T) -> bool,
+}
+
+impl<'a, T> Picker<'a, '_, T> {
+    fn placeholder(self, placeholder: &'a str) -> Self {
+        Picker {
+            placeholder: Some(placeholder),
+            ..self
+        }
+    }
+
+    fn opens_dialog(self, opens_dialog: fn(&T) -> bool) -> Self {
+        Picker {
+            opens_dialog,
+            ..self
+        }
+    }
+}
+
+impl<'a, T> From<Picker<'a, '_, T>> for Element<'a, Message>
 where
     T: ToString + PartialEq + Clone + 'a,
 {
-    list.width(Fill)
-        .font(theme::font::MONO)
-        .text_size(theme::text::MONO)
-        .padding([4, 8])
-        .handle(pick_list::Handle::Static(pick_list::Icon {
-            font: theme::font::ICON,
-            code_point: theme::icon::CHEVRON,
-            size: Some(9.into()),
-            line_height: text::LineHeight::default(),
-            shaping: text::Shaping::Basic,
-        }))
-        .style(theme::pick_list::field)
-        .into()
+    fn from(picker: Picker<'a, '_, T>) -> Self {
+        let Picker {
+            focus,
+            id,
+            options,
+            chosen,
+            on_pick,
+            placeholder,
+            opens_dialog,
+        } = picker;
+        let choices = Choices {
+            labels: options.iter().map(ToString::to_string).collect(),
+            chosen: (chosen.as_ref()).and_then(|chosen| options.iter().position(|o| o == chosen)),
+            opens_dialog: options.iter().map(opens_dialog).collect(),
+            on_pick: {
+                let (options, on_pick) = (options.clone(), on_pick.clone());
+                Box::new(move |index| on_pick(options[index].clone()))
+            },
+        };
+
+        let mut list = pick_list(options, chosen, move |option| on_pick(option))
+            .width(Fill)
+            .font(theme::font::MONO)
+            .text_size(theme::text::MONO)
+            .padding(theme::PICKER_PADDING)
+            .handle(pick_list::Handle::Static(pick_list::Icon {
+                font: theme::font::ICON,
+                code_point: theme::icon::CHEVRON,
+                size: Some(9.into()),
+                line_height: text::LineHeight::default(),
+                shaping: text::Shaping::Basic,
+            }))
+            .style(theme::pick_list::field);
+        if let Some(placeholder) = placeholder {
+            list = list.placeholder(placeholder);
+        }
+
+        focus.picker(FocusArea::Right, id, list, choices)
+    }
 }
 
 /// A typed number. An empty field is zero
@@ -820,8 +934,11 @@ fn number_input<'a>(value: u16, on: impl Fn(u16) -> Message + 'a) -> TextInput<'
         .style(theme::text_input::field)
 }
 
-/// A labelled field for one of a section's offsets or luminances
+/// A labelled field for one of a section's offsets or luminances. The keys
+/// reach it as stop `id`
 fn number<'a>(
+    focus: &Focus,
+    id: Id,
     label: &'static str,
     value: u16,
     on: impl Fn(u16) -> Message + 'a,
@@ -832,15 +949,19 @@ fn number<'a>(
         .style(theme::text::dim)
         .width(28)
         .align_x(Right);
-    row![label, number_input(value, on)]
-        .spacing(4)
-        .align_y(Center)
-        .width(Fill)
-        .into()
+    row![
+        label,
+        focus.field(FocusArea::Right, id, number_input(value, on))
+    ]
+    .spacing(4)
+    .align_y(Center)
+    .width(Fill)
+    .into()
 }
 
-/// A field in a picker's place for a choice that only opens a file dialog
-fn file_field<'a>(label: String, pick: Message) -> Element<'a, Message> {
+/// A field in a picker's place for a choice that only opens a file dialog.
+/// The keys reach it as stop `id`
+fn file_field<'a>(focus: &Focus, id: Id, label: String, pick: Message) -> Element<'a, Message> {
     let content = row![
         mono(label),
         space().width(Fill),
@@ -848,12 +969,13 @@ fn file_field<'a>(label: String, pick: Message) -> Element<'a, Message> {
     ]
     .align_y(Center);
 
-    button(content)
+    let field = button(content)
         .on_press(pick)
         .width(Fill)
         .padding([4, 8])
-        .style(theme::button::field)
-        .into()
+        .style(theme::button::field);
+
+    focus.control(FocusArea::Right, id, field)
 }
 
 /// A class as its section names it
@@ -865,17 +987,32 @@ fn class_name(kind: TrackKind) -> &'static str {
     }
 }
 
+/// What every section of the pane is built from
+#[derive(Clone, Copy)]
+struct SectionInputs<'a, 's> {
+    pane: &'s Pane,
+    spec: &'s RemuxSpec,
+    /// The tracks in the pane's scope
+    tracks: &'s [TrackRef],
+    sources: &'s [MediaInfo],
+    files: &'a HdrMetadataFiles,
+    crop_detections: &'s HashMap<TrackRef, CropDetection>,
+    /// Where the keys go, for the sections' stops
+    focus: &'s Focus,
+}
+
 /// Each transform draws its own widget, with whatever it needs inside.
 /// Only a class-wide one is offered to a class; the rest need their track
-fn widget<'a>(
-    pane: &Pane,
-    offer: Offer,
-    spec: &RemuxSpec,
-    tracks: &[TrackRef],
-    sources: &[MediaInfo],
-    files: &'a HdrMetadataFiles,
-    crop_detections: &HashMap<TrackRef, CropDetection>,
-) -> Option<Element<'a, Message>> {
+fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a, Message>> {
+    let SectionInputs {
+        pane,
+        spec,
+        tracks,
+        sources,
+        files,
+        crop_detections,
+        focus,
+    } = inputs;
     let track = match pane.scope {
         Scope::Track(track) => Some(track),
         Scope::Class(_) => None,
@@ -922,12 +1059,14 @@ fn widget<'a>(
                 cm_v40: rpu.map_or(start_profile.is_some(), |rpu| rpu.dm_version == 2),
             };
             let pill = metadata_pill(
+                focus,
+                dolby_vision::EXTRACT,
                 spec,
                 ExtractRef::Rpu(track),
                 carries_rpu(probed, video, &probe.container),
                 Message::ExtractRpu(track),
             );
-            dolby_vision::view(track, facts, intents, files, pill)
+            dolby_vision::view(track, facts, intents, files, pill, focus)
         }
         Offer::Hdr10Plus {
             present,
@@ -936,36 +1075,38 @@ fn widget<'a>(
             let track = track?;
             let (probe, probed) = probed(track)?;
             let pill = metadata_pill(
+                focus,
+                hdr10plus::EXTRACT,
                 spec,
                 ExtractRef::Hdr10Plus(track),
                 carries_hdr10plus(probed, video, &probe.container),
                 Message::ExtractHdr10Plus(track),
             );
-            hdr10plus::view(track, present, measurable, intents, files, pill)
+            hdr10plus::view(track, present, measurable, intents, files, pill, focus)
         }
         Offer::AudioEncode { .. } => {
             let track = track?;
             let source = sources.get(track.source)?.audio(track.id)?;
-            encode::view(track, source, intents)
+            encode::view(track, source, intents, focus)
         }
         Offer::VideoEncode { fel_default, .. } => {
             let track = track?;
             let (_, probed) = probed(track)?;
             let detection = crop_detections.get(&track);
-            video_encode::view(track, probed, intents, detection, fel_default)
+            video_encode::view(track, probed, intents, detection, fel_default, focus)
         }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
                 .map(|&track| spec.transform(track).and_then(Intents::sync))
                 .collect();
-            sync::view(pane.scope, kind, &syncs, &pane.drafts)
+            sync::view(pane.scope, kind, &syncs, &pane.drafts, focus)
         }
     })
 }
 
 /// `‹ back`, to the job the pane shows otherwise
-fn back<'a>() -> Element<'a, Message> {
-    button(
+fn back<'a>(focus: &Focus) -> Element<'a, Message> {
+    let back = button(
         row![
             theme::icon::glyph(theme::icon::CHEVRON_LEFT).size(theme::text::SMALL),
             text("back").size(theme::text::SMALL),
@@ -975,8 +1116,9 @@ fn back<'a>() -> Element<'a, Message> {
     )
     .on_press(Message::Processing(None))
     .padding([2, 4])
-    .style(theme::button::link)
-    .into()
+    .style(theme::button::link);
+
+    focus.control(FocusArea::Right, BACK, back)
 }
 
 /// A heading word, in the right pane's small semibold

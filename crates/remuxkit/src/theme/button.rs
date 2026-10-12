@@ -2,7 +2,7 @@ use iced::widget::button::{Catalog, Status, Style, StyleFn};
 use iced::{Color, border};
 use remuxkit_core::probe::TrackKind;
 
-use super::{CONTROL_RADIUS, SURFACE_RADIUS, Theme, mix};
+use super::{CONTROL_RADIUS, MAP_RADIUS, SURFACE_RADIUS, Theme, mix};
 
 impl Catalog for Theme {
     type Class<'a> = StyleFn<'a, Theme>;
@@ -113,22 +113,31 @@ pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
 }
 
 /// A row in the file rail or the queue; the active one is raised
-pub fn rail_row(active: bool) -> impl Fn(&Theme, Status) -> Style {
+pub fn rail_row(active: bool, ringed: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);
         Style {
             background: (active || hovered).then(|| theme.surface_raised.into()),
             text_color: theme.text,
+            border: super::container::cursor_ring(theme, ringed),
             ..Style::default()
         }
     }
 }
 
 /// A track's row: a kept track sits on `surface`, an excluded one on the
-/// pane, a borrowed one on the tint of what differs from the source
-pub fn track_row(kept: bool, borrowed: bool) -> impl Fn(&Theme, Status) -> Style {
+/// pane, a borrowed one on the tint of what differs from the source.
+/// `lit` raises it as a hover does. It is lit while its block on the
+/// output map is hovered. The row under the table's cursor is ringed in
+/// the accent
+pub fn track_row(
+    kept: bool,
+    borrowed: bool,
+    lit: bool,
+    cursor: bool,
+) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
-        let hovered = matches!(status, Status::Hovered | Status::Pressed);
+        let hovered = lit || matches!(status, Status::Hovered | Status::Pressed);
         let background = match (kept, borrowed, hovered) {
             (true, false, false) => Some(theme.surface),
             (true, false, true) => Some(theme.surface_raised),
@@ -141,6 +150,61 @@ pub fn track_row(kept: bool, borrowed: bool) -> impl Fn(&Theme, Status) -> Style
         Style {
             background: background.map(Into::into),
             text_color: theme.text,
+            border: super::container::cursor_ring(theme, cursor),
+            ..Style::default()
+        }
+    }
+}
+
+/// How a block of the output map is drawn
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Block {
+    /// In the file the job writes
+    Written,
+    /// Kept, but the job writes no file
+    Unwritten,
+    /// Left out of the output
+    Shed,
+}
+
+/// A block of the output map. A written block is a tint of its class
+/// colour. An unwritten one is an outline of it. A shed block is grey.
+/// `lit` deepens the ground and rings the block as a hover does. It is
+/// lit while the block's row is hovered. `cursor` rings the block in the
+/// accent while the table's cursor is on its row
+pub fn map_block(
+    kind: Option<TrackKind>,
+    block: Block,
+    lit: bool,
+    cursor: bool,
+) -> impl Fn(&Theme, Status) -> Style {
+    move |theme, status| {
+        let lit = lit || matches!(status, Status::Hovered | Status::Pressed);
+        let class = match kind {
+            Some(kind) => theme.class_color(kind),
+            None => theme.neutral,
+        };
+
+        let (ink, ground) = match block {
+            Block::Written => (class, class.scale_alpha(if lit { 0.3 } else { 0.2 })),
+            Block::Unwritten => (class, class.scale_alpha(if lit { 0.14 } else { 0.05 })),
+            Block::Shed => (
+                theme.text_dim,
+                theme.text_dim.scale_alpha(if lit { 0.2 } else { 0.11 }),
+            ),
+        };
+
+        let ring = match (cursor, lit, block) {
+            (true, _, _) => theme.accent,
+            (false, true, _) => ink,
+            (false, false, Block::Unwritten) => class.scale_alpha(0.4),
+            (false, false, Block::Written | Block::Shed) => Color::TRANSPARENT,
+        };
+
+        Style {
+            background: Some(ground.into()),
+            text_color: ink,
+            border: border::rounded(MAP_RADIUS).width(1).color(ring),
             ..Style::default()
         }
     }

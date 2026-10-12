@@ -1,16 +1,20 @@
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
+use iced::widget::{Id, button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Center, Fill};
 use remuxkit_core::job::JobOutcome;
 use remuxkit_core::plan::StepKind;
 use remuxkit_core::probe::MediaInfo;
 use remuxkit_core::probe::display::{format_duration, format_size};
 
-use super::{App, Message, RAIL_PADDING};
+use super::{App, Message, RAIL_PADDING, rail_row_id};
 use crate::files::{FileEntry, JobState, Probe, describe};
+use crate::focus::{Area, RAIL};
 use crate::jobs;
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, mono};
+
+/// The stop of the card that adds files
+const ADD_FILES: Id = Id::new("rail.add_files");
 
 impl App {
     pub(super) fn files_rail(&self) -> Element<'_, Message> {
@@ -28,6 +32,7 @@ impl App {
             .width(Fill)
             .padding([9, 10])
             .style(theme::button::drop_zone(self.drag_over));
+        let drop_zone = self.focus.control(Area::Rail, ADD_FILES, drop_zone);
 
         let rows = self
             .files
@@ -39,6 +44,11 @@ impl App {
                 theme::scrollable::thin_scrollbar(),
             ))
             .height(Fill);
+        // an empty list is no stop, since nothing in it could show the focus
+        let list: Element<'_, Message> = match self.files.iter().next().is_none() {
+            true => list.into(),
+            false => self.focus.region(Area::Rail, RAIL, false, list),
+        };
 
         container(column![drop_zone, list, self.tools_footer()].spacing(12))
             .width(Fill)
@@ -124,12 +134,15 @@ impl App {
             container(body).width(Fill).padding([8, 10]),
         ];
 
-        button(body)
+        // the open file is the one the rail's keys are on
+        let ringed = active && self.focus.rings(&RAIL);
+        let row = button(body)
             .on_press(Message::Select(file.id))
             .width(Fill)
             .padding(0)
-            .style(theme::button::rail_row(active))
-            .into()
+            .style(theme::button::rail_row(active, ringed));
+
+        container(row).id(rail_row_id(file.id)).into()
     }
 
     /// Under a hairline at the rail's foot: the tools, a spinner while they

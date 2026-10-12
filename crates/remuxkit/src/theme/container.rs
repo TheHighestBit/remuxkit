@@ -1,7 +1,11 @@
 use iced::widget::container::{Catalog, Style, StyleFn, transparent};
-use iced::{Color, border};
+use iced::{Border, Color, border};
+use remuxkit_core::probe::TrackKind;
 
-use super::{CONTROL_RADIUS, SURFACE_RADIUS, Theme, float_shadow};
+use super::{
+    CONTROL_RADIUS, FOCUS_RING_GAP, FOCUS_RING_WIDTH, MAP_RADIUS, SURFACE_RADIUS, Theme,
+    float_shadow,
+};
 
 impl Catalog for Theme {
     type Class<'a> = StyleFn<'a, Theme>;
@@ -73,6 +77,59 @@ pub fn transform(on: bool) -> impl Fn(&Theme) -> Style {
             Style::default()
         }
     }
+}
+
+/// The 2px edge of an output map block in its class colour. It tops a
+/// written block, and underlines a block whose track is also extracted
+pub fn map_edge(kind: Option<TrackKind>) -> impl Fn(&Theme) -> Style {
+    move |theme| {
+        let class = match kind {
+            Some(kind) => theme.class_color(kind),
+            None => theme.neutral,
+        };
+
+        Style::default().background(class)
+    }
+}
+
+/// Where the output map will be, while the probe is out
+pub fn map_placeholder(theme: &Theme) -> Style {
+    Style::default()
+        .background(theme.surface)
+        .border(border::rounded(MAP_RADIUS))
+}
+
+/// A row that is not a button. It is raised while its block on the
+/// output map is hovered. It is ringed while the table's cursor is on it
+pub fn table_row(lit: bool, cursor: bool) -> impl Fn(&Theme) -> Style {
+    move |theme| Style {
+        background: lit.then(|| theme.surface_raised.into()),
+        border: cursor_ring(theme, cursor),
+        ..Style::default()
+    }
+}
+
+/// A group row of the track table, ringed while the table's cursor is on
+/// it
+pub fn group_row(cursor: bool) -> impl Fn(&Theme) -> Style {
+    move |theme| rail(theme).border(cursor_ring(theme, cursor))
+}
+
+/// The ring of the row under the table's cursor, and no border elsewhere
+pub fn cursor_ring(theme: &Theme, cursor: bool) -> Border {
+    if cursor {
+        border::width(FOCUS_RING_WIDTH).color(theme.accent)
+    } else {
+        Border::default()
+    }
+}
+
+/// The ring around the control that holds the focus. It stands
+/// `FOCUS_RING_GAP` outside the control
+pub fn focus_ring(theme: &Theme) -> Border {
+    border::rounded(CONTROL_RADIUS + FOCUS_RING_GAP)
+        .width(FOCUS_RING_WIDTH)
+        .color(theme.accent)
 }
 
 /// An attachment's cover slot while no cover has loaded

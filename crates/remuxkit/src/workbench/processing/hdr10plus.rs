@@ -1,8 +1,9 @@
 use iced::Center;
-use iced::widget::{column, pick_list, row};
+use iced::widget::{Id, column, row};
 use remuxkit_core::spec::{Hdr10Plus, HdrMetadataFiles, Intents, TrackRef};
 
 use super::{HdrFilePurpose, VideoEdit};
+use crate::focus::Focus;
 use crate::theme::Element;
 use crate::workbench::Message;
 
@@ -34,6 +35,12 @@ impl std::fmt::Display for Hdr10PlusChoice {
     }
 }
 
+/// The stop of the section's extract pill
+pub(super) const EXTRACT: Id = Id::new("processing.hdr10plus.extract");
+const SWITCH: Id = Id::new("processing.hdr10plus");
+const METADATA: Id = Id::new("processing.hdr10plus.metadata");
+const FILE: Id = Id::new("processing.hdr10plus.file");
+
 /// The HDR10+ section: the switch, what the output carries, and the
 /// extraction. While on, the metadata is dropped, taken from a file or
 /// measured. On a track whose frames carry none, the switch sets a
@@ -46,6 +53,7 @@ pub(super) fn view<'a>(
     intents: Option<&Intents>,
     files: &HdrMetadataFiles,
     extract: Option<Element<'a, Message>>,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let set = intents
         .and_then(Intents::video)
@@ -60,6 +68,8 @@ pub(super) fn view<'a>(
         (Some(Hdr10Plus::File(_) | Hdr10Plus::Measured), false) => "added",
     };
     let header = super::header(
+        focus,
+        SWITCH,
         "HDR10+",
         on,
         move |on| Message::VideoEdit(track, VideoEdit::Hdr10Plus(on)),
@@ -79,7 +89,8 @@ pub(super) fn view<'a>(
         .collect();
     let mut line = row![].spacing(8).align_y(Center);
     if choices == [Hdr10PlusChoice::File] {
-        line = line.push(super::file_field(Hdr10PlusChoice::File.to_string(), pick));
+        let label = Hdr10PlusChoice::File.to_string();
+        line = line.push(super::file_field(focus, FILE, label, pick));
     } else {
         let chosen = match set {
             Hdr10Plus::Drop => Hdr10PlusChoice::Drop,
@@ -88,13 +99,20 @@ pub(super) fn view<'a>(
         };
         // a drop on a track without HDR10+ shows no choice
         let chosen = Some(chosen).filter(|chosen| choices.contains(chosen));
-        let choice = pick_list(choices, chosen, move |choice| match choice {
-            Hdr10PlusChoice::Drop => Message::VideoEdit(track, VideoEdit::Hdr10Plus(true)),
-            Hdr10PlusChoice::File => Message::PickFile(track, HdrFilePurpose::Hdr10Plus),
-            Hdr10PlusChoice::Measure => Message::VideoEdit(track, VideoEdit::MeasureHdr10Plus),
-        })
-        .placeholder("none");
-        line = line.push(super::picker(choice));
+        let choice = super::picker(
+            focus,
+            METADATA,
+            choices,
+            chosen,
+            move |choice| match choice {
+                Hdr10PlusChoice::Drop => Message::VideoEdit(track, VideoEdit::Hdr10Plus(true)),
+                Hdr10PlusChoice::File => Message::PickFile(track, HdrFilePurpose::Hdr10Plus),
+                Hdr10PlusChoice::Measure => Message::VideoEdit(track, VideoEdit::MeasureHdr10Plus),
+            },
+        )
+        .placeholder("none")
+        .opens_dialog(|choice| *choice == Hdr10PlusChoice::File);
+        line = line.push(choice);
     }
     let mut failure = None;
     if let Some(path) = set.file() {

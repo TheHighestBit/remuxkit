@@ -1,5 +1,5 @@
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, text_input};
+use iced::widget::{Id, button, column, container, row, text_input};
 use iced::{Center, Fill, FillPortion, Right};
 use remuxkit_core::probe::display::{format_bitrate, format_duration, format_size};
 use remuxkit_core::probe::{AudioTrack, MediaInfo, SpatialAudio, Track, VideoTrack};
@@ -10,11 +10,16 @@ use super::labels::{
 };
 use super::{Message, TITLE_PADDING};
 use crate::files::FileEntry;
+use crate::focus::{Area, Focus};
 use crate::theme::{self, Element};
 use crate::widgets::{self, Chip, fact, mono};
 
 /// The title box; the file name is the usual title and fits this
 const TITLE_WIDTH: f32 = 480.0;
+
+const TITLE: Id = Id::new("header.title");
+const TITLE_RESET: Id = Id::new("header.title_reset");
+const USE_FILE_NAME: Id = Id::new("header.use_file_name");
 
 /// The container title with the source path beside it, then one line of
 /// colour-coded facts. `locked` while a job runs
@@ -23,6 +28,7 @@ pub(super) fn header<'a>(
     info: &'a MediaInfo,
     spec: &'a RemuxSpec,
     locked: bool,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let source = info.container.title.as_deref();
     let title = match &spec.title {
@@ -42,6 +48,11 @@ pub(super) fn header<'a>(
         })
         .padding(TITLE_PADDING)
         .style(theme::text_input::title(empty));
+    // a locked title takes no typing, so the keys pass it by
+    let title: Element<'_, Message> = match locked {
+        true => title.into(),
+        false => focus.field(Area::Workbench, TITLE, title),
+    };
 
     let mut line = row![
         container(title)
@@ -53,12 +64,11 @@ pub(super) fn header<'a>(
 
     if !locked {
         if spec.title != Edit::Keep {
-            line = line.push(
-                button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
-                    .on_press_with(move || Message::Title(source.unwrap_or("").to_owned()))
-                    .padding([1, 2])
-                    .style(theme::button::ghost),
-            );
+            let reset = button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
+                .on_press_with(move || Message::Title(source.unwrap_or("").to_owned()))
+                .padding([1, 2])
+                .style(theme::button::ghost);
+            line = line.push(focus.control(Area::Workbench, TITLE_RESET, reset));
         }
 
         if empty {
@@ -66,11 +76,16 @@ pub(super) fn header<'a>(
                 .path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned());
-            line = line.push(
-                widgets::small_button("use file name")
-                    .on_press_maybe(stem.map(Message::Title))
-                    .style(theme::button::secondary),
-            );
+            let has_stem = stem.is_some();
+            let use_file_name = widgets::small_button("use file name")
+                .on_press_maybe(stem.map(Message::Title))
+                .style(theme::button::secondary);
+            line = line.push(focus.control_if(
+                has_stem,
+                Area::Workbench,
+                USE_FILE_NAME,
+                use_file_name,
+            ));
         }
     }
 

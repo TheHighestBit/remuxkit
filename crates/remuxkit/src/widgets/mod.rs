@@ -1,8 +1,13 @@
 mod cover;
 mod inert;
 mod lead;
+mod press;
+mod reveal;
 pub mod sortable;
 mod spinner;
+pub mod stop;
+#[cfg(test)]
+mod stop_tests;
 
 use std::time::Duration;
 
@@ -13,6 +18,8 @@ use iced::{Center, Color, Fill, Padding, Shrink};
 pub use cover::cover;
 pub use inert::inert;
 pub use lead::lead;
+pub use press::press_when;
+pub use reveal::reveal;
 pub use spinner::{Clock, spinner};
 
 use crate::theme::{self, Element, Theme};

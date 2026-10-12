@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use iced::widget::text::{LineHeight, Wrapping};
-use iced::widget::{Id, button, column, combo_box, container, row, space, text, text_input};
+use iced::widget::{
+    Id, button, column, combo_box, container, mouse_area, row, space, text, text_input,
+};
 use iced::{Center, Color, Fill, Padding, Right};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::display::{format_bitrate, format_fps, format_khz, format_size};
@@ -14,6 +16,7 @@ use remuxkit_core::spec::{
     derived_baseline, kbps_label,
 };
 
+use super::keys::CursorRow;
 use super::labels::{
     audio_format, channels_label, codec_label, extended_surround_chip, hdr_chips, layout,
     short_layout, spatial_tip,
@@ -134,6 +137,8 @@ pub(super) struct TrackRow<'a> {
     /// Every flag's effective state, in [`TrackFlag::ALL`] order
     pub(super) flags: Vec<(TrackFlag, bool)>,
     pub(super) warnings: Vec<String>,
+    /// The table's keys act on this row
+    pub(super) cursor: bool,
 }
 
 /// The row of the video track `v`. With an `encode`, FORMAT shows what the
@@ -307,6 +312,7 @@ pub(super) fn track_row<'a>(
         language,
         flags,
         warnings,
+        cursor,
     } = r;
     let borrowed = id.is_some_and(|r| r.source != 0);
     // a borrowed row and a derived row leave through their ×
@@ -393,30 +399,34 @@ pub(super) fn track_row<'a>(
         // the tag is the box's selection, which shows while the box is not
         // focused: the typed text lives in the state every row shares, so
         // a closed box must never display it
-        (Some(id), Some(language)) => combo_box(
-            &state.language_picker,
-            language,
-            Some(&Entry::bare(language)),
-            move |l| Message::Language(id, l),
-        )
-        .on_close(Message::LanguagePickerClosed)
-        .width(LANG)
-        .size(theme::text::MONO)
-        .font(theme::font::MONO)
-        // the small controls' height, with the menu's entries as tall
-        .line_height(LineHeight::Absolute(
-            (theme::CONTROL_HEIGHT - 2.0 * LANG_PAD_Y).into(),
-        ))
-        .padding([LANG_PAD_Y, 7.0])
-        .icon(text_input::Icon {
-            font: theme::font::ICON,
-            code_point: theme::icon::CHEVRON,
-            size: Some(9.into()),
-            spacing: 6.0,
-            side: text_input::Side::Right,
-        })
-        .menu_style(theme::menu::default)
-        .into(),
+        (Some(id), Some(language)) => widgets::press_when(
+            state.language_open == Some(id),
+            combo_box(
+                &state.language_picker,
+                language,
+                Some(&Entry::bare(language)),
+                move |l| Message::Language(id, l),
+            )
+            .on_input(Message::LanguageTyped)
+            .on_open(Message::LanguagePickerOpened)
+            .on_close(Message::LanguagePickerClosed)
+            .width(LANG)
+            .size(theme::text::MONO)
+            .font(theme::font::MONO)
+            // the small controls' height, with the menu's entries as tall
+            .line_height(LineHeight::Absolute(
+                (theme::CONTROL_HEIGHT - 2.0 * LANG_PAD_Y).into(),
+            ))
+            .padding([LANG_PAD_Y, 7.0])
+            .icon(text_input::Icon {
+                font: theme::font::ICON,
+                code_point: theme::icon::CHEVRON,
+                size: Some(9.into()),
+                spacing: 6.0,
+                side: text_input::Side::Right,
+            })
+            .menu_style(theme::menu::default),
+        ),
         // where the box shows its tag
         (None, Some(language)) => container(mono(language.to_owned()).style(ink))
             .padding([0, 8])
@@ -490,25 +500,42 @@ pub(super) fn track_row<'a>(
         .chain(warnings.into_iter().map(|w| row_strip(w, |t| t.warning)))
         .collect();
 
-    table_row(
+    let row = table_row(
         column([line.into()].into_iter().chain(more.map(Into::into)))
             .spacing(8)
             .into(),
         id.filter(|_| toggles).map(Message::Toggle),
         kept,
         borrowed,
+        id.is_some() && state.hovered == id,
+        id.map(|id| (CursorRow::Track(id).id(), cursor)),
         strips,
-    )
+    );
+
+    // the row and its block on the output map light up together
+    match id {
+        Some(id) => mouse_area(row)
+            .on_enter(Message::Hover(id, true))
+            .on_exit(Message::Hover(id, false))
+            .into(),
+        None => row,
+    }
 }
 
-/// Formats the row's body and wraps it in a button if `on_press` is set
+/// Formats the row's body and wraps it in a button if `on_press` is set.
+/// `lit` raises the row as a hover does. `cursor` holds the row's id and
+/// whether the table's cursor is on the row. The keys scroll the row into
+/// view by the id. The cursor rings the row
 pub(super) fn table_row<'a>(
     cells: Element<'a, Message>,
     on_press: Option<Message>,
     kept: bool,
     borrowed: bool,
+    lit: bool,
+    cursor: Option<(Id, bool)>,
     strips: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    let (id, ringed) = cursor.map_or((None, false), |(id, ringed)| (Some(id), ringed));
     let body: Element<'_, Message> = if borrowed {
         // the rule takes its width out of the padding, so the cells stay
         // on the table's columns
@@ -532,9 +559,18 @@ pub(super) fn table_row<'a>(
             .on_press(message)
             .width(Fill)
             .padding(0)
-            .style(theme::button::track_row(kept, borrowed))
+            .style(theme::button::track_row(kept, borrowed, lit, ringed))
             .into(),
-        None => body,
+        None => container(body)
+            .width(Fill)
+            .style(theme::container::table_row(lit, ringed))
+            .into(),
+    };
+    // the grip of a sortable row stands by its first block, so the id
+    // goes on the card alone
+    let card = match id {
+        Some(id) => container(card).id(id).into(),
+        None => card,
     };
 
     column(

@@ -4,6 +4,7 @@
 mod app;
 mod covers;
 mod files;
+mod focus;
 mod jobs;
 mod theme;
 mod widgets;

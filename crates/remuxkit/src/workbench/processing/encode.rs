@@ -1,10 +1,11 @@
-use iced::widget::{column, pick_list};
+use iced::widget::{Id, column};
 use remuxkit_core::probe::AudioTrack;
 use remuxkit_core::spec::{
     AudioCodec, AudioEncode, AudioIntents, Downmix, Intents, Takes, TrackRef, exceeds_flac,
     kbps_label,
 };
 
+use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::Message;
@@ -201,11 +202,21 @@ fn summary(source: &AudioTrack, encode: Option<AudioEncode>) -> String {
     }
 }
 
+const SWITCH: Id = Id::new("processing.audio_encode");
+const ADD_COPY: Id = Id::new("processing.audio_encode.add_copy");
+const CODEC: Id = Id::new("processing.audio_encode.codec");
+const BITRATE: Id = Id::new("processing.audio_encode.bitrate");
+const CHANNELS: Id = Id::new("processing.audio_encode.channels");
+
 /// The header's button that adds a track derived from `track`
-fn add_encoded_copy<'a>(track: TrackRef) -> Element<'a, Message> {
+fn add_encoded_copy<'a>(focus: &Focus, track: TrackRef) -> Element<'a, Message> {
     let add = widgets::glyph_button(theme::icon::COPY_PLUS).on_press(Message::AddDerived(track));
 
-    widgets::hinted(add, "add encoded copy")
+    focus.control(
+        FocusArea::Right,
+        ADD_COPY,
+        widgets::hinted(add, "add encoded copy"),
+    )
 }
 
 /// The encode section: the switch, then the codec, the rate and the
@@ -218,6 +229,7 @@ pub(super) fn view<'a>(
     track: TrackRef,
     source: &AudioTrack,
     intents: Option<&Intents>,
+    focus: &Focus,
 ) -> Element<'a, Message> {
     let set = intents.and_then(Intents::audio_encode);
     let edit = move |edit| Message::AudioEdit(track, edit);
@@ -226,33 +238,41 @@ pub(super) fn view<'a>(
         super::switchless_header("Encode", summary)
     } else {
         super::header(
+            focus,
+            SWITCH,
             "Encode",
             set.is_some(),
             move |on| edit(AudioEdit::Encode(on)),
             summary,
-            Some(add_encoded_copy(track)),
+            Some(add_encoded_copy(focus, track)),
         )
     };
     let Some(encode) = set else {
         return super::section(header, false);
     };
 
-    let codec = pick_list(AudioCodec::ALL.to_vec(), Some(encode.codec), move |codec| {
-        edit(AudioEdit::Codec(codec))
-    });
-    let mut body = column![header, super::labelled("Codec", super::picker(codec))].spacing(8);
+    let codec = super::picker(
+        focus,
+        CODEC,
+        AudioCodec::ALL.to_vec(),
+        Some(encode.codec),
+        move |codec| edit(AudioEdit::Codec(codec)),
+    );
+    let mut body = column![header, super::labelled("Codec", codec)].spacing(8);
 
     // a rate set outside the picker is listed too, so the picker shows it
     let mut rates = rate_presets(encode, source);
     rates.extend(encode.bitrate_kbps.filter(|kbps| !rates.contains(kbps)));
     rates.sort_unstable();
     if !rates.is_empty() {
-        let rate = pick_list(
+        let rate = super::picker(
+            focus,
+            BITRATE,
             rates.into_iter().map(Kbps).collect::<Vec<_>>(),
             encode.bitrate_kbps.map(Kbps),
             move |Kbps(kbps)| edit(AudioEdit::Bitrate(kbps)),
         );
-        body = body.push(super::labelled("Bitrate", super::picker(rate)));
+        body = body.push(super::labelled("Bitrate", rate));
     }
 
     let entry = |downmix| Channels {
@@ -266,10 +286,14 @@ pub(super) fn view<'a>(
         .collect();
     if entries.len() > 1 {
         let chosen = Some(entry(encode.downmix)).filter(|chosen| entries.contains(chosen));
-        let mix = pick_list(entries, chosen, move |channels: Channels| {
-            edit(AudioEdit::Downmix(channels.downmix))
-        });
-        body = body.push(super::labelled("Channels", super::picker(mix)));
+        let mix = super::picker(
+            focus,
+            CHANNELS,
+            entries,
+            chosen,
+            move |channels: Channels| edit(AudioEdit::Downmix(channels.downmix)),
+        );
+        body = body.push(super::labelled("Channels", mix));
     }
 
     super::section(body, true)

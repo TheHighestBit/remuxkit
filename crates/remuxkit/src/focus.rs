@@ -1,0 +1,338 @@
+use iced::keyboard::key::Named;
+use iced::keyboard::{Key, Modifiers};
+use iced::widget::{Id, TextInput};
+
+use crate::theme::{Element, Theme};
+use crate::widgets::stop::{Choices, DrawnStop, StopFlags, StopKind, picker_stop, stop};
+
+/// The track table's stop. Its keys move the row cursor
+pub const TABLE: Id = Id::new("focus.table");
+/// The stop of the rail's list of files. Its keys change the open file
+pub const RAIL: Id = Id::new("focus.rail");
+/// The stop of the QUEUE pane's list. Its keys change the open file and
+/// reorder the queue
+pub const QUEUE: Id = Id::new("focus.queue");
+
+/// The part of the window a stop is in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    Rail,
+    Workbench,
+    /// The jobs pane, or PROCESSING in its place
+    Right,
+    Queue,
+}
+
+/// Whether the focus shows
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// A key showed it, so its ring shows
+    Shown,
+    /// A press moved it. Its ring hides, but the next key acts on it
+    Placed,
+    /// Its ring hides, and the next key only shows it
+    Hidden,
+}
+
+/// Where the keys go, and whether that shows
+#[derive(Debug, Clone, PartialEq)]
+pub struct Focus {
+    /// The stop that holds the focus. It can be a stop that is gone
+    pub at: Id,
+    /// The area of that stop
+    pub area: Area,
+    /// The stop's place among the stops of its area. A key on a gone stop
+    /// goes to the stop at this place. On the table it is 0, as the table
+    /// is never gone while the area's other stops are there
+    pub place: usize,
+    pub seen: Seen,
+}
+
+impl Default for Focus {
+    fn default() -> Focus {
+        Focus::table(Seen::Hidden)
+    }
+}
+
+/// A key that moves the focus from stop to stop
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusMove {
+    /// Tab and Shift+Tab, through the whole window and round
+    Window { forward: bool },
+    /// ↑ and ↓, within the area of the stop, stopping at its ends
+    Area { forward: bool },
+}
+
+impl Focus {
+    /// The focus on the track table
+    pub fn table(seen: Seen) -> Focus {
+        Focus {
+            at: TABLE,
+            area: Area::Workbench,
+            place: 0,
+            seen,
+        }
+    }
+
+    /// The focus on the list region `id` in `area`: the rail's files or the
+    /// queue's. The list comes after its area's one button
+    pub fn list(id: Id, area: Area, seen: Seen) -> Focus {
+        Focus {
+            at: id,
+            area,
+            place: 1,
+            seen,
+        }
+    }
+
+    /// The focus on `drawn`
+    pub fn on(drawn: &DrawnStop, seen: Seen) -> Focus {
+        Focus {
+            at: drawn.id.clone(),
+            area: drawn.area,
+            place: drawn.place,
+            seen,
+        }
+    }
+
+    /// The focus is on stop `id`
+    pub fn holds(&self, id: &Id) -> bool {
+        self.at == *id
+    }
+
+    pub fn on_table(&self) -> bool {
+        self.holds(&TABLE)
+    }
+
+    /// The focus is on stop `id`, and it shows
+    pub fn rings(&self, id: &Id) -> bool {
+        self.holds(id) && self.seen == Seen::Shown
+    }
+
+    /// How stop `id` draws and takes keys. A disabled control is no stop
+    fn flags(&self, id: &Id, enabled: bool) -> StopFlags {
+        let holds = enabled && self.holds(id);
+        StopFlags {
+            // the first key after the focus hid only shows it
+            takes_keys: holds && self.seen != Seen::Hidden,
+            ring: holds && self.seen == Seen::Shown,
+            listed: enabled,
+            region_ring: false,
+        }
+    }
+
+    /// A button or a switch in `area` that Enter and Space press
+    pub fn control<'a, Message: 'a>(
+        &self,
+        area: Area,
+        id: impl Into<Id>,
+        control: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        self.control_if(true, area, id, control)
+    }
+
+    /// A button in `area` that is a stop while `enabled`. Tab passes over a
+    /// disabled button
+    pub fn control_if<'a, Message: 'a>(
+        &self,
+        enabled: bool,
+        area: Area,
+        id: impl Into<Id>,
+        control: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let id = id.into();
+        let flags = self.flags(&id, enabled);
+        stop(id, area, StopKind::Control, flags, control)
+    }
+
+    /// A text field in `area`. Its text input takes the id `id`, which the
+    /// keys give the typing to
+    pub fn field<'a, Message: Clone + 'a>(
+        &self,
+        area: Area,
+        id: impl Into<Id>,
+        input: TextInput<'a, Message, Theme>,
+    ) -> Element<'a, Message> {
+        let id = id.into();
+        let flags = self.flags(&id, true);
+        stop(id.clone(), area, StopKind::Field, flags, input.id(id))
+    }
+
+    /// A pick list in `area`, which the keys pick from by `choices`
+    pub fn picker<'a, Message: 'a>(
+        &self,
+        area: Area,
+        id: impl Into<Id>,
+        list: impl Into<Element<'a, Message>>,
+        choices: Choices<'a, Message>,
+    ) -> Element<'a, Message> {
+        let id = id.into();
+        let flags = self.flags(&id, true);
+        picker_stop(id, area, flags, list, choices)
+    }
+
+    /// A part of the window in `area` whose keys the app routes. Its rows
+    /// show the focus, and it draws a ring of its own only with
+    /// `ring_itself`, when no row can
+    pub fn region<'a, Message: 'a>(
+        &self,
+        area: Area,
+        id: impl Into<Id>,
+        ring_itself: bool,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let id = id.into();
+        let flags = StopFlags {
+            region_ring: ring_itself,
+            ..self.flags(&id, true)
+        };
+        stop(id, area, StopKind::Region, flags, content)
+    }
+}
+
+/// The move a key makes from the stop `here`, if it moves the focus. ↑
+/// and ↓ move in the right pane and out of a field. Elsewhere the lists
+/// take them
+pub fn focus_move(key: &Key, modifiers: Modifiers, here: Option<&DrawnStop>) -> Option<FocusMove> {
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+
+    let arrows = here.is_some_and(|s| s.area == Area::Right || s.kind == StopKind::Field);
+    match key.as_ref() {
+        Key::Named(Named::Tab) => Some(FocusMove::Window {
+            forward: !modifiers.shift(),
+        }),
+        Key::Named(Named::ArrowUp) if arrows => Some(FocusMove::Area { forward: false }),
+        Key::Named(Named::ArrowDown) if arrows => Some(FocusMove::Area { forward: true }),
+        _ => None,
+    }
+}
+
+/// The stop that `step` moves the focus to from the stop at `here` in
+/// `stops`, which are in the order they are drawn
+pub fn next_stop(stops: &[DrawnStop], here: usize, step: FocusMove) -> Option<&DrawnStop> {
+    let n = stops.len();
+    match step {
+        FocusMove::Window { forward: true } => stops.get((here + 1) % n),
+        FocusMove::Window { forward: false } => stops.get((here + n - 1) % n),
+        FocusMove::Area { forward } => {
+            let area = stops.get(here)?.area;
+            let mut same = (stops.iter().enumerate()).filter(|(_, s)| s.area == area);
+            let to = match forward {
+                true => same.find(|&(i, _)| i > here),
+                false => same.rfind(|&(i, _)| i < here),
+            };
+
+            to.map(|(_, s)| s)
+        }
+    }
+}
+
+/// The stop the focus goes to once its own stop is gone. It is the stop at
+/// the focus's place in its area, or else the area's last stop. With no
+/// stop left in the area, it is the table, or else the first stop
+pub fn stand_in<'a>(stops: &'a [DrawnStop], focus: &Focus) -> Option<&'a DrawnStop> {
+    let same: Vec<&DrawnStop> = stops.iter().filter(|s| s.area == focus.area).collect();
+    let in_area = same.get(focus.place).or(same.last()).copied();
+
+    in_area
+        .or_else(|| stops.iter().find(|s| s.id == TABLE))
+        .or(stops.first())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drawn(id: Id, area: Area, place: usize) -> DrawnStop {
+        DrawnStop {
+            id,
+            area,
+            kind: StopKind::Control,
+            place,
+        }
+    }
+
+    fn stops() -> Vec<DrawnStop> {
+        vec![
+            drawn(TABLE, Area::Workbench, 0),
+            drawn(id("a"), Area::Right, 0),
+            drawn(id("b"), Area::Right, 1),
+            drawn(id("q"), Area::Queue, 0),
+        ]
+    }
+
+    fn id(s: &'static str) -> Id {
+        Id::new(s)
+    }
+
+    fn to(here: usize, step: FocusMove) -> Option<Id> {
+        next_stop(&stops(), here, step).map(|s| s.id.clone())
+    }
+
+    #[test]
+    fn tab_goes_round_the_window() {
+        let next = FocusMove::Window { forward: true };
+        let back = FocusMove::Window { forward: false };
+        assert_eq!(to(0, next), Some(id("a")));
+        assert_eq!(to(3, next), Some(TABLE), "round again");
+        assert_eq!(to(0, back), Some(id("q")));
+    }
+
+    #[test]
+    fn the_arrows_stay_in_the_area() {
+        let down = FocusMove::Area { forward: true };
+        let up = FocusMove::Area { forward: false };
+        assert_eq!(to(1, down), Some(id("b")));
+        assert_eq!(to(2, down), None, "the area's end holds");
+        assert_eq!(to(2, up), Some(id("a")));
+        assert_eq!(to(1, up), None);
+    }
+
+    #[test]
+    fn a_gone_stop_leaves_the_focus_to_its_neighbour() {
+        let gone = |area, place| Focus {
+            at: id("gone"),
+            area,
+            place,
+            seen: Seen::Shown,
+        };
+        let stand_in = |focus| stand_in(&stops(), &focus).map(|s| s.id.clone());
+        assert_eq!(stand_in(gone(Area::Right, 1)), Some(id("b")), "its place");
+        assert_eq!(
+            stand_in(gone(Area::Right, 5)),
+            Some(id("b")),
+            "the area's last"
+        );
+        assert_eq!(stand_in(gone(Area::Rail, 0)), Some(TABLE), "an empty area");
+    }
+
+    #[test]
+    fn the_arrows_move_in_the_right_pane_and_out_of_a_field() {
+        let none = Modifiers::empty();
+        let down = Key::Named(Named::ArrowDown);
+        let right = drawn(id("a"), Area::Right, 0);
+        assert_eq!(
+            focus_move(&down, none, Some(&right)),
+            Some(FocusMove::Area { forward: true })
+        );
+        assert_eq!(focus_move(&down, none, Some(&stops()[0])), None);
+        let title = DrawnStop {
+            kind: StopKind::Field,
+            ..drawn(id("title"), Area::Workbench, 0)
+        };
+        assert_eq!(
+            focus_move(&down, none, Some(&title)),
+            Some(FocusMove::Area { forward: true })
+        );
+        assert_eq!(
+            focus_move(&Key::Named(Named::Tab), Modifiers::SHIFT, None),
+            Some(FocusMove::Window { forward: false })
+        );
+        assert_eq!(
+            focus_move(&Key::Named(Named::Tab), Modifiers::CTRL, None),
+            None
+        );
+    }
+}
