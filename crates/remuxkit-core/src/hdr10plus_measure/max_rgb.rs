@@ -801,7 +801,7 @@ mod tests {
                         rows
                     };
                     let scalar = converted_rows(RowKernel::Scalar);
-                    for level in super::super::simd_levels() {
+                    for level in crate::testing::simd_levels() {
                         let simd = converted_rows(RowKernel::Simd(level));
                         for (index, (simd, scalar)) in simd.iter().zip(&scalar).enumerate() {
                             assert_eq!(

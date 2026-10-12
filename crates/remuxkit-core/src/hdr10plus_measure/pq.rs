@@ -277,7 +277,7 @@ mod tests {
                 .collect()
         };
         let (e_fours, linear_fours) = (fours(&e_values), fours(&linear_values));
-        for level in super::super::simd_levels() {
+        for level in crate::testing::simd_levels() {
             for &four in &e_fours {
                 let scalar = four.map(|e| eotf.linear(e).to_bits());
                 let vector = dispatch!(level, simd => {

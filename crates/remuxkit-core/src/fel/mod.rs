@@ -13,6 +13,7 @@ use std::thread;
 
 use dolby_vision::rpu::rpu_data_header::RpuDataHeader;
 use dolby_vision::rpu::rpu_data_mapping::RpuDataMapping;
+use fearless_simd::{Level, dispatch};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
@@ -88,6 +89,8 @@ pub(crate) struct Composer {
     height: usize,
     band_count: usize,
     workers: ThreadPool,
+    /// The CPU's best SIMD level
+    level: Level,
 }
 
 /// How one RPU composes a frame
@@ -324,6 +327,7 @@ impl Composer {
             height,
             band_count,
             workers,
+            level: Level::new(),
         })
     }
 
@@ -386,8 +390,9 @@ impl Composer {
         let bands = band_rows(self.height, self.band_count);
         let outputs = band_outputs(out, self.width, self.height, &bands);
         self.workers.install(|| {
-            (bands.into_par_iter().zip(outputs))
-                .for_each(|(rows, output)| frame.compose_band(rows, output));
+            (bands.into_par_iter().zip(outputs)).for_each(|(rows, output)| {
+                dispatch!(self.level, _ => frame.compose_band(rows, output));
+            });
         });
 
         Ok(())
@@ -396,7 +401,12 @@ impl Composer {
 
 impl Frame<'_> {
     /// Composes the luma rows `rows` and the chroma rows beside them into
-    /// `output`
+    /// `output`.
+    ///
+    /// It is inlined into each SIMD level's arm of `dispatch!`, so its loops
+    /// vectorize for that level. Each function that loops over a row's
+    /// samples is inlined too
+    #[inline(always)]
     fn compose_band(&self, rows: Range<usize>, output: BandOutput<'_>) {
         let width = self.width;
         let chroma_width = width / 2;
@@ -455,6 +465,7 @@ impl Frame<'_> {
 
     /// Adds the residual of `component`'s row `row` to `sums`, when the
     /// frame keeps the residual. `vertical` and `el_row` are scratch space
+    #[inline(always)]
     fn add_residual(
         &self,
         component: PictureComponent,
@@ -532,6 +543,7 @@ fn band_outputs<'a>(
 
 /// Writes the 10-bit codes of row `row` of `plane`, `width` samples wide,
 /// into `out`
+#[inline(always)]
 fn bl_codes(plane: &[u8], width: usize, row: usize, out: &mut [u16]) {
     let (samples, _) = plane[2 * row * width..][..2 * width].as_chunks::<2>();
     for (code, &sample) in out.iter_mut().zip(samples) {
@@ -573,6 +585,7 @@ fn el_planes(samples: &[u16], width: usize, height: usize) -> [ElPlane<'_>; 3] {
 
 /// Writes each sum of the mapped BL and the residual as a composed sample
 /// into `out` (5.4.3.3)
+#[inline(always)]
 fn composed_row(sums: &[i32], out: &mut [u8]) {
     let round = 1 << (COMPOSED_SHIFT - 1);
     let (samples, _) = out.as_chunks_mut::<2>();
@@ -738,5 +751,52 @@ mod tests {
         };
 
         assert_eq!(compose(1), compose(BAND_COUNT));
+    }
+
+    #[test]
+    fn every_simd_level_composes_as_the_baseline() {
+        // rows wide enough for each level's vector loops. Only a release build
+        // vectorizes
+        let (width, height) = (512, 4);
+        let samples = |count: usize, step: usize| -> Vec<u16> {
+            (0..count).map(|i| (i * step % 1024) as u16).collect()
+        };
+        let chroma_len = width * height / 4;
+        let bl = frame_bytes([
+            samples(width * height, 389),
+            samples(chroma_len, 151),
+            samples(chroma_len, 211),
+        ]);
+        // a half-size EL
+        let el = [
+            samples(chroma_len, 97),
+            samples(chroma_len / 4, 53),
+            samples(chroma_len / 4, 71),
+        ]
+        .concat();
+        let cubic = mmr(
+            3,
+            (0, fraction(1)),
+            &[(1, (0, fraction(2))), (15, (0, fraction(3)))],
+        );
+        let rpu = RpuDataMapping {
+            curves: [identity(), cubic.clone(), cubic],
+            ..identity_with_nlq()
+        };
+        let compose = |level| {
+            let composer = Composer {
+                level,
+                ..Composer::with_band_count(width, height, BAND_COUNT).unwrap()
+            };
+            let mut out = vec![0; composer.frame_len()];
+            (composer.compose(&residual_header(), &rpu, &bl, Some(&el), &mut out)).unwrap();
+            out
+        };
+
+        let levels = crate::testing::simd_levels();
+        let baseline = compose(*levels.last().unwrap());
+        for &level in &levels[..levels.len() - 1] {
+            assert_eq!(compose(level), baseline, "{level:?}");
+        }
     }
 }

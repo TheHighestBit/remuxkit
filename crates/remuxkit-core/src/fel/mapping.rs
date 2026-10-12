@@ -186,6 +186,7 @@ impl BlMapping {
     }
 
     /// The mapped value of the luma code `code`
+    #[inline(always)]
     pub(crate) fn mapped_luma(&self, code: u16) -> u16 {
         self.luma[usize::from(code)]
     }
@@ -202,6 +203,7 @@ impl BlMapping {
     /// the row's luma downsampled to the chroma grid. It may be empty when
     /// `needs_downsampled_luma` is false. Two single-piece MMR mappings of
     /// one order share each sample's terms
+    #[inline(always)]
     pub(crate) fn mapped_chroma_rows(
         &self,
         luma: &[u16],
@@ -231,6 +233,7 @@ impl BlMapping {
     }
 
     /// Maps a row of chroma samples of `component` into `sums`
+    #[inline(always)]
     fn mapped_chroma_row(
         &self,
         component: ChromaComponent,
@@ -476,6 +479,7 @@ fn term_product(a: u32, b: u32) -> u32 {
 /// chroma row at a time (5.4.2.3.3). `top` and `bottom` are the two luma
 /// rows of the chroma row. Each output sample takes 3 luma samples across
 /// and 2 down. A sample past an edge takes the edge sample's value
+#[inline(always)]
 pub(crate) fn downsampled_luma_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
     // sample i past the first takes the second luma sample of pair i - 1
     // and both luma samples of pair i. Below `paired` these stay within
@@ -708,7 +712,10 @@ fn mmr_has_pieces(mmr: &DoviMMRCurve, pieces: usize) -> bool {
 pub(super) mod tests {
     use std::iter;
 
+    use fearless_simd::dispatch;
+
     use super::*;
+    use crate::testing::simd_levels;
 
     /// One fixed-point coefficient: its integer and fractional parts
     pub(in crate::fel) type Coefficient = (i64, u64);
@@ -810,12 +817,21 @@ pub(super) mod tests {
         }
     }
 
-    /// The mapped Cb and Cr of a row of `luma`, `cb` and `cr`
+    /// The mapped Cb and Cr of a row of `luma`, `cb` and `cr`. It asserts
+    /// that every SIMD level the CPU runs maps them alike
     fn mapped_chroma(bl: &BlMapping, luma: &[u16], cb: &[u16], cr: &[u16]) -> (Vec<i32>, Vec<i32>) {
-        let (mut cb_sums, mut cr_sums) = (vec![0; cb.len()], vec![0; cb.len()]);
-        bl.mapped_chroma_rows(luma, cb, cr, &mut cb_sums, &mut cr_sums);
+        let mapped_at = |level| {
+            let (mut cb_sums, mut cr_sums) = (vec![0; cb.len()], vec![0; cb.len()]);
+            dispatch!(level, _ => bl.mapped_chroma_rows(luma, cb, cr, &mut cb_sums, &mut cr_sums));
+            (cb_sums, cr_sums)
+        };
+        let levels = simd_levels();
+        let mapped = mapped_at(*levels.last().unwrap());
+        for &level in &levels[..levels.len() - 1] {
+            assert_eq!(mapped_at(level), mapped, "{level:?}");
+        }
 
-        (cb_sums, cr_sums)
+        mapped
     }
 
     /// `1 / 2^shift` as the fractional part of a coefficient

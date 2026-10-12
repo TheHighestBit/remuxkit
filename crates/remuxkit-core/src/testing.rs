@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use fearless_simd::Level;
 use hevc_parser::hevc::{NAL_CRA_NUT, NAL_SEI_PREFIX, NAL_VPS, NALUnit};
 
 use crate::matroska::ebml::{Header, vint_length, write_element, write_master, write_vint};
@@ -22,6 +23,26 @@ pub fn dev_tool(name: &str) -> Option<PathBuf> {
         .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
 
     tool.is_file().then_some(tool)
+}
+
+/// Every SIMD level the CPU runs. The best comes first. On x86 the last
+/// is SSE2, the baseline
+pub fn simd_levels() -> Vec<Level> {
+    let best = Level::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let levels = [
+        best.as_avx512().map(Level::Avx512),
+        best.as_avx2().map(Level::Avx2),
+        best.as_sse4_2().map(Level::Sse4_2),
+        best.as_sse2().map(Level::Sse2),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let levels = vec![best];
+
+    levels
 }
 
 /// The tools in the repo's `tools/`. A tool that is not there has an

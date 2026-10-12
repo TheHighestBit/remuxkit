@@ -103,6 +103,7 @@ impl ElDequantization {
     /// Adds the residual of each upsampled EL sample of `el` to the sum at
     /// its index in `sums`. `sums` holds the mapped BL samples of
     /// `component`
+    #[inline(always)]
     pub(crate) fn add_residual_row(
         &self,
         component: PictureComponent,
@@ -159,6 +160,7 @@ impl ElPlane<'_> {
 /// into `out` (B.3). The vertical filter writes into `vertical` first.
 /// `vertical` is as wide as `plane`. The horizontal filter then takes it
 /// into `out`
+#[inline(always)]
 pub(crate) fn upsampled_el_row(
     plane: ElPlane<'_>,
     component: PictureComponent,
@@ -184,6 +186,7 @@ pub(crate) fn upsampled_el_row(
 
 /// Filters `rows` down into `out`, one tap of `taps` to each row. The taps
 /// sum to 2 to the power `shift`
+#[inline(always)]
 fn vertically_upsampled<const TAPS: usize>(
     taps: &[i32; TAPS],
     rows: &[&[u16]; TAPS],
@@ -203,6 +206,7 @@ fn vertically_upsampled<const TAPS: usize>(
 /// `row` at twice its width (B.2). An even output sample is the input
 /// sample. An odd one takes 8 taps. Past either edge the input is the edge
 /// sample
+#[inline(always)]
 fn horizontally_upsampled(row: &[u16], out: &mut [u16]) {
     let (pairs, _) = out.as_chunks_mut::<2>();
     let pairs = &mut pairs[..row.len()];
@@ -246,6 +250,7 @@ fn upsampled_edge_pair(row: &[u16], n: usize) -> [u16; 2] {
 }
 
 /// A filter's sum, rounded, shifted and clamped to an upsampled sample
+#[inline(always)]
 fn upsampled_sample(sum: i32, shift: u32) -> u16 {
     let round = 1 << (shift - 1);
 
