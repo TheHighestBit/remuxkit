@@ -13,7 +13,7 @@ use std::thread;
 
 use dolby_vision::rpu::rpu_data_header::RpuDataHeader;
 use dolby_vision::rpu::rpu_data_mapping::RpuDataMapping;
-use fearless_simd::{Level, dispatch};
+use fearless_simd::{Level, Simd, dispatch};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
@@ -391,7 +391,7 @@ impl Composer {
         let outputs = band_outputs(out, self.width, self.height, &bands);
         self.workers.install(|| {
             (bands.into_par_iter().zip(outputs)).for_each(|(rows, output)| {
-                dispatch!(self.level, _ => frame.compose_band(rows, output));
+                dispatch!(self.level, simd => frame.compose_band(simd, rows, output));
             });
         });
 
@@ -405,9 +405,9 @@ impl Frame<'_> {
     ///
     /// It is inlined into each SIMD level's arm of `dispatch!`, so its loops
     /// vectorize for that level. Each function that loops over a row's
-    /// samples is inlined too
+    /// samples is inlined too, except `BlMapping::mapped_chroma_rows`
     #[inline(always)]
-    fn compose_band(&self, rows: Range<usize>, output: BandOutput<'_>) {
+    fn compose_band<S: Simd>(&self, simd: S, rows: Range<usize>, output: BandOutput<'_>) {
         let width = self.width;
         let chroma_width = width / 2;
         let [luma_plane, cb_plane, cr_plane] = self.bl_planes;
@@ -450,7 +450,7 @@ impl Frame<'_> {
                 downsampled_luma_row(&luma_codes, &lower_luma_codes, &mut downsampled);
             }
 
-            (self.mapping).mapped_chroma_rows(&downsampled, &cb, &cr, cb_sums, cr_sums);
+            (self.mapping).mapped_chroma_rows(simd, &downsampled, &cb, &cr, cb_sums, cr_sums);
             let components = [
                 (ChromaComponent::Cb, &mut *cb_sums, cb_out),
                 (ChromaComponent::Cr, &mut *cr_sums, cr_out),

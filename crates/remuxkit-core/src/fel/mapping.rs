@@ -2,6 +2,7 @@ use dolby_vision::rpu::rpu_data_header::RpuDataHeader;
 use dolby_vision::rpu::rpu_data_mapping::{
     DoviMMRCurve, DoviMappingMethod, DoviPolynomialCurve, DoviReshapingCurve, RpuDataMapping,
 };
+use fearless_simd::{Level, Simd, SimdBase, SimdFrom, i64x8};
 
 /// The bit depth of a BL sample. Profile 7 has no other
 pub(super) const BL_BIT_DEPTH: u32 = 10;
@@ -122,9 +123,9 @@ struct MmrPiece {
     coefficients: [[i64; MMR_TERMS_PER_ORDER]; MMR_MAX_ORDER],
 }
 
-/// An MMR mapping of one piece whose sums fit an i64. Its terms are u32 and
-/// its sums i64, so its loops vectorize. It maps every sample to the value
-/// `Mmr` gives it
+/// An MMR mapping of one piece whose sums fit an i64. It maps every sample
+/// to the value `Mmr` gives it. On AVX2 and AVX-512 it maps 8 samples at a
+/// time in i64 lanes
 #[derive(Debug, Clone)]
 struct SinglePieceMmr {
     order: usize,
@@ -202,40 +203,54 @@ impl BlMapping {
     /// Maps a row of chroma samples into `cb_sums` and `cr_sums`. `luma` is
     /// the row's luma downsampled to the chroma grid. It may be empty when
     /// `needs_downsampled_luma` is false. Two single-piece MMR mappings of
-    /// one order share each sample's terms
-    #[inline(always)]
-    pub(crate) fn mapped_chroma_rows(
+    /// one order share each sample's terms.
+    ///
+    /// It is not inlined, because its code slowed the band's other loops
+    /// inside the composer's band body. `vectorize` compiles its body for the
+    /// SIMD level of `simd`
+    #[inline(never)]
+    pub(crate) fn mapped_chroma_rows<S: Simd>(
         &self,
+        simd: S,
         luma: &[u16],
         cb: &[u16],
         cr: &[u16],
         cb_sums: &mut [i32],
         cr_sums: &mut [i32],
     ) {
-        if let (ChromaMapping::SinglePieceMmr(cb_mmr), ChromaMapping::SinglePieceMmr(cr_mmr)) =
-            (&self.cb, &self.cr)
-            && cb_mmr.order == cr_mmr.order
-            && cb_mmr.ranges == cr_mmr.ranges
-        {
-            let samples = [luma, cb, cr];
-            match cb_mmr.order {
-                1 => mapped_cb_and_cr_rows::<1>(cb_mmr, cr_mmr, samples, cb_sums, cr_sums),
-                2 => mapped_cb_and_cr_rows::<2>(cb_mmr, cr_mmr, samples, cb_sums, cr_sums),
-                3 => mapped_cb_and_cr_rows::<3>(cb_mmr, cr_mmr, samples, cb_sums, cr_sums),
-                _ => unreachable!("an MMR order is 1 to 3"),
-            }
+        simd.vectorize(
+            #[inline(always)]
+            || {
+                if let (
+                    ChromaMapping::SinglePieceMmr(cb_mmr),
+                    ChromaMapping::SinglePieceMmr(cr_mmr),
+                ) = (&self.cb, &self.cr)
+                    && cb_mmr.order == cr_mmr.order
+                    && cb_mmr.ranges == cr_mmr.ranges
+                {
+                    let mmrs = [cb_mmr, cr_mmr];
+                    let samples = [luma, cb, cr];
+                    match cb_mmr.order {
+                        1 => mapped_cb_and_cr_rows::<S, 1>(simd, mmrs, samples, cb_sums, cr_sums),
+                        2 => mapped_cb_and_cr_rows::<S, 2>(simd, mmrs, samples, cb_sums, cr_sums),
+                        3 => mapped_cb_and_cr_rows::<S, 3>(simd, mmrs, samples, cb_sums, cr_sums),
+                        _ => unreachable!("an MMR order is 1 to 3"),
+                    }
 
-            return;
-        }
+                    return;
+                }
 
-        self.mapped_chroma_row(ChromaComponent::Cb, luma, cb, cr, cb_sums);
-        self.mapped_chroma_row(ChromaComponent::Cr, luma, cb, cr, cr_sums);
+                self.mapped_chroma_row(simd, ChromaComponent::Cb, luma, cb, cr, cb_sums);
+                self.mapped_chroma_row(simd, ChromaComponent::Cr, luma, cb, cr, cr_sums);
+            },
+        );
     }
 
     /// Maps a row of chroma samples of `component` into `sums`
     #[inline(always)]
-    fn mapped_chroma_row(
+    fn mapped_chroma_row<S: Simd>(
         &self,
+        simd: S,
         component: ChromaComponent,
         luma: &[u16],
         cb: &[u16],
@@ -253,9 +268,9 @@ impl BlMapping {
                 }
             }
             ChromaMapping::SinglePieceMmr(mmr) => match mmr.order {
-                1 => mmr.mapped_row::<1>([luma, cb, cr], sums),
-                2 => mmr.mapped_row::<2>([luma, cb, cr], sums),
-                3 => mmr.mapped_row::<3>([luma, cb, cr], sums),
+                1 => mmr.mapped_row::<S, 1>(simd, [luma, cb, cr], sums),
+                2 => mmr.mapped_row::<S, 2>(simd, [luma, cb, cr], sums),
+                3 => mmr.mapped_row::<S, 3>(simd, [luma, cb, cr], sums),
                 _ => unreachable!("an MMR order is 1 to 3"),
             },
             ChromaMapping::Mmr(mmr) => {
@@ -309,7 +324,21 @@ impl SinglePieceMmr {
     /// row's downsampled luma, its Cb and its Cr. `ORDER` is the mapping's
     /// order
     #[inline(always)]
-    fn mapped_row<const ORDER: usize>(&self, [luma, cb, cr]: [&[u16]; 3], sums: &mut [i32]) {
+    fn mapped_row<S: Simd, const ORDER: usize>(
+        &self,
+        simd: S,
+        samples: [&[u16]; 3],
+        sums: &mut [i32],
+    ) {
+        let in_lanes = lane_sample_count(simd.level(), samples, sums.len());
+        let (lane_sums, sums) = sums.split_at_mut(in_lanes);
+        let (lane_sums, _) = lane_sums.as_chunks_mut::<8>();
+        for (lane_sums, lane_samples) in lane_sums.iter_mut().zip(sample_lanes(samples)) {
+            let terms = self.clamped_terms_x8::<S, ORDER>(simd, lane_samples);
+            *lane_sums = self.mapped_x8::<S, ORDER>(simd, &terms);
+        }
+
+        let [luma, cb, cr] = samples.map(|row| &row[in_lanes..]);
         let samples = luma.iter().zip(cb).zip(cr);
         for (((&s0, &s1), &s2), sum) in samples.zip(sums) {
             *sum = self.mapped::<ORDER>(&self.clamped_terms::<ORDER>([s0, s1, s2]));
@@ -328,6 +357,24 @@ impl SinglePieceMmr {
         (sum.max(0) >> self.shift).min(MAPPED_MAX) as i32
     }
 
+    /// `mapped` of the terms of 8 chroma samples, one sample in each lane
+    #[inline(always)]
+    fn mapped_x8<S: Simd, const ORDER: usize>(
+        &self,
+        simd: S,
+        terms: &[i64x8<S>; MMR_TERMS_PAST_CONSTANT],
+    ) -> [i32; 8] {
+        let mut sum = i64x8::splat(simd, self.constant);
+        let used = MMR_TERMS_PER_ORDER * ORDER;
+        for (&coefficient, &term) in self.coefficients[..used].iter().zip(&terms[..used]) {
+            sum += term * coefficient;
+        }
+
+        let mapped = (sum.max(0) >> self.shift).min(MAPPED_MAX);
+
+        <[i64; 8]>::from(mapped).map(|lane| lane as i32)
+    }
+
     /// The terms of the chroma sample whose luma, Cb and Cr are `samples`.
     /// Each sample is first clamped to its component's range
     #[inline(always)]
@@ -342,6 +389,22 @@ impl SinglePieceMmr {
 
         ten_bit_mmr_terms::<ORDER>(s0, s1, s2)
     }
+
+    /// `clamped_terms` of 8 chroma samples, one in each lane. `samples`
+    /// holds their luma, their Cb and their Cr
+    #[inline(always)]
+    fn clamped_terms_x8<S: Simd, const ORDER: usize>(
+        &self,
+        simd: S,
+        [s0, s1, s2]: [&[u16; 8]; 3],
+    ) -> [i64x8<S>; MMR_TERMS_PAST_CONSTANT] {
+        let [r0, r1, r2] = self.ranges;
+        let s0 = clamped_samples_x8(simd, s0, r0);
+        let s1 = clamped_samples_x8(simd, s1, r1);
+        let s2 = clamped_samples_x8(simd, s2, r2);
+
+        ten_bit_mmr_terms_x8::<S, ORDER>(simd, [s0, s1, s2])
+    }
 }
 
 /// Maps a row of Cb by `cb_mmr` into `cb_sums`, and a row of Cr by
@@ -350,13 +413,26 @@ impl SinglePieceMmr {
 /// are worked out once for both mappings. Their terms are equal because
 /// both clamp to the same ranges
 #[inline(always)]
-fn mapped_cb_and_cr_rows<const ORDER: usize>(
-    cb_mmr: &SinglePieceMmr,
-    cr_mmr: &SinglePieceMmr,
-    [luma, cb, cr]: [&[u16]; 3],
+fn mapped_cb_and_cr_rows<S: Simd, const ORDER: usize>(
+    simd: S,
+    [cb_mmr, cr_mmr]: [&SinglePieceMmr; 2],
+    samples: [&[u16]; 3],
     cb_sums: &mut [i32],
     cr_sums: &mut [i32],
 ) {
+    let in_lanes = lane_sample_count(simd.level(), samples, cb_sums.len().min(cr_sums.len()));
+    let (cb_lane_sums, cb_sums) = cb_sums.split_at_mut(in_lanes);
+    let (cr_lane_sums, cr_sums) = cr_sums.split_at_mut(in_lanes);
+    let (cb_lane_sums, _) = cb_lane_sums.as_chunks_mut::<8>();
+    let (cr_lane_sums, _) = cr_lane_sums.as_chunks_mut::<8>();
+    let lane_sums = cb_lane_sums.iter_mut().zip(cr_lane_sums);
+    for ((cb_lane_sums, cr_lane_sums), lane_samples) in lane_sums.zip(sample_lanes(samples)) {
+        let terms = cb_mmr.clamped_terms_x8::<S, ORDER>(simd, lane_samples);
+        *cb_lane_sums = cb_mmr.mapped_x8::<S, ORDER>(simd, &terms);
+        *cr_lane_sums = cr_mmr.mapped_x8::<S, ORDER>(simd, &terms);
+    }
+
+    let [luma, cb, cr] = samples.map(|row| &row[in_lanes..]);
     let samples = luma.iter().zip(cb).zip(cr);
     let sums = cb_sums.iter_mut().zip(cr_sums);
     for (((&s0, &s1), &s2), (cb_sum, cr_sum)) in samples.zip(sums) {
@@ -364,6 +440,51 @@ fn mapped_cb_and_cr_rows<const ORDER: usize>(
         *cb_sum = cb_mmr.mapped::<ORDER>(&terms);
         *cr_sum = cr_mmr.mapped::<ORDER>(&terms);
     }
+}
+
+/// How many leading samples of a row a single-piece MMR maps 8 at a time
+/// on `level`. `samples` holds the row's downsampled luma, its Cb and its
+/// Cr. `sums_len` is how many sums the row takes. The samples past that
+/// count are mapped one at a time.
+///
+/// Only AVX2 and AVX-512 map in lanes. On SSE2 and SSE4.2, mapping in lanes
+/// was slower than mapping one sample at a time
+#[inline(always)]
+fn lane_sample_count(level: Level, samples: [&[u16]; 3], sums_len: usize) -> usize {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let in_lanes = matches!(level, Level::Avx2(_) | Level::Avx512(_));
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let in_lanes = {
+        let _ = level;
+        false
+    };
+    if !in_lanes {
+        return 0;
+    }
+
+    let len = (samples.iter()).fold(sums_len, |len, row| len.min(row.len()));
+
+    len - len % 8
+}
+
+/// The downsampled luma, Cb and Cr of a row in groups of 8. Each item
+/// holds one group of each. The samples past the last whole group are
+/// left out
+#[inline(always)]
+fn sample_lanes([luma, cb, cr]: [&[u16]; 3]) -> impl Iterator<Item = [&[u16; 8]; 3]> {
+    let (luma, _) = luma.as_chunks::<8>();
+    let (cb, _) = cb.as_chunks::<8>();
+    let (cr, _) = cr.as_chunks::<8>();
+
+    (luma.iter().zip(cb).zip(cr)).map(|((luma, cb), cr)| [luma, cb, cr])
+}
+
+/// `samples` in lanes, each clamped to `first` and `last`
+#[inline(always)]
+fn clamped_samples_x8<S: Simd>(simd: S, samples: &[u16; 8], (first, last): (u32, u32)) -> i64x8<S> {
+    let samples = i64x8::simd_from(simd, samples.map(i64::from));
+
+    samples.max(i64::from(first)).min(i64::from(last))
 }
 
 impl Mmr {
@@ -439,8 +560,7 @@ fn mmr_terms(s0: i64, s1: i64, s2: i64, order: usize) -> [i64; MMR_TERMS] {
 
 /// The terms of `mmr_terms` past the constant's, for samples within 10
 /// bits. Its `tt[i]` is `tt[i + 1]` of `mmr_terms`. Each term is at most
-/// 2^20. A u32 holds it. u32 terms vectorize wider than the i64 ones of
-/// `mmr_terms`. `ORDER` is the MMR order. Terms past it are 0
+/// 2^20. A u32 holds it. `ORDER` is the MMR order. Terms past it are 0
 #[inline(always)]
 fn ten_bit_mmr_terms<const ORDER: usize>(
     s0: u32,
@@ -473,6 +593,35 @@ fn ten_bit_mmr_terms<const ORDER: usize>(
 #[inline(always)]
 fn term_product(a: u32, b: u32) -> u32 {
     ((u64::from(a) * u64::from(b)) >> TERM_SHIFT) as u32
+}
+
+/// `ten_bit_mmr_terms` of 8 chroma samples, one in each lane. `samples`
+/// holds their clamped luma, Cb and Cr
+#[inline(always)]
+fn ten_bit_mmr_terms_x8<S: Simd, const ORDER: usize>(
+    simd: S,
+    [s0, s1, s2]: [i64x8<S>; 3],
+) -> [i64x8<S>; MMR_TERMS_PAST_CONSTANT] {
+    let single_shift = TERM_SHIFT - BL_BIT_DEPTH;
+    let mut tt = [i64x8::splat(simd, 0); MMR_TERMS_PAST_CONSTANT];
+    tt[0..3].copy_from_slice(&[s0 << single_shift, s1 << single_shift, s2 << single_shift]);
+    // the product of two 10-bit samples is already at the terms' shift
+    tt[3..6].copy_from_slice(&[s0 * s1, s0 * s2, s1 * s2]);
+    tt[6] = (tt[3] * tt[2]) >> TERM_SHIFT;
+    if ORDER >= 2 {
+        tt[7..10].copy_from_slice(&[s0 * s0, s1 * s1, s2 * s2]);
+        for i in 10..14 {
+            tt[i] = (tt[i - 7] * tt[i - 7]) >> TERM_SHIFT;
+        }
+    }
+
+    if ORDER >= 3 {
+        for i in 14..21 {
+            tt[i] = (tt[i - 14] * tt[i - 7]) >> TERM_SHIFT;
+        }
+    }
+
+    tt
 }
 
 /// The luma of a BL frame downsampled to the chroma grid for MMR, one
@@ -822,7 +971,9 @@ pub(super) mod tests {
     fn mapped_chroma(bl: &BlMapping, luma: &[u16], cb: &[u16], cr: &[u16]) -> (Vec<i32>, Vec<i32>) {
         let mapped_at = |level| {
             let (mut cb_sums, mut cr_sums) = (vec![0; cb.len()], vec![0; cb.len()]);
-            dispatch!(level, _ => bl.mapped_chroma_rows(luma, cb, cr, &mut cb_sums, &mut cr_sums));
+            dispatch!(level, simd => {
+                bl.mapped_chroma_rows(simd, luma, cb, cr, &mut cb_sums, &mut cr_sums)
+            });
             (cb_sums, cr_sums)
         };
         let levels = simd_levels();
