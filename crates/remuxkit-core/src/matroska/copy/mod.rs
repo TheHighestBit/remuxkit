@@ -45,6 +45,11 @@ const SPLICED_VIDEO_ROOM: u64 = 8 * 1024;
 /// An element read whole past this size is taken for a damaged size
 const MAX_READ: u64 = 1 << 28;
 
+/// The most buffers of written clusters kept to read and rebuild later
+/// clusters in. Each buffer keeps the capacity of the largest cluster it
+/// held
+const SPARE_CLUSTER_BUFFERS: usize = 2;
+
 /// Holding more than this for frames still to come fails the copy
 /// since it indicates a malformed file with keyframes too far apart.
 const MAX_HELD: u64 = 1 << 30;
@@ -281,6 +286,9 @@ pub(crate) struct Copier {
     decoded: HashMap<u64, u64>,
     /// The last cluster written, header included, for the next PrevSize
     prev_size: Option<u64>,
+    /// The buffers of written clusters, for the next clusters read and
+    /// rebuilt
+    spare_cluster_buffers: Vec<Vec<u8>>,
 }
 
 impl Copier {
@@ -361,6 +369,7 @@ impl Copier {
             handed: HashMap::new(),
             decoded: HashMap::new(),
             prev_size: None,
+            spare_cluster_buffers: Vec::new(),
         })
     }
 
@@ -1238,7 +1247,10 @@ impl Copier {
 
     fn read_cluster(&mut self, header: Header, source: u64) -> Result<Cluster, Error> {
         let data = match header.size {
-            Some(_) => read_data(&mut self.input, header)?,
+            Some(_) => {
+                let buffer = self.spare_cluster_buffers.pop().unwrap_or_default();
+                read_data_into(&mut self.input, header, buffer)?
+            }
             None => self.read_unsized_cluster()?,
         };
 
@@ -1422,92 +1434,97 @@ impl Copier {
             out.extend_from_slice(&block.element);
         };
         let mut spliced = cluster.spliced.iter().peekable();
-        let mut element = Vec::with_capacity(cluster.data.len() + 16);
-        rebuild_to_end(
-            &mut element,
-            cluster.header,
-            &cluster.data,
-            |out, rebuilt| {
-                let Rebuilt::Child(child) = rebuilt else {
-                    for block in spliced.by_ref() {
+        let mut body = self.spare_cluster_buffers.pop().unwrap_or_default();
+        let header = rebuild_to_end(&mut body, cluster.header, &cluster.data, |out, rebuilt| {
+            let Rebuilt::Child(child) = rebuilt else {
+                for block in spliced.by_ref() {
+                    number += 1;
+                    write_spliced_block(out, block, number);
+                }
+                return Ok(());
+            };
+            match (child.header.id, prev_size) {
+                (id::POSITION, _) => write_uint_like(out, &child, position),
+                (id::PREV_SIZE, Some(size)) => write_uint_like(out, &child, size),
+                (id::SIMPLE_BLOCK | id::BLOCK_GROUP, _) => {
+                    let data = block_data(&child)?;
+                    let head = block_head(data)?;
+                    let Some(track) = self.tracks.output(head.track) else {
+                        return Ok(());
+                    };
+                    let time = cluster
+                        .timestamp
+                        .saturating_add_signed(head.timecode.into());
+                    while let Some(block) = spliced.next_if(|block| block.placement < time) {
                         number += 1;
                         write_spliced_block(out, block, number);
                     }
-                    return Ok(());
-                };
-                match (child.header.id, prev_size) {
-                    (id::POSITION, _) => write_uint_like(out, &child, position),
-                    (id::PREV_SIZE, Some(size)) => write_uint_like(out, &child, size),
-                    (id::SIMPLE_BLOCK | id::BLOCK_GROUP, _) => {
-                        let data = block_data(&child)?;
-                        let head = block_head(data)?;
-                        let Some(track) = self.tracks.output(head.track) else {
-                            return Ok(());
+
+                    number += 1;
+                    if let Some(source) = cued {
+                        let rank = ranks.entry((head.track, time)).or_default();
+                        let block = CuedBlock {
+                            cluster: source,
+                            relative: child.at as u64,
+                            track: head.track,
+                            time,
+                            rank: *rank,
                         };
-                        let time = cluster
-                            .timestamp
-                            .saturating_add_signed(head.timecode.into());
-                        while let Some(block) = spliced.next_if(|block| block.placement < time) {
-                            number += 1;
-                            write_spliced_block(out, block, number);
-                        }
-
-                        number += 1;
-                        if let Some(source) = cued {
-                            let rank = ranks.entry((head.track, time)).or_default();
-                            let block = CuedBlock {
-                                cluster: source,
-                                relative: child.at as u64,
-                                track: head.track,
-                                time,
-                                rank: *rank,
-                            };
-                            *rank += 1;
-                            // from the cluster's data, its CRC-32 included
-                            let at = Found {
-                                cluster: position,
-                                relative: out.len() as u64,
-                                number,
-                                track,
-                            };
-                            found.push((block, at));
-                        }
-                        let frame = cluster.frames.get(&child.at).map(Vec::as_slice);
-                        if let Some(statistics) = self.statistics.get_mut(&head.track) {
-                            let duration = match block_duration(&child)? {
-                                Some(ticks) => Duration::from_nanos(ticks * scale),
-                                None => self.tracks.default_duration(head.track),
-                            };
-                            let bytes = frame.unwrap_or(&data[head.length..]).len();
-                            let time = Duration::from_nanos(time * scale);
-                            statistics.add(time, duration, bytes as u64);
-                        }
-
-                        let removed = self.tracks.removed_additions(head.track);
-                        match frame {
-                            None if track == head.track && removed.is_none() => {
-                                out.extend_from_slice(child.bytes);
-                            }
-                            frame => write_block(out, &child, track, frame, removed)?,
-                        }
+                        *rank += 1;
+                        // from the cluster's data, its CRC-32 included
+                        let at = Found {
+                            cluster: position,
+                            relative: out.len() as u64,
+                            number,
+                            track,
+                        };
+                        found.push((block, at));
                     }
-                    _ => out.extend_from_slice(child.bytes),
+                    let frame = cluster.frames.get(&child.at).map(Vec::as_slice);
+                    if let Some(statistics) = self.statistics.get_mut(&head.track) {
+                        let duration = match block_duration(&child)? {
+                            Some(ticks) => Duration::from_nanos(ticks * scale),
+                            None => self.tracks.default_duration(head.track),
+                        };
+                        let bytes = frame.unwrap_or(&data[head.length..]).len();
+                        let time = Duration::from_nanos(time * scale);
+                        statistics.add(time, duration, bytes as u64);
+                    }
+
+                    let removed = self.tracks.removed_additions(head.track);
+                    match frame {
+                        None if track == head.track && removed.is_none() => {
+                            out.extend_from_slice(child.bytes);
+                        }
+                        frame => write_block(out, &child, track, frame, removed)?,
+                    }
                 }
-                Ok(())
-            },
-        )?;
-        if number == 0 {
-            return Ok(());
+                _ => out.extend_from_slice(child.bytes),
+            }
+            Ok(())
+        })?;
+        if number > 0 {
+            for (block, at) in found {
+                self.cues.found(block, at);
+            }
+            for (time, at) in added {
+                self.cues.add(time, at);
+            }
+
+            let mut header_bytes = Vec::new();
+            header.write(&mut header_bytes);
+            self.prev_size = Some((header_bytes.len() + body.len()) as u64);
+            self.write(&header_bytes)?;
+            self.write(&body)?;
         }
 
-        for (block, at) in found {
-            self.cues.found(block, at);
+        for buffer in [cluster.data, body] {
+            if self.spare_cluster_buffers.len() < SPARE_CLUSTER_BUFFERS {
+                self.spare_cluster_buffers.push(buffer);
+            }
         }
-        for (time, at) in added {
-            self.cues.add(time, at);
-        }
-        self.prev_size = Some(element.len() as u64);
-        self.write(&element)
+
+        Ok(())
     }
 
     /// `header`'s element, with the copy's Info fields and the track set's
@@ -1774,12 +1791,22 @@ fn block_duration(element: &Child) -> Result<Option<u64>, Error> {
 
 /// The data of `header`'s element, read whole
 pub(super) fn read_data(input: &mut impl Read, header: Header) -> Result<Vec<u8>, Error> {
+    read_data_into(input, header, Vec::new())
+}
+
+/// `read_data` into `data`, in place of what it held
+fn read_data_into(
+    input: &mut impl Read,
+    header: Header,
+    mut data: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
     let size = header.size.ok_or_else(|| unknown_size(header.id))?;
     if size > MAX_READ {
         return Err(too_large(header.id));
     }
 
-    let mut data = Vec::with_capacity(size as usize);
+    data.clear();
+    data.reserve_exact(size as usize);
     input.take(size).read_to_end(&mut data)?;
     if (data.len() as u64) < size {
         return Err(cut_short(header.id));

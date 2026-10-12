@@ -32,6 +32,8 @@ struct Converting {
 impl Converting {
     /// Block `decoded` of the track
     fn block(&mut self, decoded: u64, timestamp: u64, frame: Frame) -> Result<(), Failure> {
+        // a converted frame is about as long as its source frame
+        self.pass.writer().reserve_frame(decoded, frame.len());
         let nals = units(frame, self.length_size);
         self.pass
             .placed(self.timestamps.push(timestamp, is_irap(&nals)))?;

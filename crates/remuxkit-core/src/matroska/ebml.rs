@@ -256,10 +256,15 @@ pub(crate) fn rebuild<'a>(
     data: &'a [u8],
     mut write: impl FnMut(&mut Vec<u8>, Child<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    rebuild_to_end(out, header, data, |out, rebuilt| match rebuilt {
+    let mut body = Vec::new();
+    let header = rebuild_to_end(&mut body, header, data, |out, rebuilt| match rebuilt {
         Rebuilt::Child(child) => write(out, child),
         Rebuilt::End => Ok(()),
-    })
+    })?;
+    header.write(out);
+    out.extend(body);
+
+    Ok(())
 }
 
 /// What `rebuild_to_end` gives its `write`
@@ -271,36 +276,39 @@ pub(crate) enum Rebuilt<'a> {
     End,
 }
 
-/// `rebuild`, with `write` called once more after the last child. The
-/// master then takes the children that `write` adds at its end
+/// The data of `rebuild`'s master, with `write` called once more after
+/// the last child. The master then takes the children that `write` adds
+/// at its end.
+///
+/// The data replaces what `body` held. Returns `header` with the data's
+/// size
 pub(crate) fn rebuild_to_end<'a>(
-    out: &mut Vec<u8>,
+    body: &mut Vec<u8>,
     header: Header,
     data: &'a [u8],
     mut write: impl FnMut(&mut Vec<u8>, Rebuilt<'a>) -> Result<(), Error>,
-) -> Result<(), Error> {
+) -> Result<Header, Error> {
     let elements = children(data)?;
     let crc = elements.first().is_some_and(|c| c.header.id == id::CRC_32);
-    let mut body = Vec::with_capacity(data.len());
+    body.clear();
+    body.reserve(data.len());
     if crc {
         body.resize(CRC_LENGTH, 0);
     }
     for child in elements {
         if child.header.id != id::CRC_32 {
-            write(&mut body, Rebuilt::Child(child))?;
+            write(body, Rebuilt::Child(child))?;
         }
     }
 
-    write(&mut body, Rebuilt::End)?;
+    write(body, Rebuilt::End)?;
     if crc {
         let mut element = Vec::with_capacity(CRC_LENGTH);
         write_crc(&mut element, &body[CRC_LENGTH..]);
         body[..CRC_LENGTH].copy_from_slice(&element);
     }
 
-    header.resized(body.len() as u64).write(out);
-    out.extend(body);
-    Ok(())
+    Ok(header.resized(body.len() as u64))
 }
 
 /// A CRC-32 element over `data`

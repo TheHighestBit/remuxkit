@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 
 use super::{Failure, Nal};
@@ -56,6 +56,8 @@ pub(crate) struct FrameWriter {
     next: u64,
     /// Finished frames by decode number, for the driver to take
     done: VecDeque<(u64, FrameBuf)>,
+    /// The room each unit's frame begins with, by decode number
+    frame_room: HashMap<u64, usize>,
 }
 
 impl FrameWriter {
@@ -65,7 +67,14 @@ impl FrameWriter {
             open: None,
             next: 0,
             done: VecDeque::new(),
+            frame_room: HashMap::new(),
         }
+    }
+
+    /// Gives unit `decoded`'s frame room for `len` bytes when the unit
+    /// begins
+    pub(crate) fn reserve_frame(&mut self, decoded: u64, len: usize) {
+        self.frame_room.insert(decoded, len);
     }
 
     /// The frames ended since the last call, in decode order
@@ -89,7 +98,8 @@ impl NalWriter for FrameWriter {
             )));
         }
 
-        self.open = Some((decoded, FrameBuf::new()));
+        let room = self.frame_room.remove(&decoded).unwrap_or_default();
+        self.open = Some((decoded, FrameBuf::with_capacity(room)));
         self.next += 1;
         Ok(())
     }
