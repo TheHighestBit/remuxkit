@@ -13,13 +13,39 @@ pub mod text_input;
 pub mod toggler;
 
 use iced::theme::{self, Palette};
-use iced::{Color, color};
+use iced::{Color, Shadow, Vector, color};
 use remuxkit_core::probe::TrackKind;
 
 use crate::files::JobState;
 
 /// An element drawn with the app theme
 pub type Element<'a, Message> = iced::Element<'a, Message, Theme>;
+
+/// The corners of every control: buttons, fields, pickers and chips
+pub const CONTROL_RADIUS: f32 = 3.0;
+/// The corners of what holds or floats over controls: a frame, a menu,
+/// a tooltip
+pub const SURFACE_RADIUS: f32 = 4.0;
+
+/// The shadow under what floats over the panes: a tooltip, a menu, the
+/// locked tracks' notice
+pub fn float_shadow() -> Shadow {
+    Shadow {
+        color: Color::BLACK.scale_alpha(0.45),
+        offset: Vector::new(0.0, 2.0),
+        blur_radius: 10.0,
+    }
+}
+
+/// `a` moved `t` of the way to `b`, alpha included
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
 
 /// The colour tokens of the app, by role
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,7 +68,7 @@ pub struct Theme {
     pub border: Color,
     /// Row hairlines
     pub border_subtle: Color,
-    /// The drag grip; not a text colour
+    /// The drag grip and a resting scroller; not a text colour
     pub grip: Color,
 
     // ink: every tone clears 4.5:1 on `bg` except `text_faint`

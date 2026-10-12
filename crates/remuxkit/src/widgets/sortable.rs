@@ -557,7 +557,7 @@ where
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds,
-                            border: border::rounded(3),
+                            border: border::rounded(lifted.border.radius),
                             shadow: lifted.shadow,
                             ..renderer::Quad::default()
                         },

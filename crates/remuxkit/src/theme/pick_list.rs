@@ -1,7 +1,7 @@
 use iced::border;
 use iced::widget::pick_list::{Catalog, Status, Style, StyleFn};
 
-use super::Theme;
+use super::{CONTROL_RADIUS, Theme};
 
 impl Catalog for Theme {
     type Class<'a> = StyleFn<'a, Theme>;
@@ -28,6 +28,6 @@ pub fn field(theme: &Theme, status: Status) -> Style {
         placeholder_color: theme.text_dim,
         handle_color: theme.text_dim,
         background: theme.bg.into(),
-        border: border::rounded(3).width(1).color(border_color),
+        border: border::rounded(CONTROL_RADIUS).width(1).color(border_color),
     }
 }

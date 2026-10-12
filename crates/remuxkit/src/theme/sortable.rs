@@ -1,6 +1,6 @@
 use iced::{Shadow, Vector, border};
 
-use super::Theme;
+use super::{CONTROL_RADIUS, Theme};
 use crate::widgets::sortable::{Status, Style};
 
 pub fn style(theme: &Theme, status: Status) -> Style {
@@ -14,7 +14,7 @@ pub fn style(theme: &Theme, status: Status) -> Style {
             offset: Vector::ZERO,
             blur_radius: 14.0,
         },
-        border: border::rounded(3)
+        border: border::rounded(CONTROL_RADIUS)
             .width(1)
             .color(theme.accent.scale_alpha(0.7)),
     }

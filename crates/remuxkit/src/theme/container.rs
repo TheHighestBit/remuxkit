@@ -1,7 +1,7 @@
 use iced::widget::container::{Catalog, Style, StyleFn, transparent};
-use iced::{Color, Shadow, Vector, border};
+use iced::{Color, border};
 
-use super::Theme;
+use super::{CONTROL_RADIUS, SURFACE_RADIUS, Theme, float_shadow};
 
 impl Catalog for Theme {
     type Class<'a> = StyleFn<'a, Theme>;
@@ -46,7 +46,7 @@ pub fn chip(pick: fn(&Theme) -> Color) -> impl Fn(&Theme) -> Style {
         Style::default()
             .color(color)
             .background(color.scale_alpha(0.14))
-            .border(border::rounded(3))
+            .border(border::rounded(CONTROL_RADIUS))
     }
 }
 
@@ -55,17 +55,13 @@ pub fn tooltip(theme: &Theme) -> Style {
     Style::default()
         .color(theme.text)
         .background(theme.surface_raised)
-        .border(border::rounded(4).width(1).color(theme.border))
-        .shadow(Shadow {
-            color: Color::BLACK.scale_alpha(0.45),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 10.0,
-        })
+        .border(border::rounded(SURFACE_RADIUS).width(1).color(theme.border))
+        .shadow(float_shadow())
 }
 
 /// The frame around a track's transforms on the right pane
 pub fn panel(theme: &Theme) -> Style {
-    Style::default().border(border::rounded(4).width(1).color(theme.border))
+    Style::default().border(border::rounded(SURFACE_RADIUS).width(1).color(theme.border))
 }
 
 /// One transform in the frame. It is tinted in the edit colour while on
@@ -81,7 +77,7 @@ pub fn transform(on: bool) -> impl Fn(&Theme) -> Style {
 
 /// An attachment's cover slot while no cover has loaded
 pub fn slot(theme: &Theme) -> Style {
-    Style::default().border(border::rounded(3).width(1).color(theme.border))
+    Style::default().border(border::rounded(CONTROL_RADIUS).width(1).color(theme.border))
 }
 
 /// Dims the workbench while a job is running
@@ -89,11 +85,12 @@ pub fn dim(theme: &Theme) -> Style {
     Style::default().background(Color { a: 0.6, ..theme.bg })
 }
 
-/// The one text line on a covered pane
+/// The one text line on a covered pane. It floats like a tooltip
 pub fn cover_panel_text(theme: &Theme) -> Style {
     Style::default()
         .background(theme.bg_rail)
-        .border(border::width(1).color(theme.border))
+        .border(border::rounded(SURFACE_RADIUS).width(1).color(theme.border))
+        .shadow(float_shadow())
 }
 
 /// A solid fill in a colour known only at view time, like a job's
@@ -106,6 +103,6 @@ pub fn dot(color: Color) -> impl Fn(&Theme) -> Style {
     move |_theme| {
         Style::default()
             .background(color)
-            .border(border::rounded(4))
+            .border(border::rounded(f32::MAX))
     }
 }

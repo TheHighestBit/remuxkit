@@ -23,19 +23,25 @@ pub fn thin_scrollbar() -> Scrollbar {
     Scrollbar::new().width(6).scroller_width(6)
 }
 
-/// A thin scroller on a bare rail, invisible while nothing overflows
+/// A thin scroller on a bare rail, invisible while nothing overflows. It
+/// rests in the grip's grey. The pointer over its list brightens it.
+/// Hovering or dragging the scroller brightens it more
 pub fn default(theme: &Theme, status: Status) -> Style {
-    let (lit, disabled) = match status {
+    let (scroller, disabled) = match status {
         Status::Active {
             is_vertical_scrollbar_disabled,
             ..
-        } => (false, is_vertical_scrollbar_disabled),
+        } => (theme.grip, is_vertical_scrollbar_disabled),
         Status::Hovered {
             is_vertical_scrollbar_hovered,
             is_vertical_scrollbar_disabled,
             ..
         } => (
-            is_vertical_scrollbar_hovered,
+            if is_vertical_scrollbar_hovered {
+                theme.text_dim
+            } else {
+                theme.text_faint
+            },
             is_vertical_scrollbar_disabled,
         ),
         Status::Dragged {
@@ -43,17 +49,18 @@ pub fn default(theme: &Theme, status: Status) -> Style {
             is_vertical_scrollbar_disabled,
             ..
         } => (
-            is_vertical_scrollbar_dragged,
+            if is_vertical_scrollbar_dragged {
+                theme.text_soft
+            } else {
+                theme.text_faint
+            },
             is_vertical_scrollbar_disabled,
         ),
     };
-
     let scroller = if disabled {
         Color::TRANSPARENT
-    } else if lit {
-        theme.text_dim
     } else {
-        theme.text_faint
+        scroller
     };
 
     let rail = Rail {
@@ -61,7 +68,7 @@ pub fn default(theme: &Theme, status: Status) -> Style {
         border: Border::default(),
         scroller: Scroller {
             background: scroller.into(),
-            border: border::rounded(3),
+            border: border::rounded(f32::MAX),
         },
     };
 

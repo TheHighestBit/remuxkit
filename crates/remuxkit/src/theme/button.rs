@@ -2,7 +2,7 @@ use iced::widget::button::{Catalog, Status, Style, StyleFn};
 use iced::{Color, border};
 use remuxkit_core::probe::TrackKind;
 
-use super::Theme;
+use super::{CONTROL_RADIUS, SURFACE_RADIUS, Theme, mix};
 
 impl Catalog for Theme {
     type Class<'a> = StyleFn<'a, Theme>;
@@ -20,7 +20,8 @@ impl Catalog for Theme {
 pub fn ghost(theme: &Theme, status: Status) -> Style {
     Style {
         text_color: match status {
-            Status::Hovered | Status::Pressed => theme.text,
+            Status::Hovered => theme.text,
+            Status::Pressed => theme.text_soft,
             Status::Active => theme.text_dim,
             Status::Disabled => theme.text_faint.scale_alpha(0.4),
         },
@@ -32,7 +33,8 @@ pub fn ghost(theme: &Theme, status: Status) -> Style {
 pub fn link(theme: &Theme, status: Status) -> Style {
     Style {
         text_color: match status {
-            Status::Hovered | Status::Pressed => theme.text,
+            Status::Hovered => theme.text,
+            Status::Pressed => theme.text_soft,
             Status::Active => theme.accent,
             Status::Disabled => theme.text_faint,
         },
@@ -40,51 +42,55 @@ pub fn link(theme: &Theme, status: Status) -> Style {
     }
 }
 
-/// The pane's main action, eg. Remux
+/// The pane's main action, eg. Remux. It lightens under the pointer and
+/// darkens while pressed
 pub fn primary(theme: &Theme, status: Status) -> Style {
     let (background, text_color) = match status {
         Status::Active => (theme.accent, theme.on_accent),
-        Status::Hovered | Status::Pressed => (theme.accent.scale_alpha(0.85), theme.on_accent),
+        Status::Hovered => (mix(theme.accent, theme.text, 0.15), theme.on_accent),
+        Status::Pressed => (mix(theme.accent, theme.bg, 0.15), theme.on_accent),
         Status::Disabled => (theme.surface, theme.text_faint),
     };
 
     Style {
         background: Some(background.into()),
         text_color,
-        border: border::rounded(4),
+        border: border::rounded(CONTROL_RADIUS),
         ..Style::default()
     }
 }
 
-/// An outlined action, eg. keep all, Choose…, Cancel
+/// An outlined action, eg. keep all, Choose…, Cancel. It is raised under
+/// the pointer and sinks back while pressed
 pub fn secondary(theme: &Theme, status: Status) -> Style {
     let (background, text_color, border_color) = match status {
         Status::Active => (None, theme.text_soft, theme.border),
-        Status::Hovered | Status::Pressed => {
-            (Some(theme.surface_raised), theme.text, theme.text_dim)
-        }
+        Status::Hovered => (Some(theme.surface_raised), theme.text, theme.text_dim),
+        Status::Pressed => (Some(theme.surface), theme.text, theme.text_dim),
         Status::Disabled => (None, theme.text_faint, theme.border_subtle),
     };
 
     Style {
         background: background.map(Into::into),
         text_color,
-        border: border::rounded(3).width(1).color(border_color),
+        border: border::rounded(CONTROL_RADIUS).width(1).color(border_color),
         ..Style::default()
     }
 }
 
-/// A field that opens a file dialog
+/// A field that opens a file dialog. Its border is the accent while
+/// pressed, as a typed field's is while it has the focus
 pub fn field(theme: &Theme, status: Status) -> Style {
     let border_color = match status {
-        Status::Hovered | Status::Pressed => theme.text_dim,
+        Status::Hovered => theme.text_dim,
+        Status::Pressed => theme.accent,
         Status::Active | Status::Disabled => theme.border,
     };
 
     Style {
         background: Some(theme.bg.into()),
         text_color: theme.text,
-        border: border::rounded(3).width(1).color(border_color),
+        border: border::rounded(CONTROL_RADIUS).width(1).color(border_color),
         ..Style::default()
     }
 }
@@ -96,7 +102,7 @@ pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
         Style {
             background: lit.then(|| theme.accent.scale_alpha(0.08).into()),
             text_color: if lit { theme.accent } else { theme.text_dim },
-            border: border::rounded(4).width(1).color(if lit {
+            border: border::rounded(SURFACE_RADIUS).width(1).color(if lit {
                 theme.accent
             } else {
                 theme.border
@@ -151,7 +157,7 @@ pub fn add(kind: Option<TrackKind>) -> impl Fn(&Theme, Status) -> Style {
         Style {
             background: hovered.then(|| color.scale_alpha(0.15).into()),
             text_color: color,
-            border: border::rounded(3)
+            border: border::rounded(CONTROL_RADIUS)
                 .width(1)
                 .color(color.scale_alpha(if hovered { 0.7 } else { 0.35 })),
             ..Style::default()
@@ -172,14 +178,14 @@ pub fn extract(kind: Option<TrackKind>, set: bool) -> impl Fn(&Theme, Status) ->
             Style {
                 background: Some(color.scale_alpha(if hovered { 0.8 } else { 1.0 }).into()),
                 text_color: theme.on_accent,
-                border: border::rounded(3),
+                border: border::rounded(CONTROL_RADIUS),
                 ..Style::default()
             }
         } else {
             Style {
                 background: hovered.then(|| color.scale_alpha(0.12).into()),
                 text_color: color.scale_alpha(if hovered { 1.0 } else { 0.75 }),
-                border: border::rounded(3)
+                border: border::rounded(CONTROL_RADIUS)
                     .width(1)
                     .color(color.scale_alpha(if hovered { 0.7 } else { 0.35 })),
                 ..Style::default()
@@ -212,7 +218,7 @@ pub fn in_place(set: bool) -> impl Fn(&Theme, Status) -> Style {
                         .into(),
                 ),
                 text_color: theme.accent,
-                border: border::rounded(3)
+                border: border::rounded(CONTROL_RADIUS)
                     .width(1)
                     .color(theme.accent.scale_alpha(if hovered { 1.0 } else { 0.6 })),
                 ..Style::default()
@@ -232,13 +238,13 @@ fn toggle(fill: fn(&Theme) -> Color, set: bool) -> impl Fn(&Theme, Status) -> St
                         .into(),
                 ),
                 text_color: theme.on_accent,
-                border: border::rounded(3),
+                border: border::rounded(CONTROL_RADIUS),
                 ..Style::default()
             }
         } else {
             Style {
                 text_color: if hovered { theme.text } else { theme.text_dim },
-                border: border::rounded(3).width(1).color(if hovered {
+                border: border::rounded(CONTROL_RADIUS).width(1).color(if hovered {
                     theme.text_dim
                 } else {
                     theme.border
@@ -262,7 +268,7 @@ pub fn gear(open: bool, set: bool) -> impl Fn(&Theme, Status) -> Style {
                         .scale_alpha(if hovered { 0.22 } else { 0.14 })
                         .into(),
                 ),
-                border: border::rounded(3).width(1).color(theme.accent),
+                border: border::rounded(CONTROL_RADIUS).width(1).color(theme.accent),
                 ..Style::default()
             }
         } else {
@@ -275,7 +281,7 @@ pub fn gear(open: bool, set: bool) -> impl Fn(&Theme, Status) -> Style {
                     theme.text_dim
                 },
                 background: (set && hovered).then(|| theme.accent.scale_alpha(0.12).into()),
-                border: border::rounded(3),
+                border: border::rounded(CONTROL_RADIUS),
                 ..Style::default()
             }
         }

@@ -15,11 +15,12 @@ impl Catalog for Theme {
     }
 }
 
-/// A running job's bar: width 2 on a pane's edge, 6 in the rail
+/// A running job's bar, with round ends: 3 high in the file rail, 6 in the
+/// job pane
 pub fn job(theme: &Theme) -> Style {
     Style {
         background: theme.border.into(),
         bar: theme.running.into(),
-        border: border::rounded(3),
+        border: border::rounded(f32::MAX),
     }
 }

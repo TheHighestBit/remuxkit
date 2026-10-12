@@ -1,7 +1,7 @@
 use iced::border;
 use iced::widget::text_input::{Catalog, Status, Style, StyleFn};
 
-use super::Theme;
+use super::{CONTROL_RADIUS, Theme};
 
 impl Catalog for Theme {
     type Class<'a> = StyleFn<'a, Theme>;
@@ -26,7 +26,7 @@ pub fn field(theme: &Theme, status: Status) -> Style {
 
     Style {
         background: theme.bg.into(),
-        border: border::rounded(3).width(1).color(border_color),
+        border: border::rounded(CONTROL_RADIUS).width(1).color(border_color),
         icon: theme.text_dim,
         placeholder: theme.text_dim,
         value: theme.text,
@@ -47,7 +47,7 @@ pub fn title(empty: bool) -> impl Fn(&Theme, Status) -> Style {
 
         Style {
             background: background.into(),
-            border: border::rounded(4).width(1).color(border_color),
+            border: border::rounded(CONTROL_RADIUS).width(1).color(border_color),
             value: if matches!(status, Status::Disabled) {
                 theme.text_soft
             } else {
