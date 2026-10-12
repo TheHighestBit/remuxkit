@@ -26,6 +26,9 @@ pub const CONTROL_RADIUS: f32 = 3.0;
 /// The corners of what holds or floats over controls: a frame, a menu,
 /// a tooltip
 pub const SURFACE_RADIUS: f32 = 4.0;
+/// The height of a small control: a text button, a flag, a glyph button,
+/// a row's language box
+pub const CONTROL_HEIGHT: f32 = 20.0;
 
 /// The shadow under what floats over the panes: a tooltip, a menu, the
 /// locked tracks' notice

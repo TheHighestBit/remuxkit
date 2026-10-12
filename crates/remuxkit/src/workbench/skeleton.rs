@@ -7,16 +7,17 @@ use remuxkit_core::probe::TrackKind;
 
 use super::Message;
 use super::rows::{
-    EXTRACT, FLAGS, FORMAT, GAP, HANDLE, LANG, NAME_X, OP, OUT, ROW_PAD, SIZE, is_compact,
+    EXTRACT, FLAGS, FORMAT, GAP, GROUP_HEIGHT, HANDLE, LANG, NAME_X, OP, OUT, OptionalColumns,
+    ROW_PAD, SIZE, SIZE_INSET,
 };
 use super::tracks::column_labels;
-use crate::theme::{Element, Theme};
+use crate::theme::{self, Element, Theme};
 use crate::widgets::Clock;
 
 /// A track row's height with its hairline, as the table lays it out
 const ROW: f32 = 41.0;
 /// A group row's
-const GROUP: f32 = 37.0;
+const GROUP: f32 = GROUP_HEIGHT + 1.0;
 /// A block standing in for a line of text
 const LINE: f32 = 10.0;
 
@@ -45,12 +46,15 @@ const LEAN: f32 = 0.26;
 /// half strength
 pub(super) fn skeleton<'a>(busy: bool) -> Element<'a, Message> {
     responsive(move |size| {
-        let compact = is_compact(size.width);
+        let columns = OptionalColumns::new(size.width, false);
         column![
-            column_labels(compact),
-            Canvas::new(Skeleton { busy, compact })
-                .width(Fill)
-                .height(Fill),
+            column_labels(columns),
+            Canvas::new(Skeleton {
+                busy,
+                compact: columns.compact
+            })
+            .width(Fill)
+            .height(Fill),
         ]
         .into()
     })
@@ -181,14 +185,18 @@ impl Columns {
             };
             let format_width = FORMAT * share * (0.8 + 0.2 * shape(3));
             paint.block(format, y, format_width, color);
-            paint.block(size, y, 60.0 * (0.75 + 0.25 * shape(5)), color);
+            // sizes are right-aligned
+            let size_width = 60.0 * (0.75 + 0.25 * shape(5));
+            paint.block(size + SIZE - SIZE_INSET - size_width, y, size_width, color);
         }
 
         paint.block(self.lang + 8.0, y, 22.0, color);
+        // the flags' squares, a step in from their buttons' edges
         for i in 0..3 {
-            paint.square(self.flags + 3.0 + 22.0 * i as f32, y, 12.0, color);
+            let slot = self.flags + (theme::CONTROL_HEIGHT + 3.0) * i as f32;
+            paint.square(slot + 4.0, y, theme::CONTROL_HEIGHT - 8.0, color);
         }
-        paint.pill(self.extract + 5.0, y, 52.0, 16.0, color);
+        paint.pill(self.extract + (EXTRACT - 52.0) / 2.0, y, 52.0, 16.0, color);
         paint.dot(Point::new(self.op + OP / 2.0, y), 5.5, color);
     }
 }
@@ -238,7 +246,7 @@ impl Paint<'_> {
         let path = Path::rounded_rectangle(
             Point::new(x, y - height / 2.0),
             Size::new(width, height),
-            3.0.into(),
+            theme::CONTROL_RADIUS.into(),
         );
         self.fill(&path, color);
     }
@@ -253,7 +261,7 @@ impl Paint<'_> {
             Some((start, end)) => {
                 let lit = Color {
                     a: color.a,
-                    ..mix(color, self.light, 0.45)
+                    ..theme::mix(color, self.light, 0.45)
                 };
                 let shimmer = gradient::Linear::new(start, end)
                     .add_stop(0.0, color)
@@ -287,13 +295,4 @@ fn fade(y: f32, height: f32) -> f32 {
     let (from, to) = (0.3 * height, 0.85 * height);
     let t = ((y - from) / (to - from)).clamp(0.0, 1.0);
     1.0 - t * t * (3.0 - 2.0 * t)
-}
-
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    Color {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
 }

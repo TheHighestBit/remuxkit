@@ -3,15 +3,14 @@ use std::time::Duration;
 
 use iced::widget::{Row, column, container, image, row, space, tooltip};
 use iced::{Center, ContentFit};
-use remuxkit_core::probe::display::format_size;
 use remuxkit_core::probe::{Attachment, MediaInfo};
 use remuxkit_core::spec::{ExtractRef, Extraction, RemuxSpec, attachment_name};
 use remuxkit_core::warnings::Warning;
 
 use super::Message;
 use super::rows::{
-    EXTRACT, FLAGS, GAP, HANDLE, LANG, OUT, SIZE, extract_pill, extract_strip, format_cell,
-    name_text, table_row,
+    CLOSE, FLAGS, GAP, HANDLE, LANG, OUT, OptionalColumns, SIZE, extract_cell, extract_pill,
+    extract_strip, format_cell, name_text, op_cell, row_strip, size_cell, table_row,
 };
 use super::tracks::{
     add_button, all_or_none, extract_pair, group_row, kept_count, section_heading,
@@ -28,7 +27,7 @@ pub(super) fn attachments_section<'a>(
     spec: &'a RemuxSpec,
     warnings: &'a [Warning],
     covers: &'a Covers,
-    compact: bool,
+    columns: OptionalColumns,
 ) -> Element<'a, Message> {
     let is_kept = |a: &Attachment| spec.kept_attachments().any(|id| id == a.id);
     let input = info.attachments.len();
@@ -72,6 +71,8 @@ pub(super) fn attachments_section<'a>(
                 set.then_some(Message::ExtractNoneAttachments),
             )
         }),
+        None,
+        columns,
     );
 
     let rows = info
@@ -85,14 +86,14 @@ pub(super) fn attachments_section<'a>(
                 is_kept(a),
                 warnings,
                 cover,
-                compact,
+                columns,
                 extractable,
                 extract(a),
             )
         })
         .chain(
             spec.attached_files()
-                .map(|(path, name)| attached_row(path, name, covers, compact)),
+                .map(|(path, name)| attached_row(path, name, covers, columns)),
         );
 
     column([group].into_iter().chain(rows)).into()
@@ -104,7 +105,7 @@ fn attachment_row<'a>(
     kept: bool,
     warnings: &'a [Warning],
     cover: Option<Element<'a, Message>>,
-    compact: bool,
+    columns: OptionalColumns,
     extractable: bool,
     extract: Option<&'a Path>,
 ) -> Element<'a, Message> {
@@ -132,23 +133,23 @@ fn attachment_row<'a>(
     let cells = cells(
         mono(format!("#{}", a.id)).style(theme::text::color(out)),
         name.into(),
-        (!compact).then(|| {
-            (
-                facts.join(" · "),
-                mono(a.size.map_or("—".to_owned(), format_size)).style(ink),
-            )
-        }),
+        (!columns.compact).then(|| (facts.join(" · "), size_cell(a.size, ink))),
         derived,
         pill,
     );
+    let cells = if columns.close {
+        cells.push(space().width(CLOSE))
+    } else {
+        cells
+    };
     let strips = extract
-        .map(|path| extract_strip(path, Some(ExtractRef::Attachment(a.id)), false))
+        .map(|path| extract_strip(path, Some(ExtractRef::Attachment(a.id)), columns))
         .into_iter()
         .chain(
             warnings
                 .iter()
                 .filter(|w| w.attachment() == Some(a.id))
-                .map(|w| widgets::strip(w.detail(), |t| t.warning)),
+                .map(|w| row_strip(w.detail(), |t| t.warning)),
         )
         .collect();
 
@@ -166,11 +167,13 @@ fn attached_row<'a>(
     path: &'a Path,
     name: Option<&'a str>,
     covers: &'a Covers,
-    compact: bool,
+    columns: OptionalColumns,
 ) -> Element<'a, Message> {
     let source = Chip::new(files::short_name(path, 40), |t| t.accent_alt)
         .tip(Some(path.display().to_string()));
-    let remove = widgets::close().on_press_with(|| Message::RemoveAttachment(path.to_owned()));
+    let remove = widgets::close()
+        .width(CLOSE)
+        .on_press_with(|| Message::RemoveAttachment(path.to_owned()));
     let cover = covers::attached_key(path, name).map(|key| cover_slot(covers.get(&key), true));
     let name = lead(name_text(Some(&attachment_name(path, name)), true))
         .push(chip(source, [1, 6]))
@@ -179,7 +182,7 @@ fn attached_row<'a>(
     let cells = cells(
         mono(String::new()),
         name.into(),
-        (!compact).then(|| (String::new(), mono(String::new()))),
+        (!columns.compact).then(|| (String::new(), space().width(SIZE).into())),
         theme::text::dim,
         space().into(),
     )
@@ -188,11 +191,12 @@ fn attached_row<'a>(
     table_row(cells.into(), None, true, true, Vec::new())
 }
 
-/// The cells on the table's columns; LANG and FLAGS stay empty
+/// The cells on the table's columns; LANG and FLAGS stay empty, and so
+/// does OP
 fn cells<'a>(
     out: iced::widget::Text<'a, Theme>,
     name: Element<'a, Message>,
-    facts: Option<(String, iced::widget::Text<'a, Theme>)>,
+    facts: Option<(String, Element<'a, Message>)>,
     derived: fn(&Theme) -> iced::widget::text::Style,
     pill: Element<'a, Message>,
 ) -> Row<'a, Message, Theme> {
@@ -200,13 +204,12 @@ fn cells<'a>(
         .spacing(GAP)
         .align_y(Center);
     if let Some((format, size)) = facts {
-        line = line
-            .push(format_cell(format, derived))
-            .push(container(size).width(SIZE));
+        line = line.push(format_cell(format, derived)).push(size);
     }
 
     line.push(space().width(LANG + GAP + FLAGS))
-        .push(container(pill).width(EXTRACT))
+        .push(extract_cell(pill))
+        .push(op_cell(None))
 }
 
 /// Preview of the cover image, the full picture on hover

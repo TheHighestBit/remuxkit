@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use iced::widget::text::Wrapping;
+use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{Id, button, column, combo_box, container, row, space, text, text_input};
 use iced::{Center, Color, Fill, Padding, Right};
 use remuxkit_core::languages::tag_for;
@@ -21,7 +21,7 @@ use super::labels::{
 use super::languages::Entry;
 use super::{Message, Scope, State};
 use crate::theme::{self, Element, Theme};
-use crate::widgets::{self, Chip, chip, lead, mono, tipped};
+use crate::widgets::{self, Chip, chip, hinted, lead, mono, tipped};
 
 /// The drag grip's gutter
 pub(super) const HANDLE: f32 = 18.0;
@@ -29,29 +29,68 @@ pub(super) const HANDLE: f32 = 18.0;
 pub(super) const OUT: f32 = 46.0;
 pub(super) const FORMAT: f32 = 200.0;
 pub(super) const SIZE: f32 = 112.0;
+/// What SIZE keeps clear on its right, so the right-aligned sizes stand
+/// apart from LANG
+pub(super) const SIZE_INSET: f32 = 14.0;
 /// The picker's menu is exactly as wide as its box,
 /// so it must be wide enough to read every lang tag in full
 pub(super) const LANG: f32 = 150.0;
 pub(super) const FLAGS: f32 = 96.0;
-pub(super) const EXTRACT: f32 = 64.0;
+/// Wide enough for a strip's `Choose…`, which stands in this column
+pub(super) const EXTRACT: f32 = 70.0;
 /// The gear that opens a track's PROCESSING
 pub(super) const OP: f32 = 26.0;
-/// The × of a borrowed row or a derived row, past every column. The
-/// row's strips keep the slot
+/// The × of a borrowed row or a derived row, past every column. Every
+/// row and strip keeps the slot while one row has it
 pub(super) const CLOSE: f32 = 22.0;
 pub(super) const GAP: f32 = 10.0;
+/// Around a row's cells. A row of the small controls comes to 40 high
 pub(super) const ROW_PAD: Padding = Padding {
-    top: 9.0,
+    top: 10.0,
     right: 18.0,
-    bottom: 9.0,
+    bottom: 10.0,
     left: 18.0,
 };
+/// A group row's height without its hairline. It is the same with and
+/// without the row's buttons
+pub(super) const GROUP_HEIGHT: f32 = 36.0;
 /// Where NAME, the only flexible column, starts
 pub(super) const NAME_X: f32 = ROW_PAD.left + HANDLE + GAP + OUT + GAP;
+/// Around a strip's line under a row. The line starts where the names do,
+/// past the strip's rule
+pub(super) const STRIP_PADDING: Padding = Padding {
+    top: 6.0,
+    right: ROW_PAD.right,
+    bottom: 6.0,
+    left: NAME_X - widgets::STRIP_RULE,
+};
 /// The mono glyphs that fit FORMAT: its width over the 0.6 em advance at MONO
 const FORMAT_CHARS: usize = 27;
+/// The edit-coloured rule at a borrowed row's left edge
+const BORROWED_RULE: f32 = 2.0;
+/// The language box's padding above and below its tag
+const LANG_PAD_Y: f32 = 2.0;
 /// Below this workbench width, FORMAT and SIZE are dropped whole
 const COMPACT_BELOW: f32 = 900.0;
+
+/// The columns that come and go. Every row of the table shows the same
+/// ones, so the columns line up
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OptionalColumns {
+    /// FORMAT and SIZE are dropped in a narrow pane
+    pub(super) compact: bool,
+    /// A row can be taken away, so every row keeps the slot of its ×
+    pub(super) close: bool,
+}
+
+impl OptionalColumns {
+    pub(super) fn new(pane: f32, close: bool) -> OptionalColumns {
+        OptionalColumns {
+            compact: is_compact(pane),
+            close,
+        }
+    }
+}
 
 pub(super) fn is_compact(pane: f32) -> bool {
     pane < COMPACT_BELOW
@@ -246,8 +285,9 @@ fn common_row<'a>(
 pub(super) fn track_row<'a>(
     r: TrackRow<'a>,
     state: &'a State,
-    compact: bool,
+    columns: OptionalColumns,
 ) -> Element<'a, Message> {
+    let compact = columns.compact;
     let TrackRow {
         id,
         kind,
@@ -346,7 +386,7 @@ pub(super) fn track_row<'a>(
     if !compact {
         line = line
             .push(format_cell(format, fact_ink))
-            .push(container(mono(size.map_or("—".to_owned(), format_size)).style(ink)).width(SIZE));
+            .push(size_cell(size, ink));
     }
 
     let lang: Element<'_, Message> = match (editable, language) {
@@ -363,7 +403,11 @@ pub(super) fn track_row<'a>(
         .width(LANG)
         .size(theme::text::MONO)
         .font(theme::font::MONO)
-        .padding([3, 7])
+        // the small controls' height, with the menu's entries as tall
+        .line_height(LineHeight::Absolute(
+            (theme::CONTROL_HEIGHT - 2.0 * LANG_PAD_Y).into(),
+        ))
+        .padding([LANG_PAD_Y, 7.0])
         .icon(text_input::Icon {
             font: theme::font::ICON,
             code_point: theme::icon::CHEVRON,
@@ -373,8 +417,9 @@ pub(super) fn track_row<'a>(
         })
         .menu_style(theme::menu::default)
         .into(),
+        // where the box shows its tag
         (None, Some(language)) => container(mono(language.to_owned()).style(ink))
-            .padding([4, 8])
+            .padding([0, 8])
             .into(),
         (_, None) => space().into(),
     };
@@ -413,40 +458,36 @@ pub(super) fn track_row<'a>(
         Some(id) => extract_pill(kind, extract.is_some(), Message::Extract(id)),
         None => space().into(),
     };
-    line = line.push(container(pill).width(EXTRACT));
-    let gear: Element<'_, Message> = match id.filter(|_| transformable) {
-        Some(id) => tipped(
-            button(theme::icon::glyph(theme::icon::SETTINGS).size(theme::text::SMALL))
-                .on_press(Message::Processing(Some(Scope::Track(id))))
-                .padding([1, 4])
+    line = line.push(extract_cell(pill));
+    let gear = id.filter(|_| transformable).map(|id| {
+        let scope = Scope::Track(id);
+        hinted(
+            widgets::glyph_square(theme::icon::SETTINGS)
+                .on_press(Message::Processing(Some(scope)))
                 .style(theme::button::gear(
-                    state.processing() == Some(Scope::Track(id)),
+                    state.processing() == Some(scope),
                     transformed,
-                ))
-                .into(),
-            Some("processing".to_owned()),
-        ),
-        None => space().into(),
-    };
-    line = line.push(container(gear).width(OP));
+                )),
+            "processing",
+        )
+    });
+    line = line.push(op_cell(gear));
 
     // past every column, so the width of nothing else can hide it
-    if let Some(id) = id.filter(|_| removable) {
-        line = line.push(widgets::close().width(CLOSE).on_press(Message::Remove(id)));
+    match id.filter(|_| removable) {
+        Some(id) => line = line.push(widgets::close().width(CLOSE).on_press(Message::Remove(id))),
+        None if columns.close => line = line.push(space().width(CLOSE)),
+        None => {}
     }
 
     let strips = extract
-        .map(|path| extract_strip(path, id.map(ExtractRef::Track), removable))
+        .map(|path| extract_strip(path, id.map(ExtractRef::Track), columns))
         .into_iter()
         .chain(
             (hdr_metadata_extracts.into_iter())
-                .map(|(subject, path)| extract_strip(path, Some(subject), removable)),
+                .map(|(subject, path)| extract_strip(path, Some(subject), columns)),
         )
-        .chain(
-            warnings
-                .into_iter()
-                .map(|w| widgets::strip(w, |t| t.warning)),
-        )
+        .chain(warnings.into_iter().map(|w| row_strip(w, |t| t.warning)))
         .collect();
 
     table_row(
@@ -468,18 +509,23 @@ pub(super) fn table_row<'a>(
     borrowed: bool,
     strips: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let body = container(cells).width(Fill).padding(ROW_PAD);
     let body: Element<'_, Message> = if borrowed {
+        // the rule takes its width out of the padding, so the cells stay
+        // on the table's columns
+        let padding = Padding {
+            left: ROW_PAD.left - BORROWED_RULE,
+            ..ROW_PAD
+        };
         row![
             container(space())
-                .width(2)
+                .width(BORROWED_RULE)
                 .height(Fill)
                 .style(theme::container::rule(|t| t.accent_alt)),
-            body
+            container(cells).width(Fill).padding(padding)
         ]
         .into()
     } else {
-        body.into()
+        container(cells).width(Fill).padding(ROW_PAD).into()
     };
     let card: Element<'_, Message> = match on_press {
         Some(message) => button(body)
@@ -542,6 +588,39 @@ pub(super) fn format_cell<'a>(
     )
 }
 
+/// The SIZE cell: the size right-aligned, so the units line up down the
+/// column. `None` is a dash
+pub(super) fn size_cell<'a>(
+    size: Option<u64>,
+    ink: fn(&Theme) -> text::Style,
+) -> Element<'a, Message> {
+    container(mono(size.map_or("—".to_owned(), format_size)).style(ink))
+        .width(SIZE)
+        .padding(Padding::ZERO.right(SIZE_INSET))
+        .align_x(Right)
+        .into()
+}
+
+/// The EXTRACT cell, with its pill or `Choose…` in the middle
+pub(super) fn extract_cell<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content).center_x(EXTRACT).into()
+}
+
+/// The OP cell, with its gear in the middle
+pub(super) fn op_cell<'a>(gear: Option<Element<'a, Message>>) -> Element<'a, Message> {
+    match gear {
+        Some(gear) => container(gear).center_x(OP).into(),
+        None => space().width(OP).into(),
+    }
+}
+
+/// A warning under a row, its text in line with the names
+pub(super) fn row_strip<'a>(line: String, color: fn(&Theme) -> Color) -> Element<'a, Message> {
+    let line = widgets::strip_text(line).style(theme::text::color(color));
+
+    widgets::strip_with(line.into(), color, STRIP_PADDING)
+}
+
 /// The name input's id, so `✎` can focus it
 pub(super) fn name_id(id: TrackRef) -> Id {
     Id::from(format!("name.{id}"))
@@ -553,11 +632,11 @@ fn flag_field<'a>(id: TrackRef, flags: &[(TrackFlag, bool)], lit: bool) -> Eleme
         let set = flags.iter().any(|(f, set)| *f == flag && *set);
         let slot = button(mono(letter.to_owned()).width(Fill).height(Fill).center())
             .on_press(Message::Flag(id, flag))
-            .width(19)
-            .height(18)
+            .width(theme::CONTROL_HEIGHT)
+            .height(theme::CONTROL_HEIGHT)
             .padding(0)
             .style(theme::button::pill(set));
-        tipped(slot.into(), Some(flag_label(flag).to_owned()))
+        hinted(slot, flag_label(flag))
     };
     let more = button(theme::icon::glyph(theme::icon::MORE).size(theme::text::SMALL))
         .on_press(Message::Flags(id))
@@ -581,54 +660,43 @@ pub(super) fn extract_pill<'a>(
     set: bool,
     message: Message,
 ) -> Element<'a, Message> {
-    button(text("extract").size(theme::text::SMALL))
+    widgets::small_button("extract")
         .on_press(message)
-        .padding([2, 7])
         .style(theme::button::extract(kind, set))
         .into()
 }
 
-/// Where the row's extracted file goes; `trailing` leaves the row's ×
-/// its slot
+/// Where the row's extracted file goes. It keeps the row's columns past
+/// EXTRACT
 pub(super) fn extract_strip<'a>(
     path: &Path,
     subject: Option<ExtractRef>,
-    trailing: bool,
+    columns: OptionalColumns,
 ) -> Element<'a, Message> {
-    let line = mono(format!("→ {}", path.display()))
-        .size(theme::text::SMALL)
-        .wrapping(Wrapping::WordOrGlyph)
+    let line = widgets::strip_text(format!("→ {}", path.display()))
         .style(theme::text::soft)
         .width(Fill);
     let choose: Element<'_, Message> = match subject {
-        Some(subject) => button(text("Choose…").size(theme::text::SMALL))
+        Some(subject) => widgets::small_button("Choose…")
             .on_press(Message::ChooseExtract(subject))
-            .padding([2, 7])
             .style(theme::button::secondary)
             .into(),
         None => space().into(),
     };
     // Choose… stands in the pill's column, so the two line up
-    let mut content = row![line, container(choose).width(EXTRACT), space().width(OP)]
+    let mut content = row![line, extract_cell(choose), op_cell(None)]
         .spacing(GAP)
         .align_y(Center);
-    if trailing {
+    if columns.close {
         content = content.push(space().width(CLOSE));
     }
-    let padding = Padding {
-        top: 6.0,
-        right: ROW_PAD.right,
-        bottom: 6.0,
-        left: 10.0,
-    };
 
-    widgets::strip_with(content.into(), |t| t.text_dim, padding)
+    widgets::strip_with(content.into(), |t| t.text_dim, STRIP_PADDING)
 }
 
 fn flag_pill<'a>(id: TrackRef, flag: TrackFlag, set: bool) -> Element<'a, Message> {
-    button(text(flag_label(flag)).size(theme::text::SMALL))
+    widgets::small_button(flag_label(flag))
         .on_press(Message::Flag(id, flag))
-        .padding([2, 7])
         .style(theme::button::pill(set))
         .into()
 }

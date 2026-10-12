@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{Button, button, container, row, space, text, tooltip};
-use iced::{Color, Fill, Padding, Shrink};
+use iced::{Center, Color, Fill, Padding, Shrink};
 
 pub use cover::cover;
 pub use inert::inert;
@@ -57,24 +57,41 @@ pub fn fact<'a, Message: 'a>(chip: Chip) -> Element<'a, Message> {
     tipped(body.into(), chip.tip)
 }
 
-/// `body` with the full text behind it on hover, for a cell that clips
+/// `body` with the full text behind it on hover, for a cell that clips.
+/// The text is mono, as values are
 pub fn tipped<'a, Message: 'a>(
     body: Element<'a, Message>,
     tip: Option<String>,
 ) -> Element<'a, Message> {
     match tip {
-        Some(tip) => tooltip(
-            body,
-            mono(tip).wrapping(Wrapping::WordOrGlyph),
-            tooltip::Position::Bottom,
-        )
+        Some(tip) => floating(body, mono(tip).wrapping(Wrapping::WordOrGlyph).into()),
+        None => body,
+    }
+}
+
+/// `body` with the words for what it is or does behind it on hover
+pub fn hinted<'a, Message: 'a>(
+    body: impl Into<Element<'a, Message>>,
+    hint: impl Into<String>,
+) -> Element<'a, Message> {
+    let hint = text(hint.into())
+        .size(theme::text::SMALL)
+        .wrapping(Wrapping::WordOrGlyph);
+
+    floating(body.into(), hint.into())
+}
+
+/// `tip` in its box under `body` while the pointer rests on it
+fn floating<'a, Message: 'a>(
+    body: Element<'a, Message>,
+    tip: Element<'a, Message>,
+) -> Element<'a, Message> {
+    tooltip(body, tip, tooltip::Position::Bottom)
         .gap(4)
         .padding(8)
         .delay(Duration::from_millis(200))
         .style(theme::container::tooltip)
-        .into(),
-        None => body,
-    }
+        .into()
 }
 
 /// A mono value at the row size
@@ -92,6 +109,35 @@ pub fn action<'a, Message>(label: &'a str) -> Button<'a, Message, Theme> {
         .padding([8, 12])
 }
 
+/// A short text button at the small controls' height: keep all, Choose…,
+/// a flag pill
+pub fn small_button<'a, Message>(label: impl text::IntoFragment<'a>) -> Button<'a, Message, Theme> {
+    button(
+        text(label)
+            .size(theme::text::SMALL)
+            .wrapping(Wrapping::None)
+            .height(Fill)
+            .align_y(Center),
+    )
+    .height(theme::CONTROL_HEIGHT)
+    .padding([0, 8])
+}
+
+/// A square button at the small controls' height with `glyph` in its
+/// middle: a section's `+`, a gear
+pub fn glyph_square<'a, Message>(glyph: char) -> Button<'a, Message, Theme> {
+    button(
+        theme::icon::glyph(glyph)
+            .size(theme::text::SMALL)
+            .width(Fill)
+            .height(Fill)
+            .center(),
+    )
+    .width(theme::CONTROL_HEIGHT)
+    .height(theme::CONTROL_HEIGHT)
+    .padding(0)
+}
+
 /// A small button that shows `glyph` alone, without a frame
 pub fn glyph_button<'a, Message>(glyph: char) -> Button<'a, Message, Theme> {
     button(theme::icon::glyph(glyph).size(theme::text::SMALL))
@@ -106,13 +152,22 @@ pub fn close<'a, Message>() -> Button<'a, Message, Theme> {
 
 /// A warning or error line: a 2px rule on an 8% ground, no box
 pub fn strip<'a, Message: 'a>(line: String, color: fn(&Theme) -> Color) -> Element<'a, Message> {
-    let line = mono(line)
+    strip_with(
+        strip_text(line).style(theme::text::color(color)).into(),
+        color,
+        [6, 10],
+    )
+}
+
+/// A strip's line of text, before its colour
+pub fn strip_text<'a>(line: String) -> text::Text<'a, Theme> {
+    mono(line)
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph)
-        .style(theme::text::color(color));
-
-    strip_with(line.into(), color, [6, 10])
 }
+
+/// The width of a strip's rule
+pub const STRIP_RULE: f32 = 2.0;
 
 pub fn strip_with<'a, Message: 'a>(
     content: Element<'a, Message>,
@@ -121,7 +176,7 @@ pub fn strip_with<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let strip = row![
         container(space())
-            .width(2)
+            .width(STRIP_RULE)
             .height(Fill)
             .style(theme::container::rule(color)),
         container(content).width(Fill).padding(padding),

@@ -1,8 +1,6 @@
-use std::time::Duration;
-
 use iced::widget::text::Wrapping;
-use iced::widget::{Row, button, column, container, row, scrollable, space, text, tooltip};
-use iced::{Center, Fill};
+use iced::widget::{Row, column, container, row, scrollable, space, text};
+use iced::{Center, Fill, Padding, Right};
 use remuxkit_core::estimate::encoded_size;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{
@@ -13,8 +11,9 @@ use remuxkit_core::warnings::Warning;
 use super::attachments::attachments_section;
 use super::processing::{Scope, class_wide};
 use super::rows::{
-    EXTRACT, FLAGS, FORMAT, GAP, HANDLE, LANG, NAME_X, OP, OUT, ROW_PAD, SIZE, TrackRow, audio_row,
-    derived_row, is_compact, subtitle_row, track_row, video_row,
+    CLOSE, EXTRACT, FLAGS, FORMAT, GAP, GROUP_HEIGHT, HANDLE, LANG, NAME_X, OP, OUT,
+    OptionalColumns, ROW_PAD, SIZE, SIZE_INSET, STRIP_PADDING, TrackRow, audio_row, derived_row,
+    op_cell, subtitle_row, track_row, video_row,
 };
 use super::update::{extractable, track};
 use super::{Message, State, TRACKS};
@@ -34,7 +33,10 @@ pub(super) fn tracks<'a>(
     covers: &'a Covers,
     pane: f32,
 ) -> Element<'a, Message> {
-    let compact = is_compact(pane);
+    // a borrowed row, a derived row and an attached file leave by their ×
+    let close = (edits.order.iter()).any(|r| r.source != 0 || r.is_derived())
+        || edits.spec.attached_files().next().is_some();
+    let columns = OptionalColumns::new(pane, close);
     if sources.iter().all(|s| s.tracks.is_empty()) {
         return text("no streams found").style(theme::text::dim).into();
     }
@@ -154,14 +156,14 @@ pub(super) fn tracks<'a>(
             let gear = kind
                 .filter(|&kind| class_wide(&edits.spec, sources, kind))
                 .map(|kind| class_gear(kind, &edits.spec, state));
-            section(name, rows, kind, gear, picks, state, compact)
+            section(name, rows, kind, gear, picks, state, columns)
         })
         .chain([attachments_section(
             &sources[0],
             &edits.spec,
             warnings,
             covers,
-            compact,
+            columns,
         )]);
 
     let list = scrollable(column(sections).width(Fill))
@@ -171,11 +173,12 @@ pub(super) fn tracks<'a>(
         ))
         .height(Fill);
 
-    column![column_labels(compact), list].into()
+    column![column_labels(columns), list].into()
 }
 
-/// The column labels, outside the scrollable so they never scroll away
-pub(super) fn column_labels<'a>(compact: bool) -> Element<'a, Message> {
+/// The column labels, outside the scrollable so they never scroll away.
+/// Each sits over its column's values as they are aligned
+pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message> {
     let label = |s: &'static str| {
         text(s)
             .size(theme::text::MICRO)
@@ -190,16 +193,22 @@ pub(super) fn column_labels<'a>(compact: bool) -> Element<'a, Message> {
     .spacing(GAP)
     .align_y(Center);
 
-    if !compact {
-        line = line
-            .push(label("FORMAT").width(FORMAT))
-            .push(label("SIZE").width(SIZE));
+    if !columns.compact {
+        line = line.push(label("FORMAT").width(FORMAT)).push(
+            container(label("SIZE"))
+                .width(SIZE)
+                .padding(Padding::ZERO.right(SIZE_INSET))
+                .align_x(Right),
+        );
     }
     line = line
         .push(label("LANG").width(LANG))
         .push(label("FLAGS").width(FLAGS))
-        .push(label("EXTRACT").width(EXTRACT))
-        .push(label("OP").width(OP));
+        .push(label("EXTRACT").width(EXTRACT).center())
+        .push(label("OP").width(OP).center());
+    if columns.close {
+        line = line.push(space().width(CLOSE));
+    }
 
     column![
         widgets::hairline(|t| t.border),
@@ -235,7 +244,7 @@ fn section<'a>(
     gear: Option<Element<'a, Message>>,
     picks: &'a [files::Pick],
     state: &'a State,
-    compact: bool,
+    columns: OptionalColumns,
 ) -> Element<'a, Message> {
     let selectable = rows.keyed.len();
     let kept = rows.keyed.iter().filter(|(_, r)| r.kept).count();
@@ -270,16 +279,17 @@ fn section<'a>(
                     (kept < selectable).then_some(Message::KeepAll(kind)),
                     (excludable > 0).then_some(Message::ExcludeAll(kind)),
                 );
-                let actions = extract_pair(
+                extract_pair(
                     actions,
                     extractable > 0,
                     (clear > 0).then_some(Message::ExtractAll(kind)),
                     (clear < extractable).then_some(Message::ExtractNone(kind)),
-                );
-                row![actions].extend(gear).spacing(6).align_y(Center).into()
+                )
             }),
+            gear,
+            columns,
         ),
-        None => group_row(heading, None, false, None),
+        None => group_row(heading, None, false, None, None, columns),
     }];
     let failed = picks
         .iter()
@@ -291,7 +301,7 @@ fn section<'a>(
             sortable(
                 rows.keyed
                     .into_iter()
-                    .map(|(key, row)| (key, track_row(row, state, compact))),
+                    .map(|(key, row)| (key, track_row(row, state, columns))),
                 Message::Move,
             )
             .on_scroll(Message::Scroll)
@@ -299,17 +309,20 @@ fn section<'a>(
         );
     }
 
-    body.extend(rows.rest.into_iter().map(|r| track_row(r, state, compact)))
+    body.extend(rows.rest.into_iter().map(|r| track_row(r, state, columns)))
         .into()
 }
 
-/// A section's heading row, in the table's grid: the class and count, its
-/// `+`, then keep all and exclude all pinned to the right
+/// A section's heading row, in the table's grid: the class and count and
+/// its `+` over NAME, then keep all and exclude all ending where EXTRACT
+/// ends, and the class's gear in OP
 pub(super) fn group_row<'a>(
     heading: text::Text<'a, Theme>,
     add: Option<Element<'a, Message>>,
     probing: bool,
     actions: Option<Element<'a, Message>>,
+    gear: Option<Element<'a, Message>>,
+    columns: OptionalColumns,
 ) -> Element<'a, Message> {
     let mut left = row![heading].extend(add).spacing(8).align_y(Center);
     if probing {
@@ -329,13 +342,21 @@ pub(super) fn group_row<'a>(
         .spacing(GAP)
         .align_y(Center);
     if let Some(actions) = actions {
-        line = line.push(space().width(Fill)).push(actions);
+        line = line
+            .push(space().width(Fill))
+            .push(actions)
+            .push(op_cell(gear));
+        if columns.close {
+            line = line.push(space().width(CLOSE));
+        }
     }
 
     column![
         container(line)
             .width(Fill)
-            .padding([8.0, ROW_PAD.right])
+            .height(GROUP_HEIGHT)
+            .padding([0.0, ROW_PAD.right])
+            .align_y(Center)
             .style(theme::container::rail),
         widgets::hairline(|t| t.border_subtle),
     ]
@@ -347,16 +368,14 @@ pub(super) fn group_row<'a>(
 fn class_gear<'a>(kind: TrackKind, spec: &RemuxSpec, state: &State) -> Element<'a, Message> {
     let scope = Scope::Class(kind);
     let transformed = (scope.tracks(spec).iter()).all(|&track| spec.transform(track).is_some());
-    widgets::tipped(
-        button(theme::icon::glyph(theme::icon::SETTINGS).size(theme::text::SMALL))
+    widgets::hinted(
+        widgets::glyph_square(theme::icon::SETTINGS)
             .on_press(Message::Processing(Some(scope)))
-            .padding([1, 4])
             .style(theme::button::gear(
                 state.processing() == Some(scope),
                 transformed,
-            ))
-            .into(),
-        Some(format!("processing for every kept {kind} track")),
+            )),
+        format!("processing for every kept {kind} track"),
     )
 }
 
@@ -366,20 +385,11 @@ pub(super) fn add_button<'a>(
     message: Message,
     tip: &'static str,
 ) -> Element<'a, Message> {
-    let add = button(theme::icon::glyph(theme::icon::PLUS).size(theme::text::SMALL))
+    let add = widgets::glyph_square(theme::icon::PLUS)
         .on_press(message)
-        .padding([1, 5])
         .style(theme::button::add(kind));
-    tooltip(
-        add,
-        text(tip).size(theme::text::SMALL),
-        tooltip::Position::Bottom,
-    )
-    .gap(4)
-    .padding(8)
-    .delay(Duration::from_millis(200))
-    .style(theme::container::tooltip)
-    .into()
+
+    widgets::hinted(add, tip)
 }
 
 /// `n`, or `k of n kept` once a selectable row is excluded
@@ -433,15 +443,10 @@ pub(super) fn extract_pair<'a>(
 }
 
 fn header_action<'a>(label: &'static str, message: Option<Message>) -> Element<'a, Message> {
-    button(
-        text(label)
-            .size(theme::text::SMALL)
-            .wrapping(Wrapping::None),
-    )
-    .on_press_maybe(message)
-    .padding([2, 9])
-    .style(theme::button::secondary)
-    .into()
+    widgets::small_button(label)
+        .on_press_maybe(message)
+        .style(theme::button::secondary)
+        .into()
 }
 
 /// A strip under the section's row for a pick that is not a source
@@ -459,7 +464,7 @@ fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> El
     let strip = widgets::strip_with(
         row![line, dismiss].spacing(8).align_y(Center).into(),
         |t| t.danger,
-        [6, 10],
+        STRIP_PADDING,
     );
 
     column![strip, widgets::hairline(|t| t.border_subtle)].into()

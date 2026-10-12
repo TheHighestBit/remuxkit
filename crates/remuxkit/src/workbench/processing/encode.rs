@@ -205,7 +205,7 @@ fn summary(source: &AudioTrack, encode: Option<AudioEncode>) -> String {
 fn add_encoded_copy<'a>(track: TrackRef) -> Element<'a, Message> {
     let add = widgets::glyph_button(theme::icon::COPY_PLUS).on_press(Message::AddDerived(track));
 
-    widgets::tipped(add.into(), Some("add encoded copy".to_owned()))
+    widgets::hinted(add, "add encoded copy")
 }
 
 /// The encode section: the switch, then the codec, the rate and the

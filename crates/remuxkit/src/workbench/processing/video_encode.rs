@@ -1,5 +1,5 @@
 use iced::Center;
-use iced::widget::{button, column, pick_list, row, text, text_input};
+use iced::widget::{column, pick_list, row, text, text_input};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
@@ -182,11 +182,10 @@ fn crop_detection<'a>(
     detection: Option<&CropDetection>,
 ) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
     let running = matches!(detection, Some(CropDetection::Running));
-    let detect = button(text("detect").size(theme::text::SMALL))
+    let detect = widgets::small_button("detect")
         .on_press_maybe((!running).then_some(Message::DetectCrop(track)))
-        .padding([2, 7])
         .style(theme::button::secondary);
-    let detect = widgets::tipped(detect.into(), Some("find the black bars".to_owned()));
+    let detect = widgets::hinted(detect, "find the black bars");
     let (state, failure) = match detection {
         Some(CropDetection::Running) => (Some(widgets::spinner(10.0, true)), None),
         Some(CropDetection::NoBars) => (Some(fact("none".to_owned())), None),
@@ -338,7 +337,7 @@ pub(super) fn view<'a>(
         let baked = encode.fel.unwrap_or(default) == FelUse::Composed;
         let switch = super::switch(baked, move |bake| edit(VideoEdit::BakeFel(bake)));
         let tip = "encode with the FEL composed in · composing every frame takes a while";
-        let switch = widgets::tipped(switch, Some(tip.to_owned()));
+        let switch = widgets::hinted(switch, tip);
 
         super::labelled("Bake FEL", switch)
     });
