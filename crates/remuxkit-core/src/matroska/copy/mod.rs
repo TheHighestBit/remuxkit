@@ -46,9 +46,12 @@ const SPLICED_VIDEO_ROOM: u64 = 8 * 1024;
 const MAX_READ: u64 = 1 << 28;
 
 /// The most buffers of written clusters kept to read and rebuild later
-/// clusters in. Each buffer keeps the capacity of the largest cluster it
-/// held
+/// clusters in
 const SPARE_CLUSTER_BUFFERS: usize = 2;
+
+/// A spare cluster buffer larger than this is freed when it holds more
+/// than twice the room a cluster needs. Clusters usually take a few MB
+const LARGE_CLUSTER_BUFFER: usize = 32 << 20;
 
 /// Holding more than this for frames still to come fails the copy
 /// since it indicates a malformed file with keyframes too far apart.
@@ -1245,10 +1248,21 @@ impl Copier {
         Ok(())
     }
 
+    /// A buffer of a written cluster for `len` bytes, or a new one. A kept
+    /// buffer larger than `LARGE_CLUSTER_BUFFER` and more than twice `len`
+    /// is freed instead. The buffer of one far larger cluster then does not
+    /// stay for the rest of the copy
+    fn spare_cluster_buffer(&mut self, len: usize) -> Vec<u8> {
+        match self.spare_cluster_buffers.pop() {
+            Some(buffer) if buffer.capacity() <= (2 * len).max(LARGE_CLUSTER_BUFFER) => buffer,
+            _ => Vec::new(),
+        }
+    }
+
     fn read_cluster(&mut self, header: Header, source: u64) -> Result<Cluster, Error> {
         let data = match header.size {
-            Some(_) => {
-                let buffer = self.spare_cluster_buffers.pop().unwrap_or_default();
+            Some(size) => {
+                let buffer = self.spare_cluster_buffer(size as usize);
                 read_data_into(&mut self.input, header, buffer)?
             }
             None => self.read_unsized_cluster()?,
@@ -1434,7 +1448,7 @@ impl Copier {
             out.extend_from_slice(&block.element);
         };
         let mut spliced = cluster.spliced.iter().peekable();
-        let mut body = self.spare_cluster_buffers.pop().unwrap_or_default();
+        let mut body = self.spare_cluster_buffer(cluster.data.len());
         let header = rebuild_to_end(&mut body, cluster.header, &cluster.data, |out, rebuilt| {
             let Rebuilt::Child(child) = rebuilt else {
                 for block in spliced.by_ref() {

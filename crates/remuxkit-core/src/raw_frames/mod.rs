@@ -54,7 +54,7 @@ pub(crate) struct DecodedTrack<'a> {
     pub(crate) uncropped: bool,
     /// The width and height of the picture ffmpeg decodes, when the caller
     /// knows them. A hardware decode with no filters then hands its frames
-    /// over raw in P010
+    /// over raw in P010. ffmpeg scales a frame of another size to them
     pub(crate) size: Option<(usize, usize)>,
 }
 
@@ -207,12 +207,17 @@ fn decode_fed(
         let even = width > 0 && height > 0 && width % 2 == 0 && height % 2 == 0;
         hardware.is_some() && filters.is_empty() && even
     });
-    let p010 = p010_size.is_some();
     let frame_format = match p010_size {
         Some((width, height)) => FrameFormat::P010 { width, height },
         None => FrameFormat::Y4m,
     };
-    let args = decode_args(source.format, source.uncropped, filters, hardware, p010);
+    let args = decode_args(
+        source.format,
+        source.uncropped,
+        filters,
+        hardware,
+        p010_size,
+    );
     let mut command = fed_command(ffmpeg, &args);
     let pipe_read_end = set_frame_stdout(&mut command)?;
     let mut child = command

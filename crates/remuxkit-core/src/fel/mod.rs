@@ -350,7 +350,9 @@ impl Composer {
     ) -> Result<(), String> {
         let composition = Composition {
             mapping: BlMapping::new(header, mapping)?,
-            dequantization: (mapping.nlq.as_ref()).map(|nlq| ElDequantization::new(header, nlq)),
+            dequantization: (mapping.nlq.as_ref())
+                .map(|nlq| ElDequantization::new(header, nlq))
+                .transpose()?,
         };
         if bl.len() != self.frame_len() || out.len() != self.frame_len() {
             return Err("a frame is not the composer's size".to_owned());

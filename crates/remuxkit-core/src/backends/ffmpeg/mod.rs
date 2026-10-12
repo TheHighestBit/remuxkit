@@ -524,14 +524,19 @@ fn missing_leading_frames_warning(
 /// picture, unless `uncropped` is set.
 ///
 /// The frames are YUV4MPEG2. Its header gives the frames' size. ffmpeg may
-/// round a crop, so the size is unknown beforehand. With `p010` the frames
-/// are raw P010 instead. Set it only for a hardware decode with no filters
+/// round a crop, so the size is unknown beforehand. With `p010_size` the
+/// frames are raw P010 of that size instead. Set it only for a hardware
+/// decode with no filters.
+///
+/// ffmpeg scales a frame of another size to `p010_size`. A probe takes the
+/// size from the track's header. The stream's own pictures can have another
+/// size
 pub(crate) fn decode_args(
     format: StreamFormat,
     uncropped: bool,
     filters: &[String],
     hardware: Option<&HardwareDecoder>,
-    p010: bool,
+    p010_size: Option<(usize, usize)>,
 ) -> Vec<OsString> {
     let demuxer = match format {
         StreamFormat::Matroska => "matroska",
@@ -548,12 +553,13 @@ pub(crate) fn decode_args(
         args.extend(["-vf".into(), filters.join(",").into()]);
     }
 
-    let frames = if p010 {
-        P010_ON_STDOUT
-    } else {
-        FRAMES_ON_STDOUT
-    };
-    args.extend(frames.map(OsString::from));
+    match p010_size {
+        Some((width, height)) => {
+            args.extend(["-s".into(), format!("{width}x{height}").into()]);
+            args.extend(P010_ON_STDOUT.map(OsString::from));
+        }
+        None => args.extend(FRAMES_ON_STDOUT.map(OsString::from)),
+    }
 
     args
 }
@@ -783,7 +789,7 @@ progress=end
     fn a_decode_reads_its_feed_and_writes_10_bit_frames_with_their_size() {
         let args = |format, uncropped, filters: &[&str]| {
             let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
-            let args = decode_args(format, uncropped, &filters, None, false);
+            let args = decode_args(format, uncropped, &filters, None, None);
             args.iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -807,6 +813,13 @@ progress=end
         assert_eq!(
             args(StreamFormat::Matroska, true, &[]),
             format!("-apply_cropping codec -f matroska -i pipe:0 -map 0:v:0 {output}")
+        );
+
+        let p010 = decode_args(StreamFormat::Matroska, false, &[], None, Some((1920, 1080)));
+        assert_eq!(
+            strs(&p010).join(" "),
+            "-f matroska -i pipe:0 -map 0:v:0 -s 1920x1080 -fps_mode passthrough -f rawvideo \
+             -pix_fmt p010le -avioflags direct pipe:1"
         );
     }
 

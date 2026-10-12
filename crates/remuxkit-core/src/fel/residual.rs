@@ -70,8 +70,12 @@ struct LinearDeadZone {
 }
 
 impl ElDequantization {
-    /// The dequantization of the RPU with `header` and `nlq`
-    pub(crate) fn new(header: &RpuDataHeader, nlq: &RpuDataNlq) -> ElDequantization {
+    /// The dequantization of the RPU with `header` and `nlq`. It fails for
+    /// a `vdr_in_max` that wraps the limit below 0
+    pub(crate) fn new(
+        header: &RpuDataHeader,
+        nlq: &RpuDataNlq,
+    ) -> Result<ElDequantization, String> {
         let log2_denom = header.coefficient_log2_denom as u32;
         let dead_zone = |i: usize| LinearDeadZone {
             offset: i64::from(nlq.nlq_offset[i]),
@@ -91,13 +95,19 @@ impl ElDequantization {
         };
 
         let dead_zones: [LinearDeadZone; 3] = std::array::from_fn(dead_zone);
+        // clamp panics on a limit below 0. A vdr_in_max past an i64 can wrap
+        // to one
+        if dead_zones.iter().any(|zone| zone.limit < 0) {
+            return Err("the RPU's NLQ has a vdr_in_max out of range".to_owned());
+        }
+
         let residuals =
             Box::new(dead_zones.map(|zone| std::array::from_fn(|e| zone.residual(e as u16))));
 
-        ElDequantization {
+        Ok(ElDequantization {
             dead_zones,
             residuals,
-        }
+        })
     }
 
     /// Adds the residual of each upsampled EL sample of `el` to the sum at
@@ -287,7 +297,7 @@ mod tests {
     /// The residuals of `samples` of luma under `nlq`
     fn residuals(nlq: &RpuDataNlq, samples: &[u16]) -> Vec<i32> {
         let mut sums = vec![0; samples.len()];
-        let dequantization = ElDequantization::new(&header(), nlq);
+        let dequantization = ElDequantization::new(&header(), nlq).unwrap();
         dequantization.add_residual_row(PictureComponent::Luma, samples, &mut sums);
 
         sums
