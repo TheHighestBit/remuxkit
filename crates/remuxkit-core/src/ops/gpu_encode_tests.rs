@@ -196,9 +196,12 @@ fn assert_ran_clean_on(encoder: VideoEncoder, events: &[JobEvent], report: &JobR
         "{case}: {:?}",
         report.verification
     );
-    let label = format!("({})", encoder.label());
+    // VideoToolbox picks its own GPU, so its label alone names it
+    let label = encoder.label();
+    let label_suffix = format!("({label})");
+    let names_encoder = |name: &str| name == label || name.ends_with(&label_suffix);
     let named = (events.iter())
-        .any(|event| matches!(event, JobEvent::Encoder(name) if name.ends_with(&label)));
+        .any(|event| matches!(event, JobEvent::Encoder(name) if names_encoder(name)));
     assert!(named, "{case}: the job names the encoder: {events:?}");
     let decoder_named = (events.iter()).any(|event| matches!(event, JobEvent::Decoder(_)));
     assert!(

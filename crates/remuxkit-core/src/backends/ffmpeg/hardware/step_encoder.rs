@@ -298,23 +298,31 @@ mod tests {
     }
 
     #[test]
-    fn a_gpu_encoder_without_a_listing_fails_the_job_unless_it_was_cancelled() {
-        let nvenc = CodecEncoder {
-            encoder: VideoEncoder::Nvenc,
+    fn a_gpu_encoder_that_finds_no_gpu_fails_the_job_unless_it_was_cancelled() {
+        // VideoToolbox runs no GPU listing. Its trial fails without ffmpeg
+        let (encoder, expected) = match Platform::current() {
+            Platform::MacOs => (
+                VideoEncoder::VideoToolbox,
+                "VideoToolbox does not encode HEVC here (the trial did not finish)",
+            ),
+            Platform::Windows | Platform::Linux => (
+                VideoEncoder::Nvenc,
+                "no GPU encodes HEVC through NVENC here. ffmpeg lists no GPU",
+            ),
+        };
+        let encoder = CodecEncoder {
+            encoder,
             codec: VideoCodec::Hevc,
         };
         let ffmpeg = Path::new("no ffmpeg here");
         let resolved =
-            |cancel| step_encoder(ffmpeg, &BTreeMap::new(), nvenc, &AtomicBool::new(cancel));
+            |cancel| step_encoder(ffmpeg, &BTreeMap::new(), encoder, &AtomicBool::new(cancel));
 
         let reason = match resolved(false) {
             Err(JobError::EncodeGpu { reason }) => reason,
             other => panic!("got: {other:?}"),
         };
-        assert_eq!(
-            reason,
-            "no GPU encodes HEVC through NVENC here. ffmpeg lists no GPU"
-        );
+        assert_eq!(reason, expected);
         assert!(matches!(resolved(true), Err(JobError::Cancelled)));
     }
 }

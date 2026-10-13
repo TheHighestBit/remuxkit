@@ -841,15 +841,16 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_enter_applies_only_a_preview() {
+    fn command_enter_applies_only_a_preview() {
+        // the command key is Cmd on macOS and Ctrl elsewhere
         let enter = Key::Named(Named::Enter);
         assert_eq!(
-            shortcut_for_key(&enter, Modifiers::CTRL),
+            shortcut_for_key(&enter, Modifiers::COMMAND),
             Some(Shortcut::Apply)
         );
         assert_eq!(shortcut_for_key(&enter, Modifiers::empty()), None);
         assert_eq!(
-            shortcut_for_key(&enter, Modifiers::CTRL | Modifiers::SHIFT),
+            shortcut_for_key(&enter, Modifiers::COMMAND | Modifiers::SHIFT),
             None
         );
 
