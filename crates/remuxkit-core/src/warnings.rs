@@ -5,8 +5,9 @@ use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
 use crate::probe::{DvProfile, HdrFormat, MediaInfo, SpatialAudio, TrackKind};
 use crate::spec::{
-    AudioCodec, AudioIntents, Intents, RemuxSpec, TrackRef, VideoCodec, attachment_name,
-    encode_carries_dynamic_metadata, has_hdr10plus,
+    AudioCodec, AudioIntents, DvTarget, Intents, RemuxSpec, RpuSource, TrackRef, VideoCodec,
+    attachment_name, encode_carries_dynamic_metadata, fel_expands_brightness, has_bakeable_layers,
+    has_hdr10plus,
 };
 
 /// How far a borrowed track's length may stray from the input's before it
@@ -65,6 +66,25 @@ pub enum Warning {
         lost: DynamicMetadata,
         to: VideoCodec,
     },
+    /// A profile 7 track written without its FEL and with no encode to bake
+    /// it in. The FEL makes the picture brighter than the base layer
+    BrighterFelDropped {
+        track: TrackRef,
+        by: FelDroppedBy,
+        /// Whether an HEVC encode of the track could bake the FEL in. False
+        /// with replaced RPUs. A bake composes the layers by the track's own
+        /// RPUs
+        bakeable: bool,
+    },
+}
+
+/// What leaves a track's FEL out of its output
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FelDroppedBy {
+    /// A conversion of the track's RPUs to this target
+    Conversion(DvTarget),
+    /// RPUs from a file, or generated ones, in place of the track's own
+    ReplacedRpus,
 }
 
 /// The dynamic HDR metadata a video track has
@@ -101,7 +121,8 @@ impl Warning {
             | Warning::SpatialLost { track, .. }
             | Warning::Downmixed { track, .. }
             | Warning::DialnormLost { track, .. }
-            | Warning::DynamicMetadataLost { track, .. } => Some(*track),
+            | Warning::DynamicMetadataLost { track, .. }
+            | Warning::BrighterFelDropped { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } => None,
         }
     }
@@ -114,7 +135,8 @@ impl Warning {
             | Warning::SpatialLost { .. }
             | Warning::Downmixed { .. }
             | Warning::DialnormLost { .. }
-            | Warning::DynamicMetadataLost { .. } => None,
+            | Warning::DynamicMetadataLost { .. }
+            | Warning::BrighterFelDropped { .. } => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
     }
@@ -185,6 +207,19 @@ impl Warning {
 
                 format!("loses its {list}: {reason}")
             }
+            Warning::BrighterFelDropped { by, bakeable, .. } => {
+                let cause = match by {
+                    FelDroppedBy::Conversion(target) => format!("converting it to {target}"),
+                    FelDroppedBy::ReplacedRpus => "replacing its RPUs".to_owned(),
+                };
+                let bake = if *bakeable {
+                    ". An encode bakes it in"
+                } else {
+                    ""
+                };
+
+                format!("loses the brightness its FEL adds: {cause} drops the FEL{bake}")
+            }
         }
     }
 }
@@ -204,7 +239,8 @@ impl fmt::Display for Warning {
             | Warning::DialnormLost { track, .. } => {
                 write!(f, "{} #{track} {}", TrackKind::Audio, self.detail())
             }
-            Warning::DynamicMetadataLost { track, .. } => {
+            Warning::DynamicMetadataLost { track, .. }
+            | Warning::BrighterFelDropped { track, .. } => {
                 write!(f, "{} #{track} {}", TrackKind::Video, self.detail())
             }
         }
@@ -217,6 +253,7 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
     let mut out = duration_gaps(spec, probes);
     out.extend(encode_losses(spec, probes));
     out.extend(dynamic_metadata_losses(spec, probes));
+    out.extend(brighter_fel_drops(spec, probes));
     // the attachment set only matters where a container is written
     if spec.destination.writes_container() {
         out.extend(cover_naming(spec, probes));
@@ -344,6 +381,48 @@ fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
                 to: encode.codec,
             });
         }
+    }
+
+    out
+}
+
+/// The FELs the spec leaves out of the output where each makes its
+/// track's picture brighter. A conversion to 8.1 or to a MEL leaves the
+/// FEL out. RPUs that are not the track's own leave it out too. A track
+/// with an encode gets no warning here. An HEVC encode of a track with
+/// both layers bakes its FEL unless the user picks the base layer
+fn brighter_fel_drops(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let mut out = Vec::new();
+    for t in &spec.transforms {
+        let Some(set) = t.intents.video() else {
+            continue;
+        };
+        let (None, Some(dolby_vision)) = (set.encode, &set.dolby_vision) else {
+            continue;
+        };
+        let Some(probe) = probes.get(t.track.source) else {
+            continue;
+        };
+        let Some(video) = probe.video(t.track.id) else {
+            continue;
+        };
+        if !fel_expands_brightness(video) {
+            continue;
+        }
+
+        let by = match dolby_vision.target {
+            target @ (DvTarget::Profile81 | DvTarget::Profile81Mapped | DvTarget::Mel) => {
+                FelDroppedBy::Conversion(target)
+            }
+            DvTarget::Keep if dolby_vision.source != RpuSource::Track => FelDroppedBy::ReplacedRpus,
+            DvTarget::Keep | DvTarget::Profile84 | DvTarget::Removed => continue,
+        };
+        out.push(Warning::BrighterFelDropped {
+            track: t.track,
+            by,
+            bakeable: matches!(by, FelDroppedBy::Conversion(_))
+                && has_bakeable_layers(video, &probe.container),
+        });
     }
 
     out
@@ -622,6 +701,106 @@ mod tests {
             Some(TrackRef::input(0)),
             "its row shows it"
         );
+    }
+
+    #[test]
+    fn a_brighter_fel_left_out_without_a_bake_is_warned_of() {
+        use crate::spec::{
+            DolbyVision, FelUse, PeakSource, TrackTransform, VideoEncode, VideoIntents,
+        };
+        use crate::testing::{brighter_fel, matroska_info, x265_encode};
+
+        let lines = |probe: &MediaInfo, set: VideoIntents| -> Vec<String> {
+            let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+            spec.transforms = vec![TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(set),
+            }];
+            let found = warnings(&spec, &plan_context(probe));
+            found.iter().map(ToString::to_string).collect()
+        };
+        let dv_pass = |target, source| VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                target,
+                source,
+                ..DolbyVision::default()
+            }),
+            ..VideoIntents::default()
+        };
+        let to = |target| dv_pass(target, RpuSource::Track);
+        let fel = matroska_info(vec![brighter_fel(0)]);
+
+        let dropped = "video #0 loses the brightness its FEL adds";
+        assert_eq!(
+            lines(&fel, to(DvTarget::Profile81)),
+            [format!(
+                "{dropped}: converting it to P8.1 drops the FEL. An encode bakes it in"
+            )]
+        );
+        assert_eq!(
+            lines(&fel, to(DvTarget::Profile81Mapped)),
+            [format!(
+                "{dropped}: converting it to P8.1 mapped drops the FEL. An encode bakes it in"
+            )]
+        );
+        assert_eq!(
+            lines(&fel, to(DvTarget::Mel)),
+            [format!(
+                "{dropped}: converting it to P7 MEL drops the FEL. An encode bakes it in"
+            )]
+        );
+
+        // RPUs that are not the track's own leave its FEL out too. The line
+        // offers no bake
+        let from_file = dv_pass(DvTarget::Keep, RpuSource::File("scenes.bin".into()));
+        let replaced = format!("{dropped}: replacing its RPUs drops the FEL");
+        assert_eq!(lines(&fel, from_file), [replaced.as_str()]);
+        let generated = RpuSource::Hdr10Plus {
+            peak: PeakSource::default(),
+            file: None,
+        };
+        assert_eq!(lines(&fel, dv_pass(DvTarget::Keep, generated)), [replaced]);
+
+        // only an HEVC track of a Matroska file is baked
+        let mut bare = fel.clone();
+        bare.container.format = Some("hevc".to_owned());
+        assert_eq!(
+            lines(&bare, to(DvTarget::Profile81)),
+            [format!("{dropped}: converting it to P8.1 drops the FEL")]
+        );
+
+        // the FEL stays, or the user dropped Dolby Vision
+        assert!(lines(&fel, to(DvTarget::Keep)).is_empty());
+        assert!(lines(&fel, to(DvTarget::Removed)).is_empty());
+
+        // an encode bakes the FEL, or encodes the base layer by the user's
+        // choice
+        let encoded = |fel_use| VideoIntents {
+            encode: Some(VideoEncode {
+                fel: fel_use,
+                ..x265_encode()
+            }),
+            ..to(DvTarget::Profile81)
+        };
+        assert!(lines(&fel, encoded(None)).is_empty());
+        assert!(lines(&fel, encoded(Some(FelUse::BaseLayer))).is_empty());
+
+        // a FEL that only adds precision. The HDR10 metadata gives its L6
+        // values
+        let mut precise = fel.clone();
+        if let Track::Video(video) = &mut precise.tracks[0] {
+            let hdr10 = video.hdr10.as_mut().unwrap();
+            (hdr10.max_cll, hdr10.max_fall) = (Some(5183), Some(1180));
+            hdr10.max_luminance = Some(4000.0);
+        }
+        assert!(lines(&precise, to(DvTarget::Profile81)).is_empty());
+        // a profile 8 track has no FEL
+        let mut profile_8 = fel;
+        if let Track::Video(video) = &mut profile_8.tracks[0] {
+            let rpu = video.rpu.as_mut().unwrap();
+            (rpu.profile, rpu.enhancement) = (8, None);
+        }
+        assert!(lines(&profile_8, to(DvTarget::Profile81)).is_empty());
     }
 
     #[test]

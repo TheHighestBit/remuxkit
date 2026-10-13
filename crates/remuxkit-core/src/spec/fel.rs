@@ -30,7 +30,7 @@ pub(crate) fn has_bakeable_layers(video: &VideoTrack, container: &ContainerInfo)
 /// layer. The first RPU's L6 says so when its mastering peak, its MaxCLL
 /// or its MaxFALL is above the track's HDR10 metadata. A value that
 /// either side leaves out says nothing
-fn fel_expands_brightness(video: &VideoTrack) -> bool {
+pub(crate) fn fel_expands_brightness(video: &VideoTrack) -> bool {
     let fel = video
         .rpu
         .filter(|rpu| rpu.enhancement == Some(Enhancement::Fel));
