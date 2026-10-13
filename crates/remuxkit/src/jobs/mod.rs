@@ -27,8 +27,14 @@ pub use queue::{queue, queue_row_id, scroll};
 const VERB_COLUMN: f32 = 30.0;
 /// A fact grid's labels
 const LABEL_COLUMN: f32 = 52.0;
+/// The column of a step's glyph
+const STEP_MARKER: f32 = 12.0;
 /// The column of a step's number. It fits two digits
 const STEP_NUMBER: f32 = 16.0;
+/// Between a step's glyph, number, title and time
+const STEP_GAP: f32 = 8.0;
+/// Where a step's title starts, past its glyph and its number
+const STEP_TITLE_X: f32 = STEP_MARKER + STEP_GAP + STEP_NUMBER + STEP_GAP;
 /// The advance of every mono glyph, in em
 const MONO_ADVANCE: f32 = 0.6;
 /// Between a section's heading and what the section holds
@@ -457,8 +463,10 @@ fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
     .into()
 }
 
-/// Every step of the plan in order, then the verify. A finished step shows how
-/// long it took. The one that runs shows how long it has run at `now`.
+/// Every step of the plan in order, then the verify. Under a step's title
+/// stand its decoder and its encoder, once the step has named them. A
+/// finished step shows how long it took. The one that runs shows how long
+/// it has run at `now`
 fn step_list(steps: &JobSteps, verify: String, now: Instant) -> Element<'_, Message> {
     let time = |state: StepState, took: Option<Duration>| {
         let took = match state {
@@ -470,13 +478,16 @@ fn step_list(steps: &JobSteps, verify: String, now: Instant) -> Element<'_, Mess
     };
     let rows = steps.steps().iter().enumerate().map(|(i, s)| {
         let state = steps.state(i);
-        let decoder = steps.decoder(i).map(|decoder| format!(" · {decoder}"));
-        let decoder = decoder.unwrap_or_default();
-        let label = format!("{} · {}{decoder}", s.title, s.engine);
-        step_row(Some(i + 1), label, state, time(state, steps.took(i)))
+        let mut coders = Vec::new();
+        coders.extend(steps.decoder(i).map(|d| format!("decoding: {d}")));
+        coders.extend(steps.encoder(i).map(|e| format!("encoding: {e}")));
+        let label = format!("{} · {}", s.title, s.engine);
+        let took = time(state, steps.took(i));
+        step_row(Some(i + 1), label, coders, state, took)
     });
     let state = steps.verify_state();
-    let verify = step_row(None, verify, state, time(state, steps.verify_took()));
+    let verify_took = time(state, steps.verify_took());
+    let verify = step_row(None, verify, Vec::new(), state, verify_took);
 
     column(rows.chain([verify])).spacing(2).into()
 }
@@ -499,11 +510,13 @@ fn finished_steps<'a>(
 }
 
 /// One step of a job, with its glyph, its number, title and engine, and how
-/// long it has run or took. The verify has no number, and its word stands
-/// in line with the steps' titles
+/// long it has run or took. Each of `coders` is a line of its own under the
+/// title. The verify has no number, and its word stands in line with the
+/// steps' titles
 fn step_row<'a>(
     number: Option<usize>,
     label: String,
+    coders: Vec<String>,
     state: StepState,
     time: Option<String>,
 ) -> Element<'a, Message> {
@@ -531,23 +544,32 @@ fn step_row<'a>(
         .width(STEP_NUMBER)
         .align_x(Right);
     let mut line = row![
-        container(marker).center_x(12),
+        container(marker).center_x(STEP_MARKER),
         number,
         mono(label).size(theme::text::SMALL).style(ink),
     ]
-    .spacing(8)
+    .spacing(STEP_GAP)
     .align_y(Center);
 
     if let Some(time) = time {
         let time = mono(time).size(theme::text::SMALL).style(ink);
         line = line.push(space().width(Fill)).push(time);
     }
+
+    let coders = coders.into_iter().map(|coder| {
+        let coder = mono(coder).size(theme::text::SMALL).style(theme::text::dim);
+        container(coder)
+            .padding(Padding::ZERO.left(STEP_TITLE_X))
+            .into()
+    });
+    let lines = column![line].extend(coders).spacing(2);
     let padding = Padding::from([4, 8]);
+
     match state {
-        StepState::Running => widgets::strip_with(line.into(), |t| t.running, padding),
-        StepState::Failed => widgets::strip_with(line.into(), |t| t.danger, padding),
+        StepState::Running => widgets::strip_with(lines.into(), |t| t.running, padding),
+        StepState::Failed => widgets::strip_with(lines.into(), |t| t.danger, padding),
         // in line with a strip's text, past its rule
-        StepState::Done | StepState::Pending => container(line)
+        StepState::Done | StepState::Pending => container(lines)
             .padding(padding.left(8.0 + widgets::STRIP_RULE))
             .into(),
     }
