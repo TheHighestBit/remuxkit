@@ -3,7 +3,8 @@ use iced::widget::{Id, column, row, text, text_input};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
-    FelUse, Intents, PictureCrop, Preset, ScaleToFit, TrackRef, VideoCodec, VideoEncode, X265Preset,
+    FelUse, Intents, PictureCrop, Preset, ScaleToFit, TrackRef, VideoCodec, VideoEncode,
+    VideoEncoder, X265Preset,
 };
 
 use super::{Side, VideoEdit, fact, number, number_input};
@@ -17,15 +18,18 @@ use crate::workbench::labels::codec_label;
 /// An encode to `codec` at the CRF and the preset the section starts that
 /// codec at. It has no crop and no scale
 fn starting_encode_to(codec: VideoCodec) -> VideoEncode {
-    let (crf, preset) = match codec {
-        VideoCodec::Hevc => (18, Preset::X265(X265Preset::Slow)),
-        VideoCodec::Av1 => (25, Preset::SvtAv1(4)),
+    // TODO: the preset follows the encoder
+    let preset = match codec {
+        VideoCodec::Hevc => Preset::X265(X265Preset::Slow),
+        VideoCodec::Av1 => Preset::SvtAv1(4),
     };
+    let encoder = VideoEncoder::Cpu;
 
     VideoEncode {
         codec,
-        crf,
-        preset,
+        encoder,
+        quality: encoder.quality_scale(codec).start,
+        preset: Some(preset),
         crop: None,
         scale: None,
         fel: None,
@@ -253,7 +257,8 @@ fn crf_field<'a>(
     encode: VideoEncode,
     on_crf: impl Fn(u8) -> Message + 'a,
 ) -> Element<'a, Message> {
-    let crfs = encode.codec.crfs();
+    // TODO: the field follows the encoder's own scale
+    let crfs = encode.encoder.quality_scale(encode.codec).range;
     let lowest = *crfs.start();
     let typed = move |text: String| {
         let crf = match text.is_empty() {
@@ -261,11 +266,11 @@ fn crf_field<'a>(
             false => text.parse().ok().filter(|crf| crfs.contains(crf)),
         };
 
-        on_crf(crf.unwrap_or(encode.crf))
+        on_crf(crf.unwrap_or(encode.quality))
     };
-    let shown = match encode.crf == lowest {
+    let shown = match encode.quality == lowest {
         true => String::new(),
-        false => encode.crf.to_string(),
+        false => encode.quality.to_string(),
     };
 
     let field = text_input(&lowest.to_string(), &shown)
@@ -317,11 +322,13 @@ pub(super) fn view<'a>(
     let crf = crf_field(focus, encode, move |crf| edit(VideoEdit::Crf(crf)));
     // a preset set outside the picker is listed too, so the picker shows it
     let mut presets = offered_presets(encode.codec);
-    if !presets.contains(&encode.preset) {
-        presets.push(encode.preset);
+    if let Some(preset) = encode.preset
+        && !presets.contains(&preset)
+    {
+        presets.push(preset);
     }
 
-    let preset = super::picker(focus, PRESET, presets, Some(encode.preset), move |preset| {
+    let preset = super::picker(focus, PRESET, presets, encode.preset, move |preset| {
         edit(VideoEdit::Preset(preset))
     });
 
@@ -431,12 +438,13 @@ mod tests {
     fn the_switch_starts_at_hevc_and_a_codec_at_its_own_crf_and_preset() {
         let on = starting_encode();
         let slow = Preset::X265(X265Preset::Slow);
-        assert_eq!((on.codec, on.crf, on.preset), (VideoCodec::Hevc, 18, slow));
+        let hevc = (VideoCodec::Hevc, 18, Some(slow));
+        assert_eq!((on.codec, on.quality, on.preset), hevc);
 
         let av1 = restart_at_codec(on, VideoCodec::Av1);
         assert_eq!(
-            (av1.codec, av1.crf, av1.preset),
-            (VideoCodec::Av1, 25, Preset::SvtAv1(4))
+            (av1.codec, av1.quality, av1.preset),
+            (VideoCodec::Av1, 25, Some(Preset::SvtAv1(4)))
         );
         assert_eq!(restart_at_codec(av1, VideoCodec::Hevc), on);
     }

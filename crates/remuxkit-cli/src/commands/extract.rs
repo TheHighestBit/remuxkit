@@ -255,6 +255,7 @@ mod tests {
     use remuxkit_core::probe::Track;
     use remuxkit_core::spec::{
         AudioCodec, AudioEncode, Downmix, DvTarget, Encode, Preset, VideoCodec, VideoEncode,
+        VideoEncoder,
     };
     use remuxkit_core::testing::{attachment, audio, fixture, info, plan_context, subtitle, video};
 
@@ -611,8 +612,9 @@ mod tests {
         let green = fixture("green-mile");
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            crf: 28,
-            preset: Preset::SvtAv1(6),
+            encoder: VideoEncoder::Cpu,
+            quality: 28,
+            preset: Some(Preset::SvtAv1(6)),
             crop: None,
             scale: None,
             fel: None,

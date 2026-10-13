@@ -9,9 +9,9 @@ use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
     DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
     Rates, Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync,
-    TrackTransform, VideoCodec, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus,
-    carries_rpu, default_layout, encode_carries_dynamic_metadata, encode_rules_out,
-    has_bakeable_layers, same_path,
+    TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, bakes_fel,
+    carries_hdr10plus, carries_rpu, default_layout, encode_carries_dynamic_metadata,
+    encode_rules_out, has_bakeable_layers, same_path,
 };
 use crate::backends::{mkvextract, mkvmerge};
 use crate::changes::{Change, changes};
@@ -240,26 +240,30 @@ pub enum SpecError {
     #[error("track {track} is {pix_fmt}, a picture the encode to {codec} does not take")]
     EncodePixelFormat {
         track: TrackRef,
+        encoder: VideoEncoder,
         codec: VideoCodec,
         pix_fmt: String,
     },
 
+    // TODO: EncodeQuality, worded with the encoder's own quality word
     #[error(
         "track {track}: {codec} is encoded at a CRF of {} to {}, not {crf}",
-        codec.crfs().start(),
-        codec.crfs().end()
+        encoder.quality_scale(*codec).range.start(),
+        encoder.quality_scale(*codec).range.end()
     )]
     EncodeCrf {
         track: TrackRef,
+        encoder: VideoEncoder,
         codec: VideoCodec,
         crf: u8,
     },
 
-    /// A preset of the other codec's encoder, or a number outside this
-    /// encoder's presets
-    #[error("track {track}: {} has no preset {preset}", codec.encoder())]
+    /// A preset of another encoder, or a number outside this encoder's
+    /// presets
+    #[error("track {track}: {} has no preset {preset}", encoder_name(*encoder, *codec))]
     EncodePreset {
         track: TrackRef,
+        encoder: VideoEncoder,
         codec: VideoCodec,
         preset: Preset,
     },
@@ -276,10 +280,11 @@ pub enum SpecError {
 
     #[error(
         "track {track} would be encoded at {width}×{height}, a size {} does not take",
-        codec.encoder()
+        encoder_name(*encoder, *codec)
     )]
     EncodePictureSize {
         track: TrackRef,
+        encoder: VideoEncoder,
         codec: VideoCodec,
         width: u32,
         height: u32,
@@ -414,6 +419,12 @@ pub enum SpecError {
 
     #[error("{subject} cannot be extracted: the output carries none")]
     NothingToExtract { subject: ExtractRef },
+}
+
+/// How a message names `encoder` of `codec`, such as `libx265`. An
+/// encoder with no ffmpeg encoder of `codec` goes by its label
+fn encoder_name(encoder: VideoEncoder, codec: VideoCodec) -> &'static str {
+    encoder.ffmpeg_encoder(codec).unwrap_or(encoder.label())
 }
 
 impl RemuxSpec {
@@ -978,7 +989,8 @@ fn video_encode_blockers(
 ) -> Vec<SpecError> {
     let VideoEncode {
         codec,
-        crf,
+        encoder,
+        quality,
         preset,
         crop,
         scale,
@@ -1004,19 +1016,29 @@ fn video_encode_blockers(
     {
         errors.push(SpecError::DolbyVisionRpuUnread { track });
     }
-    if let Some(pix_fmt) = video.pix_fmt.as_deref().filter(|f| !codec.takes(f)) {
+    let taken = |pix_fmt: &&str| encoder.takes(codec, pix_fmt);
+    if let Some(pix_fmt) = video.pix_fmt.as_deref().filter(|f| !taken(f)) {
         errors.push(SpecError::EncodePixelFormat {
             track,
+            encoder,
             codec,
             pix_fmt: pix_fmt.to_owned(),
         });
     }
-    if !codec.crfs().contains(&crf) {
-        errors.push(SpecError::EncodeCrf { track, codec, crf });
+    if !encoder.quality_scale(codec).range.contains(&quality) {
+        errors.push(SpecError::EncodeCrf {
+            track,
+            encoder,
+            codec,
+            crf: quality,
+        });
     }
-    if !codec.presets().contains(&preset) {
+    if let Some(preset) = preset
+        && !encoder.presets(codec).contains(&preset)
+    {
         errors.push(SpecError::EncodePreset {
             track,
+            encoder,
             codec,
             preset,
         });
@@ -1041,9 +1063,10 @@ fn video_encode_blockers(
         // an odd crop is named above, and the odd size it leaves is its
         // doing
         let (width, height) = encode.picture_size(shown_width, shown_height);
-        if !codec.takes_size(width, height, pix_fmt) {
+        if !encoder.takes_size(codec, width, height, pix_fmt) {
             errors.push(SpecError::EncodePictureSize {
                 track,
+                encoder,
                 codec,
                 width,
                 height,

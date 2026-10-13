@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::{FRAMES_ON_STDOUT, crop_and_scale, crop_filter, declared, file, known_siting};
 use crate::probe::{Hdr10Info, MasteringPrimaries, VideoTrack};
-use crate::spec::{VideoCodec, VideoEncode};
+use crate::spec::{VideoCodec, VideoEncode, VideoEncoder};
 
 /// The pixel format of the composed frames: 12-bit 4:2:0, little-endian
 const COMPOSED_PIXEL_FORMAT: &str = "yuv420p12le";
@@ -82,8 +82,11 @@ pub(crate) fn bake_args(
     measured: bool,
     output: &Path,
 ) -> Vec<OsString> {
-    // a bake is offered with x265 alone
-    debug_assert_eq!(encode.codec, VideoCodec::Hevc);
+    // TODO: a bake on a GPU encoder
+    debug_assert_eq!(
+        (encode.codec, encode.encoder),
+        (VideoCodec::Hevc, VideoEncoder::Cpu)
+    );
     let mut args: Vec<String> = ["-f", "rawvideo", "-pix_fmt", COMPOSED_PIXEL_FORMAT]
         .map(str::to_owned)
         .into();
@@ -96,9 +99,11 @@ pub(crate) fn bake_args(
     }
 
     args.extend(colour_args(source));
-    args.extend(["-i", "pipe:0", "-c:v", encode.codec.encoder()].map(str::to_owned));
-    args.extend(["-crf".to_owned(), encode.crf.to_string()]);
-    args.extend(["-preset".to_owned(), encode.preset.to_string()]);
+    args.extend(["-i", "pipe:0", "-c:v", "libx265"].map(str::to_owned));
+    args.extend(["-crf".to_owned(), encode.quality.to_string()]);
+    if let Some(preset) = encode.preset {
+        args.extend(["-preset".to_owned(), preset.to_string()]);
+    }
     // the encoder writes no RPUs of its own, whatever its default is
     args.extend(["-dolbyvision", "0"].map(str::to_owned));
     let filters = bake_filters(encode, source).join(",");

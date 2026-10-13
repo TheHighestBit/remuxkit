@@ -267,7 +267,9 @@ mod tests {
 
     #[test]
     fn a_video_encode_makes_the_output_size_unknown() {
-        use crate::spec::{Preset, TrackTransform, VideoCodec, VideoEncode, VideoIntents};
+        use crate::spec::{
+            Preset, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
+        };
         let input = probe();
         let mut spec = RemuxSpec::keeping_all(&input, "in.mkv", "out.mkv");
         assert!(
@@ -278,8 +280,9 @@ mod tests {
 
         let encode = VideoEncode {
             codec: VideoCodec::Av1,
-            crf: 25,
-            preset: Preset::SvtAv1(4),
+            encoder: VideoEncoder::Cpu,
+            quality: 25,
+            preset: Some(Preset::SvtAv1(4)),
             crop: None,
             scale: None,
             fel: None,

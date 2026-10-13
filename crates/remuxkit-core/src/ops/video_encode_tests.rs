@@ -12,7 +12,7 @@ use crate::probe::{
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, Extraction, Hdr10Plus,
     Intents, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
-    TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents,
+    TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
 };
 use crate::testing::{audio, hdr10, matroska_info, plan_context, x265_encode};
 
@@ -81,8 +81,9 @@ fn without_dynamic_metadata(video: &mut VideoTrack) {
 fn svt_av1() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Av1,
-        crf: 25,
-        preset: Preset::SvtAv1(4),
+        encoder: VideoEncoder::Cpu,
+        quality: 25,
+        preset: Some(Preset::SvtAv1(4)),
         crop: None,
         scale: None,
         fel: None,

@@ -6,9 +6,17 @@ use super::FelUse;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VideoEncode {
     pub codec: VideoCodec,
-    /// The constant rate factor. A lower one keeps more of the picture
-    pub crf: u8,
-    pub preset: Preset,
+    /// What encodes the picture
+    #[serde(default)]
+    pub encoder: VideoEncoder,
+    /// The encoder's quality setting. [`VideoEncoder::quality_scale`] gives
+    /// its scale
+    #[serde(alias = "crf")]
+    pub quality: u8,
+    /// How long the encoder spends on a frame. `None` for an encoder
+    /// without presets
+    #[serde(default)]
+    pub preset: Option<Preset>,
     /// The rows and columns cut off the source picture
     #[serde(default)]
     pub crop: Option<PictureCrop>,
@@ -45,42 +53,9 @@ pub enum VideoCodec {
     Av1,
 }
 
-/// SVT-AV1's fastest preset. Its slowest is 0
-const SVT_AV1_FASTEST_PRESET: u8 = 13;
-
-/// The preset SVT-AV1 encodes with when it is given none
-const SVT_AV1_DEFAULT_PRESET: u8 = 8;
-
-/// The pixel formats x265 encodes without converting: 4:2:0, 4:2:2 and
-/// 4:4:4, each at 8, 10 and 12 bits. x265 also lists RGB, grey and alpha
-/// formats. They are left out on purpose
-const X265_PIXEL_FORMATS: [&str; 9] = [
-    "yuv420p",
-    "yuv422p",
-    "yuv444p",
-    "yuv420p10le",
-    "yuv422p10le",
-    "yuv444p10le",
-    "yuv420p12le",
-    "yuv422p12le",
-    "yuv444p12le",
-];
-
-/// The pixel formats SVT-AV1 encodes without converting: 4:2:0 at 8 and
-/// 10 bits
-const SVT_AV1_PIXEL_FORMATS: [&str; 2] = ["yuv420p", "yuv420p10le"];
-
 impl VideoCodec {
     /// In the order the pane lists them
     pub const ALL: [VideoCodec; 2] = [VideoCodec::Hevc, VideoCodec::Av1];
-
-    /// ffmpeg's encoder for the codec
-    pub fn encoder(self) -> &'static str {
-        match self {
-            VideoCodec::Hevc => "libx265",
-            VideoCodec::Av1 => "libsvtav1",
-        }
-    }
 
     /// The Matroska codec id of a track of the codec
     pub fn codec_id(self) -> &'static str {
@@ -95,69 +70,6 @@ impl VideoCodec {
         match self {
             VideoCodec::Hevc => "hevc",
             VideoCodec::Av1 => "av1",
-        }
-    }
-
-    /// The CRFs the encoder takes
-    pub fn crfs(self) -> RangeInclusive<u8> {
-        match self {
-            VideoCodec::Hevc => 0..=51,
-            // ffmpeg reads a CRF of 0 as no CRF. SVT-AV1 then encodes at
-            // its default CRF
-            VideoCodec::Av1 => 1..=63,
-        }
-    }
-
-    /// The encoder's presets, the fastest first
-    pub fn presets(self) -> Vec<Preset> {
-        match self {
-            VideoCodec::Hevc => X265Preset::ALL.map(Preset::X265).to_vec(),
-            VideoCodec::Av1 => {
-                let numbers = (0..=SVT_AV1_FASTEST_PRESET).rev();
-                numbers.map(Preset::SvtAv1).collect()
-            }
-        }
-    }
-
-    /// The preset the encoder encodes with when it is given none
-    pub fn default_preset(self) -> Preset {
-        match self {
-            VideoCodec::Hevc => Preset::X265(X265Preset::Medium),
-            VideoCodec::Av1 => Preset::SvtAv1(SVT_AV1_DEFAULT_PRESET),
-        }
-    }
-
-    /// Whether the encoder encodes a picture of `pix_fmt` without
-    /// converting it. The answer is also no for an RGB, grey or alpha
-    /// picture, which x265 would keep
-    pub fn takes(self, pix_fmt: &str) -> bool {
-        // a full-range 8-bit picture has a name of its own. Both encoders
-        // keep the picture and its range
-        let pix_fmt = match pix_fmt {
-            "yuvj420p" => "yuv420p",
-            "yuvj422p" => "yuv422p",
-            "yuvj444p" => "yuv444p",
-            other => other,
-        };
-
-        match self {
-            VideoCodec::Hevc => X265_PIXEL_FORMATS.contains(&pix_fmt),
-            VideoCodec::Av1 => SVT_AV1_PIXEL_FORMATS.contains(&pix_fmt),
-        }
-    }
-
-    /// Whether the encoder takes a picture of `width` by `height` pixels
-    /// in `pix_fmt`. x265 takes no side under 16 pixels. It takes no odd
-    /// side that the picture's chroma halves. SVT-AV1 takes every size
-    pub fn takes_size(self, width: u32, height: u32, pix_fmt: &str) -> bool {
-        let (halved_width, halved_height) = chroma_halved(pix_fmt);
-        let odd = |side: u32, halved: bool| halved && side % 2 == 1;
-
-        match self {
-            VideoCodec::Hevc => {
-                width.min(height) >= 16 && !odd(width, halved_width) && !odd(height, halved_height)
-            }
-            VideoCodec::Av1 => true,
         }
     }
 
@@ -185,6 +97,233 @@ impl std::fmt::Display for VideoCodec {
     }
 }
 
+/// SVT-AV1's fastest preset. Its slowest is 0
+const SVT_AV1_FASTEST_PRESET: u8 = 13;
+
+/// The preset SVT-AV1 encodes with when it is given none
+const SVT_AV1_DEFAULT_PRESET: u8 = 8;
+
+/// The pixel formats x265 encodes without converting: 4:2:0, 4:2:2 and
+/// 4:4:4, each at 8, 10 and 12 bits. x265 also lists RGB, grey and alpha
+/// formats. They are left out on purpose
+const X265_PIXEL_FORMATS: [&str; 9] = [
+    "yuv420p",
+    "yuv422p",
+    "yuv444p",
+    "yuv420p10le",
+    "yuv422p10le",
+    "yuv444p10le",
+    "yuv420p12le",
+    "yuv422p12le",
+    "yuv444p12le",
+];
+
+/// The pixel formats SVT-AV1 encodes without converting: 4:2:0 at 8 and
+/// 10 bits
+const SVT_AV1_PIXEL_FORMATS: [&str; 2] = ["yuv420p", "yuv420p10le"];
+
+/// The pixel formats every GPU encoder takes: limited-range 4:2:0 at 8
+/// and 10 bits. NVENC and Vulkan refuse 4:2:2. AMF turns it into 8-bit
+/// 4:2:0
+const GPU_PIXEL_FORMATS: [&str; 2] = ["yuv420p", "yuv420p10le"];
+
+/// The longest side every GPU encoder takes, in pixels
+const GPU_LARGEST_SIDE: u32 = 8192;
+
+/// What encodes a video track. Each but `Cpu` runs on a GPU
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoEncoder {
+    /// x265 for HEVC, SVT-AV1 for AV1
+    #[default]
+    Cpu,
+    /// NVIDIA's encoder, on Windows and Linux
+    Nvenc,
+    /// AMD's AMF, on Windows
+    Amf,
+    /// Vulkan Video, on Windows and Linux
+    Vulkan,
+    /// VA-API, on Linux
+    Vaapi,
+    /// Intel's Quick Sync, on Windows and Linux
+    Qsv,
+    /// Apple's VideoToolbox, on macOS
+    VideoToolbox,
+}
+
+impl VideoEncoder {
+    /// In the order a GPU's entries are listed. The first a GPU has is its
+    /// default
+    pub const ALL: [VideoEncoder; 7] = [
+        VideoEncoder::Cpu,
+        VideoEncoder::Nvenc,
+        VideoEncoder::Amf,
+        VideoEncoder::Vulkan,
+        VideoEncoder::Vaapi,
+        VideoEncoder::Qsv,
+        VideoEncoder::VideoToolbox,
+    ];
+
+    /// ffmpeg's encoder of `codec`, such as `libx265` or `hevc_nvenc`.
+    /// `None` where remuxkit offers no such encode
+    pub fn ffmpeg_encoder(self, codec: VideoCodec) -> Option<&'static str> {
+        match (self, codec) {
+            (VideoEncoder::Cpu, VideoCodec::Hevc) => Some("libx265"),
+            (VideoEncoder::Cpu, VideoCodec::Av1) => Some("libsvtav1"),
+            // TODO: hardware AV1 arrives in an arc of its own
+            (_, VideoCodec::Av1) => None,
+            (VideoEncoder::Nvenc, VideoCodec::Hevc) => Some("hevc_nvenc"),
+            (VideoEncoder::Amf, VideoCodec::Hevc) => Some("hevc_amf"),
+            (VideoEncoder::Vulkan, VideoCodec::Hevc) => Some("hevc_vulkan"),
+            (VideoEncoder::Vaapi, VideoCodec::Hevc) => Some("hevc_vaapi"),
+            (VideoEncoder::Qsv, VideoCodec::Hevc) => Some("hevc_qsv"),
+            (VideoEncoder::VideoToolbox, VideoCodec::Hevc) => Some("hevc_videotoolbox"),
+        }
+    }
+
+    /// How the GUI and a job name the encoder
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoEncoder::Cpu => "CPU",
+            VideoEncoder::Nvenc => "NVENC",
+            VideoEncoder::Amf => "AMF",
+            VideoEncoder::Vulkan => "Vulkan",
+            VideoEncoder::Vaapi => "VA-API",
+            VideoEncoder::Qsv => "Quick Sync",
+            VideoEncoder::VideoToolbox => "VideoToolbox",
+        }
+    }
+
+    /// The scale the encoder's quality setting is on, for `codec`
+    pub fn quality_scale(self, codec: VideoCodec) -> QualityScale {
+        let lower_keeps_more = |word, range, start| QualityScale {
+            word,
+            range,
+            start,
+            higher_keeps_more: false,
+        };
+
+        match (self, codec) {
+            (VideoEncoder::Cpu, VideoCodec::Hevc) => lower_keeps_more("CRF", 0..=51, 18),
+            // ffmpeg reads a CRF of 0 as no CRF. SVT-AV1 then encodes at its
+            // default CRF
+            (VideoEncoder::Cpu, VideoCodec::Av1) => lower_keeps_more("CRF", 1..=63, 25),
+            // a GPU encoder's start keeps as much of the picture as x265
+            // `slow` at CRF 18. ffmpeg reads a CQ of 0 as automatic
+            // TODO: Quick Sync's, VA-API's and VideoToolbox's starts, measured on their GPUs
+            (VideoEncoder::Nvenc, _) => lower_keeps_more("CQ", 1..=51, 22),
+            (VideoEncoder::Amf, _) => lower_keeps_more("QP", 0..=51, 17),
+            (VideoEncoder::Vulkan, _) => lower_keeps_more("QP", 0..=51, 16),
+            // TODO: VA-API takes Quick Sync's ICQ on an Intel GPU
+            (VideoEncoder::Vaapi, _) => lower_keeps_more("QP", 0..=52, 17),
+            (VideoEncoder::Qsv, _) => lower_keeps_more("ICQ", 1..=51, 20),
+            (VideoEncoder::VideoToolbox, _) => QualityScale {
+                word: "quality",
+                range: 1..=100,
+                start: 70,
+                higher_keeps_more: true,
+            },
+        }
+    }
+
+    /// The encoder's presets for `codec`, the fastest first. Empty for an
+    /// encoder without presets
+    pub fn presets(self, codec: VideoCodec) -> Vec<Preset> {
+        match (self, codec) {
+            (VideoEncoder::Cpu, VideoCodec::Hevc) => X265Preset::ALL.map(Preset::X265).to_vec(),
+            (VideoEncoder::Cpu, VideoCodec::Av1) => {
+                let numbers = (0..=SVT_AV1_FASTEST_PRESET).rev();
+                numbers.map(Preset::SvtAv1).collect()
+            }
+            (VideoEncoder::Nvenc, _) => NvencPreset::ALL.map(Preset::Nvenc).to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The preset an encode takes when the CLI is given none. It is
+    /// x265's and SVT-AV1's own default. It is `p7` for NVENC. NVENC's
+    /// start was measured at `p7`. `None` for an encoder without presets
+    pub fn default_preset(self, codec: VideoCodec) -> Option<Preset> {
+        match (self, codec) {
+            (VideoEncoder::Cpu, VideoCodec::Hevc) => Some(Preset::X265(X265Preset::Medium)),
+            (VideoEncoder::Cpu, VideoCodec::Av1) => Some(Preset::SvtAv1(SVT_AV1_DEFAULT_PRESET)),
+            (VideoEncoder::Nvenc, _) => Some(Preset::Nvenc(NvencPreset::P7)),
+            _ => None,
+        }
+    }
+
+    /// Whether the encoder encodes a picture of `pix_fmt` into `codec`
+    /// without converting it. The answer is also no for an RGB, grey or
+    /// alpha picture, which x265 would keep
+    pub fn takes(self, codec: VideoCodec, pix_fmt: &str) -> bool {
+        if self.on_gpu() {
+            return GPU_PIXEL_FORMATS.contains(&pix_fmt);
+        }
+
+        // a full-range 8-bit picture has a name of its own. Both CPU
+        // encoders keep the picture and its range
+        let pix_fmt = match pix_fmt {
+            "yuvj420p" => "yuv420p",
+            "yuvj422p" => "yuv422p",
+            "yuvj444p" => "yuv444p",
+            other => other,
+        };
+
+        match codec {
+            VideoCodec::Hevc => X265_PIXEL_FORMATS.contains(&pix_fmt),
+            VideoCodec::Av1 => SVT_AV1_PIXEL_FORMATS.contains(&pix_fmt),
+        }
+    }
+
+    /// Whether the encoder takes a `width` by `height` picture of
+    /// `pix_fmt` into `codec`. x265 takes no side under 16 pixels. It takes
+    /// no odd side that the picture's chroma halves. SVT-AV1 takes every
+    /// size. A GPU encoder takes no odd side that the chroma halves either.
+    /// It takes no side over 8192 pixels. A GPU's own limits show when its
+    /// encoder opens
+    pub fn takes_size(self, codec: VideoCodec, width: u32, height: u32, pix_fmt: &str) -> bool {
+        let (halved_width, halved_height) = chroma_halved(pix_fmt);
+        let odd = |side: u32, halved: bool| halved && side % 2 == 1;
+        let whole_chroma = !odd(width, halved_width) && !odd(height, halved_height);
+        if self.on_gpu() {
+            return whole_chroma && width.max(height) <= GPU_LARGEST_SIDE;
+        }
+
+        match codec {
+            VideoCodec::Hevc => width.min(height) >= 16 && whole_chroma,
+            VideoCodec::Av1 => true,
+        }
+    }
+
+    pub fn on_gpu(self) -> bool {
+        self != VideoEncoder::Cpu
+    }
+}
+
+/// The scale of an encoder's quality setting
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityScale {
+    /// The setting's name: `CRF`, `CQ`, `QP`, `ICQ` or `quality`
+    pub word: &'static str,
+    pub range: RangeInclusive<u8>,
+    /// The value a new encode starts at
+    pub start: u8,
+    /// Whether a higher value keeps more of the picture. Only
+    /// VideoToolbox's does
+    pub higher_keeps_more: bool,
+}
+
 /// How long the encoder spends on a frame. Each encoder has its own
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
@@ -193,14 +332,55 @@ pub enum Preset {
     X265(X265Preset),
     /// 0, the slowest, to 13
     SvtAv1(u8),
+    /// `p1`, the fastest, to `p7`
+    Nvenc(NvencPreset),
 }
 
-/// The value of ffmpeg's `-preset`: `slow`, `6`
+/// The value of ffmpeg's `-preset`: `slow`, `6`, `p7`
 impl std::fmt::Display for Preset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Preset::X265(preset) => f.write_str(preset.name()),
             Preset::SvtAv1(number) => write!(f, "{number}"),
+            Preset::Nvenc(preset) => f.write_str(preset.name()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NvencPreset {
+    P1,
+    P2,
+    P3,
+    P4,
+    P5,
+    P6,
+    P7,
+}
+
+impl NvencPreset {
+    /// The fastest first
+    pub const ALL: [NvencPreset; 7] = [
+        NvencPreset::P1,
+        NvencPreset::P2,
+        NvencPreset::P3,
+        NvencPreset::P4,
+        NvencPreset::P5,
+        NvencPreset::P6,
+        NvencPreset::P7,
+    ];
+
+    /// NVENC's name for the preset
+    pub fn name(self) -> &'static str {
+        match self {
+            NvencPreset::P1 => "p1",
+            NvencPreset::P2 => "p2",
+            NvencPreset::P3 => "p3",
+            NvencPreset::P4 => "p4",
+            NvencPreset::P5 => "p5",
+            NvencPreset::P6 => "p6",
+            NvencPreset::P7 => "p7",
         }
     }
 }
@@ -352,8 +532,9 @@ mod tests {
     fn encode(crop: Option<PictureCrop>, scale: Option<ScaleToFit>) -> VideoEncode {
         VideoEncode {
             codec: VideoCodec::Hevc,
-            crf: 18,
-            preset: Preset::X265(X265Preset::Slow),
+            encoder: VideoEncoder::Cpu,
+            quality: 18,
+            preset: Some(Preset::X265(X265Preset::Slow)),
             crop,
             scale,
             fel: None,
@@ -361,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn a_codec_reads_by_its_name_and_a_preset_in_its_encoders_form() {
+    fn an_encode_reads_crf_as_quality_and_a_preset_in_its_encoders_form() {
         let read = |json| serde_json::from_str::<VideoEncode>(json).unwrap();
         let hevc = read(r#"{"codec": "hevc", "crf": 18, "preset": "slow"}"#);
         assert_eq!(hevc, encode(None, None));
@@ -373,8 +554,9 @@ mod tests {
         );
         let expected = VideoEncode {
             codec: VideoCodec::Av1,
-            crf: 28,
-            preset: Preset::SvtAv1(6),
+            encoder: VideoEncoder::Cpu,
+            quality: 28,
+            preset: Some(Preset::SvtAv1(6)),
             crop: Some(PictureCrop {
                 left: 0,
                 right: 2,
@@ -394,27 +576,71 @@ mod tests {
         assert_eq!(written["preset"], 6);
         let written = serde_json::to_value(hevc).unwrap();
         assert_eq!(written["preset"], "slow");
+        assert_eq!(written["quality"], 18);
+        assert_eq!(written["encoder"], "cpu");
+
+        let nvenc = read(r#"{"codec": "hevc", "encoder": "nvenc", "quality": 22, "preset": "p7"}"#);
+        assert_eq!(nvenc.encoder, VideoEncoder::Nvenc);
+        assert_eq!(nvenc.preset, Some(Preset::Nvenc(NvencPreset::P7)));
+        let vulkan = read(r#"{"codec": "hevc", "encoder": "vulkan", "quality": 16}"#);
+        assert_eq!((vulkan.quality, vulkan.preset), (16, None));
     }
 
     #[test]
-    fn each_video_codec_has_its_encoder_its_names_and_its_crfs() {
-        let rules = VideoCodec::ALL.map(|c| (c.encoder(), c.codec_id(), c.probe_name(), c.crfs()));
-        assert_eq!(
-            rules,
-            [
-                ("libx265", "V_MPEGH/ISO/HEVC", "hevc", 0..=51),
-                ("libsvtav1", "V_AV1", "av1", 1..=63),
-            ]
-        );
+    fn each_video_codec_has_its_names() {
+        let names = VideoCodec::ALL.map(|c| (c.codec_id(), c.probe_name()));
+        assert_eq!(names, [("V_MPEGH/ISO/HEVC", "hevc"), ("V_AV1", "av1")]);
         assert_eq!(VideoCodec::ALL.map(|c| c.to_string()), ["HEVC", "AV1"]);
         let carries = VideoCodec::ALL.map(VideoCodec::carries_dynamic_metadata);
         assert_eq!(carries, [true, false], "the pass writes into HEVC only");
     }
 
     #[test]
+    fn each_encoder_has_its_ffmpeg_encoder_label_and_quality_scale() {
+        let hevc = |encoder: VideoEncoder| {
+            let scale = encoder.quality_scale(VideoCodec::Hevc);
+            (
+                encoder.ffmpeg_encoder(VideoCodec::Hevc),
+                encoder.label(),
+                scale.word,
+                scale.range,
+                scale.start,
+            )
+        };
+        assert_eq!(
+            VideoEncoder::ALL.map(hevc),
+            [
+                (Some("libx265"), "CPU", "CRF", 0..=51, 18),
+                (Some("hevc_nvenc"), "NVENC", "CQ", 1..=51, 22),
+                (Some("hevc_amf"), "AMF", "QP", 0..=51, 17),
+                (Some("hevc_vulkan"), "Vulkan", "QP", 0..=51, 16),
+                (Some("hevc_vaapi"), "VA-API", "QP", 0..=52, 17),
+                (Some("hevc_qsv"), "Quick Sync", "ICQ", 1..=51, 20),
+                (
+                    Some("hevc_videotoolbox"),
+                    "VideoToolbox",
+                    "quality",
+                    1..=100,
+                    70
+                ),
+            ]
+        );
+        let cpu_av1 = VideoEncoder::Cpu.quality_scale(VideoCodec::Av1);
+        assert_eq!((cpu_av1.range, cpu_av1.start), (1..=63, 25));
+
+        // only VideoToolbox's quality keeps more as it rises
+        let higher = VideoEncoder::ALL.map(|e| e.quality_scale(VideoCodec::Hevc).higher_keeps_more);
+        assert_eq!(higher, [false, false, false, false, false, false, true]);
+
+        // AV1 is encoded on the CPU alone
+        let av1 = VideoEncoder::ALL.map(|e| e.ffmpeg_encoder(VideoCodec::Av1));
+        assert_eq!(av1, [Some("libsvtav1"), None, None, None, None, None, None]);
+    }
+
+    #[test]
     fn each_encoder_lists_its_own_presets_from_the_fastest() {
-        let named = |codec: VideoCodec| {
-            let presets = codec.presets();
+        let named = |encoder: VideoEncoder, codec: VideoCodec| {
+            let presets = encoder.presets(codec);
             presets.iter().map(Preset::to_string).collect::<Vec<_>>()
         };
         let x265 = [
@@ -429,23 +655,48 @@ mod tests {
             "veryslow",
             "placebo",
         ];
-        assert_eq!(named(VideoCodec::Hevc), x265);
+        assert_eq!(named(VideoEncoder::Cpu, VideoCodec::Hevc), x265);
         let svt_av1 = [
             "13", "12", "11", "10", "9", "8", "7", "6", "5", "4", "3", "2", "1", "0",
         ];
-        assert_eq!(named(VideoCodec::Av1), svt_av1);
+        assert_eq!(named(VideoEncoder::Cpu, VideoCodec::Av1), svt_av1);
+        let nvenc = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+        assert_eq!(named(VideoEncoder::Nvenc, VideoCodec::Hevc), nvenc);
+        assert!(named(VideoEncoder::Vulkan, VideoCodec::Hevc).is_empty());
+
+        let defaults = [
+            VideoEncoder::Cpu.default_preset(VideoCodec::Hevc),
+            VideoEncoder::Cpu.default_preset(VideoCodec::Av1),
+            VideoEncoder::Nvenc.default_preset(VideoCodec::Hevc),
+            VideoEncoder::Amf.default_preset(VideoCodec::Hevc),
+        ];
+        assert_eq!(
+            defaults,
+            [
+                Some(Preset::X265(X265Preset::Medium)),
+                Some(Preset::SvtAv1(8)),
+                Some(Preset::Nvenc(NvencPreset::P7)),
+                None
+            ]
+        );
 
         // a preset reads as it is written
-        for preset in VideoCodec::ALL.into_iter().flat_map(VideoCodec::presets) {
-            let json = serde_json::to_string(&preset).unwrap();
-            assert_eq!(serde_json::from_str::<Preset>(&json).unwrap(), preset);
+        for encoder in VideoEncoder::ALL {
+            for codec in VideoCodec::ALL {
+                for preset in encoder.presets(codec) {
+                    let json = serde_json::to_string(&preset).unwrap();
+                    assert_eq!(serde_json::from_str::<Preset>(&json).unwrap(), preset);
+                }
+            }
         }
     }
 
     #[test]
     fn each_encoder_takes_the_pictures_it_keeps_as_they_are() {
         fn taken<'a>(codec: VideoCodec, formats: &[&'a str]) -> Vec<&'a str> {
-            let taken = formats.iter().filter(|format| codec.takes(format));
+            let taken = formats
+                .iter()
+                .filter(|format| VideoEncoder::Cpu.takes(codec, format));
             taken.copied().collect()
         }
 
@@ -463,6 +714,30 @@ mod tests {
         for codec in VideoCodec::ALL {
             assert!(taken(codec, &never).is_empty(), "{codec}");
         }
+
+        // a GPU encoder takes limited-range 4:2:0 at 8 and 10 bits alone
+        let on_gpu = |formats: &[&'static str]| -> Vec<&'static str> {
+            let nvenc_takes = |format: &&str| VideoEncoder::Nvenc.takes(VideoCodec::Hevc, format);
+            formats.iter().copied().filter(nvenc_takes).collect()
+        };
+        assert_eq!(on_gpu(&layouts), ["yuv420p"]);
+        assert_eq!(on_gpu(&deep), ["yuv420p10le"]);
+        assert!(on_gpu(&full_range).is_empty());
+        assert!(on_gpu(&never).is_empty());
+    }
+
+    #[test]
+    fn a_gpu_encoder_takes_even_sides_up_to_8192() {
+        let takes = |encoder: VideoEncoder, width, height| {
+            encoder.takes_size(VideoCodec::Hevc, width, height, "yuv420p10le")
+        };
+        assert!(takes(VideoEncoder::Vulkan, 8192, 4320));
+        assert!(!takes(VideoEncoder::Vulkan, 9000, 480));
+        assert!(!takes(VideoEncoder::Vulkan, 1921, 1080));
+        // x265 takes no side under 16 pixels. A GPU's own floor shows when
+        // its encoder opens
+        assert!(!takes(VideoEncoder::Cpu, 3840, 8));
+        assert!(takes(VideoEncoder::Nvenc, 3840, 8));
     }
 
     #[test]

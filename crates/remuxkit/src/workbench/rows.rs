@@ -156,7 +156,7 @@ pub(super) fn video_row<'a>(
             vec![
                 encode.codec.to_string(),
                 format!("{width}×{height}"),
-                crf_label(encode.crf),
+                crf_label(encode.quality),
             ]
         }
         None => {

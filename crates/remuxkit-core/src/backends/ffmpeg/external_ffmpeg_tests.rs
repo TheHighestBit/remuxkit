@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use super::tests::{encoded, encoding, source};
 use super::*;
 use crate::probe::MediaInfo;
-use crate::spec::Rates;
+use crate::spec::{Rates, VideoEncoder};
 use crate::testing::{hevc_source, run_encode};
 
 const RATE: usize = 48_000;
@@ -528,7 +528,7 @@ fn opens_a_video_encoder_at_each_of_its_presets() {
     let picture = test_picture("yuv420p");
     let open = |codec: VideoCodec, preset: &str| {
         let mut args = vec!["-v", "error", "-f", "lavfi", "-i", &picture];
-        args.extend(["-frames:v", "2", "-c:v", codec.encoder()]);
+        args.extend(["-frames:v", "2", "-c:v", cpu_encoder(codec)]);
         args.extend(["-preset", preset, "-f", "null", "-"]);
         output(&ffmpeg, &args)
     };
@@ -536,7 +536,7 @@ fn opens_a_video_encoder_at_each_of_its_presets() {
     std::thread::scope(|scope| {
         let open = &open;
         for codec in VideoCodec::ALL {
-            for preset in codec.presets() {
+            for preset in VideoEncoder::Cpu.presets(codec) {
                 scope.spawn(move || {
                     let opened = open(codec, &preset.to_string());
                     opened.unwrap_or_else(|e| panic!("{codec} at {preset}: {e}"));
@@ -565,9 +565,9 @@ fn opens_a_video_encoder_at_each_end_of_its_crfs() {
         let crf = crf.map(|crf| crf.to_string());
         let name = format!("{codec}-{}", crf.as_deref().unwrap_or("none"));
         let to = dir.path().join(name);
-        let fastest = codec.presets()[0].to_string();
+        let fastest = VideoEncoder::Cpu.presets(codec)[0].to_string();
         let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", &picture];
-        args.extend(["-frames:v", "5", "-c:v", codec.encoder()]);
+        args.extend(["-frames:v", "5", "-c:v", cpu_encoder(codec)]);
         args.extend(["-preset", &fastest]);
         if let Some(crf) = &crf {
             args.extend(["-crf", crf]);
@@ -582,7 +582,7 @@ fn opens_a_video_encoder_at_each_end_of_its_crfs() {
     };
 
     for codec in VideoCodec::ALL {
-        let (lowest, highest) = codec.crfs().into_inner();
+        let (lowest, highest) = VideoEncoder::Cpu.quality_scale(codec).range.into_inner();
         for crf in [lowest, highest] {
             let encoded = encode(codec, Some(crf));
             encoded.unwrap_or_else(|e| panic!("{codec} at CRF {crf}: {e}"));
@@ -623,9 +623,9 @@ fn keeps_every_picture_a_video_encoder_takes() {
         let name = format!("{format} to {codec}");
         let to = dir.path().join(format!("{codec}-{format}.mkv"));
         let picture = test_picture(format);
-        let fastest = codec.presets()[0].to_string();
+        let fastest = VideoEncoder::Cpu.presets(codec)[0].to_string();
         let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", &picture];
-        args.extend(["-frames:v", "2", "-c:v", codec.encoder()]);
+        args.extend(["-frames:v", "2", "-c:v", cpu_encoder(codec)]);
         args.extend(["-preset", &fastest, "-f", "matroska", utf8(&to)]);
         output(&ffmpeg, &args).unwrap_or_else(|e| panic!("{name}: {e}"));
 
@@ -641,7 +641,11 @@ fn keeps_every_picture_a_video_encoder_takes() {
         let limited_name = |format: &str| format.replace("yuvj", "yuv");
         let full_range = format.starts_with("yuvj");
         let kept = limited_name(written) == limited_name(format) && (!full_range || range == "pc");
-        assert_eq!(kept, codec.takes(format), "{name} wrote {written}, {range}");
+        assert_eq!(
+            kept,
+            VideoEncoder::Cpu.takes(codec, format),
+            "{name} wrote {written}, {range}"
+        );
     };
 
     std::thread::scope(|scope| {
@@ -652,6 +656,13 @@ fn keeps_every_picture_a_video_encoder_takes() {
             }
         }
     });
+}
+
+/// x265 for HEVC, SVT-AV1 for AV1
+fn cpu_encoder(codec: VideoCodec) -> &'static str {
+    let encoder = VideoEncoder::Cpu.ffmpeg_encoder(codec);
+
+    encoder.expect("the CPU encodes every codec")
 }
 
 /// The probe of `file` by the tools in tools/
@@ -672,8 +683,9 @@ fn probed(file: &Path) -> MediaInfo {
 fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
     let encode = VideoEncode {
         codec,
-        crf: 30,
-        preset: codec.presets()[0],
+        encoder: VideoEncoder::Cpu,
+        quality: 30,
+        preset: Some(VideoEncoder::Cpu.presets(codec)[0]),
         crop: None,
         scale: None,
         fel: None,

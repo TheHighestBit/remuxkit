@@ -8,7 +8,7 @@ use crate::probe::{
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, ExtractRef, Extraction, FelUse, Hdr10Plus,
     HdrMetadataFiles, Intents, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, SpecError,
-    TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
+    TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
 };
 use crate::testing::{audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, plan_context};
 
@@ -50,8 +50,9 @@ fn in_mp4(mut probe: MediaInfo) -> MediaInfo {
 fn x265(crf: u8) -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Hevc,
-        crf,
-        preset: Preset::X265(X265Preset::Slow),
+        encoder: VideoEncoder::Cpu,
+        quality: crf,
+        preset: Some(Preset::X265(X265Preset::Slow)),
         crop: None,
         scale: None,
         fel: None,
@@ -61,8 +62,9 @@ fn x265(crf: u8) -> VideoEncode {
 fn svt_av1(crf: u8) -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Av1,
-        crf,
-        preset: Preset::SvtAv1(4),
+        encoder: VideoEncoder::Cpu,
+        quality: crf,
+        preset: Some(Preset::SvtAv1(4)),
         crop: None,
         scale: None,
         fel: None,
@@ -174,6 +176,7 @@ fn an_encoder_takes_only_a_picture_it_does_not_convert() {
     };
     let error = |codec, pix_fmt: &str| SpecError::EncodePixelFormat {
         track: VIDEO,
+        encoder: VideoEncoder::Cpu,
         codec,
         pix_fmt: pix_fmt.to_owned(),
     };
@@ -203,6 +206,7 @@ fn an_encoder_takes_only_a_picture_it_does_not_convert() {
 fn a_crf_is_one_the_encoder_takes() {
     let error = |codec, crf| SpecError::EncodeCrf {
         track: VIDEO,
+        encoder: VideoEncoder::Cpu,
         codec,
         crf,
     };
@@ -226,11 +230,15 @@ fn a_crf_is_one_the_encoder_takes() {
 #[test]
 fn a_preset_is_one_of_its_encoders_own() {
     let with = |encode: VideoEncode, preset| {
-        let with_preset = VideoEncode { preset, ..encode };
+        let with_preset = VideoEncode {
+            preset: Some(preset),
+            ..encode
+        };
         refused(&pq(), encoded(with_preset))
     };
     let error = |codec, preset| SpecError::EncodePreset {
         track: VIDEO,
+        encoder: VideoEncoder::Cpu,
         codec,
         preset,
     };
@@ -309,6 +317,7 @@ fn x265_takes_no_odd_side_and_no_side_under_16_pixels() {
     };
     let refuses = |width, height| SpecError::EncodePictureSize {
         track: VIDEO,
+        encoder: VideoEncoder::Cpu,
         codec: VideoCodec::Hevc,
         width,
         height,

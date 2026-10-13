@@ -2714,23 +2714,23 @@ mod tests {
         let encode = |b: &Bench| {
             let transform = b.edits.spec.transform(input(0));
             let encode = transform.and_then(Intents::video_encode);
-            encode.map(|e| (e.codec, e.crf, e.preset))
+            encode.map(|e| (e.codec, e.quality, e.preset))
         };
         b.send(Message::Extract(input(0)));
         assert_eq!(extracted_ext(&b).as_deref(), Some("hevc"));
 
         b.send(video_edit(VideoEdit::Encode(true)));
         let slow = Preset::X265(X265Preset::Slow);
-        assert_eq!(encode(&b), Some((VideoCodec::Hevc, 18, slow)));
+        assert_eq!(encode(&b), Some((VideoCodec::Hevc, 18, Some(slow))));
         b.send(video_edit(VideoEdit::Crf(22)));
         let slower = Preset::X265(X265Preset::Slower);
         b.send(video_edit(VideoEdit::Preset(slower)));
-        assert_eq!(encode(&b), Some((VideoCodec::Hevc, 22, slower)));
+        assert_eq!(encode(&b), Some((VideoCodec::Hevc, 22, Some(slower))));
 
         // AV1 starts at its own CRF and preset, and is extracted as IVF
         b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1)));
         let preset_4 = Preset::SvtAv1(4);
-        assert_eq!(encode(&b), Some((VideoCodec::Av1, 25, preset_4)));
+        assert_eq!(encode(&b), Some((VideoCodec::Av1, 25, Some(preset_4))));
         assert_eq!(extracted_ext(&b).as_deref(), Some("ivf"));
 
         // the reset of the encode's line takes the encode back

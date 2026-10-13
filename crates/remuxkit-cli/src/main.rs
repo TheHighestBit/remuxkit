@@ -9,7 +9,7 @@ use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
     AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, FelUse, Level6, PeakSource,
     PictureCrop, Preset, Rational, ScaleToFit, TrackRef, TrackSync, VideoCodec, VideoEncode,
-    X265Preset,
+    VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::{DecodeOn, Tools};
 
@@ -967,22 +967,26 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
             ));
         }
     };
-    let crf = crf.parse::<u8>().map_err(|_| match crf.parse::<u64>() {
+    // TODO: `--encoder ID:NAME` picks the encoder
+    let encoder = VideoEncoder::Cpu;
+    let quality = crf.parse::<u8>().map_err(|_| match crf.parse::<u64>() {
         Ok(_) => {
-            let (crfs, encoder) = (codec.crfs(), codec.encoder());
-            let (lowest, highest) = (crfs.start(), crfs.end());
-            format!("`{crf}` is not a CRF; {encoder} takes {lowest} to {highest}")
+            let range = encoder.quality_scale(codec).range;
+            let name = encoder.ffmpeg_encoder(codec).unwrap_or(encoder.label());
+            let (lowest, highest) = (range.start(), range.end());
+            format!("`{crf}` is not a CRF; {name} takes {lowest} to {highest}")
         }
         Err(_) => format!("`{crf}` is not a CRF; a CRF is a whole number"),
     })?;
     let preset = match preset {
-        Some(preset) => parse_preset(preset)?,
-        None => codec.default_preset(),
+        Some(preset) => Some(parse_preset(preset)?),
+        None => encoder.default_preset(codec),
     };
 
     Ok(VideoEncode {
         codec,
-        crf,
+        encoder,
+        quality,
         preset,
         crop: None,
         scale: None,
@@ -1349,8 +1353,9 @@ mod tests {
         let encode = |codec, crf, preset| {
             Encode::Video(VideoEncode {
                 codec,
-                crf,
-                preset,
+                encoder: VideoEncoder::Cpu,
+                quality: crf,
+                preset: Some(preset),
                 crop: None,
                 scale: None,
                 fel: None,

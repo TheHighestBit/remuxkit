@@ -430,9 +430,10 @@ impl Change {
                         .joiner(" ")
                         .span(Role::Strong, to.codec.probe_name())
                         .joiner(" · ")
-                        .quiet(crf_label(to.crf))
-                        .joiner(" · ")
-                        .quiet(preset_label(to.preset))
+                        .quiet(crf_label(to.quality))
+                        .maybe(to.preset, |line, preset| {
+                            line.joiner(" · ").quiet(preset_label(preset))
+                        })
                         .maybe(*cropped, |line, (width, height)| {
                             line.joiner(" · ").quiet(format!("crop {width}×{height}"))
                         })
@@ -608,10 +609,10 @@ pub fn cm(dm_version: u8) -> String {
     .to_owned()
 }
 
-/// A preset as a change line names it: `slow`, `preset 6`
+/// A preset as a change line names it: `slow`, `preset 6`, `p7`
 fn preset_label(preset: Preset) -> String {
     match preset {
-        Preset::X265(_) => preset.to_string(),
+        Preset::X265(_) | Preset::Nvenc(_) => preset.to_string(),
         Preset::SvtAv1(_) => format!("preset {preset}"),
     }
 }
@@ -1059,7 +1060,7 @@ mod tests {
     use crate::probe::{HdrFormat, HdrMetadataFile, RpuInfo, Track};
     use crate::spec::{
         ActiveArea, AttachmentSelection, CmVersion, DolbyVision, DvTarget, Hdr10Plus, PeakSource,
-        RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoIntents,
+        RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoEncoder, VideoIntents,
     };
     use crate::testing::{attachment, audio, hdr10, info, plan_context, subtitle, video};
     use std::path::PathBuf;
@@ -2087,8 +2088,9 @@ mod tests {
         };
         let x265 = VideoEncode {
             codec: VideoCodec::Hevc,
-            crf: 18,
-            preset: Preset::X265(X265Preset::Slow),
+            encoder: VideoEncoder::Cpu,
+            quality: 18,
+            preset: Some(Preset::X265(X265Preset::Slow)),
             crop: None,
             scale: None,
             fel: None,
@@ -2109,8 +2111,8 @@ mod tests {
         // SVT-AV1's presets are numbers
         let svt_av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            crf: 28,
-            preset: Preset::SvtAv1(6),
+            quality: 28,
+            preset: Some(Preset::SvtAv1(6)),
             ..x265
         };
         assert_eq!(

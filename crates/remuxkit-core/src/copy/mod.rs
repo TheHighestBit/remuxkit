@@ -269,7 +269,9 @@ mod tests {
     };
     use crate::ops::encode;
     use crate::probe::{self, AudioTrack, Track};
-    use crate::spec::{AudioCodec, AudioEncode, Preset, VideoCodec, VideoEncode, X265Preset};
+    use crate::spec::{
+        AudioCodec, AudioEncode, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    };
     use crate::testing::{
         self, Element, assert_decodes, cluster, dev_tool, matroska, mpeg4_ac3_file, simple_block,
         track_entry,
@@ -632,8 +634,9 @@ mod tests {
         };
         let encode = VideoEncode {
             codec: VideoCodec::Hevc,
-            crf: 99,
-            preset: Preset::X265(X265Preset::UltraFast),
+            encoder: VideoEncoder::Cpu,
+            quality: 99,
+            preset: Some(Preset::X265(X265Preset::UltraFast)),
             crop: None,
             scale: None,
             fel: None,

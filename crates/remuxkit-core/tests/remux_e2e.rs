@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use remuxkit_core::error::Error;
@@ -7,7 +8,7 @@ use remuxkit_core::probe;
 use remuxkit_core::spec::{
     AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination, Edit, Extraction,
     Intents, Preset, RemuxSpec, ScaleToFit, SpecError, SubtitleIntents, TrackRef, TrackSelection,
-    TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
+    TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
 };
 use remuxkit_core::tools::{DecodeOn, Tools};
 
@@ -29,6 +30,7 @@ async fn available() -> Option<Tools> {
         mkvextract: tool_path("mkvextract"),
         mediainfo: tool_path("mediainfo"),
         decode_on: DecodeOn::Default,
+        encode_gpus: BTreeMap::new(),
     };
 
     if let Err(e) = tools.verify().await {
@@ -864,8 +866,9 @@ async fn an_encoded_track_is_kept_and_extracted_on_both_routes() {
 fn to_small_hevc(track: TrackRef) -> TrackTransform {
     let encode = VideoEncode {
         codec: VideoCodec::Hevc,
-        crf: 30,
-        preset: Preset::X265(X265Preset::UltraFast),
+        encoder: VideoEncoder::Cpu,
+        quality: 30,
+        preset: Some(Preset::X265(X265Preset::UltraFast)),
         crop: None,
         scale: Some(ScaleToFit {
             width: 160,

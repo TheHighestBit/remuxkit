@@ -869,7 +869,9 @@ mod tests {
 
     #[test]
     fn an_encoded_video_track_is_extracted_as_a_bare_stream_or_as_ivf() {
-        use crate::spec::{Preset, VideoCodec, VideoEncode, VideoIntents, X265Preset};
+        use crate::spec::{
+            Preset, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+        };
 
         let mut source = video(0);
         let track = source.common_mut().unwrap();
@@ -883,8 +885,9 @@ mod tests {
         let mut named_for = |codec, preset| {
             let encode = VideoEncode {
                 codec,
-                crf: 20,
-                preset,
+                encoder: VideoEncoder::Cpu,
+                quality: 20,
+                preset: Some(preset),
                 crop: None,
                 scale: None,
                 fel: None,

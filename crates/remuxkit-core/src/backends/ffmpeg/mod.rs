@@ -303,9 +303,16 @@ fn audio_args(stream: u64, encode: AudioEncode, source: &AudioTrack, n: usize) -
 /// stream `stream` of the input, which the probe has as `source`
 fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -> Vec<String> {
     let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
-    args.extend([format!("-c:v:{n}"), encode.codec.encoder().to_owned()]);
-    args.extend([format!("-crf:v:{n}"), encode.crf.to_string()]);
-    args.extend([format!("-preset:v:{n}"), encode.preset.to_string()]);
+    // TODO: each GPU encoder takes its quality and its device its own way
+    let encoder = encode
+        .encoder
+        .ffmpeg_encoder(encode.codec)
+        .unwrap_or_default();
+    args.extend([format!("-c:v:{n}"), encoder.to_owned()]);
+    args.extend([format!("-crf:v:{n}"), encode.quality.to_string()]);
+    if let Some(preset) = encode.preset {
+        args.extend([format!("-preset:v:{n}"), preset.to_string()]);
+    }
     // each frame keeps its time. Without the two, ffmpeg counts the frames
     // by the frame rate and rounds their times again
     args.extend([format!("-fps_mode:v:{n}"), "passthrough".to_owned()]);
@@ -777,7 +784,7 @@ mod tests {
 
     use super::*;
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track};
-    use crate::spec::{PictureCrop, Preset, ScaleToFit, X265Preset};
+    use crate::spec::{PictureCrop, Preset, ScaleToFit, VideoEncoder, X265Preset};
 
     /// The first and last blocks of a 6 s FLAC encode, as ffmpeg 8.1
     /// printed them
@@ -902,8 +909,9 @@ progress=end
     pub(super) fn x265(crf: u8, preset: X265Preset) -> VideoEncode {
         VideoEncode {
             codec: VideoCodec::Hevc,
-            crf,
-            preset: Preset::X265(preset),
+            encoder: VideoEncoder::Cpu,
+            quality: crf,
+            preset: Some(Preset::X265(preset)),
             crop: None,
             scale: None,
             fel: None,
@@ -943,8 +951,9 @@ progress=end
         let (picture, truehd) = (uhd_picture(), source("truehd", 6, "5.1", 48_000));
         let svt_av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            crf: 25,
-            preset: Preset::SvtAv1(4),
+            encoder: VideoEncoder::Cpu,
+            quality: 25,
+            preset: Some(Preset::SvtAv1(4)),
             crop: None,
             scale: None,
             fel: None,
@@ -1003,7 +1012,7 @@ progress=end
         let hevc = x265(18, X265Preset::Slow);
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            preset: Preset::SvtAv1(4),
+            preset: Some(Preset::SvtAv1(4)),
             ..hevc
         };
 

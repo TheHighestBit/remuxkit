@@ -215,6 +215,7 @@ pub fn kbps_label(kbps: u32) -> String {
 }
 
 /// An encode's CRF as the plan and the row show it: `crf 18`
+// TODO: each encoder's own quality word, such as `cq 22`
 pub fn crf_label(crf: u8) -> String {
     format!("crf {crf}")
 }
@@ -1274,7 +1275,7 @@ fn colour_is(video: &VideoTrack, colour: Colour, code: u64, name: &str) -> bool 
 mod tests {
     use super::*;
     use crate::probe::{HdrFormat, RpuInfo, Track};
-    use crate::spec::{Preset, VideoCodec};
+    use crate::spec::{Preset, VideoCodec, VideoEncoder};
     use crate::testing::{brighter_fel, dolby_vision_7, info, matroska_info, x265_encode};
 
     #[test]
@@ -1722,8 +1723,9 @@ mod tests {
                 .unwrap();
         let encode = VideoEncode {
             codec: VideoCodec::Av1,
-            crf: 25,
-            preset: Preset::SvtAv1(4),
+            encoder: VideoEncoder::Cpu,
+            quality: 25,
+            preset: Some(Preset::SvtAv1(4)),
             crop: None,
             scale: None,
             fel: None,
@@ -2054,8 +2056,9 @@ mod tests {
         };
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            crf: 25,
-            preset: Preset::SvtAv1(4),
+            encoder: VideoEncoder::Cpu,
+            quality: 25,
+            preset: Some(Preset::SvtAv1(4)),
             crop: None,
             scale: None,
             fel: None,
@@ -2222,8 +2225,9 @@ mod tests {
         let encoded_to = |codec: VideoCodec| VideoIntents {
             encode: Some(VideoEncode {
                 codec,
-                crf: 20,
-                preset: codec.presets()[0],
+                encoder: VideoEncoder::Cpu,
+                quality: 20,
+                preset: Some(VideoEncoder::Cpu.presets(codec)[0]),
                 crop: None,
                 scale: None,
                 fel: None,

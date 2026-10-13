@@ -623,7 +623,9 @@ mod tests {
     #[test]
     fn a_video_encode_is_warned_of_the_dynamic_metadata_it_leaves_behind() {
         use crate::probe::BitstreamInfo;
-        use crate::spec::{Preset, TrackTransform, VideoEncode, VideoIntents, X265Preset};
+        use crate::spec::{
+            Preset, TrackTransform, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+        };
         use crate::testing::{dolby_vision_7, hdr10, matroska_info};
         let encoded_to = |codec| {
             let preset = match codec {
@@ -632,8 +634,9 @@ mod tests {
             };
             let encode = VideoEncode {
                 codec,
-                crf: 20,
-                preset,
+                encoder: VideoEncoder::Cpu,
+                quality: 20,
+                preset: Some(preset),
                 crop: None,
                 scale: None,
                 fel: None,

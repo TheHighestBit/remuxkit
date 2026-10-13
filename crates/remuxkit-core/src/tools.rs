@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -6,7 +7,7 @@ use tokio::process::Command;
 use crate::backends::ffmpeg::{hardware_decoder, vulkan_decode_gpus};
 use crate::backends::{TOOL_TIMEOUT, command, output_within};
 use crate::error::Error;
-use crate::spec::{AudioCodec, VideoCodec};
+use crate::spec::{AudioCodec, VideoCodec, VideoEncoder};
 
 /// Where the external binaries are. Construct one at startup and call
 /// [`Tools::verify`] before doing anything else; the `backends` run them
@@ -20,6 +21,9 @@ pub struct Tools {
     pub mediainfo: PathBuf,
     /// What decodes a measured or a baked track's picture
     pub decode_on: DecodeOn,
+    /// The GPU each hardware encoder runs on, by any part of its name. An
+    /// encoder left out runs on its default GPU
+    pub encode_gpus: BTreeMap<VideoEncoder, String>,
 }
 
 /// What decodes a picture that remuxkit reads frame by frame
@@ -48,6 +52,7 @@ impl Default for Tools {
             mkvextract: "mkvextract".into(),
             mediainfo: "mediainfo".into(),
             decode_on: DecodeOn::Default,
+            encode_gpus: BTreeMap::new(),
         }
     }
 }
@@ -67,6 +72,7 @@ impl Tools {
             mkvextract: locate("mkvextract"),
             mediainfo: locate("mediainfo"),
             decode_on: DecodeOn::Default,
+            encode_gpus: BTreeMap::new(),
         }
     }
 
@@ -197,9 +203,9 @@ async fn check_encoders(listing: Command, path: &Path) -> Result<(), Error> {
     }
 }
 
-/// The encoders an encode can ask for that `listing` lacks. The listing
-/// is a legend that ends at a line of dashes, then a line for each
-/// encoder: its flags, its name and its description. A name is matched
+/// The audio encoders and the CPU video encoders that `listing` lacks.
+/// The listing is a legend that ends at a line of dashes, then a line for
+/// each encoder: its flags, its name and its description. A name is matched
 /// whole, since `opus` and `ac3_fixed` are encoders of their own
 fn missing_encoders(listing: &str) -> Vec<&'static str> {
     let listed: Vec<&str> = listing
@@ -209,8 +215,8 @@ fn missing_encoders(listing: &str) -> Vec<&'static str> {
         .collect();
 
     let audio = AudioCodec::ALL.map(AudioCodec::encoder);
-    let video = VideoCodec::ALL.map(VideoCodec::encoder);
-    let asked = audio.into_iter().chain(video);
+    let video = VideoCodec::ALL.map(|codec| VideoEncoder::Cpu.ffmpeg_encoder(codec));
+    let asked = audio.into_iter().chain(video.into_iter().flatten());
 
     asked.filter(|name| !listed.contains(name)).collect()
 }

@@ -595,8 +595,8 @@ mod tests {
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
         ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, PeakSource, PictureCrop, Preset,
-        RpuSource, ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents,
-        X265Preset,
+        RpuSource, ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder,
+        VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
         dev_tools, fixture, jpeg_file, letterboxed_file, plan_context, png_file, x265_encode,
@@ -1413,8 +1413,9 @@ mod tests {
     fn svt_av1_encode() -> VideoEncode {
         VideoEncode {
             codec: VideoCodec::Av1,
-            crf: 28,
-            preset: Preset::SvtAv1(6),
+            encoder: VideoEncoder::Cpu,
+            quality: 28,
+            preset: Some(Preset::SvtAv1(6)),
             crop: None,
             scale: None,
             fel: None,
@@ -1427,8 +1428,9 @@ mod tests {
         let video = TrackRef::input(0);
         let x265 = VideoEncode {
             codec: VideoCodec::Hevc,
-            crf: 18,
-            preset: Preset::X265(X265Preset::Slow),
+            encoder: VideoEncoder::Cpu,
+            quality: 18,
+            preset: Some(Preset::X265(X265Preset::Slow)),
             crop: None,
             scale: None,
             fel: None,
@@ -1493,8 +1495,9 @@ mod tests {
         let video = TrackRef::input(0);
         let x265 = VideoEncode {
             codec: VideoCodec::Hevc,
-            crf: 18,
-            preset: Preset::X265(X265Preset::Slow),
+            encoder: VideoEncoder::Cpu,
+            quality: 18,
+            preset: Some(Preset::X265(X265Preset::Slow)),
             crop: None,
             scale: None,
             fel: None,

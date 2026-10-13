@@ -8,7 +8,9 @@ use super::super::{Conversion, StreamFormat, convert};
 use super::*;
 use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
 use crate::probe::Track;
-use crate::spec::{ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, X265Preset};
+use crate::spec::{
+    ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+};
 use crate::testing::{
     annex_b, dev_tool, hdr10plus_frame, hdr10plus_json, hdr10plus_sei, hevc_source,
     matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal, run_encode, run_tool,
@@ -485,8 +487,9 @@ fn default_duration(file: &Path) -> Option<u64> {
 pub(super) fn ultrafast_hevc() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Hevc,
-        crf: 30,
-        preset: Preset::X265(X265Preset::UltraFast),
+        encoder: VideoEncoder::Cpu,
+        quality: 30,
+        preset: Some(Preset::X265(X265Preset::UltraFast)),
         crop: None,
         scale: None,
         fel: None,

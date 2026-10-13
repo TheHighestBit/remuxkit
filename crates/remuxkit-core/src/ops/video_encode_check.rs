@@ -695,7 +695,7 @@ mod tests {
         written.width = 1;
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
-            preset: Preset::SvtAv1(4),
+            preset: Some(Preset::SvtAv1(4)),
             ..x265_encode()
         };
 

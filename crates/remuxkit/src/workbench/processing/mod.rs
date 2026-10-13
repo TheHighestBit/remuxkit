@@ -164,8 +164,8 @@ pub(super) fn edited(
                 (video.dolby_vision, video.hdr10plus) = (None, None);
             }
         }
-        VideoEdit::Crf(crf) => with_encode(&mut video, |encode| encode.crf = crf),
-        VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = preset),
+        VideoEdit::Crf(crf) => with_encode(&mut video, |encode| encode.quality = crf),
+        VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = Some(preset)),
         VideoEdit::CropSide(side, pixels) => with_encode(&mut video, |encode| {
             let crop = video_encode::with_crop_side(encode.crop, side, pixels);
             video_encode::set_crop(encode, crop, probed);

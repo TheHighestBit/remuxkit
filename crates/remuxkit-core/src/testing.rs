@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fearless_simd::Level;
@@ -11,7 +12,7 @@ use crate::probe::{
     Hdr10Info, HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack,
     Track, TrackCommon, VideoTrack,
 };
-use crate::spec::{HdrMetadataFiles, Preset, VideoCodec, VideoEncode, X265Preset};
+use crate::spec::{HdrMetadataFiles, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
 use crate::tools::{DecodeOn, Tools};
 
 pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
@@ -57,6 +58,7 @@ pub fn dev_tools() -> Tools {
         mkvextract: tool("mkvextract"),
         mediainfo: tool("mediainfo"),
         decode_on: DecodeOn::Default,
+        encode_gpus: BTreeMap::new(),
     }
 }
 
@@ -364,8 +366,9 @@ pub fn hdr10(index: u32) -> Track {
 pub fn x265_encode() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Hevc,
-        crf: 18,
-        preset: Preset::X265(X265Preset::Slow),
+        encoder: VideoEncoder::Cpu,
+        quality: 18,
+        preset: Some(Preset::X265(X265Preset::Slow)),
         crop: None,
         scale: None,
         fel: None,

@@ -247,7 +247,7 @@ fn a_bake_into_av1_is_planned_as_a_plain_encode() {
     edit_video_intents(&mut spec, |set| {
         set.encode = Some(VideoEncode {
             codec: VideoCodec::Av1,
-            preset: Preset::SvtAv1(4),
+            preset: Some(Preset::SvtAv1(4)),
             fel: Some(FelUse::Composed),
             ..x265_encode()
         });
@@ -486,7 +486,7 @@ async fn a_bake_runs_through_a_whole_job() {
         track: VIDEO,
         intents: Intents::Video(VideoIntents {
             encode: Some(VideoEncode {
-                preset: Preset::X265(X265Preset::UltraFast),
+                preset: Some(Preset::X265(X265Preset::UltraFast)),
                 fel: Some(FelUse::Composed),
                 ..x265_encode()
             }),

@@ -247,7 +247,7 @@ mod tests {
     use crate::hdr10plus_measure::ChromaSiting;
     use crate::probe::{ColorInfo, Rational, Track, VideoTrack};
     use crate::raw_frames::frame_len;
-    use crate::spec::{Preset, VideoCodec, VideoEncode, X265Preset};
+    use crate::spec::{Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
     use crate::testing::{dev_tool, run_tool};
 
     /// The colour of the synthetic source, as ffmpeg's options name it
@@ -316,8 +316,9 @@ mod tests {
     fn lossless_bake(source: &DualLayerSource, dir: &Path, measured: bool) -> Bake {
         let encode = VideoEncode {
             codec: VideoCodec::Hevc,
-            crf: 18,
-            preset: Preset::X265(X265Preset::UltraFast),
+            encoder: VideoEncoder::Cpu,
+            quality: 18,
+            preset: Some(Preset::X265(X265Preset::UltraFast)),
             crop: None,
             scale: None,
             fel: None,
