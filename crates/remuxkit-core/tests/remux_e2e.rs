@@ -918,6 +918,13 @@ async fn an_encoded_video_track_is_kept_on_both_routes() {
         assert_eq!(report.outcome, JobOutcome::Success, "{route}");
         assert_eq!(steps_announced(&events), steps, "{route}");
         assert!(events.contains(&JobEvent::Progress(1.0)), "{route}");
+        // the decoder is whatever this machine decodes on
+        let decoders = (events.iter()).filter(|event| matches!(event, JobEvent::Decoder(_)));
+        assert_eq!(decoders.count(), 1, "{route}");
+        assert!(
+            events.contains(&JobEvent::Encoder("CPU (x265)".to_owned())),
+            "{route}"
+        );
         match &report.verification {
             Verification::Clean => {}
             other => panic!("{route}: expected clean verification, got: {other:?}"),

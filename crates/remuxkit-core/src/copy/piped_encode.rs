@@ -66,15 +66,16 @@ impl Killer {
 
 impl PipedEncode {
     /// Starts the ffmpeg of `encoding`, run from the path `ffmpeg`.
-    /// `device_args` open the GPU a GPU encode runs on. `carry` is the
-    /// carry of the fed track, when it has one
+    /// `coder_args` pick a video encode's decoder and open the GPU a GPU
+    /// encode runs on. `carry` is the carry of the fed track, when it has
+    /// one
     pub(super) fn spawn(
         ffmpeg: &Path,
-        device_args: &[OsString],
+        coder_args: &[OsString],
         encoding: &Encoding,
         carry: Option<SplicedCarry<EncodedBlock>>,
     ) -> Result<PipedEncode, Failure> {
-        let mut child = piped_command(ffmpeg, device_args, &encoding.args)
+        let mut child = piped_command(ffmpeg, coder_args, &encoding.args)
             .spawn()
             .map_err(|error| {
                 dovi::Failure::Stream(format!("ffmpeg could not be started: {error}"))

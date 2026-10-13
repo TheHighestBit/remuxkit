@@ -19,14 +19,14 @@ pub struct Tools {
     pub mkvpropedit: PathBuf,
     pub mkvextract: PathBuf,
     pub mediainfo: PathBuf,
-    /// What decodes a measured or a baked track's picture
+    /// What decodes the picture of a measured, an encoded or a baked track
     pub decode_on: DecodeOn,
     /// The GPU each hardware encoder runs on, by any part of its name. An
     /// encoder left out runs on its default GPU
     pub encode_gpus: BTreeMap<VideoEncoder, String>,
 }
 
-/// What decodes a picture that remuxkit reads frame by frame
+/// What decodes a video track's picture
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum DecodeOn {
     /// The first discrete GPU in ffmpeg's Vulkan listing, else the first

@@ -64,8 +64,7 @@ pub struct App {
     tools: Tools,
     /// `None` until the boot-time check returns
     tools_check: Option<Result<(), Arc<Error>>>,
-    /// The GPUs a measured or a baked track can decode on. `None` until
-    /// they are listed
+    /// The GPUs a video track can decode on. `None` until they are listed
     decode_gpus: Option<Vec<DecodeGpu>>,
     probe_limit: Arc<Semaphore>,
     files: Files,

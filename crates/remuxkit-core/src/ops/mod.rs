@@ -353,11 +353,11 @@ impl Step {
             Event(Option<JobEvent>),
         }
 
-        let device_args = self.encode_device_args(ctx).await?;
+        let coder_args = self.coder_args(ctx).await?;
         let Job {
             mut events,
             mut handle,
-        } = self.spawn(ctx.tools, &device_args)?;
+        } = self.spawn(ctx.tools, &coder_args)?;
 
         if !self.interruptible() {
             while let Some(event) = events.recv().await {
@@ -404,11 +404,12 @@ impl Step {
         Err(Error::Job(JobError::Cancelled))
     }
 
-    /// The arguments that open the GPU of an encode step. Sends the job the
-    /// encoder's name. The encoder is resolved off the async threads. The
-    /// job's cancel stops the resolve. Empty for a CPU encoder and for
-    /// every other step
-    async fn encode_device_args(&self, ctx: &StepContext<'_>) -> Result<Vec<OsString>, Error> {
+    /// The arguments ahead of an encode step's input that pick its decoder
+    /// and open its encoder's GPU. Sends the job the decoder's and the
+    /// encoder's names. The decoder and the encoder are resolved off the
+    /// async threads. The job's cancel stops the resolve. Empty for a run
+    /// that encodes no video, and for every other step
+    async fn coder_args(&self, ctx: &StepContext<'_>) -> Result<Vec<OsString>, Error> {
         let Step::Encode {
             encoder: Some(encoder),
             ..
@@ -417,12 +418,15 @@ impl Step {
             return Ok(Vec::new());
         };
 
-        let (ffmpeg, encode_gpus) = (ctx.tools.ffmpeg.clone(), ctx.tools.encode_gpus.clone());
-        let encoder = *encoder;
+        let tools = ctx.tools.clone();
+        let codec_encoder = *encoder;
         let flag = Arc::new(AtomicBool::new(false));
         let resolve_flag = Arc::clone(&flag);
         let mut resolving = tokio::task::spawn_blocking(move || {
-            ffmpeg::step_encoder(&ffmpeg, &encode_gpus, encoder, &resolve_flag)
+            let decoder = ffmpeg::step_decoder(&tools.ffmpeg, &tools.decode_on, &resolve_flag)?;
+            let gpus = &tools.encode_gpus;
+            let resolved = ffmpeg::step_encoder(&tools.ffmpeg, gpus, codec_encoder, &resolve_flag)?;
+            Ok((decoder, resolved))
         });
         let resolved = tokio::select! {
             resolved = &mut resolving => resolved,
@@ -434,19 +438,20 @@ impl Step {
         };
         // the resolve returns nothing only when it panicked
         let resolved = resolved.unwrap_or_else(|_| {
-            Err(JobError::EncodeGpu {
-                reason: "the resolve panicked".to_owned(),
+            Err(JobError::Encode {
+                errors: vec!["the resolve of the decoder and the encoder panicked".to_owned()],
             })
         });
-        let resolved = resolved.map_err(Error::Job)?;
+        let (decoder, resolved) = resolved.map_err(Error::Job)?;
+        let _ = ctx.events.send(JobEvent::Decoder(decoder.name)).await;
         let _ = ctx.events.send(JobEvent::Encoder(resolved.name)).await;
 
-        Ok(resolved.device_args)
+        Ok([decoder.args, resolved.device_args].concat())
     }
 
-    /// Starts the step. `device_args` open the GPU an encode step's run
-    /// encodes on
-    fn spawn(&self, tools: &Tools, device_args: &[OsString]) -> Result<Job, Error> {
+    /// Starts the step. `coder_args` pick the decoder of an encode step's
+    /// run and open the GPU it encodes on
+    fn spawn(&self, tools: &Tools, coder_args: &[OsString]) -> Result<Job, Error> {
         match self {
             Step::Extract { args } => mkvextract::spawn(tools, args),
             Step::Convert(conversion) => {
@@ -460,14 +465,8 @@ impl Step {
                 }))
             }
             Step::Rewrite(rewrite) => {
-                let (rewrite, ffmpeg, encode_gpus) = (
-                    rewrite.clone(),
-                    tools.ffmpeg.clone(),
-                    tools.encode_gpus.clone(),
-                );
-                Ok(local::spawn(move |sink| {
-                    copy::run(&rewrite, &ffmpeg, &encode_gpus, sink)
-                }))
+                let (rewrite, tools) = (rewrite.clone(), tools.clone());
+                Ok(local::spawn(move |sink| copy::run(&rewrite, &tools, sink)))
             }
             Step::MeasureHdr10Plus(measurement) => {
                 let (measurement, ffmpeg, decode_on) = (
@@ -488,7 +487,7 @@ impl Step {
             } => {
                 let gpu_encoder = encoder.and_then(CodecEncoder::gpu_ffmpeg_encoder);
                 let log = ffmpeg::Log::of(tracks.clone(), gpu_encoder);
-                ffmpeg::spawn(tools, device_args, args, *duration, *counted, log)
+                ffmpeg::spawn(tools, coder_args, args, *duration, *counted, log)
             }
             Step::Bake(bake) => {
                 let (bake, ffmpeg) = (bake.clone(), tools.ffmpeg.clone());

@@ -70,6 +70,10 @@ pub enum JobError {
     #[error("the encode could not read or write a file")]
     EncodeIo(#[source] std::io::Error),
 
+    /// `Tools::decode_on` names a GPU that decodes no HEVC here
+    #[error("the GPU to decode on: {reason}")]
+    DecodeGpu { reason: String },
+
     /// The step's GPU encoder opened on no GPU here, or not on the GPU
     /// `Tools::encode_gpus` names for it. `reason` holds the error of each
     /// GPU tried

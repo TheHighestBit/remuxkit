@@ -1,8 +1,9 @@
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::{VulkanGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_vulkan_probe};
+use crate::job::JobError;
 use crate::tools::{DecodeGpu, DecodeOn};
 
 /// How a job names ffmpeg's own decoder
@@ -69,6 +70,41 @@ impl HardwareDecoder {
     /// start
     pub(crate) fn fallback_name(&self) -> String {
         format!("{SOFTWARE_DECODER} ({} failed)", self.api.label())
+    }
+}
+
+/// What decodes an encode step's picture, once the step has started
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepDecoder {
+    /// The arguments ahead of the run's input that pick the decoder. Empty
+    /// for the CPU
+    pub(crate) args: Vec<OsString>,
+    /// How a job names the decoder: `NVIDIA GeForce RTX 3090 (Vulkan)`,
+    /// `CPU`
+    pub(crate) name: String,
+}
+
+/// The decoder that `hardware_decoder` picks by `decode_on`, for a step
+/// that starts now. The CPU decodes when it picks none. ffmpeg runs from
+/// the path `ffmpeg`. Fails with `JobError::DecodeGpu` when `decode_on`
+/// names a GPU that cannot decode. A resolve that fails once `cancel` is
+/// set fails with `JobError::Cancelled`
+pub(crate) fn step_decoder(
+    ffmpeg: &Path,
+    decode_on: &DecodeOn,
+    cancel: &AtomicBool,
+) -> Result<StepDecoder, JobError> {
+    match hardware_decoder(ffmpeg, decode_on, cancel) {
+        Ok(Some(hardware)) => Ok(StepDecoder {
+            args: hardware.args(),
+            name: hardware.name,
+        }),
+        Ok(None) => Ok(StepDecoder {
+            args: Vec::new(),
+            name: SOFTWARE_DECODER.to_owned(),
+        }),
+        Err(_) if cancel.load(Relaxed) => Err(JobError::Cancelled),
+        Err(reason) => Err(JobError::DecodeGpu { reason }),
     }
 }
 
@@ -231,6 +267,40 @@ mod tests {
             let named = DecodeOn::Gpu("RTX".to_owned());
             assert!(hardware_decoder(missing, &named, &not_cancelled).is_err());
         }
+    }
+
+    #[test]
+    fn a_step_decodes_on_the_cpu_with_no_ffmpeg_run() {
+        let missing = Path::new("no-such-ffmpeg");
+        let not_cancelled = AtomicBool::new(false);
+        let cpu = step_decoder(missing, &DecodeOn::Cpu, &not_cancelled).unwrap();
+        let expected = StepDecoder {
+            args: Vec::new(),
+            name: SOFTWARE_DECODER.to_owned(),
+        };
+        assert_eq!(cpu, expected);
+    }
+
+    #[test]
+    fn a_step_refuses_a_gpu_no_listing_names_unless_it_was_cancelled() {
+        // VideoToolbox takes no GPU's name
+        if cfg!(target_os = "macos") {
+            return;
+        }
+
+        let missing = Path::new("no-such-ffmpeg");
+        let named = DecodeOn::Gpu("RTX".to_owned());
+        let resolved = |cancel| step_decoder(missing, &named, &AtomicBool::new(cancel));
+        let refused = resolved(false);
+        assert!(
+            matches!(refused, Err(JobError::DecodeGpu { .. })),
+            "{refused:?}"
+        );
+        let cancelled = resolved(true);
+        assert!(
+            matches!(cancelled, Err(JobError::Cancelled)),
+            "{cancelled:?}"
+        );
     }
 
     #[test]

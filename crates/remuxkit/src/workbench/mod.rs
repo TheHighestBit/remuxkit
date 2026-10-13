@@ -278,8 +278,8 @@ pub enum Message {
     PickFile(TrackRef, HdrFilePurpose),
     /// Find the black bars of a video track. The app runs the detection
     DetectCrop(TrackRef),
-    /// Decode measured and baked tracks on this. Every job that starts
-    /// after the pick uses it. The app holds the choice
+    /// Decode measured, encoded and baked tracks on this. Every job that
+    /// starts after the pick uses it. The app holds the choice
     PickDecodeOn(DecodeOn),
     /// A track's intents as edited; an empty set takes the entry out
     /// One control of a video section says what it now holds

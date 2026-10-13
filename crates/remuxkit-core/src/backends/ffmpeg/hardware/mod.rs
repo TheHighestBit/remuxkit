@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) use decode::{
     HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
-    platform_decoder_name, vulkan_decode_gpus,
+    platform_decoder_name, step_decoder, vulkan_decode_gpus,
 };
 pub(crate) use encode::survey_devices;
 pub(crate) use step_encoder::step_encoder;

@@ -8,7 +8,7 @@ use crate::workbench::Message;
 
 const DECODE_ON: Id = Id::new("processing.decode_on");
 
-/// What a measured or a baked track can decode on, and what is picked
+/// What a video track can decode on, and what is picked
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeOnFacts<'a> {
     /// The GPUs a track can decode on. `None` while they are being
@@ -31,7 +31,7 @@ impl std::fmt::Display for DecodeOnChoice {
     }
 }
 
-/// The picker of what decodes measured and baked tracks
+/// The picker of what decodes measured, encoded and baked tracks
 pub(super) fn decode_on_picker<'a>(
     focus: &Focus,
     facts: DecodeOnFacts<'_>,
@@ -45,7 +45,7 @@ pub(super) fn decode_on_picker<'a>(
     });
     let line = widgets::hinted(
         super::labelled("Decode on", list),
-        "decodes measured and baked tracks · CPU is slower",
+        "decodes measured, encoded and baked tracks · CPU is slower",
     );
 
     super::section(line, true)

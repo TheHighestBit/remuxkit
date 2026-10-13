@@ -248,7 +248,7 @@ fn a_real_encode_is_carried_inside_the_copy() {
     let job = carried_copy(&dir, encode_args(&EncodeInput::Feed, &[stdout]));
     let mut seen = Vec::new();
     let never = AtomicBool::new(false);
-    let warnings = copy::rewrite(&job, &ffmpeg, &[], &mut |p| seen.push(p), &never).unwrap();
+    let warnings = copy::rewrite(&job, &ffmpeg, &[], &[], &mut |p| seen.push(p), &never).unwrap();
     assert_eq!(warnings, Vec::<String>::new());
 
     // the progress waits just under its end for the encoder's last frames
@@ -286,7 +286,7 @@ fn a_cancel_reaches_a_copy_that_waits_for_a_carried_encode() {
             thread::sleep(Duration::from_millis(500));
             cancel.store(true, Relaxed);
         });
-        copy::rewrite(&job, &ffmpeg, &[], &mut |_| {}, &cancel)
+        copy::rewrite(&job, &ffmpeg, &[], &[], &mut |_| {}, &cancel)
     });
     assert!(
         matches!(stopped, Err(copy::Failure::Pass(Failure::Cancelled))),

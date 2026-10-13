@@ -560,12 +560,14 @@ fn render_steps(steps: &JobSteps, verification: Option<&Verification>, th: &Them
     let mut out = label(th, "Steps");
     for (i, s) in steps.steps().iter().enumerate() {
         let engine = th.paint(DIM, format!("({})", s.engine));
-        let decoder = (steps.decoder(i))
-            .map(|decoder| th.paint(DIM, format!(" · {decoder}")))
-            .unwrap_or_default();
+        let coders: String = [steps.decoder(i), steps.encoder(i)]
+            .into_iter()
+            .flatten()
+            .map(|coder| th.paint(DIM, format!(" · {coder}")))
+            .collect();
         let state = describe(steps.state(i), steps.took(i), "done".to_owned());
         out.push_str(&format!(
-            "  {}. {} {engine}{decoder} · {state}\n",
+            "  {}. {} {engine}{coders} · {state}\n",
             i + 1,
             s.title
         ));

@@ -25,7 +25,8 @@ pub(crate) use encode_args::{
 };
 pub(crate) use hardware::{
     HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
-    platform_decoder_name, step_encoder, survey_devices, unlisted_gpu, vulkan_decode_gpus,
+    platform_decoder_name, step_decoder, step_encoder, survey_devices, unlisted_gpu,
+    vulkan_decode_gpus,
 };
 pub(crate) use log::Log;
 pub(crate) use video_encoder_args::goes_through_hevc_metadata;
@@ -96,8 +97,8 @@ fn file(path: &Path) -> OsString {
     url
 }
 
-/// Spawn ffmpeg with `args` after the global ones and `device_args`.
-/// `device_args` are the arguments that open the GPU the run encodes on.
+/// Spawn ffmpeg with `args` after the global ones and `coder_args`.
+/// `coder_args` pick the run's decoder and open the GPU it encodes on.
 /// The progress is the share written of `duration`, the longest encoded
 /// track's length in seconds. `counted` is the video track whose encoded
 /// frames the progress counts, with the frames its source holds. A run
@@ -107,14 +108,14 @@ fn file(path: &Path) -> OsString {
 /// Must be called from within a tokio runtime
 pub(crate) fn spawn(
     tools: &Tools,
-    device_args: &[OsString],
+    coder_args: &[OsString],
     args: &[OsString],
     duration: Option<f64>,
     counted: Option<(TrackRef, u64)>,
     log: Log,
 ) -> Result<Job, Error> {
     let mut cmd = command(&tools.ffmpeg);
-    cmd.args(GLOBAL).args(PROGRESS).args(device_args).args(args);
+    cmd.args(GLOBAL).args(PROGRESS).args(coder_args).args(args);
     start(cmd, duration, counted, log)
 }
 
@@ -226,17 +227,17 @@ pub(crate) fn fed_command(
     cmd
 }
 
-/// ffmpeg with `args` after the global ones and `device_args`, and with
-/// its stdin, stdout and stderr on pipes. `device_args` are the arguments
-/// that open the GPU the run encodes on. It prints no progress. It is a
+/// ffmpeg with `args` after the global ones and `coder_args`, and with
+/// its stdin, stdout and stderr on pipes. `coder_args` pick the run's
+/// decoder and open the GPU it encodes on. It prints no progress. It is a
 /// std command, since the copy spawns it from a blocking thread
 pub(crate) fn piped_command(
     ffmpeg: &Path,
-    device_args: &[OsString],
+    coder_args: &[OsString],
     args: &[OsString],
 ) -> std::process::Command {
     let mut cmd = blocking_command(ffmpeg);
-    cmd.args(GLOBAL).args(device_args).args(args);
+    cmd.args(GLOBAL).args(coder_args).args(args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

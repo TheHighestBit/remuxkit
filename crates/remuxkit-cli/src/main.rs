@@ -107,7 +107,7 @@ enum Cli {
 }
 
 /// Explicit tool locations, overriding discovery. Also what decodes a
-/// measured or a baked track, and the GPU each GPU encoder runs on
+/// video track, and the GPU each GPU encoder runs on
 #[derive(clap::Args)]
 struct ToolArgs {
     /// The ffprobe executable to use
@@ -134,10 +134,10 @@ struct ToolArgs {
     #[arg(long)]
     mediainfo: Option<PathBuf>,
 
-    /// What decodes a track for a measurement or a bake. `cpu` is the CPU.
-    /// Any part of a GPU's name picks that GPU. The `devices` command lists
-    /// the names. By default the first discrete GPU decodes. On macOS
-    /// VideoToolbox picks the GPU, so the value can only be `cpu`
+    /// What decodes a track for a measurement, an encode or a bake. `cpu` is
+    /// the CPU. Any part of a GPU's name picks that GPU. The `devices`
+    /// command lists the names. By default the first discrete GPU decodes.
+    /// On macOS VideoToolbox picks the GPU, so the value can only be `cpu`
     #[arg(long, value_name = "cpu|NAME", value_parser = parse_decode_on)]
     decode_on: Option<DecodeOn>,
 

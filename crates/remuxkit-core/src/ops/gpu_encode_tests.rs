@@ -187,7 +187,8 @@ fn run_job(
     )
 }
 
-/// Asserts that a job succeeded on `encoder`, named it and verified clean
+/// Asserts that a job succeeded on `encoder`, named it and a decoder, and
+/// verified clean
 fn assert_ran_clean_on(encoder: VideoEncoder, events: &[JobEvent], report: &JobReport, case: &str) {
     assert_eq!(report.outcome, JobOutcome::Success, "{case}: {events:?}");
     assert!(
@@ -199,6 +200,11 @@ fn assert_ran_clean_on(encoder: VideoEncoder, events: &[JobEvent], report: &JobR
     let named = (events.iter())
         .any(|event| matches!(event, JobEvent::Encoder(name) if name.ends_with(&label)));
     assert!(named, "{case}: the job names the encoder: {events:?}");
+    let decoder_named = (events.iter()).any(|event| matches!(event, JobEvent::Decoder(_)));
+    assert!(
+        decoder_named,
+        "{case}: the job names the decoder: {events:?}"
+    );
 }
 
 /// Runs on a GPU. `REMUXKIT_GPU_ENCODERS` names the encoders this
