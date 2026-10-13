@@ -11,7 +11,7 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec;
-use remuxkit_core::tools::{DecodeGpu, Tools};
+use remuxkit_core::tools::{DecodeGpu, DecodeOn, Tools};
 use tokio::sync::Semaphore;
 
 use crate::covers::{Cover, CoverKey, Covers};
@@ -365,7 +365,11 @@ impl App {
                 let (context, edits) = (session.context(), session.edits());
                 let decode_gpu = workbench::DecodeGpuChoice {
                     gpus: &self.decode_gpus,
-                    picked: self.tools.decode_gpu.as_deref(),
+                    // TODO: the picker lists the default entry and the CPU
+                    picked: match &self.tools.decode_on {
+                        DecodeOn::Gpu(name) => Some(name.as_str()),
+                        DecodeOn::Default | DecodeOn::Cpu => None,
+                    },
                 };
                 workbench::processing(
                     pane,

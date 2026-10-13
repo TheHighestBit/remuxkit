@@ -9,7 +9,7 @@ use remuxkit_core::spec::{
     Intents, Preset, RemuxSpec, ScaleToFit, SpecError, SubtitleIntents, TrackRef, TrackSelection,
     TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
 };
-use remuxkit_core::tools::Tools;
+use remuxkit_core::tools::{DecodeOn, Tools};
 
 fn tool_path(name: &str) -> PathBuf {
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -28,7 +28,7 @@ async fn available() -> Option<Tools> {
         mkvpropedit: tool_path("mkvpropedit"),
         mkvextract: tool_path("mkvextract"),
         mediainfo: tool_path("mediainfo"),
-        decode_gpu: None,
+        decode_on: DecodeOn::Default,
     };
 
     if let Err(e) = tools.verify().await {

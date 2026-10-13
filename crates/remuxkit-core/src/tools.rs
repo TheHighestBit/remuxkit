@@ -18,11 +18,23 @@ pub struct Tools {
     pub mkvpropedit: PathBuf,
     pub mkvextract: PathBuf,
     pub mediainfo: PathBuf,
-    /// The GPU that decodes a measured track. It picks the GPU ffmpeg's
-    /// Vulkan lists by that name, ignoring case. Else it picks the first
-    /// GPU whose name holds it. `None` leaves the choice to remuxkit's
-    /// default
-    pub decode_gpu: Option<String>,
+    /// What decodes a measured or a baked track's picture
+    pub decode_on: DecodeOn,
+}
+
+/// What decodes a picture that remuxkit reads frame by frame
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DecodeOn {
+    /// The first discrete GPU in ffmpeg's Vulkan listing, else the first
+    /// GPU. When its Vulkan decodes no HEVC, the platform's own hardware
+    /// API. Without that, the CPU
+    #[default]
+    Default,
+    /// ffmpeg's software decoder
+    Cpu,
+    /// The GPU ffmpeg's Vulkan lists by this name, ignoring case. Else the
+    /// first GPU whose name holds it
+    Gpu(String),
 }
 
 impl Default for Tools {
@@ -35,7 +47,7 @@ impl Default for Tools {
             mkvpropedit: "mkvpropedit".into(),
             mkvextract: "mkvextract".into(),
             mediainfo: "mediainfo".into(),
-            decode_gpu: None,
+            decode_on: DecodeOn::Default,
         }
     }
 }
@@ -54,7 +66,7 @@ impl Tools {
             mkvpropedit: locate("mkvpropedit"),
             mkvextract: locate("mkvextract"),
             mediainfo: locate("mediainfo"),
-            decode_gpu: None,
+            decode_on: DecodeOn::Default,
         }
     }
 
@@ -69,7 +81,7 @@ impl Tools {
         check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         check(&self.mkvextract, "mkvextract", &["--version"]).await?;
         check(&self.mediainfo, "mediainfo", &["--Version"]).await?;
-        if let Some(gpu) = &self.decode_gpu {
+        if let DecodeOn::Gpu(gpu) = &self.decode_on {
             check_decode_gpu(&self.ffmpeg, gpu).await?;
         }
 
@@ -90,9 +102,9 @@ impl Tools {
 /// A GPU a measured track can decode on
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeGpu {
-    /// The GPU's name, as `Tools::decode_gpu` takes it
+    /// The GPU's name, as `DecodeOn::Gpu` takes it
     pub name: String,
-    /// Whether a decode runs on it when `Tools::decode_gpu` is `None`
+    /// Whether a decode runs on it with `DecodeOn::Default`
     pub decodes_by_default: bool,
 }
 
@@ -101,7 +113,7 @@ pub struct DecodeGpu {
 async fn check_decode_gpu(ffmpeg: &Path, gpu: &str) -> Result<(), Error> {
     let (ffmpeg, gpu) = (ffmpeg.to_owned(), gpu.to_owned());
     let chosen = tokio::task::spawn_blocking(move || {
-        hardware_decoder(&ffmpeg, Some(&gpu), &AtomicBool::new(false)).map(drop)
+        hardware_decoder(&ffmpeg, &DecodeOn::Gpu(gpu), &AtomicBool::new(false)).map(drop)
     })
     .await;
 

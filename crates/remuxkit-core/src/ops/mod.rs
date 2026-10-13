@@ -394,13 +394,13 @@ impl Step {
                 Ok(local::spawn(move |sink| copy::run(&rewrite, &ffmpeg, sink)))
             }
             Step::MeasureHdr10Plus(measurement) => {
-                let (measurement, ffmpeg, gpu) = (
+                let (measurement, ffmpeg, decode_on) = (
                     measurement.clone(),
                     tools.ffmpeg.clone(),
-                    tools.decode_gpu.clone(),
+                    tools.decode_on.clone(),
                 );
                 Ok(local::spawn(move |sink| {
-                    hdr10plus_measure::run(&measurement, &ffmpeg, gpu.as_deref(), sink)
+                    hdr10plus_measure::run(&measurement, &ffmpeg, &decode_on, sink)
                 }))
             }
             Step::Encode {
@@ -410,10 +410,10 @@ impl Step {
                 counted,
             } => ffmpeg::spawn(tools, args, *duration, tracks.clone(), *counted),
             Step::Bake(bake) => {
-                let (bake, ffmpeg, gpu) =
-                    (bake.clone(), tools.ffmpeg.clone(), tools.decode_gpu.clone());
+                let (bake, ffmpeg, decode_on) =
+                    (bake.clone(), tools.ffmpeg.clone(), tools.decode_on.clone());
                 Ok(local::spawn(move |sink| {
-                    fel::bake::run(&bake, &ffmpeg, gpu.as_deref(), sink)
+                    fel::bake::run(&bake, &ffmpeg, &decode_on, sink)
                 }))
             }
             Step::Carry(carry) => {

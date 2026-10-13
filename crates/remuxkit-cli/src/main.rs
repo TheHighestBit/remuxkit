@@ -163,9 +163,10 @@ impl ToolArgs {
         if let Some(p) = self.mediainfo {
             tools.mediainfo = p;
         }
+        // TODO: `--decode-on cpu|NAME` takes the place of `--decode-gpu`
         #[cfg(not(target_os = "macos"))]
-        {
-            tools.decode_gpu = self.decode_gpu;
+        if let Some(gpu) = self.decode_gpu {
+            tools.decode_on = remuxkit_core::tools::DecodeOn::Gpu(gpu);
         }
 
         tools

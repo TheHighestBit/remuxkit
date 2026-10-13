@@ -9,7 +9,7 @@ use iced::{Task, window};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobError, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::tools::Tools;
+use remuxkit_core::tools::{DecodeOn, Tools};
 use remuxkit_core::{plan, spec};
 use tokio::sync::mpsc;
 
@@ -217,7 +217,7 @@ impl App {
                 }
             }
             Message::Workbench(workbench::Message::PickDecodeGpu(name)) => {
-                self.tools.decode_gpu = Some(name);
+                self.tools.decode_on = DecodeOn::Gpu(name);
                 Task::none()
             }
             Message::Workbench(workbench::Message::DetectCrop(track)) => {

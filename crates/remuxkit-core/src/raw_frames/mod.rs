@@ -29,6 +29,7 @@ use crate::dovi::{self, Failure, Progress, Source, StreamBuf, StreamFormat, is_i
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
+use crate::tools::DecodeOn;
 
 /// How long the watcher waits between two reads of the cancel flag
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -320,10 +321,9 @@ pub(crate) struct DecodingStep {
 }
 
 /// `attempt` as a job's work, the work of `step` on the track `name`.
-/// ffmpeg runs from the path `ffmpeg`. The decodes run on the GPU named
-/// `gpu`, else on the first GPU whose name holds it. Without `gpu` they
-/// run on the platform's default. The job names the decoder. It names it
-/// again when ffmpeg falls back to software.
+/// ffmpeg runs from the path `ffmpeg`. The decodes run on the decoder
+/// that `hardware_decoder` picks by `decode_on`. The job names the
+/// decoder. It names it again when ffmpeg falls back to software.
 ///
 /// When the decoder's device fails to open, `attempt` runs once more in
 /// software, and the job names that too. The probe here has opened the
@@ -331,13 +331,13 @@ pub(crate) struct DecodingStep {
 /// can make it fail to open again
 pub(crate) fn run_on_decoder(
     ffmpeg: &Path,
-    gpu: Option<&str>,
+    decode_on: &DecodeOn,
     step: DecodingStep,
     name: &str,
     sink: &Sink,
     attempt: impl Fn(Option<&HardwareDecoder>) -> Result<DecodedWork, DecodeFailure>,
 ) -> Result<JobOutcome, JobError> {
-    let hardware = hardware_decoder(ffmpeg, gpu, sink.cancel())
+    let hardware = hardware_decoder(ffmpeg, decode_on, sink.cancel())
         .map_err(|reason| (step.failed)(vec![format!("the decode of {name}: {reason}")]))?;
     let decoder = hardware
         .as_ref()
@@ -528,6 +528,7 @@ mod tests {
 
     use super::*;
     use crate::backends::ffmpeg::hardware_decoder;
+    use crate::job::JobEvent;
     use crate::testing::{dev_tool, hevc_source, lossless_hevc, open_gop_cut_at_cra, run_tool};
 
     const NAME: &str = "video #0";
@@ -610,15 +611,51 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_decode_on_the_cpu_runs_in_software_and_is_named_so() {
+        let step = DecodingStep {
+            work: "measurement",
+            failed: |errors| JobError::Measure { errors },
+            io: JobError::MeasureIo,
+        };
+        let ffmpeg = Path::new("no-such-ffmpeg");
+        let mut job = crate::local::spawn(move |sink| {
+            run_on_decoder(ffmpeg, &DecodeOn::Cpu, step, NAME, sink, |hardware| {
+                assert!(hardware.is_none(), "the software decoder");
+                Ok(DecodedWork {
+                    warnings: Vec::new(),
+                    software_fallback: false,
+                })
+            })
+        });
+
+        let mut decoders = Vec::new();
+        while let Some(event) = job.events.recv().await {
+            if let JobEvent::Decoder(decoder) = event {
+                decoders.push(decoder);
+            }
+        }
+
+        assert_eq!(decoders, ["CPU"]);
+        assert!(job.handle.wait().await.is_ok());
+    }
+
     #[test]
     fn a_hardware_decode_gives_the_same_frames_as_software() {
         let Some(ffmpeg) = dev_tool("ffmpeg") else {
             return;
         };
         let not_cancelled = AtomicBool::new(false);
-        let Some(hardware) = hardware_decoder(&ffmpeg, None, &not_cancelled).unwrap() else {
+        let default = DecodeOn::Default;
+        let Some(hardware) = hardware_decoder(&ffmpeg, &default, &not_cancelled).unwrap() else {
             return;
         };
+        assert_eq!(
+            hardware_decoder(&ffmpeg, &DecodeOn::Cpu, &not_cancelled),
+            Ok(None),
+            "a decode on the CPU leaves {} out",
+            hardware.name
+        );
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.hevc");
         // an open GOP, larger than the smallest picture a hardware decoder

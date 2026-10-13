@@ -7,13 +7,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::backends::blocking_command;
-use crate::tools::DecodeGpu;
+use crate::tools::{DecodeGpu, DecodeOn};
 
 /// The extension a Vulkan GPU decodes HEVC with
 const VULKAN_HEVC_DECODE: &str = "VK_KHR_video_decode_h265";
 
 /// How a job names ffmpeg's own decoder
-pub(crate) const SOFTWARE_DECODER: &str = "software";
+pub(crate) const SOFTWARE_DECODER: &str = "CPU";
 
 /// How long a probe may run before it counts as failed. A hung driver
 /// would otherwise hold the job
@@ -108,18 +108,26 @@ impl HardwareDecoder {
 /// The hardware decoder of this platform for HEVC, or `None` for ffmpeg's
 /// software decoder. ffmpeg runs from the path `ffmpeg`.
 ///
-/// On Windows and Linux it is Vulkan. It runs on the GPU named `gpu`. Else
-/// it runs on the first GPU whose name holds `gpu`. Without `gpu` it runs on the first discrete GPU, else on the
-/// first GPU. Without a Vulkan GPU that decodes HEVC, it is Direct3D 11 on
-/// Windows and VA-API on Linux. The API then picks the GPU. On macOS it is
-/// VideoToolbox, which ignores `gpu`. Fails when `gpu` names no GPU Vulkan
-/// lists, or one whose Vulkan does not decode HEVC. Once `cancel` is set,
-/// a running probe stops and counts as failed
+/// `DecodeOn::Cpu` gives `None` without a probe. On Windows and Linux the
+/// hardware decoder is Vulkan. With `DecodeOn::Gpu(name)` it runs on the
+/// GPU called `name`. Else it runs on the first GPU whose name holds
+/// `name`. With `DecodeOn::Default` it runs on the first discrete GPU,
+/// else on the first GPU. Without a Vulkan GPU that decodes HEVC, it is
+/// Direct3D 11 on Windows and VA-API on Linux. The API then picks the
+/// GPU. On macOS it is VideoToolbox, which ignores `name`. Fails when
+/// `name` matches no GPU Vulkan lists, or a GPU whose Vulkan does not
+/// decode HEVC. Once `cancel` is set, a running probe stops and counts as
+/// failed
 pub(crate) fn hardware_decoder(
     ffmpeg: &Path,
-    gpu: Option<&str>,
+    decode_on: &DecodeOn,
     cancel: &AtomicBool,
 ) -> Result<Option<HardwareDecoder>, String> {
+    let gpu = match decode_on {
+        DecodeOn::Cpu => return Ok(None),
+        DecodeOn::Default => None,
+        DecodeOn::Gpu(name) => Some(name.as_str()),
+    };
     if cfg!(target_os = "macos") {
         return Ok(platform_decoder(ffmpeg, HardwareApi::VideoToolbox, cancel));
     }
@@ -367,6 +375,23 @@ mod tests {
             index,
             name: name.to_owned(),
             discrete,
+        }
+    }
+
+    #[test]
+    fn a_decode_on_the_cpu_needs_no_ffmpeg() {
+        let missing = Path::new("no-such-ffmpeg");
+        let not_cancelled = AtomicBool::new(false);
+        assert_eq!(
+            hardware_decoder(missing, &DecodeOn::Cpu, &not_cancelled),
+            Ok(None)
+        );
+
+        // a GPU by name needs ffmpeg's Vulkan to list it. VideoToolbox
+        // takes no name
+        if !cfg!(target_os = "macos") {
+            let named = DecodeOn::Gpu("RTX".to_owned());
+            assert!(hardware_decoder(missing, &named, &not_cancelled).is_err());
         }
     }
 

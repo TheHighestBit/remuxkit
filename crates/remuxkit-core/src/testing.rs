@@ -12,7 +12,7 @@ use crate::probe::{
     Track, TrackCommon, VideoTrack,
 };
 use crate::spec::{HdrMetadataFiles, Preset, VideoCodec, VideoEncode, X265Preset};
-use crate::tools::Tools;
+use crate::tools::{DecodeOn, Tools};
 
 pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
 
@@ -56,7 +56,7 @@ pub fn dev_tools() -> Tools {
         mkvpropedit: tool("mkvpropedit"),
         mkvextract: tool("mkvextract"),
         mediainfo: tool("mediainfo"),
-        decode_gpu: None,
+        decode_on: DecodeOn::Default,
     }
 }
 

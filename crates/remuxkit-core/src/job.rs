@@ -21,8 +21,8 @@ pub enum JobEvent {
     Verifying,
     /// Progress within the current step, `0.0..=1.0`
     Progress(f32),
-    /// What decodes the current step's picture: a GPU and its API, or
-    /// software
+    /// What decodes the current step's picture: `NVIDIA GeForce RTX 3090
+    /// (Vulkan)`, `Direct3D 11`, `CPU`
     Decoder(String),
     Warning(String),
     /// An error message; the job will end in [`JobError::Failed`]

@@ -20,6 +20,7 @@ use crate::raw_frames::{
     frame_reader, kill_at_cancel, kill_running, lock_child, receive_frames_off_stdout,
     set_frame_stdout,
 };
+use crate::tools::DecodeOn;
 
 /// What a bake reads and writes. A bake composes the frames of a profile 7
 /// track and encodes them as one layer
@@ -63,15 +64,15 @@ const BAKING: DecodingStep = DecodingStep {
 };
 
 /// `bake_track` as a job's work, on the decoder that `run_on_decoder`
-/// picks by `gpu`. ffmpeg runs from the path `ffmpeg`
+/// picks by `decode_on`. ffmpeg runs from the path `ffmpeg`
 pub(crate) fn run(
     bake: &Bake,
     ffmpeg: &Path,
-    gpu: Option<&str>,
+    decode_on: &DecodeOn,
     sink: &Sink,
 ) -> Result<JobOutcome, JobError> {
     let progress = |p| sink.progress(p);
-    raw_frames::run_on_decoder(ffmpeg, gpu, BAKING, &bake.name, sink, |hardware| {
+    raw_frames::run_on_decoder(ffmpeg, decode_on, BAKING, &bake.name, sink, |hardware| {
         bake_track(bake, ffmpeg, hardware, &progress, sink.cancel())
     })
 }
@@ -454,7 +455,7 @@ mod tests {
         let source = DualLayerSource::write(&ffmpeg, dir.path());
         let outcome = |bake: Bake| {
             let ffmpeg = ffmpeg.clone();
-            crate::local::spawn(move |sink| run(&bake, &ffmpeg, None, sink))
+            crate::local::spawn(move |sink| run(&bake, &ffmpeg, &DecodeOn::Default, sink))
                 .handle
                 .wait()
         };

@@ -28,6 +28,7 @@ use crate::dovi::{self, Failure, Hdr10PlusJsonWriter, MeasuredLevel1, StreamForm
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::raw_frames::{self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep};
+use crate::tools::DecodeOn;
 
 /// How many bands of rows a frame is cut into for the workers. More bands
 /// than workers keep each worker busy to the frame's end
@@ -83,17 +84,17 @@ const MEASURING: DecodingStep = DecodingStep {
 };
 
 /// `measure` as a job's work, on the decoder that `run_on_decoder` picks
-/// by `gpu`. ffmpeg runs from the path `ffmpeg`
+/// by `decode_on`. ffmpeg runs from the path `ffmpeg`
 pub(crate) fn run(
     measurement: &Measurement,
     ffmpeg: &Path,
-    gpu: Option<&str>,
+    decode_on: &DecodeOn,
     sink: &Sink,
 ) -> Result<JobOutcome, JobError> {
     let progress = |p| sink.progress(p);
     raw_frames::run_on_decoder(
         ffmpeg,
-        gpu,
+        decode_on,
         MEASURING,
         &measurement.name,
         sink,
@@ -691,7 +692,7 @@ mod tests {
         let outcome = |input: PathBuf| {
             let (ffmpeg, output) = (ffmpeg.clone(), output.clone());
             let measurement = measurement(&input, StreamFormat::Raw, &output);
-            crate::local::spawn(move |sink| run(&measurement, &ffmpeg, None, sink))
+            crate::local::spawn(move |sink| run(&measurement, &ffmpeg, &DecodeOn::Default, sink))
                 .handle
                 .wait()
         };
