@@ -1,4 +1,4 @@
-use super::{KNOWN_SITINGS, declared, known_siting};
+use super::encode_args::{KNOWN_SITINGS, declared, known_siting};
 use crate::probe::VideoTrack;
 use crate::spec::{VideoEncode, VideoEncoder};
 
@@ -170,7 +170,7 @@ fn encodes_10_bits(source: &VideoTrack) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::uhd_picture;
+    use super::super::encode_args::tests::uhd_picture;
     use super::*;
     use crate::probe::{BitstreamInfo, ColorInfo};
     use crate::spec::{NvencPreset, Preset, VideoCodec, X265Preset};

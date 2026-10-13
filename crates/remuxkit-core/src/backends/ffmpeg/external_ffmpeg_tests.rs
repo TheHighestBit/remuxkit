@@ -3,10 +3,11 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
 
-use super::tests::{encoded, encoding, source};
+use super::encode_args::muxer;
+use super::encode_args::tests::{encoded, encoding, source};
 use super::*;
-use crate::probe::MediaInfo;
-use crate::spec::{Rates, VideoEncoder};
+use crate::probe::{MediaInfo, VideoTrack};
+use crate::spec::{AudioCodec, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder};
 use crate::testing::{hevc_source, run_encode};
 
 const RATE: usize = 48_000;

@@ -1,7 +1,8 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use super::{FRAMES_ON_STDOUT, crop_and_scale, crop_filter, declared, file, known_siting};
+use super::encode_args::{crop_and_scale, crop_filter, declared, known_siting};
+use super::{FRAMES_ON_STDOUT, file};
 use crate::probe::{Hdr10Info, MasteringPrimaries, VideoTrack};
 use crate::spec::{VideoCodec, VideoEncode, VideoEncoder};
 
@@ -211,7 +212,7 @@ fn in_steps(value: f64, steps_per_unit: f64) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::backends::ffmpeg::tests::{strs, uhd_picture, x265};
+    use crate::backends::ffmpeg::encode_args::tests::{strs, uhd_picture, x265};
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Rational};
     use crate::spec::{PictureCrop, ScaleToFit, X265Preset};
 
