@@ -136,7 +136,7 @@ pub struct DecodeGpu {
 pub struct Devices {
     pub decode_gpus: Vec<DecodeGpu>,
     /// Each GPU and encoder whose one-frame trial passed. The GPUs come in
-    /// the order ffmpeg's Vulkan lists them
+    /// the order of the survey's listing
     pub encode: Vec<EncodeDevice>,
     /// Each GPU and encoder that cannot encode here, with the reason
     pub refused: Vec<RefusedEncode>,
@@ -145,7 +145,7 @@ pub struct Devices {
 /// A GPU and an encoder whose one-frame trial passed
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodeDevice {
-    /// The GPU's name in ffmpeg's Vulkan listing. `None` for
+    /// The GPU's name, as `Tools::encode_gpus` takes it. `None` for
     /// VideoToolbox, which picks its own
     pub gpu: Option<String>,
     pub encoder: VideoEncoder,
@@ -162,7 +162,7 @@ pub struct EncodeDevice {
 /// A GPU and an encoder that cannot encode here
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedEncode {
-    /// The GPU's name in ffmpeg's Vulkan listing. `None` for
+    /// The GPU's name, as `Tools::encode_gpus` takes it. `None` for
     /// VideoToolbox, which picks its own
     pub gpu: Option<String>,
     pub encoder: VideoEncoder,

@@ -20,6 +20,10 @@ pub(crate) use step_encoder::step_encoder;
 
 use crate::backends::blocking_command;
 use crate::spec::VideoEncoder;
+use platform_devices::{PlatformDevice, platform_devices, platform_gpus};
+
+/// Why a GPU pick fails on a machine where ffmpeg finds no GPU
+const NO_GPU_LISTED: &str = "ffmpeg lists no GPU";
 
 /// The extension a Vulkan GPU decodes HEVC with
 const VULKAN_HEVC_DECODE: &str = "VK_KHR_video_decode_h265";
@@ -81,23 +85,39 @@ impl Platform {
     }
 }
 
-/// A GPU in the list ffmpeg's Vulkan makes
+/// A GPU of ffmpeg's Vulkan listing. When ffmpeg's Vulkan lists no GPU,
+/// it is a GPU of the platform's own device space
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct VulkanGpu {
-    /// The GPU's place in the list. ffmpeg opens the GPU by it
+struct ListedGpu {
+    /// The GPU's place in its list. ffmpeg's Vulkan opens a GPU of the
+    /// Vulkan listing by this place
     index: usize,
     /// From its second time in the list, a repeated name ends in `#2`,
     /// `#3` and so on
     name: String,
+    /// `false` for a GPU of the platform's own device space, whose log does
+    /// not say
     discrete: bool,
-    /// The PCI device id, such as `0x2204`
-    device_id: u16,
+    /// The PCI device id, such as `0x2204`. `None` where the device space
+    /// gives none
+    device_id: Option<u16>,
+}
+
+/// This machine's GPUs, each with its device in the platform's own device
+/// space where the listing read one
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GpuListing {
+    /// The probe of ffmpeg's Vulkan. `None` when it lists no GPU
+    vulkan: Option<VulkanProbe>,
+    gpus: Vec<ListedGpu>,
+    /// Each GPU's device, where it has one
+    devices: Vec<Option<PlatformDevice>>,
 }
 
 /// What ffmpeg's Vulkan said when it opened a GPU
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VulkanProbe {
-    gpus: Vec<VulkanGpu>,
+    gpus: Vec<ListedGpu>,
     /// The index of the GPU that ffmpeg's Vulkan opened
     opened: usize,
     /// Whether the opened GPU decodes HEVC
@@ -114,31 +134,65 @@ struct ProbeRun {
     log: String,
 }
 
+/// This machine's GPUs, from ffmpeg's Vulkan listing. With `with_devices`
+/// each also gets its device in `platform`'s own device space. When
+/// ffmpeg's Vulkan lists no GPU, the GPUs come from the platform's own
+/// device space, each with its device. ffmpeg runs from the path `ffmpeg`.
+/// Once `cancel` is set, a running probe stops and counts as failed
+fn list_gpus(
+    platform: Platform,
+    ffmpeg: &Path,
+    with_devices: bool,
+    cancel: &AtomicBool,
+) -> GpuListing {
+    let Some(vulkan) = run_vulkan_probe(ffmpeg, None, cancel) else {
+        let (gpus, devices) = (platform_gpus(platform, ffmpeg, cancel).into_iter())
+            .map(|(gpu, device)| (gpu, Some(device)))
+            .unzip();
+        return GpuListing {
+            vulkan: None,
+            gpus,
+            devices,
+        };
+    };
+
+    let devices = match with_devices {
+        true => platform_devices(platform, ffmpeg, &vulkan.gpus, cancel),
+        false => vec![None; vulkan.gpus.len()],
+    };
+
+    GpuListing {
+        gpus: vulkan.gpus.clone(),
+        devices,
+        vulkan: Some(vulkan),
+    }
+}
+
 /// The GPU named `wanted`, ignoring case. Else it is the first GPU whose
 /// name holds `wanted`. Without `wanted` it is the first discrete GPU,
 /// else the first GPU
-fn chosen_gpu<'a>(gpus: &'a [VulkanGpu], wanted: Option<&str>) -> Result<&'a VulkanGpu, String> {
+fn chosen_gpu<'a>(gpus: &'a [ListedGpu], wanted: Option<&str>) -> Result<&'a ListedGpu, String> {
     let Some(wanted) = wanted else {
-        return default_gpu(gpus.iter()).ok_or_else(|| "ffmpeg's Vulkan lists no GPU".to_owned());
+        return default_gpu(gpus.iter()).ok_or_else(|| NO_GPU_LISTED.to_owned());
     };
 
     let wanted_lowercase = wanted.to_lowercase();
-    let named = |gpu: &&VulkanGpu| gpu.name.to_lowercase() == wanted_lowercase;
-    let holds = |gpu: &&VulkanGpu| gpu.name.to_lowercase().contains(&wanted_lowercase);
+    let named = |gpu: &&ListedGpu| gpu.name.to_lowercase() == wanted_lowercase;
+    let holds = |gpu: &&ListedGpu| gpu.name.to_lowercase().contains(&wanted_lowercase);
     let found = gpus.iter().find(named).or_else(|| gpus.iter().find(holds));
     found.ok_or_else(|| {
         let names: Vec<&str> = gpus.iter().map(|gpu| gpu.name.as_str()).collect();
         format!(
-            "no GPU is named {wanted:?}. ffmpeg's Vulkan lists {}",
+            "no GPU is named {wanted:?}. ffmpeg lists {}",
             names.join(", ")
         )
     })
 }
 
-/// The place in `names` of the first name that picks no GPU of ffmpeg's
-/// Vulkan listing, with the reason. A name picks a GPU as `chosen_gpu`
-/// does. It runs one listing for every name. ffmpeg runs from the path
-/// `ffmpeg`. Once `cancel` is set, the listing stops and counts as failed
+/// The place in `names` of the first name that picks no GPU of
+/// `list_gpus`, with the reason. A name picks a GPU as `chosen_gpu` does.
+/// It runs one listing for every name. ffmpeg runs from the path `ffmpeg`.
+/// Once `cancel` is set, the listing stops and counts as failed
 pub(crate) fn unlisted_gpu(
     ffmpeg: &Path,
     names: &[&str],
@@ -148,19 +202,20 @@ pub(crate) fn unlisted_gpu(
         return None;
     }
 
-    let Some(listed) = run_vulkan_probe(ffmpeg, None, cancel) else {
-        return Some((0, "ffmpeg's Vulkan lists no GPU".to_owned()));
-    };
+    let listing = list_gpus(Platform::current(), ffmpeg, false, cancel);
+    if listing.gpus.is_empty() {
+        return Some((0, NO_GPU_LISTED.to_owned()));
+    }
 
     (names.iter().enumerate()).find_map(|(at, name)| {
-        let chosen = chosen_gpu(&listed.gpus, Some(name));
+        let chosen = chosen_gpu(&listing.gpus, Some(name));
         chosen.err().map(|reason| (at, reason))
     })
 }
 
 /// The first discrete GPU of `gpus`, else the first GPU. `None` when
 /// `gpus` is empty
-fn default_gpu<'a>(mut gpus: impl Iterator<Item = &'a VulkanGpu> + Clone) -> Option<&'a VulkanGpu> {
+fn default_gpu<'a>(mut gpus: impl Iterator<Item = &'a ListedGpu> + Clone) -> Option<&'a ListedGpu> {
     gpus.clone()
         .find(|gpu| gpu.discrete)
         .or_else(|| gpus.next())
@@ -172,7 +227,7 @@ fn default_gpu<'a>(mut gpus: impl Iterator<Item = &'a VulkanGpu> + Clone) -> Opt
 fn read_gpu_probe<T>(
     ffmpeg: &Path,
     listed: &VulkanProbe,
-    gpu: &VulkanGpu,
+    gpu: &ListedGpu,
     cancel: &AtomicBool,
     read: impl FnOnce(&VulkanProbe) -> T,
 ) -> Option<T> {
@@ -294,22 +349,22 @@ fn vulkan_probe_of_log(log: &str) -> Option<VulkanProbe> {
 
 /// The GPU of a line of the GPU listing: `0: NVIDIA GeForce RTX 3090
 /// (discrete) (0x2204)`
-fn listed_gpu(line: &str) -> Option<VulkanGpu> {
+fn listed_gpu(line: &str) -> Option<ListedGpu> {
     let (index, described) = line.split_once(": ")?;
     let (described, device_id) = described.rsplit_once(" (0x")?;
     let (name, kind) = described.rsplit_once(" (")?;
 
-    Some(VulkanGpu {
+    Some(ListedGpu {
         index: index.parse().ok()?,
         name: name.to_owned(),
         discrete: kind.strip_suffix(')')? == "discrete",
-        device_id: u16::from_str_radix(device_id.strip_suffix(')')?, 16).ok()?,
+        device_id: Some(u16::from_str_radix(device_id.strip_suffix(')')?, 16).ok()?),
     })
 }
 
 /// `gpus` with `#2`, `#3` and so on after a name from its second time in
 /// the list. Two identical GPUs can then each be named
-fn with_repeats_numbered(mut gpus: Vec<VulkanGpu>) -> Vec<VulkanGpu> {
+fn with_repeats_numbered(mut gpus: Vec<ListedGpu>) -> Vec<ListedGpu> {
     let names: Vec<String> = gpus.iter().map(|gpu| gpu.name.clone()).collect();
     for (at, gpu) in gpus.iter_mut().enumerate() {
         let earlier = names[..at].iter().filter(|name| **name == gpu.name).count();
@@ -345,12 +400,12 @@ mod tests {
 [Vulkan @ 000001561e69b100] Using queue family 4 (queues: 1) for encode
 ";
 
-    pub(super) fn gpu(index: usize, name: &str, discrete: bool, device_id: u16) -> VulkanGpu {
-        VulkanGpu {
+    pub(super) fn gpu(index: usize, name: &str, discrete: bool, device_id: u16) -> ListedGpu {
+        ListedGpu {
             index,
             name: name.to_owned(),
             discrete,
-            device_id,
+            device_id: Some(device_id),
         }
     }
 
@@ -427,7 +482,7 @@ mod tests {
         let unknown = chosen_gpu(&integrated_first, Some("Arc")).unwrap_err();
         assert_eq!(
             unknown,
-            "no GPU is named \"Arc\". ffmpeg's Vulkan lists AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090"
+            "no GPU is named \"Arc\". ffmpeg lists AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090"
         );
     }
 }

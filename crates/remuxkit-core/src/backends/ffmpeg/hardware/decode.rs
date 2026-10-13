@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::{VulkanGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_vulkan_probe};
+use super::{ListedGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_vulkan_probe};
 use crate::job::JobError;
 use crate::tools::{DecodeGpu, DecodeOn};
 
@@ -198,11 +198,11 @@ pub(crate) fn vulkan_decode_gpus(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<Deco
     })
 }
 
-/// The GPUs of `gpus`, a Vulkan listing, for which `decodes_hevc` holds.
-/// The default GPU of the listing decodes by default
+/// The GPUs of `gpus` for which `decodes_hevc` holds. The default GPU of
+/// the listing decodes by default
 pub(super) fn decode_gpus(
-    gpus: &[VulkanGpu],
-    decodes_hevc: impl Fn(&VulkanGpu) -> bool,
+    gpus: &[ListedGpu],
+    decodes_hevc: impl Fn(&ListedGpu) -> bool,
 ) -> Vec<DecodeGpu> {
     let default_index = chosen_gpu(gpus, None).ok().map(|gpu| gpu.index);
 
@@ -220,7 +220,7 @@ pub(super) fn decode_gpus(
 fn vulkan_decodes_hevc(
     ffmpeg: &Path,
     listed: &VulkanProbe,
-    gpu: &VulkanGpu,
+    gpu: &ListedGpu,
     cancel: &AtomicBool,
 ) -> bool {
     read_gpu_probe(ffmpeg, listed, gpu, cancel, |probe| probe.decodes_hevc).unwrap_or(false)

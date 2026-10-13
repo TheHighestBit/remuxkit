@@ -3,9 +3,11 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::encode::{Candidate, candidate, encoder_fits_vendor, takes_platform_device, trial};
-use super::platform_devices::{PlatformDevice, missing_device, platform_devices};
-use super::{Platform, VulkanGpu, chosen_gpu, read_gpu_probe, run_vulkan_probe};
+use super::encode::{
+    Candidate, VulkanEncode, candidate, encoder_fits_vendor, takes_platform_device, trial,
+};
+use super::platform_devices::{PlatformDevice, missing_device};
+use super::{ListedGpu, NO_GPU_LISTED, Platform, chosen_gpu, list_gpus, read_gpu_probe};
 use crate::backends::ffmpeg::video_encoder_args::device_args;
 use crate::job::JobError;
 use crate::spec::{CodecEncoder, VideoEncoder};
@@ -52,12 +54,12 @@ pub(crate) fn step_encoder(
 
 /// The GPU that `encoder` encodes HEVC on, with the arguments that open
 /// it. ffmpeg runs from the path `ffmpeg`. `wanted` names the GPU, as
-/// `Tools::encode_gpus` holds it. It reads the Vulkan listing. An encoder
-/// that takes a platform device also reads the device of each listed GPU
-/// in the platform's own device space. Vulkan also reads the encode probe
-/// of each GPU it tries. The trials run on the GPUs `passing_gpu` picks.
-/// Fails with the reason of each GPU tried. Once `cancel` is set, a
-/// running probe stops and counts as failed
+/// `Tools::encode_gpus` holds it. It lists the GPUs as `list_gpus` does.
+/// An encoder that takes a platform device also reads the device of each
+/// listed GPU in the platform's own device space. Vulkan also reads the
+/// encode probe of each GPU it tries. The trials run on the GPUs
+/// `passing_gpu` picks. Fails with the reason of each GPU tried. Once
+/// `cancel` is set, a running probe stops and counts as failed
 fn hardware_encoder(
     ffmpeg: &Path,
     encoder: VideoEncoder,
@@ -73,34 +75,40 @@ fn hardware_encoder(
         ));
     }
 
-    // TODO: without a Vulkan listing, the GPUs of the platform's device spaces
-    let Some(listed) = run_vulkan_probe(ffmpeg, None, cancel) else {
+    let listing = list_gpus(platform, ffmpeg, takes_platform_device(encoder), cancel);
+    if listing.gpus.is_empty() {
         return Err(format!(
-            "no GPU encodes HEVC through {label} here. ffmpeg's Vulkan lists none"
+            "no GPU encodes HEVC through {label} here. {NO_GPU_LISTED}"
         ));
-    };
-    let devices = match takes_platform_device(encoder) {
-        true => platform_devices(platform, ffmpeg, &listed.gpus, cancel),
-        false => vec![None; listed.gpus.len()],
-    };
-    let vendor_ids: Vec<Option<u16>> = (devices.iter())
+    }
+
+    let vendor_ids: Vec<Option<u16>> = (listing.devices.iter())
         .map(|device| device.as_ref().and_then(PlatformDevice::vendor_id))
         .collect();
     let run_trial = |at: usize| {
-        let gpu = &listed.gpus[at];
-        let encodes_hevc = encoder == VideoEncoder::Vulkan
-            && read_gpu_probe(ffmpeg, &listed, gpu, cancel, |probe| probe.encodes_hevc)
-                .unwrap_or(false);
-        let device = devices[at].as_ref();
-        let Some(Candidate { init, .. }) = candidate(encoder, gpu, encodes_hevc, device) else {
-            return Err(missing_device(platform).to_owned());
+        let gpu = &listing.gpus[at];
+        let vulkan_encode = match &listing.vulkan {
+            None => VulkanEncode::Unlisted,
+            Some(vulkan) => VulkanEncode::Listed {
+                encodes_hevc: encoder == VideoEncoder::Vulkan
+                    && read_gpu_probe(ffmpeg, vulkan, gpu, cancel, |probe| probe.encodes_hevc)
+                        .unwrap_or(false),
+            },
+        };
+        let device = listing.devices[at].as_ref();
+        let found = candidate(encoder, gpu, vulkan_encode, device);
+        let Some(Candidate { init, .. }) = found else {
+            return Err(match listing.vulkan {
+                Some(_) => missing_device(platform).to_owned(),
+                None => format!("{label} does not run on it"),
+            });
         };
 
         let init = init?;
         trial(ffmpeg, encoder, &init, cancel)?;
         Ok(init)
     };
-    let (gpu, init) = passing_gpu(&listed.gpus, &vendor_ids, encoder, wanted, run_trial)?;
+    let (gpu, init) = passing_gpu(&listing.gpus, &vendor_ids, encoder, wanted, run_trial)?;
 
     Ok(StepEncoder {
         device_args: device_args(encoder, &init),
@@ -119,12 +127,12 @@ fn hardware_encoder(
 /// encoder's own vendor go first. Discrete GPUs go ahead of integrated
 /// ones within each group. Fails with the reason of each GPU tried
 fn passing_gpu<'a>(
-    gpus: &'a [VulkanGpu],
+    gpus: &'a [ListedGpu],
     vendor_ids: &[Option<u16>],
     encoder: VideoEncoder,
     wanted: Option<&str>,
     mut run_trial: impl FnMut(usize) -> Result<Vec<String>, String>,
-) -> Result<(&'a VulkanGpu, Vec<String>), String> {
+) -> Result<(&'a ListedGpu, Vec<String>), String> {
     let label = encoder.label();
     let mut order: Vec<usize> = (0..gpus.len()).collect();
     order.sort_by_key(|&at| {
@@ -255,7 +263,7 @@ mod tests {
         assert_eq!(
             unknown.unwrap_err(),
             "no GPU is named \"Arc\". \
-             ffmpeg's Vulkan lists AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090"
+             ffmpeg lists AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090"
         );
     }
 
@@ -295,7 +303,7 @@ mod tests {
         };
         assert_eq!(
             reason,
-            "no GPU encodes HEVC through NVENC here. ffmpeg's Vulkan lists none"
+            "no GPU encodes HEVC through NVENC here. ffmpeg lists no GPU"
         );
         assert!(matches!(resolved(true), Err(JobError::Cancelled)));
     }
