@@ -4,7 +4,7 @@ use remuxkit_core::probe::{self, MediaInfo, TrackKind};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Encode, Hdr10Plus, Intents,
     PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
-    VideoIntents, bake_measures_hdr10plus,
+    VideoEncoder, VideoIntents, bake_measures_hdr10plus,
 };
 use remuxkit_core::tools::Tools;
 
@@ -61,13 +61,14 @@ pub(super) async fn detect_crops(
     Ok(())
 }
 
-/// Fails for a `--crop`, a `--scale` or a `--fel` of a track without a
-/// video `--encode`
+/// Fails for a `--crop`, a `--scale`, a `--fel` or an `--encoder` of a
+/// track without a video `--encode`
 fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
     let crops = encodes.crop.iter().map(|(t, _)| ("--crop", *t));
     let scales = encodes.scale.iter().map(|(t, _)| ("--scale", *t));
     let fel_uses = encodes.fel.iter().map(|(t, _)| ("--fel", *t));
-    for (cli_option, track) in crops.chain(scales).chain(fel_uses) {
+    let encoders = encodes.encoder.iter().map(|(t, _)| ("--encoder", *t));
+    for (cli_option, track) in crops.chain(scales).chain(fel_uses).chain(encoders) {
         match of(&encodes.encode, track) {
             Some(Encode::Video(_)) => {}
             Some(Encode::Audio(_)) => {
@@ -82,11 +83,12 @@ fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
 
 /// One transform per video track that a CLI option names. The track's
 /// Dolby Vision, HDR10+ and `--encode` CLI options all go into that one
-/// transform. A video encode gets the track's `--crop`, `--scale` and
-/// `--fel`. When an encode bakes the FEL of a track with HDR10+ of its
-/// own, new HDR10+ is measured from the composed picture. An HDR10+ CLI
-/// option of the track holds over that. `probes` holds the probe of each
-/// source, the input's first
+/// transform. A video encode gets the track's `--crop`, `--scale`, `--fel`
+/// and `--encoder`. An encode without a preset takes its encoder's default
+/// preset. When an encode bakes the FEL of a track with HDR10+ of its own,
+/// new HDR10+ is measured from the composed picture. An HDR10+ CLI option
+/// of the track holds over that. `probes` holds the probe of each source,
+/// the input's first
 pub(super) fn add_video_transforms(
     spec: &mut RemuxSpec,
     probes: &[MediaInfo],
@@ -120,6 +122,7 @@ pub(super) fn add_video_transforms(
     twice("--crop", encodes.crop.iter().map(|(t, _)| *t))?;
     twice("--scale", encodes.scale.iter().map(|(t, _)| *t))?;
     twice("--fel", encodes.fel.iter().map(|(t, _)| *t))?;
+    twice("--encoder", encodes.encoder.iter().map(|(t, _)| *t))?;
     require_video_encodes(encodes)?;
 
     let mut tracks = opts.tracks();
@@ -217,11 +220,16 @@ pub(super) fn add_video_transforms(
             None => None,
         };
         let encode = encodes.video_encodes().find(|(t, _)| *t == track);
-        let encode = encode.map(|(_, encode)| VideoEncode {
-            crop,
-            scale: of(&encodes.scale, track),
-            fel: of(&encodes.fel, track),
-            ..encode
+        let encode = encode.map(|(_, encode)| {
+            let encoder = of(&encodes.encoder, track).unwrap_or(VideoEncoder::Cpu);
+            VideoEncode {
+                encoder,
+                preset: (encode.preset).or_else(|| encoder.default_preset(encode.codec)),
+                crop,
+                scale: of(&encodes.scale, track),
+                fel: of(&encodes.fel, track),
+                ..encode
+            }
         });
         let source_video = || {
             let probe = probes.get(track.source)?;

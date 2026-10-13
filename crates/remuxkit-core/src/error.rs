@@ -26,6 +26,13 @@ pub enum Error {
     #[error("The GPU to decode on: {reason}")]
     DecodeGpu { reason: String },
 
+    /// `Tools::encode_gpus` names a GPU that ffmpeg's Vulkan does not list
+    #[error("The GPU {} encodes on: {reason}", encoder.label())]
+    EncodeGpu {
+        encoder: crate::spec::VideoEncoder,
+        reason: String,
+    },
+
     #[error("Failed to detect the crop of `{}`: {reason}", path.display())]
     CropDetection {
         path: std::path::PathBuf,

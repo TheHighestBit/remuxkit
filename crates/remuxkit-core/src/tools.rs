@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::process::Command;
 
-use crate::backends::ffmpeg::{hardware_decoder, survey_devices, vulkan_decode_gpus};
+use crate::backends::ffmpeg::{hardware_decoder, survey_devices, unlisted_gpu, vulkan_decode_gpus};
 use crate::backends::{TOOL_TIMEOUT, command, output_within};
 use crate::error::Error;
 use crate::spec::{AudioCodec, VideoCodec, VideoEncoder};
@@ -91,7 +91,7 @@ impl Tools {
             check_decode_gpu(&self.ffmpeg, gpu).await?;
         }
 
-        Ok(())
+        check_encode_gpus(&self.ffmpeg, &self.encode_gpus).await
     }
 
     /// The GPUs a measured track can decode on, in the order ffmpeg's
@@ -184,6 +184,28 @@ async fn check_decode_gpu(ffmpeg: &Path, gpu: &str) -> Result<(), Error> {
     match chosen {
         Ok(Err(reason)) => Err(Error::DecodeGpu { reason }),
         Ok(Ok(())) | Err(_) => Ok(()),
+    }
+}
+
+/// Fails when ffmpeg at `ffmpeg` lists no GPU by a name `encode_gpus`
+/// holds. Whether the GPU runs its encoder shows when the encode starts. A
+/// listing that panicked leaves the question to the encode
+async fn check_encode_gpus(
+    ffmpeg: &Path,
+    encode_gpus: &BTreeMap<VideoEncoder, String>,
+) -> Result<(), Error> {
+    let (ffmpeg, named) = (ffmpeg.to_owned(), encode_gpus.clone());
+    let unlisted = tokio::task::spawn_blocking(move || {
+        let names: Vec<&str> = named.values().map(String::as_str).collect();
+        let (at, reason) = unlisted_gpu(&ffmpeg, &names, &AtomicBool::new(false))?;
+        let encoder = named.keys().nth(at).copied()?;
+        Some((encoder, reason))
+    })
+    .await;
+
+    match unlisted {
+        Ok(Some((encoder, reason))) => Err(Error::EncodeGpu { encoder, reason }),
+        Ok(None) | Err(_) => Ok(()),
     }
 }
 

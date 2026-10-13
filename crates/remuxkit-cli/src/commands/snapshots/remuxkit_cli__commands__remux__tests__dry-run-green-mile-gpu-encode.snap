@@ -1,0 +1,15 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  video #0 encode: hevc → hevc · NVENC · cq 22 · p7
+  video #0 Dolby Vision: P8.1 → none
+  audio #1 sync: +40 ms
+
+Steps:
+  1. encode (ffmpeg)
+  2. write hdr10 (remuxkit)
+  3. remux (mkvmerge)
+
+Estimate: 31.9 GiB → ?

@@ -93,6 +93,29 @@ fn chosen_gpu<'a>(gpus: &'a [VulkanGpu], wanted: Option<&str>) -> Result<&'a Vul
     })
 }
 
+/// The place in `names` of the first name that picks no GPU of ffmpeg's
+/// Vulkan listing, with the reason. A name picks a GPU as `chosen_gpu`
+/// does. It runs one listing for every name. ffmpeg runs from the path
+/// `ffmpeg`. Once `cancel` is set, the listing stops and counts as failed
+pub(crate) fn unlisted_gpu(
+    ffmpeg: &Path,
+    names: &[&str],
+    cancel: &AtomicBool,
+) -> Option<(usize, String)> {
+    if names.is_empty() {
+        return None;
+    }
+
+    let Some(listed) = run_vulkan_probe(ffmpeg, None, cancel) else {
+        return Some((0, "ffmpeg's Vulkan lists no GPU".to_owned()));
+    };
+
+    (names.iter().enumerate()).find_map(|(at, name)| {
+        let chosen = chosen_gpu(&listed.gpus, Some(name));
+        chosen.err().map(|reason| (at, reason))
+    })
+}
+
 /// The first discrete GPU of `gpus`, else the first GPU. `None` when
 /// `gpus` is empty
 fn default_gpu<'a>(mut gpus: impl Iterator<Item = &'a VulkanGpu> + Clone) -> Option<&'a VulkanGpu> {

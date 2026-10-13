@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
-    AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, FelUse, Level6, PeakSource,
-    PictureCrop, Preset, Rational, ScaleToFit, TrackRef, TrackSync, VideoCodec, VideoEncode,
-    VideoEncoder, X265Preset,
+    AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, FelUse, Level6, NvencPreset,
+    PeakSource, PictureCrop, Preset, Rational, ScaleToFit, TrackRef, TrackSync, VideoCodec,
+    VideoEncode, VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::{DecodeOn, Tools};
 
@@ -91,9 +91,11 @@ enum Cli {
         color: ColorMode,
     },
 
-    /// List what a track can decode on for a measurement or a bake
+    /// List what this machine decodes and encodes on
     ///
-    /// `--decode-on` takes `cpu`, or any part of a listed GPU's name.
+    /// Each GPU encoder is tried on each GPU with one frame. `--decode-on`
+    /// takes `cpu`, or any part of a listed GPU's name. `--encode-gpu`
+    /// takes an encoder and any part of a listed GPU's name.
     Devices {
         #[command(flatten)]
         tools: ToolArgs,
@@ -105,7 +107,7 @@ enum Cli {
 }
 
 /// Explicit tool locations, overriding discovery. Also what decodes a
-/// measured or a baked track
+/// measured or a baked track, and the GPU each GPU encoder runs on
 #[derive(clap::Args)]
 struct ToolArgs {
     /// The ffprobe executable to use
@@ -138,6 +140,14 @@ struct ToolArgs {
     /// VideoToolbox picks the GPU, so the value can only be `cpu`
     #[arg(long, value_name = "cpu|NAME", value_parser = parse_decode_on)]
     decode_on: Option<DecodeOn>,
+
+    /// The GPU a GPU encoder runs on, as `ENCODER:NAME`: `--encode-gpu
+    /// nvenc:3090`. Any part of a GPU's name picks that GPU. The `devices`
+    /// command lists the encoders and the names. By default an encoder runs
+    /// on the GPU that `devices` marks `default`. On macOS VideoToolbox
+    /// picks the GPU, so macOS refuses `--encode-gpu` (repeatable)
+    #[arg(long, value_name = "ENCODER:NAME", value_parser = parse_encode_gpu)]
+    encode_gpu: Vec<(VideoEncoder, String)>,
 }
 
 impl ToolArgs {
@@ -164,6 +174,9 @@ impl ToolArgs {
         if let Some(decode_on) = self.decode_on {
             tools.decode_on = decode_on;
         }
+
+        // a later `--encode-gpu` of an encoder replaces an earlier one
+        tools.encode_gpus.extend(self.encode_gpu);
 
         tools
     }
@@ -334,6 +347,7 @@ impl RemuxOpts {
         let crops = self.encode.crop.iter().map(|(t, _)| ("--crop", *t));
         let scales = self.encode.scale.iter().map(|(t, _)| ("--scale", *t));
         let fel_uses = self.encode.fel.iter().map(|(t, _)| ("--fel", *t));
+        let encoders = self.encode.encoder.iter().map(|(t, _)| ("--encoder", *t));
         let syncs = self.sync.iter().map(|(t, _)| ("--sync", *t));
         let extractions = [
             ("--extract", &self.extract),
@@ -353,6 +367,7 @@ impl RemuxOpts {
             .chain(crops)
             .chain(scales)
             .chain(fel_uses)
+            .chain(encoders)
             .chain(syncs)
             .chain(extracted)
             .collect()
@@ -557,7 +572,7 @@ impl DolbyVisionOpts {
 #[derive(Debug, Default, clap::Args)]
 struct EncodeOpts {
     /// Encode an audio track to a codec at a bitrate, or a video track to
-    /// a codec at a CRF (repeatable)
+    /// a codec at a quality (repeatable)
     ///
     /// An audio track takes `ID:CODEC` or `ID:CODEC,KBPS`. The audio
     /// codecs are `flac`, `opus`, `aac`, `eac3` and `ac3`. Every one but
@@ -565,14 +580,28 @@ struct EncodeOpts {
     /// adds the encode as a new track and leaves its source track as it
     /// is: `--encode 1.1:ac3,640`.
     ///
-    /// A video track takes `ID:CODEC,CRF` or `ID:CODEC,CRF,PRESET`. The
-    /// video codecs are `hevc`, encoded by x265, and `av1`, encoded by
-    /// SVT-AV1. A lower CRF keeps more of the picture and makes a larger
-    /// file. The preset is one of x265's names or an SVT-AV1 number from 0
-    /// to 13: `--encode 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a
-    /// preset, x265 encodes at `medium` and SVT-AV1 at 8.
-    #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,CRF[,PRESET]]")]
+    /// A video track takes `ID:CODEC,QUALITY` or `ID:CODEC,QUALITY,PRESET`.
+    /// The video codecs are `hevc` and `av1`. On the CPU, x265 encodes HEVC
+    /// and SVT-AV1 encodes AV1. `--encoder` picks a GPU encoder. A GPU
+    /// encoder encodes HEVC alone. QUALITY is the encoder's own setting. It
+    /// is x265's and SVT-AV1's CRF, NVENC's CQ, AMF's, Vulkan's and VA-API's
+    /// QP, Quick Sync's ICQ, and VideoToolbox's quality. A lower number
+    /// keeps more of the picture and makes a larger file. With VideoToolbox
+    /// a higher number keeps more of the picture. The preset is one of x265's names, an SVT-AV1 number from
+    /// 0 to 13, or NVENC's `p1` to `p7`: `--encode 0:hevc,18,slow`,
+    /// `--encode 0:av1,28,6`. Without a preset, x265 encodes at `medium`,
+    /// SVT-AV1 at 8 and NVENC at `p7`. The other GPU encoders take no
+    /// preset.
+    #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,QUALITY[,PRESET]]")]
     encode: Vec<(TrackRef, Encode)>,
+
+    /// The encoder of a video track's `--encode`, as `ID:ENCODER`: `--encode
+    /// 0:hevc,22 --encoder 0:nvenc`. The encoders are `cpu`, `nvenc`, `amf`,
+    /// `vulkan`, `vaapi`, `qsv` and `videotoolbox`. Without `--encoder` a
+    /// track encodes on the CPU. The `devices` command lists the encoders
+    /// this machine has (repeatable)
+    #[arg(long = "encoder", value_parser = parse_encoder, value_name = "ID:ENCODER")]
+    encoder: Vec<(TrackRef, VideoEncoder)>,
 
     /// Mix an encoded audio track down to stereo or to 5.1, as `ID:2.0`
     /// or `ID:5.1` (repeatable)
@@ -901,7 +930,7 @@ fn parse_sync(s: &str) -> Result<(TrackRef, TrackSync), String> {
 /// other codec makes an audio encode
 fn parse_encode(s: &str) -> Result<(TrackRef, Encode), String> {
     let expected =
-        || format!("expected ID:CODEC, ID:CODEC,KBPS or ID:CODEC,CRF[,PRESET], got `{s}`");
+        || format!("expected ID:CODEC, ID:CODEC,KBPS or ID:CODEC,QUALITY[,PRESET], got `{s}`");
     let (id, value) = s.split_once(':').ok_or_else(expected)?;
     let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
 
@@ -954,38 +983,33 @@ fn parse_encode(s: &str) -> Result<(TrackRef, Encode), String> {
     ))
 }
 
-/// The video encode to `codec`. `settings` holds the CRF and an optional
-/// preset. Whether the encoder takes them is validate's to say
+/// The video encode to `codec` on the CPU. `settings` holds the quality
+/// and an optional preset. `add_video_transforms` sets the track's
+/// `--encoder` later. It also fills a missing preset with that encoder's
+/// default preset. Whether the encoder takes the quality and the preset is
+/// validate's to say
 fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncode, String> {
-    let (crf, preset) = match settings {
-        [crf] => (*crf, None),
-        [crf, preset] => (*crf, Some(*preset)),
+    let (quality, preset) = match settings {
+        [quality] => (*quality, None),
+        [quality, preset] => (*quality, Some(*preset)),
         _ => {
             let name = codec.probe_name();
             return Err(format!(
-                "`{name}` takes a CRF and an optional preset, as ID:{name},CRF or ID:{name},CRF,PRESET"
+                "`{name}` takes a quality and an optional preset, as ID:{name},QUALITY or ID:{name},QUALITY,PRESET"
             ));
         }
     };
-    // TODO: `--encoder ID:NAME` picks the encoder
-    let encoder = VideoEncoder::Cpu;
-    let quality = crf.parse::<u8>().map_err(|_| match crf.parse::<u64>() {
-        Ok(_) => {
-            let range = encoder.quality_scale(codec).range;
-            let name = encoder.ffmpeg_encoder(codec).unwrap_or(encoder.label());
-            let (lowest, highest) = (range.start(), range.end());
-            format!("`{crf}` is not a CRF; {name} takes {lowest} to {highest}")
-        }
-        Err(_) => format!("`{crf}` is not a CRF; a CRF is a whole number"),
-    })?;
-    let preset = match preset {
-        Some(preset) => Some(parse_preset(preset)?),
-        None => encoder.default_preset(codec),
-    };
+    let quality = quality
+        .parse::<u8>()
+        .map_err(|_| match quality.parse::<u64>() {
+            Ok(_) => format!("`{quality}` is past every encoder's quality scale"),
+            Err(_) => format!("`{quality}` is not a quality; a quality is a whole number"),
+        })?;
+    let preset = preset.map(parse_preset).transpose()?;
 
     Ok(VideoEncode {
         codec,
-        encoder,
+        encoder: VideoEncoder::Cpu,
         quality,
         preset,
         crop: None,
@@ -994,20 +1018,66 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
     })
 }
 
-/// "slow" -> x265's `slow`; "6" -> SVT-AV1's 6
+/// "slow" -> x265's `slow`; "6" -> SVT-AV1's 6; "p7" -> NVENC's `p7`
 fn parse_preset(s: &str) -> Result<Preset, String> {
     if let Ok(number) = s.parse::<u8>() {
         return Ok(Preset::SvtAv1(number));
     }
 
-    let named = X265Preset::ALL
-        .into_iter()
-        .find(|preset| preset.name() == s);
-    named.map(Preset::X265).ok_or_else(|| {
-        format!(
-            "`{s}` is not a preset; x265's presets are ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow and placebo, and SVT-AV1's are 0 to 13"
-        )
-    })
+    let x265 = (X265Preset::ALL.into_iter()).find(|preset| preset.name() == s);
+    let nvenc = (NvencPreset::ALL.into_iter()).find(|preset| preset.name() == s);
+    (x265.map(Preset::X265))
+        .or(nvenc.map(Preset::Nvenc))
+        .ok_or_else(|| {
+            format!(
+                "`{s}` is not a preset; x265's presets are ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow and placebo, SVT-AV1's are 0 to 13, and NVENC's are p1 to p7"
+            )
+        })
+}
+
+/// "nvenc" -> NVENC, by `VideoEncoder::name`
+fn parse_encoder_name(s: &str) -> Result<VideoEncoder, String> {
+    (VideoEncoder::ALL.into_iter())
+        .find(|encoder| encoder.name() == s)
+        .ok_or_else(|| {
+            format!(
+                "`{s}` is not an encoder; the encoders are cpu, nvenc, amf, vulkan, vaapi, qsv and videotoolbox"
+            )
+        })
+}
+
+/// "0:nvenc" -> (0, NVENC)
+fn parse_encoder(s: &str) -> Result<(TrackRef, VideoEncoder), String> {
+    let (id, name) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected ID:ENCODER, got `{s}`"))?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+
+    Ok((id, parse_encoder_name(name)?))
+}
+
+/// "nvenc:3090" -> (NVENC, "3090"). The CPU and VideoToolbox take no GPU's
+/// name. macOS refuses every name, since VideoToolbox picks the GPU there
+fn parse_encode_gpu(s: &str) -> Result<(VideoEncoder, String), String> {
+    if cfg!(target_os = "macos") {
+        return Err("VideoToolbox picks the GPU on macOS".to_owned());
+    }
+
+    let (encoder, name) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected ENCODER:NAME, got `{s}`"))?;
+    let encoder = parse_encoder_name(encoder)?;
+    match encoder {
+        VideoEncoder::Cpu => return Err("the CPU encodes on no GPU".to_owned()),
+        VideoEncoder::VideoToolbox => return Err("VideoToolbox picks its own GPU".to_owned()),
+        _ => {}
+    }
+
+    if name.trim().is_empty() {
+        return Err("expected a GPU's name after the encoder".to_owned());
+    }
+
+    Ok((encoder, name.to_owned()))
 }
 
 /// "0:0,0,276,276" -> (0, 276 rows off the top and off the bottom);
@@ -1342,7 +1412,7 @@ mod tests {
             assert_eq!(
                 parse_encode(bad),
                 Err(format!(
-                    "expected ID:CODEC, ID:CODEC,KBPS or ID:CODEC,CRF[,PRESET], got `{bad}`"
+                    "expected ID:CODEC, ID:CODEC,KBPS or ID:CODEC,QUALITY[,PRESET], got `{bad}`"
                 ))
             );
         }
@@ -1350,41 +1420,43 @@ mod tests {
 
     #[test]
     fn parses_video_encodes() {
-        let encode = |codec, crf, preset| {
+        let encode = |codec, quality, preset| {
             Encode::Video(VideoEncode {
                 codec,
                 encoder: VideoEncoder::Cpu,
-                quality: crf,
-                preset: Some(preset),
+                quality,
+                preset,
                 crop: None,
                 scale: None,
                 fel: None,
             })
         };
         let input = TrackRef::input;
-        let slow = Preset::X265(X265Preset::Slow);
+        let slow = Some(Preset::X265(X265Preset::Slow));
 
         assert_eq!(
             parse_encode("0:hevc,18,slow"),
             Ok((input(0), encode(VideoCodec::Hevc, 18, slow)))
         );
+        let six = Some(Preset::SvtAv1(6));
         assert_eq!(
             parse_encode("0:av1,28,6"),
-            Ok((input(0), encode(VideoCodec::Av1, 28, Preset::SvtAv1(6))))
+            Ok((input(0), encode(VideoCodec::Av1, 28, six)))
+        );
+        let p7 = Some(Preset::Nvenc(NvencPreset::P7));
+        assert_eq!(
+            parse_encode("0:hevc,22,p7"),
+            Ok((input(0), encode(VideoCodec::Hevc, 22, p7)))
         );
 
-        // without a preset the encoder's own is taken
-        let medium = Preset::X265(X265Preset::Medium);
+        // a missing preset stays missing until add_video_transforms knows the
+        // encoder
         assert_eq!(
             parse_encode("0:hevc,20"),
-            Ok((input(0), encode(VideoCodec::Hevc, 20, medium)))
-        );
-        assert_eq!(
-            parse_encode("0:av1,30"),
-            Ok((input(0), encode(VideoCodec::Av1, 30, Preset::SvtAv1(8))))
+            Ok((input(0), encode(VideoCodec::Hevc, 20, None)))
         );
 
-        // the other encoder's preset and a CRF out of range are
+        // the other encoder's preset and a quality out of range are
         // validate's to refuse
         assert_eq!(
             parse_encode("0:av1,99,slow"),
@@ -1394,22 +1466,22 @@ mod tests {
         assert_eq!(
             parse_encode("0:hevc"),
             Err(
-                "`hevc` takes a CRF and an optional preset, as ID:hevc,CRF or ID:hevc,CRF,PRESET"
+                "`hevc` takes a quality and an optional preset, as ID:hevc,QUALITY or ID:hevc,QUALITY,PRESET"
                     .to_owned()
             )
         );
         assert_eq!(
             parse_encode("0:hevc,high"),
-            Err("`high` is not a CRF; a CRF is a whole number".to_owned())
+            Err("`high` is not a quality; a quality is a whole number".to_owned())
         );
         assert_eq!(
             parse_encode("0:hevc,300"),
-            Err("`300` is not a CRF; libx265 takes 0 to 51".to_owned())
+            Err("`300` is past every encoder's quality scale".to_owned())
         );
         assert_eq!(
             parse_encode("0:hevc,18,snail"),
             Err(
-                "`snail` is not a preset; x265's presets are ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow and placebo, and SVT-AV1's are 0 to 13"
+                "`snail` is not a preset; x265's presets are ultrafast, superfast, veryfast, faster, fast, medium, slow, slower, veryslow and placebo, SVT-AV1's are 0 to 13, and NVENC's are p1 to p7"
                     .to_owned()
             )
         );
@@ -1417,6 +1489,51 @@ mod tests {
             parse_encode("0.1:hevc,18"),
             Err("track 0.1 is derived, and only an audio encode adds a track".to_owned())
         );
+    }
+
+    #[test]
+    fn parses_encoders_and_their_gpus() {
+        assert_eq!(
+            parse_encoder("0:nvenc"),
+            Ok((TrackRef::input(0), VideoEncoder::Nvenc))
+        );
+        assert_eq!(
+            parse_encoder("0:videotoolbox"),
+            Ok((TrackRef::input(0), VideoEncoder::VideoToolbox))
+        );
+        assert_eq!(
+            parse_encoder("0:NVENC"),
+            Err(
+                "`NVENC` is not an encoder; the encoders are cpu, nvenc, amf, vulkan, vaapi, qsv and videotoolbox"
+                    .to_owned()
+            )
+        );
+        assert!(parse_encoder("nvenc").is_err());
+
+        if cfg!(target_os = "macos") {
+            assert!(parse_encode_gpu("nvenc:3090").is_err());
+            return;
+        }
+
+        assert_eq!(
+            parse_encode_gpu("nvenc:3090"),
+            Ok((VideoEncoder::Nvenc, "3090".to_owned()))
+        );
+        // a GPU's name may hold a colon
+        assert_eq!(
+            parse_encode_gpu("amf:GPU: 2"),
+            Ok((VideoEncoder::Amf, "GPU: 2".to_owned()))
+        );
+        assert_eq!(
+            parse_encode_gpu("cpu:3090"),
+            Err("the CPU encodes on no GPU".to_owned())
+        );
+        assert_eq!(
+            parse_encode_gpu("videotoolbox:M3"),
+            Err("VideoToolbox picks its own GPU".to_owned())
+        );
+        assert!(parse_encode_gpu("nvenc: ").is_err());
+        assert!(parse_encode_gpu("3090").is_err());
     }
 
     #[test]
@@ -1522,6 +1639,8 @@ mod tests {
             "0:1080p",
             "--fel",
             "0:composed",
+            "--encoder",
+            "0:nvenc",
         ]) else {
             panic!("the video encode CLI options parse");
         };
@@ -1529,6 +1648,36 @@ mod tests {
         assert_eq!(opts.encode.crop.len(), 1);
         assert_eq!(opts.encode.scale.len(), 1);
         assert_eq!(opts.encode.fel, [(input(0), FelUse::Composed)]);
+        assert_eq!(opts.encode.encoder, [(input(0), VideoEncoder::Nvenc)]);
+    }
+
+    #[test]
+    fn a_later_encode_gpu_of_an_encoder_replaces_an_earlier_one() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+
+        let args = [
+            "remuxkit-cli",
+            "devices",
+            "--encode-gpu",
+            "nvenc:first",
+            "--encode-gpu",
+            "amf:Radeon",
+            "--encode-gpu",
+            "nvenc:second",
+        ];
+        let Ok(Cli::Devices { tools, .. }) = Cli::try_parse_from(args) else {
+            panic!("--encode-gpu parses");
+        };
+        let named: Vec<(VideoEncoder, String)> = tools.resolve().encode_gpus.into_iter().collect();
+        assert_eq!(
+            named,
+            [
+                (VideoEncoder::Nvenc, "second".to_owned()),
+                (VideoEncoder::Amf, "Radeon".to_owned())
+            ]
+        );
     }
 
     #[test]

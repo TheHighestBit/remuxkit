@@ -391,8 +391,10 @@ async fn execute(
                     let line = th.paint(DIM, format!("  decoding: {decoder}"));
                     step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
                 }
-                // TODO: the encoder printed beside the decoder, as `encoding: …`
-                Some(JobEvent::Encoder(_)) => {}
+                Some(JobEvent::Encoder(encoder)) => {
+                    let line = th.paint(DIM, format!("  encoding: {encoder}"));
+                    step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
+                }
                 Some(JobEvent::Warning(w)) => {
                     let line = th.paint(WARN, format!("! {w}"));
                     step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
@@ -596,9 +598,9 @@ mod tests {
     use remuxkit_core::probe::{Track, TrackKind};
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
-        ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, PeakSource, PictureCrop, Preset,
-        RpuSource, ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder,
-        VideoIntents, X265Preset,
+        ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, NvencPreset, PeakSource, PictureCrop,
+        Preset, RpuSource, ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode,
+        VideoEncoder, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
         dev_tools, fixture, jpeg_file, letterboxed_file, plan_context, png_file, x265_encode,
@@ -1485,15 +1487,21 @@ mod tests {
         insta::assert_snapshot!("dry-run-transformers-video-encode", rendered);
     }
 
-    #[test]
-    fn dry_run_renders_an_encode_that_bakes_the_fel() {
+    /// The transformers fixture with the NAL units of its enhancement layer
+    /// beside its first RPU. The fixture records that RPU without them
+    fn transformers_with_el_units() -> MediaInfo {
         let mut info = fixture("transformers");
-        // the fixture records its first RPU without the NAL units of the
-        // enhancement layer beside it
         let Track::Video(probed) = &mut info.tracks[0] else {
             unreachable!("track 0 is the video");
         };
         probed.rpu.as_mut().unwrap().el_units = true;
+
+        info
+    }
+
+    #[test]
+    fn dry_run_renders_an_encode_that_bakes_the_fel() {
+        let info = transformers_with_el_units();
         let video = TrackRef::input(0);
         let x265 = VideoEncode {
             codec: VideoCodec::Hevc,
@@ -1529,15 +1537,109 @@ mod tests {
         insta::assert_snapshot!("dry-run-transformers-baked", rendered);
     }
 
+    /// `--encode 0:hevc,22` as it is parsed: on the CPU, without a preset
+    fn hevc_at_22() -> VideoEncode {
+        VideoEncode {
+            codec: VideoCodec::Hevc,
+            encoder: VideoEncoder::Cpu,
+            quality: 22,
+            preset: None,
+            crop: None,
+            scale: None,
+            fel: None,
+        }
+    }
+
+    #[test]
+    fn an_encoder_takes_the_tracks_encode_and_fills_a_missing_preset() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
+        let encoder_and_preset = |opts: &RemuxOpts| {
+            let spec = build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            )
+            .unwrap();
+            let encode = spec.transforms[0].intents.video_encode().unwrap();
+            (encode.encoder, encode.preset)
+        };
+
+        let medium = Some(Preset::X265(X265Preset::Medium));
+        assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Cpu, medium));
+        opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
+        let p7 = Some(Preset::Nvenc(NvencPreset::P7));
+        assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Nvenc, p7));
+        // AMF takes no preset
+        opts.encode.encoder = vec![(video, VideoEncoder::Amf)];
+        assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Amf, None));
+        // a preset given stays, for validate to judge
+        let slow = Some(Preset::X265(X265Preset::Slow));
+        let given = VideoEncode {
+            preset: slow,
+            ..hevc_at_22()
+        };
+        opts.encode.encode = vec![(video, Encode::Video(given))];
+        assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Amf, slow));
+    }
+
+    #[test]
+    fn dry_run_renders_a_gpu_encode_with_static_values_on_mkvmerges_route() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
+        opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
+        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Removed)];
+        // a synced track takes the job to mkvmerge's route
+        opts.sync = vec![(TrackRef::input(1), shift(40))];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-gpu-encode", rendered);
+    }
+
+    #[test]
+    fn dry_run_renders_a_gpu_bake_that_carries_nothing() {
+        let info = transformers_with_el_units();
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
+        opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
+        opts.encode.fel = vec![(video, FelUse::Composed)];
+        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Removed)];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-transformers-gpu-baked", rendered);
+    }
+
     #[test]
     fn a_bake_measures_the_hdr10plus_unless_an_hdr10plus_cli_option_names_the_track() {
-        let mut info = fixture("transformers");
-        // the fixture records its first RPU without the NAL units of the
-        // enhancement layer beside it. Its frames carry no HDR10+
+        // the fixture's frames carry no HDR10+
+        let mut info = transformers_with_el_units();
         let Track::Video(probed) = &mut info.tracks[0] else {
             unreachable!("track 0 is the video");
         };
-        probed.rpu.as_mut().unwrap().el_units = true;
         probed.bitstream.get_or_insert_default().hdr10plus = true;
         let video = TrackRef::input(0);
         let mut opts = remux_opts();
@@ -1563,7 +1665,7 @@ mod tests {
     }
 
     #[test]
-    fn a_crop_a_scale_a_fel_and_a_downmix_each_need_an_encode_of_their_kind() {
+    fn a_crop_a_scale_a_fel_an_encoder_and_a_downmix_each_need_an_encode_of_their_kind() {
         let info = fixture("green-mile");
         let error = |opts: &RemuxOpts| {
             build_spec(
@@ -1596,6 +1698,10 @@ mod tests {
         assert_eq!(error(&opts), "--fel: track 0 has no --encode");
 
         opts.encode.fel.clear();
+        opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
+        assert_eq!(error(&opts), "--encoder: track 0 has no --encode");
+
+        opts.encode.encoder.clear();
         opts.encode.encode = vec![(audio, encode(AudioCodec::Flac, None))];
         opts.encode.scale = vec![(audio, scale)];
         assert_eq!(error(&opts), "--scale: track 1 has an audio --encode");

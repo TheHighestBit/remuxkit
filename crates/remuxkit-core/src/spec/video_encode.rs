@@ -246,6 +246,20 @@ impl VideoEncoder {
         }
     }
 
+    /// The encoder's name in a spec and on the command line: `nvenc`,
+    /// `videotoolbox`
+    pub fn name(self) -> &'static str {
+        match self {
+            VideoEncoder::Cpu => "cpu",
+            VideoEncoder::Nvenc => "nvenc",
+            VideoEncoder::Amf => "amf",
+            VideoEncoder::Vulkan => "vulkan",
+            VideoEncoder::Vaapi => "vaapi",
+            VideoEncoder::Qsv => "qsv",
+            VideoEncoder::VideoToolbox => "videotoolbox",
+        }
+    }
+
     /// How the GUI and a job name the encoder
     pub fn label(self) -> &'static str {
         match self {
@@ -638,6 +652,14 @@ mod tests {
         assert_eq!(nvenc.preset, Some(Preset::Nvenc(NvencPreset::P7)));
         let vulkan = read(r#"{"codec": "hevc", "encoder": "vulkan", "quality": 16}"#);
         assert_eq!((vulkan.quality, vulkan.preset), (16, None));
+    }
+
+    #[test]
+    fn an_encoders_name_is_the_one_a_spec_writes() {
+        for encoder in VideoEncoder::ALL {
+            let written = serde_json::to_value(encoder).unwrap();
+            assert_eq!(written, encoder.name());
+        }
     }
 
     #[test]
