@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use fearless_simd::Level;
 use hevc_parser::hevc::{NAL_CRA_NUT, NAL_SEI_PREFIX, NAL_VPS, NALUnit};
@@ -44,6 +45,33 @@ pub fn simd_levels() -> Vec<Level> {
     let levels = vec![best];
 
     levels
+}
+
+/// The variable that names the encoders this machine has, for the GPU
+/// tests: `nvenc,vulkan,amf`
+const GPU_ENCODERS: &str = "REMUXKIT_GPU_ENCODERS";
+
+/// The encoders `REMUXKIT_GPU_ENCODERS` names. A GPU test fails when the
+/// variable is not set, or names an encoder remuxkit does not know
+pub fn gpu_encoders() -> Vec<VideoEncoder> {
+    let names = std::env::var(GPU_ENCODERS).unwrap_or_else(|_| {
+        panic!("{GPU_ENCODERS} names this machine's encoders: nvenc,vulkan,amf")
+    });
+
+    (names.split(',').map(str::trim))
+        .map(|name| {
+            serde_json::from_value(name.into())
+                .unwrap_or_else(|_| panic!("no encoder is named {name}"))
+        })
+        .collect()
+}
+
+/// The lock each GPU test holds while it runs. GeForce cards run few
+/// encodes at once. The GPU tests run one at a time
+pub fn gpu_lock() -> MutexGuard<'static, ()> {
+    static GPU: Mutex<()> = Mutex::new(());
+
+    GPU.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The tools in the repo's `tools/`. A tool that is not there has an

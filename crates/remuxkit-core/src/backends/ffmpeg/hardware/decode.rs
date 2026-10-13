@@ -1,0 +1,261 @@
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+
+use super::{VulkanGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_vulkan_probe};
+use crate::tools::{DecodeGpu, DecodeOn};
+
+/// How a job names ffmpeg's own decoder
+pub(crate) const SOFTWARE_DECODER: &str = "CPU";
+
+/// How the error line starts that ffmpeg prints when the decode's own
+/// device fails to open. ffmpeg then stops
+const DEVICE_SETUP_FAILED: &str = "Hardware device setup failed";
+
+/// A hardware API that ffmpeg decodes HEVC through
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardwareApi {
+    Vulkan,
+    D3d11va,
+    Vaapi,
+    VideoToolbox,
+}
+
+impl HardwareApi {
+    /// ffmpeg's name of the API, for `-hwaccel` and `-init_hw_device`
+    fn ffmpeg_name(self) -> &'static str {
+        match self {
+            HardwareApi::Vulkan => "vulkan",
+            HardwareApi::D3d11va => "d3d11va",
+            HardwareApi::Vaapi => "vaapi",
+            HardwareApi::VideoToolbox => "videotoolbox",
+        }
+    }
+
+    /// How a job names the API
+    fn label(self) -> &'static str {
+        match self {
+            HardwareApi::Vulkan => "Vulkan",
+            HardwareApi::D3d11va => "Direct3D 11",
+            HardwareApi::Vaapi => "VA-API",
+            HardwareApi::VideoToolbox => "VideoToolbox",
+        }
+    }
+}
+
+/// The hardware API a decode runs through, and the GPU it runs on
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HardwareDecoder {
+    api: HardwareApi,
+    /// The GPU ffmpeg opens. `None` leaves the choice to the API
+    device: Option<usize>,
+    /// How a job names the decoder: `NVIDIA GeForce RTX 3090 (Vulkan)`,
+    /// or the API alone when the API picks the GPU
+    pub(crate) name: String,
+}
+
+impl HardwareDecoder {
+    /// ffmpeg's arguments for the decoder. They go before `-i`
+    pub(crate) fn args(&self) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec!["-hwaccel".into(), self.api.ffmpeg_name().into()];
+        if let Some(device) = self.device {
+            args.extend(["-hwaccel_device".into(), device.to_string().into()]);
+        }
+
+        args
+    }
+
+    /// How a job names ffmpeg's software decoder once this one failed to
+    /// start
+    pub(crate) fn fallback_name(&self) -> String {
+        format!("{SOFTWARE_DECODER} ({} failed)", self.api.label())
+    }
+}
+
+/// The hardware decoder of this platform for HEVC, or `None` for ffmpeg's
+/// software decoder. ffmpeg runs from the path `ffmpeg`.
+///
+/// `DecodeOn::Cpu` gives `None` without a probe. On Windows and Linux the
+/// hardware decoder is Vulkan. With `DecodeOn::Gpu(name)` it runs on the
+/// GPU called `name`. Else it runs on the first GPU whose name holds
+/// `name`. With `DecodeOn::Default` it runs on the first discrete GPU,
+/// else on the first GPU. Without a Vulkan GPU that decodes HEVC, it is
+/// Direct3D 11 on Windows and VA-API on Linux. The API then picks the
+/// GPU. On macOS it is VideoToolbox, which ignores `name`. Fails when
+/// `name` matches no GPU Vulkan lists, or a GPU whose Vulkan does not
+/// decode HEVC. Once `cancel` is set, a running probe stops and counts as
+/// failed
+pub(crate) fn hardware_decoder(
+    ffmpeg: &Path,
+    decode_on: &DecodeOn,
+    cancel: &AtomicBool,
+) -> Result<Option<HardwareDecoder>, String> {
+    let gpu = match decode_on {
+        DecodeOn::Cpu => return Ok(None),
+        DecodeOn::Default => None,
+        DecodeOn::Gpu(name) => Some(name.as_str()),
+    };
+    if cfg!(target_os = "macos") {
+        return Ok(platform_decoder(ffmpeg, cancel));
+    }
+
+    let listed = run_vulkan_probe(ffmpeg, None, cancel);
+    if let Some(listed) = &listed {
+        let chosen = chosen_gpu(&listed.gpus, gpu)?;
+        let decodes_hevc = vulkan_decodes_hevc(ffmpeg, listed, chosen, cancel);
+
+        if !decodes_hevc && let Some(gpu) = gpu {
+            return Err(format!(
+                "the GPU named {gpu:?} decodes no HEVC through Vulkan"
+            ));
+        }
+        if decodes_hevc {
+            let api = HardwareApi::Vulkan;
+            return Ok(Some(HardwareDecoder {
+                api,
+                device: Some(chosen.index),
+                name: format!("{} ({})", chosen.name, api.label()),
+            }));
+        }
+    } else if let Some(gpu) = gpu {
+        return Err(format!(
+            "no GPU is named {gpu:?}. ffmpeg's Vulkan lists none"
+        ));
+    }
+
+    Ok(platform_decoder(ffmpeg, cancel))
+}
+
+/// The hardware API of this platform that picks the GPU itself. `None` on
+/// a platform without one
+fn platform_api() -> Option<HardwareApi> {
+    if cfg!(target_os = "macos") {
+        Some(HardwareApi::VideoToolbox)
+    } else if cfg!(windows) {
+        Some(HardwareApi::D3d11va)
+    } else if cfg!(target_os = "linux") {
+        Some(HardwareApi::Vaapi)
+    } else {
+        None
+    }
+}
+
+/// How a job names the decoder of this platform's own hardware API. `CPU`
+/// on a platform without one
+pub(crate) fn platform_decoder_name() -> &'static str {
+    platform_api().map_or(SOFTWARE_DECODER, HardwareApi::label)
+}
+
+/// The GPUs whose Vulkan decodes HEVC, in the order ffmpeg's Vulkan lists
+/// them. Empty on macOS, where VideoToolbox picks the GPU
+pub(crate) fn vulkan_decode_gpus(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<DecodeGpu> {
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+
+    let Some(listed) = run_vulkan_probe(ffmpeg, None, cancel) else {
+        return Vec::new();
+    };
+
+    decode_gpus(&listed.gpus, |gpu| {
+        vulkan_decodes_hevc(ffmpeg, &listed, gpu, cancel)
+    })
+}
+
+/// The GPUs of `gpus`, a Vulkan listing, for which `decodes_hevc` holds.
+/// The default GPU of the listing decodes by default
+pub(super) fn decode_gpus(
+    gpus: &[VulkanGpu],
+    decodes_hevc: impl Fn(&VulkanGpu) -> bool,
+) -> Vec<DecodeGpu> {
+    let default_index = chosen_gpu(gpus, None).ok().map(|gpu| gpu.index);
+
+    (gpus.iter())
+        .filter(|gpu| decodes_hevc(gpu))
+        .map(|gpu| DecodeGpu {
+            name: gpu.name.clone(),
+            decodes_by_default: Some(gpu.index) == default_index,
+        })
+        .collect()
+}
+
+/// Whether the Vulkan of `gpu` decodes HEVC. `listed` is the probe whose
+/// list holds `gpu`
+fn vulkan_decodes_hevc(
+    ffmpeg: &Path,
+    listed: &VulkanProbe,
+    gpu: &VulkanGpu,
+    cancel: &AtomicBool,
+) -> bool {
+    read_gpu_probe(ffmpeg, listed, gpu, cancel, |probe| probe.decodes_hevc).unwrap_or(false)
+}
+
+/// Whether ffmpeg's `errors` say that the decode's own device failed to
+/// open, though its probe opened
+pub(crate) fn device_setup_failed(errors: &[String]) -> bool {
+    errors
+        .iter()
+        .any(|error| error.contains(DEVICE_SETUP_FAILED))
+}
+
+/// The decoder of this platform's own hardware API. The API picks the
+/// GPU. `None` on a platform without such an API, or when ffmpeg opens no
+/// device of it
+fn platform_decoder(ffmpeg: &Path, cancel: &AtomicBool) -> Option<HardwareDecoder> {
+    let api = platform_api()?;
+    let opens = probe_log(ffmpeg, api.ffmpeg_name(), "error", cancel).is_some();
+
+    opens.then(|| HardwareDecoder {
+        api,
+        device: None,
+        name: api.label().to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_decode_on_the_cpu_needs_no_ffmpeg() {
+        let missing = Path::new("no-such-ffmpeg");
+        let not_cancelled = AtomicBool::new(false);
+        assert_eq!(
+            hardware_decoder(missing, &DecodeOn::Cpu, &not_cancelled),
+            Ok(None)
+        );
+
+        // a GPU by name needs ffmpeg's Vulkan to list it. VideoToolbox
+        // takes no name
+        if !cfg!(target_os = "macos") {
+            let named = DecodeOn::Gpu("RTX".to_owned());
+            assert!(hardware_decoder(missing, &named, &not_cancelled).is_err());
+        }
+    }
+
+    #[test]
+    fn a_device_that_fails_at_the_decode_is_told_by_its_error_line() {
+        let failed = [
+            "[vist#0:0/hevc] [dec:hevc] Hardware device setup failed for decoder: No such device"
+                .to_owned(),
+        ];
+        assert!(device_setup_failed(&failed));
+        assert!(!device_setup_failed(&[
+            "[hevc] Could not find ref with POC 12".to_owned()
+        ]));
+    }
+
+    #[test]
+    fn a_decoder_on_a_chosen_gpu_names_its_device() {
+        let on_gpu = |device| HardwareDecoder {
+            api: HardwareApi::Vulkan,
+            device,
+            name: "AMD Radeon(TM) Graphics (Vulkan)".to_owned(),
+        };
+        assert_eq!(
+            on_gpu(Some(1)).args(),
+            ["-hwaccel", "vulkan", "-hwaccel_device", "1"]
+        );
+        assert_eq!(on_gpu(None).args(), ["-hwaccel", "vulkan"]);
+    }
+}

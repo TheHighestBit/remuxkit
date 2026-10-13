@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::process::Command;
 
-use crate::backends::ffmpeg::{hardware_decoder, vulkan_decode_gpus};
+use crate::backends::ffmpeg::{hardware_decoder, survey_devices, vulkan_decode_gpus};
 use crate::backends::{TOOL_TIMEOUT, command, output_within};
 use crate::error::Error;
 use crate::spec::{AudioCodec, VideoCodec, VideoEncoder};
@@ -103,6 +103,15 @@ impl Tools {
             .await
             .unwrap_or_default()
     }
+
+    /// What this machine decodes and encodes on, from one survey of its
+    /// GPUs. It runs a one-frame trial of each encoder on each GPU
+    pub async fn devices(&self) -> Devices {
+        let ffmpeg = self.ffmpeg.clone();
+        tokio::task::spawn_blocking(move || survey_devices(&ffmpeg, &AtomicBool::new(false)))
+            .await
+            .unwrap_or_default()
+    }
 }
 
 /// How a job names the decoder of this platform's own hardware API, such
@@ -120,6 +129,47 @@ pub struct DecodeGpu {
     pub name: String,
     /// Whether a decode runs on it with `DecodeOn::Default`
     pub decodes_by_default: bool,
+}
+
+/// What this machine decodes and encodes on. One survey makes it
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Devices {
+    pub decode_gpus: Vec<DecodeGpu>,
+    /// Each GPU and encoder whose one-frame trial passed. The GPUs come in
+    /// the order ffmpeg's Vulkan lists them
+    pub encode: Vec<EncodeDevice>,
+    /// Each GPU and encoder that cannot encode here, with the reason
+    pub refused: Vec<RefusedEncode>,
+}
+
+/// A GPU and an encoder whose one-frame trial passed
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeDevice {
+    /// The GPU's name in ffmpeg's Vulkan listing. `None` for
+    /// VideoToolbox, which picks its own
+    pub gpu: Option<String>,
+    pub encoder: VideoEncoder,
+    /// The codecs whose trial passed. HEVC alone in the first round
+    pub codecs: Vec<VideoCodec>,
+    /// Whether a job runs `encoder` on this GPU when `Tools::encode_gpus`
+    /// names none for it
+    pub encodes_by_default: bool,
+}
+
+/// A GPU and an encoder that cannot encode here
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedEncode {
+    /// The GPU's name in ffmpeg's Vulkan listing. `None` for
+    /// VideoToolbox, which picks its own
+    pub gpu: Option<String>,
+    pub encoder: VideoEncoder,
+    /// Why the encoder cannot encode on the GPU, from ffmpeg's log of the
+    /// trial. Else why no trial ran
+    pub reason: String,
+    /// Whether the encoder is made by the GPU's vendor, or is a common API.
+    /// A driver or a runtime may then lift the refusal. NVENC on an AMD GPU
+    /// never fits
+    pub encoder_fits_gpu: bool,
 }
 
 /// Fails when ffmpeg at `ffmpeg` cannot decode on the GPU named `gpu`. A

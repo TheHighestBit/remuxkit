@@ -30,6 +30,46 @@ const SKIPPED_NAL: &str = "Skipping invalid undecodable NALU";
 /// cannot take the stream. ffmpeg then decodes it in software
 const FAILED_HARDWARE_SETUP: &str = "Failed setup for format ";
 
+/// One line of ffmpeg's log at `level+info`, such as
+/// `[ac3 @ 000002a19ed4b400] [error] exponent -2 is out-of-range`
+pub(super) struct LogLine<'a> {
+    /// The contexts the line names, without their addresses: `ac3`,
+    /// `vost#0:0/libx265`
+    pub(super) contexts: Vec<&'a str>,
+    /// The first context's tag with its address. Two threads of one
+    /// decoder share a name and differ by address
+    pub(super) first_tag: Option<&'a str>,
+    pub(super) level: &'a str,
+    pub(super) message: &'a str,
+}
+
+impl<'a> LogLine<'a> {
+    /// The parts of `line`. `None` for a line without a level, such as one
+    /// that x265 prints itself
+    pub(super) fn parse(line: &'a str) -> Option<LogLine<'a>> {
+        // contexts like `[ac3 @ 000002a19ed4b400]`, then the level
+        let mut contexts = Vec::new();
+        let mut first_tag = None;
+        let mut rest = line.trim();
+        let level = loop {
+            let (tag, after) = rest.strip_prefix('[')?.split_once(']')?;
+            rest = after.trim_start();
+            if LEVELS.contains(&tag) {
+                break tag;
+            }
+            first_tag.get_or_insert(tag);
+            contexts.push(tag.split_once(" @ ").map_or(tag, |(name, _)| name));
+        };
+
+        Some(LogLine {
+            contexts,
+            first_tag,
+            level,
+            message: rest,
+        })
+    }
+}
+
 /// What ffmpeg's log says of a run
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Log {
@@ -85,20 +125,14 @@ impl Log {
             return;
         }
 
-        // contexts like `[ac3 @ 000002a19ed4b400]`, then the level
-        let mut contexts = Vec::new();
-        let mut first_context = None;
-        let mut rest = line;
-        let level = loop {
-            let Some((tag, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) else {
-                return;
-            };
-            rest = after.trim_start();
-            if LEVELS.contains(&tag) {
-                break tag;
-            }
-            first_context.get_or_insert(tag);
-            contexts.push(tag.split_once(" @ ").map_or(tag, |(name, _)| name));
+        let Some(LogLine {
+            contexts,
+            first_tag: first_context,
+            level,
+            message: rest,
+        }) = LogLine::parse(line)
+        else {
+            return;
         };
 
         match level {

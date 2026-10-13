@@ -25,7 +25,7 @@ pub(crate) use encode_args::{
 };
 pub(crate) use hardware::{
     HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
-    platform_decoder_name, vulkan_decode_gpus,
+    platform_decoder_name, survey_devices, vulkan_decode_gpus,
 };
 pub(crate) use log::Log;
 

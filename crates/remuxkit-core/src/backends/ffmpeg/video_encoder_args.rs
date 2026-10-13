@@ -1,6 +1,11 @@
+use std::ffi::OsString;
+
 use super::encode_args::{KNOWN_SITINGS, declared, known_siting};
 use crate::probe::VideoTrack;
 use crate::spec::{VideoEncode, VideoEncoder};
+
+/// The name a GPU encode's run gives the device it encodes on
+pub(super) const ENCODE_DEVICE: &str = "enc";
 
 /// H.273's matrix coefficients 2, unspecified
 const UNSPECIFIED_MATRIX: u8 = 2;
@@ -11,8 +16,8 @@ const AMF_KEYFRAME_INTERVAL: &str = "250";
 
 /// The arguments that pick the encoder of `encode` and set its quality, its
 /// preset and its profile. The encode is the output's `n`th video encode.
-/// Its source is `source`
-pub(super) fn encoder_args(encode: VideoEncode, source: &VideoTrack, n: usize) -> Vec<String> {
+/// `ten_bit` says whether it encodes 10-bit frames
+pub(super) fn encoder_args(encode: VideoEncode, ten_bit: bool, n: usize) -> Vec<String> {
     let VideoEncode {
         codec,
         encoder,
@@ -77,32 +82,25 @@ pub(super) fn encoder_args(encode: VideoEncode, source: &VideoTrack, n: usize) -
     // AMF labels a 10-bit stream Main without `-profile`. The other GPU
     // encoders take the profile from the frames' format
     if encoder.on_gpu() {
-        let profile = if encodes_10_bits(source) {
-            "main10"
-        } else {
-            "main"
-        };
+        let profile = if ten_bit { "main10" } else { "main" };
         args.push(stream_option("profile", profile));
     }
 
     args.into_iter().flatten().collect()
 }
 
-/// The filters that run last in a GPU encode of `source`, after the crop
+/// The filters that run last in a GPU encode by `encoder`, after the crop
 /// and the scale. They convert the frames to the pixel format the encoder
-/// takes. Left to choose, ffmpeg picks one of the encoder's formats. AMF
-/// then wrote a 4:2:2 picture as 8-bit 4:2:0. An encoder that takes its
-/// frames in the GPU's memory also gets `hwupload`. Empty for a CPU encode
-pub(super) fn gpu_frame_filters(encoder: VideoEncoder, source: &VideoTrack) -> Vec<String> {
+/// takes, 10-bit when `ten_bit` is set. Left to choose, ffmpeg picks one
+/// of the encoder's formats. AMF then wrote a 4:2:2 picture as 8-bit
+/// 4:2:0. An encoder that takes its frames in the GPU's memory also gets
+/// `hwupload`. Empty for a CPU encode
+pub(super) fn gpu_frame_filters(encoder: VideoEncoder, ten_bit: bool) -> Vec<String> {
     if !encoder.on_gpu() {
         return Vec::new();
     }
 
-    let format = if encodes_10_bits(source) {
-        "p010le"
-    } else {
-        "nv12"
-    };
+    let format = if ten_bit { "p010le" } else { "nv12" };
     let mut filters = vec![format!("format={format}")];
     if takes_frames_in_gpu_memory(encoder) {
         filters.push("hwupload".to_owned());
@@ -156,6 +154,21 @@ pub(super) fn goes_through_hevc_metadata(encoder: VideoEncoder) -> bool {
     encoder.on_gpu() && encoder != VideoEncoder::Amf
 }
 
+/// The arguments ahead of a run's input that open the GPU the run's
+/// `encoder` encodes on. `init` holds the device's `-init_hw_device`
+/// arguments. They name the device [`ENCODE_DEVICE`]. An encoder that
+/// takes its frames in the GPU's memory also gets `-filter_hw_device`.
+/// That option names the device the `hwupload` filter copies the frames
+/// to. ffmpeg takes it once a run
+pub(super) fn device_args(encoder: VideoEncoder, init: &[String]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = init.iter().map(OsString::from).collect();
+    if takes_frames_in_gpu_memory(encoder) {
+        args.extend(["-filter_hw_device", ENCODE_DEVICE].map(OsString::from));
+    }
+
+    args
+}
+
 /// Whether `encoder` takes its frames in the GPU's memory
 fn takes_frames_in_gpu_memory(encoder: VideoEncoder) -> bool {
     matches!(encoder, VideoEncoder::Vulkan | VideoEncoder::Vaapi)
@@ -164,7 +177,7 @@ fn takes_frames_in_gpu_memory(encoder: VideoEncoder) -> bool {
 /// Whether a GPU encode of `source` encodes 10-bit frames. Only an 8-bit
 /// 4:2:0 picture is encoded at 8 bits. A picture of an unknown format is
 /// encoded at 10 bits. An 8-bit picture loses nothing at 10 bits
-fn encodes_10_bits(source: &VideoTrack) -> bool {
+pub(super) fn encodes_10_bits(source: &VideoTrack) -> bool {
     source.pix_fmt.as_deref() != Some("yuv420p")
 }
 
@@ -203,10 +216,8 @@ mod tests {
 
     #[test]
     fn each_encoder_takes_its_quality_and_preset_its_own_way() {
-        let source = declared_picture(None);
-        let args = |encoder, quality, preset| {
-            encoder_args(hevc_encode(encoder, quality, preset), &source, 0)
-        };
+        let args =
+            |encoder, quality, preset| encoder_args(hevc_encode(encoder, quality, preset), true, 0);
         let slow = Some(Preset::X265(X265Preset::Slow));
         let p7 = Some(Preset::Nvenc(NvencPreset::P7));
 
@@ -287,7 +298,7 @@ mod tests {
 
         // the encode's place among the output's video encodes tags each
         // argument
-        let second = encoder_args(hevc_encode(VideoEncoder::Qsv, 20, None), &source, 1);
+        let second = encoder_args(hevc_encode(VideoEncoder::Qsv, 20, None), true, 1);
         assert_eq!(second[..2], ["-c:v:1", "hevc_qsv"]);
     }
 
@@ -303,25 +314,21 @@ mod tests {
             ..declared_picture(None)
         };
 
+        assert!(encodes_10_bits(&deep) && encodes_10_bits(&unknown));
+        assert!(!encodes_10_bits(&eight_bit));
+
         assert_eq!(
-            gpu_frame_filters(VideoEncoder::Nvenc, &deep),
+            gpu_frame_filters(VideoEncoder::Nvenc, true),
             ["format=p010le"]
         );
-        assert_eq!(
-            gpu_frame_filters(VideoEncoder::Amf, &eight_bit),
-            ["format=nv12"]
-        );
-        assert_eq!(
-            gpu_frame_filters(VideoEncoder::Qsv, &unknown),
-            ["format=p010le"]
-        );
+        assert_eq!(gpu_frame_filters(VideoEncoder::Amf, false), ["format=nv12"]);
         for uploading in [VideoEncoder::Vulkan, VideoEncoder::Vaapi] {
             assert_eq!(
-                gpu_frame_filters(uploading, &deep),
+                gpu_frame_filters(uploading, true),
                 ["format=p010le", "hwupload"]
             );
         }
-        assert!(gpu_frame_filters(VideoEncoder::Cpu, &deep).is_empty());
+        assert!(gpu_frame_filters(VideoEncoder::Cpu, true).is_empty());
 
         // an 8-bit picture is encoded as Main
         let nvenc = hevc_encode(
@@ -329,13 +336,13 @@ mod tests {
             22,
             Some(Preset::Nvenc(NvencPreset::P7)),
         );
-        let profile = |source| {
-            let args = encoder_args(nvenc, source, 0);
+        let profile = |ten_bit| {
+            let args = encoder_args(nvenc, ten_bit, 0);
             let at = args.iter().position(|arg| arg == "-profile:v:0").unwrap();
             args[at + 1].clone()
         };
-        assert_eq!(profile(&eight_bit), "main");
-        assert_eq!(profile(&unknown), "main10");
+        assert_eq!(profile(false), "main");
+        assert_eq!(profile(true), "main10");
     }
 
     #[test]
@@ -413,5 +420,24 @@ mod tests {
 
         // x265 writes both itself
         assert!(gpu_colour_args(VideoEncoder::Cpu, &undeclared, 0).is_empty());
+    }
+
+    #[test]
+    fn a_run_opens_its_device_and_names_it_once_for_the_uploads() {
+        let init = ["-init_hw_device", "vulkan=enc:0"].map(str::to_owned);
+        assert_eq!(
+            device_args(VideoEncoder::Vulkan, &init),
+            [
+                "-init_hw_device",
+                "vulkan=enc:0",
+                "-filter_hw_device",
+                "enc"
+            ]
+        );
+        let init = ["-init_hw_device", "d3d11va=enc:1"].map(str::to_owned);
+        assert_eq!(
+            device_args(VideoEncoder::Amf, &init),
+            ["-init_hw_device", "d3d11va=enc:1"]
+        );
     }
 }

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::file;
 use super::video_encoder_args::{
-    encoder_args, goes_through_hevc_metadata, gpu_colour_args, gpu_frame_filters,
+    encoder_args, encodes_10_bits, goes_through_hevc_metadata, gpu_colour_args, gpu_frame_filters,
 };
 use crate::probe::{AudioTrack, ColorInfo, ExtendedSurround, TrackCommon, VideoTrack};
 use crate::spec::{
@@ -231,7 +231,8 @@ fn audio_args(stream: u64, encode: AudioEncode, source: &AudioTrack, n: usize) -
 /// stream `stream` of the input, which the probe has as `source`
 fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -> Vec<String> {
     let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
-    args.extend(encoder_args(encode, source, n));
+    let ten_bit = encodes_10_bits(source);
+    args.extend(encoder_args(encode, ten_bit, n));
     // each frame keeps its time. Without the two, ffmpeg counts the frames
     // by the frame rate and rounds their times again
     args.extend([format!("-fps_mode:v:{n}"), "passthrough".to_owned()]);
@@ -245,7 +246,7 @@ fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -
     // measure_filters reuses video_filters, so the format and the upload
     // stay out of it
     let mut filters = video_filters(encode, source);
-    filters.extend(gpu_frame_filters(encode.encoder, source));
+    filters.extend(gpu_frame_filters(encode.encoder, ten_bit));
     if !filters.is_empty() {
         args.extend([format!("-filter:v:{n}"), filters.join(",")]);
     }
@@ -555,8 +556,8 @@ pub(crate) mod tests {
                  -bsf:v:{n} hevc_metadata=chroma_sample_loc_type=2"
             )
         };
-        // the arguments hold no -filter_hw_device. The device arguments
-        // ahead of them carry it, once a run
+        // the arguments hold no -filter_hw_device. The device arguments ahead
+        // of them hold it, once for both uploading encodes
         assert_eq!(
             strs(&args).join(" "),
             format!(

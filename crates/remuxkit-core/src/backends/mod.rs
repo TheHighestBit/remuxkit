@@ -143,6 +143,7 @@ pub(crate) fn command(program: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(program);
     cmd.stdin(Stdio::null());
     cmd.kill_on_drop(true);
+    cmd.env(AMD_SWITCHABLE_GRAPHICS_OFF, "1");
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -152,8 +153,8 @@ pub(crate) fn command(program: &Path) -> tokio::process::Command {
 
 /// `program` as a command for a blocking thread, without a console window
 pub(crate) fn blocking_command(program: &Path) -> std::process::Command {
-    #[cfg_attr(not(windows), expect(unused_mut, reason = "only Windows sets a flag"))]
     let mut cmd = std::process::Command::new(program);
+    cmd.env(AMD_SWITCHABLE_GRAPHICS_OFF, "1");
 
     #[cfg(windows)]
     {
@@ -168,6 +169,13 @@ pub(crate) fn blocking_command(program: &Path) -> std::process::Command {
 /// when a GUI process spawns a tool
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The variable that turns off AMD's switchable-graphics Vulkan layer in a
+/// program it is set for. AMD's driver loads the layer into every Vulkan
+/// program, to pick a GPU for a program that draws on a screen. The tools
+/// draw on none. Some driver versions hide another vendor's GPU behind
+/// the layer
+const AMD_SWITCHABLE_GRAPHICS_OFF: &str = "DISABLE_LAYER_AMD_SWITCHABLE_GRAPHICS_1";
 
 /// A path like `-weird.mkv` must reach the tool as a path, not get parsed
 /// as an option
