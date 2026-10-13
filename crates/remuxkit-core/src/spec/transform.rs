@@ -214,10 +214,12 @@ pub fn kbps_label(kbps: u32) -> String {
     format!("{kbps} kbps")
 }
 
-/// An encode's CRF as the plan and the row show it: `crf 18`
-// TODO: each encoder's own quality word, such as `cq 22`
-pub fn crf_label(crf: u8) -> String {
-    format!("crf {crf}")
+/// An encode's quality setting as the plan and the row show it, such as
+/// `crf 18` or `cq 22`. The word is the encoder's own
+pub fn quality_label(encode: &VideoEncode) -> String {
+    let word = encode.encoder.quality_scale(encode.codec).word;
+
+    format!("{} {}", word.to_lowercase(), encode.quality)
 }
 
 /// The channels an encode mixes its track down to

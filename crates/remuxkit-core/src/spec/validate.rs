@@ -4,14 +4,13 @@ use std::path::{Path, PathBuf};
 use super::transform::{
     file_targets, has_hdr10plus, is_bt2020_matrix, is_hevc, is_hlg, is_interlaced, is_pq, targets,
 };
-use super::video_encode::chroma_halved;
+use super::validate_video_encode::{mixed_gpu_encoders, video_encode_blockers};
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
     DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
     Rates, Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync,
-    TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, bakes_fel,
-    carries_hdr10plus, carries_rpu, default_layout, encode_carries_dynamic_metadata,
-    encode_rules_out, has_bakeable_layers, same_path,
+    TrackTransform, VideoCodec, VideoEncoder, carries_hdr10plus, carries_rpu, default_layout,
+    same_path,
 };
 use crate::backends::{mkvextract, mkvmerge};
 use crate::changes::{Change, changes};
@@ -237,7 +236,10 @@ pub enum SpecError {
     EncodeTurnedPicture { track: TrackRef },
 
     /// The encoder would convert the picture, or the picture is not YUV
-    #[error("track {track} is {pix_fmt}, a picture the encode to {codec} does not take")]
+    #[error(
+        "track {track} is {pix_fmt}, a picture {} does not take",
+        encoder.codec_encoder_name(*codec)
+    )]
     EncodePixelFormat {
         track: TrackRef,
         encoder: VideoEncoder,
@@ -245,28 +247,50 @@ pub enum SpecError {
         pix_fmt: String,
     },
 
-    // TODO: EncodeQuality, worded with the encoder's own quality word
+    /// No GPU encode of a full-range picture was ever run
     #[error(
-        "track {track}: {codec} is encoded at a CRF of {} to {}, not {crf}",
-        encoder.quality_scale(*codec).range.start(),
-        encoder.quality_scale(*codec).range.end()
+        "track {track} is full range, a picture {} does not take",
+        encoder.codec_encoder_name(*codec)
     )]
-    EncodeCrf {
+    EncodeFullRange {
         track: TrackRef,
         encoder: VideoEncoder,
         codec: VideoCodec,
-        crf: u8,
     },
 
-    /// A preset of another encoder, or a number outside this encoder's
-    /// presets
-    #[error("track {track}: {} has no preset {preset}", encoder_name(*encoder, *codec))]
+    #[error("track {track}: {}", quality_problem(*encoder, *codec, *quality))]
+    EncodeQuality {
+        track: TrackRef,
+        encoder: VideoEncoder,
+        codec: VideoCodec,
+        quality: u8,
+    },
+
+    /// A preset of another encoder, a number outside this encoder's
+    /// presets, or a preset for an encoder without presets. `None` is a
+    /// missing preset of an encoder with presets
+    #[error("track {track}: {}", preset_problem(*encoder, *codec, *preset))]
     EncodePreset {
         track: TrackRef,
         encoder: VideoEncoder,
         codec: VideoCodec,
-        preset: Preset,
+        preset: Option<Preset>,
     },
+
+    #[error("track {track}: {} does not encode {codec} here", encoder.codec_encoder_name(*codec))]
+    EncodeEncoderCodec {
+        track: TrackRef,
+        encoder: VideoEncoder,
+        codec: VideoCodec,
+    },
+
+    /// One ffmpeg run encodes every video track of a file. The run opens
+    /// one GPU device
+    #[error(
+        "tracks {}: one file's video encodes take one GPU encoder",
+        tracks.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+    )]
+    EncodeEncodersMixed { tracks: Vec<TrackRef> },
 
     /// ffmpeg would round an odd offset without a warning
     #[error("track {track}: each crop offset must be an even number")]
@@ -280,7 +304,7 @@ pub enum SpecError {
 
     #[error(
         "track {track} would be encoded at {width}×{height}, a size {} does not take",
-        encoder_name(*encoder, *codec)
+        encoder.codec_encoder_name(*codec)
     )]
     EncodePictureSize {
         track: TrackRef,
@@ -421,10 +445,27 @@ pub enum SpecError {
     NothingToExtract { subject: ExtractRef },
 }
 
-/// How a message names `encoder` of `codec`, such as `libx265`. An
-/// encoder with no ffmpeg encoder of `codec` goes by its label
-fn encoder_name(encoder: VideoEncoder, codec: VideoCodec) -> &'static str {
-    encoder.ffmpeg_encoder(codec).unwrap_or(encoder.label())
+/// What is wrong with the quality `quality` of an encode by `encoder` of
+/// `codec`
+fn quality_problem(encoder: VideoEncoder, codec: VideoCodec, quality: u8) -> String {
+    let scale = encoder.quality_scale(codec);
+    let (start, end) = (scale.range.start(), scale.range.end());
+
+    format!(
+        "{} encodes at a {} of {start} to {end}, not {quality}",
+        encoder.codec_encoder_name(codec),
+        scale.word
+    )
+}
+
+/// What is wrong with the preset `preset` of an encode by `encoder` of
+/// `codec`. `None` is a missing preset
+fn preset_problem(encoder: VideoEncoder, codec: VideoCodec, preset: Option<Preset>) -> String {
+    let name = encoder.codec_encoder_name(codec);
+    match preset {
+        Some(preset) => format!("{name} has no preset {preset}"),
+        None => format!("{name} needs a preset"),
+    }
 }
 
 impl RemuxSpec {
@@ -654,6 +695,8 @@ impl RemuxSpec {
                 }
             }
         }
+
+        errors.extend(mixed_gpu_encoders(self));
 
         let mut transformed = std::collections::HashSet::new();
         for t in &self.transforms {
@@ -973,160 +1016,6 @@ fn audio_encode_blockers(
             });
         }
         _ => {}
-    }
-
-    errors
-}
-
-/// What stops `encode` of the video `track`, by what the probe says of
-/// the track and its container. `set` holds every intent of the track
-fn video_encode_blockers(
-    track: TrackRef,
-    set: &VideoIntents,
-    encode: VideoEncode,
-    video: &VideoTrack,
-    container: &ContainerInfo,
-) -> Vec<SpecError> {
-    let VideoEncode {
-        codec,
-        encoder,
-        quality,
-        preset,
-        crop,
-        scale,
-        fel: _,
-    } = encode;
-    let mut errors = Vec::new();
-
-    if !container.is_matroska() && !container.is_mp4() {
-        errors.push(SpecError::EncodeVideoContainer { track });
-    }
-    if is_interlaced(video) {
-        errors.push(SpecError::EncodeInterlaced { track });
-    }
-    if video.turned_by_container {
-        errors.push(SpecError::EncodeTurnedPicture { track });
-    }
-    // without a set, the encode carries the track's own RPUs, and the
-    // pass has to read them. With one, the set's own rules say so
-    let rpus_unread = video.rpu.is_none() && video.bitstream.as_ref().is_some_and(|b| b.dv_rpu);
-    if set.dolby_vision.is_none()
-        && rpus_unread
-        && encode_carries_dynamic_metadata(video, Some(set), container)
-    {
-        errors.push(SpecError::DolbyVisionRpuUnread { track });
-    }
-    let taken = |pix_fmt: &&str| encoder.takes(codec, pix_fmt);
-    if let Some(pix_fmt) = video.pix_fmt.as_deref().filter(|f| !taken(f)) {
-        errors.push(SpecError::EncodePixelFormat {
-            track,
-            encoder,
-            codec,
-            pix_fmt: pix_fmt.to_owned(),
-        });
-    }
-    if !encoder.quality_scale(codec).range.contains(&quality) {
-        errors.push(SpecError::EncodeCrf {
-            track,
-            encoder,
-            codec,
-            crf: quality,
-        });
-    }
-    if let Some(preset) = preset
-        && !encoder.presets(codec).contains(&preset)
-    {
-        errors.push(SpecError::EncodePreset {
-            track,
-            encoder,
-            codec,
-            preset,
-        });
-    }
-
-    let (shown_width, shown_height) = video.shown_size();
-    let (width, height) = match crop {
-        Some(crop) => crop.cropped_size(shown_width, shown_height),
-        None => (shown_width, shown_height),
-    };
-    let crop_is_odd = crop.is_some_and(|crop| crop.offsets().iter().any(|offset| offset % 2 != 0));
-    if crop_is_odd {
-        errors.push(SpecError::CropNotEven { track });
-    }
-    // a picture of an unknown format is taken as 4:2:0, as nearly all are
-    let pix_fmt = video.pix_fmt.as_deref().unwrap_or("yuv420p");
-    if width == 0 || height == 0 {
-        errors.push(SpecError::CropExceedsFrame { track });
-    } else if scale.is_some_and(|scale| scale.fits(width, height)) {
-        errors.push(SpecError::ScaleNotSmaller { track });
-    } else if !crop_is_odd {
-        // an odd crop is named above, and the odd size it leaves is its
-        // doing
-        let (width, height) = encode.picture_size(shown_width, shown_height);
-        if !encoder.takes_size(codec, width, height, pix_fmt) {
-            errors.push(SpecError::EncodePictureSize {
-                track,
-                encoder,
-                codec,
-                width,
-                height,
-            });
-        }
-    }
-
-    let (halved_width, halved_height) = chroma_halved(pix_fmt);
-    let odd_container_crop = video.cropping.is_some_and(|crop| {
-        let odd = |pixels: u32| pixels % 2 == 1;
-        (halved_width && (odd(crop.left) || odd(crop.right)))
-            || (halved_height && (odd(crop.top) || odd(crop.bottom)))
-    });
-    if odd_container_crop {
-        errors.push(SpecError::EncodeOddContainerCrop { track });
-    }
-
-    // a track without a set keeps its own RPUs as they are
-    let dolby_vision = set.dolby_vision.as_ref();
-    let source = dolby_vision.map_or(&RpuSource::Track, |dv| &dv.source);
-    let target = dolby_vision.map_or(DvTarget::Keep, |dv| dv.target);
-    if bakes_fel(encode, video, container) {
-        errors.extend(bake_blockers(
-            track, codec, source, target, video, container,
-        ));
-    } else if encode_rules_out(source, target, video, Some(set), container) {
-        errors.push(SpecError::EncodeDropsEnhancementLayer { track });
-    }
-
-    errors
-}
-
-/// What stops an encode to `codec` from baking the layers of the video
-/// `track`. Its RPUs come from `source` and are written as `target`.
-/// `container` is the file the track is in
-fn bake_blockers(
-    track: TrackRef,
-    codec: VideoCodec,
-    source: &RpuSource,
-    target: DvTarget,
-    video: &VideoTrack,
-    container: &ContainerInfo,
-) -> Vec<SpecError> {
-    // either one stops the bake, so its RPUs are not checked
-    if !has_bakeable_layers(video, container) {
-        return vec![SpecError::BakeWithoutLayers { track }];
-    }
-    if !codec.carries_dynamic_metadata() {
-        return vec![SpecError::BakeCodec { track, codec }];
-    }
-
-    let mut errors = Vec::new();
-    // removed RPUs are written nowhere, wherever they come from
-    if target != DvTarget::Removed {
-        if *source != RpuSource::Track {
-            errors.push(SpecError::BakeForeignRpus { track });
-        }
-        if target != DvTarget::Profile81 {
-            errors.push(SpecError::BakeDolbyVisionTarget { track });
-        }
     }
 
     errors

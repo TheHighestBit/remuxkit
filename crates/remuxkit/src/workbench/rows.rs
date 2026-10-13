@@ -12,8 +12,8 @@ use remuxkit_core::probe::{
     VideoTrack,
 };
 use remuxkit_core::spec::{
-    AudioEncode, Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection, VideoEncode, crf_label,
-    derived_baseline, kbps_label,
+    AudioEncode, Edit, ExtractRef, TrackFlag, TrackRef, TrackSelection, VideoEncode,
+    derived_baseline, kbps_label, quality_label,
 };
 
 use super::keys::CursorRow;
@@ -156,7 +156,7 @@ pub(super) fn video_row<'a>(
             vec![
                 encode.codec.to_string(),
                 format!("{width}×{height}"),
-                crf_label(encode.quality),
+                quality_label(&encode),
             ]
         }
         None => {

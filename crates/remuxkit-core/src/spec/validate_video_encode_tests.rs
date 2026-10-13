@@ -7,8 +7,9 @@ use crate::probe::{
 };
 use crate::spec::{
     ActiveArea, Destination, DolbyVision, DvTarget, ExtractRef, Extraction, FelUse, Hdr10Plus,
-    HdrMetadataFiles, Intents, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, SpecError,
-    TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+    HdrMetadataFiles, Intents, NvencPreset, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit,
+    SpecError, TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
+    X265Preset,
 };
 use crate::testing::{audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, plan_context};
 
@@ -68,6 +69,24 @@ fn svt_av1(crf: u8) -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+    }
+}
+
+fn nvenc(cq: u8) -> VideoEncode {
+    VideoEncode {
+        encoder: VideoEncoder::Nvenc,
+        quality: cq,
+        preset: Some(Preset::Nvenc(NvencPreset::P7)),
+        ..x265(18)
+    }
+}
+
+fn vulkan(qp: u8) -> VideoEncode {
+    VideoEncode {
+        encoder: VideoEncoder::Vulkan,
+        quality: qp,
+        preset: None,
+        ..x265(18)
     }
 }
 
@@ -198,17 +217,17 @@ fn an_encoder_takes_only_a_picture_it_does_not_convert() {
     }
     assert_eq!(
         deep_422.to_string(),
-        "track 0 is yuv422p10le, a picture the encode to AV1 does not take"
+        "track 0 is yuv422p10le, a picture SVT-AV1 does not take"
     );
 }
 
 #[test]
 fn a_crf_is_one_the_encoder_takes() {
-    let error = |codec, crf| SpecError::EncodeCrf {
+    let error = |codec, quality| SpecError::EncodeQuality {
         track: VIDEO,
         encoder: VideoEncoder::Cpu,
         codec,
-        crf,
+        quality,
     };
 
     assert_eq!(refused(&pq(), encoded(x265(0))), []);
@@ -223,7 +242,7 @@ fn a_crf_is_one_the_encoder_takes() {
 
     assert_eq!(
         over.to_string(),
-        "track 0: HEVC is encoded at a CRF of 0 to 51, not 52"
+        "track 0: x265 encodes at a CRF of 0 to 51, not 52"
     );
 }
 
@@ -244,19 +263,28 @@ fn a_preset_is_one_of_its_encoders_own() {
     };
     let (slow, six) = (Preset::X265(X265Preset::Slow), Preset::SvtAv1(6));
 
-    let number = error(VideoCodec::Hevc, six);
+    let number = error(VideoCodec::Hevc, Some(six));
     assert_eq!(with(x265(18), six), from_ref(&number));
-    let name = error(VideoCodec::Av1, slow);
+    let name = error(VideoCodec::Av1, Some(slow));
     assert_eq!(with(svt_av1(25), slow), from_ref(&name));
     let past_the_fastest = Preset::SvtAv1(14);
     assert_eq!(
         with(svt_av1(25), past_the_fastest),
-        [error(VideoCodec::Av1, past_the_fastest)]
+        [error(VideoCodec::Av1, Some(past_the_fastest))]
     );
     assert_eq!(with(svt_av1(25), Preset::SvtAv1(13)), []);
+    // a CPU encoder has presets, so an encode names one
+    let no_preset = VideoEncode {
+        preset: None,
+        ..x265(18)
+    };
+    assert_eq!(
+        refused(&pq(), encoded(no_preset)),
+        [error(VideoCodec::Hevc, None)]
+    );
 
-    assert_eq!(number.to_string(), "track 0: libx265 has no preset 6");
-    assert_eq!(name.to_string(), "track 0: libsvtav1 has no preset slow");
+    assert_eq!(number.to_string(), "track 0: x265 has no preset 6");
+    assert_eq!(name.to_string(), "track 0: SVT-AV1 has no preset slow");
 }
 
 #[test]
@@ -344,7 +372,7 @@ fn x265_takes_no_odd_side_and_no_side_under_16_pixels() {
     assert_eq!(refused(&pq(), encoded(four_rows)), [refuses(3840, 4)]);
     assert_eq!(
         refuses(3840, 4).to_string(),
-        "track 0 would be encoded at 3840×4, a size libx265 does not take"
+        "track 0 would be encoded at 3840×4, a size x265 does not take"
     );
 }
 
@@ -810,4 +838,143 @@ fn in_place_an_encode_of_a_kept_track_asks_for_the_remux() {
     spec.extracts.push(Extraction::track(VIDEO, "in.hevc"));
     spec.tracks[1].forced = Some(true);
     assert_eq!(spec.validate(&plan_context(&probe)), Ok(()));
+}
+
+#[test]
+fn a_gpu_encode_is_checked_on_its_encoders_own_scale_and_presets() {
+    let nvenc_error = |preset| SpecError::EncodePreset {
+        track: VIDEO,
+        encoder: VideoEncoder::Nvenc,
+        codec: VideoCodec::Hevc,
+        preset,
+    };
+    let outside = SpecError::EncodeQuality {
+        track: VIDEO,
+        encoder: VideoEncoder::Nvenc,
+        codec: VideoCodec::Hevc,
+        quality: 60,
+    };
+    assert_eq!(refused(&pq(), encoded(nvenc(22))), []);
+    assert_eq!(refused(&pq(), encoded(nvenc(60))), from_ref(&outside));
+    let slow = Some(Preset::X265(X265Preset::Slow));
+    let x265_preset = VideoEncode {
+        preset: slow,
+        ..nvenc(22)
+    };
+    assert_eq!(refused(&pq(), encoded(x265_preset)), [nvenc_error(slow)]);
+    let no_preset = VideoEncode {
+        preset: None,
+        ..nvenc(22)
+    };
+    let missing = nvenc_error(None);
+    assert_eq!(refused(&pq(), encoded(no_preset)), from_ref(&missing));
+
+    // Vulkan has a QP and no presets
+    assert_eq!(refused(&pq(), encoded(vulkan(16))), []);
+    let vulkan_p7 = VideoEncode {
+        preset: nvenc(22).preset,
+        ..vulkan(16)
+    };
+    let foreign = SpecError::EncodePreset {
+        track: VIDEO,
+        encoder: VideoEncoder::Vulkan,
+        codec: VideoCodec::Hevc,
+        preset: vulkan_p7.preset,
+    };
+    assert_eq!(refused(&pq(), encoded(vulkan_p7)), from_ref(&foreign));
+
+    // no GPU encodes AV1 in remuxkit
+    let av1 = VideoEncode {
+        codec: VideoCodec::Av1,
+        ..nvenc(22)
+    };
+    let no_av1 = SpecError::EncodeEncoderCodec {
+        track: VIDEO,
+        encoder: VideoEncoder::Nvenc,
+        codec: VideoCodec::Av1,
+    };
+    assert_eq!(refused(&pq(), encoded(av1)), from_ref(&no_av1));
+
+    assert_eq!(
+        outside.to_string(),
+        "track 0: NVENC encodes at a CQ of 1 to 51, not 60"
+    );
+    assert_eq!(missing.to_string(), "track 0: NVENC needs a preset");
+    assert_eq!(foreign.to_string(), "track 0: Vulkan has no preset p7");
+    assert_eq!(
+        no_av1.to_string(),
+        "track 0: NVENC does not encode AV1 here"
+    );
+}
+
+#[test]
+fn a_gpu_encode_takes_limited_range_4_2_0_up_to_8192_wide() {
+    let picture = |edit: fn(&mut VideoTrack)| matroska(hdr10(0), edit);
+
+    let deep_422 = picture(|video| video.pix_fmt = Some("yuv422p10le".to_owned()));
+    let format = SpecError::EncodePixelFormat {
+        track: VIDEO,
+        encoder: VideoEncoder::Nvenc,
+        codec: VideoCodec::Hevc,
+        pix_fmt: "yuv422p10le".to_owned(),
+    };
+    assert_eq!(refused(&deep_422, encoded(nvenc(22))), from_ref(&format));
+    let full_range = picture(|video| video.color.range = Some("pc".to_owned()));
+    let full = SpecError::EncodeFullRange {
+        track: VIDEO,
+        encoder: VideoEncoder::Nvenc,
+        codec: VideoCodec::Hevc,
+    };
+    assert_eq!(refused(&full_range, encoded(nvenc(22))), from_ref(&full));
+    assert_eq!(refused(&full_range, encoded(x265(18))), []);
+    let wide = picture(|video| video.width = 9000);
+    let size = SpecError::EncodePictureSize {
+        track: VIDEO,
+        encoder: VideoEncoder::Nvenc,
+        codec: VideoCodec::Hevc,
+        width: 9000,
+        height: 2160,
+    };
+    assert_eq!(refused(&wide, encoded(nvenc(22))), from_ref(&size));
+
+    assert_eq!(
+        format.to_string(),
+        "track 0 is yuv422p10le, a picture NVENC does not take"
+    );
+    assert_eq!(
+        full.to_string(),
+        "track 0 is full range, a picture NVENC does not take"
+    );
+    assert_eq!(
+        size.to_string(),
+        "track 0 would be encoded at 9000×2160, a size NVENC does not take"
+    );
+}
+
+#[test]
+fn the_video_encodes_of_one_file_take_one_gpu_encoder() {
+    let mut probe = pq();
+    probe.tracks.push(hdr10(2));
+    let second = TrackRef::input(2);
+    let both = |first: VideoEncode, other: VideoEncode| {
+        let mut spec = keeping(&probe, encoded(first));
+        spec.transforms.push(TrackTransform {
+            track: second,
+            intents: Intents::Video(encoded(other)),
+        });
+        spec.validate(&plan_context(&probe))
+            .err()
+            .unwrap_or_default()
+    };
+    let mixed = SpecError::EncodeEncodersMixed {
+        tracks: vec![VIDEO, second],
+    };
+
+    assert_eq!(both(nvenc(22), vulkan(16)), from_ref(&mixed));
+    assert_eq!(both(nvenc(22), nvenc(22)), []);
+    assert_eq!(both(nvenc(22), x265(18)), []);
+    assert_eq!(
+        mixed.to_string(),
+        "tracks 0, 2: one file's video encodes take one GPU encoder"
+    );
 }

@@ -11,8 +11,8 @@ use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
     HdrMetadataFiles, Intents, Preset, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    VideoEncode, VideoIntents, attachment_name, bakes_fel, crf_label, derived_baseline,
-    has_hdr10plus, kbps_label, kept_values, starting_rpu,
+    VideoEncode, VideoIntents, attachment_name, bakes_fel, derived_baseline, has_hdr10plus,
+    kbps_label, kept_values, quality_label, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -429,8 +429,12 @@ impl Change {
                         .text("→")
                         .joiner(" ")
                         .span(Role::Strong, to.codec.probe_name())
+                        .maybe(
+                            to.encoder.on_gpu().then_some(to.encoder.label()),
+                            |line, encoder| line.joiner(" · ").quiet(encoder),
+                        )
                         .joiner(" · ")
-                        .quiet(crf_label(to.quality))
+                        .quiet(quality_label(to))
                         .maybe(to.preset, |line, preset| {
                             line.joiner(" · ").quiet(preset_label(preset))
                         })
@@ -2066,8 +2070,8 @@ mod tests {
     }
 
     #[test]
-    fn a_video_encode_line_names_its_crf_its_preset_and_the_sizes_it_makes() {
-        use crate::spec::{PictureCrop, ScaleToFit, VideoCodec, X265Preset};
+    fn a_video_encode_line_names_its_encoder_quality_preset_and_the_sizes_it_makes() {
+        use crate::spec::{NvencPreset, PictureCrop, ScaleToFit, VideoCodec, X265Preset};
         let mut probe = info(vec![hdr10(0)]);
         probe.container.format = Some("matroska,webm".to_owned());
         let Track::Video(video) = &mut probe.tracks[0] else {
@@ -2118,6 +2122,28 @@ mod tests {
         assert_eq!(
             lines(encoded(svt_av1))[0].to_string(),
             "video #0 encode: hevc → av1 · crf 28 · preset 6"
+        );
+
+        // a GPU encoder is named, with its own quality word
+        let nvenc = VideoEncode {
+            encoder: VideoEncoder::Nvenc,
+            quality: 22,
+            preset: Some(Preset::Nvenc(NvencPreset::P7)),
+            ..x265
+        };
+        assert_eq!(
+            lines(encoded(nvenc))[0].to_string(),
+            "video #0 encode: hevc → hevc · NVENC · cq 22 · p7"
+        );
+        let vulkan = VideoEncode {
+            encoder: VideoEncoder::Vulkan,
+            quality: 16,
+            preset: None,
+            ..x265
+        };
+        assert_eq!(
+            lines(encoded(vulkan))[0].to_string(),
+            "video #0 encode: hevc → hevc · Vulkan · qp 16"
         );
 
         // the cropped size, then the scaled one

@@ -2,6 +2,7 @@ mod fel;
 mod track;
 mod transform;
 mod validate;
+mod validate_video_encode;
 #[cfg(test)]
 mod validate_video_encode_tests;
 mod video_encode;
@@ -21,7 +22,7 @@ pub use transform::{
     ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, Downmix, DvTarget,
     Encode, Hdr10Plus, Intents, Level6, Offer, PeakSource, Rates, Rational, RpuSource,
     SubtitleIntents, Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus,
-    carries_rpu, class_offers, crf_label, default_layout, encode_rules_out, kbps_label, offers,
+    carries_rpu, class_offers, default_layout, encode_rules_out, kbps_label, offers, quality_label,
     starting_rpu, targets,
 };
 pub(crate) use transform::{

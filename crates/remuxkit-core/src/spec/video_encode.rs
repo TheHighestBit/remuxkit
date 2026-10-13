@@ -192,6 +192,17 @@ impl VideoEncoder {
         }
     }
 
+    /// How an error message names the encoder of `codec`, such as `x265`
+    /// or `NVENC`. The CPU's encoder goes by the library that encodes
+    /// `codec`. A GPU encoder goes by its label
+    pub fn codec_encoder_name(self, codec: VideoCodec) -> &'static str {
+        match (self, codec) {
+            (VideoEncoder::Cpu, VideoCodec::Hevc) => "x265",
+            (VideoEncoder::Cpu, VideoCodec::Av1) => "SVT-AV1",
+            (encoder, _) => encoder.label(),
+        }
+    }
+
     /// How the GUI and a job name the encoder
     pub fn label(self) -> &'static str {
         match self {
