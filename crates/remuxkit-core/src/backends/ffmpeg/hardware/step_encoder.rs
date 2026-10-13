@@ -3,10 +3,8 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::encode::{
-    Candidate, VulkanEncode, candidate, encoder_fits_vendor, takes_platform_device, trial,
-};
-use super::platform_devices::{PlatformDevice, missing_device};
+use super::encode::{Candidate, PassedTrial, VulkanEncode, candidate, encoder_fits_vendor, trial};
+use super::platform_devices::{gpu_vendor_id, missing_device};
 use super::{ListedGpu, NO_GPU_LISTED, Platform, chosen_gpu, list_gpus, read_gpu_probe};
 use crate::backends::ffmpeg::video_encoder_args::device_args;
 use crate::job::JobError;
@@ -21,10 +19,34 @@ pub(crate) struct StepEncoder {
     /// How a job names the encoder: `NVIDIA GeForce RTX 3090 (NVENC)`,
     /// `CPU (x265)`, `VideoToolbox`
     pub(crate) name: String,
+    /// The quality level a Vulkan encode on the GPU runs at, in place of
+    /// the level its arguments give. `None` keeps their level
+    pub(crate) vulkan_quality_level: Option<u8>,
 }
 
-/// The device arguments and the job's name of `encoder`, for a step that
-/// starts now. ffmpeg runs from the path `ffmpeg`. A CPU encoder opens no
+impl StepEncoder {
+    /// `args`, an encode's arguments, with each `-quality:v:` value set to
+    /// `vulkan_quality_level`. Validate lets one GPU encoder run on a
+    /// file's video encodes. Each `-quality:v:` of a Vulkan step is then
+    /// Vulkan's
+    pub(crate) fn with_vulkan_quality_level(&self, args: &[OsString]) -> Vec<OsString> {
+        let mut args = args.to_vec();
+        let Some(level) = self.vulkan_quality_level else {
+            return args;
+        };
+
+        for at in 1..args.len() {
+            if args[at - 1].to_string_lossy().starts_with("-quality:v:") {
+                args[at] = level.to_string().into();
+            }
+        }
+
+        args
+    }
+}
+
+/// The device arguments, the job's name and the Vulkan quality level of
+/// `encoder`, for a step that starts now. ffmpeg runs from the path `ffmpeg`. A CPU encoder opens no
 /// device. A GPU encoder runs on the GPU `encode_gpus` names for it, else
 /// on its default GPU. Fails with `JobError::EncodeGpu` when no GPU tried
 /// can encode. A resolve that fails once `cancel` is set fails with
@@ -41,6 +63,7 @@ pub(crate) fn step_encoder(
         return Ok(StepEncoder {
             device_args: Vec::new(),
             name: format!("{} ({library})", encoder.label()),
+            vulkan_quality_level: None,
         });
     }
 
@@ -53,12 +76,12 @@ pub(crate) fn step_encoder(
 }
 
 /// The GPU that `encoder` encodes HEVC on, with the arguments that open
-/// it. ffmpeg runs from the path `ffmpeg`. `wanted` names the GPU, as
-/// `Tools::encode_gpus` holds it. It lists the GPUs as `list_gpus` does.
-/// An encoder that takes a platform device also reads the device of each
-/// listed GPU in the platform's own device space. Vulkan also reads the
-/// encode probe of each GPU it tries. The trials run on the GPUs
-/// `passing_gpu` picks. Fails with the reason of each GPU tried.
+/// it and the Vulkan quality level. ffmpeg runs from the path `ffmpeg`.
+/// `wanted` names the GPU, as `Tools::encode_gpus` holds it. It lists the
+/// GPUs as `list_gpus` does. Vulkan also reads the encode probe of each
+/// GPU it tries. The trials run on the GPUs `passing_gpu` picks. Fails
+/// with the reason of each GPU tried.
+///
 /// VideoToolbox runs one trial with no GPU, since it picks its own GPU.
 /// `wanted` goes unread for VideoToolbox. Once `cancel` is set, a running
 /// probe stops and counts as failed
@@ -82,22 +105,24 @@ fn hardware_encoder(
         return Ok(StepEncoder {
             device_args: Vec::new(),
             name: label.to_owned(),
+            vulkan_quality_level: None,
         });
     }
 
-    let listing = list_gpus(platform, ffmpeg, takes_platform_device(encoder), cancel);
+    let listing = list_gpus(platform, ffmpeg, cancel);
     if listing.gpus.is_empty() {
         return Err(format!(
             "no GPU encodes HEVC through {label} here. {NO_GPU_LISTED}"
         ));
     }
 
-    let vendor_ids: Vec<Option<u16>> = (listing.devices.iter())
-        .map(|device| device.as_ref().and_then(PlatformDevice::vendor_id))
+    let vendor_ids: Vec<Option<u16>> = (listing.gpus.iter().zip(&listing.devices))
+        .map(|(gpu, device)| gpu_vendor_id(gpu, device.as_ref()))
         .collect();
     let run_trial = |at: usize| {
         let gpu = &listing.gpus[at];
-        let vulkan_encode = match &listing.vulkan {
+        let vulkan = listing.vulkan_probe_of(gpu);
+        let vulkan_encode = match vulkan {
             None => VulkanEncode::Unlisted,
             Some(vulkan) => VulkanEncode::Listed {
                 encodes_hevc: encoder == VideoEncoder::Vulkan
@@ -108,41 +133,53 @@ fn hardware_encoder(
         let device = listing.devices[at].as_ref();
         let found = candidate(encoder, gpu, vulkan_encode, device);
         let Some(Candidate { init, .. }) = found else {
-            return Err(match listing.vulkan {
+            return Err(match vulkan {
                 Some(_) => missing_device(platform).to_owned(),
                 None => format!("{label} does not run on it"),
             });
         };
 
         let init = init?;
-        trial(ffmpeg, encoder, &init, cancel)?;
-        Ok(init)
+        let passed = trial(ffmpeg, encoder, &init, cancel)?;
+        Ok((init, passed))
     };
-    let (gpu, init) = passing_gpu(&listing.gpus, &vendor_ids, encoder, wanted, run_trial)?;
+    let (gpu, (init, passed)) =
+        passing_gpu(&listing.gpus, &vendor_ids, encoder, wanted, run_trial)?;
 
     Ok(StepEncoder {
         device_args: device_args(encoder, &init),
         name: format!("{} ({label})", gpu.name),
+        vulkan_quality_level: vulkan_quality_level(gpu, passed),
     })
 }
 
-/// The GPU of `gpus` whose trial of `encoder` passes, with the
-/// `-init_hw_device` arguments that open it. `run_trial` runs the trial on
-/// the GPU at a place of `gpus`. `vendor_ids` holds each GPU's PCI vendor
-/// id, where it is known.
+/// The Vulkan quality level of an encode on `gpu`. `passed` is what the
+/// GPU's trial read. RADV, from Mesa 26.1, takes level 0 as its fastest. A
+/// RADV GPU runs at its highest level, one less than its number of levels.
+/// Every other driver keeps level 0, as calibrated on NVIDIA's driver.
+/// `None` keeps the arguments' level
+fn vulkan_quality_level(gpu: &ListedGpu, passed: PassedTrial) -> Option<u8> {
+    let levels = passed.vulkan_quality_levels?;
+
+    gpu.name.contains("RADV").then(|| levels.saturating_sub(1))
+}
+
+/// The GPU of `gpus` whose trial of `encoder` passes, with what its trial
+/// gave. `run_trial` runs the trial on the GPU at a place of `gpus`.
+/// `vendor_ids` holds each GPU's PCI vendor id, where it is known.
 ///
 /// The GPU named `wanted` is tried alone. When it fails, the other GPUs
 /// are tried. The error then names the first of them that passes. Without
 /// `wanted`, the GPUs are tried in turn until one passes. The GPUs of the
 /// encoder's own vendor go first. Discrete GPUs go ahead of integrated
 /// ones within each group. Fails with the reason of each GPU tried
-fn passing_gpu<'a>(
+fn passing_gpu<'a, T>(
     gpus: &'a [ListedGpu],
     vendor_ids: &[Option<u16>],
     encoder: VideoEncoder,
     wanted: Option<&str>,
-    mut run_trial: impl FnMut(usize) -> Result<Vec<String>, String>,
-) -> Result<(&'a ListedGpu, Vec<String>), String> {
+    mut run_trial: impl FnMut(usize) -> Result<T, String>,
+) -> Result<(&'a ListedGpu, T), String> {
     let label = encoder.label();
     let mut order: Vec<usize> = (0..gpus.len()).collect();
     order.sort_by_key(|&at| {
@@ -152,12 +189,15 @@ fn passing_gpu<'a>(
 
     if let Some(wanted) = wanted {
         let gpu = chosen_gpu(gpus, Some(wanted))?;
-        let reason = match run_trial(gpu.index) {
-            Ok(init) => return Ok((gpu, init)),
+        let place = (gpus.iter())
+            .position(|listed| listed.index == gpu.index)
+            .expect("the chosen GPU is one of the GPUs");
+        let reason = match run_trial(place) {
+            Ok(passed) => return Ok((gpu, passed)),
             Err(reason) => reason,
         };
         let passing_other = (order.into_iter())
-            .filter(|&other| other != gpu.index)
+            .filter(|&other| other != place)
             .find(|&other| run_trial(other).is_ok());
         let does =
             passing_other.map_or_else(String::new, |other| format!(". {} does", gpus[other].name));
@@ -171,7 +211,7 @@ fn passing_gpu<'a>(
     let mut refused = Vec::new();
     for at in order {
         match run_trial(at) {
-            Ok(init) => return Ok((&gpus[at], init)),
+            Ok(passed) => return Ok((&gpus[at], passed)),
             Err(reason) => refused.push(format!("{}: {reason}", gpus[at].name)),
         }
     }
@@ -186,6 +226,7 @@ fn passing_gpu<'a>(
 mod tests {
     use super::super::encode::tests::amd_and_nvidia;
     use super::super::platform_devices::{AMD_VENDOR_ID, NVIDIA_VENDOR_ID};
+    use super::super::tests::gpu;
     use super::*;
     use crate::spec::VideoCodec;
 
@@ -219,6 +260,71 @@ mod tests {
         });
 
         (found.map(|(gpu, init)| (gpu.index, init)), tried)
+    }
+
+    #[test]
+    fn a_named_gpu_is_tried_at_its_place_in_the_listing() {
+        // the platform's own GPU takes a place past the Vulkan listing's
+        let gpus = [
+            gpu(0, "AMD Radeon(TM) Graphics", false, 0x164e),
+            gpu(5, "NVIDIA GeForce RTX 3090", false, 0x2204),
+        ];
+        let mut tried = Vec::new();
+        let found = passing_gpu(
+            &gpus,
+            &[None, None],
+            VideoEncoder::Nvenc,
+            Some("3090"),
+            |at| {
+                tried.push(at);
+                Ok::<_, String>(at)
+            },
+        );
+        assert_eq!(found.map(|(gpu, at)| (gpu.index, at)), Ok((5, 1)));
+        assert_eq!(tried, [1]);
+    }
+
+    #[test]
+    fn radv_runs_at_its_highest_quality_level_and_the_rest_keep_theirs() {
+        let passed = PassedTrial {
+            vulkan_quality_levels: Some(4),
+        };
+        let radv = gpu(0, "AMD Radeon RX 6800 (RADV NAVI21)", true, 0x73bf);
+        assert_eq!(vulkan_quality_level(&radv, passed), Some(3));
+        let nvidia = gpu(0, "NVIDIA GeForce RTX 3090", true, 0x2204);
+        assert_eq!(vulkan_quality_level(&nvidia, passed), None);
+        assert_eq!(vulkan_quality_level(&radv, PassedTrial::default()), None);
+
+        let encoder = StepEncoder {
+            device_args: Vec::new(),
+            name: "RADV (Vulkan)".to_owned(),
+            vulkan_quality_level: Some(3),
+        };
+        let args = [
+            "-c:v:0",
+            "hevc_vulkan",
+            "-quality:v:0",
+            "0",
+            "-tune:v:0",
+            "hq",
+        ];
+        let args: Vec<OsString> = args.map(OsString::from).into();
+        assert_eq!(
+            encoder.with_vulkan_quality_level(&args),
+            [
+                "-c:v:0",
+                "hevc_vulkan",
+                "-quality:v:0",
+                "3",
+                "-tune:v:0",
+                "hq"
+            ]
+        );
+        let kept = StepEncoder {
+            vulkan_quality_level: None,
+            ..encoder
+        };
+        assert_eq!(kept.with_vulkan_quality_level(&args), args);
     }
 
     #[test]
@@ -292,6 +398,7 @@ mod tests {
         let x265 = StepEncoder {
             device_args: Vec::new(),
             name: "CPU (x265)".to_owned(),
+            vulkan_quality_level: None,
         };
         assert_eq!(cpu(VideoCodec::Hevc), x265);
         assert_eq!(cpu(VideoCodec::Av1).name, "CPU (SVT-AV1)");

@@ -1,10 +1,9 @@
+use std::cmp::Reverse;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use super::{
-    ListedGpu, Platform, blank_frame_args, context_messages, run_probe, with_repeats_numbered,
-};
+use super::{ListedGpu, Platform, blank_frame_args, context_messages, run_probe};
 
 /// The most Direct3D 11 adapters the survey walks
 const MOST_D3D11_ADAPTERS: usize = 16;
@@ -14,7 +13,7 @@ const DRI_FOLDER: &str = "/dev/dri";
 
 /// The PCI vendor id of Microsoft's Basic Render Driver, which encodes
 /// nothing
-const MICROSOFT_VENDOR_ID: u16 = 0x1414;
+const MICROSOFT_VENDOR_ID: u32 = 0x1414;
 
 pub(super) const NVIDIA_VENDOR_ID: u16 = 0x10de;
 
@@ -29,27 +28,50 @@ pub(super) enum PlatformDevice {
     D3d11(D3d11Adapter),
     /// The GPU's render node, on Linux
     RenderNode(RenderNode),
-    /// The GPU's place among CUDA's devices, on Linux. A GPU has one only
-    /// when ffmpeg's Vulkan lists no GPU
-    Cuda(usize),
+    /// The GPU's CUDA device, on Linux
+    Cuda(CudaDevice),
 }
 
 impl PlatformDevice {
-    /// The GPU's PCI vendor id, where the device space gives it
+    /// The GPU's PCI vendor id, where the device space gives it. A
+    /// Direct3D 11 id wider than 16 bits counts as none
     pub(super) fn vendor_id(&self) -> Option<u16> {
         match self {
-            PlatformDevice::D3d11(adapter) => Some(adapter.vendor_id),
+            PlatformDevice::D3d11(adapter) => u16::try_from(adapter.vendor_id).ok(),
             PlatformDevice::RenderNode(node) => node.vendor_id,
             PlatformDevice::Cuda(_) => Some(NVIDIA_VENDOR_ID),
         }
     }
 
-    /// The GPU's PCI device id, where the device space gives it
-    fn device_id(&self) -> Option<u16> {
+    /// The GPU's PCI device id, where the device space gives it. A
+    /// Direct3D 11 id wider than 16 bits counts as none
+    pub(super) fn device_id(&self) -> Option<u16> {
         match self {
-            PlatformDevice::D3d11(adapter) => Some(adapter.device_id),
+            PlatformDevice::D3d11(adapter) => u16::try_from(adapter.device_id).ok(),
             PlatformDevice::RenderNode(node) => node.device_id,
             PlatformDevice::Cuda(_) => None,
+        }
+    }
+
+    /// The GPU's name, as the device space gives it
+    fn gpu_name(&self) -> &str {
+        match self {
+            PlatformDevice::D3d11(adapter) => &adapter.name,
+            PlatformDevice::RenderNode(node) => &node.gpu_name,
+            PlatformDevice::Cuda(cuda) => &cuda.name,
+        }
+    }
+
+    /// How a listing names the device's GPU when it is a GPU of its own. A
+    /// render node's listed name ends in the node's file name: `AMD Radeon
+    /// RX 6800 (renderD128)`
+    pub(super) fn listed_name(&self) -> String {
+        match self {
+            PlatformDevice::RenderNode(node) => {
+                let file = node.path.rsplit('/').next().unwrap_or(&node.path);
+                format!("{} ({file})", node.gpu_name)
+            }
+            PlatformDevice::D3d11(_) | PlatformDevice::Cuda(_) => self.gpu_name().to_owned(),
         }
     }
 }
@@ -58,8 +80,9 @@ impl PlatformDevice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct D3d11Adapter {
     pub(super) index: usize,
-    pub(super) vendor_id: u16,
-    device_id: u16,
+    /// The PCI vendor id. Qualcomm's is wider than 16 bits
+    pub(super) vendor_id: u32,
+    device_id: u32,
     /// The name DXGI gives the adapter
     name: String,
 }
@@ -75,78 +98,89 @@ pub(super) struct RenderNode {
     /// node. `None` when the run derived no Vulkan device. It is also
     /// `None` when the driver gives no PCI device id
     device_id: Option<u16>,
-    /// The GPU its VA-API driver names, then the node's file name: `AMD
-    /// Radeon RX 6800 (renderD128)`
+    /// The GPU its VA-API driver names: `AMD Radeon RX 6800`
+    gpu_name: String,
+}
+
+/// A GPU that NVENC lists among CUDA's devices
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CudaDevice {
+    /// The device's place among CUDA's devices
+    pub(super) index: usize,
     name: String,
 }
 
-/// The device of each GPU of `gpus`, a Vulkan listing, in the device space
-/// of `platform`. Windows walks its Direct3D 11 adapters, and Linux its
-/// render nodes. macOS has no device space to walk. ffmpeg runs from the
-/// path `ffmpeg`. Once `cancel` is set, a running probe stops and counts as
-/// failed
+/// The devices of `platform`'s own device space. Windows lists its
+/// Direct3D 11 adapters. Linux lists its render nodes whose VA-API device
+/// opens, then its CUDA devices. An NVIDIA GPU's render node is left out.
+/// macOS has no device space to walk. With `derive_vulkan` each render
+/// node's probe also derives a Vulkan device. The derived device's PCI id
+/// pairs the node with a GPU of ffmpeg's Vulkan listing. ffmpeg runs from
+/// the path `ffmpeg`. Once `cancel` is set, a running probe stops and
+/// counts as failed
 pub(super) fn platform_devices(
     platform: Platform,
     ffmpeg: &Path,
-    gpus: &[ListedGpu],
+    derive_vulkan: bool,
     cancel: &AtomicBool,
-) -> Vec<Option<PlatformDevice>> {
-    let devices: Vec<PlatformDevice> = match platform {
+) -> Vec<PlatformDevice> {
+    match platform {
         Platform::Windows => (d3d11_adapters(ffmpeg, cancel).into_iter())
             .map(PlatformDevice::D3d11)
             .collect(),
-        Platform::Linux => (render_nodes(ffmpeg, true, cancel).into_iter())
-            .map(PlatformDevice::RenderNode)
-            .collect(),
-        Platform::MacOs => Vec::new(),
-    };
-
-    paired_by_device_id(gpus, &devices)
-}
-
-/// The GPUs of `platform`'s own device space, each with its device. The
-/// listing is for a machine whose ffmpeg's Vulkan lists no GPU. Windows
-/// lists its Direct3D 11 adapters. Linux lists its render nodes whose
-/// VA-API device opens, then its CUDA devices. ffmpeg runs from the path
-/// `ffmpeg`. Once `cancel` is set, a running probe stops and counts as
-/// failed
-pub(super) fn platform_gpus(
-    platform: Platform,
-    ffmpeg: &Path,
-    cancel: &AtomicBool,
-) -> Vec<(ListedGpu, PlatformDevice)> {
-    let named: Vec<(String, PlatformDevice)> = match platform {
-        Platform::Windows => (d3d11_adapters(ffmpeg, cancel).into_iter())
-            .map(|adapter| (adapter.name.clone(), PlatformDevice::D3d11(adapter)))
-            .collect(),
         Platform::Linux => {
-            let nodes = (render_nodes(ffmpeg, false, cancel).into_iter())
-                .map(|node| (node.name.clone(), PlatformDevice::RenderNode(node)));
-            let cuda = (cuda_devices(ffmpeg, cancel).into_iter())
-                .map(|(index, name)| (name, PlatformDevice::Cuda(index)));
+            let nodes = (render_nodes(ffmpeg, derive_vulkan, cancel).into_iter())
+                // VA-API on NVIDIA decodes only. Its node would list the GPU
+                // a second time, beside its CUDA device
+                .filter(|node| node.vendor_id != Some(NVIDIA_VENDOR_ID))
+                .map(PlatformDevice::RenderNode);
+            let cuda = (cuda_devices(ffmpeg, cancel).into_iter()).map(PlatformDevice::Cuda);
             nodes.chain(cuda).collect()
         }
         Platform::MacOs => Vec::new(),
-    };
-
-    listed_with_devices(named)
+    }
 }
 
-/// Each device of `named` as a GPU of its own, with its name and in its
-/// order. Each GPU comes with its device
-fn listed_with_devices(named: Vec<(String, PlatformDevice)>) -> Vec<(ListedGpu, PlatformDevice)> {
-    let gpus = (named.iter().enumerate())
-        .map(|(index, (name, device))| ListedGpu {
-            index,
-            name: name.clone(),
-            discrete: false,
-            device_id: device.device_id(),
+/// The device of each GPU of `gpus`, then the devices no GPU takes. Each
+/// GPU takes a free device for which `is_device_of` holds. Among several,
+/// it takes the one with the longest GPU name, then the first. GPUs that
+/// share a device id or a name take their devices in listing order
+pub(super) fn paired_devices(
+    gpus: &[ListedGpu],
+    devices: Vec<PlatformDevice>,
+) -> (Vec<Option<PlatformDevice>>, Vec<PlatformDevice>) {
+    let mut free: Vec<Option<PlatformDevice>> = devices.into_iter().map(Some).collect();
+    let paired = (gpus.iter())
+        .map(|gpu| {
+            // the longest name wins, so `RTX 3090` leaves `RTX 3090 Ti` to
+            // its own GPU
+            let (at, _) = (free.iter().enumerate())
+                .filter_map(|(at, device)| Some((at, device.as_ref()?)))
+                .filter(|(_, device)| is_device_of(device, gpu))
+                .min_by_key(|(at, device)| (Reverse(device.gpu_name().len()), *at))?;
+            free[at].take()
         })
         .collect();
 
-    (with_repeats_numbered(gpus).into_iter())
-        .zip(named.into_iter().map(|(_, device)| device))
-        .collect()
+    (paired, free.into_iter().flatten().collect())
+}
+
+/// Whether `device` is the device of `gpu`. When both give a PCI device id,
+/// the ids are equal. When either gives none, the GPU's name holds the
+/// device's GPU name, ignoring case. The vendors then agree where both are
+/// known
+fn is_device_of(device: &PlatformDevice, gpu: &ListedGpu) -> bool {
+    if let (Some(device_id), Some(gpu_id)) = (device.device_id(), gpu.device_id) {
+        return device_id == gpu_id;
+    }
+
+    let vendors_agree = match (device.vendor_id(), vendor_of_name(&gpu.name)) {
+        (Some(device_vendor), Some(gpu_vendor)) => device_vendor == gpu_vendor,
+        _ => true,
+    };
+    let gpu_name = gpu.name.to_lowercase();
+
+    vendors_agree && gpu_name.contains(&device.gpu_name().to_lowercase())
 }
 
 /// Why an encoder that opens a device of `platform`'s own device space has
@@ -192,7 +226,7 @@ fn d3d11_adapter_of_log(index: usize, log: &str) -> Option<D3d11Adapter> {
             let (_, ids) = line.split_once("Using device ")?;
             let (vendor_id, rest) = ids.split_once(':')?;
             let (device_id, name) = rest.split_once(' ')?;
-            let hex = |id| u16::from_str_radix(id, 16).ok();
+            let hex = |id| u32::from_str_radix(id, 16).ok();
             let name = name
                 .trim_end_matches('.')
                 .strip_prefix('(')?
@@ -208,9 +242,7 @@ fn d3d11_adapter_of_log(index: usize, log: &str) -> Option<D3d11Adapter> {
 
 /// The render nodes of `/dev/dri` whose VA-API device opens. They come in
 /// the order of their names. One probe per node opens its VA-API device.
-/// With `derive_vulkan` the probe also derives a Vulkan device from it. A
-/// node from which ffmpeg's Vulkan derives no GPU by its PCI device id is
-/// then left out
+/// With `derive_vulkan` the probe also derives a Vulkan device from it
 fn render_nodes(ffmpeg: &Path, derive_vulkan: bool, cancel: &AtomicBool) -> Vec<RenderNode> {
     let Ok(entries) = std::fs::read_dir(DRI_FOLDER) else {
         return Vec::new();
@@ -230,15 +262,13 @@ fn render_nodes(ffmpeg: &Path, derive_vulkan: bool, cancel: &AtomicBool) -> Vec<
                 false => &[&vaapi],
             };
             let run = run_probe(ffmpeg, &blank_frame_args(devices, "verbose"), cancel)?;
-            let node = render_node_of_log(path, &run.log)?;
-            (node.device_id.is_some() || !derive_vulkan).then_some(node)
+            render_node_of_log(path, &run.log)
         })
         .collect()
 }
 
 /// The render node at `path`, from the verbose log of a run that opened its
-/// VA-API device. The VA-API driver's name gives the vendor. The node's
-/// name is made of the GPU its VA-API driver names and the node's file
+/// VA-API device. The VA-API driver's name gives the vendor and the GPU's
 /// name. The device id is the one by which ffmpeg's Vulkan derived a GPU,
 /// when the run derived one. A driver without a PCI device id leaves out
 /// the `Requested device` line. ffmpeg's Vulkan then picks a GPU by its
@@ -251,23 +281,27 @@ fn render_node_of_log(path: String, log: &str) -> Option<RenderNode> {
         let id = message.strip_prefix("Requested device: 0x")?;
         u16::from_str_radix(id, 16).ok()
     });
-    let node_name = path.rsplit('/').next().unwrap_or(&path);
-    let name = format!("{} ({node_name})", gpu_name_of_vaapi_driver(driver));
 
     Some(RenderNode {
-        vendor_id: vendor_of_vaapi_driver(driver),
+        vendor_id: vendor_of_name(driver),
         device_id,
-        name,
+        gpu_name: gpu_name_of_vaapi_driver(driver).to_owned(),
         path,
     })
 }
 
-/// The PCI vendor id of a VA-API driver's GPU, from the driver's name:
-/// `Intel iHD driver for Intel(R) Gen Graphics - 24.1.0 ()`, `Mesa Gallium
-/// driver 24.0.5 for AMD Radeon RX 6800 (radeonsi, navi21, …)`. Older Mesa
-/// releases name an AMD GPU `Radeon …` alone. `None` for a name of
-/// another vendor
-fn vendor_of_vaapi_driver(name: &str) -> Option<u16> {
+/// The PCI vendor id of `gpu`. It is the one `device` gives, else the
+/// vendor in the GPU's name
+pub(super) fn gpu_vendor_id(gpu: &ListedGpu, device: Option<&PlatformDevice>) -> Option<u16> {
+    (device.and_then(PlatformDevice::vendor_id)).or_else(|| vendor_of_name(&gpu.name))
+}
+
+/// The PCI vendor id of the GPU in a GPU's name or in a VA-API driver's
+/// name. Examples are `NVIDIA GeForce RTX 3090`, `Intel iHD driver for
+/// Intel(R) Gen Graphics - 24.1.0 ()` and `Mesa Gallium driver 24.0.5 for
+/// AMD Radeon RX 6800 (radeonsi, navi21, …)`. Older Mesa releases name an
+/// AMD GPU `Radeon …` alone. `None` for a name of another vendor
+fn vendor_of_name(name: &str) -> Option<u16> {
     if name.contains("Intel") {
         Some(INTEL_VENDOR_ID)
     } else if name.contains("AMD") || name.contains("Radeon") {
@@ -293,9 +327,9 @@ fn gpu_name_of_vaapi_driver(driver: &str) -> &str {
     gpu.trim()
 }
 
-/// The CUDA devices, each with its place among them and its name, as
-/// NVENC lists them. One probe lists them with `-gpu list`
-fn cuda_devices(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<(usize, String)> {
+/// The CUDA devices, as NVENC lists them. One probe lists them with `-gpu
+/// list`
+fn cuda_devices(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<CudaDevice> {
     let mut args: Vec<OsString> = ["-v", "info"].map(OsString::from).into();
     let input = ["-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1"];
     args.extend(input.map(OsString::from));
@@ -311,32 +345,15 @@ fn cuda_devices(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<(usize, String)> {
 
 /// The CUDA devices of NVENC's listing: `[ GPU #0 - < NVIDIA GeForce RTX
 /// 3090 > has Compute SM 8.6 ]`
-fn cuda_devices_of_log(log: &str) -> Vec<(usize, String)> {
+fn cuda_devices_of_log(log: &str) -> Vec<CudaDevice> {
     context_messages(log, "hevc_nvenc")
         .filter_map(|message| {
             let (index, rest) = message.strip_prefix("[ GPU #")?.split_once(" - < ")?;
             let (name, _) = rest.split_once(" > ")?;
-            Some((index.parse().ok()?, name.to_owned()))
-        })
-        .collect()
-}
-
-/// The device of each GPU of `gpus`, by PCI device id. GPUs that share a
-/// device id take that id's devices in listing order. A GPU without a
-/// device id has no device
-fn paired_by_device_id(
-    gpus: &[ListedGpu],
-    devices: &[PlatformDevice],
-) -> Vec<Option<PlatformDevice>> {
-    (gpus.iter().enumerate())
-        .map(|(at, gpu)| {
-            let device_id = gpu.device_id?;
-            let same_id = |other: &&ListedGpu| other.device_id == Some(device_id);
-            let earlier = gpus[..at].iter().filter(same_id).count();
-            (devices.iter())
-                .filter(|device| device.device_id() == Some(device_id))
-                .nth(earlier)
-                .cloned()
+            Some(CudaDevice {
+                index: index.parse().ok()?,
+                name: name.to_owned(),
+            })
         })
         .collect()
 }
@@ -353,8 +370,8 @@ pub(super) mod tests {
     ) -> D3d11Adapter {
         D3d11Adapter {
             index,
-            vendor_id,
-            device_id,
+            vendor_id: vendor_id.into(),
+            device_id: device_id.into(),
             name: format!("adapter {index}"),
         }
     }
@@ -379,7 +396,15 @@ pub(super) mod tests {
             path: path.to_owned(),
             vendor_id: Some(INTEL_VENDOR_ID),
             device_id: None,
-            name: "Intel(R) Gen Graphics (renderD128)".to_owned(),
+            gpu_name: "Intel(R) Gen Graphics".to_owned(),
+        }
+    }
+
+    /// The CUDA device at `index`, named `name`
+    pub(in crate::backends::ffmpeg::hardware) fn cuda(index: usize, name: &str) -> CudaDevice {
+        CudaDevice {
+            index,
+            name: name.to_owned(),
         }
     }
 
@@ -427,6 +452,10 @@ pub(super) mod tests {
         let render_driver = "[D3D11VA @ 000002bb03511cc0] [info] Using device 1414:008c (Microsoft Basic Render Driver).";
         let render_driver = d3d11_adapter_of_log(1, render_driver).unwrap();
         assert_eq!(render_driver.vendor_id, MICROSOFT_VENDOR_ID);
+        // Qualcomm's vendor id is wider than 16 bits
+        let adreno = "[D3D11VA @ 000002bb03511cc0] [info] Using device 4d4f4351:36334330 (Qualcomm(R) Adreno(TM) X1-85 GPU).";
+        let adreno = PlatformDevice::D3d11(d3d11_adapter_of_log(2, adreno).unwrap());
+        assert_eq!((adreno.vendor_id(), adreno.device_id()), (None, None));
         // past the last adapter
         let past = "[D3D11VA @ 0000029be9820980] [verbose] Selecting d3d11va adapter 3";
         assert_eq!(d3d11_adapter_of_log(3, past), None);
@@ -437,56 +466,32 @@ pub(super) mod tests {
         let path = "/dev/dri/renderD128";
         let node = render_node_of_log(path.to_owned(), ARC_NODE).unwrap();
         assert_eq!(node, intel_node(path, 0x56a0));
-        // without a PCI id, the node maps to no GPU of a Vulkan listing
+        // without a PCI id, the node has no device id. It pairs by its GPU's
+        // name
         let node = render_node_of_log(path.to_owned(), AMD_NODE_WITHOUT_PCI_ID).unwrap();
         assert_eq!(node.vendor_id, Some(AMD_VENDOR_ID));
         assert_eq!(node.device_id, None);
-        assert_eq!(node.name, "AMD Radeon RX 6800 (renderD128)");
+        let node = PlatformDevice::RenderNode(node);
+        assert_eq!(node.listed_name(), "AMD Radeon RX 6800 (renderD128)");
         let no_driver = render_node_of_log(path.to_owned(), "[info] no VA-API here");
         assert_eq!(no_driver, None);
 
         let older_mesa =
             "Mesa Gallium driver 20.0.8 for Radeon RX 580 Series (POLARIS10, DRM 3.35.0)";
-        assert_eq!(vendor_of_vaapi_driver(older_mesa), Some(AMD_VENDOR_ID));
+        assert_eq!(vendor_of_name(older_mesa), Some(AMD_VENDOR_ID));
         assert_eq!(
-            vendor_of_vaapi_driver("VA-API NVDEC driver [direct backend]"),
+            vendor_of_name("VA-API NVDEC driver [direct backend]"),
             Some(NVIDIA_VENDOR_ID)
         );
         let vdpau = "Splitted-Desktop Systems VDPAU backend";
-        assert_eq!(vendor_of_vaapi_driver(vdpau), None);
+        assert_eq!(vendor_of_name(vdpau), None);
         assert_eq!(gpu_name_of_vaapi_driver(vdpau), vdpau);
     }
 
     #[test]
     fn nvenc_lists_the_cuda_devices_by_their_place() {
-        assert_eq!(
-            cuda_devices_of_log(CUDA_LISTING),
-            [(0, "NVIDIA GeForce RTX 3090".to_owned())]
-        );
-    }
-
-    #[test]
-    fn each_device_of_the_platform_is_a_gpu_of_its_own_and_twins_are_numbered() {
-        let twin = |index| PlatformDevice::D3d11(adapter(index, NVIDIA_VENDOR_ID, 0x2204));
-        let named = vec![
-            ("GPU X".to_owned(), twin(0)),
-            ("GPU X".to_owned(), twin(1)),
-            ("iGPU".to_owned(), PlatformDevice::Cuda(0)),
-        ];
-        let listed = listed_with_devices(named.clone());
-        let gpus: Vec<(usize, &str, Option<u16>)> = (listed.iter())
-            .map(|(gpu, _)| (gpu.index, gpu.name.as_str(), gpu.device_id))
-            .collect();
-        let expected_gpus = [
-            (0, "GPU X", Some(0x2204)),
-            (1, "GPU X #2", Some(0x2204)),
-            (2, "iGPU", None),
-        ];
-        assert_eq!(gpus, expected_gpus);
-        let devices: Vec<PlatformDevice> = listed.into_iter().map(|(_, device)| device).collect();
-        let expected_devices: Vec<PlatformDevice> =
-            named.into_iter().map(|(_, device)| device).collect();
-        assert_eq!(devices, expected_devices);
+        let listed = cuda_devices_of_log(CUDA_LISTING);
+        assert_eq!(listed, [cuda(0, "NVIDIA GeForce RTX 3090")]);
     }
 
     #[test]
@@ -496,24 +501,70 @@ pub(super) mod tests {
             gpu(1, "iGPU", false, 0x2222),
             gpu(2, "GPU X #2", true, 0x1111),
         ];
-        let adapters = [
+        let adapters = vec![
             adapter(0, AMD_VENDOR_ID, 0x2222),
             adapter(1, NVIDIA_VENDOR_ID, 0x1111),
             adapter(2, NVIDIA_VENDOR_ID, 0x1111),
-        ]
-        .map(PlatformDevice::D3d11);
-        let indices: Vec<Option<usize>> = (paired_by_device_id(&gpus, &adapters).into_iter())
+        ];
+        let (paired, unpaired) = paired_devices(
+            &gpus,
+            adapters.into_iter().map(PlatformDevice::D3d11).collect(),
+        );
+        let indices: Vec<Option<usize>> = (paired.into_iter())
             .map(|device| match device {
                 Some(PlatformDevice::D3d11(adapter)) => Some(adapter.index),
                 _ => None,
             })
             .collect();
         assert_eq!(indices, [Some(1), Some(0), Some(2)]);
-        assert_eq!(paired_by_device_id(&gpus, &[]), [None, None, None]);
+        assert!(unpaired.is_empty());
 
         // the first render node of the twins' id pairs with the first twin
         let node = PlatformDevice::RenderNode(intel_node("/dev/dri/renderD128", 0x1111));
-        let paired = paired_by_device_id(&gpus, std::slice::from_ref(&node));
+        let (paired, unpaired) = paired_devices(&gpus, vec![node.clone()]);
         assert_eq!(paired, [Some(node), None, None]);
+        assert!(unpaired.is_empty());
+    }
+
+    #[test]
+    fn a_device_without_an_id_pairs_by_name_and_the_rest_stay_unpaired() {
+        let rtx = gpu(0, "NVIDIA GeForce RTX 3090", true, 0x2204);
+        let radeon = ListedGpu {
+            device_id: None,
+            ..gpu(1, "AMD Radeon RX 6800 (RADV NAVI21)", true, 0)
+        };
+        let amd_node =
+            render_node_of_log("/dev/dri/renderD129".to_owned(), AMD_NODE_WITHOUT_PCI_ID);
+        let amd_node = PlatformDevice::RenderNode(amd_node.unwrap());
+        // an Intel node whose GPU name no listed GPU holds
+        let intel_node =
+            PlatformDevice::RenderNode(intel_node_without_vulkan("/dev/dri/renderD128"));
+        let rtx_cuda = PlatformDevice::Cuda(cuda(0, "NVIDIA GeForce RTX 3090"));
+        let devices = vec![intel_node.clone(), amd_node.clone(), rtx_cuda.clone()];
+        let (paired, unpaired) = paired_devices(&[rtx, radeon], devices);
+        assert_eq!(paired, [Some(rtx_cuda), Some(amd_node)]);
+        assert_eq!(unpaired, [intel_node]);
+
+        // a device of another vendor does not pair, whatever its name
+        let radeon = ListedGpu {
+            device_id: None,
+            ..gpu(0, "AMD Radeon RX 6800 (RADV NAVI21)", true, 0)
+        };
+        let other_vendor = PlatformDevice::Cuda(cuda(0, "RX 6800"));
+        let (paired, _) = paired_devices(&[radeon], vec![other_vendor]);
+        assert_eq!(paired, [None]);
+
+        // a name another name holds leaves the longer name to its own GPU
+        let ti = gpu(0, "NVIDIA GeForce RTX 3090 Ti", true, 0x2203);
+        let plain = gpu(1, "NVIDIA GeForce RTX 3090", true, 0x2204);
+        let cudas = [
+            cuda(0, "NVIDIA GeForce RTX 3090"),
+            cuda(1, "NVIDIA GeForce RTX 3090 Ti"),
+        ]
+        .map(PlatformDevice::Cuda);
+        let (paired, unpaired) = paired_devices(&[ti, plain], cudas.to_vec());
+        let [plain_cuda, ti_cuda] = cudas;
+        assert_eq!(paired, [Some(ti_cuda), Some(plain_cuda)]);
+        assert!(unpaired.is_empty());
     }
 }

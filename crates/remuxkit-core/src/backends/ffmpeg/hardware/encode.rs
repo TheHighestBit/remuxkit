@@ -4,7 +4,9 @@ use std::sync::atomic::AtomicBool;
 use std::thread;
 
 use super::decode::decode_gpus;
-use super::platform_devices::{AMD_VENDOR_ID, INTEL_VENDOR_ID, NVIDIA_VENDOR_ID, PlatformDevice};
+use super::platform_devices::{
+    AMD_VENDOR_ID, INTEL_VENDOR_ID, NVIDIA_VENDOR_ID, PlatformDevice, gpu_vendor_id,
+};
 use super::{ListedGpu, Platform, VulkanProbe, default_gpu, list_gpus, read_gpu_probe, run_probe};
 use crate::backends::ffmpeg::log::LogLine;
 use crate::backends::ffmpeg::video_encoder_args::{
@@ -45,6 +47,14 @@ const VIDEOTOOLBOX_QSCALE_REFUSED: &str = "-q:v qscale not available for encoder
 /// (`vtenc_qscale_enabled` in videotoolboxenc.c)
 const FFMPEG_NOT_ARM64: &str = "this ffmpeg is not an arm64 build";
 
+/// What a trial that passed read from its log
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PassedTrial {
+    /// How many quality levels the GPU's Vulkan encode has. `None` for
+    /// another encoder
+    pub(super) vulkan_quality_levels: Option<u8>,
+}
+
 /// One encoder on one GPU, as a trial runs it
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Candidate {
@@ -57,7 +67,7 @@ pub(super) struct Candidate {
 /// What ffmpeg's Vulkan listing says of a GPU's HEVC encode
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VulkanEncode {
-    /// ffmpeg's Vulkan lists no GPU
+    /// ffmpeg's Vulkan does not list the GPU
     Unlisted,
     /// The GPU is in ffmpeg's Vulkan listing
     Listed {
@@ -69,10 +79,10 @@ pub(super) enum VulkanEncode {
 /// What the survey found on one GPU
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TriedGpu {
-    /// The GPU's place in its listing
+    /// The GPU's number, as `ListedGpu::index` gives it
     index: usize,
     decodes_hevc: bool,
-    /// The PCI vendor id, where the platform's device space gave it
+    /// The PCI vendor id, from the GPU's device, else from its name
     vendor_id: Option<u16>,
     /// The encoders whose trial passed
     passed: Vec<VideoEncoder>,
@@ -91,15 +101,16 @@ pub(crate) fn survey_devices(ffmpeg: &Path, cancel: &AtomicBool) -> Devices {
     let platform = Platform::current();
     if platform == Platform::MacOs {
         let encoder = VideoEncoder::VideoToolbox;
-        return videotoolbox_devices(trial(ffmpeg, encoder, &[], cancel));
+        let outcome = trial(ffmpeg, encoder, &[], cancel).map(|_| ());
+        return videotoolbox_devices(outcome);
     }
 
-    let listing = list_gpus(platform, ffmpeg, true, cancel);
+    let listing = list_gpus(platform, ffmpeg, cancel);
     let tried_gpus = thread::scope(|scope| {
-        let vulkan = listing.vulkan.as_ref();
+        let listing = &listing;
         let running: Vec<_> = (listing.gpus.iter().zip(&listing.devices))
             .map(|(gpu, device)| {
-                let device = device.as_ref();
+                let (vulkan, device) = (listing.vulkan_probe_of(gpu), device.as_ref());
                 scope.spawn(move || tried_gpu(platform, ffmpeg, vulkan, gpu, device, cancel))
             })
             .collect();
@@ -113,8 +124,10 @@ pub(crate) fn survey_devices(ffmpeg: &Path, cancel: &AtomicBool) -> Devices {
 }
 
 /// What the survey finds on `gpu` on `platform`. `vulkan` is the Vulkan
-/// probe whose list holds `gpu`. It is `None` when ffmpeg's Vulkan lists no
-/// GPU. `device` is the GPU's device in the platform's own device space
+/// probe whose list holds `gpu`. It is `None` for a GPU of the platform's
+/// own device space. `device` is the GPU's device in the platform's own
+/// device space. The GPU's vendor is the device's, else the vendor in the
+/// GPU's name
 fn tried_gpu(
     platform: Platform,
     ffmpeg: &Path,
@@ -135,13 +148,13 @@ fn tried_gpu(
     let mut tried = TriedGpu {
         index: gpu.index,
         decodes_hevc,
-        vendor_id: device.and_then(PlatformDevice::vendor_id),
+        vendor_id: gpu_vendor_id(gpu, device),
         passed: Vec::new(),
         refused: Vec::new(),
     };
     for Candidate { encoder, init } in candidates(platform, gpu, vulkan_encode, device) {
         match init.and_then(|init| trial(ffmpeg, encoder, &init, cancel)) {
-            Ok(()) => tried.passed.push(encoder),
+            Ok(_) => tried.passed.push(encoder),
             Err(reason) => tried.refused.push((encoder, reason)),
         }
     }
@@ -234,10 +247,11 @@ fn candidates(
 /// `encoder` on `gpu`, as a trial runs it. `vulkan_encode` is what
 /// ffmpeg's Vulkan listing says of the GPU's HEVC encode. `device` is the
 /// GPU's device in the platform's own device space. AMF takes a Direct3D
-/// 11 adapter. VA-API takes a render node. Quick Sync takes either. When
-/// ffmpeg's Vulkan lists no GPU, NVENC opens the GPU's Direct3D 11 adapter
-/// or its CUDA device. Vulkan is then no candidate. `None` for an encoder
-/// without the device it takes, and for the CPU and VideoToolbox
+/// 11 adapter. VA-API takes a render node. Quick Sync takes either. For a
+/// GPU that ffmpeg's Vulkan does not list, NVENC opens the GPU's Direct3D
+/// 11 adapter or its CUDA device. Vulkan is then no candidate. `None` for
+/// an encoder without the device it takes, and for the CPU and
+/// VideoToolbox
 pub(super) fn candidate(
     encoder: VideoEncoder,
     gpu: &ListedGpu,
@@ -254,8 +268,8 @@ pub(super) fn candidate(
         (VideoEncoder::Nvenc | VideoEncoder::Amf, Some(PlatformDevice::D3d11(adapter))) => Ok(
             init_args(&[format!("d3d11va={ENCODE_DEVICE}:{}", adapter.index)]),
         ),
-        (VideoEncoder::Nvenc, Some(PlatformDevice::Cuda(index))) => {
-            Ok(init_args(&[format!("cuda={ENCODE_DEVICE}:{index}")]))
+        (VideoEncoder::Nvenc, Some(PlatformDevice::Cuda(cuda))) => {
+            Ok(init_args(&[format!("cuda={ENCODE_DEVICE}:{}", cuda.index)]))
         }
         (VideoEncoder::Vulkan, _) => match vulkan_encode {
             VulkanEncode::Unlisted => return None,
@@ -288,17 +302,6 @@ pub(super) fn candidate(
     Some(Candidate { encoder, init })
 }
 
-/// Whether `encoder` opens a device of the platform's own device space
-pub(super) fn takes_platform_device(encoder: VideoEncoder) -> bool {
-    match encoder {
-        VideoEncoder::Amf | VideoEncoder::Qsv | VideoEncoder::Vaapi => true,
-        VideoEncoder::Cpu
-        | VideoEncoder::Nvenc
-        | VideoEncoder::Vulkan
-        | VideoEncoder::VideoToolbox => false,
-    }
-}
-
 /// The scale of `encoder`'s quality for HEVC on a GPU of `vendor_id`.
 /// VA-API on an Intel GPU encodes at ICQ, on Quick Sync's scale. Elsewhere
 /// it is the encoder's own
@@ -327,14 +330,16 @@ pub(super) fn trial(
     encoder: VideoEncoder,
     init: &[String],
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<PassedTrial, String> {
     let ffmpeg_encoder =
         (encoder.ffmpeg_encoder(VideoCodec::Hevc)).expect("every GPU encoder encodes HEVC");
     let Some(run) = run_probe(ffmpeg, &trial_args(encoder, init, true), cancel) else {
         return Err(TRIAL_STOPPED.to_owned());
     };
     if run.succeeded {
-        return Ok(());
+        return Ok(PassedTrial {
+            vulkan_quality_levels: vulkan_quality_levels(&run.log),
+        });
     }
 
     if let Some(reason) = trial_reason(&run.log, ffmpeg_encoder) {
@@ -347,10 +352,21 @@ pub(super) fn trial(
     Err(reason.unwrap_or_else(|| format!("{ffmpeg_encoder} failed to open")))
 }
 
+/// How many quality levels the Vulkan encode of a trial's log has, from
+/// its verbose line `Encoder max quality: 7`. `None` when the log has no
+/// such line
+fn vulkan_quality_levels(log: &str) -> Option<u8> {
+    (log.lines().filter_map(LogLine::parse))
+        .filter(|line| line.contexts == ["hevc_vulkan"])
+        .find_map(|line| line.message.trim().strip_prefix("Encoder max quality: "))
+        .and_then(|levels| levels.trim().parse().ok())
+}
+
 /// The arguments of the trial of `encoder` on the device that `init`
 /// opens. The trial encodes one 10-bit frame into nothing, at the
 /// encoder's start and its default preset. `with_profile` says whether the
-/// encoder is given its profile
+/// encoder is given its profile. Vulkan's trial logs at `verbose`. Only
+/// that level prints its quality levels
 fn trial_args(encoder: VideoEncoder, init: &[String], with_profile: bool) -> Vec<OsString> {
     let codec = VideoCodec::Hevc;
     let ten_bit = true;
@@ -369,7 +385,11 @@ fn trial_args(encoder: VideoEncoder, init: &[String], with_profile: bool) -> Vec
         encoding.drain(at..at + 2);
     }
 
-    let mut args: Vec<OsString> = ["-v", "level+warning"].map(OsString::from).into();
+    let level = match encoder {
+        VideoEncoder::Vulkan => "level+verbose",
+        _ => "level+warning",
+    };
+    let mut args: Vec<OsString> = ["-v", level].map(OsString::from).into();
     args.extend(device_args(encoder, init));
     let input = ["-f", "lavfi", "-i", TRIAL_PICTURE, "-frames:v", "1"];
     args.extend(input.map(OsString::from));
@@ -381,7 +401,8 @@ fn trial_args(encoder: VideoEncoder, init: &[String], with_profile: bool) -> Vec
     args
 }
 
-/// Why a trial failed, from its log at `level+warning`. The reason is the
+/// Why a trial failed, from its log. Each line of the log carries its
+/// level. The reason is the
 /// first error line of `ffmpeg_encoder` or of a hardware device. It starts
 /// with the encoder's last warning before that line, when there is one. A
 /// line of an output stream, a filter or an output names more than one
@@ -426,7 +447,9 @@ pub(super) fn encoder_fits_vendor(encoder: VideoEncoder, vendor_id: Option<u16>)
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::platform_devices::tests::{adapter, intel_node, intel_node_without_vulkan};
+    use super::super::platform_devices::tests::{
+        adapter, cuda, intel_node, intel_node_without_vulkan,
+    };
     use super::super::tests::gpu;
     use super::*;
     use crate::backends::ffmpeg::encode_args::tests::strs;
@@ -511,6 +534,17 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_vulkan_trial_gives_how_many_quality_levels_its_encode_has() {
+        let log = "\
+[hevc_vulkan @ 0000021f] [verbose]     Codec header version: 1.0.0 (driver), 1.0.0 (compiled)
+[hevc_vulkan @ 0000021f] [verbose]     Encoder max quality: 7
+[hevc_vulkan @ 0000021f] [verbose]     Encoder image width alignment: 32
+";
+        assert_eq!(vulkan_quality_levels(log), Some(7));
+        assert_eq!(vulkan_quality_levels(NVENC_REFUSED_422), None);
+    }
+
+    #[test]
     fn a_videotoolbox_trial_that_refuses_q_v_says_ffmpeg_is_not_an_arm64_build() {
         let reason = trial_reason(VIDEOTOOLBOX_ON_X86_64, "hevc_videotoolbox");
         assert_eq!(reason.as_deref(), Some(FFMPEG_NOT_ARM64));
@@ -551,7 +585,7 @@ pub(super) mod tests {
             |with_profile| strs(&trial_args(VideoEncoder::Vulkan, &init, with_profile)).join(" ");
         assert_eq!(
             args(true),
-            "-v level+warning -init_hw_device vulkan=enc:1 -filter_hw_device enc \
+            "-v level+verbose -init_hw_device vulkan=enc:1 -filter_hw_device enc \
              -f lavfi -i color=c=gray:s=640x384:d=0.04 -frames:v 1 \
              -c:v:0 hevc_vulkan -rc_mode:v:0 cqp -qp:v:0 16 -quality:v:0 0 -tune:v:0 hq \
              -profile:v:0 main10 -filter:v:0 format=p010le,hwupload -f null -"
@@ -617,7 +651,8 @@ pub(super) mod tests {
         assert_eq!(encoders, [VideoEncoder::Nvenc, VideoEncoder::Vulkan]);
         assert_eq!(inits[1], Err(NO_VULKAN_ENCODE.to_owned()));
 
-        // Quick Sync on Linux runs on the render node's VA-API device
+        // Quick Sync on Linux runs on the render node's VA-API device.
+        // VA-API comes ahead of it, as Intel's default on Linux
         let arc = gpu(0, "Intel(R) Arc(tm) A770 Graphics (DG2)", true, 0x56a0);
         let node = PlatformDevice::RenderNode(intel_node("/dev/dri/renderD128", 0x56a0));
         let (encoders, inits) =
@@ -626,18 +661,18 @@ pub(super) mod tests {
             encoders,
             [
                 VideoEncoder::Nvenc,
-                VideoEncoder::Qsv,
                 VideoEncoder::Vulkan,
-                VideoEncoder::Vaapi
+                VideoEncoder::Vaapi,
+                VideoEncoder::Qsv
             ]
         );
         assert_eq!(
             inits,
             [
                 nvenc,
-                expected_init(&["vaapi=va:/dev/dri/renderD128", "qsv=enc@va"]),
                 expected_init(&["vulkan=enc:0"]),
                 expected_init(&["vaapi=enc:/dev/dri/renderD128"]),
+                expected_init(&["vaapi=va:/dev/dri/renderD128", "qsv=enc@va"]),
             ]
         );
         let (encoders, _) =
@@ -668,7 +703,7 @@ pub(super) mod tests {
             Platform::Linux,
             &rtx,
             VulkanEncode::Unlisted,
-            Some(&PlatformDevice::Cuda(1)),
+            Some(&PlatformDevice::Cuda(cuda(1, "NVIDIA GeForce RTX 3090"))),
         ));
         assert_eq!(encoders, [VideoEncoder::Nvenc]);
         assert_eq!(inits, [expected_init(&["cuda=enc:1"])]);
@@ -680,12 +715,12 @@ pub(super) mod tests {
             VulkanEncode::Unlisted,
             Some(&node),
         ));
-        assert_eq!(encoders, [VideoEncoder::Qsv, VideoEncoder::Vaapi]);
+        assert_eq!(encoders, [VideoEncoder::Vaapi, VideoEncoder::Qsv]);
         assert_eq!(
             inits,
             [
-                expected_init(&["vaapi=va:/dev/dri/renderD128", "qsv=enc@va"]),
                 expected_init(&["vaapi=enc:/dev/dri/renderD128"]),
+                expected_init(&["vaapi=va:/dev/dri/renderD128", "qsv=enc@va"]),
             ]
         );
     }

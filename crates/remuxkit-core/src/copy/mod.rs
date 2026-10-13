@@ -10,7 +10,7 @@ use std::{fs, io, thread};
 
 use piped_encode::{Killer, PipedEncode};
 
-use crate::backends::ffmpeg::{step_decoder, step_encoder};
+use crate::backends::ffmpeg::{StepEncoder, step_decoder, step_encoder};
 use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::job::{JobError, JobOutcome};
@@ -112,8 +112,8 @@ impl From<io::Error> for Failure {
 /// The copy `job` asks for. Each converted track's frames are written by
 /// its pass. Each fed track is encoded by an ffmpeg of its own, run from
 /// the path `ffmpeg`. A video encode's ffmpeg picks its decoder with
-/// `decoder_args`. A GPU encode's ffmpeg opens its GPU with `device_args`.
-/// Blocks until the output is written.
+/// `decoder_args`. A GPU encode runs on `encoder`, the GPU encoder resolved
+/// for the copy. Blocks until the output is written.
 ///
 /// The copy takes the input one cluster at a time. `cancel` is read
 /// before each cluster. The progress is reported after each cluster.
@@ -122,7 +122,7 @@ pub(crate) fn rewrite(
     job: &Rewrite,
     ffmpeg: &Path,
     decoder_args: &[OsString],
-    device_args: &[OsString],
+    encoder: Option<&StepEncoder>,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, Failure> {
@@ -146,16 +146,19 @@ pub(crate) fn rewrite(
         .map(|encoding| {
             let carry = carries.remove(&encoding.fed);
             let is_video = encoding.encoder.is_some();
-            let on_gpu = (encoding.encoder).is_some_and(CodecEncoder::on_gpu);
             let decoder_args = if is_video { decoder_args } else { &[] };
-            let device_args = if on_gpu { device_args } else { &[] };
+            let on_gpu = (encoding.encoder).is_some_and(CodecEncoder::on_gpu);
+            let Some(encoder) = encoder.filter(|_| on_gpu) else {
+                return PipedEncode::spawn(ffmpeg, decoder_args, encoding, carry);
+            };
 
-            PipedEncode::spawn(
-                ffmpeg,
-                &[decoder_args, device_args].concat(),
-                encoding,
-                carry,
-            )
+            let with_level = Encoding {
+                args: encoder.with_vulkan_quality_level(&encoding.args),
+                ..encoding.clone()
+            };
+            let coder_args = [decoder_args, &encoder.device_args].concat();
+
+            PipedEncode::spawn(ffmpeg, &coder_args, &with_level, carry)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let killers: Vec<Killer> = encodes.iter().map(PipedEncode::killer).collect();
@@ -197,26 +200,20 @@ pub(crate) fn rewrite(
 pub(crate) fn run(job: &Rewrite, tools: &Tools, sink: &Sink) -> Result<JobOutcome, JobError> {
     let ffmpeg = &tools.ffmpeg;
     let encoders = job.encodes.iter().filter_map(|encoding| encoding.encoder);
-    let (decoder_args, device_args) = match CodecEncoder::of_step(encoders) {
+    let (decoder_args, resolved) = match CodecEncoder::of_step(encoders) {
         Some(encoder) => {
             let decoder = step_decoder(ffmpeg, &tools.decode_on, sink.cancel())?;
             let resolved = step_encoder(ffmpeg, &tools.encode_gpus, encoder, sink.cancel())?;
             sink.decoder(decoder.name);
-            sink.encoder(resolved.name);
-            (decoder.args, resolved.device_args)
+            sink.encoder(resolved.name.clone());
+            (decoder.args, Some(resolved))
         }
-        None => (Vec::new(), Vec::new()),
+        None => (Vec::new(), None),
     };
 
     let progress = &mut |p| sink.progress(p);
-    match rewrite(
-        job,
-        ffmpeg,
-        &decoder_args,
-        &device_args,
-        progress,
-        sink.cancel(),
-    ) {
+    let encoder = resolved.as_ref();
+    match rewrite(job, ffmpeg, &decoder_args, encoder, progress, sink.cancel()) {
         Ok(warnings) => Ok(dovi::job_outcome(warnings, sink)),
         Err(Failure::Pass(failure)) if job.conversions.is_empty() => {
             Err(match dovi::job_error(failure, sink) {
@@ -335,7 +332,7 @@ mod tests {
         progress: &mut dyn FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, Failure> {
-        rewrite(job, ffmpeg, &[], &[], progress, cancel)
+        rewrite(job, ffmpeg, &[], None, progress, cancel)
     }
 
     /// Track `number` with UID `uid` kept as it is

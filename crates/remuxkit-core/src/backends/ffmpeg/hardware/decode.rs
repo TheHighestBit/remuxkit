@@ -113,14 +113,15 @@ pub(crate) fn step_decoder(
 ///
 /// `DecodeOn::Cpu` gives `None` without a probe. On Windows and Linux the
 /// hardware decoder is Vulkan. With `DecodeOn::Gpu(name)` it runs on the
-/// GPU called `name`. Else it runs on the first GPU whose name holds
-/// `name`. With `DecodeOn::Default` it runs on the first discrete GPU,
+/// GPU called `name`. Else it runs on the GPU whose name holds `name`.
+/// When several names hold it, they must be twins, and the first is
+/// picked. With `DecodeOn::Default` it runs on the first discrete GPU,
 /// else on the first GPU. Without a Vulkan GPU that decodes HEVC, it is
 /// Direct3D 11 on Windows and VA-API on Linux. The API then picks the
 /// GPU. On macOS it is VideoToolbox, which ignores `name`. Fails when
 /// `name` matches no GPU Vulkan lists, or a GPU whose Vulkan does not
-/// decode HEVC. Once `cancel` is set, a running probe stops and counts as
-/// failed
+/// decode HEVC, or the names of GPUs that are not twins. Once `cancel` is
+/// set, a running probe stops and counts as failed
 pub(crate) fn hardware_decoder(
     ffmpeg: &Path,
     decode_on: &DecodeOn,
@@ -135,7 +136,8 @@ pub(crate) fn hardware_decoder(
         return Ok(platform_decoder(ffmpeg, cancel));
     }
 
-    let listed = run_vulkan_probe(ffmpeg, None, cancel);
+    // a listing of software devices alone counts as no listing
+    let listed = run_vulkan_probe(ffmpeg, None, cancel).filter(|listed| !listed.gpus.is_empty());
     if let Some(listed) = &listed {
         let chosen = chosen_gpu(&listed.gpus, gpu)?;
         let decodes_hevc = vulkan_decodes_hevc(ffmpeg, listed, chosen, cancel);

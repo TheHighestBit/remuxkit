@@ -271,6 +271,29 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     graph
 }
 
+/// What an encode step's run decodes and encodes with
+#[derive(Debug, Default)]
+struct StepCoders {
+    /// The arguments ahead of the run's input that pick its decoder
+    decoder_args: Vec<OsString>,
+    /// The encoder resolved for the run. `None` for a run that encodes no
+    /// video
+    encoder: Option<ffmpeg::StepEncoder>,
+}
+
+impl StepCoders {
+    /// The arguments ahead of the run's input that pick its decoder and
+    /// open its encoder's GPU
+    fn args(&self) -> Vec<OsString> {
+        let device_args = (self.encoder.iter()).flat_map(|encoder| &encoder.device_args);
+
+        (self.decoder_args.iter())
+            .chain(device_args)
+            .cloned()
+            .collect()
+    }
+}
+
 impl Step {
     pub(crate) fn info(&self) -> StepInfo {
         let (title, verb, engine, kind) = match self {
@@ -353,11 +376,11 @@ impl Step {
             Event(Option<JobEvent>),
         }
 
-        let coder_args = self.coder_args(ctx).await?;
+        let coders = self.coders(ctx).await?;
         let Job {
             mut events,
             mut handle,
-        } = self.spawn(ctx.tools, &coder_args)?;
+        } = self.spawn(ctx.tools, &coders)?;
 
         if !self.interruptible() {
             while let Some(event) = events.recv().await {
@@ -404,18 +427,17 @@ impl Step {
         Err(Error::Job(JobError::Cancelled))
     }
 
-    /// The arguments ahead of an encode step's input that pick its decoder
-    /// and open its encoder's GPU. Sends the job the decoder's and the
-    /// encoder's names. The decoder and the encoder are resolved off the
-    /// async threads. The job's cancel stops the resolve. Empty for a run
-    /// that encodes no video, and for every other step
-    async fn coder_args(&self, ctx: &StepContext<'_>) -> Result<Vec<OsString>, Error> {
+    /// The decoder and the encoder of an encode step's run. Sends the job
+    /// their names. They are resolved off the async threads. The job's
+    /// cancel stops the resolve. Empty for a run that encodes no video, and
+    /// for every other step
+    async fn coders(&self, ctx: &StepContext<'_>) -> Result<StepCoders, Error> {
         let Step::Encode {
             encoder: Some(encoder),
             ..
         } = self
         else {
-            return Ok(Vec::new());
+            return Ok(StepCoders::default());
         };
 
         let tools = ctx.tools.clone();
@@ -444,14 +466,20 @@ impl Step {
         });
         let (decoder, resolved) = resolved.map_err(Error::Job)?;
         let _ = ctx.events.send(JobEvent::Decoder(decoder.name)).await;
-        let _ = ctx.events.send(JobEvent::Encoder(resolved.name)).await;
+        let _ = ctx
+            .events
+            .send(JobEvent::Encoder(resolved.name.clone()))
+            .await;
 
-        Ok([decoder.args, resolved.device_args].concat())
+        Ok(StepCoders {
+            decoder_args: decoder.args,
+            encoder: Some(resolved),
+        })
     }
 
-    /// Starts the step. `coder_args` pick the decoder of an encode step's
-    /// run and open the GPU it encodes on
-    fn spawn(&self, tools: &Tools, coder_args: &[OsString]) -> Result<Job, Error> {
+    /// Starts the step. `coders` are the decoder and the encoder resolved
+    /// for an encode step's run
+    fn spawn(&self, tools: &Tools, coders: &StepCoders) -> Result<Job, Error> {
         match self {
             Step::Extract { args } => mkvextract::spawn(tools, args),
             Step::Convert(conversion) => {
@@ -487,7 +515,11 @@ impl Step {
             } => {
                 let gpu_encoder = encoder.and_then(CodecEncoder::gpu_ffmpeg_encoder);
                 let log = ffmpeg::Log::of(tracks.clone(), gpu_encoder);
-                ffmpeg::spawn(tools, coder_args, args, *duration, *counted, log)
+                let args = match &coders.encoder {
+                    Some(resolved) => resolved.with_vulkan_quality_level(args),
+                    None => args.clone(),
+                };
+                ffmpeg::spawn(tools, &coders.args(), &args, *duration, *counted, log)
             }
             Step::Bake(bake) => {
                 let (bake, ffmpeg) = (bake.clone(), tools.ffmpeg.clone());

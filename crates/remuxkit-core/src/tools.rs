@@ -37,7 +37,8 @@ pub enum DecodeOn {
     /// ffmpeg's software decoder
     Cpu,
     /// The GPU ffmpeg's Vulkan lists by this name, ignoring case. Else the
-    /// first GPU whose name holds it
+    /// GPU whose name holds it. When several names hold it, they must be
+    /// twins, and the first is picked
     Gpu(String),
 }
 
@@ -102,6 +103,16 @@ impl Tools {
             .await
             .unwrap_or_default()
     }
+}
+
+/// The encoders remuxkit runs on this platform. The CPU comes first, then
+/// the GPU encoders in the order the survey tries them
+pub fn platform_encoders() -> Vec<VideoEncoder> {
+    let gpu = crate::backends::ffmpeg::platform_gpu_encoders();
+
+    std::iter::once(VideoEncoder::Cpu)
+        .chain(gpu.iter().copied())
+        .collect()
 }
 
 /// How a job names the decoder of this platform's own hardware API, such

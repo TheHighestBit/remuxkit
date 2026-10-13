@@ -16,11 +16,11 @@ pub(crate) use decode::{
     platform_decoder_name, step_decoder,
 };
 pub(crate) use encode::survey_devices;
-pub(crate) use step_encoder::step_encoder;
+pub(crate) use step_encoder::{StepEncoder, step_encoder};
 
 use crate::backends::blocking_command;
 use crate::spec::VideoEncoder;
-use platform_devices::{PlatformDevice, platform_devices, platform_gpus};
+use platform_devices::{PlatformDevice, paired_devices, platform_devices};
 
 /// Why a GPU pick fails on a machine where ffmpeg finds no GPU
 const NO_GPU_LISTED: &str = "ffmpeg lists no GPU";
@@ -65,7 +65,7 @@ impl Platform {
     }
 
     /// The GPU encoders remuxkit runs on the platform. The survey tries
-    /// them in this order
+    /// them in this order. It lists a GPU's encoders in this order too
     pub(super) fn gpu_encoders(self) -> &'static [VideoEncoder] {
         match self {
             Platform::Windows => &[
@@ -76,21 +76,28 @@ impl Platform {
             ],
             Platform::Linux => &[
                 VideoEncoder::Nvenc,
-                VideoEncoder::Qsv,
                 VideoEncoder::Vulkan,
                 VideoEncoder::Vaapi,
+                VideoEncoder::Qsv,
             ],
             Platform::MacOs => &[VideoEncoder::VideoToolbox],
         }
     }
 }
 
-/// A GPU of ffmpeg's Vulkan listing. When ffmpeg's Vulkan lists no GPU,
-/// it is a GPU of the platform's own device space
+/// The GPU encoders remuxkit runs on this platform
+pub(crate) fn platform_gpu_encoders() -> &'static [VideoEncoder] {
+    Platform::current().gpu_encoders()
+}
+
+/// A GPU of ffmpeg's Vulkan listing, or a GPU of the platform's own device
+/// space that no GPU of the Vulkan listing pairs with
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ListedGpu {
-    /// The GPU's place in its list. ffmpeg's Vulkan opens a GPU of the
-    /// Vulkan listing by this place
+    /// The GPU's number in ffmpeg's Vulkan listing. ffmpeg's Vulkan opens
+    /// the GPU by this number. A GPU of the platform's own device space
+    /// takes a number past the Vulkan listing's. It is not the GPU's place
+    /// in a list of GPUs
     index: usize,
     /// From its second time in the list, a repeated name ends in `#2`,
     /// `#3` and so on
@@ -99,7 +106,7 @@ struct ListedGpu {
     /// not say
     discrete: bool,
     /// The PCI device id, such as `0x2204`. `None` where the device space
-    /// gives none
+    /// gives none, or gives one wider than 16 bits
     device_id: Option<u16>,
 }
 
@@ -107,11 +114,22 @@ struct ListedGpu {
 /// space where the listing read one
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GpuListing {
-    /// The probe of ffmpeg's Vulkan. `None` when it lists no GPU
+    /// The probe of ffmpeg's Vulkan. `None` when Vulkan opens no GPU
     vulkan: Option<VulkanProbe>,
+    /// The GPUs of the Vulkan listing, then the GPUs of the platform's own
+    /// device space that pair with none of them
     gpus: Vec<ListedGpu>,
     /// Each GPU's device, where it has one
     devices: Vec<Option<PlatformDevice>>,
+}
+
+impl GpuListing {
+    /// The Vulkan probe whose list holds `gpu`. `None` for a GPU of the
+    /// platform's own device space
+    fn vulkan_probe_of(&self, gpu: &ListedGpu) -> Option<&VulkanProbe> {
+        (self.vulkan.as_ref())
+            .filter(|probe| probe.gpus.iter().any(|listed| listed.index == gpu.index))
+    }
 }
 
 /// What ffmpeg's Vulkan said when it opened a GPU
@@ -134,43 +152,65 @@ struct ProbeRun {
     log: String,
 }
 
-/// This machine's GPUs, from ffmpeg's Vulkan listing. With `with_devices`
-/// each also gets its device in `platform`'s own device space. When
-/// ffmpeg's Vulkan lists no GPU, the GPUs come from the platform's own
-/// device space, each with its device. ffmpeg runs from the path `ffmpeg`.
-/// Once `cancel` is set, a running probe stops and counts as failed
-fn list_gpus(
-    platform: Platform,
-    ffmpeg: &Path,
-    with_devices: bool,
-    cancel: &AtomicBool,
-) -> GpuListing {
-    let Some(vulkan) = run_vulkan_probe(ffmpeg, None, cancel) else {
-        let (gpus, devices) = (platform_gpus(platform, ffmpeg, cancel).into_iter())
-            .map(|(gpu, device)| (gpu, Some(device)))
-            .unzip();
-        return GpuListing {
-            vulkan: None,
-            gpus,
-            devices,
-        };
-    };
+/// This machine's GPUs, as `listing_of` lists them from ffmpeg's Vulkan
+/// listing and `platform`'s own devices. ffmpeg runs from the path
+/// `ffmpeg`. Once `cancel` is set, a running probe stops and counts as
+/// failed
+fn list_gpus(platform: Platform, ffmpeg: &Path, cancel: &AtomicBool) -> GpuListing {
+    let vulkan = run_vulkan_probe(ffmpeg, None, cancel);
+    let derive_vulkan = vulkan.as_ref().is_some_and(|probe| !probe.gpus.is_empty());
+    let devices = platform_devices(platform, ffmpeg, derive_vulkan, cancel);
 
-    let devices = match with_devices {
-        true => platform_devices(platform, ffmpeg, &vulkan.gpus, cancel),
-        false => vec![None; vulkan.gpus.len()],
-    };
+    listing_of(vulkan, devices)
+}
+
+/// The GPUs of `vulkan`'s listing, each with the device of `devices` that
+/// pairs with it. `devices` are the platform's own. Each device that pairs
+/// with no GPU becomes a GPU of its own, after the Vulkan listing's. Its
+/// GPU has no Vulkan driver, or Vulkan lists no GPU
+fn listing_of(vulkan: Option<VulkanProbe>, devices: Vec<PlatformDevice>) -> GpuListing {
+    let listed = vulkan
+        .as_ref()
+        .map_or(&[][..], |probe| probe.gpus.as_slice());
+    let (mut paired, unpaired) = paired_devices(listed, devices);
+    let mut gpus = listed.to_vec();
+    let first_free_index = listed.iter().map(|gpu| gpu.index + 1).max().unwrap_or(0);
+    for (at, device) in unpaired.into_iter().enumerate() {
+        let name = unique_name(device.listed_name(), &gpus);
+        gpus.push(ListedGpu {
+            index: first_free_index + at,
+            name,
+            discrete: false,
+            device_id: device.device_id(),
+        });
+        paired.push(Some(device));
+    }
 
     GpuListing {
-        gpus: vulkan.gpus.clone(),
-        devices,
-        vulkan: Some(vulkan),
+        vulkan,
+        gpus,
+        devices: paired,
     }
 }
 
-/// The GPU named `wanted`, ignoring case. Else it is the first GPU whose
-/// name holds `wanted`. Without `wanted` it is the first discrete GPU,
-/// else the first GPU
+/// `name`, or `name` with the lowest of `#2`, `#3` and so on after it that
+/// no GPU of `gpus` is named
+fn unique_name(name: String, gpus: &[ListedGpu]) -> String {
+    let taken = |candidate: &str| gpus.iter().any(|gpu| gpu.name == candidate);
+    if !taken(&name) {
+        return name;
+    }
+
+    (2..)
+        .map(|number| format!("{name} #{number}"))
+        .find(|candidate| !taken(candidate))
+        .expect("an endless range always finds a free number")
+}
+
+/// The GPU named `wanted`, ignoring case. Else it is the GPU whose name
+/// holds `wanted`. When several names hold it and they are twins, it is
+/// the first twin. Fails when they are not twins. Without `wanted` it is
+/// the first discrete GPU, else the first GPU
 fn chosen_gpu<'a>(gpus: &'a [ListedGpu], wanted: Option<&str>) -> Result<&'a ListedGpu, String> {
     let Some(wanted) = wanted else {
         return default_gpu(gpus.iter()).ok_or_else(|| NO_GPU_LISTED.to_owned());
@@ -178,15 +218,41 @@ fn chosen_gpu<'a>(gpus: &'a [ListedGpu], wanted: Option<&str>) -> Result<&'a Lis
 
     let wanted_lowercase = wanted.to_lowercase();
     let named = |gpu: &&ListedGpu| gpu.name.to_lowercase() == wanted_lowercase;
-    let holds = |gpu: &&ListedGpu| gpu.name.to_lowercase().contains(&wanted_lowercase);
-    let found = gpus.iter().find(named).or_else(|| gpus.iter().find(holds));
-    found.ok_or_else(|| {
-        let names: Vec<&str> = gpus.iter().map(|gpu| gpu.name.as_str()).collect();
-        format!(
-            "no GPU is named {wanted:?}. ffmpeg lists {}",
-            names.join(", ")
-        )
-    })
+    if let Some(gpu) = gpus.iter().find(named) {
+        return Ok(gpu);
+    }
+
+    let holding: Vec<&ListedGpu> = (gpus.iter())
+        .filter(|gpu| gpu.name.to_lowercase().contains(&wanted_lowercase))
+        .collect();
+    let Some(&first) = holding.first() else {
+        let listed = joined_names(gpus);
+        return Err(format!("no GPU is named {wanted:?}. ffmpeg lists {listed}"));
+    };
+    let twins = (holding.iter()).all(|gpu| twin_name(&gpu.name) == twin_name(&first.name));
+    if !twins {
+        let holding = joined_names(holding.iter().copied());
+        return Err(format!(
+            "{wanted:?} is part of the names of more than one GPU: {holding}"
+        ));
+    }
+
+    Ok(first)
+}
+
+/// The names of `gpus`, joined by commas
+fn joined_names<'a>(gpus: impl IntoIterator<Item = &'a ListedGpu>) -> String {
+    let names: Vec<&str> = gpus.into_iter().map(|gpu| gpu.name.as_str()).collect();
+
+    names.join(", ")
+}
+
+/// `name` without the `#2`, `#3` and so on that tells twins apart
+fn twin_name(name: &str) -> &str {
+    match name.rsplit_once(" #") {
+        Some((twins, number)) if number.bytes().all(|b| b.is_ascii_digit()) => twins,
+        _ => name,
+    }
 }
 
 /// The place in `names` of the first name that picks no GPU of
@@ -202,7 +268,7 @@ pub(crate) fn unlisted_gpu(
         return None;
     }
 
-    let listing = list_gpus(Platform::current(), ffmpeg, false, cancel);
+    let listing = list_gpus(Platform::current(), ffmpeg, cancel);
     if listing.gpus.is_empty() {
         return Some((0, NO_GPU_LISTED.to_owned()));
     }
@@ -348,17 +414,25 @@ fn vulkan_probe_of_log(log: &str) -> Option<VulkanProbe> {
 }
 
 /// The GPU of a line of the GPU listing: `0: NVIDIA GeForce RTX 3090
-/// (discrete) (0x2204)`
+/// (discrete) (0x2204)`. A device id past 16 bits pairs with no device of
+/// the platform's own. `None` for a CPU's software device, such as
+/// llvmpipe, which encodes and decodes no video
 fn listed_gpu(line: &str) -> Option<ListedGpu> {
     let (index, described) = line.split_once(": ")?;
     let (described, device_id) = described.rsplit_once(" (0x")?;
     let (name, kind) = described.rsplit_once(" (")?;
+    let kind = kind.strip_suffix(')')?;
+    if kind == "software" {
+        return None;
+    }
+
+    let device_id = u32::from_str_radix(device_id.strip_suffix(')')?, 16).ok()?;
 
     Some(ListedGpu {
         index: index.parse().ok()?,
         name: name.to_owned(),
-        discrete: kind.strip_suffix(')')? == "discrete",
-        device_id: Some(u16::from_str_radix(device_id.strip_suffix(')')?, 16).ok()?),
+        discrete: kind == "discrete",
+        device_id: u16::try_from(device_id).ok(),
     })
 }
 
@@ -447,8 +521,8 @@ mod tests {
             ["NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 3090 #2"]
         );
 
-        // the second can be picked by its name, and part of a name picks
-        // the first
+        // the second can be picked by its name, and part of the twins'
+        // name picks the first
         assert_eq!(
             chosen_gpu(&probe.gpus, Some("nvidia geforce rtx 3090 #2"))
                 .unwrap()
@@ -471,18 +545,76 @@ mod tests {
             0
         );
 
-        // the first name holds the second
-        let twins = [
+        // the first name holds the second. Part of both names picks
+        // neither
+        let similar = [
             gpu(0, "GPU X1 Pro", true, 0x1111),
             gpu(1, "GPU X1", true, 0x2222),
         ];
-        assert_eq!(chosen_gpu(&twins, Some("GPU X1")).unwrap().index, 1);
-        assert_eq!(chosen_gpu(&twins, Some("x1")).unwrap().index, 0);
+        assert_eq!(chosen_gpu(&similar, Some("GPU X1")).unwrap().index, 1);
+        assert_eq!(
+            chosen_gpu(&similar, Some("x1")).unwrap_err(),
+            "\"x1\" is part of the names of more than one GPU: GPU X1 Pro, GPU X1"
+        );
 
         let unknown = chosen_gpu(&integrated_first, Some("Arc")).unwrap_err();
         assert_eq!(
             unknown,
             "no GPU is named \"Arc\". ffmpeg lists AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090"
         );
+    }
+
+    #[test]
+    fn a_software_device_is_left_out_and_a_wide_device_id_is_dropped() {
+        let log = "\
+[Vulkan @ 0000017a] GPU listing:
+[Vulkan @ 0000017a]     0: Adreno X1-85 (integrated) (0x36334330)
+[Vulkan @ 0000017a]     1: llvmpipe (LLVM 17.0.6, 256 bits) (software) (0x0)
+[Vulkan @ 0000017a] Device 0 selected: Adreno X1-85 (integrated) (0x36334330)
+";
+        let probe = vulkan_probe_of_log(log).unwrap();
+        let adreno = ListedGpu {
+            device_id: None,
+            ..gpu(0, "Adreno X1-85", false, 0)
+        };
+        assert_eq!(probe.gpus, [adreno]);
+    }
+
+    #[test]
+    fn a_platform_device_without_its_vulkan_gpu_is_a_gpu_of_its_own() {
+        use super::platform_devices::tests::{adapter, cuda};
+        use super::platform_devices::{AMD_VENDOR_ID, NVIDIA_VENDOR_ID};
+
+        // Vulkan lists the iGPU alone. The RTX has no Vulkan driver
+        let vulkan = VulkanProbe {
+            gpus: vec![gpu(0, "AMD Radeon(TM) Graphics", false, 0x164e)],
+            opened: 0,
+            decodes_hevc: true,
+            encodes_hevc: false,
+        };
+        let devices = [
+            adapter(0, NVIDIA_VENDOR_ID, 0x2204),
+            adapter(1, AMD_VENDOR_ID, 0x164e),
+        ]
+        .map(PlatformDevice::D3d11)
+        .to_vec();
+        let listing = listing_of(Some(vulkan), devices.clone());
+        let gpus: Vec<(usize, &str)> = (listing.gpus.iter())
+            .map(|gpu| (gpu.index, gpu.name.as_str()))
+            .collect();
+        assert_eq!(gpus, [(0, "AMD Radeon(TM) Graphics"), (1, "adapter 0")]);
+        assert_eq!(
+            listing.devices,
+            [Some(devices[1].clone()), Some(devices[0].clone())]
+        );
+        assert!(listing.vulkan_probe_of(&listing.gpus[0]).is_some());
+        assert!(listing.vulkan_probe_of(&listing.gpus[1]).is_none());
+
+        // without a Vulkan listing every device is a GPU of its own, and
+        // twins are numbered
+        let twins = [cuda(0, "GPU X"), cuda(1, "GPU X")].map(PlatformDevice::Cuda);
+        let listing = listing_of(None, twins.to_vec());
+        let names: Vec<&str> = listing.gpus.iter().map(|gpu| gpu.name.as_str()).collect();
+        assert_eq!(names, ["GPU X", "GPU X #2"]);
     }
 }

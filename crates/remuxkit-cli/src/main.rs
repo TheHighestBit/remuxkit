@@ -11,7 +11,7 @@ use remuxkit_core::spec::{
     PeakSource, PictureCrop, Preset, Rational, ScaleToFit, TrackRef, TrackSync, VideoCodec,
     VideoEncode, VideoEncoder, X265Preset,
 };
-use remuxkit_core::tools::{DecodeOn, Tools};
+use remuxkit_core::tools::{DecodeOn, Tools, platform_encoders};
 
 #[derive(Parser)]
 #[allow(clippy::large_enum_variant)]
@@ -94,7 +94,7 @@ enum Cli {
     /// List what this machine decodes and encodes on
     ///
     /// Each GPU encoder is tried on each GPU with one frame. `--decode-on`
-    /// takes `cpu`, or any part of a listed GPU's name. `--encode-gpu`
+    /// takes `cpu`, or any part of one listed GPU's name. `--encode-gpu`
     /// takes an encoder and any part of a listed GPU's name.
     Devices {
         #[command(flatten)]
@@ -142,7 +142,7 @@ struct ToolArgs {
     decode_on: Option<DecodeOn>,
 
     /// The GPU a GPU encoder runs on, as `ENCODER:NAME`: `--encode-gpu
-    /// nvenc:3090`. Any part of a GPU's name picks that GPU. The `devices`
+    /// nvenc:3090`. Any part of one GPU's name picks that GPU. The `devices`
     /// command lists the encoders and the names. By default an encoder runs
     /// on the GPU that `devices` marks `default`. On macOS VideoToolbox
     /// picks the GPU, so macOS refuses `--encode-gpu` (repeatable)
@@ -1047,14 +1047,32 @@ fn parse_encoder_name(s: &str) -> Result<VideoEncoder, String> {
         })
 }
 
-/// "0:nvenc" -> (0, NVENC)
+/// "0:nvenc" -> (0, NVENC). An encoder remuxkit does not run on this
+/// platform is refused
 fn parse_encoder(s: &str) -> Result<(TrackRef, VideoEncoder), String> {
     let (id, name) = s
         .split_once(':')
         .ok_or_else(|| format!("expected ID:ENCODER, got `{s}`"))?;
     let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+    let encoder = parse_encoder_name(name)?;
+    let here = platform_encoders();
+    if !here.contains(&encoder) {
+        let names: Vec<&str> = (VideoEncoder::ALL.into_iter())
+            .filter(|encoder| here.contains(encoder))
+            .map(VideoEncoder::name)
+            .collect();
+        let listed = match names.split_last() {
+            Some((last, [])) => (*last).to_owned(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        };
+        return Err(format!(
+            "{} does not run on this platform; the encoders here are {listed}",
+            encoder.label()
+        ));
+    }
 
-    Ok((id, parse_encoder_name(name)?))
+    Ok((id, encoder))
 }
 
 /// "nvenc:3090" -> (NVENC, "3090"). The CPU and VideoToolbox take no GPU's
@@ -1494,13 +1512,11 @@ mod tests {
 
     #[test]
     fn parses_encoders_and_their_gpus() {
+        // this platform's first GPU encoder, after the CPU
+        let gpu_encoder = platform_encoders()[1];
         assert_eq!(
-            parse_encoder("0:nvenc"),
-            Ok((TrackRef::input(0), VideoEncoder::Nvenc))
-        );
-        assert_eq!(
-            parse_encoder("0:videotoolbox"),
-            Ok((TrackRef::input(0), VideoEncoder::VideoToolbox))
+            parse_encoder(&format!("0:{}", gpu_encoder.name())),
+            Ok((TrackRef::input(0), gpu_encoder))
         );
         assert_eq!(
             parse_encoder("0:NVENC"),
@@ -1650,6 +1666,20 @@ mod tests {
         assert_eq!(opts.encode.scale.len(), 1);
         assert_eq!(opts.encode.fel, [(input(0), FelUse::Composed)]);
         assert_eq!(opts.encode.encoder, [(input(0), VideoEncoder::Nvenc)]);
+    }
+
+    #[test]
+    fn an_encoder_of_another_platform_is_refused() {
+        let here = platform_encoders();
+        let elsewhere = (VideoEncoder::ALL.into_iter())
+            .find(|encoder| !here.contains(encoder))
+            .expect("no platform runs every encoder");
+        let refused = parse_encoder(&format!("0:{}", elsewhere.name())).unwrap_err();
+        assert!(refused.starts_with(&format!(
+            "{} does not run on this platform",
+            elsewhere.label()
+        )));
+        assert!(parse_encoder("0:cpu").is_ok());
     }
 
     #[test]

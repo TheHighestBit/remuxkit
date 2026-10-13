@@ -9,7 +9,8 @@ use std::thread;
 
 use super::{ComposedTrack, compose_track};
 use crate::backends::ffmpeg::{
-    HardwareDecoder, Log, fed_command, leading_frames_warning, read_log_blocking, step_encoder,
+    HardwareDecoder, Log, StepEncoder, fed_command, leading_frames_warning, read_log_blocking,
+    step_encoder,
 };
 use crate::backends::mkvmerge;
 use crate::dovi::{Failure, StreamFormat};
@@ -79,23 +80,17 @@ pub(crate) fn run(
     sink: &Sink,
 ) -> Result<JobOutcome, JobError> {
     let resolved = step_encoder(ffmpeg, encode_gpus, bake.encoder, sink.cancel())?;
-    sink.encoder(resolved.name);
+    sink.encoder(resolved.name.clone());
 
     let progress = |p| sink.progress(p);
     raw_frames::run_on_decoder(ffmpeg, decode_on, BAKING, &bake.name, sink, |hardware| {
-        bake_track(
-            bake,
-            ffmpeg,
-            &resolved.device_args,
-            hardware,
-            &progress,
-            sink.cancel(),
-        )
+        bake_track(bake, ffmpeg, &resolved, hardware, &progress, sink.cancel())
     })
 }
 
 /// Composes the frames of `bake`'s track and encodes them. ffmpeg runs
-/// from the path `ffmpeg`. The encode opens its GPU with `device_args`.
+/// from the path `ffmpeg`. The encode runs on `encoder`, the bake's
+/// resolved encoder.
 /// `hardware` decodes both layers when it is set. `progress` receives the
 /// share of the source the BL's decode read. Once `cancel` is set, the
 /// decodes and the encode are killed. A measured bake measures the
@@ -104,7 +99,7 @@ pub(crate) fn run(
 fn bake_track(
     bake: &Bake,
     ffmpeg: &Path,
-    device_args: &[OsString],
+    encoder: &StepEncoder,
     hardware: Option<&HardwareDecoder>,
     progress: &(dyn Fn(f32) + Sync),
     cancel: &AtomicBool,
@@ -117,7 +112,8 @@ fn bake_track(
         uncropped: true,
         size: None,
     };
-    let mut command = fed_command(ffmpeg, device_args, &bake.encode_args);
+    let encode_args = encoder.with_vulkan_quality_level(&bake.encode_args);
+    let mut command = fed_command(ffmpeg, &encoder.device_args, &encode_args);
     let pipe_read_end = match bake.hdr10plus_measurement {
         Some(_) => set_frame_stdout(&mut command)?,
         None => {
@@ -373,7 +369,12 @@ mod tests {
         let bake = lossless_bake(&source, dir.path(), true);
 
         let not_cancelled = AtomicBool::new(false);
-        let baked = bake_track(&bake, &ffmpeg, &[], None, &|_| {}, &not_cancelled).unwrap();
+        let x265 = StepEncoder {
+            device_args: Vec::new(),
+            name: "CPU (x265)".to_owned(),
+            vulkan_quality_level: None,
+        };
+        let baked = bake_track(&bake, &ffmpeg, &x265, None, &|_| {}, &not_cancelled).unwrap();
         assert_eq!(baked.warnings, Vec::<String>::new());
 
         let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();

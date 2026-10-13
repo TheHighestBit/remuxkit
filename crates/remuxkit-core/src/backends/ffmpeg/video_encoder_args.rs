@@ -50,8 +50,12 @@ pub(super) fn encoder_args(
         preset,
         ..
     } = encode;
+    // the plan compiles a spec before validate refuses an encoder without
+    // the codec. The CPU's encoder of the codec then goes into arguments
+    // that no job runs
     let ffmpeg_encoder = (encoder.ffmpeg_encoder(codec))
-        .expect("validate refuses an encode by an encoder without the codec");
+        .or_else(|| VideoEncoder::Cpu.ffmpeg_encoder(codec))
+        .expect("the CPU encodes every codec");
     let stream_option = |name: &str, value: &str| [format!("-{name}:v:{n}"), value.to_owned()];
     let quality = quality.to_string();
     let quality = quality.as_str();
@@ -504,6 +508,17 @@ mod tests {
             device_args(VideoEncoder::Amf, &init),
             ["-init_hw_device", "d3d11va=enc:1"]
         );
+    }
+
+    #[test]
+    fn an_encoder_without_the_codec_gets_arguments_no_job_runs() {
+        // validate refuses it after the plan compiles it
+        let av1_on_nvenc = VideoEncode {
+            codec: VideoCodec::Av1,
+            ..hevc_encode(VideoEncoder::Nvenc, 22, None)
+        };
+        let args = encoder_args(av1_on_nvenc, true, None, 0);
+        assert_eq!(args[..2], ["-c:v:0", "libsvtav1"]);
     }
 
     #[test]

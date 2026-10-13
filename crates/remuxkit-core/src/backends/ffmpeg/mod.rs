@@ -24,8 +24,9 @@ pub(crate) use encode_args::{
     encode_siting, h265_siting, is_known_siting, known_siting, measure_filters,
 };
 pub(crate) use hardware::{
-    HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
-    platform_decoder_name, step_decoder, step_encoder, survey_devices, unlisted_gpu,
+    HardwareDecoder, SOFTWARE_DECODER, StepEncoder, device_setup_failed, hardware_decoder,
+    platform_decoder_name, platform_gpu_encoders, step_decoder, step_encoder, survey_devices,
+    unlisted_gpu,
 };
 pub(crate) use log::Log;
 pub(crate) use video_encoder_args::goes_through_hevc_metadata;
