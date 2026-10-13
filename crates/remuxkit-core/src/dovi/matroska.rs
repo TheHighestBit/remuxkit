@@ -10,7 +10,8 @@ use matroska_demuxer::{DemuxError, Frame, MatroskaFile, TrackEntry, TrackType};
 use super::convert::{Pass, Summary};
 use super::display_order::{Timestamps, is_irap};
 use super::writer::NalWriter;
-use super::{Failure, Nal, NalBuf, Progress};
+use super::{Failure, Nal, NalBuf, Progress, sps};
+use crate::gpu_stream::SpsColour;
 
 const HEVC: &str = "V_MPEGH/ISO/HEVC";
 
@@ -257,33 +258,85 @@ pub(super) struct Record {
 
 impl Record {
     pub(super) fn parse(hvcc: &[u8]) -> Result<Record, Failure> {
-        let truncated = || Failure::Stream("the codec private data is truncated".to_owned());
         let length_size = usize::from(hvcc.get(21).ok_or_else(truncated)? & 3) + 1;
-        let arrays = *hvcc.get(22).ok_or_else(truncated)?;
-        let mut parameter_sets = Vec::new();
-        let mut at = 23;
-        for _ in 0..arrays {
-            let head = hvcc.get(at..at + 3).ok_or_else(truncated)?;
-            let kind = head[0] & 0x3F;
-            let count = u16::from_be_bytes([head[1], head[2]]);
-            at += 3;
-            for _ in 0..count {
-                let size = hvcc.get(at..at + 2).ok_or_else(truncated)?;
-                let size = usize::from(u16::from_be_bytes([size[0], size[1]]));
-                at += 2;
-                let nal = hvcc.get(at..at + size).ok_or_else(truncated)?;
-                at += size;
-                if matches!(kind, NAL_VPS | NAL_SPS | NAL_PPS) {
-                    parameter_sets.push(nal.to_vec());
-                }
-            }
-        }
+        let (arrays, _) = hvcc_arrays(hvcc)?;
+        let parameter_sets = (arrays.iter())
+            .filter(|array| matches!(array.kind(), NAL_VPS | NAL_SPS | NAL_PPS))
+            .flat_map(|array| array.nals.iter().map(|nal| nal.to_vec()))
+            .collect();
 
         Ok(Record {
             length_size,
             parameter_sets,
         })
     }
+}
+
+/// One array of an HEVC configuration record
+struct HvccArray<'a> {
+    /// The array's NAL type byte and its two-byte count
+    head: &'a [u8],
+    nals: Vec<Nal<'a>>,
+}
+
+impl HvccArray<'_> {
+    /// The NAL type of the array's units
+    fn kind(&self) -> u8 {
+        self.head[0] & 0x3F
+    }
+}
+
+/// The failure of a configuration record that ends inside its arrays
+fn truncated() -> Failure {
+    Failure::Stream("the codec private data is truncated".to_owned())
+}
+
+/// The arrays of the configuration record `hvcc`, and the bytes after them
+fn hvcc_arrays(hvcc: &[u8]) -> Result<(Vec<HvccArray<'_>>, &[u8]), Failure> {
+    let count = *hvcc.get(22).ok_or_else(truncated)?;
+    let mut arrays = Vec::with_capacity(count.into());
+    let mut at = 23;
+    for _ in 0..count {
+        let head = hvcc.get(at..at + 3).ok_or_else(truncated)?;
+        let nal_count = u16::from_be_bytes([head[1], head[2]]);
+        at += 3;
+        let mut nals = Vec::with_capacity(nal_count.into());
+        for _ in 0..nal_count {
+            let size = hvcc.get(at..at + 2).ok_or_else(truncated)?;
+            let size = usize::from(u16::from_be_bytes([size[0], size[1]]));
+            at += 2;
+            nals.push(hvcc.get(at..at + size).ok_or_else(truncated)?);
+            at += size;
+        }
+
+        arrays.push(HvccArray { head, nals });
+    }
+
+    Ok((arrays, &hvcc[at..]))
+}
+
+/// `hvcc` with `colour` written into each SPS of its arrays
+pub(super) fn hvcc_with_sps_colour(hvcc: &[u8], colour: SpsColour) -> Result<Vec<u8>, Failure> {
+    let (arrays, rest) = hvcc_arrays(hvcc)?;
+    let mut written = hvcc[..23].to_vec();
+    for array in arrays {
+        written.extend_from_slice(array.head);
+        for &nal in &array.nals {
+            let nal = match array.kind() {
+                NAL_SPS => sps::with_colour(nal, colour)?,
+                _ => nal.to_vec(),
+            };
+            let size = u16::try_from(nal.len()).map_err(|_| {
+                Failure::Stream("a patched SPS is too long for the codec private data".to_owned())
+            })?;
+            written.extend(size.to_be_bytes());
+            written.extend(nal);
+        }
+    }
+
+    written.extend_from_slice(rest);
+
+    Ok(written)
 }
 
 /// The length-prefixed NAL units of a block. An empty unit is skipped,
@@ -386,7 +439,12 @@ pub(crate) fn matroska<W: NalWriter>(
 mod tests {
     use super::*;
     use crate::dovi::Unit;
+    use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
+    use crate::gpu_stream::tests::TOPLEFT;
     use crate::testing::matroska_hevc;
+
+    const VPS: Nal = &[0x40, 0x01, 0x0C];
+    const PPS: Nal = &[0x44, 0x01, 0xC0];
 
     #[test]
     fn the_track_is_the_one_named_and_must_be_hevc() {
@@ -416,6 +474,21 @@ mod tests {
             [&[0x26, 0x01][..], &[0x7C]]
         );
         assert!(units(&[0, 0, 0], 4).is_empty(), "a short prefix is the end");
+    }
+
+    #[test]
+    fn each_sps_of_a_record_takes_the_colour() {
+        let hvcc = crate::testing::hvcc(&[VPS, AMF_SPS, PPS]);
+        let written = hvcc_with_sps_colour(&hvcc, TOPLEFT).unwrap();
+
+        let record = Record::parse(&written).unwrap();
+        let expected = sps::with_colour(AMF_SPS, TOPLEFT).unwrap();
+        assert_eq!(
+            record.parameter_sets,
+            [VPS.to_vec(), expected, PPS.to_vec()]
+        );
+        assert_eq!(vui_colour(&record.parameter_sets[1]).1, Some(2));
+        assert!(hvcc_with_sps_colour(&hvcc[..30], TOPLEFT).is_err());
     }
 
     #[test]

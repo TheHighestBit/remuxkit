@@ -1,5 +1,4 @@
-use crate::probe::{Hdr10Info, MasteringPrimaries, VideoTrack};
-use crate::spec::{VideoCodec, VideoEncode};
+use crate::probe::{Hdr10Info, MasteringPrimaries};
 
 /// How many steps make a chromaticity coordinate of 1. A step is 0.00002.
 /// x265's options and an SEI message count in these steps
@@ -56,23 +55,6 @@ impl From<Hdr10Info> for StaticHdr10 {
     }
 }
 
-/// The static HDR10 values the pass writes into the stream that `encode`
-/// makes of `video`. They are the source's. Only a GPU encode of HEVC takes them.
-/// x265 and SVT-AV1 write their own. `None` when the source has no value
-/// to write
-pub(crate) fn gpu_encode_static_hdr10(
-    video: &VideoTrack,
-    encode: VideoEncode,
-) -> Option<StaticHdr10> {
-    if !encode.encoder.on_gpu() || encode.codec != VideoCodec::Hevc {
-        return None;
-    }
-
-    let written = StaticHdr10::from(video.static_values()?);
-
-    (written != StaticHdr10::default()).then_some(written)
-}
-
 /// `value` in steps of `1 / steps_per_unit`, rounded to the nearest
 pub(crate) fn in_steps(value: f64, steps_per_unit: f64) -> u64 {
     (value * steps_per_unit).round() as u64
@@ -81,8 +63,6 @@ pub(crate) fn in_steps(value: f64, steps_per_unit: f64) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::probe::Track;
-    use crate::testing::{hdr10, nvenc_encode, x265_encode};
 
     /// P3's primaries and D65's white
     pub(crate) const P3_D65: MasteringPrimaries = MasteringPrimaries {
@@ -117,30 +97,6 @@ pub(crate) mod tests {
             max_fall: 400,
         }),
     };
-
-    #[test]
-    fn a_gpu_encode_of_hevc_takes_the_sources_static_values() {
-        let Track::Video(mut video) = hdr10(0) else {
-            unreachable!("a video track");
-        };
-        video.hdr10 = Some(P3_1000_PROBED);
-        let nvenc = nvenc_encode();
-        assert_eq!(gpu_encode_static_hdr10(&video, nvenc), Some(P3_1000_HDR10));
-
-        // x265 writes its own
-        assert_eq!(gpu_encode_static_hdr10(&video, x265_encode()), None);
-        let av1 = VideoEncode {
-            codec: VideoCodec::Av1,
-            ..nvenc
-        };
-        assert_eq!(gpu_encode_static_hdr10(&video, av1), None);
-
-        // a source without static values has none to write
-        video.hdr10 = Some(Hdr10Info::default());
-        assert_eq!(gpu_encode_static_hdr10(&video, nvenc), None);
-        video.hdr10 = None;
-        assert_eq!(gpu_encode_static_hdr10(&video, nvenc), None);
-    }
 
     #[test]
     fn a_mastering_display_needs_its_primaries_and_its_peak() {

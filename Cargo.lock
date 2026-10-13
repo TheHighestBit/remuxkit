@@ -2993,6 +2993,7 @@ name = "remuxkit-core"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bitvec_helpers",
  "crc32fast",
  "dolby_vision",
  "fearless_simd",

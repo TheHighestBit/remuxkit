@@ -7,16 +7,19 @@ use super::super::rpu::{Edits, rpu_info};
 use super::super::{Conversion, StreamFormat, convert};
 use super::*;
 use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
+use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
+use crate::gpu_stream::tests::{CENTER_UNSPECIFIED, P3_1000_PATCH, TOPLEFT_PATCH};
+use crate::gpu_stream::{GpuStreamPatch, UNSPECIFIED_MATRIX};
 use crate::probe::Track;
 use crate::spec::{
     ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
-use crate::static_hdr10::ContentLightLevel;
 use crate::static_hdr10::tests::P3_1000_HDR10;
+use crate::static_hdr10::{ContentLightLevel, StaticHdr10};
 use crate::testing::{
-    annex_b, dev_tool, dev_tools, hdr10plus_frame, hdr10plus_json, hdr10plus_sei, hevc_source,
-    matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal, run_encode, run_tool,
-    video,
+    annex_b, assert_decodes, dev_tool, dev_tools, hdr10plus_frame, hdr10plus_json, hdr10plus_sei,
+    hevc_source, matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal,
+    run_encode, run_tool, video,
 };
 
 pub(super) const AUD: Nal = &[0x46, 0x01, 0x50];
@@ -91,7 +94,7 @@ pub(super) fn plain_carry(dir: &TempDir) -> Carry {
         },
         injects: false,
         baked: false,
-        static_hdr10: None,
+        gpu_stream_patch: None,
     }
 }
 
@@ -201,7 +204,7 @@ fn an_encoded_frame_takes_the_metadata_of_the_source_frame_at_its_time() {
 fn the_encoders_static_values_go_and_ours_lead_the_seis_of_the_first_and_each_irap_unit() {
     let dir = tempfile::tempdir().unwrap();
     let carry = Carry {
-        static_hdr10: Some(P3_1000_HDR10),
+        gpu_stream_patch: Some(P3_1000_PATCH),
         ..plain_carry(&dir)
     };
     let rpus = [0, 40, 80].map(|time| rpu(time, 0));
@@ -246,22 +249,22 @@ fn the_encoders_static_values_go_and_ours_lead_the_seis_of_the_first_and_each_ir
 
 /// The pass of the static values over `encoded.mkv` in `dir`. It writes
 /// `written.hevc` and `times.txt`
-fn static_hdr10_pass(dir: &TempDir) -> StaticHdr10Pass {
+fn gpu_stream_pass(dir: &TempDir) -> GpuStreamPass {
     let at = |name: &str| dir.path().join(name);
-    StaticHdr10Pass {
+    GpuStreamPass {
         encoded: (at("encoded.mkv"), 1),
         name: "video #0".to_owned(),
         output: at("written.hevc"),
         timestamps: Some(at("times.txt")),
         frame_duration: None,
-        static_hdr10: P3_1000_HDR10,
+        patch: P3_1000_PATCH,
     }
 }
 
 #[test]
 fn the_static_values_go_alone_into_an_encode_that_carries_nothing_dynamic() {
     let dir = tempfile::tempdir().unwrap();
-    let pass = static_hdr10_pass(&dir);
+    let pass = gpu_stream_pass(&dir);
     let own = &sei::static_hdr10_nals(ENCODERS_LIGHT_LEVEL)[0];
     // in stream order, shown as 0, 2, 1, 3
     let encoded = [
@@ -276,7 +279,7 @@ fn the_static_values_go_alone_into_an_encode_that_carries_nothing_dynamic() {
     )
     .unwrap();
 
-    write_static_hdr10(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    patch_gpu_stream(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     let written = sei::static_hdr10_nals(P3_1000_HDR10);
     let [light_level, display] = [&written[0][..], &written[1][..]];
     let expected: [Vec<Nal>; 4] = [
@@ -291,6 +294,69 @@ fn the_static_values_go_alone_into_an_encode_that_carries_nothing_dynamic() {
     assert_eq!(times, ["0", "40", "80", "120"]);
 }
 
+#[test]
+fn each_sps_of_an_amf_encode_takes_the_siting_and_an_unspecified_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let pass = GpuStreamPass {
+        patch: GpuStreamPatch {
+            static_hdr10: None,
+            sps_colour: Some(CENTER_UNSPECIFIED),
+        },
+        ..gpu_stream_pass(&dir)
+    };
+    // the first unit takes the record's parameter sets. A later IDR has
+    // its own in band, as AMF writes them
+    let encoded = [
+        (0, &[AUD, IDR][..]),
+        (40, &[AUD, TRAIL]),
+        (80, &[AUD, VPS, AMF_SPS, PPS, IDR]),
+    ];
+    fs::write(
+        &pass.encoded.0,
+        matroska_hevc_timed(&[VPS, AMF_SPS, PPS], &encoded),
+    )
+    .unwrap();
+
+    patch_gpu_stream(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    let units = units_in(&pass.output);
+    let written_sps: Vec<&NalBuf> = (units.iter().flatten())
+        .filter(|nal| nal[0] >> 1 == NAL_SPS)
+        .collect();
+    assert_eq!(written_sps.len(), 2);
+    for sps in written_sps {
+        assert_eq!(vui_colour(sps), (Some(UNSPECIFIED_MATRIX), Some(1)));
+    }
+    assert_eq!(units[1], [AUD.to_vec(), TRAIL.to_vec()]);
+}
+
+/// Runs with the tools in tools/. An x265 stream whose SPS has a VUI
+/// without a siting stands in for AMF's. x265's SPS predicts its
+/// reference picture sets from one another. The pass writes the siting,
+/// and the first frame decodes with it
+#[tokio::test]
+async fn an_sps_with_predicted_reference_sets_takes_the_siting() {
+    let Some(ffmpeg) = dev_tool("ffmpeg") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pass = GpuStreamPass {
+        patch: TOPLEFT_PATCH,
+        ..gpu_stream_pass(&dir)
+    };
+    let colour = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+    hevc_source(&ffmpeg, &[colour], &[], &pass.encoded.0);
+
+    patch_gpu_stream(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    let info = crate::probe::probe_with(&dev_tools(), &pass.output)
+        .await
+        .unwrap();
+    let frame = info.video(0).and_then(|video| video.bitstream.as_ref());
+    let frame = frame.expect("the first frame was read");
+    assert_eq!(frame.chroma_location.as_deref(), Some("topleft"));
+    assert_eq!(frame.color.matrix.as_deref(), Some("bt2020nc"));
+    assert_decodes(&ffmpeg, &pass.output);
+}
+
 /// Runs with the tools in tools/. An x265 encode without static values
 /// stands in for a GPU encoder's. The pass writes them, and the probe
 /// reads them from the first frame
@@ -300,7 +366,7 @@ async fn a_bare_encode_takes_its_static_values_from_the_pass() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let pass = static_hdr10_pass(&dir);
+    let pass = gpu_stream_pass(&dir);
     hevc_source(&ffmpeg, &[], &[], &pass.encoded.0);
     let tools = dev_tools();
     let first_frame_hdr10 = async |file: &Path| {
@@ -310,7 +376,7 @@ async fn a_bare_encode_takes_its_static_values_from_the_pass() {
     };
     assert_eq!(first_frame_hdr10(&pass.encoded.0).await, None);
 
-    write_static_hdr10(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    patch_gpu_stream(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     let written = first_frame_hdr10(&pass.output).await;
     let written = written.expect("the first frame's static values");
     assert_eq!(StaticHdr10::from(written), P3_1000_HDR10);

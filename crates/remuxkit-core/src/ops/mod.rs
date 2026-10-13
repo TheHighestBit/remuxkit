@@ -4,13 +4,13 @@ mod bake_tests;
 pub(crate) mod encode;
 pub mod extract;
 pub(crate) mod graph;
+mod patch_gpu_stream;
 pub(crate) mod remux;
 pub(crate) mod rewrite;
 pub(crate) mod transform;
 mod video_encode_check;
 #[cfg(test)]
 mod video_encode_tests;
-mod write_static_hdr10;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -73,7 +73,7 @@ pub(crate) enum Step {
         /// The video track whose encoded frames the progress counts, with
         /// the frames its source holds. `None` when the run encodes no
         /// video, when a carry counts the frames, or when the source's
-        /// frame count is unknown. The pass of the static values counts
+        /// frame count is unknown. The pass of a GPU encode's patch counts
         /// none
         counted: Option<(TrackRef, u64)>,
     },
@@ -82,9 +82,8 @@ pub(crate) enum Step {
     Bake(Box<fel::bake::Bake>),
     /// The carry of one encoded track, outside the copy
     Carry(Box<dovi::Carry>),
-    /// Writes the static HDR10 values into one encoded track, outside the
-    /// copy
-    WriteStaticHdr10(Box<dovi::StaticHdr10Pass>),
+    /// Writes a GPU encode's patch into one encoded track, outside the copy
+    PatchGpuStream(Box<dovi::GpuStreamPass>),
     /// The conversion written directly into the output, without a
     /// separate remux step
     Rewrite(Box<copy::Rewrite>),
@@ -195,7 +194,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             continue;
         }
 
-        // a carry, or the pass of the static values, reads its track's
+        // a carry, or the pass of a GPU encode's patch, reads its track's
         // encode out of the source's scratch file
         let encoded = scratches.iter().find_map(|scratch| {
             Some(transform::ScratchEncode {
@@ -300,10 +299,14 @@ impl Step {
                 let (title, verb) = pass_title(carry.injects);
                 (title, verb, dovi::ENGINE, StepKind::Transform)
             }
-            Step::WriteStaticHdr10(_) => (
-                "write hdr10",
+            // a patch without static values writes the siting or the matrix
+            Step::PatchGpuStream(pass) => (
+                match pass.patch.static_hdr10 {
+                    Some(_) => "write hdr10",
+                    None => "write colour",
+                },
                 "writing",
-                write_static_hdr10::ENGINE,
+                patch_gpu_stream::ENGINE,
                 StepKind::Transform,
             ),
             Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
@@ -441,10 +444,10 @@ impl Step {
                 let carry = carry.clone();
                 Ok(local::spawn(move |sink| dovi::run_carry(&carry, sink)))
             }
-            Step::WriteStaticHdr10(pass) => {
+            Step::PatchGpuStream(pass) => {
                 let pass = pass.clone();
                 Ok(local::spawn(move |sink| {
-                    dovi::run_write_static_hdr10(&pass, sink)
+                    dovi::run_patch_gpu_stream(&pass, sink)
                 }))
             }
             Step::Remux { args } => mkvmerge::spawn(tools, args),
@@ -468,7 +471,7 @@ mod tests {
 
     use std::slice::from_ref;
 
-    use super::graph::static_hdr10_lines;
+    use super::graph::gpu_stream_patch_lines;
     use super::*;
     use crate::matroska::OutputTrack;
     use crate::probe::MediaInfo;
@@ -694,7 +697,7 @@ mod tests {
                 | Step::EditInPlace { args } => joined(args),
                 Step::Convert(c) => conversion_line(c),
                 Step::Carry(carry) => carry_line(carry),
-                Step::WriteStaticHdr10(pass) => static_hdr10_line(pass),
+                Step::PatchGpuStream(pass) => gpu_stream_pass_line(pass),
                 Step::Rewrite(rewrite) => {
                     // `2*` is a rewritten track. `2:1` is track 1 of the
                     // encode of track 2, and `2:1+` a derived track
@@ -725,8 +728,8 @@ mod tests {
                     }
                     for e in &rewrite.encodes {
                         line.push_str(&format!(" · fed {}: {}", e.fed, joined(&e.args)));
-                        if let Some(values) = &e.static_hdr10 {
-                            let values = static_hdr10_lines(values).join(", ");
+                        if let Some(patch) = &e.gpu_stream_patch {
+                            let values = gpu_stream_patch_lines(patch).join(", ");
                             line.push_str(&format!(" · {values}"));
                         }
                     }
@@ -804,9 +807,9 @@ mod tests {
         line
     }
 
-    /// The pass of the static values as one line: the encode it reads, the
-    /// stream and the timestamps file it writes, then the values
-    fn static_hdr10_line(pass: &dovi::StaticHdr10Pass) -> String {
+    /// The pass of a GPU encode's patch as one line: the encode it reads,
+    /// the stream and the timestamps file it writes, then the patch
+    fn gpu_stream_pass_line(pass: &dovi::GpuStreamPass) -> String {
         let timestamps = (pass.timestamps.as_ref())
             .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string());
         let (encoded, number) = &pass.encoded;
@@ -815,13 +818,13 @@ mod tests {
             "{} track {number} -> {} · times {timestamps} · {}",
             encoded.display(),
             pass.output.display(),
-            static_hdr10_lines(&pass.static_hdr10).join(", ")
+            gpu_stream_patch_lines(&pass.patch).join(", ")
         )
     }
 
     /// A carry as one line: its source track, its encode, the stream and
-    /// the timestamps file it writes, its intents, its static values, then
-    /// its metadata files
+    /// the timestamps file it writes, its intents, its patch, then its
+    /// metadata files
     fn carry_line(carry: &dovi::Carry) -> String {
         let shown = |path: &Option<PathBuf>| {
             path.as_ref()
@@ -840,8 +843,8 @@ mod tests {
             carry.dolby_vision.as_ref().map(|dv| dv.target),
             carry.hdr10plus.as_ref()
         );
-        if let Some(values) = &carry.static_hdr10 {
-            line.push_str(&format!(" · {}", static_hdr10_lines(values).join(", ")));
+        if let Some(patch) = &carry.gpu_stream_patch {
+            line.push_str(&format!(" · {}", gpu_stream_patch_lines(patch).join(", ")));
         }
 
         let picture = &carry.picture;

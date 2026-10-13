@@ -2,7 +2,7 @@
 mod debug;
 
 #[cfg(test)]
-pub(super) use debug::static_hdr10_lines;
+pub(super) use debug::gpu_stream_patch_lines;
 
 use std::collections::BTreeSet;
 use std::ops::Index;

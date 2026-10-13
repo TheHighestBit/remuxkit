@@ -419,6 +419,17 @@ pub fn nvenc_encode() -> VideoEncode {
     }
 }
 
+/// An AMF encode of HEVC at QP 17, AMF's start. The picture is neither
+/// cropped nor scaled
+pub fn amf_encode() -> VideoEncode {
+    VideoEncode {
+        encoder: VideoEncoder::Amf,
+        quality: 17,
+        preset: None,
+        ..nvenc_encode()
+    }
+}
+
 pub fn audio(index: u32) -> Track {
     Track::Audio(AudioTrack {
         common: common(index),

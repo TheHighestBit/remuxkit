@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::file;
 use super::video_encoder_args::{
-    encoder_args, encodes_10_bits, goes_through_hevc_metadata, gpu_colour_args, gpu_frame_filters,
+    encoder_args, encodes_10_bits, gpu_colour_args, gpu_frame_filters,
 };
 use crate::probe::{AudioTrack, ColorInfo, ExtendedSurround, TrackCommon, VideoTrack};
 use crate::spec::{
@@ -312,6 +312,20 @@ pub(crate) fn known_siting(source: &VideoTrack) -> Option<&str> {
     (source.chroma_location.as_deref()).filter(|siting| is_known_siting(siting))
 }
 
+/// The chroma siting of `source` as H.265's `chroma_sample_loc_type`.
+/// `None` when it is unknown or unspecified
+pub(crate) fn h265_siting(source: &VideoTrack) -> Option<u8> {
+    let siting = known_siting(source)?;
+    let at = KNOWN_SITINGS.iter().position(|known| *known == siting)?;
+
+    u8::try_from(at).ok()
+}
+
+/// Whether the stream or the container of `source` declares its matrix
+pub(crate) fn declares_matrix(source: &VideoTrack) -> bool {
+    declared(source, |colour| &colour.matrix).is_some()
+}
+
 /// Whether `siting` names a chroma siting by ffprobe's name. `unknown` and
 /// `unspecified` name none
 pub(crate) fn is_known_siting(siting: &str) -> bool {
@@ -322,13 +336,13 @@ pub(crate) fn is_known_siting(siting: &str) -> bool {
 /// when the encode leaves the siting as the decoder gave it.
 ///
 /// x265 and SVT-AV1 write the siting their frames have. A scale gives the
-/// frames the source's siting. `hevc_metadata` writes the source's siting
-/// into the stream of every GPU encode but AMF's
+/// frames the source's siting. Every GPU encode's stream declares the
+/// source's siting. `hevc_metadata` writes it, and the pass writes AMF's
 pub(crate) fn encode_siting(encode: VideoEncode, source: &VideoTrack) -> Option<&str> {
     let (_, scale) = crop_and_scale(encode, source);
     let writes_source_siting = match encode.encoder {
         VideoEncoder::Cpu => scale.is_some(),
-        encoder => goes_through_hevc_metadata(encoder),
+        _ => true,
     };
 
     known_siting(source).filter(|_| writes_source_siting)
@@ -582,21 +596,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_stream_of_a_gpu_encode_but_amfs_declares_the_sources_siting() {
+    fn the_stream_of_a_gpu_encode_declares_the_sources_siting() {
         let source = topleft_picture();
         let vulkan = VideoEncode {
             scale: None,
             ..scaled_vulkan_encode()
         };
         assert_eq!(encode_siting(vulkan, &source), Some("topleft"));
-
-        // AMF's stream and an unscaled x265 encode's stream keep the
-        // decoder's
+        // the pass writes AMF's
         let amf = VideoEncode {
             encoder: VideoEncoder::Amf,
             ..vulkan
         };
-        assert_eq!(encode_siting(amf, &source), None);
+        assert_eq!(encode_siting(amf, &source), Some("topleft"));
+
+        // an unscaled x265 encode's stream keeps the decoder's
         assert_eq!(encode_siting(x265(18, X265Preset::Slow), &source), None);
     }
 

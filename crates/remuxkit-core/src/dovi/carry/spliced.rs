@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
 
-use super::super::matroska::{Record, units};
+use super::super::Failure;
+use super::super::matroska::{Record, hvcc_with_sps_colour, units};
 use super::super::writer::FrameWriter;
-use super::super::{Failure, NalBuf, sei};
-use super::{Carry, Carrying, FrameMetadata, failed, nearest_millis, write_unit};
+use super::{Carry, Carrying, FrameMetadata, UnitPatch, failed, nearest_millis, write_unit};
+use crate::gpu_stream::GpuStreamPatch;
 use crate::matroska::{Frame, FrameBuf};
-use crate::static_hdr10::StaticHdr10;
 
 /// A frame an encode returned, with the metadata of its source frame
 /// written into it
@@ -77,11 +77,15 @@ impl<B> SplicedCarry<B> {
     }
 
     /// Takes `hvcc`, the CodecPrivate of the encoded track. It says how an
-    /// encoded frame is split into NAL units
-    pub(crate) fn encoded_codec_private(&mut self, hvcc: &[u8]) -> Result<(), Failure> {
+    /// encoded frame is split into NAL units. Returns `hvcc` with the SPS
+    /// colour written into it. `None` when the carry has no SPS colour
+    pub(crate) fn encoded_codec_private(
+        &mut self,
+        hvcc: &[u8],
+    ) -> Result<Option<Vec<u8>>, Failure> {
         self.encoded = Some(encoded_frames(hvcc)?);
 
-        Ok(())
+        patched_codec_private(hvcc, self.carrying.unit_patch.as_ref())
     }
 
     /// The next frame of the source track in stream order, at `time`
@@ -153,11 +157,11 @@ impl<B> SplicedCarry<B> {
     }
 }
 
-/// The writing of static HDR10 values into one encoded track inside a
-/// Matroska copy. The track's encode carries nothing dynamic. Each frame
-/// the encode returns is rewritten as it comes
-pub(crate) struct SplicedStaticHdr10 {
-    static_hdr10_nals: Vec<NalBuf>,
+/// The writing of a patch into one encoded track inside a Matroska copy.
+/// The track's encode carries nothing dynamic. Each frame the encode
+/// returns is rewritten as it comes
+pub(crate) struct SplicedGpuStreamPatch {
+    patch: UnitPatch,
     /// Bytes in front of every NAL unit of an encoded frame, and the
     /// writer of the rewritten frames. `None` until the encoded track's
     /// CodecPrivate is given
@@ -167,38 +171,42 @@ pub(crate) struct SplicedStaticHdr10 {
     rewritten: u64,
 }
 
-impl SplicedStaticHdr10 {
-    pub(crate) fn new(static_hdr10: StaticHdr10) -> SplicedStaticHdr10 {
-        SplicedStaticHdr10 {
-            static_hdr10_nals: sei::static_hdr10_nals(static_hdr10),
+impl SplicedGpuStreamPatch {
+    pub(crate) fn new(patch: GpuStreamPatch) -> SplicedGpuStreamPatch {
+        SplicedGpuStreamPatch {
+            patch: UnitPatch::of(patch),
             encoded: None,
             rewritten: 0,
         }
     }
 
     /// Takes `hvcc`, the CodecPrivate of the encoded track. It says how an
-    /// encoded frame is split into NAL units
-    pub(crate) fn encoded_codec_private(&mut self, hvcc: &[u8]) -> Result<(), Failure> {
+    /// encoded frame is split into NAL units. Returns `hvcc` with the SPS
+    /// colour written into it. `None` when the patch has no SPS colour
+    pub(crate) fn encoded_codec_private(
+        &mut self,
+        hvcc: &[u8],
+    ) -> Result<Option<Vec<u8>>, Failure> {
         self.encoded = Some(encoded_frames(hvcc)?);
 
-        Ok(())
+        patched_codec_private(hvcc, Some(&self.patch))
     }
 
-    /// `frame`, the next frame the encode returned, with the static values
-    /// written into it
+    /// `frame`, the next frame the encode returned, with the patch written
+    /// into it
     pub(crate) fn rewrite(&mut self, frame: Frame) -> Result<FrameBuf, Failure> {
         let Some((length_size, frames)) = &mut self.encoded else {
             return Err(failed(NO_ENCODED_CODEC_PRIVATE));
         };
 
         let nals = units(frame, *length_size);
-        let static_hdr10_nals = Some(&self.static_hdr10_nals[..]);
+        let patch = Some(&self.patch);
         write_unit(
             frames,
             self.rewritten,
             &nals,
             &FrameMetadata::default(),
-            static_hdr10_nals,
+            patch,
         )?;
         self.rewritten += 1;
         let Some((_, rewritten)) = frames.take().next() else {
@@ -207,6 +215,19 @@ impl SplicedStaticHdr10 {
 
         Ok(rewritten)
     }
+}
+
+/// `hvcc` with the SPS colour of `patch` written into it. `None` when the
+/// patch has no SPS colour
+fn patched_codec_private(
+    hvcc: &[u8],
+    patch: Option<&UnitPatch>,
+) -> Result<Option<Vec<u8>>, Failure> {
+    let colour = patch.and_then(|patch| patch.sps_colour);
+
+    colour
+        .map(|colour| hvcc_with_sps_colour(hvcc, colour))
+        .transpose()
 }
 
 /// The length size that `hvcc`, an encoded track's CodecPrivate, names for

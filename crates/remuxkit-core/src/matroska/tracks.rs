@@ -770,6 +770,20 @@ pub(crate) fn codec_private(entry: &[u8]) -> Result<Option<&[u8]>, Error> {
     Ok(found.map(|field| field.data))
 }
 
+/// `entry`, the data of a TrackEntry, with `codec_private` in place of its
+/// CodecPrivate
+pub(crate) fn with_codec_private(entry: &[u8], codec_private: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut written = Vec::with_capacity(entry.len() + 16);
+    for field in children(entry)? {
+        match field.header.id {
+            id::CODEC_PRIVATE => write_element(&mut written, id::CODEC_PRIVATE, codec_private),
+            _ => written.extend_from_slice(field.bytes),
+        }
+    }
+
+    Ok(written)
+}
+
 /// A track UID no track in `taken` has, drawn at random
 fn new_uid(taken: &HashSet<u64>) -> Result<u64, Error> {
     loop {
@@ -832,6 +846,25 @@ mod tests {
             id::TRACK_OPERATION,
             vec![Element::Master(id::TRACK_JOIN_BLOCKS, uids.collect())],
         )
+    }
+
+    #[test]
+    fn an_entrys_codec_private_is_replaced_and_its_other_fields_kept() {
+        let entry = track_entry(
+            1,
+            uid(1),
+            vec![Element::Data(id::CODEC_PRIVATE, vec![1, 2])],
+        );
+        let entry = entry.bytes();
+        let data = &entry[Header::parse(&entry).unwrap().len()..];
+
+        let replaced = with_codec_private(data, &[7, 8, 9]).unwrap();
+        assert_eq!(codec_private(&replaced).unwrap(), Some(&[7, 8, 9][..]));
+        let field_ids = |data: &[u8]| -> Vec<u32> {
+            let fields = children(data).unwrap();
+            fields.iter().map(|field| field.header.id).collect()
+        };
+        assert_eq!(field_ids(&replaced), field_ids(data));
     }
 
     #[test]

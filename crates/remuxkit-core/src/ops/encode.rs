@@ -113,7 +113,7 @@ impl<'a> Encodes<'a> {
 ///
 /// An audio extraction is encoded on its own, to its own path. A video
 /// track is encoded once. `read_by_a_pass` holds the video tracks whose
-/// encodes a pass reads: a carry, or the pass of the static values. Such
+/// encodes a pass reads: a carry, or the pass of a GPU encode's patch. Such
 /// a pass reads its track out of the scratch file, and writes the track's
 /// extraction. mkvextract writes the extraction of a kept video track
 /// that no pass reads, out of the scratch file. ffmpeg writes the

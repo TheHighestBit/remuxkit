@@ -9,13 +9,13 @@ use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_ar
 use crate::backends::{mkvmerge, mkvpropedit};
 use crate::copy::{Encoding, Rewrite};
 use crate::dovi::{Carry, carried_mappings, mapping_edits};
+use crate::gpu_stream::GpuStreamPatch;
 use crate::matroska::{
     BlockAdditionMapping, CopyEdits, KeptTrack, MappingEdits, OutputTrack, SplicedTrack,
 };
 use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
 use crate::spec::{Destination, ExtractRef, HdrMetadataFiles, RemuxSpec, TrackRef, TrackTransform};
-use crate::static_hdr10::StaticHdr10;
 
 /// Whether the Matroska copy writes the output of `spec`, whose chains are
 /// `chains`, in place of the scratch files and mkvmerge. It does for a new
@@ -96,7 +96,7 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
 
 /// Adds to `graph` the copy of the input of `spec` into `output`. The
 /// copy also runs the encodes of the input's tracks. `rewritten` holds a
-/// conversion, a carry or static HDR10 values for each kept track with a
+/// conversion, a carry or a GPU encode's patch for each kept track with a
 /// chain. An mkvpropedit
 /// step is also added if the spec asks for edits that the copy does not
 /// support
@@ -115,15 +115,12 @@ pub(crate) fn add(
     }
 
     let (mut conversions, mut carries) = (Vec::new(), Vec::new());
-    let mut static_hdr10_by_track = Vec::new();
+    let mut patch_by_track = Vec::new();
     for made_by_the_copy in rewritten {
         match made_by_the_copy {
             Rewritten::Conversion(conversion) => conversions.push(conversion),
             Rewritten::Carry(carry) => carries.push(carry),
-            Rewritten::StaticHdr10 {
-                track,
-                static_hdr10,
-            } => static_hdr10_by_track.push((track, static_hdr10)),
+            Rewritten::GpuStreamPatch { track, patch } => patch_by_track.push((track, patch)),
         }
     }
 
@@ -186,7 +183,7 @@ pub(crate) fn add(
         .map(|(path, ..)| path.to_path_buf());
     writes.extend(extractions);
 
-    let ffmpegs = fed_encodings(&encodes, input, &static_hdr10_by_track);
+    let ffmpegs = fed_encodings(&encodes, input, &patch_by_track);
     let rewrite = Rewrite {
         input: spec.input.clone(),
         output: output.to_owned(),
@@ -250,7 +247,7 @@ fn carried_track_mappings(
 fn fed_encodings(
     encodes: &Encodes,
     input: &MediaInfo,
-    static_hdr10_by_track: &[(u64, StaticHdr10)],
+    patch_by_track: &[(u64, GpuStreamPatch)],
 ) -> Vec<Encoding> {
     let kept_ids = encodes.kept.iter().map(|(track, _)| track.id);
     let extracted_ids = encodes.extracted.iter().map(|(_, track, _)| track.id);
@@ -296,9 +293,9 @@ fn fed_encodings(
             kind,
             args: encode_args(&EncodeInput::Feed, &outputs),
             tracks,
-            static_hdr10: (static_hdr10_by_track.iter())
+            gpu_stream_patch: (patch_by_track.iter())
                 .find(|(track, _)| *track == number)
-                .map(|&(_, values)| values),
+                .map(|&(_, patch)| patch),
         });
     }
 

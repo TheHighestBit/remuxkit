@@ -22,6 +22,7 @@ pub(crate) use feed::{FeedPart, read_track_entry, write_feed_frame, write_feed_s
 pub(crate) use splice::{Encoded, EncodedBlock, EncodedStream};
 pub(crate) use tracks::{
     BlockAdditionMapping, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, codec_private,
+    with_codec_private,
 };
 
 /// The data of one block: one frame as a Matroska block stores it

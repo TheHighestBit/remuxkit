@@ -4,14 +4,14 @@ use std::fmt;
 use petgraph::dot::Dot;
 
 use super::{Graph, Node};
-use crate::dovi::{Carry, Conversion, Generate, ShotPeakSource, StaticHdr10Pass};
+use crate::dovi::{Carry, Conversion, Generate, GpuStreamPass, ShotPeakSource};
 use crate::fel::bake::Bake;
+use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
 use crate::matroska::{BlockAdditionMapping, MappingEdits, OutputTrack};
 use crate::ops::Step;
 use crate::probe::Level6;
 use crate::spec::{DolbyVision, Hdr10Plus, RpuSource};
-use crate::static_hdr10::StaticHdr10;
 
 /// Verbose Node representation for debugging purposes.
 impl fmt::Display for Node {
@@ -29,7 +29,7 @@ impl fmt::Display for Node {
             Step::Encode { args, .. } => field(f, "args", self.encode_lines(args)),
             Step::Convert(c) => conversion_fields(f, c),
             Step::Carry(carry) => carry_fields(f, carry),
-            Step::WriteStaticHdr10(pass) => static_hdr10_pass_fields(f, pass),
+            Step::PatchGpuStream(pass) => gpu_stream_pass_fields(f, pass),
             Step::Rewrite(rewrite) => {
                 let edits = &rewrite.edits;
                 let tracks = edits.tracks.iter().map(|track| match track {
@@ -68,8 +68,8 @@ impl fmt::Display for Node {
                 for encoding in &rewrite.encodes {
                     field(f, "ffmpeg", [format!("fed track {}", encoding.fed)])?;
                     field(f, "args", self.encode_lines(&encoding.args))?;
-                    if let Some(values) = &encoding.static_hdr10 {
-                        field(f, "static hdr10", static_hdr10_lines(values))?;
+                    if let Some(patch) = &encoding.gpu_stream_patch {
+                        field(f, "patch", gpu_stream_patch_lines(patch))?;
                     }
                 }
 
@@ -187,26 +187,36 @@ fn bake_fields(f: &mut fmt::Formatter<'_>, node: &Node, bake: &Bake) -> fmt::Res
     }
 }
 
-fn static_hdr10_pass_fields(f: &mut fmt::Formatter<'_>, pass: &StaticHdr10Pass) -> fmt::Result {
+fn gpu_stream_pass_fields(f: &mut fmt::Formatter<'_>, pass: &GpuStreamPass) -> fmt::Result {
     field(f, "encode", [format!("track {}", pass.encoded.1)])?;
     if let Some(duration) = pass.frame_duration {
         field(f, "frame", [format!("{duration} ns")])?;
     }
 
-    field(f, "static hdr10", static_hdr10_lines(&pass.static_hdr10))
+    field(f, "patch", gpu_stream_patch_lines(&pass.patch))
 }
 
-/// `values` as the lines of a field: the mastering display's luminances,
-/// then the light levels
-pub(in crate::ops) fn static_hdr10_lines(values: &StaticHdr10) -> Vec<String> {
+/// `patch` as the lines of a field: the mastering display's luminances,
+/// the light levels, then the SPS's siting and matrix
+pub(in crate::ops) fn gpu_stream_patch_lines(patch: &GpuStreamPatch) -> Vec<String> {
+    let values = patch.static_hdr10.unwrap_or_default();
     let display = (values.mastering_display).map(|display| {
         let (min, max) = (display.min_luminance, display.max_luminance);
         format!("mastering display {min} to {max} cd/m²")
     });
     let light = (values.light_level)
         .map(|light| format!("MaxCLL {}, MaxFALL {}", light.max_cll, light.max_fall));
+    let siting = (patch.sps_colour.and_then(|colour| colour.siting))
+        .map(|siting| format!("chroma_sample_loc_type {siting} in the SPS"));
+    let matrix = (patch
+        .sps_colour
+        .is_some_and(|colour| colour.unspecified_matrix))
+    .then(|| "matrix unspecified in the SPS".to_owned());
 
-    display.into_iter().chain(light).collect()
+    [display, light, siting, matrix]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
@@ -215,8 +225,8 @@ fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
         field(f, "encode", [format!("track {number}")])?;
     }
 
-    if let Some(values) = &carry.static_hdr10 {
-        field(f, "static hdr10", static_hdr10_lines(values))?;
+    if let Some(patch) = &carry.gpu_stream_patch {
+        field(f, "patch", gpu_stream_patch_lines(patch))?;
     }
 
     if carry.baked {

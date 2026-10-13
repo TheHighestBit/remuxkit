@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use super::tests::{paths, render};
 use super::{Step, compile, graph, remux};
 use crate::copy::{Encoding, Rewrite};
+use crate::gpu_stream::tests::{P3_1000_PATCH, TOPLEFT};
 use crate::matroska::OutputTrack;
 use crate::ops::graph::Graph;
 use crate::probe::{
@@ -14,8 +15,10 @@ use crate::spec::{
     Hdr10Plus, Intents, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit,
     TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
 };
-use crate::static_hdr10::tests::{P3_1000_HDR10, P3_1000_PROBED};
-use crate::testing::{audio, hdr10, matroska_info, nvenc_encode, plan_context, x265_encode};
+use crate::static_hdr10::tests::P3_1000_PROBED;
+use crate::testing::{
+    amf_encode, audio, hdr10, matroska_info, nvenc_encode, plan_context, x265_encode,
+};
 
 const VIDEO: TrackRef = TrackRef::input(0);
 const AUDIO: TrackRef = TrackRef::input(1);
@@ -498,11 +501,11 @@ fn a_gpu_encode_that_carries_nothing_dynamic_gets_its_static_values_from_a_pass_
         panic!("an encode");
     };
     assert_eq!(*counted, Some((VIDEO, 1000)), "the pass counts no frame");
-    let Step::WriteStaticHdr10(pass) = &pass.step else {
+    let Step::PatchGpuStream(pass) = &pass.step else {
         panic!("the pass of the static values");
     };
     assert_eq!(pass.encoded, (PathBuf::from(scratch), 1));
-    assert_eq!(pass.static_hdr10, P3_1000_HDR10);
+    assert_eq!(pass.patch, P3_1000_PATCH);
     assert_eq!(pass.frame_duration, Some(41_708_333));
     insta::assert_snapshot!("video-kept-static-hdr10", render(&graph));
 
@@ -526,13 +529,13 @@ fn a_gpu_encode_carries_its_static_values_beside_its_dynamic_metadata() {
     let Step::Carry(carry) = &graph[order[1]].step else {
         panic!("a carry");
     };
-    assert_eq!(carry.static_hdr10, Some(P3_1000_HDR10));
+    assert_eq!(carry.gpu_stream_patch, Some(P3_1000_PATCH));
 
     let graph = compiled(&encoding(&probe, nvenc_encode()), &probe);
     let [carry] = &the_copy(&graph).carries[..] else {
         panic!("one carry");
     };
-    assert_eq!(carry.static_hdr10, Some(P3_1000_HDR10));
+    assert_eq!(carry.gpu_stream_patch, Some(P3_1000_PATCH));
 }
 
 #[test]
@@ -547,7 +550,7 @@ fn the_copy_writes_the_static_values_of_a_gpu_encode_that_carries_nothing_dynami
     let [encoding] = &copy.encodes[..] else {
         panic!("one encode");
     };
-    assert_eq!(encoding.static_hdr10, Some(P3_1000_HDR10));
+    assert_eq!(encoding.gpu_stream_patch, Some(P3_1000_PATCH));
     let OutputTrack::Spliced(video) = &copy.edits.tracks[0] else {
         panic!("the video is spliced");
     };
@@ -572,7 +575,7 @@ fn a_gpu_encode_with_its_dynamic_metadata_dropped_writes_its_static_values_alone
     // no RPU is written back, and the output declares no Dolby Vision
     let copy = the_copy(&graph);
     assert!(copy.carries.is_empty());
-    assert_eq!(copy.encodes[0].static_hdr10, Some(P3_1000_HDR10));
+    assert_eq!(copy.encodes[0].gpu_stream_patch, Some(P3_1000_PATCH));
     let OutputTrack::Spliced(video) = &copy.edits.tracks[0] else {
         panic!("the video is spliced");
     };
@@ -601,6 +604,35 @@ fn an_mp4_or_an_avc_source_gets_its_static_values_from_the_pass() {
     });
     let from_avc = through_mkvmerge(encoding(&avc, nvenc_encode()));
     assert_eq!(steps_of(&avc, from_avc), expected);
+}
+
+#[test]
+fn an_amf_encode_takes_the_sources_siting_from_the_pass() {
+    let mut probe = film();
+    edit_video(&mut probe, |video| {
+        without_dynamic_metadata(video);
+        video.chroma_location = Some("topleft".to_owned());
+        video.color.matrix = Some("bt2020nc".to_owned());
+    });
+    let amf = amf_encode();
+    let graph = compiled(&through_mkvmerge(encoding(&probe, amf)), &probe);
+    let expected = [
+        "encode (ffmpeg)",
+        "write colour (remuxkit)",
+        "remux (mkvmerge)",
+    ];
+    assert_eq!(steps(&graph), expected);
+    let order = graph.order().unwrap();
+    let Step::PatchGpuStream(pass) = &graph[order[1]].step else {
+        panic!("the pass of the patch");
+    };
+    assert_eq!(pass.patch.sps_colour, Some(TOPLEFT));
+    insta::assert_snapshot!("video-kept-amf-siting", render(&graph));
+
+    // with static values the step is titled write hdr10
+    edit_video(&mut probe, with_static_values);
+    let graph = compiled(&through_mkvmerge(encoding(&probe, amf)), &probe);
+    assert_eq!(steps(&graph)[1], "write hdr10 (remuxkit)");
 }
 
 #[test]

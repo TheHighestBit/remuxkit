@@ -20,14 +20,15 @@ use tokio::task::JoinHandle;
 
 pub(crate) use crop_detect::detect_crop;
 pub(crate) use encode_args::{
-    EncodeInput, EncodeOutput, EncodedTrack, decodes_full_range, encode_args, encode_siting,
-    is_known_siting, known_siting, measure_filters,
+    EncodeInput, EncodeOutput, EncodedTrack, declares_matrix, decodes_full_range, encode_args,
+    encode_siting, h265_siting, is_known_siting, known_siting, measure_filters,
 };
 pub(crate) use hardware::{
     HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
     platform_decoder_name, survey_devices, vulkan_decode_gpus,
 };
 pub(crate) use log::Log;
+pub(crate) use video_encoder_args::goes_through_hevc_metadata;
 
 use super::{Job, JobHandle, blocking_command, command, pump};
 use crate::dovi::StreamFormat;

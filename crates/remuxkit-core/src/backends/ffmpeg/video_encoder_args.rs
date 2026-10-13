@@ -1,14 +1,12 @@
 use std::ffi::OsString;
 
-use super::encode_args::{KNOWN_SITINGS, declared, known_siting};
+use super::encode_args::{declares_matrix, h265_siting, known_siting};
+use crate::gpu_stream::UNSPECIFIED_MATRIX;
 use crate::probe::VideoTrack;
 use crate::spec::{VideoEncode, VideoEncoder};
 
 /// The name a GPU encode's run gives the device it encodes on
 pub(super) const ENCODE_DEVICE: &str = "enc";
-
-/// H.273's matrix coefficients 2, unspecified
-const UNSPECIFIED_MATRIX: u8 = 2;
 
 /// AMF's keyframe interval, in frames. AMF's own default is 30. At 250,
 /// AMF's files came out 2 to 5 % smaller at the same QP
@@ -128,17 +126,17 @@ pub(super) fn gpu_colour_args(encoder: VideoEncoder, source: &VideoTrack, n: usi
     let mut fields = Vec::new();
     if let Some(siting) = known_siting(source) {
         args.extend([format!("-chroma_sample_location:v:{n}"), siting.to_owned()]);
-        let siting_type = (KNOWN_SITINGS.iter())
-            .position(|known| *known == siting)
-            .expect("a known siting is listed");
+    }
+
+    if let Some(siting_type) = h265_siting(source) {
         fields.push(format!("chroma_sample_loc_type={siting_type}"));
     }
 
-    if declared(source, |colour| &colour.matrix).is_none() {
+    if !declares_matrix(source) {
         fields.push(format!("matrix_coefficients={UNSPECIFIED_MATRIX}"));
     }
 
-    // TODO: the pass writes AMF's siting and matrix into its parameter sets
+    // the pass writes AMF's siting and matrix
     if !fields.is_empty() && goes_through_hevc_metadata(encoder) {
         let filter = format!("hevc_metadata={}", fields.join(":"));
         args.extend([format!("-bsf:v:{n}"), filter]);
@@ -150,7 +148,7 @@ pub(super) fn gpu_colour_args(encoder: VideoEncoder, source: &VideoTrack, n: usi
 /// Whether the stream of an encode by `encoder` goes through
 /// `hevc_metadata`. `false` for a CPU encode and for AMF. AMF's extradata
 /// holds its SPS ahead of its VPS. The filter fails to read that extradata
-pub(super) fn goes_through_hevc_metadata(encoder: VideoEncoder) -> bool {
+pub(crate) fn goes_through_hevc_metadata(encoder: VideoEncoder) -> bool {
     encoder.on_gpu() && encoder != VideoEncoder::Amf
 }
 

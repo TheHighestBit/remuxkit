@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 
 use super::bake::{Baked, MUXED_TRACK_NUMBER, plans_fel_bake, source_of_encode, written_level6};
 use super::graph::{Graph, Node};
-use super::{Step, encode, write_static_hdr10};
+use super::{Step, encode, patch_gpu_stream};
 use crate::backends::ffmpeg;
 use crate::changes;
 use crate::dovi::{
-    self, Carry, Conversion, Generate, PictureChange, ShotPeakSource, StaticHdr10Pass, StreamFormat,
+    self, Carry, Conversion, Generate, GpuStreamPass, PictureChange, ShotPeakSource, StreamFormat,
 };
+use crate::gpu_stream::{GpuStreamPatch, gpu_stream_patch};
 use crate::hdr10plus_measure::{ChromaSiting, MeasuredFiles, MeasuredPicture, Measurement};
 use crate::job::Divergence;
 use crate::probe::{
@@ -21,7 +22,6 @@ use crate::spec::{
     TrackTransform, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu, has_hdr10plus,
     kept_values, starting_rpu,
 };
-use crate::static_hdr10::{StaticHdr10, gpu_encode_static_hdr10};
 
 /// One track's conversion: the passes that make its stream what the spec
 /// asks for. Each pass reads the previous pass's output
@@ -113,12 +113,12 @@ pub(crate) enum Rewritten {
     Conversion(Conversion),
     /// The copy carries the track's metadata across the track's encode
     Carry(Carry),
-    /// The copy writes the static HDR10 values into the frames of the
-    /// track's encode. The encode carries nothing dynamic
-    StaticHdr10 {
+    /// The copy writes a patch into the frames of the track's GPU encode.
+    /// The encode carries nothing dynamic
+    GpuStreamPatch {
         /// The track's number in the input
         track: u64,
-        static_hdr10: StaticHdr10,
+        patch: GpuStreamPatch,
     },
 }
 
@@ -130,7 +130,7 @@ impl Rewritten {
                 ([&c.rpu_in, &c.hdr10plus_in], [&c.rpu_out, &c.hdr10plus_out])
             }
             Rewritten::Carry(c) => ([&c.rpu_in, &c.hdr10plus_in], [&c.rpu_out, &c.hdr10plus_out]),
-            Rewritten::StaticHdr10 { .. } => ([&None, &None], [&None, &None]),
+            Rewritten::GpuStreamPatch { .. } => ([&None, &None], [&None, &None]),
         }
     }
 }
@@ -152,13 +152,13 @@ pub(crate) enum Pass {
         picture: PictureChange,
         /// The nanoseconds one frame of the source track lasts
         frame_duration: Option<u64>,
-        /// The static HDR10 values written into a GPU encode's frames
-        static_hdr10: Option<StaticHdr10>,
+        /// What is written into a GPU encode's frames beside the metadata
+        gpu_stream_patch: Option<GpuStreamPatch>,
     },
-    /// The pass that writes the static HDR10 values into the frames of a
-    /// GPU encode that carries nothing dynamic. It reads the encode alone
-    WriteStaticHdr10 {
-        static_hdr10: StaticHdr10,
+    /// The pass that writes its patch into the frames of a GPU encode that
+    /// carries nothing dynamic. It reads the encode alone
+    PatchGpuStream {
+        patch: GpuStreamPatch,
         /// The nanoseconds one frame of the source track lasts
         frame_duration: Option<u64>,
     },
@@ -184,13 +184,13 @@ pub(crate) struct ScratchEncode<'a> {
 
 impl Pass {
     /// The carry of `video` across `encode`, with the Dolby Vision and
-    /// HDR10+ intents of `set`. `static_hdr10` holds the static values
-    /// written into a GPU encode's frames
+    /// HDR10+ intents of `set`. `gpu_stream_patch` is written into a GPU
+    /// encode's frames beside the carried metadata
     fn carry(
         set: &VideoIntents,
         encode: VideoEncode,
         video: &VideoTrack,
-        static_hdr10: Option<StaticHdr10>,
+        gpu_stream_patch: Option<GpuStreamPatch>,
     ) -> Pass {
         // an L5 offset counts from the edge of the coded picture. The
         // container's crop moves it, and so does the encode's
@@ -213,15 +213,15 @@ impl Pass {
                 encoded: encode.picture_size(shown_width, shown_height),
             },
             frame_duration: dovi::frame_nanos(video),
-            static_hdr10,
+            gpu_stream_patch,
         }
     }
 
-    /// The pass that writes `static_hdr10` alone into the frames of the
+    /// The pass that writes `patch` alone into the frames of the GPU
     /// encode of `video`
-    fn write_static_hdr10(static_hdr10: StaticHdr10, video: &VideoTrack) -> Pass {
-        Pass::WriteStaticHdr10 {
-            static_hdr10,
+    fn patch_gpu_stream(patch: GpuStreamPatch, video: &VideoTrack) -> Pass {
+        Pass::PatchGpuStream {
+            patch,
             frame_duration: dovi::frame_nanos(video),
         }
     }
@@ -243,7 +243,7 @@ impl Pass {
     /// bare HEVC stream
     pub(crate) fn extension(&self) -> &'static str {
         match self {
-            Pass::Dovi { .. } | Pass::Carry { .. } | Pass::WriteStaticHdr10 { .. } => "hevc",
+            Pass::Dovi { .. } | Pass::Carry { .. } | Pass::PatchGpuStream { .. } => "hevc",
         }
     }
 
@@ -255,7 +255,7 @@ impl Pass {
                 dolby_vision,
                 hdr10plus,
             } => dolby_vision.is_some() || hdr10plus.is_some(),
-            Pass::Carry { .. } | Pass::WriteStaticHdr10 { .. } => true,
+            Pass::Carry { .. } | Pass::PatchGpuStream { .. } => true,
         }
     }
 
@@ -278,7 +278,7 @@ impl Pass {
             hdr10plus,
             picture,
             frame_duration,
-            static_hdr10,
+            gpu_stream_patch,
         } = self
         else {
             return None;
@@ -303,7 +303,7 @@ impl Pass {
             picture: *picture,
             injects: false,
             baked: false,
-            static_hdr10: *static_hdr10,
+            gpu_stream_patch: *gpu_stream_patch,
         })
     }
 
@@ -319,7 +319,7 @@ impl Pass {
                 hdr10plus,
                 ..
             } => (dolby_vision, hdr10plus),
-            Pass::WriteStaticHdr10 { .. } => (&None, &None),
+            Pass::PatchGpuStream { .. } => (&None, &None),
         }
     }
 
@@ -460,17 +460,17 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
 
     let carried = carries_rpu(video, set, container) || carries_hdr10plus(video, set, container);
     // TODO: a bake on a GPU encoder takes the static values it expects
-    let static_hdr10 = encode.and_then(|encode| gpu_encode_static_hdr10(video, encode));
+    let gpu_stream_patch = encode.and_then(|encode| gpu_stream_patch(video, encode));
     let mut passes = match (set, encode) {
         (Some(set), Some(encode)) if carried => {
-            vec![Pass::carry(set, encode, video, static_hdr10)]
+            vec![Pass::carry(set, encode, video, gpu_stream_patch)]
         }
         // a bake with nothing to carry writes the track's stream itself
         (_, Some(_)) if bake.is_some() => Vec::new(),
         // nothing dynamic is carried across the encode. A pass of its own
-        // writes a GPU encode's static values. Without them, the encode
-        // run alone makes the track
-        (_, Some(_)) => vec![Pass::write_static_hdr10(static_hdr10?, video)],
+        // writes a GPU encode's patch. Without one, the encode run alone
+        // makes the track
+        (_, Some(_)) => vec![Pass::patch_gpu_stream(gpu_stream_patch?, video)],
         (set, None) => set.map(Pass::all).unwrap_or_default(),
     };
     let extraction = if passes.is_empty() && bake.is_none() {
@@ -567,11 +567,11 @@ impl Chain {
     }
 
     /// Whether a pass reads the encode of the chain's track: the carry, or
-    /// the pass that writes the static values alone
+    /// the pass that writes a GPU encode's patch alone
     pub(crate) fn reads_its_encode(&self) -> bool {
         matches!(
             self.passes[..],
-            [Pass::Carry { .. } | Pass::WriteStaticHdr10 { .. }]
+            [Pass::Carry { .. } | Pass::PatchGpuStream { .. }]
         )
     }
 
@@ -668,21 +668,21 @@ impl Chain {
                         ..carry
                     })
                 }
-                Pass::WriteStaticHdr10 {
-                    static_hdr10,
+                Pass::PatchGpuStream {
+                    patch,
                     frame_duration,
                 } => {
                     let (Some(encoded), Some(written)) = (encoded, &output) else {
                         break;
                     };
                     timestamps = kept.then(|| graph.scratch_path("txt"));
-                    write_static_hdr10::writing(StaticHdr10Pass {
+                    patch_gpu_stream::patching(GpuStreamPass {
                         encoded: (encoded.path.to_owned(), encoded.number),
                         name: self.name(),
                         output: written.clone(),
                         timestamps: timestamps.clone(),
                         frame_duration: *frame_duration,
-                        static_hdr10: *static_hdr10,
+                        patch: *patch,
                     })
                 }
             };
@@ -712,10 +712,10 @@ impl Chain {
     /// added to `graph`
     pub(crate) fn rewritten(&self, graph: &mut Graph, source: &Path, number: u64) -> Rewritten {
         let pass = (self.passes.first()).expect("a chain with no pass keeps no track");
-        if let Pass::WriteStaticHdr10 { static_hdr10, .. } = pass {
-            return Rewritten::StaticHdr10 {
+        if let Pass::PatchGpuStream { patch, .. } = pass {
+            return Rewritten::GpuStreamPatch {
                 track: number,
-                static_hdr10: *static_hdr10,
+                patch: *patch,
             };
         }
 

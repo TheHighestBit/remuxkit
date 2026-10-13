@@ -9,7 +9,7 @@ use super::{Encoding, Failure};
 use crate::backends::ffmpeg::{
     Log, MOST_REORDERED_FRAMES, leading_frames_warning, piped_command, read_log_blocking,
 };
-use crate::dovi::{self, SplicedCarry, SplicedStaticHdr10};
+use crate::dovi::{self, SplicedCarry, SplicedGpuStreamPatch};
 use crate::matroska::{self, Copier, Encoded, EncodedBlock, EncodedStream, FeedPart};
 use crate::probe::TrackKind;
 
@@ -49,8 +49,8 @@ pub(super) struct PipedEncode {
 enum FrameRewrite {
     /// The carry of the fed track's metadata
     Carry(Box<SplicedCarry<EncodedBlock>>),
-    /// The static HDR10 values of a track that carries nothing dynamic
-    StaticHdr10(SplicedStaticHdr10),
+    /// The patch of a GPU encode that carries nothing dynamic
+    GpuStreamPatch(SplicedGpuStreamPatch),
 }
 
 /// Kills the ffmpeg of one `PipedEncode` from another thread
@@ -92,8 +92,8 @@ impl PipedEncode {
             rewrite: carry
                 .map(|carry| FrameRewrite::Carry(Box::new(carry)))
                 .or_else(|| {
-                    let static_hdr10 = encoding.static_hdr10.map(SplicedStaticHdr10::new);
-                    static_hdr10.map(FrameRewrite::StaticHdr10)
+                    let patch = encoding.gpu_stream_patch.map(SplicedGpuStreamPatch::new);
+                    patch.map(FrameRewrite::GpuStreamPatch)
                 }),
             fed_block_count: 0,
             returned_block_count: 0,
@@ -230,18 +230,20 @@ impl PipedEncode {
 
     fn splice(&mut self, returned: Returned, copier: &mut Copier) -> Result<(), Failure> {
         match returned {
-            Ok(Encoded::Entry { number, data }) => {
+            Ok(Encoded::Entry { number, mut data }) => {
                 if let Some(rewrite) = &mut self.rewrite {
                     let Some(hvcc) = matroska::codec_private(&data)? else {
                         let name = &self.name;
                         let missing = format!("the encode of {name} has no codec private data");
                         return Err(dovi::Failure::Stream(missing).into());
                     };
-                    match rewrite {
+                    let patched = match rewrite {
                         FrameRewrite::Carry(carry) => carry.encoded_codec_private(hvcc)?,
-                        FrameRewrite::StaticHdr10(static_hdr10) => {
-                            static_hdr10.encoded_codec_private(hvcc)?;
-                        }
+                        FrameRewrite::GpuStreamPatch(patch) => patch.encoded_codec_private(hvcc)?,
+                    };
+                    // the SPS of the CodecPrivate takes the patch's colour too
+                    if let Some(hvcc) = patched {
+                        data = matroska::with_codec_private(&data, &hvcc)?;
                     }
                 }
 
@@ -256,8 +258,8 @@ impl PipedEncode {
                         carry.returned_frame(time, frame, block);
                         self.splice_carried(copier)?;
                     }
-                    Some(FrameRewrite::StaticHdr10(static_hdr10)) => {
-                        let frame = static_hdr10.rewrite(block.frame()?)?;
+                    Some(FrameRewrite::GpuStreamPatch(patch)) => {
+                        let frame = patch.rewrite(block.frame()?)?;
                         copier.splice(self.fed, block.with_frame(&frame, None)?)?;
                     }
                     None => copier.splice(self.fed, block)?,

@@ -10,7 +10,7 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use hevc_parser::hevc::{NAL_SEI_PREFIX, NAL_UNSPEC62, NALUnit};
+use hevc_parser::hevc::{NAL_SEI_PREFIX, NAL_SPS, NAL_UNSPEC62, NALUnit};
 
 use super::convert::{Pass, Summary};
 use super::display_order::{Placed, Timestamps, display_numbers, is_irap};
@@ -19,16 +19,17 @@ use super::inject::Injection;
 use super::matroska::{Source, with_parameter_sets};
 use super::rpu::PictureChange;
 use super::sei::Sei;
+use super::sps;
 use super::writer::{AnnexBWriter, NalWriter};
 use super::{
     CHUNK, Failure, Nal, NalBuf, Progress, Unit, plural, require_rpus, sei, summary_warnings,
 };
 use crate::backends::ffmpeg::leading_frames_warning;
 use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
+use crate::gpu_stream::{GpuStreamPatch, SpsColour};
 use crate::spec::{DolbyVision, Hdr10Plus};
-use crate::static_hdr10::StaticHdr10;
 
-pub(crate) use spliced::{SplicedCarry, SplicedStaticHdr10};
+pub(crate) use spliced::{SplicedCarry, SplicedGpuStreamPatch};
 
 /// What the pass carries across the encode of one track. ffmpeg encodes
 /// the picture and drops the RPUs and the HDR10+ metadata. The pass reads
@@ -73,16 +74,15 @@ pub(crate) struct Carry {
     /// Whether the encoded frames are a bake's. Their picture is already
     /// mapped, so the mapping of every RPU is removed
     pub(crate) baked: bool,
-    /// The static HDR10 values written into the encoded frames. `None`
-    /// leaves the encoder's own
-    pub(crate) static_hdr10: Option<StaticHdr10>,
+    /// What is written into the encoded frames of a GPU encode, beside
+    /// the metadata carried
+    pub(crate) gpu_stream_patch: Option<GpuStreamPatch>,
 }
 
-/// The pass that writes static HDR10 values into the encode of a track
-/// that carries nothing dynamic. It reads the encode alone, outside the
-/// copy
+/// The pass that writes a patch into a GPU encode that carries nothing
+/// dynamic. It reads the encode alone, outside the copy
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct StaticHdr10Pass {
+pub(crate) struct GpuStreamPass {
     /// The scratch Matroska file that holds the encode, and the encoded
     /// track's number there
     pub(crate) encoded: (PathBuf, u64),
@@ -96,7 +96,27 @@ pub(crate) struct StaticHdr10Pass {
     /// The nanoseconds one frame of the track lasts. `None` when the track
     /// declares no frame rate
     pub(crate) frame_duration: Option<u64>,
-    pub(crate) static_hdr10: StaticHdr10,
+    pub(crate) patch: GpuStreamPatch,
+}
+
+/// What `write_unit` writes into each unit of a GPU encode
+#[derive(Debug)]
+struct UnitPatch {
+    /// The SEI prefix NALs of the static HDR10 values. Empty without them
+    static_hdr10_nals: Vec<NalBuf>,
+    sps_colour: Option<SpsColour>,
+}
+
+impl UnitPatch {
+    fn of(patch: GpuStreamPatch) -> UnitPatch {
+        UnitPatch {
+            static_hdr10_nals: patch
+                .static_hdr10
+                .map(sei::static_hdr10_nals)
+                .unwrap_or_default(),
+            sps_colour: patch.sps_colour,
+        }
+    }
 }
 
 /// The RPU and the HDR10+ message of one access unit
@@ -229,9 +249,8 @@ pub(crate) struct Carrying {
     /// Whether the encoded frames are a bake's. The bake has already
     /// warned of the frames it left out before the first keyframe
     baked: bool,
-    /// The SEI prefix NALs of the static HDR10 values written into the
-    /// encoded frames
-    static_hdr10_nals: Option<Vec<NalBuf>>,
+    /// What is written into the encoded frames of a GPU encode
+    unit_patch: Option<UnitPatch>,
 }
 
 impl Carrying {
@@ -261,7 +280,7 @@ impl Carrying {
             extracts: Extracts::new(carry.rpu_out.clone(), carry.hdr10plus_out.clone(), None),
             requires_rpus: carry.dolby_vision.is_some() && carry.rpu_in.is_none(),
             baked: carry.baked,
-            static_hdr10_nals: carry.static_hdr10.map(sei::static_hdr10_nals),
+            unit_patch: carry.gpu_stream_patch.map(UnitPatch::of),
         })
     }
 
@@ -342,8 +361,8 @@ impl Carrying {
 
         self.first_returned.get_or_insert(time);
         let decoded = self.written_times.len();
-        let static_hdr10_nals = self.static_hdr10_nals.as_deref();
-        write_unit(out, decoded as u64, nals, &metadata, static_hdr10_nals)?;
+        let patch = self.unit_patch.as_ref();
+        write_unit(out, decoded as u64, nals, &metadata, patch)?;
         if let Some(extracts) = &mut self.extracts {
             if let Some(rpu) = &metadata.rpu {
                 extracts.rpu(decoded as u64, rpu);
@@ -448,16 +467,17 @@ impl Carrying {
 /// `metadata` added. The HDR10+ message goes before the first slice,
 /// and the RPU after the last NAL unit.
 ///
-/// `static_hdr10_nals` holds the SEI prefix NALs of the static HDR10
-/// values. With them, the static values the encoder wrote are cut out of
-/// the unit. The first unit and each IRAP unit take `static_hdr10_nals`
-/// ahead of their first SEI. Discs and x265 put them there
+/// `patch` holds what is written into a GPU encode. With static HDR10
+/// values, the static values the encoder wrote are cut out of the unit.
+/// The first unit and each IRAP unit take the static values ahead of their
+/// first SEI. Discs and x265 put them there. With an SPS colour, each SPS
+/// takes it
 fn write_unit<W: NalWriter>(
     out: &mut W,
     decoded: u64,
     nals: Unit,
     metadata: &FrameMetadata,
-    static_hdr10_nals: Option<&[NalBuf]>,
+    patch: Option<&UnitPatch>,
 ) -> Result<(), Failure> {
     let is_slice = |nal: &Nal| nal.first().is_some_and(|b| NALUnit::is_type_slice(b >> 1));
     let slice = nals.iter().position(is_slice);
@@ -465,24 +485,28 @@ fn write_unit<W: NalWriter>(
     let is_sei = |nal: &Nal| nal.first().is_some_and(|b| b >> 1 == NAL_SEI_PREFIX);
     let first_sei = head.iter().position(is_sei);
     let (before_seis, from_first_sei) = head.split_at(first_sei.unwrap_or(head.len()));
-    let static_hdr10_here = static_hdr10_nals.filter(|_| decoded == 0 || is_irap(nals));
+    let static_hdr10_nals = patch.map_or(&[][..], |patch| &patch.static_hdr10_nals[..]);
+    let sps_colour = patch.and_then(|patch| patch.sps_colour);
+    let cuts_static_hdr10 = !static_hdr10_nals.is_empty();
 
     out.begin_unit(decoded)?;
     for nal in before_seis {
-        out.nal(nal)?;
+        write_with_sps_colour(out, nal, sps_colour)?;
     }
 
-    for nal in static_hdr10_here.into_iter().flatten() {
-        out.nal(nal)?;
+    if decoded == 0 || is_irap(nals) {
+        for nal in static_hdr10_nals {
+            out.nal(nal)?;
+        }
     }
 
     for nal in from_first_sei {
-        let trimmed = match static_hdr10_nals {
-            Some(_) if is_sei(nal) => sei::without_static_hdr10(nal),
-            _ => Sei::Kept,
+        let trimmed = match cuts_static_hdr10 && is_sei(nal) {
+            true => sei::without_static_hdr10(nal),
+            false => Sei::Kept,
         };
         match trimmed {
-            Sei::Kept | Sei::Unread => out.nal(nal)?,
+            Sei::Kept | Sei::Unread => write_with_sps_colour(out, nal, sps_colour)?,
             Sei::Dropped => {}
             Sei::Trimmed(trimmed) => out.nal(&trimmed)?,
         }
@@ -507,6 +531,19 @@ fn write_unit<W: NalWriter>(
     }
 
     out.end_unit()
+}
+
+/// Writes `nal` into `out`. An SPS takes `colour` on the way
+fn write_with_sps_colour<W: NalWriter>(
+    out: &mut W,
+    nal: Nal,
+    colour: Option<SpsColour>,
+) -> Result<(), Failure> {
+    let is_sps = nal.first().is_some_and(|b| b >> 1 == NAL_SPS);
+    match colour.filter(|_| is_sps) {
+        Some(colour) => out.nal(&sps::with_colour(nal, colour)?),
+        None => out.nal(nal),
+    }
 }
 
 fn failed(message: &str) -> Failure {
@@ -602,18 +639,18 @@ pub(crate) fn carry(
     Ok(carried.warnings)
 }
 
-/// Writes the encode of `pass` with its static HDR10 values as a bare
-/// stream, and the file of its frames' times. Blocks until both are
-/// written. `cancel` is read once per frame
-pub(crate) fn write_static_hdr10(
-    pass: &StaticHdr10Pass,
+/// Writes the encode of `pass` with its patch as a bare stream, and the
+/// file of its frames' times. Blocks until both are written. `cancel` is
+/// read once per frame
+pub(crate) fn patch_gpu_stream(
+    pass: &GpuStreamPass,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<(), Failure> {
     let (encoded, encoded_track) = &pass.encoded;
     let mut encoded = Source::open(encoded, Some(*encoded_track))?;
     let mut progress = Progress::new(encoded.len(), progress);
-    let static_hdr10_nals = sei::static_hdr10_nals(pass.static_hdr10);
+    let patch = UnitPatch::of(pass.patch);
     let no_metadata = FrameMetadata::default();
 
     let mut out = AnnexBWriter(BufWriter::with_capacity(CHUNK, File::create(&pass.output)?));
@@ -630,13 +667,7 @@ pub(crate) fn write_static_hdr10(
             0 => with_parameter_sets(block.nals, &parameter_sets),
             _ => block.nals,
         };
-        write_unit(
-            &mut out,
-            decoded,
-            &nals,
-            &no_metadata,
-            Some(&static_hdr10_nals),
-        )?;
+        write_unit(&mut out, decoded, &nals, &no_metadata, Some(&patch))?;
 
         times.push(block.timestamp * tick);
         decoded += 1;

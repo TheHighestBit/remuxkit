@@ -11,12 +11,12 @@ use std::{fs, io, thread};
 use piped_encode::{Killer, PipedEncode};
 
 use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
+use crate::gpu_stream::GpuStreamPatch;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::matroska::{self, Copier, CopyEdits};
 use crate::probe::TrackKind;
 use crate::spec::TrackRef;
-use crate::static_hdr10::StaticHdr10;
 
 /// How long the watcher waits between two reads of the cancel flag
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -62,9 +62,9 @@ pub(crate) struct Encoding {
     /// The track of each output stream, by output then by stream. A
     /// warning names a stream by its track
     pub(crate) tracks: Vec<Vec<TrackRef>>,
-    /// The static HDR10 values written into the frames of the fed track's
-    /// encode, when it carries nothing dynamic
-    pub(crate) static_hdr10: Option<StaticHdr10>,
+    /// What is written into the frames of the fed track's GPU encode, when
+    /// it carries nothing dynamic
+    pub(crate) gpu_stream_patch: Option<GpuStreamPatch>,
 }
 
 impl Encoding {
@@ -430,7 +430,7 @@ mod tests {
             kind: TrackKind::Audio,
             args: encode_args(&EncodeInput::Feed, outputs),
             tracks: Vec::new(),
-            static_hdr10: None,
+            gpu_stream_patch: None,
         }
     }
 
@@ -660,7 +660,7 @@ mod tests {
             kind: TrackKind::Video,
             args: encode_args(&EncodeInput::Feed, &[stdout]),
             tracks: Vec::new(),
-            static_hdr10: None,
+            gpu_stream_patch: None,
         };
         let job = job(
             &input,
@@ -738,7 +738,7 @@ mod tests {
             kind: TrackKind::Audio,
             args: idle.map(OsString::from).to_vec(),
             tracks: Vec::new(),
-            static_hdr10: None,
+            gpu_stream_patch: None,
         };
         let job = job(
             &input,
@@ -801,7 +801,7 @@ mod tests {
                 &[EncodeOutput::Stdout { tracks: vec![flac] }],
             ),
             tracks: Vec::new(),
-            static_hdr10: None,
+            gpu_stream_patch: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("copy.mkv");

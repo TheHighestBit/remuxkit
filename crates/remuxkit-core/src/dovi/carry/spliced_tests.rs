@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
+use super::super::matroska::Record;
 use super::carry_tests::{
     AUD, IDR, PPS, SPS, TRAIL, VPS, block_times, extract_metadata, first_track, plain_carry, rpu,
     ultrafast_hevc, write_real_source,
@@ -13,6 +14,8 @@ use super::spliced::CarriedFrame;
 use super::*;
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
 use crate::copy::{self, Encoding, Rewrite};
+use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
+use crate::gpu_stream::tests::{P3_1000_PATCH, TOPLEFT_PATCH};
 use crate::matroska::{CopyEdits, OutputTrack, SplicedTrack, check};
 use crate::probe::{Track, TrackKind};
 use crate::spec::TrackRef;
@@ -46,7 +49,7 @@ fn started(carry: &Carry) -> SplicedCarry<&'static str> {
 
 #[test]
 fn a_returned_frame_takes_the_static_values_alone_as_it_comes() {
-    let mut spliced = SplicedStaticHdr10::new(P3_1000_HDR10);
+    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH);
     assert!(spliced.rewrite(&hevc_frame(&[AUD, IDR])).is_err());
 
     spliced
@@ -62,6 +65,31 @@ fn a_returned_frame_takes_the_static_values_alone_as_it_comes() {
         spliced.rewrite(&hevc_frame(&[AUD, TRAIL])).unwrap(),
         hevc_frame(&[AUD, TRAIL])
     );
+}
+
+#[test]
+fn the_codec_private_of_an_amf_encode_takes_the_sources_siting() {
+    let mut spliced = SplicedGpuStreamPatch::new(TOPLEFT_PATCH);
+    let hvcc = hvcc(&[VPS, AMF_SPS, PPS]);
+    let patched = spliced.encoded_codec_private(&hvcc).unwrap();
+    let patched = patched.expect("the record takes the colour");
+    assert_eq!(
+        vui_colour(&Record::parse(&patched).unwrap().parameter_sets[1]).1,
+        Some(2)
+    );
+
+    // a carry of AMF's encode writes the colour into its record too
+    let dir = tempfile::tempdir().unwrap();
+    let carry = Carry {
+        gpu_stream_patch: Some(TOPLEFT_PATCH),
+        ..carry_in_the_copy(&dir)
+    };
+    let mut carried = SplicedCarry::<&'static str>::begin(&carry).unwrap();
+    assert_eq!(carried.encoded_codec_private(&hvcc).unwrap(), Some(patched));
+
+    // the static values alone leave the record as it is
+    let mut spliced = SplicedGpuStreamPatch::new(P3_1000_PATCH);
+    assert_eq!(spliced.encoded_codec_private(&hvcc).unwrap(), None);
 }
 
 #[test]
@@ -178,7 +206,7 @@ fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
             kind: TrackKind::Video,
             args,
             tracks: vec![vec![TrackRef::input(0)]],
-            static_hdr10: None,
+            gpu_stream_patch: None,
         }],
         edits: CopyEdits {
             tracks: vec![OutputTrack::Spliced(spliced)],
