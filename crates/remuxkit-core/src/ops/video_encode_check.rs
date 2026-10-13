@@ -1,7 +1,7 @@
 use super::encode::{LENGTH_SLACK_SECS, START_SLACK_SECS, length_bounds};
-use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
+use crate::backends::ffmpeg::{MOST_REORDERED_FRAMES, encode_siting, is_known_siting};
 use crate::job::Divergence;
-use crate::probe::{Hdr10Info, Rational, VideoTrack};
+use crate::probe::{Hdr10Info, MasteringPrimaries, Rational, VideoTrack};
 use crate::spec::VideoEncode;
 
 /// How far the display aspect of an encoded picture may be from its
@@ -17,6 +17,14 @@ const FRAME_RATE_SLACK: f64 = 0.005;
 /// a share of it. AV1 stores the two luminances in other units than HEVC
 const LUMINANCE_SLACK: f64 = 0.01;
 
+/// One step of a chromaticity coordinate in HEVC
+const HEVC_CHROMATICITY_STEP: f64 = 0.00002;
+
+/// How far a written chromaticity coordinate may be from its source's.
+/// A written coordinate may be one HEVC step off. AMF truncates it. The
+/// rest is room for the float it is read as
+const CHROMATICITY_SLACK: f64 = HEVC_CHROMATICITY_STEP + 0.000001;
+
 /// One step of a mastering display's floor in AV1, in nits. A written
 /// floor may be one step off its source's, however low it is. AV1 stores
 /// a floor of 0.0001 nits as two steps, 0.000122 nits
@@ -26,12 +34,14 @@ const AV1_FLOOR_STEP: f64 = 1.0 / 16384.0;
 const AV1_PEAK_STEP: f64 = 1.0 / 256.0;
 
 /// What is wrong with `written`, the track ffmpeg made of `source` for
-/// `encode`. The codec, the picture, its colour and its static HDR values
-/// are checked. A track in a container also has its frame rate, its frame
-/// count, its length and its start checked. `moved_secs` is given for
-/// such a track. It is how far mkvmerge moves the times of the source
-/// file, in seconds. A bare stream has no times and no frame count. A
-/// value the probe does not know on either side is not checked
+/// `encode`. The codec, the picture, its colour, its profile and its
+/// static HDR values are checked. A track in a container also has its
+/// frame rate, its frame count, its length and its start checked.
+/// `moved_secs` is given for such a track. It is how far mkvmerge moves
+/// the times of the source file, in seconds. A bare stream has no times
+/// and no frame count. A static HDR value that `source` has and
+/// `written` lacks is reported lost when the probe could have read it.
+/// Any other value the probe does not know on either side is not checked
 pub(super) fn check(
     encode: &VideoEncode,
     source: &VideoTrack,
@@ -104,32 +114,21 @@ pub(super) fn check(
         push_if_different(&mut out, field, expected.as_ref(), actual.as_ref());
     }
 
-    if let (Some(expected), Some(actual)) = (static_values(source), static_values(written)) {
-        push_if_different(&mut out, "MaxCLL", expected.max_cll, actual.max_cll);
-        push_if_different(&mut out, "MaxFALL", expected.max_fall, actual.max_fall);
-        let luminances = [
-            (
-                "mastering display floor",
-                expected.min_luminance,
-                actual.min_luminance,
-                AV1_FLOOR_STEP,
-            ),
-            (
-                "mastering display peak",
-                expected.max_luminance,
-                actual.max_luminance,
-                AV1_PEAK_STEP,
-            ),
-        ];
-        for (field, expected, actual, step) in luminances {
-            if let (Some(expected), Some(actual)) = (expected, actual)
-                && (actual - expected).abs() > (LUMINANCE_SLACK * expected.abs()).max(step)
-            {
-                let nits = |nits: f64| format!("{nits} nits");
-                out.push(diverged(field, nits(expected), nits(actual)));
-            }
-        }
-    }
+    let expected_siting = encode_siting(*encode, source).or_else(|| stream_siting(source));
+    push_if_different(
+        &mut out,
+        "chroma siting in the stream",
+        expected_siting,
+        stream_siting(written),
+    );
+    push_if_different(
+        &mut out,
+        "HEVC profile",
+        hevc_profile_for_depth(written),
+        written.profile.as_deref(),
+    );
+
+    out.extend(static_value_divergences(source, written));
 
     let Some(moved_secs) = moved_secs else {
         return out;
@@ -224,15 +223,215 @@ fn display_aspect(sample_aspect: Option<Rational>, (width, height): (u32, u32)) 
     (height > 0).then(|| f64::from(width) * pixel / f64::from(height))
 }
 
-/// The static HDR values of `video`. These are the first frame's values
-/// when the probe read them, and the container's otherwise
-fn static_values(video: &VideoTrack) -> Option<Hdr10Info> {
-    let first_frame = video
-        .bitstream
-        .as_ref()
-        .and_then(|bitstream| bitstream.hdr10);
+/// The chroma siting the first frame of `video` carries. `None` when the
+/// probe read no frame, or the siting is unknown
+fn stream_siting(video: &VideoTrack) -> Option<&str> {
+    let siting = video.bitstream.as_ref()?.chroma_location.as_deref();
 
-    first_frame.or(video.hdr10)
+    siting.filter(|siting| is_known_siting(siting))
+}
+
+/// The HEVC profile a 4:2:0 HEVC picture of `video`'s bit depth is
+/// labelled with. `None` for another codec, another chroma layout, or
+/// another depth
+fn hevc_profile_for_depth(video: &VideoTrack) -> Option<&'static str> {
+    let four_two_zero = video.pix_fmt.as_deref()?.contains("420");
+    if video.common.codec != "hevc" || !four_two_zero {
+        return None;
+    }
+
+    match video.bit_depth? {
+        8 => Some("Main"),
+        10 => Some("Main 10"),
+        _ => None,
+    }
+}
+
+/// What is wrong with the static HDR values of `written`, the encode of
+/// `source`. A value `source` has and `written` lacks is reported lost
+/// when the probe could have read it in `written`. The probe could have
+/// read it when it read the first frame of `written`, or when the
+/// container holds the light level or the mastering display the value
+/// belongs to. A MaxCLL or a MaxFALL of 0 is unknown. A mastering display
+/// without its primaries or its peak is never lost
+fn static_value_divergences(source: &VideoTrack, written: &VideoTrack) -> Vec<Divergence> {
+    let mut out = Vec::new();
+    let Some(expected) = static_values(source) else {
+        return out;
+    };
+
+    let actual = static_values(written).unwrap_or_default();
+    let frame_read = written.bitstream.is_some();
+    let container = written.hdr10.unwrap_or_default();
+    let light_level_known = frame_read || has_light_level(&container);
+    let display_known = frame_read || has_mastering_display(&container);
+    // ffmpeg leaves an invalid luminance out. No encoder writes a display
+    // without its primaries
+    let display_complete = has_writable_display(&expected);
+
+    let lights = [
+        ("MaxCLL", expected.max_cll, actual.max_cll),
+        ("MaxFALL", expected.max_fall, actual.max_fall),
+    ];
+    for (field, expected, actual) in lights {
+        let Some(expected) = known_light(expected) else {
+            continue;
+        };
+        match known_light(actual) {
+            Some(actual) if actual != expected => {
+                out.push(diverged(field, expected.to_string(), actual.to_string()));
+            }
+            None if light_level_known => out.push(lost(field, expected.to_string())),
+            _ => {}
+        }
+    }
+
+    let nits = |nits: f64| format!("{nits} nits");
+    let luminances = [
+        (
+            "mastering display floor",
+            expected.min_luminance,
+            actual.min_luminance,
+            AV1_FLOOR_STEP,
+        ),
+        (
+            "mastering display peak",
+            expected.max_luminance,
+            actual.max_luminance,
+            AV1_PEAK_STEP,
+        ),
+    ];
+    for (field, expected, actual, step) in luminances {
+        let Some(expected) = expected else {
+            continue;
+        };
+        match actual {
+            Some(actual)
+                if (actual - expected).abs() > (LUMINANCE_SLACK * expected.abs()).max(step) =>
+            {
+                out.push(diverged(field, nits(expected), nits(actual)));
+            }
+            None if display_complete && display_known => out.push(lost(field, nits(expected))),
+            _ => {}
+        }
+    }
+
+    if let Some(expected) = expected.mastering_primaries {
+        let field = "mastering display primaries";
+        match actual.mastering_primaries {
+            Some(actual) if !same_primaries(expected, actual) => {
+                out.push(diverged(
+                    field,
+                    chromaticities(expected),
+                    chromaticities(actual),
+                ));
+            }
+            None if display_complete && display_known => {
+                out.push(lost(field, chromaticities(expected)));
+            }
+            _ => {}
+        }
+    }
+
+    // mkvmerge writes the source's header values into the container on its
+    // own. Only the first frame shows a stream that lost them
+    let written_frame_bare =
+        (written.bitstream.as_ref()).is_some_and(|bitstream| bitstream.hdr10.is_none());
+    if written_frame_bare && first_frame_hdr10(source).is_some_and(|values| is_writable(&values)) {
+        out.push(lost("static HDR10 in the stream", "present".to_owned()));
+    }
+
+    out
+}
+
+/// The static HDR values the first frame of `video` carries. `None` when
+/// the probe read no frame, or the frame carries none
+fn first_frame_hdr10(video: &VideoTrack) -> Option<Hdr10Info> {
+    video.bitstream.as_ref()?.hdr10
+}
+
+/// A divergence of `field`, which the output lacks
+fn lost(field: &str, expected: String) -> Divergence {
+    diverged(field, expected, "(none)".to_owned())
+}
+
+/// A light level in nits. `None` for 0, the value for unknown
+fn known_light(level: Option<u32>) -> Option<u32> {
+    level.filter(|level| *level > 0)
+}
+
+fn has_light_level(values: &Hdr10Info) -> bool {
+    values.max_cll.is_some() || values.max_fall.is_some()
+}
+
+fn has_mastering_display(values: &Hdr10Info) -> bool {
+    let luminance = values.min_luminance.is_some() || values.max_luminance.is_some();
+
+    luminance || values.mastering_primaries.is_some()
+}
+
+/// Whether `values` hold the primaries and the peak of a mastering
+/// display. An encoder writes no display without both
+fn has_writable_display(values: &Hdr10Info) -> bool {
+    values.mastering_primaries.is_some() && values.max_luminance.is_some()
+}
+
+/// Whether an encoder writes `values` into the stream. It writes a light
+/// level with a known value, and a mastering display with its primaries
+/// and its peak
+fn is_writable(values: &Hdr10Info) -> bool {
+    let light_level =
+        known_light(values.max_cll).is_some() || known_light(values.max_fall).is_some();
+
+    light_level || has_writable_display(values)
+}
+
+/// Whether two mastering displays have the same primaries and white
+/// point. Each coordinate may be one HEVC step off
+fn same_primaries(expected: MasteringPrimaries, actual: MasteringPrimaries) -> bool {
+    let coordinates = |primaries: MasteringPrimaries| {
+        let MasteringPrimaries {
+            red,
+            green,
+            blue,
+            white_point,
+        } = primaries;
+        [red, green, blue, white_point]
+            .into_iter()
+            .flat_map(|(x, y)| [x, y])
+    };
+
+    coordinates(expected)
+        .zip(coordinates(actual))
+        .all(|(expected, actual)| (actual - expected).abs() <= CHROMATICITY_SLACK)
+}
+
+/// `primaries` as `R(x, y) G(x, y) B(x, y) WP(x, y)`
+fn chromaticities(primaries: MasteringPrimaries) -> String {
+    let point = |(x, y): (f64, f64)| format!("({x}, {y})");
+    let MasteringPrimaries {
+        red,
+        green,
+        blue,
+        white_point,
+    } = primaries;
+
+    format!(
+        "R{} G{} B{} WP{}",
+        point(red),
+        point(green),
+        point(blue),
+        point(white_point)
+    )
+}
+
+/// The static HDR values of `video`. Each is the first frame's value when
+/// the probe read one there, and the container's otherwise
+fn static_values(video: &VideoTrack) -> Option<Hdr10Info> {
+    match (first_frame_hdr10(video), video.hdr10) {
+        (Some(frame), Some(container)) => Some(frame.filled_from(container)),
+        (frame, container) => frame.or(container),
+    }
 }
 
 #[cfg(test)]
@@ -242,8 +441,16 @@ mod tests {
     use crate::spec::{PictureCrop, Preset, ScaleToFit, VideoCodec};
     use crate::testing::{hdr10, x265_encode};
 
+    /// The BT.2020 primaries and the D65 white point
+    const BT2020: MasteringPrimaries = MasteringPrimaries {
+        red: (0.708, 0.292),
+        green: (0.17, 0.797),
+        blue: (0.131, 0.046),
+        white_point: (0.3127, 0.329),
+    };
+
     /// A probed 3840 by 2160 PQ picture of 1000 frames at 23.976 frames a
-    /// second, with its static values
+    /// second, with its static values in its container
     fn source() -> VideoTrack {
         let Track::Video(mut video) = hdr10(0) else {
             unreachable!()
@@ -263,12 +470,13 @@ mod tests {
             range: Some("tv".to_owned()),
         };
         video.chroma_location = Some("topleft".to_owned());
+        video.profile = Some("Main 10".to_owned());
         video.hdr10 = Some(Hdr10Info {
             max_cll: Some(1000),
             max_fall: Some(400),
             min_luminance: Some(0.005),
             max_luminance: Some(1000.0),
-            mastering_primaries: None,
+            mastering_primaries: Some(BT2020),
         });
         video.common.frames = Some(1000);
         video.common.duration_secs = Some(41.7);
@@ -319,14 +527,165 @@ mod tests {
             Vec::<String>::new()
         );
 
-        // a value the probe does not know is not checked
+        // a value the probe does not know is not checked. Without the first
+        // frame, the probe cannot know whether the stream lost the static
+        // values
         let mut unknown = source();
         unknown.pix_fmt = None;
         unknown.sample_aspect = None;
+        unknown.profile = None;
         unknown.hdr10 = None;
         unknown.common.frames = None;
         unknown.common.start_secs = None;
         assert_eq!(kept(x265_encode(), &unknown), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_static_values_the_written_track_lacks_are_lost() {
+        let mut bare = source();
+        bare.hdr10 = None;
+        bare.bitstream = Some(BitstreamInfo::default());
+        assert_eq!(
+            kept(x265_encode(), &bare),
+            [
+                "MaxCLL: expected 1000, got (none)",
+                "MaxFALL: expected 400, got (none)",
+                "mastering display floor: expected 0.005 nits, got (none)",
+                "mastering display peak: expected 1000 nits, got (none)",
+                "mastering display primaries: expected R(0.708, 0.292) G(0.17, 0.797) \
+                 B(0.131, 0.046) WP(0.3127, 0.329), got (none)",
+            ]
+        );
+
+        // the container holds the light level without its MaxFALL
+        let mut half_lit = source();
+        half_lit.hdr10.as_mut().unwrap().max_fall = None;
+        assert_eq!(
+            kept(x265_encode(), &half_lit),
+            ["MaxFALL: expected 400, got (none)"]
+        );
+
+        // 0 is the value for unknown
+        let mut unknown_light = source();
+        unknown_light.hdr10.as_mut().unwrap().max_cll = Some(0);
+        let mut written = source();
+        written.hdr10.as_mut().unwrap().max_cll = Some(0);
+        assert_eq!(
+            lines(x265_encode(), &unknown_light, &written, Some(0.0)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            kept(x265_encode(), &written),
+            ["MaxCLL: expected 1000, got (none)"]
+        );
+    }
+
+    #[test]
+    fn a_mastering_display_without_its_primaries_or_its_peak_is_never_lost() {
+        // ffmpeg leaves out the luminances of a display whose floor is above
+        // its peak. An encoder then writes no display
+        let mut swapped = source();
+        let values = swapped.hdr10.as_mut().unwrap();
+        (values.min_luminance, values.max_luminance) = (None, None);
+        let mut written = source();
+        let values = written.hdr10.as_mut().unwrap();
+        values.mastering_primaries = None;
+        (values.min_luminance, values.max_luminance) = (None, None);
+        assert_eq!(
+            lines(x265_encode(), &swapped, &written, Some(0.0)),
+            Vec::<String>::new()
+        );
+
+        // a bake's expectation has an L6 peak, and no primaries when its
+        // source had none
+        let mut unprimaried = source();
+        unprimaried.hdr10.as_mut().unwrap().mastering_primaries = None;
+        assert_eq!(
+            lines(x265_encode(), &unprimaried, &written, Some(0.0)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_primaries_may_be_one_step_off() {
+        // a step is 0.00002. 0.31268 is one step off, 0.31266 two
+        let with_white_x = |x: f64| {
+            let mut written = source();
+            let values = written.hdr10.as_mut().unwrap();
+            values.mastering_primaries.as_mut().unwrap().white_point.0 = x;
+            kept(x265_encode(), &written)
+        };
+        assert_eq!(with_white_x(0.31268), Vec::<String>::new());
+        assert_eq!(
+            with_white_x(0.31266),
+            [
+                "mastering display primaries: expected R(0.708, 0.292) G(0.17, 0.797) \
+                 B(0.131, 0.046) WP(0.3127, 0.329), got R(0.708, 0.292) G(0.17, 0.797) \
+                 B(0.131, 0.046) WP(0.31266, 0.329)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stream_that_lost_the_static_values_is_reported_by_its_first_frame() {
+        let mut framed = source();
+        framed.bitstream = Some(BitstreamInfo {
+            hdr10: framed.hdr10,
+            ..BitstreamInfo::default()
+        });
+        // mkvmerge wrote the values into the container all the same
+        let mut written = source();
+        written.bitstream = Some(BitstreamInfo::default());
+        assert_eq!(
+            lines(x265_encode(), &framed, &written, Some(0.0)),
+            ["static HDR10 in the stream: expected present, got (none)"]
+        );
+
+        // the probe did not read the written first frame
+        written.bitstream = None;
+        assert_eq!(
+            lines(x265_encode(), &framed, &written, Some(0.0)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_stream_s_siting_is_the_one_the_encode_gives_its_frames() {
+        let sited = |siting: &str| {
+            let mut video = source();
+            video.bitstream = Some(BitstreamInfo {
+                chroma_location: Some(siting.to_owned()),
+                ..BitstreamInfo::default()
+            });
+            video
+        };
+        assert_eq!(
+            lines(x265_encode(), &sited("topleft"), &sited("left"), Some(0.0)),
+            ["chroma siting in the stream: expected topleft, got left"]
+        );
+
+        // a source whose container says topleft and whose stream says
+        // nothing decodes as left. A scaled encode writes the container's
+        // siting
+        let scaled = VideoEncode {
+            scale: Some(ScaleToFit {
+                width: 1920,
+                height: 1080,
+            }),
+            ..x265_encode()
+        };
+        let mut written = sited("topleft");
+        (written.width, written.height) = (1920, 1080);
+        assert_eq!(
+            lines(scaled, &sited("left"), &written, Some(0.0)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_ten_bit_hevc_picture_is_labelled_main_10() {
+        let main = divergence_of(|v| v.profile = Some("Main".to_owned()));
+        assert_eq!(main, "HEVC profile: expected Main 10, got Main");
     }
 
     #[test]
@@ -396,7 +755,9 @@ mod tests {
     fn each_part_of_the_picture_and_its_colour_is_the_source_s() {
         let pix_fmt = divergence_of(|v| v.pix_fmt = Some("yuv420p".to_owned()));
         assert_eq!(pix_fmt, "pixel format: expected yuv420p10le, got yuv420p");
-        let depth = divergence_of(|v| v.bit_depth = Some(8));
+        // an 8-bit HEVC picture is labelled Main
+        let depth =
+            divergence_of(|v| (v.bit_depth, v.profile) = (Some(8), Some("Main".to_owned())));
         assert_eq!(depth, "bit depth: expected 10, got 8");
         let range = divergence_of(|v| v.color.range = Some("pc".to_owned()));
         assert_eq!(range, "colour range: expected tv, got pc");
@@ -431,10 +792,9 @@ mod tests {
             "mastering display floor: expected 0.005 nits, got 0.05 nits"
         );
 
-        // AV1 stores 0.005 nits as 82/16384, and may write no luminance
+        // AV1 stores 0.005 nits as 82/16384
         let mut written = source();
         written.hdr10.as_mut().unwrap().min_luminance = Some(0.005_004_882_812_5);
-        written.hdr10.as_mut().unwrap().max_luminance = None;
         assert_eq!(kept(x265_encode(), &written), Vec::<String>::new());
 
         // a floor of 0.0001 nits is 1.6 of AV1's steps. AV1 stores it as 2
@@ -466,6 +826,20 @@ mod tests {
             kept(x265_encode(), &written),
             ["MaxCLL: expected 1000, got 300"]
         );
+
+        // a first frame with a light level and no mastering display keeps the
+        // container's display
+        let mut written = source();
+        let light_level = Hdr10Info {
+            max_cll: Some(1000),
+            max_fall: Some(400),
+            ..Hdr10Info::default()
+        };
+        written.bitstream = Some(BitstreamInfo {
+            hdr10: Some(light_level),
+            ..BitstreamInfo::default()
+        });
+        assert_eq!(kept(x265_encode(), &written), Vec::<String>::new());
     }
 
     #[test]
@@ -527,7 +901,7 @@ mod tests {
             Vec::<String>::new()
         );
 
-        bare.bit_depth = Some(8);
+        (bare.bit_depth, bare.profile) = (Some(8), Some("Main".to_owned()));
         assert_eq!(
             lines(x265_encode(), &source(), &bare, None),
             ["bit depth: expected 10, got 8"]

@@ -47,6 +47,7 @@ expression: json_report(&info)
         "turned_by_container": false,
         "pix_fmt": "yuv420p",
         "bit_depth": 8,
+        "profile": "High",
         "frame_rate": {
           "num": 24000,
           "den": 1001
@@ -71,6 +72,7 @@ expression: json_report(&info)
             "matrix": null,
             "range": null
           },
+          "chroma_location": "left",
           "interlaced": false
         },
         "rpu": null,

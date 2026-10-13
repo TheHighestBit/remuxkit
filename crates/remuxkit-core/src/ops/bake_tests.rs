@@ -364,17 +364,18 @@ fn baked_film() -> MediaInfo {
     baked
 }
 
+/// What `remux::verify` reports of `output`, written for `spec` from
+/// `probe`
+fn verified(spec: &RemuxSpec, probe: &MediaInfo, output: &MediaInfo) -> Vec<String> {
+    let divergences = remux::verify(spec, &plan_context(probe), output);
+
+    divergences.iter().map(ToString::to_string).collect()
+}
+
 #[test]
 fn a_baked_track_is_described_and_verified_by_the_l6_of_its_fel() {
     let probe = film();
     let spec = baking(&probe, DvTarget::Profile81, None);
-    let verified = |output: &MediaInfo| {
-        let divergences = remux::verify(&spec, &plan_context(&probe), output);
-        divergences
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-    };
 
     // mkvmerge is given the L6 values for the header
     let graph = compiled(&spec, &probe);
@@ -392,7 +393,7 @@ fn a_baked_track_is_described_and_verified_by_the_l6_of_its_fel() {
     }
 
     let done = baked_film();
-    assert_eq!(verified(&done), Vec::<String>::new());
+    assert_eq!(verified(&spec, &probe, &done), Vec::<String>::new());
 
     // a mapping left on would map the baked picture again
     let mut mapped = done.clone();
@@ -400,7 +401,7 @@ fn a_baked_track_is_described_and_verified_by_the_l6_of_its_fel() {
         video.rpu.as_mut().unwrap().mapped = true
     });
     assert_eq!(
-        verified(&mapped),
+        verified(&spec, &probe, &mapped),
         ["track 0 RPU mapping: expected identity, got mapped"]
     );
 
@@ -411,12 +412,45 @@ fn a_baked_track_is_described_and_verified_by_the_l6_of_its_fel() {
         video.header.as_mut().unwrap().default_duration = Some(41_708_000);
     });
     assert_eq!(
-        verified(&as_the_base_layer),
+        verified(&spec, &probe, &as_the_base_layer),
         [
             "track 0 max content light: expected 5183, got 1000",
             "track 0 max frame light: expected 1180, got 400",
             "track 0 max luminance: expected 4000, got 1000",
         ]
+    );
+
+    // a GPU encoder writes none of the L6 values into a bake's stream
+    let mut unvalued = done.clone();
+    edit_video(&mut unvalued, |video| {
+        video.hdr10 = None;
+        video.bitstream.as_mut().unwrap().hdr10 = None;
+    });
+    let lost = [
+        "track 0 MaxCLL: expected 5183, got (none)",
+        "track 0 MaxFALL: expected 1180, got (none)",
+        "track 0 mastering display floor: expected 0.005 nits, got (none)",
+        "track 0 mastering display peak: expected 4000 nits, got (none)",
+        "track 0 mastering display primaries: expected R(0.68, 0.32) G(0.265, 0.69) \
+         B(0.15, 0.06) WP(0.3127, 0.329), got (none)",
+    ];
+    assert_eq!(verified(&spec, &probe, &unvalued), lost);
+
+    // a source whose first frame was read expects the values in the
+    // stream as well
+    let mut framed = film();
+    edit_video(&mut framed, |video| {
+        video.bitstream = Some(BitstreamInfo {
+            dv_rpu: true,
+            hdr10: video.hdr10,
+            ..BitstreamInfo::default()
+        });
+    });
+    let framed_spec = baking(&framed, DvTarget::Profile81, None);
+    let stream = "track 0 static HDR10 in the stream: expected present, got (none)";
+    assert_eq!(
+        verified(&framed_spec, &framed, &unvalued),
+        [&lost[..], &[stream]].concat()
     );
 }
 

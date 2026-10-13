@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use super::Step;
 use super::graph::{Graph, Node};
 use crate::backends::ffmpeg::bake::{StaticHdr10, bake_args};
+use crate::backends::ffmpeg::known_siting;
 use crate::backends::mkvmerge;
 use crate::dovi;
 use crate::fel::bake::{Bake, BakeMeasurement};
@@ -149,17 +150,23 @@ pub(crate) fn baked_hdr10(source: &VideoTrack, written_level6: Option<Level6>) -
 }
 
 /// Gives `video` the static HDR10 metadata of its bake, in the container's
-/// record, in the frames' SEI and in mkvmerge's header. `written_level6`
-/// is the L6 the spec writes into the track's RPUs. The header gets only
-/// the values it already holds. The steps after a bake describe the baked
-/// track by `video`. Verify checks the output's track against it. Plan no
-/// bake from it. Its HDR10 metadata already holds the L6 values, so its
-/// FEL no longer reads as brighter
+/// record, in the frames' SEI and in mkvmerge's header. The first frame
+/// also gets the chroma siting the source's container declares. The bake
+/// gives its raw frames that siting. `written_level6` is the L6 the spec
+/// writes into the track's RPUs. The header gets only the values it
+/// already holds. The steps after a bake describe the baked track by
+/// `video`. Verify checks the output's track against it. Plan no bake
+/// from it. Its HDR10 metadata already holds the L6 values, so its FEL
+/// no longer reads as brighter
 fn describe_as_baked(video: &mut VideoTrack, written_level6: Option<Level6>) {
     let hdr10 = baked_hdr10(video, written_level6);
     video.hdr10 = Some(hdr10);
+    let siting = known_siting(video).map(str::to_owned);
     if let Some(bitstream) = &mut video.bitstream {
         bitstream.hdr10 = Some(hdr10);
+        if let Some(siting) = siting {
+            bitstream.chroma_location = Some(siting);
+        }
     }
 
     if let Some(header) = &mut video.header {

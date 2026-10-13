@@ -47,6 +47,7 @@ expression: json_report(&info)
         "turned_by_container": false,
         "pix_fmt": "yuv420p10le",
         "bit_depth": 10,
+        "profile": "Main 10",
         "frame_rate": {
           "num": 24000,
           "den": 1001
@@ -117,6 +118,7 @@ expression: json_report(&info)
             "matrix": "bt2020nc",
             "range": "tv"
           },
+          "chroma_location": "topleft",
           "interlaced": false
         },
         "rpu": null,

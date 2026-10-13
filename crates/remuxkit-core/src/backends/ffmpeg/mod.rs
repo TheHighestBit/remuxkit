@@ -371,8 +371,24 @@ fn crop_filter((width, height): (u32, u32), left: u32, top: u32) -> String {
 
 /// The chroma siting of `source` by ffprobe's name. `None` when it is
 /// unknown or unspecified
-fn known_siting(source: &VideoTrack) -> Option<&str> {
-    (source.chroma_location.as_deref()).filter(|siting| KNOWN_SITINGS.contains(siting))
+pub(crate) fn known_siting(source: &VideoTrack) -> Option<&str> {
+    (source.chroma_location.as_deref()).filter(|siting| is_known_siting(siting))
+}
+
+/// Whether `siting` names a chroma siting by ffprobe's name. `unknown` and
+/// `unspecified` name none
+pub(crate) fn is_known_siting(siting: &str) -> bool {
+    KNOWN_SITINGS.contains(&siting)
+}
+
+/// The chroma siting an encode of `source` gives its frames. An encode
+/// that scales gives them the source's own siting. `None` when the
+/// encode leaves the frames' siting as the decoder gave it
+pub(crate) fn encode_siting(encode: VideoEncode, source: &VideoTrack) -> Option<&str> {
+    let (_, scale) = crop_and_scale(encode, source);
+
+    // TODO: a GPU encode writes the source's siting through hevc_metadata
+    scale.and(known_siting(source))
 }
 
 /// A colour value of `source`: the stream's, else the container's.

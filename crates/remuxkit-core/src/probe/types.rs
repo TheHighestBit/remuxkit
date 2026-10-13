@@ -226,6 +226,7 @@ pub struct RawFrame {
     pub color_space: Option<String>,     // "bt2020nc"
     pub color_primaries: Option<String>, // "bt2020"
     pub color_transfer: Option<String>,  // "smpte2084"
+    pub chroma_location: Option<String>, // "topleft"
 
     #[serde(default)]
     pub side_data_list: Vec<RawFrameSideData>,
@@ -581,7 +582,10 @@ pub struct VideoTrack {
     /// matrix. ffmpeg applies the matrix to the picture it decodes
     pub turned_by_container: bool,
     pub pix_fmt: Option<String>,
-    pub bit_depth: Option<u8>,        // from bits_per_raw_sample
+    pub bit_depth: Option<u8>, // from bits_per_raw_sample
+    /// The codec profile the stream declares by ffprobe's name, such as
+    /// `Main 10`
+    pub profile: Option<String>,
     pub frame_rate: Option<Rational>, // r_frame_rate
     pub color: ColorInfo,
     pub chroma_location: Option<String>, // "left", "topleft"
@@ -649,6 +653,9 @@ pub struct BitstreamInfo {
     pub dv_rpu: bool,             // Dolby Vision RPUs actually in the frames
     pub hdr10: Option<Hdr10Info>, // static HDR10 metadata carried as SEI
     pub color: ColorInfo,
+    /// The chroma siting the stream itself declares. An HEVC stream that
+    /// declares none decodes as `left`
+    pub chroma_location: Option<String>,
     pub interlaced: bool,
 }
 
@@ -723,6 +730,17 @@ pub struct MasteringPrimaries {
 }
 
 impl Hdr10Info {
+    /// These values, each missing one taken from `fallback`
+    pub fn filled_from(self, fallback: Hdr10Info) -> Hdr10Info {
+        Hdr10Info {
+            max_cll: self.max_cll.or(fallback.max_cll),
+            max_fall: self.max_fall.or(fallback.max_fall),
+            min_luminance: self.min_luminance.or(fallback.min_luminance),
+            max_luminance: self.max_luminance.or(fallback.max_luminance),
+            mastering_primaries: self.mastering_primaries.or(fallback.mastering_primaries),
+        }
+    }
+
     /// The L6 fallback values of these, for a generated RPU. `None` without
     /// the mastering display's range. A missing MaxCLL or MaxFALL is 0, the
     /// value for unknown

@@ -37,6 +37,7 @@ impl From<RawFrame> for BitstreamInfo {
                 matrix: f.color_space,
                 range: f.color_range,
             },
+            chroma_location: f.chroma_location,
         }
     }
 }
@@ -311,6 +312,7 @@ impl From<RawStream> for Track {
                         .bits_per_raw_sample
                         .and_then(|b| u8::try_from(b).ok())
                         .or_else(|| raw.pix_fmt.as_deref().and_then(pix_fmt_bit_depth)),
+                    profile: raw.profile.clone(),
                     frame_rate: raw.r_frame_rate.filter(|r| r.den != 0 && r.num != 0),
                     color: ColorInfo {
                         primaries: raw.color_primaries.clone(),

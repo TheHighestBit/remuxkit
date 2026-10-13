@@ -6,8 +6,8 @@ use crate::copy::{Encoding, Rewrite};
 use crate::matroska::OutputTrack;
 use crate::ops::graph::Graph;
 use crate::probe::{
-    BitstreamInfo, ContainerCrop, DoviInfo, DvProfile, HdrFormat, MediaInfo, RpuInfo, Track,
-    TrackHeader, TrackKind, VideoTrack,
+    BitstreamInfo, ContainerCrop, DoviInfo, DvProfile, Hdr10Info, HdrFormat, MediaInfo, RpuInfo,
+    Track, TrackHeader, TrackKind, VideoTrack,
 };
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, Extraction, Hdr10Plus,
@@ -601,6 +601,23 @@ fn a_kept_encode_is_verified_against_its_source_and_its_encode() {
             "track 0 Dolby Vision: expected P8.1, got HDR10",
             "track 0 RPU profile: expected 8, got (none)",
             "track 0 HDR10+: expected present, got (none)",
+        ]
+    );
+
+    // an encode that lost the light level of its source
+    let mut lit = probe.clone();
+    edit_video(&mut lit, |video| {
+        video.hdr10 = Some(Hdr10Info {
+            max_cll: Some(1000),
+            max_fall: Some(400),
+            ..Hdr10Info::default()
+        });
+    });
+    assert_eq!(
+        verified(&encoding(&lit, scaled), &lit, &done),
+        [
+            "track 0 MaxCLL: expected 1000, got (none)",
+            "track 0 MaxFALL: expected 400, got (none)",
         ]
     );
 }

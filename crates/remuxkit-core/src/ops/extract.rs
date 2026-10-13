@@ -1075,6 +1075,55 @@ mod tests {
     }
 
     #[test]
+    fn an_encoded_stream_must_keep_its_source_s_static_values() {
+        use crate::probe::{BitstreamInfo, Hdr10Info};
+        use crate::testing::x265_encode;
+
+        let intents = Intents::Video(VideoIntents {
+            encode: Some(x265_encode()),
+            ..VideoIntents::default()
+        });
+        let Track::Video(mut source) = crate::testing::hdr10(0) else {
+            unreachable!()
+        };
+        source.hdr10 = Some(Hdr10Info {
+            max_cll: Some(1000),
+            ..Hdr10Info::default()
+        });
+        let stream = |hdr10: Option<Hdr10Info>| {
+            let mut file = info(vec![crate::testing::hdr10(0)]);
+            file.container.format = Some("hevc".to_owned());
+            let Track::Video(v) = &mut file.tracks[0] else {
+                unreachable!()
+            };
+            v.bitstream = Some(BitstreamInfo {
+                hdr10,
+                ..BitstreamInfo::default()
+            });
+            Found::Probed(file)
+        };
+        let matroska = crate::testing::matroska_info(Vec::new()).container;
+        let check = |found: Found| {
+            let made = Made::FromVideoIntents(&intents, &source, &matroska);
+            track_check(
+                "clip.hevc",
+                TrackKind::Video,
+                "hevc",
+                Some(made),
+                found,
+                &HdrMetadataFiles::new(),
+            )
+            .map(|d| d.to_string())
+        };
+
+        assert_eq!(check(stream(source.hdr10)), None);
+        assert_eq!(
+            check(stream(None)).as_deref(),
+            Some("extracted clip.hevc MaxCLL: expected 1000, got (none)")
+        );
+    }
+
+    #[test]
     fn an_encoded_file_must_be_what_its_encode_asks() {
         use crate::spec::{AudioCodec, Downmix};
 

@@ -283,6 +283,7 @@ pub fn video(index: u32) -> Track {
         turned_by_container: false,
         pix_fmt: None,
         bit_depth: None,
+        profile: None,
         frame_rate: None,
         color: ColorInfo::default(),
         chroma_location: None,
