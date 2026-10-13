@@ -8,9 +8,10 @@ use crate::spec::{VideoEncode, VideoEncoder};
 /// The name a GPU encode's run gives the device it encodes on
 pub(super) const ENCODE_DEVICE: &str = "enc";
 
-/// AMF's keyframe interval, in frames. AMF's own default is 30. At 250,
-/// AMF's files came out 2 to 5 % smaller at the same QP
-const AMF_KEYFRAME_INTERVAL: &str = "250";
+/// The keyframe interval, in frames, that AMF and VideoToolbox are given.
+/// AMF's own default is 30. VideoToolbox takes ffmpeg's default of 12.
+/// At 250, AMF's files came out 2 to 5 % smaller at the same QP
+const KEYFRAME_INTERVAL: &str = "250";
 
 /// The arguments that pick the encoder of `encode` and set its quality, its
 /// preset and its profile. The encode is the output's `n`th video encode.
@@ -47,7 +48,7 @@ pub(super) fn encoder_args(encode: VideoEncode, ten_bit: bool, n: usize) -> Vec<
             stream_option("qp_i", quality),
             stream_option("qp_p", quality),
             stream_option("quality", "quality"),
-            stream_option("g", AMF_KEYFRAME_INTERVAL),
+            stream_option("g", KEYFRAME_INTERVAL),
         ]),
         // without `-qp`, ffmpeg's Vulkan encode runs at the driver's lowest
         // QP, whatever the log says. RADV before Mesa 26.1 takes its preset
@@ -70,6 +71,7 @@ pub(super) fn encoder_args(encode: VideoEncode, ten_bit: bool, n: usize) -> Vec<
             stream_option("q", quality),
             stream_option("bf", "2"),
             stream_option("allow_sw", "0"),
+            stream_option("g", KEYFRAME_INTERVAL),
         ]),
     }
 
@@ -289,6 +291,7 @@ mod tests {
                 "-q:v:0", "70",
                 "-bf:v:0", "2",
                 "-allow_sw:v:0", "0",
+                "-g:v:0", "250",
                 "-profile:v:0", "main10",
             ]
         );

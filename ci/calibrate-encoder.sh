@@ -87,7 +87,8 @@ videotoolbox)
     device_args=()
     frame_filters=format=p010le
     set_encoder_args() {
-        encoder_args=(-c:v hevc_videotoolbox -q:v "$1" -bf 2 -allow_sw 0 -profile:v main10)
+        encoder_args=(-c:v hevc_videotoolbox -q:v "$1" -bf 2 -allow_sw 0 -g 250
+            -profile:v main10)
     }
     ;;
 *)

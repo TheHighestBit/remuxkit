@@ -289,7 +289,7 @@ impl VideoEncoder {
             (VideoEncoder::Cpu, VideoCodec::Av1) => lower_keeps_more("CRF", 1..=63, 25),
             // a GPU encoder's start keeps as much of the picture as x265
             // `slow` at CRF 18. ffmpeg reads a CQ of 0 as automatic
-            // TODO: Quick Sync's, VA-API's and VideoToolbox's starts, measured on their GPUs
+            // TODO: Quick Sync's and VA-API's starts, measured on their GPUs
             (VideoEncoder::Nvenc, _) => lower_keeps_more("CQ", 1..=51, 22),
             (VideoEncoder::Amf, _) => lower_keeps_more("QP", 0..=51, 17),
             (VideoEncoder::Vulkan, _) => lower_keeps_more("QP", 0..=51, 16),
