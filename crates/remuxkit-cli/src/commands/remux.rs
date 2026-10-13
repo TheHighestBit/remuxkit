@@ -153,7 +153,7 @@ fn hint(spec: &RemuxSpec, errors: &[SpecError]) -> Option<&'static str> {
 }
 
 /// A section label
-fn label(th: &Theme, name: &str) -> String {
+pub(super) fn label(th: &Theme, name: &str) -> String {
     format!("{}\n", th.paint(DIM, format!("{name}:")))
 }
 

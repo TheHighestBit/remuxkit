@@ -11,7 +11,7 @@ use remuxkit_core::spec::{
     PictureCrop, Preset, Rational, ScaleToFit, TrackRef, TrackSync, VideoCodec, VideoEncode,
     X265Preset,
 };
-use remuxkit_core::tools::Tools;
+use remuxkit_core::tools::{DecodeOn, Tools};
 
 #[derive(Parser)]
 #[allow(clippy::large_enum_variant)]
@@ -91,11 +91,10 @@ enum Cli {
         color: ColorMode,
     },
 
-    /// List the GPUs a track can decode on for a measurement
+    /// List what a track can decode on for a measurement or a bake
     ///
-    /// `--decode-gpu` takes any part of a listed name.
-    #[cfg(not(target_os = "macos"))]
-    Gpus {
+    /// `--decode-on` takes `cpu`, or any part of a listed GPU's name.
+    Devices {
         #[command(flatten)]
         tools: ToolArgs,
 
@@ -105,8 +104,8 @@ enum Cli {
     },
 }
 
-/// Explicit tool locations, overriding discovery. Also the GPU that
-/// decodes a measured track
+/// Explicit tool locations, overriding discovery. Also what decodes a
+/// measured or a baked track
 #[derive(clap::Args)]
 struct ToolArgs {
     /// The ffprobe executable to use
@@ -133,13 +132,12 @@ struct ToolArgs {
     #[arg(long)]
     mediainfo: Option<PathBuf>,
 
-    /// The GPU that decodes a track for a measurement. Any part of its name
-    /// picks it. The `gpus` command lists the names. By default the first
-    /// discrete GPU decodes
-    // macOS picks the GPU itself
-    #[cfg(not(target_os = "macos"))]
-    #[arg(long, value_name = "NAME")]
-    decode_gpu: Option<String>,
+    /// What decodes a track for a measurement or a bake. `cpu` is the CPU.
+    /// Any part of a GPU's name picks that GPU. The `devices` command lists
+    /// the names. By default the first discrete GPU decodes. On macOS
+    /// VideoToolbox picks the GPU, so the value can only be `cpu`
+    #[arg(long, value_name = "cpu|NAME", value_parser = parse_decode_on)]
+    decode_on: Option<DecodeOn>,
 }
 
 impl ToolArgs {
@@ -163,10 +161,8 @@ impl ToolArgs {
         if let Some(p) = self.mediainfo {
             tools.mediainfo = p;
         }
-        // TODO: `--decode-on cpu|NAME` takes the place of `--decode-gpu`
-        #[cfg(not(target_os = "macos"))]
-        if let Some(gpu) = self.decode_gpu {
-            tools.decode_on = remuxkit_core::tools::DecodeOn::Gpu(gpu);
+        if let Some(decode_on) = self.decode_on {
+            tools.decode_on = decode_on;
         }
 
         tools
@@ -726,6 +722,24 @@ const EXTRACT_EXAMPLES: &str = "Examples:
   The video encoded to AV1, as an IVF file beside the input:
       remuxkit-cli extract in.mkv --encode 0:av1,28";
 
+/// "cpu" or "CPU" -> Cpu, "RTX" -> Gpu("RTX"). macOS refuses a GPU's
+/// name, since VideoToolbox picks the GPU there
+fn parse_decode_on(s: &str) -> Result<DecodeOn, String> {
+    if s.eq_ignore_ascii_case("cpu") {
+        return Ok(DecodeOn::Cpu);
+    }
+    if cfg!(target_os = "macos") {
+        return Err(format!(
+            "`{s}` is not `cpu`; VideoToolbox picks the GPU on macOS"
+        ));
+    }
+    if s.trim().is_empty() {
+        return Err("expected `cpu` or a GPU's name".to_owned());
+    }
+
+    Ok(DecodeOn::Gpu(s.to_owned()))
+}
+
 /// "3:eng" -> (3, "eng"), "A0:en" -> (A0, "en"); the value may be empty
 /// ("3:") and may itself contain colons
 fn parse_ref_value(s: &str) -> Result<(TrackRef, String), String> {
@@ -1128,12 +1142,11 @@ async fn main() -> anyhow::Result<()> {
             tools.verify().await?;
             commands::extract::run(&tools, path, opts).await?;
         }
-        #[cfg(not(target_os = "macos"))]
-        Cli::Gpus { tools, color } => {
+        Cli::Devices { tools, color } => {
             apply_color(color);
             let tools = tools.resolve();
             tools.verify().await?;
-            commands::gpus::run(&tools).await;
+            commands::devices::run(&tools).await;
         }
     }
 
@@ -1228,6 +1241,18 @@ mod tests {
         );
         assert!(parse_ref_value("eng").is_err());
         assert!(parse_ref_value("x:eng").is_err());
+    }
+
+    #[test]
+    fn parses_the_decode_on_cli_option() {
+        assert_eq!(parse_decode_on("cpu"), Ok(DecodeOn::Cpu));
+        assert_eq!(parse_decode_on("CPU"), Ok(DecodeOn::Cpu));
+        if cfg!(target_os = "macos") {
+            assert!(parse_decode_on("RTX").is_err());
+        } else {
+            assert_eq!(parse_decode_on("RTX"), Ok(DecodeOn::Gpu("RTX".to_owned())));
+            assert!(parse_decode_on(" ").is_err());
+        }
     }
 
     #[test]
