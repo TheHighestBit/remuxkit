@@ -9,7 +9,7 @@ use iced::{Task, window};
 use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobError, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
-use remuxkit_core::tools::{DecodeOn, Tools};
+use remuxkit_core::tools::Tools;
 use remuxkit_core::{plan, spec};
 use tokio::sync::mpsc;
 
@@ -39,7 +39,7 @@ impl App {
                 Task::none()
             }
             Message::DecodeGpusListed(gpus) => {
-                self.decode_gpus = gpus;
+                self.decode_gpus = Some(gpus);
                 Task::none()
             }
             Message::AddFiles => self.dialog(pick_files, Message::FilesPicked),
@@ -216,8 +216,8 @@ impl App {
                     None => Task::none(),
                 }
             }
-            Message::Workbench(workbench::Message::PickDecodeGpu(name)) => {
-                self.tools.decode_on = DecodeOn::Gpu(name);
+            Message::Workbench(workbench::Message::PickDecodeOn(decode_on)) => {
+                self.tools.decode_on = decode_on;
                 Task::none()
             }
             Message::Workbench(workbench::Message::DetectCrop(track)) => {

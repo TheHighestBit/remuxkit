@@ -11,7 +11,7 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec;
-use remuxkit_core::tools::{DecodeGpu, DecodeOn, Tools};
+use remuxkit_core::tools::{DecodeGpu, Tools};
 use tokio::sync::Semaphore;
 
 use crate::covers::{Cover, CoverKey, Covers};
@@ -64,9 +64,9 @@ pub struct App {
     tools: Tools,
     /// `None` until the boot-time check returns
     tools_check: Option<Result<(), Arc<Error>>>,
-    /// The GPUs a measured track can decode on. Empty until they are
-    /// listed
-    decode_gpus: Vec<DecodeGpu>,
+    /// The GPUs a measured or a baked track can decode on. `None` until
+    /// they are listed
+    decode_gpus: Option<Vec<DecodeGpu>>,
     probe_limit: Arc<Semaphore>,
     files: Files,
     /// Files whose jobs wait for the single job slot, in start order
@@ -217,7 +217,7 @@ impl App {
             width: WINDOW_SIZE.width,
             tools,
             tools_check: None,
-            decode_gpus: Vec::new(),
+            decode_gpus: None,
             probe_limit: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
             files: Files::default(),
             queue: VecDeque::new(),
@@ -363,20 +363,16 @@ impl App {
                 }),
             ) => {
                 let (context, edits) = (session.context(), session.edits());
-                let decode_gpu = workbench::DecodeGpuChoice {
-                    gpus: &self.decode_gpus,
-                    // TODO: the picker lists the default entry and the CPU
-                    picked: match &self.tools.decode_on {
-                        DecodeOn::Gpu(name) => Some(name.as_str()),
-                        DecodeOn::Default | DecodeOn::Cpu => None,
-                    },
+                let decode_on = workbench::DecodeOnFacts {
+                    gpus: self.decode_gpus.as_deref(),
+                    picked: &self.tools.decode_on,
                 };
                 workbench::processing(
                     pane,
                     context,
                     edits,
                     crop_detections,
-                    decode_gpu,
+                    decode_on,
                     &self.focus,
                 )
                 .map(Message::Workbench)

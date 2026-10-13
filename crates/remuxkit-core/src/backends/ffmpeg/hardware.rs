@@ -129,7 +129,7 @@ pub(crate) fn hardware_decoder(
         DecodeOn::Gpu(name) => Some(name.as_str()),
     };
     if cfg!(target_os = "macos") {
-        return Ok(platform_decoder(ffmpeg, HardwareApi::VideoToolbox, cancel));
+        return Ok(platform_decoder(ffmpeg, cancel));
     }
 
     let listed = run_vulkan_probe(ffmpeg, None, cancel);
@@ -156,13 +156,27 @@ pub(crate) fn hardware_decoder(
         ));
     }
 
-    if cfg!(windows) {
-        Ok(platform_decoder(ffmpeg, HardwareApi::D3d11va, cancel))
+    Ok(platform_decoder(ffmpeg, cancel))
+}
+
+/// The hardware API of this platform that picks the GPU itself. `None` on
+/// a platform without one
+fn platform_api() -> Option<HardwareApi> {
+    if cfg!(target_os = "macos") {
+        Some(HardwareApi::VideoToolbox)
+    } else if cfg!(windows) {
+        Some(HardwareApi::D3d11va)
     } else if cfg!(target_os = "linux") {
-        Ok(platform_decoder(ffmpeg, HardwareApi::Vaapi, cancel))
+        Some(HardwareApi::Vaapi)
     } else {
-        Ok(None)
+        None
     }
+}
+
+/// How a job names the decoder of this platform's own hardware API. `CPU`
+/// on a platform without one
+pub(crate) fn platform_decoder_name() -> &'static str {
+    platform_api().map_or(SOFTWARE_DECODER, HardwareApi::label)
 }
 
 /// The GPUs whose Vulkan decodes HEVC, in the order ffmpeg's Vulkan lists
@@ -210,13 +224,11 @@ pub(crate) fn device_setup_failed(errors: &[String]) -> bool {
         .any(|error| error.contains(DEVICE_SETUP_FAILED))
 }
 
-/// The decoder of `api`, which picks its own GPU. `None` when ffmpeg opens
-/// no device of `api`
-fn platform_decoder(
-    ffmpeg: &Path,
-    api: HardwareApi,
-    cancel: &AtomicBool,
-) -> Option<HardwareDecoder> {
+/// The decoder of this platform's own hardware API. The API picks the
+/// GPU. `None` on a platform without such an API, or when ffmpeg opens no
+/// device of it
+fn platform_decoder(ffmpeg: &Path, cancel: &AtomicBool) -> Option<HardwareDecoder> {
+    let api = platform_api()?;
     let opens = probe_log(ffmpeg, api.ffmpeg_name(), "error", cancel).is_some();
 
     opens.then(|| HardwareDecoder {

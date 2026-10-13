@@ -7,6 +7,7 @@ use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
 use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection};
+use remuxkit_core::tools::DecodeOn;
 
 use crate::covers::Covers;
 use crate::files::{self, FileEntry, FileId, JobState, Probe};
@@ -36,7 +37,7 @@ pub use processing::Scope;
 #[cfg(test)]
 pub use processing::Side;
 use processing::{AudioEdit, Pane, SyncField};
-pub use processing::{BACK, DecodeGpuChoice, HdrFilePurpose, VideoEdit, processing};
+pub use processing::{BACK, DecodeOnFacts, HdrFilePurpose, VideoEdit, processing};
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
@@ -277,9 +278,9 @@ pub enum Message {
     PickFile(TrackRef, HdrFilePurpose),
     /// Find the black bars of a video track. The app runs the detection
     DetectCrop(TrackRef),
-    /// Decode measured tracks on the GPU of this name. Every job that
-    /// starts after the pick uses it. The app holds the choice
-    PickDecodeGpu(String),
+    /// Decode measured and baked tracks on this. Every job that starts
+    /// after the pick uses it. The app holds the choice
+    PickDecodeOn(DecodeOn),
     /// A track's intents as edited; an empty set takes the entry out
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),

@@ -18,7 +18,8 @@ use tokio::task::JoinHandle;
 
 pub(crate) use crop_detect::detect_crop;
 pub(crate) use hardware::{
-    HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder, vulkan_decode_gpus,
+    HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
+    platform_decoder_name, vulkan_decode_gpus,
 };
 pub(crate) use log::Log;
 

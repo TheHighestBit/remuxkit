@@ -99,6 +99,14 @@ impl Tools {
     }
 }
 
+/// How a job names the decoder of this platform's own hardware API, such
+/// as `VideoToolbox`. `DecodeOn::Default` decodes on it when no
+/// [`DecodeGpu`] has `decodes_by_default` set. `CPU` on a platform without
+/// such an API
+pub fn platform_decoder_name() -> &'static str {
+    crate::backends::ffmpeg::platform_decoder_name()
+}
+
 /// A GPU a measured track can decode on
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeGpu {

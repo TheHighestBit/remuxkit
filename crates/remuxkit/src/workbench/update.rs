@@ -146,7 +146,7 @@ pub fn update(
         | Message::ChooseExtract(_)
         | Message::PickFile(..)
         | Message::DetectCrop(_)
-        | Message::PickDecodeGpu(_)
+        | Message::PickDecodeOn(_)
         // a key is the message of the row it acts on, sent above
         | Message::TableKey(_)
         | Message::PlaceCursor => {}

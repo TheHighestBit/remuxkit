@@ -15,7 +15,6 @@ use remuxkit_core::spec::{
     TrackSelection, VideoCodec, VideoEncode, VideoIntents, bake_measures_hdr10plus,
     carries_hdr10plus, carries_rpu, class_offers, encode_rules_out, offers, starting_rpu, targets,
 };
-use remuxkit_core::tools::DecodeGpu;
 
 use super::Message;
 use super::rows::extract_pill;
@@ -25,12 +24,15 @@ use crate::theme::{self, Element, Theme};
 use crate::widgets::stop::Choices;
 use crate::widgets::{self, hairline, mono};
 
+mod decode_on;
 mod dolby_vision;
 mod encode;
 mod hdr10plus;
 mod sync;
 mod video_encode;
 
+pub use decode_on::DecodeOnFacts;
+use decode_on::decode_on_picker;
 pub use dolby_vision::{Area, RpuSourceChoice};
 pub use encode::AudioEdit;
 pub(super) use encode::{audio_edited, starting_derived_encode};
@@ -41,7 +43,6 @@ pub use sync::SyncField;
 
 /// The stop of `‹ back`
 pub const BACK: Id = Id::new("processing.back");
-const DECODE_GPU: Id = Id::new("processing.decode_gpu");
 
 /// One control of a video section
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,28 +554,17 @@ impl Pane {
     }
 }
 
-/// The GPUs a measured track can decode on, and the one picked
-#[derive(Debug, Clone, Copy)]
-pub struct DecodeGpuChoice<'a> {
-    /// Empty while the GPUs are being listed, on macOS, and when no GPU
-    /// decodes HEVC through Vulkan
-    pub gpus: &'a [DecodeGpu],
-    /// The name of the GPU picked. `None` is the default GPU
-    pub picked: Option<&'a str>,
-}
-
 /// The right pane while a track or a class is being edited: `‹ back · #0
 /// VIDEO · PROCESSING` or `‹ back · all SUBTITLES · PROCESSING`, then
 /// every transform it is offered, in one frame. `crop_detections` holds
-/// the file's crop detections, by track. A video pane ends with the GPU
-/// picker in a frame of its own. The picker shows only when `decode_gpu`
-/// has a GPU
+/// the file's crop detections, by track. A video pane ends with the
+/// `Decode on` picker in a frame of its own
 pub fn processing<'a>(
     pane: &Pane,
     context: &'a PlanContext,
     edits: &'a Edits,
     crop_detections: &HashMap<TrackRef, CropDetection>,
-    decode_gpu: DecodeGpuChoice<'_>,
+    decode_on: DecodeOnFacts<'_>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let PlanContext { sources, files } = context;
@@ -631,36 +621,19 @@ pub fn processing<'a>(
     sections.pop();
 
     let mut body = column![heading, panel(column(sections))].spacing(12);
-    if kind == Some(TrackKind::Video) && !decode_gpu.gpus.is_empty() {
-        body = body.push(panel(decode_gpu_picker(focus, decode_gpu)));
+    if kind == Some(TrackKind::Video) {
+        body = body.push(panel(decode_on_picker(focus, decode_on)));
     }
 
     body.into()
 }
 
-/// A frame of the pane. It holds the sections or the GPU picker
+/// A frame of the pane. It holds the sections or the `Decode on` picker
 fn panel<'a>(body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(body)
         .padding(1)
         .style(theme::container::panel)
         .into()
-}
-
-/// The picker of the GPU that decodes measured tracks. It shows the
-/// default GPU until one is picked
-fn decode_gpu_picker<'a>(focus: &Focus, choice: DecodeGpuChoice<'_>) -> Element<'a, Message> {
-    let names: Vec<String> = choice.gpus.iter().map(|gpu| gpu.name.clone()).collect();
-    let default = choice.gpus.iter().find(|gpu| gpu.decodes_by_default);
-    let shown = choice.picked.or(default.map(|gpu| gpu.name.as_str()));
-    let list = picker(
-        focus,
-        DECODE_GPU,
-        names,
-        shown.map(str::to_owned),
-        Message::PickDecodeGpu,
-    );
-
-    section(labelled("Decode on", list.placeholder("automatic")), true)
 }
 
 /// A transform's first line: its switch, its name, its summary, and the

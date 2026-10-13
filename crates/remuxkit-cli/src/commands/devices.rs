@@ -1,4 +1,4 @@
-use remuxkit_core::tools::{DecodeGpu, Tools};
+use remuxkit_core::tools::{DecodeGpu, Tools, platform_decoder_name};
 
 use crate::theme::{DIM, Theme};
 
@@ -9,17 +9,14 @@ pub(crate) async fn run(tools: &Tools) {
 }
 
 /// A `Decode on` heading, then a line for the CPU and one for each GPU.
-/// The entry that decodes by default ends in `default`. With no GPU
-/// listed, a line for the system's decoder carries that mark
+/// The entry that decodes by default ends in `default`. With no GPU that
+/// decodes by default, a line for the platform's own decoder carries that
+/// mark
 fn render(gpus: &[DecodeGpu], th: &Theme) -> String {
     let default = th.paint(DIM, "  default");
     let mut out = format!("{}  CPU\n", super::remux::label(th, "Decode on"));
-    if gpus.is_empty() {
-        out.push_str(&format!(
-            "  {}{default}\n",
-            th.paint(DIM, "the system's decoder")
-        ));
-        return out;
+    if !gpus.iter().any(|gpu| gpu.decodes_by_default) {
+        out.push_str(&format!("  {}{default}\n", platform_decoder_name()));
     }
 
     for gpu in gpus {
@@ -50,9 +47,18 @@ mod tests {
             render(&gpus, &Theme::plain()),
             "Decode on:\n  CPU\n  Discrete GPU  default\n  Integrated GPU\n"
         );
+
+        // the platform's own decoder takes over when no GPU decodes by
+        // default
+        let platform = platform_decoder_name();
         assert_eq!(
             render(&[], &Theme::plain()),
-            "Decode on:\n  CPU\n  the system's decoder  default\n"
+            format!("Decode on:\n  CPU\n  {platform}  default\n")
+        );
+        let lone = [gpu("Integrated GPU", false)];
+        assert_eq!(
+            render(&lone, &Theme::plain()),
+            format!("Decode on:\n  CPU\n  {platform}  default\n  Integrated GPU\n")
         );
     }
 }
