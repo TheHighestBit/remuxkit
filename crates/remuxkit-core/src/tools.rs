@@ -7,7 +7,7 @@ use tokio::process::Command;
 use crate::backends::ffmpeg::{hardware_decoder, survey_devices, unlisted_gpu, vulkan_decode_gpus};
 use crate::backends::{TOOL_TIMEOUT, command, output_within};
 use crate::error::Error;
-use crate::spec::{AudioCodec, VideoCodec, VideoEncoder};
+use crate::spec::{AudioCodec, QualityScale, VideoCodec, VideoEncoder};
 
 /// Where the external binaries are. Construct one at startup and call
 /// [`Tools::verify`] before doing anything else; the `backends` run them
@@ -151,6 +151,9 @@ pub struct EncodeDevice {
     pub encoder: VideoEncoder,
     /// The codecs whose trial passed. HEVC alone in the first round
     pub codecs: Vec<VideoCodec>,
+    /// The scale of the encoder's quality on this GPU, for HEVC. VA-API's
+    /// scale depends on the GPU's vendor
+    pub quality_scale: QualityScale,
     /// Whether a job runs `encoder` on this GPU when `Tools::encode_gpus`
     /// names none for it
     pub encodes_by_default: bool,

@@ -58,12 +58,12 @@ pub(super) fn encoder_args(encode: VideoEncode, ten_bit: bool, n: usize) -> Vec<
             stream_option("quality", "0"),
             stream_option("tune", "hq"),
         ]),
-        // TODO: ICQ on an Intel GPU, by the encode device's vendor
-        VideoEncoder::Vaapi => args.extend([
-            stream_option("rc_mode", "CQP"),
-            stream_option("qp", quality),
-        ]),
-        VideoEncoder::Qsv => args.push(stream_option("global_quality", quality)),
+        // without `-rc_mode` and `-qp`, VA-API reads `-global_quality` as
+        // an ICQ where the driver has ICQ, as Intel's does. Other drivers
+        // read it as a constant QP
+        VideoEncoder::Vaapi | VideoEncoder::Qsv => {
+            args.push(stream_option("global_quality", quality));
+        }
         // without `-bf`, VideoToolbox writes I and P frames only.
         // `-allow_sw 0` refuses Apple's software encoder
         VideoEncoder::VideoToolbox => args.extend([
@@ -268,8 +268,7 @@ mod tests {
             args(VideoEncoder::Vaapi, 17, None),
             [
                 "-c:v:0", "hevc_vaapi",
-                "-rc_mode:v:0", "CQP",
-                "-qp:v:0", "17",
+                "-global_quality:v:0", "17",
                 "-profile:v:0", "main10",
             ]
         );

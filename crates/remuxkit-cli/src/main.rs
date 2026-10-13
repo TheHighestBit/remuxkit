@@ -584,14 +584,15 @@ struct EncodeOpts {
     /// The video codecs are `hevc` and `av1`. On the CPU, x265 encodes HEVC
     /// and SVT-AV1 encodes AV1. `--encoder` picks a GPU encoder. A GPU
     /// encoder encodes HEVC alone. QUALITY is the encoder's own setting. It
-    /// is x265's and SVT-AV1's CRF, NVENC's CQ, AMF's, Vulkan's and VA-API's
-    /// QP, Quick Sync's ICQ, and VideoToolbox's quality. A lower number
-    /// keeps more of the picture and makes a larger file. With VideoToolbox
-    /// a higher number keeps more of the picture. The preset is one of x265's names, an SVT-AV1 number from
-    /// 0 to 13, or NVENC's `p1` to `p7`: `--encode 0:hevc,18,slow`,
-    /// `--encode 0:av1,28,6`. Without a preset, x265 encodes at `medium`,
-    /// SVT-AV1 at 8 and NVENC at `p7`. The other GPU encoders take no
-    /// preset.
+    /// is x265's and SVT-AV1's CRF, NVENC's CQ, AMF's and Vulkan's QP, Quick
+    /// Sync's ICQ, and VideoToolbox's quality. VA-API takes an ICQ on an
+    /// Intel GPU and a QP on an AMD GPU. A lower number keeps more of the
+    /// picture and makes a larger file. With VideoToolbox a higher number
+    /// keeps more of the picture. The preset is one of x265's names, an
+    /// SVT-AV1 number from 0 to 13, or NVENC's `p1` to `p7`: `--encode
+    /// 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a preset, x265
+    /// encodes at `medium`, SVT-AV1 at 8 and NVENC at `p7`. The other GPU
+    /// encoders take no preset.
     #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,QUALITY[,PRESET]]")]
     encode: Vec<(TrackRef, Encode)>,
 

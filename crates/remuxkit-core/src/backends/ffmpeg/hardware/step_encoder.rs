@@ -3,10 +3,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::encode::{
-    Candidate, Platform, candidate, d3d11_adapters, encoder_fits_vendor, paired_adapters, trial,
-};
-use super::{VulkanGpu, chosen_gpu, read_gpu_probe, run_vulkan_probe};
+use super::encode::{Candidate, candidate, encoder_fits_vendor, takes_platform_device, trial};
+use super::platform_devices::{PlatformDevice, missing_device, platform_devices};
+use super::{Platform, VulkanGpu, chosen_gpu, read_gpu_probe, run_vulkan_probe};
 use crate::backends::ffmpeg::video_encoder_args::device_args;
 use crate::job::JobError;
 use crate::spec::{CodecEncoder, VideoEncoder};
@@ -53,11 +52,12 @@ pub(crate) fn step_encoder(
 
 /// The GPU that `encoder` encodes HEVC on, with the arguments that open
 /// it. ffmpeg runs from the path `ffmpeg`. `wanted` names the GPU, as
-/// `Tools::encode_gpus` holds it. It reads the Vulkan listing. AMF on
-/// Windows also reads the Direct3D 11 adapters. Vulkan also reads the
-/// encode probe of each GPU it tries. The trials run on the GPUs
-/// `passing_gpu` picks. Fails with the reason of each GPU tried. Once
-/// `cancel` is set, a running probe stops and counts as failed
+/// `Tools::encode_gpus` holds it. It reads the Vulkan listing. An encoder
+/// that takes a platform device also reads the device of each listed GPU
+/// in the platform's own device space. Vulkan also reads the encode probe
+/// of each GPU it tries. The trials run on the GPUs `passing_gpu` picks.
+/// Fails with the reason of each GPU tried. Once `cancel` is set, a
+/// running probe stops and counts as failed
 fn hardware_encoder(
     ffmpeg: &Path,
     encoder: VideoEncoder,
@@ -79,21 +79,21 @@ fn hardware_encoder(
             "no GPU encodes HEVC through {label} here. ffmpeg's Vulkan lists none"
         ));
     };
-    let adapters = match (platform, encoder) {
-        (Platform::Windows, VideoEncoder::Amf) => d3d11_adapters(ffmpeg, cancel),
-        _ => Vec::new(),
+    let devices = match takes_platform_device(encoder) {
+        true => platform_devices(platform, ffmpeg, &listed.gpus, cancel),
+        false => vec![None; listed.gpus.len()],
     };
-    let paired = paired_adapters(&listed.gpus, &adapters);
-    let vendor_ids: Vec<Option<u16>> = (paired.iter())
-        .map(|adapter| adapter.map(|adapter| adapter.vendor_id))
+    let vendor_ids: Vec<Option<u16>> = (devices.iter())
+        .map(|device| device.as_ref().and_then(PlatformDevice::vendor_id))
         .collect();
     let run_trial = |at: usize| {
         let gpu = &listed.gpus[at];
         let encodes_hevc = encoder == VideoEncoder::Vulkan
             && read_gpu_probe(ffmpeg, &listed, gpu, cancel, |probe| probe.encodes_hevc)
                 .unwrap_or(false);
-        let Some(Candidate { init, .. }) = candidate(encoder, gpu, encodes_hevc, paired[at]) else {
-            return Err("Direct3D 11 lists no adapter of it".to_owned());
+        let device = devices[at].as_ref();
+        let Some(Candidate { init, .. }) = candidate(encoder, gpu, encodes_hevc, device) else {
+            return Err(missing_device(platform).to_owned());
         };
 
         let init = init?;
@@ -167,7 +167,7 @@ fn passing_gpu<'a>(
 #[cfg(test)]
 mod tests {
     use super::super::encode::tests::amd_and_nvidia;
-    use super::super::encode::{AMD_VENDOR_ID, NVIDIA_VENDOR_ID};
+    use super::super::platform_devices::{AMD_VENDOR_ID, NVIDIA_VENDOR_ID};
     use super::*;
     use crate::spec::VideoCodec;
 

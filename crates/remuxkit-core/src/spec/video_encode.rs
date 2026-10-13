@@ -293,8 +293,9 @@ impl VideoEncoder {
             (VideoEncoder::Nvenc, _) => lower_keeps_more("CQ", 1..=51, 22),
             (VideoEncoder::Amf, _) => lower_keeps_more("QP", 0..=51, 17),
             (VideoEncoder::Vulkan, _) => lower_keeps_more("QP", 0..=51, 16),
-            // TODO: VA-API takes Quick Sync's ICQ on an Intel GPU
-            (VideoEncoder::Vaapi, _) => lower_keeps_more("QP", 0..=52, 17),
+            // on an Intel GPU, VA-API reads this number as an ICQ.
+            // `EncodeDevice::quality_scale` then gives Quick Sync's scale
+            (VideoEncoder::Vaapi, _) => lower_keeps_more("QP", 1..=51, 17),
             (VideoEncoder::Qsv, _) => lower_keeps_more("ICQ", 1..=51, 20),
             (VideoEncoder::VideoToolbox, _) => QualityScale {
                 word: "quality",
@@ -690,7 +691,7 @@ mod tests {
                 (Some("hevc_nvenc"), "NVENC", "CQ", 1..=51, 22),
                 (Some("hevc_amf"), "AMF", "QP", 0..=51, 17),
                 (Some("hevc_vulkan"), "Vulkan", "QP", 0..=51, 16),
-                (Some("hevc_vaapi"), "VA-API", "QP", 0..=52, 17),
+                (Some("hevc_vaapi"), "VA-API", "QP", 1..=51, 17),
                 (Some("hevc_qsv"), "Quick Sync", "ICQ", 1..=51, 20),
                 (
                     Some("hevc_videotoolbox"),

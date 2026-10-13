@@ -1,5 +1,6 @@
 mod decode;
 mod encode;
+mod platform_devices;
 mod step_encoder;
 
 use std::ffi::OsString;
@@ -18,6 +19,7 @@ pub(crate) use encode::survey_devices;
 pub(crate) use step_encoder::step_encoder;
 
 use crate::backends::blocking_command;
+use crate::spec::VideoEncoder;
 
 /// The extension a Vulkan GPU decodes HEVC with
 const VULKAN_HEVC_DECODE: &str = "VK_KHR_video_decode_h265";
@@ -38,6 +40,46 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How often a probe's wait looks at the clock and the cancel flag
 const PROBE_POLL: Duration = Duration::from_millis(20);
+
+/// A platform whose GPUs the survey tries. Each has its own encoders
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Platform {
+    Windows,
+    Linux,
+    MacOs,
+}
+
+impl Platform {
+    pub(super) fn current() -> Platform {
+        if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else {
+            Platform::Linux
+        }
+    }
+
+    /// The GPU encoders remuxkit runs on the platform. The survey tries
+    /// them in this order
+    pub(super) fn gpu_encoders(self) -> &'static [VideoEncoder] {
+        match self {
+            Platform::Windows => &[
+                VideoEncoder::Nvenc,
+                VideoEncoder::Qsv,
+                VideoEncoder::Amf,
+                VideoEncoder::Vulkan,
+            ],
+            Platform::Linux => &[
+                VideoEncoder::Nvenc,
+                VideoEncoder::Qsv,
+                VideoEncoder::Vulkan,
+                VideoEncoder::Vaapi,
+            ],
+            Platform::MacOs => &[],
+        }
+    }
+}
 
 /// A GPU in the list ffmpeg's Vulkan makes
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,31 +200,24 @@ fn run_vulkan_probe(
 /// blank frame. `None` when the run fails, outlasts `PROBE_TIMEOUT` or is
 /// cancelled
 fn probe_log(ffmpeg: &Path, device: &str, level: &str, cancel: &AtomicBool) -> Option<String> {
-    let run = run_probe(ffmpeg, &blank_frame_args(device, level), cancel)?;
+    let run = run_probe(ffmpeg, &blank_frame_args(&[device], level), cancel)?;
 
     run.succeeded.then_some(run.log)
 }
 
-/// The arguments of a run at `level` that opens the device `device` and
-/// runs one blank frame
-fn blank_frame_args(device: &str, level: &str) -> Vec<OsString> {
-    let args = [
-        "-v",
-        level,
-        "-init_hw_device",
-        device,
-        "-f",
-        "lavfi",
-        "-i",
-        "nullsrc=s=16x16",
-        "-frames:v",
-        "1",
-        "-f",
-        "null",
-        "-",
-    ];
+/// The arguments of a run at `level` that opens the devices `devices`, in
+/// turn, and runs one blank frame
+fn blank_frame_args(devices: &[&str], level: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-v", level].map(OsString::from).into();
+    for device in devices {
+        args.extend(["-init_hw_device", device].map(OsString::from));
+    }
 
-    args.map(OsString::from).to_vec()
+    let input = ["-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1"];
+    args.extend(input.map(OsString::from));
+    args.extend(["-f", "null", "-"].map(OsString::from));
+
+    args
 }
 
 /// Runs ffmpeg with `args` after `-nostdin -hide_banner`, and reads its
@@ -224,14 +259,22 @@ fn run_probe(ffmpeg: &Path, args: &[OsString], cancel: &AtomicBool) -> Option<Pr
     })
 }
 
+/// The messages of the lines of `log` in the context `context`, without
+/// the context's tag. The log has no level tags
+fn context_messages<'a>(
+    log: &'a str,
+    context: &'static str,
+) -> impl Iterator<Item = &'a str> + Clone {
+    let tag = format!("[{context} @ ");
+    log.lines()
+        .filter_map(move |line| line.strip_prefix(tag.as_str()))
+        .filter_map(|line| Some(line.split_once("] ")?.1.trim()))
+}
+
 /// What ffmpeg's verbose log of opening a Vulkan GPU says. `None` when the
 /// log names no opened GPU
 fn vulkan_probe_of_log(log: &str) -> Option<VulkanProbe> {
-    // a line of the Vulkan context, without the context's tag
-    let vulkan = log
-        .lines()
-        .filter_map(|line| line.strip_prefix("[Vulkan @ "))
-        .filter_map(|line| Some(line.split_once("] ")?.1.trim()));
+    let vulkan = context_messages(log, "Vulkan");
     let opened = vulkan.clone().find_map(|line| {
         let (index, _) = line.strip_prefix("Device ")?.split_once(" selected: ")?;
         index.parse().ok()

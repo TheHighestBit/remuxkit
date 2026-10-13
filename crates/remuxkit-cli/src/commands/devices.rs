@@ -129,10 +129,11 @@ mod tests {
 
     #[test]
     fn each_encoder_is_listed_on_its_gpu_and_only_a_refusal_an_update_may_lift_shows() {
-        let passed = |gpu: &str, encoder, encodes_by_default| EncodeDevice {
+        let passed = |gpu: &str, encoder: VideoEncoder, encodes_by_default| EncodeDevice {
             gpu: Some(gpu.to_owned()),
             encoder,
             codecs: vec![VideoCodec::Hevc],
+            quality_scale: encoder.quality_scale(VideoCodec::Hevc),
             encodes_by_default,
         };
         let refusal = |gpu: &str, encoder, reason: &str, encoder_fits_gpu| RefusedEncode {
@@ -169,6 +170,7 @@ mod tests {
             gpu: None,
             encoder: VideoEncoder::VideoToolbox,
             codecs: vec![VideoCodec::Hevc],
+            quality_scale: VideoEncoder::VideoToolbox.quality_scale(VideoCodec::Hevc),
             encodes_by_default: true,
         };
         assert_eq!(
