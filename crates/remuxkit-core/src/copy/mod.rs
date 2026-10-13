@@ -1,6 +1,6 @@
 mod piped_encode;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -10,13 +10,14 @@ use std::{fs, io, thread};
 
 use piped_encode::{Killer, PipedEncode};
 
+use crate::backends::ffmpeg::step_encoder;
 use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::matroska::{self, Copier, CopyEdits};
 use crate::probe::TrackKind;
-use crate::spec::TrackRef;
+use crate::spec::{CodecEncoder, TrackRef, VideoEncoder};
 
 /// How long the watcher waits between two reads of the cancel flag
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -65,6 +66,8 @@ pub(crate) struct Encoding {
     /// What is written into the frames of the fed track's GPU encode, when
     /// it carries nothing dynamic
     pub(crate) gpu_stream_patch: Option<GpuStreamPatch>,
+    /// What encodes the fed track's picture. `None` for an audio track
+    pub(crate) encoder: Option<CodecEncoder>,
 }
 
 impl Encoding {
@@ -107,7 +110,8 @@ impl From<io::Error> for Failure {
 
 /// The copy `job` asks for. Each converted track's frames are written by
 /// its pass. Each fed track is encoded by an ffmpeg of its own, run from
-/// the path `ffmpeg`. Blocks until the output is written.
+/// the path `ffmpeg`. A GPU encode's ffmpeg opens its GPU with
+/// `device_args`. Blocks until the output is written.
 ///
 /// The copy takes the input one cluster at a time. `cancel` is read
 /// before each cluster. The progress is reported after each cluster.
@@ -115,6 +119,7 @@ impl From<io::Error> for Failure {
 pub(crate) fn rewrite(
     job: &Rewrite,
     ffmpeg: &Path,
+    device_args: &[OsString],
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, Failure> {
@@ -135,7 +140,12 @@ pub(crate) fn rewrite(
     let mut progress = Progress::new(len, progress);
     let copier = Copier::open(&job.input, &job.output, job.edits.clone())?;
     let encodes = (job.encodes.iter())
-        .map(|encoding| PipedEncode::spawn(ffmpeg, encoding, carries.remove(&encoding.fed)))
+        .map(|encoding| {
+            let carry = carries.remove(&encoding.fed);
+            let on_gpu = (encoding.encoder).is_some_and(CodecEncoder::on_gpu);
+            let device_args = if on_gpu { device_args } else { &[] };
+            PipedEncode::spawn(ffmpeg, device_args, encoding, carry)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let killers: Vec<Killer> = encodes.iter().map(PipedEncode::killer).collect();
     // an encoder still holds its last frames once the whole input is
@@ -167,9 +177,28 @@ pub(crate) fn rewrite(
     }
 }
 
-/// `rewrite` as a job's work
-pub(crate) fn run(job: &Rewrite, ffmpeg: &Path, sink: &Sink) -> Result<JobOutcome, JobError> {
-    match rewrite(job, ffmpeg, &mut |p| sink.progress(p), sink.cancel()) {
+/// `rewrite` as a job's work. The copy's encoder is resolved first, on
+/// the GPU `encode_gpus` names for it. The job is sent the encoder's name.
+/// Validate allows one GPU encoder per file. Every GPU encode of the copy
+/// runs on that GPU
+pub(crate) fn run(
+    job: &Rewrite,
+    ffmpeg: &Path,
+    encode_gpus: &BTreeMap<VideoEncoder, String>,
+    sink: &Sink,
+) -> Result<JobOutcome, JobError> {
+    let encoders = job.encodes.iter().filter_map(|encoding| encoding.encoder);
+    let device_args = match CodecEncoder::of_step(encoders) {
+        Some(encoder) => {
+            let resolved = step_encoder(ffmpeg, encode_gpus, encoder, sink.cancel())?;
+            sink.encoder(resolved.name);
+            resolved.device_args
+        }
+        None => Vec::new(),
+    };
+
+    let progress = &mut |p| sink.progress(p);
+    match rewrite(job, ffmpeg, &device_args, progress, sink.cancel()) {
         Ok(warnings) => Ok(dovi::job_outcome(warnings, sink)),
         Err(Failure::Pass(failure)) if job.conversions.is_empty() => {
             Err(match dovi::job_error(failure, sink) {
@@ -354,12 +383,25 @@ mod tests {
 
         // a report after each of the two clusters
         let mut seen = Vec::new();
-        rewrite(&job, ffmpeg, &mut |p| seen.push(p), &AtomicBool::new(false)).unwrap();
+        rewrite(
+            &job,
+            ffmpeg,
+            &[],
+            &mut |p| seen.push(p),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert!(seen[0] < 1.0 && seen[1] == 1.0, "{seen:?}");
 
         let cancel = AtomicBool::new(false);
-        let stopped = rewrite(&job, ffmpeg, &mut |_| cancel.store(true, Relaxed), &cancel);
+        let stopped = rewrite(
+            &job,
+            ffmpeg,
+            &[],
+            &mut |_| cancel.store(true, Relaxed),
+            &cancel,
+        );
         assert!(
             matches!(stopped, Err(Failure::Pass(dovi::Failure::Cancelled))),
             "got: {stopped:?}"
@@ -431,6 +473,7 @@ mod tests {
             args: encode_args(&EncodeInput::Feed, outputs),
             tracks: Vec::new(),
             gpu_stream_patch: None,
+            encoder: None,
         }
     }
 
@@ -492,7 +535,7 @@ mod tests {
         );
         let mut seen = Vec::new();
         let never = AtomicBool::new(false);
-        let warnings = rewrite(&job, &ffmpeg, &mut |p| seen.push(p), &never).unwrap();
+        let warnings = rewrite(&job, &ffmpeg, &[], &mut |p| seen.push(p), &never).unwrap();
         assert_eq!(warnings, Vec::<String>::new());
         assert_eq!(seen.last(), Some(&1.0));
 
@@ -544,7 +587,7 @@ mod tests {
             vec![kept(video), kept(audio), derived],
             vec![fed_track_2(&outputs)],
         );
-        let warnings = rewrite(&job, &ffmpeg, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let warnings = rewrite(&job, &ffmpeg, &[], &mut |_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(warnings, Vec::<String>::new());
 
         check(&output).expect("the copy passes the checker");
@@ -585,7 +628,7 @@ mod tests {
             vec![kept(video), kept(audio)],
             vec![fed_track_2(&[file])],
         );
-        let warnings = rewrite(&job, &ffmpeg, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let warnings = rewrite(&job, &ffmpeg, &[], &mut |_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(warnings, Vec::<String>::new());
 
         check(&output).expect("the copy passes the checker");
@@ -614,7 +657,7 @@ mod tests {
             vec![kept(video), kept(audio)],
             vec![fed_track_2(&[stdout])],
         );
-        let failed = rewrite(&job, &ffmpeg, &mut |_| {}, &AtomicBool::new(false));
+        let failed = rewrite(&job, &ffmpeg, &[], &mut |_| {}, &AtomicBool::new(false));
         let Err(Failure::Encode { code, errors }) = failed else {
             panic!("expected ffmpeg's failure, got: {failed:?}");
         };
@@ -661,6 +704,7 @@ mod tests {
             args: encode_args(&EncodeInput::Feed, &[stdout]),
             tracks: Vec::new(),
             gpu_stream_patch: None,
+            encoder: Some(encode.codec_encoder()),
         };
         let job = job(
             &input,
@@ -669,7 +713,7 @@ mod tests {
             vec![encoding],
         );
 
-        let failed = rewrite(&job, &ffmpeg, &mut |_| {}, &AtomicBool::new(false));
+        let failed = rewrite(&job, &ffmpeg, &[], &mut |_| {}, &AtomicBool::new(false));
         let Err(Failure::Encode { code, errors }) = failed else {
             panic!("expected ffmpeg's failure, got: {failed:?}");
         };
@@ -706,7 +750,7 @@ mod tests {
             vec![encoding],
         );
 
-        let failed = rewrite(&job, &ffmpeg, &mut |_| {}, &AtomicBool::new(false));
+        let failed = rewrite(&job, &ffmpeg, &[], &mut |_| {}, &AtomicBool::new(false));
         let Err(Failure::Encode { code, errors }) = failed else {
             panic!("expected ffmpeg's early exit, got: {failed:?}");
         };
@@ -739,6 +783,7 @@ mod tests {
             args: idle.map(OsString::from).to_vec(),
             tracks: Vec::new(),
             gpu_stream_patch: None,
+            encoder: None,
         };
         let job = job(
             &input,
@@ -754,7 +799,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(500));
                 cancel.store(true, Relaxed);
             });
-            rewrite(&job, &ffmpeg, &mut |_| {}, &cancel)
+            rewrite(&job, &ffmpeg, &[], &mut |_| {}, &cancel)
         });
         assert!(
             matches!(stopped, Err(Failure::Pass(dovi::Failure::Cancelled))),
@@ -802,12 +847,13 @@ mod tests {
             ),
             tracks: Vec::new(),
             gpu_stream_patch: None,
+            encoder: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("copy.mkv");
         let job = job(&clip, &output, tracks.collect(), vec![encoding]);
         let never = AtomicBool::new(false);
-        let warnings = rewrite(&job, &tools.ffmpeg, &mut |_| {}, &never).unwrap();
+        let warnings = rewrite(&job, &tools.ffmpeg, &[], &mut |_| {}, &never).unwrap();
         println!("{warnings:?}");
         println!("{:?}", check(&output).unwrap());
 

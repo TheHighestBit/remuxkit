@@ -274,7 +274,7 @@ mod tests {
         progress: &mut dyn FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, copy::Failure> {
-        copy::rewrite(job, Path::new("ffmpeg"), progress, cancel)
+        copy::rewrite(job, Path::new("ffmpeg"), &[], progress, cancel)
     }
 
     /// The blocks of `file` in file order, each with its track, timestamp

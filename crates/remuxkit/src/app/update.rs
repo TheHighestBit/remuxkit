@@ -609,7 +609,8 @@ impl App {
                             event @ (JobEvent::Step(_)
                             | JobEvent::Verifying
                             | JobEvent::Progress(_)
-                            | JobEvent::Decoder(_)),
+                            | JobEvent::Decoder(_)
+                            | JobEvent::Encoder(_)),
                         ) => {
                             if let Some(JobState::Running { run, .. }) = &mut file.job {
                                 run.steps.event(&event, Instant::now());

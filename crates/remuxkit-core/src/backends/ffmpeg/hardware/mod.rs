@@ -1,5 +1,6 @@
 mod decode;
 mod encode;
+mod step_encoder;
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -14,6 +15,7 @@ pub(crate) use decode::{
     platform_decoder_name, vulkan_decode_gpus,
 };
 pub(crate) use encode::survey_devices;
+pub(crate) use step_encoder::step_encoder;
 
 use crate::backends::blocking_command;
 

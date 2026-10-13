@@ -29,6 +29,7 @@ pub(crate) use transform::{
     encode_carries_dynamic_metadata, has_hdr10plus, is_hlg, is_pq, is_wide_gamut, transfer_is,
 };
 pub use validate::{MeasureBlocker, SpecError, exceeds_flac};
+pub(crate) use video_encode::CodecEncoder;
 pub use video_encode::{
     NvencPreset, PictureCrop, Preset, QualityScale, ScaleToFit, VideoCodec, VideoEncode,
     VideoEncoder, X265Preset,

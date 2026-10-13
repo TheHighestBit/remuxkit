@@ -24,6 +24,9 @@ pub enum JobEvent {
     /// What decodes the current step's picture: `NVIDIA GeForce RTX 3090
     /// (Vulkan)`, `Direct3D 11`, `CPU`
     Decoder(String),
+    /// What encodes the current step's picture: `NVIDIA GeForce RTX 3090
+    /// (NVENC)`, `CPU (x265)`
+    Encoder(String),
     Warning(String),
     /// An error message; the job will end in [`JobError::Failed`]
     Error(String),
@@ -66,6 +69,12 @@ pub enum JobError {
     /// A copy that only encodes could not read or write one of its files
     #[error("the encode could not read or write a file")]
     EncodeIo(#[source] std::io::Error),
+
+    /// The step's GPU encoder opened on no GPU here, or not on the GPU
+    /// `Tools::encode_gpus` names for it. `reason` holds the error of each
+    /// GPU tried
+    #[error("the GPU to encode on: {reason}")]
+    EncodeGpu { reason: String },
 
     #[error("the measurement failed{}", error_list(errors))]
     Measure { errors: Vec<String> },

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::thread;
 
 use super::{ComposedTrack, compose_track};
 use crate::backends::ffmpeg::{
-    HardwareDecoder, Log, fed_command, leading_frames_warning, read_log_blocking,
+    HardwareDecoder, Log, fed_command, leading_frames_warning, read_log_blocking, step_encoder,
 };
 use crate::backends::mkvmerge;
 use crate::dovi::{Failure, StreamFormat};
@@ -20,6 +21,7 @@ use crate::raw_frames::{
     frame_reader, kill_at_cancel, kill_running, lock_child, receive_frames_off_stdout,
     set_frame_stdout,
 };
+use crate::spec::{CodecEncoder, VideoEncoder};
 use crate::tools::DecodeOn;
 
 /// What a bake reads and writes. A bake composes the frames of a profile 7
@@ -47,6 +49,8 @@ pub(crate) struct Bake {
     /// How the bake measures the HDR10+ of the dithered picture, and where
     /// it writes it. `None` when it measures none
     pub(crate) hdr10plus_measurement: Option<BakeMeasurement>,
+    /// What encodes the composed picture
+    pub(crate) encoder: CodecEncoder,
 }
 
 /// The HDR10+ a bake measures on the picture it encodes
@@ -64,29 +68,43 @@ const BAKING: DecodingStep = DecodingStep {
 };
 
 /// `bake_track` as a job's work, on the decoder that `run_on_decoder`
-/// picks by `decode_on`. ffmpeg runs from the path `ffmpeg`
+/// picks by `decode_on`. The bake's encoder is resolved first, on the GPU
+/// `encode_gpus` names for it. The job is sent the encoder's name. ffmpeg
+/// runs from the path `ffmpeg`
 pub(crate) fn run(
     bake: &Bake,
     ffmpeg: &Path,
     decode_on: &DecodeOn,
+    encode_gpus: &BTreeMap<VideoEncoder, String>,
     sink: &Sink,
 ) -> Result<JobOutcome, JobError> {
+    let resolved = step_encoder(ffmpeg, encode_gpus, bake.encoder, sink.cancel())?;
+    sink.encoder(resolved.name);
+
     let progress = |p| sink.progress(p);
     raw_frames::run_on_decoder(ffmpeg, decode_on, BAKING, &bake.name, sink, |hardware| {
-        bake_track(bake, ffmpeg, hardware, &progress, sink.cancel())
+        bake_track(
+            bake,
+            ffmpeg,
+            &resolved.device_args,
+            hardware,
+            &progress,
+            sink.cancel(),
+        )
     })
 }
 
 /// Composes the frames of `bake`'s track and encodes them. ffmpeg runs
-/// from the path `ffmpeg`. `hardware` decodes both layers when it is set.
-/// `progress` receives the share of the source the BL's decode read. Once
-/// `cancel` is set, the decodes and the encode are killed. A measured bake
-/// measures the dithered frames the encode writes on stdout. The
-/// measurement and the file of the frames' times are written once the
-/// encode has ended
+/// from the path `ffmpeg`. The encode opens its GPU with `device_args`.
+/// `hardware` decodes both layers when it is set. `progress` receives the
+/// share of the source the BL's decode read. Once `cancel` is set, the
+/// decodes and the encode are killed. A measured bake measures the
+/// dithered frames the encode writes on stdout. The measurement and the
+/// file of the frames' times are written once the encode has ended
 fn bake_track(
     bake: &Bake,
     ffmpeg: &Path,
+    device_args: &[OsString],
     hardware: Option<&HardwareDecoder>,
     progress: &(dyn Fn(f32) + Sync),
     cancel: &AtomicBool,
@@ -99,8 +117,7 @@ fn bake_track(
         uncropped: true,
         size: None,
     };
-    // TODO: a bake's GPU device and encoder, resolved when the step starts
-    let mut command = fed_command(ffmpeg, &[], &bake.encode_args);
+    let mut command = fed_command(ffmpeg, device_args, &bake.encode_args);
     let pipe_read_end = match bake.hdr10plus_measurement {
         Some(_) => set_frame_stdout(&mut command)?,
         None => {
@@ -132,7 +149,8 @@ fn bake_track(
     let (composed, killed, log, measured) = thread::scope(|scope| {
         let child = &child;
         scope.spawn(move || kill_at_cancel(child, cancel, &encode_ended));
-        let log = scope.spawn(move || read_log_blocking(stderr, Log::default()));
+        let gpu_encoder = bake.encoder.gpu_ffmpeg_encoder();
+        let log = scope.spawn(move || read_log_blocking(stderr, Log::of(Vec::new(), gpu_encoder)));
         let measuring = measured_frames.map(|(mut measurement, stdout)| {
             scope.spawn(move || {
                 let mut measure = |size, frame: &[u8]| measurement.add_frame(size, frame);
@@ -341,6 +359,7 @@ mod tests {
                 picture: SOURCE_PICTURE,
                 files: measured_files(dir, "baked"),
             }),
+            encoder: encode.codec_encoder(),
         }
     }
 
@@ -354,7 +373,7 @@ mod tests {
         let bake = lossless_bake(&source, dir.path(), true);
 
         let not_cancelled = AtomicBool::new(false);
-        let baked = bake_track(&bake, &ffmpeg, None, &|_| {}, &not_cancelled).unwrap();
+        let baked = bake_track(&bake, &ffmpeg, &[], None, &|_| {}, &not_cancelled).unwrap();
         assert_eq!(baked.warnings, Vec::<String>::new());
 
         let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
@@ -450,9 +469,11 @@ mod tests {
         let source = DualLayerSource::write(&ffmpeg, dir.path());
         let outcome = |bake: Bake| {
             let ffmpeg = ffmpeg.clone();
-            crate::local::spawn(move |sink| run(&bake, &ffmpeg, &DecodeOn::Default, sink))
-                .handle
-                .wait()
+            crate::local::spawn(move |sink| {
+                run(&bake, &ffmpeg, &DecodeOn::Default, &BTreeMap::new(), sink)
+            })
+            .handle
+            .wait()
         };
 
         let mut unknown_preset = lossless_bake(&source, dir.path(), false);

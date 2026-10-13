@@ -15,7 +15,9 @@ use crate::matroska::{
 };
 use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
-use crate::spec::{Destination, ExtractRef, HdrMetadataFiles, RemuxSpec, TrackRef, TrackTransform};
+use crate::spec::{
+    CodecEncoder, Destination, ExtractRef, HdrMetadataFiles, RemuxSpec, TrackRef, TrackTransform,
+};
 
 /// Whether the Matroska copy writes the output of `spec`, whose chains are
 /// `chains`, in place of the scratch files and mkvmerge. It does for a new
@@ -266,6 +268,10 @@ fn fed_encodings(
             .extracted
             .iter()
             .filter(|(_, track, _)| track.id == id);
+        let made =
+            (kept.clone().map(|(_, made)| made)).chain(extracted.clone().map(|(.., made)| made));
+        let video_encoders = made.filter_map(EncodedTrack::video_encoder);
+        let encoder = CodecEncoder::of_step(video_encoders);
 
         let mut outputs = Vec::new();
         let mut tracks = Vec::new();
@@ -296,6 +302,7 @@ fn fed_encodings(
             gpu_stream_patch: (patch_by_track.iter())
                 .find(|(track, _)| *track == number)
                 .map(|&(_, patch)| patch),
+            encoder,
         });
     }
 

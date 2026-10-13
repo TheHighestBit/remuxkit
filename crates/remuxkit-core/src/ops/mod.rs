@@ -3,6 +3,8 @@ pub(crate) mod bake;
 mod bake_tests;
 pub(crate) mod encode;
 pub mod extract;
+#[cfg(test)]
+mod gpu_encode_tests;
 pub(crate) mod graph;
 mod patch_gpu_stream;
 pub(crate) mod remux;
@@ -14,6 +16,8 @@ mod video_encode_tests;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use tokio::sync::{Notify, mpsc};
 
@@ -28,7 +32,7 @@ use crate::hdr10plus_measure;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
 use crate::plan::{PlanContext, StepInfo, StepKind};
-use crate::spec::{Destination, ExtractRef, RemuxSpec, TrackRef};
+use crate::spec::{CodecEncoder, Destination, ExtractRef, RemuxSpec, TrackRef};
 use crate::tools::Tools;
 use graph::{Graph, Node};
 
@@ -76,6 +80,9 @@ pub(crate) enum Step {
         /// frame count is unknown. The pass of a GPU encode's patch counts
         /// none
         counted: Option<(TrackRef, u64)>,
+        /// What encodes the run's video, as `CodecEncoder::of_step` picks
+        /// it. `None` for a run that encodes no video
+        encoder: Option<CodecEncoder>,
     },
     /// Composes a profile 7 track's layers and encodes the composed
     /// picture, outside the copy
@@ -346,10 +353,11 @@ impl Step {
             Event(Option<JobEvent>),
         }
 
+        let device_args = self.encode_device_args(ctx).await?;
         let Job {
             mut events,
             mut handle,
-        } = self.spawn(ctx.tools)?;
+        } = self.spawn(ctx.tools, &device_args)?;
 
         if !self.interruptible() {
             while let Some(event) = events.recv().await {
@@ -396,7 +404,49 @@ impl Step {
         Err(Error::Job(JobError::Cancelled))
     }
 
-    fn spawn(&self, tools: &Tools) -> Result<Job, Error> {
+    /// The arguments that open the GPU of an encode step. Sends the job the
+    /// encoder's name. The encoder is resolved off the async threads. The
+    /// job's cancel stops the resolve. Empty for a CPU encoder and for
+    /// every other step
+    async fn encode_device_args(&self, ctx: &StepContext<'_>) -> Result<Vec<OsString>, Error> {
+        let Step::Encode {
+            encoder: Some(encoder),
+            ..
+        } = self
+        else {
+            return Ok(Vec::new());
+        };
+
+        let (ffmpeg, encode_gpus) = (ctx.tools.ffmpeg.clone(), ctx.tools.encode_gpus.clone());
+        let encoder = *encoder;
+        let flag = Arc::new(AtomicBool::new(false));
+        let resolve_flag = Arc::clone(&flag);
+        let mut resolving = tokio::task::spawn_blocking(move || {
+            ffmpeg::step_encoder(&ffmpeg, &encode_gpus, encoder, &resolve_flag)
+        });
+        let resolved = tokio::select! {
+            resolved = &mut resolving => resolved,
+            _ = ctx.cancel.notified() => {
+                flag.store(true, Relaxed);
+                let _ = resolving.await;
+                return Err(Error::Job(JobError::Cancelled));
+            }
+        };
+        // the resolve returns nothing only when it panicked
+        let resolved = resolved.unwrap_or_else(|_| {
+            Err(JobError::EncodeGpu {
+                reason: "the resolve panicked".to_owned(),
+            })
+        });
+        let resolved = resolved.map_err(Error::Job)?;
+        let _ = ctx.events.send(JobEvent::Encoder(resolved.name)).await;
+
+        Ok(resolved.device_args)
+    }
+
+    /// Starts the step. `device_args` open the GPU an encode step's run
+    /// encodes on
+    fn spawn(&self, tools: &Tools, device_args: &[OsString]) -> Result<Job, Error> {
         match self {
             Step::Extract { args } => mkvextract::spawn(tools, args),
             Step::Convert(conversion) => {
@@ -410,8 +460,14 @@ impl Step {
                 }))
             }
             Step::Rewrite(rewrite) => {
-                let (rewrite, ffmpeg) = (rewrite.clone(), tools.ffmpeg.clone());
-                Ok(local::spawn(move |sink| copy::run(&rewrite, &ffmpeg, sink)))
+                let (rewrite, ffmpeg, encode_gpus) = (
+                    rewrite.clone(),
+                    tools.ffmpeg.clone(),
+                    tools.encode_gpus.clone(),
+                );
+                Ok(local::spawn(move |sink| {
+                    copy::run(&rewrite, &ffmpeg, &encode_gpus, sink)
+                }))
             }
             Step::MeasureHdr10Plus(measurement) => {
                 let (measurement, ffmpeg, decode_on) = (
@@ -428,16 +484,17 @@ impl Step {
                 duration,
                 tracks,
                 counted,
+                encoder,
             } => {
-                // TODO: a GPU encode's device and encoder, resolved when the step starts
-                let log = ffmpeg::Log::of(tracks.clone(), None);
-                ffmpeg::spawn(tools, &[], args, *duration, *counted, log)
+                let gpu_encoder = encoder.and_then(CodecEncoder::gpu_ffmpeg_encoder);
+                let log = ffmpeg::Log::of(tracks.clone(), gpu_encoder);
+                ffmpeg::spawn(tools, device_args, args, *duration, *counted, log)
             }
             Step::Bake(bake) => {
-                let (bake, ffmpeg, decode_on) =
-                    (bake.clone(), tools.ffmpeg.clone(), tools.decode_on.clone());
+                let (bake, ffmpeg) = (bake.clone(), tools.ffmpeg.clone());
+                let (decode_on, encode_gpus) = (tools.decode_on.clone(), tools.encode_gpus.clone());
                 Ok(local::spawn(move |sink| {
-                    fel::bake::run(&bake, &ffmpeg, &decode_on, sink)
+                    fel::bake::run(&bake, &ffmpeg, &decode_on, &encode_gpus, sink)
                 }))
             }
             Step::Carry(carry) => {
@@ -484,14 +541,14 @@ mod tests {
         audio, dolby_vision_7, hdr10, info, matroska_info, plan_context, subtitle, video,
     };
 
-    struct TestCtx {
-        tools: Tools,
+    pub(super) struct TestCtx {
+        pub(super) tools: Tools,
         events: mpsc::Sender<JobEvent>,
-        cancel: Notify,
+        pub(super) cancel: Notify,
     }
 
     impl TestCtx {
-        fn new() -> (TestCtx, mpsc::Receiver<JobEvent>) {
+        pub(super) fn new() -> (TestCtx, mpsc::Receiver<JobEvent>) {
             let (events, rx) = mpsc::channel(16);
             let ctx = TestCtx {
                 tools: Tools::default(),
@@ -501,7 +558,7 @@ mod tests {
             (ctx, rx)
         }
 
-        fn borrow(&self) -> StepContext<'_> {
+        pub(super) fn borrow(&self) -> StepContext<'_> {
             StepContext {
                 tools: &self.tools,
                 events: &self.events,

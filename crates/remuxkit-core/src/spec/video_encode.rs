@@ -43,6 +43,49 @@ impl VideoEncode {
             None => (width, height),
         }
     }
+
+    /// The encoder of the encode, with the codec it encodes into
+    pub(crate) fn codec_encoder(&self) -> CodecEncoder {
+        CodecEncoder {
+            encoder: self.encoder,
+            codec: self.codec,
+        }
+    }
+}
+
+/// A video encoder and the codec it encodes into. A CPU encoder is named
+/// by its library. The library depends on the codec
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CodecEncoder {
+    pub(crate) encoder: VideoEncoder,
+    pub(crate) codec: VideoCodec,
+}
+
+impl CodecEncoder {
+    /// The encoder a step names and opens a GPU for, of the step's
+    /// `encoders`. It is the step's GPU encoder, else its first encoder.
+    /// Validate allows one GPU encoder among one file's video encodes.
+    /// `None` for a step without an encoder
+    pub(crate) fn of_step(
+        encoders: impl IntoIterator<Item = CodecEncoder>,
+    ) -> Option<CodecEncoder> {
+        let encoders: Vec<CodecEncoder> = encoders.into_iter().collect();
+        let on_gpu = encoders.iter().find(|encoder| encoder.on_gpu());
+
+        on_gpu.or(encoders.first()).copied()
+    }
+
+    pub(crate) fn on_gpu(self) -> bool {
+        self.encoder.on_gpu()
+    }
+
+    /// ffmpeg's encoder of a GPU encode, such as `hevc_nvenc`. `None` for a
+    /// CPU encoder
+    pub(crate) fn gpu_ffmpeg_encoder(self) -> Option<&'static str> {
+        (self.on_gpu())
+            .then(|| self.encoder.ffmpeg_encoder(self.codec))
+            .flatten()
+    }
 }
 
 /// What a video track can be encoded to
@@ -749,6 +792,34 @@ mod tests {
         // its encoder opens
         assert!(!takes(VideoEncoder::Cpu, 3840, 8));
         assert!(takes(VideoEncoder::Nvenc, 3840, 8));
+    }
+
+    const X265: CodecEncoder = CodecEncoder {
+        encoder: VideoEncoder::Cpu,
+        codec: VideoCodec::Hevc,
+    };
+
+    const NVENC: CodecEncoder = CodecEncoder {
+        encoder: VideoEncoder::Nvenc,
+        codec: VideoCodec::Hevc,
+    };
+
+    #[test]
+    fn a_step_names_its_gpu_encoder_else_its_first() {
+        let svt_av1 = CodecEncoder {
+            encoder: VideoEncoder::Cpu,
+            codec: VideoCodec::Av1,
+        };
+
+        assert_eq!(CodecEncoder::of_step([X265, NVENC]), Some(NVENC));
+        assert_eq!(CodecEncoder::of_step([svt_av1, X265]), Some(svt_av1));
+        assert_eq!(CodecEncoder::of_step([]), None);
+    }
+
+    #[test]
+    fn only_a_gpu_encode_has_a_gpu_ffmpeg_encoder() {
+        assert_eq!(NVENC.gpu_ffmpeg_encoder(), Some("hevc_nvenc"));
+        assert_eq!(X265.gpu_ffmpeg_encoder(), None);
     }
 
     #[test]

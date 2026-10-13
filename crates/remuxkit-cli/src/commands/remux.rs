@@ -391,6 +391,8 @@ async fn execute(
                     let line = th.paint(DIM, format!("  decoding: {decoder}"));
                     step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
                 }
+                // TODO: the encoder printed beside the decoder, as `encoding: …`
+                Some(JobEvent::Encoder(_)) => {}
                 Some(JobEvent::Warning(w)) => {
                     let line = th.paint(WARN, format!("! {w}"));
                     step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));

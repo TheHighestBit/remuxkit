@@ -7,7 +7,8 @@ use super::video_encoder_args::{
 };
 use crate::probe::{AudioTrack, ColorInfo, ExtendedSurround, TrackCommon, VideoTrack};
 use crate::spec::{
-    AudioCodec, AudioEncode, Downmix, Encode, Takes, VideoCodec, VideoEncode, VideoEncoder,
+    AudioCodec, AudioEncode, CodecEncoder, Downmix, Encode, Takes, VideoCodec, VideoEncode,
+    VideoEncoder,
 };
 
 /// The chroma sitings by ffprobe's names. zscale and ffmpeg's
@@ -73,6 +74,14 @@ impl<'a> EncodedTrack<'a> {
         match *self {
             EncodedTrack::Audio { encode, .. } => Encode::Audio(encode),
             EncodedTrack::Video { encode, .. } => Encode::Video(encode),
+        }
+    }
+
+    /// The encoder of a video encode. `None` for an audio encode
+    pub(crate) fn video_encoder(&self) -> Option<CodecEncoder> {
+        match self {
+            EncodedTrack::Video { encode, .. } => Some(encode.codec_encoder()),
+            EncodedTrack::Audio { .. } => None,
         }
     }
 

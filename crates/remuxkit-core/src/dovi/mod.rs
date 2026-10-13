@@ -19,6 +19,8 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+#[cfg(test)]
+pub(crate) use carry::carry_tests::write_real_source;
 pub(crate) use carry::{Carry, GpuStreamPass, SplicedCarry, SplicedGpuStreamPatch};
 pub(crate) use display_order::is_irap;
 pub(crate) use files::{Hdr10PlusJsonWriter, MeasuredLevel1, write_measured_level1};

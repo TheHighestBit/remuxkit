@@ -740,13 +740,18 @@ pub(super) fn extract_metadata(dir: &Path, input: &str, name: &str) {
 
 /// Writes `source.mkv` into `dir` with ffmpeg and mkvmerge. Its 48
 /// frames have B-frames, and each holds an RPU and an HDR10+ message of
-/// its own. The metadata is also written as `source.rpu.bin` and
-/// `source.json`
-pub(super) fn write_real_source(ffmpeg: &Path, mkvmerge: &Path, dir: &Path) {
+/// its own. `picture_filters` run on the picture before it is encoded.
+/// The metadata is also written as `source.rpu.bin` and `source.json`
+pub(crate) fn write_real_source(
+    ffmpeg: &Path,
+    mkvmerge: &Path,
+    dir: &Path,
+    picture_filters: &[&str],
+) {
     let at = |name: &str| dir.join(name);
     let text = |name: &str| at(name).to_string_lossy().into_owned();
 
-    hevc_source(ffmpeg, &[], &["-f", "hevc"], &at("plain.hevc"));
+    hevc_source(ffmpeg, picture_filters, &["-f", "hevc"], &at("plain.hevc"));
     run_tool(
         mkvmerge,
         &["-q", "-o", &text("plain.mkv"), &text("plain.hevc")],
@@ -786,7 +791,7 @@ fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
     let text = |name: &str| at(name).to_string_lossy().into_owned();
     let same =
         |name: &str, other: &str| fs::read(at(name)).unwrap() == fs::read(at(other)).unwrap();
-    write_real_source(&ffmpeg, &mkvmerge, dir.path());
+    write_real_source(&ffmpeg, &mkvmerge, dir.path(), &[]);
 
     let Track::Video(probed) = video(0) else {
         unreachable!()

@@ -39,22 +39,22 @@ const MOST_D3D11_ADAPTERS: usize = 16;
 /// nothing
 const MICROSOFT_VENDOR_ID: u16 = 0x1414;
 
-const NVIDIA_VENDOR_ID: u16 = 0x10de;
+pub(super) const NVIDIA_VENDOR_ID: u16 = 0x10de;
 
-const AMD_VENDOR_ID: u16 = 0x1002;
+pub(super) const AMD_VENDOR_ID: u16 = 0x1002;
 
 const INTEL_VENDOR_ID: u16 = 0x8086;
 
 /// A platform whose GPUs the survey tries. Each has its own encoders
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Platform {
+pub(super) enum Platform {
     Windows,
     Linux,
     MacOs,
 }
 
 impl Platform {
-    fn current() -> Platform {
+    pub(super) fn current() -> Platform {
         if cfg!(windows) {
             Platform::Windows
         } else if cfg!(target_os = "macos") {
@@ -63,23 +63,35 @@ impl Platform {
             Platform::Linux
         }
     }
+
+    /// The GPU encoders remuxkit runs on the platform. The survey tries
+    /// them in this order
+    pub(super) fn gpu_encoders(self) -> &'static [VideoEncoder] {
+        match self {
+            // TODO: Quick Sync joins Windows' encoders
+            Platform::Windows => &[VideoEncoder::Nvenc, VideoEncoder::Amf, VideoEncoder::Vulkan],
+            // TODO: VA-API and Quick Sync join Linux's encoders
+            Platform::Linux => &[VideoEncoder::Nvenc, VideoEncoder::Vulkan],
+            Platform::MacOs => &[],
+        }
+    }
 }
 
 /// A Direct3D 11 adapter that opened, by its place in DXGI's list
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct D3d11Adapter {
+pub(super) struct D3d11Adapter {
     index: usize,
-    vendor_id: u16,
+    pub(super) vendor_id: u16,
     device_id: u16,
 }
 
-/// One encoder on one GPU, as the survey tries it
+/// One encoder on one GPU, as a trial runs it
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Candidate {
+pub(super) struct Candidate {
     encoder: VideoEncoder,
     /// The `-init_hw_device` arguments that open the device. `Err` holds
     /// why no trial runs
-    init: Result<Vec<String>, String>,
+    pub(super) init: Result<Vec<String>, String>,
 }
 
 /// What the survey found on one GPU
@@ -217,38 +229,44 @@ fn candidates(
     encodes_hevc: bool,
     adapter: Option<D3d11Adapter>,
 ) -> Vec<Candidate> {
-    // CUDA is derived from the GPU's Vulkan device, by its UUID
-    let nvenc = Candidate {
-        encoder: VideoEncoder::Nvenc,
-        init: Ok(init_args(&[
+    (platform.gpu_encoders().iter())
+        .filter_map(|&encoder| candidate(encoder, gpu, encodes_hevc, adapter))
+        .collect()
+}
+
+/// `encoder` on `gpu`, as a trial runs it. `encodes_hevc` is whether the
+/// GPU's Vulkan has what ffmpeg encodes HEVC with. `adapter` is the GPU's
+/// Direct3D 11 adapter, on Windows. `None` for AMF without an adapter, and
+/// for the CPU, Quick Sync, VA-API and VideoToolbox
+pub(super) fn candidate(
+    encoder: VideoEncoder,
+    gpu: &VulkanGpu,
+    encodes_hevc: bool,
+    adapter: Option<D3d11Adapter>,
+) -> Option<Candidate> {
+    let init = match encoder {
+        // CUDA is derived from the GPU's Vulkan device, by its UUID
+        VideoEncoder::Nvenc => Ok(init_args(&[
             format!("vulkan=gpu:{}", gpu.index),
             format!("cuda={ENCODE_DEVICE}@gpu"),
         ])),
-    };
-    let vulkan_init = init_args(&[format!("vulkan={ENCODE_DEVICE}:{}", gpu.index)]);
-    let vulkan = Candidate {
-        encoder: VideoEncoder::Vulkan,
-        init: encodes_hevc
-            .then_some(vulkan_init)
+        VideoEncoder::Amf => Ok(init_args(&[format!(
+            "d3d11va={ENCODE_DEVICE}:{}",
+            adapter?.index
+        )])),
+        VideoEncoder::Vulkan => encodes_hevc
+            .then(|| init_args(&[format!("vulkan={ENCODE_DEVICE}:{}", gpu.index)]))
             .ok_or_else(|| NO_VULKAN_ENCODE.to_owned()),
+        // TODO: Quick Sync's, VA-API's and VideoToolbox's devices
+        VideoEncoder::Cpu
+        | VideoEncoder::Qsv
+        | VideoEncoder::Vaapi
+        | VideoEncoder::VideoToolbox => {
+            return None;
+        }
     };
 
-    match platform {
-        Platform::Windows => {
-            let amf = adapter.map(|adapter| Candidate {
-                encoder: VideoEncoder::Amf,
-                init: Ok(init_args(&[format!(
-                    "d3d11va={ENCODE_DEVICE}:{}",
-                    adapter.index
-                )])),
-            });
-            // TODO: Quick Sync joins the candidates
-            [nvenc].into_iter().chain(amf).chain([vulkan]).collect()
-        }
-        // TODO: VA-API and Quick Sync join the candidates
-        Platform::Linux => vec![nvenc, vulkan],
-        Platform::MacOs => Vec::new(),
-    }
+    Some(Candidate { encoder, init })
 }
 
 /// `-init_hw_device` before each of `devices`
@@ -262,7 +280,7 @@ fn init_args(devices: &[String]) -> Vec<String> {
 /// `Err` holds why it failed. A failed trial whose log names no reason
 /// runs once more without `-profile`. Given the profile, AMD's Vulkan
 /// driver logs no line that says why
-fn trial(
+pub(super) fn trial(
     ffmpeg: &Path,
     encoder: VideoEncoder,
     init: &[String],
@@ -350,7 +368,7 @@ fn trial_reason(log: &str, ffmpeg_encoder: &str) -> Option<String> {
 /// The Direct3D 11 adapters that DXGI lists and that open. Microsoft's
 /// Basic Render Driver is left out. The walk ends at the first index that
 /// names no adapter
-fn d3d11_adapters(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<D3d11Adapter> {
+pub(super) fn d3d11_adapters(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<D3d11Adapter> {
     let mut adapters = Vec::new();
     for index in 0..MOST_D3D11_ADAPTERS {
         let device = format!("d3d11va=dx:{index}");
@@ -390,7 +408,10 @@ fn d3d11_ids_of_log(log: &str) -> Option<(u16, u16)> {
 
 /// The Direct3D 11 adapter of each GPU of `gpus`, by PCI device id. GPUs
 /// of one device id pair with its adapters in listing order
-fn paired_adapters(gpus: &[VulkanGpu], adapters: &[D3d11Adapter]) -> Vec<Option<D3d11Adapter>> {
+pub(super) fn paired_adapters(
+    gpus: &[VulkanGpu],
+    adapters: &[D3d11Adapter],
+) -> Vec<Option<D3d11Adapter>> {
     (gpus.iter().enumerate())
         .map(|(at, gpu)| {
             let same_id = |other: &&VulkanGpu| other.device_id == gpu.device_id;
@@ -406,7 +427,7 @@ fn paired_adapters(gpus: &[VulkanGpu], adapters: &[D3d11Adapter]) -> Vec<Option<
 /// Whether `encoder` is made by the GPU's vendor, `vendor_id`, or is a
 /// common API. `None` is a vendor the survey does not know. Only a common
 /// API fits it
-fn encoder_fits_vendor(encoder: VideoEncoder, vendor_id: Option<u16>) -> bool {
+pub(super) fn encoder_fits_vendor(encoder: VideoEncoder, vendor_id: Option<u16>) -> bool {
     match encoder {
         VideoEncoder::Cpu | VideoEncoder::Vulkan | VideoEncoder::VideoToolbox => true,
         VideoEncoder::Nvenc => vendor_id == Some(NVIDIA_VENDOR_ID),
@@ -417,7 +438,7 @@ fn encoder_fits_vendor(encoder: VideoEncoder, vendor_id: Option<u16>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::gpu;
     use super::*;
     use crate::backends::ffmpeg::encode_args::tests::strs;
@@ -602,12 +623,17 @@ mod tests {
         assert_eq!(paired_adapters(&gpus, &[]), [None, None, None]);
     }
 
-    #[test]
-    fn an_encoder_encodes_by_default_on_the_first_discrete_gpu_it_passed_on() {
-        let gpus = [
+    /// This machine's listing: an integrated AMD GPU, then an RTX 3090
+    pub(crate) fn amd_and_nvidia() -> [VulkanGpu; 2] {
+        [
             gpu(0, "AMD Radeon(TM) Graphics", false, 0x164e),
             gpu(1, "NVIDIA GeForce RTX 3090", true, 0x2204),
-        ];
+        ]
+    }
+
+    #[test]
+    fn an_encoder_encodes_by_default_on_the_first_discrete_gpu_it_passed_on() {
+        let gpus = amd_and_nvidia();
         let tried_gpus = vec![
             TriedGpu {
                 index: 0,

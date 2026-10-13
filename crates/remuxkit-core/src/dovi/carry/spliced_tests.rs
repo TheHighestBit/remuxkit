@@ -20,7 +20,7 @@ use crate::matroska::{CopyEdits, OutputTrack, SplicedTrack, check};
 use crate::probe::{Track, TrackKind};
 use crate::spec::TrackRef;
 use crate::static_hdr10::tests::P3_1000_HDR10;
-use crate::testing::{annex_b, assert_decodes, dev_tool, hevc_frame, hvcc, video};
+use crate::testing::{annex_b, assert_decodes, dev_tool, hevc_frame, hvcc, video, x265_encode};
 
 /// The nanoseconds of one millisecond
 const MS: u64 = 1_000_000;
@@ -207,6 +207,7 @@ fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
             args,
             tracks: vec![vec![TrackRef::input(0)]],
             gpu_stream_patch: None,
+            encoder: Some(x265_encode().codec_encoder()),
         }],
         edits: CopyEdits {
             tracks: vec![OutputTrack::Spliced(spliced)],
@@ -232,7 +233,7 @@ fn a_real_encode_is_carried_inside_the_copy() {
     let at = |name: &str| dir.path().join(name);
     let same =
         |name: &str, other: &str| fs::read(at(name)).unwrap() == fs::read(at(other)).unwrap();
-    write_real_source(&ffmpeg, &mkvmerge, dir.path());
+    write_real_source(&ffmpeg, &mkvmerge, dir.path(), &[]);
 
     let Track::Video(probed) = video(0) else {
         unreachable!()
@@ -247,7 +248,7 @@ fn a_real_encode_is_carried_inside_the_copy() {
     let job = carried_copy(&dir, encode_args(&EncodeInput::Feed, &[stdout]));
     let mut seen = Vec::new();
     let never = AtomicBool::new(false);
-    let warnings = copy::rewrite(&job, &ffmpeg, &mut |p| seen.push(p), &never).unwrap();
+    let warnings = copy::rewrite(&job, &ffmpeg, &[], &mut |p| seen.push(p), &never).unwrap();
     assert_eq!(warnings, Vec::<String>::new());
 
     // the progress waits just under its end for the encoder's last frames
@@ -273,7 +274,7 @@ fn a_cancel_reaches_a_copy_that_waits_for_a_carried_encode() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    write_real_source(&ffmpeg, &mkvmerge, dir.path());
+    write_real_source(&ffmpeg, &mkvmerge, dir.path(), &[]);
 
     #[rustfmt::skip]
     let idle = ["-re", "-f", "lavfi", "-i", "anullsrc", "-t", "60", "-f", "null", "-"];
@@ -285,7 +286,7 @@ fn a_cancel_reaches_a_copy_that_waits_for_a_carried_encode() {
             thread::sleep(Duration::from_millis(500));
             cancel.store(true, Relaxed);
         });
-        copy::rewrite(&job, &ffmpeg, &mut |_| {}, &cancel)
+        copy::rewrite(&job, &ffmpeg, &[], &mut |_| {}, &cancel)
     });
     assert!(
         matches!(stopped, Err(copy::Failure::Pass(Failure::Cancelled))),

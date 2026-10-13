@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod carry_tests;
+pub(super) mod carry_tests;
 mod spliced;
 #[cfg(test)]
 mod spliced_tests;

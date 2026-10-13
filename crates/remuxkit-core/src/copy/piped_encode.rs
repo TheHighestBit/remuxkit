@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout};
@@ -12,6 +13,7 @@ use crate::backends::ffmpeg::{
 use crate::dovi::{self, SplicedCarry, SplicedGpuStreamPatch};
 use crate::matroska::{self, Copier, Encoded, EncodedBlock, EncodedStream, FeedPart};
 use crate::probe::TrackKind;
+use crate::spec::CodecEncoder;
 
 /// What the reader thread sends. It is the next entry or block of the
 /// encoded stream, or the error that stopped the reading
@@ -64,14 +66,15 @@ impl Killer {
 
 impl PipedEncode {
     /// Starts the ffmpeg of `encoding`, run from the path `ffmpeg`.
-    /// `carry` is the carry of the fed track, when it has one
+    /// `device_args` open the GPU a GPU encode runs on. `carry` is the
+    /// carry of the fed track, when it has one
     pub(super) fn spawn(
         ffmpeg: &Path,
+        device_args: &[OsString],
         encoding: &Encoding,
         carry: Option<SplicedCarry<EncodedBlock>>,
     ) -> Result<PipedEncode, Failure> {
-        // TODO: a GPU encode's device and encoder, resolved when the copy starts
-        let mut child = piped_command(ffmpeg, &[], &encoding.args)
+        let mut child = piped_command(ffmpeg, device_args, &encoding.args)
             .spawn()
             .map_err(|error| {
                 dovi::Failure::Stream(format!("ffmpeg could not be started: {error}"))
@@ -82,7 +85,8 @@ impl PipedEncode {
 
         let (found, returned) = mpsc::channel();
         let stdout_reader = thread::spawn(move || read_stream(stdout, &found));
-        let log = Log::of(encoding.tracks.clone(), None);
+        let gpu_encoder = (encoding.encoder).and_then(CodecEncoder::gpu_ffmpeg_encoder);
+        let log = Log::of(encoding.tracks.clone(), gpu_encoder);
         let stderr_reader = thread::spawn(move || read_log_blocking(stderr, log));
 
         Ok(PipedEncode {

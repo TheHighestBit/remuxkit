@@ -97,6 +97,8 @@ pub struct JobSteps {
     took: Vec<Option<Duration>>,
     /// What decoded each step's picture, for the steps that decode one
     decoders: Vec<Option<String>>,
+    /// What encoded each step's picture, for the steps that encode one
+    encoders: Vec<Option<String>>,
     verify_took: Option<Duration>,
     /// When the running step or the verify began
     since: Option<Instant>,
@@ -129,6 +131,7 @@ impl JobSteps {
         JobSteps {
             took: vec![None; steps.len()],
             decoders: vec![None; steps.len()],
+            encoders: vec![None; steps.len()],
             steps,
             phase: Phase::Preparing,
             ended: None,
@@ -156,6 +159,11 @@ impl JobSteps {
             JobEvent::Decoder(ref decoder) => {
                 if let Phase::Step(step) = self.phase {
                     self.decoders[step] = Some(decoder.clone());
+                }
+            }
+            JobEvent::Encoder(ref encoder) => {
+                if let Phase::Step(step) = self.phase {
+                    self.encoders[step] = Some(encoder.clone());
                 }
             }
             JobEvent::Step(_) | JobEvent::Warning(_) | JobEvent::Error(_) => {}
@@ -267,6 +275,12 @@ impl JobSteps {
     /// that decodes none, and until the step says
     pub fn decoder(&self, step: usize) -> Option<&str> {
         self.decoders.get(step)?.as_deref()
+    }
+
+    /// What encodes the picture of the step at `step`. `None` for a step
+    /// that encodes none, and until the step says
+    pub fn encoder(&self, step: usize) -> Option<&str> {
+        self.encoders.get(step)?.as_deref()
     }
 
     /// Where the verify is
@@ -458,6 +472,26 @@ mod tests {
         assert_eq!(steps.took(1), Some(Duration::from_secs(2)));
         assert_eq!(steps.verify_took(), Some(Duration::from_secs(1)));
         assert!(steps.failed().is_none());
+    }
+
+    #[test]
+    fn each_step_keeps_what_decoded_and_encoded_its_picture() {
+        let now = Instant::now();
+        let mut steps = two_steps();
+        let encoder = || JobEvent::Encoder("GPU X (NVENC)".to_owned());
+        // before the first step, nothing runs to take it
+        steps.event(&encoder(), now);
+        assert_eq!(steps.encoder(0), None);
+
+        steps.event(&JobEvent::Step(0), now);
+        steps.event(&JobEvent::Decoder("CPU".to_owned()), now);
+        steps.event(&encoder(), now);
+        steps.event(&JobEvent::Step(1), now);
+        assert_eq!(
+            (steps.decoder(0), steps.encoder(0)),
+            (Some("CPU"), Some("GPU X (NVENC)"))
+        );
+        assert_eq!((steps.decoder(1), steps.encoder(1)), (None, None));
     }
 
     #[test]

@@ -89,6 +89,7 @@ impl Baked {
             timestamps: timestamps.clone(),
             frame_duration: dovi::frame_nanos(&self.video),
             hdr10plus_measurement: measurement,
+            encoder: self.encode.codec_encoder(),
         };
         graph.add(Node {
             step: Step::Bake(Box::new(bake)),
