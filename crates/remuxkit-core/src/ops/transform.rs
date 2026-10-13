@@ -459,14 +459,21 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
     }
 
     let carried = carries_rpu(video, set, container) || carries_hdr10plus(video, set, container);
-    // TODO: a bake on a GPU encoder takes the static values it expects
-    let gpu_stream_patch = encode.and_then(|encode| gpu_stream_patch(video, encode));
+    // a bake's stream declares the static values of the composed picture
+    let static_values = match &bake {
+        Some(bake) => Some(bake.hdr10()),
+        None => video.static_values(),
+    };
+    let gpu_stream_patch = encode.and_then(|encode| gpu_stream_patch(video, encode, static_values));
     let mut passes = match (set, encode) {
         (Some(set), Some(encode)) if carried => {
             vec![Pass::carry(set, encode, video, gpu_stream_patch)]
         }
-        // a bake with nothing to carry writes the track's stream itself
-        (_, Some(_)) if bake.is_some() => Vec::new(),
+        // a bake with nothing to carry writes the track's stream itself. A
+        // pass writes a GPU bake's patch into it
+        (_, Some(_)) if bake.is_some() => (gpu_stream_patch.into_iter())
+            .map(|patch| Pass::patch_gpu_stream(patch, video))
+            .collect(),
         // nothing dynamic is carried across the encode. A pass of its own
         // writes a GPU encode's patch. Without one, the encode run alone
         // makes the track

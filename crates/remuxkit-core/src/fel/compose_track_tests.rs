@@ -14,9 +14,6 @@ use crate::testing::{
 /// The BL's width and height
 pub(super) const BL_SIZE: (usize, usize) = (128, 64);
 
-/// The EL's width and height: half the BL's
-const EL_SIZE: (usize, usize) = (BL_SIZE.0 / 2, BL_SIZE.1 / 2);
-
 /// How many frames the source holds
 pub(super) const FRAMES: usize = 12;
 
@@ -35,6 +32,8 @@ pub(super) const NANOS_PER_MILLI: u64 = 1_000_000;
 /// A profile 7 Matroska source of `FRAMES` frames, and what it was made of
 pub(crate) struct DualLayerSource {
     pub(crate) path: PathBuf,
+    /// The BL's width and height. The EL's are half of them
+    bl_size: (usize, usize),
     /// The BL's frames in display order, yuv420p10le
     bl_frames: Vec<Vec<u8>>,
     /// The EL's frames in display order, yuv420p10le
@@ -44,21 +43,31 @@ pub(crate) struct DualLayerSource {
 }
 
 impl DualLayerSource {
-    /// Writes the source into `dir`. Each layer is a lossless x265 encode
-    /// whose GOP shows its frames out of decode order. Each block holds the
-    /// BL's units, then the RPU of the frame's place in display order,
-    /// then the EL's units
+    /// Writes the source into `dir`, with a BL of `BL_SIZE`
     pub(crate) fn write(ffmpeg: &Path, dir: &Path) -> DualLayerSource {
+        DualLayerSource::write_sized(ffmpeg, dir, BL_SIZE)
+    }
+
+    /// Writes the source into `dir`, with a BL of `bl_size`. Each layer is
+    /// a lossless x265 encode whose GOP shows its frames out of decode
+    /// order. Each block holds the BL's units, then the RPU of the frame's
+    /// place in display order, then the EL's units
+    pub(crate) fn write_sized(
+        ffmpeg: &Path,
+        dir: &Path,
+        bl_size: (usize, usize),
+    ) -> DualLayerSource {
+        let el_size = (bl_size.0 / 2, bl_size.1 / 2);
         let bl_frames: Vec<Vec<u8>> = (0..FRAMES)
             .map(|index| {
-                patterned_frame(BL_SIZE, |plane, x, y| {
+                patterned_frame(bl_size, |plane, x, y| {
                     64 + ((x * 7 + y * 13 + index * 31 + plane * 100) % 860) as u16
                 })
             })
             .collect();
         let el_frames: Vec<Vec<u8>> = (0..FRAMES)
             .map(|index| {
-                patterned_frame(EL_SIZE, |plane, x, y| {
+                patterned_frame(el_size, |plane, x, y| {
                     508 + ((x + 2 * y + index + plane) % 9) as u16
                 })
             })
@@ -67,8 +76,8 @@ impl DualLayerSource {
         let encode = |frames: &[Vec<u8>], size, to: &Path| {
             lossless_hevc_with_options(ffmpeg, frames, size, "matroska", X265_OPTIONS, to);
         };
-        encode(&bl_frames, BL_SIZE, &bl_path);
-        encode(&el_frames, EL_SIZE, &el_path);
+        encode(&bl_frames, bl_size, &bl_path);
+        encode(&el_frames, el_size, &el_path);
 
         let (bl_blocks, el_blocks) = (blocks(&bl_path), blocks(&el_path));
         let decode_order: Vec<u64> = bl_blocks.iter().map(|(time, _)| *time).collect();
@@ -100,6 +109,7 @@ impl DualLayerSource {
 
         DualLayerSource {
             path,
+            bl_size,
             bl_frames,
             el_frames,
             times: times.iter().map(|time| time * NANOS_PER_MILLI).collect(),
@@ -120,7 +130,7 @@ impl DualLayerSource {
 
     /// The source's frames composed one by one, in display order
     pub(super) fn composed_frames(&self) -> Vec<Vec<u8>> {
-        let composer = Composer::new(BL_SIZE.0, BL_SIZE.1).unwrap();
+        let composer = Composer::new(self.bl_size.0, self.bl_size.1).unwrap();
         let layers = self.bl_frames.iter().zip(&self.el_frames);
 
         (layers.enumerate())

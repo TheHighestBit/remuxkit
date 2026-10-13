@@ -1,5 +1,5 @@
 use crate::backends::ffmpeg::{declares_matrix, goes_through_hevc_metadata, h265_siting};
-use crate::probe::VideoTrack;
+use crate::probe::{Hdr10Info, VideoTrack};
 use crate::spec::{VideoCodec, VideoEncode};
 use crate::static_hdr10::StaticHdr10;
 
@@ -22,21 +22,26 @@ pub(crate) struct SpsColour {
 /// it out, or wrote it wrong
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct GpuStreamPatch {
-    /// The source's static HDR10 values
+    /// The static HDR10 values the stream declares
     pub(crate) static_hdr10: Option<StaticHdr10>,
     pub(crate) sps_colour: Option<SpsColour>,
 }
 
 /// What the pass writes into the stream that `encode` makes of `video`.
-/// Only a GPU encode of HEVC takes anything. x265 and SVT-AV1 write it all
+/// `static_values` are the static HDR10 values the stream declares. Only a
+/// GPU encode of HEVC takes anything. x265 and SVT-AV1 write it all
 /// themselves. `None` when the encode needs nothing written
-pub(crate) fn gpu_stream_patch(video: &VideoTrack, encode: VideoEncode) -> Option<GpuStreamPatch> {
+pub(crate) fn gpu_stream_patch(
+    video: &VideoTrack,
+    encode: VideoEncode,
+    static_values: Option<Hdr10Info>,
+) -> Option<GpuStreamPatch> {
     if !encode.encoder.on_gpu() || encode.codec != VideoCodec::Hevc {
         return None;
     }
 
-    let static_hdr10 = (video.static_values().map(StaticHdr10::from))
-        .filter(|values| *values != StaticHdr10::default());
+    let static_hdr10 =
+        (static_values.map(StaticHdr10::from)).filter(|values| *values != StaticHdr10::default());
     // hevc_metadata writes the SPS colour of every GPU encode but AMF's
     let sps_colour = (!goes_through_hevc_metadata(encode.encoder))
         .then(|| SpsColour {
@@ -54,7 +59,7 @@ pub(crate) fn gpu_stream_patch(video: &VideoTrack, encode: VideoEncode) -> Optio
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::probe::{ColorInfo, Hdr10Info, Track};
+    use crate::probe::{ColorInfo, Track};
     use crate::static_hdr10::tests::{P3_1000_HDR10, P3_1000_PROBED};
     use crate::testing::{amf_encode, hdr10, nvenc_encode, x265_encode};
 
@@ -84,6 +89,12 @@ pub(crate) mod tests {
         unspecified_matrix: true,
     };
 
+    /// The patch of an encode of `video` by `encode`, with the source's
+    /// static values
+    fn patch_of(video: &VideoTrack, encode: VideoEncode) -> Option<GpuStreamPatch> {
+        gpu_stream_patch(video, encode, video.static_values())
+    }
+
     /// A PQ picture with topleft chroma and a declared matrix, with
     /// `hdr10_values` as its static values
     fn sited_picture(hdr10_values: Option<Hdr10Info>) -> VideoTrack {
@@ -101,32 +112,29 @@ pub(crate) mod tests {
     fn a_gpu_encode_of_hevc_takes_the_sources_static_values() {
         let video = sited_picture(Some(P3_1000_PROBED));
         let nvenc = nvenc_encode();
-        let patch = gpu_stream_patch(&video, nvenc).unwrap();
+        let patch = patch_of(&video, nvenc).unwrap();
         assert_eq!(patch.static_hdr10, Some(P3_1000_HDR10));
         // hevc_metadata writes NVENC's siting
         assert_eq!(patch.sps_colour, None);
 
         // x265 writes its own
-        assert_eq!(gpu_stream_patch(&video, x265_encode()), None);
+        assert_eq!(patch_of(&video, x265_encode()), None);
         let av1 = VideoEncode {
             codec: VideoCodec::Av1,
             ..nvenc
         };
-        assert_eq!(gpu_stream_patch(&video, av1), None);
+        assert_eq!(patch_of(&video, av1), None);
 
         // a source without static values has none to write
-        assert_eq!(gpu_stream_patch(&sited_picture(None), nvenc), None);
+        assert_eq!(patch_of(&sited_picture(None), nvenc), None);
         let empty = Some(Hdr10Info::default());
-        assert_eq!(gpu_stream_patch(&sited_picture(empty), nvenc), None);
+        assert_eq!(patch_of(&sited_picture(empty), nvenc), None);
     }
 
     #[test]
     fn an_amf_encode_takes_the_sources_siting_and_an_unspecified_matrix() {
         let amf = amf_encode();
-        assert_eq!(
-            gpu_stream_patch(&sited_picture(None), amf),
-            Some(TOPLEFT_PATCH)
-        );
+        assert_eq!(patch_of(&sited_picture(None), amf), Some(TOPLEFT_PATCH));
 
         let undeclared = VideoTrack {
             color: ColorInfo::default(),
@@ -137,7 +145,7 @@ pub(crate) mod tests {
             siting: None,
             unspecified_matrix: true,
         };
-        let patch = gpu_stream_patch(&undeclared, amf).unwrap();
+        let patch = patch_of(&undeclared, amf).unwrap();
         assert_eq!(patch.sps_colour, Some(unspecified));
     }
 }

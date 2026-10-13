@@ -58,6 +58,11 @@ impl Baked {
         }
     }
 
+    /// The static HDR10 metadata of the baked track
+    pub(crate) fn hdr10(&self) -> Hdr10Info {
+        baked_hdr10(&self.video, self.written_level6)
+    }
+
     /// Adds the bake of the track numbered `number` in `source` to `graph`.
     /// `name` is how a message names the track. The encode goes to
     /// `stream`. The file of its times and any HDR10+ JSON go to scratch
@@ -77,7 +82,7 @@ impl Baked {
                 level1: None,
             },
         });
-        let hdr10 = StaticHdr10::from(baked_hdr10(&self.video, self.written_level6));
+        let hdr10 = StaticHdr10::from(self.hdr10());
         let measures = measurement.is_some();
         let hdr10plus = measurement.as_ref().map(|m| m.files.json.clone());
         let bake = Bake {

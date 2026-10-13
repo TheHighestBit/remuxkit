@@ -1,10 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::bake::baked_hdr10;
 use super::graph::{self, Graph};
 use super::tests::{paths, render};
 use super::{Step, compile, remux};
 use crate::fel::compose_track_tests::DualLayerSource;
+use crate::gpu_stream::GpuStreamPatch;
 use crate::job::{self, JobOutcome, Verification};
 use crate::probe::{
     self, BitstreamInfo, ColorInfo, DoviInfo, DvProfile, Hdr10Info, HdrFormat, Level6, MediaInfo,
@@ -14,9 +15,11 @@ use crate::spec::{
     DolbyVision, DvTarget, FelUse, Hdr10Plus, Intents, PeakSource, Preset, RemuxSpec, RpuSource,
     SpecError, TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
 };
+use crate::static_hdr10::StaticHdr10;
 use crate::static_hdr10::tests::P3_D65;
 use crate::testing::{
-    audio, brighter_fel, dev_tools, matroska_info, plan_context, run_tool, x265_encode,
+    audio, brighter_fel, dev_tools, matroska_info, nvenc_encode, plan_context, run_tool,
+    x265_encode,
 };
 
 const VIDEO: TrackRef = TrackRef::input(0);
@@ -225,6 +228,71 @@ fn a_bake_that_carries_nothing_is_the_tracks_stream() {
         paths(&["in.mkv", baked, baked_times])
     );
     insta::assert_snapshot!("baked-alone", render(&graph));
+}
+
+/// `baking`, with the video encoded on NVENC
+fn baking_on_nvenc(probe: &MediaInfo, target: DvTarget) -> RemuxSpec {
+    let mut spec = baking(probe, target, None);
+    edit_video_intents(&mut spec, |set| set.encode = Some(nvenc_encode()));
+
+    spec
+}
+
+/// The static HDR10 values of the film's video once it is baked
+fn baked_static_hdr10(probe: &MediaInfo) -> StaticHdr10 {
+    StaticHdr10::from(baked_hdr10(probe.video(0).unwrap(), None))
+}
+
+#[test]
+fn a_gpu_bake_that_carries_nothing_gets_its_static_values_from_a_pass() {
+    let probe = film();
+    let graph = compiled(&baking_on_nvenc(&probe, DvTarget::Removed), &probe);
+    let expected = [
+        "bake (ffmpeg)",
+        "remux (mkvmerge)",
+        "write hdr10 (remuxkit)",
+        "remux (mkvmerge)",
+    ];
+    assert_eq!(steps(&graph), expected);
+    let order = graph.order().unwrap();
+
+    let Step::Bake(bake) = &graph[order[0]].step else {
+        panic!("a bake");
+    };
+    assert_eq!(bake.encoder, nvenc_encode().codec_encoder());
+    let Step::PatchGpuStream(pass) = &graph[order[2]].step else {
+        panic!("the pass of the patch");
+    };
+    let muxed = PathBuf::from("out.mkv.remuxkit-tmp.1.mkv");
+    assert_eq!(pass.encoded, (muxed, 1));
+    // NVENC's siting and matrix go through hevc_metadata
+    let patch = GpuStreamPatch {
+        static_hdr10: Some(baked_static_hdr10(&probe)),
+        sps_colour: None,
+    };
+    assert_eq!(pass.patch, patch);
+    insta::assert_snapshot!("baked-on-gpu-alone", render(&graph));
+}
+
+#[test]
+fn a_gpu_bakes_carry_writes_the_static_values_of_the_bake() {
+    let probe = film();
+    let graph = compiled(&baking_on_nvenc(&probe, DvTarget::Profile81), &probe);
+    assert_eq!(steps(&graph), BAKED_AND_CARRIED);
+    let order = graph.order().unwrap();
+
+    let Step::Carry(carry) = &graph[order[2]].step else {
+        panic!("a carry");
+    };
+    let patch = carry.gpu_stream_patch.expect("a GPU bake's carry patches");
+    assert_eq!(patch.static_hdr10, Some(baked_static_hdr10(&probe)));
+    // the source's own values are not the bake's
+    let source_values = probe
+        .video(0)
+        .unwrap()
+        .static_values()
+        .map(StaticHdr10::from);
+    assert_ne!(patch.static_hdr10, source_values);
 }
 
 #[test]
@@ -471,14 +539,7 @@ async fn a_bake_runs_through_a_whole_job() {
     }
     let dir = tempfile::tempdir().unwrap();
     let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
-    // mkvmerge reads no track of the hand-written file. ffmpeg writes it
-    // again, every packet as it was
-    let source = dir.path().join("source.mkv");
-    let (from, to) = (written.path.to_str().unwrap(), source.to_str().unwrap());
-    run_tool(
-        &tools.ffmpeg,
-        &["-v", "error", "-i", from, "-map", "0", "-c", "copy", to],
-    );
+    let source = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
     let probe = probe::probe_with(&tools, &source).await.unwrap();
     let output = dir.path().join("baked.mkv");
     let mut spec = RemuxSpec::keeping_all(&probe, &source, &output);
@@ -514,9 +575,30 @@ async fn a_bake_runs_through_a_whole_job() {
     );
 
     let baked = probe::probe_with(&tools, &output).await.unwrap();
+    assert_rpus_at_8_1(&baked, "an x265 bake");
+}
+
+/// Writes `written` again as `source.mkv` beside it, and returns its
+/// path. mkvmerge reads no track of the hand-written file. ffmpeg copies
+/// every packet as it was
+pub(super) fn rewritten_for_mkvmerge(ffmpeg: &Path, written: &DualLayerSource) -> PathBuf {
+    let source = written.path.with_file_name("source.mkv");
+    let (from, to) = (written.path.to_str().unwrap(), source.to_str().unwrap());
+    run_tool(
+        ffmpeg,
+        &["-v", "error", "-i", from, "-map", "0", "-c", "copy", to],
+    );
+
+    source
+}
+
+/// Asserts that the RPUs of the video of `baked` are profile 8, with one
+/// layer and an identity mapping. `case` names the bake in a failure
+pub(super) fn assert_rpus_at_8_1(baked: &MediaInfo, case: &str) {
     let rpu = baked.video(0).and_then(|video| video.rpu).unwrap();
     assert_eq!(
         (rpu.profile, rpu.enhancement, rpu.mapped, rpu.el_units),
-        (8, None, false, false)
+        (8, None, false, false),
+        "{case}"
     );
 }

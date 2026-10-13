@@ -3,14 +3,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::Step;
+use super::bake_tests::{assert_rpus_at_8_1, rewritten_for_mkvmerge};
 use super::tests::TestCtx;
 use crate::dovi::write_real_source;
 use crate::error::Error;
-use crate::job::{self, JobError, JobEvent, JobOutcome, Verification};
+use crate::fel::compose_track_tests::DualLayerSource;
+use crate::job::{self, JobError, JobEvent, JobOutcome, JobReport, Verification};
 use crate::probe::{self, TrackKind};
 use crate::spec::{
-    Intents, RemuxSpec, TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder,
-    VideoIntents,
+    DolbyVision, DvTarget, FelUse, Hdr10Plus, Intents, RemuxSpec, TrackRef, TrackSync,
+    TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
 };
 use crate::testing::{dev_tools, gpu_encoders, gpu_lock, nvenc_encode, run_tool};
 use crate::tools::Tools;
@@ -18,6 +20,10 @@ use crate::tools::Tools;
 const VIDEO: TrackRef = TrackRef::input(0);
 
 const AUDIO: TrackRef = TrackRef::input(1);
+
+/// The width and height of the GPU tests' pictures, the trial's. Some GPU
+/// encoders refuse the synthetic sources' own sizes
+const TRIAL_SIZE: (usize, usize) = (640, 384);
 
 /// An NVENC encode of one blank frame into `output`
 fn nvenc_step(output: &Path) -> Step {
@@ -110,14 +116,14 @@ async fn cancel_stops_the_resolve_of_a_gpu_encoder() {
 
 /// Writes `source.mkv` into `dir` and returns its path. Its video is the
 /// 48 frames of `write_real_source`, each with an RPU and an HDR10+
-/// message. The picture is scaled to 640 by 384, the trial's size. Some
-/// GPU encoders refuse a picture of 128 by 72. A FLAC track of two seconds
-/// is beside the video
+/// message. The picture is scaled to `TRIAL_SIZE`. A FLAC track of two
+/// seconds is beside the video
 fn dolby_vision_source(tools: &Tools, dir: &Path) -> PathBuf {
     let text = |path: &Path| path.to_string_lossy().into_owned();
     let video = dir.join("video");
     std::fs::create_dir(&video).unwrap();
-    write_real_source(&tools.ffmpeg, &tools.mkvmerge, &video, &["scale=640:384"]);
+    let scale = format!("scale={}:{}", TRIAL_SIZE.0, TRIAL_SIZE.1);
+    write_real_source(&tools.ffmpeg, &tools.mkvmerge, &video, &[&scale]);
     let audio = text(&dir.join("audio.flac"));
     let tone = "sine=frequency=440:duration=2";
     let args = [
@@ -134,11 +140,11 @@ fn dolby_vision_source(tools: &Tools, dir: &Path) -> PathBuf {
     source
 }
 
-/// The encode of the video into HEVC on `encoder`, at its start and its
-/// default preset
-fn hevc_encode_on(encoder: VideoEncoder) -> TrackTransform {
+/// An encode into HEVC on `encoder`, at the start of its quality scale and
+/// its default preset
+fn hevc_encode_on(encoder: VideoEncoder) -> VideoEncode {
     let codec = VideoCodec::Hevc;
-    let encode = VideoEncode {
+    VideoEncode {
         codec,
         encoder,
         quality: encoder.quality_scale(codec).start,
@@ -146,15 +152,53 @@ fn hevc_encode_on(encoder: VideoEncoder) -> TrackTransform {
         crop: None,
         scale: None,
         fel: None,
-    };
-
-    TrackTransform {
-        track: VIDEO,
-        intents: Intents::Video(VideoIntents {
-            encode: Some(encode),
-            ..VideoIntents::default()
-        }),
     }
+}
+
+/// A runtime the GPU test drives itself. The test holds `gpu_lock` across
+/// the job
+fn gpu_test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Runs the job of `spec` on `runtime` and returns its events and its
+/// report. `case` names the run in a failure
+fn run_job(
+    runtime: &tokio::runtime::Runtime,
+    tools: &Tools,
+    spec: &RemuxSpec,
+    case: &str,
+) -> (Vec<JobEvent>, JobReport) {
+    let (events, report) = runtime.block_on(async {
+        let mut running = job::run(tools, spec);
+        let mut events = Vec::new();
+        while let Some(event) = running.events.recv().await {
+            events.push(event);
+        }
+        (events, running.wait().await)
+    });
+
+    (
+        events,
+        report.unwrap_or_else(|error| panic!("{case}: {error}")),
+    )
+}
+
+/// Asserts that a job succeeded on `encoder`, named it and verified clean
+fn assert_ran_clean_on(encoder: VideoEncoder, events: &[JobEvent], report: &JobReport, case: &str) {
+    assert_eq!(report.outcome, JobOutcome::Success, "{case}: {events:?}");
+    assert!(
+        matches!(report.verification, Verification::Clean),
+        "{case}: {:?}",
+        report.verification
+    );
+    let label = format!("({})", encoder.label());
+    let named = (events.iter())
+        .any(|event| matches!(event, JobEvent::Encoder(name) if name.ends_with(&label)));
+    assert!(named, "{case}: the job names the encoder: {events:?}");
 }
 
 /// Runs on a GPU. `REMUXKIT_GPU_ENCODERS` names the encoders this
@@ -170,10 +214,7 @@ fn gpu_a_dolby_vision_source_is_encoded_on_each_gpu_encoder_through_both_routes(
     let _gpu = gpu_lock();
     let tools = dev_tools();
     let dir = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = gpu_test_runtime();
     let source = dolby_vision_source(&tools, dir.path());
     let probe = runtime
         .block_on(probe::probe_with(&tools, &source))
@@ -184,7 +225,13 @@ fn gpu_a_dolby_vision_source_is_encoded_on_each_gpu_encoder_through_both_routes(
             let case = format!("{encoder:?} through {route}");
             let output = dir.path().join(format!("{encoder:?}-{route}.mkv"));
             let mut spec = RemuxSpec::keeping_all(&probe, &source, &output);
-            spec.transforms = vec![hevc_encode_on(encoder)];
+            spec.transforms = vec![TrackTransform {
+                track: VIDEO,
+                intents: Intents::Video(VideoIntents {
+                    encode: Some(hevc_encode_on(encoder)),
+                    ..VideoIntents::default()
+                }),
+            }];
             if synced {
                 let shift = Some(TrackSync {
                     shift_ms: 40,
@@ -196,26 +243,58 @@ fn gpu_a_dolby_vision_source_is_encoded_on_each_gpu_encoder_through_both_routes(
                 });
             }
 
-            let (events, report) = runtime.block_on(async {
-                let mut running = job::run(&tools, &spec);
-                let mut events = Vec::new();
-                while let Some(event) = running.events.recv().await {
-                    events.push(event);
-                }
-                (events, running.wait().await)
-            });
-            let report = report.unwrap_or_else(|error| panic!("{case}: {error}"));
+            let (events, report) = run_job(&runtime, &tools, &spec, &case);
+            assert_ran_clean_on(encoder, &events, &report, &case);
+        }
+    }
+}
 
-            assert_eq!(report.outcome, JobOutcome::Success, "{case}: {events:?}");
-            assert!(
-                matches!(report.verification, Verification::Clean),
-                "{case}: {:?}",
-                report.verification
-            );
-            let label = format!("({})", encoder.label());
-            let named = (events.iter())
-                .any(|event| matches!(event, JobEvent::Encoder(name) if name.ends_with(&label)));
-            assert!(named, "{case}: the job names the encoder: {events:?}");
+/// Runs on a GPU, with the encoders `REMUXKIT_GPU_ENCODERS` names. The
+/// synthetic profile 7 source is baked on each, at `TRIAL_SIZE`. The bake
+/// writes its RPUs at 8.1. Each encoder bakes it once without and once
+/// with the HDR10+ measurement. The job names the GPU encoder. The output
+/// passes its verify with the bake's static values in its stream. Its
+/// RPUs are profile 8, with one layer and an identity mapping
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_a_profile_7_source_is_baked_on_each_gpu_encoder() {
+    let encoders = gpu_encoders();
+    let _gpu = gpu_lock();
+    let tools = dev_tools();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = gpu_test_runtime();
+    let written = DualLayerSource::write_sized(&tools.ffmpeg, dir.path(), TRIAL_SIZE);
+    let source = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
+    let probe = runtime
+        .block_on(probe::probe_with(&tools, &source))
+        .unwrap();
+
+    for encoder in encoders {
+        for (run, hdr10plus) in [("plain", None), ("measured", Some(Hdr10Plus::Measured))] {
+            let case = format!("a {run} bake on {encoder:?}");
+            let output = dir.path().join(format!("{encoder:?}-{run}.mkv"));
+            let mut spec = RemuxSpec::keeping_all(&probe, &source, &output);
+            spec.transforms = vec![TrackTransform {
+                track: VIDEO,
+                intents: Intents::Video(VideoIntents {
+                    encode: Some(VideoEncode {
+                        fel: Some(FelUse::Composed),
+                        ..hevc_encode_on(encoder)
+                    }),
+                    dolby_vision: Some(DolbyVision {
+                        target: DvTarget::Profile81,
+                        ..DolbyVision::default()
+                    }),
+                    hdr10plus,
+                }),
+            }];
+
+            let (events, report) = run_job(&runtime, &tools, &spec, &case);
+            assert_ran_clean_on(encoder, &events, &report, &case);
+            let baked = runtime
+                .block_on(probe::probe_with(&tools, &output))
+                .unwrap();
+            assert_rpus_at_8_1(&baked, &case);
         }
     }
 }
