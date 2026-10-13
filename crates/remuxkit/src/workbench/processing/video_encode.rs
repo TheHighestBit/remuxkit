@@ -15,43 +15,61 @@ use crate::widgets;
 use crate::workbench::Message;
 use crate::workbench::labels::codec_label;
 
-/// An encode to `codec` at the CRF and the preset the section starts that
-/// codec at. It has no crop and no scale
-fn starting_encode_to(codec: VideoCodec) -> VideoEncode {
-    // TODO: the preset follows the encoder
-    let preset = match codec {
-        VideoCodec::Hevc => Preset::X265(X265Preset::Slow),
-        VideoCodec::Av1 => Preset::SvtAv1(4),
+/// An encode to `codec` by `encoder`, at the quality and the preset the
+/// section starts them at. It has no crop and no scale
+fn starting_encode_to(codec: VideoCodec, encoder: VideoEncoder) -> VideoEncode {
+    // x265 and SVT-AV1 start slower than their own defaults
+    let preset = match (encoder, codec) {
+        (VideoEncoder::Cpu, VideoCodec::Hevc) => Some(Preset::X265(X265Preset::Slow)),
+        (VideoEncoder::Cpu, VideoCodec::Av1) => Some(Preset::SvtAv1(4)),
+        _ => encoder.default_preset(codec),
     };
-    let encoder = VideoEncoder::Cpu;
 
     VideoEncode {
         codec,
         encoder,
         quality: encoder.quality_scale(codec).start,
-        preset: Some(preset),
+        preset,
         crop: None,
         scale: None,
         fel: None,
     }
 }
 
-/// The encode the switch starts a track at
-pub(super) fn starting_encode() -> VideoEncode {
-    starting_encode_to(VideoCodec::Hevc)
+/// The encode the switch starts a track at, on `encoder`
+pub(super) fn starting_encode(encoder: VideoEncoder) -> VideoEncode {
+    starting_encode_to(VideoCodec::Hevc, encoder)
 }
 
-/// `encode` with `codec` picked. The CRF and the preset go back to the
-/// codec's starting values. Each encoder has its own CRF range and its own
-/// presets. The crop and the size stay. A choice of the base layer alone
-/// stays. A choice to bake goes back to the track's default. Only an HEVC
-/// encode bakes
+/// `encode` with `encoder` picked. The quality and the preset go back to
+/// the encoder's starting values. An encoder that lacks the codec restarts
+/// the encode at HEVC first. The crop, the size and the FEL use stay
+pub(super) fn restart_at_encoder(encode: VideoEncode, encoder: VideoEncoder) -> VideoEncode {
+    let encode = if encoder.ffmpeg_encoder(encode.codec).is_some() {
+        encode
+    } else {
+        restart_at_codec(encode, VideoCodec::Hevc)
+    };
+
+    VideoEncode {
+        crop: encode.crop,
+        scale: encode.scale,
+        fel: encode.fel,
+        ..starting_encode_to(encode.codec, encoder)
+    }
+}
+
+/// `encode` with `codec` picked. The quality and the preset go back to the
+/// starting values of `codec` on the encode's encoder. The encoder, the
+/// crop and the size stay. A choice of the base layer alone stays. A
+/// choice to bake goes back to the track's default. Only an HEVC encode
+/// bakes
 pub(super) fn restart_at_codec(encode: VideoEncode, codec: VideoCodec) -> VideoEncode {
     VideoEncode {
         crop: encode.crop,
         scale: encode.scale,
         fel: encode.fel.filter(|&fel| fel == FelUse::BaseLayer),
-        ..starting_encode_to(codec)
+        ..starting_encode_to(codec, encode.encoder)
     }
 }
 
@@ -312,6 +330,7 @@ pub(super) fn view<'a>(
         return super::section(header, false);
     };
 
+    // TODO: the codec picker lists the codecs of the encoder's entry
     let codec = super::picker(
         focus,
         CODEC,
@@ -320,6 +339,8 @@ pub(super) fn view<'a>(
         move |codec| edit(VideoEdit::Codec(codec)),
     );
     let crf = crf_field(focus, encode, move |crf| edit(VideoEdit::Crf(crf)));
+    // TODO: the preset picker lists the encoder's presets, and hides for an
+    // encoder without them
     // a preset set outside the picker is listed too, so the picker shows it
     let mut presets = offered_presets(encode.codec);
     if let Some(preset) = encode.preset
@@ -403,6 +424,7 @@ pub(super) fn view<'a>(
 #[cfg(test)]
 mod tests {
     use remuxkit_core::probe::Track;
+    use remuxkit_core::spec::NvencPreset;
     use remuxkit_core::testing::hdr10;
 
     use super::*;
@@ -436,7 +458,7 @@ mod tests {
 
     #[test]
     fn the_switch_starts_at_hevc_and_a_codec_at_its_own_crf_and_preset() {
-        let on = starting_encode();
+        let on = starting_encode(VideoEncoder::Cpu);
         let slow = Preset::X265(X265Preset::Slow);
         let hevc = (VideoCodec::Hevc, 18, Some(slow));
         assert_eq!((on.codec, on.quality, on.preset), hevc);
@@ -447,6 +469,32 @@ mod tests {
             (VideoCodec::Av1, 25, Some(Preset::SvtAv1(4)))
         );
         assert_eq!(restart_at_codec(av1, VideoCodec::Hevc), on);
+        assert_eq!(starting_encode(VideoEncoder::Amf).quality, 17);
+    }
+
+    #[test]
+    fn a_picked_encoder_starts_at_its_own_quality_and_preset_and_keeps_the_picture() {
+        let cropped = VideoEncode {
+            crop: letterbox(276),
+            fel: Some(FelUse::Composed),
+            ..starting_encode(VideoEncoder::Cpu)
+        };
+        let nvenc = restart_at_encoder(cropped, VideoEncoder::Nvenc);
+        let p7 = Some(Preset::Nvenc(NvencPreset::P7));
+        assert_eq!(
+            (nvenc.encoder, nvenc.quality, nvenc.preset),
+            (VideoEncoder::Nvenc, 22, p7)
+        );
+        assert_eq!((nvenc.crop, nvenc.fel), (cropped.crop, cropped.fel));
+
+        // a GPU encodes HEVC alone, so an AV1 encode goes back to HEVC
+        let av1 = restart_at_codec(cropped, VideoCodec::Av1);
+        let vulkan = restart_at_encoder(av1, VideoEncoder::Vulkan);
+        assert_eq!(
+            (vulkan.codec, vulkan.quality, vulkan.preset),
+            (VideoCodec::Hevc, 16, None)
+        );
+        assert_eq!(vulkan.crop, cropped.crop);
     }
 
     #[test]
@@ -468,7 +516,7 @@ mod tests {
     #[test]
     fn the_summary_names_the_picture_the_track_has_and_becomes() {
         assert_eq!(summary(&source(), None), "HEVC 3840×2160");
-        let av1 = restart_at_codec(starting_encode(), VideoCodec::Av1);
+        let av1 = restart_at_codec(starting_encode(VideoEncoder::Cpu), VideoCodec::Av1);
         assert_eq!(
             summary(&source(), Some(av1)),
             "HEVC 3840×2160 → AV1 3840×2160"
@@ -477,7 +525,7 @@ mod tests {
         let cropped_and_scaled = VideoEncode {
             crop: letterbox(276),
             scale: Some(full_hd()),
-            ..starting_encode()
+            ..starting_encode(VideoEncoder::Cpu)
         };
         assert_eq!(
             summary(&source(), Some(cropped_and_scaled)),
@@ -529,7 +577,7 @@ mod tests {
 
     #[test]
     fn the_size_fields_show_the_box_and_a_box_the_picture_fits_in_scales_nothing() {
-        let mut encode = starting_encode();
+        let mut encode = starting_encode(VideoEncoder::Cpu);
         let own = ScaleToFit {
             width: 3840,
             height: 2160,
@@ -549,7 +597,7 @@ mod tests {
     fn a_crop_takes_back_a_scale_the_cropped_picture_fits_in() {
         let mut encode = VideoEncode {
             scale: Some(full_hd()),
-            ..starting_encode()
+            ..starting_encode(VideoEncoder::Cpu)
         };
         set_crop(&mut encode, letterbox(276), &source());
         assert_eq!(

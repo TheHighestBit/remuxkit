@@ -165,7 +165,7 @@ impl Theme {
     /// The colour a job state is signalled in wherever it appears
     pub fn job_color(&self, job: &JobState) -> Color {
         match job {
-            JobState::Queued => self.text_dim,
+            JobState::Queued(_) => self.text_dim,
             JobState::Running { .. } => self.running,
             JobState::Done { .. } => self.success,
             JobState::Failed { .. } => self.danger,

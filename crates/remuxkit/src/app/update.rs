@@ -38,8 +38,8 @@ impl App {
                 self.tools_check = Some(result);
                 Task::none()
             }
-            Message::DecodeGpusListed(gpus) => {
-                self.decode_gpus = Some(gpus);
+            Message::DevicesSurveyed(devices) => {
+                self.devices = Some(devices);
                 Task::none()
             }
             Message::AddFiles => self.dialog(pick_files, Message::FilesPicked),
@@ -441,6 +441,13 @@ impl App {
                     file.forget_ended_crop_detection(*track);
                 }
 
+                // the GPU is the machine's, so it holds for every file
+                if let workbench::Message::PickEncodeOn(_, pick) = &message
+                    && let Some(gpu) = &pick.gpu
+                {
+                    self.tools.encode_gpus.insert(pick.encoder, gpu.clone());
+                }
+
                 match editing(&mut self.files, self.active) {
                     Some(session) => session
                         .edit(|context, edits| {
@@ -526,21 +533,24 @@ impl App {
                     return Task::none();
                 };
                 if !session.plan().errors.is_empty()
-                    || matches!(file.job, Some(JobState::Queued | JobState::Running { .. }))
+                    || matches!(
+                        file.job,
+                        Some(JobState::Queued(_) | JobState::Running { .. })
+                    )
                     || file.picks.iter().any(|p| p.failure.is_none())
                     || file.detecting_crop()
                 {
                     return Task::none();
                 }
 
-                file.job = Some(JobState::Queued);
+                file.job = Some(JobState::Queued(self.tools.clone()));
                 let id = file.id;
                 self.queue.push_back(id);
                 self.pump()
             }
             Message::Jobs(jobs::Message::Dequeue) => {
                 if let Some(file) = self.active.and_then(|id| self.files.get_mut(id))
-                    && matches!(file.job, Some(JobState::Queued))
+                    && matches!(file.job, Some(JobState::Queued(_)))
                 {
                     file.job = None;
                     let id = file.id;
@@ -681,7 +691,7 @@ impl App {
                 self.queue.clear();
                 for file in self.files.iter_mut() {
                     match file.job {
-                        Some(JobState::Queued) => file.job = None,
+                        Some(JobState::Queued(_)) => file.job = None,
                         Some(JobState::Running { .. }) => cancel(file),
                         _ => {}
                     }
@@ -847,9 +857,10 @@ impl App {
 
         while let Some(id) = self.queue.pop_front() {
             if let Some(file) = self.files.get_mut(id)
-                && matches!(file.job, Some(JobState::Queued))
+                && let Some(JobState::Queued(tools)) = &file.job
                 && let Probe::Ready(session) = &file.probe
             {
+                let tools = tools.clone();
                 let spec = session.edits().spec.clone();
                 let steps = plan::JobSteps::new(session.plan().steps.clone());
                 file.job = Some(JobState::Running {
@@ -863,7 +874,7 @@ impl App {
                     cancelling: false,
                 });
 
-                return run_job(self.tools.clone(), spec, id);
+                return run_job(tools, spec, id);
             }
         }
 
@@ -1090,9 +1101,67 @@ mod tests {
     use remuxkit_core::changes;
     use remuxkit_core::job::JobOutcome;
     use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, info, plan_context, png_header};
+    use remuxkit_core::tools::DecodeOn;
 
     use super::*;
     use crate::app::panes::Pane;
+
+    #[test]
+    fn an_encode_on_pick_sets_what_an_encode_starts_on_and_a_queued_job_keeps_its_picks() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("m/in.mkv".into());
+        let mut probe = info(vec![hdr10(0)]);
+        // a video track is encoded only from a Matroska or an MP4 file
+        probe.container.format = Some("matroska,webm".to_owned());
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
+        app.active = Some(id);
+        // the queued job waits
+        app.paused = true;
+        let track = spec::TrackRef::input(0);
+        let encoder = |app: &App| {
+            let Probe::Ready(session) = &app.files.get(id).unwrap().probe else {
+                unreachable!()
+            };
+            let set = session.edits().spec.transform(track);
+            set.and_then(spec::Intents::video_encode)
+                .map(|encode| encode.encoder)
+        };
+        let nvenc_on = |gpu: &str| {
+            let pick = workbench::EncodeOnPick {
+                encoder: spec::VideoEncoder::Nvenc,
+                gpu: Some(gpu.to_owned()),
+            };
+            Message::Workbench(workbench::Message::PickEncodeOn(track, pick))
+        };
+
+        // with the encode off, a pick sets what the encode starts on
+        let _ = app.handle(nvenc_on("GPU A"));
+        assert_eq!(encoder(&app), None);
+        let switch_on = workbench::VideoEdit::Encode(true);
+        let _ = app.handle(Message::Workbench(workbench::Message::VideoEdit(
+            track, switch_on,
+        )));
+        assert_eq!(encoder(&app), Some(spec::VideoEncoder::Nvenc));
+
+        let _ = app.handle(Message::Jobs(jobs::Message::Remux));
+        let _ = app.handle(nvenc_on("GPU B"));
+        let cpu = workbench::Message::PickDecodeOn(DecodeOn::Cpu);
+        let _ = app.handle(Message::Workbench(cpu));
+        let Some(JobState::Queued(queued)) = &app.files.get(id).unwrap().job else {
+            panic!("the job is queued")
+        };
+        fn nvenc_gpu(tools: &Tools) -> &str {
+            &tools.encode_gpus[&spec::VideoEncoder::Nvenc]
+        }
+        assert_eq!(
+            (nvenc_gpu(queued), &queued.decode_on),
+            ("GPU A", &DecodeOn::Default)
+        );
+        assert_eq!(
+            (nvenc_gpu(&app.tools), &app.tools.decode_on),
+            ("GPU B", &DecodeOn::Cpu)
+        );
+    }
 
     #[test]
     fn a_session_drops_impossible_in_place_consent() {
@@ -1378,7 +1447,7 @@ mod tests {
 
         // a file with a job takes none
         let held = paths(&app);
-        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
         let _ = app.handle(Message::ExtractPathChosen(
             id,
             track(0),
@@ -1436,7 +1505,7 @@ mod tests {
             cancelling: false,
         });
         for id in [first, second] {
-            app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+            app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
             app.queue.push_back(id);
         }
 
@@ -1450,7 +1519,7 @@ mod tests {
         let (a, _) = app.files.open("a.mkv".into());
         let (b, _) = app.files.open("b.mkv".into());
         let (c, _) = app.files.open("c.mkv".into());
-        app.files.get_mut(b).unwrap().job = Some(JobState::Queued);
+        app.files.get_mut(b).unwrap().job = Some(JobState::Queued(Tools::default()));
         app.queue.push_back(b);
         app.active = Some(b);
 
@@ -1719,7 +1788,7 @@ mod tests {
             .map(|name| app.files.open(name.into()).0)
             .to_vec();
         for id in &ids {
-            app.files.get_mut(*id).unwrap().job = Some(JobState::Queued);
+            app.files.get_mut(*id).unwrap().job = Some(JobState::Queued(Tools::default()));
             app.queue.push_back(*id);
         }
         let (a, b, c) = (ids[0], ids[1], ids[2]);
@@ -1737,14 +1806,14 @@ mod tests {
         let (id, _) = app.files.open("a.mkv".into());
         let file = app.files.get_mut(id).unwrap();
         file.probe = Probe::ready(probe, Path::new("a.mkv"));
-        file.job = Some(JobState::Queued);
+        file.job = Some(JobState::Queued(Tools::default()));
         app.queue.push_back(id);
 
         app.paused = true;
         let _ = app.pump();
         assert!(matches!(
             app.files.get(id).unwrap().job,
-            Some(JobState::Queued)
+            Some(JobState::Queued(_))
         ));
         assert_eq!(app.queue.len(), 1);
 
@@ -1763,7 +1832,7 @@ mod tests {
         app.active = Some(id);
         assert!(app.pane_of(Pane::Queue).is_none());
 
-        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
         app.queue.push_back(id);
         let _ = app.update(Message::Tick);
         assert!(app.pane_of(Pane::Queue).is_some());
@@ -1794,7 +1863,7 @@ mod tests {
             canceller: None,
             cancelling: false,
         });
-        app.files.get_mut(queued).unwrap().job = Some(JobState::Queued);
+        app.files.get_mut(queued).unwrap().job = Some(JobState::Queued(Tools::default()));
         app.queue.push_back(queued);
 
         let _ = app.handle(Message::CloseRequested);
@@ -1883,7 +1952,7 @@ mod tests {
         let probe = info(vec![audio(0), audio(1)]);
         let file = app.files.get_mut(id).unwrap();
         file.probe = Probe::ready(probe, Path::new("a.mkv"));
-        file.job = Some(JobState::Queued);
+        file.job = Some(JobState::Queued(Tools::default()));
 
         let kept = |app: &App| match &app.files.get(id).unwrap().probe {
             Probe::Ready(session) => session.edits().spec.tracks.len(),
@@ -1922,7 +1991,7 @@ mod tests {
         let _ = app.handle(Message::Jobs(jobs::Message::Remux));
         assert!(matches!(
             app.files.get(id).unwrap().job,
-            Some(JobState::Queued | JobState::Running { .. })
+            Some(JobState::Queued(_) | JobState::Running { .. })
         ));
     }
 
@@ -1932,7 +2001,7 @@ mod tests {
         let (id, _) = app.files.open("a.mkv".into());
         let probe = info(vec![audio(0)]);
         app.files.get_mut(id).unwrap().probe = Probe::ready(probe.clone(), Path::new("a.mkv"));
-        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
 
         let _ = app.handle(Message::ExtraProbed(
             id,
@@ -2005,7 +2074,7 @@ mod tests {
         let _ = app.handle(probed(Ok(extra.clone())));
         assert_eq!(borrowed(&app), (2, 1, 1));
 
-        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
         let _ = app.handle(probed(Ok(extra)));
         assert_eq!(
             borrowed(&app),
@@ -2089,7 +2158,7 @@ mod tests {
         assert_eq!(attached(&app), (2, 2));
         assert!(!app.covers.claim(CoverKey::File(art)), "claimed on pick");
 
-        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
         let _ = app.handle(Message::AttachmentsPicked(id, vec!["y.ttf".into()]));
         assert_eq!(
             attached(&app),

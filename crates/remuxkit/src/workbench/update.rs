@@ -17,7 +17,7 @@ use remuxkit_core::spec::{
 };
 
 use super::keys;
-use super::processing::{self, Pane, Scope};
+use super::processing::{self, Pane, Scope, VideoEdit};
 use super::rows::name_id;
 use super::{Message, State, scroll};
 use crate::files::Edits;
@@ -42,6 +42,14 @@ pub fn update(
     if let (Some(row), Some(info)) = (keys::pressed_row(&message), context.sources.first()) {
         keys::point_cursor(state, edits, info, row);
     }
+
+    let message = match message {
+        Message::PickEncodeOn(track, pick) => {
+            state.encode_starts_on = pick.encoder;
+            Message::VideoEdit(track, VideoEdit::Encoder(pick.encoder))
+        }
+        other => other,
+    };
 
     let PlanContext { sources, files } = context;
     let Edits {
@@ -147,6 +155,8 @@ pub fn update(
         | Message::PickFile(..)
         | Message::DetectCrop(_)
         | Message::PickDecodeOn(_)
+        // a pick is a video edit, sent above
+        | Message::PickEncodeOn(..)
         // a key is the message of the row it acts on, sent above
         | Message::TableKey(_)
         | Message::PlaceCursor => {}
@@ -179,7 +189,9 @@ pub fn update(
             let Some(probe) = sources.get(track.source).filter(|_| order.contains(&track)) else {
                 return Task::none();
             };
-            let intents = processing::edited(spec.transform(track), track, probe, files, edit);
+            let current = spec.transform(track);
+            let starts_on = state.encode_starts_on;
+            let intents = processing::edited(current, track, probe, files, edit, starts_on);
             follow_codec(spec, parked, sources, track, |spec| {
                 set_intents(spec, track, intents);
             });

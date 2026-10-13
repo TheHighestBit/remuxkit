@@ -11,7 +11,7 @@ use remuxkit_core::error::Error;
 use remuxkit_core::job::{self, JobCanceller, JobEvent};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec;
-use remuxkit_core::tools::{DecodeGpu, Tools};
+use remuxkit_core::tools::{Devices, Tools};
 use tokio::sync::Semaphore;
 
 use crate::covers::{Cover, CoverKey, Covers};
@@ -64,8 +64,9 @@ pub struct App {
     tools: Tools,
     /// `None` until the boot-time check returns
     tools_check: Option<Result<(), Arc<Error>>>,
-    /// The GPUs a video track can decode on. `None` until they are listed
-    decode_gpus: Option<Vec<DecodeGpu>>,
+    /// What this machine decodes and encodes on. `None` until the survey
+    /// ends
+    devices: Option<Devices>,
     probe_limit: Arc<Semaphore>,
     files: Files,
     /// Files whose jobs wait for the single job slot, in start order
@@ -91,7 +92,7 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub enum Message {
     ToolsChecked(Result<(), Arc<Error>>),
-    DecodeGpusListed(Vec<DecodeGpu>),
+    DevicesSurveyed(Devices),
     AddFiles,
     /// The dialog closed with these paths, or none if the user cancelled
     FilesPicked(Vec<PathBuf>),
@@ -182,18 +183,18 @@ impl App {
                 Message::ToolsChecked(r.map_err(Arc::new))
             })
         };
-        let gpus = {
+        let survey = {
             let tools = app.tools.clone();
             Task::perform(
-                async move { tools.decode_gpus().await },
-                Message::DecodeGpusListed,
+                async move { tools.devices().await },
+                Message::DevicesSurveyed,
             )
         };
 
         // files given on the command line ("Open with…")
         // does not work on mac when launced via finder
         let open = app.open_all(std::env::args_os().skip(1).map(PathBuf::from).collect());
-        (app, Task::batch([check, gpus, open]))
+        (app, Task::batch([check, survey, open]))
     }
 
     fn new(tools: Tools) -> App {
@@ -216,7 +217,7 @@ impl App {
             width: WINDOW_SIZE.width,
             tools,
             tools_check: None,
-            decode_gpus: None,
+            devices: None,
             probe_limit: Arc::new(Semaphore::new(PROBE_CONCURRENCY)),
             files: Files::default(),
             queue: VecDeque::new(),
@@ -363,8 +364,13 @@ impl App {
             ) => {
                 let (context, edits) = (session.context(), session.edits());
                 let decode_on = workbench::DecodeOnFacts {
-                    gpus: self.decode_gpus.as_deref(),
+                    gpus: (self.devices.as_ref()).map(|devices| devices.decode_gpus.as_slice()),
                     picked: &self.tools.decode_on,
+                };
+                let encode_on = workbench::EncodeOnFacts {
+                    devices: self.devices.as_ref(),
+                    encode_gpus: &self.tools.encode_gpus,
+                    starts_on: self.workbench.encode_starts_on(),
                 };
                 workbench::processing(
                     pane,
@@ -372,6 +378,7 @@ impl App {
                     edits,
                     crop_detections,
                     decode_on,
+                    encode_on,
                     &self.focus,
                 )
                 .map(Message::Workbench)

@@ -172,7 +172,7 @@ impl App {
 /// The rail row's one-word job status, `remuxing · 62%`, `done · 5.9 GiB`
 pub(super) fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) {
     match job {
-        JobState::Queued => ("queued".to_owned(), theme::text::dim),
+        JobState::Queued(_) => ("queued".to_owned(), theme::text::dim),
         JobState::Running {
             cancelling: true, ..
         } => ("cancelling…".to_owned(), theme::text::dim),

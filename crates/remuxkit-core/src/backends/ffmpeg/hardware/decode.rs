@@ -182,22 +182,6 @@ pub(crate) fn platform_decoder_name() -> &'static str {
     platform_api().map_or(SOFTWARE_DECODER, HardwareApi::label)
 }
 
-/// The GPUs whose Vulkan decodes HEVC, in the order ffmpeg's Vulkan lists
-/// them. Empty on macOS, where VideoToolbox picks the GPU
-pub(crate) fn vulkan_decode_gpus(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<DecodeGpu> {
-    if cfg!(target_os = "macos") {
-        return Vec::new();
-    }
-
-    let Some(listed) = run_vulkan_probe(ffmpeg, None, cancel) else {
-        return Vec::new();
-    };
-
-    decode_gpus(&listed.gpus, |gpu| {
-        vulkan_decodes_hevc(ffmpeg, &listed, gpu, cancel)
-    })
-}
-
 /// The GPUs of `gpus` for which `decodes_hevc` holds. The default GPU of
 /// the listing decodes by default
 pub(super) fn decode_gpus(

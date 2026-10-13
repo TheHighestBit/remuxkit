@@ -26,7 +26,6 @@ pub(crate) use encode_args::{
 pub(crate) use hardware::{
     HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
     platform_decoder_name, step_decoder, step_encoder, survey_devices, unlisted_gpu,
-    vulkan_decode_gpus,
 };
 pub(crate) use log::Log;
 pub(crate) use video_encoder_args::goes_through_hevc_metadata;

@@ -10,6 +10,7 @@ use remuxkit_core::job::JobReport;
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
 use remuxkit_core::spec::{Destination, HdrMetadataFiles, RemuxSpec, TrackRef, TrackSelection};
+use remuxkit_core::tools::Tools;
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "mov", "webm", "ts", "m2ts", "mts", "avi", "wmv", "flv",
@@ -193,8 +194,10 @@ pub struct Run {
 
 #[derive(Debug)]
 pub enum JobState {
-    /// Waiting for the job slot
-    Queued,
+    /// Waiting for the job slot, with the tools as they were when the job
+    /// was queued. A job keeps the `Decode on` and `Encode on` picks of
+    /// that moment
+    Queued(Tools),
     Running {
         run: Run,
         started: Instant,

@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::process::Command;
 
-use crate::backends::ffmpeg::{hardware_decoder, survey_devices, unlisted_gpu, vulkan_decode_gpus};
+use crate::backends::ffmpeg::{hardware_decoder, survey_devices, unlisted_gpu};
 use crate::backends::{TOOL_TIMEOUT, command, output_within};
 use crate::error::Error;
 use crate::spec::{AudioCodec, QualityScale, VideoCodec, VideoEncoder};
@@ -92,16 +92,6 @@ impl Tools {
         }
 
         check_encode_gpus(&self.ffmpeg, &self.encode_gpus).await
-    }
-
-    /// The GPUs a measured track can decode on, in the order ffmpeg's
-    /// Vulkan lists them. Empty on macOS, where VideoToolbox picks the GPU.
-    /// Empty too when no GPU's Vulkan decodes HEVC
-    pub async fn decode_gpus(&self) -> Vec<DecodeGpu> {
-        let ffmpeg = self.ffmpeg.clone();
-        tokio::task::spawn_blocking(move || vulkan_decode_gpus(&ffmpeg, &AtomicBool::new(false)))
-            .await
-            .unwrap_or_default()
     }
 
     /// What this machine decodes and encodes on, from one survey of its

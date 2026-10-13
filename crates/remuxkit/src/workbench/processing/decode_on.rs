@@ -11,8 +11,8 @@ const DECODE_ON: Id = Id::new("processing.decode_on");
 /// What a video track can decode on, and what is picked
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeOnFacts<'a> {
-    /// The GPUs a track can decode on. `None` while they are being
-    /// listed. Empty on macOS, and when no GPU decodes HEVC through Vulkan
+    /// The GPUs a track can decode on. `None` while the survey runs. Empty
+    /// on macOS, and when no GPU decodes HEVC through Vulkan
     pub gpus: Option<&'a [DecodeGpu]>,
     pub picked: &'a DecodeOn,
 }
@@ -43,18 +43,17 @@ pub(super) fn decode_on_picker<'a>(
     let list = super::picker(focus, DECODE_ON, choices, shown, |choice| {
         Message::PickDecodeOn(choice.decode_on)
     });
-    let line = widgets::hinted(
+
+    widgets::hinted(
         super::labelled("Decode on", list),
         "decodes measured, encoded and baked tracks · CPU is slower",
-    );
-
-    super::section(line, true)
+    )
 }
 
 /// The entries of the `Decode on` picker. The default entry comes first.
 /// Its label names the GPU or the API it decodes on. It reads `automatic`
-/// while the GPUs are being listed. `CPU` comes second, then the GPUs that
-/// do not decode by default
+/// while the survey runs. `CPU` comes second, then the GPUs that do not
+/// decode by default
 fn decode_on_choices(gpus: Option<&[DecodeGpu]>) -> Vec<DecodeOnChoice> {
     let listed = gpus.unwrap_or_default();
     let default_gpu = listed.iter().find(|gpu| gpu.decodes_by_default);

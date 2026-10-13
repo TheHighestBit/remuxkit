@@ -1,0 +1,217 @@
+use std::collections::BTreeMap;
+
+use iced::widget::{Id, column};
+use remuxkit_core::spec::{TrackRef, VideoEncode, VideoEncoder};
+use remuxkit_core::tools::Devices;
+
+use crate::focus::Focus;
+use crate::theme::{self, Element};
+use crate::widgets;
+use crate::workbench::Message;
+
+const ENCODE_ON: Id = Id::new("processing.encode_on");
+
+/// What a video track can encode on, and what is picked
+#[derive(Debug, Clone, Copy)]
+pub struct EncodeOnFacts<'a> {
+    /// What this machine encodes on. `None` while the survey runs
+    pub devices: Option<&'a Devices>,
+    /// The GPU each GPU encoder runs on, by its full name. An encoder left
+    /// out runs on its default GPU
+    pub encode_gpus: &'a BTreeMap<VideoEncoder, String>,
+    /// The encoder a track's encode starts on when it is switched on
+    pub starts_on: VideoEncoder,
+}
+
+/// An encoder, and the GPU it runs on. It is one entry of the `Encode on`
+/// picker
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeOnPick {
+    pub encoder: VideoEncoder,
+    /// `None` for the CPU, and for VideoToolbox, which picks its own GPU
+    pub gpu: Option<String>,
+}
+
+impl std::fmt::Display for EncodeOnPick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&entry_label(self.gpu.as_deref(), self.encoder))
+    }
+}
+
+/// The picker of what `track` encodes on. It shows the encoder of `encode`
+/// on its GPU. With the encode off, it shows the encoder an encode starts
+/// on. Each refusal that a driver or a runtime may lift shows dimmed below
+/// the picker, with the reason in its tooltip
+pub(super) fn encode_on_picker<'a>(
+    focus: &Focus,
+    track: TrackRef,
+    encode: Option<VideoEncode>,
+    facts: EncodeOnFacts<'_>,
+) -> Element<'a, Message> {
+    let encoder = encode.map_or(facts.starts_on, |encode| encode.encoder);
+    let choices = encode_on_choices(facts.devices);
+    let shown = shown_pick(facts, encoder);
+    let list = super::picker(focus, ENCODE_ON, choices, shown, move |pick| {
+        Message::PickEncodeOn(track, pick)
+    })
+    .placeholder(encoder.label());
+    let line = widgets::hinted(
+        super::labelled("Encode on", list),
+        "a GPU encodes many times faster · it needs more bytes for the same picture",
+    );
+
+    let refused = (facts.devices.iter())
+        .flat_map(|devices| &devices.refused)
+        .filter(|refusal| refusal.encoder_fits_gpu)
+        .map(|refusal| {
+            let entry = widgets::mono(entry_label(refusal.gpu.as_deref(), refusal.encoder))
+                .size(theme::text::SMALL)
+                .style(theme::text::dim);
+            // the empty name puts the entry under the picker
+            super::labelled("", widgets::hinted(entry, refusal.reason.clone()))
+        });
+
+    column![line].extend(refused).spacing(6).into()
+}
+
+/// The entries of the `Encode on` picker. `CPU` comes first, then each GPU
+/// and encoder whose trial passed, in the survey's order. Only `CPU` shows
+/// while the survey runs
+fn encode_on_choices(devices: Option<&Devices>) -> Vec<EncodeOnPick> {
+    let cpu = EncodeOnPick {
+        encoder: VideoEncoder::Cpu,
+        gpu: None,
+    };
+    let passed = (devices.iter())
+        .flat_map(|devices| &devices.encode)
+        .map(|device| EncodeOnPick {
+            encoder: device.encoder,
+            gpu: device.gpu.clone(),
+        });
+
+    std::iter::once(cpu).chain(passed).collect()
+}
+
+/// How the picker names a GPU and an encoder: `NVIDIA GeForce RTX 3090 ·
+/// NVENC`. An encoder that picks its own GPU goes by its name alone
+fn entry_label(gpu: Option<&str>, encoder: VideoEncoder) -> String {
+    match gpu {
+        Some(gpu) => format!("{gpu} · {}", encoder.label()),
+        None => encoder.label().to_owned(),
+    }
+}
+
+/// `encoder` on the GPU it runs on. That GPU is the one `encode_gpus` names
+/// for the encoder, else the encoder's default GPU. `None` when the survey
+/// has not found the encoder
+fn shown_pick(facts: EncodeOnFacts<'_>, encoder: VideoEncoder) -> Option<EncodeOnPick> {
+    if encoder == VideoEncoder::Cpu {
+        return Some(EncodeOnPick { encoder, gpu: None });
+    }
+
+    let of_encoder = || {
+        (facts.devices.iter())
+            .flat_map(|devices| &devices.encode)
+            .filter(move |device| device.encoder == encoder)
+    };
+    let named = (facts.encode_gpus.get(&encoder))
+        .and_then(|named| of_encoder().find(|device| device.gpu.as_ref() == Some(named)));
+    let device = named.or_else(|| of_encoder().find(|device| device.encodes_by_default))?;
+
+    Some(EncodeOnPick {
+        encoder,
+        gpu: device.gpu.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use remuxkit_core::spec::VideoCodec;
+    use remuxkit_core::tools::EncodeDevice;
+
+    use super::*;
+
+    fn device(gpu: &str, encoder: VideoEncoder, encodes_by_default: bool) -> EncodeDevice {
+        EncodeDevice {
+            gpu: Some(gpu.to_owned()),
+            encoder,
+            codecs: vec![VideoCodec::Hevc],
+            quality_scale: encoder.quality_scale(VideoCodec::Hevc),
+            encodes_by_default,
+        }
+    }
+
+    /// Two GPUs that both encode through Vulkan, the first by default, and
+    /// NVENC on the second
+    fn two_gpus() -> Devices {
+        Devices {
+            encode: vec![
+                device("GPU A", VideoEncoder::Vulkan, true),
+                device("GPU B", VideoEncoder::Nvenc, true),
+                device("GPU B", VideoEncoder::Vulkan, false),
+            ],
+            ..Devices::default()
+        }
+    }
+
+    fn facts<'a>(
+        devices: Option<&'a Devices>,
+        encode_gpus: &'a BTreeMap<VideoEncoder, String>,
+    ) -> EncodeOnFacts<'a> {
+        EncodeOnFacts {
+            devices,
+            encode_gpus,
+            starts_on: VideoEncoder::Cpu,
+        }
+    }
+
+    #[test]
+    fn the_cpu_comes_first_then_each_gpu_and_encoder_that_passed() {
+        let labels = |devices: Option<&Devices>| -> Vec<String> {
+            (encode_on_choices(devices).iter())
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(labels(None), ["CPU"]);
+        assert_eq!(
+            labels(Some(&two_gpus())),
+            ["CPU", "GPU A · Vulkan", "GPU B · NVENC", "GPU B · Vulkan"]
+        );
+
+        // VideoToolbox picks its own GPU
+        let mac = Devices {
+            encode: vec![EncodeDevice {
+                gpu: None,
+                ..device("", VideoEncoder::VideoToolbox, true)
+            }],
+            ..Devices::default()
+        };
+        assert_eq!(labels(Some(&mac)), ["CPU", "VideoToolbox"]);
+    }
+
+    #[test]
+    fn an_encoder_shows_on_its_picked_gpu_else_on_its_default() {
+        let devices = two_gpus();
+        let gpu_of = |encode_gpus: &BTreeMap<VideoEncoder, String>, encoder| {
+            shown_pick(facts(Some(&devices), encode_gpus), encoder).map(|pick| pick.gpu)
+        };
+        let none = BTreeMap::new();
+        assert_eq!(
+            gpu_of(&none, VideoEncoder::Vulkan),
+            Some(Some("GPU A".to_owned()))
+        );
+        let picked = BTreeMap::from([(VideoEncoder::Vulkan, "GPU B".to_owned())]);
+        assert_eq!(
+            gpu_of(&picked, VideoEncoder::Vulkan),
+            Some(Some("GPU B".to_owned()))
+        );
+        assert_eq!(gpu_of(&none, VideoEncoder::Cpu), Some(None));
+        // an encoder the survey did not find shows no entry
+        assert_eq!(gpu_of(&none, VideoEncoder::Amf), None);
+        assert_eq!(
+            shown_pick(facts(None, &none), VideoEncoder::Nvenc),
+            None,
+            "nothing is found while the survey runs"
+        );
+    }
+}

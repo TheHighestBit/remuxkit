@@ -6,7 +6,7 @@ use iced::widget::{column, combo_box, container, operation, responsive, space, t
 use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::{MediaInfo, Track, TrackKind};
-use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection};
+use remuxkit_core::spec::{ExtractRef, TrackFlag, TrackRef, TrackSelection, VideoEncoder};
 use remuxkit_core::tools::DecodeOn;
 
 use crate::covers::Covers;
@@ -37,7 +37,9 @@ pub use processing::Scope;
 #[cfg(test)]
 pub use processing::Side;
 use processing::{AudioEdit, Pane, SyncField};
-pub use processing::{BACK, DecodeOnFacts, HdrFilePurpose, VideoEdit, processing};
+pub use processing::{
+    BACK, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose, VideoEdit, processing,
+};
 use skeleton::skeleton;
 use tracks::tracks;
 pub use update::{add, attach, borrow, offers, reset, reset_all, update};
@@ -76,6 +78,9 @@ pub struct State {
     /// The cursor's place among the table's rows. A cursor whose row is
     /// gone goes to the row at this place
     cursor_place: usize,
+    /// The encoder of the session's last `Encode on` pick. A track's encode
+    /// starts on it when it is switched on
+    encode_starts_on: VideoEncoder,
 }
 
 impl Default for State {
@@ -94,6 +99,7 @@ impl Default for State {
             language_open: None,
             language_typing: false,
             cursor_place: 0,
+            encode_starts_on: VideoEncoder::Cpu,
         }
     }
 }
@@ -169,6 +175,10 @@ impl State {
 
     pub fn pane(&self) -> Option<&Pane> {
         self.processing.as_ref()
+    }
+
+    pub fn encode_starts_on(&self) -> VideoEncoder {
+        self.encode_starts_on
     }
 
     /// The pointer entered the row or the block of `track`, or left it.
@@ -278,9 +288,14 @@ pub enum Message {
     PickFile(TrackRef, HdrFilePurpose),
     /// Find the black bars of a video track. The app runs the detection
     DetectCrop(TrackRef),
-    /// Decode measured, encoded and baked tracks on this. Every job that
-    /// starts after the pick uses it. The app holds the choice
+    /// Decode measured, encoded and baked tracks on this. Every job queued
+    /// after the pick uses it. The app holds the choice
     PickDecodeOn(DecodeOn),
+    /// Encode the track on this encoder, and run the encoder on this GPU.
+    /// The app holds the GPU. Every job queued after the pick runs the
+    /// encoder there. A pick switches no encode on. An encode switched on
+    /// after the pick starts on the encoder
+    PickEncodeOn(TrackRef, EncodeOnPick),
     /// A track's intents as edited; an empty set takes the entry out
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),
@@ -433,7 +448,7 @@ pub fn view<'a>(
             // and only scroll
             if let Some(job) = &file.job {
                 let line = match job {
-                    JobState::Queued => "Tracks are locked while the job is queued",
+                    JobState::Queued(_) => "Tracks are locked while the job is queued",
                     JobState::Running { .. } => "Tracks are locked while the job is running",
                     JobState::Done { .. } | JobState::Failed { .. } => {
                         "Tracks are locked. Edit as a new job to unlock them."

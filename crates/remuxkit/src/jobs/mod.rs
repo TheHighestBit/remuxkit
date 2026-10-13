@@ -133,7 +133,7 @@ pub fn view<'a>(
             .spacing(18)
             .into()
         }
-        Some(JobState::Queued) => queued(&edits.spec, plan, focus),
+        Some(JobState::Queued(_)) => queued(&edits.spec, plan, focus),
         Some(JobState::Done { run, report, took }) => {
             finished(session, run, Ok(report.as_ref()), *took, palette, focus)
         }

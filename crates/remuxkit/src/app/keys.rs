@@ -855,7 +855,7 @@ mod tests {
 
         let mut app = with_file();
         let id = app.active.unwrap();
-        app.files.get_mut(id).unwrap().job = Some(JobState::Queued);
+        app.files.get_mut(id).unwrap().job = Some(JobState::Queued(Tools::default()));
         let _ = app.run_shortcut(Shortcut::Apply);
         assert!(app.queue.is_empty(), "a queued file is not queued again");
     }

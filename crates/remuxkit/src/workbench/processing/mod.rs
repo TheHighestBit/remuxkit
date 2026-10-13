@@ -12,7 +12,7 @@ use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTra
 use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, FelUse, Hdr10Plus, HdrMetadataFiles,
     Intents, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
-    TrackSelection, VideoCodec, VideoEncode, VideoIntents, bake_measures_hdr10plus,
+    TrackSelection, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, bake_measures_hdr10plus,
     carries_hdr10plus, carries_rpu, class_offers, encode_rules_out, offers, starting_rpu, targets,
 };
 
@@ -27,6 +27,7 @@ use crate::widgets::{self, hairline, mono};
 mod decode_on;
 mod dolby_vision;
 mod encode;
+mod encode_on;
 mod hdr10plus;
 mod sync;
 mod video_encode;
@@ -36,6 +37,8 @@ use decode_on::decode_on_picker;
 pub use dolby_vision::{Area, RpuSourceChoice};
 pub use encode::AudioEdit;
 pub(super) use encode::{audio_edited, starting_derived_encode};
+use encode_on::encode_on_picker;
+pub use encode_on::{EncodeOnFacts, EncodeOnPick};
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
@@ -49,6 +52,8 @@ pub const BACK: Id = Id::new("processing.back");
 pub enum VideoEdit {
     /// The encode switch
     Encode(bool),
+    /// The encoder of an `Encode on` pick
+    Encoder(VideoEncoder),
     Codec(VideoCodec),
     /// The CRF field
     Crf(u8),
@@ -131,13 +136,15 @@ pub enum Luminance {
 }
 
 /// The track's intents with `edit` applied to `current`. `files` holds
-/// what each picked file was read to hold
+/// what each picked file was read to hold. An encode switched on starts on
+/// `starts_on`
 pub(super) fn edited(
     current: Option<&Intents>,
     track: TrackRef,
     probe: &MediaInfo,
     files: &HdrMetadataFiles,
     edit: VideoEdit,
+    starts_on: VideoEncoder,
 ) -> Intents {
     let mut video = current
         .and_then(Intents::video)
@@ -150,7 +157,14 @@ pub(super) fn edited(
     let encode_before = video.encode;
 
     match edit {
-        VideoEdit::Encode(on) => video.encode = on.then(video_encode::starting_encode),
+        VideoEdit::Encode(on) => {
+            video.encode = on.then(|| video_encode::starting_encode(starts_on))
+        }
+        VideoEdit::Encoder(encoder) => with_encode(&mut video, |encode| {
+            if encode.encoder != encoder {
+                *encode = video_encode::restart_at_encoder(*encode, encoder);
+            }
+        }),
         VideoEdit::Codec(codec) => {
             // a pick of the codec that is set keeps its CRF and preset
             with_encode(&mut video, |encode| {
@@ -558,13 +572,15 @@ impl Pane {
 /// VIDEO · PROCESSING` or `‹ back · all SUBTITLES · PROCESSING`, then
 /// every transform it is offered, in one frame. `crop_detections` holds
 /// the file's crop detections, by track. A video pane ends with the
-/// `Decode on` picker in a frame of its own
+/// `Decode on` picker in a frame of its own. A video track's pane also
+/// has the `Encode on` picker in that frame
 pub fn processing<'a>(
     pane: &Pane,
     context: &'a PlanContext,
     edits: &'a Edits,
     crop_detections: &HashMap<TrackRef, CropDetection>,
     decode_on: DecodeOnFacts<'_>,
+    encode_on: EncodeOnFacts<'_>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let PlanContext { sources, files } = context;
@@ -622,13 +638,21 @@ pub fn processing<'a>(
 
     let mut body = column![heading, panel(column(sections))].spacing(12);
     if kind == Some(TrackKind::Video) {
-        body = body.push(panel(decode_on_picker(focus, decode_on)));
+        let mut pickers = column![decode_on_picker(focus, decode_on)].spacing(8);
+        // a class pane has no track to encode
+        if let Scope::Track(track) = pane.scope {
+            let encode = spec.transform(track).and_then(Intents::video_encode);
+            pickers = pickers.push(encode_on_picker(focus, track, encode, encode_on));
+        }
+
+        body = body.push(panel(section(pickers, true)));
     }
 
     body.into()
 }
 
-/// A frame of the pane. It holds the sections or the `Decode on` picker
+/// A frame of the pane. It holds the sections, or the `Decode on` and
+/// `Encode on` pickers
 fn panel<'a>(body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(body)
         .padding(1)
@@ -1138,7 +1162,14 @@ mod tests {
         edit: VideoEdit,
     ) -> VideoIntents {
         let current = current.map(Intents::Video);
-        match edited(current.as_ref(), track(), probe, files, edit) {
+        match edited(
+            current.as_ref(),
+            track(),
+            probe,
+            files,
+            edit,
+            VideoEncoder::Cpu,
+        ) {
             Intents::Video(video) => video,
             other => panic!("a video track keeps its kind: {other:?}"),
         }
@@ -1470,7 +1501,8 @@ mod tests {
         (rpu.profile, rpu.enhancement, rpu.mapped) = (8, None, false);
 
         let on = VideoEdit::DolbyVision(true);
-        let Intents::Video(set) = edited(None, track(), &probe, &HdrMetadataFiles::new(), on)
+        let files = HdrMetadataFiles::new();
+        let Intents::Video(set) = edited(None, track(), &probe, &files, on, VideoEncoder::Cpu)
         else {
             unreachable!()
         };
