@@ -17,6 +17,7 @@ pub mod probe;
 pub(crate) mod raw_frames;
 pub mod span;
 pub mod spec;
+pub(crate) mod static_hdr10;
 #[cfg(feature = "test-util")]
 #[doc(hidden)]
 pub mod testing;

@@ -242,13 +242,13 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::backends::ffmpeg::bake::tests::P3_1000;
-    use crate::backends::ffmpeg::bake::{ContentLightLevel, StaticHdr10, bake_args};
+    use crate::backends::ffmpeg::bake::bake_args;
     use crate::fel::compose_track_tests::{BL_SIZE, DualLayerSource, FRAMES, NANOS_PER_MILLI};
     use crate::hdr10plus_measure::ChromaSiting;
     use crate::probe::{ColorInfo, Rational, Track, VideoTrack};
     use crate::raw_frames::frame_len;
     use crate::spec::{Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
+    use crate::static_hdr10::tests::P3_1000_HDR10;
     use crate::testing::{dev_tool, run_tool};
 
     /// The colour of the synthetic source, as ffmpeg's options name it
@@ -324,15 +324,8 @@ mod tests {
             scale: None,
             fel: None,
         };
-        let hdr10 = StaticHdr10 {
-            mastering_display: Some(P3_1000),
-            light_level: Some(ContentLightLevel {
-                max_cll: 1000,
-                max_fall: 400,
-            }),
-        };
         let output = dir.join("baked.hevc");
-        let mut encode_args = bake_args(encode, &probed_source(), hdr10, measured, &output);
+        let mut encode_args = bake_args(encode, &probed_source(), P3_1000_HDR10, measured, &output);
         let params = encode_args.iter().position(|arg| arg == "-x265-params");
         encode_args[params.unwrap() + 1].push(":lossless=1");
 

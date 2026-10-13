@@ -266,6 +266,8 @@ impl Pass {
             picture: *picture,
             injects: false,
             baked: false,
+            // TODO: the static values a GPU encode's stream takes
+            static_hdr10: None,
         })
     }
 

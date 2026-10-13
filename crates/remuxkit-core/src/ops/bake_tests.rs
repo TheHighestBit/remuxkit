@@ -4,7 +4,6 @@ use super::bake::baked_hdr10;
 use super::graph::{self, Graph};
 use super::tests::{paths, render};
 use super::{Step, compile, remux};
-use crate::backends::ffmpeg::bake::tests::P3_D65;
 use crate::fel::compose_track_tests::DualLayerSource;
 use crate::job::{self, JobOutcome, Verification};
 use crate::probe::{
@@ -15,6 +14,7 @@ use crate::spec::{
     DolbyVision, DvTarget, FelUse, Hdr10Plus, Intents, PeakSource, Preset, RemuxSpec, RpuSource,
     SpecError, TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoIntents, X265Preset,
 };
+use crate::static_hdr10::tests::P3_D65;
 use crate::testing::{
     audio, brighter_fel, dev_tools, matroska_info, plan_context, run_tool, x265_encode,
 };

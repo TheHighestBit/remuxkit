@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::Step;
 use super::graph::{Graph, Node};
-use crate::backends::ffmpeg::bake::{StaticHdr10, bake_args};
+use crate::backends::ffmpeg::bake::bake_args;
 use crate::backends::ffmpeg::known_siting;
 use crate::backends::mkvmerge;
 use crate::dovi;
@@ -11,6 +11,7 @@ use crate::fel::bake::{Bake, BakeMeasurement};
 use crate::hdr10plus_measure::{MeasuredFiles, MeasuredPicture};
 use crate::probe::{ContainerInfo, Hdr10Info, L6_MIN_LUMINANCE_STEPS_PER_NIT, Level6, VideoTrack};
 use crate::spec::{Intents, VideoEncode, VideoIntents, bakes_fel};
+use crate::static_hdr10::StaticHdr10;
 
 /// The Matroska number of the track that `BakeOutput::muxed` writes, its
 /// file's only track

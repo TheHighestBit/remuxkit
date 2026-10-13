@@ -3,24 +3,36 @@ use hevc_parser::utils::{
     add_start_code_emulation_prevention_3_byte, clear_start_code_emulation_prevention_3_byte,
 };
 
-use super::{Nal, NalBuf, PayloadBuf};
+use super::{Nal, NalBuf, Payload, PayloadBuf};
+use crate::static_hdr10::{
+    CHROMATICITY_STEPS_PER_UNIT, LUMINANCE_STEPS_PER_NIT, MasteringDisplay, StaticHdr10, in_steps,
+};
 
-/// What becomes of an SEI prefix NAL under `Hdr10Plus::Drop`
+/// What becomes of an SEI prefix NAL when messages are cut out of it
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Sei {
-    /// No ST 2094-40 message in it
+    /// It holds none of the messages to cut
     Kept,
     /// Its messages cannot be read, so it goes out as it is
     Unread,
-    /// The ST 2094-40 message was its only one
+    /// It held only messages to cut
     Dropped,
-    /// The NAL with the ST 2094-40 message cut out
+    /// The NAL with the messages cut out
     Trimmed(NalBuf),
 }
 
 /// The country code, provider code, provider oriented code, application
 /// identifier and version of an HDR10+ ITU-T T.35 message
 const HDR10PLUS: [u8; 7] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01];
+
+/// The payload type of SMPTE ST 2086's mastering display colour volume
+const MASTERING_DISPLAY_COLOUR_VOLUME: u8 = 137;
+
+/// The payload type of the content light level
+const CONTENT_LIGHT_LEVEL: u8 = 144;
+
+/// The header of an SEI prefix NAL of layer 0 and temporal id 0
+const SEI_PREFIX_HEADER: [u8; 2] = [0x4E, 0x01];
 
 /// dovi_tool's `--drop-hdr10plus` walk over one SEI prefix NAL, header
 /// included
@@ -82,6 +94,108 @@ pub(crate) fn hdr10plus_alone(nal: Nal) -> Option<NalBuf> {
     Some(alone)
 }
 
+/// The SEI prefix NALs that hold `hdr10`, one message in each. Each has
+/// prevention bytes. The light level comes first, as discs and x265 write
+/// it. Empty when `hdr10` holds nothing
+pub(crate) fn static_hdr10_nals(hdr10: StaticHdr10) -> Vec<NalBuf> {
+    let light_level = hdr10.light_level.map(|light| {
+        let nits = |value: u32| u16::try_from(value).unwrap_or(u16::MAX).to_be_bytes();
+        let payload = [nits(light.max_cll), nits(light.max_fall)].concat();
+        (CONTENT_LIGHT_LEVEL, payload)
+    });
+    let mastering_display = hdr10.mastering_display.map(|display| {
+        let payload = mastering_display_payload(display);
+        (MASTERING_DISPLAY_COLOUR_VOLUME, payload)
+    });
+
+    (light_level.into_iter().chain(mastering_display))
+        .map(|(payload_type, payload)| sei_nal(payload_type, &payload))
+        .collect()
+}
+
+/// `display` as the payload of its SEI message. The green, blue and red
+/// primaries and the white point come first, each x then y. A coordinate
+/// is 16 bits, in steps of 0.00002. The peak and the floor follow, each 32
+/// bits in steps of 0.0001 cd/m². Each value is big-endian
+fn mastering_display_payload(display: MasteringDisplay) -> PayloadBuf {
+    let chromaticity = |value| {
+        let steps = in_steps(value, CHROMATICITY_STEPS_PER_UNIT);
+        u16::try_from(steps).unwrap_or(u16::MAX).to_be_bytes()
+    };
+    let luminance = |value| {
+        let steps = in_steps(value, LUMINANCE_STEPS_PER_NIT);
+        u32::try_from(steps).unwrap_or(u32::MAX).to_be_bytes()
+    };
+    let primaries = display.primaries;
+    let points = [
+        primaries.green,
+        primaries.blue,
+        primaries.red,
+        primaries.white_point,
+    ];
+
+    let mut payload: PayloadBuf = (points.into_iter())
+        .flat_map(|(x, y)| [chromaticity(x), chromaticity(y)])
+        .flatten()
+        .collect();
+    payload.extend(luminance(display.max_luminance));
+    payload.extend(luminance(display.min_luminance));
+
+    payload
+}
+
+/// An SEI prefix NAL that holds one message of `payload_type` with
+/// `payload`, and the bit that ends the payload. It has prevention bytes.
+/// The payload is shorter than 255 bytes
+fn sei_nal(payload_type: u8, payload: Payload) -> NalBuf {
+    let size = u8::try_from(payload.len()).expect("a static HDR10 payload is short");
+    let mut nal = [
+        &SEI_PREFIX_HEADER[..],
+        &[payload_type, size],
+        payload,
+        &[0x80],
+    ]
+    .concat();
+    add_start_code_emulation_prevention_3_byte(&mut nal);
+
+    nal
+}
+
+/// What becomes of `nal` once its mastering display and light level
+/// messages are cut out. `nal` is an SEI prefix NAL, header included
+pub(crate) fn without_static_hdr10(nal: Nal) -> Sei {
+    let mut payload = clear_start_code_emulation_prevention_3_byte(nal);
+    if payload.len() < 4 {
+        return Sei::Kept;
+    }
+
+    let Ok(messages) = SeiMessage::parse_sei_rbsp(&payload) else {
+        return Sei::Unread;
+    };
+    let is_static = |message: &&SeiMessage| {
+        matches!(
+            message.payload_type,
+            MASTERING_DISPLAY_COLOUR_VOLUME | CONTENT_LIGHT_LEVEL
+        )
+    };
+    let cut: Vec<&SeiMessage> = messages.iter().filter(is_static).collect();
+    if cut.is_empty() {
+        return Sei::Kept;
+    }
+
+    if cut.len() == messages.len() {
+        return Sei::Dropped;
+    }
+
+    // from the last, so each range is still where it was found
+    for message in cut.iter().rev() {
+        payload.drain(message.msg_offset..message.payload_offset + message.payload_size);
+    }
+    add_start_code_emulation_prevention_3_byte(&mut payload);
+
+    Sei::Trimmed(payload)
+}
+
 /// `unescaped` is the SEI NAL the message was parsed from, without
 /// prevention bytes
 fn is_hdr10plus(message: &SeiMessage, unescaped: Nal) -> bool {
@@ -96,12 +210,15 @@ fn is_hdr10plus(message: &SeiMessage, unescaped: Nal) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Payload;
+    use hevc_parser::hevc::NAL_SEI_PREFIX;
+
     use super::*;
+    use crate::static_hdr10::tests::P3_1000_HDR10;
+    use crate::testing::{dev_tool, hevc_source, nals};
 
     /// An SEI prefix NAL of `messages`, each `(payload type, payload)`
     fn sei(messages: &[(u8, Payload)]) -> NalBuf {
-        let mut nal = vec![0x4E, 0x01];
+        let mut nal = SEI_PREFIX_HEADER.to_vec();
         for (kind, payload) in messages {
             nal.push(*kind);
             nal.push(payload.len() as u8);
@@ -189,6 +306,89 @@ mod tests {
         // a message longer than the NAL
         assert_eq!(
             without_hdr10plus(&[0x4E, 0x01, 0x05, 0x20, 0, 0]),
+            Sei::Unread
+        );
+    }
+
+    #[test]
+    fn the_static_values_go_in_one_nal_each_the_light_level_first() {
+        let written = static_hdr10_nals(P3_1000_HDR10);
+
+        let light_level = sei(&[(CONTENT_LIGHT_LEVEL, &[0x03, 0xE8, 0x01, 0x90])]);
+        #[rustfmt::skip]
+        let display = [
+            0x33, 0xC2, 0x86, 0xC4, // green 0.265, 0.69
+            0x1D, 0x4C, 0x0B, 0xB8, // blue 0.15, 0.06
+            0x84, 0xD0, 0x3E, 0x80, // red 0.68, 0.32
+            0x3D, 0x13, 0x40, 0x42, // white 0.3127, 0.329
+            0x00, 0x98, 0x96, 0x80, // 1000 cd/m²
+            0x00, 0x00, 0x00, 0x32, // 0.005 cd/m²
+        ];
+        let mastering_display = sei(&[(MASTERING_DISPLAY_COLOUR_VOLUME, &display)]);
+        assert_eq!(written, [light_level, escaped(mastering_display)]);
+
+        // the floor's 00 00 00 takes a prevention byte. The parser reads past
+        // it
+        let unescaped = clear_start_code_emulation_prevention_3_byte(&written[1]);
+        let messages = SeiMessage::parse_sei_rbsp(&unescaped).unwrap();
+        assert_eq!(
+            (messages[0].payload_type, messages[0].payload_size),
+            (MASTERING_DISPLAY_COLOUR_VOLUME, 24)
+        );
+
+        let unlit = StaticHdr10 {
+            light_level: None,
+            ..P3_1000_HDR10
+        };
+        assert_eq!(static_hdr10_nals(unlit).len(), 1);
+        assert!(static_hdr10_nals(StaticHdr10::default()).is_empty());
+    }
+
+    /// Runs with ffmpeg in tools/. x265 writes the same NALs for the same
+    /// values
+    #[test]
+    fn the_static_values_are_written_as_x265_writes_them() {
+        let Some(ffmpeg) = dev_tool("ffmpeg") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let stream = dir.path().join("x265.hevc");
+        let params = "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)\
+                      L(10000000,50):max-cll=1000,400";
+        hevc_source(
+            &ffmpeg,
+            &[],
+            &["-x265-params", params, "-f", "hevc"],
+            &stream,
+        );
+        let stream = std::fs::read(&stream).unwrap();
+        // x265 writes them in each of its keyframes, one message in each
+        let first_unit: Vec<Nal> = (nals(&stream).into_iter())
+            .filter(|nal| nal[0] >> 1 == NAL_SEI_PREFIX)
+            .filter(|nal| without_static_hdr10(nal) == Sei::Dropped)
+            .take(2)
+            .collect();
+        assert_eq!(first_unit, static_hdr10_nals(P3_1000_HDR10));
+    }
+
+    #[test]
+    fn the_static_values_an_encoder_wrote_go_and_the_rest_stays() {
+        let light_level = (CONTENT_LIGHT_LEVEL, &[0x03, 0xE8, 0x01, 0x90][..]);
+        // a floor of 0, whose zeros take prevention bytes
+        let display = (MASTERING_DISPLAY_COLOUR_VOLUME, &[0; 24][..]);
+        let other = (5, &[9, 0, 0, 2, 0, 0, 3][..]);
+
+        assert_eq!(
+            without_static_hdr10(&escaped(sei(&[light_level, display]))),
+            Sei::Dropped
+        );
+        assert_eq!(
+            without_static_hdr10(&escaped(sei(&[light_level, other, display]))),
+            Sei::Trimmed(escaped(sei(&[other])))
+        );
+        assert_eq!(without_static_hdr10(&escaped(sei(&[other]))), Sei::Kept);
+        assert_eq!(
+            without_static_hdr10(&[0x4E, 0x01, 0x05, 0x20, 0, 0]),
             Sei::Unread
         );
     }

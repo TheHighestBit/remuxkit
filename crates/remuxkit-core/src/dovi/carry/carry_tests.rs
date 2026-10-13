@@ -11,6 +11,8 @@ use crate::probe::Track;
 use crate::spec::{
     ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
+use crate::static_hdr10::ContentLightLevel;
+use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::{
     annex_b, dev_tool, hdr10plus_frame, hdr10plus_json, hdr10plus_sei, hevc_source,
     matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal, run_encode, run_tool,
@@ -25,6 +27,9 @@ pub(super) const IDR: Nal = &[0x26, 0x01, 0xAF];
 const CRA: Nal = &[0x2A, 0x01, 0xAF];
 pub(super) const TRAIL: Nal = &[0x02, 0x01, 0xD0];
 const RASL: Nal = &[0x10, 0x01, 0xD0];
+
+/// An SEI prefix NAL of one user data message of two bytes
+const USER_DATA_SEI: Nal = &[0x4E, 0x01, 0x05, 0x02, 0xAB, 0xCD, 0x80];
 
 /// A profile 8 RPU whose L5 offsets are `top` and `bottom`, so each
 /// frame's RPU can be told from the next
@@ -76,6 +81,7 @@ pub(super) fn plain_carry(dir: &TempDir) -> Carry {
         },
         injects: false,
         baked: false,
+        static_hdr10: None,
     }
 }
 
@@ -168,6 +174,61 @@ fn an_encoded_frame_takes_the_metadata_of_the_source_frame_at_its_time() {
     ];
     assert_eq!(written_units(&carry), expected);
     assert_eq!(written_times(&carry), ["0", "40", "80", "120"]);
+}
+
+#[test]
+fn the_encoders_static_values_go_and_ours_lead_the_seis_of_the_first_and_each_irap_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let carry = Carry {
+        static_hdr10: Some(P3_1000_HDR10),
+        ..plain_carry(&dir)
+    };
+    let rpus = [0, 40, 80].map(|time| rpu(time, 0));
+    let seis = [0, 40, 80].map(hdr10plus_sei);
+    // the encoder's own light level in every frame, as AMF writes it
+    let encoders = StaticHdr10 {
+        mastering_display: None,
+        light_level: Some(ContentLightLevel {
+            max_cll: 600,
+            max_fall: 0,
+        }),
+    };
+    let own = &sei::static_hdr10_nals(encoders)[0];
+    write_files(
+        &carry,
+        &[
+            (0, &[AUD, &seis[0], IDR, &rpus[0]]),
+            (40, &[AUD, &seis[1], TRAIL, &rpus[1]]),
+            (80, &[AUD, &seis[2], CRA, &rpus[2]]),
+        ],
+        &[
+            // a first unit that is no IRAP still takes them
+            (0, &[AUD, own, USER_DATA_SEI, TRAIL]),
+            (40, &[AUD, own, TRAIL]),
+            (80, &[AUD, own, CRA]),
+        ],
+    );
+
+    assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
+    let written = sei::static_hdr10_nals(P3_1000_HDR10);
+    let [light_level, display] = [&written[0][..], &written[1][..]];
+    let expected: [Vec<Nal>; 3] = [
+        vec![
+            AUD,
+            VPS,
+            SPS,
+            PPS,
+            light_level,
+            display,
+            USER_DATA_SEI,
+            &seis[0],
+            TRAIL,
+            &rpus[0],
+        ],
+        vec![AUD, &seis[1], TRAIL, &rpus[1]],
+        vec![AUD, light_level, display, &seis[2], CRA, &rpus[2]],
+    ];
+    assert_eq!(written_units(&carry), expected);
 }
 
 #[test]

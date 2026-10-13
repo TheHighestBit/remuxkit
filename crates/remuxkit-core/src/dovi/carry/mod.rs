@@ -18,6 +18,7 @@ use super::extract::{Extracts, Repeated};
 use super::inject::Injection;
 use super::matroska::{Source, with_parameter_sets};
 use super::rpu::PictureChange;
+use super::sei::Sei;
 use super::writer::{AnnexBWriter, NalWriter};
 use super::{
     CHUNK, Failure, Nal, NalBuf, Progress, Unit, plural, require_rpus, sei, summary_warnings,
@@ -25,6 +26,7 @@ use super::{
 use crate::backends::ffmpeg::leading_frames_warning;
 use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
 use crate::spec::{DolbyVision, Hdr10Plus};
+use crate::static_hdr10::StaticHdr10;
 
 pub(crate) use spliced::SplicedCarry;
 
@@ -71,6 +73,9 @@ pub(crate) struct Carry {
     /// Whether the encoded frames are a bake's. Their picture is already
     /// mapped, so the mapping of every RPU is removed
     pub(crate) baked: bool,
+    /// The static HDR10 values written into the encoded frames. `None`
+    /// leaves the encoder's own
+    pub(crate) static_hdr10: Option<StaticHdr10>,
 }
 
 /// The RPU and the HDR10+ message of one access unit
@@ -203,6 +208,9 @@ pub(crate) struct Carrying {
     /// Whether the encoded frames are a bake's. The bake has already
     /// warned of the frames it left out before the first keyframe
     baked: bool,
+    /// The SEI prefix NALs of the static HDR10 values written into the
+    /// encoded frames
+    static_hdr10_nals: Option<Vec<NalBuf>>,
 }
 
 impl Carrying {
@@ -232,6 +240,7 @@ impl Carrying {
             extracts: Extracts::new(carry.rpu_out.clone(), carry.hdr10plus_out.clone(), None),
             requires_rpus: carry.dolby_vision.is_some() && carry.rpu_in.is_none(),
             baked: carry.baked,
+            static_hdr10_nals: carry.static_hdr10.map(sei::static_hdr10_nals),
         })
     }
 
@@ -312,7 +321,8 @@ impl Carrying {
 
         self.first_returned.get_or_insert(time);
         let decoded = self.written_times.len();
-        write_unit(out, decoded as u64, nals, &metadata)?;
+        let static_hdr10_nals = self.static_hdr10_nals.as_deref();
+        write_unit(out, decoded as u64, nals, &metadata, static_hdr10_nals)?;
         if let Some(extracts) = &mut self.extracts {
             if let Some(rpu) = &metadata.rpu {
                 extracts.rpu(decoded as u64, rpu);
@@ -415,20 +425,46 @@ impl Carrying {
 
 /// Writes the access unit `nals` into `out` as unit `decoded`, with
 /// `metadata` added. The HDR10+ message goes before the first slice,
-/// and the RPU after the last NAL unit
+/// and the RPU after the last NAL unit.
+///
+/// `static_hdr10_nals` holds the SEI prefix NALs of the static HDR10
+/// values. With them, the static values the encoder wrote are cut out of
+/// the unit. The first unit and each IRAP unit take `static_hdr10_nals`
+/// ahead of their first SEI. Discs and x265 put them there
 fn write_unit<W: NalWriter>(
     out: &mut W,
     decoded: u64,
     nals: Unit,
     metadata: &FrameMetadata,
+    static_hdr10_nals: Option<&[NalBuf]>,
 ) -> Result<(), Failure> {
     let is_slice = |nal: &Nal| nal.first().is_some_and(|b| NALUnit::is_type_slice(b >> 1));
     let slice = nals.iter().position(is_slice);
     let (head, tail) = nals.split_at(slice.unwrap_or(nals.len()));
+    let is_sei = |nal: &Nal| nal.first().is_some_and(|b| b >> 1 == NAL_SEI_PREFIX);
+    let first_sei = head.iter().position(is_sei);
+    let (before_seis, from_first_sei) = head.split_at(first_sei.unwrap_or(head.len()));
+    let static_hdr10_here = static_hdr10_nals.filter(|_| decoded == 0 || is_irap(nals));
 
     out.begin_unit(decoded)?;
-    for nal in head {
+    for nal in before_seis {
         out.nal(nal)?;
+    }
+
+    for nal in static_hdr10_here.into_iter().flatten() {
+        out.nal(nal)?;
+    }
+
+    for nal in from_first_sei {
+        let trimmed = match static_hdr10_nals {
+            Some(_) if is_sei(nal) => sei::without_static_hdr10(nal),
+            _ => Sei::Kept,
+        };
+        match trimmed {
+            Sei::Kept | Sei::Unread => out.nal(nal)?,
+            Sei::Dropped => {}
+            Sei::Trimmed(trimmed) => out.nal(&trimmed)?,
+        }
     }
 
     if let Some(message) = &metadata.hdr10plus {
