@@ -17,6 +17,21 @@ use crate::spec::{
 pub(super) const KNOWN_SITINGS: [&str; 6] =
     ["left", "center", "topleft", "top", "bottomleft", "bottom"];
 
+/// The largest FLAC frame Android's FLAC decoder takes, in bytes. Playback
+/// on Android stops at a larger frame
+const ANDROID_FLAC_FRAME_LIMIT: u32 = 32 * 1024;
+
+/// The most bytes a FLAC frame holds beside its samples. They are the
+/// frame's header and CRC, and each channel's subframe header
+const FLAC_FRAME_OVERHEAD: u32 = 64;
+
+/// The most samples of a FLAC frame remuxkit writes, at any rate. ffmpeg
+/// picks it itself at 44.1 and 48 kHz
+const LARGEST_FLAC_BLOCK_SIZE: u32 = 4608;
+
+/// The fewest samples of a FLAC frame remuxkit writes
+const SMALLEST_FLAC_BLOCK_SIZE: u32 = 576;
+
 /// What an encode run reads
 pub(crate) enum EncodeInput<'a> {
     File(&'a Path),
@@ -230,10 +245,39 @@ fn audio_args(stream: u64, encode: AudioEncode, source: &AudioTrack, n: usize) -
         AudioCodec::Aac if source.sample_rate.is_some_and(|rate| rate > 48_000) => {
             args.extend([format!("-ar:a:{n}"), "48000".to_owned()]);
         }
-        AudioCodec::Flac | AudioCodec::Opus | AudioCodec::Aac => {}
+        AudioCodec::Flac => {
+            // ffmpeg writes FLAC at 16 or 24 bits. A source of unknown depth,
+            // such as a lossy one, comes out at 24
+            let bits = if source.bit_depth.is_some_and(|depth| depth <= 16) {
+                16
+            } else {
+                24
+            };
+            let block_size = flac_block_size(channels.unwrap_or(8), bits);
+            args.extend([format!("-frame_size:a:{n}"), block_size.to_string()]);
+        }
+        AudioCodec::Opus | AudioCodec::Aac => {}
     }
 
     args
+}
+
+/// The samples in each frame of a FLAC encode. `bits` is the width of one
+/// sample. A frame of that many samples is at most
+/// `ANDROID_FLAC_FRAME_LIMIT` bytes even when FLAC stores them
+/// uncompressed. FLAC decodes the same samples at any frame size. Smaller
+/// frames compress a little worse
+fn flac_block_size(channels: u32, bits: u32) -> u32 {
+    // a stereo frame may store its side channel, which takes one bit more
+    let side_bit = u32::from(channels == 2);
+    let frame_bytes =
+        |samples: u32| (samples * (channels * bits + side_bit)).div_ceil(8) + FLAC_FRAME_OVERHEAD;
+    let mut samples = LARGEST_FLAC_BLOCK_SIZE;
+    while samples > SMALLEST_FLAC_BLOCK_SIZE && frame_bytes(samples) > ANDROID_FLAC_FRAME_LIMIT {
+        samples /= 2;
+    }
+
+    samples
 }
 
 /// The arguments of the `n`th video encode of an output. It encodes
@@ -625,6 +669,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_uncompressed_flac_frame_is_at_most_32_kib() {
+        // stereo keeps ffmpeg's own size at 48 kHz
+        assert_eq!(flac_block_size(2, 16), 4608);
+        assert_eq!(flac_block_size(2, 24), 4608);
+        assert_eq!(flac_block_size(6, 16), 2304);
+        assert_eq!(flac_block_size(6, 24), 1152);
+        assert_eq!(flac_block_size(8, 16), 1152);
+        assert_eq!(flac_block_size(8, 24), 1152);
+    }
+
+    #[test]
     fn the_encodes_of_an_output_are_numbered_within_their_type() {
         let (picture, truehd) = (uhd_picture(), source("truehd", 6, "5.1", 48_000));
         let svt_av1 = VideoEncode {
@@ -661,7 +716,7 @@ pub(crate) mod tests {
             strs(&args),
             [
                 "-drc_scale", "0", "-i", "file:in.mkv",
-                "-map", "0:1", "-c:a:0", "flac",
+                "-map", "0:1", "-c:a:0", "flac", "-frame_size:a:0", "1152",
                 // the output's first video encode, after an audio encode
                 "-map", "0:0", "-c:v:0", "libsvtav1", "-crf:v:0", "25", "-preset:v:0", "4",
                 "-fps_mode:v:0", "passthrough", "-enc_time_base:v:0", "demux",
@@ -865,7 +920,7 @@ pub(crate) mod tests {
                 "-map_metadata", "-1", "-map_chapters", "-1",
                 "-output_ts_offset", "0.5", "-f", "matroska", "file:scratch.mka",
                 // the extraction, numbered from 0 again, without an offset
-                "-map", "0:1", "-c:a:0", "flac",
+                "-map", "0:1", "-c:a:0", "flac", "-frame_size:a:0", "1152",
                 "-map_metadata", "-1", "-map_chapters", "-1",
                 "-f", "flac", "file:-out.flac",
             ]
@@ -926,7 +981,10 @@ pub(crate) mod tests {
         let stereo = downmixed(AudioCodec::Opus, Some(128), Downmix::Stereo);
         assert_eq!(rules(stereo, &truehd), ["-filter:a:0", &matrix("stereo")]);
         let surround = downmixed(AudioCodec::Flac, None, Downmix::Surround51);
-        assert_eq!(rules(surround, &truehd), ["-filter:a:0", &matrix("5.1")]);
+        assert_eq!(
+            rules(surround, &truehd),
+            ["-filter:a:0", &matrix("5.1"), "-frame_size:a:0", "1152"]
+        );
 
         // the encoder's own, through the matrix too
         for codec in [AudioCodec::Eac3, AudioCodec::Ac3, AudioCodec::Aac] {
@@ -937,7 +995,14 @@ pub(crate) mod tests {
         // all eight channels as they are
         let opus = rules(encoding(AudioCodec::Opus, Some(512)), &truehd);
         assert_eq!(opus, ["-mapping_family:a:0", "1"]);
-        assert!(rules(encoding(AudioCodec::Flac, None), &truehd).is_empty());
+        // a FLAC frame is at most 32 KiB. Stereo keeps ffmpeg's own size
+        let flac = encoding(AudioCodec::Flac, None);
+        assert_eq!(rules(flac, &truehd), ["-frame_size:a:0", "1152"]);
+        let stereo_16 = AudioTrack {
+            bit_depth: Some(16),
+            ..source("flac", 2, "stereo", 48_000)
+        };
+        assert_eq!(rules(flac, &stereo_16), ["-frame_size:a:0", "4608"]);
 
         // a 5.1 E-AC-3 marked Surround EX at -27
         let mut eac3 = source("eac3", 6, "5.1(side)", 48_000);
@@ -954,8 +1019,9 @@ pub(crate) mod tests {
             ["-filter:a:0", &matrix("stereo"), "-dialnorm:a:0", "-27"],
             "stereo has no surrounds to mark"
         );
-        assert!(
-            rules(encoding(AudioCodec::Flac, None), &eac3).is_empty(),
+        assert_eq!(
+            rules(flac, &eac3),
+            ["-frame_size:a:0", "1152"],
             "only AC-3 and E-AC-3 carry a dialnorm"
         );
         eac3.extended_surround = None;
