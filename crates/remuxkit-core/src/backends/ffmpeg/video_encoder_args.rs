@@ -13,10 +13,36 @@ pub(super) const ENCODE_DEVICE: &str = "enc";
 /// At 250, AMF's files came out 2 to 5 % smaller at the same QP
 const KEYFRAME_INTERVAL: &str = "250";
 
+/// Each HEVC level's `general_level_idc`, its largest picture in luma
+/// samples and its most luma samples a second (H.265 tables A.8 and A.9).
+/// The rows run from the lowest level to the highest
+const HEVC_LEVELS: [(u8, u64, u64); 13] = [
+    (30, 36_864, 552_960),
+    (60, 122_880, 3_686_400),
+    (63, 245_760, 7_372_800),
+    (90, 552_960, 16_588_800),
+    (93, 983_040, 33_177_600),
+    (120, 2_228_224, 66_846_720),
+    (123, 2_228_224, 133_693_440),
+    (150, 8_912_896, 267_386_880),
+    (153, 8_912_896, 534_773_760),
+    (156, 8_912_896, 1_069_547_520),
+    (180, 35_651_584, 1_069_547_520),
+    (183, 35_651_584, 2_139_095_040),
+    (186, 35_651_584, 4_278_190_080),
+];
+
 /// The arguments that pick the encoder of `encode` and set its quality, its
 /// preset and its profile. The encode is the output's `n`th video encode.
-/// `ten_bit` says whether it encodes 10-bit frames
-pub(super) fn encoder_args(encode: VideoEncode, ten_bit: bool, n: usize) -> Vec<String> {
+/// `ten_bit` says whether it encodes 10-bit frames. `level` is the HEVC
+/// level of the encoded picture, from [`encode_level`]. Only AMF is given
+/// `level`
+pub(super) fn encoder_args(
+    encode: VideoEncode,
+    ten_bit: bool,
+    level: Option<u8>,
+    n: usize,
+) -> Vec<String> {
     let VideoEncode {
         codec,
         encoder,
@@ -43,13 +69,21 @@ pub(super) fn encoder_args(encode: VideoEncode, ten_bit: bool, n: usize) -> Vec<
             stream_option("b", "0"),
             stream_option("s12m_tc", "0"),
         ]),
-        VideoEncoder::Amf => args.extend([
-            stream_option("rc", "cqp"),
-            stream_option("qp_i", quality),
-            stream_option("qp_p", quality),
-            stream_option("quality", "quality"),
-            stream_option("g", KEYFRAME_INTERVAL),
-        ]),
+        VideoEncoder::Amf => {
+            args.extend([
+                stream_option("rc", "cqp"),
+                stream_option("qp_i", quality),
+                stream_option("qp_p", quality),
+                stream_option("quality", "quality"),
+                stream_option("g", KEYFRAME_INTERVAL),
+            ]);
+            // left to choose, AMF wrote level 5.2 into a 4K stream of 24 frames a
+            // second. A television then showed neither the stream's Dolby
+            // Vision nor its HDR10+
+            if let Some(level) = level {
+                args.push(stream_option("level", &level.to_string()));
+            }
+        }
         // without `-qp`, ffmpeg's Vulkan encode runs at the driver's lowest
         // QP, whatever the log says. RADV before Mesa 26.1 takes its preset
         // from `-tune`
@@ -169,6 +203,36 @@ pub(super) fn device_args(encoder: VideoEncoder, init: &[String]) -> Vec<OsStrin
     args
 }
 
+/// The HEVC level an encode of `source` needs, as `general_level_idc`.
+/// The level's largest bit rate is not checked. Without a VBV, nothing
+/// keeps an encode's bit rate under it. `None` when the frame rate is
+/// unknown, and for a picture past level 6.2
+pub(super) fn encode_level(encode: VideoEncode, source: &VideoTrack) -> Option<u8> {
+    let (width, height) = source.shown_size();
+    let (width, height) = encode.picture_size(width, height);
+    let frame_rate = source.frame_rate?.to_f64()?;
+
+    hevc_level(width, height, frame_rate)
+}
+
+/// The lowest HEVC level that allows a `width` by `height` picture at
+/// `frame_rate` frames a second, as `general_level_idc`. Neither side of
+/// the picture may be longer than the square root of eight times the
+/// level's largest picture (H.265 A.4.1)
+fn hevc_level(width: u32, height: u32, frame_rate: f64) -> Option<u8> {
+    let samples = u64::from(width) * u64::from(height);
+    let samples_a_second = samples as f64 * frame_rate;
+    let longest_side = f64::from(width.max(height));
+
+    (HEVC_LEVELS.iter())
+        .find(|&&(_, max_samples, max_samples_a_second)| {
+            samples <= max_samples
+                && longest_side <= (8.0 * max_samples as f64).sqrt()
+                && samples_a_second <= max_samples_a_second as f64
+        })
+        .map(|&(level, _, _)| level)
+}
+
 /// Whether `encoder` takes its frames in the GPU's memory
 fn takes_frames_in_gpu_memory(encoder: VideoEncoder) -> bool {
     matches!(encoder, VideoEncoder::Vulkan | VideoEncoder::Vaapi)
@@ -185,8 +249,8 @@ pub(super) fn encodes_10_bits(source: &VideoTrack) -> bool {
 mod tests {
     use super::super::encode_args::tests::uhd_picture;
     use super::*;
-    use crate::probe::{BitstreamInfo, ColorInfo};
-    use crate::spec::{NvencPreset, Preset, VideoCodec, X265Preset};
+    use crate::probe::{BitstreamInfo, ColorInfo, Rational};
+    use crate::spec::{NvencPreset, Preset, ScaleToFit, VideoCodec, X265Preset};
 
     fn hevc_encode(encoder: VideoEncoder, quality: u8, preset: Option<Preset>) -> VideoEncode {
         VideoEncode {
@@ -216,8 +280,9 @@ mod tests {
 
     #[test]
     fn each_encoder_takes_its_quality_and_preset_its_own_way() {
-        let args =
-            |encoder, quality, preset| encoder_args(hevc_encode(encoder, quality, preset), true, 0);
+        let args = |encoder, quality, preset| {
+            encoder_args(hevc_encode(encoder, quality, preset), true, None, 0)
+        };
         let slow = Some(Preset::X265(X265Preset::Slow));
         let p7 = Some(Preset::Nvenc(NvencPreset::P7));
 
@@ -298,7 +363,7 @@ mod tests {
 
         // the encode's place among the output's video encodes tags each
         // argument
-        let second = encoder_args(hevc_encode(VideoEncoder::Qsv, 20, None), true, 1);
+        let second = encoder_args(hevc_encode(VideoEncoder::Qsv, 20, None), true, None, 1);
         assert_eq!(second[..2], ["-c:v:1", "hevc_qsv"]);
     }
 
@@ -337,7 +402,7 @@ mod tests {
             Some(Preset::Nvenc(NvencPreset::P7)),
         );
         let profile = |ten_bit| {
-            let args = encoder_args(nvenc, ten_bit, 0);
+            let args = encoder_args(nvenc, ten_bit, None, 0);
             let at = args.iter().position(|arg| arg == "-profile:v:0").unwrap();
             args[at + 1].clone()
         };
@@ -439,5 +504,51 @@ mod tests {
             device_args(VideoEncoder::Amf, &init),
             ["-init_hw_device", "d3d11va=enc:1"]
         );
+    }
+
+    #[test]
+    fn a_picture_takes_the_lowest_level_whose_size_and_rate_hold_it() {
+        let film = 24000.0 / 1001.0;
+        assert_eq!(hevc_level(3840, 2160, film), Some(150));
+        assert_eq!(hevc_level(3840, 2160, 60.0), Some(153));
+        assert_eq!(hevc_level(1920, 1080, film), Some(120));
+        assert_eq!(hevc_level(1920, 1080, 60.0), Some(123));
+        assert_eq!(hevc_level(7680, 4320, film), Some(180));
+        // a side of 8448 is past level 5's longest side of 8444
+        assert_eq!(hevc_level(8448, 64, film), Some(180));
+        assert_eq!(hevc_level(17000, 17000, film), None);
+    }
+
+    #[test]
+    fn amf_is_given_the_level_of_the_encoded_picture() {
+        let source = VideoTrack {
+            frame_rate: Some(Rational {
+                num: 24000,
+                den: 1001,
+            }),
+            ..uhd_picture()
+        };
+        let amf = hevc_encode(VideoEncoder::Amf, 17, None);
+        assert_eq!(encode_level(amf, &source), Some(150));
+        let full_hd = VideoEncode {
+            scale: Some(ScaleToFit {
+                width: 1920,
+                height: 1080,
+            }),
+            ..amf
+        };
+        assert_eq!(encode_level(full_hd, &source), Some(120));
+        let unknown_rate = VideoTrack {
+            frame_rate: None,
+            ..source
+        };
+        assert_eq!(encode_level(amf, &unknown_rate), None);
+
+        let args = encoder_args(amf, true, Some(150), 0);
+        assert!(args.windows(2).any(|pair| pair == ["-level:v:0", "150"]));
+        // the other encoders choose a level that fits
+        let nvenc = hevc_encode(VideoEncoder::Nvenc, 22, None);
+        let args = encoder_args(nvenc, true, Some(150), 0);
+        assert!(!args.iter().any(|arg| arg.starts_with("-level")));
     }
 }

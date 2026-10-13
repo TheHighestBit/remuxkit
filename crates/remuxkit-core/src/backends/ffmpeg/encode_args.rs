@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::file;
 use super::video_encoder_args::{
-    encoder_args, encodes_10_bits, gpu_colour_args, gpu_frame_filters,
+    encode_level, encoder_args, encodes_10_bits, gpu_colour_args, gpu_frame_filters,
 };
 use crate::probe::{AudioTrack, ColorInfo, ExtendedSurround, TrackCommon, VideoTrack};
 use crate::spec::{
@@ -241,7 +241,8 @@ fn audio_args(stream: u64, encode: AudioEncode, source: &AudioTrack, n: usize) -
 fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -> Vec<String> {
     let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
     let ten_bit = encodes_10_bits(source);
-    args.extend(encoder_args(encode, ten_bit, n));
+    let level = encode_level(encode, source);
+    args.extend(encoder_args(encode, ten_bit, level, n));
     // each frame keeps its time. Without the two, ffmpeg counts the frames
     // by the frame rate and rounds their times again
     args.extend([format!("-fps_mode:v:{n}"), "passthrough".to_owned()]);

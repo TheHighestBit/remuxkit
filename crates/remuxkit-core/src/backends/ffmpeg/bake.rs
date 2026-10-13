@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use super::encode_args::{crop_and_scale, crop_filter, declared, known_siting};
-use super::video_encoder_args::{encoder_args, gpu_colour_args, gpu_frame_filters};
+use super::video_encoder_args::{encode_level, encoder_args, gpu_colour_args, gpu_frame_filters};
 use super::{FRAMES_ON_STDOUT, file};
 use crate::probe::VideoTrack;
 use crate::spec::{VideoCodec, VideoEncode};
@@ -40,6 +40,7 @@ pub(crate) fn bake_args(
     let ten_bit = true;
     // the bake's output holds its encode alone
     let stream = 0;
+    let level = encode_level(encode, source);
     let mut args: Vec<String> = ["-f", "rawvideo", "-pix_fmt", COMPOSED_PIXEL_FORMAT]
         .map(str::to_owned)
         .into();
@@ -54,7 +55,7 @@ pub(crate) fn bake_args(
     args.extend(colour_args(source));
     args.extend(["-i", "pipe:0"].map(str::to_owned));
     match on_gpu {
-        true => args.extend(encoder_args(encode, ten_bit, stream)),
+        true => args.extend(encoder_args(encode, ten_bit, level, stream)),
         false => args.extend(x265_args(encode)),
     }
 
@@ -389,6 +390,7 @@ pub(crate) mod tests {
         );
         let args = strs(&args);
         assert!(args.contains(&"-chroma_sample_location:v:0"));
+        assert!(args.windows(2).any(|pair| pair == ["-level:v:0", "150"]));
         // the pass writes AMF's siting and matrix
         assert!(!args.contains(&"-bsf:v:0"));
         // the pass writes the static values of every GPU bake

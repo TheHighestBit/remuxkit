@@ -363,7 +363,8 @@ fn trial_args(encoder: VideoEncoder, init: &[String], with_profile: bool) -> Vec
         scale: None,
         fel: None,
     };
-    let mut encoding = encoder_args(encode, ten_bit, 0);
+    // AMF picks its own level for a frame no player reads
+    let mut encoding = encoder_args(encode, ten_bit, None, 0);
     if !with_profile && let Some(at) = encoding.iter().position(|arg| arg == "-profile:v:0") {
         encoding.drain(at..at + 2);
     }
