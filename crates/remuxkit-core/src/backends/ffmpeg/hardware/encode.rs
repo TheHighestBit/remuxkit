@@ -37,6 +37,14 @@ const NO_VULKAN_ENCODE: &str = "no Vulkan HEVC encode in this driver";
 /// `PROBE_TIMEOUT` or was cancelled
 const TRIAL_STOPPED: &str = "the trial did not finish";
 
+/// The start of VideoToolbox's error line for a `-q:v` it does not take
+const VIDEOTOOLBOX_QSCALE_REFUSED: &str = "-q:v qscale not available for encoder";
+
+/// The reason of a VideoToolbox trial that refused `-q:v`. ffmpeg compiles
+/// VideoToolbox's constant quality into its arm64 builds alone
+/// (`vtenc_qscale_enabled` in videotoolboxenc.c)
+const FFMPEG_NOT_ARM64: &str = "this ffmpeg is not an arm64 build";
+
 /// One encoder on one GPU, as a trial runs it
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Candidate {
@@ -76,13 +84,14 @@ struct TriedGpu {
 /// `ffmpeg`. The survey lists the GPUs as `list_gpus` does, each with its
 /// device in the platform's own device space. It then runs a one-frame
 /// trial of each encoder on each GPU. Each GPU is tried on a thread of its
-/// own. The encoders of one GPU are tried in turn. Once `cancel` is set, a
-/// running probe stops and counts as failed
+/// own. The encoders of one GPU are tried in turn. On macOS the survey
+/// lists no GPU. It runs VideoToolbox's trial alone. Once `cancel` is set,
+/// a running probe stops and counts as failed
 pub(crate) fn survey_devices(ffmpeg: &Path, cancel: &AtomicBool) -> Devices {
     let platform = Platform::current();
-    // TODO: VideoToolbox's trial, once and with no GPU
     if platform == Platform::MacOs {
-        return Devices::default();
+        let encoder = VideoEncoder::VideoToolbox;
+        return videotoolbox_devices(trial(ffmpeg, encoder, &[], cancel));
     }
 
     let listing = list_gpus(platform, ffmpeg, true, cancel);
@@ -178,6 +187,31 @@ fn devices_of(gpus: &[ListedGpu], tried_gpus: Vec<TriedGpu>) -> Devices {
                 reason: reason.clone(),
                 encoder_fits_gpu: encoder_fits_vendor(*encoder, tried.vendor_id),
             }));
+    }
+
+    devices
+}
+
+/// What a Mac encodes on. `outcome` is how VideoToolbox's trial ended.
+/// The entry names no GPU, since VideoToolbox picks its own GPU. A refusal
+/// has `encoder_fits_gpu` set, since an arm64 build of ffmpeg may lift it
+fn videotoolbox_devices(outcome: Result<(), String>) -> Devices {
+    let encoder = VideoEncoder::VideoToolbox;
+    let mut devices = Devices::default();
+    match outcome {
+        Ok(()) => devices.encode.push(EncodeDevice {
+            gpu: None,
+            encoder,
+            codecs: vec![VideoCodec::Hevc],
+            quality_scale: encoder.quality_scale(VideoCodec::Hevc),
+            encodes_by_default: true,
+        }),
+        Err(reason) => devices.refused.push(RefusedEncode {
+            gpu: None,
+            encoder,
+            reason,
+            encoder_fits_gpu: true,
+        }),
     }
 
     devices
@@ -350,8 +384,8 @@ fn trial_args(encoder: VideoEncoder, init: &[String], with_profile: bool) -> Vec
 /// first error line of `ffmpeg_encoder` or of a hardware device. It starts
 /// with the encoder's last warning before that line, when there is one. A
 /// line of an output stream, a filter or an output names more than one
-/// context or another one, and says nothing. `None` when the log has no
-/// such line
+/// context or another one, and says nothing. VideoToolbox's refusal of
+/// `-q:v` gives `FFMPEG_NOT_ARM64`. `None` when the log has no such line
 fn trial_reason(log: &str, ffmpeg_encoder: &str) -> Option<String> {
     let mut warning = None;
     for line in log.lines().filter_map(LogLine::parse) {
@@ -359,6 +393,9 @@ fn trial_reason(log: &str, ffmpeg_encoder: &str) -> Option<String> {
         let device = matches!(line.contexts[..], [context] if DEVICE_CONTEXTS.contains(&context));
         let message = line.message.trim().trim_end_matches('.');
         match line.level {
+            "error" if own && message.starts_with(VIDEOTOOLBOX_QSCALE_REFUSED) => {
+                return Some(FFMPEG_NOT_ARM64.to_owned());
+            }
             "warning" if own => warning = Some(message),
             "error" | "fatal" if own || device => {
                 return Some(match warning {
@@ -432,6 +469,14 @@ pub(super) mod tests {
 [vost#0:0/hevc_vulkan @ 00000196c9bde3c0] [enc:hevc_vulkan @ 00000196c0d9d6c0] [error] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.
 ";
 
+    /// The lines of a VideoToolbox trial in an x86_64 build of ffmpeg, at
+    /// `level+warning`. They are written from ffmpeg 8.1's sources
+    /// (videotoolboxenc.c:1244)
+    const VIDEOTOOLBOX_ON_X86_64: &str = "\
+[hevc_videotoolbox @ 0x7fb1c8f04a00] [error] -q:v qscale not available for encoder. Use -b:v bitrate instead.
+[vost#0:0/hevc_videotoolbox @ 0x7fb1c8e05c80] [enc:hevc_videotoolbox @ 0x7fb1c8e04e40] [error] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.
+";
+
     /// ffmpeg 8.1's trial of NVENC with a 4:2:2 picture. The warning says
     /// why
     const NVENC_REFUSED_422: &str = "\
@@ -462,6 +507,40 @@ pub(super) mod tests {
             trial_reason(VULKAN_REFUSED, "hevc_vulkan").as_deref(),
             Some("No supported profiles for given format")
         );
+    }
+
+    #[test]
+    fn a_videotoolbox_trial_that_refuses_q_v_says_ffmpeg_is_not_an_arm64_build() {
+        let reason = trial_reason(VIDEOTOOLBOX_ON_X86_64, "hevc_videotoolbox");
+        assert_eq!(reason.as_deref(), Some(FFMPEG_NOT_ARM64));
+    }
+
+    #[test]
+    fn a_mac_encodes_on_videotoolbox_alone_and_names_no_gpu() {
+        let encoder = VideoEncoder::VideoToolbox;
+        let passed = Devices {
+            encode: vec![EncodeDevice {
+                gpu: None,
+                encoder,
+                codecs: vec![VideoCodec::Hevc],
+                quality_scale: encoder.quality_scale(VideoCodec::Hevc),
+                encodes_by_default: true,
+            }],
+            ..Devices::default()
+        };
+        assert_eq!(videotoolbox_devices(Ok(())), passed);
+
+        let refused = Devices {
+            refused: vec![RefusedEncode {
+                gpu: None,
+                encoder,
+                reason: FFMPEG_NOT_ARM64.to_owned(),
+                encoder_fits_gpu: true,
+            }],
+            ..Devices::default()
+        };
+        let outcome = Err(FFMPEG_NOT_ARM64.to_owned());
+        assert_eq!(videotoolbox_devices(outcome), refused);
     }
 
     #[test]

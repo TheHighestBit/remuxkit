@@ -19,7 +19,7 @@ pub(crate) struct StepEncoder {
     /// the CPU
     pub(crate) device_args: Vec<OsString>,
     /// How a job names the encoder: `NVIDIA GeForce RTX 3090 (NVENC)`,
-    /// `CPU (x265)`
+    /// `CPU (x265)`, `VideoToolbox`
     pub(crate) name: String,
 }
 
@@ -58,8 +58,10 @@ pub(crate) fn step_encoder(
 /// An encoder that takes a platform device also reads the device of each
 /// listed GPU in the platform's own device space. Vulkan also reads the
 /// encode probe of each GPU it tries. The trials run on the GPUs
-/// `passing_gpu` picks. Fails with the reason of each GPU tried. Once
-/// `cancel` is set, a running probe stops and counts as failed
+/// `passing_gpu` picks. Fails with the reason of each GPU tried.
+/// VideoToolbox runs one trial with no GPU, since it picks its own GPU.
+/// `wanted` goes unread for VideoToolbox. Once `cancel` is set, a running
+/// probe stops and counts as failed
 fn hardware_encoder(
     ffmpeg: &Path,
     encoder: VideoEncoder,
@@ -68,11 +70,19 @@ fn hardware_encoder(
 ) -> Result<StepEncoder, String> {
     let platform = Platform::current();
     let label = encoder.label();
-    // TODO: VideoToolbox's encoder, which picks its own GPU
     if !platform.gpu_encoders().contains(&encoder) {
         return Err(format!(
             "remuxkit does not encode through {label} on this platform"
         ));
+    }
+
+    if encoder == VideoEncoder::VideoToolbox {
+        trial(ffmpeg, encoder, &[], cancel)
+            .map_err(|reason| format!("{label} does not encode HEVC here ({reason})"))?;
+        return Ok(StepEncoder {
+            device_args: Vec::new(),
+            name: label.to_owned(),
+        });
     }
 
     let listing = list_gpus(platform, ffmpeg, takes_platform_device(encoder), cancel);

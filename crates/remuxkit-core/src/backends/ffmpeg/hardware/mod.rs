@@ -80,7 +80,7 @@ impl Platform {
                 VideoEncoder::Vulkan,
                 VideoEncoder::Vaapi,
             ],
-            Platform::MacOs => &[],
+            Platform::MacOs => &[VideoEncoder::VideoToolbox],
         }
     }
 }
