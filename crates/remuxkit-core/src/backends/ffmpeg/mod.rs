@@ -4,6 +4,7 @@ mod crop_detect;
 mod external_ffmpeg_tests;
 mod hardware;
 mod log;
+mod video_encoder_args;
 
 use std::ffi::OsString;
 use std::io::{BufRead as _, Read};
@@ -22,6 +23,9 @@ pub(crate) use hardware::{
     platform_decoder_name, vulkan_decode_gpus,
 };
 pub(crate) use log::Log;
+use video_encoder_args::{
+    encoder_args, goes_through_hevc_metadata, gpu_colour_args, gpu_frame_filters,
+};
 
 use super::{Job, JobHandle, blocking_command, command, pump};
 use crate::dovi::StreamFormat;
@@ -30,6 +34,7 @@ use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::probe::{AudioTrack, ColorInfo, ExtendedSurround, TrackCommon, VideoTrack};
 use crate::spec::{
     AudioCodec, AudioEncode, Downmix, Encode, Takes, TrackRef, VideoCodec, VideoEncode,
+    VideoEncoder,
 };
 use crate::tools::Tools;
 
@@ -46,7 +51,8 @@ const GLOBAL: [&str; 6] = [
 ];
 
 /// The chroma sitings by ffprobe's names. zscale and ffmpeg's
-/// `-chroma_sample_location` take the same names
+/// `-chroma_sample_location` take the same names. A siting's index here is
+/// its `chroma_sample_loc_type` in H.265
 const KNOWN_SITINGS: [&str; 6] = ["left", "center", "topleft", "top", "bottomleft", "bottom"];
 
 /// After a picture's filters, its frames on stdout in YUV4MPEG2, 10-bit
@@ -303,34 +309,34 @@ fn audio_args(stream: u64, encode: AudioEncode, source: &AudioTrack, n: usize) -
 /// stream `stream` of the input, which the probe has as `source`
 fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -> Vec<String> {
     let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
-    // TODO: each GPU encoder takes its quality and its device its own way
-    let encoder = encode
-        .encoder
-        .ffmpeg_encoder(encode.codec)
-        .unwrap_or_default();
-    args.extend([format!("-c:v:{n}"), encoder.to_owned()]);
-    args.extend([format!("-crf:v:{n}"), encode.quality.to_string()]);
-    if let Some(preset) = encode.preset {
-        args.extend([format!("-preset:v:{n}"), preset.to_string()]);
-    }
+    args.extend(encoder_args(encode, source, n));
     // each frame keeps its time. Without the two, ffmpeg counts the frames
     // by the frame rate and rounds their times again
     args.extend([format!("-fps_mode:v:{n}"), "passthrough".to_owned()]);
     args.extend([format!("-enc_time_base:v:{n}"), "demux".to_owned()]);
-    // the encoder writes no RPUs of its own, whatever its default is
-    args.extend([format!("-dolbyvision:v:{n}"), "0".to_owned()]);
+    // x265 and SVT-AV1 write no RPUs of their own, whatever their default
+    // is. A GPU encoder writes none and has no such option
+    if !encode.encoder.on_gpu() {
+        args.extend([format!("-dolbyvision:v:{n}"), "0".to_owned()]);
+    }
 
-    let filters = video_filters(encode, source);
+    // measure_filters reuses video_filters, so the format and the upload
+    // stay out of it
+    let mut filters = video_filters(encode, source);
+    filters.extend(gpu_frame_filters(encode.encoder, source));
     if !filters.is_empty() {
         args.extend([format!("-filter:v:{n}"), filters.join(",")]);
     }
 
+    args.extend(gpu_colour_args(encode.encoder, source, n));
+
     args
 }
 
-/// The filters of an encode of `source`, in the order they run. The sizes
-/// of the crop and the scale are in pixels of the picture as the
-/// container shows it. ffmpeg takes a container's own crop off the
+/// The filters on the picture of an encode of `source`, in the order they
+/// run. A GPU encode's format and upload follow them. The sizes of the
+/// crop and the scale are in pixels of the picture as the container shows
+/// it. ffmpeg takes a container's own crop off the
 /// picture it decodes
 fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
     let mut filters: Vec<String> = container_colour_filter(source).into_iter().collect();
@@ -389,14 +395,20 @@ pub(crate) fn is_known_siting(siting: &str) -> bool {
     KNOWN_SITINGS.contains(&siting)
 }
 
-/// The chroma siting an encode of `source` gives its frames. An encode
-/// that scales gives them the source's own siting. `None` when the
-/// encode leaves the frames' siting as the decoder gave it
+/// The chroma siting the stream of an encode of `source` declares. `None`
+/// when the encode leaves the siting as the decoder gave it.
+///
+/// x265 and SVT-AV1 write the siting their frames have. A scale gives the
+/// frames the source's siting. `hevc_metadata` writes the source's siting
+/// into the stream of every GPU encode but AMF's
 pub(crate) fn encode_siting(encode: VideoEncode, source: &VideoTrack) -> Option<&str> {
     let (_, scale) = crop_and_scale(encode, source);
+    let writes_source_siting = match encode.encoder {
+        VideoEncoder::Cpu => scale.is_some(),
+        encoder => goes_through_hevc_metadata(encoder),
+    };
 
-    // TODO: a GPU encode writes the source's siting through hevc_metadata
-    scale.and(known_siting(source))
+    known_siting(source).filter(|_| writes_source_siting)
 }
 
 /// A colour value of `source`: the stream's, else the container's.
@@ -420,8 +432,8 @@ fn known(value: &Option<String>) -> Option<&str> {
 }
 
 /// The filters on the picture that a measurement of `source` reads. They
-/// are the filters of the track's `encode`. The measured picture is then
-/// the output's. A track without an encode gets no filters
+/// are the filters of the track's `encode`, without a GPU encode's format
+/// and upload. The measured picture is then the output's. A track without an encode gets no filters
 pub(crate) fn measure_filters(encode: Option<VideoEncode>, source: &VideoTrack) -> Vec<String> {
     encode.map_or_else(Vec::new, |encode| video_filters(encode, source))
 }
@@ -476,25 +488,26 @@ fn file(path: &Path) -> OsString {
     url
 }
 
-/// Spawn ffmpeg with `args` after the global ones. The progress is the
-/// share written of `duration`, the longest encoded track's length in
-/// seconds. `tracks` holds the source track of each output stream, by
-/// output then by stream. A warning names a stream by its track.
-/// `counted` is the video track whose encoded frames the progress
-/// counts, with the frames its source holds. A run that leaves out
-/// leading frames of it ends with a warning.
+/// Spawn ffmpeg with `args` after the global ones and `device_args`.
+/// `device_args` are the arguments that open the GPU the run encodes on.
+/// The progress is the share written of `duration`, the longest encoded
+/// track's length in seconds. `counted` is the video track whose encoded
+/// frames the progress counts, with the frames its source holds. A run
+/// that leaves out leading frames of it ends with a warning. The run's
+/// log is read into `log`.
 ///
 /// Must be called from within a tokio runtime
 pub(crate) fn spawn(
     tools: &Tools,
+    device_args: &[OsString],
     args: &[OsString],
     duration: Option<f64>,
-    tracks: Vec<Vec<TrackRef>>,
     counted: Option<(TrackRef, u64)>,
+    log: Log,
 ) -> Result<Job, Error> {
     let mut cmd = command(&tools.ffmpeg);
-    cmd.args(GLOBAL).args(PROGRESS).args(args);
-    start(cmd, duration, tracks, counted)
+    cmd.args(GLOBAL).args(PROGRESS).args(device_args).args(args);
+    start(cmd, duration, counted, log)
 }
 
 /// The warning of an encode that left out the first `frames` frames of a
@@ -588,23 +601,34 @@ pub(crate) fn decode_args(
     args
 }
 
-/// ffmpeg with `args` after the global ones, and with its stdin and stderr
-/// on pipes. The caller gives it its stdout. It is a std command, since a
-/// decode or a bake spawns it from a blocking thread
-pub(crate) fn fed_command(ffmpeg: &Path, args: &[OsString]) -> std::process::Command {
+/// ffmpeg with `args` after the global ones and `device_args`, and with
+/// its stdin and stderr on pipes. `device_args` are the arguments that
+/// open the GPU the run encodes on. The caller gives it its stdout. It is
+/// a std command, since a decode or a bake spawns it from a blocking
+/// thread
+pub(crate) fn fed_command(
+    ffmpeg: &Path,
+    device_args: &[OsString],
+    args: &[OsString],
+) -> std::process::Command {
     let mut cmd = blocking_command(ffmpeg);
-    cmd.args(GLOBAL).args(args);
+    cmd.args(GLOBAL).args(device_args).args(args);
     cmd.stdin(Stdio::piped()).stderr(Stdio::piped());
 
     cmd
 }
 
-/// ffmpeg with `args` after the global ones, and with its stdin, stdout
-/// and stderr on pipes. It prints no progress. It is a std command, since
-/// the copy spawns it from a blocking thread
-pub(crate) fn piped_command(ffmpeg: &Path, args: &[OsString]) -> std::process::Command {
+/// ffmpeg with `args` after the global ones and `device_args`, and with
+/// its stdin, stdout and stderr on pipes. `device_args` are the arguments
+/// that open the GPU the run encodes on. It prints no progress. It is a
+/// std command, since the copy spawns it from a blocking thread
+pub(crate) fn piped_command(
+    ffmpeg: &Path,
+    device_args: &[OsString],
+    args: &[OsString],
+) -> std::process::Command {
     let mut cmd = blocking_command(ffmpeg);
-    cmd.args(GLOBAL).args(args);
+    cmd.args(GLOBAL).args(device_args).args(args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -615,8 +639,8 @@ pub(crate) fn piped_command(ffmpeg: &Path, args: &[OsString]) -> std::process::C
 fn start(
     mut cmd: Command,
     duration: Option<f64>,
-    tracks: Vec<Vec<TrackRef>>,
     counted: Option<(TrackRef, u64)>,
+    log: Log,
 ) -> Result<Job, Error> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|source| Error::JobSpawn {
@@ -630,7 +654,7 @@ fn start(
         .map(|d| d * 1e6);
 
     // drained beside stdout, since a full stderr pipe would stall ffmpeg
-    let log = tokio::spawn(read_log(stderr, tracks));
+    let log = tokio::spawn(read_log(stderr, log));
     let (events_tx, events) = mpsc::channel(256);
     let cancel = Arc::new(Notify::new());
     let (done_tx, done_rx) = oneshot::channel();
@@ -745,12 +769,10 @@ fn share(line: &str, total_us: f64) -> Option<f32> {
     Some((us as f64 / total_us).clamp(0.0, 1.0) as f32)
 }
 
-/// The log on `stderr` of a run whose output streams are made from
-/// `tracks`. It is read as bytes so a message with a path that is not
-/// UTF-8 cannot stop the draining
-async fn read_log(stderr: impl AsyncRead + Unpin, tracks: Vec<Vec<TrackRef>>) -> Log {
+/// `log` with the log on `stderr` read into it. The log is read as bytes
+/// so a message with a path that is not UTF-8 cannot stop the draining
+async fn read_log(stderr: impl AsyncRead + Unpin, mut log: Log) -> Log {
     let mut reader = BufReader::new(stderr);
-    let mut log = Log::of(tracks);
     let mut buf = Vec::new();
     while reader
         .read_until(b'\n', &mut buf)
@@ -766,9 +788,8 @@ async fn read_log(stderr: impl AsyncRead + Unpin, tracks: Vec<Vec<TrackRef>>) ->
 
 /// `read_log` for a blocking thread. It returns once `stderr` ends. ffmpeg
 /// closes its stderr when it exits
-pub(crate) fn read_log_blocking(stderr: impl Read, tracks: Vec<Vec<TrackRef>>) -> Log {
+pub(crate) fn read_log_blocking(stderr: impl Read, mut log: Log) -> Log {
     let mut reader = std::io::BufReader::new(stderr);
-    let mut log = Log::of(tracks);
     let mut buf = Vec::new();
     while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
         log.read(&String::from_utf8_lossy(&buf));
@@ -944,6 +965,104 @@ progress=end
                 "-output_ts_offset", "0.083", "-f", "matroska", "file:scratch.mkv",
             ]
         );
+    }
+
+    /// A 10-bit picture of 3840 by 2160 pixels with topleft chroma, whose
+    /// matrix is declared
+    fn topleft_picture() -> VideoTrack {
+        VideoTrack {
+            pix_fmt: Some("yuv420p10le".to_owned()),
+            color: ColorInfo {
+                matrix: Some("bt2020nc".to_owned()),
+                ..ColorInfo::default()
+            },
+            chroma_location: Some("topleft".to_owned()),
+            ..uhd_picture()
+        }
+    }
+
+    /// A Vulkan encode at QP 16, scaled to fit 1920 by 1080 pixels
+    fn scaled_vulkan_encode() -> VideoEncode {
+        VideoEncode {
+            encoder: VideoEncoder::Vulkan,
+            quality: 16,
+            preset: None,
+            scale: Some(ScaleToFit {
+                width: 1920,
+                height: 1080,
+            }),
+            ..x265(18, X265Preset::Slow)
+        }
+    }
+
+    #[test]
+    fn a_gpu_encode_ends_its_filters_in_the_encoders_frames_and_writes_the_siting() {
+        let source = topleft_picture();
+        let vulkan = scaled_vulkan_encode();
+        let encoded = |stream| EncodedTrack::Video {
+            stream,
+            encode: vulkan,
+            source: &source,
+        };
+        let outputs = [EncodeOutput::Scratch {
+            path: Path::new("scratch.mkv"),
+            start_secs: None,
+            tracks: vec![encoded(0), encoded(2)],
+        }];
+        let args = encode_args(&EncodeInput::File(Path::new("in.mkv")), &outputs);
+        let video = |n: usize, stream: u64| {
+            let zscale = "zscale=1920:1080:filter=spline36:chromalin=topleft:chromal=topleft";
+            format!(
+                "-map 0:{stream} -c:v:{n} hevc_vulkan -rc_mode:v:{n} cqp -qp:v:{n} 16 \
+                 -quality:v:{n} 0 -tune:v:{n} hq -profile:v:{n} main10 \
+                 -fps_mode:v:{n} passthrough -enc_time_base:v:{n} demux \
+                 -filter:v:{n} {zscale},format=p010le,hwupload \
+                 -chroma_sample_location:v:{n} topleft \
+                 -bsf:v:{n} hevc_metadata=chroma_sample_loc_type=2"
+            )
+        };
+        // the arguments hold no -filter_hw_device. The device arguments
+        // ahead of them carry it, once a run
+        assert_eq!(
+            strs(&args).join(" "),
+            format!(
+                "-drc_scale 0 -i file:in.mkv {} {} \
+                 -map_metadata -1 -map_chapters -1 -f matroska file:scratch.mkv",
+                video(0, 0),
+                video(1, 2)
+            )
+        );
+
+        // a measurement reads the scaled picture, without the format and the
+        // upload
+        assert_eq!(
+            measure_filters(Some(vulkan), &source),
+            ["zscale=1920:1080:filter=spline36:chromalin=topleft:chromal=topleft"]
+        );
+        let unscaled = VideoEncode {
+            scale: None,
+            ..vulkan
+        };
+        assert!(measure_filters(Some(unscaled), &source).is_empty());
+    }
+
+    #[test]
+    fn the_stream_of_a_gpu_encode_but_amfs_declares_the_sources_siting() {
+        let source = topleft_picture();
+        let vulkan = VideoEncode {
+            scale: None,
+            ..scaled_vulkan_encode()
+        };
+        assert_eq!(encode_siting(vulkan, &source), Some("topleft"));
+
+        // AMF's stream and an unscaled x265 encode's stream keep the
+        // decoder's
+        let amf = VideoEncode {
+            encoder: VideoEncoder::Amf,
+            ..vulkan
+        };
+        assert_eq!(encode_siting(amf, &source), None);
+        assert_eq!(encode_siting(x265(18, X265Preset::Slow), &source), None);
     }
 
     #[test]
@@ -1302,7 +1421,13 @@ progress=end
     /// output holds the encodes of the input's tracks 3 and 1
     fn fake(script: &str) -> Job {
         let tracks = vec![[3, 1].map(TrackRef::input).to_vec()];
-        start(crate::backends::script(script), Some(1.0), tracks, None).unwrap()
+        start(
+            crate::backends::script(script),
+            Some(1.0),
+            None,
+            Log::of(tracks, None),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1316,8 +1441,8 @@ progress=end
             start(
                 crate::backends::script(script),
                 Some(1.0),
-                Vec::new(),
                 counted,
+                Log::default(),
             )
             .unwrap()
         };
@@ -1444,7 +1569,7 @@ progress=end
             ffmpeg: "definitely-not-a-real-ffmpeg".into(),
             ..Default::default()
         };
-        let spawned = spawn(&tools, &[], None, Vec::new(), None);
+        let spawned = spawn(&tools, &[], &[], None, None, Log::default());
         assert!(matches!(
             spawned,
             Err(Error::JobSpawn { tool: "ffmpeg", .. })

@@ -884,3 +884,44 @@ fn writes_the_colour_only_the_container_declares_into_the_stream() {
         assert_eq!(frame.color, video.color, "{codec}");
     }
 }
+
+/// Runs with the tools in tools/. An x265 stream that declares no chroma
+/// siting stands in for a GPU encoder's, in Matroska and bare. The
+/// options a GPU encode gets write the source's siting into the stream.
+/// The first frame then decodes with it, from the CodecPrivate of the
+/// Matroska file and from the parameter sets of the bare stream
+#[test]
+fn writes_the_sources_siting_into_a_gpu_encodes_stream() {
+    let Some(ffmpeg) = external_tool("ffmpeg") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let frame_siting = |video: &VideoTrack| {
+        let frame = video.bitstream.as_ref();
+        frame.and_then(|frame| frame.chroma_location.clone())
+    };
+
+    for (extension, format) in [("mkv", "matroska"), ("hevc", "hevc")] {
+        let unsited = dir.path().join(format!("unsited.{extension}"));
+        hevc_source(&ffmpeg, &[], &["-f", format], &unsited);
+        let info = probed(&unsited);
+        let video = info.video(0).expect("the source has its video track");
+        assert_ne!(frame_siting(video).as_deref(), Some("topleft"));
+
+        // the source's probe, as if its container declared topleft
+        let source = VideoTrack {
+            chroma_location: Some("topleft".to_owned()),
+            ..video.clone()
+        };
+        let options = video_encoder_args::gpu_colour_args(VideoEncoder::Nvenc, &source, 0);
+        let sited = dir.path().join(format!("sited.{extension}"));
+        let mut args = vec!["-v", "error", "-y", "-i", utf8(&unsited), "-map", "0:0"];
+        args.extend(["-c:v:0", "copy"]);
+        args.extend(options.iter().map(String::as_str));
+        args.extend(["-f", format, utf8(&sited)]);
+        output(&ffmpeg, &args).unwrap_or_else(|e| panic!("{format}: {e}"));
+        let info = probed(&sited);
+        let sited = info.video(0).expect("the copy has its video track");
+        assert_eq!(frame_siting(sited).as_deref(), Some("topleft"), "{format}");
+    }
+}

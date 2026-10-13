@@ -34,10 +34,21 @@ const FAILED_HARDWARE_SETUP: &str = "Failed setup for format ";
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Log {
     /// The last error lines, without their level and the addresses of
-    /// their contexts
+    /// their contexts. The GPU encoder's last warning before one of its
+    /// error lines is kept ahead of it
     pub(crate) errors: VecDeque<String>,
     /// How many error lines there were
     pub(crate) error_count: usize,
+    /// The ffmpeg encoder of the run's GPU encodes, such as `hevc_nvenc`.
+    /// `None` for a run without one
+    gpu_encoder: Option<&'static str>,
+    /// The GPU encoder's latest warning line, until one of its error lines
+    /// follows. NVENC says there why it refuses a stream
+    last_gpu_encoder_warning: Option<String>,
+    /// How many of the error lines were the GPU encoder's
+    gpu_encoder_error_count: usize,
+    /// The GPU encoder's last error line, without its contexts
+    last_gpu_encoder_error: Option<String>,
     /// The latest kept error line of each context, by the context's tag
     /// with its address
     latest_error_of: HashMap<String, String>,
@@ -53,10 +64,12 @@ pub(crate) struct Log {
 }
 
 impl Log {
-    /// The empty log of a run whose output streams are made from `tracks`
-    pub(crate) fn of(tracks: Vec<Vec<TrackRef>>) -> Log {
+    /// The empty log of a run whose output streams are made from `tracks`.
+    /// `gpu_encoder` is the ffmpeg encoder of the run's GPU encodes
+    pub(crate) fn of(tracks: Vec<Vec<TrackRef>>, gpu_encoder: Option<&'static str>) -> Log {
         Log {
             tracks,
+            gpu_encoder,
             ..Log::default()
         }
     }
@@ -95,15 +108,29 @@ impl Log {
                 self.errors.clear();
                 self.error_count = 0;
                 self.latest_error_of.clear();
+                self.gpu_encoder_error_count = 0;
+                self.last_gpu_encoder_error = None;
             }
             "error" | "fatal" | "panic" => {
-                let contexts: String = contexts.iter().map(|name| format!("[{name}] ")).collect();
-                let error = format!("{contexts}{rest}");
+                if self.names_gpu_encoder(&contexts) {
+                    // the warning before the error says why
+                    if let Some(warning) = self.last_gpu_encoder_warning.take() {
+                        self.keep_line(warning);
+                    }
+
+                    self.gpu_encoder_error_count += 1;
+                    self.last_gpu_encoder_error = Some(rest.to_owned());
+                }
+
+                let error = format!("{}{rest}", bracketed(&contexts));
                 if let Some(context) = first_context {
                     self.latest_error_of
                         .insert(context.to_owned(), error.clone());
                 }
                 self.keep_error(error);
+            }
+            "warning" if self.is_gpu_encoders_own(&contexts) => {
+                self.last_gpu_encoder_warning = Some(format!("{}{rest}", bracketed(&contexts)));
             }
             // the error line before it was of a skipped slice, and nothing
             // was concealed
@@ -132,13 +159,41 @@ impl Log {
         }
     }
 
+    /// Whether a line of `contexts` is the GPU encoder's: `[hevc_nvenc]`,
+    /// or its output stream's `[vost#0:0/hevc_nvenc] [enc:hevc_nvenc]`
+    fn names_gpu_encoder(&self, contexts: &[&str]) -> bool {
+        let Some(encoder) = self.gpu_encoder else {
+            return false;
+        };
+
+        contexts.iter().any(|name| {
+            let stream_encoder = name
+                .rsplit_once('/')
+                .map(|(_, stream_encoder)| stream_encoder);
+            *name == encoder
+                || name.strip_prefix("enc:") == Some(encoder)
+                || stream_encoder == Some(encoder)
+        })
+    }
+
+    /// Whether the first of `contexts` is the GPU encoder, as in
+    /// `[hevc_nvenc]`. A line of its output stream does not count
+    fn is_gpu_encoders_own(&self, contexts: &[&str]) -> bool {
+        (self.gpu_encoder).is_some_and(|encoder| contexts.first() == Some(&encoder))
+    }
+
     /// Counts the error line `error` and keeps it among the last ones
     fn keep_error(&mut self, error: String) {
         self.error_count += 1;
+        self.keep_line(error);
+    }
+
+    /// Keeps `line` among the last error lines, without counting it
+    fn keep_line(&mut self, line: String) {
         if self.errors.len() == KEPT_ERRORS {
             self.errors.pop_front();
         }
-        self.errors.push_back(error);
+        self.errors.push_back(line);
     }
 
     /// Takes the error line `error` back out of the count and the kept
@@ -152,21 +207,38 @@ impl Log {
 
     /// Warnings emitted by a successful run
     pub(crate) fn warnings(&self) -> Vec<String> {
-        let mut warnings: Vec<String> = self.concealed_warning().into_iter().collect();
+        let mut warnings: Vec<String> = self.trackless_warnings().collect();
         warnings.extend(self.change_warnings());
 
         warnings
     }
 
-    /// The warning of a successful run that printed error lines. Each
-    /// error line of such a run is a decode error that ffmpeg concealed.
-    /// `None` when there was no error line
+    /// The warnings of a successful run that name no track
+    pub(crate) fn trackless_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        (self.concealed_warning().into_iter()).chain(self.gpu_encoder_errors_warning())
+    }
+
+    /// The warning of a successful run that printed error lines other than
+    /// the GPU encoder's. Each such line is a decode error that ffmpeg
+    /// concealed. `None` when there was none
     pub(crate) fn concealed_warning(&self) -> Option<String> {
-        match self.error_count {
+        match self.error_count - self.gpu_encoder_error_count {
             0 => None,
             1 => Some("ffmpeg concealed 1 decode error".to_owned()),
             count => Some(format!("ffmpeg concealed {count} decode errors")),
         }
+    }
+
+    /// The warning of a successful run whose GPU encoder printed error
+    /// lines. `None` when it printed none
+    fn gpu_encoder_errors_warning(&self) -> Option<String> {
+        let encoder = self.gpu_encoder?;
+        let last = self.last_gpu_encoder_error.as_deref()?;
+
+        Some(match self.gpu_encoder_error_count {
+            1 => format!("{encoder} printed an error and went on: {last}"),
+            count => format!("{encoder} printed {count} errors and went on, the last: {last}"),
+        })
     }
 
     /// A warning for each track whose audio parameters changed mid-track
@@ -196,6 +268,12 @@ impl Log {
 
         streams.get(stream.parse::<usize>().ok()?).copied()
     }
+}
+
+/// Each of `contexts` in brackets with a space after it, such as `[ac3] `.
+/// A kept line starts with them
+fn bracketed(contexts: &[&str]) -> String {
+    contexts.iter().map(|name| format!("[{name}] ")).collect()
 }
 
 #[cfg(test)]
@@ -253,9 +331,30 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
 [libsvtav1 @ 0000016491acac00] [error] Error setting encoder parameters: bad parameter (0x80001005)
 ";
 
+    /// Its log of a 4:2:2 picture NVENC refuses. NVENC says why in a
+    /// warning, and its error only that no device takes the stream
+    const REFUSED_BY_NVENC: &str = "\
+[hevc_nvenc @ 00000200204c2040] [warning] YUV422P not supported
+[hevc_nvenc @ 00000200204c2040] [fatal] No capable devices found
+[vost#0:0/hevc_nvenc @ 000002002052ed80] [enc:hevc_nvenc @ 000002002244b7c0] [error] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.
+[vf#0:0 @ 00000200204c23c0] [error] Error sending frames to consumers: Generic error in an external library
+";
+
+    /// Its log of an AV1 encode NVENC refuses on a GPU without AV1
+    const AV1_REFUSED_BY_NVENC: &str = "\
+[av1_nvenc @ 0000012bbe1aef40] [verbose] 1 CUDA capable devices found
+[av1_nvenc @ 0000012bbe1aef40] [warning] Codec not supported
+[av1_nvenc @ 0000012bbe1aef40] [fatal] No capable devices found
+";
+
     /// The log of `lines`, read one line at a time
     fn read(lines: &str) -> Log {
-        let mut log = Log::default();
+        read_encoded_by(None, lines)
+    }
+
+    /// The log of `lines` of a run whose GPU encodes are by `gpu_encoder`
+    fn read_encoded_by(gpu_encoder: Option<&'static str>, lines: &str) -> Log {
+        let mut log = Log::of(Vec::new(), gpu_encoder);
         lines.lines().for_each(|line| log.read(line));
 
         log
@@ -317,6 +416,61 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
     }
 
     #[test]
+    fn a_gpu_encoders_failure_keeps_the_warning_that_says_why() {
+        let nvenc = read_encoded_by(Some("hevc_nvenc"), REFUSED_BY_NVENC);
+        assert_eq!(
+            nvenc.errors,
+            [
+                "[hevc_nvenc] YUV422P not supported",
+                "[hevc_nvenc] No capable devices found",
+                "[vost#0:0/hevc_nvenc] [enc:hevc_nvenc] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.",
+                "[vf#0:0] Error sending frames to consumers: Generic error in an external library",
+            ]
+        );
+        // the warning is kept, and is not counted
+        assert_eq!(nvenc.error_count, 3);
+        let av1 = read_encoded_by(Some("av1_nvenc"), AV1_REFUSED_BY_NVENC);
+        assert_eq!(
+            av1.errors,
+            [
+                "[av1_nvenc] Codec not supported",
+                "[av1_nvenc] No capable devices found"
+            ]
+        );
+
+        // a run without the GPU encoder passes its warnings over
+        assert_eq!(read(REFUSED_BY_NVENC).errors.len(), 3);
+        // a warning that no error follows is no error
+        let first_line = REFUSED_BY_NVENC.lines().next().unwrap();
+        let warned = read_encoded_by(Some("hevc_nvenc"), first_line);
+        assert!(warned.errors.is_empty());
+    }
+
+    #[test]
+    fn a_gpu_encoders_error_lines_are_no_concealed_decode_errors() {
+        // lines as a GPU encoder that went on might print them
+        let mut log = Log::of(Vec::new(), Some("hevc_vulkan"));
+        log.read("[hevc @ 000002c1a34df800] [error] Could not find ref with POC 12");
+        log.read("[hevc_vulkan @ 0000020c5a4f2a00] [error] Unable to submit command buffer");
+        assert_eq!(
+            log.warnings(),
+            [
+                "ffmpeg concealed 1 decode error",
+                "hevc_vulkan printed an error and went on: Unable to submit command buffer",
+            ]
+        );
+
+        log.read("[vost#0:0/hevc_vulkan @ 0000020c5a4f2b00] [error] Frame dropped");
+        assert_eq!(
+            log.warnings(),
+            [
+                "ffmpeg concealed 1 decode error",
+                "hevc_vulkan printed 2 errors and went on, the last: Frame dropped",
+            ]
+        );
+    }
+
+    #[test]
     fn the_log_gives_its_error_lines_and_the_streams_that_changed() {
         let turning = read(TURNING);
         let changed = [("0:0".to_owned(), "44100 Hz, 5.1(side)".to_owned())];
@@ -333,7 +487,10 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
 
         // a track kept and extracted changes in both outputs, and is named
         // once
-        let mut both = Log::of(vec![vec![TrackRef::input(2)], vec![TrackRef::input(2)]]);
+        let mut both = Log::of(
+            vec![vec![TrackRef::input(2)], vec![TrackRef::input(2)]],
+            None,
+        );
         let extracted = TURNING.replace("af#0:0", "af#1:0");
         let lines = TURNING.lines().chain(extracted.lines());
         lines.for_each(|line| both.read(line));

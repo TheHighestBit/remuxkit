@@ -62,7 +62,8 @@ impl PipedEncode {
         encoding: &Encoding,
         carry: Option<SplicedCarry<EncodedBlock>>,
     ) -> Result<PipedEncode, Failure> {
-        let mut child = piped_command(ffmpeg, &encoding.args)
+        // TODO: a GPU encode's device and encoder, resolved when the copy starts
+        let mut child = piped_command(ffmpeg, &[], &encoding.args)
             .spawn()
             .map_err(|error| {
                 dovi::Failure::Stream(format!("ffmpeg could not be started: {error}"))
@@ -73,8 +74,8 @@ impl PipedEncode {
 
         let (found, returned) = mpsc::channel();
         let stdout_reader = thread::spawn(move || read_stream(stdout, &found));
-        let tracks = encoding.tracks.clone();
-        let stderr_reader = thread::spawn(move || read_log_blocking(stderr, tracks));
+        let log = Log::of(encoding.tracks.clone(), None);
+        let stderr_reader = thread::spawn(move || read_log_blocking(stderr, log));
 
         Ok(PipedEncode {
             fed: encoding.fed,
@@ -184,10 +185,10 @@ impl PipedEncode {
             return Err(self.failure(code, log.errors.into()));
         }
 
-        // several ffmpegs run in one copy, so the warning names its track
-        let concealed = log.concealed_warning();
-        let concealed = concealed.map(|warning| format!("{}: {warning}", self.name));
-        let mut warnings: Vec<String> = concealed.into_iter().collect();
+        // several ffmpegs run in one copy, so the warnings name their track
+        let mut warnings: Vec<String> = (log.trackless_warnings())
+            .map(|warning| format!("{}: {warning}", self.name))
+            .collect();
         warnings.extend(log.change_warnings());
 
         // a carry gives the leading-frames warning itself, from the

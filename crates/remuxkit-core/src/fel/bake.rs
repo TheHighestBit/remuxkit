@@ -8,7 +8,7 @@ use std::thread;
 
 use super::{ComposedTrack, compose_track};
 use crate::backends::ffmpeg::{
-    HardwareDecoder, fed_command, leading_frames_warning, read_log_blocking,
+    HardwareDecoder, Log, fed_command, leading_frames_warning, read_log_blocking,
 };
 use crate::backends::mkvmerge;
 use crate::dovi::{Failure, StreamFormat};
@@ -99,7 +99,8 @@ fn bake_track(
         uncropped: true,
         size: None,
     };
-    let mut command = fed_command(ffmpeg, &bake.encode_args);
+    // TODO: a bake's GPU device and encoder, resolved when the step starts
+    let mut command = fed_command(ffmpeg, &[], &bake.encode_args);
     let pipe_read_end = match bake.hdr10plus_measurement {
         Some(_) => set_frame_stdout(&mut command)?,
         None => {
@@ -131,7 +132,7 @@ fn bake_track(
     let (composed, killed, log, measured) = thread::scope(|scope| {
         let child = &child;
         scope.spawn(move || kill_at_cancel(child, cancel, &encode_ended));
-        let log = scope.spawn(move || read_log_blocking(stderr, Vec::new()));
+        let log = scope.spawn(move || read_log_blocking(stderr, Log::default()));
         let measuring = measured_frames.map(|(mut measurement, stdout)| {
             scope.spawn(move || {
                 let mut measure = |size, frame: &[u8]| measurement.add_frame(size, frame);

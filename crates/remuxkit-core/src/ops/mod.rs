@@ -408,7 +408,11 @@ impl Step {
                 duration,
                 tracks,
                 counted,
-            } => ffmpeg::spawn(tools, args, *duration, tracks.clone(), *counted),
+            } => {
+                // TODO: a GPU encode's device and encoder, resolved when the step starts
+                let log = ffmpeg::Log::of(tracks.clone(), None);
+                ffmpeg::spawn(tools, &[], args, *duration, *counted, log)
+            }
             Step::Bake(bake) => {
                 let (bake, ffmpeg, decode_on) =
                     (bake.clone(), tools.ffmpeg.clone(), tools.decode_on.clone());

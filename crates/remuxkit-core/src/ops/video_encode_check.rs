@@ -438,7 +438,7 @@ fn static_values(video: &VideoTrack) -> Option<Hdr10Info> {
 mod tests {
     use super::*;
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track};
-    use crate::spec::{PictureCrop, Preset, ScaleToFit, VideoCodec};
+    use crate::spec::{NvencPreset, PictureCrop, Preset, ScaleToFit, VideoCodec, VideoEncoder};
     use crate::testing::{hdr10, x265_encode};
 
     /// The BT.2020 primaries and the D65 white point
@@ -679,6 +679,22 @@ mod tests {
         assert_eq!(
             lines(scaled, &sited("left"), &written, Some(0.0)),
             Vec::<String>::new()
+        );
+
+        // a GPU encode writes the container's siting into its stream
+        let nvenc = VideoEncode {
+            encoder: VideoEncoder::Nvenc,
+            quality: 22,
+            preset: Some(Preset::Nvenc(NvencPreset::P7)),
+            ..x265_encode()
+        };
+        assert_eq!(
+            lines(nvenc, &sited("left"), &sited("topleft"), Some(0.0)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            lines(nvenc, &sited("left"), &sited("left"), Some(0.0)),
+            ["chroma siting in the stream: expected topleft, got left"]
         );
     }
 

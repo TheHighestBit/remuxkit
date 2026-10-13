@@ -22,7 +22,7 @@ pub(crate) use picture_count::FirstLeading;
 use picture_count::{NalScanner, PictureCount};
 
 use crate::backends::ffmpeg::{
-    HardwareDecoder, SOFTWARE_DECODER, decode_args, device_setup_failed, fed_command,
+    HardwareDecoder, Log, SOFTWARE_DECODER, decode_args, device_setup_failed, fed_command,
     hardware_decoder, read_log_blocking,
 };
 use crate::dovi::{self, Failure, Progress, Source, StreamBuf, StreamFormat, is_irap};
@@ -219,7 +219,7 @@ fn decode_fed(
         hardware,
         p010_size,
     );
-    let mut command = fed_command(ffmpeg, &args);
+    let mut command = fed_command(ffmpeg, &[], &args);
     let pipe_read_end = set_frame_stdout(&mut command)?;
     let mut child = command
         .spawn()
@@ -245,7 +245,7 @@ fn decode_fed(
             }
             fed
         });
-        let log = scope.spawn(move || read_log_blocking(stderr, Vec::new()));
+        let log = scope.spawn(move || read_log_blocking(stderr, Log::default()));
         // dropped when the decode ends, also by a panic. That ends the
         // watcher
         let _decoding = decoding;
