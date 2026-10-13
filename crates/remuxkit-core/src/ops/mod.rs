@@ -10,6 +10,7 @@ pub(crate) mod transform;
 mod video_encode_check;
 #[cfg(test)]
 mod video_encode_tests;
+mod write_static_hdr10;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -72,7 +73,8 @@ pub(crate) enum Step {
         /// The video track whose encoded frames the progress counts, with
         /// the frames its source holds. `None` when the run encodes no
         /// video, when a carry counts the frames, or when the source's
-        /// frame count is unknown
+        /// frame count is unknown. The pass of the static values counts
+        /// none
         counted: Option<(TrackRef, u64)>,
     },
     /// Composes a profile 7 track's layers and encodes the composed
@@ -80,6 +82,9 @@ pub(crate) enum Step {
     Bake(Box<fel::bake::Bake>),
     /// The carry of one encoded track, outside the copy
     Carry(Box<dovi::Carry>),
+    /// Writes the static HDR10 values into one encoded track, outside the
+    /// copy
+    WriteStaticHdr10(Box<dovi::StaticHdr10Pass>),
     /// The conversion written directly into the output, without a
     /// separate remux step
     Rewrite(Box<copy::Rewrite>),
@@ -151,16 +156,21 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     } else {
         0..spec.extras.len() + 1
     };
-    let carried: Vec<TrackRef> = (chains.iter())
-        .filter(|chain| chain.carries())
-        .map(|chain| chain.track)
-        .collect();
+    let tracks_of = |reads: fn(&transform::Chain) -> bool| -> Vec<TrackRef> {
+        let chains = chains.iter().filter(|chain| reads(chain));
+        chains.map(|chain| chain.track).collect()
+    };
+    let read_by_a_pass = tracks_of(transform::Chain::reads_its_encode);
+    let carried = tracks_of(transform::Chain::carries);
     let scratches: Vec<encode::Scratch> = sources_with_ffmpeg
-        .filter_map(|source| encode::add(&mut graph, spec, probes, source, &carried))
+        .filter_map(|source| {
+            encode::add(&mut graph, spec, probes, source, &read_by_a_pass, &carried)
+        })
         .collect();
 
     // the chains' steps, each reading the track out of its source file.
-    // The copy converts or carries the kept tracks as it writes the output
+    // The copy converts or carries the kept tracks, or writes their static
+    // values, as it writes the output
     let mut converted: Vec<transform::Converted> = Vec::new();
     let mut rewritten = Vec::new();
     for c in &chains {
@@ -185,7 +195,8 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             continue;
         }
 
-        // a carry reads its track's encode out of the source's scratch file
+        // a carry, or the pass of the static values, reads its track's
+        // encode out of the source's scratch file
         let encoded = scratches.iter().find_map(|scratch| {
             Some(transform::ScratchEncode {
                 path: &scratch.path,
@@ -289,6 +300,12 @@ impl Step {
                 let (title, verb) = pass_title(carry.injects);
                 (title, verb, dovi::ENGINE, StepKind::Transform)
             }
+            Step::WriteStaticHdr10(_) => (
+                "write hdr10",
+                "writing",
+                write_static_hdr10::ENGINE,
+                StepKind::Transform,
+            ),
             Step::Generate { .. } => ("generate", "generating", dovi::ENGINE, StepKind::Transform),
             Step::MeasureHdr10Plus(_) => ("measure", "measuring", "ffmpeg", StepKind::Transform),
             Step::Bake(_) => ("bake", "baking", "ffmpeg", StepKind::Transform),
@@ -424,6 +441,12 @@ impl Step {
                 let carry = carry.clone();
                 Ok(local::spawn(move |sink| dovi::run_carry(&carry, sink)))
             }
+            Step::WriteStaticHdr10(pass) => {
+                let pass = pass.clone();
+                Ok(local::spawn(move |sink| {
+                    dovi::run_write_static_hdr10(&pass, sink)
+                }))
+            }
             Step::Remux { args } => mkvmerge::spawn(tools, args),
             Step::EditInPlace { args } => mkvpropedit::spawn(tools, args),
             #[cfg(test)]
@@ -445,6 +468,7 @@ mod tests {
 
     use std::slice::from_ref;
 
+    use super::graph::static_hdr10_lines;
     use super::*;
     use crate::matroska::OutputTrack;
     use crate::probe::MediaInfo;
@@ -670,6 +694,7 @@ mod tests {
                 | Step::EditInPlace { args } => joined(args),
                 Step::Convert(c) => conversion_line(c),
                 Step::Carry(carry) => carry_line(carry),
+                Step::WriteStaticHdr10(pass) => static_hdr10_line(pass),
                 Step::Rewrite(rewrite) => {
                     // `2*` is a rewritten track. `2:1` is track 1 of the
                     // encode of track 2, and `2:1+` a derived track
@@ -700,6 +725,10 @@ mod tests {
                     }
                     for e in &rewrite.encodes {
                         line.push_str(&format!(" · fed {}: {}", e.fed, joined(&e.args)));
+                        if let Some(values) = &e.static_hdr10 {
+                            let values = static_hdr10_lines(values).join(", ");
+                            line.push_str(&format!(" · {values}"));
+                        }
                     }
                     line
                 }
@@ -775,8 +804,24 @@ mod tests {
         line
     }
 
+    /// The pass of the static values as one line: the encode it reads, the
+    /// stream and the timestamps file it writes, then the values
+    fn static_hdr10_line(pass: &dovi::StaticHdr10Pass) -> String {
+        let timestamps = (pass.timestamps.as_ref())
+            .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string());
+        let (encoded, number) = &pass.encoded;
+
+        format!(
+            "{} track {number} -> {} · times {timestamps} · {}",
+            encoded.display(),
+            pass.output.display(),
+            static_hdr10_lines(&pass.static_hdr10).join(", ")
+        )
+    }
+
     /// A carry as one line: its source track, its encode, the stream and
-    /// the timestamps file it writes, its intents, then its metadata files
+    /// the timestamps file it writes, its intents, its static values, then
+    /// its metadata files
     fn carry_line(carry: &dovi::Carry) -> String {
         let shown = |path: &Option<PathBuf>| {
             path.as_ref()
@@ -795,6 +840,10 @@ mod tests {
             carry.dolby_vision.as_ref().map(|dv| dv.target),
             carry.hdr10plus.as_ref()
         );
+        if let Some(values) = &carry.static_hdr10 {
+            line.push_str(&format!(" · {}", static_hdr10_lines(values).join(", ")));
+        }
+
         let picture = &carry.picture;
         if picture.moves_the_active_area() {
             line.push_str(&format!(

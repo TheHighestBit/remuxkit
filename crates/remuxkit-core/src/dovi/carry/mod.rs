@@ -28,7 +28,7 @@ use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
 use crate::spec::{DolbyVision, Hdr10Plus};
 use crate::static_hdr10::StaticHdr10;
 
-pub(crate) use spliced::SplicedCarry;
+pub(crate) use spliced::{SplicedCarry, SplicedStaticHdr10};
 
 /// What the pass carries across the encode of one track. ffmpeg encodes
 /// the picture and drops the RPUs and the HDR10+ metadata. The pass reads
@@ -76,6 +76,27 @@ pub(crate) struct Carry {
     /// The static HDR10 values written into the encoded frames. `None`
     /// leaves the encoder's own
     pub(crate) static_hdr10: Option<StaticHdr10>,
+}
+
+/// The pass that writes static HDR10 values into the encode of a track
+/// that carries nothing dynamic. It reads the encode alone, outside the
+/// copy
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StaticHdr10Pass {
+    /// The scratch Matroska file that holds the encode, and the encoded
+    /// track's number there
+    pub(crate) encoded: (PathBuf, u64),
+    /// How a message names the track: `video #0`
+    pub(crate) name: String,
+    /// The bare stream written
+    pub(crate) output: PathBuf,
+    /// The file of the written frames' times, for mkvmerge. `None` when
+    /// mkvmerge does not read the bare stream
+    pub(crate) timestamps: Option<PathBuf>,
+    /// The nanoseconds one frame of the track lasts. `None` when the track
+    /// declares no frame rate
+    pub(crate) frame_duration: Option<u64>,
+    pub(crate) static_hdr10: StaticHdr10,
 }
 
 /// The RPU and the HDR10+ message of one access unit
@@ -579,4 +600,57 @@ pub(crate) fn carry(
     progress.at(source_len + encoded.len());
 
     Ok(carried.warnings)
+}
+
+/// Writes the encode of `pass` with its static HDR10 values as a bare
+/// stream, and the file of its frames' times. Blocks until both are
+/// written. `cancel` is read once per frame
+pub(crate) fn write_static_hdr10(
+    pass: &StaticHdr10Pass,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<(), Failure> {
+    let (encoded, encoded_track) = &pass.encoded;
+    let mut encoded = Source::open(encoded, Some(*encoded_track))?;
+    let mut progress = Progress::new(encoded.len(), progress);
+    let static_hdr10_nals = sei::static_hdr10_nals(pass.static_hdr10);
+    let no_metadata = FrameMetadata::default();
+
+    let mut out = AnnexBWriter(BufWriter::with_capacity(CHUNK, File::create(&pass.output)?));
+    let tick = encoded.timestamp_scale();
+    let parameter_sets = encoded.parameter_sets().to_vec();
+    let mut times = Vec::new();
+    let mut decoded = 0;
+    while let Some(block) = encoded.next()? {
+        if cancel.load(Relaxed) {
+            return Err(Failure::Cancelled);
+        }
+
+        let nals = match decoded {
+            0 => with_parameter_sets(block.nals, &parameter_sets),
+            _ => block.nals,
+        };
+        write_unit(
+            &mut out,
+            decoded,
+            &nals,
+            &no_metadata,
+            Some(&static_hdr10_nals),
+        )?;
+
+        times.push(block.timestamp * tick);
+        decoded += 1;
+        progress.at(encoded.bytes_read());
+    }
+
+    out.finish()?;
+
+    if let Some(path) = &pass.timestamps {
+        times.sort_unstable();
+        write_timestamps(path, &times, pass.frame_duration)?;
+    }
+
+    progress.at(encoded.len());
+
+    Ok(())
 }

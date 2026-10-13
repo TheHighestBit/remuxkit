@@ -256,11 +256,11 @@ fn hevc_profile_for_depth(video: &VideoTrack) -> Option<&'static str> {
 /// without its primaries or its peak is never lost
 fn static_value_divergences(source: &VideoTrack, written: &VideoTrack) -> Vec<Divergence> {
     let mut out = Vec::new();
-    let Some(expected) = static_values(source) else {
+    let Some(expected) = source.static_values() else {
         return out;
     };
 
-    let actual = static_values(written).unwrap_or_default();
+    let actual = written.static_values().unwrap_or_default();
     let frame_read = written.bitstream.is_some();
     let container = written.hdr10.unwrap_or_default();
     let light_level_known = frame_read || has_light_level(&container);
@@ -423,15 +423,6 @@ fn chromaticities(primaries: MasteringPrimaries) -> String {
         point(blue),
         point(white_point)
     )
-}
-
-/// The static HDR values of `video`. Each is the first frame's value when
-/// the probe read one there, and the container's otherwise
-fn static_values(video: &VideoTrack) -> Option<Hdr10Info> {
-    match (first_frame_hdr10(video), video.hdr10) {
-        (Some(frame), Some(container)) => Some(frame.filled_from(container)),
-        (frame, container) => frame.or(container),
-    }
 }
 
 #[cfg(test)]

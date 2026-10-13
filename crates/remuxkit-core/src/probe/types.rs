@@ -781,6 +781,17 @@ impl VideoTrack {
             .or_else(|| sei.and_then(Hdr10Info::level6))
     }
 
+    /// The track's static HDR values. Each is the first frame's value when
+    /// the probe read one there, and the container's otherwise
+    pub fn static_values(&self) -> Option<Hdr10Info> {
+        let frame = self.bitstream.as_ref().and_then(|b| b.hdr10);
+
+        match (frame, self.hdr10) {
+            (Some(frame), Some(container)) => Some(frame.filled_from(container)),
+            (frame, container) => frame.or(container),
+        }
+    }
+
     /// The primaries of the track's mastering display: the container's
     /// record first, else the SEI of the frames
     pub fn mastering_primaries(&self) -> Option<MasteringPrimaries> {

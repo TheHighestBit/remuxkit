@@ -15,6 +15,7 @@ use crate::matroska::{
 use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
 use crate::spec::{Destination, ExtractRef, HdrMetadataFiles, RemuxSpec, TrackRef, TrackTransform};
+use crate::static_hdr10::StaticHdr10;
 
 /// Whether the Matroska copy writes the output of `spec`, whose chains are
 /// `chains`, in place of the scratch files and mkvmerge. It does for a new
@@ -95,7 +96,8 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
 
 /// Adds to `graph` the copy of the input of `spec` into `output`. The
 /// copy also runs the encodes of the input's tracks. `rewritten` holds a
-/// conversion or a carry for each kept track with a chain. An mkvpropedit
+/// conversion, a carry or static HDR10 values for each kept track with a
+/// chain. An mkvpropedit
 /// step is also added if the spec asks for edits that the copy does not
 /// support
 pub(crate) fn add(
@@ -113,10 +115,15 @@ pub(crate) fn add(
     }
 
     let (mut conversions, mut carries) = (Vec::new(), Vec::new());
+    let mut static_hdr10_by_track = Vec::new();
     for made_by_the_copy in rewritten {
         match made_by_the_copy {
             Rewritten::Conversion(conversion) => conversions.push(conversion),
             Rewritten::Carry(carry) => carries.push(carry),
+            Rewritten::StaticHdr10 {
+                track,
+                static_hdr10,
+            } => static_hdr10_by_track.push((track, static_hdr10)),
         }
     }
 
@@ -179,7 +186,7 @@ pub(crate) fn add(
         .map(|(path, ..)| path.to_path_buf());
     writes.extend(extractions);
 
-    let ffmpegs = fed_encodings(&encodes, input);
+    let ffmpegs = fed_encodings(&encodes, input, &static_hdr10_by_track);
     let rewrite = Rewrite {
         input: spec.input.clone(),
         output: output.to_owned(),
@@ -240,7 +247,11 @@ fn carried_track_mappings(
 /// track with an encode is fed to an ffmpeg of its own. That ffmpeg writes
 /// the track's kept encodes to its stdout as one stream. It writes each
 /// encoded extraction of the track to a file
-fn fed_encodings(encodes: &Encodes, input: &MediaInfo) -> Vec<Encoding> {
+fn fed_encodings(
+    encodes: &Encodes,
+    input: &MediaInfo,
+    static_hdr10_by_track: &[(u64, StaticHdr10)],
+) -> Vec<Encoding> {
     let kept_ids = encodes.kept.iter().map(|(track, _)| track.id);
     let extracted_ids = encodes.extracted.iter().map(|(_, track, _)| track.id);
     let fed: BTreeSet<u64> = kept_ids.chain(extracted_ids).collect();
@@ -285,6 +296,9 @@ fn fed_encodings(encodes: &Encodes, input: &MediaInfo) -> Vec<Encoding> {
             kind,
             args: encode_args(&EncodeInput::Feed, &outputs),
             tracks,
+            static_hdr10: (static_hdr10_by_track.iter())
+                .find(|(track, _)| *track == number)
+                .map(|&(_, values)| values),
         });
     }
 

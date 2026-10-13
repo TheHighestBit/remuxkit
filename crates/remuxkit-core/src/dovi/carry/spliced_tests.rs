@@ -16,6 +16,7 @@ use crate::copy::{self, Encoding, Rewrite};
 use crate::matroska::{CopyEdits, OutputTrack, SplicedTrack, check};
 use crate::probe::{Track, TrackKind};
 use crate::spec::TrackRef;
+use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::{annex_b, assert_decodes, dev_tool, hevc_frame, hvcc, video};
 
 /// The nanoseconds of one millisecond
@@ -41,6 +42,26 @@ fn started(carry: &Carry) -> SplicedCarry<&'static str> {
     spliced.encoded_codec_private(&hvcc).unwrap();
 
     spliced
+}
+
+#[test]
+fn a_returned_frame_takes_the_static_values_alone_as_it_comes() {
+    let mut spliced = SplicedStaticHdr10::new(P3_1000_HDR10);
+    assert!(spliced.rewrite(&hevc_frame(&[AUD, IDR])).is_err());
+
+    spliced
+        .encoded_codec_private(&hvcc(&[VPS, SPS, PPS]))
+        .unwrap();
+    let written = crate::dovi::sei::static_hdr10_nals(P3_1000_HDR10);
+    let [light_level, display] = [&written[0][..], &written[1][..]];
+    assert_eq!(
+        spliced.rewrite(&hevc_frame(&[AUD, IDR])).unwrap(),
+        hevc_frame(&[AUD, light_level, display, IDR])
+    );
+    assert_eq!(
+        spliced.rewrite(&hevc_frame(&[AUD, TRAIL])).unwrap(),
+        hevc_frame(&[AUD, TRAIL])
+    );
 }
 
 #[test]
@@ -157,6 +178,7 @@ fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
             kind: TrackKind::Video,
             args,
             tracks: vec![vec![TrackRef::input(0)]],
+            static_hdr10: None,
         }],
         edits: CopyEdits {
             tracks: vec![OutputTrack::Spliced(spliced)],

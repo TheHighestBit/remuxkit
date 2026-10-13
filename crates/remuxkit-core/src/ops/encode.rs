@@ -107,21 +107,24 @@ impl<'a> Encodes<'a> {
 
 /// Adds the encode run of mkvmerge file `source` to `graph`. One ffmpeg
 /// reads the file once and makes every encode of its tracks. The encodes
-/// the container keeps, and the encodes a carry reads, go into one
-/// scratch file. The kept ones come first, in the spec's track order.
-/// That file is returned. A source without an encode gets no step.
+/// the container keeps, and the encodes a pass reads, go into one scratch
+/// file. The kept ones come first, in the spec's track order. That file
+/// is returned. A source without an encode gets no step.
 ///
 /// An audio extraction is encoded on its own, to its own path. A video
-/// track is encoded once. `carried` holds the video tracks whose encodes
-/// a carry reads. A carry reads its track out of the scratch file, and
-/// writes the track's extraction. mkvextract writes the extraction of a
-/// kept video track without a carry, out of the scratch file. ffmpeg
-/// writes the extraction of any other video track
+/// track is encoded once. `read_by_a_pass` holds the video tracks whose
+/// encodes a pass reads: a carry, or the pass of the static values. Such
+/// a pass reads its track out of the scratch file, and writes the track's
+/// extraction. mkvextract writes the extraction of a kept video track
+/// that no pass reads, out of the scratch file. ffmpeg writes the
+/// extraction of any other video track. `carried` holds the tracks of
+/// `read_by_a_pass` whose carry counts their frames
 pub(crate) fn add(
     graph: &mut Graph,
     spec: &RemuxSpec,
     probes: &[MediaInfo],
     source: usize,
+    read_by_a_pass: &[TrackRef],
     carried: &[TrackRef],
 ) -> Option<Scratch> {
     let probe = probes.get(source)?;
@@ -142,11 +145,11 @@ pub(crate) fn add(
             continue;
         }
 
-        match (is_kept(track), carried.contains(&track)) {
+        match (is_kept(track), read_by_a_pass.contains(&track)) {
             (false, false) => written_by_ffmpeg.push((path, track, made)),
             (true, false) => taken_from_scratch.push((path, track)),
             (false, true) => in_scratch.push((track, made)),
-            // the carry reads the kept encode, and writes the extraction
+            // the pass reads the kept encode, and writes the extraction
             (true, true) => {}
         }
     }

@@ -9,7 +9,7 @@ use super::{Encoding, Failure};
 use crate::backends::ffmpeg::{
     Log, MOST_REORDERED_FRAMES, leading_frames_warning, piped_command, read_log_blocking,
 };
-use crate::dovi::{self, SplicedCarry};
+use crate::dovi::{self, SplicedCarry, SplicedStaticHdr10};
 use crate::matroska::{self, Copier, Encoded, EncodedBlock, EncodedStream, FeedPart};
 use crate::probe::TrackKind;
 
@@ -30,9 +30,9 @@ pub(super) struct PipedEncode {
     /// How a message names the fed track: `video #0`
     name: String,
     is_video: bool,
-    /// The carry of the fed track, which writes the track's metadata into
-    /// each returned block before the block is spliced
-    carry: Option<SplicedCarry<EncodedBlock>>,
+    /// What rewrites each returned block before the block is spliced.
+    /// `None` splices the blocks as ffmpeg returned them
+    rewrite: Option<FrameRewrite>,
     fed_block_count: u64,
     returned_block_count: u64,
     child: Arc<Mutex<Child>>,
@@ -43,6 +43,14 @@ pub(super) struct PipedEncode {
     stream_ended: bool,
     stdout_reader: Option<JoinHandle<()>>,
     stderr_reader: Option<JoinHandle<Log>>,
+}
+
+/// What writes into the frames an encode returns
+enum FrameRewrite {
+    /// The carry of the fed track's metadata
+    Carry(Box<SplicedCarry<EncodedBlock>>),
+    /// The static HDR10 values of a track that carries nothing dynamic
+    StaticHdr10(SplicedStaticHdr10),
 }
 
 /// Kills the ffmpeg of one `PipedEncode` from another thread
@@ -81,7 +89,12 @@ impl PipedEncode {
             fed: encoding.fed,
             name: encoding.name(),
             is_video: encoding.kind == TrackKind::Video,
-            carry,
+            rewrite: carry
+                .map(|carry| FrameRewrite::Carry(Box::new(carry)))
+                .or_else(|| {
+                    let static_hdr10 = encoding.static_hdr10.map(SplicedStaticHdr10::new);
+                    static_hdr10.map(FrameRewrite::StaticHdr10)
+                }),
             fed_block_count: 0,
             returned_block_count: 0,
             child: Arc::new(Mutex::new(child)),
@@ -109,7 +122,7 @@ impl PipedEncode {
     /// the copy the part came from
     pub(super) fn feed(&mut self, part: &FeedPart, copier: &Copier) -> Result<(), Failure> {
         self.fed_block_count += part.block_count;
-        if let Some(carry) = &mut self.carry {
+        if let Some(FrameRewrite::Carry(carry)) = &mut self.rewrite {
             if !carry.has_source_codec_private() && !part.frames.is_empty() {
                 let Some(hvcc) = copier.fed_codec_private(self.fed)? else {
                     let missing = format!("{} has no codec private data", self.name);
@@ -140,7 +153,7 @@ impl PipedEncode {
     /// stream and exits. The carry learns that the source has ended
     pub(super) fn end_feed(&mut self) -> Result<(), Failure> {
         self.close_stdin();
-        if let Some(carry) = &mut self.carry {
+        if let Some(FrameRewrite::Carry(carry)) = &mut self.rewrite {
             carry.end_source()?;
         }
 
@@ -193,9 +206,9 @@ impl PipedEncode {
 
         // a carry gives the leading-frames warning itself, from the
         // frames' times
-        match self.carry.take() {
-            Some(carry) => warnings.extend(carry.finish()?),
-            None => warnings.extend(self.missing_blocks_warning()),
+        match self.rewrite.take() {
+            Some(FrameRewrite::Carry(carry)) => warnings.extend(carry.finish()?),
+            _ => warnings.extend(self.missing_blocks_warning()),
         }
 
         Ok(warnings)
@@ -218,25 +231,34 @@ impl PipedEncode {
     fn splice(&mut self, returned: Returned, copier: &mut Copier) -> Result<(), Failure> {
         match returned {
             Ok(Encoded::Entry { number, data }) => {
-                if let Some(carry) = &mut self.carry {
+                if let Some(rewrite) = &mut self.rewrite {
                     let Some(hvcc) = matroska::codec_private(&data)? else {
                         let name = &self.name;
                         let missing = format!("the encode of {name} has no codec private data");
                         return Err(dovi::Failure::Stream(missing).into());
                     };
-                    carry.encoded_codec_private(hvcc)?;
+                    match rewrite {
+                        FrameRewrite::Carry(carry) => carry.encoded_codec_private(hvcc)?,
+                        FrameRewrite::StaticHdr10(static_hdr10) => {
+                            static_hdr10.encoded_codec_private(hvcc)?;
+                        }
+                    }
                 }
 
                 copier.take_encoded_entry(self.fed, number, &data)?;
             }
             Ok(Encoded::Block(block)) => {
                 self.returned_block_count += 1;
-                match &mut self.carry {
-                    Some(carry) => {
+                match &mut self.rewrite {
+                    Some(FrameRewrite::Carry(carry)) => {
                         let time = block.ticks.saturating_mul(block.timestamp_scale);
                         let frame = block.frame()?.to_vec();
                         carry.returned_frame(time, frame, block);
                         self.splice_carried(copier)?;
+                    }
+                    Some(FrameRewrite::StaticHdr10(static_hdr10)) => {
+                        let frame = static_hdr10.rewrite(block.frame()?)?;
+                        copier.splice(self.fed, block.with_frame(&frame, None)?)?;
                     }
                     None => copier.splice(self.fed, block)?,
                 }
@@ -251,13 +273,13 @@ impl PipedEncode {
     /// metadata into. The block takes its source frame's time, in the
     /// input's ticks
     fn splice_carried(&mut self, copier: &mut Copier) -> Result<(), Failure> {
-        let Some(carry) = &mut self.carry else {
+        let Some(FrameRewrite::Carry(carry)) = &mut self.rewrite else {
             return Ok(());
         };
         let tick = copier.timestamp_scale().max(1);
         for carried in carry.take_carried()? {
             let time = carried.source_time / tick;
-            let block = carried.block.with_frame(&carried.frame, time)?;
+            let block = carried.block.with_frame(&carried.frame, Some(time))?;
             copier.splice(self.fed, block)?;
         }
 

@@ -50,8 +50,12 @@ impl EncodedBlock {
     }
 
     /// The block with `frame` in place of its own frame, at `exact_time`
-    /// ticks of the output
-    pub(crate) fn with_frame(&self, frame: Frame, exact_time: u64) -> Result<EncodedBlock, Error> {
+    /// ticks of the output. `None` keeps the block's own time
+    pub(crate) fn with_frame(
+        &self,
+        frame: Frame,
+        exact_time: Option<u64>,
+    ) -> Result<EncodedBlock, Error> {
         let mut element = Vec::with_capacity(frame.len() + 16);
         write_block(
             &mut element,
@@ -65,7 +69,7 @@ impl EncodedBlock {
             track: self.track,
             ticks: self.ticks,
             timestamp_scale: self.timestamp_scale,
-            exact_time: Some(exact_time),
+            exact_time,
             element,
         })
     }

@@ -13,7 +13,9 @@ use crate::probe::{
     Hdr10Info, HdrFormat, Level6, MediaInfo, RpuInfo, SpatialAudio, SubtitleKind, SubtitleTrack,
     Track, TrackCommon, VideoTrack,
 };
-use crate::spec::{HdrMetadataFiles, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
+use crate::spec::{
+    HdrMetadataFiles, NvencPreset, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+};
 use crate::tools::{DecodeOn, Tools};
 
 pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
@@ -397,6 +399,20 @@ pub fn x265_encode() -> VideoEncode {
         encoder: VideoEncoder::Cpu,
         quality: 18,
         preset: Some(Preset::X265(X265Preset::Slow)),
+        crop: None,
+        scale: None,
+        fel: None,
+    }
+}
+
+/// An NVENC encode of HEVC at CQ 22 with the `p7` preset. The picture is
+/// neither cropped nor scaled
+pub fn nvenc_encode() -> VideoEncode {
+    VideoEncode {
+        codec: VideoCodec::Hevc,
+        encoder: VideoEncoder::Nvenc,
+        quality: 22,
+        preset: Some(Preset::Nvenc(NvencPreset::P7)),
         crop: None,
         scale: None,
         fel: None,

@@ -10,11 +10,12 @@ use crate::probe::{
     Track, TrackHeader, TrackKind, VideoTrack,
 };
 use crate::spec::{
-    AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, Extraction, Hdr10Plus,
-    Intents, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
-    TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
+    AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Extraction,
+    Hdr10Plus, Intents, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit,
+    TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
 };
-use crate::testing::{audio, hdr10, matroska_info, plan_context, x265_encode};
+use crate::static_hdr10::tests::{P3_1000_HDR10, P3_1000_PROBED};
+use crate::testing::{audio, hdr10, matroska_info, nvenc_encode, plan_context, x265_encode};
 
 const VIDEO: TrackRef = TrackRef::input(0);
 const AUDIO: TrackRef = TrackRef::input(1);
@@ -76,6 +77,22 @@ fn without_dynamic_metadata(video: &mut VideoTrack) {
     video.dovi = None;
     video.rpu = None;
     video.bitstream = Some(BitstreamInfo::default());
+}
+
+/// Gives `video` the static values of a 1000 cd/m² P3 display
+fn with_static_values(video: &mut VideoTrack) {
+    video.hdr10 = Some(P3_1000_PROBED);
+}
+
+/// The film with static values and no dynamic metadata
+fn static_film() -> MediaInfo {
+    let mut probe = film();
+    edit_video(&mut probe, |video| {
+        without_dynamic_metadata(video);
+        with_static_values(video);
+    });
+
+    probe
 }
 
 fn svt_av1() -> VideoEncode {
@@ -457,6 +474,133 @@ fn an_encode_that_carries_nothing_has_no_chain() {
     // a picture without dynamic metadata, encoded to HEVC
     let graph = compiled(&through_mkvmerge(encoding(&probe, x265_encode())), &probe);
     assert_eq!(steps(&graph), ["encode (ffmpeg)", "remux (mkvmerge)"]);
+}
+
+#[test]
+fn a_gpu_encode_that_carries_nothing_dynamic_gets_its_static_values_from_a_pass_of_its_own() {
+    let probe = static_film();
+    let graph = compiled(&through_mkvmerge(encoding(&probe, nvenc_encode())), &probe);
+    let expected = [
+        "encode (ffmpeg)",
+        "write hdr10 (remuxkit)",
+        "remux (mkvmerge)",
+    ];
+    assert_eq!(steps(&graph), expected);
+    let order = graph.order().unwrap();
+    let (encode, pass, remux) = (&graph[order[0]], &graph[order[1]], &graph[order[2]]);
+
+    let scratch = "out.mkv.remuxkit-tmp.0.mkv";
+    let (stream, times) = ("out.mkv.remuxkit-tmp.1.hevc", "out.mkv.remuxkit-tmp.1.txt");
+    assert_eq!(pass.reads, paths(&[scratch]));
+    assert_eq!(pass.writes, paths(&[stream, times]));
+    assert_eq!(remux.reads, paths(&["in.mkv", stream, times]));
+    let Step::Encode { counted, .. } = &encode.step else {
+        panic!("an encode");
+    };
+    assert_eq!(*counted, Some((VIDEO, 1000)), "the pass counts no frame");
+    let Step::WriteStaticHdr10(pass) = &pass.step else {
+        panic!("the pass of the static values");
+    };
+    assert_eq!(pass.encoded, (PathBuf::from(scratch), 1));
+    assert_eq!(pass.static_hdr10, P3_1000_HDR10);
+    assert_eq!(pass.frame_duration, Some(41_708_333));
+    insta::assert_snapshot!("video-kept-static-hdr10", render(&graph));
+
+    // x265 writes them itself
+    let graph = compiled(&through_mkvmerge(encoding(&probe, x265_encode())), &probe);
+    assert_eq!(steps(&graph), ["encode (ffmpeg)", "remux (mkvmerge)"]);
+}
+
+#[test]
+fn a_gpu_encode_carries_its_static_values_beside_its_dynamic_metadata() {
+    let mut probe = film();
+    edit_video(&mut probe, with_static_values);
+    let graph = compiled(&through_mkvmerge(encoding(&probe, nvenc_encode())), &probe);
+    let expected = [
+        "encode (ffmpeg)",
+        "convert (dolby_vision)",
+        "remux (mkvmerge)",
+    ];
+    assert_eq!(steps(&graph), expected);
+    let order = graph.order().unwrap();
+    let Step::Carry(carry) = &graph[order[1]].step else {
+        panic!("a carry");
+    };
+    assert_eq!(carry.static_hdr10, Some(P3_1000_HDR10));
+
+    let graph = compiled(&encoding(&probe, nvenc_encode()), &probe);
+    let [carry] = &the_copy(&graph).carries[..] else {
+        panic!("one carry");
+    };
+    assert_eq!(carry.static_hdr10, Some(P3_1000_HDR10));
+}
+
+#[test]
+fn the_copy_writes_the_static_values_of_a_gpu_encode_that_carries_nothing_dynamic() {
+    let probe = static_film();
+    let graph = compiled(&encoding(&probe, nvenc_encode()), &probe);
+    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
+
+    // no carry, so the encode keeps its own times and gets no mapping
+    let copy = the_copy(&graph);
+    assert!(copy.carries.is_empty() && copy.edits.carried.is_empty());
+    let [encoding] = &copy.encodes[..] else {
+        panic!("one encode");
+    };
+    assert_eq!(encoding.static_hdr10, Some(P3_1000_HDR10));
+    let OutputTrack::Spliced(video) = &copy.edits.tracks[0] else {
+        panic!("the video is spliced");
+    };
+    assert!(video.mappings.is_empty());
+    insta::assert_snapshot!("copy-video-static-hdr10", render(&graph));
+}
+
+#[test]
+fn a_gpu_encode_with_its_dynamic_metadata_dropped_writes_its_static_values_alone() {
+    let mut probe = film();
+    edit_video(&mut probe, with_static_values);
+    let dropped = VideoIntents {
+        encode: Some(nvenc_encode()),
+        dolby_vision: Some(DolbyVision {
+            target: DvTarget::Removed,
+            ..DolbyVision::default()
+        }),
+        hdr10plus: Some(Hdr10Plus::Drop),
+    };
+    let graph = compiled(&keeping(&probe, dropped), &probe);
+
+    // no RPU is written back, and the output declares no Dolby Vision
+    let copy = the_copy(&graph);
+    assert!(copy.carries.is_empty());
+    assert_eq!(copy.encodes[0].static_hdr10, Some(P3_1000_HDR10));
+    let OutputTrack::Spliced(video) = &copy.edits.tracks[0] else {
+        panic!("the video is spliced");
+    };
+    assert!(video.mappings.is_empty());
+}
+
+#[test]
+fn an_mp4_or_an_avc_source_gets_its_static_values_from_the_pass() {
+    let steps_of = |probe: &MediaInfo, spec: RemuxSpec| steps(&compiled(&spec, probe));
+    let expected = [
+        "encode (ffmpeg)",
+        "write hdr10 (remuxkit)",
+        "remux (mkvmerge)",
+    ];
+
+    let mut mp4 = static_film();
+    mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+    let mut from_mp4 = encoding(&mp4, nvenc_encode());
+    from_mp4.input = "in.mp4".into();
+    assert_eq!(steps_of(&mp4, from_mp4), expected);
+
+    let mut avc = static_film();
+    edit_video(&mut avc, |video| {
+        video.common.codec = "h264".to_owned();
+        video.common.codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
+    });
+    let from_avc = through_mkvmerge(encoding(&avc, nvenc_encode()));
+    assert_eq!(steps_of(&avc, from_avc), expected);
 }
 
 #[test]

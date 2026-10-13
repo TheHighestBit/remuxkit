@@ -1,6 +1,9 @@
 #[cfg(any(test, debug_assertions))]
 mod debug;
 
+#[cfg(test)]
+pub(super) use debug::static_hdr10_lines;
+
 use std::collections::BTreeSet;
 use std::ops::Index;
 use std::path::{Path, PathBuf};

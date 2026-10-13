@@ -14,7 +14,7 @@ use crate::spec::{
 use crate::static_hdr10::ContentLightLevel;
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::{
-    annex_b, dev_tool, hdr10plus_frame, hdr10plus_json, hdr10plus_sei, hevc_source,
+    annex_b, dev_tool, dev_tools, hdr10plus_frame, hdr10plus_json, hdr10plus_sei, hevc_source,
     matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal, run_encode, run_tool,
     video,
 };
@@ -30,6 +30,16 @@ const RASL: Nal = &[0x10, 0x01, 0xD0];
 
 /// An SEI prefix NAL of one user data message of two bytes
 const USER_DATA_SEI: Nal = &[0x4E, 0x01, 0x05, 0x02, 0xAB, 0xCD, 0x80];
+
+/// An encoder's own light level, MaxCLL 600 and MaxFALL 0, as AMF writes
+/// it in every frame
+const ENCODERS_LIGHT_LEVEL: StaticHdr10 = StaticHdr10 {
+    mastering_display: None,
+    light_level: Some(ContentLightLevel {
+        max_cll: 600,
+        max_fall: 0,
+    }),
+};
 
 /// A profile 8 RPU whose L5 offsets are `top` and `bottom`, so each
 /// frame's RPU can be told from the next
@@ -109,7 +119,13 @@ fn failure(carry: &Carry) -> String {
 /// The access units of the bare stream `carry` wrote. Each unit of
 /// the tests opens with an access unit delimiter
 fn written_units(carry: &Carry) -> Vec<Vec<NalBuf>> {
-    let stream = fs::read(carry.output.as_ref().unwrap()).unwrap();
+    units_in(carry.output.as_ref().unwrap())
+}
+
+/// The access units of the bare stream `file`. Each unit of the tests
+/// opens with an access unit delimiter
+fn units_in(file: &Path) -> Vec<Vec<NalBuf>> {
+    let stream = fs::read(file).unwrap();
     let mut units: Vec<Vec<NalBuf>> = Vec::new();
     for nal in nals(&stream) {
         if nal == AUD {
@@ -132,7 +148,12 @@ fn written_offsets(carry: &Carry) -> Vec<(u16, u16)> {
 
 /// The lines of the timestamps file `carry` wrote, after its header
 fn written_times(carry: &Carry) -> Vec<String> {
-    let text = fs::read_to_string(carry.timestamps.as_ref().unwrap()).unwrap();
+    times_in(carry.timestamps.as_ref().unwrap())
+}
+
+/// The lines of the timestamps file `file`, after its header
+fn times_in(file: &Path) -> Vec<String> {
+    let text = fs::read_to_string(file).unwrap();
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("# timestamp format v2"));
 
@@ -185,15 +206,7 @@ fn the_encoders_static_values_go_and_ours_lead_the_seis_of_the_first_and_each_ir
     };
     let rpus = [0, 40, 80].map(|time| rpu(time, 0));
     let seis = [0, 40, 80].map(hdr10plus_sei);
-    // the encoder's own light level in every frame, as AMF writes it
-    let encoders = StaticHdr10 {
-        mastering_display: None,
-        light_level: Some(ContentLightLevel {
-            max_cll: 600,
-            max_fall: 0,
-        }),
-    };
-    let own = &sei::static_hdr10_nals(encoders)[0];
+    let own = &sei::static_hdr10_nals(ENCODERS_LIGHT_LEVEL)[0];
     write_files(
         &carry,
         &[
@@ -229,6 +242,78 @@ fn the_encoders_static_values_go_and_ours_lead_the_seis_of_the_first_and_each_ir
         vec![AUD, light_level, display, &seis[2], CRA, &rpus[2]],
     ];
     assert_eq!(written_units(&carry), expected);
+}
+
+/// The pass of the static values over `encoded.mkv` in `dir`. It writes
+/// `written.hevc` and `times.txt`
+fn static_hdr10_pass(dir: &TempDir) -> StaticHdr10Pass {
+    let at = |name: &str| dir.path().join(name);
+    StaticHdr10Pass {
+        encoded: (at("encoded.mkv"), 1),
+        name: "video #0".to_owned(),
+        output: at("written.hevc"),
+        timestamps: Some(at("times.txt")),
+        frame_duration: None,
+        static_hdr10: P3_1000_HDR10,
+    }
+}
+
+#[test]
+fn the_static_values_go_alone_into_an_encode_that_carries_nothing_dynamic() {
+    let dir = tempfile::tempdir().unwrap();
+    let pass = static_hdr10_pass(&dir);
+    let own = &sei::static_hdr10_nals(ENCODERS_LIGHT_LEVEL)[0];
+    // in stream order, shown as 0, 2, 1, 3
+    let encoded = [
+        (0, &[AUD, own, IDR][..]),
+        (80, &[AUD, own, TRAIL]),
+        (40, &[AUD, TRAIL]),
+        (120, &[AUD, CRA]),
+    ];
+    fs::write(
+        &pass.encoded.0,
+        matroska_hevc_timed(&[VPS, SPS, PPS], &encoded),
+    )
+    .unwrap();
+
+    write_static_hdr10(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    let written = sei::static_hdr10_nals(P3_1000_HDR10);
+    let [light_level, display] = [&written[0][..], &written[1][..]];
+    let expected: [Vec<Nal>; 4] = [
+        // the record's parameter sets, since the frame has none
+        vec![AUD, VPS, SPS, PPS, light_level, display, IDR],
+        vec![AUD, TRAIL],
+        vec![AUD, TRAIL],
+        vec![AUD, light_level, display, CRA],
+    ];
+    assert_eq!(units_in(&pass.output), expected);
+    let times = times_in(pass.timestamps.as_ref().unwrap());
+    assert_eq!(times, ["0", "40", "80", "120"]);
+}
+
+/// Runs with the tools in tools/. An x265 encode without static values
+/// stands in for a GPU encoder's. The pass writes them, and the probe
+/// reads them from the first frame
+#[tokio::test]
+async fn a_bare_encode_takes_its_static_values_from_the_pass() {
+    let Some(ffmpeg) = dev_tool("ffmpeg") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pass = static_hdr10_pass(&dir);
+    hevc_source(&ffmpeg, &[], &[], &pass.encoded.0);
+    let tools = dev_tools();
+    let first_frame_hdr10 = async |file: &Path| {
+        let info = crate::probe::probe_with(&tools, file).await.unwrap();
+        let video = info.video(0).expect("a video track");
+        video.bitstream.as_ref().and_then(|frame| frame.hdr10)
+    };
+    assert_eq!(first_frame_hdr10(&pass.encoded.0).await, None);
+
+    write_static_hdr10(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    let written = first_frame_hdr10(&pass.output).await;
+    let written = written.expect("the first frame's static values");
+    assert_eq!(StaticHdr10::from(written), P3_1000_HDR10);
 }
 
 #[test]

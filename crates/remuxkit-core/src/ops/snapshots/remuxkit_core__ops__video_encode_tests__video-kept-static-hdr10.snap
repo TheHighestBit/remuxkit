@@ -1,0 +1,7 @@
+---
+source: crates/remuxkit-core/src/ops/video_encode_tests.rs
+expression: render(&graph)
+---
+encode (ffmpeg): -drc_scale 0 -i file:in.mkv -map 0:0 -c:v:0 hevc_nvenc -tune:v:0 hq -rc:v:0 vbr -cq:v:0 22 -b:v:0 0 -s12m_tc:v:0 0 -preset:v:0 p7 -profile:v:0 main10 -fps_mode:v:0 passthrough -enc_time_base:v:0 demux -filter:v:0 setparams=color_trc=smpte2084,format=p010le -bsf:v:0 hevc_metadata=matrix_coefficients=2 -map_metadata -1 -map_chapters -1 -f matroska file:out.mkv.remuxkit-tmp.0.mkv
+write hdr10 (remuxkit): out.mkv.remuxkit-tmp.0.mkv track 1 -> out.mkv.remuxkit-tmp.1.hevc · times out.mkv.remuxkit-tmp.1.txt · mastering display 0.005 to 1000 cd/m², MaxCLL 1000, MaxFALL 400
+remux (mkvmerge): --output out.mkv --no-video --audio-tracks 1 --no-subtitles --sync 1:40 in.mkv --video-tracks 0 --no-audio --no-subtitles --no-chapters --no-attachments --no-global-tags --default-track-flag 0:0 --forced-display-flag 0:0 --hearing-impaired-flag 0:0 --visual-impaired-flag 0:0 --commentary-flag 0:0 --original-flag 0:0 --text-descriptions-flag 0:0 --colour-primaries 0:9 --colour-transfer-characteristics 0:16 --colour-matrix-coefficients 0:9 --timestamps 0:out.mkv.remuxkit-tmp.1.txt out.mkv.remuxkit-tmp.1.hevc --track-order 1:0,0:1

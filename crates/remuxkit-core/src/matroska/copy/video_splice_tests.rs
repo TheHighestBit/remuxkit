@@ -649,7 +649,7 @@ fn a_carried_block_takes_a_new_frame_and_its_source_frames_time() {
             element: element.bytes(),
         };
         assert!(block.frame().unwrap().starts_with(b"e"));
-        let carried = block.with_frame(b"carried", time).unwrap();
+        let carried = block.with_frame(b"carried", Some(time)).unwrap();
         copier.splice(VIDEO, carried).unwrap();
     }
     copier.finish().unwrap();

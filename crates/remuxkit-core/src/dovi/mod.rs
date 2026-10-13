@@ -18,7 +18,7 @@ use std::io::{self, BufWriter};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-pub(crate) use carry::{Carry, SplicedCarry};
+pub(crate) use carry::{Carry, SplicedCarry, SplicedStaticHdr10, StaticHdr10Pass};
 pub(crate) use display_order::is_irap;
 pub(crate) use files::{Hdr10PlusJsonWriter, MeasuredLevel1, write_measured_level1};
 pub use files::{hdr10plus_file, rpu_file};
@@ -251,6 +251,17 @@ pub(crate) fn run(conversion: &Conversion, sink: &Sink) -> Result<JobOutcome, Jo
 pub(crate) fn run_carry(carry: &Carry, sink: &Sink) -> Result<JobOutcome, JobError> {
     match carry::carry(carry, &mut |p| sink.progress(p), sink.cancel()) {
         Ok(warnings) => Ok(job_outcome(warnings, sink)),
+        Err(failure) => Err(job_error(failure, sink)),
+    }
+}
+
+/// `carry::write_static_hdr10` as a job's work
+pub(crate) fn run_write_static_hdr10(
+    pass: &StaticHdr10Pass,
+    sink: &Sink,
+) -> Result<JobOutcome, JobError> {
+    match carry::write_static_hdr10(pass, &mut |p| sink.progress(p), sink.cancel()) {
+        Ok(()) => Ok(JobOutcome::Success),
         Err(failure) => Err(job_error(failure, sink)),
     }
 }
