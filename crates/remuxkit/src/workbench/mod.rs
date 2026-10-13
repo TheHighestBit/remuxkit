@@ -78,9 +78,9 @@ pub struct State {
     /// The cursor's place among the table's rows. A cursor whose row is
     /// gone goes to the row at this place
     cursor_place: usize,
-    /// The encoder of the session's last `Encode on` pick. A track's encode
-    /// starts on it when it is switched on
-    encode_starts_on: VideoEncoder,
+    /// The session's last `Encode on` pick. A track's encode starts on it
+    /// when it is switched on
+    encode_starts_on: EncodeOnPick,
 }
 
 impl Default for State {
@@ -99,7 +99,7 @@ impl Default for State {
             language_open: None,
             language_typing: false,
             cursor_place: 0,
-            encode_starts_on: VideoEncoder::Cpu,
+            encode_starts_on: EncodeOnPick::CPU,
         }
     }
 }
@@ -178,7 +178,7 @@ impl State {
     }
 
     pub fn encode_starts_on(&self) -> VideoEncoder {
-        self.encode_starts_on
+        self.encode_starts_on.encoder
     }
 
     /// The pointer entered the row or the block of `track`, or left it.
@@ -294,9 +294,8 @@ pub enum Message {
     /// Encode the track on this encoder, and run the encoder on this GPU.
     /// The app holds the GPU. Every job queued after the pick runs the
     /// encoder there. A pick switches no encode on. An encode switched on
-    /// after the pick starts on the encoder
+    /// after the pick starts on the encoder, at the pick's quality start
     PickEncodeOn(TrackRef, EncodeOnPick),
-    /// A track's intents as edited; an empty set takes the entry out
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),
     /// One control of an audio track's encode section says what it now

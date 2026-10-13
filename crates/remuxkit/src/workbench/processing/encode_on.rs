@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use iced::widget::{Id, column};
 use remuxkit_core::spec::{TrackRef, VideoEncode, VideoEncoder};
-use remuxkit_core::tools::Devices;
+use remuxkit_core::tools::{Devices, EncodeDevice};
 
 use crate::focus::Focus;
 use crate::theme::{self, Element};
@@ -30,6 +30,26 @@ pub struct EncodeOnPick {
     pub encoder: VideoEncoder,
     /// `None` for the CPU, and for VideoToolbox, which picks its own GPU
     pub gpu: Option<String>,
+    /// The quality an encode on the entry starts at, on the GPU's scale.
+    /// VA-API on an Intel GPU starts at Quick Sync's ICQ. `None` for the
+    /// CPU. The CPU's start depends on the codec
+    pub quality_start: Option<u8>,
+}
+
+impl EncodeOnPick {
+    pub const CPU: EncodeOnPick = EncodeOnPick {
+        encoder: VideoEncoder::Cpu,
+        gpu: None,
+        quality_start: None,
+    };
+
+    fn of(device: &EncodeDevice) -> EncodeOnPick {
+        EncodeOnPick {
+            encoder: device.encoder,
+            gpu: device.gpu.clone(),
+            quality_start: Some(device.quality_scale.start),
+        }
+    }
 }
 
 impl std::fmt::Display for EncodeOnPick {
@@ -55,8 +75,8 @@ pub(super) fn encode_on_picker<'a>(
         Message::PickEncodeOn(track, pick)
     })
     .placeholder(encoder.label());
-    let line = widgets::hinted(
-        super::labelled("Encode on", list),
+    let list = widgets::hinted(
+        list,
         "a GPU encodes many times faster · it needs more bytes for the same picture",
     );
 
@@ -67,29 +87,21 @@ pub(super) fn encode_on_picker<'a>(
             let entry = widgets::mono(entry_label(refusal.gpu.as_deref(), refusal.encoder))
                 .size(theme::text::SMALL)
                 .style(theme::text::dim);
-            // the empty name puts the entry under the picker
-            super::labelled("", widgets::hinted(entry, refusal.reason.clone()))
+            widgets::hinted(entry, refusal.reason.clone())
         });
 
-    column![line].extend(refused).spacing(6).into()
+    super::labelled_above("Encode on", column![list].extend(refused).spacing(6))
 }
 
 /// The entries of the `Encode on` picker. `CPU` comes first, then each GPU
 /// and encoder whose trial passed, in the survey's order. Only `CPU` shows
 /// while the survey runs
 fn encode_on_choices(devices: Option<&Devices>) -> Vec<EncodeOnPick> {
-    let cpu = EncodeOnPick {
-        encoder: VideoEncoder::Cpu,
-        gpu: None,
-    };
     let passed = (devices.iter())
         .flat_map(|devices| &devices.encode)
-        .map(|device| EncodeOnPick {
-            encoder: device.encoder,
-            gpu: device.gpu.clone(),
-        });
+        .map(EncodeOnPick::of);
 
-    std::iter::once(cpu).chain(passed).collect()
+    std::iter::once(EncodeOnPick::CPU).chain(passed).collect()
 }
 
 /// How the picker names a GPU and an encoder: `NVIDIA GeForce RTX 3090 ·
@@ -101,14 +113,23 @@ fn entry_label(gpu: Option<&str>, encoder: VideoEncoder) -> String {
     }
 }
 
-/// `encoder` on the GPU it runs on. That GPU is the one `encode_gpus` names
-/// for the encoder, else the encoder's default GPU. `None` when the survey
-/// has not found the encoder
+/// `encoder` on the GPU it runs on. `None` when the survey has not found
+/// the encoder
 fn shown_pick(facts: EncodeOnFacts<'_>, encoder: VideoEncoder) -> Option<EncodeOnPick> {
-    if encoder == VideoEncoder::Cpu {
-        return Some(EncodeOnPick { encoder, gpu: None });
+    match encoder {
+        VideoEncoder::Cpu => Some(EncodeOnPick::CPU),
+        _ => picked_device(facts, encoder).map(EncodeOnPick::of),
     }
+}
 
+/// The survey's entry of `encoder` on the GPU a job encodes on. That GPU
+/// is the one `encode_gpus` names for the encoder, else the encoder's
+/// default GPU. `None` for the CPU, and when the survey has not found the
+/// encoder
+pub(super) fn picked_device<'f>(
+    facts: EncodeOnFacts<'f>,
+    encoder: VideoEncoder,
+) -> Option<&'f EncodeDevice> {
     let of_encoder = || {
         (facts.devices.iter())
             .flat_map(|devices| &devices.encode)
@@ -116,18 +137,13 @@ fn shown_pick(facts: EncodeOnFacts<'_>, encoder: VideoEncoder) -> Option<EncodeO
     };
     let named = (facts.encode_gpus.get(&encoder))
         .and_then(|named| of_encoder().find(|device| device.gpu.as_ref() == Some(named)));
-    let device = named.or_else(|| of_encoder().find(|device| device.encodes_by_default))?;
 
-    Some(EncodeOnPick {
-        encoder,
-        gpu: device.gpu.clone(),
-    })
+    named.or_else(|| of_encoder().find(|device| device.encodes_by_default))
 }
 
 #[cfg(test)]
 mod tests {
     use remuxkit_core::spec::VideoCodec;
-    use remuxkit_core::tools::EncodeDevice;
 
     use super::*;
 
@@ -187,6 +203,19 @@ mod tests {
             ..Devices::default()
         };
         assert_eq!(labels(Some(&mac)), ["CPU", "VideoToolbox"]);
+    }
+
+    #[test]
+    fn an_entry_starts_at_its_gpus_quality() {
+        let intel = Devices {
+            encode: vec![EncodeDevice {
+                quality_scale: VideoEncoder::Qsv.quality_scale(VideoCodec::Hevc),
+                ..device("GPU", VideoEncoder::Vaapi, true)
+            }],
+            ..Devices::default()
+        };
+        let pick = shown_pick(facts(Some(&intel), &BTreeMap::new()), VideoEncoder::Vaapi);
+        assert_eq!(pick.and_then(|pick| pick.quality_start), Some(20));
     }
 
     #[test]

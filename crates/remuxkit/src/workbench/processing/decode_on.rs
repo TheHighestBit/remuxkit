@@ -44,9 +44,12 @@ pub(super) fn decode_on_picker<'a>(
         Message::PickDecodeOn(choice.decode_on)
     });
 
-    widgets::hinted(
-        super::labelled("Decode on", list),
-        "decodes measured, encoded and baked tracks · CPU is slower",
+    super::labelled_above(
+        "Decode on",
+        widgets::hinted(
+            list,
+            "decodes measured, encoded and baked tracks · CPU is slower",
+        ),
     )
 }
 

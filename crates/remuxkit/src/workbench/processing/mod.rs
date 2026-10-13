@@ -12,7 +12,7 @@ use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTra
 use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, FelUse, Hdr10Plus, HdrMetadataFiles,
     Intents, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
-    TrackSelection, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, bake_measures_hdr10plus,
+    TrackSelection, VideoCodec, VideoEncode, VideoIntents, bake_measures_hdr10plus,
     carries_hdr10plus, carries_rpu, class_offers, encode_rules_out, offers, starting_rpu, targets,
 };
 
@@ -37,8 +37,8 @@ use decode_on::decode_on_picker;
 pub use dolby_vision::{Area, RpuSourceChoice};
 pub use encode::AudioEdit;
 pub(super) use encode::{audio_edited, starting_derived_encode};
-use encode_on::encode_on_picker;
 pub use encode_on::{EncodeOnFacts, EncodeOnPick};
+use encode_on::{encode_on_picker, picked_device};
 use sync::Drafts;
 #[cfg(test)]
 pub(super) use sync::Shared;
@@ -52,11 +52,11 @@ pub const BACK: Id = Id::new("processing.back");
 pub enum VideoEdit {
     /// The encode switch
     Encode(bool),
-    /// The encoder of an `Encode on` pick
-    Encoder(VideoEncoder),
+    /// An `Encode on` pick
+    EncodeOn(EncodeOnPick),
     Codec(VideoCodec),
-    /// The CRF field
-    Crf(u8),
+    /// The quality field
+    Quality(u8),
     /// The encode's preset picker
     Preset(Preset),
     /// One field of the encode's crop
@@ -144,7 +144,7 @@ pub(super) fn edited(
     probe: &MediaInfo,
     files: &HdrMetadataFiles,
     edit: VideoEdit,
-    starts_on: VideoEncoder,
+    starts_on: &EncodeOnPick,
 ) -> Intents {
     let mut video = current
         .and_then(Intents::video)
@@ -158,15 +158,17 @@ pub(super) fn edited(
 
     match edit {
         VideoEdit::Encode(on) => {
-            video.encode = on.then(|| video_encode::starting_encode(starts_on))
+            video.encode = on
+                .then(|| video_encode::starting_encode(starts_on.encoder, starts_on.quality_start));
         }
-        VideoEdit::Encoder(encoder) => with_encode(&mut video, |encode| {
-            if encode.encoder != encoder {
-                *encode = video_encode::restart_at_encoder(*encode, encoder);
+        VideoEdit::EncodeOn(pick) => with_encode(&mut video, |encode| {
+            if encode.encoder != pick.encoder {
+                *encode =
+                    video_encode::restart_at_encoder(*encode, pick.encoder, pick.quality_start);
             }
         }),
         VideoEdit::Codec(codec) => {
-            // a pick of the codec that is set keeps its CRF and preset
+            // a pick of the codec that is set keeps its quality and preset
             with_encode(&mut video, |encode| {
                 if encode.codec != codec {
                     *encode = video_encode::restart_at_codec(*encode, codec);
@@ -178,7 +180,7 @@ pub(super) fn edited(
                 (video.dolby_vision, video.hdr10plus) = (None, None);
             }
         }
-        VideoEdit::Crf(crf) => with_encode(&mut video, |encode| encode.quality = crf),
+        VideoEdit::Quality(quality) => with_encode(&mut video, |encode| encode.quality = quality),
         VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = Some(preset)),
         VideoEdit::CropSide(side, pixels) => with_encode(&mut video, |encode| {
             let crop = video_encode::with_crop_side(encode.crop, side, pixels);
@@ -627,6 +629,7 @@ pub fn processing<'a>(
         sources,
         files,
         crop_detections,
+        encode_on,
         focus,
     };
     let mut sections: Vec<Element<'_, Message>> = offered
@@ -785,21 +788,34 @@ fn labelled<'a>(
     name: &'static str,
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    row![
-        text(name)
-            .size(theme::text::SMALL)
-            .style(theme::text::dim)
-            .width(LABEL_WIDTH)
-            .wrapping(Wrapping::None),
-        control.into(),
-    ]
-    .spacing(8)
-    .align_y(Center)
-    .into()
+    row![control_name(name).width(LABEL_WIDTH), control.into()]
+        .spacing(8)
+        .align_y(Center)
+        .into()
 }
 
 /// Wide enough for the longest name, `Active area`
 const LABEL_WIDTH: f32 = 76.0;
+
+/// A control with the name of what it sets above it. The control gets the
+/// frame's whole width. iced's pick list wraps a label wider than itself
+/// onto a second line
+fn labelled_above<'a>(
+    name: &'static str,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    column![control_name(name), control.into()]
+        .spacing(4)
+        .into()
+}
+
+/// The dim name of what a control sets
+fn control_name<'a>(name: &'static str) -> text::Text<'a, Theme> {
+    text(name)
+        .size(theme::text::SMALL)
+        .style(theme::text::dim)
+        .wrapping(Wrapping::None)
+}
 
 /// A picker that shares its line with the rest. The keys reach it as stop
 /// `id`, and pick from `options` as its list does
@@ -994,6 +1010,9 @@ struct SectionInputs<'a, 's> {
     sources: &'s [MediaInfo],
     files: &'a HdrMetadataFiles,
     crop_detections: &'s HashMap<TrackRef, CropDetection>,
+    /// The survey's devices and the GPU picked for each encoder. The encode
+    /// section finds its device in them
+    encode_on: EncodeOnFacts<'s>,
     /// Where the keys go, for the sections' stops
     focus: &'s Focus,
 }
@@ -1008,6 +1027,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         sources,
         files,
         crop_detections,
+        encode_on,
         focus,
     } = inputs;
     let track = match pane.scope {
@@ -1090,7 +1110,17 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             let track = track?;
             let (_, probed) = probed(track)?;
             let detection = crop_detections.get(&track);
-            video_encode::view(track, probed, intents, detection, fel_default, focus)
+            let encode = intents.and_then(Intents::video_encode);
+            let device = encode.and_then(|encode| picked_device(encode_on, encode.encoder));
+            video_encode::view(
+                track,
+                probed,
+                intents,
+                device,
+                detection,
+                fel_default,
+                focus,
+            )
         }
         Offer::TrackSync { kind } => {
             let syncs: Vec<_> = (tracks.iter())
@@ -1168,7 +1198,7 @@ mod tests {
             probe,
             files,
             edit,
-            VideoEncoder::Cpu,
+            &EncodeOnPick::CPU,
         ) {
             Intents::Video(video) => video,
             other => panic!("a video track keeps its kind: {other:?}"),
@@ -1502,7 +1532,7 @@ mod tests {
 
         let on = VideoEdit::DolbyVision(true);
         let files = HdrMetadataFiles::new();
-        let Intents::Video(set) = edited(None, track(), &probe, &files, on, VideoEncoder::Cpu)
+        let Intents::Video(set) = edited(None, track(), &probe, &files, on, &EncodeOnPick::CPU)
         else {
             unreachable!()
         };
@@ -1810,9 +1840,9 @@ mod tests {
     }
 
     #[test]
-    fn picking_the_codec_that_is_set_keeps_its_crf_and_preset() {
+    fn picking_the_codec_that_is_set_keeps_its_quality_and_preset() {
         let encoded = apply(None, VideoEdit::Encode(true));
-        let tuned = apply(Some(encoded), VideoEdit::Crf(22));
+        let tuned = apply(Some(encoded), VideoEdit::Quality(22));
         let picked_again = apply(Some(tuned.clone()), VideoEdit::Codec(VideoCodec::Hevc));
         assert_eq!(picked_again, tuned);
     }

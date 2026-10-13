@@ -3,9 +3,10 @@ use iced::widget::{Id, column, row, text, text_input};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
-    FelUse, Intents, PictureCrop, Preset, ScaleToFit, TrackRef, VideoCodec, VideoEncode,
-    VideoEncoder, X265Preset,
+    FelUse, Intents, NvencPreset, PictureCrop, Preset, QualityScale, ScaleToFit, TrackRef,
+    VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
+use remuxkit_core::tools::EncodeDevice;
 
 use super::{Side, VideoEdit, fact, number, number_input};
 use crate::files::{CropDetection, describe};
@@ -36,26 +37,39 @@ fn starting_encode_to(codec: VideoCodec, encoder: VideoEncoder) -> VideoEncode {
     }
 }
 
-/// The encode the switch starts a track at, on `encoder`
-pub(super) fn starting_encode(encoder: VideoEncoder) -> VideoEncode {
-    starting_encode_to(VideoCodec::Hevc, encoder)
+/// The encode the switch starts a track at, on `encoder`. Its quality is
+/// `quality_start`, else the encoder's start
+pub(super) fn starting_encode(encoder: VideoEncoder, quality_start: Option<u8>) -> VideoEncode {
+    let encode = starting_encode_to(VideoCodec::Hevc, encoder);
+
+    VideoEncode {
+        quality: quality_start.unwrap_or(encode.quality),
+        ..encode
+    }
 }
 
-/// `encode` with `encoder` picked. The quality and the preset go back to
-/// the encoder's starting values. An encoder that lacks the codec restarts
-/// the encode at HEVC first. The crop, the size and the FEL use stay
-pub(super) fn restart_at_encoder(encode: VideoEncode, encoder: VideoEncoder) -> VideoEncode {
+/// `encode` with `encoder` picked. The quality goes to `quality_start`,
+/// else to the encoder's start. The preset goes to the encoder's start. An
+/// encoder that lacks the codec restarts the encode at HEVC first. The
+/// crop, the size and the FEL use stay
+pub(super) fn restart_at_encoder(
+    encode: VideoEncode,
+    encoder: VideoEncoder,
+    quality_start: Option<u8>,
+) -> VideoEncode {
     let encode = if encoder.ffmpeg_encoder(encode.codec).is_some() {
         encode
     } else {
         restart_at_codec(encode, VideoCodec::Hevc)
     };
+    let started = starting_encode_to(encode.codec, encoder);
 
     VideoEncode {
+        quality: quality_start.unwrap_or(started.quality),
         crop: encode.crop,
         scale: encode.scale,
         fel: encode.fel,
-        ..starting_encode_to(encode.codec, encoder)
+        ..started
     }
 }
 
@@ -73,12 +87,13 @@ pub(super) fn restart_at_codec(encode: VideoEncode, codec: VideoCodec) -> VideoE
     }
 }
 
-/// The presets the preset picker offers for `codec`, the fastest first.
-/// x265 gets `fast` to `veryslow`, and SVT-AV1 gets 10 to 2. The spec
-/// takes every preset the encoder has
-fn offered_presets(codec: VideoCodec) -> Vec<Preset> {
-    match codec {
-        VideoCodec::Hevc => {
+/// The presets the preset picker offers for `codec` on `encoder`, the
+/// fastest first. x265 gets `fast` to `veryslow`, SVT-AV1 gets 10 to 2,
+/// and NVENC gets `p4` to `p7`. Empty for an encoder without presets. The
+/// spec takes every preset the encoder has
+fn offered_presets(encoder: VideoEncoder, codec: VideoCodec) -> Vec<Preset> {
+    match (encoder, codec) {
+        (VideoEncoder::Cpu, VideoCodec::Hevc) => {
             let usual = [
                 X265Preset::Fast,
                 X265Preset::Medium,
@@ -88,7 +103,29 @@ fn offered_presets(codec: VideoCodec) -> Vec<Preset> {
             ];
             usual.map(Preset::X265).to_vec()
         }
-        VideoCodec::Av1 => (2..=10).rev().map(Preset::SvtAv1).collect(),
+        (VideoEncoder::Cpu, VideoCodec::Av1) => (2..=10).rev().map(Preset::SvtAv1).collect(),
+        (VideoEncoder::Nvenc, _) => {
+            let usual = [
+                NvencPreset::P4,
+                NvencPreset::P5,
+                NvencPreset::P6,
+                NvencPreset::P7,
+            ];
+            usual.map(Preset::Nvenc).to_vec()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The codecs the codec picker offers on `encoder`. With a `device`, they
+/// are the codecs whose trial passed on it. Without one, they are the
+/// codecs remuxkit encodes on `encoder`
+fn offered_codecs(encoder: VideoEncoder, device: Option<&EncodeDevice>) -> Vec<VideoCodec> {
+    match device {
+        Some(device) => device.codecs.clone(),
+        None => (VideoCodec::ALL.into_iter())
+            .filter(|&codec| encoder.ffmpeg_encoder(codec).is_some())
+            .collect(),
     }
 }
 
@@ -198,7 +235,7 @@ fn offered_sizes(width: u32, height: u32) -> Vec<SizeChoice> {
 
 const SWITCH: Id = Id::new("processing.video_encode");
 const CODEC: Id = Id::new("processing.video_encode.codec");
-const CRF: Id = Id::new("processing.video_encode.crf");
+const QUALITY: Id = Id::new("processing.video_encode.quality");
 const PRESET: Id = Id::new("processing.video_encode.preset");
 const DETECT: Id = Id::new("processing.video_encode.detect");
 const LEFT: Id = Id::new("processing.video_encode.left");
@@ -266,25 +303,26 @@ fn summary(source: &VideoTrack, encode: Option<VideoEncode>) -> String {
 /// Wide enough for a side of four digits
 const SIZE_FIELD_WIDTH: f32 = 50.0;
 
-/// The CRF field. A typed value the encoder does not take leaves the field
-/// as it was. An empty field is the lowest CRF the encoder takes, and that
-/// CRF shows as an empty field over its dim number. A cleared field then
-/// stays empty, and the next digit typed is the CRF's first
-fn crf_field<'a>(
+/// The quality field, on `scale`. A typed value outside the scale leaves
+/// the field as it was. An empty field is the scale's lowest value, and
+/// that value shows as an empty field over its dim number. A cleared field
+/// then stays empty, and the next digit typed is the value's first. When a
+/// higher value keeps more, the field's tooltip says so
+fn quality_field<'a>(
     focus: &Focus,
     encode: VideoEncode,
-    on_crf: impl Fn(u8) -> Message + 'a,
+    scale: &QualityScale,
+    on_quality: impl Fn(u8) -> Message + 'a,
 ) -> Element<'a, Message> {
-    // TODO: the field follows the encoder's own scale
-    let crfs = encode.encoder.quality_scale(encode.codec).range;
-    let lowest = *crfs.start();
+    let range = scale.range.clone();
+    let lowest = *range.start();
     let typed = move |text: String| {
-        let crf = match text.is_empty() {
+        let quality = match text.is_empty() {
             true => Some(lowest),
-            false => text.parse().ok().filter(|crf| crfs.contains(crf)),
+            false => text.parse().ok().filter(|quality| range.contains(quality)),
         };
 
-        on_crf(crf.unwrap_or(encode.quality))
+        on_quality(quality.unwrap_or(encode.quality))
     };
     let shown = match encode.quality == lowest {
         true => String::new(),
@@ -297,20 +335,27 @@ fn crf_field<'a>(
         .size(theme::text::MONO)
         .padding([4, 6])
         .style(theme::text_input::field);
+    let field = focus.field(FocusArea::Right, QUALITY, field);
 
-    focus.field(FocusArea::Right, CRF, field)
+    match scale.higher_keeps_more {
+        true => widgets::hinted(field, "a higher number keeps more of the picture"),
+        false => field,
+    }
 }
 
 /// The encode section of a video track: its switch, then the codec, the
-/// CRF, the preset, the crop, the size and the Bake FEL switch.
-/// `detection` is the track's crop detection that is running, or that
-/// ended without a crop. `fel_default` is the FEL use of an encode whose
-/// `fel` is `None`. A track without both layers has no `fel_default`, and
-/// no Bake FEL switch
+/// quality, the preset, the crop, the size and the Bake FEL switch.
+/// `device` is the GPU and the encoder a job encodes on. The quality field
+/// is on the device's scale. The codec picker lists the device's codecs.
+/// Without a `device`, both come from the encoder. `detection` is the
+/// track's crop detection that is running, or that ended without a crop.
+/// `fel_default` is the FEL use of an encode whose `fel` is `None`. A
+/// track without both layers has no `fel_default`, and no Bake FEL switch
 pub(super) fn view<'a>(
     track: TrackRef,
     source: &VideoTrack,
     intents: Option<&Intents>,
+    device: Option<&EncodeDevice>,
     detection: Option<&CropDetection>,
     fel_default: Option<FelUse>,
     focus: &Focus,
@@ -330,27 +375,37 @@ pub(super) fn view<'a>(
         return super::section(header, false);
     };
 
-    // TODO: the codec picker lists the codecs of the encoder's entry
-    let codec = super::picker(
-        focus,
-        CODEC,
-        VideoCodec::ALL.to_vec(),
-        Some(encode.codec),
-        move |codec| edit(VideoEdit::Codec(codec)),
-    );
-    let crf = crf_field(focus, encode, move |crf| edit(VideoEdit::Crf(crf)));
-    // TODO: the preset picker lists the encoder's presets, and hides for an
-    // encoder without them
-    // a preset set outside the picker is listed too, so the picker shows it
-    let mut presets = offered_presets(encode.codec);
+    // a codec or a preset set outside its picker is listed too, so the
+    // picker shows it
+    let mut codecs = offered_codecs(encode.encoder, device);
+    if !codecs.contains(&encode.codec) {
+        codecs.push(encode.codec);
+    }
+
+    let mut presets = offered_presets(encode.encoder, encode.codec);
     if let Some(preset) = encode.preset
         && !presets.contains(&preset)
     {
         presets.push(preset);
     }
 
-    let preset = super::picker(focus, PRESET, presets, encode.preset, move |preset| {
-        edit(VideoEdit::Preset(preset))
+    let codec = super::picker(focus, CODEC, codecs, Some(encode.codec), move |codec| {
+        edit(VideoEdit::Codec(codec))
+    });
+    // a GPU's scale is HEVC's, the one codec it encodes. The CPU's depends
+    // on the codec
+    let scale = device.map_or_else(
+        || encode.encoder.quality_scale(encode.codec),
+        |device| device.quality_scale.clone(),
+    );
+    let quality = quality_field(focus, encode, &scale, move |quality| {
+        edit(VideoEdit::Quality(quality))
+    });
+    let preset = (!presets.is_empty()).then(|| {
+        let picker = super::picker(focus, PRESET, presets, encode.preset, move |preset| {
+            edit(VideoEdit::Preset(preset))
+        });
+        super::labelled("Preset", picker)
     });
 
     let [left, right, top, bottom] = encode.crop.map_or([0; 4], PictureCrop::offsets);
@@ -408,11 +463,11 @@ pub(super) fn view<'a>(
     let body = column![
         header,
         super::labelled("Codec", codec),
-        super::labelled("CRF", crf),
-        super::labelled("Preset", preset),
-        super::labelled("Crop", detection_line),
-        crop_sides,
+        super::labelled(scale.word, quality),
     ]
+    .extend(preset)
+    .push(super::labelled("Crop", detection_line))
+    .push(crop_sides)
     .extend(failure)
     .push(super::labelled("Size", size_line))
     .extend(bake_fel)
@@ -424,7 +479,6 @@ pub(super) fn view<'a>(
 #[cfg(test)]
 mod tests {
     use remuxkit_core::probe::Track;
-    use remuxkit_core::spec::NvencPreset;
     use remuxkit_core::testing::hdr10;
 
     use super::*;
@@ -457,8 +511,8 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_starts_at_hevc_and_a_codec_at_its_own_crf_and_preset() {
-        let on = starting_encode(VideoEncoder::Cpu);
+    fn the_switch_starts_at_hevc_and_a_codec_at_its_own_quality_and_preset() {
+        let on = starting_encode(VideoEncoder::Cpu, None);
         let slow = Preset::X265(X265Preset::Slow);
         let hevc = (VideoCodec::Hevc, 18, Some(slow));
         assert_eq!((on.codec, on.quality, on.preset), hevc);
@@ -469,7 +523,7 @@ mod tests {
             (VideoCodec::Av1, 25, Some(Preset::SvtAv1(4)))
         );
         assert_eq!(restart_at_codec(av1, VideoCodec::Hevc), on);
-        assert_eq!(starting_encode(VideoEncoder::Amf).quality, 17);
+        assert_eq!(starting_encode(VideoEncoder::Amf, None).quality, 17);
     }
 
     #[test]
@@ -477,9 +531,9 @@ mod tests {
         let cropped = VideoEncode {
             crop: letterbox(276),
             fel: Some(FelUse::Composed),
-            ..starting_encode(VideoEncoder::Cpu)
+            ..starting_encode(VideoEncoder::Cpu, None)
         };
-        let nvenc = restart_at_encoder(cropped, VideoEncoder::Nvenc);
+        let nvenc = restart_at_encoder(cropped, VideoEncoder::Nvenc, Some(22));
         let p7 = Some(Preset::Nvenc(NvencPreset::P7));
         assert_eq!(
             (nvenc.encoder, nvenc.quality, nvenc.preset),
@@ -489,7 +543,7 @@ mod tests {
 
         // a GPU encodes HEVC alone, so an AV1 encode goes back to HEVC
         let av1 = restart_at_codec(cropped, VideoCodec::Av1);
-        let vulkan = restart_at_encoder(av1, VideoEncoder::Vulkan);
+        let vulkan = restart_at_encoder(av1, VideoEncoder::Vulkan, Some(16));
         assert_eq!(
             (vulkan.codec, vulkan.quality, vulkan.preset),
             (VideoCodec::Hevc, 16, None)
@@ -498,25 +552,62 @@ mod tests {
     }
 
     #[test]
-    fn the_preset_picker_offers_the_usual_presets_the_fastest_first() {
-        let shown = |codec| {
-            let presets = offered_presets(codec);
+    fn the_picks_quality_start_comes_before_the_encoders() {
+        // VA-API on an Intel GPU starts on Quick Sync's scale
+        let cpu = starting_encode(VideoEncoder::Cpu, None);
+        let restarted = restart_at_encoder(cpu, VideoEncoder::Vaapi, Some(20));
+        assert_eq!(restarted.quality, 20);
+        let started = starting_encode(VideoEncoder::Vaapi, Some(20));
+        assert_eq!(started.quality, 20);
+        assert_eq!(starting_encode(VideoEncoder::Vaapi, None).quality, 17);
+    }
+
+    #[test]
+    fn the_preset_picker_offers_the_encoders_usual_presets_the_fastest_first() {
+        let shown = |encoder, codec| {
+            let presets = offered_presets(encoder, codec);
             presets.iter().map(ToString::to_string).collect::<Vec<_>>()
         };
         assert_eq!(
-            shown(VideoCodec::Hevc),
+            shown(VideoEncoder::Cpu, VideoCodec::Hevc),
             ["fast", "medium", "slow", "slower", "veryslow"]
         );
         assert_eq!(
-            shown(VideoCodec::Av1),
+            shown(VideoEncoder::Cpu, VideoCodec::Av1),
             ["10", "9", "8", "7", "6", "5", "4", "3", "2"]
+        );
+        assert_eq!(
+            shown(VideoEncoder::Nvenc, VideoCodec::Hevc),
+            ["p4", "p5", "p6", "p7"]
+        );
+        assert!(shown(VideoEncoder::Vulkan, VideoCodec::Hevc).is_empty());
+    }
+
+    #[test]
+    fn the_codec_picker_offers_the_codecs_of_the_gpus_entry() {
+        assert_eq!(
+            offered_codecs(VideoEncoder::Cpu, None),
+            [VideoCodec::Hevc, VideoCodec::Av1]
+        );
+        assert_eq!(offered_codecs(VideoEncoder::Amf, None), [VideoCodec::Hevc]);
+        // a GPU whose trial of AV1 passed
+        let device = EncodeDevice {
+            gpu: Some("GPU".to_owned()),
+            encoder: VideoEncoder::Nvenc,
+            codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+            quality_scale: VideoEncoder::Nvenc.quality_scale(VideoCodec::Hevc),
+            encodes_by_default: true,
+        };
+        assert_eq!(
+            offered_codecs(VideoEncoder::Nvenc, Some(&device)),
+            [VideoCodec::Hevc, VideoCodec::Av1]
         );
     }
 
     #[test]
     fn the_summary_names_the_picture_the_track_has_and_becomes() {
         assert_eq!(summary(&source(), None), "HEVC 3840×2160");
-        let av1 = restart_at_codec(starting_encode(VideoEncoder::Cpu), VideoCodec::Av1);
+        let av1 = restart_at_codec(starting_encode(VideoEncoder::Cpu, None), VideoCodec::Av1);
         assert_eq!(
             summary(&source(), Some(av1)),
             "HEVC 3840×2160 → AV1 3840×2160"
@@ -525,7 +616,7 @@ mod tests {
         let cropped_and_scaled = VideoEncode {
             crop: letterbox(276),
             scale: Some(full_hd()),
-            ..starting_encode(VideoEncoder::Cpu)
+            ..starting_encode(VideoEncoder::Cpu, None)
         };
         assert_eq!(
             summary(&source(), Some(cropped_and_scaled)),
@@ -577,7 +668,7 @@ mod tests {
 
     #[test]
     fn the_size_fields_show_the_box_and_a_box_the_picture_fits_in_scales_nothing() {
-        let mut encode = starting_encode(VideoEncoder::Cpu);
+        let mut encode = starting_encode(VideoEncoder::Cpu, None);
         let own = ScaleToFit {
             width: 3840,
             height: 2160,
@@ -597,7 +688,7 @@ mod tests {
     fn a_crop_takes_back_a_scale_the_cropped_picture_fits_in() {
         let mut encode = VideoEncode {
             scale: Some(full_hd()),
-            ..starting_encode(VideoEncoder::Cpu)
+            ..starting_encode(VideoEncoder::Cpu, None)
         };
         set_crop(&mut encode, letterbox(276), &source());
         assert_eq!(

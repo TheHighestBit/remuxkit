@@ -1118,30 +1118,32 @@ mod tests {
         // the queued job waits
         app.paused = true;
         let track = spec::TrackRef::input(0);
-        let encoder = |app: &App| {
+        let encode = |app: &App| {
             let Probe::Ready(session) = &app.files.get(id).unwrap().probe else {
                 unreachable!()
             };
             let set = session.edits().spec.transform(track);
             set.and_then(spec::Intents::video_encode)
-                .map(|encode| encode.encoder)
+                .map(|encode| (encode.encoder, encode.quality))
         };
+        // the GPU's start is not the encoder's own
         let nvenc_on = |gpu: &str| {
             let pick = workbench::EncodeOnPick {
                 encoder: spec::VideoEncoder::Nvenc,
                 gpu: Some(gpu.to_owned()),
+                quality_start: Some(24),
             };
             Message::Workbench(workbench::Message::PickEncodeOn(track, pick))
         };
 
         // with the encode off, a pick sets what the encode starts on
         let _ = app.handle(nvenc_on("GPU A"));
-        assert_eq!(encoder(&app), None);
+        assert_eq!(encode(&app), None);
         let switch_on = workbench::VideoEdit::Encode(true);
         let _ = app.handle(Message::Workbench(workbench::Message::VideoEdit(
             track, switch_on,
         )));
-        assert_eq!(encoder(&app), Some(spec::VideoEncoder::Nvenc));
+        assert_eq!(encode(&app), Some((spec::VideoEncoder::Nvenc, 24)));
 
         let _ = app.handle(Message::Jobs(jobs::Message::Remux));
         let _ = app.handle(nvenc_on("GPU B"));

@@ -45,8 +45,8 @@ pub fn update(
 
     let message = match message {
         Message::PickEncodeOn(track, pick) => {
-            state.encode_starts_on = pick.encoder;
-            Message::VideoEdit(track, VideoEdit::Encoder(pick.encoder))
+            state.encode_starts_on = pick.clone();
+            Message::VideoEdit(track, VideoEdit::EncodeOn(pick))
         }
         other => other,
     };
@@ -190,7 +190,7 @@ pub fn update(
                 return Task::none();
             };
             let current = spec.transform(track);
-            let starts_on = state.encode_starts_on;
+            let starts_on = &state.encode_starts_on;
             let intents = processing::edited(current, track, probe, files, edit, starts_on);
             follow_codec(spec, parked, sources, track, |spec| {
                 set_intents(spec, track, intents);
@@ -2734,7 +2734,7 @@ mod tests {
         b.send(video_edit(VideoEdit::Encode(true)));
         let slow = Preset::X265(X265Preset::Slow);
         assert_eq!(encode(&b), Some((VideoCodec::Hevc, 18, Some(slow))));
-        b.send(video_edit(VideoEdit::Crf(22)));
+        b.send(video_edit(VideoEdit::Quality(22)));
         let slower = Preset::X265(X265Preset::Slower);
         b.send(video_edit(VideoEdit::Preset(slower)));
         assert_eq!(encode(&b), Some((VideoCodec::Hevc, 22, Some(slower))));
@@ -2761,7 +2761,7 @@ mod tests {
         assert_eq!(extracted_ext(&b).as_deref(), Some("hevc"));
 
         // a control of a section that is off changes nothing
-        b.send(video_edit(VideoEdit::Crf(30)));
+        b.send(video_edit(VideoEdit::Quality(30)));
         assert!(b.edits.spec.transforms.is_empty());
     }
 
