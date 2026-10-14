@@ -36,6 +36,7 @@ use output_map::output_map;
 pub use processing::Scope;
 #[cfg(test)]
 pub use processing::Side;
+pub(crate) use processing::encode_on_label;
 use processing::{AudioEdit, Pane, SyncField};
 pub use processing::{
     BACK, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose, VideoEdit, processing,
@@ -294,8 +295,10 @@ pub enum Message {
     /// Encode the track on this encoder, and run the encoder on this GPU.
     /// The app holds the GPU. Every job queued after the pick runs the
     /// encoder there. A pick switches no encode on. An encode switched on
-    /// after the pick starts on the encoder, at the pick's quality start
-    PickEncodeOn(TrackRef, EncodeOnPick),
+    /// after the pick starts on the encoder, at the pick's quality start.
+    /// The third value is the quality start of the entry the picker showed
+    /// before the pick
+    PickEncodeOn(TrackRef, EncodeOnPick, Option<u8>),
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),
     /// One control of an audio track's encode section says what it now

@@ -394,10 +394,10 @@ pub(super) fn view<'a>(
     });
     // a GPU's scale is HEVC's, the one codec it encodes. The CPU's depends
     // on the codec
-    let scale = device.map_or_else(
-        || encode.encoder.quality_scale(encode.codec),
-        |device| device.quality_scale.clone(),
-    );
+    let encoder_scale = encode.encoder.quality_scale(encode.codec);
+    // the row and CHANGES name the quality with the encoder's word
+    let word = encoder_scale.word;
+    let scale = device.map_or(encoder_scale, |device| device.quality_scale.clone());
     let quality = quality_field(focus, encode, &scale, move |quality| {
         edit(VideoEdit::Quality(quality))
     });
@@ -463,7 +463,7 @@ pub(super) fn view<'a>(
     let body = column![
         header,
         super::labelled("Codec", codec),
-        super::labelled(scale.word, quality),
+        super::labelled(word, quality),
     ]
     .extend(preset)
     .push(super::labelled("Crop", detection_line))

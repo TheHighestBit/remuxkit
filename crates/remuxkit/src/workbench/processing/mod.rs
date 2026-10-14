@@ -37,6 +37,7 @@ use decode_on::decode_on_picker;
 pub use dolby_vision::{Area, RpuSourceChoice};
 pub use encode::AudioEdit;
 pub(super) use encode::{audio_edited, starting_derived_encode};
+pub(crate) use encode_on::encode_on_label;
 pub use encode_on::{EncodeOnFacts, EncodeOnPick};
 use encode_on::{encode_on_picker, picked_device};
 use sync::Drafts;
@@ -52,8 +53,9 @@ pub const BACK: Id = Id::new("processing.back");
 pub enum VideoEdit {
     /// The encode switch
     Encode(bool),
-    /// An `Encode on` pick
-    EncodeOn(EncodeOnPick),
+    /// An `Encode on` pick, with the quality start of the entry the picker
+    /// showed before the pick
+    EncodeOn(EncodeOnPick, Option<u8>),
     Codec(VideoCodec),
     /// The quality field
     Quality(u8),
@@ -154,6 +156,7 @@ pub(super) fn edited(
         return Intents::Video(video);
     };
     let starts_encode = matches!(edit, VideoEdit::Encode(true) | VideoEdit::Codec(_));
+    let picks_encoder = matches!(edit, VideoEdit::EncodeOn(..));
     let encode_before = video.encode;
 
     match edit {
@@ -161,10 +164,16 @@ pub(super) fn edited(
             video.encode = on
                 .then(|| video_encode::starting_encode(starts_on.encoder, starts_on.quality_start));
         }
-        VideoEdit::EncodeOn(pick) => with_encode(&mut video, |encode| {
+        VideoEdit::EncodeOn(pick, shown_start) => with_encode(&mut video, |encode| {
             if encode.encoder != pick.encoder {
                 *encode =
                     video_encode::restart_at_encoder(*encode, pick.encoder, pick.quality_start);
+            } else if pick.quality_start != shown_start
+                && let Some(start) = pick.quality_start
+            {
+                // a GPU with another start reads the quality on another
+                // scale. VA-API on an Intel GPU reads it as Quick Sync's ICQ
+                encode.quality = start;
             }
         }),
         VideoEdit::Codec(codec) => {
@@ -337,7 +346,17 @@ pub(super) fn edited(
         }
     }
 
-    match_dolby_vision_to_encode(&mut video, probed, &probe.container, files, starts_encode);
+    // a picked encoder without the encode's codec restarts the encode at
+    // HEVC. The Dolby Vision set then follows it as it follows a new encode
+    let codec_of = |encode: Option<VideoEncode>| encode.map(|encode| encode.codec);
+    let restarts_codec = picks_encoder && codec_of(encode_before) != codec_of(video.encode);
+    match_dolby_vision_to_encode(
+        &mut video,
+        probed,
+        &probe.container,
+        files,
+        starts_encode || restarts_codec,
+    );
     match_hdr10plus_to_bake(&mut video, probed, &probe.container, encode_before);
 
     Intents::Video(video)
@@ -574,8 +593,8 @@ impl Pane {
 /// VIDEO · PROCESSING` or `‹ back · all SUBTITLES · PROCESSING`, then
 /// every transform it is offered, in one frame. `crop_detections` holds
 /// the file's crop detections, by track. A video pane ends with the
-/// `Decode on` picker in a frame of its own. A video track's pane also
-/// has the `Encode on` picker in that frame
+/// `Decode on` picker in a frame of its own. The pane of a video track that
+/// is offered an encode also has the `Encode on` picker in that frame
 pub fn processing<'a>(
     pane: &Pane,
     context: &'a PlanContext,
@@ -622,6 +641,7 @@ pub fn processing<'a>(
     .spacing(6)
     .align_y(Center);
 
+    let offers_encode = (offered.iter()).any(|offer| matches!(offer, Offer::VideoEncode { .. }));
     let inputs = SectionInputs {
         pane,
         spec,
@@ -642,8 +662,11 @@ pub fn processing<'a>(
     let mut body = column![heading, panel(column(sections))].spacing(12);
     if kind == Some(TrackKind::Video) {
         let mut pickers = column![decode_on_picker(focus, decode_on)].spacing(8);
-        // a class pane has no track to encode
-        if let Scope::Track(track) = pane.scope {
+        // a class pane has no track to encode. A bare HEVC stream is
+        // offered no encode
+        if let Scope::Track(track) = pane.scope
+            && offers_encode
+        {
             let encode = spec.transform(track).and_then(Intents::video_encode);
             pickers = pickers.push(encode_on_picker(focus, track, encode, encode_on));
         }
@@ -834,6 +857,7 @@ fn picker<'a, 'f, T>(
         on_pick: Rc::new(on_pick),
         placeholder: None,
         opens_dialog: |_| false,
+        steps: true,
     }
 }
 
@@ -849,6 +873,8 @@ struct Picker<'a, 'f, T> {
     placeholder: Option<&'a str>,
     /// The options that open a file dialog. The arrows step over them
     opens_dialog: fn(&T) -> bool,
+    /// Whether ←/→ step through the options
+    steps: bool,
 }
 
 impl<'a, T> Picker<'a, '_, T> {
@@ -862,6 +888,15 @@ impl<'a, T> Picker<'a, '_, T> {
     fn opens_dialog(self, opens_dialog: fn(&T) -> bool) -> Self {
         Picker {
             opens_dialog,
+            ..self
+        }
+    }
+
+    /// ←/→ and Ctrl+wheel leave the choice as it is. Only the picker's open
+    /// list picks
+    fn without_steps(self) -> Self {
+        Picker {
+            steps: false,
             ..self
         }
     }
@@ -880,11 +915,13 @@ where
             on_pick,
             placeholder,
             opens_dialog,
+            steps,
         } = picker;
         let choices = Choices {
             labels: options.iter().map(ToString::to_string).collect(),
             chosen: (chosen.as_ref()).and_then(|chosen| options.iter().position(|o| o == chosen)),
             opens_dialog: options.iter().map(opens_dialog).collect(),
+            steps,
             on_pick: {
                 let (options, on_pick) = (options.clone(), on_pick.clone());
                 Box::new(move |index| on_pick(options[index].clone()))
@@ -1164,6 +1201,7 @@ fn dot<'a>() -> text::Text<'a, Theme> {
 mod tests {
     use super::*;
     use remuxkit_core::probe::{BitstreamInfo, Hdr10Info, HdrMetadataFile, RpuInfo, Track};
+    use remuxkit_core::spec::VideoEncoder;
     use remuxkit_core::testing::{brighter_fel, dolby_vision_7, hdr10, info, matroska_info};
 
     /// A Matroska file holding the profile 7 FEL track
@@ -1787,11 +1825,47 @@ mod tests {
         assert!(av1.dolby_vision.is_none() && av1.hdr10plus.is_none());
 
         // HEVC converts the RPUs again
-        let hevc = apply(Some(av1), VideoEdit::Codec(VideoCodec::Hevc));
+        let converted = Some((RpuSource::Track, DvTarget::Profile81));
+        let hevc = apply(Some(av1.clone()), VideoEdit::Codec(VideoCodec::Hevc));
+        assert_eq!(source_and_target(&hevc), converted);
+
+        // so does a GPU encoder without AV1. Its pick restarts the encode at
+        // HEVC
+        let nvenc = EncodeOnPick {
+            encoder: VideoEncoder::Nvenc,
+            gpu: Some("GPU".to_owned()),
+            quality_start: Some(22),
+        };
+        let on_gpu = apply(Some(av1), VideoEdit::EncodeOn(nvenc, None));
         assert_eq!(
-            source_and_target(&hevc),
-            Some((RpuSource::Track, DvTarget::Profile81))
+            on_gpu.encode.map(|encode| encode.codec),
+            Some(VideoCodec::Hevc)
         );
+        assert_eq!(source_and_target(&on_gpu), converted);
+    }
+
+    #[test]
+    fn a_pick_of_the_encoder_on_a_gpu_of_another_scale_restarts_the_quality() {
+        let vaapi = |quality_start| EncodeOnPick {
+            encoder: VideoEncoder::Vaapi,
+            gpu: Some("GPU".to_owned()),
+            quality_start: Some(quality_start),
+        };
+        let quality = |video: &VideoIntents| video.encode.map(|encode| encode.quality);
+        // VA-API on an Intel GPU starts at Quick Sync's ICQ
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let intel = apply(Some(encoded), VideoEdit::EncodeOn(vaapi(20), None));
+        assert_eq!(quality(&intel), Some(20));
+        let typed = apply(Some(intel), VideoEdit::Quality(24));
+
+        // a GPU on the same scale keeps the typed quality
+        let same_scale = apply(
+            Some(typed.clone()),
+            VideoEdit::EncodeOn(vaapi(20), Some(20)),
+        );
+        assert_eq!(quality(&same_scale), Some(24));
+        let amd = apply(Some(typed), VideoEdit::EncodeOn(vaapi(17), Some(20)));
+        assert_eq!(quality(&amd), Some(17));
     }
 
     #[test]

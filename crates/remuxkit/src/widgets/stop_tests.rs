@@ -4,7 +4,7 @@ use iced::advanced::widget::{Id, Tree};
 use iced::advanced::{Shell, mouse};
 use iced::keyboard::key::Named;
 use iced::keyboard::{self, Key, Location, Modifiers, key};
-use iced::widget::{button, text, text_input, toggler};
+use iced::widget::{button, pick_list, text, text_input, toggler};
 use iced::{Event, Font, Pixels, Point, Rectangle, Renderer, Size};
 
 use super::stop::{Choices, StopFlags, StopKind, picker_stop, stop};
@@ -59,14 +59,32 @@ impl<M: 'static> Lone<M> {
             text: text.map(Into::into),
             repeat: false,
         });
+
+        self.update(&event, mouse::Cursor::Unavailable)
+    }
+
+    /// The messages Ctrl+wheel over the middle of the stop sends, and
+    /// whether a widget took it
+    fn command_wheel(&mut self) -> (Vec<M>, bool) {
+        let command = keyboard::Event::ModifiersChanged(Modifiers::COMMAND);
+        let _ = self.update(&Event::Keyboard(command), mouse::Cursor::Unavailable);
+        let down = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta: down });
+        let middle = self.node.bounds().center();
+
+        self.update(&wheel, mouse::Cursor::Available(middle))
+    }
+
+    /// The messages `event` sends, and whether a widget took it
+    fn update(&mut self, event: &Event, cursor: mouse::Cursor) -> (Vec<M>, bool) {
         let mut messages = Vec::new();
         let mut shell = Shell::new(&mut messages);
         let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 100.0));
         self.element.as_widget_mut().update(
             &mut self.tree,
-            &event,
+            event,
             Layout::new(&self.node),
-            mouse::Cursor::Unavailable,
+            cursor,
             &self.renderer,
             &mut clipboard::Null,
             &mut shell,
@@ -164,6 +182,7 @@ fn a_picker_steps_opens_marks_and_picks() {
         labels: vec!["a".into(), "file…".into(), "c".into()],
         chosen: Some(0),
         opens_dialog: vec![false, true, false],
+        steps: true,
         on_pick: Box::new(|index| index),
     };
     let id = Id::new("picker");
@@ -201,4 +220,59 @@ fn a_picker_steps_opens_marks_and_picks() {
     picker.redraw();
     assert_eq!(picker.press(Named::Space), (vec![], true));
     assert_eq!(picker.press(Named::Escape), (vec![], true), "closes");
+}
+
+#[test]
+fn a_picker_without_steps_picks_from_its_open_list_alone() {
+    let choices = Choices {
+        labels: vec!["a".into(), "b".into()],
+        chosen: Some(0),
+        opens_dialog: vec![false, false],
+        steps: false,
+        on_pick: Box::new(|index| index),
+    };
+    let id = Id::new("picker");
+    let mut picker = Lone::new(picker_stop(
+        id,
+        Area::Right,
+        flags(true),
+        text("a"),
+        choices,
+    ));
+
+    let nothing_picked = "taken, and nothing picked";
+    assert_eq!(
+        picker.press(Named::ArrowRight),
+        (vec![], true),
+        "{nothing_picked}"
+    );
+    assert_eq!(
+        picker.press(Named::ArrowLeft),
+        (vec![], true),
+        "{nothing_picked}"
+    );
+    assert_eq!(picker.press(Named::Enter), (vec![], true), "opens");
+    assert_eq!(picker.press(Named::ArrowDown), (vec![], true));
+    assert_eq!(picker.press(Named::Enter), (vec![1], true));
+}
+
+#[test]
+fn ctrl_wheel_steps_only_a_picker_that_steps() {
+    let wheeled = |steps: bool| {
+        let choices = Choices {
+            labels: vec!["a".into(), "b".into()],
+            chosen: Some(0),
+            opens_dialog: vec![false, false],
+            steps,
+            on_pick: Box::new(|index| index),
+        };
+        let list = pick_list(["a", "b"], Some("a"), |picked| usize::from(picked == "b"));
+        let id = Id::new("picker");
+        let mut picker = Lone::new(picker_stop(id, Area::Right, flags(true), list, choices));
+        picker.command_wheel()
+    };
+
+    assert_eq!(wheeled(true), (vec![1], true));
+    // the pane under the list scrolls instead
+    assert_eq!(wheeled(false), (vec![], false));
 }

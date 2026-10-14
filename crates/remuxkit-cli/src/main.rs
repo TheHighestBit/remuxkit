@@ -1645,6 +1645,9 @@ mod tests {
             "the encode alone names what to write"
         );
 
+        // this platform's first GPU encoder, after the CPU
+        let gpu_encoder = platform_encoders()[1];
+        let encoder = format!("0:{}", gpu_encoder.name());
         let Ok(Cli::Extract { opts, .. }) = parse(&[
             "extract",
             "in.mkv",
@@ -1657,7 +1660,7 @@ mod tests {
             "--fel",
             "0:composed",
             "--encoder",
-            "0:nvenc",
+            encoder.as_str(),
         ]) else {
             panic!("the video encode CLI options parse");
         };
@@ -1665,7 +1668,7 @@ mod tests {
         assert_eq!(opts.encode.crop.len(), 1);
         assert_eq!(opts.encode.scale.len(), 1);
         assert_eq!(opts.encode.fel, [(input(0), FelUse::Composed)]);
-        assert_eq!(opts.encode.encoder, [(input(0), VideoEncoder::Nvenc)]);
+        assert_eq!(opts.encode.encoder, [(input(0), gpu_encoder)]);
     }
 
     #[test]

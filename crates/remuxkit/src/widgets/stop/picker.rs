@@ -19,6 +19,10 @@ pub struct Choices<'a, Message> {
     pub chosen: Option<usize>,
     /// The choices that open a file dialog. ←/→ pass over them
     pub opens_dialog: Vec<bool>,
+    /// Whether ←/→ and Ctrl+wheel step through the choices. A step picks
+    /// each choice it reaches. A list whose pick changes more than its own
+    /// value does not step
+    pub steps: bool,
     /// What picking the choice at an index sends
     pub on_pick: Box<dyn Fn(usize) -> Message + 'a>,
 }
@@ -42,6 +46,8 @@ pub(super) struct Picker<'a, Message> {
     pub(super) chosen: Option<usize>,
     /// The choices that open a file dialog
     pub(super) opens_dialog: Vec<bool>,
+    /// Whether ←/→ and Ctrl+wheel step through the choices
+    pub(super) steps: bool,
     pub(super) on_pick: Box<dyn Fn(usize) -> Message + 'a>,
     pub(super) menu_class: menu::StyleFn<'a, Theme>,
 }
@@ -49,7 +55,8 @@ pub(super) struct Picker<'a, Message> {
 /// What a key does to a pick list
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PickerKey {
-    /// ←/→: pick the next choice that opens no dialog
+    /// ←/→: pick the next choice that opens no dialog, in a list that
+    /// steps
     Step {
         forward: bool,
     },
@@ -116,6 +123,7 @@ impl<Message> Stop<'_, Message> {
         let count = picker.options.len();
         match picker_key {
             PickerKey::Step { .. } | PickerKey::Open | PickerKey::Pick if repeat => {}
+            PickerKey::Step { .. } if !picker.steps => {}
             PickerKey::Step { forward } => {
                 if let Some(to) = stepped(&picker.opens_dialog, picker.chosen, forward) {
                     shell.publish((picker.on_pick)(to));

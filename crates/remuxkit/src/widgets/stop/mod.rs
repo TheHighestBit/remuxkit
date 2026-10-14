@@ -31,8 +31,8 @@ pub enum StopKind {
     /// A text field. The field takes the typing while it has iced's own
     /// focus. Enter gives that focus back after Escape took it
     Field,
-    /// A pick list. ←/→ step through its choices. Enter, Space and Alt+↓
-    /// open its list for ↑/↓
+    /// A pick list. ←/→ step through the choices of a list that steps.
+    /// Enter, Space and Alt+↓ open its list for ↑/↓
     Picker,
     /// A part of the window with keys of its own, which the app routes. It
     /// draws its ring only with `StopFlags::region_ring`, since its rows
@@ -104,6 +104,7 @@ pub fn picker_stop<'a, Message: 'a>(
         labels,
         chosen,
         opens_dialog,
+        steps,
         on_pick,
     } = choices;
     let options = (labels.into_iter().enumerate())
@@ -120,6 +121,7 @@ pub fn picker_stop<'a, Message: 'a>(
             options,
             chosen,
             opens_dialog,
+            steps,
             on_pick,
             menu_class: <Theme as menu::Catalog>::default(),
         }),
@@ -384,6 +386,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
                 }
                 StopKind::Control | StopKind::Field | StopKind::Region => {}
             }
+        }
+
+        // a closed pick list steps through its options on Ctrl+wheel
+        let wheel = matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }));
+        if wheel && self.picker.as_ref().is_some_and(|picker| !picker.steps) {
+            return;
         }
 
         self.content.as_widget_mut().update(

@@ -54,7 +54,7 @@ impl EncodeOnPick {
 
 impl std::fmt::Display for EncodeOnPick {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&entry_label(self.gpu.as_deref(), self.encoder))
+        f.write_str(&encode_on_label(self.gpu.as_deref(), self.encoder))
     }
 }
 
@@ -71,10 +71,14 @@ pub(super) fn encode_on_picker<'a>(
     let encoder = encode.map_or(facts.starts_on, |encode| encode.encoder);
     let choices = encode_on_choices(facts.devices);
     let shown = shown_pick(facts, encoder);
+    let shown_start = shown.as_ref().and_then(|shown| shown.quality_start);
+    // a pick sets the encoder's GPU for every file. Stepping with ←/→ would
+    // set it for each entry passed
     let list = super::picker(focus, ENCODE_ON, choices, shown, move |pick| {
-        Message::PickEncodeOn(track, pick)
+        Message::PickEncodeOn(track, pick, shown_start)
     })
-    .placeholder(encoder.label());
+    .placeholder(encoder.label())
+    .without_steps();
     let list = widgets::hinted(
         list,
         "a GPU encodes many times faster · it needs more bytes for the same picture",
@@ -84,7 +88,7 @@ pub(super) fn encode_on_picker<'a>(
         .flat_map(|devices| &devices.refused)
         .filter(|refusal| refusal.encoder_fits_gpu)
         .map(|refusal| {
-            let entry = widgets::mono(entry_label(refusal.gpu.as_deref(), refusal.encoder))
+            let entry = widgets::mono(encode_on_label(refusal.gpu.as_deref(), refusal.encoder))
                 .size(theme::text::SMALL)
                 .style(theme::text::dim);
             widgets::hinted(entry, refusal.reason.clone())
@@ -105,8 +109,8 @@ fn encode_on_choices(devices: Option<&Devices>) -> Vec<EncodeOnPick> {
 }
 
 /// How the picker names a GPU and an encoder: `NVIDIA GeForce RTX 3090 ·
-/// NVENC`. An encoder that picks its own GPU goes by its name alone
-fn entry_label(gpu: Option<&str>, encoder: VideoEncoder) -> String {
+/// NVENC`. Without a GPU, the encoder goes by its name alone
+pub(crate) fn encode_on_label(gpu: Option<&str>, encoder: VideoEncoder) -> String {
     match gpu {
         Some(gpu) => format!("{gpu} · {}", encoder.label()),
         None => encoder.label().to_owned(),

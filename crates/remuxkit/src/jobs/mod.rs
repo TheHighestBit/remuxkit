@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -12,12 +13,14 @@ use remuxkit_core::job::{Extracted, JobReport, Verification};
 use remuxkit_core::plan::{JobSteps, Plan, StepInfo, StepKind, StepState};
 use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::span::{Part, Role};
-use remuxkit_core::spec::{RemuxSpec, SpecError};
+use remuxkit_core::spec::{Hdr10Plus, RemuxSpec, RpuSource, SpecError, VideoEncoder, VideoIntents};
+use remuxkit_core::tools::{DecodeOn, Tools};
 
 use crate::files::{FileEntry, FileId, JobState, Probe, Run, Session, describe};
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, hairline, hinted, mono, strip};
+use crate::workbench::encode_on_label;
 
 mod queue;
 
@@ -139,7 +142,7 @@ pub fn view<'a>(
             .spacing(18)
             .into()
         }
-        Some(JobState::Queued(_)) => queued(&edits.spec, plan, focus),
+        Some(JobState::Queued(tools)) => queued(&edits.spec, plan, tools, focus),
         Some(JobState::Done { run, report, took }) => {
             finished(session, run, Ok(report.as_ref()), *took, palette, focus)
         }
@@ -209,20 +212,66 @@ fn preview<'a>(
         .into()
 }
 
-/// The job as it waits its turn: the preview, read-only, and Remove
-fn queued<'a>(spec: &'a RemuxSpec, plan: &'a Plan, focus: &Focus) -> Element<'a, Message> {
+/// The job as it waits its turn: the preview, read-only, and Remove. Below
+/// the plan stands what the job decodes and encodes on. `tools` holds the
+/// picks the job was queued with
+fn queued<'a>(
+    spec: &'a RemuxSpec,
+    plan: &'a Plan,
+    tools: &Tools,
+    focus: &Focus,
+) -> Element<'a, Message> {
     let dequeue = widgets::action("Remove from queue")
         .on_press(Message::Dequeue)
         .style(theme::button::secondary);
+    let line = |s: String| mono(s).size(theme::text::SMALL).style(theme::text::dim);
+    let runs_on = queued_on(spec, tools).into_iter().map(|s| line(s).into());
 
     column![
         output_section(spec, false, false, focus),
         changes_section(&plan.changes, false, focus).height(Fill),
-        footer(plan),
+        column![footer(plan)].extend(runs_on).spacing(3),
         focus.control(Area::Right, DEQUEUE, dequeue),
     ]
     .spacing(18)
     .into()
+}
+
+/// What a job of `spec` decodes and encodes on, by the picks in `tools`:
+/// `decode on: CPU`, `encode on: GPU A · NVENC`. An encoder without a
+/// picked GPU goes by its name. Empty for a job that decodes no video
+fn queued_on(spec: &RemuxSpec, tools: &Tools) -> Vec<String> {
+    let videos: Vec<&VideoIntents> = (spec.transforms.iter())
+        .filter_map(|transform| transform.intents.video())
+        .collect();
+    let measures = |video: &VideoIntents| {
+        let measured_rpus = (video.dolby_vision.as_ref())
+            .is_some_and(|dv| matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. }));
+        measured_rpus || video.hdr10plus == Some(Hdr10Plus::Measured)
+    };
+    let decodes = (videos.iter()).any(|video| video.encode.is_some() || measures(video));
+    if !decodes {
+        return Vec::new();
+    }
+
+    // the default decoder is found when the job runs
+    let decode_on = match &tools.decode_on {
+        DecodeOn::Default => "automatic",
+        DecodeOn::Cpu => "CPU",
+        DecodeOn::Gpu(gpu) => gpu,
+    };
+    let encoders: BTreeSet<VideoEncoder> = (videos.iter())
+        .filter_map(|video| video.encode)
+        .map(|encode| encode.encoder)
+        .collect();
+    let encode_on = encoders.into_iter().map(|encoder| {
+        let gpu = tools.encode_gpus.get(&encoder).map(String::as_str);
+        format!("encode on: {}", encode_on_label(gpu, encoder))
+    });
+
+    std::iter::once(format!("decode on: {decode_on}"))
+        .chain(encode_on)
+        .collect()
 }
 
 /// The last run's report. `session` is the file's, as it is edited now
@@ -916,7 +965,38 @@ fn heading_of<'a>(title: text::Text<'a, Theme>) -> Row<'a, Message, Theme> {
 
 #[cfg(test)]
 mod tests {
+    use remuxkit_core::spec::{Intents, TrackRef, TrackTransform};
+    use remuxkit_core::testing::{hdr10, info, nvenc_encode};
+
     use super::*;
+
+    #[test]
+    fn a_queued_job_names_what_it_decodes_and_encodes_on() {
+        let probe = info(vec![hdr10(0)]);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        let mut tools = Tools::default();
+        assert!(queued_on(&spec, &tools).is_empty(), "nothing is decoded");
+
+        spec.transforms = vec![TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(VideoIntents {
+                encode: Some(nvenc_encode()),
+                ..VideoIntents::default()
+            }),
+        }];
+        assert_eq!(
+            queued_on(&spec, &tools),
+            ["decode on: automatic", "encode on: NVENC"]
+        );
+        tools.decode_on = DecodeOn::Cpu;
+        tools
+            .encode_gpus
+            .insert(VideoEncoder::Nvenc, "GPU A".to_owned());
+        assert_eq!(
+            queued_on(&spec, &tools),
+            ["decode on: CPU", "encode on: GPU A · NVENC"]
+        );
+    }
 
     #[test]
     fn the_extract_fact_counts_what_landed() {

@@ -442,7 +442,7 @@ impl App {
                 }
 
                 // the GPU is the machine's, so it holds for every file
-                if let workbench::Message::PickEncodeOn(_, pick) = &message
+                if let workbench::Message::PickEncodeOn(_, pick, _) = &message
                     && let Some(gpu) = &pick.gpu
                 {
                     self.tools.encode_gpus.insert(pick.encoder, gpu.clone());
@@ -1133,7 +1133,7 @@ mod tests {
                 gpu: Some(gpu.to_owned()),
                 quality_start: Some(24),
             };
-            Message::Workbench(workbench::Message::PickEncodeOn(track, pick))
+            Message::Workbench(workbench::Message::PickEncodeOn(track, pick, None))
         };
 
         // with the encode off, a pick sets what the encode starts on

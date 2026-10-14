@@ -44,9 +44,9 @@ pub fn update(
     }
 
     let message = match message {
-        Message::PickEncodeOn(track, pick) => {
+        Message::PickEncodeOn(track, pick, shown_start) => {
             state.encode_starts_on = pick.clone();
-            Message::VideoEdit(track, VideoEdit::EncodeOn(pick))
+            Message::VideoEdit(track, VideoEdit::EncodeOn(pick, shown_start))
         }
         other => other,
     };
