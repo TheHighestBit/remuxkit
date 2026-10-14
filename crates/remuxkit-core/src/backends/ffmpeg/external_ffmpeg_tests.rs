@@ -8,7 +8,7 @@ use super::encode_args::tests::{encoded, encoding, source};
 use super::*;
 use crate::probe::{MediaInfo, VideoTrack};
 use crate::spec::{AudioCodec, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder};
-use crate::testing::{hevc_source, run_encode};
+use crate::testing::{hevc_source, nvenc_encode, run_encode};
 
 const RATE: usize = 48_000;
 
@@ -914,7 +914,7 @@ fn writes_the_sources_siting_into_a_gpu_encodes_stream() {
             chroma_location: Some("topleft".to_owned()),
             ..video.clone()
         };
-        let options = video_encoder_args::gpu_colour_args(VideoEncoder::Nvenc, &source, 0);
+        let options = video_encoder_args::stream_metadata_args(nvenc_encode(), &source, 0);
         let sited = dir.path().join(format!("sited.{extension}"));
         let mut args = vec!["-v", "error", "-y", "-i", utf8(&unsited), "-map", "0:0"];
         args.extend(["-c:v:0", "copy"]);

@@ -3,12 +3,11 @@ use std::path::Path;
 
 use super::file;
 use super::video_encoder_args::{
-    encode_level, encoder_args, encodes_10_bits, gpu_colour_args, gpu_frame_filters,
+    encode_level, encoder_args, encodes_10_bits, gpu_frame_filters, stream_metadata_args,
 };
-use crate::probe::{AudioTrack, ColorInfo, ExtendedSurround, TrackCommon, VideoTrack};
+use crate::probe::{AudioTrack, ExtendedSurround, TrackCommon, VideoTrack, known_colour};
 use crate::spec::{
     AudioCodec, AudioEncode, CodecEncoder, Downmix, Encode, Takes, VideoCodec, VideoEncode,
-    VideoEncoder,
 };
 
 /// The chroma sitings by ffprobe's names. zscale and ffmpeg's
@@ -16,6 +15,9 @@ use crate::spec::{
 /// its `chroma_sample_loc_type` in H.265
 pub(super) const KNOWN_SITINGS: [&str; 6] =
     ["left", "center", "topleft", "top", "bottomleft", "bottom"];
+
+/// The chroma sitings an AV1 stream can declare, by ffprobe's names
+const AV1_SITINGS: [&str; 2] = ["left", "topleft"];
 
 /// The largest FLAC frame Android's FLAC decoder takes, in bytes. Playback
 /// on Android stops at a larger frame
@@ -305,7 +307,7 @@ fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -
         args.extend([format!("-filter:v:{n}"), filters.join(",")]);
     }
 
-    args.extend(gpu_colour_args(encode.encoder, source, n));
+    args.extend(stream_metadata_args(encode, source, n));
 
     args
 }
@@ -375,54 +377,30 @@ pub(crate) fn h265_siting(source: &VideoTrack) -> Option<u8> {
     u8::try_from(at).ok()
 }
 
-/// Whether the stream or the container of `source` declares its matrix
-pub(crate) fn declares_matrix(source: &VideoTrack) -> bool {
-    declared(source, |colour| &colour.matrix).is_some()
-}
-
 /// Whether `siting` names a chroma siting by ffprobe's name. `unknown` and
 /// `unspecified` name none
 pub(crate) fn is_known_siting(siting: &str) -> bool {
     KNOWN_SITINGS.contains(&siting)
 }
 
-/// The chroma siting the stream of an encode of `source` declares. `None`
-/// when the encode leaves the siting as the decoder gave it.
-///
-/// x265 and SVT-AV1 write the siting their frames have. A scale gives the
-/// frames the source's siting. Every GPU encode's stream declares the
-/// source's siting. `hevc_metadata` writes it, and the pass writes AMF's
+/// The chroma siting the stream of an encode of `source` declares. Every
+/// encode is given the source's siting. A frame a GPU decoded has lost
+/// it. `None` when the source's siting is unknown. `None` too for an AV1
+/// encode of a siting AV1 has no value for
 pub(crate) fn encode_siting(encode: VideoEncode, source: &VideoTrack) -> Option<&str> {
-    let (_, scale) = crop_and_scale(encode, source);
-    let writes_source_siting = match encode.encoder {
-        VideoEncoder::Cpu => scale.is_some(),
-        _ => true,
-    };
+    let siting = known_siting(source)?;
 
-    known_siting(source).filter(|_| writes_source_siting)
-}
-
-/// A colour value of `source`: the stream's, else the container's.
-/// `value` picks it out of either. `None` when neither knows it
-pub(super) fn declared(
-    source: &VideoTrack,
-    value: fn(&ColorInfo) -> &Option<String>,
-) -> Option<&str> {
-    let stream = (source.bitstream.as_ref()).and_then(|bitstream| known(value(&bitstream.color)));
-
-    stream.or(known(value(&source.color)))
+    match encode.codec {
+        VideoCodec::Hevc => Some(siting),
+        VideoCodec::Av1 => AV1_SITINGS.contains(&siting).then_some(siting),
+    }
 }
 
 /// Whether ffmpeg decodes the picture of `source` as full range. The
 /// decoded frame's own range wins over the container's, as in
 /// `container_colour_filter`
 pub(crate) fn decodes_full_range(source: &VideoTrack) -> bool {
-    declared(source, |colour| &colour.range) == Some("pc")
-}
-
-/// A colour value a probe gives, unless it is `unknown`
-fn known(value: &Option<String>) -> Option<&str> {
-    value.as_deref().filter(|value| *value != "unknown")
+    source.declared_colour(|colour| &colour.range) == Some("pc")
 }
 
 /// The filters on the picture that a measurement of `source` reads. They
@@ -449,8 +427,8 @@ fn container_colour_filter(source: &VideoTrack) -> Option<String> {
     ];
     let params: Vec<String> = declared
         .into_iter()
-        .filter(|(_, _, frame)| known(frame).is_none())
-        .filter_map(|(param, container, _)| Some(format!("{param}={}", known(container)?)))
+        .filter(|(_, _, frame)| known_colour(frame).is_none())
+        .filter_map(|(param, container, _)| Some(format!("{param}={}", known_colour(container)?)))
         .collect();
 
     (!params.is_empty()).then(|| format!("setparams={}", params.join(":")))
@@ -477,8 +455,8 @@ pub(super) fn muxer(track: &EncodedTrack) -> &'static str {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::probe::{BitstreamInfo, ContainerCrop, Track};
-    use crate::spec::{PictureCrop, Preset, ScaleToFit, X265Preset};
+    use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track};
+    use crate::spec::{PictureCrop, Preset, ScaleToFit, VideoEncoder, X265Preset};
 
     pub(crate) fn strs(args: &[OsString]) -> Vec<&str> {
         args.iter().map(|a| a.to_str().unwrap()).collect()
@@ -570,12 +548,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// A 10-bit picture of 3840 by 2160 pixels with topleft chroma, whose
-    /// matrix is declared
+    /// A 10-bit picture of 3840 by 2160 pixels with topleft chroma and
+    /// declared colour
     fn topleft_picture() -> VideoTrack {
         VideoTrack {
             pix_fmt: Some("yuv420p10le".to_owned()),
             color: ColorInfo {
+                primaries: Some("bt2020".to_owned()),
+                transfer: Some("smpte2084".to_owned()),
                 matrix: Some("bt2020nc".to_owned()),
                 ..ColorInfo::default()
             },
@@ -650,22 +630,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_stream_of_a_gpu_encode_declares_the_sources_siting() {
+    fn the_stream_of_every_encode_declares_the_sources_siting() {
         let source = topleft_picture();
-        let vulkan = VideoEncode {
-            scale: None,
-            ..scaled_vulkan_encode()
-        };
-        assert_eq!(encode_siting(vulkan, &source), Some("topleft"));
-        // the pass writes AMF's
-        let amf = VideoEncode {
-            encoder: VideoEncoder::Amf,
-            ..vulkan
-        };
-        assert_eq!(encode_siting(amf, &source), Some("topleft"));
+        let x265 = x265(18, X265Preset::Slow);
+        assert_eq!(encode_siting(x265, &source), Some("topleft"));
 
-        // an unscaled x265 encode's stream keeps the decoder's
-        assert_eq!(encode_siting(x265(18, X265Preset::Slow), &source), None);
+        // AV1 has no value for a center siting
+        let av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            ..x265
+        };
+        assert_eq!(encode_siting(av1, &source), Some("topleft"));
+        let center = VideoTrack {
+            chroma_location: Some("center".to_owned()),
+            ..source
+        };
+        assert_eq!(encode_siting(av1, &center), None);
+        assert_eq!(encode_siting(x265, &center), Some("center"));
     }
 
     #[test]

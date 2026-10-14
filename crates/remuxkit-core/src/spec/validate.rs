@@ -2181,6 +2181,7 @@ mod tests {
             level6: None,
             mapped: true,
             el_units: false,
+            rpus_in_access_unit: 1,
         }
     }
 
@@ -3310,6 +3311,7 @@ mod tests {
                 level6: None,
                 mapped,
                 el_units: false,
+                rpus_in_access_unit: 1,
             },
         }
     }

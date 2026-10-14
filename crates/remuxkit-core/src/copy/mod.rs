@@ -10,7 +10,7 @@ use std::{fs, io, thread};
 
 use piped_encode::{Killer, PipedEncode};
 
-use crate::backends::ffmpeg::{StepEncoder, step_decoder, step_encoder};
+use crate::backends::ffmpeg::{StepEncoder, step_decoder, step_encoders};
 use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::job::{JobError, JobOutcome};
@@ -192,18 +192,21 @@ pub(crate) fn rewrite(
 }
 
 /// `rewrite` as a job's work. A copy that encodes video resolves its
-/// decoder and its encoder first. The decoder is the one
-/// `Tools::decode_on` picks. The encoder runs on the GPU
-/// `Tools::encode_gpus` names for it. The job is sent both names. Validate
-/// allows one GPU encoder per file. Every GPU encode of the copy runs on
-/// the encoder's GPU
+/// decoder and its encoders first. The decoder is the one
+/// `Tools::decode_on` picks. A GPU encoder runs on the GPU
+/// `Tools::encode_gpus` names for it. The job is sent the decoder's name
+/// and every encoder's. Validate allows one GPU encoder per file. Every
+/// GPU encode of the copy runs on the encoder's GPU
 pub(crate) fn run(job: &Rewrite, tools: &Tools, sink: &Sink) -> Result<JobOutcome, JobError> {
     let ffmpeg = &tools.ffmpeg;
-    let encoders = job.encodes.iter().filter_map(|encoding| encoding.encoder);
-    let (decoder_args, resolved) = match CodecEncoder::of_step(encoders) {
-        Some(encoder) => {
+    let encoders: Vec<CodecEncoder> = (job.encodes.iter())
+        .filter_map(|encoding| encoding.encoder)
+        .collect();
+    let (decoder_args, resolved) = match CodecEncoder::of_step(encoders.iter().copied()) {
+        Some(opened) => {
             let decoder = step_decoder(ffmpeg, &tools.decode_on, sink.cancel())?;
-            let resolved = step_encoder(ffmpeg, &tools.encode_gpus, encoder, sink.cancel())?;
+            let gpus = &tools.encode_gpus;
+            let resolved = step_encoders(ffmpeg, gpus, opened, &encoders, sink.cancel())?;
             sink.decoder(decoder.name);
             sink.encoder(resolved.name.clone());
             (decoder.args, Some(resolved))

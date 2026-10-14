@@ -398,6 +398,7 @@ mod tests {
                     }),
                     mapped: true,
                     el_units: false,
+                    rpus_in_access_unit: 1,
                 }),
                 HdrFormat::DolbyVision(DvProfile::P7)
             )

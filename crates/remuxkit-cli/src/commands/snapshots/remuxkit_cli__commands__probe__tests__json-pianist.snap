@@ -151,7 +151,8 @@ expression: json_report(&info)
             "max_frame_average_light_level": 114
           },
           "mapped": false,
-          "el_units": false
+          "el_units": false,
+          "rpus_in_access_unit": 1
         },
         "header": {
           "default_duration": 41708333,

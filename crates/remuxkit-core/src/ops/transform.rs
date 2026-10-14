@@ -1329,6 +1329,14 @@ fn rpu_check(
         return out;
     }
 
+    // VideoToolbox wrote RPUs of its own beside the carried ones
+    if let Some(rpu) = rpu
+        && rpu.rpus_in_access_unit > 1
+    {
+        let actual = rpu.rpus_in_access_unit.to_string();
+        out.push(diverged("RPUs of a frame", "1".to_owned(), actual));
+    }
+
     let number = expected.map(DvProfile::number);
     if let Some(number) = number
         && rpu.map(|r| r.profile) != Some(number)
@@ -1849,6 +1857,7 @@ mod tests {
             level6: None,
             mapped: false,
             el_units: false,
+            rpus_in_access_unit: 1,
         };
         let mut files = HdrMetadataFiles::new();
         files.insert(

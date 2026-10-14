@@ -55,6 +55,7 @@ pub(crate) fn describe(rpu: &DoviRpu) -> RpuInfo {
         level6,
         mapped: rpu.rpu_data_mapping.as_ref().is_some_and(mapped),
         el_units: false,
+        rpus_in_access_unit: 1,
     }
 }
 
@@ -274,6 +275,7 @@ mod tests {
                 }),
                 mapped: true,
                 el_units: false,
+                rpus_in_access_unit: 1,
             }
         );
 

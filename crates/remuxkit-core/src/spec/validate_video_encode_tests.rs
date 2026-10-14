@@ -498,6 +498,7 @@ fn an_rpu_file_on_an_encoded_profile_7_track_names_no_layer() {
             level6: None,
             mapped: false,
             el_units: false,
+            rpus_in_access_unit: 1,
         },
     };
     let from_file = VideoIntents {
@@ -575,6 +576,7 @@ fn a_bake_composes_by_the_tracks_own_rpus() {
             level6: None,
             mapped: true,
             el_units: false,
+            rpus_in_access_unit: 1,
         },
     };
     let from_file = |encode| VideoIntents {

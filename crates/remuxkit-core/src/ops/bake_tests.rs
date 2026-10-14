@@ -265,7 +265,7 @@ fn a_gpu_bake_that_carries_nothing_gets_its_static_values_from_a_pass() {
     };
     let muxed = PathBuf::from("out.mkv.remuxkit-tmp.1.mkv");
     assert_eq!(pass.encoded, (muxed, 1));
-    // NVENC's siting and matrix go through hevc_metadata
+    // NVENC's siting and colour go through hevc_metadata
     let patch = GpuStreamPatch {
         static_hdr10: Some(baked_static_hdr10(&probe)),
         sps_colour: None,

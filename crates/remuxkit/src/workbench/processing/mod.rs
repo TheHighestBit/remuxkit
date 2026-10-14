@@ -1432,6 +1432,7 @@ mod tests {
                 level6,
                 mapped: false,
                 el_units: false,
+                rpus_in_access_unit: 1,
             };
             let file = Ok(HdrMetadataFile::Rpu { count: 10, first });
             HdrMetadataFiles::from([(path.clone(), file)])

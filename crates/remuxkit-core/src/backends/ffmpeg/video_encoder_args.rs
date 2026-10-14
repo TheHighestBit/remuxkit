@@ -1,7 +1,9 @@
 use std::ffi::OsString;
 
-use super::encode_args::{declares_matrix, h265_siting, known_siting};
-use crate::gpu_stream::UNSPECIFIED_MATRIX;
+use hevc_parser::hevc::NAL_UNSPEC62;
+
+use super::encode_args::{encode_siting, h265_siting};
+use crate::gpu_stream::{UNSPECIFIED_COLOUR, UnspecifiedColour};
 use crate::probe::VideoTrack;
 use crate::spec::{VideoEncode, VideoEncoder};
 
@@ -147,39 +149,63 @@ pub(super) fn gpu_frame_filters(encoder: VideoEncoder, ten_bit: bool) -> Vec<Str
     filters
 }
 
-/// The arguments that write the chroma siting and the matrix of `source`
-/// into the stream of a GPU encode by `encoder`. The encode is the
-/// output's `n`th video encode. Empty for a CPU encode.
+/// The arguments that write the chroma siting of `source` into the stream
+/// of `encode`. The encode is the output's `n`th video encode. A GPU
+/// encode's arguments also declare the colour values `source` leaves
+/// undeclared as unspecified. They take VideoToolbox's own RPUs out of
+/// its stream.
 ///
-/// NVENC, AMF, Quick Sync and VideoToolbox write no siting of their own. A
-/// frame that ffmpeg converts to P010 has lost its siting.
-/// `-chroma_sample_location` sets the siting in the encoder and in the
-/// container. `hevc_metadata` writes the siting into the stream's
-/// parameter sets. For a source with no declared matrix, the filter also
-/// writes the matrix as unspecified. Every GPU encode is an HEVC encode
-pub(super) fn gpu_colour_args(encoder: VideoEncoder, source: &VideoTrack, n: usize) -> Vec<String> {
-    if !encoder.on_gpu() {
-        return Vec::new();
-    }
-
+/// A frame that ffmpeg converts from P010 has lost its siting. A frame a
+/// GPU decoded is such a frame. `-chroma_sample_location` sets the siting
+/// in the encoder and in the container. x265 and SVT-AV1 write it into the
+/// stream. NVENC, AMF, Quick Sync and VideoToolbox write no siting of their
+/// own. `hevc_metadata` writes the siting and the unspecified values into
+/// a GPU encode's parameter sets. The pass writes AMF's. Every GPU encode
+/// is an HEVC encode
+pub(super) fn stream_metadata_args(
+    encode: VideoEncode,
+    source: &VideoTrack,
+    n: usize,
+) -> Vec<String> {
     let mut args = Vec::new();
-    let mut fields = Vec::new();
-    if let Some(siting) = known_siting(source) {
+    if let Some(siting) = encode_siting(encode, source) {
         args.extend([format!("-chroma_sample_location:v:{n}"), siting.to_owned()]);
     }
 
+    let encoder = encode.encoder;
+    if !encoder.on_gpu() {
+        return args;
+    }
+
+    let mut filters = Vec::new();
+    // VideoToolbox writes RPUs of its own into an HLG stream. A carried
+    // RPU would then be the frame's second
+    if encoder == VideoEncoder::VideoToolbox {
+        filters.push(format!("filter_units=remove_types={NAL_UNSPEC62}"));
+    }
+
+    let mut fields = Vec::new();
     if let Some(siting_type) = h265_siting(source) {
         fields.push(format!("chroma_sample_loc_type={siting_type}"));
     }
 
-    if !declares_matrix(source) {
-        fields.push(format!("matrix_coefficients={UNSPECIFIED_MATRIX}"));
+    let names = [
+        "colour_primaries",
+        "transfer_characteristics",
+        "matrix_coefficients",
+    ];
+    let unspecified = UnspecifiedColour::of(source).in_vui_order();
+    let unspecified_fields = (names.into_iter().zip(unspecified))
+        .filter(|&(_, unspecified)| unspecified)
+        .map(|(field, _)| format!("{field}={UNSPECIFIED_COLOUR}"));
+    fields.extend(unspecified_fields);
+
+    if !fields.is_empty() && goes_through_hevc_metadata(encoder) {
+        filters.push(format!("hevc_metadata={}", fields.join(":")));
     }
 
-    // the pass writes AMF's siting and matrix
-    if !fields.is_empty() && goes_through_hevc_metadata(encoder) {
-        let filter = format!("hevc_metadata={}", fields.join(":"));
-        args.extend([format!("-bsf:v:{n}"), filter]);
+    if !filters.is_empty() {
+        args.extend([format!("-bsf:v:{n}"), filters.join(",")]);
     }
 
     args
@@ -268,9 +294,11 @@ mod tests {
         }
     }
 
-    /// `uhd_picture` at 10 bits, with a declared matrix and `siting`
+    /// `uhd_picture` at 10 bits, with declared colour and `siting`
     fn declared_picture(siting: Option<&str>) -> VideoTrack {
         let colour = ColorInfo {
+            primaries: Some("bt2020".to_owned()),
+            transfer: Some("smpte2084".to_owned()),
             matrix: Some("bt2020nc".to_owned()),
             ..ColorInfo::default()
         };
@@ -415,10 +443,13 @@ mod tests {
     }
 
     #[test]
-    fn a_gpu_encode_writes_the_sources_siting_and_an_undeclared_matrix_into_its_stream() {
+    fn an_encode_writes_the_sources_siting_and_a_gpu_encode_its_undeclared_colour() {
+        let args = |encoder, source: &VideoTrack, n| {
+            stream_metadata_args(hevc_encode(encoder, 22, None), source, n)
+        };
         let topleft = declared_picture(Some("topleft"));
         assert_eq!(
-            gpu_colour_args(VideoEncoder::Vulkan, &topleft, 1),
+            args(VideoEncoder::Vulkan, &topleft, 1),
             [
                 "-chroma_sample_location:v:1",
                 "topleft",
@@ -436,24 +467,21 @@ mod tests {
             ("bottom", 5),
         ];
         for (siting, number) in h265 {
-            let args = gpu_colour_args(VideoEncoder::Vulkan, &declared_picture(Some(siting)), 0);
+            let written = args(VideoEncoder::Vulkan, &declared_picture(Some(siting)), 0);
             let filter = format!("hevc_metadata=chroma_sample_loc_type={number}");
-            assert_eq!(args[3], filter, "{siting}");
+            assert_eq!(written[3], filter, "{siting}");
         }
 
-        // a matrix the stream declares is enough
-        let stream_matrix = VideoTrack {
+        // colour the stream declares is enough
+        let stream_colour = VideoTrack {
             color: ColorInfo::default(),
             bitstream: Some(BitstreamInfo {
-                color: ColorInfo {
-                    matrix: Some("bt2020nc".to_owned()),
-                    ..ColorInfo::default()
-                },
+                color: declared_picture(None).color,
                 ..BitstreamInfo::default()
             }),
             ..declared_picture(None)
         };
-        assert!(gpu_colour_args(VideoEncoder::Vulkan, &stream_matrix, 0).is_empty());
+        assert!(args(VideoEncoder::Vulkan, &stream_colour, 0).is_empty());
 
         let undeclared = VideoTrack {
             color: ColorInfo {
@@ -464,31 +492,58 @@ mod tests {
             ..uhd_picture()
         };
         assert_eq!(
-            gpu_colour_args(VideoEncoder::Vulkan, &undeclared, 0),
+            args(VideoEncoder::Vulkan, &undeclared, 0),
             [
                 "-chroma_sample_location:v:0",
                 "left",
                 "-bsf:v:0",
-                "hevc_metadata=chroma_sample_loc_type=0:matrix_coefficients=2",
+                "hevc_metadata=chroma_sample_loc_type=0:colour_primaries=2:\
+                 transfer_characteristics=2:matrix_coefficients=2",
             ]
         );
         let unsited = VideoTrack {
             chroma_location: Some("unspecified".to_owned()),
+            color: ColorInfo {
+                primaries: Some("bt709".to_owned()),
+                transfer: Some("bt709".to_owned()),
+                ..ColorInfo::default()
+            },
             ..undeclared.clone()
         };
         assert_eq!(
-            gpu_colour_args(VideoEncoder::Vulkan, &unsited, 0),
+            args(VideoEncoder::Vulkan, &unsited, 0),
             ["-bsf:v:0", "hevc_metadata=matrix_coefficients=2"]
         );
 
         // AMF's extradata stops the filter
         assert_eq!(
-            gpu_colour_args(VideoEncoder::Amf, &undeclared, 0),
+            args(VideoEncoder::Amf, &undeclared, 0),
             ["-chroma_sample_location:v:0", "left"]
         );
 
-        // x265 writes both itself
-        assert!(gpu_colour_args(VideoEncoder::Cpu, &undeclared, 0).is_empty());
+        // x265 writes the siting itself, and declares no colour of its own
+        assert_eq!(
+            args(VideoEncoder::Cpu, &undeclared, 0),
+            ["-chroma_sample_location:v:0", "left"]
+        );
+    }
+
+    #[test]
+    fn videotoolboxs_own_rpus_are_taken_out_of_its_stream() {
+        let encode = hevc_encode(VideoEncoder::VideoToolbox, 70, None);
+        assert_eq!(
+            stream_metadata_args(encode, &declared_picture(Some("topleft")), 0),
+            [
+                "-chroma_sample_location:v:0",
+                "topleft",
+                "-bsf:v:0",
+                "filter_units=remove_types=62,hevc_metadata=chroma_sample_loc_type=2",
+            ]
+        );
+        assert_eq!(
+            stream_metadata_args(encode, &declared_picture(None), 0),
+            ["-bsf:v:0", "filter_units=remove_types=62"]
+        );
     }
 
     #[test]

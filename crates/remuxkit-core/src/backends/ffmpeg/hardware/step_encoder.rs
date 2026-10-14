@@ -17,7 +17,8 @@ pub(crate) struct StepEncoder {
     /// the CPU
     pub(crate) device_args: Vec<OsString>,
     /// How a job names the encoder: `NVIDIA GeForce RTX 3090 (NVENC)`,
-    /// `CPU (x265)`, `VideoToolbox`
+    /// `CPU (x265)`, `VideoToolbox`. A step with two encoders goes by
+    /// both: `VideoToolbox, CPU (x265)`
     pub(crate) name: String,
     /// The quality level a Vulkan encode on the GPU runs at, in place of
     /// the level its arguments give. `None` keeps their level
@@ -57,22 +58,57 @@ pub(crate) fn step_encoder(
     encoder: CodecEncoder,
     cancel: &AtomicBool,
 ) -> Result<StepEncoder, JobError> {
-    let CodecEncoder { encoder, codec } = encoder;
     if !encoder.on_gpu() {
-        let library = encoder.codec_encoder_name(codec);
         return Ok(StepEncoder {
             device_args: Vec::new(),
-            name: format!("{} ({library})", encoder.label()),
+            name: library_name(encoder),
             vulkan_quality_level: None,
         });
     }
 
+    let encoder = encoder.encoder;
     let wanted = encode_gpus.get(&encoder).map(String::as_str);
     match hardware_encoder(ffmpeg, encoder, wanted, cancel) {
         Ok(found) => Ok(found),
         Err(_) if cancel.load(Relaxed) => Err(JobError::Cancelled),
         Err(reason) => Err(JobError::EncodeGpu { reason }),
     }
+}
+
+/// The resolved encoder of a step whose video tracks `encoders` encode.
+/// It is `step_encoder` of `opened`, the encoder `CodecEncoder::of_step`
+/// picks. Its name lists each of `encoders` once. Validate allows one GPU
+/// encoder in a file. Each other encoder is then the CPU's
+pub(crate) fn step_encoders(
+    ffmpeg: &Path,
+    encode_gpus: &BTreeMap<VideoEncoder, String>,
+    opened: CodecEncoder,
+    encoders: &[CodecEncoder],
+    cancel: &AtomicBool,
+) -> Result<StepEncoder, JobError> {
+    let mut resolved = step_encoder(ffmpeg, encode_gpus, opened, cancel)?;
+    let mut names = vec![resolved.name.clone()];
+    for &encoder in encoders.iter().filter(|&&encoder| encoder != opened) {
+        let name = library_name(encoder);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    resolved.name = names.join(", ");
+
+    Ok(resolved)
+}
+
+/// How a job names `encoder` by its library: `CPU (x265)`
+fn library_name(encoder: CodecEncoder) -> String {
+    let CodecEncoder { encoder, codec } = encoder;
+
+    format!(
+        "{} ({})",
+        encoder.label(),
+        encoder.codec_encoder_name(codec)
+    )
 }
 
 /// The GPU that `encoder` encodes HEVC on, with the arguments that open
@@ -229,6 +265,7 @@ mod tests {
     use super::super::tests::gpu;
     use super::*;
     use crate::spec::VideoCodec;
+    use crate::testing::x265_encode;
 
     /// The `-init_hw_device` arguments a passing trial gives the GPU at
     /// `at`, in these tests
@@ -402,6 +439,21 @@ mod tests {
         };
         assert_eq!(cpu(VideoCodec::Hevc), x265);
         assert_eq!(cpu(VideoCodec::Av1).name, "CPU (SVT-AV1)");
+    }
+
+    #[test]
+    fn a_step_is_named_after_each_of_its_encoders_once() {
+        let x265 = x265_encode().codec_encoder();
+        let svt_av1 = CodecEncoder {
+            codec: VideoCodec::Av1,
+            ..x265
+        };
+        // no ffmpeg runs
+        let ffmpeg = Path::new("no ffmpeg here");
+        let cancel = AtomicBool::new(false);
+        let encoders = [x265, svt_av1, x265];
+        let resolved = step_encoders(ffmpeg, &BTreeMap::new(), x265, &encoders, &cancel);
+        assert_eq!(resolved.unwrap().name, "CPU (x265), CPU (SVT-AV1)");
     }
 
     #[test]

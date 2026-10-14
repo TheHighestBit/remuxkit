@@ -1,7 +1,7 @@
 use super::encode::{LENGTH_SLACK_SECS, START_SLACK_SECS, length_bounds};
 use crate::backends::ffmpeg::{MOST_REORDERED_FRAMES, encode_siting, is_known_siting};
 use crate::job::Divergence;
-use crate::probe::{Hdr10Info, MasteringPrimaries, Rational, VideoTrack};
+use crate::probe::{ColourValue, Hdr10Info, MasteringPrimaries, Rational, VideoTrack};
 use crate::spec::VideoEncode;
 
 /// How far the display aspect of an encoded picture may be from its
@@ -114,13 +114,33 @@ pub(super) fn check(
         push_if_different(&mut out, field, expected.as_ref(), actual.as_ref());
     }
 
-    let expected_siting = encode_siting(*encode, source).or_else(|| stream_siting(source));
-    push_if_different(
-        &mut out,
-        "chroma siting in the stream",
-        expected_siting,
-        stream_siting(written),
-    );
+    // an encoder may declare colour the source leaves undeclared. AMF
+    // wrote PQ and BT.2020 into the stream of such a 10-bit picture
+    let values: [(&str, ColourValue); 3] = [
+        ("colour primaries", |colour| &colour.primaries),
+        ("colour transfer", |colour| &colour.transfer),
+        ("colour matrix", |colour| &colour.matrix),
+    ];
+    for (field, value) in values {
+        if source.declared_colour(value).is_none()
+            && let Some(actual) = written.declared_colour(value)
+        {
+            out.push(diverged(field, "unknown".to_owned(), actual.to_owned()));
+        }
+    }
+
+    // a first frame without a known siting has lost the source's. An AV1
+    // stream that lost it declares no siting at all
+    if let (Some(expected), Some(frame)) = (encode_siting(*encode, source), &written.bitstream) {
+        let actual = (frame.chroma_location.as_deref())
+            .filter(|siting| is_known_siting(siting))
+            .unwrap_or("unspecified");
+        if actual != expected {
+            let field = "chroma siting in the stream";
+            out.push(diverged(field, expected.to_owned(), actual.to_owned()));
+        }
+    }
+
     push_if_different(
         &mut out,
         "HEVC profile",
@@ -221,14 +241,6 @@ fn display_aspect(sample_aspect: Option<Rational>, (width, height): (u32, u32)) 
     let pixel = sample_aspect?.to_f64()?;
 
     (height > 0).then(|| f64::from(width) * pixel / f64::from(height))
-}
-
-/// The chroma siting the first frame of `video` carries. `None` when the
-/// probe read no frame, or the siting is unknown
-fn stream_siting(video: &VideoTrack) -> Option<&str> {
-    let siting = video.bitstream.as_ref()?.chroma_location.as_deref();
-
-    siting.filter(|siting| is_known_siting(siting))
 }
 
 /// The HEVC profile a 4:2:0 HEVC picture of `video`'s bit depth is
@@ -476,6 +488,15 @@ mod tests {
         *video
     }
 
+    /// The first frame of an encode of `source()`. Every encode writes the
+    /// source's siting into its stream
+    fn encoded_frame() -> BitstreamInfo {
+        BitstreamInfo {
+            chroma_location: Some("topleft".to_owned()),
+            ..BitstreamInfo::default()
+        }
+    }
+
     fn lines(
         encode: VideoEncode,
         source: &VideoTrack,
@@ -535,7 +556,7 @@ mod tests {
     fn the_static_values_the_written_track_lacks_are_lost() {
         let mut bare = source();
         bare.hdr10 = None;
-        bare.bitstream = Some(BitstreamInfo::default());
+        bare.bitstream = Some(encoded_frame());
         assert_eq!(
             kept(x265_encode(), &bare),
             [
@@ -626,7 +647,7 @@ mod tests {
         });
         // mkvmerge wrote the values into the container all the same
         let mut written = source();
-        written.bitstream = Some(BitstreamInfo::default());
+        written.bitstream = Some(encoded_frame());
         assert_eq!(
             lines(x265_encode(), &framed, &written, Some(0.0)),
             ["static HDR10 in the stream: expected present, got (none)"]
@@ -827,7 +848,7 @@ mod tests {
                 max_cll: Some(300),
                 ..source().hdr10.unwrap()
             }),
-            ..BitstreamInfo::default()
+            ..encoded_frame()
         });
         assert_eq!(
             kept(x265_encode(), &written),
@@ -844,7 +865,7 @@ mod tests {
         };
         written.bitstream = Some(BitstreamInfo {
             hdr10: Some(light_level),
-            ..BitstreamInfo::default()
+            ..encoded_frame()
         });
         assert_eq!(kept(x265_encode(), &written), Vec::<String>::new());
     }

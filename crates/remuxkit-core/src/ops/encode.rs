@@ -8,8 +8,8 @@ use crate::backends::mkvextract;
 use crate::job::Divergence;
 use crate::probe::{AudioTrack, MediaInfo, TrackCommon};
 use crate::spec::{
-    AudioCodec, AudioEncode, CodecEncoder, Destination, Encode, Extraction, Intents, RemuxSpec,
-    TrackRef, TrackSelection,
+    AudioCodec, AudioEncode, Destination, Encode, Extraction, Intents, RemuxSpec, TrackRef,
+    TrackSelection,
 };
 
 /// How far an encoded track's length may be from its source's, in seconds
@@ -202,7 +202,7 @@ pub(crate) fn add(
                 .reduce(f64::max),
             tracks,
             counted,
-            encoder: CodecEncoder::of_step(video_encoders),
+            encoders: video_encoders.collect(),
         },
         reads: vec![input.to_owned()],
         writes: scratch.iter().cloned().chain(files).collect(),

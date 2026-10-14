@@ -370,15 +370,20 @@ fn is_aud(nal: Nal) -> bool {
     nal.first().is_some_and(|b| b >> 1 == NAL_AUD)
 }
 
-/// The NAL units of a stream's first access unit, with the parameter sets
-/// a decoder needs before it. A unit that carries its own comes back as
-/// it is. Otherwise `parameter_sets`, the configuration record's, go in
-/// front of it, behind its access unit delimiter if it opens with one
+/// The NAL units of an access unit, with the parameter sets a decoder
+/// needs before it. `first` says whether the unit opens the stream. The
+/// first unit needs them. A decoder that starts at an IRAP needs them
+/// there too. A unit that carries its own comes back as it is. So does a
+/// unit that needs none. Otherwise `parameter_sets`, the configuration
+/// record's, go in front of it, behind its access unit delimiter if it
+/// opens with one
 pub(super) fn with_parameter_sets<'a>(
     nals: Vec<Nal<'a>>,
+    first: bool,
     parameter_sets: &'a [NalBuf],
 ) -> Vec<Nal<'a>> {
-    if nals.iter().any(|nal| is_parameter_set(nal)) {
+    let needs_them = first || is_irap(&nals);
+    if !needs_them || nals.iter().any(|nal| is_parameter_set(nal)) {
         return nals;
     }
 
@@ -395,8 +400,8 @@ pub(super) fn with_parameter_sets<'a>(
 }
 
 /// One pass over the HEVC track `track` of the Matroska file `input`.
-/// When the first block carries no parameter sets, the record's go out
-/// in front of it. Each block is one access unit
+/// The record's parameter sets go out in front of the first block and of
+/// each IRAP that carries none. Each block is one access unit
 pub(crate) fn matroska<W: NalWriter>(
     input: &Path,
     track: Option<u64>,
@@ -417,10 +422,7 @@ pub(crate) fn matroska<W: NalWriter>(
         pass.placed(timestamps.push(block.timestamp, is_irap(&block.nals)))?;
         pass.begin_unit(decoded)?;
 
-        let nals = match decoded {
-            0 => with_parameter_sets(block.nals, &parameter_sets),
-            _ => block.nals,
-        };
+        let nals = with_parameter_sets(block.nals, decoded == 0, &parameter_sets);
         for nal in nals {
             pass.nal(nal)?;
         }

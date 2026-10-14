@@ -9,7 +9,7 @@ use super::*;
 use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
 use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
 use crate::gpu_stream::tests::{CENTER_UNSPECIFIED, P3_1000_PATCH, TOPLEFT_PATCH};
-use crate::gpu_stream::{GpuStreamPatch, UNSPECIFIED_MATRIX};
+use crate::gpu_stream::{GpuStreamPatch, UNSPECIFIED_COLOUR};
 use crate::probe::Track;
 use crate::spec::{
     ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
@@ -69,7 +69,8 @@ fn top_and_bottom_offsets(nal: Nal) -> (u16, u16) {
 
 /// A carry of `source.mkv` across `encoded.mkv` in `dir`. It writes
 /// `carried.hevc` and `times.txt`. It converts no RPU, and the encode
-/// keeps the picture as it was
+/// keeps the picture as it was. Its times file makes the stream
+/// mkvmerge's. A carry for mkvmerge fails on a stream of one frame
 pub(super) fn plain_carry(dir: &TempDir) -> Carry {
     let at = |name: &str| dir.path().join(name);
     Carry {
@@ -242,7 +243,17 @@ fn the_encoders_static_values_go_and_ours_lead_the_seis_of_the_first_and_each_ir
             &rpus[0],
         ],
         vec![AUD, &seis[1], TRAIL, &rpus[1]],
-        vec![AUD, light_level, display, &seis[2], CRA, &rpus[2]],
+        vec![
+            AUD,
+            VPS,
+            SPS,
+            PPS,
+            light_level,
+            display,
+            &seis[2],
+            CRA,
+            &rpus[2],
+        ],
     ];
     assert_eq!(written_units(&carry), expected);
 }
@@ -283,11 +294,11 @@ fn the_static_values_go_alone_into_an_encode_that_carries_nothing_dynamic() {
     let written = sei::static_hdr10_nals(P3_1000_HDR10);
     let [light_level, display] = [&written[0][..], &written[1][..]];
     let expected: [Vec<Nal>; 4] = [
-        // the record's parameter sets, since the frame has none
+        // the record's parameter sets, since the IRAP frames have none
         vec![AUD, VPS, SPS, PPS, light_level, display, IDR],
         vec![AUD, TRAIL],
         vec![AUD, TRAIL],
-        vec![AUD, light_level, display, CRA],
+        vec![AUD, VPS, SPS, PPS, light_level, display, CRA],
     ];
     assert_eq!(units_in(&pass.output), expected);
     let times = times_in(pass.timestamps.as_ref().unwrap());
@@ -295,7 +306,7 @@ fn the_static_values_go_alone_into_an_encode_that_carries_nothing_dynamic() {
 }
 
 #[test]
-fn each_sps_of_an_amf_encode_takes_the_siting_and_an_unspecified_matrix() {
+fn each_sps_of_an_amf_encode_takes_the_siting_and_unspecified_colour() {
     let dir = tempfile::tempdir().unwrap();
     let pass = GpuStreamPass {
         patch: GpuStreamPatch {
@@ -324,7 +335,7 @@ fn each_sps_of_an_amf_encode_takes_the_siting_and_an_unspecified_matrix() {
         .collect();
     assert_eq!(written_sps.len(), 2);
     for sps in written_sps {
-        assert_eq!(vui_colour(sps), (Some(UNSPECIFIED_MATRIX), Some(1)));
+        assert_eq!(vui_colour(sps), (Some([UNSPECIFIED_COLOUR; 3]), Some(1)));
     }
     assert_eq!(units[1], [AUD.to_vec(), TRAIL.to_vec()]);
 }
@@ -423,8 +434,12 @@ fn the_frames_before_the_first_keyframe_that_never_return_are_a_warning() {
     // with one leading frame, the warning says 1 frame
     write_files(
         &carry,
-        &[(42, &[AUD, CRA, &rpus[1]]), (0, &[AUD, RASL, &rpus[0]])],
-        &[(42, &[AUD, IDR])],
+        &[
+            (42, &[AUD, CRA, &rpus[1]]),
+            (0, &[AUD, RASL, &rpus[0]]),
+            (83, &[AUD, TRAIL, &rpus[2]]),
+        ],
+        &[(42, &[AUD, IDR]), (83, &[AUD, TRAIL])],
     );
     assert_eq!(
         run(&carry).unwrap(),
@@ -528,10 +543,13 @@ fn the_l5_offsets_follow_the_crop_and_the_scale_of_the_encode() {
         encoded: (1920, 804),
     };
     let letterboxed = rpu(280, 284);
-    let source: [(i16, Unit); 1] = [(0, &[AUD, IDR, &letterboxed])];
-    write_files(&carry, &source, &[(0, &[AUD, IDR])]);
+    let source: [(i16, Unit); 2] = [
+        (0, &[AUD, IDR, &letterboxed]),
+        (40, &[AUD, TRAIL, &letterboxed]),
+    ];
+    write_files(&carry, &source, &[(0, &[AUD, IDR]), (40, &[AUD, TRAIL])]);
     run(&carry).unwrap();
-    assert_eq!(written_offsets(&carry), [(2, 4)]);
+    assert_eq!(written_offsets(&carry), [(2, 4), (2, 4)]);
 
     // an active area that was asked for is written as it was asked
     carry.dolby_vision = Some(DolbyVision {
@@ -544,7 +562,7 @@ fn the_l5_offsets_follow_the_crop_and_the_scale_of_the_encode() {
         ..DolbyVision::default()
     });
     run(&carry).unwrap();
-    assert_eq!(written_offsets(&carry), [(10, 12)]);
+    assert_eq!(written_offsets(&carry), [(10, 12), (10, 12)]);
 }
 
 #[test]
@@ -577,7 +595,7 @@ fn a_metadata_file_gives_each_source_frame_its_entry_in_display_order() {
     assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
     let expected: [Vec<Nal>; 4] = [
         vec![AUD, VPS, SPS, PPS, IDR, &rpus[0]],
-        vec![AUD, IDR, &rpus[3]],
+        vec![AUD, VPS, SPS, PPS, IDR, &rpus[3]],
         vec![AUD, TRAIL, &rpus[2]],
         vec![AUD, TRAIL, &rpus[1]],
     ];
@@ -607,7 +625,11 @@ fn a_baked_carry_removes_the_mapping_that_the_conversion_keeps() {
         dolby_vision: Some(targeting(DvTarget::Profile81)),
         ..plain_carry(&dir)
     };
-    write_files(&carry, &[(0, &[AUD, IDR, &mel])], &[(0, &[AUD, IDR])]);
+    write_files(
+        &carry,
+        &[(0, &[AUD, IDR, &mel]), (40, &[AUD, TRAIL, &mel])],
+        &[(0, &[AUD, IDR]), (40, &[AUD, TRAIL])],
+    );
     let written_rpu = |carry: &Carry| {
         run(carry).unwrap();
         let units = written_units(carry);
@@ -625,11 +647,15 @@ fn a_carry_that_was_asked_for_rpus_fails_on_a_source_without_them() {
     let dir = tempfile::tempdir().unwrap();
     let mut carry = plain_carry(&dir);
     let sei = hdr10plus_sei(7);
-    write_files(&carry, &[(0, &[AUD, &sei, IDR])], &[(0, &[AUD, IDR])]);
+    write_files(
+        &carry,
+        &[(0, &[AUD, &sei, IDR]), (40, &[AUD, &sei, TRAIL])],
+        &[(0, &[AUD, IDR]), (40, &[AUD, TRAIL])],
+    );
 
     // HDR10+ alone is carried without a warning
     assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
-    let expected: [Vec<Nal>; 1] = [vec![AUD, VPS, SPS, PPS, &sei, IDR]];
+    let expected: [Vec<Nal>; 2] = [vec![AUD, VPS, SPS, PPS, &sei, IDR], vec![AUD, &sei, TRAIL]];
     assert_eq!(written_units(&carry), expected);
 
     carry.dolby_vision = Some(DolbyVision::default());

@@ -49,6 +49,7 @@ fn film() -> MediaInfo {
             level6: None,
             mapped: false,
             el_units: false,
+            rpus_in_access_unit: 1,
         });
         video.bitstream = Some(BitstreamInfo {
             hdr10plus: true,
@@ -612,6 +613,7 @@ fn an_amf_encode_takes_the_sources_siting_from_the_pass() {
     edit_video(&mut probe, |video| {
         without_dynamic_metadata(video);
         video.chroma_location = Some("topleft".to_owned());
+        video.color.primaries = Some("bt2020".to_owned());
         video.color.matrix = Some("bt2020nc".to_owned());
     });
     let amf = amf_encode();

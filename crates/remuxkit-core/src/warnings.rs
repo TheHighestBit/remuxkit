@@ -71,9 +71,9 @@ pub enum Warning {
     BrighterFelDropped {
         track: TrackRef,
         by: FelDroppedBy,
-        /// Whether an HEVC encode of the track could bake the FEL in. False
-        /// with replaced RPUs. A bake composes the layers by the track's own
-        /// RPUs
+        /// Whether an HEVC encode of the track could bake the FEL in. A
+        /// bake composes the layers by the track's own RPUs. It converts
+        /// them to 8.1. False for other RPUs and for another target
         bakeable: bool,
     },
 }
@@ -417,11 +417,13 @@ fn brighter_fel_drops(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
             DvTarget::Keep if dolby_vision.source != RpuSource::Track => FelDroppedBy::ReplacedRpus,
             DvTarget::Keep | DvTarget::Profile84 | DvTarget::Removed => continue,
         };
+        let bakeable = dolby_vision.target == DvTarget::Profile81
+            && dolby_vision.source == RpuSource::Track
+            && has_bakeable_layers(video, &probe.container);
         out.push(Warning::BrighterFelDropped {
             track: t.track,
             by,
-            bakeable: matches!(by, FelDroppedBy::Conversion(_))
-                && has_bakeable_layers(video, &probe.container),
+            bakeable,
         });
     }
 
@@ -740,17 +742,21 @@ mod tests {
                 "{dropped}: converting it to P8.1 drops the FEL. An encode bakes it in"
             )]
         );
+        // a bake writes 8.1 alone, from the track's own RPUs
         assert_eq!(
             lines(&fel, to(DvTarget::Profile81Mapped)),
             [format!(
-                "{dropped}: converting it to P8.1 mapped drops the FEL. An encode bakes it in"
+                "{dropped}: converting it to P8.1 mapped drops the FEL"
             )]
         );
         assert_eq!(
             lines(&fel, to(DvTarget::Mel)),
-            [format!(
-                "{dropped}: converting it to P7 MEL drops the FEL. An encode bakes it in"
-            )]
+            [format!("{dropped}: converting it to P7 MEL drops the FEL")]
+        );
+        let file = RpuSource::File("scenes.bin".into());
+        assert_eq!(
+            lines(&fel, dv_pass(DvTarget::Profile81, file)),
+            [format!("{dropped}: converting it to P8.1 drops the FEL")]
         );
 
         // RPUs that are not the track's own leave its FEL out too. The line

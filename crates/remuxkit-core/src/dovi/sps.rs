@@ -7,7 +7,7 @@ use hevc_parser::utils::{
 };
 
 use super::{Failure, Nal, NalBuf};
-use crate::gpu_stream::{SpsColour, UNSPECIFIED_MATRIX};
+use crate::gpu_stream::{SpsColour, UNSPECIFIED_COLOUR};
 
 /// The most short-term reference picture sets an SPS holds
 const MOST_SHORT_TERM_SETS: u64 = 64;
@@ -378,7 +378,7 @@ fn copy_short_term_set(
 }
 
 /// Copies a VUI (H.265 E.2.1) up to its chroma siting, and writes
-/// `colour` in place of its matrix and its siting
+/// `colour` in place of its colour values and its siting
 fn rewrite_vui(t: &mut Transcriber, colour: SpsColour) -> io::Result<()> {
     // aspect_ratio_info_present_flag, aspect_ratio_idc, and the sample
     // aspect ratio of `EXTENDED_SAR`
@@ -396,15 +396,16 @@ fn rewrite_vui(t: &mut Transcriber, colour: SpsColour) -> io::Result<()> {
     if t.bit()? {
         t.bits(4)?;
         if t.bit()? {
-            // the colour primaries and the transfer
-            t.bits(16)?;
-            let matrix = t.read.read_var::<u8>(8)?;
-            let matrix = if colour.unspecified_matrix {
-                UNSPECIFIED_MATRIX
-            } else {
-                matrix
-            };
-            t.written.write_var(8, matrix)?;
+            // the colour primaries, the transfer and the matrix
+            for unspecified in colour.unspecified.in_vui_order() {
+                let read = t.read.read_var::<u8>(8)?;
+                let value = if unspecified {
+                    UNSPECIFIED_COLOUR
+                } else {
+                    read
+                };
+                t.written.write_var(8, value)?;
+            }
         }
     }
 
@@ -467,6 +468,7 @@ pub(crate) mod tests {
     use hevc_parser::HevcParser;
 
     use super::*;
+    use crate::gpu_stream::UnspecifiedColour;
     use crate::gpu_stream::tests::CENTER_UNSPECIFIED;
 
     /// The SPS that AMF wrote for a 3840 by 2160 picture at 10 bits of a
@@ -479,9 +481,10 @@ pub(crate) mod tests {
         0x00, 0x02, 0xEE, 0x06, 0x20,
     ];
 
-    /// The matrix and the top field's siting in the VUI of `sps`. Each is
-    /// `None` when the VUI leaves it out
-    pub(crate) fn vui_colour(sps: Nal) -> (Option<u8>, Option<u64>) {
+    /// The colour primaries, the transfer and the matrix in the VUI of
+    /// `sps`, then the top field's siting. Each is `None` when the VUI
+    /// leaves it out
+    pub(crate) fn vui_colour(sps: Nal) -> (Option<[u8; 3]>, Option<u64>) {
         let rbsp = clear_start_code_emulation_prevention_3_byte(sps);
         let mut t = Transcriber::at_vui(&rbsp).unwrap();
         if !t.bit().unwrap() {
@@ -494,37 +497,43 @@ pub(crate) mod tests {
         if t.bit().unwrap() {
             t.bit().unwrap();
         }
-        let mut matrix = None;
+        let mut colour = None;
         if t.bit().unwrap() {
             t.bits(4).unwrap();
             if t.bit().unwrap() {
-                t.bits(16).unwrap();
-                matrix = Some(t.bits(8).unwrap() as u8);
+                colour = Some([0; 3].map(|_| t.bits(8).unwrap() as u8));
             }
         }
         let siting = t.bit().unwrap().then(|| t.code().unwrap());
 
-        (matrix, siting)
+        (colour, siting)
     }
 
     #[test]
-    fn amfs_sps_takes_the_siting_and_an_unspecified_matrix() {
-        assert_eq!(vui_colour(AMF_SPS), (Some(9), None));
+    fn amfs_sps_takes_the_siting_and_unspecified_colour() {
+        assert_eq!(vui_colour(AMF_SPS), (Some([9, 16, 9]), None));
 
         let written = with_colour(AMF_SPS, CENTER_UNSPECIFIED).unwrap();
-        assert_eq!(vui_colour(&written), (Some(UNSPECIFIED_MATRIX), Some(1)));
+        assert_eq!(
+            vui_colour(&written),
+            (Some([UNSPECIFIED_COLOUR; 3]), Some(1))
+        );
         // hevc_parser reads the whole SPS
         let stream = [&[0, 0, 1][..], &written].concat();
         let parsed = HevcParser::default().split_nals(&stream, &[0], 0, true);
         assert!(parsed.is_ok(), "{parsed:?}");
 
-        // a declared matrix stays
-        let siting_alone = SpsColour {
+        // declared values stay
+        let unspecified_transfer = SpsColour {
             siting: Some(0),
-            unspecified_matrix: false,
+            unspecified: UnspecifiedColour {
+                transfer: true,
+                ..UnspecifiedColour::default()
+            },
         };
-        let written = with_colour(AMF_SPS, siting_alone).unwrap();
-        assert_eq!(vui_colour(&written), (Some(9), Some(0)));
+        let written = with_colour(AMF_SPS, unspecified_transfer).unwrap();
+        let colour = [9, UNSPECIFIED_COLOUR, 9];
+        assert_eq!(vui_colour(&written), (Some(colour), Some(0)));
     }
 
     #[test]
@@ -543,16 +552,16 @@ pub(crate) mod tests {
 
         let left = SpsColour {
             siting: Some(0),
-            unspecified_matrix: true,
+            ..CENTER_UNSPECIFIED
         };
         let written = with_colour(&bare, left).unwrap();
         assert_eq!(vui_colour(&written), (None, Some(0)));
         // without a siting to write, the SPS stays
-        let matrix_alone = SpsColour {
+        let colour_alone = SpsColour {
             siting: None,
-            unspecified_matrix: true,
+            ..CENTER_UNSPECIFIED
         };
-        assert_eq!(with_colour(&bare, matrix_alone).unwrap(), bare);
+        assert_eq!(with_colour(&bare, colour_alone).unwrap(), bare);
     }
 
     #[test]

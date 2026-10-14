@@ -18,20 +18,24 @@ const LIMIT: usize = 64 << 20;
 
 /// The first RPU of the stream, out of its first access unit. Its
 /// `el_units` says whether that access unit holds NAL units of the
-/// enhancement layer. `None` when there is no RPU, or the file cannot be
-/// read
+/// enhancement layer. Its `rpus_in_access_unit` counts the access unit's
+/// RPUs. `None` when there is no RPU, or the file cannot be read
 pub(crate) fn first_rpu(input: &Path, format: StreamFormat, track: Option<u64>) -> Option<RpuInfo> {
     match format {
         StreamFormat::Raw => raw(input),
         StreamFormat::Matroska => {
             let mut source = Source::open(input, track).ok()?;
             let block = source.next().ok()??;
-            let rpu = (block.nals.iter().copied())
-                .filter(|&nal| is_rpu(nal))
-                .find_map(rpu_info)?;
+            let rpus = || (block.nals.iter().copied()).filter(|&nal| is_rpu(nal));
+            let rpu = rpus().find_map(rpu_info)?;
             let el_units = block.nals.iter().copied().any(is_el_unit);
+            let rpus = rpus().count();
 
-            Some(RpuInfo { el_units, ..rpu })
+            Some(RpuInfo {
+                el_units,
+                rpus_in_access_unit: u8::try_from(rpus).unwrap_or(u8::MAX),
+                ..rpu
+            })
         }
     }
 }
@@ -54,13 +58,18 @@ fn raw(input: &Path) -> Option<RpuInfo> {
         bytes: 0,
         rpu: None,
         el_units: false,
+        rpus: 0,
     };
     // the finder stops the read with an error at the end of the first
     // access unit
     let _ = convert::split(&mut reader, &mut finder, false);
-    let el_units = finder.el_units;
+    let (el_units, rpus) = (finder.el_units, finder.rpus);
 
-    finder.rpu.map(|rpu| RpuInfo { el_units, ..rpu })
+    finder.rpu.map(|rpu| RpuInfo {
+        el_units,
+        rpus_in_access_unit: rpus,
+        ..rpu
+    })
 }
 
 /// Reads the first access unit of a bare stream for its RPU and its
@@ -73,6 +82,8 @@ struct Finder {
     rpu: Option<RpuInfo>,
     /// Whether the access unit holds NAL units of the enhancement layer
     el_units: bool,
+    /// How many RPUs the access unit holds
+    rpus: u8,
 }
 
 impl IoProcessor for Finder {
@@ -104,7 +115,12 @@ impl IoProcessor for Finder {
             }
 
             match kind {
-                NAL_UNSPEC62 if self.rpu.is_none() => self.rpu = rpu_info(data),
+                NAL_UNSPEC62 => {
+                    self.rpus = self.rpus.saturating_add(1);
+                    if self.rpu.is_none() {
+                        self.rpu = rpu_info(data);
+                    }
+                }
                 NAL_UNSPEC63 => self.el_units = true,
                 _ if NALUnit::is_type_slice(kind) => self.slices += 1,
                 _ => {}

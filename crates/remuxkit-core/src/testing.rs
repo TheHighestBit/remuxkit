@@ -355,6 +355,7 @@ pub fn dolby_vision_7(index: u32) -> Track {
             }),
             mapped: true,
             el_units: false,
+            rpus_in_access_unit: 1,
         });
     }
     track

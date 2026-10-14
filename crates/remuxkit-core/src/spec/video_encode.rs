@@ -62,8 +62,8 @@ pub(crate) struct CodecEncoder {
 }
 
 impl CodecEncoder {
-    /// The encoder a step names and opens a GPU for, of the step's
-    /// `encoders`. It is the step's GPU encoder, else its first encoder.
+    /// The encoder of the step's `encoders` that the step opens a GPU for.
+    /// It is the step's GPU encoder, else its first encoder.
     /// Validate allows one GPU encoder among one file's video encodes.
     /// `None` for a step without an encoder
     pub(crate) fn of_step(

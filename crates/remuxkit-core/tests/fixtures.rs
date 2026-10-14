@@ -54,6 +54,7 @@ fn green_mile_dv_and_atmos() {
             }),
             mapped: false,
             el_units: false,
+            rpus_in_access_unit: 1,
         })
     );
 

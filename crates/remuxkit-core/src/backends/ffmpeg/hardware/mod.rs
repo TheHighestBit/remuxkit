@@ -16,7 +16,7 @@ pub(crate) use decode::{
     platform_decoder_name, step_decoder,
 };
 pub(crate) use encode::survey_devices;
-pub(crate) use step_encoder::{StepEncoder, step_encoder};
+pub(crate) use step_encoder::{StepEncoder, step_encoder, step_encoders};
 
 use crate::backends::blocking_command;
 use crate::spec::VideoEncoder;

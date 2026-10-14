@@ -683,6 +683,7 @@ mod tests {
             level6: None,
             mapped: profile == 7,
             el_units: false,
+            rpus_in_access_unit: 1,
         };
         let set = |file: &mut MediaInfo, edit: &dyn Fn(&mut VideoTrack)| {
             let Track::Video(v) = &mut file.tracks[0] else {

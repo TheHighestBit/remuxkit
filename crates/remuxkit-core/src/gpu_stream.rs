@@ -1,10 +1,11 @@
-use crate::backends::ffmpeg::{declares_matrix, goes_through_hevc_metadata, h265_siting};
+use crate::backends::ffmpeg::{goes_through_hevc_metadata, h265_siting};
 use crate::probe::{Hdr10Info, VideoTrack};
 use crate::spec::{VideoCodec, VideoEncode};
 use crate::static_hdr10::StaticHdr10;
 
-/// H.273's matrix coefficients 2, unspecified
-pub(crate) const UNSPECIFIED_MATRIX: u8 = 2;
+/// H.273's code 2. It marks colour primaries, a transfer or matrix
+/// coefficients as unspecified
+pub(crate) const UNSPECIFIED_COLOUR: u8 = 2;
 
 /// The colour fields the pass writes into a GPU encode's SPS. Only a
 /// stream that `hevc_metadata` cannot read needs them
@@ -13,9 +14,40 @@ pub(crate) struct SpsColour {
     /// The source's chroma siting, as H.265's `chroma_sample_loc_type`.
     /// `None` leaves the encoder's
     pub(crate) siting: Option<u8>,
-    /// Whether the pass writes the matrix as unspecified. It does when the
-    /// source declares no matrix
-    pub(crate) unspecified_matrix: bool,
+    pub(crate) unspecified: UnspecifiedColour,
+}
+
+/// The colour values a GPU encode's stream declares as unspecified. Each
+/// is a value the source declares nowhere. Left alone, AMF wrote PQ and
+/// BT.2020 into the stream of a 10-bit picture with undeclared colour
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UnspecifiedColour {
+    pub(crate) primaries: bool,
+    pub(crate) transfer: bool,
+    pub(crate) matrix: bool,
+}
+
+impl UnspecifiedColour {
+    /// The colour values that neither the stream nor the container of
+    /// `source` declares
+    pub(crate) fn of(source: &VideoTrack) -> UnspecifiedColour {
+        UnspecifiedColour {
+            primaries: source.declared_colour(|colour| &colour.primaries).is_none(),
+            transfer: source.declared_colour(|colour| &colour.transfer).is_none(),
+            matrix: source.declared_colour(|colour| &colour.matrix).is_none(),
+        }
+    }
+
+    /// Whether the primaries, the transfer and the matrix are unspecified,
+    /// in the order a VUI holds them
+    pub(crate) fn in_vui_order(self) -> [bool; 3] {
+        [self.primaries, self.transfer, self.matrix]
+    }
+
+    /// Whether any value is declared as unspecified
+    pub(crate) fn any(self) -> bool {
+        self.in_vui_order().contains(&true)
+    }
 }
 
 /// What the pass writes into the stream of a GPU encode. The encoder left
@@ -46,9 +78,9 @@ pub(crate) fn gpu_stream_patch(
     let sps_colour = (!goes_through_hevc_metadata(encode.encoder))
         .then(|| SpsColour {
             siting: h265_siting(video),
-            unspecified_matrix: !declares_matrix(video),
+            unspecified: UnspecifiedColour::of(video),
         })
-        .filter(|colour| colour.siting.is_some() || colour.unspecified_matrix);
+        .filter(|colour| colour.siting.is_some() || colour.unspecified.any());
 
     (static_hdr10.is_some() || sps_colour.is_some()).then_some(GpuStreamPatch {
         static_hdr10,
@@ -70,10 +102,14 @@ pub(crate) mod tests {
         sps_colour: None,
     };
 
-    /// The topleft siting, with the encoder's matrix kept
+    /// The topleft siting, with the encoder's colour kept
     pub(crate) const TOPLEFT: SpsColour = SpsColour {
         siting: Some(2),
-        unspecified_matrix: false,
+        unspecified: UnspecifiedColour {
+            primaries: false,
+            transfer: false,
+            matrix: false,
+        },
     };
 
     /// A patch of `TOPLEFT` alone, as an AMF encode of a source without
@@ -83,10 +119,14 @@ pub(crate) mod tests {
         sps_colour: Some(TOPLEFT),
     };
 
-    /// The center siting, with the matrix written as unspecified
+    /// The center siting, with every colour value written as unspecified
     pub(crate) const CENTER_UNSPECIFIED: SpsColour = SpsColour {
         siting: Some(1),
-        unspecified_matrix: true,
+        unspecified: UnspecifiedColour {
+            primaries: true,
+            transfer: true,
+            matrix: true,
+        },
     };
 
     /// The patch of an encode of `video` by `encode`, with the source's
@@ -95,14 +135,15 @@ pub(crate) mod tests {
         gpu_stream_patch(video, encode, video.static_values())
     }
 
-    /// A PQ picture with topleft chroma and a declared matrix, with
-    /// `hdr10_values` as its static values
+    /// A PQ picture in BT.2020 with topleft chroma, with `hdr10_values` as
+    /// its static values
     fn sited_picture(hdr10_values: Option<Hdr10Info>) -> VideoTrack {
         let Track::Video(mut video) = hdr10(0) else {
             unreachable!("a video track");
         };
         video.hdr10 = hdr10_values;
         video.chroma_location = Some("topleft".to_owned());
+        video.color.primaries = Some("bt2020".to_owned());
         video.color.matrix = Some("bt2020nc".to_owned());
 
         *video
@@ -132,7 +173,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_amf_encode_takes_the_sources_siting_and_an_unspecified_matrix() {
+    fn an_amf_encode_takes_the_sources_siting_and_its_undeclared_colour_as_unspecified() {
         let amf = amf_encode();
         assert_eq!(patch_of(&sited_picture(None), amf), Some(TOPLEFT_PATCH));
 
@@ -143,9 +184,24 @@ pub(crate) mod tests {
         };
         let unspecified = SpsColour {
             siting: None,
-            unspecified_matrix: true,
+            ..CENTER_UNSPECIFIED
         };
         let patch = patch_of(&undeclared, amf).unwrap();
         assert_eq!(patch.sps_colour, Some(unspecified));
+
+        // a declared transfer stays the encoder's
+        let transfer_alone = VideoTrack {
+            color: ColorInfo {
+                transfer: Some("smpte2084".to_owned()),
+                ..ColorInfo::default()
+            },
+            ..undeclared
+        };
+        let patch = patch_of(&transfer_alone, amf).unwrap();
+        let unspecified = UnspecifiedColour {
+            transfer: false,
+            ..unspecified.unspecified
+        };
+        assert_eq!(patch.sps_colour.unwrap().unspecified, unspecified);
     }
 }

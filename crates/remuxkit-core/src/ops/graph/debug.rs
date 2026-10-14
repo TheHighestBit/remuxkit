@@ -197,7 +197,7 @@ fn gpu_stream_pass_fields(f: &mut fmt::Formatter<'_>, pass: &GpuStreamPass) -> f
 }
 
 /// `patch` as the lines of a field: the mastering display's luminances,
-/// the light levels, then the SPS's siting and matrix
+/// the light levels, then the SPS's siting and colour
 pub(in crate::ops) fn gpu_stream_patch_lines(patch: &GpuStreamPatch) -> Vec<String> {
     let values = patch.static_hdr10.unwrap_or_default();
     let display = (values.mastering_display).map(|display| {
@@ -208,12 +208,17 @@ pub(in crate::ops) fn gpu_stream_patch_lines(patch: &GpuStreamPatch) -> Vec<Stri
         .map(|light| format!("MaxCLL {}, MaxFALL {}", light.max_cll, light.max_fall));
     let siting = (patch.sps_colour.and_then(|colour| colour.siting))
         .map(|siting| format!("chroma_sample_loc_type {siting} in the SPS"));
-    let matrix = (patch
-        .sps_colour
-        .is_some_and(|colour| colour.unspecified_matrix))
-    .then(|| "matrix unspecified in the SPS".to_owned());
+    let unspecified = patch.sps_colour.map(|colour| colour.unspecified);
+    let unspecified = unspecified.unwrap_or_default().in_vui_order();
+    let names: Vec<&str> = (["primaries", "transfer", "matrix"].into_iter())
+        .zip(unspecified)
+        .filter(|&(_, unspecified)| unspecified)
+        .map(|(name, _)| name)
+        .collect();
+    let colour =
+        (!names.is_empty()).then(|| format!("{} unspecified in the SPS", names.join(", ")));
 
-    [display, light, siting, matrix]
+    [display, light, siting, colour]
         .into_iter()
         .flatten()
         .collect()

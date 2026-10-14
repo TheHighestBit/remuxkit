@@ -546,6 +546,16 @@ fn write_with_sps_colour<W: NalWriter>(
     }
 }
 
+/// Fails for a bare stream of `frames` frames that mkvmerge cannot read.
+/// `for_mkvmerge` says whether the stream goes to mkvmerge. mkvmerge does
+/// not recognise a stream of one frame
+fn require_mkvmerge_readable(frames: u64, for_mkvmerge: bool) -> Result<(), Failure> {
+    match (frames, for_mkvmerge) {
+        (1, true) => Err(failed("mkvmerge cannot read a stream of one frame")),
+        _ => Ok(()),
+    }
+}
+
 fn failed(message: &str) -> Failure {
     Failure::Stream(message.to_owned())
 }
@@ -617,10 +627,7 @@ pub(crate) fn carry(
     let mut decoded = 0;
     while let Some(block) = encoded.next()? {
         cancelled()?;
-        let nals = match decoded {
-            0 => with_parameter_sets(block.nals, &parameter_sets),
-            _ => block.nals,
-        };
+        let nals = with_parameter_sets(block.nals, decoded == 0, &parameter_sets);
         carrying.encoded_frame(nearest_millis(block.timestamp * tick), &nals, &mut out)?;
 
         decoded += 1;
@@ -628,8 +635,9 @@ pub(crate) fn carry(
     }
 
     out.finish()?;
-
     let carried = carrying.finish()?;
+    // only a stream for mkvmerge has a file of its times
+    require_mkvmerge_readable(decoded, carry.timestamps.is_some())?;
     if let Some(path) = &carry.timestamps {
         write_timestamps(path, &carried.times, carry.frame_duration)?;
     }
@@ -663,10 +671,7 @@ pub(crate) fn patch_gpu_stream(
             return Err(Failure::Cancelled);
         }
 
-        let nals = match decoded {
-            0 => with_parameter_sets(block.nals, &parameter_sets),
-            _ => block.nals,
-        };
+        let nals = with_parameter_sets(block.nals, decoded == 0, &parameter_sets);
         write_unit(&mut out, decoded, &nals, &no_metadata, Some(&patch))?;
 
         times.push(block.timestamp * tick);
@@ -675,6 +680,7 @@ pub(crate) fn patch_gpu_stream(
     }
 
     out.finish()?;
+    require_mkvmerge_readable(decoded, pass.timestamps.is_some())?;
 
     if let Some(path) = &pass.timestamps {
         times.sort_unstable();

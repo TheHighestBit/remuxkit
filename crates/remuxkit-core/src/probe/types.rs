@@ -687,6 +687,14 @@ pub struct ColorInfo {
     pub range: Option<String>,     // "tv"
 }
 
+/// Picks one colour value out of a probe's colour, such as its primaries
+pub type ColourValue = fn(&ColorInfo) -> &Option<String>;
+
+/// A colour value a probe gives, unless it is `unknown`
+pub(crate) fn known_colour(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|value| *value != "unknown")
+}
+
 /// HDR information of the video track
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum HdrFormat {
@@ -781,6 +789,15 @@ impl VideoTrack {
             .or_else(|| sei.and_then(Hdr10Info::level6))
     }
 
+    /// A colour value of the track: the stream's, else the container's.
+    /// `value` picks it out of either. `None` when neither knows it
+    pub fn declared_colour(&self, value: ColourValue) -> Option<&str> {
+        let stream =
+            (self.bitstream.as_ref()).and_then(|bitstream| known_colour(value(&bitstream.color)));
+
+        stream.or(known_colour(value(&self.color)))
+    }
+
     /// The track's static HDR values. Each is the first frame's value when
     /// the probe read one there, and the container's otherwise
     pub fn static_values(&self) -> Option<Hdr10Info> {
@@ -872,6 +889,9 @@ pub struct RpuInfo {
     /// Whether the access unit of the RPU also holds NAL units of the
     /// enhancement layer, of type 63. An RPU read from an RPU file has none
     pub el_units: bool,
+    /// How many RPUs the access unit of the RPU holds. A frame takes one.
+    /// 1 for an RPU read from an RPU file
+    pub rpus_in_access_unit: u8,
 }
 
 /// How many of L6's steps make 1 nit of the mastering display's minimum

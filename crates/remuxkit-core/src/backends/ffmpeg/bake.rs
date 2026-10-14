@@ -1,8 +1,10 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use super::encode_args::{crop_and_scale, crop_filter, declared, known_siting};
-use super::video_encoder_args::{encode_level, encoder_args, gpu_colour_args, gpu_frame_filters};
+use super::encode_args::{crop_and_scale, crop_filter, known_siting};
+use super::video_encoder_args::{
+    encode_level, encoder_args, gpu_frame_filters, stream_metadata_args,
+};
 use super::{FRAMES_ON_STDOUT, file};
 use crate::probe::VideoTrack;
 use crate::spec::{VideoCodec, VideoEncode};
@@ -13,7 +15,8 @@ use crate::static_hdr10::{
 /// The pixel format of the composed frames: 12-bit 4:2:0, little-endian
 const COMPOSED_PIXEL_FORMAT: &str = "yuv420p12le";
 
-/// The pixel format x265 encodes. From 12-bit frames it would write Main12
+/// The pixel format of the encoded picture. From 12-bit frames x265 would
+/// write Main12
 const ENCODED_PIXEL_FORMAT: &str = "yuv420p10le";
 
 /// The arguments, after the global ones, of the encode of a baked track.
@@ -75,12 +78,18 @@ pub(crate) fn bake_args(
         args.extend(["-filter_complex".to_owned(), graph]);
         args.extend(["-map", "[encoded]"].map(str::to_owned));
     } else {
-        let chain = [filters, gpu_filters].concat().join(",");
-        args.extend(["-filter:v".to_owned(), chain]);
+        // zscale dithers only into a format it writes. P010 is not one.
+        // swscale would truncate the 12-bit frames to P010
+        let ten_bit_format = on_gpu.then(|| format!("format={ENCODED_PIXEL_FORMAT}"));
+        let chain: Vec<String> = (filters.into_iter())
+            .chain(ten_bit_format)
+            .chain(gpu_filters)
+            .collect();
+        args.extend(["-filter:v".to_owned(), chain.join(",")]);
     }
 
     if on_gpu {
-        args.extend(gpu_colour_args(encode.encoder, source, stream));
+        args.extend(stream_metadata_args(encode, source, stream));
     } else {
         args.extend(["-pix_fmt", ENCODED_PIXEL_FORMAT].map(str::to_owned));
         if let Some(params) = x265_params(hdr10) {
@@ -118,11 +127,20 @@ fn colour_args(source: &VideoTrack) -> Vec<String> {
     let colours = [
         (
             "-color_primaries",
-            declared(source, |colour| &colour.primaries),
+            source.declared_colour(|colour| &colour.primaries),
         ),
-        ("-color_trc", declared(source, |colour| &colour.transfer)),
-        ("-colorspace", declared(source, |colour| &colour.matrix)),
-        ("-color_range", declared(source, |colour| &colour.range)),
+        (
+            "-color_trc",
+            source.declared_colour(|colour| &colour.transfer),
+        ),
+        (
+            "-colorspace",
+            source.declared_colour(|colour| &colour.matrix),
+        ),
+        (
+            "-color_range",
+            source.declared_colour(|colour| &colour.range),
+        ),
         ("-chroma_sample_location", known_siting(source)),
     ];
 
@@ -331,7 +349,7 @@ pub(crate) mod tests {
                 "-c:v:0", "hevc_nvenc", "-tune:v:0", "hq", "-rc:v:0", "vbr", "-cq:v:0", "22",
                 "-b:v:0", "0", "-s12m_tc:v:0", "0", "-preset:v:0", "p7",
                 "-profile:v:0", "main10",
-                "-filter:v", "zscale=dither=error_diffusion,format=p010le",
+                "-filter:v", "zscale=dither=error_diffusion,format=yuv420p10le,format=p010le",
                 "-chroma_sample_location:v:0", "topleft",
                 "-bsf:v:0", "hevc_metadata=chroma_sample_loc_type=2",
                 "-f", "hevc", "file:baked.hevc",
@@ -391,7 +409,7 @@ pub(crate) mod tests {
         let args = strs(&args);
         assert!(args.contains(&"-chroma_sample_location:v:0"));
         assert!(args.windows(2).any(|pair| pair == ["-level:v:0", "150"]));
-        // the pass writes AMF's siting and matrix
+        // the pass writes AMF's siting and its undeclared colour
         assert!(!args.contains(&"-bsf:v:0"));
         // the pass writes the static values of every GPU bake
         assert!(!args.contains(&"-x265-params"));

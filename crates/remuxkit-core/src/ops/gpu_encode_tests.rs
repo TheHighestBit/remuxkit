@@ -35,7 +35,7 @@ fn nvenc_step(output: &Path) -> Step {
         duration: None,
         tracks: Vec::new(),
         counted: None,
-        encoder: Some(nvenc_encode().codec_encoder()),
+        encoders: vec![nvenc_encode().codec_encoder()],
     }
 }
 

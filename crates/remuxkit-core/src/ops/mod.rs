@@ -80,9 +80,9 @@ pub(crate) enum Step {
         /// frame count is unknown. The pass of a GPU encode's patch counts
         /// none
         counted: Option<(TrackRef, u64)>,
-        /// What encodes the run's video, as `CodecEncoder::of_step` picks
-        /// it. `None` for a run that encodes no video
-        encoder: Option<CodecEncoder>,
+        /// The encoders of the run's video tracks. Empty for a run that
+        /// encodes no video
+        encoders: Vec<CodecEncoder>,
     },
     /// Composes a profile 7 track's layers and encodes the composed
     /// picture, outside the copy
@@ -432,22 +432,22 @@ impl Step {
     /// cancel stops the resolve. Empty for a run that encodes no video, and
     /// for every other step
     async fn coders(&self, ctx: &StepContext<'_>) -> Result<StepCoders, Error> {
-        let Step::Encode {
-            encoder: Some(encoder),
-            ..
-        } = self
-        else {
+        let Step::Encode { encoders, .. } = self else {
+            return Ok(StepCoders::default());
+        };
+        let Some(opened) = CodecEncoder::of_step(encoders.iter().copied()) else {
             return Ok(StepCoders::default());
         };
 
         let tools = ctx.tools.clone();
-        let codec_encoder = *encoder;
+        let encoders = encoders.clone();
         let flag = Arc::new(AtomicBool::new(false));
         let resolve_flag = Arc::clone(&flag);
         let mut resolving = tokio::task::spawn_blocking(move || {
             let decoder = ffmpeg::step_decoder(&tools.ffmpeg, &tools.decode_on, &resolve_flag)?;
             let gpus = &tools.encode_gpus;
-            let resolved = ffmpeg::step_encoder(&tools.ffmpeg, gpus, codec_encoder, &resolve_flag)?;
+            let resolved =
+                ffmpeg::step_encoders(&tools.ffmpeg, gpus, opened, &encoders, &resolve_flag)?;
             Ok((decoder, resolved))
         });
         let resolved = tokio::select! {
@@ -511,9 +511,10 @@ impl Step {
                 duration,
                 tracks,
                 counted,
-                encoder,
+                encoders,
             } => {
-                let gpu_encoder = encoder.and_then(CodecEncoder::gpu_ffmpeg_encoder);
+                let gpu_encoder =
+                    (encoders.iter().copied()).find_map(CodecEncoder::gpu_ffmpeg_encoder);
                 let log = ffmpeg::Log::of(tracks.clone(), gpu_encoder);
                 let args = match &coders.encoder {
                     Some(resolved) => resolved.with_vulkan_quality_level(args),

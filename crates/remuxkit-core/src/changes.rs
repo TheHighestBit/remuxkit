@@ -2349,6 +2349,7 @@ mod tests {
                         level6: None,
                         mapped,
                         el_units: false,
+                        rpus_in_access_unit: 1,
                     },
                 }),
             )])
@@ -2412,6 +2413,7 @@ mod tests {
             level6: None,
             mapped: false,
             el_units: false,
+            rpus_in_access_unit: 1,
         });
         assert_eq!(
             video_lines(&p81, dv(from_file(DvTarget::Keep)), &holding(8, false)),
