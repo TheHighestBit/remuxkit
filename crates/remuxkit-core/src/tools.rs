@@ -78,12 +78,15 @@ impl Tools {
     }
 
     /// Check that every tool can actually be launched, and that ffmpeg
-    /// has every encoder an encode can ask for
+    /// has every encoder and filter an encode can ask for
     pub async fn verify(&self) -> Result<(), Error> {
         check(&self.ffprobe, "ffprobe", &["-version"]).await?;
         let mut listing = command(&self.ffmpeg);
         listing.args(["-hide_banner", "-encoders"]);
         check_encoders(listing, &self.ffmpeg).await?;
+        let mut listing = command(&self.ffmpeg);
+        listing.args(["-hide_banner", "-filters"]);
+        check_filters(listing, &self.ffmpeg).await?;
         check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
         check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         check(&self.mkvextract, "mkvextract", &["--version"]).await?;
@@ -279,6 +282,39 @@ async fn check_encoders(listing: Command, path: &Path) -> Result<(), Error> {
     }
 }
 
+/// The filters an encode runs that a build of ffmpeg may leave out.
+/// zscale comes with the zimg library, which Homebrew's ffmpeg lacks
+const OPTIONAL_FILTERS: [&str; 1] = ["zscale"];
+
+/// Fails unless `listing`, the `-filters` run of the ffmpeg at `path`,
+/// names every filter of [`OPTIONAL_FILTERS`]
+async fn check_filters(listing: Command, path: &Path) -> Result<(), Error> {
+    let listing = launch(listing, path, "ffmpeg").await?;
+    let filters = missing_filters(&String::from_utf8_lossy(&listing));
+    if filters.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::FiltersMissing {
+            path: path.to_owned(),
+            filters,
+        })
+    }
+}
+
+/// The filters of [`OPTIONAL_FILTERS`] that `listing` lacks. A filter's
+/// line holds its flags, its name, its pads and its description
+fn missing_filters(listing: &str) -> Vec<&'static str> {
+    let listed: Vec<&str> = listing
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .collect();
+
+    OPTIONAL_FILTERS
+        .into_iter()
+        .filter(|name| !listed.contains(name))
+        .collect()
+}
+
 /// The audio encoders and the CPU video encoders that `listing` lacks.
 /// The listing is a legend that ends at a line of dashes, then a line for
 /// each encoder: its flags, its name and its description. A name is matched
@@ -398,6 +434,15 @@ Encoders:
             check_encoders(failed, Path::new("ffmpeg")).await,
             Err(Error::ToolUnavailable { tool: "ffmpeg", .. })
         ));
+    }
+
+    #[test]
+    fn a_filter_is_found_by_its_name() {
+        let listing =
+            " ... crop    V->V   Crop the input video.\n TSC zscale  V->V   Apply resizing.";
+        assert!(missing_filters(listing).is_empty());
+        let homebrew = " ... crop              V->V       Crop the input video.";
+        assert_eq!(missing_filters(homebrew), ["zscale"]);
     }
 
     #[test]

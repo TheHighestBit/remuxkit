@@ -16,6 +16,13 @@ pub enum Error {
         encoders: Vec<&'static str>,
     },
 
+    #[error("`ffmpeg` at `{}` lacks the {} filter", path.display(), filters.join(", "))]
+    FiltersMissing {
+        path: std::path::PathBuf,
+        /// ffmpeg's names of the filters its build lacks
+        filters: Vec<&'static str>,
+    },
+
     #[error("Failed to probe `{}`", path.display())]
     Probe {
         path: std::path::PathBuf,
