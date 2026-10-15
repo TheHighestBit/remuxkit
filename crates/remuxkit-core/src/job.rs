@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -312,9 +312,17 @@ async fn drive(
     }
 
     // mkvextract creates the folders of its extractions. ffmpeg and the
-    // passes in process create none
+    // passes in process create none. A failed job takes away the folders
+    // it made, each from the deepest up
+    let mut made_folders: Vec<PathBuf> = Vec::new();
     for f in &staging {
         if let Some(folder) = f.tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let missing: Vec<PathBuf> = (folder.ancestors())
+                .take_while(|a| !a.as_os_str().is_empty() && !a.exists())
+                .filter(|a| !made_folders.iter().any(|m| m == a))
+                .map(Path::to_owned)
+                .collect();
+            made_folders.extend(missing);
             let created = tokio::fs::create_dir_all(folder).await;
             created.map_err(|source| JobError::CreateFolder {
                 path: folder.to_owned(),
@@ -367,6 +375,11 @@ async fn drive(
         }
         for path in graph.scratch() {
             let _ = tokio::fs::remove_file(path).await;
+        }
+        // a folder that holds something else stays
+        made_folders.sort_by_key(|folder| std::cmp::Reverse(folder.components().count()));
+        for folder in &made_folders {
+            let _ = tokio::fs::remove_dir(folder).await;
         }
 
         return Err(e);
@@ -690,6 +703,21 @@ mod tests {
         }
         assert!(!tmp.exists(), "the half-file must be cleaned up");
         assert!(!output.exists(), "the target must never be touched");
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_takes_away_the_folders_it_made() {
+        let dir = test_dir("failed-folders");
+        let output = dir.join("new/deeper/out.mkv");
+        let tmp = remux::staging_path(&output);
+
+        let steps = vec![Step::Script {
+            script: writing_script(&tmp, 2),
+        }];
+        let running = scripted(&bogus_tools(), &job_spec(output), steps);
+        assert!(running.wait().await.is_err());
+        assert!(!dir.join("new").exists(), "the job made it");
+        assert!(dir.exists(), "the job did not make it");
     }
 
     #[tokio::test]

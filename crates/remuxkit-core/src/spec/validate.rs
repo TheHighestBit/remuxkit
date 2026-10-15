@@ -182,13 +182,16 @@ pub enum SpecError {
     )]
     SyncNotCarried { track: TrackRef },
 
-    #[error("track {track} stretches by {stretch}, which is not a positive ratio")]
+    #[error("track {track} stretches by {stretch}, which is not a positive ratio of at most 10")]
     SyncStretchInvalid { track: TrackRef, stretch: Rational },
 
     #[error(
         "track {track}: the shift moves every frame before the start of the file, so none is left"
     )]
     SyncEmptiesTrack { track: TrackRef },
+
+    #[error("track {track}: the shift is longer than a day")]
+    SyncShiftTooLong { track: TrackRef },
 
     #[error("track {track}: the sync is 0 ms with no stretch, so it moves nothing")]
     SyncMovesNothing { track: TrackRef },
@@ -932,6 +935,9 @@ impl RemuxSpec {
                         if sync.asks_nothing() {
                             errors.push(SpecError::SyncMovesNothing { track });
                         }
+                        if sync.shift_ms.unsigned_abs() > SYNC_SHIFT_MAX_MS {
+                            errors.push(SpecError::SyncShiftTooLong { track });
+                        }
                         // the muxer drops a frame moved before the file's
                         // start
                         let ends_secs = known.get(&track.base()).and_then(|(_, common)| {
@@ -1045,6 +1051,9 @@ fn target_choices(target: DvTarget, allowed: &[DvTarget]) -> String {
         Some((last, rest)) => format!("{}; it can {}, or {last}", what(target), rest.join(", ")),
     }
 }
+
+/// A day. A longer shift moves a track away from any film
+const SYNC_SHIFT_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The codecs mkvmerge writes into a WebM file
 const WEBM_CODECS: &[&str] = &["V_VP8", "V_VP9", "V_AV1", "A_VORBIS", "A_OPUS"];

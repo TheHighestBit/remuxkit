@@ -171,6 +171,15 @@ pub(crate) fn verify(
             ));
         }
 
+        // the muxer drops what a sync moves before the start, so a track
+        // can come out empty
+        if written_anew
+            && let Some(frames) = source.and_then(|c| c.frames).filter(|n| *n > 0)
+            && common.frames == Some(0)
+        {
+            out.push(diverged("frames", frames.to_string(), "0".to_owned()));
+        }
+
         for f in TrackFlag::ALL {
             if let Some(expected) = selected.flag(f)
                 && f.of(common) != expected
