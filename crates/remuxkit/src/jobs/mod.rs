@@ -401,7 +401,9 @@ fn finished<'a>(
         middle(details)
     ]
     .spacing(18);
-    if retry && !plan.errors.is_empty() {
+    // a refused job's error already names its blockers
+    let refused = matches!(result, Err(Error::InvalidSpec { .. }));
+    if retry && !refused && !plan.errors.is_empty() {
         pane = pane.push(blockers(&plan.errors));
     }
 

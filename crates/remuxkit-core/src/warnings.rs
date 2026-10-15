@@ -24,6 +24,9 @@ pub enum Warning {
         secs: f64,
         input_secs: f64,
     },
+    /// The input has a default audio track, and no kept audio track is the
+    /// default
+    NoDefaultAudio,
     /// A kept image attachment without one of the reserved cover names.
     /// Almost certainly not what the user intended.
     CoverNaming { id: u64, filename: String },
@@ -123,7 +126,9 @@ impl Warning {
             | Warning::DialnormLost { track, .. }
             | Warning::DynamicMetadataLost { track, .. }
             | Warning::BrighterFelDropped { track, .. } => Some(*track),
-            Warning::CoverNaming { .. } | Warning::NameClash { .. } => None,
+            Warning::CoverNaming { .. } | Warning::NameClash { .. } | Warning::NoDefaultAudio => {
+                None
+            }
         }
     }
 
@@ -136,7 +141,8 @@ impl Warning {
             | Warning::Downmixed { .. }
             | Warning::DialnormLost { .. }
             | Warning::DynamicMetadataLost { .. }
-            | Warning::BrighterFelDropped { .. } => None,
+            | Warning::BrighterFelDropped { .. }
+            | Warning::NoDefaultAudio => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
     }
@@ -151,6 +157,9 @@ impl Warning {
                 format_duration(*secs),
                 format_duration(*input_secs)
             ),
+            Warning::NoDefaultAudio => {
+                "no kept track is the default, so a player picks one by its own rule".to_owned()
+            }
             Warning::CoverNaming { .. } => {
                 "not named cover.* or cover_land.*: players will not show it as cover art"
                     .to_owned()
@@ -230,6 +239,7 @@ impl fmt::Display for Warning {
             Warning::DurationGap { track, kind, .. } => {
                 write!(f, "{kind} #{track} {}", self.detail())
             }
+            Warning::NoDefaultAudio => write!(f, "{}: {}", TrackKind::Audio, self.detail()),
             Warning::CoverNaming { id, filename } | Warning::NameClash { id, filename } => {
                 write!(f, "attachment #{id} · {filename} {}", self.detail())
             }
@@ -256,11 +266,26 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
     out.extend(brighter_fel_drops(spec, probes));
     // the attachment set only matters where a container is written
     if spec.destination.writes_container() {
+        out.extend(no_default_audio(spec, probes));
         out.extend(cover_naming(spec, probes));
         out.extend(name_clashes(spec, probes));
     }
 
     out
+}
+
+/// The input's default audio track is not kept, and no other kept audio
+/// track is made the default
+fn no_default_audio(spec: &RemuxSpec, probes: &[MediaInfo]) -> Option<Warning> {
+    let had = probes.first().is_some_and(|input| {
+        (input.selectable()).any(|(kind, common)| kind == TrackKind::Audio && common.default)
+    });
+    let audio: Vec<_> = (spec.tracks.iter())
+        .filter(|t| t.kind == TrackKind::Audio)
+        .collect();
+    let none = !audio.is_empty() && !audio.iter().any(|t| t.is_default(probes));
+
+    (had && none).then_some(Warning::NoDefaultAudio)
 }
 
 /// A borrowed video or audio track's length disagrees with the input's length.
@@ -478,6 +503,23 @@ mod tests {
     use crate::probe::{Attachment, Track};
     use crate::spec::{AttachmentSelection, Downmix};
     use crate::testing::{attachment, audio, info, plan_context, subtitle, video};
+
+    #[test]
+    fn leaving_out_the_default_audio_track_is_warned_of() {
+        let mut main = audio(1);
+        main.common_mut().unwrap().default = true;
+        let probe = info(vec![video(0), main, audio(2)]);
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        let warned = |spec: &RemuxSpec| {
+            warnings(spec, &plan_context(&probe)).contains(&Warning::NoDefaultAudio)
+        };
+
+        assert!(!warned(&spec));
+        spec.tracks.retain(|t| t.id != 1);
+        assert!(warned(&spec));
+        spec.tracks[1].default = Some(true);
+        assert!(!warned(&spec), "another track is made the default");
+    }
 
     fn lasting(track: Track, secs: f64) -> Track {
         match track {
