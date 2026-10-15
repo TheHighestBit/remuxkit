@@ -9,6 +9,8 @@ impl From<RawFormat> for ContainerInfo {
             size_bytes: raw.size,
             bit_rate: raw.bit_rate,
             title: raw.tags.get("title").cloned(),
+            // from mkvmerge, attached later
+            mkvmerge_reads: None,
         }
     }
 }
@@ -85,6 +87,11 @@ fn mastering_primaries(m: &RawMasteringDisplay) -> Option<MasteringPrimaries> {
 /// the attachment collection. An entry without an id cannot be addressed
 /// and is dropped
 pub(crate) fn attach_mkv_ident(info: &mut MediaInfo, ident: RawMkvIdent) {
+    let container = &ident.container;
+    info.container.mkvmerge_reads = (container.recognized)
+        .zip(container.supported)
+        .map(|(recognized, supported)| recognized && supported);
+
     info.attachments = ident
         .attachments
         .into_iter()

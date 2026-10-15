@@ -72,6 +72,12 @@ pub enum SpecError {
     #[error("`{}` is attached more than once", path.display())]
     DuplicateAttach { path: PathBuf },
 
+    #[error("`{}` cannot be attached: {reason}", path.display())]
+    AttachUnreadable { path: PathBuf, reason: &'static str },
+
+    #[error("mkvmerge cannot read `{}`", path.display())]
+    NotForMkvmerge { path: PathBuf },
+
     #[error("the output path is the input path")]
     OutputIsInput,
 
@@ -353,6 +359,9 @@ pub enum SpecError {
     #[error("track {track} is encoded to HEVC, which a WebM file does not hold")]
     EncodeHevcInWebm { track: TrackRef },
 
+    #[error("track {track} is {codec_id}, which a WebM file does not hold")]
+    NotInWebm { track: TrackRef, codec_id: String },
+
     /// The output would carry profile 7 RPUs, and an encode holds the
     /// base layer only
     #[error(
@@ -530,6 +539,29 @@ impl RemuxSpec {
                     }
                 }
 
+                // mkvmerge opens the input, and every file a kept track is
+                // copied from. An encoded track comes from ffmpeg's file
+                let copied = (self.tracks.iter()).filter(|t| {
+                    (self.transform(t.track_ref()))
+                        .and_then(Intents::encode)
+                        .is_none()
+                });
+                let read = copied.map(|t| t.source).chain([0]);
+                let mut unread: Vec<usize> = read
+                    .filter(|&source| {
+                        let probe = probes.get(source);
+                        probe.is_some_and(|p| p.container.mkvmerge_reads == Some(false))
+                    })
+                    .collect();
+                unread.sort_unstable();
+                unread.dedup();
+                for source in unread {
+                    if let Some(path) = self.source_path(source) {
+                        let path = path.to_owned();
+                        errors.push(SpecError::NotForMkvmerge { path });
+                    }
+                }
+
                 let staging = ops::remux::staging_path(path);
                 if self
                     .read_sources()
@@ -580,6 +612,18 @@ impl RemuxSpec {
                     tag: tag.clone(),
                 });
             }
+            // `EncodeHevcInWebm` checks a video encode
+            let webm = matches!(&self.destination, Destination::NewFile { path } if mkvmerge::wants_webm(path));
+            let encoded = (self.transform(track)).is_some_and(|i| i.video_encode().is_some());
+            if webm
+                && !encoded
+                && let Some((_, common)) = known.get(&track.base())
+                && let Some(codec_id) = ops::extract::output_codec_id(self, track, common)
+                && !WEBM_CODECS.contains(&codec_id)
+            {
+                let codec_id = codec_id.to_owned();
+                errors.push(SpecError::NotInWebm { track, codec_id });
+            }
 
             match known.get(&track.base()) {
                 None => errors.push(SpecError::UnknownTrack { track }),
@@ -619,7 +663,16 @@ impl RemuxSpec {
                     }
                 }
                 AttachmentSelection::Attach { path, .. } => {
-                    if attached.iter().any(|p| same_path(p, path)) {
+                    let unreadable = match std::fs::metadata(path) {
+                        Err(_) => Some("it does not exist"),
+                        Ok(m) if m.is_dir() => Some("it is a folder"),
+                        Ok(m) if m.len() == 0 => Some("it is empty"),
+                        Ok(_) => None,
+                    };
+                    if let Some(reason) = unreadable {
+                        let path = path.clone();
+                        errors.push(SpecError::AttachUnreadable { path, reason });
+                    } else if attached.iter().any(|p| same_path(p, path)) {
                         errors.push(SpecError::DuplicateAttach { path: path.clone() });
                     } else {
                         attached.push(path);
@@ -993,11 +1046,18 @@ fn target_choices(target: DvTarget, allowed: &[DvTarget]) -> String {
     }
 }
 
-/// Whether `path` ends in a separator
+/// The codecs mkvmerge writes into a WebM file
+const WEBM_CODECS: &[&str] = &["V_VP8", "V_VP9", "V_AV1", "A_VORBIS", "A_OPUS"];
+
+/// Whether `path` ends in a separator, `.` or `..`
 fn names_a_folder(path: &Path) -> bool {
-    path.as_os_str()
-        .to_string_lossy()
-        .ends_with(std::path::is_separator)
+    let path = path.as_os_str().to_string_lossy();
+    let last = path
+        .rsplit(std::path::is_separator)
+        .next()
+        .unwrap_or_default();
+
+    path.ends_with(std::path::is_separator) || matches!(last, "." | "..")
 }
 
 /// Whether the file at `path` is marked read-only where that stops the
@@ -1538,28 +1598,39 @@ mod tests {
         let mut info = info(vec![video(0)]);
         info.attachments.push(attachment(1));
         let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join("cover.png");
+        std::fs::write(&cover, b"png").unwrap();
+        let empty = dir.path().join("empty.ttf");
+        std::fs::write(&empty, b"").unwrap();
+        let attach = |path: &Path| AttachmentSelection::Attach {
+            path: path.to_owned(),
+            name: None,
+        };
 
         spec.attachments.push(AttachmentSelection::Keep(1));
         spec.attachments.push(AttachmentSelection::Keep(9));
         spec.attachments.extend([
+            attach(&cover),
             AttachmentSelection::Attach {
-                path: "cover.png".into(),
-                name: None,
-            },
-            AttachmentSelection::Attach {
-                path: "cover.png".into(),
+                path: cover.clone(),
                 name: Some("cover_land.png".into()),
             },
+            attach(&empty),
+            attach(dir.path()),
+            attach(&dir.path().join("missing.ttf")),
         ]);
 
+        let unreadable = |path: PathBuf, reason| SpecError::AttachUnreadable { path, reason };
         assert_eq!(
             spec.validate(&plan_context(&info)),
             Err(vec![
                 SpecError::DuplicateAttachment { id: 1 },
                 SpecError::UnknownAttachment { id: 9 },
-                SpecError::DuplicateAttach {
-                    path: "cover.png".into()
-                },
+                SpecError::DuplicateAttach { path: cover },
+                unreadable(empty, "it is empty"),
+                unreadable(dir.path().to_owned(), "it is a folder"),
+                unreadable(dir.path().join("missing.ttf"), "it does not exist"),
             ])
         );
     }

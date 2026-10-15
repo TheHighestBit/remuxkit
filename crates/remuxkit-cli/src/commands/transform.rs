@@ -387,7 +387,10 @@ fn of<T: Clone>(pairs: &[(TrackRef, T)], track: TrackRef) -> Option<T> {
 }
 
 /// A track named twice by one CLI option
-fn twice(cli_option: &str, tracks: impl Iterator<Item = TrackRef>) -> anyhow::Result<()> {
+pub(super) fn twice(
+    cli_option: &str,
+    tracks: impl Iterator<Item = TrackRef>,
+) -> anyhow::Result<()> {
     let mut seen = Vec::new();
     for track in tracks {
         anyhow::ensure!(

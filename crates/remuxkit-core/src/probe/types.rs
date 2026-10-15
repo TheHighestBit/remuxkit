@@ -260,6 +260,10 @@ pub struct RawMkvIdent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawMkvContainer {
     #[serde(default)]
+    pub recognized: Option<bool>,
+    #[serde(default)]
+    pub supported: Option<bool>,
+    #[serde(default)]
     pub properties: RawMkvContainerProperties,
 }
 
@@ -409,6 +413,10 @@ pub struct ContainerInfo {
     pub size_bytes: Option<u64>,
     pub bit_rate: Option<u64>,
     pub title: Option<String>, // tags.title
+    /// Whether mkvmerge can read the file, by its identification. `None`
+    /// when it gave none
+    #[serde(skip)]
+    pub mkvmerge_reads: Option<bool>,
 }
 
 impl ContainerInfo {

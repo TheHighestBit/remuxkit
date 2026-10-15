@@ -760,11 +760,13 @@ fn header_line<'a>(
         .style(theme::text::name(on));
     let summary = mono(summary)
         .size(theme::text::SMALL)
-        .style(theme::text::lit(on));
+        .style(theme::text::lit(on))
+        .wrapping(Wrapping::Word)
+        .width(Fill)
+        .align_x(iced::alignment::Horizontal::Right);
 
     row(switch)
         .push(name)
-        .push(space().width(Fill))
         .push(summary)
         .extend(action)
         .spacing(8)
@@ -791,7 +793,7 @@ fn metadata_pill<'a>(
     })
 }
 
-/// A picked file's name, for the right of its picker, and a strip with
+/// A picked file's name, for the line under its picker, and a strip with
 /// the reason when the file could not be read. A file that `files` does
 /// not hold yet is being read.
 fn picked_file<'a>(
@@ -859,8 +861,8 @@ fn control_name<'a>(name: &'static str) -> text::Text<'a, Theme> {
         .wrapping(Wrapping::None)
 }
 
-/// A picker that shares its line with the rest. The keys reach it as stop
-/// `id`, and pick from `options` as its list does
+/// A picker as wide as its line. The keys reach it as stop `id`, and pick
+/// from `options` as its list does
 fn picker<'a, 'f, T>(
     focus: &'f Focus,
     id: Id,

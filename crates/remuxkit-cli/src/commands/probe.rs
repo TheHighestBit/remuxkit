@@ -427,6 +427,7 @@ mod tests {
                 size_bytes: Some(34_215_479_539),
                 bit_rate: Some(24_189_987),
                 title: Some("The Green Mile (1999)".to_owned()),
+                mkvmerge_reads: None,
             },
             tracks: vec![audio(common(0, "ac3"))],
         };

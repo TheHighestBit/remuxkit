@@ -497,21 +497,50 @@ async fn webm_output_enforces_webm_compliance() {
     let dir = test_dir("webm");
     let input = synthesize(&tools.ffmpeg, &dir).await;
 
-    // H.264/AC-3 are not WebM codecs: mkvmerge must refuse loudly instead
-    // of a silently mislabeled matroska file landing on a .webm path
+    // H.264/AC-3 are not WebM codecs: the job is refused before mkvmerge
+    // runs, rather than a mislabeled Matroska file landing on a .webm path
     let info = probe::probe_with(&tools, &input).await.unwrap();
     let spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("out.webm"));
 
     let mut running = job::run(&tools, &spec);
     while running.events.recv().await.is_some() {}
     match running.wait().await {
-        Err(Error::Job(JobError::Failed { .. })) => {}
+        Err(Error::InvalidSpec { errors }) => {
+            let refused = |e: &SpecError| matches!(e, SpecError::NotInWebm { .. });
+            assert!(
+                !errors.is_empty() && errors.iter().all(refused),
+                "got: {errors:?}"
+            );
+        }
         other => panic!("expected a compliance failure, got: {other:?}"),
     }
     assert!(
         !dir.join("out.webm").exists() && !dir.join("out.webm.remuxkit-tmp").exists(),
         "nothing may be left behind"
     );
+
+    // mkvmerge names no codec of an MP4's tracks, so its own refusal of
+    // them in WebM is what stops the job
+    let mp4 = dir.join("input.mp4");
+    let status = tokio::process::Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&input)
+        .args(["-map", "0", "-c", "copy"])
+        .arg(&mp4)
+        .status()
+        .await
+        .expect("ffmpeg launches");
+    assert!(status.success(), "ffmpeg copies the input into an MP4");
+    let info = probe::probe_with(&tools, &mp4).await.unwrap();
+    let spec = RemuxSpec::keeping_all(&info, mp4.clone(), dir.join("out.webm"));
+
+    let mut running = job::run(&tools, &spec);
+    while running.events.recv().await.is_some() {}
+    match running.wait().await {
+        Err(Error::Job(JobError::Failed { .. })) => {}
+        other => panic!("expected mkvmerge to refuse, got: {other:?}"),
+    }
+    assert!(!dir.join("out.webm").exists(), "nothing may be left behind");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

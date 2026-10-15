@@ -125,7 +125,12 @@ fn lantern_cover_swap_args() {
         },
     ];
 
-    assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
+    // the art is only named in the arguments, never read
+    let missing = SpecError::AttachUnreadable {
+        path: "new-cover.png".into(),
+        reason: "it does not exist",
+    };
+    assert_eq!(spec.validate(&plan_context(&info)), Err(vec![missing]));
     insta::assert_snapshot!("lantern-cover-swap", rendered_args(&spec, &info));
 }
 

@@ -251,7 +251,12 @@ struct RemuxOpts {
 
     /// Comma-separated attachment ids to drop, as `probe` lists them
     /// after the tracks; e.g. `--drop-attachment 1`
-    #[arg(long = "drop-attachment", value_delimiter = ',', value_name = "IDS")]
+    #[arg(
+        long = "drop-attachment",
+        value_delimiter = ',',
+        value_name = "IDS",
+        value_parser = parse_attachment_id
+    )]
     drop_attachments: Vec<u64>,
 
     /// Attach a file under its own name, fonts mostly (repeatable)
@@ -797,10 +802,14 @@ fn parse_hdr10plus_item(s: &str) -> Result<ExtractItem, String> {
 
 fn parse_attachment_item(s: &str) -> Result<ExtractItem, String> {
     let (id, path) = split_item(s)?;
-    let id = id
-        .parse::<u64>()
-        .map_err(|_| format!("expected an attachment id, got `{id}`"))?;
-    Ok((ExtractRef::Attachment(id), path))
+    Ok((ExtractRef::Attachment(parse_attachment_id(id)?), path))
+}
+
+/// `1`, or `#1` as `probe` lists it
+fn parse_attachment_id(s: &str) -> Result<u64, String> {
+    let id = s.strip_prefix('#').unwrap_or(s);
+    id.parse::<u64>()
+        .map_err(|_| format!("expected an attachment id, got `{s}`"))
 }
 
 /// "0:8.1" -> (0, Profile81); the target is required

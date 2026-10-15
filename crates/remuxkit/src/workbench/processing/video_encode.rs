@@ -438,8 +438,7 @@ pub(super) fn view<'a>(
     });
     let fit_width = fit_width.width(SIZE_FIELD_WIDTH);
     let fit_height = fit_height.width(SIZE_FIELD_WIDTH);
-    let size_line = row![
-        size,
+    let fit_line = row![
         focus.field(FocusArea::Right, WIDTH, fit_width),
         text("×").size(theme::text::SMALL).style(theme::text::dim),
         focus.field(FocusArea::Right, HEIGHT, fit_height),
@@ -469,7 +468,8 @@ pub(super) fn view<'a>(
     .push(super::labelled("Crop", detection_line))
     .push(crop_sides)
     .extend(failure)
-    .push(super::labelled("Size", size_line))
+    .push(super::labelled("Size", size))
+    .push(super::labelled("", fit_line))
     .extend(bake_fel)
     .spacing(8);
 

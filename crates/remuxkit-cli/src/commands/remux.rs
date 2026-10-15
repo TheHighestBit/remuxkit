@@ -47,11 +47,13 @@ pub(crate) async fn run(
     }
     probing.finish_and_clear();
 
-    let matroska = ["mkv", "mka", "mks", "mk3d"];
+    // mkvmerge writes a WebM file for a `.webm` name
+    let matroska = ["mkv", "mka", "mks", "mk3d", "webm"];
     let named = output
         .as_deref()
         .and_then(Path::extension)
-        .map(|ext| ext.to_string_lossy().to_lowercase());
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+        .filter(|ext| !ext.is_empty());
     if let Some(ext) = named.filter(|ext| !matroska.contains(&ext.as_str())) {
         let th = Theme::detect();
         let line = format!("! the output is a Matroska file, though `.{ext}` names another format");
@@ -282,6 +284,8 @@ fn build_spec(
         }
     }
 
+    super::transform::twice("--language", opts.languages.iter().map(|(t, _)| *t))?;
+    super::transform::twice("--name", opts.names.iter().map(|(t, _)| *t))?;
     for (track, language) in &opts.languages {
         anyhow::ensure!(
             !language.is_empty(),
@@ -791,9 +795,12 @@ mod tests {
     fn attachment_cli_options_shape_the_list() {
         let dir = test_dir("attachment-cli-options");
         let tall = png_file(&dir, "tall.png", 600, 900);
+        let (a, b) = (dir.join("a.ttf"), dir.join("b.ttf"));
+        std::fs::write(&a, b"font a").unwrap();
+        std::fs::write(&b, b"font b").unwrap();
         let mut opts = remux_opts();
         opts.drop_attachments = vec![1];
-        opts.attach = vec!["a.ttf".into(), "b.ttf".into(), "a.ttf".into()];
+        opts.attach = vec![a.clone(), b.clone(), a.clone()];
         opts.cover = vec![tall.clone()];
 
         let spec = lantern_spec(&opts).unwrap();
@@ -801,8 +808,8 @@ mod tests {
         assert_eq!(
             spec.attached_files().collect::<Vec<_>>(),
             [
-                (Path::new("a.ttf"), None),
-                (Path::new("b.ttf"), None),
+                (a.as_path(), None),
+                (b.as_path(), None),
                 (tall.as_path(), Some("cover.png")),
             ],
             "a repeated --attach is one file; the cover is named by its shape"

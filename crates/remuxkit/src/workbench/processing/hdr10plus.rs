@@ -114,14 +114,12 @@ pub(super) fn view<'a>(
         .opens_dialog(|choice| *choice == Hdr10PlusChoice::File);
         line = line.push(choice);
     }
-    let mut failure = None;
+
+    let mut body = column![header, super::labelled("Metadata", line)].spacing(8);
     if let Some(path) = set.file() {
-        let (name, failed) = super::picked_file(path, files);
-        line = line.push(name);
-        failure = failed;
+        let (name, failure) = super::picked_file(path, files);
+        body = body.push(super::labelled("", name)).extend(failure);
     }
 
-    let line = super::labelled("Metadata", line);
-
-    super::section(column![header, line].extend(failure).spacing(8), on)
+    super::section(body, on)
 }

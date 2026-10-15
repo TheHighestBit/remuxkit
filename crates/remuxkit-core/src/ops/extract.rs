@@ -257,8 +257,8 @@ pub fn metadata_path(spec: &RemuxSpec, dir: &Path, subject: ExtractRef) -> Optio
 }
 
 /// The names the job already writes or reads in `dir`: its extractions,
-/// its output, every source it reads and the metadata files its
-/// transforms read
+/// its output, every source it reads, the metadata files its transforms
+/// read and the files it attaches
 fn taken(spec: &RemuxSpec, dir: &Path) -> Vec<String> {
     let output = match &spec.destination {
         Destination::NewFile { path } => Some(path.as_path()),
@@ -271,6 +271,7 @@ fn taken(spec: &RemuxSpec, dir: &Path) -> Vec<String> {
         .chain(output)
         .chain(spec.read_sources())
         .chain(spec.hdr_metadata_files())
+        .chain(spec.attached_files().map(|(path, _)| path))
         .filter(|path| same_path(path.parent().unwrap_or(Path::new("")), dir))
         .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
         .collect()

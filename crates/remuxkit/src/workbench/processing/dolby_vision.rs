@@ -219,16 +219,12 @@ pub(super) fn view<'a>(
     )
     .placeholder("none")
     .opens_dialog(|source| source.file_purpose().is_some());
-    let mut line = row![source].spacing(8).align_y(Center);
-    let mut failure = None;
+    body = body.push(super::labelled("RPU source", source));
     if let Some(path) = dv.source.file() {
-        let (name, failed) = super::picked_file(path, files);
-        line = line.push(name);
-        failure = failed;
+        let (name, failure) = super::picked_file(path, files);
+        body = body.push(super::labelled("", name)).extend(failure);
     }
-    body = body
-        .push(super::labelled("RPU source", line))
-        .extend(failure);
+
     if let RpuSource::Hdr10Plus { peak, .. } | RpuSource::MeasuredHdr10Plus { peak } = dv.source {
         let measured = matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. });
         let peaks = PeakSource::ALL
@@ -352,20 +348,14 @@ pub(super) fn view<'a>(
                 .spacing(8),
             )
         }
-        None => body.push(super::labelled(
-            "L6",
-            row![
-                choice,
-                fact(
-                    facts
-                        .level6
-                        .as_ref()
-                        .map_or_else(|| "none".to_owned(), level6)
-                ),
-            ]
-            .spacing(8)
-            .align_y(Center),
-        )),
+        None => {
+            let kept = facts
+                .level6
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), level6);
+            body.push(super::labelled("L6", choice))
+                .push(super::labelled("", fact(kept)))
+        }
     };
 
     super::section(body, on)

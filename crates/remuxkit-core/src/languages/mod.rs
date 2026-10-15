@@ -33,20 +33,72 @@ pub fn tag_for(code: &str) -> &str {
 
 /// Whether two tags name the same language: `ger`, `deu`, `de` and `DE`
 /// all agree, `de` and `de-AT` do not. mkvmerge normalizes case ("en-us"
-/// comes back as "en-US"), so case never counts
+/// comes back as "en-US"), so case never counts. It also writes a tag in
+/// its canonical form, so `deu-DE` and `de-DE` agree too
 pub fn is_same(a: &str, b: &str) -> bool {
-    tag_for(a).eq_ignore_ascii_case(tag_for(b))
+    canonical(a).eq_ignore_ascii_case(&canonical(b))
+}
+
+/// The two-letter codes ISO 639-1 withdrew that mkvmerge still takes,
+/// with the codes that replaced them
+const WITHDRAWN: &[(&str, &str)] = &[("iw", "he")];
+
+/// Tags BCP 47 registered whole, with the tags mkvmerge writes for them
+const WHOLE: &[(&str, &str)] = &[
+    ("zh-min-nan", "nan"),
+    ("art-lojban", "jbo"),
+    ("en-GB-oed", "en-GB-oxendict"),
+];
+
+/// `tag` as mkvmerge writes it back. An extended language subtag stands
+/// for the whole language, so `zh-yue` is `yue`. A primary subtag with a
+/// two-letter code takes it, so `deu-DE` is `de-DE`. A withdrawn code
+/// takes the code that replaced it
+pub fn canonical(tag: &str) -> String {
+    if let Some((_, written)) = WHOLE
+        .iter()
+        .find(|(whole, _)| whole.eq_ignore_ascii_case(tag))
+    {
+        return (*written).to_owned();
+    }
+
+    let mut subtags: Vec<&str> = tag.split('-').collect();
+    // in the private-use `x-abc`, `abc` is no extended language subtag
+    let language = (2..=3).contains(&subtags[0].len());
+    let extended = language
+        && subtags
+            .get(1)
+            .is_some_and(|s| s.len() == 3 && s.chars().all(|c| c.is_ascii_alphabetic()));
+    if extended {
+        subtags.remove(0);
+    }
+
+    let primary = subtags[0];
+    let replaced = WITHDRAWN
+        .iter()
+        .find(|(old, _)| old.eq_ignore_ascii_case(primary))
+        .map(|(_, new)| *new);
+    subtags[0] = replaced.unwrap_or_else(|| tag_for(primary));
+
+    subtags.join("-")
 }
 
 /// Whether `tag` is a BCP 47 tag mkvmerge takes. A two-letter primary
 /// subtag must be an ISO 639-1 code. The table holds no three-letter
 /// codes, so a three-letter primary subtag is checked for its form alone.
-/// So are the subtags after it
+/// So are the subtags after it. A private-use tag starts with `x-`
 pub fn is_valid_tag(tag: &str) -> bool {
     let mut subtags = tag.split('-');
     let primary = subtags.next().unwrap_or_default();
+    let two_letter = |code: &str| {
+        let withdrawn = WITHDRAWN
+            .iter()
+            .any(|(old, _)| old.eq_ignore_ascii_case(code));
+        withdrawn || ALL.iter().any(|l| l.tag.eq_ignore_ascii_case(code))
+    };
     let known = match primary.len() {
-        2 => ALL.iter().any(|l| l.tag.eq_ignore_ascii_case(primary)),
+        1 => matches!(primary, "x" | "X") && tag.len() > 2,
+        2 => two_letter(primary),
         3 => primary.chars().all(|c| c.is_ascii_alphabetic()),
         _ => false,
     };
@@ -72,6 +124,8 @@ mod tests {
             "khk-Cyrl",
             "und",
             "ger",
+            "iw",
+            "x-private",
         ] {
             assert!(is_valid_tag(tag), "{tag}");
         }
@@ -82,12 +136,27 @@ mod tests {
             "fr_CA",
             "en-",
             "-en",
-            "i-klingon",
             "en--US",
             "e",
+            "x",
+            "in",
+            "i-klingon",
         ] {
             assert!(!is_valid_tag(tag), "{tag}");
         }
+    }
+
+    #[test]
+    fn tags_read_as_mkvmerge_writes_them() {
+        assert_eq!(canonical("deu-DE"), "de-DE");
+        assert_eq!(canonical("zh-yue"), "yue");
+        assert_eq!(canonical("zh-cmn-Hans"), "cmn-Hans");
+        assert_eq!(canonical("iw"), "he");
+        assert_eq!(canonical("es-419"), "es-419");
+        assert_eq!(canonical("x-abc"), "x-abc", "private use");
+        assert_eq!(canonical("zh-min-nan"), "nan");
+        assert!(is_same("fre-CA", "fr-CA"));
+        assert!(is_same("sgn-ase", "ase"));
     }
 
     #[test]

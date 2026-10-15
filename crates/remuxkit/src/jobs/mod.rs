@@ -811,9 +811,10 @@ fn changes_section<'a>(
             .collect();
         lines.pop();
 
+        // the lines end in their ↺, so the scrollbar keeps a lane of its own
         scrollable(column(lines))
             .direction(scrollable::Direction::Vertical(
-                theme::scrollable::thin_scrollbar(),
+                theme::scrollable::thin_scrollbar().spacing(4),
             ))
             .into()
     };
