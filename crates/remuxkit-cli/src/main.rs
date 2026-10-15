@@ -72,7 +72,9 @@ enum Cli {
     /// Tracks are addressed by the `#N` ids shown by `probe`.
     /// One named without a path is written beside the
     /// input as `<input>[.<lang>][.forced][.sdh].<ext>`, `in.en.sdh.sup`
-    /// for an English SDH subtitle of `in.mkv`.
+    /// for an English SDH subtitle of `in.mkv`. A track whose name an
+    /// earlier track of the file would also get carries its id before the
+    /// extension, `in.en.2.aac`. Ids are given apart, not as a list.
     #[command(after_help = EXTRACT_EXAMPLES)]
     Extract {
         /// The Matroska file to read
@@ -786,6 +788,11 @@ fn parse_ref_value(s: &str) -> Result<(TrackRef, String), String> {
 
 /// "4" -> (4, None), "4:subs.srt" -> (4, Some("subs.srt"))
 fn parse_extract_item(s: &str) -> Result<ExtractItem, String> {
+    // `3,10` is how remux's id lists read
+    if s.contains(',') && !s.contains(':') {
+        return Err(format!("`{s}` is a list; give each id on its own"));
+    }
+
     let (track, path) = parse_optional_path(s)?;
     Ok((ExtractRef::Track(track), path))
 }

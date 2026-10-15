@@ -615,7 +615,13 @@ impl App {
                         Some(JobState::Done { .. } | JobState::Failed { .. })
                     )
                 {
+                    // a dialog's consent was to replace the files as they
+                    // were then, before the run wrote over them
+                    let written = matches!(file.job, Some(JobState::Done { .. }));
                     file.job = None;
+                    if written && let Probe::Ready(session) = &mut file.probe {
+                        session.edit(|_, edits| edits.spec.replace.clear());
+                    }
                     refresh_plan(file);
                 }
 

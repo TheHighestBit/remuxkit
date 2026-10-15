@@ -520,8 +520,8 @@ impl TrackSync {
     }
 
     /// Whether the stretch is a ratio that can be multiplied by: both
-    /// halves positive, and within ten times either way. A larger one
-    /// overflows mkvmerge's timestamps
+    /// halves positive, and between 1/10 and 10. A drift between two frame
+    /// rates is far smaller
     pub fn stretch_is_valid(&self) -> bool {
         self.stretch.is_none_or(|r| {
             let (num, den) = (i128::from(r.num), i128::from(r.den));

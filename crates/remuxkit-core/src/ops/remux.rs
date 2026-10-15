@@ -6,7 +6,7 @@ use crate::backends::mkvmerge;
 use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
-use crate::probe::{Attachment, MediaInfo, TrackKind};
+use crate::probe::{Attachment, ContainerInfo, MediaInfo, TrackKind};
 use crate::spec::{Destination, Edit, Intents, RemuxSpec, TrackFlag, attachment_name, kept_values};
 
 /// How much shorter than its source a copied track may run. An audio
@@ -150,30 +150,51 @@ pub(crate) fn verify(
             continue;
         }
 
-        // a copy runs as long as its source. mkvmerge leaves out the frames
-        // after the last keyframe of some MP4 files, and a cut-off source
-        // gives a short copy. Only Matroska and MP4 store a track's length.
-        // The probe guesses the length of a bare stream
+        // a copy holds every frame of its source. A Matroska source counts
+        // them in its statistics, which a stale length tag does not
+        // mislead. mkvmerge drops a cut-off last frame and repacks PCM, so
+        // a frame or a short run of them may go. Otherwise, and for MP4,
+        // the stored length is checked. mkvmerge leaves out the frames after
+        // the last keyframe of some MP4 files
         let copied = written_anew && intents.is_none();
-        let stored = probe.is_some_and(|p| p.container.is_matroska() || p.container.is_mp4());
         let source = probe.and_then(|p| p.track(selected.id)).map(|(_, c)| c);
-        if copied
-            && stored
-            && matches!(kind, TrackKind::Video | TrackKind::Audio)
-            && let Some((shortest, _)) = source.and_then(encode::length_bounds)
-            && let Some(actual) = common.duration_secs
-            && shortest - actual > COPY_SHORTFALL_SECS
-        {
-            out.push(diverged(
-                "duration",
-                format!("{shortest:.3} s"),
-                format!("{actual:.3} s"),
-            ));
+        let container = probe.map(|p| &p.container);
+        let media = matches!(kind, TrackKind::Video | TrackKind::Audio);
+        let matroska = container.is_some_and(ContainerInfo::is_matroska);
+        let pcm = source
+            .and_then(|c| c.codec_id.as_deref())
+            .is_some_and(|id| id.starts_with("A_PCM/"));
+        let counted = (source.and_then(|c| c.frames)).zip(common.frames);
+        match counted {
+            Some((frames, actual)) if copied && media && matroska && !pcm => {
+                let missing = frames.saturating_sub(actual);
+                let missing_secs = source
+                    .and_then(|c| c.duration_secs)
+                    .map(|secs| secs * missing as f64 / frames.max(1) as f64);
+                let short = missing_secs.map_or(missing > 1, |secs| secs > COPY_SHORTFALL_SECS);
+                if missing > 1 && short {
+                    out.push(diverged("frames", frames.to_string(), actual.to_string()));
+                }
+            }
+            _ if copied && media && (matroska || container.is_some_and(ContainerInfo::is_mp4)) => {
+                if let Some((shortest, _)) = source.and_then(encode::length_bounds)
+                    && let Some(actual) = common.duration_secs
+                    && shortest - actual > COPY_SHORTFALL_SECS
+                {
+                    out.push(diverged(
+                        "duration",
+                        format!("{shortest:.3} s"),
+                        format!("{actual:.3} s"),
+                    ));
+                }
+            }
+            _ => {}
         }
 
         // the muxer drops what a sync moves before the start, so a track
         // can come out empty
         if written_anew
+            && !copied
             && let Some(frames) = source.and_then(|c| c.frames).filter(|n| *n > 0)
             && common.frames == Some(0)
         {
@@ -470,33 +491,50 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_runs_as_long_as_its_source() {
-        let timed = |duration, start| {
+    fn a_copy_holds_every_frame_of_its_source() {
+        let timed = |duration, start, frames| {
             let mut c = common(1);
             c.duration_secs = Some(duration);
             c.start_secs = Some(start);
+            c.frames = frames;
             c
         };
-        let mut source = info(vec![video(0), audio(timed(60.0, 0.4))]);
+        let mut source = info(vec![video(0), audio(timed(90.0, 0.4, Some(1875)))]);
         source.container.format = Some("matroska,webm".to_owned());
         let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
-        let check = |output_audio| {
+        let check = |source: &MediaInfo, spec: &RemuxSpec, output_audio| {
             let output = info(vec![video(0), audio(output_audio)]);
-            lines(&verify(&spec, &plan_context(&source), &output))
+            lines(&verify(spec, &plan_context(source), &output))
         };
 
-        // the tag may count from 0 or from the track's start
-        assert_eq!(check(timed(59.6, 0.4)), Vec::<String>::new());
+        // a Matroska source counts its frames, whatever its length tag says
+        let copy = timed(60.0, 0.4, Some(1875));
+        assert_eq!(check(&source, &spec, copy), Vec::<String>::new());
         assert_eq!(
-            check(timed(59.0, 0.4)),
+            check(&source, &spec, timed(59.0, 0.4, Some(1840))),
+            ["track 1 frames: expected 1875, got 1840"]
+        );
+        // mkvmerge drops a cut-off last frame
+        let one_short = timed(60.0, 0.4, Some(1874));
+        assert_eq!(check(&source, &spec, one_short), Vec::<String>::new());
+
+        // an MP4 stores the length, which may count from 0 or the start
+        source.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        source.tracks[1] = audio(timed(60.0, 0.4, None));
+        let spec = RemuxSpec::keeping_all(&source, "in.mp4", "out.mkv");
+        assert_eq!(
+            check(&source, &spec, timed(59.6, 0.4, None)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            check(&source, &spec, timed(59.0, 0.4, None)),
             ["track 1 duration: expected 59.600 s, got 59.000 s"]
         );
 
         // a bare stream's length is the probe's guess
         source.container.format = Some("aac".to_owned());
         let spec = RemuxSpec::keeping_all(&source, "in.aac", "out.mkv");
-        let output = info(vec![video(0), audio(timed(59.0, 0.4))]);
-        assert!(verify(&spec, &plan_context(&source), &output).is_empty());
+        assert!(check(&source, &spec, timed(59.0, 0.4, None)).is_empty());
     }
 
     #[test]

@@ -452,8 +452,10 @@ async fn execute(
     let started = Instant::now();
     let mut running = job::run(tools, spec);
 
-    // one long-lived listener for the whole run
-    let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
+    // a Ctrl+C with no listener ends the process on Windows, before any
+    // cleanup, so a listener stays armed for the whole run
+    let mut interrupt = Box::pin(tokio::signal::ctrl_c());
+    let mut listening = true;
     let mut cancelling = false;
     loop {
         tokio::select! {
@@ -493,7 +495,20 @@ async fn execute(
                 }
                 None => break,
             },
-            _ = &mut interrupt, if !cancelling => {
+            pressed = &mut interrupt, if listening => {
+                // a listener that cannot be set up stays down
+                if pressed.is_err() {
+                    listening = false;
+                    continue;
+                }
+
+                interrupt.set(tokio::signal::ctrl_c());
+                if cancelling {
+                    let line = "still cancelling…";
+                    step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
+                    continue;
+                }
+
                 if steps.verifying() {
                     status.finish_and_clear();
                     anstream::println!("The {noun} itself is complete; only verification was skipped.");
@@ -1235,7 +1250,7 @@ mod tests {
         .unwrap();
         let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         assert!(
-            out.contains("Cannot run:\n  ! track 0: its Dolby Vision cannot become P8.1;"),
+            out.contains("Cannot run:\n  ! track 0 is Dolby Vision P8.1 already"),
             "got: {out}"
         );
 

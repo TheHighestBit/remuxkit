@@ -147,6 +147,10 @@ pub(crate) fn command(program: &Path) -> tokio::process::Command {
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    // a terminal's Ctrl+C goes to its whole process group, and the job
+    // stops each tool itself
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     cmd
 }
@@ -160,6 +164,11 @@ pub(crate) fn blocking_command(program: &Path) -> std::process::Command {
     {
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
     }
 
     cmd

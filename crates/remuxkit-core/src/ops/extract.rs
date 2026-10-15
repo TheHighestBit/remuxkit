@@ -329,7 +329,7 @@ pub(crate) async fn verify(
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
 
-        // the twin landed with it, or finalize would have failed
+        // the twin was staged with it and moved into place with it
         for twin in twins {
             let size = tokio::fs::metadata(twin).await.ok().map(|m| m.len());
             extracted.push(Extracted {

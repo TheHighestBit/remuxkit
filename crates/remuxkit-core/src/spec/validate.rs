@@ -28,7 +28,10 @@ pub enum SpecError {
     #[error("track {track} does not exist in its source")]
     UnknownTrack { track: TrackRef },
 
-    #[error("track {track} names a source the spec does not have")]
+    #[error(
+        "track {track}: there is no added file {}",
+        TrackRef::source_label(track.source)
+    )]
     UnknownSource { track: TrackRef },
 
     #[error("track {track} is not part of the selection")]
@@ -108,6 +111,13 @@ pub enum SpecError {
     #[error("no changes to apply in place")]
     InPlaceNothingToDo,
 
+    #[error(
+        "`{}` is {}, which an in-place edit attaches very slowly; a remux into a new file attaches it at once",
+        path.display(),
+        crate::probe::display::format_size(*size)
+    )]
+    InPlaceAttachTooLarge { path: PathBuf, size: u64 },
+
     #[error("the spec changes the container, but its destination is untouched")]
     UntouchedWithEdits,
 
@@ -162,6 +172,9 @@ pub enum SpecError {
         allowed: Vec<DvTarget>,
     },
 
+    #[error("track {track} is Dolby Vision P8.1 already, so it needs no conversion")]
+    DolbyVisionAlready81 { track: TrackRef },
+
     #[error("track {track} drops its Dolby Vision, so there is nothing to edit")]
     DolbyVisionRemovedExclusive { track: TrackRef },
 
@@ -182,7 +195,7 @@ pub enum SpecError {
     )]
     SyncNotCarried { track: TrackRef },
 
-    #[error("track {track} stretches by {stretch}, which is not a positive ratio of at most 10")]
+    #[error("track {track} stretches by {stretch}, which is not a ratio between 1/10 and 10")]
     SyncStretchInvalid { track: TrackRef, stretch: Rational },
 
     #[error(
@@ -362,8 +375,8 @@ pub enum SpecError {
     #[error("track {track} is encoded to HEVC, which a WebM file does not hold")]
     EncodeHevcInWebm { track: TrackRef },
 
-    #[error("track {track} is {codec_id}, which a WebM file does not hold")]
-    NotInWebm { track: TrackRef, codec_id: String },
+    #[error("track {track} is {codec}, which a WebM file does not hold")]
+    NotInWebm { track: TrackRef, codec: String },
 
     /// The output would carry profile 7 RPUs, and an encode holds the
     /// base layer only
@@ -624,8 +637,11 @@ impl RemuxSpec {
                 && let Some(codec_id) = ops::extract::output_codec_id(self, track, common)
                 && !WEBM_CODECS.contains(&codec_id)
             {
-                let codec_id = codec_id.to_owned();
-                errors.push(SpecError::NotInWebm { track, codec_id });
+                // the codec as ffprobe names it, as the rest of the app does
+                let encode = self.transform(track).and_then(Intents::audio_encode);
+                let codec = encode.map_or(common.codec.as_str(), |e| e.codec.probe_name());
+                let codec = codec.to_owned();
+                errors.push(SpecError::NotInWebm { track, codec });
             }
 
             match known.get(&track.base()) {
@@ -945,7 +961,7 @@ impl RemuxSpec {
                         });
                         if sync.stretch.is_none()
                             && let Some(ends_secs) = ends_secs
-                            && -sync.shift_ms as f64 / 1000.0 >= ends_secs
+                            && -(sync.shift_ms as f64) / 1000.0 >= ends_secs
                         {
                             errors.push(SpecError::SyncEmptiesTrack { track });
                         }
@@ -1051,6 +1067,10 @@ fn target_choices(target: DvTarget, allowed: &[DvTarget]) -> String {
         Some((last, rest)) => format!("{}; it can {}, or {last}", what(target), rest.join(", ")),
     }
 }
+
+/// mkvpropedit adds a 64 MiB attachment in under a minute. The time grows
+/// with the square of the size
+const IN_PLACE_ATTACH_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A day. A longer shift moves a track away from any film
 const SYNC_SHIFT_MAX_MS: u64 = 24 * 60 * 60 * 1000;
@@ -1211,6 +1231,16 @@ fn in_place_blockers(spec: &RemuxSpec, context: &PlanContext) -> Vec<SpecError> 
     if !context.sources[0].container.is_matroska() {
         errors.push(SpecError::InPlaceNotMatroska);
     }
+    // mkvpropedit takes minutes to add a large attachment, and longer the
+    // larger it is
+    for (path, _) in spec.attached_files() {
+        let size = std::fs::metadata(path).map_or(0, |m| m.len());
+        if size > IN_PLACE_ATTACH_MAX_BYTES {
+            let path = path.to_owned();
+            errors.push(SpecError::InPlaceAttachTooLarge { path, size });
+        }
+    }
+
     // mkvpropedit writes into the file itself, on every system
     let read_only = std::fs::metadata(&spec.input).is_ok_and(|m| m.permissions().readonly());
     if read_only {
@@ -1375,7 +1405,12 @@ fn dolby_vision_gates(
     let mut errors = Vec::new();
 
     let allowed = targets(video, &dolby_vision.source, files);
-    if !allowed.contains(&dolby_vision.target) {
+    let already_81 = dolby_vision.target == DvTarget::Profile81
+        && dolby_vision.source == RpuSource::Track
+        && video.hdr == HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 1 });
+    if !allowed.contains(&dolby_vision.target) && already_81 {
+        errors.push(SpecError::DolbyVisionAlready81 { track });
+    } else if !allowed.contains(&dolby_vision.target) {
         errors.push(SpecError::DolbyVisionTargetUnavailable {
             track,
             target: dolby_vision.target,
@@ -2590,15 +2625,11 @@ mod tests {
         assert!(without_the_encode(&mp4).is_empty());
         assert!(without_the_encode(&matroska()).is_empty());
 
-        // profile 8 has no 8.1 to become
+        // profile 8.1 has no 8.1 to become
         let already = dolby_vision(DvProfile::P8 { compat_id: 1 });
         assert_eq!(
             with_transform(&already),
-            Err(vec![SpecError::DolbyVisionTargetUnavailable {
-                track: video,
-                target: DvTarget::Profile81,
-                allowed: vec![DvTarget::Profile81Mapped, DvTarget::Removed, DvTarget::Keep],
-            }])
+            Err(vec![SpecError::DolbyVisionAlready81 { track: video }])
         );
         assert_eq!(
             with_transform(&matroska()),

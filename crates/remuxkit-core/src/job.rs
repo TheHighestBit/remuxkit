@@ -96,6 +96,19 @@ pub enum JobError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error(
+        "`{}` exists: another run is writing it, or a stopped run left it. Delete it once no run is",
+        path.display()
+    )]
+    StagingTaken { path: PathBuf },
+
+    #[error("could not create `{}`", path.display())]
+    CreateStaging {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Detached cancel signal for a running job, from [`RunningJob::canceller`]
@@ -260,6 +273,15 @@ impl std::fmt::Display for Divergence {
     }
 }
 
+/// Remove the folders a job made, the deepest first. A folder that holds
+/// something else stays
+async fn remove_made_folders(mut folders: Vec<PathBuf>) {
+    folders.sort_by_key(|folder| std::cmp::Reverse(folder.components().count()));
+    for folder in &folders {
+        let _ = tokio::fs::remove_dir(folder).await;
+    }
+}
+
 /// The driver's five phases: probe + validate, compile, the steps,
 /// finalise, verify.
 ///
@@ -323,17 +345,46 @@ async fn drive(
                 .map(Path::to_owned)
                 .collect();
             made_folders.extend(missing);
-            let created = tokio::fs::create_dir_all(folder).await;
-            created.map_err(|source| JobError::CreateFolder {
-                path: folder.to_owned(),
-                source,
-            })?;
+            if let Err(source) = tokio::fs::create_dir_all(folder).await {
+                remove_made_folders(made_folders).await;
+                let path = folder.to_owned();
+
+                return Err(JobError::CreateFolder { path, source }.into());
+            }
         }
     }
 
-    // 3. the steps, in order; a staging file that sat there before the
-    // job is not the job's to delete
-    let owned: Vec<&Staged> = staging.iter().filter(|f| !f.tmp.exists()).collect();
+    // each staging file is the job's own from the start. One that is
+    // there already is another run's, or one a killed run left. The job
+    // neither writes into it nor deletes it
+    let mut owned: Vec<&Staged> = Vec::with_capacity(staging.len());
+    for f in &staging {
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&f.tmp);
+        if let Err(error) = created {
+            for f in owned {
+                let _ = tokio::fs::remove_file(&f.tmp).await;
+            }
+
+            remove_made_folders(made_folders).await;
+            let path = f.tmp.clone();
+
+            return Err(match error.kind() {
+                std::io::ErrorKind::AlreadyExists => JobError::StagingTaken { path },
+                _ => JobError::CreateStaging {
+                    path,
+                    source: error,
+                },
+            }
+            .into());
+        }
+
+        owned.push(f);
+    }
+
+    // 3. the steps, in order
     let ctx = StepContext {
         tools,
         events,
@@ -376,11 +427,7 @@ async fn drive(
         for path in graph.scratch() {
             let _ = tokio::fs::remove_file(path).await;
         }
-        // a folder that holds something else stays
-        made_folders.sort_by_key(|folder| std::cmp::Reverse(folder.components().count()));
-        for folder in &made_folders {
-            let _ = tokio::fs::remove_dir(folder).await;
-        }
+        remove_made_folders(made_folders).await;
 
         return Err(e);
     }
@@ -390,6 +437,16 @@ async fn drive(
     // its staging name for the user, and the error says where
     let mut failed = Vec::new();
     for f in staging {
+        // validate refused a file there, so this one came during the job
+        if !spec.may_replace(&f.target) && f.target.exists() {
+            let appeared = std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("`{}` appeared while the job ran", f.target.display()),
+            );
+            failed.push((f.tmp, appeared));
+            continue;
+        }
+
         if let Err(source) = tokio::fs::rename(&f.tmp, &f.target).await {
             failed.push((f.tmp, source));
         }
@@ -727,12 +784,15 @@ mod tests {
         let tmp = remux::staging_path(&output);
         std::fs::write(&tmp, b"not ours").unwrap();
 
-        // the step fails without having created the staging file itself
+        // the job is refused before any step
         let steps = vec![Step::Script {
             script: "exit 2".to_owned(),
         }];
         let running = scripted(&bogus_tools(), &job_spec(output), steps);
-        assert!(running.wait().await.is_err());
+        match running.wait().await {
+            Err(Error::Job(JobError::StagingTaken { path })) => assert_eq!(path, tmp),
+            other => panic!("expected the refusal, got: {other:?}"),
+        }
 
         assert_eq!(
             std::fs::read(&tmp).unwrap(),

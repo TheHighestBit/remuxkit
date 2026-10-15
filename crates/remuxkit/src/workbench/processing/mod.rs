@@ -800,9 +800,11 @@ fn picked_file<'a>(
     path: &Path,
     files: &HdrMetadataFiles,
 ) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
+    // a narrow pane breaks the name rather than cut it off
     let name = mono(short_name(path, 32))
         .size(theme::text::SMALL)
-        .style(theme::text::dim);
+        .style(theme::text::dim)
+        .wrapping(Wrapping::Glyph);
 
     match files.get(path) {
         None => {
