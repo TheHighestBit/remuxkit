@@ -43,18 +43,16 @@ enum Cli {
     /// have ids of their own, listed by `probe` after the tracks. Id lists
     /// are comma-separated (`--keep 0,1,A0`); list CLI options may also be
     /// repeated.
-    #[command(after_help = REMUX_EXAMPLES)]
+    #[command(
+        after_help = REMUX_EXAMPLES,
+        group(clap::ArgGroup::new("destination").args(["output", "in_place"]).required(true))
+    )]
     Remux {
         /// The media file to remux
         path: PathBuf,
 
         /// Where to write the new file
-        #[arg(
-            short,
-            long,
-            required_unless_present = "in_place",
-            conflicts_with = "in_place"
-        )]
+        #[arg(short, long)]
         output: Option<PathBuf>,
 
         /// Boxed to keep the subcommand enum small
@@ -1198,8 +1196,32 @@ fn apply_color(color: ColorMode) {
     }
 }
 
+/// A failure the command has already printed in full. It only sets the
+/// exit code
+#[derive(Debug)]
+pub(crate) struct Reported;
+
+impl std::fmt::Display for Reported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("reported above")
+    }
+}
+
+impl std::error::Error for Reported {}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) if e.is::<Reported>() => std::process::ExitCode::FAILURE,
+        Err(e) => {
+            anstream::eprintln!("Error: {e:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     match Cli::parse() {
         Cli::Probe {
             path,

@@ -9,6 +9,10 @@ use crate::plan::PlanContext;
 use crate::probe::{Attachment, MediaInfo, TrackKind};
 use crate::spec::{Destination, Edit, Intents, RemuxSpec, TrackFlag, attachment_name, kept_values};
 
+/// How much shorter than its source a copied track may run. An audio
+/// track's priming and an MP4 edit list move its end by a few frames
+const COPY_SHORTFALL_SECS: f64 = 0.25;
+
 /// `out.mkv` is written as `out.mkv.remuxkit-tmp` until it is complete
 pub(crate) fn staging_path(output: &Path) -> PathBuf {
     let mut os = output.as_os_str().to_owned();
@@ -146,6 +150,27 @@ pub(crate) fn verify(
             continue;
         }
 
+        // a copy runs as long as its source. mkvmerge leaves out the frames
+        // after the last keyframe of some MP4 files, and a cut-off source
+        // gives a short copy. Only Matroska and MP4 store a track's length.
+        // The probe guesses the length of a bare stream
+        let copied = written_anew && intents.is_none();
+        let stored = probe.is_some_and(|p| p.container.is_matroska() || p.container.is_mp4());
+        let source = probe.and_then(|p| p.track(selected.id)).map(|(_, c)| c);
+        if copied
+            && stored
+            && matches!(kind, TrackKind::Video | TrackKind::Audio)
+            && let Some((shortest, _)) = source.and_then(encode::length_bounds)
+            && let Some(actual) = common.duration_secs
+            && shortest - actual > COPY_SHORTFALL_SECS
+        {
+            out.push(diverged(
+                "duration",
+                format!("{shortest:.3} s"),
+                format!("{actual:.3} s"),
+            ));
+        }
+
         for f in TrackFlag::ALL {
             if let Some(expected) = selected.flag(f)
                 && f.of(common) != expected
@@ -281,7 +306,7 @@ fn attachments(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) -> Vec<D
         .attachments
         .iter()
         .partition(|a| spec.kept_attachments().any(|id| id == a.id));
-    for a in kept {
+    for a in &kept {
         if !take(&mut present, identity(a)) {
             out.push(missing("kept attachment", identity(a)));
         }
@@ -290,7 +315,10 @@ fn attachments(spec: &RemuxSpec, input: &MediaInfo, output: &MediaInfo) -> Vec<D
     for (path, name) in spec.attached_files() {
         let name = attachment_name(path, name);
         let size = std::fs::metadata(path).ok().map(|m| m.len());
-        if !take(&mut present, (Some(&name), size)) {
+        // mkvmerge stores a file once when a kept attachment has its name
+        // and its bytes
+        let merged = || kept.iter().any(|a| same(identity(a), (Some(&name), size)));
+        if !take(&mut present, (Some(&name), size)) && !merged() {
             out.push(missing("added attachment", (Some(&name), size)));
         }
     }
@@ -430,6 +458,36 @@ mod tests {
         let output = info(vec![video(0), audio(common(1)), subtitle(2)]);
         let spec = RemuxSpec::keeping_all(&output, "in.mkv", "out.mkv");
         assert_eq!(verify(&spec, &plan_context(&output), &output), Vec::new());
+    }
+
+    #[test]
+    fn a_copy_runs_as_long_as_its_source() {
+        let timed = |duration, start| {
+            let mut c = common(1);
+            c.duration_secs = Some(duration);
+            c.start_secs = Some(start);
+            c
+        };
+        let mut source = info(vec![video(0), audio(timed(60.0, 0.4))]);
+        source.container.format = Some("matroska,webm".to_owned());
+        let spec = RemuxSpec::keeping_all(&source, "in.mkv", "out.mkv");
+        let check = |output_audio| {
+            let output = info(vec![video(0), audio(output_audio)]);
+            lines(&verify(&spec, &plan_context(&source), &output))
+        };
+
+        // the tag may count from 0 or from the track's start
+        assert_eq!(check(timed(59.6, 0.4)), Vec::<String>::new());
+        assert_eq!(
+            check(timed(59.0, 0.4)),
+            ["track 1 duration: expected 59.600 s, got 59.000 s"]
+        );
+
+        // a bare stream's length is the probe's guess
+        source.container.format = Some("aac".to_owned());
+        let spec = RemuxSpec::keeping_all(&source, "in.aac", "out.mkv");
+        let output = info(vec![video(0), audio(timed(59.0, 0.4))]);
+        assert!(verify(&spec, &plan_context(&source), &output).is_empty());
     }
 
     #[test]

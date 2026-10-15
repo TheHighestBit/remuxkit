@@ -75,7 +75,7 @@ fn listed(paths: &[std::path::PathBuf]) -> String {
     quoted.join(", ")
 }
 
-/// Why ffprobe produced no usable document for a file
+/// Why a file could not be probed
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
     #[error("Failed to execute ffprobe")]
@@ -96,6 +96,12 @@ pub enum ProbeError {
 
     #[error("{tool} gave no answer within {secs} seconds")]
     Timeout { tool: &'static str, secs: u64 },
+
+    #[error("it is a folder, not a file")]
+    Folder,
+
+    #[error("the file is empty")]
+    Empty,
 }
 
 /// An error code from ffprobe's `-show_error`. ffmpeg's own are

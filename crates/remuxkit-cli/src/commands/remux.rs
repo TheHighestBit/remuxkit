@@ -12,12 +12,12 @@ use remuxkit_core::probe::display::{format_duration, format_size};
 use remuxkit_core::probe::{self, MediaInfo};
 use remuxkit_core::spec::{
     AttachmentSelection, Destination, Edit, RemuxSpec, SpecError, TrackFlag, TrackRef,
-    TrackSelection, read_hdr_metadata_files, same_path,
+    TrackSelection, attachment_name, read_hdr_metadata_files, same_path,
 };
 use remuxkit_core::tools::Tools;
 
 use crate::theme::{DIM, Theme, WARN};
-use crate::{RemuxOpts, progress};
+use crate::{RemuxOpts, Reported, progress};
 
 /// Probe, detect the crops `--crop ID:detect` asks for, build the spec
 /// from the CLI options, and run the remux with a `\r`-updating status
@@ -35,9 +35,28 @@ pub(crate) async fn run(
         probing.set_message("Probing added files…");
     }
     for extra in &adds {
-        probes.push(probe::probe_with(tools, extra).await?);
+        let probe = probe::probe_with(tools, extra).await?;
+        // ffprobe reads a picture as a one-frame video
+        let format = probe.container.format.as_deref().unwrap_or_default();
+        anyhow::ensure!(
+            format != "image2" && !format.ends_with("_pipe"),
+            "--add: `{}` is a picture; --cover or --attach stores it as an attachment",
+            extra.display()
+        );
+        probes.push(probe);
     }
     probing.finish_and_clear();
+
+    let matroska = ["mkv", "mka", "mks", "mk3d"];
+    let named = output
+        .as_deref()
+        .and_then(Path::extension)
+        .map(|ext| ext.to_string_lossy().to_lowercase());
+    if let Some(ext) = named.filter(|ext| !matroska.contains(&ext.as_str())) {
+        let th = Theme::detect();
+        let line = format!("! the output is a Matroska file, though `.{ext}` names another format");
+        anstream::println!("{}", th.paint(WARN, line));
+    }
 
     let paths: Vec<PathBuf> = [path.clone()].into_iter().chain(adds).collect();
     super::transform::detect_crops(tools, &probes, &paths, &mut opts.encode).await?;
@@ -61,7 +80,11 @@ pub(super) async fn finish(
     let th = Theme::detect();
     if dry_run {
         anstream::print!("{}", render_plan(spec, &plan, &th));
-        return Ok(());
+        return if plan.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(Reported.into())
+        };
     }
 
     if !plan.errors.is_empty() {
@@ -148,8 +171,16 @@ pub(super) fn render_plan(spec: &RemuxSpec, plan: &Plan, th: &Theme) -> String {
 
 /// What a blocker leaves unsaid
 fn hint(spec: &RemuxSpec, errors: &[SpecError]) -> Option<&'static str> {
-    (errors.contains(&SpecError::InPlaceNothingToDo) && !spec.extracts.is_empty())
-        .then_some("the extractions alone are the `extract` command")
+    let exists =
+        |e: &SpecError| matches!(e, SpecError::OutputExists | SpecError::ExtractExists { .. });
+
+    if errors.contains(&SpecError::InPlaceNothingToDo) && !spec.extracts.is_empty() {
+        Some("the extractions alone are the `extract` command")
+    } else if errors.iter().any(exists) {
+        Some("--overwrite replaces what exists")
+    } else {
+        None
+    }
 }
 
 /// A section label
@@ -195,6 +226,14 @@ fn build_spec(
     }
 
     if let Some(keep) = &opts.keep {
+        for track in keep {
+            anyhow::ensure!(
+                track.source < probes.len(),
+                "--keep: track {track}: there is no --add file {}",
+                TrackRef::source_label(track.source)
+            );
+        }
+
         spec.select_tracks(keep)
             .map_err(|e| anyhow::anyhow!("--keep: {e}"))?;
     }
@@ -202,7 +241,22 @@ fn build_spec(
     // can still be overriden by --default
     spec.yield_borrowed_defaults(probes);
 
-    for track in &opts.default {
+    for (i, track) in opts.default.iter().enumerate() {
+        let kind = kept(&mut spec, probes, *track, "--default")?.kind;
+        // a later id would take the flag from an earlier one
+        anyhow::ensure!(
+            !opts.default[..i].contains(track),
+            "--default: track {track} is listed twice"
+        );
+        let earlier = opts.default[..i]
+            .iter()
+            .find(|t| spec.track(**t).is_some_and(|t| t.kind == kind));
+        if let Some(earlier) = earlier {
+            anyhow::bail!(
+                "--default: tracks {earlier} and {track} are both {kind}; a class has one default"
+            );
+        }
+
         spec.make_default(*track)
             .map_err(|e| anyhow::anyhow!("--default: {e}"))?;
     }
@@ -224,7 +278,7 @@ fn build_spec(
         ),
     ] {
         for track in ids {
-            *kept(&mut spec, *track, cli_option)?.flag_mut(flag) = Some(true);
+            *kept(&mut spec, probes, *track, cli_option)?.flag_mut(flag) = Some(true);
         }
     }
 
@@ -234,11 +288,11 @@ fn build_spec(
             "--language: empty language for track {track}"
         );
 
-        kept(&mut spec, *track, "--language")?.language = Some(language.clone());
+        kept(&mut spec, probes, *track, "--language")?.language = Some(language.clone());
     }
 
     for (track, name) in &opts.names {
-        kept(&mut spec, *track, "--name")?.name = if name.is_empty() {
+        kept(&mut spec, probes, *track, "--name")?.name = if name.is_empty() {
             Edit::Clear
         } else {
             Edit::Set(name.clone())
@@ -274,10 +328,23 @@ fn build_spec(
         anyhow::ensure!(
             !spec
                 .attached_files()
-                .any(|(_, n)| n.and_then(cover_slot) == slot),
+                .any(|(p, n)| cover_slot(&attachment_name(p, n)) == slot),
             "--cover: `{}` would be a second {name}; one cover per orientation",
             path.display()
         );
+        let kept_cover = probes[0].attachments.iter().find(|a| {
+            let kept = spec.attachments.contains(&AttachmentSelection::Keep(a.id));
+            kept && a.filename.as_deref().and_then(cover_slot) == slot
+        });
+        if let Some(a) = kept_cover {
+            anyhow::bail!(
+                "--cover: the input keeps its own cover as attachment {} `{}`; --drop-attachment {} makes way for `{}`",
+                a.id,
+                a.filename.as_deref().unwrap_or_default(),
+                a.id,
+                path.display()
+            );
+        }
 
         spec.attachments.push(AttachmentSelection::Attach {
             path,
@@ -330,13 +397,26 @@ fn unique_files(paths: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-/// Helper to get a mutable reference to a kept track, or return an error if the
-/// track is not among the kept ones
+/// The kept track `track`, or an error that says why it is not kept
 fn kept<'a>(
     spec: &'a mut RemuxSpec,
+    probes: &[MediaInfo],
     track: TrackRef,
     cli_option: &str,
 ) -> anyhow::Result<&'a mut TrackSelection> {
+    if spec.track(track).is_none() {
+        let letter = TrackRef::source_label(track.source);
+        let probe = probes.get(track.source);
+        anyhow::ensure!(
+            probe.is_some(),
+            "{cli_option}: track {track}: there is no --add file {letter}"
+        );
+        anyhow::ensure!(
+            track.is_derived() || probe.and_then(|p| p.track(track.id)).is_some(),
+            "{cli_option}: track {track} does not exist"
+        );
+    }
+
     spec.track_mut(track)
         .with_context(|| format!("{cli_option}: track {track} is not among the kept tracks"))
 }
@@ -464,7 +544,7 @@ async fn execute(
     anstream::println!();
     anstream::print!("{}", render_steps(&steps, Some(&report.verification), th));
     match report.verification {
-        Verification::Clean => {}
+        Verification::Clean => Ok(()),
         Verification::Diverged(divergences) => {
             anstream::println!();
             anstream::println!(
@@ -474,16 +554,18 @@ async fn execute(
             for d in divergences {
                 anstream::println!("{}", th.paint(WARN, format!("  ! {d}")));
             }
+
+            Err(Reported.into())
         }
         Verification::Failed(e) => {
             anstream::println!(
                 "{}",
                 th.paint(WARN, format!("! could not verify the {what}: {e}"))
             );
+
+            Err(Reported.into())
         }
     }
-
-    Ok(())
 }
 
 /// The bar's verb while a step runs
@@ -758,13 +840,19 @@ mod tests {
             "got: {err}"
         );
 
+        // the input's own cover holds its slot until it is dropped
+        let mut opts = remux_opts();
+        opts.cover = vec![png_file(&dir, "a.png", 600, 900)];
+        let err = lantern_spec(&opts).unwrap_err();
+        assert!(
+            err.to_string().contains("--drop-attachment 1 makes way"),
+            "got: {err}"
+        );
+
         // two covers of one orientation would fill the same slot, whatever
         // their formats
-        let mut opts = remux_opts();
-        opts.cover = vec![
-            png_file(&dir, "a.png", 600, 900),
-            jpeg_file(&dir, "b.jpg", 500, 800),
-        ];
+        opts.drop_attachments = vec![1];
+        opts.cover.push(jpeg_file(&dir, "b.jpg", 500, 800));
         let err = lantern_spec(&opts).unwrap_err();
         assert!(err.to_string().contains("second cover.jpg"), "got: {err}");
 
@@ -1140,7 +1228,7 @@ mod tests {
         .unwrap();
         let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         assert!(
-            out.contains("Cannot run:\n  ! track 0 cannot become Dolby Vision P8.1"),
+            out.contains("Cannot run:\n  ! track 0: its Dolby Vision cannot become P8.1;"),
             "got: {out}"
         );
 

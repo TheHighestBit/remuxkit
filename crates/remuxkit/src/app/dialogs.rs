@@ -7,6 +7,20 @@ use rfd::FileHandle;
 use crate::files;
 use crate::workbench::HdrFilePurpose;
 
+/// Whether the user quits though a job runs or waits, asked in a dialog
+/// owned by `parent`. Quitting stops the job and drops the queue
+pub(super) fn confirm_quit(parent: &dyn Window) -> impl Future<Output = bool> + Send + use<> {
+    let asked = rfd::AsyncMessageDialog::new()
+        .set_level(rfd::MessageLevel::Warning)
+        .set_title("Quit remuxkit")
+        .set_description("A job is running or waiting. Quit and stop it?")
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .set_parent(parent)
+        .show();
+
+    async move { asked.await == rfd::MessageDialogResult::Yes }
+}
+
 /// The add-files dialog, owned by `parent`
 pub(super) fn pick_files(parent: &dyn Window) -> impl Future<Output = Vec<PathBuf>> + Send + use<> {
     let picked = rfd::AsyncFileDialog::new()

@@ -151,6 +151,8 @@ pub enum Message {
     Tick,
     /// The window's close button
     CloseRequested,
+    /// The quit dialog closed: `true` to quit though a job runs or waits
+    QuitConfirmed(bool),
     /// The window came to the front
     Focused,
     /// A key went down. The flag is set when a widget took it

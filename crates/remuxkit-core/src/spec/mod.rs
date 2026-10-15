@@ -65,6 +65,10 @@ pub struct RemuxSpec {
     /// Replace what exists at any path the job writes
     #[serde(default)]
     pub overwrite: bool,
+    /// Paths whose file the job may replace though `overwrite` is off. A
+    /// dialog asked for each of them
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replace: Vec<PathBuf>,
     /// Container title
     #[serde(default)]
     pub title: Edit<String>,
@@ -373,6 +377,7 @@ impl RemuxSpec {
             extras: Vec::new(),
             destination,
             overwrite: false,
+            replace: Vec::new(),
             title: Edit::Keep,
             tracks: info
                 .tracks
@@ -615,6 +620,16 @@ impl RemuxSpec {
     fn reads(&self, source: usize) -> bool {
         self.tracks.iter().any(|t| t.source == source)
             || self.extracts.iter().any(|e| e.source() == source)
+    }
+
+    /// Whether the job may replace a file at `path`
+    pub fn may_replace(&self, path: &Path) -> bool {
+        self.overwrite || self.replace.iter().any(|p| same_path(p, path))
+    }
+
+    /// The selection for `track`, if it is part of this spec
+    pub fn track(&self, track: TrackRef) -> Option<&TrackSelection> {
+        self.tracks.iter().find(|t| t.track_ref() == track)
     }
 
     /// The selection for `track`, if it is part of this spec

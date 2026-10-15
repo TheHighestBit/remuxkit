@@ -83,17 +83,19 @@ impl std::fmt::Display for TrackRef {
 /// Not `3`, `A0` or `3.1`
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "`{0}` is not a track. Eg. id: `3` is the input's track 3, `A0` the first extra's track 0, `3.1` the first track derived from 3"
+    "`{0}` is not a track id: `3` is the input's track 3, `A0` track 0 of the first added file, `3.1` the first track derived from 3"
 )]
 pub struct InvalidTrackRef(pub String);
 
-/// Parses what `Display` writes; `a0` reads as `A0`. A derived track has
-/// one spelling. `1.0`, `1.01` and `01.1` are refused
+/// Parses what `Display` writes; `a0` reads as `A0`, and `#3` as `3`, the
+/// way a listing writes a track. A derived track has one spelling. `1.0`,
+/// `1.01` and `01.1` are refused
 impl std::str::FromStr for TrackRef {
     type Err = InvalidTrackRef;
 
-    fn from_str(s: &str) -> Result<TrackRef, InvalidTrackRef> {
-        let invalid = || InvalidTrackRef(s.to_owned());
+    fn from_str(written: &str) -> Result<TrackRef, InvalidTrackRef> {
+        let invalid = || InvalidTrackRef(written.to_owned());
+        let s = written.strip_prefix('#').unwrap_or(written);
         let (source_track, derived_number) = match s.split_once('.') {
             Some((source_track, number)) => (source_track, Some(number)),
             None => (s, None),
@@ -212,7 +214,12 @@ mod tests {
             assert_eq!(text.parse::<TrackRef>().unwrap().to_string(), text);
         }
         assert_eq!("a0".parse(), Ok(TrackRef::new(1, 0)), "either case");
-        for bad in ["", "A", "0A", "1:0", "x"] {
+        assert_eq!(
+            "#3".parse(),
+            Ok(TrackRef::input(3)),
+            "as a listing writes it"
+        );
+        for bad in ["", "A", "0A", "1:0", "x", "#", "##3"] {
             assert!(bad.parse::<TrackRef>().is_err(), "{bad}");
         }
         // source order: every input track before any extra's

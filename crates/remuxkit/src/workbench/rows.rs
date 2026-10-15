@@ -73,8 +73,23 @@ const FORMAT_CHARS: usize = 27;
 const BORROWED_RULE: f32 = 2.0;
 /// The language box's padding above and below its tag
 const LANG_PAD_Y: f32 = 2.0;
-/// Below this workbench width, FORMAT and SIZE are dropped whole
-const COMPACT_BELOW: f32 = 900.0;
+/// The least NAME gets before FORMAT and SIZE make way for it
+const NAME_MIN: f32 = 200.0;
+/// Below this workbench width, FORMAT and SIZE are dropped whole. It is
+/// every other column of a full row, with its gaps, and NAME's least
+const COMPACT_BELOW: f32 = HANDLE
+    + OUT
+    + FORMAT
+    + SIZE
+    + LANG
+    + FLAGS
+    + EXTRACT
+    + OP
+    + CLOSE
+    + 9.0 * GAP
+    + ROW_PAD.left
+    + ROW_PAD.right
+    + NAME_MIN;
 
 /// The columns that come and go. Every row of the table shows the same
 /// ones, so the columns line up

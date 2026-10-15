@@ -56,6 +56,7 @@ pub fn update(
         spec,
         parked,
         order,
+        dv_by_encode,
         ..
     } = edits;
     // the field lost focus
@@ -190,8 +191,41 @@ pub fn update(
                 return Task::none();
             };
             let current = spec.transform(track);
+            let dv_of = |intents: Option<&Intents>| {
+                intents.and_then(Intents::video)?.dolby_vision.clone()
+            };
+            let dv_before = dv_of(current);
             let starts_on = &state.encode_starts_on;
-            let intents = processing::edited(current, track, probe, files, edit, starts_on);
+            let mut intents = processing::edited(current, track, probe, files, edit.clone(), starts_on);
+            let made = dv_by_encode.iter().position(|(t, _)| *t == track);
+            match (&edit, made) {
+                // the set goes with the encode that made it
+                (VideoEdit::Encode(false), Some(at)) => {
+                    let (_, set) = dv_by_encode.remove(at);
+                    if let Intents::Video(video) = &mut intents
+                        && video.dolby_vision.as_ref() == Some(&set)
+                    {
+                        video.dolby_vision = None;
+                    }
+                }
+                // a set the user edits is theirs
+                (edit, Some(at)) if edit.edits_dolby_vision() => {
+                    dv_by_encode.remove(at);
+                }
+                // the encode moves its own set along
+                (_, Some(at)) => match dv_of(Some(&intents)) {
+                    Some(set) => dv_by_encode[at].1 = set,
+                    None => {
+                        dv_by_encode.remove(at);
+                    }
+                },
+                (VideoEdit::Encode(true) | VideoEdit::Codec(_), None) if dv_before.is_none() => {
+                    if let Some(set) = dv_of(Some(&intents)) {
+                        dv_by_encode.push((track, set));
+                    }
+                }
+                _ => {}
+            }
             follow_codec(spec, parked, sources, track, |spec| {
                 set_intents(spec, track, intents);
             });
@@ -435,8 +469,10 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
         }
         // the change is one line per class, so its reset reaches the class;
         Change::Default { kind, .. } => {
-            // the default of an extra is always demoted
-            for track in spec.tracks.iter_mut().filter(|t| t.kind == *kind) {
+            // the default of an extra is always demoted. An excluded track
+            // is reset too, so it brings no old default back
+            let class = spec.tracks.iter_mut().chain(parked.iter_mut());
+            for track in class.filter(|t| t.kind == *kind) {
                 track.default = None;
                 if track.source != 0 && track.is_default(sources) {
                     track.default = Some(false);
@@ -820,6 +856,7 @@ fn extract_path(
 
     derived_path(
         spec,
+        sources,
         &extract_folder(spec),
         source_track(sources, r)?,
         selection,
@@ -1526,7 +1563,8 @@ mod tests {
         b.send(Message::Extract(input(2)));
         assert_eq!(
             extracted(&b.edits.spec),
-            [(input(2), Path::new("in.en.ac3"))]
+            [(input(2), Path::new("in.en.2.ac3"))],
+            "track 1 holds the plain name, extracted or not"
         );
         b.send(Message::Extract(input(2)));
         assert!(b.edits.spec.extracts.is_empty(), "pressing again clears it");
@@ -1560,10 +1598,10 @@ mod tests {
         assert_eq!(
             extracted(&b.edits.spec),
             [
-                (input(2), Path::new("in.en.ac3")),
+                (input(2), Path::new("in.en.2.ac3")),
                 (input(3), Path::new("in.en.3.ac3"))
             ],
-            "two English tracks: the newcomer carries its id"
+            "English tracks after the first carry their ids"
         );
 
         // the folder the extractions share is the job's; a scattered set
@@ -1590,11 +1628,11 @@ mod tests {
         assert_eq!(
             extracted(&b.edits.spec),
             [
-                (input(2), Path::new("in.en.ac3")),
-                (input(1), Path::new("in.en.1.ac3")),
+                (input(2), Path::new("in.en.2.ac3")),
+                (input(1), Path::new("in.en.ac3")),
                 (input(3), Path::new("in.en.3.ac3")),
             ],
-            "the set row keeps its name; the rest step aside in row order"
+            "each name follows the file, whatever order the rows were pressed in"
         );
         b.send(Message::ExtractAll(TrackKind::Audio));
         assert_eq!(b.edits.spec.extracts.len(), 3, "nothing left to set");
@@ -1639,7 +1677,7 @@ mod tests {
         b.send(Message::ExtractNoneAttachments);
         assert_eq!(
             b.edits.spec.extracts,
-            [Extraction::track(input(2), "in.en.ac3")]
+            [Extraction::track(input(2), "in.en.2.ac3")]
         );
         b.send(Message::ExtractAllAttachments);
         b.send(Message::ExtractNone(TrackKind::Audio));

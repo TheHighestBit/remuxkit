@@ -120,12 +120,12 @@ pub(super) fn add_extractions(
     );
     for (subject, path) in items {
         let listed = spec.extracts.iter().any(|e| e.subject() == *subject);
-        anyhow::ensure!(!listed, "{subject} is listed twice");
+        anyhow::ensure!(!listed, "{subject}: listed twice");
 
         let derived = match *subject {
             ExtractRef::Track(track) => {
                 let (common, selection) = extractable(spec, probes, track)?;
-                derived_path(spec, &dir, common, &selection).expect("extractable")
+                derived_path(spec, probes, &dir, common, &selection).expect("extractable")
             }
             ExtractRef::Attachment(id) => {
                 attachment_path(spec, &dir, attachment(spec, probes, id)?)

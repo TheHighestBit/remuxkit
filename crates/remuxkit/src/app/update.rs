@@ -14,7 +14,8 @@ use remuxkit_core::{plan, spec};
 use tokio::sync::mpsc;
 
 use super::dialogs::{
-    pick_attachments, pick_extra, pick_extract, pick_files, pick_hdr_file, pick_output,
+    confirm_quit, pick_attachments, pick_extra, pick_extract, pick_files, pick_hdr_file,
+    pick_output,
 };
 use super::{App, JobUpdate, Message};
 use crate::covers::{self, CoverKey};
@@ -151,19 +152,20 @@ impl App {
                     && let Some(session) = editing(&mut self.files, Some(id))
                 {
                     session.edit(|context, edits| {
-                        let mut matched = false;
+                        let mut written = Vec::new();
                         for n in 0..edits.spec.extracts.len() {
                             if edits.spec.extracts[n].subject() == subject {
                                 let mut chosen = edits.spec.extracts[n].clone();
                                 *chosen.path_mut() = path.clone();
                                 chosen.normalise_path(&edits.spec, &context.sources);
+                                written.extend(chosen.files(&edits.spec, &context.sources));
                                 edits.spec.extracts[n] = chosen;
-                                matched = true;
                             }
                         }
-                        if matched {
-                            edits.spec.overwrite |= path.exists();
-                        }
+                        // the dialog asked about the files of this extraction
+                        // alone. A VobSub track writes two
+                        let existing = written.into_iter().filter(|p| p.exists());
+                        edits.spec.replace.extend(existing);
                     });
                 }
                 Task::none()
@@ -318,12 +320,19 @@ impl App {
                 // a file already among the sources reuses the probe
                 let mut unknown = Vec::new();
                 let mut refused = Vec::new();
+                let mut input = Vec::new();
                 let mut borrowed = Vec::new();
                 session.edit(|context, edits| {
                     for path in paths {
                         let known = edits.spec.sources().position(|p| spec::same_path(p, &path));
                         match known {
                             Some(source) if workbench::offers(&context.sources[source], kind) => {
+                                // its tracks are the table's own
+                                if source == 0 {
+                                    input.push(path);
+                                    continue;
+                                }
+
                                 workbench::borrow(edits, &context.sources, kind, source);
                                 borrowed.push(path);
                             }
@@ -340,12 +349,18 @@ impl App {
                     p.kind != kind
                         || !(unknown.contains(&p.path)
                             || refused.contains(&p.path)
+                            || input.contains(&p.path)
                             || borrowed.contains(&p.path))
                 });
                 file.picks.extend(refused.into_iter().map(|path| Pick {
                     kind,
                     path,
                     failure: Some(PickFailure::NoTracks),
+                }));
+                file.picks.extend(input.into_iter().map(|path| Pick {
+                    kind,
+                    path,
+                    failure: Some(PickFailure::IsInput),
                 }));
                 file.picks.extend(unknown.iter().map(|path| Pick {
                     kind,
@@ -483,7 +498,10 @@ impl App {
                     && let Some(session) = editing(&mut self.files, Some(id))
                 {
                     session.edit(|_, edits| {
-                        edits.spec.overwrite |= path.exists();
+                        if path.exists() {
+                            edits.spec.replace.push(path.clone());
+                        }
+
                         edits.spec.destination = spec::Destination::new_file(path);
                     });
                 }
@@ -687,6 +705,24 @@ impl App {
                 window::latest().and_then(|id| window::request_user_attention(id, None))
             }
             Message::CloseRequested => {
+                let busy = self.files.iter().any(|file| {
+                    matches!(
+                        file.job,
+                        Some(JobState::Queued(_) | JobState::Running { .. })
+                    )
+                });
+                if busy {
+                    return self.dialog(confirm_quit, Message::QuitConfirmed);
+                }
+
+                self.handle(Message::QuitConfirmed(true))
+            }
+            Message::QuitConfirmed(quit) => {
+                self.dialog_open = false;
+                if !quit {
+                    return Task::none();
+                }
+
                 self.closing = true;
                 self.queue.clear();
                 for file in self.files.iter_mut() {
@@ -1436,16 +1472,22 @@ mod tests {
             track(7),
             Some(existing.clone()),
         ));
-        assert!(!spec(&app).overwrite);
-        let _ = app.handle(Message::ExtractPathChosen(id, track(1), Some(existing)));
-        assert!(spec(&app).overwrite);
+        assert!(!spec(&app).may_replace(&existing));
+        let _ = app.handle(Message::ExtractPathChosen(
+            id,
+            track(1),
+            Some(existing.clone()),
+        ));
+        assert!(spec(&app).may_replace(&existing));
+        assert!(!spec(&app).overwrite, "for that file alone");
+        assert!(!spec(&app).may_replace(Path::new("m/in.remux.mkv")));
 
         // a fresh container path leaves that consent standing
         let _ = app.handle(Message::Jobs(jobs::Message::OutputChosen(
             id,
             Some("m/new.mkv".into()),
         )));
-        assert!(spec(&app).overwrite);
+        assert!(spec(&app).may_replace(&existing));
 
         // a file with a job takes none
         let held = paths(&app);
@@ -1580,7 +1622,7 @@ mod tests {
                         true,
                     ),
                     step(
-                        "edit in place",
+                        "edit",
                         "editing",
                         "mkvpropedit",
                         plan::StepKind::EditInPlace,
@@ -1719,7 +1761,7 @@ mod tests {
                     true,
                 ),
                 step(
-                    "edit in place",
+                    "edit",
                     "editing",
                     "mkvpropedit",
                     plan::StepKind::EditInPlace,
@@ -1868,7 +1910,16 @@ mod tests {
         app.files.get_mut(queued).unwrap().job = Some(JobState::Queued(Tools::default()));
         app.queue.push_back(queued);
 
+        // a busy window asks first, and a no keeps everything
         let _ = app.handle(Message::CloseRequested);
+        assert!(!app.closing);
+        assert!(app.dialog_open);
+        let _ = app.handle(Message::QuitConfirmed(false));
+        assert!(!app.closing && !app.dialog_open);
+        assert_eq!(app.queue.len(), 1);
+
+        let _ = app.handle(Message::CloseRequested);
+        let _ = app.handle(Message::QuitConfirmed(true));
         assert!(app.closing);
         assert!(app.queue.is_empty());
         assert!(
@@ -2221,6 +2272,62 @@ mod tests {
             "x.srt".into(),
         )));
         assert_eq!(picks(&app), [("y.srt".to_owned(), false)], "dismissed");
+    }
+
+    #[test]
+    fn an_encode_switched_off_takes_away_the_dolby_vision_set_it_made() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("m/in.mkv".into());
+        let mut probe = info(vec![dolby_vision_7(0)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("m/in.mkv"));
+        app.active = Some(id);
+        let track = spec::TrackRef::input(0);
+        let dolby_vision = |app: &App| {
+            let Probe::Ready(session) = &app.files.get(id).unwrap().probe else {
+                unreachable!()
+            };
+            let video = session.edits().spec.transform(track);
+            video
+                .and_then(spec::Intents::video)
+                .and_then(|video| video.dolby_vision.clone())
+        };
+        let send = |app: &mut App, edit| {
+            let _ = app.handle(Message::Workbench(workbench::Message::VideoEdit(
+                track, edit,
+            )));
+        };
+
+        send(&mut app, workbench::VideoEdit::Encode(true));
+        assert!(
+            dolby_vision(&app).is_some(),
+            "an encode cannot keep profile 7"
+        );
+        send(&mut app, workbench::VideoEdit::Encode(false));
+        assert_eq!(dolby_vision(&app), None);
+
+        // a set the user edited stays theirs
+        send(&mut app, workbench::VideoEdit::Encode(true));
+        let target = workbench::VideoEdit::Target(spec::DvTarget::Profile81);
+        send(&mut app, target);
+        send(&mut app, workbench::VideoEdit::Encode(false));
+        assert!(dolby_vision(&app).is_some());
+    }
+
+    #[test]
+    fn the_open_file_is_refused_as_its_own_extra() {
+        let mut app = App::new(Tools::default());
+        let (id, _) = app.files.open("a.mkv".into());
+        let probe = info(vec![audio(0)]);
+        app.files.get_mut(id).unwrap().probe = Probe::ready(probe, Path::new("a.mkv"));
+
+        let kind = probe::TrackKind::Audio;
+        let _ = app.handle(Message::ExtraPicked(id, kind, vec!["a.mkv".into()]));
+        let file = app.files.get(id).unwrap();
+        let reasons: Vec<String> = (file.picks.iter())
+            .filter_map(|p| Some(p.failure.as_ref()?.reason(p.kind, &p.path)))
+            .collect();
+        assert_eq!(reasons, ["the open file itself"]);
     }
 
     #[test]

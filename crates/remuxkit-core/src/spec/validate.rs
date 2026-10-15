@@ -14,6 +14,7 @@ use super::{
 };
 use crate::backends::{mkvextract, mkvmerge};
 use crate::changes::{Change, changes};
+use crate::languages;
 use crate::ops;
 use crate::plan::PlanContext;
 use crate::probe::{
@@ -35,6 +36,9 @@ pub enum SpecError {
 
     #[error("track {track} is selected more than once")]
     DuplicateTrack { track: TrackRef },
+
+    #[error("track {track}: `{tag}` is not a language tag")]
+    InvalidLanguage { track: TrackRef, tag: String },
 
     #[error(
         "track {track} was selected as {spec}, but the source has {probed}; \
@@ -74,8 +78,15 @@ pub enum SpecError {
     #[error("the output path is an existing directory, not a file")]
     OutputIsDirectory,
 
-    #[error("the output file already exists (set `overwrite` to replace it)")]
+    #[error("the output file already exists")]
     OutputExists,
+
+    /// Windows opens `file/` as `file`, so the job would replace it
+    #[error("`{}` ends in a separator, so it names a folder, not a file", path.display())]
+    PathNamesFolder { path: PathBuf },
+
+    #[error("`{}` is read-only", path.display())]
+    ReadOnly { path: PathBuf },
 
     #[error(
         "the input is the output's temporary staging path; the remux would overwrite its own input"
@@ -112,7 +123,7 @@ pub enum SpecError {
     #[error("the extraction path `{}` is an existing directory, not a file", path.display())]
     ExtractIsDirectory { path: PathBuf },
 
-    #[error("`{}` already exists (set `overwrite` to replace it)", path.display())]
+    #[error("`{}` already exists", path.display())]
     ExtractExists { path: PathBuf },
 
     #[error("track {track} is transformed more than once")]
@@ -137,8 +148,13 @@ pub enum SpecError {
     #[error("track {track} is {found}, not Dolby Vision")]
     NotDolbyVision { track: TrackRef, found: HdrFormat },
 
-    #[error("track {track} cannot become Dolby Vision {target}")]
-    DolbyVisionTargetUnavailable { track: TrackRef, target: DvTarget },
+    #[error("track {track}: its Dolby Vision cannot {}", target_choices(*target, allowed))]
+    DolbyVisionTargetUnavailable {
+        track: TrackRef,
+        target: DvTarget,
+        /// What it can become
+        allowed: Vec<DvTarget>,
+    },
 
     #[error("track {track} drops its Dolby Vision, so there is nothing to edit")]
     DolbyVisionRemovedExclusive { track: TrackRef },
@@ -162,6 +178,11 @@ pub enum SpecError {
 
     #[error("track {track} stretches by {stretch}, which is not a positive ratio")]
     SyncStretchInvalid { track: TrackRef, stretch: Rational },
+
+    #[error(
+        "track {track}: the shift moves every frame before the start of the file, so none is left"
+    )]
+    SyncEmptiesTrack { track: TrackRef },
 
     #[error("track {track}: the sync is 0 ms with no stretch, so it moves nothing")]
     SyncMovesNothing { track: TrackRef },
@@ -441,6 +462,9 @@ pub enum SpecError {
         blocker: MeasureBlocker,
     },
 
+    #[error("{subject} cannot be extracted: the track carries none")]
+    NoneToExtract { subject: ExtractRef },
+
     #[error("{subject} cannot be extracted: the output carries none")]
     NothingToExtract { subject: ExtractRef },
 }
@@ -491,14 +515,18 @@ impl RemuxSpec {
                     errors.push(SpecError::OutputIsInput);
                 } else if path.is_dir() {
                     errors.push(SpecError::OutputIsDirectory);
+                } else if names_a_folder(path) {
+                    errors.push(SpecError::PathNamesFolder { path: path.clone() });
                 } else if path.exists() {
                     let aliased = self
                         .inputs()
                         .any(|source| same_file::is_same_file(source, path).unwrap_or(false));
                     if aliased {
                         errors.push(SpecError::OutputIsInput);
-                    } else if !self.overwrite {
+                    } else if !self.may_replace(path) {
                         errors.push(SpecError::OutputExists);
+                    } else if read_only(path) {
+                        errors.push(SpecError::ReadOnly { path: path.clone() });
                     }
                 }
 
@@ -543,6 +571,14 @@ impl RemuxSpec {
             if self.source_path(t.source).is_none() {
                 errors.push(SpecError::UnknownSource { track });
                 continue;
+            }
+            if let Some(tag) = &t.language
+                && !languages::is_valid_tag(tag)
+            {
+                errors.push(SpecError::InvalidLanguage {
+                    track,
+                    tag: tag.clone(),
+                });
             }
 
             match known.get(&track.base()) {
@@ -641,6 +677,12 @@ impl RemuxSpec {
                 ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => {
                     match known.get(&track.base()) {
                         None => errors.push(SpecError::UnknownTrack { track }),
+                        Some((kind, _)) if *kind != TrackKind::Video => {
+                            errors.push(SpecError::TransformKind {
+                                track,
+                                kind: TrackKind::Video,
+                            });
+                        }
                         // the pass reads the metadata out of the stream, and
                         // only these two containers hand it over
                         Some(_)
@@ -653,16 +695,21 @@ impl RemuxSpec {
                             let intents = self.transform(track).and_then(Intents::video);
                             let rpu = matches!(subject, ExtractRef::Rpu(_));
                             let probe = &probes[track.source];
-                            let carried = probe.video(track.id).is_some_and(|video| {
-                                if rpu {
-                                    carries_rpu(video, intents, &probe.container)
-                                } else {
-                                    carries_hdr10plus(video, intents, &probe.container)
-                                }
-                            });
+                            let carried = |intents| {
+                                probe.video(track.id).is_some_and(|video| {
+                                    if rpu {
+                                        carries_rpu(video, intents, &probe.container)
+                                    } else {
+                                        carries_hdr10plus(video, intents, &probe.container)
+                                    }
+                                })
+                            };
 
-                            if !carried {
+                            // the source may carry what its transform drops
+                            if !carried(intents) && carried(None) {
                                 errors.push(SpecError::NothingToExtract { subject });
+                            } else if !carried(intents) {
+                                errors.push(SpecError::NoneToExtract { subject });
                             }
                         }
                     }
@@ -687,9 +734,13 @@ impl RemuxSpec {
                     errors.push(SpecError::ExtractPathClash { path });
                 } else if path.is_dir() {
                     errors.push(SpecError::ExtractIsDirectory { path });
+                } else if names_a_folder(&path) {
+                    errors.push(SpecError::PathNamesFolder { path });
                 } else {
-                    if path.exists() && !self.overwrite {
+                    if path.exists() && !self.may_replace(&path) {
                         errors.push(SpecError::ExtractExists { path: path.clone() });
+                    } else if read_only(&path) {
+                        errors.push(SpecError::ReadOnly { path: path.clone() });
                     }
                     written.push(path);
                 }
@@ -828,6 +879,17 @@ impl RemuxSpec {
                         if sync.asks_nothing() {
                             errors.push(SpecError::SyncMovesNothing { track });
                         }
+                        // the muxer drops a frame moved before the file's
+                        // start
+                        let ends_secs = known.get(&track.base()).and_then(|(_, common)| {
+                            Some(common.start_secs.unwrap_or(0.0) + common.duration_secs?)
+                        });
+                        if sync.stretch.is_none()
+                            && let Some(ends_secs) = ends_secs
+                            && -sync.shift_ms as f64 / 1000.0 >= ends_secs
+                        {
+                            errors.push(SpecError::SyncEmptiesTrack { track });
+                        }
                         if sync.stretch.is_some() && !TrackSync::can_stretch(t.intents.kind()) {
                             errors.push(SpecError::SyncStretchesAudio { track });
                         } else if let Some(stretch) =
@@ -906,11 +968,42 @@ impl RemuxSpec {
         in_place_blockers(self, context).is_empty()
     }
 
-    /// Every file the job reads: the mkvmerge sources and the metadata
-    /// files
+    /// Every file the job reads: the mkvmerge sources, the metadata files
+    /// and the files it attaches
     fn inputs(&self) -> impl Iterator<Item = &Path> {
-        self.read_sources().chain(self.hdr_metadata_files())
+        self.read_sources()
+            .chain(self.hdr_metadata_files())
+            .chain(self.attached_files().map(|(path, _)| path))
     }
+}
+
+/// `become P8.1; it can keep its profile, or be dropped`
+fn target_choices(target: DvTarget, allowed: &[DvTarget]) -> String {
+    let what = |t: DvTarget| match t {
+        DvTarget::Keep => "keep its profile".to_owned(),
+        DvTarget::Removed => "be dropped".to_owned(),
+        t => format!("become {t}"),
+    };
+    let choices: Vec<String> = allowed.iter().map(|t| what(*t)).collect();
+
+    match choices.split_last() {
+        None => what(target),
+        Some((only, [])) => format!("{}; it can only {only}", what(target)),
+        Some((last, rest)) => format!("{}; it can {}, or {last}", what(target), rest.join(", ")),
+    }
+}
+
+/// Whether `path` ends in a separator
+fn names_a_folder(path: &Path) -> bool {
+    path.as_os_str()
+        .to_string_lossy()
+        .ends_with(std::path::is_separator)
+}
+
+/// Whether the file at `path` is marked read-only where that stops the
+/// job's final rename from replacing it. Only Windows refuses
+fn read_only(path: &Path) -> bool {
+    cfg!(windows) && std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly())
 }
 
 /// What is wrong with each derived track `spec` names. A derived track is
@@ -1048,6 +1141,13 @@ fn in_place_blockers(spec: &RemuxSpec, context: &PlanContext) -> Vec<SpecError> 
 
     if !context.sources[0].container.is_matroska() {
         errors.push(SpecError::InPlaceNotMatroska);
+    }
+    // mkvpropedit writes into the file itself, on every system
+    let read_only = std::fs::metadata(&spec.input).is_ok_and(|m| m.permissions().readonly());
+    if read_only {
+        errors.push(SpecError::ReadOnly {
+            path: spec.input.clone(),
+        });
     }
 
     let changes = changes(spec, context);
@@ -1205,10 +1305,12 @@ fn dolby_vision_gates(
 ) -> Vec<SpecError> {
     let mut errors = Vec::new();
 
-    if !targets(video, &dolby_vision.source, files).contains(&dolby_vision.target) {
+    let allowed = targets(video, &dolby_vision.source, files);
+    if !allowed.contains(&dolby_vision.target) {
         errors.push(SpecError::DolbyVisionTargetUnavailable {
             track,
             target: dolby_vision.target,
+            allowed,
         });
     }
     if dolby_vision.target == DvTarget::Removed && dolby_vision.has_edit() {
@@ -2415,6 +2517,7 @@ mod tests {
             Err(vec![SpecError::DolbyVisionTargetUnavailable {
                 track: video,
                 target: DvTarget::Profile81,
+                allowed: vec![DvTarget::Profile81Mapped, DvTarget::Removed, DvTarget::Keep],
             }])
         );
         assert_eq!(
@@ -2526,6 +2629,12 @@ mod tests {
             Err(vec![SpecError::DolbyVisionTargetUnavailable {
                 track: video,
                 target,
+                allowed: vec![
+                    DvTarget::Profile81,
+                    DvTarget::Profile81Mapped,
+                    DvTarget::Removed,
+                    DvTarget::Keep,
+                ],
             }])
         };
 
@@ -2708,6 +2817,23 @@ mod tests {
             nothing.validate(&plan_context(&probe)),
             Err(vec![SpecError::SyncMovesNothing { track: subtitle }])
         );
+
+        // a shift back past the track's end leaves none of it
+        let mut probe_timed = probe.clone();
+        let common = probe_timed.tracks[2].common_mut().unwrap();
+        common.duration_secs = Some(60.0);
+        let mut emptied = spec(&probe_timed);
+        let back = |shift_ms| TrackSync {
+            shift_ms,
+            stretch: None,
+        };
+        emptied.transforms.push(synced(subtitle, back(-60_000)));
+        assert_eq!(
+            emptied.validate(&plan_context(&probe_timed)),
+            Err(vec![SpecError::SyncEmptiesTrack { track: subtitle }])
+        );
+        emptied.transforms[0] = synced(subtitle, back(-59_000));
+        assert_eq!(emptied.validate(&plan_context(&probe_timed)), Ok(()));
 
         // with no sync at all there is no section to name
         let mut none = spec(&probe);
@@ -3413,6 +3539,7 @@ mod tests {
             Err(vec![SpecError::DolbyVisionTargetUnavailable {
                 track: video,
                 target: DvTarget::Mel,
+                allowed: vec![DvTarget::Keep],
             }])
         );
         // CM v2.9 asks the file's RPU, which is v4.0 here
@@ -3534,6 +3661,7 @@ mod tests {
             Err(vec![SpecError::DolbyVisionTargetUnavailable {
                 track: video,
                 target: DvTarget::Profile81,
+                allowed: vec![DvTarget::Keep],
             }])
         );
         let v29 = DolbyVision {
@@ -3827,10 +3955,10 @@ mod tests {
         assert_eq!(
             spec.validate(&plan_context(&probe)),
             Err(vec![
-                SpecError::NothingToExtract {
+                SpecError::NoneToExtract {
                     subject: ExtractRef::Rpu(video),
                 },
-                SpecError::NothingToExtract {
+                SpecError::NoneToExtract {
                     subject: ExtractRef::Hdr10Plus(video),
                 },
             ])

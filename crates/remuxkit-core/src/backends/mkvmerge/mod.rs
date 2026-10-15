@@ -406,6 +406,7 @@ mod tests {
             extras: Vec::new(),
             destination: Destination::new_file("out.mkv"),
             overwrite: false,
+            replace: Vec::new(),
             title: Edit::Keep,
             tracks,
             keep_chapters: true,

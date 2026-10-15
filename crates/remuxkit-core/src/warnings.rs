@@ -156,7 +156,7 @@ impl Warning {
                     .to_owned()
             }
             Warning::NameClash { .. } => {
-                "attached again under this name: the output will carry both".to_owned()
+                "attached again under this name: the output carries both, or one when the files are the same".to_owned()
             }
             // both codecs in ffprobe's names
             Warning::LossyAgain { from, to, .. } => format!(
@@ -933,7 +933,7 @@ mod tests {
         assert_eq!(found[0].attachment(), Some(1));
         assert_eq!(
             found[0].to_string(),
-            "attachment #1 · cover.png attached again under this name: the output will carry both"
+            "attachment #1 · cover.png attached again under this name: the output carries both, or one when the files are the same"
         );
 
         // excluding the input's copy settles it

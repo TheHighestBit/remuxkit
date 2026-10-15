@@ -104,6 +104,25 @@ pub enum VideoEdit {
     FileRead(PathBuf),
 }
 
+impl VideoEdit {
+    /// Whether the edit is one of the Dolby Vision section's
+    pub(crate) fn edits_dolby_vision(&self) -> bool {
+        matches!(
+            self,
+            VideoEdit::DolbyVision(_)
+                | VideoEdit::RpuSource(_)
+                | VideoEdit::Peak(_)
+                | VideoEdit::Target(_)
+                | VideoEdit::Area(_)
+                | VideoEdit::Offset(..)
+                | VideoEdit::Level6(_)
+                | VideoEdit::Luminance(..)
+                | VideoEdit::CmVersion(_)
+                | VideoEdit::FilePicked(HdrFilePurpose::Rpu | HdrFilePurpose::Generate, _)
+        )
+    }
+}
+
 /// What a video section picks a file for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HdrFilePurpose {

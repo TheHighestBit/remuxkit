@@ -344,12 +344,7 @@ impl Step {
             Step::Bake(_) => ("bake", "baking", "ffmpeg", StepKind::Transform),
             Step::Encode { .. } => ("encode", "encoding", "ffmpeg", StepKind::Transform),
             Step::Remux { .. } => ("remux", "remuxing", "mkvmerge", StepKind::Remux),
-            Step::EditInPlace { .. } => (
-                "edit in place",
-                "editing",
-                "mkvpropedit",
-                StepKind::EditInPlace,
-            ),
+            Step::EditInPlace { .. } => ("edit", "editing", "mkvpropedit", StepKind::EditInPlace),
             #[cfg(test)]
             Step::Script { .. } => ("script", "running", "script", StepKind::Remux),
         };
@@ -674,6 +669,7 @@ mod tests {
             extras: vec!["extra.mkv".into()],
             destination,
             overwrite: false,
+            replace: Vec::new(),
             title: Edit::Keep,
             tracks: Vec::new(),
             keep_chapters: true,

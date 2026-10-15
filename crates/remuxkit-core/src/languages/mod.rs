@@ -38,9 +38,57 @@ pub fn is_same(a: &str, b: &str) -> bool {
     tag_for(a).eq_ignore_ascii_case(tag_for(b))
 }
 
+/// Whether `tag` is a BCP 47 tag mkvmerge takes. A two-letter primary
+/// subtag must be an ISO 639-1 code. The table holds no three-letter
+/// codes, so a three-letter primary subtag is checked for its form alone.
+/// So are the subtags after it
+pub fn is_valid_tag(tag: &str) -> bool {
+    let mut subtags = tag.split('-');
+    let primary = subtags.next().unwrap_or_default();
+    let known = match primary.len() {
+        2 => ALL.iter().any(|l| l.tag.eq_ignore_ascii_case(primary)),
+        3 => primary.chars().all(|c| c.is_ascii_alphabetic()),
+        _ => false,
+    };
+
+    known
+        && subtags
+            .all(|s| (1..=8).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tags_mkvmerge_takes() {
+        for tag in [
+            "en",
+            "EN",
+            "en-US",
+            "es-419",
+            "zh-Hant-HK",
+            "sr-Latn",
+            "khk-Cyrl",
+            "und",
+            "ger",
+        ] {
+            assert!(is_valid_tag(tag), "{tag}");
+        }
+        for tag in [
+            "",
+            "xx",
+            "english",
+            "fr_CA",
+            "en-",
+            "-en",
+            "i-klingon",
+            "en--US",
+            "e",
+        ] {
+            assert!(!is_valid_tag(tag), "{tag}");
+        }
+    }
 
     #[test]
     fn iso_codes_normalise_to_the_tag() {

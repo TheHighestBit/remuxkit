@@ -4,8 +4,8 @@ use remuxkit_core::probe::display::{
     format_atmos_mix, format_bitrate, format_duration, format_fps, format_khz, format_size,
 };
 use remuxkit_core::probe::{
-    self, Attachment, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind, Track,
-    TrackCommon, TrackKind,
+    self, Attachment, Enhancement, HdrFormat, MediaInfo, Mismatch, SpatialAudio, SubtitleKind,
+    Track, TrackCommon, TrackKind,
 };
 use remuxkit_core::span::{Line, Role, Span};
 use remuxkit_core::spec::TrackFlag;
@@ -154,6 +154,19 @@ fn render_track(track: &Track, th: &Theme) -> String {
                 HdrFormat::DolbyVision(_) => Role::DolbyVision,
             };
             let interlaced = v.bitstream.as_ref().is_some_and(|b| b.interlaced);
+            let mut format = v.hdr.to_string();
+            match v.rpu.and_then(|rpu| rpu.enhancement) {
+                Some(Enhancement::Fel) => format.push_str(" FEL"),
+                Some(Enhancement::Mel) => format.push_str(" MEL"),
+                None => {}
+            }
+
+            // the format names one kind; a Dolby Vision track can carry both
+            let hdr10plus = v.bitstream.as_ref().is_some_and(|b| b.hdr10plus);
+            if matches!(v.hdr, HdrFormat::DolbyVision(_)) && hdr10plus {
+                format.push_str(" + HDR10+");
+            }
+
             line.head(v.common.index, "video", Some(TrackKind::Video))
                 .field(Role::Strong, v.common.codec.as_str())
                 .field(Role::Text, format!("{}x{}", v.width, v.height))
@@ -162,7 +175,7 @@ fn render_track(track: &Track, th: &Theme) -> String {
                 })
                 .maybe(v.bit_depth, |l, d| l.field(Role::Text, format!("{d}-bit")))
                 .maybe(v.pix_fmt.as_deref(), |l, p| l.field(Role::Text, p))
-                .field(hdr, v.hdr.to_string())
+                .field(hdr, format)
                 .maybe(v.hdr10, |l, h| {
                     l.maybe(h.max_cll, |l, cll| {
                         l.field(Role::Text, format!("MaxCLL {cll}"))

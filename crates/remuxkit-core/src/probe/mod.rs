@@ -49,6 +49,14 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         "-show_error",
     ];
 
+    // ffprobe's own words for these are "Permission denied" and a
+    // damaged file
+    match tokio::fs::metadata(input).await {
+        Ok(m) if m.is_dir() => return Err(ProbeError::Folder.at(input)),
+        Ok(m) if m.len() == 0 => return Err(ProbeError::Empty.at(input)),
+        _ => {}
+    }
+
     let (metadata, frame, mkv, mi) = tokio::join!(
         ffprobe::run(tools, METADATA_ARGS, input),
         frame_probe(tools, input, 0),

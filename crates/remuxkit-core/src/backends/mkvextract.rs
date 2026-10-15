@@ -98,7 +98,8 @@ pub fn extension(codec_id: &str) -> Option<&'static str> {
         "S_HDMV/TEXTST" => "textst",
         "S_VOBSUB" => "idx",
         id if id.starts_with("A_AAC") => "aac",
-        id if id.starts_with("A_PCM/") => "wav",
+        // mkvextract writes no float PCM
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" => "wav",
         _ => return None,
     };
 
@@ -186,7 +187,7 @@ mod tests {
             ("A_AAC", "aac"),
             ("A_AAC/MPEG4/LC/SBR", "aac"),
             ("A_PCM/INT/LIT", "wav"),
-            ("A_PCM/FLOAT/IEEE", "wav"),
+            ("A_PCM/INT/BIG", "wav"),
             ("A_TRUEHD", "thd"),
             ("A_OPUS", "opus"),
             ("S_TEXT/UTF8", "srt"),
@@ -196,7 +197,14 @@ mod tests {
         ] {
             assert_eq!(extension(id), Some(ext), "{id}");
         }
-        for id in ["V_REAL/RV40", "A_REAL/COOK", "S_DVBSUB", "A_MS/ACM", ""] {
+        for id in [
+            "V_REAL/RV40",
+            "A_REAL/COOK",
+            "S_DVBSUB",
+            "A_MS/ACM",
+            "A_PCM/FLOAT/IEEE",
+            "",
+        ] {
             assert_eq!(extension(id), None, "{id}");
         }
 

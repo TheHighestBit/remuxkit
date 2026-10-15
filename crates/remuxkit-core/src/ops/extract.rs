@@ -65,16 +65,53 @@ pub fn output_codec_id<'a>(
     }
 }
 
-/// `<stem>[.<lang>][.forced][.sdh].<ext>` When `taken` already
-/// holds the name, the track's ref goes before the extension;
-/// `None` for a codec with no file format to extract it to
+/// `<stem>[.<lang>][.forced][.sdh].<ext>`. The track's ref goes before
+/// the extension when an earlier track of its file would get the same
+/// name, whatever else is extracted. It also goes there when `taken`
+/// already holds the name. `None` for a codec with no file format to
+/// extract it to
 pub fn file_name(
     spec: &RemuxSpec,
+    sources: &[MediaInfo],
     stem: &str,
     track: &TrackCommon,
     selection: &TrackSelection,
     taken: &[impl AsRef<str>],
 ) -> Option<String> {
+    let r = selection.track_ref();
+    let (base, ext) = plain_name(spec, stem, track, selection)?;
+    // a derived track follows the track it is derived from
+    let earlier = |other: TrackRef| (other.id, other.derived) < (r.id, r.derived);
+    let shared = sources.get(r.source).is_some_and(|probe| {
+        let tracks = probe.tracks.iter().filter_map(|t| {
+            let common = t.common()?;
+            let other = TrackRef::new(r.source, u64::from(common.index));
+            let edits = (spec.track(other).cloned())
+                .or_else(|| TrackSelection::keeping_from(r.source, t))?;
+            Some((other, common, edits))
+        });
+        let derived = (spec.tracks.iter())
+            .filter(|t| t.source == r.source && t.derived > 0)
+            .filter_map(|t| Some((t.track_ref(), probe.track(t.id)?.1, t.clone())));
+
+        tracks.chain(derived).any(|(other, common, edits)| {
+            earlier(other)
+                && plain_name(spec, stem, common, &edits)
+                    .is_some_and(|(b, e)| b == base && e == ext)
+        })
+    });
+
+    Some(free_name(&base, ext, &r.to_string(), !shared, taken))
+}
+
+/// `<stem>[.<lang>][.forced][.sdh]` and the extension of `track` as the
+/// output of `spec` carries it with the edits of `selection`
+fn plain_name(
+    spec: &RemuxSpec,
+    stem: &str,
+    track: &TrackCommon,
+    selection: &TrackSelection,
+) -> Option<(String, &'static str)> {
     let codec_id = output_codec_id(spec, selection.track_ref(), track)?;
     let ext = mkvextract::extension(codec_id)?;
 
@@ -91,12 +128,7 @@ pub fn file_name(
         base.push_str(".sdh");
     }
 
-    Some(free_name(
-        &base,
-        ext,
-        &selection.track_ref().to_string(),
-        taken,
-    ))
+    Some((base, ext))
 }
 
 /// The attachment's own name, `attachment-<id>` when it has none; when
@@ -105,22 +137,52 @@ pub fn attachment_file_name(a: &Attachment, taken: &[impl AsRef<str>]) -> String
     let own = a
         .filename
         .as_deref()
-        .map(Path::new)
-        .and_then(Path::file_name)
-        .map_or_else(
-            || format!("attachment-{}", a.id),
-            |n| n.to_string_lossy().into_owned(),
-        );
+        .map(safe_file_name)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("attachment-{}", a.id));
     let own = Path::new(&own);
     let base = own.file_stem().unwrap_or_default().to_string_lossy();
     let ext = own.extension().unwrap_or_default().to_string_lossy();
 
-    free_name(&base, &ext, &a.id.to_string(), taken)
+    free_name(&base, &ext, &a.id.to_string(), true, taken)
 }
 
-/// `base.ext` unless `taken` holds it, then with `id` before the
-/// extension, then numbered
-fn free_name(base: &str, ext: &str, id: &str, taken: &[impl AsRef<str>]) -> String {
+/// What follows the last separator of `name`, with `_` for each
+/// character Windows refuses in a file name. A `:` would otherwise
+/// write into an alternate stream of another file
+fn safe_file_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let safe: String = last
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+
+    // Windows drops the dots and spaces a name ends in, and opens a device
+    // for `nul` or `con.txt`
+    let safe = safe.trim_end_matches(['.', ' ']);
+    let stem = safe
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if device {
+        format!("_{safe}")
+    } else {
+        safe.to_owned()
+    }
+}
+
+/// `base.ext` unless `plain` is false or `taken` holds it, then with
+/// `id` before the extension, then numbered
+fn free_name(base: &str, ext: &str, id: &str, plain: bool, taken: &[impl AsRef<str>]) -> String {
     let free = |name: &str| !taken.iter().any(|t| t.as_ref().eq_ignore_ascii_case(name));
     let with = |infix: &str| {
         if ext.is_empty() {
@@ -130,9 +192,9 @@ fn free_name(base: &str, ext: &str, id: &str, taken: &[impl AsRef<str>]) -> Stri
         }
     };
 
-    let plain = with("");
-    if free(&plain) {
-        return plain;
+    let name = with("");
+    if plain && free(&name) {
+        return name;
     }
     let with_id = with(&format!(".{id}"));
     if free(&with_id) {
@@ -152,6 +214,7 @@ fn free_name(base: &str, ext: &str, id: &str, taken: &[impl AsRef<str>]) -> Stri
 /// an explicit path in `spec`
 pub fn derived_path(
     spec: &RemuxSpec,
+    sources: &[MediaInfo],
     dir: &Path,
     track: &TrackCommon,
     selection: &TrackSelection,
@@ -159,7 +222,7 @@ pub fn derived_path(
     let source = spec.source_path(selection.source)?;
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
 
-    let name = file_name(spec, &stem, track, selection, &taken(spec, dir))?;
+    let name = file_name(spec, sources, &stem, track, selection, &taken(spec, dir))?;
 
     Some(dir.join(name))
 }
@@ -184,7 +247,13 @@ pub fn metadata_path(spec: &RemuxSpec, dir: &Path, subject: ExtractRef) -> Optio
     let source = spec.source_path(track.source)?;
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
 
-    Some(dir.join(free_name(&stem, ext, &track.to_string(), &taken(spec, dir))))
+    Some(dir.join(free_name(
+        &stem,
+        ext,
+        &track.to_string(),
+        true,
+        &taken(spec, dir),
+    )))
 }
 
 /// The names the job already writes or reads in `dir`: its extractions,
@@ -325,6 +394,14 @@ pub(crate) async fn verify(
             },
         };
         let probe = probes.get(track.source);
+        // a track with no frames extracts to a file with nothing to read
+        let no_frames = probe
+            .and_then(|p| p.track(track.id))
+            .is_some_and(|(_, common)| common.frames == Some(0));
+        if no_frames && matches!(found, Found::Empty | Found::Unreadable) {
+            continue;
+        }
+
         let intents = spec.transform(track);
         let converted = intents.zip(probe).and_then(|(intents, probe)| {
             let source = probe.video(track.id)?;
@@ -508,7 +585,10 @@ fn metadata_check(
 /// ffprobe's name for the stream in Matroska against its name in the
 /// bare file mkvextract writes, where the two differ
 fn same_codec(source: &str, extracted: &str) -> bool {
+    // ffprobe names no codec for some tracks inside Matroska, WebVTT
+    // among them, so only the extraction's presence counts
     source == extracted
+        || source == "unknown"
         || matches!(
             (source, extracted),
             // S_TEXT/ASCII is `text` in Matroska and SubRip on its own;
@@ -564,19 +644,19 @@ mod tests {
         assert_eq!(shared_folder(&spec), None, "nothing extracted yet");
 
         let dir = Path::new("movies");
-        let first = derived_path(&spec, dir, &track, &selection).unwrap();
+        let first = derived_path(&spec, &[], dir, &track, &selection).unwrap();
         assert_eq!(first, Path::new("movies/in.srt"));
         spec.extracts
             .push(Extraction::track(selection.track_ref(), first));
         assert_eq!(shared_folder(&spec), Some(dir));
 
         assert_eq!(
-            derived_path(&spec, dir, &track, &selection).unwrap(),
+            derived_path(&spec, &[], dir, &track, &selection).unwrap(),
             Path::new("movies/in.4.srt"),
             "the name is taken in that folder"
         );
         assert_eq!(
-            derived_path(&spec, Path::new("subs"), &track, &selection).unwrap(),
+            derived_path(&spec, &[], Path::new("subs"), &track, &selection).unwrap(),
             Path::new("subs/in.srt"),
             "and free in another"
         );
@@ -647,21 +727,21 @@ mod tests {
         borrowed.source = 1;
         spec.tracks.push(borrowed);
         assert_eq!(
-            derived_path(&spec, dir, &track, &selection).unwrap(),
+            derived_path(&spec, &[], dir, &track, &selection).unwrap(),
             Path::new("movies/in.4.srt")
         );
 
         // an extra nothing reads is not in the way
         spec.tracks.pop();
         assert_eq!(
-            derived_path(&spec, dir, &track, &selection).unwrap(),
+            derived_path(&spec, &[], dir, &track, &selection).unwrap(),
             Path::new("movies/in.srt")
         );
 
         // the output
         spec.destination = Destination::new_file("movies/in.srt");
         assert_eq!(
-            derived_path(&spec, dir, &track, &selection).unwrap(),
+            derived_path(&spec, &[], dir, &track, &selection).unwrap(),
             Path::new("movies/in.4.srt")
         );
     }
@@ -696,6 +776,21 @@ mod tests {
             "README.3"
         );
         assert_eq!(attachment_file_name(&attachment(4), none), "attachment-4");
+        assert_eq!(
+            attachment_file_name(&named(5, "notes:hidden.txt"), none),
+            "notes_hidden.txt",
+            "a colon would write into a stream of another file"
+        );
+        assert_eq!(
+            attachment_file_name(&named(6, "a:b?.txt"), none),
+            "a_b_.txt"
+        );
+        assert_eq!(attachment_file_name(&named(7, ".."), none), "attachment-7");
+        assert_eq!(
+            attachment_file_name(&named(8, "nul.txt"), none),
+            "_nul.txt",
+            "a device name"
+        );
 
         let mut spec = RemuxSpec::keeping_all(&info(Vec::new()), "movies/in.mkv", "out.mkv");
         spec.extracts
@@ -705,6 +800,40 @@ mod tests {
             Path::new("movies/cover.2.jpg")
         );
         assert_eq!(shared_folder(&spec), Some(Path::new("movies")));
+    }
+
+    #[test]
+    fn a_track_keeps_its_name_whatever_else_is_extracted() {
+        let english = |index| {
+            let mut track = crate::testing::audio(index);
+            let common = track.common_mut().unwrap();
+            common.codec_id = Some("A_AAC".to_owned());
+            common.language = Some("eng".to_owned());
+            track
+        };
+        let probe = info(vec![english(1), english(2)]);
+        let spec = RemuxSpec::keeping_all(&probe, "movies/in.mkv", "out.mkv");
+        let dir = Path::new("movies");
+        let named = |id: u32| {
+            let track = english(id);
+            let selection = TrackSelection::keeping(&track).unwrap();
+            let common = track.common().unwrap().clone();
+            derived_path(
+                &spec,
+                std::slice::from_ref(&probe),
+                dir,
+                &common,
+                &selection,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(named(1), Path::new("movies/in.en.aac"));
+        assert_eq!(
+            named(2),
+            Path::new("movies/in.en.2.aac"),
+            "track 1 takes the plain name even when it is not extracted"
+        );
     }
 
     #[test]
@@ -724,34 +853,34 @@ mod tests {
         let none: &[&str] = &[];
         let (mut track, mut selection) = probed("S_TEXT/UTF8");
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, none).as_deref(),
             Some("clip.srt")
         );
 
         track.language = Some("eng".to_owned());
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, none).as_deref(),
             Some("clip.en.srt"),
             "the ISO code reads as its tag"
         );
 
         track.language_ietf = Some("en-US".to_owned());
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, none).as_deref(),
             Some("clip.en-US.srt"),
             "the IETF tag wins over the ISO code"
         );
 
         selection.language = Some("ger".to_owned());
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, none).as_deref(),
             Some("clip.de.srt"),
             "the edit wins over both"
         );
 
         selection.language = Some("und".to_owned());
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, none).as_deref(),
             Some("clip.srt"),
             "und is left out"
         );
@@ -764,21 +893,21 @@ mod tests {
         track.language = Some("ja".to_owned());
         track.forced = true;
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, none).as_deref(),
             Some("clip.ja.forced.sup")
         );
 
         selection.forced = Some(false);
         selection.hearing_impaired = Some(true);
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, none).as_deref(),
             Some("clip.ja.sdh.sup"),
             "edits override the probed flags"
         );
 
         selection.forced = None;
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, none).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, none).as_deref(),
             Some("clip.ja.forced.sdh.sup"),
             "forced before sdh"
         );
@@ -790,17 +919,18 @@ mod tests {
         track.language = Some("en".to_owned());
 
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, &["clip.en.srt"]).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, &["clip.en.srt"]).as_deref(),
             Some("clip.en.4.srt")
         );
         assert_eq!(
-            file_name(&plain(), "clip", &track, &selection, &["CLIP.EN.SRT"]).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &selection, &["CLIP.EN.SRT"]).as_deref(),
             Some("clip.en.4.srt"),
             "taken regardless of case"
         );
         assert_eq!(
             file_name(
                 &plain(),
+                &[],
                 "clip",
                 &track,
                 &selection,
@@ -813,7 +943,7 @@ mod tests {
 
         let borrowed = TrackSelection::keeping_from(1, &subtitle(4)).unwrap();
         assert_eq!(
-            file_name(&plain(), "clip", &track, &borrowed, &["clip.en.srt"]).as_deref(),
+            file_name(&plain(), &[], "clip", &track, &borrowed, &["clip.en.srt"]).as_deref(),
             Some("clip.en.A4.srt"),
             "a borrowed track's ref carries its letter"
         );
@@ -832,7 +962,7 @@ mod tests {
         let mut spec = RemuxSpec::keeping_all(&probes[0], "movies/in.mp4", "out.mkv");
         let (r, selection) = (TrackRef::input(1), spec.tracks[1].clone());
         let dir = Path::new("movies");
-        let named = |spec: &RemuxSpec| derived_path(spec, dir, &track, &selection).unwrap();
+        let named = |spec: &RemuxSpec| derived_path(spec, &[], dir, &track, &selection).unwrap();
 
         assert_eq!(output_codec_id(&spec, r, &track), Some("A_TRUEHD"));
         assert_eq!(named(&spec), Path::new("movies/in.en.thd"));
@@ -903,7 +1033,7 @@ mod tests {
             let probed = extracted_codec(&spec, &probes, r).map(|(_, codec)| codec.to_owned());
 
             (
-                derived_path(&spec, dir, &track, &selection).unwrap(),
+                derived_path(&spec, &[], dir, &track, &selection).unwrap(),
                 codec_id,
                 probed,
             )
@@ -925,11 +1055,17 @@ mod tests {
     fn no_name_without_an_output_format() {
         let none: &[&str] = &[];
         let (track, selection) = probed("S_DVBSUB");
-        assert_eq!(file_name(&plain(), "clip", &track, &selection, none), None);
+        assert_eq!(
+            file_name(&plain(), &[], "clip", &track, &selection, none),
+            None
+        );
 
         let (mut track, selection) = probed("S_TEXT/UTF8");
         track.codec_id = None;
-        assert_eq!(file_name(&plain(), "clip", &track, &selection, none), None);
+        assert_eq!(
+            file_name(&plain(), &[], "clip", &track, &selection, none),
+            None
+        );
     }
 
     fn audio(c: TrackCommon) -> Track {

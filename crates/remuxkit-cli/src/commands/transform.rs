@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use remuxkit_core::probe::{self, MediaInfo, TrackKind};
 use remuxkit_core::spec::{
-    ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, Encode, Hdr10Plus, Intents,
-    PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform, VideoEncode,
-    VideoEncoder, VideoIntents, bake_measures_hdr10plus,
+    ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Encode, Hdr10Plus,
+    Intents, PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform,
+    VideoEncode, VideoEncoder, VideoIntents, bake_measures_hdr10plus,
 };
 use remuxkit_core::tools::Tools;
 
@@ -22,6 +22,8 @@ pub(super) async fn detect_crops(
 ) -> anyhow::Result<()> {
     require_video_encodes(encodes)?;
 
+    // before a detection, which takes a while
+    twice("--crop", encodes.crop.iter().map(|(t, _)| *t))?;
     let mut crops = Vec::with_capacity(encodes.crop.len());
     for &(track, crop) in &encodes.crop {
         if crop != Crop::Detect {
@@ -247,6 +249,15 @@ pub(super) fn add_video_transforms(
             None if drop => Some(Hdr10Plus::Drop),
             None => bake_measures.then_some(Hdr10Plus::Measured),
         };
+        // an encode to a codec without dynamic metadata leaves both behind,
+        // so a removal asks for nothing more
+        let carried = encode.is_none_or(|e| e.codec.carries_dynamic_metadata());
+        let removal = DolbyVision {
+            target: DvTarget::Removed,
+            ..DolbyVision::default()
+        };
+        let dolby_vision = dolby_vision.filter(|dv| carried || *dv != removal);
+        let hdr10plus = hdr10plus.filter(|h| carried || *h != Hdr10Plus::Drop);
 
         spec.transforms.push(TrackTransform {
             track,

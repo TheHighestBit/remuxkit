@@ -561,6 +561,7 @@ mod tests {
             extras: Vec::new(),
             destination: Destination::new_file(output),
             overwrite: false,
+            replace: Vec::new(),
             title: Edit::Keep,
             tracks: Vec::new(),
             keep_chapters: true,

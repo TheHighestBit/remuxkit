@@ -9,7 +9,9 @@ use remuxkit_core::job::JobCanceller;
 use remuxkit_core::job::JobReport;
 use remuxkit_core::plan::{JobSteps, Plan, PlanContext, plan};
 use remuxkit_core::probe::{MediaInfo, TrackKind};
-use remuxkit_core::spec::{Destination, HdrMetadataFiles, RemuxSpec, TrackRef, TrackSelection};
+use remuxkit_core::spec::{
+    Destination, DolbyVision, HdrMetadataFiles, RemuxSpec, TrackRef, TrackSelection,
+};
 use remuxkit_core::tools::Tools;
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -155,6 +157,8 @@ pub enum PickFailure {
     Probe(Arc<Error>),
     /// Probed fine, but has no track of the section's class
     NoTracks,
+    /// The file the picks are for
+    IsInput,
 }
 
 impl PickFailure {
@@ -162,6 +166,7 @@ impl PickFailure {
     pub fn reason(&self, kind: TrackKind, path: &Path) -> String {
         match self {
             PickFailure::NoTracks => format!("no {kind} tracks"),
+            PickFailure::IsInput => "the open file itself".to_owned(),
             PickFailure::Probe(error) => match error.as_ref() {
                 // ffprobe cannot tell a foreign format from a damaged file;
                 // an extension the dialog does not offer can
@@ -307,6 +312,10 @@ pub struct Edits {
     /// The container destination parked while the job only extracts, so
     /// a container edit brings it back
     parked_destination: Option<Destination>,
+    /// The Dolby Vision set an encode made when it was switched on, by
+    /// track. Switching the encode off takes the set away while it is
+    /// still as the encode made it
+    pub dv_by_encode: Vec<(TrackRef, DolbyVision)>,
 }
 
 impl Edits {
@@ -317,6 +326,7 @@ impl Edits {
             parked: Vec::new(),
             parked_output: None,
             parked_destination: None,
+            dv_by_encode: Vec::new(),
         }
     }
 
@@ -473,6 +483,17 @@ impl FileEntry {
     }
 }
 
+/// What `Files` knows a file by: its absolute path, lower-cased where
+/// the file system ignores case, as `spec::same_path` compares them
+fn path_key(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    if cfg!(any(windows, target_os = "macos")) {
+        absolute.to_string_lossy().to_lowercase().into()
+    } else {
+        absolute
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Files {
     entries: Vec<FileEntry>,
@@ -484,7 +505,7 @@ impl Files {
     /// Open `path`, or find it if it is already open. `true` when the file
     /// needs probing: it is new, or its previous probe failed
     pub fn open(&mut self, path: PathBuf) -> (FileId, bool) {
-        if let Some(&id) = self.by_path.get(&path) {
+        if let Some(&id) = self.by_path.get(&path_key(&path)) {
             let file = self.get_mut(id).expect("indexed");
             let retry = matches!(file.probe, Probe::Failed(_));
             if retry {
@@ -496,7 +517,7 @@ impl Files {
 
         let id = FileId(self.next_id);
         self.next_id += 1;
-        self.by_path.insert(path.clone(), id);
+        self.by_path.insert(path_key(&path), id);
         self.entries.push(FileEntry {
             id,
             path,
@@ -511,7 +532,7 @@ impl Files {
     pub fn remove(&mut self, id: FileId) -> Option<FileEntry> {
         let at = self.entries.iter().position(|f| f.id == id)?;
         let entry = self.entries.remove(at);
-        self.by_path.remove(&entry.path);
+        self.by_path.remove(&path_key(&entry.path));
 
         Some(entry)
     }

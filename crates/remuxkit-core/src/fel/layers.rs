@@ -53,9 +53,11 @@ impl RpusByTime {
 /// stream. Each frame's RPU goes into `rpus` under the frame's time, as
 /// `with_earlier_mapping` gives it. A decoder leaves out the RASL pictures
 /// of a CRA or BLA picture that starts the track. Their RPUs are left out
-/// too. It fails for a frame without an RPU or an EL, for an RPU that
-/// cannot be read or that takes a mapping no RPU set, and once the
-/// receiver of `el` is dropped
+/// too. A frame without an RPU gets a copy of the RPU of the frame
+/// before it in decode order. The carry of the bake's RPUs warns of them.
+/// It fails for a first frame without an RPU, for a frame without an EL,
+/// for an RPU that cannot be read or that takes a mapping no RPU set, and
+/// once the receiver of `el` is dropped
 pub(crate) fn read_el_and_rpus(
     track: &DecodedTrack,
     el: &SyncSender<StreamBuf>,
@@ -65,6 +67,7 @@ pub(crate) fn read_el_and_rpus(
     let tick = source.timestamp_scale();
     let mut first_leading = FirstLeading::default();
     let mut mapped_by = Default::default();
+    let mut previous: Option<DoviRpu> = None;
     while let Some(block) = source.next()? {
         let mut el_units = StreamBuf::new();
         let mut rpu = None;
@@ -86,18 +89,25 @@ pub(crate) fn read_el_and_rpus(
         }
         let left_out = first_leading == FirstLeading::Among
             && matches!(first_slice_type, Some(NAL_RASL_N | NAL_RASL_R));
-        let rpu = rpu.ok_or_else(|| {
-            let missing = format!(
-                "the frame of {} at {} carries no RPU",
-                track.name, block.timestamp
-            );
-            Failure::Stream(missing)
-        })?;
+        let rpu = match (rpu, &previous) {
+            (Some(rpu), _) => rpu,
+            (None, Some(previous)) => previous.clone(),
+            (None, None) => {
+                let missing = format!(
+                    "the first frame of {} carries no RPU, at {}",
+                    track.name,
+                    at(block.timestamp * tick)
+                );
+                return Err(Failure::Stream(missing));
+            }
+        };
+        previous = Some(rpu.clone());
         // the EL decode would pair each later frame with the next one's EL
         if el_units.is_empty() {
             let missing = format!(
-                "the frame of {} at {} carries no EL",
-                track.name, block.timestamp
+                "the frame of {} at {} carries no EL, so the bake cannot compose it. An encode of the base layer alone can",
+                track.name,
+                at(block.timestamp * tick)
             );
             return Err(Failure::Stream(missing));
         }
@@ -113,6 +123,11 @@ pub(crate) fn read_el_and_rpus(
     }
 
     Ok(())
+}
+
+/// `0:02:00`, a frame's time in nanoseconds as a viewer reads it
+fn at(nanos: u64) -> String {
+    crate::probe::display::format_duration(nanos as f64 / 1e9)
 }
 
 /// `rpu`, or the RPU whose mapping it takes. An RPU with
@@ -231,6 +246,33 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_without_an_rpu_gets_the_rpu_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let rpu = rpu_nal("transformers");
+        let blocks: &[(i16, Unit)] = &[
+            (0, &[IDR, &rpu, EL]),
+            (40, &[TRAIL, &rpu, EL]),
+            (80, &[TRAIL, EL]),
+        ];
+        let path = dir.path().join("in.mkv");
+        std::fs::write(&path, matroska_hevc_timed(&[], blocks)).unwrap();
+        let track = DecodedTrack {
+            input: &path,
+            format: StreamFormat::Matroska,
+            track: None,
+            name: "video #0",
+            uncropped: true,
+            size: None,
+        };
+
+        let (sender, units) = mpsc::sync_channel(blocks.len());
+        let rpus = RpusByTime::default();
+        read_el_and_rpus(&track, &sender, &rpus).unwrap();
+        assert_eq!(units.try_iter().count(), 3);
+        assert_eq!(rpus.untaken(), 3, "the last frame has the copy");
+    }
+
+    #[test]
     fn the_read_fails_at_a_frame_without_an_el() {
         let dir = tempfile::tempdir().unwrap();
         let rpu = rpu_nal("transformers");
@@ -256,7 +298,10 @@ mod tests {
         let Failure::Stream(message) = failure else {
             panic!("a stream failure");
         };
-        assert_eq!(message, "the frame of video #0 at 40 carries no EL");
+        assert!(
+            message.starts_with("the frame of video #0 at 0:00:00 carries no EL"),
+            "{message}"
+        );
         assert_eq!(units.try_iter().count(), 1, "the first frame's EL");
         assert_eq!(rpus.untaken(), 1, "the first frame's RPU");
     }
