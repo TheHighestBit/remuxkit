@@ -1,0 +1,130 @@
+# Every ffmpeg component remuxkit's argument builders and tests name, and
+# the main ones the probe meets in the files a user opens.
+#
+# build.sh checks each bundle's helper against this list. A step that adds
+# an ffmpeg use adds its names here.
+#
+#   <kind> <name> [<platform>,...]
+#
+# Kinds: encoder decoder filter muxer demuxer bsf hwaccel protocol.
+# Platforms: windows linux macos. No platform list means every platform.
+
+encoder libx265
+encoder libsvtav1
+encoder flac
+encoder libopus
+encoder aac
+encoder ac3
+encoder eac3
+encoder wrapped_avframe
+encoder rawvideo
+encoder mpeg4
+encoder srt
+encoder png
+encoder mjpeg
+encoder hevc_nvenc windows,linux
+encoder hevc_amf windows
+encoder hevc_vulkan windows,linux
+encoder hevc_qsv windows,linux
+encoder hevc_vaapi linux
+encoder hevc_videotoolbox macos
+
+decoder hevc
+decoder h264
+decoder vc1
+decoder mpeg2video
+decoder mpeg4
+decoder libdav1d
+decoder vp9
+decoder aac
+decoder ac3
+decoder eac3
+decoder truehd
+decoder mlp
+decoder dca
+decoder flac
+decoder opus
+decoder pcm_s16le
+decoder pcm_s24le
+decoder pcm_bluray
+decoder subrip
+decoder ass
+decoder pgssub
+decoder dvdsub
+decoder png
+decoder mjpeg
+
+filter zscale
+filter crop
+filter setparams
+filter format
+filter hwupload
+filter aresample
+filter split
+filter cropdetect
+filter scale
+filter pad
+filter nullsrc
+filter color
+filter testsrc
+filter testsrc2
+filter sine
+filter aevalsrc
+filter anullsrc
+
+muxer matroska
+muxer flac
+muxer opus
+muxer adts
+muxer ac3
+muxer eac3
+muxer hevc
+muxer h264
+muxer ivf
+muxer yuv4mpegpipe
+muxer rawvideo
+muxer null
+muxer mp4
+muxer image2
+muxer md5
+muxer framemd5
+muxer f32le
+
+demuxer matroska
+demuxer mov
+demuxer mpegts
+demuxer avi
+demuxer asf
+demuxer flv
+demuxer hevc
+demuxer h264
+demuxer ac3
+demuxer eac3
+demuxer truehd
+demuxer dts
+demuxer flac
+demuxer aac
+demuxer srt
+demuxer rawvideo
+demuxer s16le
+demuxer image2
+demuxer lavfi
+
+bsf hevc_metadata
+bsf filter_units
+bsf av1_metadata
+bsf hevc_mp4toannexb
+bsf h264_mp4toannexb
+bsf aac_adtstoasc
+bsf vp9_superframe
+bsf pgs_frame_merge
+
+hwaccel cuda windows,linux
+hwaccel d3d11va windows
+hwaccel qsv windows,linux
+hwaccel vulkan windows,linux
+hwaccel vaapi linux
+hwaccel videotoolbox macos
+
+protocol file
+protocol pipe

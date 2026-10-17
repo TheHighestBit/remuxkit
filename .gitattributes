@@ -1,2 +1,6 @@
 # bash fails on a script with CRLF line endings
 *.sh text eol=lf
+# build.sh reads these with bash and make, which take CRLF as part of a line
+ci/ffmpeg/*.txt text eol=lf
+ci/ffmpeg/fftools/*.mk text eol=lf
+*.bat text eol=crlf

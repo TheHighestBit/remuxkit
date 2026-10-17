@@ -2,3 +2,6 @@ target/
 tools/
 docs/
 .DS_Store
+ffmpeg-bundle/
+ci/ffmpeg/dl/
+__pycache__/
