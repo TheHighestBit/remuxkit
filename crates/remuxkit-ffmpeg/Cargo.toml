@@ -1,0 +1,8 @@
+[package]
+name = "remuxkit-ffmpeg"
+version = "0.0.0"
+edition = "2024"
+readme = "README.md"
+description = "ffmpeg and ffprobe, linked into remuxkit's binaries"
+license = "MIT OR Apache-2.0"
+links = "ffmpeg"

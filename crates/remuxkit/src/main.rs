@@ -17,6 +17,10 @@ use iced::{Settings, window};
 use app::App;
 
 fn main() -> iced::Result {
+    // A tool runs before iced starts and before `App::boot` opens the
+    // arguments as files
+    remuxkit_ffmpeg::run_tool_if_selected();
+
     iced::application(App::boot, App::update, App::view)
         .title("remuxkit")
         .settings(Settings {

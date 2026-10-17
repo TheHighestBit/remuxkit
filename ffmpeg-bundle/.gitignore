@@ -1,0 +1,4 @@
+# Bundles from ci/ffmpeg/build.sh. The folder itself stays in the
+# repository: remuxkit-ffmpeg's build.rs watches it while a bundle is missing
+*
+!.gitignore

@@ -1,0 +1,118 @@
+use std::ffi::{CString, OsStr, OsString, c_char, c_int};
+
+/// The version of the linked ffmpeg, such as `8.1.3`
+pub const FFMPEG_VERSION: &str = env!("REMUXKIT_FFMPEG_VERSION");
+
+/// The path of the bundle's `remuxkit-ffmpeg-tool`. It is a C program that
+/// runs a `LinkedTool` on its selector. Test binaries have libtest's
+/// `main`, so they cannot start themselves as a tool
+pub const TEST_HELPER: &str = env!("REMUXKIT_FFMPEG_TEST_HELPER");
+
+/// A tool a binary runs by starting itself again with the tool's selector
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkedTool {
+    Ffmpeg,
+    Ffprobe,
+}
+
+impl LinkedTool {
+    /// The first argument that makes a binary run this tool
+    pub const fn selector(self) -> &'static str {
+        match self {
+            LinkedTool::Ffmpeg => "--run-ffmpeg",
+            LinkedTool::Ffprobe => "--run-ffprobe",
+        }
+    }
+
+    fn selected_by(argument: &OsStr) -> Option<LinkedTool> {
+        [LinkedTool::Ffmpeg, LinkedTool::Ffprobe]
+            .into_iter()
+            .find(|tool| argument == tool.selector())
+    }
+
+    /// The tool's value in `run_tool.h`
+    fn c_value(self) -> c_int {
+        match self {
+            LinkedTool::Ffmpeg => 1,
+            LinkedTool::Ffprobe => 2,
+        }
+    }
+}
+
+unsafe extern "C" {
+    /// Defined in the bundle's `run_tool.c`. The process exits with the
+    /// tool's exit code
+    fn remuxkit_run_tool(tool: c_int, argc: c_int, argv: *mut *mut c_char) -> !;
+}
+
+/// Runs a linked tool when the first argument is its selector. The tool
+/// gets the arguments after the selector. The process exits with the
+/// tool's exit code. Without a selector the call returns.
+///
+/// Call it at the top of `main`, not from a static constructor. A tool
+/// needs every static initialiser to have run, x265's among them. The
+/// tool's exit does not flush Rust's stdout
+// `#[inline]` compiles the body only into the crates that call it. Debug
+// builds share generic code between crates, such as `Vec`'s drop. A test
+// binary that takes such code from this crate's own object would link all
+// of ffmpeg
+#[inline]
+pub fn run_tool_if_selected() {
+    let mut arguments = std::env::args_os();
+    let program = arguments.next().unwrap_or_default();
+    let Some(tool) = arguments
+        .next()
+        .as_deref()
+        .and_then(LinkedTool::selected_by)
+    else {
+        return;
+    };
+
+    let c_arguments: Vec<CString> = std::iter::once(program)
+        .chain(arguments)
+        .map(c_argument)
+        .collect();
+    let argc = c_int::try_from(c_arguments.len()).expect("the argument count fits a C int");
+    let mut argv: Vec<*mut c_char> = c_arguments
+        .iter()
+        .map(|argument| argument.as_ptr().cast_mut())
+        .collect();
+    argv.push(std::ptr::null_mut());
+    // SAFETY: `argv` holds `argc` pointers into `c_arguments` and a null.
+    // `remuxkit_run_tool` never returns, so `c_arguments` outlives every use
+    unsafe { remuxkit_run_tool(tool.c_value(), argc, argv.as_mut_ptr()) }
+}
+
+/// fftools take UTF-8 on Windows. An unpaired surrogate becomes U+FFFD, as
+/// in ffmpeg's own conversion
+#[cfg(windows)]
+fn c_argument(argument: OsString) -> CString {
+    CString::new(argument.to_string_lossy().into_owned()).expect("an argument holds no NUL")
+}
+
+#[cfg(unix)]
+fn c_argument(argument: OsString) -> CString {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    CString::new(argument.into_vec()).expect("an argument holds no NUL")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn test_helper_runs_the_pinned_ffprobe() {
+        let output = Command::new(TEST_HELPER)
+            .args([LinkedTool::Ffprobe.selector(), "-version"])
+            .output()
+            .expect("the bundle has its helper");
+
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let expected = format!("ffprobe version {FFMPEG_VERSION} ");
+        assert!(stdout.starts_with(&expected), "{stdout}");
+    }
+}

@@ -1225,9 +1225,12 @@ impl std::fmt::Display for Reported {
 
 impl std::error::Error for Reported {}
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    match run().await {
+fn main() -> std::process::ExitCode {
+    // A tool must not start a tokio runtime it never uses
+    remuxkit_ffmpeg::run_tool_if_selected();
+    let runtime = tokio::runtime::Runtime::new().expect("the tokio runtime starts");
+
+    match runtime.block_on(run()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) if e.is::<Reported>() => std::process::ExitCode::FAILURE,
         Err(e) => {

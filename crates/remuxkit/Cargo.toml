@@ -11,6 +11,7 @@ default-run = "remuxkit"
 iced = { version = "0.14", features = ["advanced", "canvas", "image-without-codecs", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 remuxkit-core = { version = "0.0.0", path = "../remuxkit-core" }
+remuxkit-ffmpeg = { version = "0.0.0", path = "../remuxkit-ffmpeg" }
 rfd = "0.17"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "sync"] }

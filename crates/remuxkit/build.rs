@@ -16,4 +16,12 @@ fn main() {
             .compile()
             .expect("the Windows resources compile");
     }
+
+    // wgpu's GL backend imports opengl32.dll. A loaded opengl32.dll costs
+    // about 55 ms at every exit. Delay-loading defers the load to wgpu's
+    // first call, so a child that runs ffmpeg never loads it
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:opengl32.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
 }
