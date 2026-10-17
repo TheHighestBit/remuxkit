@@ -10,8 +10,12 @@
 #   --out DIR   the bundle, by default ffmpeg-bundle/<target>
 #   --jobs N    parallel jobs, by default one per CPU
 #
-# On Windows it runs in MSYS2's bash inside Visual Studio's build
-# environment: start it with ci\ffmpeg\msvc-env.bat.
+# Windows: MSYS2's bash inside Visual Studio's build environment; start it
+#   with ci\ffmpeg\msvc-env.bat.
+# Linux: the pinned manylinux_2_28 image (glibc 2.28, GCC 14); start it
+#   with ci/ffmpeg/linux-docker.sh.
+# macOS: Apple clang with Xcode's SDK, on Apple silicon; meson, ninja,
+#   pkgconf, autoconf, automake and libtool from Homebrew or a venv.
 #
 # A library is built again only when its pin, the C runtime, the tools'
 # versions or its build function changed since the last run in the same
@@ -22,6 +26,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 DL=$HERE/dl
 MESON_VERSION=1.12.1
+MACOS_TARGET=11.0
 
 die() { echo "build.sh: $*" >&2; exit 1; }
 stage() { echo; echo "=== $* ($(date +%H:%M:%S))"; }
@@ -49,8 +54,10 @@ case $(uname -s) in
   Darwin) platform=macos; target=aarch64-apple-darwin ;;
   *) die "no bundle for $(uname -s)" ;;
 esac
-# TODO: the Linux and macOS bundles (step 2)
-[ "$platform" = windows ] || die "this script builds no $platform bundle"
+case $platform-$(uname -m) in
+  windows-x86_64|linux-x86_64|macos-arm64) ;;
+  *) die "no $platform bundle for $(uname -m)" ;;
+esac
 
 work=${work:-$REPO/target/ffmpeg-build/$target}
 out=${out:-$REPO/ffmpeg-bundle/$target}
@@ -73,15 +80,15 @@ stamps=$prefix/.stamps
 mkdir -p "$src" "$bld" "$prefix" "$logs" "$stamps"
 
 # A path as the platform's native tools read it
-if [ "$platform" = windows ]; then
-  w() { cygpath -m "$1"; }
-  PY=python
-else
-  w() { printf '%s\n' "$1"; }
-  PY=python3
-fi
+case $platform in
+  windows) w() { cygpath -m "$1"; }; PY=python ;;
+  *) w() { printf '%s\n' "$1"; }; PY=python3 ;;
+esac
 bundle_py() { "$PY" "$(w "$HERE/bundle.py")" "$@"; }
-sha256() { sha256sum "$@" | cut -d' ' -f1; }
+case $platform in
+  macos) sha256() { shasum -a 256 "$@" | cut -d' ' -f1; } ;;
+  *) sha256() { sha256sum "$@" | cut -d' ' -f1; } ;;
+esac
 
 # --- Pins ---------------------------------------------------------------
 
@@ -98,52 +105,98 @@ pin() {
   printf '%s\n' "$value"
 }
 
+# Each platform's sources, and the libraries built from them in order.
+# headers installs the header-only sources.
 case $platform in
-  windows) sources="ffmpeg x265 svt-av1 dav1d opus zimg libvpl zlib nv-codec-headers amf-headers vulkan-headers" ;;
+  windows)
+    sources="ffmpeg x265 svt-av1 dav1d opus zimg libvpl zlib nv-codec-headers amf-headers vulkan-headers"
+    header_sources="nv-codec-headers amf-headers vulkan-headers"
+    libraries="headers zlib opus svt-av1 dav1d zimg libvpl x265" ;;
+  linux)
+    sources="ffmpeg x265 svt-av1 dav1d opus zimg libvpl zlib nv-codec-headers vulkan-headers libdrm libva implib-so"
+    header_sources="nv-codec-headers vulkan-headers"
+    libraries="headers zlib opus svt-av1 dav1d zimg libvpl x265 libdrm libva" ;;
+  macos)
+    # macOS links its own libz; it has no QSV, and no NVIDIA, AMD or Vulkan
+    sources="ffmpeg x265 svt-av1 dav1d opus zimg"
+    header_sources=
+    libraries="opus svt-av1 dav1d zimg x265" ;;
 esac
 ffmpeg_version=$(pin ffmpeg 2)
 
 # --- Tools --------------------------------------------------------------
 
-if [ "$platform" = windows ]; then
-  [ -n "${VCToolsInstallDir:-}" ] || die "run through ci\\ffmpeg\\msvc-env.bat, which sets up Visual Studio's build environment"
-  msvc_bin=$(cygpath -u "$VCToolsInstallDir")bin/Hostx64/x64
-  # MSYS2's /usr/bin holds coreutils' link.exe and an MSYS nasm. CMake,
-  # Meson and MSBuild must never see that folder.
-  native_path=$(printf '%s' "$PATH" | tr ':' '\n' \
-    | grep -v -E '^(/usr/local/bin|/usr/bin|/bin|/opt/bin|/usr/bin/(site|vendor|core)_perl)$' \
-    | paste -sd: -)
-else
-  native_path=$PATH
-fi
+case $platform in
+  windows)
+    [ -n "${VCToolsInstallDir:-}" ] || die "run through ci\\ffmpeg\\msvc-env.bat, which sets up Visual Studio's build environment"
+    msvc_bin=$(cygpath -u "$VCToolsInstallDir")bin/Hostx64/x64
+    # MSYS2's /usr/bin holds coreutils' link.exe and an MSYS nasm. CMake,
+    # Meson and MSBuild must never see that folder.
+    native_path=$(printf '%s' "$PATH" | tr ':' '\n' \
+      | grep -v -E '^(/usr/local/bin|/usr/bin|/bin|/opt/bin|/usr/bin/(site|vendor|core)_perl)$' \
+      | paste -sd: -) ;;
+  macos)
+    # The SDK `xcrun --sdk macosx` names: on the M3 the Command Line Tools'
+    # own SDK did not link
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path) || die "xcrun finds no macOS SDK; install Xcode"
+    export SDKROOT
+    export MACOSX_DEPLOYMENT_TARGET=$MACOS_TARGET
+    native_path=$PATH ;;
+  *)
+    native_path=$PATH ;;
+esac
 native() { PATH="$native_path" "$@"; }
 
 stage "tools"
 missing=()
-# nasm twice: ffmpeg's configure runs in this shell, the native build
-# systems with native_path
-for t in make pkg-config nasm curl tar xz gzip git sha256sum "$PY"; do
+for t in make pkg-config curl tar xz gzip git "$PY"; do
   command -v "$t" >/dev/null || missing+=("$t")
 done
-for t in cmake ninja nasm; do
+for t in cmake ninja; do
   native command -v "$t" >/dev/null || missing+=("native $t")
 done
-if [ "$platform" = windows ]; then
-  command -v cygpath >/dev/null || missing+=(cygpath)
-  # MSYS2's bash adds .exe to lower-case names only
-  for t in cl MSBuild.exe; do
-    native command -v "$t" >/dev/null || missing+=("$t")
-  done
-  for t in link lib dumpbin; do
-    [ -x "$msvc_bin/$t.exe" ] || missing+=("$msvc_bin/$t.exe")
-  done
-fi
+case $platform in
+  windows)
+    # nasm twice: ffmpeg's configure runs in this shell, the native build
+    # systems with native_path
+    for t in nasm sha256sum cygpath; do
+      command -v "$t" >/dev/null || missing+=("$t")
+    done
+    native command -v nasm >/dev/null || missing+=("native nasm")
+    # MSYS2's bash adds .exe to lower-case names only
+    for t in cl MSBuild.exe; do
+      native command -v "$t" >/dev/null || missing+=("$t")
+    done
+    for t in link lib dumpbin; do
+      [ -x "$msvc_bin/$t.exe" ] || missing+=("$msvc_bin/$t.exe")
+    done ;;
+  linux)
+    for t in gcc nasm autoconf automake libtool readelf nm ar bzip2 sha256sum; do
+      command -v "$t" >/dev/null || missing+=("$t")
+    done ;;
+  macos)
+    for t in clang autoconf automake glibtoolize otool nm libtool shasum; do
+      command -v "$t" >/dev/null || missing+=("$t")
+    done ;;
+esac
 [ ${#missing[@]} -eq 0 ] || die "missing tools: ${missing[*]}"
-if [ "$platform" = windows ]; then
-  # bundle.py reads Windows paths, which MSYS2's own python cannot
-  "$PY" -c 'import sys; sys.exit(sys.platform != "win32")' \
-    || die "$(command -v "$PY") is not a Windows Python; put one ahead of it on PATH"
-fi
+case $platform in
+  windows)
+    # bundle.py reads Windows paths, which MSYS2's own python cannot
+    "$PY" -c 'import sys; sys.exit(sys.platform != "win32")' \
+      || die "$(command -v "$PY") is not a Windows Python; put one ahead of it on PATH" ;;
+  linux)
+    # The bundle carries GCC 14's libstdc++.a, so the link never takes a
+    # host's older or newer one
+    [ "$(gcc -dumpversion | cut -d. -f1)" = 14 ] || die "the Linux bundle needs GCC 14, not $(gcc -dumpversion)"
+    # The licence of the GCC runtime that the bundle carries
+    for f in COPYING3 COPYING.RUNTIME; do
+      [ -f "/usr/share/licenses/gcc/$f" ] || die "/usr/share/licenses/gcc/$f is missing"
+    done ;;
+  macos)
+    # Homebrew names GNU libtool's libtoolize glibtoolize, beside Apple's libtool
+    export LIBTOOLIZE=glibtoolize ;;
+esac
 
 # A native tool's path, as its own build system takes it
 native_tool() {
@@ -164,14 +217,19 @@ if ! native command -v meson >/dev/null; then
   fi
   native_path=$venv_bin:$native_path
 fi
-nasm=$(native_tool nasm)
+# Assembly on x86_64; Apple silicon's libraries assemble with clang
+nasm=
+[ "$platform" = macos ] || nasm=$(native_tool nasm)
 
 # The tools' versions, part of every stamp
 case $platform in
   # cl prints its banner on stderr
   windows) cc_version=$(cl 2>&1 >/dev/null | head -1 | tr -d '\r' || true) ;;
+  linux) cc_version=$(gcc --version | head -1) ;;
+  macos) cc_version="$(clang --version | head -1); SDK $(xcrun --sdk macosx --show-sdk-version)" ;;
 esac
-tool_versions="$cc_version; cmake $(native cmake --version | head -1 | awk '{ print $3 }'); meson $(native meson --version); ninja $(native ninja --version); nasm $(native nasm -v | awk '{ print $3 }')"
+tool_versions="$cc_version; cmake $(native cmake --version | head -1 | awk '{ print $3 }'); meson $(native meson --version); ninja $(native ninja --version)"
+[ -z "$nasm" ] || tool_versions="$tool_versions; nasm $(native nasm -v | awk '{ print $3 }')"
 echo "$tool_versions"
 
 # --- Sources ------------------------------------------------------------
@@ -254,10 +312,14 @@ done
 # (linked-ffmpeg.md, question 1), which also needs the flag taken out of
 # .cargo/config.toml. CMake builds take it from CMAKE_MSVC_RUNTIME_LIBRARY,
 # the others each their own way, and libopus from its own switch.
-crt=mt
+case $platform in
+  windows) crt=mt ;;
+  *) crt=none ;;
+esac
 case $crt in
   mt) crt_flag=MT crt_static=ON crt_msvc=MultiThreaded ;;
   md) crt_flag=MD crt_static=OFF crt_msvc=MultiThreadedDLL ;;
+  none) crt_static=OFF ;;
 esac
 prefix_n=$(w "$prefix")
 
@@ -276,37 +338,94 @@ run_logged() {
   fi
 }
 
-if [ "$platform" = windows ]; then
-  cmake_common=(
-    -G Ninja
-    -DCMAKE_BUILD_TYPE=Release
-    -DCMAKE_C_COMPILER=cl
-    -DCMAKE_CXX_COMPILER=cl
-    # x265's CMakeLists leaves policy CMP0091 unset; this default makes it
-    # honour CMAKE_MSVC_RUNTIME_LIBRARY too
-    -DCMAKE_POLICY_DEFAULT_CMP0091=NEW
-    -DCMAKE_MSVC_RUNTIME_LIBRARY=$crt_msvc
-    -DCMAKE_INSTALL_PREFIX="$prefix_n"
-    -DBUILD_SHARED_LIBS=OFF
-  )
-  # MSYS2's pkgconf splits its search path at ':', so the path is MSYS2's
-  export PKG_CONFIG_PATH=$prefix/lib/pkgconfig
-  export PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig
-fi
+case $platform in
+  windows)
+    cmake_common=(
+      -G Ninja
+      -DCMAKE_BUILD_TYPE=Release
+      -DCMAKE_C_COMPILER=cl
+      -DCMAKE_CXX_COMPILER=cl
+      # x265's CMakeLists leaves policy CMP0091 unset; this default makes it
+      # honour CMAKE_MSVC_RUNTIME_LIBRARY too
+      -DCMAKE_POLICY_DEFAULT_CMP0091=NEW
+      -DCMAKE_MSVC_RUNTIME_LIBRARY=$crt_msvc
+      -DCMAKE_INSTALL_PREFIX="$prefix_n"
+      -DBUILD_SHARED_LIBS=OFF
+    )
+    # MSYS2's pkgconf splits its search path at ':', so the path is MSYS2's
+    export PKG_CONFIG_PATH=$prefix/lib/pkgconfig
+    export PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig ;;
+  linux)
+    cmake_common=(
+      -G Ninja
+      -DCMAKE_BUILD_TYPE=Release
+      -DCMAKE_INSTALL_PREFIX="$prefix"
+      -DCMAKE_INSTALL_LIBDIR=lib
+      -DBUILD_SHARED_LIBS=OFF
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    )
+    export PKG_CONFIG_PATH=$prefix/lib/pkgconfig:$prefix/share/pkgconfig
+    export PKG_CONFIG_LIBDIR=$PKG_CONFIG_PATH ;;
+  macos)
+    cmake_common=(
+      -G Ninja
+      -DCMAKE_BUILD_TYPE=Release
+      -DCMAKE_INSTALL_PREFIX="$prefix"
+      -DCMAKE_INSTALL_LIBDIR=lib
+      -DBUILD_SHARED_LIBS=OFF
+      -DCMAKE_OSX_ARCHITECTURES=arm64
+      -DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_TARGET
+      -DCMAKE_OSX_SYSROOT="$SDKROOT"
+    )
+    export PKG_CONFIG_PATH=$prefix/lib/pkgconfig
+    export PKG_CONFIG_LIBDIR=$PKG_CONFIG_PATH ;;
+esac
+
+# Flags for the libraries' own build systems, which add their own
+# optimisation:
+# - the PIE that rustc links needs every object position-independent, and
+#   only SVT-AV1, libvpl and x265 turn that on themselves;
+# - SVT-AV1 and libopus are compiled by absolute path, so their assertion
+#   messages would name this build tree, a user's home on a Mac.
+library_env() {
+  local flags="-ffile-prefix-map=$work/="
+  case $platform in
+    linux) CFLAGS="-fPIC $flags" CXXFLAGS="-fPIC $flags" "$@" ;;
+    macos) CFLAGS="$flags" CXXFLAGS="$flags" "$@" ;;
+    *) "$@" ;;
+  esac
+}
 
 cmake_build() {
   local s=$1 b=$2
   shift 2
   rm -rf "$b"
-  native cmake -S "$(w "$s")" -B "$(w "$b")" "${cmake_common[@]}" "$@"
+  library_env native cmake -S "$(w "$s")" -B "$(w "$b")" "${cmake_common[@]}" "$@"
   native cmake --build "$(w "$b")" -j "$jobs"
   native cmake --install "$(w "$b")"
 }
 
+# A static library merged from several, as x265's own multilib scripts do
+merge_libraries() {
+  local into=$1
+  shift
+  case $platform in
+    windows)
+      native "$msvc_bin/lib.exe" -nologo -ignore:4006 -ignore:4221 -out:"$(w "$into")" \
+        $(for l in "$@"; do w "$l"; done) ;;
+    linux)
+      { echo "CREATE $into"; for l in "$@"; do echo "ADDLIB $l"; done; echo SAVE; echo END; } | ar -M ;;
+    macos)
+      libtool -static -o "$into" "$@" ;;
+  esac
+}
+
 build_zlib() {
   cmake_build "$src/zlib" "$bld/zlib" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF
-  # The static library is zs.lib, but zlib.pc names -lz
-  sed -i 's/ -lz$/ -lzs/' "$prefix/lib/pkgconfig/zlib.pc"
+  if [ "$platform" = windows ]; then
+    # The static library is zs.lib, but zlib.pc names -lz
+    sed -i 's/ -lz$/ -lzs/' "$prefix/lib/pkgconfig/zlib.pc"
+  fi
 }
 
 build_opus() {
@@ -317,24 +436,46 @@ build_opus() {
 }
 
 build_svt-av1() {
-  cmake_build "$src/svt-av1" "$bld/svt-av1" -DCMAKE_ASM_NASM_COMPILER="$nasm" \
+  cmake_build "$src/svt-av1" "$bld/svt-av1" ${nasm:+-DCMAKE_ASM_NASM_COMPILER="$nasm"} \
     -DBUILD_APPS=OFF -DBUILD_TESTING=OFF -DSVT_AV1_LTO=OFF
 }
 
 build_dav1d() {
+  local options=(--prefix="$prefix_n" --libdir=lib --buildtype=release --default-library=static
+    -Denable_tools=false -Denable_tests=false -Denable_examples=false)
   rm -rf "$bld/dav1d"
-  CC=cl native meson setup "$(w "$bld/dav1d")" "$(w "$src/dav1d")" \
-    --prefix="$prefix_n" --libdir=lib --buildtype=release --default-library=static \
-    -Db_vscrt=$crt -Denable_tools=false -Denable_tests=false -Denable_examples=false
+  if [ "$platform" = windows ]; then
+    CC=cl native meson setup "$(w "$bld/dav1d")" "$(w "$src/dav1d")" "${options[@]}" -Db_vscrt=$crt
+  else
+    library_env native meson setup "$bld/dav1d" "$src/dav1d" "${options[@]}"
+  fi
   native meson compile -C "$(w "$bld/dav1d")" -j "$jobs"
   native meson install -C "$(w "$bld/dav1d")"
-  # Meson names the static library libdav1d.a with MSVC too; ffmpeg looks for dav1d.lib
-  mv -f "$prefix/lib/libdav1d.a" "$prefix/lib/dav1d.lib"
+  if [ "$platform" = windows ]; then
+    # Meson names the static library libdav1d.a with MSVC too; ffmpeg looks for dav1d.lib
+    mv -f "$prefix/lib/libdav1d.a" "$prefix/lib/dav1d.lib"
+  fi
 }
 
 build_zimg() {
-  local toolset
   # zimg has no CMake or Meson build, only autotools and a Visual Studio project
+  if [ "$platform" != windows ]; then
+    (cd "$src/zimg" && ./autogen.sh)
+    rm -rf "$bld/zimg"
+    mkdir -p "$bld/zimg"
+    # zimg.pc names its C++ runtime from STL_LIBS: -lstdc++ unless told,
+    # which macOS lacks
+    (cd "$bld/zimg" && library_env "$src/zimg/configure" --prefix="$prefix" --libdir="$prefix/lib" \
+      --enable-static --disable-shared --with-pic $([ "$platform" = macos ] && echo STL_LIBS=-lc++))
+    make -C "$bld/zimg" -j "$jobs"
+    make -C "$bld/zimg" install
+    if [ "$platform" = linux ]; then
+      # zimg calls libm, which a static libstdc++ does not bring along
+      sed -i '/^Libs.private:/ s/$/ -lm/' "$prefix/lib/pkgconfig/zimg.pc"
+    fi
+    return
+  fi
+  local toolset
   case ${VisualStudioVersion:-} in
     16.0) toolset=v142 ;;
     17.0) toolset=v143 ;;
@@ -380,47 +521,102 @@ EOF
 }
 
 build_libvpl() {
-  cmake_build "$src/libvpl" "$bld/libvpl" \
+  local options=()
+  # On Linux the dispatcher looks for Intel's runtime by its bare name, then
+  # in MFX_MODULES_DIR, by default the prefix's lib folder of this build
+  [ "$platform" = linux ] && options+=(-DMFX_MODULES_DIR=/usr/lib/x86_64-linux-gnu)
+  cmake_build "$src/libvpl" "$bld/libvpl" ${options[@]+"${options[@]}"} \
     -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DINSTALL_EXAMPLES=OFF -DBUILD_EXPERIMENTAL=ON
-  # vpl.pc finds itself through ${pcfiledir}, which MSYS2's pkgconf gives as /f/...; cl cannot read that
-  sed -i "s|^prefix=.*|prefix=$prefix_n|; s|^libdir=.*|libdir=\${prefix}/lib|; s|^includedir=.*|includedir=\${prefix}/include|" \
-    "$prefix/lib/pkgconfig/vpl.pc"
-  # The static dispatcher reads the registry (advapi32) and calls StringFromGUID2 (ole32)
-  sed -i 's|^Libs.private:.*|Libs.private: -ladvapi32 -lole32|' "$prefix/lib/pkgconfig/vpl.pc"
+  local pc=$prefix/lib/pkgconfig/vpl.pc
+  case $platform in
+    windows)
+      # vpl.pc finds itself through ${pcfiledir}, which MSYS2's pkgconf gives as /f/...; cl cannot read that
+      sed -i "s|^prefix=.*|prefix=$prefix_n|; s|^libdir=.*|libdir=\${prefix}/lib|; s|^includedir=.*|includedir=\${prefix}/include|" "$pc"
+      # The static dispatcher reads the registry (advapi32) and calls StringFromGUID2 (ole32)
+      sed -i 's|^Libs.private:.*|Libs.private: -ladvapi32 -lole32|' "$pc" ;;
+    linux)
+      # The dispatcher is C++ and loads the runtime with dlopen; vpl.pc lists neither
+      grep -v '^Libs.private:' "$pc" > "$pc.new"
+      echo "Libs.private: -lstdc++ -ldl -lpthread" >> "$pc.new"
+      mv "$pc.new" "$pc" ;;
+  esac
 }
 
 build_x265() {
-  local s=$src/x265/source b=$bld/x265
-  local common=(-DCMAKE_ASM_NASM_COMPILER="$nasm" -DENABLE_SHARED=OFF -DENABLE_CLI=OFF)
+  local s=$src/x265/source b=$bld/x265 lib=libx265.a
+  local common=(${nasm:+-DCMAKE_ASM_NASM_COMPILER="$nasm"} -DENABLE_SHARED=OFF -DENABLE_CLI=OFF)
+  [ "$platform" = windows ] && lib=x265-static.lib
+  # x265 compiles with -ffast-math when the compiler takes it. Against
+  # glibc 2.28's headers that calls __pow_finite and its kin, which glibc
+  # 2.31 and later keep for old programs only, so a link on a newer
+  # distribution would fail.
+  [ "$platform" = linux ] && common+=(-DCC_HAS_FAST_MATH=OFF)
   rm -rf "$b"
-  native cmake -S "$(w "$s")" -B "$(w "$b/12bit")" "${cmake_common[@]}" "${common[@]}" \
+  library_env native cmake -S "$(w "$s")" -B "$(w "$b/12bit")" "${cmake_common[@]}" "${common[@]}" \
     -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DEXPORT_C_API=OFF
   native cmake --build "$(w "$b/12bit")" -j "$jobs"
-  native cmake -S "$(w "$s")" -B "$(w "$b/10bit")" "${cmake_common[@]}" "${common[@]}" \
+  library_env native cmake -S "$(w "$s")" -B "$(w "$b/10bit")" "${cmake_common[@]}" "${common[@]}" \
     -DHIGH_BIT_DEPTH=ON -DEXPORT_C_API=OFF
   native cmake --build "$(w "$b/10bit")" -j "$jobs"
-  cp "$b/12bit/x265-static.lib" "$b/x265-main12.lib"
-  cp "$b/10bit/x265-static.lib" "$b/x265-main10.lib"
-  native cmake -S "$(w "$s")" -B "$(w "$b/8bit")" "${cmake_common[@]}" "${common[@]}" \
-    -DEXTRA_LIB="$(w "$b/x265-main10.lib");$(w "$b/x265-main12.lib")" -DLINKED_10BIT=ON -DLINKED_12BIT=ON
+  cp "$b/12bit/$lib" "$b/main12-$lib"
+  cp "$b/10bit/$lib" "$b/main10-$lib"
+  library_env native cmake -S "$(w "$s")" -B "$(w "$b/8bit")" "${cmake_common[@]}" "${common[@]}" \
+    -DEXTRA_LIB="$(w "$b/main10-$lib");$(w "$b/main12-$lib")" -DLINKED_10BIT=ON -DLINKED_12BIT=ON
   native cmake --build "$(w "$b/8bit")" -j "$jobs"
   native cmake --install "$(w "$b/8bit")"
   # One library holds all three bit depths
-  native "$msvc_bin/lib.exe" -nologo -ignore:4006 -ignore:4221 -out:"$(w "$prefix/lib/x265.lib")" \
-    "$(w "$b/8bit/x265-static.lib")" "$(w "$b/x265-main10.lib")" "$(w "$b/x265-main12.lib")"
-  rm -f "$prefix/lib/x265-static.lib"
-  # x265 reads the registry since 4.2 (RegOpenKeyExA), and x265.pc lists no advapi32
-  sed -i 's|^Libs.private:.*|Libs.private: -ladvapi32|' "$prefix/lib/pkgconfig/x265.pc"
+  case $platform in
+    windows)
+      merge_libraries "$prefix/lib/x265.lib" "$b/8bit/$lib" "$b/main10-$lib" "$b/main12-$lib"
+      rm -f "$prefix/lib/x265-static.lib"
+      # x265 reads the registry since 4.2 (RegOpenKeyExA), and x265.pc lists no advapi32
+      sed -i 's|^Libs.private:.*|Libs.private: -ladvapi32|' "$prefix/lib/pkgconfig/x265.pc" ;;
+    *)
+      merge_libraries "$prefix/lib/libx265.a.merged" "$b/8bit/$lib" "$b/main10-$lib" "$b/main12-$lib"
+      mv "$prefix/lib/libx265.a.merged" "$prefix/lib/libx265.a" ;;
+  esac
+  if [ "$platform" = linux ]; then
+    # glibc 2.28 keeps pthread_create in libpthread, and x265.pc lists it not
+    sed -i '/^Libs.private:/ s/$/ -lpthread/' "$prefix/lib/pkgconfig/x265.pc"
+  fi
 }
 
 build_headers() {
   make -C "$src/nv-codec-headers" PREFIX="$prefix" install
-  rm -rf "$prefix/include/AMF"
-  cp -r "$src/amf-headers/AMF" "$prefix/include/AMF"
+  if [ "$platform" = windows ]; then
+    rm -rf "$prefix/include/AMF"
+    cp -r "$src/amf-headers/AMF" "$prefix/include/AMF"
+  fi
   rm -rf "$bld/vulkan-headers"
   native cmake -S "$(w "$src/vulkan-headers")" -B "$(w "$bld/vulkan-headers")" -G Ninja \
     -DCMAKE_INSTALL_PREFIX="$prefix_n" -DVULKAN_HEADERS_ENABLE_MODULE=OFF -DVULKAN_HEADERS_ENABLE_TESTS=OFF
   native cmake --install "$(w "$bld/vulkan-headers")"
+}
+
+# libdrm's core, static; it loads no drivers
+build_libdrm() {
+  rm -rf "$bld/libdrm"
+  library_env native meson setup "$bld/libdrm" "$src/libdrm" --prefix="$prefix" --libdir=lib \
+    --buildtype=release -Ddefault_library=static -Dintel=disabled -Dradeon=disabled \
+    -Damdgpu=disabled -Dnouveau=disabled -Dvmwgfx=disabled -Dfreedreno=disabled -Dvc4=disabled \
+    -Detnaviv=disabled -Dexynos=disabled -Domap=disabled -Dtegra=disabled -Dcairo-tests=disabled \
+    -Dvalgrind=disabled -Dman-pages=disabled -Dtests=false -Dudev=false
+  native meson compile -C "$bld/libdrm" -j "$jobs"
+  native meson install -C "$bld/libdrm"
+}
+
+# libva, shared: ffmpeg is configured and built against it, and the
+# bundle's stubs are made from it once ffmpeg is built (libva_stubs below)
+build_libva() {
+  rm -rf "$bld/libva"
+  native meson setup "$bld/libva" "$src/libva" --prefix="$prefix" --libdir=lib --buildtype=release \
+    -Ddefault_library=shared -Ddisable_drm=false -Dwith_x11=no -Dwith_glx=no -Dwith_wayland=no \
+    -Denable_docs=false
+  native meson compile -C "$bld/libva" -j "$jobs"
+  native meson install -C "$bld/libva"
+  # The stubs call dlopen and pthread_once, which glibc 2.28 keeps in libdl
+  # and libpthread
+  sed -i 's|^Libs: \(.*\)$|Libs: \1 -ldl -lpthread|' "$prefix/lib/pkgconfig/libva.pc"
 }
 
 # What a build step depends on, as one hash: its sources' pins, the C
@@ -432,7 +628,7 @@ stamp_key() {
     for s in "$@"; do pin_line "$s"; done
     echo "$crt"
     echo "$tool_versions"
-    declare -f "build_$name" cmake_build
+    declare -f "build_$name" cmake_build library_env merge_libraries
     declare -p cmake_common 2>/dev/null || true
   } | sha256 -
 }
@@ -462,18 +658,19 @@ build_library() {
 }
 
 stage "libraries"
-case $platform in
-  windows) libraries="headers zlib opus svt-av1 dav1d zimg libvpl x265" ;;
-esac
 for lib in $libraries; do
   case $lib in
-    headers) build_library headers nv-codec-headers amf-headers vulkan-headers ;;
+    headers) build_library headers $header_sources ;;
+    # libva links libdrm, and its stubs are made with Implib.so
+    libva) build_library libva libva libdrm implib-so ;;
     *) build_library "$lib" ;;
   esac
 done
 
 # --- ffmpeg -------------------------------------------------------------
 
+# The paths are relative to the build tree, so no path of this machine
+# reaches the configure line that ffmpeg -version prints
 ffmpeg_args=(
   --enable-gpl --enable-version3 --enable-static --disable-shared
   --disable-autodetect --disable-iconv --disable-network --disable-doc
@@ -482,10 +679,9 @@ ffmpeg_args=(
   --enable-libdav1d --enable-libopus --enable-libzimg
   --pkg-config-flags=--static
 )
+exesuf=
 case $platform in
   windows)
-    # The paths are relative to the build tree, so no path of this machine
-    # reaches the configure line that ffmpeg -version prints
     ffmpeg_args+=(
       --toolchain=msvc --arch=x86_64 --target-os=win64 --enable-w32threads
       --enable-d3d11va --enable-ffnvcodec --enable-nvenc --enable-cuda --enable-amf
@@ -493,8 +689,21 @@ case $platform in
       "--extra-cflags=-$crt_flag -I../prefix/include" "--extra-cxxflags=-$crt_flag"
       "--extra-ldflags=-libpath:../prefix/lib"
     )
-    exesuf=.exe
-    ;;
+    exesuf=.exe ;;
+  linux)
+    ffmpeg_args+=(
+      --enable-pic --enable-pthreads
+      --enable-vaapi --enable-libdrm --enable-ffnvcodec --enable-nvenc --enable-cuda
+      --enable-vulkan --enable-libvpl
+      "--extra-cflags=-I../prefix/include" "--extra-ldflags=-L../prefix/lib"
+      "--extra-ldexeflags=-static-libgcc -static-libstdc++"
+    ) ;;
+  macos)
+    ffmpeg_args+=(
+      --cc=clang --cxx=clang++ --enable-pthreads --enable-videotoolbox
+      "--extra-cflags=-mmacosx-version-min=$MACOS_TARGET -I../prefix/include"
+      "--extra-ldflags=-mmacosx-version-min=$MACOS_TARGET -L../prefix/lib"
+    ) ;;
 esac
 
 # PATH without a GLSL compiler. configure looks for glslc, glslang and
@@ -585,9 +794,17 @@ member remuxkit/run_tool.o
 
 case $platform in
   windows)
-    rm -f "$ff/fftools.lib"
-    (cd "$ff" && "$msvc_bin/lib.exe" -nologo -out:fftools.lib "${members[@]}")
-    ;;
+    fftools_lib=fftools.lib
+    rm -f "$ff/$fftools_lib"
+    (cd "$ff" && "$msvc_bin/lib.exe" -nologo -out:$fftools_lib "${members[@]}") ;;
+  linux)
+    fftools_lib=libfftools.a
+    rm -f "$ff/$fftools_lib"
+    (cd "$ff" && ar rcs $fftools_lib "${members[@]}") ;;
+  macos)
+    fftools_lib=libfftools.a
+    rm -f "$ff/$fftools_lib"
+    (cd "$ff" && libtool -static -o $fftools_lib "${members[@]}") ;;
 esac
 
 # --- The bundle ---------------------------------------------------------
@@ -598,36 +815,110 @@ rm -rf "$next"
 mkdir -p "$next/lib" "$next/bin" "$next/licences" "$next/listings"
 
 ffmpeg_libs="avdevice avfilter avformat avcodec swresample swscale avutil"
+cp "$ff/$fftools_lib" "$next/lib/"
+for l in $ffmpeg_libs; do
+  case $platform in
+    windows) cp "$ff/lib$l/$l.lib" "$next/lib/" ;;
+    *) cp "$ff/lib$l/lib$l.a" "$next/lib/" ;;
+  esac
+done
+# The libva stubs. Implib.so turns libva.so.2 and libva-drm.so.2 into
+# static libraries that hold just the libva functions the bundle calls, and
+# no libdrm function, which libva-drm.so.2 also exports. On their first call
+# they load the system's libva through libva_loader.c, which falls back
+# where libva is missing or older than 2.24: the binaries start without
+# libva, and a VA-API call then fails with an error instead of aborting.
+libva_stubs() {
+  local stubs=$bld/libva-stubs called lib
+  rm -rf "$stubs"
+  mkdir -p "$stubs"
+  called=$(for a in "$next"/lib/*.a "$prefix/lib/libvpl.a"; do nm -u "$a"; done \
+    | awk '{ print $2 }' | grep -E '^va[A-Z]' | sort -u)
+  for name in $called; do
+    grep -q "\"$name\"" "$HERE/libva_loader.c" || die "libva_loader.c has no fallback for $name"
+  done
+  for lib in libva libva-drm; do
+    mkdir -p "$stubs/$lib"
+    # Versioned names by their bare name, once: libva exports
+    # vaCreateSurfaces@VA_API_0.32.0 and vaCreateSurfaces@@VA_API_0.33.0,
+    # and dlsym finds the default one
+    nm -D --defined-only "$prefix/lib/$lib.so.2" | awk '{ sub(/@.*/, "", $3); print $3 }' \
+      | grep -x -F "$called" | sort -u > "$stubs/$lib/symbols" || true
+    (cd "$stubs/$lib" &&
+      "$PY" "$src/implib-so/implib-gen.py" --target x86_64-linux-gnu --dlopen --lazy-load \
+        --dlopen-callback remuxkit_libva_dlopen --dlsym-callback remuxkit_libva_dlsym \
+        --symbol-list symbols "$prefix/lib/$lib.so.2" >/dev/null &&
+      gcc -O2 -fPIC -Wa,--noexecstack -c ./*.tramp.S ./*.init.c)
+  done
+  [ "$(cat "$stubs"/*/symbols | sort)" = "$called" ] \
+    || die "libva and libva-drm do not export every libva function the bundle calls"
+  gcc -O2 -fPIC -I"$prefix/include" -c "$HERE/libva_loader.c" -o "$stubs/libva_loader.o"
+  ar rcs "$next/lib/libva.a" "$stubs"/libva/*.o "$stubs/libva_loader.o"
+  ar rcs "$next/lib/libva-drm.a" "$stubs"/libva-drm/*.o
+}
+
+system_dirs=()
 case $platform in
-  windows)
-    cp "$ff/fftools.lib" "$next/lib/"
-    for l in $ffmpeg_libs; do cp "$ff/lib$l/$l.lib" "$next/lib/"; done
-    ;;
+  linux)
+    libva_stubs
+    # GCC 14's own libstdc++.a and libatomic.a, where -lstdc++ and -latomic
+    # find them before the system's. ffmpeg's configure adds -latomic to
+    # every library, and libatomic.so.1 is GCC's, which a system may lack.
+    cp "$(gcc -print-file-name=libstdc++.a)" "$(gcc -print-file-name=libatomic.a)" "$next/lib/"
+    for d in $(gcc -print-search-dirs | sed -n 's/^libraries: =//p' | tr ':' ' '); do
+      [ -d "$d" ] && system_dirs+=(--system-dir "$d")
+    done ;;
+  macos)
+    system_dirs=(--system-dir "$SDKROOT/usr/lib") ;;
 esac
 # shellcheck disable=SC2086
-bundle_py link-txt --config-mak "$(w "$ff/ffbuild/config.mak")" --bundle-lib "$(w "$next/lib")" \
-  --prefix-lib "$(w "$prefix/lib")" --out "$(w "$next/link.txt")" fftools $ffmpeg_libs
+bundle_py link-txt --platform "$platform" --config-mak "$(w "$ff/ffbuild/config.mak")" \
+  --bundle-lib "$(w "$next/lib")" --prefix-lib "$(w "$prefix/lib")" ${system_dirs[@]+"${system_dirs[@]}"} \
+  --out "$(w "$next/link.txt")" fftools $ffmpeg_libs
+
+# The helper links from link.txt alone, which proves link.txt complete
+link_args=()
+while IFS='=' read -r kind value; do
+  case $platform-$kind in
+    *-|*-'#'*) ;;
+    windows-search) link_args+=("-libpath:$(w "$next/$value")") ;;
+    windows-static|windows-dylib) link_args+=("$value.lib") ;;
+    *-search) link_args+=("-L$next/$value") ;;
+    *-static|*-dylib) link_args+=("-l$value") ;;
+    macos-framework) link_args+=(-framework "$value") ;;
+    *) die "link.txt: no rule for $kind" ;;
+  esac
+done < "$next/link.txt"
 
 helper=$next/bin/remuxkit-ffmpeg-tool$exesuf
 case $platform in
   windows)
     bundle_py check-msvc-libs --crt "$crt" --dumpbin "$(w "$msvc_bin/dumpbin.exe")" \
       $(for l in "$next"/lib/*.lib; do w "$l"; done)
-    # The helper links from link.txt alone, which proves link.txt complete
-    link_args=()
-    while IFS='=' read -r kind value; do
-      case $kind in
-        ''|'#'*) ;;
-        search) link_args+=("-libpath:$(w "$next/$value")") ;;
-        static|dylib) link_args+=("$value.lib") ;;
-        *) die "link.txt: no rule for $kind" ;;
-      esac
-    done < "$next/link.txt"
     run_logged helper-link "$msvc_bin/link.exe" -nologo -stack:2097152 -out:"$(w "$helper")" \
       "$(w "$ff/remuxkit/tool_main.o")" "${link_args[@]}"
-    bundle_py check-imports --crt "$crt" --dumpbin "$(w "$msvc_bin/dumpbin.exe")" \
+    bundle_py check-imports --platform windows --crt "$crt" --dumpbin "$(w "$msvc_bin/dumpbin.exe")" \
       --link-txt "$(w "$next/link.txt")" "$(w "$helper")"
-    ;;
+    # MSVC has no documented way to strip paths from __FILE__, so a build
+    # tree under the user's profile would put it in the binaries
+    [ -z "${USERPROFILE:-}" ] || bundle_py check-paths --warn --forbid "$(w "$USERPROFILE")" \
+      $(for l in "$next"/lib/*.lib "$helper"; do w "$l"; done) ;;
+  linux)
+    bundle_py check-linux-libs --readelf "$(command -v readelf)" "$next"/lib/*.a
+    # A PIE, with only the shared libraries it uses, as rustc links
+    run_logged helper-link gcc -pie -Wl,--as-needed -o "$helper" "$ff/remuxkit/tool_main.o" "${link_args[@]}"
+    bundle_py check-imports --platform linux --readelf "$(command -v readelf)" \
+      --link-txt "$next/link.txt" "$helper"
+    # nasm names each source by its full path in the object's file symbol,
+    # which no flag maps; in the image that is /work, never a user's home
+    bundle_py check-paths --forbid "$HOME/" "$next"/lib/*.a "$helper" ;;
+  macos)
+    bundle_py check-macos-libs --minos "$MACOS_TARGET" "$next"/lib/*.a
+    run_logged helper-link clang -mmacosx-version-min=$MACOS_TARGET -o "$helper" \
+      "$ff/remuxkit/tool_main.o" "${link_args[@]}"
+    bundle_py check-imports --platform macos --minos "$MACOS_TARGET" \
+      --link-txt "$next/link.txt" "$helper"
+    bundle_py check-paths --forbid "$HOME/" "$next"/lib/*.a "$helper" ;;
 esac
 
 for tool in ffmpeg ffprobe; do
@@ -664,9 +955,20 @@ licence svt-av1 LICENSE.md LICENSE-BSD2.md PATENTS.md
 licence dav1d COPYING doc/PATENTS
 licence opus COPYING
 licence zimg COPYING
-licence zlib LICENSE
-licence vulkan-headers LICENSE.md LICENSES/Apache-2.0.txt LICENSES/MIT.txt
-[ "$platform" = macos ] || licence libvpl LICENSE third-party-programs.txt
+case $platform in
+  windows|linux)
+    licence zlib LICENSE
+    licence vulkan-headers LICENSE.md LICENSES/Apache-2.0.txt LICENSES/MIT.txt
+    licence libvpl LICENSE third-party-programs.txt ;;
+esac
+if [ "$platform" = linux ]; then
+  licence libva COPYING
+  licence implib-so LICENSE.txt
+  # libstdc++ and libatomic are GCC's runtime: GPLv3 with the GCC Runtime
+  # Library Exception
+  mkdir -p "$next/licences/gcc-runtime"
+  cp /usr/share/licenses/gcc/COPYING3 /usr/share/licenses/gcc/COPYING.RUNTIME "$next/licences/gcc-runtime/"
+fi
 
 cat > "$next/licences/ffmpeg/MODIFIED.txt" <<EOF
 This build of FFmpeg is modified, as section 5(a) of the GNU General Public
@@ -706,13 +1008,20 @@ permissive-notices.txt holds the notice of every BSD, MIT, ISC or IJG file
 that the build compiles, or that a compiled file includes: ffmpeg's, and
 those of the libraries built with Ninja (all but zimg, whose files are all
 under its COPYING). It also holds the licence files of code those
-libraries bundle in folders of its own, such as SVT-AV1's fastfeat.
-nv-codec-headers and the AMF headers have no licence file of their own:
-their notices are in their headers, so they are there too.
+libraries bundle in folders of their own, such as SVT-AV1's fastfeat.
+Header-only libraries without a licence file of their own, such as
+nv-codec-headers, have their notices in their headers, so they are there
+too.
 EOF
 case $platform in
   windows)
     ninja_builds=(zlib=zlib opus=opus svt-av1=svt-av1 dav1d=dav1d libvpl=libvpl
+      x265=x265/8bit x265=x265/10bit x265=x265/12bit) ;;
+  linux)
+    ninja_builds=(zlib=zlib opus=opus svt-av1=svt-av1 dav1d=dav1d libvpl=libvpl libdrm=libdrm
+      x265=x265/8bit x265=x265/10bit x265=x265/12bit) ;;
+  macos)
+    ninja_builds=(opus=opus svt-av1=svt-av1 dav1d=dav1d
       x265=x265/8bit x265=x265/10bit x265=x265/12bit) ;;
 esac
 build_args=()
@@ -724,16 +1033,15 @@ bundle_py notices --tree "$(w "$ff")" --prefix "$(w "$prefix")" --ninja "$(nativ
 
 # --- The manifest -------------------------------------------------------
 
-case $platform in
-  windows) compiler=$(sed -n 's/^CC_IDENT=//p' "$ff/ffbuild/config.mak") ;;
-esac
+compiler=$cc_version
 if grep -q '^#define CONFIG_FFV1_VULKAN_ENCODER 1' "$ff/config_components.h"; then spirv=yes; else spirv=no; fi
 [ "$spirv" = no ] || die "configure found a SPIR-V compiler"
 {
   echo "bundle=$bundle_id"
   echo "target=$target"
   echo "ffmpeg=$ffmpeg_version"
-  echo "crt=$crt"
+  [ "$platform" != windows ] || echo "crt=$crt"
+  [ "$platform" != macos ] || echo "macos_target=$MACOS_TARGET"
   echo "built=$built"
   echo "compiler=$compiler"
   echo "spirv_compiler=$spirv"
