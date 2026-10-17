@@ -211,6 +211,35 @@ def check_msvc_libs(args):
     print(f"{len(args.libs)} libraries, all /{args.crt.upper()}, no LTCG objects")
 
 
+# DLLs of the Visual C++ runtime and its redistributable libraries
+VC_RUNTIME_DLL = re.compile(r"^(vcruntime|msvcp|vcomp|concrt|ucrtbase|api-ms-win-crt-)", re.IGNORECASE)
+
+
+def check_imports(args):
+    """Stops when the helper imports a DLL that is not Windows' own.
+
+    Windows' own are the system libraries link.txt names, and kernel32. A
+    /MD bundle may also import the Visual C++ runtime. The library check
+    reads directives only, so an import library such as OpenMP's vcomp
+    would pass it; this catches it in the linked program.
+    """
+    out = subprocess.run([args.dumpbin, "-nologo", "-dependents", args.program],
+                         check=True, capture_output=True, text=True, errors="replace").stdout
+    dlls = [line.strip() for line in out.splitlines() if re.match(r"^\s+\S+\.dll\s*$", line, re.IGNORECASE)]
+    allowed = {"kernel32.dll"}
+    with open(args.link_txt) as f:
+        for line in f:
+            kind, _, value = line.strip().partition("=")
+            if kind == "dylib":
+                allowed.add(value.lower() + ".dll")
+    foreign = [d for d in dlls if d.lower() not in allowed
+               and not (args.crt == "md" and VC_RUNTIME_DLL.match(d))]
+    if not dlls or foreign:
+        raise SystemExit(f"{os.path.basename(args.program)} imports DLLs that are not Windows' own: "
+                         + (", ".join(foreign) if foreign else "none read"))
+    print(f"{os.path.basename(args.program)} imports {', '.join(dlls)}")
+
+
 # The EXTRALIBS lines of ffbuild/config.mak that the binaries need, in link order
 EXTRALIBS = ["avdevice", "avfilter", "avformat", "avcodec", "swresample", "swscale", "avutil",
              "ffmpeg", "ffprobe", None]
@@ -506,6 +535,13 @@ def main():
     p.add_argument("--dumpbin", required=True)
     p.add_argument("libs", nargs="+")
     p.set_defaults(run=check_msvc_libs)
+
+    p = steps.add_parser("check-imports", help=check_imports.__doc__.splitlines()[0])
+    p.add_argument("--crt", choices=sorted(FOREIGN_RUNTIME), required=True)
+    p.add_argument("--dumpbin", required=True)
+    p.add_argument("--link-txt", required=True)
+    p.add_argument("program")
+    p.set_defaults(run=check_imports)
 
     p = steps.add_parser("link-txt", help=link_txt.__doc__.splitlines()[0])
     p.add_argument("--config-mak", required=True)

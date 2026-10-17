@@ -248,7 +248,17 @@ done
 
 # --- Libraries ----------------------------------------------------------
 
-crt=md
+# The C runtime on Windows: mt links it into the binaries, so they need no
+# Visual C++ Redistributable, and remuxkit's Rust code is built with
+# +crt-static to match (.cargo/config.toml). md is the fallback
+# (linked-ffmpeg.md, question 1), which also needs the flag taken out of
+# .cargo/config.toml. CMake builds take it from CMAKE_MSVC_RUNTIME_LIBRARY,
+# the others each their own way, and libopus from its own switch.
+crt=mt
+case $crt in
+  mt) crt_flag=MT crt_static=ON crt_msvc=MultiThreaded ;;
+  md) crt_flag=MD crt_static=OFF crt_msvc=MultiThreadedDLL ;;
+esac
 prefix_n=$(w "$prefix")
 
 # Runs a build step with its output in a log. On failure it shows the
@@ -272,8 +282,10 @@ if [ "$platform" = windows ]; then
     -DCMAKE_BUILD_TYPE=Release
     -DCMAKE_C_COMPILER=cl
     -DCMAKE_CXX_COMPILER=cl
+    # x265's CMakeLists leaves policy CMP0091 unset; this default makes it
+    # honour CMAKE_MSVC_RUNTIME_LIBRARY too
     -DCMAKE_POLICY_DEFAULT_CMP0091=NEW
-    -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+    -DCMAKE_MSVC_RUNTIME_LIBRARY=$crt_msvc
     -DCMAKE_INSTALL_PREFIX="$prefix_n"
     -DBUILD_SHARED_LIBS=OFF
   )
@@ -298,7 +310,9 @@ build_zlib() {
 }
 
 build_opus() {
-  cmake_build "$src/opus" "$bld/opus" \
+  # libopus sets CMAKE_MSVC_RUNTIME_LIBRARY itself, from OPUS_STATIC_RUNTIME,
+  # over the one given
+  cmake_build "$src/opus" "$bld/opus" -DOPUS_STATIC_RUNTIME=$crt_static \
     -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_SHARED_LIBRARY=OFF
 }
 
@@ -311,7 +325,7 @@ build_dav1d() {
   rm -rf "$bld/dav1d"
   CC=cl native meson setup "$(w "$bld/dav1d")" "$(w "$src/dav1d")" \
     --prefix="$prefix_n" --libdir=lib --buildtype=release --default-library=static \
-    -Db_vscrt=md -Denable_tools=false -Denable_tests=false -Denable_examples=false
+    -Db_vscrt=$crt -Denable_tools=false -Denable_tests=false -Denable_examples=false
   native meson compile -C "$(w "$bld/dav1d")" -j "$jobs"
   native meson install -C "$(w "$bld/dav1d")"
   # Meson names the static library libdav1d.a with MSVC too; ffmpeg looks for dav1d.lib
@@ -329,10 +343,24 @@ build_zimg() {
   esac
   rm -rf "$bld/zimg"
   mkdir -p "$bld/zimg"
+  # The project sets no C runtime, and compiles with /Zi, whose objects
+  # name a PDB of this build tree; a link without it warns (LNK4099). This
+  # file, imported after the project's own settings, sets both.
+  cat > "$bld/zimg/runtime.props" <<EOF
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <RuntimeLibrary>$crt_msvc</RuntimeLibrary>
+      <DebugInformationFormat>None</DebugInformationFormat>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>
+EOF
   # The project compiles Release with /GL, whose objects link.exe would compile again
   native MSBuild.exe "$(cygpath -w "$src/zimg/_msvc/zimg/zimg.vcxproj")" -nologo -m -v:minimal \
     -p:Configuration=Release -p:Platform=x64 -p:PlatformToolset=$toolset \
     -p:WholeProgramOptimization=false \
+    -p:ForceImportBeforeCppTargets="$(cygpath -w "$bld/zimg/runtime.props")" \
     -p:OutDir="$(cygpath -w "$bld/zimg")\\" -p:IntDir="$(cygpath -w "$bld/zimg/obj")\\"
   # The project names its library z.lib
   cp "$bld/zimg/z.lib" "$prefix/lib/zimg.lib"
@@ -462,7 +490,7 @@ case $platform in
       --toolchain=msvc --arch=x86_64 --target-os=win64 --enable-w32threads
       --enable-d3d11va --enable-ffnvcodec --enable-nvenc --enable-cuda --enable-amf
       --enable-vulkan --enable-libvpl --disable-filter=gfxcapture
-      "--extra-cflags=-MD -I../prefix/include" "--extra-cxxflags=-MD"
+      "--extra-cflags=-$crt_flag -I../prefix/include" "--extra-cxxflags=-$crt_flag"
       "--extra-ldflags=-libpath:../prefix/lib"
     )
     exesuf=.exe
@@ -597,6 +625,8 @@ case $platform in
     done < "$next/link.txt"
     run_logged helper-link "$msvc_bin/link.exe" -nologo -stack:2097152 -out:"$(w "$helper")" \
       "$(w "$ff/remuxkit/tool_main.o")" "${link_args[@]}"
+    bundle_py check-imports --crt "$crt" --dumpbin "$(w "$msvc_bin/dumpbin.exe")" \
+      --link-txt "$(w "$next/link.txt")" "$(w "$helper")"
     ;;
 esac
 
