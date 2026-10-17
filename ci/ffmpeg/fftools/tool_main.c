@@ -1,5 +1,5 @@
-/* The main of remuxkit-ffmpeg-tool, the tests' helper. It takes the same
- * selector as remuxkit's binaries. */
+/* The main of remuxkit-ffmpeg-tool, the tests' helper. It takes remuxkit's
+ * selector, --run-ffmpeg or --run-ffprobe, as its first argument. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +10,7 @@
 
 #include "run_tool.h"
 
-static int run(int argc, char **argv)
+static int run_selected_tool(int argc, char **argv)
 {
     int tool = 0;
 
@@ -42,11 +42,11 @@ int wmain(int argc, wchar_t **wargv)
         if (!argv[i] || !WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, argv[i], n, NULL, NULL))
             return 1;
     }
-    return run(argc, argv);
+    return run_selected_tool(argc, argv);
 }
 #else
 int main(int argc, char **argv)
 {
-    return run(argc, argv);
+    return run_selected_tool(argc, argv);
 }
 #endif

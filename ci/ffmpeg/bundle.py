@@ -3,6 +3,7 @@
 Usage: python bundle.py <step> ...   (python bundle.py <step> --help)
 """
 import argparse
+import collections
 import json
 import os
 import re
@@ -18,17 +19,30 @@ IMAGE_SYM_CLASS_EXTERNAL = 2
 IMAGE_SYM_CLASS_STATIC = 3
 IMAGE_COMDAT_SELECT_NODUPLICATES = 1
 
+# Symbol kinds of nm -P
+NM_UNDEFINED = {"U", "w", "v"}
+NM_WEAK = {"W", "V"}
+NM_UNIQUE = {"u"}
+
+PLATFORMS = ("windows", "linux", "macos")
+
+
+def run_text(command):
+    return subprocess.run(command, check=True, capture_output=True, text=True, errors="replace").stdout
+
 
 def coff_definitions(path):
     """The external symbols a COFF object defines, as (clashing, pick-any).
 
-    Clashing are definitions in a plain section or in a COMDAT section that
-    allows no duplicates, and common symbols. MSVC emits a global without an
-    initializer as a common symbol, which the linker would merge with another
-    copy instead of failing. Pick-any COMDATs, such as the UCRT's inline stdio
-    functions that every object defines, keep one copy and never clash.
+    Clashing symbols are definitions in a plain section, definitions in a
+    COMDAT section that allows no duplicates, and common symbols. MSVC emits
+    a global without an initializer as a common symbol. The linker would
+    merge it with another copy instead of failing. Pick-any COMDATs keep one
+    copy and never clash. The UCRT's inline stdio functions, which every
+    object defines, are pick-any COMDATs.
     """
-    data = open(path, "rb").read()
+    with open(path, "rb") as f:
+        data = f.read()
     sig1, sig2 = struct.unpack_from("<HH", data, 0)
     if sig1 == 0 and sig2 == 0xFFFF:
         # ANON_OBJECT_HEADER_BIGOBJ
@@ -42,9 +56,20 @@ def coff_definitions(path):
         sechdr, symsize = 20 + optsize, 18
 
         def section_number(off):
-            # Unsigned up to 0xFEFF; 0xFFFF and 0xFFFE are -1 and -2
+            # Section numbers are unsigned up to 0xFEFF. 0xFFFF and 0xFFFE
+            # stand for -1 and -2
             n = struct.unpack_from("<H", data, off + 12)[0]
             return n - 0x10000 if n >= 0xFF00 else n
+
+    def records():
+        """Each symbol record as (offset, section number, storage class,
+        number of aux records)."""
+        i = 0
+        while i < nsym:
+            off = symptr + i * symsize
+            sclass, naux = struct.unpack_from("<BB", data, off + symsize - 2)
+            yield off, section_number(off), sclass, naux
+            i += 1 + naux
 
     comdat = set()
     for i in range(nsec):
@@ -55,19 +80,14 @@ def coff_definitions(path):
 
     # A COMDAT section's selection is in the aux record of its section symbol
     selection = {}
-    i = 0
-    while i < nsym:
-        off = symptr + i * symsize
-        secnum = section_number(off)
-        sclass, naux = struct.unpack_from("<BB", data, off + symsize - 2)
+    for off, secnum, sclass, naux in records():
         if sclass == IMAGE_SYM_CLASS_STATIC and naux >= 1 and secnum in comdat and secnum not in selection:
             selection[secnum] = data[off + symsize + 14]
-        i += 1 + naux
 
     clashing, pick_any = [], []
-    i = 0
-    while i < nsym:
-        off = symptr + i * symsize
+    for off, secnum, sclass, _naux in records():
+        if sclass != IMAGE_SYM_CLASS_EXTERNAL:
+            continue
         raw = data[off:off + 8]
         if raw[:4] == b"\0\0\0\0":
             (soff,) = struct.unpack_from("<I", raw, 4)
@@ -76,26 +96,23 @@ def coff_definitions(path):
         else:
             name = raw.rstrip(b"\0").decode("latin-1")
         (value,) = struct.unpack_from("<I", data, off + 8)
-        secnum = section_number(off)
-        sclass, naux = struct.unpack_from("<BB", data, off + symsize - 2)
-        if sclass == IMAGE_SYM_CLASS_EXTERNAL:
-            if secnum == 0 and value != 0:
-                clashing.append(name)
-            elif secnum > 0 and (secnum not in comdat or selection.get(secnum) == IMAGE_COMDAT_SELECT_NODUPLICATES):
-                clashing.append(name)
-            elif secnum > 0:
-                pick_any.append(name)
-        i += 1 + naux
+        if secnum == 0 and value != 0:
+            clashing.append(name)
+        elif secnum > 0 and (secnum not in comdat or selection.get(secnum) == IMAGE_COMDAT_SELECT_NODUPLICATES):
+            clashing.append(name)
+        elif secnum > 0:
+            pick_any.append(name)
     return clashing, pick_any
 
 
 def nm_definitions(path, mach_o):
-    """The external symbols an ELF or Mach-O object defines, as (clashing,
-    weak), from nm. A weak definition is the ELF counterpart of a pick-any
-    COMDAT. Mach-O's nm -P shows weak definitions as plain ones."""
-    out = subprocess.run(["nm", "-g", "-P", path], check=True, capture_output=True, text=True).stdout
+    """The external symbols an ELF or Mach-O object defines, as (clashing, weak).
+
+    A weak definition is the ELF counterpart of a pick-any COMDAT. Mach-O's
+    nm -P shows weak definitions as plain ones.
+    """
     clashing, weak = [], []
-    for line in out.splitlines():
+    for line in run_text(["nm", "-g", "-P", path]).splitlines():
         fields = line.split()
         if len(fields) < 2:
             continue
@@ -103,9 +120,9 @@ def nm_definitions(path, mach_o):
         # Mach-O names carry a leading underscore
         if mach_o and name.startswith("_"):
             name = name[1:]
-        if kind in ("W", "V"):
+        if kind in NM_WEAK:
             weak.append(name)
-        elif kind not in ("U", "w", "v"):
+        elif kind not in NM_UNDEFINED:
             clashing.append(name)
     return clashing, weak
 
@@ -114,6 +131,7 @@ def object_symbols(path):
     """The C identifiers an object defines, as (clashing, pick-any) sets."""
     with open(path, "rb") as f:
         head = f.read(4)
+    # An AMD64 COFF object, or a bigobj, whose first two bytes are 0
     if head[:2] in (b"\x64\x86", b"\x00\x00"):
         clashing, pick_any = coff_definitions(path)
     elif head == b"\x7fELF":
@@ -126,16 +144,17 @@ def object_symbols(path):
             {n for n in pick_any if IDENTIFIER.match(n)})
 
 
-def definitions(path):
+def clashing_definitions(path):
     """The C identifiers an object defines that clash when defined twice."""
-    return sorted(object_symbols(path)[0])
+    clashing, _pick_any = object_symbols(path)
+    return sorted(clashing)
 
 
 def rename_header(args):
     """Writes the #defines that give ffprobe's copy its own names."""
     names = set()
     for obj in args.objects:
-        names.update(definitions(obj))
+        names.update(clashing_definitions(obj))
     # The wrapper renames main after cmdutils.h's "#undef main"
     names.discard("main")
     lines = [
@@ -159,10 +178,14 @@ CRT_INLINE = re.compile(r"^(_?v?(s|sn|f)?w?printf(_s)?(_l)?|_?v?(s|f)?w?scanf(_s
 
 
 def check_archive(args):
-    """Stops when two members define one global, or when a main is wrong."""
+    """Stops when the fftools archive's members are wrong.
+
+    That is when two members define one global, when main or wmain is
+    defined, or when a required entry point is missing.
+    """
     where = {}
     for obj in args.objects:
-        for name in definitions(obj):
+        for name in clashing_definitions(obj):
             where.setdefault(name, []).append(obj)
     problems = [f"{n} is defined in {' and '.join(objs)}" for n, objs in sorted(where.items()) if len(objs) > 1]
     for main in ("main", "wmain"):
@@ -175,7 +198,8 @@ def check_archive(args):
     # ffprobe's copy, such as a non-static inline function, would keep its
     # name and be merged with ffmpeg's copy without a word.
     for obj in args.renamed:
-        for name in sorted(object_symbols(obj)[1]):
+        _clashing, pick_any = object_symbols(obj)
+        for name in sorted(pick_any):
             if not CRT_INLINE.match(name):
                 problems.append(f"{obj} defines {name} as a pick-any COMDAT, which the renames miss")
     if problems:
@@ -202,32 +226,29 @@ FOREIGN_RUNTIME = {
 def check_msvc_libs(args):
     """Stops when a library asks for another C runtime or holds LTCG objects.
 
-    Two C runtimes in one process lose ffprobe's output, and link.exe only
-    warns about them (LNK4098). An LTCG (/GL) object is compiled at link time,
-    by the linker that links remuxkit.
+    Two C runtimes in one process lose ffprobe's output. link.exe only warns
+    about them (LNK4098). An LTCG (/GL) object is compiled at link time, by
+    the linker that links remuxkit.
     """
     rule = FOREIGN_RUNTIME[args.crt]
     problems = []
     for lib in args.libs:
-        out = subprocess.run([args.dumpbin, "-nologo", "-directives", lib],
-                             check=True, capture_output=True, text=True, errors="replace").stdout
-        foreign = {}
-        for token in out.split():
+        foreign = collections.Counter()
+        for token in run_text([args.dumpbin, "-nologo", "-directives", lib]).split():
             t = token.replace('"', "").lower()
             if t.startswith("/defaultlib:"):
                 name = t[len("/defaultlib:"):]
                 name = name[:-4] if name.endswith(".lib") else name
                 if name in rule["defaultlib"]:
-                    foreign[t] = foreign.get(t, 0) + 1
+                    foreign[t] += 1
             elif t.startswith("/failifmismatch:runtimelibrary="):
                 if t.split("=", 1)[1] != rule["runtime"]:
-                    foreign[t] = foreign.get(t, 0) + 1
+                    foreign[t] += 1
         if foreign:
             problems.append(f"{os.path.basename(lib)}: " + ", ".join(f"{k} ({v})" for k, v in sorted(foreign.items())))
         # An LTCG member shows as an anonymous object. Its directives are
         # not readable before link time, so this also covers its C runtime.
-        headers = subprocess.run([args.dumpbin, "-nologo", "-headers", lib],
-                                 check=True, capture_output=True, text=True, errors="replace").stdout
+        headers = run_text([args.dumpbin, "-nologo", "-headers", lib])
         ltcg = headers.upper().count("ANON OBJECT HEADER VALUES")
         if ltcg:
             problems.append(f"{os.path.basename(lib)}: {ltcg} LTCG objects")
@@ -246,16 +267,18 @@ GLIBC_LIBRARY = re.compile(r"^(libc|libm|libmvec|libdl|libpthread|librt|libutil|
                            r"|^ld-linux-x86-64\.so\.2$")
 GLIBC_FLOOR = (2, 28)
 
-
-def run_text(command):
-    return subprocess.run(command, check=True, capture_output=True, text=True, errors="replace").stdout
+# The line readelf prints before each archive member
+READELF_MEMBER = re.compile(r"^File: \S+\((\S+)\)$")
 
 
 def macos_minos(path):
-    """The deployment target of each Mach-O in a file, as (member, minos)
-    pairs in order, with None for a member that names none. An archive can
-    hold several members of one name, as x265's three bit depths do."""
-    found, member, command = [], None, None
+    """The deployment target of each Mach-O in a file, as (member, minos) pairs.
+
+    The pairs are in order, with None for a member that names none. An
+    archive can hold several members of one name, as x265's three bit
+    depths do.
+    """
+    found, command = [], None
     for line in run_text(["otool", "-l", path]).splitlines():
         m = re.match(r"^\S.*\((\S+)\):$", line) or re.match(r"^(\S+):$", line)
         if m:
@@ -272,10 +295,12 @@ def macos_minos(path):
 
 
 def strong_definitions(lib, mach_o):
-    """The strong external symbols an archive defines, from nm. Weak and
-    GNU unique ones, such as C++ template statics, keep one copy at link
-    time and are left out. Mach-O's nm -P shows weak definitions as plain
-    ones, so there nm -m tells them."""
+    """The strong external symbols an archive defines, from nm.
+
+    Weak and GNU unique ones, such as C++ template statics, keep one copy
+    at link time and are left out. Mach-O's nm -P shows weak definitions as
+    plain ones, so for Mach-O it reads nm -m, which marks weak definitions.
+    """
     names = set()
     if mach_o:
         for line in run_text(["nm", "-g", "-m", "--defined-only", lib]).splitlines():
@@ -284,19 +309,21 @@ def strong_definitions(lib, mach_o):
     else:
         for line in run_text(["nm", "-g", "-P", "--defined-only", lib]).splitlines():
             fields = line.split()
-            if len(fields) >= 2 and not line.endswith(":") and fields[1] not in ("W", "V", "u", "U", "w", "v"):
+            if len(fields) >= 2 and not line.endswith(":") and fields[1] not in NM_UNDEFINED | NM_WEAK | NM_UNIQUE:
                 names.add(fields[0])
     return names
 
 
 # ffmpeg compiles some shared code, such as libavutil/vulkan.c, into several
-# of its libraries on purpose; those copies are the same code
+# of its libraries on purpose. Those copies are the same code
 FFMPEG_LIBRARY = re.compile(r"^lib(av|sw)\w+\.a$")
 
 
 def defined_twice(libs, mach_o):
-    """Problems for symbols that two archives define, which one link would
-    take from whichever comes first."""
+    """Problem lines for symbols that two archives define.
+
+    A link takes such a symbol from whichever archive comes first.
+    """
     owner, problems = {}, []
     for lib in libs:
         for name in sorted(strong_definitions(lib, mach_o)):
@@ -310,18 +337,20 @@ def defined_twice(libs, mach_o):
 def check_imports(args):
     """Stops when the helper needs a shared library that is not the system's.
 
-    The binaries must run on a clean system. On Windows the system's are
-    the libraries link.txt names and kernel32, with the Visual C++ runtime
-    for a /MD bundle; the library check reads directives only, so an import
-    library such as OpenMP's vcomp would pass it. On Linux they are glibc's,
-    up to glibc 2.28. On macOS they are /usr/lib and the system frameworks,
-    and the program's deployment target is the bundle's.
+    The binaries must run on a clean system.
+    On Windows the system's libraries are kernel32 and those link.txt names.
+    A /MD bundle may also import the Visual C++ runtime. check-msvc-libs reads
+    directives only, so an import library such as OpenMP's vcomp passes it.
+    On Linux the system's libraries are glibc's, up to glibc 2.28. The helper
+    must also have no text relocations.
+    On macOS they are /usr/lib and the system frameworks. The helper's
+    deployment target must be the bundle's.
     """
     name = os.path.basename(args.program)
     problems = []
     if args.platform == "windows":
         out = run_text([args.dumpbin, "-nologo", "-dependents", args.program])
-        needed = [l.strip() for l in out.splitlines() if re.match(r"^\s+\S+\.dll\s*$", l, re.IGNORECASE)]
+        needed = [line.strip() for line in out.splitlines() if re.match(r"^\s+\S+\.dll\s*$", line, re.IGNORECASE)]
         allowed = {"kernel32.dll"}
         with open(args.link_txt) as f:
             for line in f:
@@ -347,7 +376,7 @@ def check_imports(args):
             problems.append("has text relocations")
     else:
         out = run_text(["otool", "-L", args.program])
-        needed = [l.split()[0] for l in out.splitlines()[1:] if l.strip()]
+        needed = [line.split()[0] for line in out.splitlines()[1:] if line.strip()]
         problems += [f"loads {lib}" for lib in needed
                      if not lib.startswith(("/usr/lib/", "/System/Library/Frameworks/"))]
         minos = {v for _m, v in macos_minos(args.program)}
@@ -360,7 +389,7 @@ def check_imports(args):
     print(f"{name} needs {', '.join(needed)}")
 
 
-def summary(lib, members):
+def members_line(lib, members):
     """One problem line for an archive's members, at most five named."""
     names = sorted(members)
     return (f"{os.path.basename(lib)}: " + ", ".join(names[:5])
@@ -370,18 +399,19 @@ def summary(lib, members):
 def check_linux_libs(args):
     """Stops when an archive does not fit the PIE that rustc links.
 
-    That is code that is not position-independent: a 32-bit absolute
-    relocation anywhere but in debug sections, which use them in PIC code
-    too, or a 64-bit one in code or read-only data, which would need a text
-    relocation. Also GCC LTO objects, calls to glibc's *_finite functions,
-    which glibc 2.31 and later keep for old programs only, and a symbol
-    that two archives define.
+    It stops on code that is not position-independent. That is a 32-bit
+    absolute relocation outside debug sections, or a 64-bit one in code or
+    read-only data. Debug sections use 32-bit ones in PIC code too. A 64-bit
+    one in code would need a text relocation.
+    It also stops on GCC LTO objects and on calls to glibc's *_finite
+    functions. glibc 2.31 and later keep those for old programs only.
+    It also stops on a symbol that two archives define.
     """
     problems = []
     for lib in args.libs:
         member, section, absolute = None, None, set()
         for line in run_text([args.readelf, "-rW", lib]).splitlines():
-            m = re.match(r"^File: \S+\((\S+)\)$", line)
+            m = READELF_MEMBER.match(line)
             if m:
                 member = m.group(1)
                 continue
@@ -396,20 +426,20 @@ def check_linux_libs(args):
                     fields[2] == "R_X86_64_64" and section.startswith((".text", ".rodata"))):
                 absolute.add(member)
         if absolute:
-            problems.append("non-PIC code in " + summary(lib, absolute))
+            problems.append("non-PIC code in " + members_line(lib, absolute))
         member, lto = None, set()
         for line in run_text([args.readelf, "-SW", lib]).splitlines():
-            m = re.match(r"^File: \S+\((\S+)\)$", line)
+            m = READELF_MEMBER.match(line)
             if m:
                 member = m.group(1)
             elif ".gnu.lto_" in line:
                 lto.add(member)
         if lto:
-            problems.append("LTO objects in " + summary(lib, lto))
-        finite = {f[1] for f in (l.split() for l in run_text(["nm", "-u", lib]).splitlines())
+            problems.append("LTO objects in " + members_line(lib, lto))
+        finite = {f[1] for f in (line.split() for line in run_text(["nm", "-u", lib]).splitlines())
                   if len(f) >= 2 and f[1].endswith("_finite")}
         if finite:
-            problems.append("glibc *_finite calls in " + summary(lib, finite))
+            problems.append("glibc *_finite calls in " + members_line(lib, finite))
     problems += defined_twice(args.libs, mach_o=False)
     if problems:
         raise SystemExit("archives that do not fit a PIE link:\n  " + "\n  ".join(problems))
@@ -418,8 +448,11 @@ def check_linux_libs(args):
 
 
 def check_macos_libs(args):
-    """Stops when an archive member targets another macOS than the bundle,
-    or names none, and when two archives define one symbol."""
+    """Stops when an archive member targets another macOS than the bundle.
+
+    A member that names no deployment target stops it too, and so does a
+    symbol that two archives define.
+    """
     problems = []
     for lib in args.libs:
         minos = macos_minos(lib)
@@ -427,7 +460,7 @@ def check_macos_libs(args):
         if not minos:
             problems.append(f"{os.path.basename(lib)}: no deployment target read")
         elif wrong:
-            problems.append("another deployment target in " + summary(lib, wrong))
+            problems.append("another deployment target in " + members_line(lib, wrong))
     problems += defined_twice(args.libs, mach_o=True)
     if problems:
         raise SystemExit(f"archives that do not fit a macOS {args.minos} link:\n  " + "\n  ".join(problems))
@@ -435,15 +468,18 @@ def check_macos_libs(args):
 
 
 def check_paths(args):
-    """Stops when a file holds a path of the build machine, such as the
-    build tree or the user's home, which __FILE__ would put in assertion
-    messages. With --warn it only reports them."""
+    """Stops when a file holds a path of the build machine.
+
+    Such a path is the build tree or the user's home, which __FILE__ would
+    put in assertion messages. With --warn it only reports them.
+    """
     found = []
     for path in args.files:
         with open(path, "rb") as f:
             data = f.read()
         for text in args.forbid:
-            # Both slash directions, and on Windows any case
+            # Both slash directions. With --warn, which only Windows passes,
+            # any case too
             for variant in {text, text.replace("/", "\\")}:
                 pattern = re.compile(re.escape(variant.encode("utf-8")), re.IGNORECASE if args.warn else 0)
                 n = len(pattern.findall(data))
@@ -455,11 +491,6 @@ def check_paths(args):
         print(f"warning: build path in {line}")
     if not found:
         print(f"{len(args.files)} files, no build path")
-
-
-# The EXTRALIBS lines of ffbuild/config.mak that the binaries need, in link order
-EXTRALIBS = ["avdevice", "avfilter", "avformat", "avcodec", "swresample", "swscale", "avutil",
-             "ffmpeg", "ffprobe", None]
 
 
 # Libraries that Rust's own link brings, which link.txt leaves out
@@ -497,11 +528,12 @@ def extralibs_tokens(platform, name, value):
 def link_txt(args):
     """Writes link.txt from config.mak's EXTRALIBS lines.
 
-    A library found in the bundle, or in the prefix (then copied into the
-    bundle), becomes static=NAME. One found in the system's library folders
-    becomes dylib=NAME: LIB on Windows, which vcvars64 sets, the compiler's
-    search folders on Linux, the SDK on macOS. Any other stops the build.
-    The build machine's search paths go.
+    A library found in the bundle becomes static=NAME. So does one found in
+    the prefix, which is then copied into the bundle. A library found in the
+    system's library folders becomes dylib=NAME. Those folders are LIB on
+    Windows, the compiler's search folders on Linux and the SDK on macOS.
+    Any other library stops the build.
+    link.txt names no search folder of the build machine.
     """
     if args.platform == "windows":
         static_name, system_names = "{}.lib", ["{}.lib"]
@@ -518,18 +550,22 @@ def link_txt(args):
             if m:
                 values[m.group(1)] = m.group(2)
 
+    # The EXTRALIBS lines the binaries need, in link order. None is the
+    # plain EXTRALIBS line
+    extralibs = [lib for lib in args.libs if lib != "fftools"] + ["ffmpeg", "ffprobe", None]
     static, dylib, frameworks = [], [], []
-    for name in EXTRALIBS:
+    for name in extralibs:
         for kind, lib in extralibs_tokens(args.platform, name, values.get(name, "")):
+            archive = static_name.format(lib)
             if kind == "framework":
                 if lib not in frameworks:
                     frameworks.append(lib)
             elif args.platform == "linux" and lib in RUST_LINKS_ITSELF:
                 continue
-            elif os.path.exists(os.path.join(args.bundle_lib, static_name.format(lib))):
+            elif os.path.exists(os.path.join(args.bundle_lib, archive)):
                 static.append(lib)
-            elif os.path.exists(os.path.join(args.prefix_lib, static_name.format(lib))):
-                shutil.copy2(os.path.join(args.prefix_lib, static_name.format(lib)), args.bundle_lib)
+            elif os.path.exists(os.path.join(args.prefix_lib, archive)):
+                shutil.copy2(os.path.join(args.prefix_lib, archive), args.bundle_lib)
                 static.append(lib)
             elif any(os.path.exists(os.path.join(d, n.format(lib))) for d in system_dirs for n in system_names):
                 if lib not in dylib:
@@ -552,7 +588,8 @@ def link_txt(args):
           + (f", {len(frameworks)} frameworks" if frameworks else ""))
 
 
-PERMISSIVE = [
+# Lower-case phrases that mark a BSD, MIT, ISC, zlib or IJG notice
+PERMISSIVE_PHRASES = [
     "permission is hereby granted",
     "redistribution and use in source and binary forms",
     "permission to use, copy, modify",
@@ -564,6 +601,7 @@ PERMISSIVE = [
 def leading_comments(text):
     """The comment blocks at the top of a C, C++ or assembly file."""
     blocks, lines, i = [], text.splitlines(), 0
+    # A licence notice sits in the first few blocks
     while i < len(lines) and len(blocks) < 8:
         line = lines[i].strip()
         if not line:
@@ -575,7 +613,8 @@ def leading_comments(text):
             blocks.append("\n".join(lines[start:i + 1]))
             i += 1
         elif line.startswith(("//", ";")):
-            mark, start = line[:2] if line.startswith("//") else ";", i
+            mark = "//" if line.startswith("//") else ";"
+            start = i
             while i < len(lines) and lines[i].strip().startswith(mark):
                 i += 1
             blocks.append("\n".join(lines[start:i]))
@@ -591,7 +630,7 @@ INCLUDE_DIR = re.compile(r'(?:^|\s)-I\s*("[^"]+"|\S+)')
 
 
 def asm_includes(path, include_dirs, seen):
-    """The files an assembly source pulls in with %include, recursively."""
+    """Adds to seen the files an assembly source pulls in with %include, recursively."""
     with open(path, errors="replace") as f:
         text = f.read()
     for name in NASM_INCLUDE.findall(text):
@@ -610,10 +649,8 @@ def ninja_files(ninja, build):
     The sources come from the compile database, the headers from Ninja's
     dependency log, and assembly includes from the sources themselves.
     """
-    run = lambda tool: subprocess.run([ninja, "-C", build, "-t", tool], check=True,
-                                      capture_output=True, text=True, errors="replace").stdout
     files = set()
-    for entry in json.loads(run("compdb")):
+    for entry in json.loads(run_text([ninja, "-C", build, "-t", "compdb"])):
         path = os.path.abspath(os.path.join(entry["directory"], entry["file"]))
         if os.path.splitext(path)[1] not in SOURCE_EXTENSIONS or not os.path.isfile(path):
             continue
@@ -623,15 +660,17 @@ def ninja_files(ninja, build):
             dirs = [os.path.abspath(os.path.join(entry["directory"], d.strip('"')))
                     for d in INCLUDE_DIR.findall(command)]
             asm_includes(path, dirs, files)
-    for line in run("deps").splitlines():
+    for line in run_text([ninja, "-C", build, "-t", "deps"]).splitlines():
         if line.startswith("    ") and line.strip():
             files.add(os.path.abspath(os.path.join(build, line.strip())))
     return files
 
 
 def ffmpeg_files(tree):
-    """Every source ffmpeg's build compiled, and every file they include,
-    from the objects and their dependency files."""
+    """Every source ffmpeg's build compiled, and every file they include.
+
+    They come from the objects and their dependency files.
+    """
     src = os.path.join(tree, "src")
     files = set()
     for root, dirs, names in os.walk(tree):
@@ -661,7 +700,7 @@ def notices(args):
     keep bundled code, are added whole.
     """
     tree = os.path.abspath(args.tree)
-    # (root, label) pairs; a file is named by the first root it lies under
+    # (root, label) pairs. A file takes its label from the first root it lies under
     roots = [(os.path.join(tree, "src"), "ffmpeg"),
              (os.path.abspath(os.path.join(args.prefix, "include")), "include")]
     found = ffmpeg_files(tree)
@@ -685,7 +724,7 @@ def notices(args):
     for full, label, root in files.values():
         with open(full, encoding="utf-8", errors="replace") as f:
             text = f.read()
-        kept = [b for b in leading_comments(text) if any(m in b.lower() for m in PERMISSIVE)]
+        kept = [b for b in leading_comments(text) if any(m in b.lower() for m in PERMISSIVE_PHRASES)]
         if kept:
             blocks.setdefault("\n\n".join(kept), []).append(label)
         d = os.path.dirname(full)
@@ -712,7 +751,8 @@ def notices(args):
           f"{len(licence_files)} licence files of bundled code")
 
 
-# Where a listing's names start, after the flag columns
+# Each kind's listing file, and the column where its names start after the
+# flag columns. None marks a listing without flag columns
 LISTINGS = {
     "encoder": ("encoders", 8),
     "decoder": ("decoders", 8),
@@ -731,16 +771,16 @@ def listed_names(kind, text):
     names, lines = set(), text.splitlines()
     if column is not None:
         # The names follow a line of dashes under the legend
-        start = next((i for i, l in enumerate(lines) if l.strip() and set(l.strip()) == {"-"}), None)
+        start = next((i for i, line in enumerate(lines) if line.strip() and set(line.strip()) == {"-"}), None)
         if start is None:
             raise SystemExit(f"the {kind} listing has no legend")
         for line in lines[start + 1:]:
             if line[column:].strip():
                 names.update(line[column:].split()[0].split(","))
     elif kind == "protocol":
-        names.update(l.strip() for l in lines if l.startswith("  "))
+        names.update(line.strip() for line in lines if line.startswith("  "))
     else:
-        names.update(l.strip() for l in lines[1:] if l.strip())
+        names.update(line.strip() for line in lines[1:] if line.strip())
     return names
 
 
@@ -769,55 +809,56 @@ def check_components(args):
     print(f"components: every name of {os.path.basename(args.list)} is there")
 
 
+def add_step(steps, run):
+    """A subcommand named after its function, with the docstring as its help."""
+    p = steps.add_parser(run.__name__.replace("_", "-"),
+                         help=run.__doc__.splitlines()[0], description=run.__doc__)
+    p.set_defaults(run=run)
+    return p
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     steps = parser.add_subparsers(dest="step", required=True)
 
-    p = steps.add_parser("rename-header", help=rename_header.__doc__)
+    p = add_step(steps, rename_header)
     p.add_argument("out")
     p.add_argument("objects", nargs="+")
-    p.set_defaults(run=rename_header)
 
-    p = steps.add_parser("check-archive", help=check_archive.__doc__.splitlines()[0])
+    p = add_step(steps, check_archive)
     p.add_argument("--main", dest="mains", action="append", default=[], help="a main that must be defined")
     p.add_argument("--renamed", action="append", default=[], help="a member compiled with the rename header")
     p.add_argument("objects", nargs="+")
-    p.set_defaults(run=check_archive)
 
-    p = steps.add_parser("check-msvc-libs", help=check_msvc_libs.__doc__.splitlines()[0])
+    p = add_step(steps, check_msvc_libs)
     p.add_argument("--crt", choices=sorted(FOREIGN_RUNTIME), required=True)
     p.add_argument("--dumpbin", required=True)
     p.add_argument("libs", nargs="+")
-    p.set_defaults(run=check_msvc_libs)
 
-    p = steps.add_parser("check-imports", help=check_imports.__doc__.splitlines()[0])
-    p.add_argument("--platform", choices=("windows", "linux", "macos"), required=True)
+    p = add_step(steps, check_imports)
+    p.add_argument("--platform", choices=PLATFORMS, required=True)
     p.add_argument("--crt", choices=sorted(FOREIGN_RUNTIME), help="windows: the bundle's C runtime")
     p.add_argument("--dumpbin", help="windows")
     p.add_argument("--readelf", help="linux")
     p.add_argument("--minos", help="macos: the deployment target")
     p.add_argument("--link-txt", required=True)
     p.add_argument("program")
-    p.set_defaults(run=check_imports)
 
-    p = steps.add_parser("check-linux-libs", help=check_linux_libs.__doc__.splitlines()[0])
+    p = add_step(steps, check_linux_libs)
     p.add_argument("--readelf", required=True)
     p.add_argument("libs", nargs="+")
-    p.set_defaults(run=check_linux_libs)
 
-    p = steps.add_parser("check-macos-libs", help=check_macos_libs.__doc__.splitlines()[0])
+    p = add_step(steps, check_macos_libs)
     p.add_argument("--minos", required=True)
     p.add_argument("libs", nargs="+")
-    p.set_defaults(run=check_macos_libs)
 
-    p = steps.add_parser("check-paths", help=check_paths.__doc__.splitlines()[0])
+    p = add_step(steps, check_paths)
     p.add_argument("--forbid", action="append", required=True, help="a path that must not appear")
     p.add_argument("--warn", action="store_true", help="report only, and match any case")
     p.add_argument("files", nargs="+")
-    p.set_defaults(run=check_paths)
 
-    p = steps.add_parser("link-txt", help=link_txt.__doc__.splitlines()[0])
-    p.add_argument("--platform", choices=("windows", "linux", "macos"), required=True)
+    p = add_step(steps, link_txt)
+    p.add_argument("--platform", choices=PLATFORMS, required=True)
     p.add_argument("--config-mak", required=True)
     p.add_argument("--bundle-lib", required=True)
     p.add_argument("--prefix-lib", required=True)
@@ -825,22 +866,19 @@ def main():
                    help="linux, macos: a folder of the system's libraries")
     p.add_argument("--out", required=True)
     p.add_argument("libs", nargs="+", help="the bundle's own libraries, in link order")
-    p.set_defaults(run=link_txt)
 
-    p = steps.add_parser("notices", help=notices.__doc__.splitlines()[0])
+    p = add_step(steps, notices)
     p.add_argument("--tree", required=True, help="the ffmpeg build tree, with the source in src/")
     p.add_argument("--prefix", required=True)
     p.add_argument("--ninja", default="ninja")
     p.add_argument("--build", dest="builds", action="append", default=[],
                    help="NAME=BUILD_DIR=SOURCE_DIR of a library's Ninja build")
     p.add_argument("--out", required=True)
-    p.set_defaults(run=notices)
 
-    p = steps.add_parser("check-components", help=check_components.__doc__)
+    p = add_step(steps, check_components)
     p.add_argument("--list", required=True)
     p.add_argument("--listings", required=True)
-    p.add_argument("--platform", required=True)
-    p.set_defaults(run=check_components)
+    p.add_argument("--platform", choices=PLATFORMS, required=True)
 
     args = parser.parse_args()
     args.run(args)

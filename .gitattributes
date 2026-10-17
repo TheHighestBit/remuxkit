@@ -3,4 +3,5 @@
 # build.sh reads these with bash and make, which take CRLF as part of a line
 ci/ffmpeg/*.txt text eol=lf
 ci/ffmpeg/fftools/*.mk text eol=lf
+# cmd.exe can misread labels in a batch file with LF line endings
 *.bat text eol=crlf

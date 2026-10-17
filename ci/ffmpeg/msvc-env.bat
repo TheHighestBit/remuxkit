@@ -27,13 +27,14 @@ if not exist "%MSYS2_ROOT%\usr\bin\bash.exe" (
   exit /b 1
 )
 
-rem MSYS2's tools first, then Visual Studio's CMake and Ninja and MSYS2's
-rem native nasm. bash runs without a login profile: MSYS2's logout script
-rem clears the console when a login shell exits, which would erase errors.
 set "VSCMAKE=%VSDIR%\Common7\IDE\CommonExtensions\Microsoft\CMake"
+rem MSYS2's tools first, then Visual Studio's CMake and Ninja, then MSYS2's
+rem native nasm
 set "PATH=%MSYS2_ROOT%\usr\bin;%VSCMAKE%\CMake\bin;%VSCMAKE%\Ninja;%MSYS2_ROOT%\mingw64\bin;%PATH%"
 
 set "SCRIPT=%~dp0build.sh"
 set "SCRIPT=%SCRIPT:\=/%"
+rem bash runs without a login profile. MSYS2's logout script clears the
+rem console when a login shell exits. That would erase the build's errors.
 "%MSYS2_ROOT%\usr\bin\bash.exe" --noprofile --norc "%SCRIPT%" %*
 exit /b %errorlevel%

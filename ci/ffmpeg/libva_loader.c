@@ -2,17 +2,17 @@
  * stubs. The Implib.so stubs call these two functions in place of dlopen
  * and dlsym, on the first call of each libva function.
  *
- * A libva that is missing, or older than the 2.24 that ffmpeg is compiled
- * against, resolves to fallbacks, so a VA-API call returns an error where
- * Implib.so's own resolver would abort the process. The fallbacks are what
- * libva itself does when a driver lacks a function: vaMapBuffer2 maps with
- * vaMapBuffer, and vaSyncBuffer reports itself unimplemented, after which
- * ffmpeg encodes without it.
+ * A libva that is missing, or older than 2.24, resolves to fallbacks.
+ * ffmpeg is compiled against libva 2.24. A fallback makes a VA-API call
+ * return an error. Implib.so's own resolver would abort the process.
+ * The fallbacks copy what libva does when a driver lacks a function.
+ * vaMapBuffer2 maps with vaMapBuffer. vaSyncBuffer reports itself
+ * unimplemented, and ffmpeg then encodes without it.
  *
- * Each fallback is reached through a trampoline that jumps to it with the
- * caller's arguments in registers. On x86-64 a function that ignores its
- * arguments and returns a value of the caller's return type is called
- * correctly that way, so one fallback serves each return type. */
+ * A trampoline jumps to each fallback with the caller's arguments in
+ * registers. On x86-64 a function that ignores its arguments is called
+ * correctly that way if it returns the caller's return type. So one
+ * fallback covers every function of one return type */
 #include <dlfcn.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,8 +20,8 @@
 
 #include <va/va.h>
 
-/* A library that did not load: the program itself, which dlclose accepts
- * and which exports no libva function */
+/* The handle for a library that did not load. It is the program itself.
+ * dlclose accepts it, and it exports no libva function */
 static void *missing_library;
 
 void *remuxkit_libva_dlopen(const char *name)
@@ -45,7 +45,7 @@ static VADisplay no_display(void)
     return NULL;
 }
 
-static const char *no_text(void)
+static const char *unavailable_text(void)
 {
     return "libva is not available";
 }
@@ -55,7 +55,7 @@ static void *no_callback(void)
     return NULL;
 }
 
-static int none(void)
+static int zero_count(void)
 {
     return 0;
 }
@@ -66,8 +66,8 @@ static VAStatus map_buffer2(VADisplay dpy, VABufferID buf_id, void **pbuf, uint3
     return vaMapBuffer(dpy, buf_id, pbuf);
 }
 
-/* Every libva function the bundle's libraries call, by the fallback that
- * stands in for it. build.sh stops when a library calls one not named here. */
+/* Every libva function the bundle's libraries call, with its fallback.
+ * build.sh stops when a library calls one that is missing here. */
 static const struct {
     const char *name;
     void *fallback;
@@ -107,15 +107,15 @@ static const struct {
     { "vaTerminate",                  (void *)unimplemented },
     { "vaUnmapBuffer",                (void *)unimplemented },
     { "vaGetDisplayDRM",              (void *)no_display },
-    { "vaEntrypointStr",              (void *)no_text },
-    { "vaErrorStr",                   (void *)no_text },
-    { "vaProfileStr",                 (void *)no_text },
-    { "vaQueryVendorString",          (void *)no_text },
+    { "vaEntrypointStr",              (void *)unavailable_text },
+    { "vaErrorStr",                   (void *)unavailable_text },
+    { "vaProfileStr",                 (void *)unavailable_text },
+    { "vaQueryVendorString",          (void *)unavailable_text },
     { "vaSetErrorCallback",           (void *)no_callback },
     { "vaSetInfoCallback",            (void *)no_callback },
-    { "vaMaxNumEntrypoints",          (void *)none },
-    { "vaMaxNumImageFormats",         (void *)none },
-    { "vaMaxNumProfiles",             (void *)none },
+    { "vaMaxNumEntrypoints",          (void *)zero_count },
+    { "vaMaxNumImageFormats",         (void *)zero_count },
+    { "vaMaxNumProfiles",             (void *)zero_count },
     { "vaMapBuffer2",                 (void *)map_buffer2 },
 };
 
@@ -130,6 +130,6 @@ void *remuxkit_libva_dlsym(void *handle, const char *name)
         if (!strcmp(fallbacks[i].name, name))
             return fallbacks[i].fallback;
     }
-    /* Implib.so aborts on NULL; build.sh keeps the list complete */
+    /* Implib.so aborts on NULL. build.sh keeps the list complete */
     return NULL;
 }

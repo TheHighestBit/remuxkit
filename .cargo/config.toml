@@ -1,12 +1,12 @@
-# ffmpeg's libraries are linked into the binaries, built against the static
-# C runtime (/MT, ci/ffmpeg/build.sh). Rust must use the same one: two C
-# runtimes in one process can lose ffprobe's output. Doctests take
-# rustdocflags, not rustflags.
+# ffmpeg's libraries are linked into the binaries. They are built against
+# the static C runtime (/MT, ci/ffmpeg/build.sh), so Rust links it too.
+# Two C runtimes in one process can lose ffprobe's output.
+# Doctests take rustdocflags, not rustflags.
 #
 # Cargo reads this file only when it runs inside the repository.
-# RUSTFLAGS or RUSTDOCFLAGS in the environment replace these lines whole,
-# and they outrank [build] rustflags. To add flags, set
-# CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS, which adds to them.
+# RUSTFLAGS or RUSTDOCFLAGS in the environment replace these lines whole.
+# These lines outrank [build] rustflags.
+# CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS adds to them
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 rustdocflags = ["-C", "target-feature=+crt-static"]

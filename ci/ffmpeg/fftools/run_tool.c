@@ -17,9 +17,9 @@ int remuxkit_ffprobe_main(int argc, char **argv);
 #ifdef _WIN32
 /* Threads that ffmpeg, x265 and SVT-AV1 create with size 0 take the
  * executable's stack reserve. A Rust binary reserves 1 MiB. ffmpeg.exe
- * reserves 2 MiB. The directive reaches every binary that links this file. */
+ * reserves 2 MiB. The directive applies to every binary that links this file. */
 #pragma comment(linker, "/STACK:2097152")
-/* MsgWaitForMultipleObjects */
+/* MsgWaitForMultipleObjects is in user32 */
 #pragma comment(lib, "user32")
 
 static int handle_usable(DWORD which)

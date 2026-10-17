@@ -1,5 +1,5 @@
 # Every ffmpeg component remuxkit's argument builders and tests name, and
-# the main ones the probe meets in the files a user opens.
+# the main ones the probe needs for the files a user opens.
 #
 # build.sh checks each bundle's helper against this list. A step that adds
 # an ffmpeg use adds its names here.

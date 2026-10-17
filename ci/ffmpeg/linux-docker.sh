@@ -4,7 +4,7 @@
 # with Docker on Linux or macOS.
 #
 # The build tree lives in the Docker volume remuxkit-ffmpeg-linux, where it
-# stays between runs; the bundle and the downloads land in the repository.
+# stays between runs. The bundle and the downloads land in the repository.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -12,8 +12,9 @@ REPO=$(cd "$HERE/../.." && pwd)
 
 command -v docker >/dev/null || { echo "linux-docker.sh: docker is missing" >&2; exit 1; }
 
-# The image is named after its Dockerfile, so an edit builds a new one
-tag=remuxkit-ffmpeg-linux:$(sha256sum "$HERE/linux.Dockerfile" | cut -c1-12)
+# The image's tag is a hash of the Dockerfile, so an edit builds a new image.
+# macOS has shasum, not sha256sum
+tag=remuxkit-ffmpeg-linux:$( (sha256sum 2>/dev/null || shasum -a 256) < "$HERE/linux.Dockerfile" | cut -c1-12)
 if ! docker image inspect "$tag" >/dev/null 2>&1; then
   docker build -t "$tag" - < "$HERE/linux.Dockerfile"
 fi

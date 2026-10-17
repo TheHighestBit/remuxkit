@@ -1,7 +1,7 @@
 #ifndef REMUXKIT_RUN_TOOL_H
 #define REMUXKIT_RUN_TOOL_H
 
-/* remuxkit-ffmpeg's LinkedTool uses the same values. */
+/* remuxkit-ffmpeg's LinkedTool must keep these values. */
 enum remuxkit_tool {
     REMUXKIT_TOOL_FFMPEG  = 1,
     REMUXKIT_TOOL_FFPROBE = 2,
