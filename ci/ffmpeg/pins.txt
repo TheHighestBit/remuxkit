@@ -17,11 +17,13 @@
 #       archive --format=tar --prefix=<name>-<version>/ <commit>
 # and checks the SHA-256 of that tar before gzip.
 
-bundle 8.1.3-2
+bundle 8.1.3-3
 
 ffmpeg 8.1.3 https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz 7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
 x265 4.3 https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz 83c53e4c8bbb8f1e33ed59e10a7d621d1d7801ca853910c3eb41f038b8ffb121
-svt-av1 4.2.0 git+https://gitlab.com/AOMediaCodec/SVT-AV1.git 9292ec8e32bce26f781f277ec8739b53426c4300 2e1e5f9c5cad7317144c9d486ccacf4a8e297675da4619536f69bc3e1f3ad50b
+# SVT-AV1-HDR: SVT-AV1 4.2.0 with tuning for film grain and HDR, which keeps
+# visibly more grain at the same size
+svt-av1 4.2.0-hdr git+https://github.com/juliobbv-p/svt-av1-hdr.git a46bc2d59774785f4db7341003fa23dbeb473b5a 6d667c31353d082515c8d36b4ed16832c98aca2dba30e3dcb44c194007e8198e
 dav1d 1.5.4 https://downloads.videolan.org/pub/videolan/dav1d/1.5.4/dav1d-1.5.4.tar.xz 686616b7c69eb88d44459391ab25cac13b6647a3b288835c5784e71c1514a5c5
 opus 1.6.1 https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz 6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
 zimg 3.0.6 git+https://github.com/sekrit-twc/zimg.git f819b14e8f39d1282400b0d9543e8ef73c1b2bbd 281ed2588eb31228e6af746fc87c2202d72572d3b3bf6a4d6f36d4b383ccf8d6
