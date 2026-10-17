@@ -4,19 +4,23 @@
 # It also holds the fftools archive with remuxkit's glue, the tests'
 # helper, link.txt, the listings, the licences and the manifest.
 #
-# Usage: ci/ffmpeg/build.sh [--offline] [--work DIR] [--out DIR] [--jobs N]
+# Usage: ci/ffmpeg/build.sh [--offline] [--portable] [--work DIR] [--out DIR] [--jobs N]
 #   --offline   fetch nothing: the sources must already be in ci/ffmpeg/dl/
+#   --portable  Linux: check that the bundle runs on glibc 2.28 and carries
+#               GCC 14's runtime; linux-docker.sh passes it
 #   --work DIR  the build tree, by default target/ffmpeg-build/<target>
 #   --out DIR   the bundle, by default ffmpeg-bundle/<target>
 #   --jobs N    parallel jobs, by default one per CPU
 #
 # Windows: run it through ci\ffmpeg\msvc-env.bat. That starts MSYS2's bash
 #   inside Visual Studio's build environment.
-# Linux: run it through ci/ffmpeg/linux-docker.sh. That starts it in the
-#   pinned manylinux_2_28 image (glibc 2.28, GCC 14).
-# macOS: Apple clang with Xcode's SDK, on Apple silicon. cmake, meson,
-#   ninja, pkgconf, autoconf, automake and GNU libtool come from Homebrew
-#   or a venv.
+# Linux: run it through ci/ffmpeg/linux-docker.sh for a bundle that runs on
+#   every distribution since glibc 2.28. That starts it in the pinned
+#   manylinux_2_28 image (GCC 14). Run it directly for a bundle that runs
+#   on this machine's distribution and newer ones.
+# macOS: Apple clang with the SDK of Xcode or the Command Line Tools, on
+#   Apple silicon. cmake, meson, ninja, pkgconf, autoconf, automake and
+#   GNU libtool come from Homebrew or a venv.
 #
 # A library is built again only when its pin, the C runtime, the tools'
 # versions or its build functions changed since the last run in the same
@@ -34,12 +38,14 @@ die() { echo "build.sh: $*" >&2; exit 1; }
 stage() { echo; echo "=== $* ($(date +%H:%M:%S))"; }
 
 offline=false
+portable=false
 work=
 out=
 jobs=$(nproc 2>/dev/null || sysctl -n hw.ncpu)
 while [ $# -gt 0 ]; do
   case $1 in
     --offline) offline=true ;;
+    --portable) portable=true ;;
     --work|--out|--jobs)
       [ $# -ge 2 ] || die "$1 needs a value"
       case $1 in --work) work=$2 ;; --out) out=$2 ;; --jobs) jobs=$2 ;; esac
@@ -60,6 +66,9 @@ case $platform-$(uname -m) in
   windows-x86_64|linux-x86_64|macos-arm64) ;;
   *) die "no $platform bundle for $(uname -m)" ;;
 esac
+if $portable && [ "$platform" != linux ]; then
+  die "--portable is for Linux"
+fi
 
 work=${work:-$REPO/target/ffmpeg-build/$target}
 out=${out:-$REPO/ffmpeg-bundle/$target}
@@ -139,9 +148,11 @@ case $platform in
       | grep -v -E '^(/usr/local/bin|/usr/bin|/bin|/opt/bin|/usr/bin/(site|vendor|core)_perl)$' \
       | paste -sd: -) ;;
   macos)
-    # Xcode's SDK, as `xcrun --sdk macosx` finds it. The Command Line Tools'
-    # own SDK did not link on an M3 Mac
-    SDKROOT=$(xcrun --sdk macosx --show-sdk-path) || die "xcrun finds no macOS SDK; install Xcode"
+    # The SDK of the selected developer folder, Xcode's or the Command Line
+    # Tools'. Plain `xcrun --show-sdk-path` can name a newer Command Line
+    # Tools SDK than the linker takes, which failed on an M3 Mac
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path) \
+      || die "xcrun finds no macOS SDK; install the Command Line Tools (xcode-select --install) or Xcode"
     export SDKROOT
     export MACOSX_DEPLOYMENT_TARGET=$MACOS_TARGET
     native_path=$PATH ;;
@@ -167,7 +178,7 @@ case $platform in
     for t in link lib dumpbin; do
       [ -x "$msvc_bin/$t.exe" ] || missing+=("$msvc_bin/$t.exe")
     done ;;
-  linux) need gcc nasm autoconf automake libtool readelf nm ar bzip2 sha256sum ;;
+  linux) need gcc nasm autoconf automake libtoolize readelf nm ar bzip2 sha256sum ;;
   macos) need clang autoconf automake glibtoolize otool nm libtool shasum ;;
 esac
 [ ${#missing[@]} -eq 0 ] || die "missing tools: ${missing[*]}"
@@ -177,13 +188,15 @@ case $platform in
     "$PY" -c 'import sys; sys.exit(sys.platform != "win32")' \
       || die "$(command -v "$PY") is not a Windows Python; put one ahead of it on PATH" ;;
   linux)
-    # The bundle carries GCC 14's libstdc++.a, so the link never takes a
-    # host's older or newer one
-    [ "$(gcc -dumpversion | cut -d. -f1)" = 14 ] || die "the Linux bundle needs GCC 14, not $(gcc -dumpversion)"
-    # The licence of the GCC runtime that the bundle carries
-    for f in COPYING3 COPYING.RUNTIME; do
-      [ -f "/usr/share/licenses/gcc/$f" ] || die "/usr/share/licenses/gcc/$f is missing"
-    done ;;
+    if $portable; then
+      # The bundle carries GCC 14's libstdc++.a, so the link never takes a
+      # host's older or newer one
+      [ "$(gcc -dumpversion | cut -d. -f1)" = 14 ] || die "the portable bundle needs GCC 14, not $(gcc -dumpversion)"
+      # The licence of the GCC runtime that the bundle carries
+      for f in COPYING3 COPYING.RUNTIME; do
+        [ -f "/usr/share/licenses/gcc/$f" ] || die "/usr/share/licenses/gcc/$f is missing"
+      done
+    fi ;;
   macos)
     # Homebrew names GNU libtool's libtoolize glibtoolize, beside Apple's libtool
     export LIBTOOLIZE=glibtoolize ;;
@@ -605,10 +618,10 @@ system_dirs=()
 case $platform in
   linux)
     libva_stubs
-    # The bundle carries GCC 14's libstdc++.a and libatomic.a. -lstdc++ and
-    # -latomic find them there before the system's. ffmpeg's configure adds
-    # -latomic to every library. libatomic.so.1 comes with GCC, and a system
-    # may lack it.
+    # The bundle carries the compiler's libstdc++.a and libatomic.a, GCC
+    # 14's in the image. -lstdc++ and -latomic find them there before the
+    # system's. ffmpeg's configure adds -latomic to every library.
+    # libatomic.so.1 comes with GCC, and a system may lack it.
     cp "$(gcc -print-file-name=libstdc++.a)" "$(gcc -print-file-name=libatomic.a)" "$next/lib/"
     for d in $(gcc -print-search-dirs | sed -n 's/^libraries: =//p' | tr ':' ' '); do
       [ -d "$d" ] && system_dirs+=(--system-dir "$d")
@@ -651,8 +664,10 @@ case $platform in
     bundle_py check-linux-libs --readelf "$(command -v readelf)" "$next"/lib/*.a
     # Linked as rustc links remuxkit's binaries, as a PIE with --as-needed
     run_logged helper-link gcc -pie -Wl,--as-needed -o "$helper" "$ff/remuxkit/tool_main.o" "${link_args[@]}"
+    glibc_floor=()
+    if $portable; then glibc_floor=(--glibc-floor 2.28); fi
     bundle_py check-imports --platform linux --readelf "$(command -v readelf)" \
-      --link-txt "$next/link.txt" "$helper"
+      ${glibc_floor[@]+"${glibc_floor[@]}"} --link-txt "$next/link.txt" "$helper"
     # nasm names each source by its full path in the object's file symbol.
     # No compiler option maps that path. In the image the path is under
     # /work, never a user's home
@@ -711,9 +726,14 @@ if [ "$platform" = linux ]; then
   copy_licences libva COPYING
   copy_licences implib-so LICENSE.txt
   # libstdc++ and libatomic are GCC's runtime: GPLv3 with the GCC Runtime
-  # Library Exception
-  mkdir -p "$next/licences/gcc-runtime"
-  cp /usr/share/licenses/gcc/COPYING3 /usr/share/licenses/gcc/COPYING.RUNTIME "$next/licences/gcc-runtime/"
+  # Library Exception. Distributions other than the RHEL family keep the
+  # texts elsewhere, and a bundle for one machine goes without them
+  if [ -f /usr/share/licenses/gcc/COPYING.RUNTIME ]; then
+    mkdir -p "$next/licences/gcc-runtime"
+    cp /usr/share/licenses/gcc/COPYING3 /usr/share/licenses/gcc/COPYING.RUNTIME "$next/licences/gcc-runtime/"
+  else
+    echo "warning: no licence texts of the GCC runtime; this bundle is for this machine only"
+  fi
 fi
 
 cat > "$next/licences/ffmpeg/MODIFIED.txt" <<EOF
@@ -781,6 +801,7 @@ bundle_py notices --tree "$(native_form "$ff")" --prefix "$(native_form "$prefix
   echo "target=$target"
   echo "ffmpeg=$ffmpeg_version"
   [ "$platform" != windows ] || echo "crt=$crt"
+  [ "$platform" != linux ] || echo "portable=$portable"
   [ "$platform" != macos ] || echo "macos_target=$MACOS_TARGET"
   echo "built=$built"
   echo "compiler=$cc_version"

@@ -265,7 +265,6 @@ VC_RUNTIME_DLL = re.compile(r"^(vcruntime|msvcp|vcomp|concrt|ucrtbase|api-ms-win
 # and libgcc_s, which Rust's unwinder needs in any case
 GLIBC_LIBRARY = re.compile(r"^(libc|libm|libmvec|libdl|libpthread|librt|libutil|libgcc_s)\.so\.\d+$"
                            r"|^ld-linux-x86-64\.so\.2$")
-GLIBC_FLOOR = (2, 28)
 
 # The line readelf prints before each archive member
 READELF_MEMBER = re.compile(r"^File: \S+\((\S+)\)$")
@@ -341,8 +340,8 @@ def check_imports(args):
     On Windows the system's libraries are kernel32 and those link.txt names.
     A /MD bundle may also import the Visual C++ runtime. check-msvc-libs reads
     directives only, so an import library such as OpenMP's vcomp passes it.
-    On Linux the system's libraries are glibc's, up to glibc 2.28. The helper
-    must also have no text relocations.
+    On Linux the system's libraries are glibc's, up to --glibc-floor when it
+    is given. The helper must also have no text relocations.
     On macOS they are /usr/lib and the system frameworks. The helper's
     deployment target must be the bundle's.
     """
@@ -369,7 +368,8 @@ def check_imports(args):
         strong = [tuple(int(p) for p in v.split("."))
                   for v, flags in re.findall(r"Name: GLIBC_([0-9.]+)\s+Flags: (\S+)", versions)
                   if flags != "WEAK"]
-        if strong and max(strong) > GLIBC_FLOOR:
+        floor = tuple(int(p) for p in args.glibc_floor.split(".")) if args.glibc_floor else None
+        if floor and strong and max(strong) > floor:
             problems.append("needs glibc " + ".".join(map(str, max(strong))))
         # A text relocation, which GNU ld allows with a warning and rust-lld refuses
         if re.search(r"\(TEXTREL\)|\(FLAGS\).*TEXTREL", dynamic):
@@ -496,6 +496,10 @@ def check_paths(args):
 # Libraries that Rust's own link brings, which link.txt leaves out
 RUST_LINKS_ITSELF = {"gcc", "gcc_s"}
 
+# glibc 2.34 and later moved these into libc. They keep only an empty
+# archive, so a system has libpthread.a but no libpthread.so
+GLIBC_MERGED = {"pthread", "dl", "rt", "util"}
+
 
 def extralibs_tokens(platform, name, value):
     """The libraries and frameworks of one EXTRALIBS line, as (kind, name)."""
@@ -530,7 +534,8 @@ def link_txt(args):
 
     A library found in the bundle becomes static=NAME. So does one found in
     the prefix, which is then copied into the bundle. A library found in the
-    system's library folders becomes dylib=NAME. Those folders are LIB on
+    system's library folders becomes dylib=NAME, as does one of glibc's
+    merged libraries found as an archive. Those folders are LIB on
     Windows, the compiler's search folders on Linux and the SDK on macOS.
     Any other library stops the build.
     link.txt names no search folder of the build machine.
@@ -567,7 +572,8 @@ def link_txt(args):
             elif os.path.exists(os.path.join(args.prefix_lib, archive)):
                 shutil.copy2(os.path.join(args.prefix_lib, archive), args.bundle_lib)
                 static.append(lib)
-            elif any(os.path.exists(os.path.join(d, n.format(lib))) for d in system_dirs for n in system_names):
+            elif any(os.path.exists(os.path.join(d, n.format(lib))) for d in system_dirs
+                     for n in system_names + (["lib{}.a"] if lib in GLIBC_MERGED else [])):
                 if lib not in dylib:
                     dylib.append(lib)
             else:
@@ -840,6 +846,7 @@ def main():
     p.add_argument("--crt", choices=sorted(FOREIGN_RUNTIME), help="windows: the bundle's C runtime")
     p.add_argument("--dumpbin", help="windows")
     p.add_argument("--readelf", help="linux")
+    p.add_argument("--glibc-floor", help="linux: the oldest glibc the helper must run on, such as 2.28")
     p.add_argument("--minos", help="macos: the deployment target")
     p.add_argument("--link-txt", required=True)
     p.add_argument("program")

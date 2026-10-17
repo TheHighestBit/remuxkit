@@ -33,7 +33,7 @@ case $(uname -s) in
   *) repo=$REPO ;;
 esac
 docker run --rm -e OWNER="$owner" -v "$repo:/repo" -v remuxkit-ffmpeg-linux:/work "$tag" bash -c '
-  bash /repo/ci/ffmpeg/build.sh --work /work "$@"
+  bash /repo/ci/ffmpeg/build.sh --portable --work /work "$@"
   rc=$?
   [ -z "$OWNER" ] || chown -R "$OWNER" /repo/ffmpeg-bundle /repo/ci/ffmpeg/dl
   exit $rc' build.sh "$@"
