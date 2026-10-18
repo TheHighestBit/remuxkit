@@ -790,8 +790,24 @@ def listed_names(kind, text):
     return names
 
 
+# The kind of a decoder's hardware device type, named
+# <decoder>_<device type>. No listing holds it. -h decoder=<decoder> names
+# the device types
+HARDWARE_DECODER = "hwdecoder"
+
+
+def decodes_on(helper, decoder, device_type):
+    """Whether the helper's decoder decodes on a hardware device type."""
+    help_text = run_text([helper, "--run-ffmpeg", "-hide_banner", "-h", f"decoder={decoder}"])
+    for line in help_text.splitlines():
+        label, _, device_types = line.strip().partition(":")
+        if label == "Supported hardware devices":
+            return device_type in device_types.split()
+    return False
+
+
 def check_components(args):
-    """Stops when a listing lacks a name of the component list."""
+    """Stops when the helper lacks a name of the component list."""
     listings = {}
     missing = []
     with open(args.list) as f:
@@ -799,11 +815,20 @@ def check_components(args):
             fields = line.split("#", 1)[0].split()
             if not fields:
                 continue
+            if len(fields) not in (2, 3):
+                raise SystemExit(f"{args.list}: not <kind> <name> [<platform>,...]: {line.strip()}")
             kind, name = fields[0], fields[1]
-            platforms = fields[2].split(",") if len(fields) > 2 else None
-            if kind not in LISTINGS:
+            platforms = fields[2].split(",") if len(fields) == 3 else PLATFORMS
+            if kind not in LISTINGS and kind != HARDWARE_DECODER:
                 raise SystemExit(f"{args.list}: no kind {kind}")
-            if platforms is not None and args.platform not in platforms:
+            if any(platform not in PLATFORMS for platform in platforms):
+                raise SystemExit(f"{args.list}: a platform other than {', '.join(PLATFORMS)}: {line.strip()}")
+            if args.platform not in platforms:
+                continue
+            if kind == HARDWARE_DECODER:
+                decoder, _, device_type = name.rpartition("_")
+                if not decodes_on(args.helper, decoder, device_type):
+                    missing.append(f"{kind} {name}")
                 continue
             if kind not in listings:
                 with open(os.path.join(args.listings, LISTINGS[kind][0] + ".txt"), errors="replace") as lf:
@@ -885,6 +910,7 @@ def main():
     p = add_step(steps, check_components)
     p.add_argument("--list", required=True)
     p.add_argument("--listings", required=True)
+    p.add_argument("--helper", required=True, help="the helper, for the hardware decoders")
     p.add_argument("--platform", choices=PLATFORMS, required=True)
 
     args = parser.parse_args()

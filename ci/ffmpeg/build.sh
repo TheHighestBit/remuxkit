@@ -694,7 +694,8 @@ for kind in encoders decoders filters muxers demuxers bsfs hwaccels protocols; d
     || die "the helper's -$kind failed"
 done
 bundle_py check-components --list "$(native_form "$HERE/components.txt")" \
-  --listings "$(native_form "$next/listings")" --platform "$platform"
+  --listings "$(native_form "$next/listings")" --helper "$(native_form "$helper")" \
+  --platform "$platform"
 
 # --- Licences and notices -----------------------------------------------
 

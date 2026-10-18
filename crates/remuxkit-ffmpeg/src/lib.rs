@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod components_tests;
+
 use std::ffi::{CString, OsStr, OsString, c_char, c_int};
 
 /// The version of the linked ffmpeg, such as `8.1.3`
