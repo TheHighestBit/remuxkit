@@ -1,5 +1,5 @@
 remuxkit, a toolkit for working with video files
-Copyright (C) 2026 Joosep Orasmäe
+Copyright (C) 2026 the remuxkit authors
 
 This program is free software: you can redistribute it and/or modify it
 under the terms of the GNU General Public License as published by the Free

@@ -30,19 +30,19 @@ ignore-dev-dependencies = true
 
 [remuxkit.clarify]
 license = "MIT OR Apache-2.0"
-files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "7e096b2d01126742c372fe66fa0d193f4a55c0b9b6af9dd0d2cf1888abe6bff8" }]
+files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "5f2755e303f6cb3dae31d5096c67c37686c853afe4ef4736465708d7feedefa0" }]
 
 [remuxkit-cli.clarify]
 license = "MIT OR Apache-2.0"
-files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "7e096b2d01126742c372fe66fa0d193f4a55c0b9b6af9dd0d2cf1888abe6bff8" }]
+files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "5f2755e303f6cb3dae31d5096c67c37686c853afe4ef4736465708d7feedefa0" }]
 
 [remuxkit-core.clarify]
 license = "MIT OR Apache-2.0"
-files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "7e096b2d01126742c372fe66fa0d193f4a55c0b9b6af9dd0d2cf1888abe6bff8" }]
+files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "5f2755e303f6cb3dae31d5096c67c37686c853afe4ef4736465708d7feedefa0" }]
 
 [remuxkit-ffmpeg.clarify]
 license = "MIT OR Apache-2.0"
-files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "7e096b2d01126742c372fe66fa0d193f4a55c0b9b6af9dd0d2cf1888abe6bff8" }]
+files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "5f2755e303f6cb3dae31d5096c67c37686c853afe4ef4736465708d7feedefa0" }]
 
 # windows-rs names its licence files in lower case, which cargo-about's
 # scan misses. The file is the same in every version

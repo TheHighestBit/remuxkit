@@ -18,7 +18,7 @@ use remuxkit_core::tools::{DecodeOn, Tools, platform_encoders};
 /// `-V` prints the version alone
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
-    "\nCopyright (C) 2026 Joosep Orasmäe",
+    "\nCopyright (C) 2026 the remuxkit authors",
     "\nLicense GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>",
     "\nThis is free software: you are free to change and redistribute it.",
     "\nThere is NO WARRANTY, to the extent permitted by law.",
