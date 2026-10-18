@@ -1,13 +1,16 @@
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::platform_devices::missing_libva_reason;
+use super::platform_devices::{missing_libva_reason, render_node_paths};
 use super::{ListedGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_vulkan_probe};
 use crate::job::JobError;
 use crate::tools::{DecodeGpu, DecodeOn, ToolProgram};
 
 /// How a job names ffmpeg's own decoder
 pub(crate) const SOFTWARE_DECODER: &str = "CPU";
+
+/// Why VA-API does not decode on a Linux machine without a render node
+const NO_RENDER_NODE: &str = "/dev/dri has no render node";
 
 /// How the error line starts that ffmpeg prints when the decode's own
 /// device fails to open. ffmpeg then stops
@@ -177,6 +180,21 @@ fn platform_api() -> Option<HardwareApi> {
     }
 }
 
+/// Why the decoder of this platform's own hardware API does not decode
+/// here. `None` when no reason is known. Installing libva does not help a
+/// machine without a render node, so that reason comes first
+// TODO: a VA-API driver that does not open while libva loads
+pub(super) fn platform_decoder_refusal() -> Option<&'static str> {
+    if platform_api() != Some(HardwareApi::Vaapi) {
+        return None;
+    }
+    if render_node_paths().is_empty() {
+        return Some(NO_RENDER_NODE);
+    }
+
+    missing_libva_reason()
+}
+
 /// How a job names the decoder of this platform's own hardware API. `CPU`
 /// on a platform without one
 pub(crate) fn platform_decoder_name() -> &'static str {
@@ -221,10 +239,11 @@ pub(crate) fn device_setup_failed(errors: &[String]) -> bool {
 
 /// The decoder of this platform's own hardware API. The API picks the
 /// GPU. `None` on a platform without such an API, or when ffmpeg opens no
-/// device of it. VA-API is `None` without libva, and no probe runs
+/// device of it. It is `None` without a probe when
+/// `platform_decoder_refusal` gives a reason
 fn platform_decoder(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Option<HardwareDecoder> {
     let api = platform_api()?;
-    if api == HardwareApi::Vaapi && missing_libva_reason().is_some() {
+    if platform_decoder_refusal().is_some() {
         return None;
     }
 

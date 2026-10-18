@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::sync::atomic::AtomicBool;
 use std::thread;
 
-use super::decode::decode_gpus;
+use super::decode::{decode_gpus, platform_decoder_refusal};
 use super::platform_devices::{
     AMD_VENDOR_ID, INTEL_VENDOR_ID, NVIDIA_VENDOR_ID, PlatformDevice, gpu_vendor_id,
     missing_libva_reason, render_node_paths,
@@ -119,6 +119,7 @@ pub(crate) fn survey_devices(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Devic
         devices.refused.extend(refused);
     }
 
+    devices.platform_decoder_refusal = platform_decoder_refusal().map(str::to_owned);
     devices
 }
 

@@ -159,8 +159,9 @@ pub fn platform_encoders() -> Vec<VideoEncoder> {
 
 /// How a job names the decoder of this platform's own hardware API, such
 /// as `VideoToolbox`. `DecodeOn::Default` decodes on it when no
-/// [`DecodeGpu`] has `decodes_by_default` set. `CPU` on a platform without
-/// such an API
+/// [`DecodeGpu`] has `decodes_by_default` set and
+/// [`Devices::platform_decoder_refusal`] is `None`. `CPU` on a platform
+/// without such an API
 pub fn platform_decoder_name() -> &'static str {
     crate::backends::ffmpeg::platform_decoder_name()
 }
@@ -183,6 +184,10 @@ pub struct Devices {
     pub encode: Vec<EncodeDevice>,
     /// Each GPU and encoder that cannot encode here, with the reason
     pub refused: Vec<RefusedEncode>,
+    /// Why the platform's own hardware decoder does not decode here.
+    /// [`platform_decoder_name`] gives its name. `None` when no reason is
+    /// known. It is set even when a GPU decodes by default
+    pub platform_decoder_refusal: Option<String>,
 }
 
 /// A GPU and an encoder whose one-frame trial passed

@@ -846,6 +846,13 @@ const LABEL_WIDTH: f32 = 76.0;
 /// A control with the name of what it sets above it. The control gets the
 /// frame's whole width. iced's pick list wraps a label wider than itself
 /// onto a second line
+/// A refusal under a picker: `label` dimmed, with `reason` in its tooltip
+fn refusal_line<'a>(label: String, reason: String) -> Element<'a, Message> {
+    let entry = mono(label).size(theme::text::SMALL).style(theme::text::dim);
+
+    widgets::hinted(entry, reason)
+}
+
 fn labelled_above<'a>(
     name: &'static str,
     control: impl Into<Element<'a, Message>>,

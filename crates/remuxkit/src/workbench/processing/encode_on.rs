@@ -5,7 +5,7 @@ use remuxkit_core::spec::{TrackRef, VideoEncode, VideoEncoder};
 use remuxkit_core::tools::{Devices, EncodeDevice};
 
 use crate::focus::Focus;
-use crate::theme::{self, Element};
+use crate::theme::Element;
 use crate::widgets;
 use crate::workbench::Message;
 
@@ -88,10 +88,8 @@ pub(super) fn encode_on_picker<'a>(
         .flat_map(|devices| &devices.refused)
         .filter(|refusal| refusal.encoder_fits_gpu)
         .map(|refusal| {
-            let entry = widgets::mono(encode_on_label(refusal.gpu.as_deref(), refusal.encoder))
-                .size(theme::text::SMALL)
-                .style(theme::text::dim);
-            widgets::hinted(entry, refusal.reason.clone())
+            let label = encode_on_label(refusal.gpu.as_deref(), refusal.encoder);
+            super::refusal_line(label, refusal.reason.clone())
         });
 
     super::labelled_above("Encode on", column![list].extend(refused).spacing(6))

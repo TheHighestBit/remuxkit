@@ -366,7 +366,7 @@ impl App {
             ) => {
                 let (context, edits) = (session.context(), session.edits());
                 let decode_on = workbench::DecodeOnFacts {
-                    gpus: (self.devices.as_ref()).map(|devices| devices.decode_gpus.as_slice()),
+                    devices: self.devices.as_ref(),
                     picked: &self.tools.decode_on,
                 };
                 let encode_on = workbench::EncodeOnFacts {

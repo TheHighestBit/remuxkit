@@ -17,7 +17,8 @@ pub(crate) async fn run(tools: &Tools) {
 
 /// The `Decode on` entries, then the `Encode on` entries
 fn render(devices: &Devices, th: &Theme) -> String {
-    let mut out = render_decode(&devices.decode_gpus, th);
+    let refusal = devices.platform_decoder_refusal.as_deref();
+    let mut out = render_decode(&devices.decode_gpus, refusal, th);
     out.push_str(&render_encode(&devices.encode, &devices.refused, th));
 
     out
@@ -26,11 +27,16 @@ fn render(devices: &Devices, th: &Theme) -> String {
 /// A `Decode on` heading, then a line for the CPU and one for each GPU.
 /// The entry that decodes by default ends in `default`. With no GPU that
 /// decodes by default, a line for the platform's own decoder carries that
-/// mark
-fn render_decode(gpus: &[DecodeGpu], th: &Theme) -> String {
+/// mark. With `platform_refusal`, the CPU carries the mark in that
+/// decoder's place. The decoder's line then comes last, dimmed, with the
+/// reason
+fn render_decode(gpus: &[DecodeGpu], platform_refusal: Option<&str>, th: &Theme) -> String {
     let default = th.paint(DIM, "  default");
-    let mut out = format!("{}  CPU\n", super::remux::label(th, "Decode on"));
-    if !gpus.iter().any(|gpu| gpu.decodes_by_default) {
+    let no_default_gpu = !gpus.iter().any(|gpu| gpu.decodes_by_default);
+    let cpu_by_default = no_default_gpu && platform_refusal.is_some();
+    let cpu_mark = if cpu_by_default { default.as_str() } else { "" };
+    let mut out = format!("{}  CPU{cpu_mark}\n", super::remux::label(th, "Decode on"));
+    if no_default_gpu && platform_refusal.is_none() {
         out.push_str(&format!("  {}{default}\n", platform_decoder_name()));
     }
 
@@ -41,6 +47,11 @@ fn render_decode(gpus: &[DecodeGpu], th: &Theme) -> String {
             ""
         };
         out.push_str(&format!("  {}{marked}\n", gpu.name));
+    }
+
+    if cpu_by_default && let Some(reason) = platform_refusal {
+        let line = format!("{}  {reason}", platform_decoder_name());
+        out.push_str(&format!("  {}\n", th.paint(DIM, line)));
     }
 
     out
@@ -109,7 +120,7 @@ mod tests {
             decode_gpu("Integrated GPU", false),
         ];
         assert_eq!(
-            render_decode(&gpus, &Theme::plain()),
+            render_decode(&gpus, None, &Theme::plain()),
             "Decode on:\n  CPU\n  Discrete GPU  default\n  Integrated GPU\n"
         );
 
@@ -117,13 +128,33 @@ mod tests {
         // default
         let platform = platform_decoder_name();
         assert_eq!(
-            render_decode(&[], &Theme::plain()),
+            render_decode(&[], None, &Theme::plain()),
             format!("Decode on:\n  CPU\n  {platform}  default\n")
         );
         let lone = [decode_gpu("Integrated GPU", false)];
         assert_eq!(
-            render_decode(&lone, &Theme::plain()),
+            render_decode(&lone, None, &Theme::plain()),
             format!("Decode on:\n  CPU\n  {platform}  default\n  Integrated GPU\n")
+        );
+
+        // the CPU decodes by default where the platform's own decoder
+        // cannot decode. That decoder's line comes last with the reason
+        let missing = Some("libva-drm.so.2 is not installed");
+        assert_eq!(
+            render_decode(&[], missing, &Theme::plain()),
+            format!("Decode on:\n  CPU  default\n  {platform}  libva-drm.so.2 is not installed\n")
+        );
+        assert_eq!(
+            render_decode(&lone, missing, &Theme::plain()),
+            format!(
+                "Decode on:\n  CPU  default\n  Integrated GPU\n  \
+                 {platform}  libva-drm.so.2 is not installed\n"
+            )
+        );
+        assert_eq!(
+            render_decode(&gpus, missing, &Theme::plain()),
+            "Decode on:\n  CPU\n  Discrete GPU  default\n  Integrated GPU\n",
+            "a GPU that decodes by default leaves the platform's decoder out"
         );
     }
 
@@ -153,6 +184,7 @@ mod tests {
                 refusal("GPU X", VideoEncoder::Amf, "no AMF on it", false),
                 refusal("iGPU", VideoEncoder::Vulkan, "no Main 10", true),
             ],
+            platform_decoder_refusal: None,
         };
 
         assert_eq!(
