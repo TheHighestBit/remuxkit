@@ -8,7 +8,7 @@ pub mod mkvtoolnix;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::AsyncBufReadExt as _;
 use tokio::process::{Child, ChildStdout};
@@ -132,12 +132,39 @@ pub(crate) fn script(script: &str) -> tokio::process::Command {
 /// Timeout for tools that would wedge the GUI if they never return
 pub(crate) const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// `cmd.output()` within `limit`
+/// `cmd.output()` within `limit`. The child starts through `spawn_child`
 pub(crate) async fn output_within(
     limit: std::time::Duration,
     cmd: &mut tokio::process::Command,
 ) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
-    tokio::time::timeout(limit, cmd.output()).await
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    tokio::time::timeout(limit, async { spawn_child(cmd)?.wait_with_output().await }).await
+}
+
+/// Held while a child starts. On macOS std makes a pipe in one step and
+/// marks it close-on-exec in a second. A child that starts on another
+/// thread between the two steps inherits the pipe. A decode that inherits
+/// the pipe to another decode's stdin keeps that stdin from ending. The two
+/// decodes can then wait on each other without end. A pipe made outside a
+/// start must be made while it is held
+static CHILD_START: Mutex<()> = Mutex::new(());
+
+/// Starts `cmd` while no other child starts
+pub(crate) fn spawn_child(cmd: &mut tokio::process::Command) -> std::io::Result<Child> {
+    let _alone = CHILD_START.lock().unwrap_or_else(PoisonError::into_inner);
+
+    cmd.spawn()
+}
+
+/// Starts `cmd`, a command for a blocking thread, while no other child
+/// starts
+pub(crate) fn blocking_spawn_child(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    let _alone = CHILD_START.lock().unwrap_or_else(PoisonError::into_inner);
+
+    cmd.spawn()
 }
 
 pub(crate) fn command(program: &Path) -> tokio::process::Command {

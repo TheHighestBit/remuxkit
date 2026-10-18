@@ -17,6 +17,7 @@ pub(crate) use decode::{
 pub(crate) use encode::survey_devices;
 pub(crate) use step_encoder::{StepEncoder, step_encoder, step_encoders};
 
+use crate::backends::blocking_spawn_child;
 use crate::spec::VideoEncoder;
 use crate::tools::ToolProgram;
 use platform_devices::{PlatformDevice, paired_devices, platform_devices};
@@ -348,15 +349,14 @@ fn blank_frame_args(devices: &[&str], level: &str) -> Vec<OsString> {
 /// log. `None` when ffmpeg cannot start, outlasts `PROBE_TIMEOUT` or is
 /// cancelled
 fn run_probe(ffmpeg: &ToolProgram, args: &[OsString], cancel: &AtomicBool) -> Option<ProbeRun> {
-    let mut child = ffmpeg
-        .blocking_command()
+    let mut probe = ffmpeg.blocking_command();
+    probe
         .args(["-nostdin", "-hide_banner"])
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    let mut child = blocking_spawn_child(&mut probe).ok()?;
     // read on a thread, so a full pipe cannot stall ffmpeg
     let mut stderr = child.stderr.take()?;
     let reader = thread::spawn(move || {

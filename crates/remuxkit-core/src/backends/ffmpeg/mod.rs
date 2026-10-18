@@ -31,7 +31,7 @@ pub(crate) use hardware::{
 pub(crate) use log::Log;
 pub(crate) use video_encoder_args::goes_through_hevc_metadata;
 
-use super::{Job, JobHandle, pump};
+use super::{Job, JobHandle, pump, spawn_child};
 use crate::dovi::StreamFormat;
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
@@ -252,7 +252,7 @@ fn start(
     log: Log,
 ) -> Result<Job, Error> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|source| Error::JobSpawn {
+    let mut child = spawn_child(&mut cmd).map_err(|source| Error::JobSpawn {
         tool: "ffmpeg",
         source,
     })?;

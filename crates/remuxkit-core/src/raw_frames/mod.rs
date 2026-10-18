@@ -21,6 +21,7 @@ pub(crate) use frame_stdout::{
 pub(crate) use picture_count::FirstLeading;
 use picture_count::{NalScanner, PictureCount};
 
+use crate::backends::blocking_spawn_child;
 use crate::backends::ffmpeg::{
     HardwareDecoder, Log, SOFTWARE_DECODER, decode_args, device_setup_failed, fed_command,
     hardware_decoder, read_log_blocking,
@@ -221,8 +222,7 @@ fn decode_fed(
     );
     let mut command = fed_command(ffmpeg, &[], &args);
     let pipe_read_end = set_frame_stdout(&mut command)?;
-    let mut child = command
-        .spawn()
+    let mut child = blocking_spawn_child(&mut command)
         .map_err(|e| Failure::Stream(format!("ffmpeg could not be started: {e}")))?;
     // on Windows `command` holds the named pipe's write end. Once it is
     // dropped, ffmpeg holds the only one, and the frames end when ffmpeg

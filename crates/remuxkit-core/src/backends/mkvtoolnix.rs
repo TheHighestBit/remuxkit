@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use super::{Job, JobHandle, pump};
+use super::{Job, JobHandle, pump, spawn_child};
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 
@@ -25,9 +25,7 @@ pub(crate) fn spawn(
     let scratch = args_via_options_file(&mut cmd, args, tool)?;
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|source| Error::JobSpawn { tool, source })?;
+    let mut child = spawn_child(&mut cmd).map_err(|source| Error::JobSpawn { tool, source })?;
     let stdout = child.stdout.take().expect("stdout was piped");
 
     let (events_tx, events) = mpsc::channel(256);
@@ -54,7 +52,7 @@ pub(crate) fn spawn(
 pub(crate) fn spawn_script(script: &str) -> Result<Job, Error> {
     let mut cmd = super::script(script);
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|source| Error::JobSpawn {
+    let mut child = spawn_child(&mut cmd).map_err(|source| Error::JobSpawn {
         tool: "script",
         source,
     })?;

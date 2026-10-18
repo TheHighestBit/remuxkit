@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use super::{Encoding, Failure};
+use crate::backends::blocking_spawn_child;
 use crate::backends::ffmpeg::{
     Log, MOST_REORDERED_FRAMES, leading_frames_warning, piped_command, read_log_blocking,
 };
@@ -74,11 +75,10 @@ impl PipedEncode {
         encoding: &Encoding,
         carry: Option<SplicedCarry<EncodedBlock>>,
     ) -> Result<PipedEncode, Failure> {
-        let mut child = piped_command(ffmpeg, coder_args, &encoding.args)
-            .spawn()
-            .map_err(|error| {
-                dovi::Failure::Stream(format!("ffmpeg could not be started: {error}"))
-            })?;
+        let mut command = piped_command(ffmpeg, coder_args, &encoding.args);
+        let mut child = blocking_spawn_child(&mut command).map_err(|error| {
+            dovi::Failure::Stream(format!("ffmpeg could not be started: {error}"))
+        })?;
         let stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");

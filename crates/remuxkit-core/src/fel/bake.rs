@@ -8,6 +8,7 @@ use std::sync::{Mutex, mpsc};
 use std::thread;
 
 use super::{ComposedTrack, compose_track};
+use crate::backends::blocking_spawn_child;
 use crate::backends::ffmpeg::{
     HardwareDecoder, Log, StepEncoder, fed_command, leading_frames_warning, read_log_blocking,
     step_encoder,
@@ -119,7 +120,7 @@ fn bake_track(
             None
         }
     };
-    let mut child = command.spawn().map_err(|e| {
+    let mut child = blocking_spawn_child(&mut command).map_err(|e| {
         Failure::Stream(format!(
             "the encode of {} could not be started: {e}",
             bake.name
