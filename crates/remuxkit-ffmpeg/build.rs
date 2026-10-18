@@ -27,6 +27,11 @@ fn main() {
         pin_value(&pins, "ffmpeg").unwrap_or_else(|| fail("ci/ffmpeg/pins.txt pins no ffmpeg"));
     println!("cargo:rustc-env=REMUXKIT_FFMPEG_VERSION={ffmpeg_version}");
 
+    let bundles_path = repo.join("ci").join("ffmpeg").join("bundles.txt");
+    println!("cargo:rerun-if-changed={}", bundles_path.display());
+    let bundles = fs::read_to_string(&bundles_path).unwrap_or_default();
+    let how_to_get_bundle = how_to_make_bundle(&target, lists_bundle(&bundles, pinned_id, &target));
+
     println!("cargo:rerun-if-env-changed=REMUXKIT_FFMPEG_DIR");
     // rustc and the linker read paths from another folder than this script.
     // A relative REMUXKIT_FFMPEG_DIR is taken from the workspace root, and
@@ -59,7 +64,7 @@ fn main() {
         println!(
             "cargo:warning=No ffmpeg bundle at {}, so linking will fail. {}",
             bundle.display(),
-            how_to_make_bundle(&target)
+            how_to_get_bundle
         );
         return;
     };
@@ -71,7 +76,7 @@ fn main() {
         fail(format!(
             "The ffmpeg bundle at {} is {bundle_id}, but ci/ffmpeg/pins.txt pins {pinned_id}. {}",
             bundle.display(),
-            how_to_make_bundle(&target)
+            how_to_get_bundle
         ));
     }
 
@@ -98,7 +103,7 @@ fn main() {
                  longer pins. {}",
                 bundle.display(),
                 source.trim(),
-                how_to_make_bundle(&target)
+                how_to_get_bundle
             ));
         }
     }
@@ -131,8 +136,17 @@ fn manifest_value<'a>(manifest: &'a str, key: &str) -> Option<&'a str> {
         .find_map(|line| line.trim_end().strip_prefix(key)?.strip_prefix('='))
 }
 
-fn how_to_make_bundle(target: &str) -> String {
-    // TODO: name ci/ffmpeg/fetch.sh too, once it fetches prebuilt bundles
+/// Whether bundles.txt lists a prebuilt bundle `bundle_id` for `target`
+fn lists_bundle(bundles: &str, bundle_id: &str, target: &str) -> bool {
+    bundles.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some(bundle_id) && fields.next() == Some(target)
+    })
+}
+
+/// How to get a bundle. fetch.sh is named only when bundles.txt lists the
+/// bundle
+fn how_to_make_bundle(target: &str, fetchable: bool) -> String {
     let command = match target {
         "x86_64-pc-windows-msvc" => r"ci\ffmpeg\msvc-env.bat",
         "x86_64-unknown-linux-gnu" => "ci/ffmpeg/linux-docker.sh",
@@ -144,7 +158,20 @@ fn how_to_make_bundle(target: &str) -> String {
         }
     };
 
-    format!("Build one with {command}, or set REMUXKIT_FFMPEG_DIR to a bundle's folder.")
+    if fetchable {
+        // On Windows, `bash` can be WSL's, which runs fetch.sh as Linux
+        let shell = if target.contains("windows") {
+            " from Git Bash"
+        } else {
+            ""
+        };
+        format!(
+            "Fetch one with `bash ci/ffmpeg/fetch.sh --target {target}`{shell}, build one with \
+             {command}, or set REMUXKIT_FFMPEG_DIR to a bundle's folder."
+        )
+    } else {
+        format!("Build one with {command}, or set REMUXKIT_FFMPEG_DIR to a bundle's folder.")
+    }
 }
 
 /// Two C runtimes in one process can lose ffprobe's output. link.exe only

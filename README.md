@@ -4,7 +4,9 @@
 
 # Building from source
 
-1. Build the ffmpeg bundle:
+1. Get the ffmpeg bundle. When `ci/ffmpeg/bundles.txt` lists a prebuilt bundle
+   for the bundle id in `ci/ffmpeg/pins.txt`, fetch it with
+   `bash ci/ffmpeg/fetch.sh` (from Git Bash on Windows). Otherwise build it:
    - Windows: install Visual Studio 2022 or newer with "Desktop development
      with C++", Python 3, and [MSYS2](https://www.msys2.org/) with
      `pacman -S --needed make nasm pkgconf diffutils git mingw-w64-x86_64-nasm`.

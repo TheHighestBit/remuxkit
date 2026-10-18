@@ -28,13 +28,10 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REPO=$(cd "$HERE/../.." && pwd)
-DL=$HERE/dl
+. "$HERE/common.sh"
 # Also pinned in linux.Dockerfile
 MESON_VERSION=1.12.1
-MACOS_TARGET=11.0
 
-die() { echo "build.sh: $*" >&2; exit 1; }
 stage() { echo; echo "=== $* ($(date +%H:%M:%S))"; }
 
 offline=false
@@ -50,35 +47,22 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || die "$1 needs a value"
       case $1 in --work) work=$2 ;; --out) out=$2 ;; --jobs) jobs=$2 ;; esac
       shift ;;
-    -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
+    -h|--help) usage ;;
     *) die "unknown argument $1" ;;
   esac
   shift
 done
 
-case $(uname -s) in
-  MSYS_NT*|MINGW*) platform=windows; target=x86_64-pc-windows-msvc ;;
-  Linux) platform=linux; target=x86_64-unknown-linux-gnu ;;
-  Darwin) platform=macos; target=aarch64-apple-darwin ;;
-  *) die "no bundle for $(uname -s)" ;;
-esac
-case $platform-$(uname -m) in
-  windows-x86_64|linux-x86_64|macos-arm64) ;;
-  *) die "no $platform bundle for $(uname -m)" ;;
-esac
+read_host
+read_pins
 if $portable && [ "$platform" != linux ]; then
   die "--portable is for Linux"
 fi
 
 work=${work:-$REPO/target/ffmpeg-build/$target}
-out=${out:-$REPO/ffmpeg-bundle/$target}
-mkdir -p "$work" "$(dirname "$out")"
+mkdir -p "$work"
 work=$(cd "$work" && pwd)
-out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
-# The bundle's folder is replaced whole at the end
-if [ -d "$out" ] && ! [ -f "$out/manifest.txt" ] && [ -n "$(ls -A "$out")" ]; then
-  die "$out holds something other than a bundle; give --out an empty or new folder"
-fi
+out=$(bundle_folder_to_replace "${out:-$REPO/ffmpeg-bundle/$target}")
 
 src=$work/src
 bld=$work/build
@@ -96,25 +80,8 @@ case $platform in
   *) native_form() { printf '%s\n' "$@"; }; PY=python3 ;;
 esac
 bundle_py() { "$PY" "$(native_form "$HERE/bundle.py")" "$@"; }
-case $platform in
-  macos) sha256() { shasum -a 256 "$@" | cut -d' ' -f1; } ;;
-  *) sha256() { sha256sum "$@" | cut -d' ' -f1; } ;;
-esac
 
 # --- Pins ---------------------------------------------------------------
-
-pins=$(tr -d '\r' < "$HERE/pins.txt" | grep -v -e '^#' -e '^[[:space:]]*$')
-bundle_id=$(printf '%s\n' "$pins" | awk '$1 == "bundle" { print $2 }')
-[ -n "$bundle_id" ] || die "pins.txt names no bundle id"
-bad=$(printf '%s\n' "$pins" | awk '$1 != "bundle" && !(($3 ~ /^git\+/ && NF == 5) || ($3 !~ /^git\+/ && NF == 4)) { print $1 }')
-[ -z "$bad" ] || die "pins.txt has malformed lines for:" $bad
-pin_line() { printf '%s\n' "$pins" | awk -v n="$1" '$1 == n'; }
-pin() {
-  local value
-  value=$(pin_line "$1" | awk -v f="$2" '{ print $f }')
-  [ -n "$value" ] || die "pins.txt has no $1"
-  printf '%s\n' "$value"
-}
 
 # Each platform's sources, and the libraries built from them in order.
 # The step headers installs the header-only sources.
@@ -239,34 +206,13 @@ echo "$tool_versions"
 
 # --- Sources ------------------------------------------------------------
 
-# Whether a tarball is the archive of a pinned commit. git archive writes
-# the commit id into the tar's header. pins.txt pins the SHA-256 of the tar
-# before gzip
-git_archive_matches() {
-  local file=$1 commit=$2 tar_sha256=$3
-  [ "$(gzip -dc "$file" 2>/dev/null | git get-tar-commit-id)" = "$commit" ] &&
-    [ "$(gzip -dc "$file" | sha256 -)" = "$tar_sha256" ]
-}
-
-# Whether a tarball matches the pin of its source
-tarball_matches() {
-  local file=$1 url=$2 hash=$3 tar_sha256=$4
-  case $url in
-    git+*) git_archive_matches "$file" "$hash" "$tar_sha256" ;;
-    *) [ "$(sha256 "$file")" = "$hash" ] ;;
-  esac
-}
-
 # Puts a pinned source's tarball in dl/ and checks it. Prints its path.
 # A tarball in dl/ that does not match is fetched again, unless --offline.
 fetch() {
   local name=$1 version url hash tar_sha256 file repo
   read -r _ version url hash tar_sha256 <<< "$(pin_line "$name")"
   [ -n "$hash" ] || die "pins.txt has no $name"
-  case $url in
-    git+*) file=$DL/$name-$version-${hash:0:12}.tar.gz ;;
-    *) file=$DL/${url##*/} ;;
-  esac
+  file=$(dl_file "$name" "$version" "$url" "$hash")
   mkdir -p "$DL"
   if [ -f "$file" ] && ! tarball_matches "$file" "$url" "$hash" "$tar_sha256"; then
     $offline && die "$file does not match its pin"
@@ -811,12 +757,7 @@ bundle_py notices --tree "$(native_form "$ff")" --prefix "$(native_form "$prefix
   for s in $sources; do echo "source=$(pin_line "$s")"; done
 } > "$next/manifest.txt"
 
-# The old bundle is deleted only once the new one is in place. A failed
-# move (a running helper locks its file on Windows) leaves the old one.
-rm -rf "$out.old"
-if [ -e "$out" ]; then mv "$out" "$out.old"; fi
-mv "$next" "$out"
-rm -rf "$out.old"
+replace_bundle "$next" "$out"
 stage "done"
 echo "$out"
 du -sh "$out/lib" "$out/bin"

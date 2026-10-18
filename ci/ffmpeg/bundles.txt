@@ -1,0 +1,11 @@
+# The prebuilt ffmpeg bundles, and the source of each.
+#
+# fetch.sh downloads the bundle of the id in pins.txt for a target. pack.sh
+# writes a bundle's archive and its source archive, and prints their lines.
+# Each bundle id has a release of its own in a public GitHub repository,
+# tagged ffmpeg-<bundle id>.
+#
+#   <bundle id> <target> <url> <sha256>
+#       a target's bundle
+#   <bundle id> <target>-source <url> <sha256>
+#       the source of that bundle. fetch.sh fetches no bundle without one
