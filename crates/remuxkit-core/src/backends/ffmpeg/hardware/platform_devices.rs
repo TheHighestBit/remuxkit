@@ -192,6 +192,36 @@ pub(super) fn missing_device(platform: Platform) -> &'static str {
     }
 }
 
+/// Why the linked tools run no VA-API here: the library of libva they do
+/// not find. Their VA-API calls then fail. The two libraries are loaded
+/// once per run. Elsewhere it is `None`
+#[cfg(target_os = "linux")]
+pub(super) fn missing_libva_reason() -> Option<&'static str> {
+    use std::sync::OnceLock;
+
+    // the libraries the VA-API stubs of the linked tools load on their
+    // first call
+    const LIBVA_LIBRARIES: [&str; 2] = ["libva.so.2", "libva-drm.so.2"];
+    static REASON: OnceLock<Option<String>> = OnceLock::new();
+
+    let reason = REASON.get_or_init(|| {
+        let missing = LIBVA_LIBRARIES.into_iter().find(|name| {
+            // SAFETY: loading libva runs the initialisers that every VA-API
+            // program runs. No function of the library is called. It is
+            // closed at once
+            unsafe { libloading::Library::new(name) }.is_err()
+        });
+        missing.map(|library| format!("{library} is not installed"))
+    });
+
+    reason.as_deref()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn missing_libva_reason() -> Option<&'static str> {
+    None
+}
+
 /// The Direct3D 11 adapters that DXGI lists and that open. Microsoft's
 /// Basic Render Driver is left out. The walk ends at the first index that
 /// names no adapter
@@ -241,19 +271,14 @@ fn d3d11_adapter_of_log(index: usize, log: &str) -> Option<D3d11Adapter> {
 
 /// The render nodes of `/dev/dri` whose VA-API device opens. They come in
 /// the order of their names. One probe per node opens its VA-API device.
-/// With `derive_vulkan` the probe also derives a Vulkan device from it
+/// With `derive_vulkan` the probe also derives a Vulkan device from it.
+/// Without libva there are none, and no probe runs
 fn render_nodes(ffmpeg: &ToolProgram, derive_vulkan: bool, cancel: &AtomicBool) -> Vec<RenderNode> {
-    let Ok(entries) = std::fs::read_dir(DRI_FOLDER) else {
+    if missing_libva_reason().is_some() {
         return Vec::new();
-    };
-    let mut paths: Vec<String> = (entries.filter_map(Result::ok))
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.starts_with("renderD"))
-        .map(|name| format!("{DRI_FOLDER}/{name}"))
-        .collect();
-    paths.sort();
+    }
 
-    (paths.into_iter())
+    (render_node_paths().into_iter())
         .filter_map(|path| {
             let vaapi = format!("vaapi=va:{path}");
             let devices: &[&str] = match derive_vulkan {
@@ -264,6 +289,21 @@ fn render_nodes(ffmpeg: &ToolProgram, derive_vulkan: bool, cancel: &AtomicBool) 
             render_node_of_log(path, &run.log)
         })
         .collect()
+}
+
+/// The paths of the render nodes of `/dev/dri`, in the order of their names
+pub(super) fn render_node_paths() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(DRI_FOLDER) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = (entries.filter_map(Result::ok))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("renderD"))
+        .map(|name| format!("{DRI_FOLDER}/{name}"))
+        .collect();
+    paths.sort();
+
+    paths
 }
 
 /// The render node at `path`, from the verbose log of a run that opened its
@@ -565,5 +605,21 @@ pub(super) mod tests {
         let [plain_cuda, ti_cuda] = cudas;
         assert_eq!(paired, [Some(ti_cuda), Some(plain_cuda)]);
         assert!(unpaired.is_empty());
+    }
+
+    /// `REMUXKIT_LIBVA` says whether this machine has libva: `installed` or
+    /// `missing`. Without it the test checks nothing
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs REMUXKIT_LIBVA"]
+    fn libva_is_found_only_where_it_is_installed() {
+        let missing = match std::env::var("REMUXKIT_LIBVA").as_deref() {
+            Ok("installed") => false,
+            Ok("missing") => true,
+            Ok(other) => panic!("REMUXKIT_LIBVA is `installed` or `missing`, not `{other}`"),
+            Err(_) => return,
+        };
+
+        assert_eq!(missing_libva_reason().is_some(), missing);
     }
 }

@@ -33,6 +33,9 @@ fearless_simd = "1.1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
+
 [features]
 test-util = []
 

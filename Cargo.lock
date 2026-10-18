@@ -3016,6 +3016,7 @@ dependencies = [
  "humantime",
  "imagesize",
  "insta",
+ "libloading",
  "matroska-demuxer",
  "petgraph",
  "rayon",

@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use super::platform_devices::missing_libva_reason;
 use super::{ListedGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_vulkan_probe};
 use crate::job::JobError;
 use crate::tools::{DecodeGpu, DecodeOn, ToolProgram};
@@ -220,9 +221,13 @@ pub(crate) fn device_setup_failed(errors: &[String]) -> bool {
 
 /// The decoder of this platform's own hardware API. The API picks the
 /// GPU. `None` on a platform without such an API, or when ffmpeg opens no
-/// device of it
+/// device of it. VA-API is `None` without libva, and no probe runs
 fn platform_decoder(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Option<HardwareDecoder> {
     let api = platform_api()?;
+    if api == HardwareApi::Vaapi && missing_libva_reason().is_some() {
+        return None;
+    }
+
     let opens = probe_log(ffmpeg, api.ffmpeg_name(), "error", cancel).is_some();
 
     opens.then(|| HardwareDecoder {

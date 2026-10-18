@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::encode::{Candidate, PassedTrial, VulkanEncode, candidate, encoder_fits_vendor, trial};
-use super::platform_devices::{gpu_vendor_id, missing_device};
+use super::encode::{
+    Candidate, PassedTrial, VulkanEncode, candidate, encoder_fits_vendor, libva_refusal, trial,
+};
+use super::platform_devices::{gpu_vendor_id, missing_device, missing_libva_reason};
 use super::{ListedGpu, NO_GPU_LISTED, Platform, chosen_gpu, list_gpus, read_gpu_probe};
 use crate::backends::ffmpeg::video_encoder_args::device_args;
 use crate::job::JobError;
@@ -119,8 +121,9 @@ fn library_name(encoder: CodecEncoder) -> String {
 /// tried.
 ///
 /// VideoToolbox runs one trial with no GPU, since it picks its own GPU.
-/// `wanted` goes unread for VideoToolbox. Once `cancel` is set, a running
-/// probe stops and counts as failed
+/// `wanted` goes unread for VideoToolbox. VA-API and Quick Sync without
+/// libva fail before any listing. Once `cancel` is set, a running probe
+/// stops and counts as failed
 fn hardware_encoder(
     ffmpeg: &ToolProgram,
     encoder: VideoEncoder,
@@ -133,6 +136,10 @@ fn hardware_encoder(
         return Err(format!(
             "remuxkit does not encode through {label} on this platform"
         ));
+    }
+
+    if let Some(reason) = libva_refusal(platform, encoder, missing_libva_reason()) {
+        return Err(format!("{label} does not encode HEVC here ({reason})"));
     }
 
     if encoder == VideoEncoder::VideoToolbox {

@@ -5,6 +5,7 @@ use std::thread;
 use super::decode::decode_gpus;
 use super::platform_devices::{
     AMD_VENDOR_ID, INTEL_VENDOR_ID, NVIDIA_VENDOR_ID, PlatformDevice, gpu_vendor_id,
+    missing_libva_reason, render_node_paths,
 };
 use super::{ListedGpu, Platform, VulkanProbe, default_gpu, list_gpus, read_gpu_probe, run_probe};
 use crate::backends::ffmpeg::log::LogLine;
@@ -110,7 +111,15 @@ pub(crate) fn survey_devices(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Devic
             .collect()
     });
 
-    devices_of(&listing.gpus, tried_gpus)
+    let mut devices = devices_of(&listing.gpus, tried_gpus);
+    // with no GPU listed, no GPU can carry the refusal. A render node shows
+    // that the machine has one
+    if listing.gpus.is_empty() && !render_node_paths().is_empty() {
+        let refused = libva_refusals_without_gpu(platform, missing_libva_reason());
+        devices.refused.extend(refused);
+    }
+
+    devices
 }
 
 /// What the survey finds on `gpu` on `platform`. `vulkan` is the Vulkan
@@ -142,7 +151,8 @@ fn tried_gpu(
         passed: Vec::new(),
         refused: Vec::new(),
     };
-    for Candidate { encoder, init } in candidates(platform, gpu, vulkan_encode, device) {
+    let to_try = candidates(platform, gpu, vulkan_encode, device, missing_libva_reason());
+    for Candidate { encoder, init } in to_try {
         match init.and_then(|init| trial(ffmpeg, encoder, &init, cancel)) {
             Ok(_) => tried.passed.push(encoder),
             Err(reason) => tried.refused.push((encoder, reason)),
@@ -195,6 +205,25 @@ fn devices_of(gpus: &[ListedGpu], tried_gpus: Vec<TriedGpu>) -> Devices {
     devices
 }
 
+/// VA-API and Quick Sync refused on `platform`, naming no GPU.
+/// `missing_libva` is the reason libva is missing. Empty with libva
+fn libva_refusals_without_gpu(
+    platform: Platform,
+    missing_libva: Option<&str>,
+) -> Vec<RefusedEncode> {
+    (platform.gpu_encoders().iter())
+        .filter_map(|&encoder| {
+            let reason = libva_refusal(platform, encoder, missing_libva)?;
+            Some(RefusedEncode {
+                gpu: None,
+                encoder,
+                reason: reason.to_owned(),
+                encoder_fits_gpu: true,
+            })
+        })
+        .collect()
+}
+
 /// What a Mac encodes on. `outcome` is how VideoToolbox's trial ended.
 /// The entry names no GPU, since VideoToolbox picks its own GPU. A refusal
 /// has `encoder_fits_gpu` set, since VideoToolbox is the Mac's own API
@@ -222,15 +251,26 @@ fn videotoolbox_devices(outcome: Result<(), String>) -> Devices {
 
 /// The encoders the survey tries on `gpu` on `platform`. `vulkan_encode`
 /// is what ffmpeg's Vulkan listing says of the GPU's HEVC encode. `device`
-/// is the GPU's device in the platform's own device space
+/// is the GPU's device in the platform's own device space. With
+/// `missing_libva`, the reason libva is missing, VA-API and Quick Sync are
+/// refused on Linux
 fn candidates(
     platform: Platform,
     gpu: &ListedGpu,
     vulkan_encode: VulkanEncode,
     device: Option<&PlatformDevice>,
+    missing_libva: Option<&str>,
 ) -> Vec<Candidate> {
     (platform.gpu_encoders().iter())
-        .filter_map(|&encoder| candidate(encoder, gpu, vulkan_encode, device))
+        .filter_map(|&encoder| {
+            candidate(encoder, gpu, vulkan_encode, device).or_else(|| {
+                let reason = libva_refusal(platform, encoder, missing_libva)?;
+                Some(Candidate {
+                    encoder,
+                    init: Err(reason.to_owned()),
+                })
+            })
+        })
         .collect()
 }
 
@@ -290,6 +330,21 @@ pub(super) fn candidate(
     };
 
     Some(Candidate { encoder, init })
+}
+
+/// Why `encoder` does not run on `platform` when libva is missing.
+/// `missing_libva` is the reason libva is missing. VA-API and Quick Sync
+/// need libva on Linux. ffmpeg opens Quick Sync's device through VA-API
+/// there. `candidate` gives neither without libva, since no render node
+/// opens. `None` with libva, and for an encoder that needs no libva
+pub(super) fn libva_refusal(
+    platform: Platform,
+    encoder: VideoEncoder,
+    missing_libva: Option<&str>,
+) -> Option<&str> {
+    let needs_libva = matches!(encoder, VideoEncoder::Vaapi | VideoEncoder::Qsv);
+
+    missing_libva.filter(|_| platform == Platform::Linux && needs_libva)
 }
 
 /// The scale of `encoder`'s quality for HEVC on a GPU of `vendor_id`.
@@ -448,6 +503,12 @@ pub(super) mod tests {
         encodes_hevc: false,
     };
 
+    /// `missing_libva` on a machine with libva
+    const WITH_LIBVA: Option<&str> = None;
+
+    /// `missing_libva` on a machine without libva
+    const WITHOUT_LIBVA: Option<&str> = Some("libva-drm.so.2 is not installed");
+
     /// The lines of ffmpeg 8.1's trial of NVENC on an AMD iGPU, at
     /// `level+warning`, without those of the encode's set-up
     const NVENC_ON_AMD: &str = "\
@@ -597,6 +658,7 @@ pub(super) mod tests {
             &rtx,
             ENCODES_HEVC,
             Some(&its_adapter),
+            WITH_LIBVA,
         ));
         assert_eq!(
             encoders,
@@ -618,8 +680,13 @@ pub(super) mod tests {
         );
         // a GPU without an adapter gets no Quick Sync and no AMF. A GPU
         // whose Vulkan has no HEVC encode gets no Vulkan trial
-        let (encoders, inits) =
-            encoders_and_inits(candidates(Platform::Windows, &rtx, NO_HEVC_ENCODE, None));
+        let (encoders, inits) = encoders_and_inits(candidates(
+            Platform::Windows,
+            &rtx,
+            NO_HEVC_ENCODE,
+            None,
+            WITH_LIBVA,
+        ));
         assert_eq!(encoders, [VideoEncoder::Nvenc, VideoEncoder::Vulkan]);
         assert_eq!(inits[1], Err(NO_VULKAN_ENCODE.to_owned()));
 
@@ -627,8 +694,13 @@ pub(super) mod tests {
         // VA-API comes ahead of it, as Intel's default on Linux
         let arc = gpu(0, "Intel(R) Arc(tm) A770 Graphics (DG2)", true, 0x56a0);
         let node = PlatformDevice::RenderNode(intel_node("/dev/dri/renderD128", 0x56a0));
-        let (encoders, inits) =
-            encoders_and_inits(candidates(Platform::Linux, &arc, ENCODES_HEVC, Some(&node)));
+        let (encoders, inits) = encoders_and_inits(candidates(
+            Platform::Linux,
+            &arc,
+            ENCODES_HEVC,
+            Some(&node),
+            WITH_LIBVA,
+        ));
         assert_eq!(
             encoders,
             [
@@ -647,10 +719,62 @@ pub(super) mod tests {
                 expected_init(&["vaapi=va:/dev/dri/renderD128", "qsv=enc@va"]),
             ]
         );
-        let (encoders, _) =
-            encoders_and_inits(candidates(Platform::Linux, &arc, ENCODES_HEVC, None));
+        let (encoders, _) = encoders_and_inits(candidates(
+            Platform::Linux,
+            &arc,
+            ENCODES_HEVC,
+            None,
+            WITH_LIBVA,
+        ));
         assert_eq!(encoders, [VideoEncoder::Nvenc, VideoEncoder::Vulkan]);
-        assert!(candidates(Platform::MacOs, &rtx, ENCODES_HEVC, None).is_empty());
+        assert!(candidates(Platform::MacOs, &rtx, ENCODES_HEVC, None, WITH_LIBVA).is_empty());
+    }
+
+    #[test]
+    fn without_libva_va_api_and_quick_sync_are_refused_on_linux() {
+        let arc = gpu(0, "Intel(R) Arc(tm) A770 Graphics (DG2)", true, 0x56a0);
+        let (encoders, inits) = encoders_and_inits(candidates(
+            Platform::Linux,
+            &arc,
+            ENCODES_HEVC,
+            None,
+            WITHOUT_LIBVA,
+        ));
+        assert_eq!(
+            encoders,
+            [
+                VideoEncoder::Nvenc,
+                VideoEncoder::Vulkan,
+                VideoEncoder::Vaapi,
+                VideoEncoder::Qsv
+            ]
+        );
+        let refused = Err(WITHOUT_LIBVA.unwrap().to_owned());
+        assert_eq!(inits[2..], [refused.clone(), refused]);
+
+        // Quick Sync on Windows opens a Direct3D 11 adapter
+        let (encoders, _) = encoders_and_inits(candidates(
+            Platform::Windows,
+            &arc,
+            ENCODES_HEVC,
+            None,
+            WITHOUT_LIBVA,
+        ));
+        assert_eq!(encoders, [VideoEncoder::Nvenc, VideoEncoder::Vulkan]);
+    }
+
+    #[test]
+    fn a_linux_machine_that_lists_no_gpu_refuses_va_api_and_quick_sync_without_naming_a_gpu() {
+        let refused = libva_refusals_without_gpu(Platform::Linux, WITHOUT_LIBVA);
+        let encoders: Vec<(VideoEncoder, bool)> = (refused.iter())
+            .map(|refusal| (refusal.encoder, refusal.gpu.is_none()))
+            .collect();
+        assert_eq!(
+            encoders,
+            [(VideoEncoder::Vaapi, true), (VideoEncoder::Qsv, true)]
+        );
+        assert!(libva_refusals_without_gpu(Platform::Linux, WITH_LIBVA).is_empty());
+        assert!(libva_refusals_without_gpu(Platform::Windows, WITHOUT_LIBVA).is_empty());
     }
 
     #[test]
@@ -662,6 +786,7 @@ pub(super) mod tests {
             &rtx,
             VulkanEncode::Unlisted,
             Some(&its_adapter),
+            WITH_LIBVA,
         ));
         assert_eq!(
             encoders,
@@ -676,6 +801,7 @@ pub(super) mod tests {
             &rtx,
             VulkanEncode::Unlisted,
             Some(&PlatformDevice::Cuda(cuda(1, "NVIDIA GeForce RTX 3090"))),
+            WITH_LIBVA,
         ));
         assert_eq!(encoders, [VideoEncoder::Nvenc]);
         assert_eq!(inits, [expected_init(&["cuda=enc:1"])]);
@@ -686,6 +812,7 @@ pub(super) mod tests {
             &intel,
             VulkanEncode::Unlisted,
             Some(&node),
+            WITH_LIBVA,
         ));
         assert_eq!(encoders, [VideoEncoder::Vaapi, VideoEncoder::Qsv]);
         assert_eq!(

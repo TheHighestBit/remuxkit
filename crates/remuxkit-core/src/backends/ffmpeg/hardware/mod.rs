@@ -20,7 +20,7 @@ pub(crate) use step_encoder::{StepEncoder, step_encoder, step_encoders};
 use crate::backends::blocking_spawn_child;
 use crate::spec::VideoEncoder;
 use crate::tools::ToolProgram;
-use platform_devices::{PlatformDevice, paired_devices, platform_devices};
+use platform_devices::{PlatformDevice, missing_libva_reason, paired_devices, platform_devices};
 
 /// Why a GPU pick fails on a machine where ffmpeg finds no GPU
 const NO_GPU_LISTED: &str = "ffmpeg lists no GPU";
@@ -256,8 +256,8 @@ fn twin_name(name: &str) -> &str {
 
 /// The place in `names` of the first name that picks no GPU of `list_gpus`,
 /// with the reason. A name picks a GPU as `chosen_gpu` does. It runs one
-/// listing for every name. Once `cancel` is set, the listing stops and
-/// counts as failed
+/// listing for every name. An empty listing's reason names a missing libva.
+/// Once `cancel` is set, the listing stops and counts as failed
 pub(crate) fn unlisted_gpu(
     ffmpeg: &ToolProgram,
     names: &[&str],
@@ -269,7 +269,11 @@ pub(crate) fn unlisted_gpu(
 
     let listing = list_gpus(Platform::current(), ffmpeg, cancel);
     if listing.gpus.is_empty() {
-        return Some((0, NO_GPU_LISTED.to_owned()));
+        let reason = match missing_libva_reason() {
+            Some(libva) => format!("{NO_GPU_LISTED}. {libva}"),
+            None => NO_GPU_LISTED.to_owned(),
+        };
+        return Some((0, reason));
     }
 
     (names.iter().enumerate()).find_map(|(at, name)| {
