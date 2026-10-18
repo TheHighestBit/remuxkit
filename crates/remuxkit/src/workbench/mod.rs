@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use iced::widget::scrollable::AbsoluteOffset;
-use iced::widget::text::Wrapping;
 use iced::widget::{column, combo_box, container, operation, responsive, space, text};
 use iced::{Center, Event, Fill, Subscription, Task, event, mouse, padding, touch};
 use remuxkit_core::languages::tag_for;
@@ -12,7 +11,7 @@ use remuxkit_core::tools::DecodeOn;
 use crate::covers::Covers;
 use crate::files::{self, FileEntry, FileId, JobState, Probe};
 use crate::focus::{Area, Focus, TABLE};
-use crate::theme::{self, Element, Theme};
+use crate::theme::{self, Element};
 use crate::widgets;
 pub(crate) use crate::workbench::languages::Entry;
 
@@ -354,12 +353,12 @@ pub enum Message {
 const TRACKS: &str = "workbench.tracks";
 
 /// The pane's side padding, where the table's rows bring their own
-const SIDE: f32 = 18.0;
+pub const SIDE: f32 = 18.0;
 /// The film over the empty pane's words
 const EMPTY_GLYPH: f32 = 28.0;
 /// Inside the title box, so a name shown in its place sits where the
 /// box's text does
-const TITLE_PADDING: [f32; 2] = [4.0, 9.0];
+pub const TITLE_PADDING: [f32; 2] = [4.0, 9.0];
 
 /// Between the line of facts and the output map under it
 const MAP_GAP: f32 = 14.0;
@@ -402,7 +401,7 @@ pub fn view<'a>(
             // they come
             let facts = space().height(theme::text::SMALL * 1.3);
             let header = column![
-                container(heading(file.name())).padding(TITLE_PADDING),
+                container(widgets::pane_title(file.name())).padding(TITLE_PADDING),
                 facts
             ]
             .spacing(9);
@@ -417,7 +416,7 @@ pub fn view<'a>(
         // line of facts would start
         Probe::Failed(e) => container(
             column![
-                container(heading(file.name())).padding(TITLE_PADDING),
+                container(widgets::pane_title(file.name())).padding(TITLE_PADDING),
                 widgets::strip(files::describe(e), |t| t.danger)
             ]
             .spacing(9),
@@ -465,12 +464,4 @@ pub fn view<'a>(
             column![header, focus.region(Area::Workbench, TABLE, false, table)].into()
         }
     }
-}
-
-fn heading<'a>(s: String) -> text::Text<'a, Theme> {
-    text(s)
-        .size(theme::text::TITLE)
-        .font(theme::font::UI_SEMIBOLD)
-        .wrapping(Wrapping::WordOrGlyph)
-        .style(theme::text::soft)
 }

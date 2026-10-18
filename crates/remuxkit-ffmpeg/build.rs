@@ -229,9 +229,11 @@ fn emit_link_lines(bundle: &Path, link_txt: &str) {
     }
 }
 
-/// Writes the binaries' notices to notices.txt in OUT_DIR. lib.rs includes
-/// the file as `NOTICES`. A part that is missing is replaced by a line that
-/// says so
+/// Writes the binaries' notices to notices.txt in OUT_DIR, each part under a
+/// banner. lib.rs includes the file as `NOTICES`. A part that is missing is
+/// replaced by a line that says so. notice_parts.rs beside it holds each
+/// part's title and the byte range of its text, since a quoted licence can
+/// hold a line that looks like a banner
 fn write_notices(repo: &Path, target: &str, bundle: &Path) {
     let notices_dir = repo.join("ci").join("notices");
     let gpl = watched_text(&repo.join("COPYING"));
@@ -245,18 +247,28 @@ fn write_notices(repo: &Path, target: &str, bundle: &Path) {
             "Rust crates",
             crate_notices(repo, &notices_dir.join("crates"), target),
         ),
-        ("The Rust standard library", standard_library_notices()),
         ("Fonts", font_notices(repo, &notices_dir)),
     ];
 
-    let mut notices = watched_text(&notices_dir.join("header.txt"));
+    let rule = "=".repeat(80);
+    let mut notices = String::new();
+    let mut ranges = String::new();
     for (title, text) in parts {
-        let rule = "=".repeat(80);
-        notices.push_str(&format!("\n\n{rule}\n{title}\n{rule}\n\n{text}"));
+        notices.push_str(&format!("{rule}\n{title}\n{rule}\n\n"));
+        let start = notices.len();
+        notices.push_str(text.trim_matches('\n'));
+        ranges.push_str(&format!("    ({title:?}, {start}, {}),\n", notices.len()));
+        notices.push_str("\n\n");
     }
+
     let out_dir = env::var_os("OUT_DIR").expect("cargo sets OUT_DIR");
-    let path = Path::new(&out_dir).join("notices.txt");
-    fs::write(&path, notices).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+    for (name, contents) in [
+        ("notices.txt", notices.trim_end().to_owned() + "\n"),
+        ("notice_parts.rs", format!("&[\n{ranges}]\n")),
+    ] {
+        let path = Path::new(&out_dir).join(name);
+        fs::write(&path, contents).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+    }
 }
 
 /// Reads a file and makes cargo rerun this script when the file changes
@@ -278,7 +290,7 @@ fn push_file(notices: &mut String, name: &str, text: &str) {
 }
 
 /// The texts of the files in the bundle's `licences/` folder, each under its
-/// path, README.txt first. A copy of the GPL text is named, not repeated.
+/// path. A copy of the GPL text is named, not repeated.
 /// The files are not watched one by one: they come with the bundle's
 /// manifest, which cargo watches
 fn bundle_notices(bundle: &Path, gpl: &str) -> String {
@@ -292,8 +304,7 @@ fn bundle_notices(bundle: &Path, gpl: &str) -> String {
         );
     }
 
-    let readme = licences.join("README.txt");
-    files.sort_by(|a, b| (*a != readme, a).cmp(&(*b != readme, b)));
+    files.sort();
     let mut notices = String::new();
     for file in files {
         let name = file.strip_prefix(&licences).unwrap_or(&file);
@@ -364,43 +375,6 @@ fn crate_notices(repo: &Path, crates_dir: &Path, target: &str) -> String {
     watched_text(&path)
 }
 
-/// The toolchain's notices of Rust's standard library, as text
-fn standard_library_notices() -> String {
-    let sysroot = rust_sysroot();
-    let path = sysroot
-        .join("share")
-        .join("doc")
-        .join("rust")
-        .join("COPYRIGHT-library.html");
-    let Ok(html) = fs::read_to_string(&path) else {
-        // A distribution's rustc can keep its documents elsewhere
-        return format!(
-            "The Rust standard library is licensed under the MIT licence or the Apache \
-             License, Version 2.0. The toolchain at {} has no COPYRIGHT-library.html with \
-             its notices.\n",
-            sysroot.display()
-        );
-    };
-
-    println!("cargo:rerun-if-changed={}", path.display());
-    html_text(&html)
-}
-
-fn rust_sysroot() -> PathBuf {
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = process::Command::new(&rustc)
-        .args(["--print", "sysroot"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .unwrap_or_else(|| {
-            let rustc = Path::new(&rustc).display();
-            fail(format!("{rustc} --print sysroot failed"))
-        });
-
-    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
-}
-
 /// fonts.txt, then the licences of the fonts the GUI embeds
 fn font_notices(repo: &Path, notices_dir: &Path) -> String {
     let mut notices = watched_text(&notices_dir.join("fonts.txt"));
@@ -412,84 +386,6 @@ fn font_notices(repo: &Path, notices_dir: &Path) -> String {
     }
 
     notices
-}
-
-/// The text of an HTML page's body. Tags are dropped and entities are
-/// decoded. A run of blank lines becomes one blank line
-fn html_text(html: &str) -> String {
-    let body = (html.find("<body"))
-        .and_then(|start| html[start..].split_once('>'))
-        .map_or(html, |(_, body)| body);
-
-    let mut page = String::with_capacity(body.len());
-    let mut blank_lines = 0;
-    for line in decoded_entities(&without_tags(body))
-        .lines()
-        .map(str::trim_end)
-    {
-        blank_lines = if line.is_empty() { blank_lines + 1 } else { 0 };
-        if blank_lines < 2 {
-            page.push_str(line);
-            page.push('\n');
-        }
-    }
-
-    page
-}
-
-fn without_tags(html: &str) -> String {
-    let mut text = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(start) = rest.find('<') {
-        text.push_str(&rest[..start]);
-        rest = rest[start..].split_once('>').map_or("", |(_, after)| after);
-    }
-    text.push_str(rest);
-
-    text
-}
-
-/// `text` with its HTML entities, such as `&lt;` and `&#60;`, decoded
-fn decoded_entities(text: &str) -> String {
-    let mut decoded = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('&') {
-        decoded.push_str(&rest[..start]);
-        rest = &rest[start + 1..];
-        let entity =
-            (rest.split_once(';')).and_then(|(name, after)| Some((entity_character(name)?, after)));
-        match entity {
-            Some((character, after)) => {
-                decoded.push(character);
-                rest = after;
-            }
-            None => decoded.push('&'),
-        }
-    }
-    decoded.push_str(rest);
-
-    decoded
-}
-
-/// The character an HTML entity's name stands for, such as `lt` or `#60`
-fn entity_character(name: &str) -> Option<char> {
-    let character = match name {
-        "lt" => '<',
-        "gt" => '>',
-        "amp" => '&',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => ' ',
-        _ => {
-            let code = match name.strip_prefix("#x") {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => name.strip_prefix('#')?.parse().ok()?,
-            };
-            char::from_u32(code)?
-        }
-    };
-
-    Some(character)
 }
 
 fn fail(message: impl Display) -> ! {

@@ -51,7 +51,8 @@ pub fn lit(on: bool) -> fn(&Theme) -> Style {
     if on { edited } else { dim }
 }
 
-/// A transform's name. It is `text_soft` while the transform is off
+/// A transform's name, or a list row's title. It is `text_soft` while the
+/// transform is off or the row is not open
 pub fn name(on: bool) -> fn(&Theme) -> Style {
     if on { ink } else { soft }
 }

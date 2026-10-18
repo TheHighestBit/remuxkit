@@ -14,7 +14,9 @@ use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, mono};
 
 /// The stop of the card that adds files
-const ADD_FILES: Id = Id::new("rail.add_files");
+pub(super) const ADD_FILES: Id = Id::new("rail.add_files");
+/// The stop of the footer's `licences`
+const LICENCES: Id = Id::new("rail.licences");
 
 impl App {
     pub(super) fn files_rail(&self) -> Element<'_, Message> {
@@ -82,17 +84,9 @@ impl App {
         let removable = !matches!(file.job, Some(JobState::Running { .. }));
         let name = row![
             text(file.name())
-                .font(if active {
-                    theme::font::UI_MEDIUM
-                } else {
-                    theme::font::UI
-                })
+                .font(theme::font::row_title(active))
                 .wrapping(Wrapping::WordOrGlyph)
-                .style(theme::text::color(if active {
-                    |t| t.text
-                } else {
-                    |t| t.text_soft
-                }))
+                .style(theme::text::name(active))
                 .width(Fill),
             widgets::close()
                 .on_press_maybe(removable.then_some(Message::Remove(file.id)))
@@ -146,7 +140,8 @@ impl App {
     }
 
     /// Under a hairline at the rail's foot: the tools, a spinner while they
-    /// are checked, and why they cannot be used
+    /// are checked, and why they cannot be used. `licences` at its end opens
+    /// the licences
     fn tools_footer(&self) -> Element<'_, Message> {
         let line = |s: &str| {
             mono(s.to_owned())
@@ -168,8 +163,17 @@ impl App {
             }
             Some(Err(e)) => widgets::strip(describe(e), |t| t.warning),
         };
+        let licences = button(mono("licences".to_owned()).size(theme::text::SMALL))
+            .on_press(Message::OpenLicences)
+            .padding(0)
+            .style(theme::button::ghost);
+        let footer = row![
+            container(status).width(Fill),
+            self.focus.control(Area::Rail, LICENCES, licences),
+        ]
+        .spacing(8);
 
-        column![widgets::hairline(|t| t.border_subtle), status]
+        column![widgets::hairline(|t| t.border_subtle), footer]
             .spacing(10)
             .into()
     }

@@ -131,11 +131,7 @@ fn queue_row<'a>(
                 text(file.name())
                     .size(theme::text::SMALL)
                     .wrapping(Wrapping::None)
-                    .style(theme::text::color(if active {
-                        |t| t.text
-                    } else {
-                        |t| t.text_soft
-                    })),
+                    .style(theme::text::name(active)),
             )
             .width(Fill)
             .clip(true),

@@ -11,6 +11,42 @@ pub const FFMPEG_VERSION: &str = env!("REMUXKIT_FFMPEG_VERSION");
 /// and embed follow
 pub const NOTICES: &str = include_str!(concat!(env!("OUT_DIR"), "/notices.txt"));
 
+/// The copyright and licence lines of the binaries, worded as the GNU
+/// Coding Standards word them for `--version`
+pub const LICENCE_LINES: &str = "Copyright (C) 2026 the remuxkit authors
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>
+This is free software: you are free to change and redistribute it.
+There is NO WARRANTY, to the extent permitted by law.";
+
+/// Each part of [`NOTICES`]: its title, then the byte range of its text
+const NOTICE_PART_RANGES: &[(&str, usize, usize)] =
+    include!(concat!(env!("OUT_DIR"), "/notice_parts.rs"));
+
+/// A part of [`NOTICES`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoticePart {
+    /// The title on the part's banner
+    pub title: &'static str,
+    /// The part's text, without the blank lines around it
+    pub text: &'static str,
+}
+
+/// The parts of [`NOTICES`], in order
+pub fn notice_parts() -> Vec<NoticePart> {
+    (NOTICE_PART_RANGES.iter())
+        .map(|&(title, start, end)| NoticePart {
+            title,
+            text: &NOTICES[start..end],
+        })
+        .collect()
+}
+
+/// The path in `line` when `line` heads a file the notices quote, as
+/// `--- <path> ---`
+pub fn quoted_file(line: &str) -> Option<&str> {
+    line.strip_prefix("--- ")?.strip_suffix(" ---")
+}
+
 /// The path of the bundle's `remuxkit-ffmpeg-tool`. It is a C program that
 /// runs a `LinkedTool` on its selector. Test binaries have libtest's
 /// `main`, so they cannot start themselves as a tool
@@ -132,7 +168,6 @@ mod tests {
             "--- x265/COPYING ---",
             "--- ffmpeg/MODIFIED.txt ---",
             "--- permissive-notices.txt ---",
-            "Copyright notices for The Rust Standard Library",
             "--- crates/remuxkit/fonts/OFL.txt ---",
             "Cantarell",
             "Lucide Icons and Contributors",
@@ -140,10 +175,31 @@ mod tests {
         for part in parts {
             assert!(NOTICES.contains(part), "the notices lack {part}");
         }
+    }
 
-        // Rust's notices come as HTML
-        for markup in ["<p>", "</pre>", "&#"] {
-            assert!(!NOTICES.contains(markup), "the notices hold {markup}");
+    #[test]
+    fn notices_part_at_each_banner() {
+        let parts = notice_parts();
+        let titles: Vec<&str> = parts.iter().map(|part| part.title).collect();
+        assert_eq!(
+            titles,
+            [
+                "The GNU General Public License, version 3",
+                "ffmpeg and the libraries it links",
+                "Rust crates",
+                "Fonts",
+            ]
+        );
+
+        let gpl = parts[0].text.trim_start();
+        assert!(
+            gpl.starts_with("GNU GENERAL PUBLIC LICENSE"),
+            "{:?}",
+            gpl.lines().next()
+        );
+        for part in &parts {
+            let trimmed = !part.text.starts_with('\n') && !part.text.ends_with('\n');
+            assert!(trimmed, "{}", part.title);
         }
     }
 }

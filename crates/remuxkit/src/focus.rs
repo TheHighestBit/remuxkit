@@ -12,6 +12,8 @@ pub const RAIL: Id = Id::new("focus.rail");
 /// The stop of the QUEUE pane's list. Its keys change the open file and
 /// reorder the queue
 pub const QUEUE: Id = Id::new("focus.queue");
+/// The stop of the licences' text. Its keys scroll it
+pub const LICENCES_TEXT: Id = Id::new("focus.licences_text");
 
 /// The part of the window a stop is in
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +77,7 @@ impl Focus {
     }
 
     /// The focus on the list region `id` in `area`: the rail's files or the
-    /// queue's. The list comes after its area's one button
+    /// queue's. The list comes after its area's first button
     pub fn list(id: Id, area: Area, seen: Seen) -> Focus {
         Focus {
             at: id,

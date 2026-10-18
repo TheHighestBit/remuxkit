@@ -8,9 +8,11 @@ use iced::widget::operation;
 use super::{App, Message, rail_row_id};
 use crate::files::{FileId, Probe};
 use crate::focus::{
-    Area, Focus, FocusMove, QUEUE, RAIL, Seen, TABLE, focus_move, next_stop, stand_in,
+    Area, Focus, FocusMove, LICENCES_TEXT, QUEUE, RAIL, Seen, TABLE, focus_move, next_stop,
+    stand_in,
 };
 use crate::jobs;
+use crate::licences;
 use crate::widgets::reveal;
 use crate::widgets::stop::{DrawnStop, StopKind, StopWalk, pressed, stops};
 use crate::workbench::{self, TableKey, table_key};
@@ -276,6 +278,18 @@ impl App {
             return self.on_file_list_key(list, key);
         }
 
+        if self.focus.holds(&LICENCES_TEXT) {
+            let Some(key) = licences::text_key(&key, modifiers) else {
+                return Task::none();
+            };
+            if self.focus.seen == Seen::Hidden {
+                return self.show_focus(drawn);
+            }
+
+            self.focus.seen = Seen::Shown;
+            return self.handle(Message::Licences(licences::Message::TextKey(key)));
+        }
+
         if self.focus.on_table() {
             let Some(key) = table_key(&key, modifiers) else {
                 return Task::none();
@@ -361,25 +375,25 @@ impl App {
         Task::batch([focused, shown])
     }
 
-    /// Escape closes PROCESSING and gives the focus to the table. Without
-    /// PROCESSING it gives the focus to the table too. On the table it
-    /// hides the focus
+    /// Escape closes the licences or PROCESSING and gives the focus to the
+    /// table. Without either it gives the focus to the table too. On the
+    /// table it hides the focus
     fn escape(&mut self) -> Task<Message> {
         let seen_after = match self.focus.seen {
             Seen::Hidden => Seen::Hidden,
             Seen::Shown | Seen::Placed => Seen::Shown,
         };
+        if self.licences.take().is_some() {
+            return self.focus_table(seen_after);
+        }
+
         if self.workbench.pane().is_some() {
             self.focus = Focus::table(seen_after);
             return self.handle(Message::Workbench(workbench::Message::Processing(None)));
         }
 
         if !self.focus.on_table() {
-            self.focus = Focus::table(seen_after);
-            return match seen_after {
-                Seen::Shown => self.handle(Message::Workbench(workbench::Message::PlaceCursor)),
-                Seen::Placed | Seen::Hidden => Task::none(),
-            };
+            return self.focus_table(seen_after);
         }
 
         self.focus.seen = Seen::Hidden;
@@ -438,6 +452,48 @@ impl App {
         }
     }
 
+    /// Opens the licences, which close PROCESSING. Opened from the keys,
+    /// they take the focus to their text
+    pub(super) fn open_licences(&mut self) -> Task<Message> {
+        self.licences.get_or_insert_default();
+        let closed = match self.workbench.pane() {
+            Some(_) => self.handle(Message::Workbench(workbench::Message::Processing(None))),
+            None => Task::none(),
+        };
+
+        match self.focus.seen {
+            Seen::Shown => Task::batch([closed, operate(stops()).map(Message::EnterLicences)]),
+            Seen::Placed | Seen::Hidden => closed,
+        }
+    }
+
+    /// The licences opened from the keys. The focus goes to their text
+    pub(super) fn on_enter_licences(&mut self, walk: StopWalk) -> Task<Message> {
+        match walk.stops.iter().find(|s| s.id == LICENCES_TEXT) {
+            Some(text) => self.move_to(text.clone()),
+            None => Task::none(),
+        }
+    }
+
+    /// Closes the licences. A focus in them goes to the table
+    pub(super) fn close_licences(&mut self) -> Task<Message> {
+        if self.licences.take().is_none() || self.focus.area != Area::Workbench {
+            return Task::none();
+        }
+
+        self.focus_table(self.focus.seen)
+    }
+
+    /// Gives the focus to the table. A focus that shows shows on the
+    /// table's cursor
+    fn focus_table(&mut self, seen: Seen) -> Task<Message> {
+        self.focus = Focus::table(seen);
+        match seen {
+            Seen::Shown => self.handle(Message::Workbench(workbench::Message::PlaceCursor)),
+            Seen::Placed | Seen::Hidden => Task::none(),
+        }
+    }
+
     /// PROCESSING opened from the keys. The focus goes to its first
     /// control after `back`
     pub(super) fn on_enter_processing(&mut self, walk: StopWalk) -> Task<Message> {
@@ -467,15 +523,9 @@ impl App {
             return Task::batch([task, operate(stops()).map(Message::EnterProcessing)]);
         }
 
-        self.focus = Focus::table(self.focus.seen);
+        let placed = self.focus_table(self.focus.seen);
 
-        match self.focus.seen {
-            Seen::Shown => {
-                let place = self.handle(Message::Workbench(workbench::Message::PlaceCursor));
-                Task::batch([task, place])
-            }
-            Seen::Placed | Seen::Hidden => task,
-        }
+        Task::batch([task, placed])
     }
 
     /// Acts on a key of the rail's list or the queue's. Moving in a list
@@ -694,6 +744,31 @@ mod tests {
         };
         press(&mut app, Named::Space);
         assert_eq!(at(&app), (APPLY, Seen::Shown));
+    }
+
+    #[test]
+    fn escape_and_an_opened_file_close_the_licences() {
+        let mut app = App::new(Tools::default());
+        let _ = app.update(Message::OpenLicences);
+        assert!(app.licences.is_some());
+        app.focus = Focus {
+            at: LICENCES_TEXT,
+            area: Area::Workbench,
+            place: 0,
+            seen: Seen::Shown,
+        };
+        press(&mut app, Named::Escape);
+        assert!(app.licences.is_none());
+        assert_eq!(
+            at(&app),
+            (TABLE, Seen::Shown),
+            "the focus goes to the table"
+        );
+
+        let _ = app.update(Message::OpenLicences);
+        let (file, _) = app.files.open("m/in.mkv".into());
+        let _ = app.update(Message::Select(file));
+        assert!(app.licences.is_none(), "the file shows in their place");
     }
 
     #[test]

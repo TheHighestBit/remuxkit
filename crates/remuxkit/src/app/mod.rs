@@ -18,6 +18,7 @@ use crate::covers::{Cover, CoverKey, Covers};
 use crate::files::{FileEntry, FileId, Files, JobState, Probe};
 use crate::focus::{Focus, Seen};
 use crate::jobs;
+use crate::licences;
 use crate::theme::{self, Element, Theme};
 use crate::widgets::stop::{DrawnStop, StopWalk};
 use crate::workbench;
@@ -85,6 +86,8 @@ pub struct App {
     /// The window was closed; the app exits once no job is running
     closing: bool,
     workbench: workbench::State,
+    /// Shown in the workbench's place while open
+    licences: Option<licences::State>,
     covers: Covers,
     focus: Focus,
 }
@@ -165,6 +168,11 @@ pub enum Message {
     Placed(Option<DrawnStop>),
     /// PROCESSING opened from the keys, with the window's stops as drawn
     EnterProcessing(StopWalk),
+    /// The rail's `licences`
+    OpenLicences,
+    Licences(licences::Message),
+    /// The licences opened from the keys, with the window's stops as drawn
+    EnterLicences(StopWalk),
 }
 
 #[derive(Debug, Clone)]
@@ -231,6 +239,7 @@ impl App {
             dialog_open: false,
             closing: false,
             workbench: workbench::State::default(),
+            licences: None,
             covers: Covers::default(),
             focus: Focus::default(),
         }
@@ -336,21 +345,25 @@ impl App {
         container(panes).style(theme::container::frame).into()
     }
 
+    /// The open file, or the licences in its place
     fn workbench(&self) -> Element<'_, Message> {
-        container(
-            workbench::view(
+        let content = match &self.licences {
+            Some(licences) => licences::view(licences, &self.focus).map(Message::Licences),
+            None => workbench::view(
                 self.active_file(),
                 &self.workbench,
                 &self.covers,
                 &self.focus,
             )
             .map(Message::Workbench),
-        )
-        .width(Fill)
-        .height(Fill)
-        .padding(padding::top(PANE_TOP).right(DIVIDER_INSET))
-        .style(theme::container::workbench)
-        .into()
+        };
+
+        container(content)
+            .width(Fill)
+            .height(Fill)
+            .padding(padding::top(PANE_TOP).right(DIVIDER_INSET))
+            .style(theme::container::workbench)
+            .into()
     }
 
     fn job_rail(&self) -> Element<'_, Message> {

@@ -3,6 +3,7 @@ mod progress;
 mod theme;
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use clap::Parser;
 use remuxkit_core::probe::TrackKind;
@@ -12,24 +13,23 @@ use remuxkit_core::spec::{
     VideoEncode, VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::{DecodeOn, Tools, platform_encoders};
+use remuxkit_ffmpeg::LICENCE_LINES;
 
 /// What `--version` prints after the program's name. The GNU Coding
 /// Standards ask for the copyright and licence lines after the version.
 /// `-V` prints the version alone
-const LONG_VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "\nCopyright (C) 2026 the remuxkit authors",
-    "\nLicense GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>",
-    "\nThis is free software: you are free to change and redistribute it.",
-    "\nThere is NO WARRANTY, to the extent permitted by law.",
-    "\n`remuxkit-cli licences` prints the notices of what remuxkit's binaries link and embed."
-);
+static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
+    let version = env!("CARGO_PKG_VERSION");
+    let licences = "`remuxkit-cli licences` prints the notices of what remuxkit's binaries link \
+                    and embed.";
+    format!("{version}\n{LICENCE_LINES}\n{licences}")
+});
 
 #[derive(Parser)]
 #[allow(clippy::large_enum_variant)]
 #[command(
     version,
-    long_version = LONG_VERSION,
+    long_version = LONG_VERSION.as_str(),
     about = "A toolkit for working with video files"
 )]
 enum Cli {

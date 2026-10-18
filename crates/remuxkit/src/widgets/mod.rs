@@ -24,6 +24,15 @@ pub use spinner::{Clock, spinner};
 
 use crate::theme::{self, Element, Theme};
 
+/// A pane's title: the open file's name, or `Licences`
+pub fn pane_title<'a>(s: String) -> text::Text<'a, Theme> {
+    text(s)
+        .size(theme::text::TITLE)
+        .font(theme::font::UI_SEMIBOLD)
+        .wrapping(Wrapping::WordOrGlyph)
+        .style(theme::text::soft)
+}
+
 /// A fact in a colour. `tip` carries the hover tooltip
 pub struct Chip {
     label: String,

@@ -16,7 +16,8 @@ impl Catalog for Theme {
     }
 }
 
-/// A glyph that keeps out of the way until hovered: a row's ×, ✎, ↺
+/// A glyph or a word that keeps out of the way until hovered: a row's ×,
+/// ✎, ↺, the rail's `licences`
 pub fn ghost(theme: &Theme, status: Status) -> Style {
     Style {
         text_color: match status {
@@ -112,7 +113,8 @@ pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
     }
 }
 
-/// A row in the file rail or the queue; the active one is raised
+/// A row in the file rail, the queue or the licences' list; the active one
+/// is raised
 pub fn rail_row(active: bool, ringed: bool) -> impl Fn(&Theme, Status) -> Style {
     move |theme, status| {
         let hovered = matches!(status, Status::Hovered | Status::Pressed);

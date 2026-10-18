@@ -38,8 +38,6 @@ const STEP_NUMBER: f32 = 16.0;
 const STEP_GAP: f32 = 8.0;
 /// Where a step's title starts, past its glyph and its number
 const STEP_TITLE_X: f32 = STEP_MARKER + STEP_GAP + STEP_NUMBER + STEP_GAP;
-/// The advance of every mono glyph, in em
-const MONO_ADVANCE: f32 = 0.6;
 /// Between a section's heading and what the section holds
 const SECTION_GAP: f32 = 6.0;
 /// Between stacked strips, and between a heading and the first of them
@@ -672,7 +670,7 @@ fn facts_grid<'a>(facts: Vec<Fact>) -> Element<'a, Message> {
         .map(|(_, value, _)| value.chars().count())
         .max()
         .unwrap_or(0);
-    let values = (longest as f32 * MONO_ADVANCE * theme::text::SMALL).ceil();
+    let values = (longest as f32 * theme::font::MONO_ADVANCE * theme::text::SMALL).ceil();
 
     column(facts.into_iter().map(|(label, value, color)| {
         row![

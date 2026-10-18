@@ -6,6 +6,7 @@ mod covers;
 mod files;
 mod focus;
 mod jobs;
+mod licences;
 mod theme;
 mod widgets;
 mod workbench;

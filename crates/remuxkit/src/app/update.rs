@@ -17,12 +17,15 @@ use super::dialogs::{
     confirm_quit, pick_attachments, pick_extra, pick_extract, pick_files, pick_hdr_file,
     pick_output,
 };
+use super::rail::ADD_FILES;
 use super::{App, JobUpdate, Message};
 use crate::covers::{self, CoverKey};
 use crate::files::{
     self, CropDetection, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run, Session,
 };
+use crate::focus::{Area, Focus, RAIL};
 use crate::jobs;
+use crate::licences;
 use crate::workbench;
 
 impl App {
@@ -35,6 +38,13 @@ impl App {
             Message::Pressed => self.on_press(),
             Message::Placed(found) => self.on_placed(found),
             Message::EnterProcessing(stops) => self.on_enter_processing(stops),
+            Message::OpenLicences => self.open_licences(),
+            Message::Licences(licences::Message::Close) => self.close_licences(),
+            Message::Licences(message) => match &mut self.licences {
+                Some(licences) => licences.update(message).map(Message::Licences),
+                None => Task::none(),
+            },
+            Message::EnterLicences(stops) => self.on_enter_licences(stops),
             Message::ToolsChecked(result) => {
                 self.tools_check = Some(result);
                 Task::none()
@@ -81,7 +91,8 @@ impl App {
             }
             Message::Select(id) => {
                 self.active = Some(id);
-                self.load_covers(id)
+                let closed = self.close_licences();
+                Task::batch([closed, self.load_covers(id)])
             }
             Message::Remove(id) => {
                 let running = self
@@ -105,6 +116,17 @@ impl App {
                 }
                 self.queue.retain(|q| *q != id);
                 self.files.remove(id);
+                // the gone list's place in the rail is `licences`, so the
+                // focus goes to the card that adds files instead
+                if self.files.iter().next().is_none() && self.focus.holds(&RAIL) {
+                    self.focus = Focus {
+                        at: ADD_FILES,
+                        area: Area::Rail,
+                        place: 0,
+                        seen: self.focus.seen,
+                    };
+                }
+
                 Task::none()
             }
             Message::PaneResized(pane_grid::ResizeEvent { split, ratio }) => {
@@ -939,21 +961,23 @@ impl App {
     }
 
     fn open_files(&mut self, files: Vec<PathBuf>) -> Task<Message> {
-        let mut probes = Vec::new();
+        let mut tasks = Vec::new();
         for path in files {
             let (id, needs_probe) = self.files.open(path.clone());
+            // the first file opens in the licences' place
             if self.active.is_none() {
                 self.active = Some(id);
+                tasks.push(self.close_licences());
             }
 
             if needs_probe {
-                probes.push(self.probe(path, Some(Message::Probing(id)), move |r| {
+                tasks.push(self.probe(path, Some(Message::Probing(id)), move |r| {
                     Message::Probed(id, r)
                 }));
             }
         }
 
-        Task::batch(probes)
+        Task::batch(tasks)
     }
 
     /// Probe `path` once a slot is free, saying so with `started`.

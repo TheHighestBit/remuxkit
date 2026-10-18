@@ -16,6 +16,13 @@ pub const UI_ITALIC: Font = Font {
 };
 
 pub const MONO: Font = Font::with_name("IBM Plex Mono");
+/// The advance of every mono glyph, in em
+pub const MONO_ADVANCE: f32 = 0.6;
+/// A list row's title: medium while its row is open
+pub fn row_title(open: bool) -> Font {
+    if open { UI_MEDIUM } else { UI }
+}
+
 /// The glyphs in [`super::icon`]
 pub const ICON: Font = Font::with_name("lucide");
 

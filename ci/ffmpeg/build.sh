@@ -714,18 +714,6 @@ EOF
 cat > "$next/licences/ffmpeg/IJG.txt" <<EOF
 This software is based in part on the work of the Independent JPEG Group.
 EOF
-cat > "$next/licences/README.txt" <<EOF
-Each folder holds a library's own licence texts.
-
-permissive-notices.txt holds the notice of every BSD, MIT, ISC or IJG file
-that the build compiles, or that a compiled file includes: ffmpeg's, and
-those of the libraries built with Ninja (all but zimg, whose files are all
-under its COPYING). It also holds the licence files of code those
-libraries bundle in folders of their own, such as SVT-AV1's fastfeat.
-Header-only libraries without a licence file of their own, such as
-nv-codec-headers, have their notices in their headers, so they are there
-too.
-EOF
 ninja_builds=(opus=opus svt-av1=svt-av1 dav1d=dav1d x265=x265/8bit x265=x265/10bit x265=x265/12bit)
 case $platform in
   windows) ninja_builds+=(zlib=zlib libvpl=libvpl) ;;

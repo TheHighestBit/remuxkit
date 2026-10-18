@@ -34,8 +34,8 @@ const TOTAL_WIDTH: f32 = 210.0;
 const TOTAL_GAP: f32 = 12.0;
 /// The room a label keeps on either side inside its block
 const LABEL_PAD: f32 = 6.0;
-/// A mono glyph's advance at the label size, 0.6 em
-const ADVANCE: f32 = 0.6 * theme::text::MICRO;
+/// A mono glyph's advance at the label size
+const ADVANCE: f32 = theme::font::MONO_ADVANCE * theme::text::MICRO;
 /// The thickness of a block's top and bottom edges
 const EDGE: f32 = 2.0;
 
