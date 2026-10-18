@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::encode::{Candidate, PassedTrial, VulkanEncode, candidate, encoder_fits_vendor, trial};
@@ -9,6 +8,7 @@ use super::{ListedGpu, NO_GPU_LISTED, Platform, chosen_gpu, list_gpus, read_gpu_
 use crate::backends::ffmpeg::video_encoder_args::device_args;
 use crate::job::JobError;
 use crate::spec::{CodecEncoder, VideoEncoder};
+use crate::tools::ToolProgram;
 
 /// What encodes a step's picture, once the step has started
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,13 +47,13 @@ impl StepEncoder {
 }
 
 /// The device arguments, the job's name and the Vulkan quality level of
-/// `encoder`, for a step that starts now. ffmpeg runs from the path `ffmpeg`. A CPU encoder opens no
-/// device. A GPU encoder runs on the GPU `encode_gpus` names for it, else
-/// on its default GPU. Fails with `JobError::EncodeGpu` when no GPU tried
-/// can encode. A resolve that fails once `cancel` is set fails with
+/// `encoder`, for a step that starts now. A CPU encoder opens no device. A
+/// GPU encoder runs on the GPU `encode_gpus` names for it, else on its
+/// default GPU. Fails with `JobError::EncodeGpu` when no GPU tried can
+/// encode. A resolve that fails once `cancel` is set fails with
 /// `JobError::Cancelled`
 pub(crate) fn step_encoder(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     encode_gpus: &BTreeMap<VideoEncoder, String>,
     encoder: CodecEncoder,
     cancel: &AtomicBool,
@@ -80,7 +80,7 @@ pub(crate) fn step_encoder(
 /// picks. Its name lists each of `encoders` once. Validate allows one GPU
 /// encoder in a file. Each other encoder is then the CPU's
 pub(crate) fn step_encoders(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     encode_gpus: &BTreeMap<VideoEncoder, String>,
     opened: CodecEncoder,
     encoders: &[CodecEncoder],
@@ -111,18 +111,18 @@ fn library_name(encoder: CodecEncoder) -> String {
     )
 }
 
-/// The GPU that `encoder` encodes HEVC on, with the arguments that open
-/// it and the Vulkan quality level. ffmpeg runs from the path `ffmpeg`.
-/// `wanted` names the GPU, as `Tools::encode_gpus` holds it. It lists the
-/// GPUs as `list_gpus` does. Vulkan also reads the encode probe of each
-/// GPU it tries. The trials run on the GPUs `passing_gpu` picks. Fails
-/// with the reason of each GPU tried.
+/// The GPU that `encoder` encodes HEVC on, with the arguments that open it
+/// and the Vulkan quality level. `wanted` names the GPU, as
+/// `Tools::encode_gpus` holds it. It lists the GPUs as `list_gpus` does.
+/// Vulkan also reads the encode probe of each GPU it tries. The trials run
+/// on the GPUs `passing_gpu` picks. Fails with the reason of each GPU
+/// tried.
 ///
 /// VideoToolbox runs one trial with no GPU, since it picks its own GPU.
 /// `wanted` goes unread for VideoToolbox. Once `cancel` is set, a running
 /// probe stops and counts as failed
 fn hardware_encoder(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     encoder: VideoEncoder,
     wanted: Option<&str>,
     cancel: &AtomicBool,
@@ -428,7 +428,7 @@ mod tests {
                 codec,
             };
             // no ffmpeg runs
-            let ffmpeg = Path::new("no ffmpeg here");
+            let ffmpeg = &ToolProgram::External("no ffmpeg here".into());
             step_encoder(ffmpeg, &BTreeMap::new(), encoder, &AtomicBool::new(false)).unwrap()
         };
 
@@ -449,7 +449,7 @@ mod tests {
             ..x265
         };
         // no ffmpeg runs
-        let ffmpeg = Path::new("no ffmpeg here");
+        let ffmpeg = &ToolProgram::External("no ffmpeg here".into());
         let cancel = AtomicBool::new(false);
         let encoders = [x265, svt_av1, x265];
         let resolved = step_encoders(ffmpeg, &BTreeMap::new(), x265, &encoders, &cancel);
@@ -473,7 +473,7 @@ mod tests {
             encoder,
             codec: VideoCodec::Hevc,
         };
-        let ffmpeg = Path::new("no ffmpeg here");
+        let ffmpeg = &ToolProgram::External("no ffmpeg here".into());
         let resolved =
             |cancel| step_encoder(ffmpeg, &BTreeMap::new(), encoder, &AtomicBool::new(cancel));
 

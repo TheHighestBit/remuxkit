@@ -14,8 +14,8 @@ use crate::spec::{
     DolbyVision, DvTarget, FelUse, Hdr10Plus, Intents, RemuxSpec, TrackRef, TrackSync,
     TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
 };
-use crate::testing::{dev_tools, gpu_encoders, gpu_lock, nvenc_encode, run_tool};
-use crate::tools::Tools;
+use crate::testing::{dev_tools, gpu_encoders, gpu_lock, nvenc_encode, run_mkvmerge, run_tool};
+use crate::tools::{ToolProgram, Tools};
 
 const VIDEO: TrackRef = TrackRef::input(0);
 
@@ -44,7 +44,7 @@ async fn a_gpu_encoder_that_cannot_start_fails_the_step_before_ffmpeg_runs() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("out.hevc");
     let (mut ctx, mut rx) = TestCtx::new();
-    ctx.tools.ffmpeg = dir.path().join("no-ffmpeg");
+    ctx.tools.ffmpeg = ToolProgram::External(dir.path().join("no-ffmpeg"));
 
     let outcome = nvenc_step(&output).run(&ctx.borrow()).await;
     match outcome {
@@ -91,7 +91,7 @@ fn hanging_ffmpeg(dir: &Path) -> PathBuf {
 async fn cancel_stops_the_resolve_of_a_gpu_encoder() {
     let dir = tempfile::tempdir().unwrap();
     let (mut ctx, _rx) = TestCtx::new();
-    ctx.tools.ffmpeg = hanging_ffmpeg(dir.path());
+    ctx.tools.ffmpeg = ToolProgram::External(hanging_ffmpeg(dir.path()));
     let step = nvenc_step(&dir.path().join("out.hevc"));
     let started = dir.path().join(STARTED);
 
@@ -132,7 +132,7 @@ fn dolby_vision_source(tools: &Tools, dir: &Path) -> PathBuf {
     run_tool(&tools.ffmpeg, &args);
     let source = dir.join("source.mkv");
     let video_source = text(&video.join("source.mkv"));
-    run_tool(
+    run_mkvmerge(
         &tools.mkvmerge,
         &["-q", "-o", &text(&source), &video_source, &audio],
     );

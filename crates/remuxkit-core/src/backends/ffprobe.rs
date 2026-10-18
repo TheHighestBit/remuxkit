@@ -1,13 +1,13 @@
 use std::path::Path;
 
-use super::{TOOL_TIMEOUT, absolute_input, command, output_within};
+use super::{TOOL_TIMEOUT, absolute_input, output_within};
 use crate::error::{AvError, ProbeError};
 use crate::tools::Tools;
 
 /// Run ffprobe with `args` on `input`, returning its stdout. Non-zero
 /// exits become [`ProbeError::Exit`] via the `-show_error` section
 pub(crate) async fn run(tools: &Tools, args: &[&str], input: &Path) -> Result<Vec<u8>, ProbeError> {
-    let mut cmd = command(&tools.ffprobe);
+    let mut cmd = tools.ffprobe.command();
     cmd.args(args).arg(absolute_input(input));
     let output = output_within(TOOL_TIMEOUT, &mut cmd)
         .await

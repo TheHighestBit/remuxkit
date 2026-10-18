@@ -16,12 +16,33 @@ use crate::probe::{
 use crate::spec::{
     HdrMetadataFiles, NvencPreset, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
-use crate::tools::{DecodeOn, Tools};
+use crate::tools::{DecodeOn, LinkedTool, ToolProgram, Tools};
 
 pub use crate::dovi::{Nal, NalBuf, Stream, StreamBuf, Unit};
 
+/// The bundle's helper as ffmpeg
+pub fn ffmpeg() -> ToolProgram {
+    bundle_helper(LinkedTool::Ffmpeg)
+}
+
+/// The bundle's helper as ffprobe
+pub fn ffprobe() -> ToolProgram {
+    bundle_helper(LinkedTool::Ffprobe)
+}
+
+fn bundle_helper(tool: LinkedTool) -> ToolProgram {
+    ToolProgram::Linked {
+        exe: remuxkit_ffmpeg::TEST_HELPER.into(),
+        tool,
+    }
+}
+
 /// A tool in the repo's `tools/`, when it is there
 pub fn dev_tool(name: &str) -> Option<PathBuf> {
+    assert!(
+        !matches!(name, "ffmpeg" | "ffprobe"),
+        "the tests run the linked {name} through `testing::{name}()`"
+    );
     let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tools")
         .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
@@ -76,13 +97,13 @@ pub fn gpu_lock() -> MutexGuard<'static, ()> {
     GPU.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The tools in the repo's `tools/`. A tool that is not there has an
-/// empty path
+/// ffmpeg and ffprobe from the bundle's helper, and the other tools in the
+/// repo's `tools/`. A tool that is not there has an empty path
 pub fn dev_tools() -> Tools {
     let tool = |name| dev_tool(name).unwrap_or_default();
     Tools {
-        ffprobe: tool("ffprobe"),
-        ffmpeg: tool("ffmpeg"),
+        ffprobe: ffprobe(),
+        ffmpeg: ffmpeg(),
         mkvmerge: tool("mkvmerge"),
         mkvpropedit: tool("mkvpropedit"),
         mkvextract: tool("mkvextract"),
@@ -97,7 +118,7 @@ pub fn dev_tools() -> Tools {
 /// track 1, and mono AC-3 its track 2. The video lasts `video_secs`, and
 /// the audio `audio_secs`
 pub fn mpeg4_ac3_file(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     mkvmerge: &Path,
     dir: &Path,
     video_secs: u32,
@@ -110,7 +131,7 @@ pub fn mpeg4_ac3_file(
     let inputs = ["-f", "lavfi", "-i", &video, "-f", "lavfi", "-i", &audio];
     let codecs = ["-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "192k", &raw];
     run_tool(ffmpeg, &[&["-v", "error"], &inputs[..], &codecs].concat());
-    run_tool(mkvmerge, &["-q", "-o", &text(&input), &raw]);
+    run_mkvmerge(mkvmerge, &["-q", "-o", &text(&input), &raw]);
 
     input
 }
@@ -118,11 +139,11 @@ pub fn mpeg4_ac3_file(
 /// Writes `letterboxed.mkv` into `dir` and returns its path. A picture of
 /// 320 by 180 sits between a black bar of 30 rows above it and one below
 /// it. It lasts 4 seconds
-pub fn letterboxed_file(ffmpeg: &Path, dir: &Path) -> PathBuf {
+pub fn letterboxed_file(ffmpeg: &ToolProgram, dir: &Path) -> PathBuf {
     let file = dir.join("letterboxed.mkv");
     let picture = "testsrc2=size=320x180:rate=25:duration=4,pad=320:240:0:30";
     let source = ["-v", "error", "-y", "-f", "lavfi", "-i", picture];
-    let encoder = ["-c:v", "libx264", "-preset", "ultrafast"];
+    let encoder = ["-c:v", "mpeg4", "-q:v", "2"];
     let file_text = file.to_string_lossy();
     run_tool(ffmpeg, &[&source[..], &encoder, &[&file_text]].concat());
 
@@ -133,7 +154,12 @@ pub fn letterboxed_file(ffmpeg: &Path, dir: &Path) -> PathBuf {
 /// 24000/1001 frames a second. `picture_filters` run after the picture's
 /// format. `output_options` come after the encoder's options, ahead of
 /// the file
-pub fn hevc_source(ffmpeg: &Path, picture_filters: &[&str], output_options: &[&str], to: &Path) {
+pub fn hevc_source(
+    ffmpeg: &ToolProgram,
+    picture_filters: &[&str],
+    output_options: &[&str],
+    to: &Path,
+) {
     let picture = "testsrc2=size=128x72:rate=24000/1001,format=yuv420p10le";
     let picture = [&[picture][..], picture_filters].concat().join(",");
     let to = to.to_string_lossy();
@@ -148,13 +174,14 @@ pub fn hevc_source(ffmpeg: &Path, picture_filters: &[&str], output_options: &[&s
 /// log. Returns the log when ffmpeg fails
 #[cfg(test)]
 pub(crate) fn run_encode(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     input: &Path,
     outputs: &[crate::backends::ffmpeg::EncodeOutput],
 ) -> Result<(), String> {
     use crate::backends::ffmpeg::{EncodeInput, encode_args};
 
-    let run = std::process::Command::new(ffmpeg)
+    let run = ffmpeg
+        .blocking_command()
         .args(["-v", "error", "-y"])
         .args(encode_args(&EncodeInput::File(input), outputs))
         .output()
@@ -167,7 +194,7 @@ pub(crate) fn run_encode(
 }
 
 /// Asserts that ffmpeg decodes `file` without an error line
-pub fn assert_decodes(ffmpeg: &Path, file: &Path) {
+pub fn assert_decodes(ffmpeg: &ToolProgram, file: &Path) {
     let file = file.to_str().expect("a temporary path is UTF-8");
     let (_, errors) = run_tool(ffmpeg, &["-v", "error", "-i", file, "-f", "null", "-"]);
     assert_eq!(errors, "", "{file} decodes without an error");
@@ -175,11 +202,20 @@ pub fn assert_decodes(ffmpeg: &Path, file: &Path) {
 
 /// Runs `tool` with `args` and asserts that it succeeds. Returns what it
 /// wrote to stdout and to stderr
-pub fn run_tool(tool: &Path, args: &[&str]) -> (String, String) {
-    let output = std::process::Command::new(tool)
-        .args(args)
-        .output()
-        .unwrap();
+pub fn run_tool(tool: &ToolProgram, args: &[&str]) -> (String, String) {
+    checked_output(tool.blocking_command(), args)
+}
+
+/// Runs the mkvmerge at `mkvmerge` with `args` and asserts that it
+/// succeeds. Returns what it wrote to stdout and to stderr
+pub fn run_mkvmerge(mkvmerge: &Path, args: &[&str]) -> (String, String) {
+    checked_output(std::process::Command::new(mkvmerge), args)
+}
+
+/// What `cmd` with `args` wrote to stdout and to stderr. Asserts that it
+/// succeeds
+fn checked_output(mut cmd: std::process::Command, args: &[&str]) -> (String, String) {
+    let output = cmd.args(args).output().unwrap();
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
     assert!(output.status.success(), "{args:?}: {stdout}{stderr}");
@@ -191,7 +227,7 @@ pub fn run_tool(tool: &Path, args: &[&str]) -> (String, String) {
 /// name of the container, `matroska` or `hevc`. Each frame is yuv420p10le
 /// of `width` by `height`. The stream is tagged with BT.2020 colour and PQ
 pub fn lossless_hevc(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     frames: &[Vec<u8>],
     size: (usize, usize),
     muxer: &str,
@@ -203,7 +239,7 @@ pub fn lossless_hevc(
 /// `lossless_hevc` with `x265_options` added to x265's options. They take
 /// x265's `-x265-params` form, `name=value` joined by `:`
 pub fn lossless_hevc_with_options(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     frames: &[Vec<u8>],
     (width, height): (usize, usize),
     muxer: &str,
@@ -247,7 +283,7 @@ pub fn lossless_hevc_with_options(
 /// Writes a bare HEVC stream of open GOPs to `to`, cut at its first CRA
 /// picture. That picture's RASL pictures reference the GOP before it, so
 /// no decoder can show them
-pub fn open_gop_cut_at_cra(ffmpeg: &Path, to: &Path) {
+pub fn open_gop_cut_at_cra(ffmpeg: &ToolProgram, to: &Path) {
     let whole = to.with_extension("whole.hevc");
     let x265 = "keyint=24:min-keyint=24:open-gop=1:bframes=4:repeat-headers=1:log-level=error";
     hevc_source(ffmpeg, &[], &["-x265-params", x265, "-f", "hevc"], &whole);

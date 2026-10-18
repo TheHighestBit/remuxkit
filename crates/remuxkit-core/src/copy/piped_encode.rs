@@ -1,6 +1,5 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead as _, BufReader, Write as _};
-use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -14,6 +13,7 @@ use crate::dovi::{self, SplicedCarry, SplicedGpuStreamPatch};
 use crate::matroska::{self, Copier, Encoded, EncodedBlock, EncodedStream, FeedPart};
 use crate::probe::TrackKind;
 use crate::spec::CodecEncoder;
+use crate::tools::ToolProgram;
 
 /// What the reader thread sends. It is the next entry or block of the
 /// encoded stream, or the error that stopped the reading
@@ -65,12 +65,11 @@ impl Killer {
 }
 
 impl PipedEncode {
-    /// Starts the ffmpeg of `encoding`, run from the path `ffmpeg`.
-    /// `coder_args` pick a video encode's decoder and open the GPU a GPU
-    /// encode runs on. `carry` is the carry of the fed track, when it has
-    /// one
+    /// Starts the ffmpeg of `encoding`. `coder_args` pick a video encode's
+    /// decoder and open the GPU a GPU encode runs on. `carry` is the carry
+    /// of the fed track, when it has one
     pub(super) fn spawn(
-        ffmpeg: &Path,
+        ffmpeg: &ToolProgram,
         coder_args: &[OsString],
         encoding: &Encoding,
         carry: Option<SplicedCarry<EncodedBlock>>,

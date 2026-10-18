@@ -2,7 +2,7 @@ mod piped_encode;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use crate::local::Sink;
 use crate::matroska::{self, Copier, CopyEdits};
 use crate::probe::TrackKind;
 use crate::spec::{CodecEncoder, TrackRef};
-use crate::tools::Tools;
+use crate::tools::{ToolProgram, Tools};
 
 /// How long the watcher waits between two reads of the cancel flag
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -110,17 +110,17 @@ impl From<io::Error> for Failure {
 }
 
 /// The copy `job` asks for. Each converted track's frames are written by
-/// its pass. Each fed track is encoded by an ffmpeg of its own, run from
-/// the path `ffmpeg`. A video encode's ffmpeg picks its decoder with
-/// `decoder_args`. A GPU encode runs on `encoder`, the GPU encoder resolved
-/// for the copy. Blocks until the output is written.
+/// its pass. Each fed track is encoded by an ffmpeg of its own. A video
+/// encode's ffmpeg picks its decoder with `decoder_args`. A GPU encode runs
+/// on `encoder`, the GPU encoder resolved for the copy. Blocks until the
+/// output is written.
 ///
 /// The copy takes the input one cluster at a time. `cancel` is read
 /// before each cluster. The progress is reported after each cluster.
 /// Returns the warnings of the passes, of the encodes and of the copy
 pub(crate) fn rewrite(
     job: &Rewrite,
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     decoder_args: &[OsString],
     encoder: Option<&StepEncoder>,
     progress: &mut dyn FnMut(f32),
@@ -309,6 +309,7 @@ fn encode_of(encodes: &mut [PipedEncode], fed: u64) -> Result<&mut PipedEncode, 
 mod tests {
     use std::fs::File;
     use std::io::BufReader;
+    use std::path::Path;
     use std::time::Instant;
 
     use matroska_demuxer::MatroskaFile;
@@ -331,7 +332,7 @@ mod tests {
     /// The copy of `job` on ffmpeg's own decoder, with no GPU opened
     fn rewrite_on_cpu(
         job: &Rewrite,
-        ffmpeg: &Path,
+        ffmpeg: &ToolProgram,
         progress: &mut dyn FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, Failure> {
@@ -407,7 +408,8 @@ mod tests {
         fs::write(&input, file).unwrap();
         let tracks = vec![kept((1, 101)), kept((2, 102))];
         let job = job(&input, &dir.path().join("out.mkv"), tracks, Vec::new());
-        let ffmpeg = Path::new("ffmpeg");
+        // the copy runs no ffmpeg
+        let ffmpeg = &ToolProgram::External("no-such-ffmpeg".into());
 
         // a report after each of the two clusters
         let mut seen = Vec::new();
@@ -423,15 +425,16 @@ mod tests {
         );
     }
 
-    /// ffmpeg and mkvmerge in `tools/`, when both are there
-    fn ffmpeg_and_mkvmerge() -> Option<(PathBuf, PathBuf)> {
-        Some((dev_tool("ffmpeg")?, dev_tool("mkvmerge")?))
+    /// The bundle's helper as ffmpeg, and mkvmerge from `tools/`. `None`
+    /// when `tools/` has no mkvmerge
+    fn ffmpeg_and_mkvmerge() -> Option<(ToolProgram, PathBuf)> {
+        Some((testing::ffmpeg(), dev_tool("mkvmerge")?))
     }
 
     /// The file `mpeg4_ac3_file` writes into `dir`. Its path comes with
     /// the number and the UID of its video track, then of its audio track
     fn sample(
-        ffmpeg: &Path,
+        ffmpeg: &ToolProgram,
         mkvmerge: &Path,
         dir: &Path,
         video_secs: u32,
@@ -828,13 +831,14 @@ mod tests {
     }
 
     /// Set `REMUXKIT_DV_CLIP` to a Matroska file with an audio track to
-    /// run this test. It needs the tools in `tools/`. It copies the file
-    /// with its first audio track encoded to FLAC. It checks the copy, and
-    /// verifies the FLAC as a job's encode is verified
+    /// run this test. It needs MKVToolNix and MediaInfo in `tools/`. It
+    /// copies the file with its first audio track encoded to FLAC. It
+    /// checks the copy, and verifies the FLAC as a job's encode is verified
     #[tokio::test]
     async fn the_first_audio_track_of_a_clip_is_replaced_by_its_flac() {
         let tools = testing::dev_tools();
-        let (Ok(clip), true) = (std::env::var("REMUXKIT_DV_CLIP"), tools.ffmpeg.is_file()) else {
+        let in_tools = tools.mkvmerge.is_file() && tools.mediainfo.is_file();
+        let (Ok(clip), true) = (std::env::var("REMUXKIT_DV_CLIP"), in_tools) else {
             return;
         };
         let clip = PathBuf::from(clip);

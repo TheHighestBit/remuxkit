@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use super::{GLOBAL, file};
-use crate::backends::{TOOL_TIMEOUT, command, output_within};
+use crate::backends::{TOOL_TIMEOUT, output_within};
 use crate::error::Error;
 use crate::spec::PictureCrop;
 use crate::tools::Tools;
@@ -45,7 +45,7 @@ pub(crate) async fn detect_crop(
 
     let mut areas = Vec::new();
     for place_secs in places(duration_secs) {
-        let mut cmd = command(&tools.ffmpeg);
+        let mut cmd = tools.ffmpeg.command();
         cmd.args(GLOBAL).args(place_args(input, stream, place_secs));
         let output = output_within(TOOL_TIMEOUT, &mut cmd)
             .await
@@ -214,13 +214,9 @@ mod tests {
         assert_eq!(places(None), [0.0]);
     }
 
-    /// Runs with ffmpeg in tools/
     #[tokio::test]
     async fn the_bars_of_a_letterboxed_picture_are_detected() {
         let tools = dev_tools();
-        if !tools.ffmpeg.is_file() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let file = letterboxed_file(&tools.ffmpeg, dir.path());
 

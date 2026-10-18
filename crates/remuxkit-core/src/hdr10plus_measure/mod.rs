@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use rayon::prelude::*;
@@ -28,7 +28,7 @@ use crate::dovi::{self, Failure, Hdr10PlusJsonWriter, MeasuredLevel1, StreamForm
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::raw_frames::{self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep};
-use crate::tools::DecodeOn;
+use crate::tools::{DecodeOn, ToolProgram};
 
 /// How many bands of rows a frame is cut into for the workers. More bands
 /// than workers keep each worker busy to the frame's end
@@ -83,11 +83,11 @@ const MEASURING: DecodingStep = DecodingStep {
     io: JobError::MeasureIo,
 };
 
-/// `measure` as a job's work, on the decoder that `run_on_decoder` picks
-/// by `decode_on`. ffmpeg runs from the path `ffmpeg`
+/// `measure` as a job's work, on the decoder that `run_on_decoder` picks by
+/// `decode_on`
 pub(crate) fn run(
     measurement: &Measurement,
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     decode_on: &DecodeOn,
     sink: &Sink,
 ) -> Result<JobOutcome, JobError> {
@@ -103,16 +103,15 @@ pub(crate) fn run(
 }
 
 /// Measures the HDR10+ of `measurement`'s track and writes it as a JSON.
-/// ffmpeg runs from the path `ffmpeg`. `hardware` decodes the track when
-/// it is set. `progress` receives the share of the source read. Once
-/// `cancel` is set, the decode stops.
+/// `hardware` decodes the track when it is set. `progress` receives the
+/// share of the source read. Once `cancel` is set, the decode stops.
 ///
 /// The JSON has an entry for each frame of the source. The decode leaves
 /// out the RASL pictures of a CRA that starts the stream. Their entries
 /// come first and take the first scene's values
 fn measure(
     measurement: &Measurement,
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     hardware: Option<&HardwareDecoder>,
     progress: &(dyn Fn(f32) + Sync),
     cancel: &AtomicBool,
@@ -458,10 +457,12 @@ impl MeasuredScenes {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, MetadataJsonRoot};
 
     use super::*;
-    use crate::testing::{dev_tool, lossless_hevc, open_gop_cut_at_cra};
+    use crate::testing::{self, lossless_hevc, open_gop_cut_at_cra};
 
     const NAME: &str = "video #0";
 
@@ -584,9 +585,7 @@ mod tests {
 
     #[test]
     fn a_lossless_source_measures_to_the_values_of_its_codes() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let (input, output) = (dir.path().join("in.mkv"), dir.path().join("out.json"));
         // a shot of grey at 0.00999128 linear, then a shot of half that and
@@ -636,9 +635,7 @@ mod tests {
 
     #[test]
     fn the_frames_a_decode_leaves_out_take_the_first_scenes_values() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let (input, output) = (dir.path().join("cut.hevc"), dir.path().join("out.json"));
         open_gop_cut_at_cra(&ffmpeg, &input);
@@ -682,9 +679,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_decode_fails_the_job_as_ffmpegs_and_an_unread_source_as_the_measurements() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let (garbage, output) = (dir.path().join("in.hevc"), dir.path().join("out.json"));
         std::fs::write(&garbage, vec![0x55; 4096]).unwrap();

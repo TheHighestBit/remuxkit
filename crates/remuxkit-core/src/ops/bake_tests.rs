@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::bake::baked_hdr10;
 use super::graph::{self, Graph};
@@ -21,6 +21,7 @@ use crate::testing::{
     audio, brighter_fel, dev_tools, matroska_info, nvenc_encode, plan_context, run_tool,
     x265_encode,
 };
+use crate::tools::ToolProgram;
 
 const VIDEO: TrackRef = TrackRef::input(0);
 
@@ -522,21 +523,16 @@ fn a_baked_track_is_described_and_verified_by_the_l6_of_its_fel() {
     );
 }
 
-/// Runs with the tools in tools/. The synthetic profile 7 source is baked
-/// through a whole job, its RPUs written at 8.1. The output passes the
-/// job's verify, and its RPU maps by the identity
+/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic profile 7
+/// source is baked through a whole job, its RPUs written at 8.1. The
+/// output passes the job's verify, and its RPU maps by the identity
 #[tokio::test]
 async fn a_bake_runs_through_a_whole_job() {
     let tools = dev_tools();
-    let needed = [
-        &tools.ffmpeg,
-        &tools.ffprobe,
-        &tools.mkvmerge,
-        &tools.mediainfo,
-    ];
-    if !needed.iter().all(|tool| tool.is_file()) {
+    if !(tools.mkvmerge.is_file() && tools.mediainfo.is_file()) {
         return;
     }
+
     let dir = tempfile::tempdir().unwrap();
     let written = DualLayerSource::write(&tools.ffmpeg, dir.path());
     let source = rewritten_for_mkvmerge(&tools.ffmpeg, &written);
@@ -581,7 +577,7 @@ async fn a_bake_runs_through_a_whole_job() {
 /// Writes `written` again as `source.mkv` beside it, and returns its
 /// path. mkvmerge reads no track of the hand-written file. ffmpeg copies
 /// every packet as it was
-pub(super) fn rewritten_for_mkvmerge(ffmpeg: &Path, written: &DualLayerSource) -> PathBuf {
+pub(super) fn rewritten_for_mkvmerge(ffmpeg: &ToolProgram, written: &DualLayerSource) -> PathBuf {
     let source = written.path.with_file_name("source.mkv");
     let (from, to) = (written.path.to_str().unwrap(), source.to_str().unwrap());
     run_tool(

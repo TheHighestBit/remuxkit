@@ -1,10 +1,9 @@
 use std::ffi::OsString;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::{ListedGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_vulkan_probe};
 use crate::job::JobError;
-use crate::tools::{DecodeGpu, DecodeOn};
+use crate::tools::{DecodeGpu, DecodeOn, ToolProgram};
 
 /// How a job names ffmpeg's own decoder
 pub(crate) const SOFTWARE_DECODER: &str = "CPU";
@@ -85,12 +84,11 @@ pub(crate) struct StepDecoder {
 }
 
 /// The decoder that `hardware_decoder` picks by `decode_on`, for a step
-/// that starts now. The CPU decodes when it picks none. ffmpeg runs from
-/// the path `ffmpeg`. Fails with `JobError::DecodeGpu` when `decode_on`
-/// names a GPU that cannot decode. A resolve that fails once `cancel` is
-/// set fails with `JobError::Cancelled`
+/// that starts now. The CPU decodes when it picks none. Fails with
+/// `JobError::DecodeGpu` when `decode_on` names a GPU that cannot decode. A
+/// resolve that fails once `cancel` is set fails with `JobError::Cancelled`
 pub(crate) fn step_decoder(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     decode_on: &DecodeOn,
     cancel: &AtomicBool,
 ) -> Result<StepDecoder, JobError> {
@@ -109,7 +107,7 @@ pub(crate) fn step_decoder(
 }
 
 /// The hardware decoder of this platform for HEVC, or `None` for ffmpeg's
-/// software decoder. ffmpeg runs from the path `ffmpeg`.
+/// software decoder.
 ///
 /// `DecodeOn::Cpu` gives `None` without a probe. On Windows and Linux the
 /// hardware decoder is Vulkan. With `DecodeOn::Gpu(name)` it runs on the
@@ -123,7 +121,7 @@ pub(crate) fn step_decoder(
 /// decode HEVC, or the names of GPUs that are not twins. Once `cancel` is
 /// set, a running probe stops and counts as failed
 pub(crate) fn hardware_decoder(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     decode_on: &DecodeOn,
     cancel: &AtomicBool,
 ) -> Result<Option<HardwareDecoder>, String> {
@@ -204,7 +202,7 @@ pub(super) fn decode_gpus(
 /// Whether the Vulkan of `gpu` decodes HEVC. `listed` is the probe whose
 /// list holds `gpu`
 fn vulkan_decodes_hevc(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     listed: &VulkanProbe,
     gpu: &ListedGpu,
     cancel: &AtomicBool,
@@ -223,7 +221,7 @@ pub(crate) fn device_setup_failed(errors: &[String]) -> bool {
 /// The decoder of this platform's own hardware API. The API picks the
 /// GPU. `None` on a platform without such an API, or when ffmpeg opens no
 /// device of it
-fn platform_decoder(ffmpeg: &Path, cancel: &AtomicBool) -> Option<HardwareDecoder> {
+fn platform_decoder(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Option<HardwareDecoder> {
     let api = platform_api()?;
     let opens = probe_log(ffmpeg, api.ffmpeg_name(), "error", cancel).is_some();
 
@@ -240,7 +238,7 @@ mod tests {
 
     #[test]
     fn a_decode_on_the_cpu_needs_no_ffmpeg() {
-        let missing = Path::new("no-such-ffmpeg");
+        let missing = &ToolProgram::External("no-such-ffmpeg".into());
         let not_cancelled = AtomicBool::new(false);
         assert_eq!(
             hardware_decoder(missing, &DecodeOn::Cpu, &not_cancelled),
@@ -257,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_step_decodes_on_the_cpu_with_no_ffmpeg_run() {
-        let missing = Path::new("no-such-ffmpeg");
+        let missing = &ToolProgram::External("no-such-ffmpeg".into());
         let not_cancelled = AtomicBool::new(false);
         let cpu = step_decoder(missing, &DecodeOn::Cpu, &not_cancelled).unwrap();
         let expected = StepDecoder {
@@ -274,7 +272,7 @@ mod tests {
             return;
         }
 
-        let missing = Path::new("no-such-ffmpeg");
+        let missing = &ToolProgram::External("no-such-ffmpeg".into());
         let named = DecodeOn::Gpu("RTX".to_owned());
         let resolved = |cancel| step_decoder(missing, &named, &AtomicBool::new(cancel));
         let refused = resolved(false);

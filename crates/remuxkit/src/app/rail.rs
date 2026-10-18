@@ -159,7 +159,13 @@ impl App {
                 .spacing(6)
                 .align_y(Center)
                 .into(),
-            Some(Ok(())) => line("ffprobe · ffmpeg · mkvmerge · mediainfo").into(),
+            Some(Ok(())) => {
+                let version = remuxkit_ffmpeg::FFMPEG_VERSION;
+                line(&format!(
+                    "ffmpeg {version} (built-in) · mkvmerge · mediainfo"
+                ))
+                .into()
+            }
             Some(Err(e)) => widgets::strip(describe(e), |t| t.warning),
         };
 

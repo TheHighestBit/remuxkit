@@ -1143,7 +1143,7 @@ mod tests {
     use remuxkit_core::changes;
     use remuxkit_core::job::JobOutcome;
     use remuxkit_core::testing::{audio, dolby_vision_7, hdr10, info, plan_context, png_header};
-    use remuxkit_core::tools::DecodeOn;
+    use remuxkit_core::tools::{DecodeOn, ToolProgram};
 
     use super::*;
     use crate::app::panes::Pane;
@@ -1895,7 +1895,7 @@ mod tests {
     #[test]
     fn closing_stops_the_running_job_and_drops_the_queue() {
         let bogus = Tools {
-            ffprobe: "definitely-not-a-real-ffprobe".into(),
+            ffprobe: ToolProgram::External("definitely-not-a-real-ffprobe".into()),
             ..Default::default()
         };
         let mut app = App::new(bogus.clone());

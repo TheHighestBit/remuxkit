@@ -10,7 +10,8 @@ use remuxkit_core::spec::{
     Intents, Preset, RemuxSpec, ScaleToFit, SpecError, SubtitleIntents, TrackRef, TrackSelection,
     TrackSync, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
 };
-use remuxkit_core::tools::{DecodeOn, Tools};
+use remuxkit_core::testing;
+use remuxkit_core::tools::{DecodeOn, ToolProgram, Tools};
 
 fn tool_path(name: &str) -> PathBuf {
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -20,11 +21,12 @@ fn tool_path(name: &str) -> PathBuf {
     if file.is_file() { file } else { name.into() }
 }
 
-/// `None` (skip the test) when the external tools cannot be launched.
+/// `None` (skip the test) when MKVToolNix or MediaInfo cannot be launched.
+/// A linked tool that does not start fails the test
 async fn available() -> Option<Tools> {
     let tools = Tools {
-        ffprobe: tool_path("ffprobe"),
-        ffmpeg: tool_path("ffmpeg"),
+        ffprobe: testing::ffprobe(),
+        ffmpeg: testing::ffmpeg(),
         mkvmerge: tool_path("mkvmerge"),
         mkvpropedit: tool_path("mkvpropedit"),
         mkvextract: tool_path("mkvextract"),
@@ -33,12 +35,14 @@ async fn available() -> Option<Tools> {
         encode_gpus: BTreeMap::new(),
     };
 
-    if let Err(e) = tools.verify().await {
-        eprintln!("skipping e2e test: {e}");
-        return None;
+    match tools.verify().await {
+        Ok(()) => Some(tools),
+        Err(e @ Error::LinkedToolUnavailable { .. }) => panic!("{e}"),
+        Err(e) => {
+            eprintln!("skipping e2e test: {e}");
+            None
+        }
     }
-
-    Some(tools)
 }
 
 fn test_dir(name: &str) -> PathBuf {
@@ -50,9 +54,10 @@ fn test_dir(name: &str) -> PathBuf {
 }
 
 /// Two seconds of test pattern with two audio tracks and a title
-async fn synthesize(ffmpeg: &Path, dir: &Path) -> PathBuf {
+async fn synthesize(ffmpeg: &ToolProgram, dir: &Path) -> PathBuf {
     let input = dir.join("input.mkv");
-    let status = tokio::process::Command::new(ffmpeg)
+    let status = ffmpeg
+        .command()
         .args(["-v", "error", "-y"])
         .args([
             "-f",
@@ -63,7 +68,8 @@ async fn synthesize(ffmpeg: &Path, dir: &Path) -> PathBuf {
         .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
         .args(["-f", "lavfi", "-i", "sine=frequency=880:duration=2"])
         .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
-        .args(["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "ac3"])
+        .args(["-c:v", "libx265", "-preset", "ultrafast", "-c:a", "ac3"])
+        .args(["-x265-params", "log-level=error"])
         .args(["-metadata", "title=Synthetic Source"])
         .args(["-metadata:s:a:0", "language=eng"])
         .args(["-metadata:s:a:1", "language=ger"])
@@ -78,11 +84,12 @@ async fn synthesize(ffmpeg: &Path, dir: &Path) -> PathBuf {
 
 /// Two seconds of test pattern with an AC-3 track and an SRT track, both
 /// English; the SRT source file is removed so the directory stays countable
-async fn synthesize_with_subtitle(ffmpeg: &Path, dir: &Path) -> PathBuf {
+async fn synthesize_with_subtitle(ffmpeg: &ToolProgram, dir: &Path) -> PathBuf {
     let subs = dir.join("source.srt");
     std::fs::write(&subs, "1\n00:00:00,500 --> 00:00:01,500\nHello\n").unwrap();
     let input = dir.join("input.mkv");
-    let status = tokio::process::Command::new(ffmpeg)
+    let status = ffmpeg
+        .command()
         .args(["-v", "error", "-y"])
         .args([
             "-f",
@@ -94,7 +101,8 @@ async fn synthesize_with_subtitle(ffmpeg: &Path, dir: &Path) -> PathBuf {
         .arg("-i")
         .arg(&subs)
         .args(["-map", "0:v", "-map", "1:a", "-map", "2:s"])
-        .args(["-c:v", "libx264", "-preset", "ultrafast"])
+        .args(["-c:v", "libx265", "-preset", "ultrafast"])
+        .args(["-x265-params", "log-level=error"])
         .args(["-c:a", "ac3", "-c:s", "srt"])
         .args(["-metadata:s:a:0", "language=eng"])
         .args(["-metadata:s:s:0", "language=eng"])
@@ -228,9 +236,10 @@ async fn drop_and_keep_reads_once_and_remuxes_once() {
 }
 
 /// What a user borrows from: a bare audio stream and a subtitle file
-async fn synthesize_extras(ffmpeg: &Path, dir: &Path) -> (PathBuf, PathBuf) {
+async fn synthesize_extras(ffmpeg: &ToolProgram, dir: &Path) -> (PathBuf, PathBuf) {
     let audio = dir.join("commentary.ac3");
-    let status = tokio::process::Command::new(ffmpeg)
+    let status = ffmpeg
+        .command()
         .args(["-v", "error", "-y"])
         .args(["-f", "lavfi", "-i", "sine=frequency=660:duration=2"])
         .args(["-c:a", "ac3"])
@@ -404,9 +413,10 @@ async fn in_place_attachment_swap_round_trips() {
 
 /// A small real image in the format `name`'s extension asks for:
 /// ffprobe reads an image attachment's header, so junk bytes would not do
-async fn synthesize_image(ffmpeg: &Path, dir: &Path, name: &str, size: &str) -> PathBuf {
+async fn synthesize_image(ffmpeg: &ToolProgram, dir: &Path, name: &str, size: &str) -> PathBuf {
     let image = dir.join(name);
-    let status = tokio::process::Command::new(ffmpeg)
+    let status = ffmpeg
+        .command()
         .args(["-v", "error", "-y"])
         .args(["-f", "lavfi", "-i", &format!("color=c=orange:size={size}")])
         .args(["-frames:v", "1"])
@@ -497,7 +507,7 @@ async fn webm_output_enforces_webm_compliance() {
     let dir = test_dir("webm");
     let input = synthesize(&tools.ffmpeg, &dir).await;
 
-    // H.264/AC-3 are not WebM codecs: the job is refused before mkvmerge
+    // HEVC/AC-3 are not WebM codecs: the job is refused before mkvmerge
     // runs, rather than a mislabeled Matroska file landing on a .webm path
     let info = probe::probe_with(&tools, &input).await.unwrap();
     let spec = RemuxSpec::keeping_all(&info, input.clone(), dir.join("out.webm"));
@@ -522,7 +532,9 @@ async fn webm_output_enforces_webm_compliance() {
     // mkvmerge names no codec of an MP4's tracks, so its own refusal of
     // them in WebM is what stops the job
     let mp4 = dir.join("input.mp4");
-    let status = tokio::process::Command::new(&tools.ffmpeg)
+    let status = tools
+        .ffmpeg
+        .command()
         .args(["-v", "error", "-y", "-i"])
         .arg(&input)
         .args(["-map", "0", "-c", "copy"])
@@ -652,8 +664,10 @@ async fn a_container_builds_from_bare_streams() {
     let (audio, subs) = synthesize_extras(&tools.ffmpeg, &dir).await;
 
     // the video as a bare stream is the container-to-be
-    let video = dir.join("video.h264");
-    let status = tokio::process::Command::new(&tools.ffmpeg)
+    let video = dir.join("video.hevc");
+    let status = tools
+        .ffmpeg
+        .command()
         .args(["-v", "error", "-y", "-i"])
         .arg(&source)
         .args(["-map", "0:v", "-c", "copy"])
@@ -696,7 +710,9 @@ async fn a_container_builds_from_bare_streams() {
 /// The start in seconds of every packet of the streams `select` names,
 /// `a` or `s`, with the stream it belongs to
 async fn packet_starts(tools: &Tools, path: &Path, select: &str) -> Vec<(u32, f64)> {
-    let output = tokio::process::Command::new(&tools.ffprobe)
+    let output = tools
+        .ffprobe
+        .command()
         .args(["-v", "error", "-select_streams", select])
         .args(["-show_entries", "packet=stream_index,pts_time"])
         .args(["-of", "csv=p=0"])
@@ -926,7 +942,7 @@ async fn an_encoded_video_track_is_kept_on_both_routes() {
     let routes = [("copy", false, vec![0]), ("mkvmerge", true, vec![0, 1])];
     for (route, synced, steps) in routes {
         let dir = test_dir(&format!("video-encode-{route}"));
-        // 320 by 240 pixels of AVC at 25 frames a second
+        // 320 by 240 pixels of HEVC at 25 frames a second
         let input = synthesize(&tools.ffmpeg, &dir).await;
         let output = dir.join("out.mkv");
 

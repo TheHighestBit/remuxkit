@@ -551,6 +551,7 @@ mod tests {
     use crate::ops::graph::Node;
     use crate::ops::{Step, extract, remux};
     use crate::spec::{Edit, Extraction, TrackRef};
+    use crate::tools::ToolProgram;
 
     /// A driver over injected steps, skipping probe + validate + compile;
     /// an empty probe stands in for the input's
@@ -651,7 +652,7 @@ mod tests {
     /// The verification probe must fail rather than hit a real tool
     fn bogus_tools() -> Tools {
         Tools {
-            ffprobe: "definitely-not-a-real-ffprobe".into(),
+            ffprobe: ToolProgram::External("definitely-not-a-real-ffprobe".into()),
             ..Default::default()
         }
     }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, mpsc};
@@ -23,7 +23,7 @@ use crate::raw_frames::{
     set_frame_stdout,
 };
 use crate::spec::{CodecEncoder, VideoEncoder};
-use crate::tools::DecodeOn;
+use crate::tools::{DecodeOn, ToolProgram};
 
 /// What a bake reads and writes. A bake composes the frames of a profile 7
 /// track and encodes them as one layer
@@ -68,13 +68,12 @@ const BAKING: DecodingStep = DecodingStep {
     io: JobError::EncodeIo,
 };
 
-/// `bake_track` as a job's work, on the decoder that `run_on_decoder`
-/// picks by `decode_on`. The bake's encoder is resolved first, on the GPU
-/// `encode_gpus` names for it. The job is sent the encoder's name. ffmpeg
-/// runs from the path `ffmpeg`
+/// `bake_track` as a job's work, on the decoder that `run_on_decoder` picks
+/// by `decode_on`. The bake's encoder is resolved first, on the GPU
+/// `encode_gpus` names for it. The job is sent the encoder's name
 pub(crate) fn run(
     bake: &Bake,
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     decode_on: &DecodeOn,
     encode_gpus: &BTreeMap<VideoEncoder, String>,
     sink: &Sink,
@@ -88,17 +87,16 @@ pub(crate) fn run(
     })
 }
 
-/// Composes the frames of `bake`'s track and encodes them. ffmpeg runs
-/// from the path `ffmpeg`. The encode runs on `encoder`, the bake's
-/// resolved encoder.
-/// `hardware` decodes both layers when it is set. `progress` receives the
-/// share of the source the BL's decode read. Once `cancel` is set, the
-/// decodes and the encode are killed. A measured bake measures the
-/// dithered frames the encode writes on stdout. The measurement and the
-/// file of the frames' times are written once the encode has ended
+/// Composes the frames of `bake`'s track and encodes them. The encode runs
+/// on `encoder`, the bake's resolved encoder. `hardware` decodes both
+/// layers when it is set. `progress` receives the share of the source the
+/// BL's decode read. Once `cancel` is set, the decodes and the encode are
+/// killed. A measured bake measures the dithered frames the encode writes
+/// on stdout. The measurement and the file of the frames' times are written
+/// once the encode has ended
 fn bake_track(
     bake: &Bake,
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     encoder: &StepEncoder,
     hardware: Option<&HardwareDecoder>,
     progress: &(dyn Fn(f32) + Sync),
@@ -254,6 +252,7 @@ fn write_measurement(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use super::*;
     use crate::backends::ffmpeg::bake::bake_args;
@@ -263,7 +262,7 @@ mod tests {
     use crate::raw_frames::frame_len;
     use crate::spec::{Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset};
     use crate::static_hdr10::tests::P3_1000_HDR10;
-    use crate::testing::{dev_tool, run_tool};
+    use crate::testing::{self, run_tool};
 
     /// The colour of the synthetic source, as ffmpeg's options name it
     const PQ_COLOUR: [&str; 10] = [
@@ -361,9 +360,7 @@ mod tests {
 
     #[test]
     fn a_baked_track_holds_its_composed_frames_dithered_to_10_bits_at_their_times_and_measured() {
-        let (Some(ffmpeg), Some(ffprobe)) = (dev_tool("ffmpeg"), dev_tool("ffprobe")) else {
-            return;
-        };
+        let (ffmpeg, ffprobe) = (testing::ffmpeg(), testing::ffprobe());
         let dir = tempfile::tempdir().unwrap();
         let source = DualLayerSource::write(&ffmpeg, dir.path());
         let bake = lossless_bake(&source, dir.path(), true);
@@ -463,9 +460,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_encode_fails_the_job_as_ffmpegs_and_an_unread_source_as_the_encodes() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let source = DualLayerSource::write(&ffmpeg, dir.path());
         let outcome = |bake: Bake| {

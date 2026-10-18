@@ -5,7 +5,6 @@ mod step_encoder;
 
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
@@ -18,8 +17,8 @@ pub(crate) use decode::{
 pub(crate) use encode::survey_devices;
 pub(crate) use step_encoder::{StepEncoder, step_encoder, step_encoders};
 
-use crate::backends::blocking_command;
 use crate::spec::VideoEncoder;
+use crate::tools::ToolProgram;
 use platform_devices::{PlatformDevice, paired_devices, platform_devices};
 
 /// Why a GPU pick fails on a machine where ffmpeg finds no GPU
@@ -153,10 +152,9 @@ struct ProbeRun {
 }
 
 /// This machine's GPUs, as `listing_of` lists them from ffmpeg's Vulkan
-/// listing and `platform`'s own devices. ffmpeg runs from the path
-/// `ffmpeg`. Once `cancel` is set, a running probe stops and counts as
-/// failed
-fn list_gpus(platform: Platform, ffmpeg: &Path, cancel: &AtomicBool) -> GpuListing {
+/// listing and `platform`'s own devices. Once `cancel` is set, a running
+/// probe stops and counts as failed
+fn list_gpus(platform: Platform, ffmpeg: &ToolProgram, cancel: &AtomicBool) -> GpuListing {
     let vulkan = run_vulkan_probe(ffmpeg, None, cancel);
     let derive_vulkan = vulkan.as_ref().is_some_and(|probe| !probe.gpus.is_empty());
     let devices = platform_devices(platform, ffmpeg, derive_vulkan, cancel);
@@ -255,12 +253,12 @@ fn twin_name(name: &str) -> &str {
     }
 }
 
-/// The place in `names` of the first name that picks no GPU of
-/// `list_gpus`, with the reason. A name picks a GPU as `chosen_gpu` does.
-/// It runs one listing for every name. ffmpeg runs from the path `ffmpeg`.
-/// Once `cancel` is set, the listing stops and counts as failed
+/// The place in `names` of the first name that picks no GPU of `list_gpus`,
+/// with the reason. A name picks a GPU as `chosen_gpu` does. It runs one
+/// listing for every name. Once `cancel` is set, the listing stops and
+/// counts as failed
 pub(crate) fn unlisted_gpu(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     names: &[&str],
     cancel: &AtomicBool,
 ) -> Option<(usize, String)> {
@@ -291,7 +289,7 @@ fn default_gpu<'a>(mut gpus: impl Iterator<Item = &'a ListedGpu> + Clone) -> Opt
 /// whose list holds `gpu`. The GPU it opened needs no run of its own.
 /// `None` when Vulkan opens no GPU
 fn read_gpu_probe<T>(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     listed: &VulkanProbe,
     gpu: &ListedGpu,
     cancel: &AtomicBool,
@@ -307,7 +305,7 @@ fn read_gpu_probe<T>(
 /// Runs ffmpeg's Vulkan on the GPU at `index`. Without `index` Vulkan picks
 /// the GPU. `None` when Vulkan opens no GPU
 fn run_vulkan_probe(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     index: Option<usize>,
     cancel: &AtomicBool,
 ) -> Option<VulkanProbe> {
@@ -320,7 +318,12 @@ fn run_vulkan_probe(
 /// ffmpeg's log at `level` when it opens the device `device` and runs one
 /// blank frame. `None` when the run fails, outlasts `PROBE_TIMEOUT` or is
 /// cancelled
-fn probe_log(ffmpeg: &Path, device: &str, level: &str, cancel: &AtomicBool) -> Option<String> {
+fn probe_log(
+    ffmpeg: &ToolProgram,
+    device: &str,
+    level: &str,
+    cancel: &AtomicBool,
+) -> Option<String> {
     let run = run_probe(ffmpeg, &blank_frame_args(&[device], level), cancel)?;
 
     run.succeeded.then_some(run.log)
@@ -344,8 +347,9 @@ fn blank_frame_args(devices: &[&str], level: &str) -> Vec<OsString> {
 /// Runs ffmpeg with `args` after `-nostdin -hide_banner`, and reads its
 /// log. `None` when ffmpeg cannot start, outlasts `PROBE_TIMEOUT` or is
 /// cancelled
-fn run_probe(ffmpeg: &Path, args: &[OsString], cancel: &AtomicBool) -> Option<ProbeRun> {
-    let mut child = blocking_command(ffmpeg)
+fn run_probe(ffmpeg: &ToolProgram, args: &[OsString], cancel: &AtomicBool) -> Option<ProbeRun> {
+    let mut child = ffmpeg
+        .blocking_command()
         .args(["-nostdin", "-hide_banner"])
         .args(args)
         .stdin(Stdio::null())

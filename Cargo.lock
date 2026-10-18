@@ -3021,6 +3021,7 @@ dependencies = [
  "rayon",
  "regex-lite",
  "remuxkit-core",
+ "remuxkit-ffmpeg",
  "same-file",
  "serde",
  "serde_json",

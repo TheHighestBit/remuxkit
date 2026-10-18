@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use dolby_vision::rpu::dovi_rpu::DoviRpu;
 use dolby_vision::rpu::rpu_data_nlq::RpuDataNlq;
@@ -8,7 +8,7 @@ use super::mapping::tests::{fraction, identity, mapping, polynomial};
 use super::*;
 use crate::dovi::Source;
 use crate::testing::{
-    Nal, NalBuf, Unit, dev_tool, lossless_hevc_with_options, matroska_hevc_timed, rpu_nal,
+    self, Nal, NalBuf, Unit, lossless_hevc_with_options, matroska_hevc_timed, rpu_nal,
 };
 
 /// The BL's width and height
@@ -44,7 +44,7 @@ pub(crate) struct DualLayerSource {
 
 impl DualLayerSource {
     /// Writes the source into `dir`, with a BL of `BL_SIZE`
-    pub(crate) fn write(ffmpeg: &Path, dir: &Path) -> DualLayerSource {
+    pub(crate) fn write(ffmpeg: &ToolProgram, dir: &Path) -> DualLayerSource {
         DualLayerSource::write_sized(ffmpeg, dir, BL_SIZE)
     }
 
@@ -53,7 +53,7 @@ impl DualLayerSource {
     /// order. Each block holds the BL's units, then the RPU of the frame's
     /// place in display order, then the EL's units
     pub(crate) fn write_sized(
-        ffmpeg: &Path,
+        ffmpeg: &ToolProgram,
         dir: &Path,
         bl_size: (usize, usize),
     ) -> DualLayerSource {
@@ -208,9 +208,7 @@ fn rpu_shown_at(index: usize) -> DoviRpu {
 
 #[test]
 fn a_dual_layer_track_composes_in_display_order() {
-    let Some(ffmpeg) = dev_tool("ffmpeg") else {
-        return;
-    };
+    let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let source = DualLayerSource::write(&ffmpeg, dir.path());
 

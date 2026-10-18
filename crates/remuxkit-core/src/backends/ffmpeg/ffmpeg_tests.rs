@@ -1,14 +1,16 @@
 use std::f32::consts::{PI, TAU};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+
+use rayon::prelude::*;
 
 use super::encode_args::muxer;
 use super::encode_args::tests::{encoded, encoding, source};
 use super::*;
 use crate::probe::{MediaInfo, VideoTrack};
 use crate::spec::{AudioCodec, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder};
-use crate::testing::{hevc_source, nvenc_encode, run_encode};
+use crate::testing::{self, hevc_source, nvenc_encode, run_encode, run_mkvmerge};
+use crate::tools::ToolProgram;
 
 const RATE: usize = 48_000;
 
@@ -53,20 +55,9 @@ const LAYOUTS: [(&str, usize); 30] = [
     ("cube", 8),
 ];
 
-/// `name` in tools/, when it is there
-fn external_tool(name: &str) -> Option<PathBuf> {
-    let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tools")
-        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    tool.is_file().then_some(tool)
-}
-
 /// The stdout of `tool` run with `args`, or its stderr when it fails
-fn output<S: AsRef<OsStr>>(tool: &Path, args: &[S]) -> Result<Vec<u8>, String> {
-    let output = std::process::Command::new(tool)
-        .args(args)
-        .output()
-        .unwrap();
+fn output<S: AsRef<OsStr>>(tool: &ToolProgram, args: &[S]) -> Result<Vec<u8>, String> {
+    let output = tool.blocking_command().args(args).output().unwrap();
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -75,7 +66,7 @@ fn output<S: AsRef<OsStr>>(tool: &Path, args: &[S]) -> Result<Vec<u8>, String> {
 }
 
 /// The lines `tool` prints when run with `args`
-fn lines(tool: &Path, args: &[&str]) -> Vec<String> {
+fn lines(tool: &ToolProgram, args: &[&str]) -> Vec<String> {
     let printed = output(tool, args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
     let printed = String::from_utf8(printed).unwrap();
     printed.lines().map(str::to_owned).collect()
@@ -87,7 +78,7 @@ fn utf8(path: &Path) -> &str {
 
 /// Writes the 16-bit PCM in `pcm` as a FLAC track in Matroska, read as
 /// `layout` at `sample_rate` Hz. FLAC keeps the name of any layout
-fn flac_source(ffmpeg: &Path, pcm: &Path, sample_rate: u32, layout: &str, to: &Path) {
+fn flac_source(ffmpeg: &ToolProgram, pcm: &Path, sample_rate: u32, layout: &str, to: &Path) {
     let sample_rate = sample_rate.to_string();
     let mut args = vec!["-v", "error", "-y", "-f", "s16le", "-ar", &sample_rate];
     args.extend(["-ch_layout", layout, "-i", utf8(pcm), "-c:a", "flac"]);
@@ -162,15 +153,12 @@ fn inner_rate(codec: AudioCodec, channels: usize) -> Option<u32> {
     }
 }
 
-/// Runs with ffmpeg and ffprobe in tools/. Every layout a codec takes
-/// is encoded from a tone source, into Matroska and into the codec's
-/// own format. Each tone comes back in the channel it went in by, and
-/// the layout comes back named
+/// Every layout a codec takes is encoded from a tone source, into Matroska
+/// and into the codec's own format. Each tone comes back in the channel it
+/// went in by, and the layout comes back named
 #[test]
 fn keeps_the_channels_of_every_layout_a_codec_takes() {
-    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
-        return;
-    };
+    let (ffmpeg, ffprobe) = (testing::ffmpeg(), testing::ffprobe());
     let dir = tempfile::tempdir().unwrap();
     for channels in 1..=8 {
         fs::write(dir.path().join(format!("{channels}.pcm")), tones(channels)).unwrap();
@@ -241,26 +229,23 @@ fn keeps_the_channels_of_every_layout_a_codec_takes() {
         }
     };
 
-    std::thread::scope(|scope| {
-        let check = &check;
-        for codec in AudioCodec::ALL {
-            for case in 0..LAYOUTS.len() {
-                scope.spawn(move || check(codec, case));
-            }
-        }
-    });
+    // rayon runs a check per core. A thread for each of the 150 checks
+    // would start more ffmpegs than macOS lets a process open files for
+    let cases: Vec<(AudioCodec, usize)> = (AudioCodec::ALL.into_iter())
+        .flat_map(|codec| (0..LAYOUTS.len()).map(move |case| (codec, case)))
+        .collect();
+    cases
+        .into_par_iter()
+        .for_each(|(codec, case)| check(codec, case));
 }
 
-/// Runs with ffmpeg and ffprobe in tools/. White noise of one, two and
-/// the most channels is encoded at each end of the rates. The encoder
-/// writes at the rate it was asked for. Past the ends it does not.
-/// E-AC-3 is also encoded at each sample rate it is written at, and
-/// from two it resamples
+/// White noise of one, two and the most channels is encoded at each end of
+/// the rates. The encoder writes at the rate it was asked for. Past the
+/// ends it does not. E-AC-3 is also encoded at each sample rate it is
+/// written at, and from two it resamples
 #[test]
 fn writes_at_each_end_of_the_rates() {
-    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
-        return;
-    };
+    let (ffmpeg, ffprobe) = (testing::ffmpeg(), testing::ffprobe());
     let dir = tempfile::tempdir().unwrap();
     let layouts = [(1, "mono"), (2, "stereo"), (6, "5.1"), (8, "7.1")];
     let layout_of = |channels: usize| layouts.iter().find(|(n, _)| *n == channels).unwrap().1;
@@ -361,26 +346,24 @@ fn writes_at_each_end_of_the_rates() {
     });
 }
 
-/// Runs with ffmpeg, ffprobe and mkvmerge in tools/. A track with a
-/// click one second in is encoded and muxed back beside its source's
-/// video. The click plays when it did in the source. That holds for
-/// audio that starts with the video, for audio that starts half a
-/// second late, and for a file whose every track starts late
+/// Runs with mkvmerge in tools/. A track with a click one second in is
+/// encoded and muxed back beside its source's video. The click plays when
+/// it did in the source. That holds for audio that starts with the video,
+/// for audio that starts half a second late, and for a file whose every
+/// track starts late
 #[test]
 fn keeps_a_click_in_time_whatever_the_start() {
-    let tools = (
-        external_tool("ffmpeg"),
-        external_tool("ffprobe"),
-        external_tool("mkvmerge"),
-    );
-    let (Some(ffmpeg), Some(ffprobe), Some(mkvmerge)) = tools else {
+    let (ffmpeg, ffprobe) = (testing::ffmpeg(), testing::ffprobe());
+    let Some(mkvmerge) = testing::dev_tool("mkvmerge") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let (video, audio) = (dir.path().join("video.h264"), dir.path().join("click.flac"));
+    let (video, audio) = (dir.path().join("video.hevc"), dir.path().join("click.flac"));
     let picture = "testsrc=size=320x240:rate=24000/1001:duration=4";
     let mut args = vec!["-v", "error", "-f", "lavfi", "-i", picture];
-    args.extend(["-c:v", "libx264", "-f", "h264", utf8(&video)]);
+    args.extend(["-c:v", "libx265", "-preset", "ultrafast"]);
+    args.extend(["-x265-params", "log-level=error"]);
+    args.extend(["-f", "hevc", utf8(&video)]);
     output(&ffmpeg, &args).unwrap();
     let click = "aevalsrc='if(eq(n,48000),0.9,0)|if(eq(n,48000),0.9,0)':s=48000:d=4";
     let mut args = vec!["-v", "error", "-f", "lavfi", "-i", click];
@@ -459,14 +442,12 @@ fn keeps_a_click_in_time_whatever_the_start() {
     });
 }
 
-/// Runs with ffmpeg in tools/. An AC-3 stream that turns from stereo
-/// to 5.1 is encoded, then one with damaged frames. The log names the
-/// stream that changed, and counts the errors ffmpeg concealed
+/// An AC-3 stream that turns from stereo to 5.1 is encoded, then one with
+/// damaged frames. The log names the stream that changed, and counts the
+/// errors ffmpeg concealed
 #[test]
 fn logs_a_change_of_layout_and_the_errors_it_conceals() {
-    let Some(ffmpeg) = external_tool("ffmpeg") else {
-        return;
-    };
+    let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
     let tone = "sine=frequency=300:duration=2:sample_rate=48000";
@@ -493,7 +474,8 @@ fn logs_a_change_of_layout_and_the_errors_it_conceals() {
             start_secs: None,
             tracks: vec![encoded(0, encoding(AudioCodec::Flac, None), &probed)],
         }];
-        let run = std::process::Command::new(&ffmpeg)
+        let run = ffmpeg
+            .blocking_command()
             .args(GLOBAL)
             .args(encode_args(&EncodeInput::File(&at(input)), &outputs))
             .output()
@@ -519,13 +501,11 @@ fn test_picture(pix_fmt: &str) -> String {
     format!("testsrc2=size=128x72:rate=24,format={pix_fmt}")
 }
 
-/// Runs with ffmpeg in tools/. Each video encoder opens at each of its
-/// presets. It refuses a preset it does not have
+/// Each video encoder opens at each of its presets. It refuses a preset it
+/// does not have
 #[test]
 fn opens_a_video_encoder_at_each_of_its_presets() {
-    let Some(ffmpeg) = external_tool("ffmpeg") else {
-        return;
-    };
+    let ffmpeg = testing::ffmpeg();
     let picture = test_picture("yuv420p");
     let open = |codec: VideoCodec, preset: &str| {
         let mut args = vec!["-v", "error", "-f", "lavfi", "-i", &picture];
@@ -550,14 +530,12 @@ fn opens_a_video_encoder_at_each_of_its_presets() {
     assert!(open(VideoCodec::Av1, "14").is_err());
 }
 
-/// Runs with ffmpeg in tools/. Each video encoder opens at each end of
-/// its CRFs and at none above them. ffmpeg passes SVT-AV1 no CRF when
-/// asked for 0. SVT-AV1 then encodes at its default CRF
+/// Each video encoder opens at each end of its CRFs and at none above them.
+/// ffmpeg passes SVT-AV1 no CRF when asked for 0. SVT-AV1 then encodes at
+/// its default CRF
 #[test]
 fn opens_a_video_encoder_at_each_end_of_its_crfs() {
-    let Some(ffmpeg) = external_tool("ffmpeg") else {
-        return;
-    };
+    let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let picture = test_picture("yuv420p");
     // the bytes `codec` writes at `crf`, or ffmpeg's refusal. `None`
@@ -597,14 +575,11 @@ fn opens_a_video_encoder_at_each_end_of_its_crfs() {
     assert!(av1(Some(1)) != without_crf);
 }
 
-/// Runs with ffmpeg and ffprobe in tools/. Each video encoder writes a
-/// picture it takes with the layout, the depth and the range it came
-/// in. It converts a YUV picture it does not take
+/// Each video encoder writes a picture it takes with the layout, the depth
+/// and the range it came in. It converts a YUV picture it does not take
 #[test]
 fn keeps_every_picture_a_video_encoder_takes() {
-    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
-        return;
-    };
+    let (ffmpeg, ffprobe) = (testing::ffmpeg(), testing::ffprobe());
     let dir = tempfile::tempdir().unwrap();
     let formats = [
         "yuv420p",
@@ -666,7 +641,7 @@ fn cpu_encoder(codec: VideoCodec) -> &'static str {
     encoder.expect("the CPU encodes every codec")
 }
 
-/// The probe of `file` by the tools in tools/
+/// The probe of `file` by the tools of `dev_tools`
 fn probed(file: &Path) -> MediaInfo {
     let tools = crate::testing::dev_tools();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -701,7 +676,7 @@ fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
 
 /// The time of each video frame of `file` in milliseconds, the earliest
 /// first
-fn frame_times(ffprobe: &Path, file: &Path) -> Vec<i64> {
+fn frame_times(ffprobe: &ToolProgram, file: &Path) -> Vec<i64> {
     let mut args = vec!["-v", "error", "-select_streams", "v:0", "-show_entries"];
     args.extend(["packet=pts_time", "-of", "default=nw=1:nk=1", utf8(file)]);
     let seconds = lines(ffprobe, &args);
@@ -714,14 +689,12 @@ fn frame_times(ffprobe: &Path, file: &Path) -> Vec<i64> {
     times
 }
 
-/// Runs with the tools in tools/. A file whose first frame is at 83 ms
-/// is encoded by each video encoder, read as a file and as a feed. Each
-/// encoded frame has the time of its source frame
+/// A file whose first frame is at 83 ms is encoded by each video encoder,
+/// read as a file and as a feed. Each encoded frame has the time of its
+/// source frame
 #[test]
 fn keeps_the_time_of_each_frame_from_a_file_and_from_a_feed() {
-    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
-        return;
-    };
+    let (ffmpeg, ffprobe) = (testing::ffmpeg(), testing::ffprobe());
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("late.mkv");
     hevc_source(&ffmpeg, &[], &["-output_ts_offset", "0.083"], &source);
@@ -749,7 +722,8 @@ fn keeps_the_time_of_each_frame_from_a_file_and_from_a_feed() {
         let outputs = [EncodeOutput::Stdout {
             tracks: vec![track],
         }];
-        let run = std::process::Command::new(&ffmpeg)
+        let run = ffmpeg
+            .blocking_command()
             .args(["-v", "error"])
             .args(encode_args(&EncodeInput::Feed, &outputs))
             .stdin(fs::File::open(&source).unwrap())
@@ -762,15 +736,12 @@ fn keeps_the_time_of_each_frame_from_a_file_and_from_a_feed() {
     }
 }
 
-/// Runs with the tools in tools/. A PQ source with a mastering display,
-/// MaxCLL and MaxFALL and top-left chroma is encoded by each video
-/// encoder. The encode declares the colour, the chroma siting and the
-/// static values of its source
+/// A PQ source with a mastering display, MaxCLL and MaxFALL and top-left
+/// chroma is encoded by each video encoder. The encode declares the colour,
+/// the chroma siting and the static values of its source
 #[test]
 fn keeps_the_colour_and_the_static_hdr_values_of_its_source() {
-    let Some(ffmpeg) = external_tool("ffmpeg") else {
-        return;
-    };
+    let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pq.mkv");
     let colour = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
@@ -809,14 +780,11 @@ fn keeps_the_colour_and_the_static_hdr_values_of_its_source() {
     }
 }
 
-/// Runs with the tools in tools/. A video and an audio track of one
-/// source are encoded into one output. Each comes out in the codec it
-/// was asked in
+/// A video and an audio track of one source are encoded into one output.
+/// Each comes out in the codec it was asked in
 #[test]
 fn encodes_a_video_and_an_audio_track_into_one_output() {
-    let (Some(ffmpeg), Some(ffprobe)) = (external_tool("ffmpeg"), external_tool("ffprobe")) else {
-        return;
-    };
+    let (ffmpeg, ffprobe) = (testing::ffmpeg(), testing::ffprobe());
     let dir = tempfile::tempdir().unwrap();
     let (source, scratch) = (dir.path().join("in.mkv"), dir.path().join("scratch.mkv"));
     let picture = "testsrc2=size=128x72:rate=24:duration=2";
@@ -843,13 +811,13 @@ fn encodes_a_video_and_an_audio_track_into_one_output() {
     }
 }
 
-/// Runs with the tools in tools/. The stream of the source declares no
+/// Runs with mkvmerge in tools/. The stream of the source declares no
 /// colour, and its container declares a PQ picture. Each video encoder
 /// writes a stream that declares the container's colour
 #[test]
 fn writes_the_colour_only_the_container_declares_into_the_stream() {
-    let (Some(ffmpeg), Some(mkvmerge)) = (external_tool("ffmpeg"), external_tool("mkvmerge"))
-    else {
+    let ffmpeg = testing::ffmpeg();
+    let Some(mkvmerge) = testing::dev_tool("mkvmerge") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -859,7 +827,7 @@ fn writes_the_colour_only_the_container_declares_into_the_stream() {
     args.extend(["--colour-matrix-coefficients", "0:9"]);
     args.extend(["--colour-transfer-characteristics", "0:16"]);
     args.extend(["--colour-primaries", "0:9", utf8(&bare)]);
-    output(&mkvmerge, &args).unwrap();
+    run_mkvmerge(&mkvmerge, &args);
 
     let info = probed(&source);
     let video = info.video(0).expect("the source has its video track");
@@ -886,16 +854,14 @@ fn writes_the_colour_only_the_container_declares_into_the_stream() {
     }
 }
 
-/// Runs with the tools in tools/. An x265 stream that declares no chroma
-/// siting stands in for a GPU encoder's, in Matroska and bare. The
-/// options a GPU encode gets write the source's siting into the stream.
-/// The first frame then decodes with it, from the CodecPrivate of the
-/// Matroska file and from the parameter sets of the bare stream
+/// An x265 stream that declares no chroma siting stands in for a GPU
+/// encoder's, in Matroska and bare. The options a GPU encode gets write the
+/// source's siting into the stream. The first frame then decodes with it,
+/// from the CodecPrivate of the Matroska file and from the parameter sets
+/// of the bare stream
 #[test]
 fn writes_the_sources_siting_into_a_gpu_encodes_stream() {
-    let Some(ffmpeg) = external_tool("ffmpeg") else {
-        return;
-    };
+    let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let frame_siting = |video: &VideoTrack| {
         let frame = video.bitstream.as_ref();

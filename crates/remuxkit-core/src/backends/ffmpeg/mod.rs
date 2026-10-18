@@ -2,7 +2,7 @@ pub(crate) mod bake;
 mod crop_detect;
 mod encode_args;
 #[cfg(test)]
-mod external_ffmpeg_tests;
+mod ffmpeg_tests;
 mod hardware;
 mod log;
 mod video_encoder_args;
@@ -31,12 +31,12 @@ pub(crate) use hardware::{
 pub(crate) use log::Log;
 pub(crate) use video_encoder_args::goes_through_hevc_metadata;
 
-use super::{Job, JobHandle, blocking_command, command, pump};
+use super::{Job, JobHandle, pump};
 use crate::dovi::StreamFormat;
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::spec::TrackRef;
-use crate::tools::Tools;
+use crate::tools::{ToolProgram, Tools};
 
 /// Ahead of a run's own arguments: no prompt and no banner, the log down
 /// to its info lines with the level of each, and scratch an earlier run
@@ -114,7 +114,7 @@ pub(crate) fn spawn(
     counted: Option<(TrackRef, u64)>,
     log: Log,
 ) -> Result<Job, Error> {
-    let mut cmd = command(&tools.ffmpeg);
+    let mut cmd = tools.ffmpeg.command();
     cmd.args(GLOBAL).args(PROGRESS).args(coder_args).args(args);
     start(cmd, duration, counted, log)
 }
@@ -216,11 +216,11 @@ pub(crate) fn decode_args(
 /// a std command, since a decode or a bake spawns it from a blocking
 /// thread
 pub(crate) fn fed_command(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     device_args: &[OsString],
     args: &[OsString],
 ) -> std::process::Command {
-    let mut cmd = blocking_command(ffmpeg);
+    let mut cmd = ffmpeg.blocking_command();
     cmd.args(GLOBAL).args(device_args).args(args);
     cmd.stdin(Stdio::piped()).stderr(Stdio::piped());
 
@@ -232,11 +232,11 @@ pub(crate) fn fed_command(
 /// decoder and open the GPU it encodes on. It prints no progress. It is a
 /// std command, since the copy spawns it from a blocking thread
 pub(crate) fn piped_command(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     coder_args: &[OsString],
     args: &[OsString],
 ) -> std::process::Command {
-    let mut cmd = blocking_command(ffmpeg);
+    let mut cmd = ffmpeg.blocking_command();
     cmd.args(GLOBAL).args(coder_args).args(args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -634,7 +634,7 @@ progress=end
     #[tokio::test]
     async fn a_failed_launch_names_ffmpeg() {
         let tools = Tools {
-            ffmpeg: "definitely-not-a-real-ffmpeg".into(),
+            ffmpeg: ToolProgram::External("definitely-not-a-real-ffmpeg".into()),
             ..Default::default()
         };
         let spawned = spawn(&tools, &[], &[], None, None, Log::default());

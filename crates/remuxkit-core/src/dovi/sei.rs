@@ -214,7 +214,7 @@ mod tests {
 
     use super::*;
     use crate::static_hdr10::tests::P3_1000_HDR10;
-    use crate::testing::{dev_tool, hevc_source, nals};
+    use crate::testing::{self, hevc_source, nals};
 
     /// An SEI prefix NAL of `messages`, each `(payload type, payload)`
     fn sei(messages: &[(u8, Payload)]) -> NalBuf {
@@ -344,13 +344,10 @@ mod tests {
         assert!(static_hdr10_nals(StaticHdr10::default()).is_empty());
     }
 
-    /// Runs with ffmpeg in tools/. x265 writes the same NALs for the same
-    /// values
+    /// x265 writes the same NALs for the same values
     #[test]
     fn the_static_values_are_written_as_x265_writes_them() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let stream = dir.path().join("x265.hevc");
         let params = "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)\

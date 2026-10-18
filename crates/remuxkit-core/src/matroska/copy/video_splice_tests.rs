@@ -8,8 +8,8 @@ use super::*;
 use crate::matroska::check::check;
 use crate::matroska::tracks::{BlockAdditionMapping, SplicedTrack};
 use crate::testing::{
-    Element, block, block_group, cluster, dev_tool, matroska, mpeg4_ac3_file, run_tool,
-    simple_block, track_entry,
+    self, Element, block, block_group, cluster, dev_tool, matroska, mpeg4_ac3_file, run_mkvmerge,
+    run_tool, simple_block, track_entry,
 };
 
 /// The source number of the video track of `described_tracks`
@@ -494,7 +494,8 @@ fn each_keyframe_of_a_spliced_video_track_gets_a_cue_point() {
 
 #[test]
 fn an_hevc_stream_that_ffmpeg_made_is_spliced_into_a_file_that_mkvmerge_made() {
-    let (Some(ffmpeg), Some(mkvmerge)) = (dev_tool("ffmpeg"), dev_tool("mkvmerge")) else {
+    let ffmpeg = testing::ffmpeg();
+    let Some(mkvmerge) = dev_tool("mkvmerge") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -544,7 +545,7 @@ fn an_hevc_stream_that_ffmpeg_made_is_spliced_into_a_file_that_mkvmerge_made() {
     // reads the file
     let checked = check(Path::new(&output)).expect("the copy passes the checker");
     assert_eq!(checked.cues, 3, "{checked:?}");
-    run_tool(&mkvmerge, &["-J", &output]);
+    run_mkvmerge(&mkvmerge, &["-J", &output]);
 
     // ffmpeg decodes the output to the frames of the stream, each at the
     // stream's time

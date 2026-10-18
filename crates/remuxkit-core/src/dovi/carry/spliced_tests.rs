@@ -20,7 +20,9 @@ use crate::matroska::{CopyEdits, OutputTrack, SplicedTrack, check};
 use crate::probe::{Track, TrackKind};
 use crate::spec::TrackRef;
 use crate::static_hdr10::tests::P3_1000_HDR10;
-use crate::testing::{annex_b, assert_decodes, dev_tool, hevc_frame, hvcc, video, x265_encode};
+use crate::testing::{
+    self, annex_b, assert_decodes, dev_tool, hevc_frame, hvcc, video, x265_encode,
+};
 
 /// The nanoseconds of one millisecond
 const MS: u64 = 1_000_000;
@@ -219,14 +221,14 @@ fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
     }
 }
 
-/// Runs with ffmpeg and mkvmerge in tools/. The copy feeds x265 the
-/// source of `write_real_source` and carries the track's metadata into
-/// the blocks x265 returns. The RPUs and the HDR10+ metadata read out of
-/// the copy are the source's, byte for byte, and each frame has its
-/// source frame's time
+/// Runs with mkvmerge in tools/. The copy feeds x265 the source of
+/// `write_real_source` and carries the track's metadata into the blocks
+/// x265 returns. The RPUs and the HDR10+ metadata read out of the copy are
+/// the source's, byte for byte, and each frame has its source frame's time
 #[test]
 fn a_real_encode_is_carried_inside_the_copy() {
-    let (Some(ffmpeg), Some(mkvmerge)) = (dev_tool("ffmpeg"), dev_tool("mkvmerge")) else {
+    let ffmpeg = testing::ffmpeg();
+    let Some(mkvmerge) = dev_tool("mkvmerge") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -265,12 +267,13 @@ fn a_real_encode_is_carried_inside_the_copy() {
     assert_decodes(&ffmpeg, &job.output);
 }
 
-/// Runs with ffmpeg and mkvmerge in tools/. The ffmpeg of the copy never
-/// reads its feed and returns nothing for a minute. A cancel ends the
-/// copy long before that
+/// Runs with mkvmerge in tools/. The ffmpeg of the copy never reads its
+/// feed and returns nothing for a minute. A cancel ends the copy long
+/// before that
 #[test]
 fn a_cancel_reaches_a_copy_that_waits_for_a_carried_encode() {
-    let (Some(ffmpeg), Some(mkvmerge)) = (dev_tool("ffmpeg"), dev_tool("mkvmerge")) else {
+    let ffmpeg = testing::ffmpeg();
+    let Some(mkvmerge) = dev_tool("mkvmerge") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();

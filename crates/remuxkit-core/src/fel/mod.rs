@@ -6,7 +6,6 @@ mod mapping;
 mod residual;
 
 use std::ops::Range;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread;
@@ -27,6 +26,7 @@ use residual::{ElDequantization, ElPlane, upsampled_el_row};
 use crate::backends::ffmpeg::HardwareDecoder;
 use crate::dovi::{Failure, StreamBuf, StreamFormat};
 use crate::raw_frames::{self, DecodeFailure, DecodedTrack};
+use crate::tools::ToolProgram;
 
 /// How many bands of rows a frame is composed in. The workers take a band
 /// at a time
@@ -138,7 +138,7 @@ struct BandOutput<'a> {
 /// the BL's decode read. Once `cancel` is set, the decodes stop. Only a
 /// Matroska track is composed
 pub(crate) fn compose_track(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     track: &DecodedTrack,
     (width, height): (usize, usize),
     hardware: Option<&HardwareDecoder>,

@@ -9,18 +9,14 @@ pub enum Error {
         source: Option<std::io::Error>,
     },
 
-    #[error("`ffmpeg` at `{}` cannot encode with {}", path.display(), encoders.join(", "))]
-    EncodersMissing {
-        path: std::path::PathBuf,
-        /// ffmpeg's names of the encoders its build lacks
-        encoders: Vec<&'static str>,
-    },
-
-    #[error("`ffmpeg` at `{}` lacks the {} filter", path.display(), filters.join(", "))]
-    FiltersMissing {
-        path: std::path::PathBuf,
-        /// ffmpeg's names of the filters its build lacks
-        filters: Vec<&'static str>,
+    /// The binary failed to start itself as a tool linked into it.
+    /// `source` holds why, such as an antivirus block. It is `None` when the
+    /// tool started and exited with a failure
+    #[error("the built-in `{tool}` does not start")]
+    LinkedToolUnavailable {
+        tool: &'static str,
+        #[source]
+        source: Option<std::io::Error>,
     },
 
     #[error("Failed to probe `{}`", path.display())]

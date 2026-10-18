@@ -1871,8 +1871,8 @@ mod tests {
     use crate::matroska::splice::{Encoded, EncodedStream};
     use crate::matroska::tracks::{KeptTrack, MappingEdits, SplicedTrack};
     use crate::testing::{
-        Element, block, block_group, cluster, cue_point, dev_tool, ebml_header, matroska,
-        mpeg4_ac3_file, run_tool, seek_head, simple_block, tag, track_entry,
+        self, Element, block, block_group, cluster, cue_point, dev_tool, ebml_header, matroska,
+        mpeg4_ac3_file, run_mkvmerge, run_tool, seek_head, simple_block, tag, track_entry,
     };
 
     /// The tracks the builder files have. Most of the files have no Tracks,
@@ -3850,7 +3850,8 @@ mod tests {
 
     #[test]
     fn ffmpeg_decodes_the_feed_of_a_track_to_the_samples_of_the_file() {
-        let (Some(ffmpeg), Some(mkvmerge)) = (dev_tool("ffmpeg"), dev_tool("mkvmerge")) else {
+        let ffmpeg = testing::ffmpeg();
+        let Some(mkvmerge) = dev_tool("mkvmerge") else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -3884,11 +3885,8 @@ mod tests {
 
     #[test]
     fn a_flac_that_ffmpeg_made_is_spliced_into_a_file_that_mkvmerge_made() {
-        let (Some(ffmpeg), Some(ffprobe), Some(mkvmerge)) = (
-            dev_tool("ffmpeg"),
-            dev_tool("ffprobe"),
-            dev_tool("mkvmerge"),
-        ) else {
+        let (ffmpeg, ffprobe) = (testing::ffmpeg(), testing::ffprobe());
+        let Some(mkvmerge) = dev_tool("mkvmerge") else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -3931,7 +3929,7 @@ mod tests {
         // every position is true, and the tools read the file as it is
         let checked = check(Path::new(&output)).expect("the copy passes the checker");
         assert!(checked.cues > 0 && checked.seeks > 0, "{checked:?}");
-        run_tool(&mkvmerge, &["-J", &output]);
+        run_mkvmerge(&mkvmerge, &["-J", &output]);
         let (_, errors) = run_tool(&ffmpeg, &["-v", "error", "-i", &output, "-f", "null", "-"]);
         assert_eq!(errors, "", "the output decodes without an error");
         let shown = [

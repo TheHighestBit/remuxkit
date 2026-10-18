@@ -159,6 +159,7 @@ mod tests {
         Element, annex_b, cluster, dev_tools, hevc_frame, hvcc, matroska, nals, rpu_nal,
         simple_block, track_entry,
     };
+    use crate::tools::ToolProgram;
 
     const AUD: Nal = &[0x46, 0x01, 0x50];
     const VPS: Nal = &[0x40, 0x01, 0x0C];
@@ -274,7 +275,8 @@ mod tests {
         progress: &mut dyn FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, copy::Failure> {
-        copy::rewrite(job, Path::new("ffmpeg"), &[], None, progress, cancel)
+        let no_ffmpeg = ToolProgram::External("no-such-ffmpeg".into());
+        copy::rewrite(job, &no_ffmpeg, &[], None, progress, cancel)
     }
 
     /// The blocks of `file` in file order, each with its track, timestamp

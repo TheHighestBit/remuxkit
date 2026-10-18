@@ -4,17 +4,21 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::process::Command;
 
-use crate::backends::ffmpeg::{hardware_decoder, survey_devices, unlisted_gpu};
-use crate::backends::{TOOL_TIMEOUT, command, output_within};
-use crate::error::Error;
-use crate::spec::{AudioCodec, QualityScale, VideoCodec, VideoEncoder};
+pub use remuxkit_ffmpeg::LinkedTool;
 
-/// Where the external binaries are. Construct one at startup and call
-/// [`Tools::verify`] before doing anything else; the `backends` run them
+use crate::backends::ffmpeg::{hardware_decoder, survey_devices, unlisted_gpu};
+use crate::backends::{
+    TOOL_TIMEOUT, blocking_command, blocking_linked_command, command, linked_command, output_within,
+};
+use crate::error::Error;
+use crate::spec::{QualityScale, VideoCodec, VideoEncoder};
+
+/// How remuxkit starts each tool. Construct one at startup and call
+/// [`Tools::verify`] before anything else. The `backends` start the tools
 #[derive(Debug, Clone)]
 pub struct Tools {
-    pub ffprobe: PathBuf,
-    pub ffmpeg: PathBuf,
+    pub ffprobe: ToolProgram,
+    pub ffmpeg: ToolProgram,
     pub mkvmerge: PathBuf,
     pub mkvpropedit: PathBuf,
     pub mkvextract: PathBuf,
@@ -42,51 +46,86 @@ pub enum DecodeOn {
     Gpu(String),
 }
 
-impl Default for Tools {
-    /// Resolve every tool from `PATH`
-    fn default() -> Self {
-        Tools {
-            ffprobe: "ffprobe".into(),
-            ffmpeg: "ffmpeg".into(),
-            mkvmerge: "mkvmerge".into(),
-            mkvpropedit: "mkvpropedit".into(),
-            mkvextract: "mkvextract".into(),
-            mediainfo: "mediainfo".into(),
-            decode_on: DecodeOn::Default,
-            encode_gpus: BTreeMap::new(),
+/// How remuxkit starts ffmpeg or ffprobe
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolProgram {
+    /// An executable that carries ffmpeg's tools. Its first argument picks
+    /// the tool it runs. It is the running binary, or the bundle's helper
+    /// in tests
+    Linked { exe: PathBuf, tool: LinkedTool },
+    /// A program of its own. Tests start their fakes of ffmpeg this way
+    External(PathBuf),
+}
+
+impl ToolProgram {
+    /// The tool as a command, with stdin null. Dropping the child kills it
+    pub fn command(&self) -> Command {
+        match self {
+            ToolProgram::Linked { exe, tool } => linked_command(exe, *tool),
+            ToolProgram::External(program) => command(program),
+        }
+    }
+
+    /// The tool as a command for a blocking thread
+    pub fn blocking_command(&self) -> std::process::Command {
+        match self {
+            ToolProgram::Linked { exe, tool } => blocking_linked_command(exe, *tool),
+            ToolProgram::External(program) => blocking_command(program),
         }
     }
 }
 
+impl Default for Tools {
+    /// ffmpeg and ffprobe linked into the running binary. Every other tool
+    /// is resolved from `PATH`
+    fn default() -> Self {
+        Tools::with_linked_tools(|name| name.into())
+    }
+}
+
 impl Tools {
-    /// Locate each tool with the standard policy: a `tools` directory next
-    /// to the running executable (the shipped layout), then a `tools`
-    /// directory under the current directory (the dev layout), then `PATH`.
+    /// ffmpeg and ffprobe linked into the running binary. Each other tool
+    /// is found in a `tools` directory next to the running binary (the
+    /// shipped layout), then in a `tools` directory under the current
+    /// directory (the dev layout), then on `PATH`.
     ///
-    /// Explicit user-provided paths take precedence over all of thi
+    /// A binary that calls it must call
+    /// `remuxkit_ffmpeg::run_tool_if_selected` first in `main`. Without
+    /// that call, each tool start runs the whole binary again
     pub fn discover() -> Tools {
+        Tools::with_linked_tools(locate)
+    }
+
+    /// ffmpeg and ffprobe linked into the running binary, and each other
+    /// tool at the path `find` gives for its name. When the running
+    /// binary's path cannot be read, ffmpeg and ffprobe get an empty path.
+    /// A tool with an empty path fails to start
+    fn with_linked_tools(find: impl Fn(&str) -> PathBuf) -> Tools {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let linked = |tool| ToolProgram::Linked {
+            exe: exe.clone(),
+            tool,
+        };
+
         Tools {
-            ffprobe: locate("ffprobe"),
-            ffmpeg: locate("ffmpeg"),
-            mkvmerge: locate("mkvmerge"),
-            mkvpropedit: locate("mkvpropedit"),
-            mkvextract: locate("mkvextract"),
-            mediainfo: locate("mediainfo"),
+            ffprobe: linked(LinkedTool::Ffprobe),
+            ffmpeg: linked(LinkedTool::Ffmpeg),
+            mkvmerge: find("mkvmerge"),
+            mkvpropedit: find("mkvpropedit"),
+            mkvextract: find("mkvextract"),
+            mediainfo: find("mediainfo"),
             decode_on: DecodeOn::Default,
             encode_gpus: BTreeMap::new(),
         }
     }
 
-    /// Check that every tool can actually be launched, and that ffmpeg
-    /// has every encoder and filter an encode can ask for
+    /// Checks that each tool starts. One start of ffmpeg checks ffprobe too
+    /// when one executable carries both
     pub async fn verify(&self) -> Result<(), Error> {
-        check(&self.ffprobe, "ffprobe", &["-version"]).await?;
-        let mut listing = command(&self.ffmpeg);
-        listing.args(["-hide_banner", "-encoders"]);
-        check_encoders(listing, &self.ffmpeg).await?;
-        let mut listing = command(&self.ffmpeg);
-        listing.args(["-hide_banner", "-filters"]);
-        check_filters(listing, &self.ffmpeg).await?;
+        check_version(&self.ffmpeg, "ffmpeg").await?;
+        if !one_executable(&self.ffmpeg, &self.ffprobe) {
+            check_version(&self.ffprobe, "ffprobe").await?;
+        }
         check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
         check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         check(&self.mkvextract, "mkvextract", &["--version"]).await?;
@@ -179,10 +218,10 @@ pub struct RefusedEncode {
     pub encoder_fits_gpu: bool,
 }
 
-/// Fails when ffmpeg at `ffmpeg` cannot decode on the GPU named `gpu`. A
-/// probe that panicked leaves the question to the measurement
-async fn check_decode_gpu(ffmpeg: &Path, gpu: &str) -> Result<(), Error> {
-    let (ffmpeg, gpu) = (ffmpeg.to_owned(), gpu.to_owned());
+/// Fails when `ffmpeg` cannot decode on the GPU named `gpu`. A probe that
+/// panicked leaves the question to the measurement
+async fn check_decode_gpu(ffmpeg: &ToolProgram, gpu: &str) -> Result<(), Error> {
+    let (ffmpeg, gpu) = (ffmpeg.clone(), gpu.to_owned());
     let chosen = tokio::task::spawn_blocking(move || {
         hardware_decoder(&ffmpeg, &DecodeOn::Gpu(gpu), &AtomicBool::new(false)).map(drop)
     })
@@ -194,14 +233,14 @@ async fn check_decode_gpu(ffmpeg: &Path, gpu: &str) -> Result<(), Error> {
     }
 }
 
-/// Fails when ffmpeg at `ffmpeg` lists no GPU by a name `encode_gpus`
-/// holds. Whether the GPU runs its encoder shows when the encode starts. A
-/// listing that panicked leaves the question to the encode
+/// Fails when `ffmpeg` lists no GPU by a name `encode_gpus` holds. Whether
+/// the GPU runs its encoder shows when the encode starts. A listing that
+/// panicked leaves the question to the encode
 async fn check_encode_gpus(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     encode_gpus: &BTreeMap<VideoEncoder, String>,
 ) -> Result<(), Error> {
-    let (ffmpeg, named) = (ffmpeg.to_owned(), encode_gpus.clone());
+    let (ffmpeg, named) = (ffmpeg.clone(), encode_gpus.clone());
     let unlisted = tokio::task::spawn_blocking(move || {
         let names: Vec<&str> = named.values().map(String::as_str).collect();
         let (at, reason) = unlisted_gpu(&ffmpeg, &names, &AtomicBool::new(false))?;
@@ -244,93 +283,61 @@ fn locate_in(dirs: impl IntoIterator<Item = PathBuf>, name: &str) -> PathBuf {
 async fn check(path: &Path, tool: &'static str, args: &[&str]) -> Result<(), Error> {
     let mut cmd = command(path);
     cmd.args(args);
-    launch(cmd, path, tool).await.map(drop)
+    run_to_success(cmd)
+        .await
+        .map_err(|source| Error::ToolUnavailable {
+            tool,
+            path: path.to_owned(),
+            source,
+        })
 }
 
-/// The stdout of `cmd`, which launches `tool` at `path`
-async fn launch(mut cmd: Command, path: &Path, tool: &'static str) -> Result<Vec<u8>, Error> {
-    let unavailable = |source| Error::ToolUnavailable {
-        tool,
-        path: path.to_owned(),
-        source,
-    };
+/// Fails unless `program`, which runs `tool`, exits with success from
+/// `-version`
+async fn check_version(program: &ToolProgram, tool: &'static str) -> Result<(), Error> {
+    let mut cmd = program.command();
+    cmd.arg("-version");
+    run_to_success(cmd).await.map_err(|source| match program {
+        ToolProgram::Linked { exe, .. } => Error::LinkedToolUnavailable {
+            tool,
+            // an empty path stands for a running binary whose path could
+            // not be read
+            source: if exe.as_os_str().is_empty() {
+                std::env::current_exe().err().or(source)
+            } else {
+                source
+            },
+        },
+        ToolProgram::External(path) => Error::ToolUnavailable {
+            tool,
+            path: path.clone(),
+            source,
+        },
+    })
+}
 
+/// Whether `a` and `b` are tools linked into one executable
+fn one_executable(a: &ToolProgram, b: &ToolProgram) -> bool {
+    match (a, b) {
+        (ToolProgram::Linked { exe: a, .. }, ToolProgram::Linked { exe: b, .. }) => a == b,
+        _ => false,
+    }
+}
+
+/// Fails unless `cmd` exits with success within `TOOL_TIMEOUT`. The error
+/// holds why `cmd` did not start or did not finish. It is `None` when
+/// `cmd` exited with a failure
+async fn run_to_success(mut cmd: Command) -> Result<(), Option<std::io::Error>> {
     let output = output_within(TOOL_TIMEOUT, &mut cmd)
         .await
-        .map_err(|_| unavailable(Some(std::io::ErrorKind::TimedOut.into())))?
-        .map_err(|e| unavailable(Some(e)))?;
+        .map_err(|_| Some(std::io::ErrorKind::TimedOut.into()))?
+        .map_err(Some)?;
 
     if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(unavailable(None))
-    }
-}
-
-/// Fails unless `listing`, the `-encoders` run of the ffmpeg at `path`,
-/// names the encoder of every [`AudioCodec`] and every [`VideoCodec`]
-async fn check_encoders(listing: Command, path: &Path) -> Result<(), Error> {
-    let listing = launch(listing, path, "ffmpeg").await?;
-    let encoders = missing_encoders(&String::from_utf8_lossy(&listing));
-    if encoders.is_empty() {
         Ok(())
     } else {
-        Err(Error::EncodersMissing {
-            path: path.to_owned(),
-            encoders,
-        })
+        Err(None)
     }
-}
-
-/// The filters an encode runs that a build of ffmpeg may leave out.
-/// zscale comes with the zimg library, which Homebrew's ffmpeg lacks
-const OPTIONAL_FILTERS: [&str; 1] = ["zscale"];
-
-/// Fails unless `listing`, the `-filters` run of the ffmpeg at `path`,
-/// names every filter of [`OPTIONAL_FILTERS`]
-async fn check_filters(listing: Command, path: &Path) -> Result<(), Error> {
-    let listing = launch(listing, path, "ffmpeg").await?;
-    let filters = missing_filters(&String::from_utf8_lossy(&listing));
-    if filters.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::FiltersMissing {
-            path: path.to_owned(),
-            filters,
-        })
-    }
-}
-
-/// The filters of [`OPTIONAL_FILTERS`] that `listing` lacks. A filter's
-/// line holds its flags, its name, its pads and its description
-fn missing_filters(listing: &str) -> Vec<&'static str> {
-    let listed: Vec<&str> = listing
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(1))
-        .collect();
-
-    OPTIONAL_FILTERS
-        .into_iter()
-        .filter(|name| !listed.contains(name))
-        .collect()
-}
-
-/// The audio encoders and the CPU video encoders that `listing` lacks.
-/// The listing is a legend that ends at a line of dashes, then a line for
-/// each encoder: its flags, its name and its description. A name is matched
-/// whole, since `opus` and `ac3_fixed` are encoders of their own
-fn missing_encoders(listing: &str) -> Vec<&'static str> {
-    let listed: Vec<&str> = listing
-        .lines()
-        .skip_while(|line| line.trim() != "------")
-        .filter_map(|line| line.split_whitespace().nth(1))
-        .collect();
-
-    let audio = AudioCodec::ALL.map(AudioCodec::encoder);
-    let video = VideoCodec::ALL.map(|codec| VideoEncoder::Cpu.ffmpeg_encoder(codec));
-    let asked = audio.into_iter().chain(video.into_iter().flatten());
-
-    asked.filter(|name| !listed.contains(name)).collect()
 }
 
 #[cfg(test)]
@@ -340,7 +347,9 @@ mod tests {
     #[tokio::test]
     async fn verify_fails_for_missing_tool() {
         let tools = Tools {
-            ffprobe: "definitely-not-a-real-ffprobe".into(),
+            // the test binary cannot start itself as ffmpeg
+            ffmpeg: crate::testing::ffmpeg(),
+            ffprobe: ToolProgram::External("definitely-not-a-real-ffprobe".into()),
             ..Default::default()
         };
 
@@ -350,99 +359,20 @@ mod tests {
         }
     }
 
-    /// What ffmpeg 8.1 prints for `-encoders` (abbreviated)
-    const ENCODERS: &str = "\
-Encoders:
- V..... = Video
- A..... = Audio
- S..... = Subtitle
- .F.... = Frame-level multithreading
- ..S... = Slice-level multithreading
- ...X.. = Codec is experimental
- ....B. = Supports draw_horiz_band
- .....D = Supports direct rendering method 1
- ------
- V....D libx264              libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (codec h264)
- V....D libx265              libx265 H.265 / HEVC (codec hevc)
- V..... libsvtav1            SVT-AV1(Scalable Video Technology for AV1) encoder (codec av1)
- A....D aac                  AAC (Advanced Audio Coding)
- A....D aac_mf               AAC via MediaFoundation (codec aac)
- A....D ac3                  ATSC A/52A (AC-3)
- A....D ac3_fixed            ATSC A/52A (AC-3) (codec ac3)
- A....D eac3                 ATSC A/52 E-AC-3
- A....D flac                 FLAC (Free Lossless Audio Codec)
- A..X.D opus                 Opus
- A....D libopus              libopus Opus (codec opus)
- S..... srt                  SubRip subtitle (codec subrip)
-";
-
-    #[test]
-    fn an_encoder_is_found_by_its_whole_name() {
-        assert!(missing_encoders(ENCODERS).is_empty());
-
-        // the listing without the line of the encoder `name`
-        let without = |name: &str| -> String {
-            let kept = ENCODERS
-                .lines()
-                .filter(|line| line.split_whitespace().nth(1) != Some(name));
-            kept.map(|line| format!("{line}\n")).collect()
-        };
-        assert_eq!(
-            missing_encoders(&without("libopus")),
-            ["libopus"],
-            "the native `opus` is another encoder"
-        );
-        assert_eq!(missing_encoders(&without("ac3")), ["ac3"]);
-        assert_eq!(
-            missing_encoders(&without("libsvtav1")),
-            ["libsvtav1"],
-            "a video line counts too, whatever its flags"
-        );
-        assert_eq!(
-            missing_encoders("no listing"),
-            [
-                "flac",
-                "libopus",
-                "aac",
-                "eac3",
-                "ac3",
-                "libx265",
-                "libsvtav1"
-            ]
-        );
-    }
-
     #[tokio::test]
-    async fn verify_fails_for_an_ffmpeg_that_lacks_an_encoder() {
-        #[cfg(windows)]
-        let script = "echo  ------ & echo  A....D flac & echo  A....D aac & echo  A....D ac3 & echo  A..X.D opus";
-        #[cfg(not(windows))]
-        let script = "echo ' ------'; echo ' A....D flac'; echo ' A....D aac'; echo ' A....D ac3'; echo ' A..X.D opus'";
+    async fn verify_fails_for_a_linked_ffmpeg_that_does_not_start() {
+        let tools = Tools {
+            ffmpeg: ToolProgram::Linked {
+                exe: "definitely-not-a-real-remuxkit".into(),
+                tool: LinkedTool::Ffmpeg,
+            },
+            ..Default::default()
+        };
 
-        let listing = crate::backends::script(script);
-        match check_encoders(listing, Path::new("ffmpeg")).await {
-            Err(e @ Error::EncodersMissing { .. }) => assert_eq!(
-                e.to_string(),
-                "`ffmpeg` at `ffmpeg` cannot encode with libopus, eac3, libx265, libsvtav1"
-            ),
-            other => panic!("expected EncodersMissing, got: {other:?}"),
+        match tools.verify().await {
+            Err(Error::LinkedToolUnavailable { tool, .. }) => assert_eq!(tool, "ffmpeg"),
+            other => panic!("expected LinkedToolUnavailable, got: {other:?}"),
         }
-
-        // a listing that fails is a tool that cannot be used
-        let failed = crate::backends::script("exit 3");
-        assert!(matches!(
-            check_encoders(failed, Path::new("ffmpeg")).await,
-            Err(Error::ToolUnavailable { tool: "ffmpeg", .. })
-        ));
-    }
-
-    #[test]
-    fn a_filter_is_found_by_its_name() {
-        let listing =
-            " ... crop    V->V   Crop the input video.\n TSC zscale  V->V   Apply resizing.";
-        assert!(missing_filters(listing).is_empty());
-        let homebrew = " ... crop              V->V       Crop the input video.";
-        assert_eq!(missing_filters(homebrew), ["zscale"]);
     }
 
     #[test]

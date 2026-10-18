@@ -1,9 +1,9 @@
 use std::cmp::Reverse;
 use std::ffi::OsString;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use super::{ListedGpu, Platform, blank_frame_args, context_messages, run_probe};
+use crate::tools::ToolProgram;
 
 /// The most Direct3D 11 adapters the survey walks
 const MOST_D3D11_ADAPTERS: usize = 16;
@@ -110,17 +110,16 @@ pub(super) struct CudaDevice {
     name: String,
 }
 
-/// The devices of `platform`'s own device space. Windows lists its
-/// Direct3D 11 adapters. Linux lists its render nodes whose VA-API device
-/// opens, then its CUDA devices. An NVIDIA GPU's render node is left out.
-/// macOS has no device space to walk. With `derive_vulkan` each render
-/// node's probe also derives a Vulkan device. The derived device's PCI id
-/// pairs the node with a GPU of ffmpeg's Vulkan listing. ffmpeg runs from
-/// the path `ffmpeg`. Once `cancel` is set, a running probe stops and
-/// counts as failed
+/// The devices of `platform`'s own device space. Windows lists its Direct3D
+/// 11 adapters. Linux lists its render nodes whose VA-API device opens,
+/// then its CUDA devices. An NVIDIA GPU's render node is left out. macOS
+/// has no device space to walk. With `derive_vulkan` each render node's
+/// probe also derives a Vulkan device. The derived device's PCI id pairs
+/// the node with a GPU of ffmpeg's Vulkan listing. Once `cancel` is set, a
+/// running probe stops and counts as failed
 pub(super) fn platform_devices(
     platform: Platform,
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     derive_vulkan: bool,
     cancel: &AtomicBool,
 ) -> Vec<PlatformDevice> {
@@ -196,7 +195,7 @@ pub(super) fn missing_device(platform: Platform) -> &'static str {
 /// The Direct3D 11 adapters that DXGI lists and that open. Microsoft's
 /// Basic Render Driver is left out. The walk ends at the first index that
 /// names no adapter
-fn d3d11_adapters(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<D3d11Adapter> {
+fn d3d11_adapters(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Vec<D3d11Adapter> {
     let mut adapters = Vec::new();
     for index in 0..MOST_D3D11_ADAPTERS {
         let device = format!("d3d11va=dx:{index}");
@@ -243,7 +242,7 @@ fn d3d11_adapter_of_log(index: usize, log: &str) -> Option<D3d11Adapter> {
 /// The render nodes of `/dev/dri` whose VA-API device opens. They come in
 /// the order of their names. One probe per node opens its VA-API device.
 /// With `derive_vulkan` the probe also derives a Vulkan device from it
-fn render_nodes(ffmpeg: &Path, derive_vulkan: bool, cancel: &AtomicBool) -> Vec<RenderNode> {
+fn render_nodes(ffmpeg: &ToolProgram, derive_vulkan: bool, cancel: &AtomicBool) -> Vec<RenderNode> {
     let Ok(entries) = std::fs::read_dir(DRI_FOLDER) else {
         return Vec::new();
     };
@@ -329,7 +328,7 @@ fn gpu_name_of_vaapi_driver(driver: &str) -> &str {
 
 /// The CUDA devices, as NVENC lists them. One probe lists them with `-gpu
 /// list`
-fn cuda_devices(ffmpeg: &Path, cancel: &AtomicBool) -> Vec<CudaDevice> {
+fn cuda_devices(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Vec<CudaDevice> {
     let mut args: Vec<OsString> = ["-v", "info"].map(OsString::from).into();
     let input = ["-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1"];
     args.extend(input.map(OsString::from));

@@ -1844,13 +1844,9 @@ mod tests {
         );
     }
 
-    /// Runs with ffmpeg and ffprobe in tools/
     #[tokio::test]
     async fn the_crop_that_is_detected_takes_the_place_of_detect() {
         let tools = dev_tools();
-        if !tools.ffmpeg.is_file() || !tools.ffprobe.is_file() {
-            return;
-        }
         let dir = test_dir("crop-detect");
         let file = letterboxed_file(&tools.ffmpeg, &dir);
         let probes = vec![probe::probe_with(&tools, &file).await.unwrap()];

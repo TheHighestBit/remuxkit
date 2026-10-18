@@ -17,10 +17,11 @@ use crate::spec::{
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::static_hdr10::{ContentLightLevel, StaticHdr10};
 use crate::testing::{
-    annex_b, assert_decodes, dev_tool, dev_tools, hdr10plus_frame, hdr10plus_json, hdr10plus_sei,
-    hevc_source, matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals, rpu_nal,
-    run_encode, run_tool, video,
+    self, annex_b, assert_decodes, dev_tool, dev_tools, hdr10plus_frame, hdr10plus_json,
+    hdr10plus_sei, hevc_source, matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals,
+    rpu_nal, run_encode, run_mkvmerge, video,
 };
+use crate::tools::ToolProgram;
 
 pub(super) const AUD: Nal = &[0x46, 0x01, 0x50];
 pub(super) const VPS: Nal = &[0x40, 0x01, 0x0C];
@@ -340,15 +341,12 @@ fn each_sps_of_an_amf_encode_takes_the_siting_and_unspecified_colour() {
     assert_eq!(units[1], [AUD.to_vec(), TRAIL.to_vec()]);
 }
 
-/// Runs with the tools in tools/. An x265 stream whose SPS has a VUI
-/// without a siting stands in for AMF's. x265's SPS predicts its
-/// reference picture sets from one another. The pass writes the siting,
-/// and the first frame decodes with it
+/// An x265 stream whose SPS has a VUI without a siting stands in for AMF's.
+/// x265's SPS predicts its reference picture sets from one another. The
+/// pass writes the siting, and the first frame decodes with it
 #[tokio::test]
 async fn an_sps_with_predicted_reference_sets_takes_the_siting() {
-    let Some(ffmpeg) = dev_tool("ffmpeg") else {
-        return;
-    };
+    let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let pass = GpuStreamPass {
         patch: TOPLEFT_PATCH,
@@ -368,14 +366,11 @@ async fn an_sps_with_predicted_reference_sets_takes_the_siting() {
     assert_decodes(&ffmpeg, &pass.output);
 }
 
-/// Runs with the tools in tools/. An x265 encode without static values
-/// stands in for a GPU encoder's. The pass writes them, and the probe
-/// reads them from the first frame
+/// An x265 encode without static values stands in for a GPU encoder's. The
+/// pass writes them, and the probe reads them from the first frame
 #[tokio::test]
 async fn a_bare_encode_takes_its_static_values_from_the_pass() {
-    let Some(ffmpeg) = dev_tool("ffmpeg") else {
-        return;
-    };
+    let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let pass = gpu_stream_pass(&dir);
     hevc_source(&ffmpeg, &[], &[], &pass.encoded.0);
@@ -769,7 +764,7 @@ pub(super) fn extract_metadata(dir: &Path, input: &str, name: &str) {
 /// its own. `picture_filters` run on the picture before it is encoded.
 /// The metadata is also written as `source.rpu.bin` and `source.json`
 pub(crate) fn write_real_source(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     mkvmerge: &Path,
     dir: &Path,
     picture_filters: &[&str],
@@ -778,7 +773,7 @@ pub(crate) fn write_real_source(
     let text = |name: &str| at(name).to_string_lossy().into_owned();
 
     hevc_source(ffmpeg, picture_filters, &["-f", "hevc"], &at("plain.hevc"));
-    run_tool(
+    run_mkvmerge(
         mkvmerge,
         &["-q", "-o", &text("plain.mkv"), &text("plain.hevc")],
     );
@@ -794,22 +789,22 @@ pub(crate) fn write_real_source(
         ..reading_pass(at("plain.mkv"))
     };
     convert(&inject, &mut |_| {}, &AtomicBool::new(false)).unwrap();
-    run_tool(
+    run_mkvmerge(
         mkvmerge,
         &["-q", "-o", &text("source.mkv"), &text("source.hevc")],
     );
     extract_metadata(dir, "source.mkv", "source");
 }
 
-/// Runs with ffmpeg and mkvmerge in tools/. A source of 48 frames
-/// with B-frames holds an RPU and an HDR10+ message of its own in
-/// each frame. x265 encodes it, and the carry writes the metadata
-/// into the encode. The RPUs and the HDR10+ metadata read out of the
-/// carried stream are the source's, byte for byte. Each frame keeps its
-/// time, and the track its frame rate
+/// Runs with mkvmerge in tools/. A source of 48 frames with B-frames holds
+/// an RPU and an HDR10+ message of its own in each frame. x265 encodes it,
+/// and the carry writes the metadata into the encode. The RPUs and the
+/// HDR10+ metadata read out of the carried stream are the source's, byte
+/// for byte. Each frame keeps its time, and the track its frame rate
 #[test]
 fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
-    let (Some(ffmpeg), Some(mkvmerge)) = (dev_tool("ffmpeg"), dev_tool("mkvmerge")) else {
+    let ffmpeg = testing::ffmpeg();
+    let Some(mkvmerge) = dev_tool("mkvmerge") else {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -850,7 +845,7 @@ fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
     let (carried, stream) = (text("carried.mkv"), text("carried.hevc"));
     let times = format!("0:{}", text("times.txt"));
     let args = ["-q", "-o", &carried, "--timestamps", &times, &stream];
-    run_tool(&mkvmerge, &args);
+    run_mkvmerge(&mkvmerge, &args);
     assert_eq!(block_times(&at("carried.mkv")), block_times(&source));
     assert_eq!(default_duration(&at("carried.mkv")), frame_duration);
     extract_metadata(dir.path(), "carried.mkv", "read-back");

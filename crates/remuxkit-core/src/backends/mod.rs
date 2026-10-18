@@ -15,6 +15,7 @@ use tokio::process::{Child, ChildStdout};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::job::{JobError, JobEvent, JobOutcome};
+use crate::tools::LinkedTool;
 
 /// A running tool: the live event stream plus the control handle
 pub(crate) struct Job {
@@ -174,10 +175,70 @@ pub(crate) fn blocking_command(program: &Path) -> std::process::Command {
     cmd
 }
 
+/// `exe` as a command that runs its linked `tool`
+pub(crate) fn linked_command(exe: &Path, tool: LinkedTool) -> tokio::process::Command {
+    let mut cmd = command(running_file(exe));
+    cmd.arg(tool.selector());
+    #[cfg(windows)]
+    cmd.creation_flags(DETACHED_PROCESS);
+
+    cmd
+}
+
+/// `exe` as a command for a blocking thread that runs its linked `tool`
+pub(crate) fn blocking_linked_command(exe: &Path, tool: LinkedTool) -> std::process::Command {
+    let mut cmd = blocking_command(running_file(exe));
+    cmd.arg(tool.selector());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(DETACHED_PROCESS);
+    }
+
+    cmd
+}
+
+/// The file a child of `exe` starts from. An update that replaces the
+/// running binary's file makes `/proc/self/exe` read `<exe> (deleted)`.
+/// Only that link still opens the running binary then. `ps` shows a child
+/// started from that link under the name "exe"
+#[cfg(target_os = "linux")]
+fn running_file(exe: &Path) -> &Path {
+    const PROC_SELF_EXE: &str = "/proc/self/exe";
+
+    match std::fs::read_link(PROC_SELF_EXE) {
+        Ok(link) if replaced(exe, &link) => Path::new(PROC_SELF_EXE),
+        _ => exe,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn running_file(exe: &Path) -> &Path {
+    exe
+}
+
+/// Whether `link`, read from `/proc/self/exe`, says that an update
+/// replaced the file at `exe`
+#[cfg(target_os = "linux")]
+fn replaced(exe: &Path, link: &Path) -> bool {
+    let mut deleted = exe.as_os_str().to_owned();
+    deleted.push(" (deleted)");
+
+    link.as_os_str() == deleted
+}
+
 /// The Windows creation flag that keeps a console window from flashing
 /// when a GUI process spawns a tool
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The Windows creation flag that starts a console program without a
+/// console. A linked tool starts with it in place of `CREATE_NO_WINDOW`.
+/// The hidden console of `CREATE_NO_WINDOW` costs about 8 ms a start. A
+/// tool started this way must not start a console program. That program
+/// would open a window
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// The variable that turns off AMD's switchable-graphics Vulkan layer in a
 /// program it is set for. AMD's driver loads the layer into every Vulkan
@@ -209,5 +270,14 @@ mod tests {
         cmd.args(args);
         let out = output_within(std::time::Duration::from_millis(200), &mut cmd).await;
         assert!(out.is_err(), "a stalled child must not be awaited forever");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_exe_marked_deleted_reads_as_replaced() {
+        let exe = Path::new("/opt/remuxkit/remuxkit");
+        assert!(replaced(exe, Path::new("/opt/remuxkit/remuxkit (deleted)")));
+        assert!(!replaced(exe, exe));
+        assert!(!replaced(exe, Path::new("/tmp/remuxkit (deleted)")));
     }
 }

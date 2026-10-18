@@ -29,7 +29,7 @@ use crate::dovi::{self, Failure, Progress, Source, StreamBuf, StreamFormat, is_i
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
-use crate::tools::DecodeOn;
+use crate::tools::{DecodeOn, ToolProgram};
 
 /// How long the watcher waits between two reads of the cancel flag
 const CANCEL_POLL: Duration = Duration::from_millis(20);
@@ -137,7 +137,7 @@ impl From<matroska::Error> for FeedFailure {
 /// set, ffmpeg is killed. Fails unless every frame of the source but
 /// `Decoded::leading` comes back
 pub(crate) fn decode(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     track: &DecodedTrack,
     filters: &[String],
     hardware: Option<&HardwareDecoder>,
@@ -160,7 +160,7 @@ pub(crate) fn decode(
 /// The stream ends when the sender of `chunks` is dropped. `name` is how a
 /// message names the stream
 pub(crate) fn decode_sent_stream(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     name: &str,
     chunks: Receiver<StreamBuf>,
     hardware: Option<&HardwareDecoder>,
@@ -192,7 +192,7 @@ struct FedSource<'a> {
 /// `decode` of the stream `source`. `feed_stdin` writes the stream to
 /// ffmpeg's stdin and counts its pictures
 fn decode_fed(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     source: FedSource<'_>,
     filters: &[String],
     hardware: Option<&HardwareDecoder>,
@@ -320,17 +320,17 @@ pub(crate) struct DecodingStep {
     pub(crate) io: fn(io::Error) -> JobError,
 }
 
-/// `attempt` as a job's work, the work of `step` on the track `name`.
-/// ffmpeg runs from the path `ffmpeg`. The decodes run on the decoder
-/// that `hardware_decoder` picks by `decode_on`. The job names the
-/// decoder. It names it again when ffmpeg falls back to software.
+/// `attempt` as a job's work, the work of `step` on the track `name`. The
+/// decodes run on the decoder that `hardware_decoder` picks by `decode_on`.
+/// The job names the decoder. It names it again when ffmpeg falls back to
+/// software.
 ///
 /// When the decoder's device fails to open, `attempt` runs once more in
 /// software, and the job names that too. The probe here has opened the
 /// device already. A driver reset, or the GPUs listed in another order,
 /// can make it fail to open again
 pub(crate) fn run_on_decoder(
-    ffmpeg: &Path,
+    ffmpeg: &ToolProgram,
     decode_on: &DecodeOn,
     step: DecodingStep,
     name: &str,
@@ -529,7 +529,9 @@ mod tests {
     use super::*;
     use crate::backends::ffmpeg::hardware_decoder;
     use crate::job::JobEvent;
-    use crate::testing::{dev_tool, hevc_source, lossless_hevc, open_gop_cut_at_cra, run_tool};
+    use crate::testing::{
+        self, dev_tool, hevc_source, lossless_hevc, open_gop_cut_at_cra, run_mkvmerge,
+    };
 
     const NAME: &str = "video #0";
 
@@ -553,7 +555,7 @@ mod tests {
 
     /// Decodes `track` and returns its frames and what it counted
     fn decode_all(
-        ffmpeg: &Path,
+        ffmpeg: &ToolProgram,
         track: &DecodedTrack,
         cancel: &AtomicBool,
     ) -> Result<(Vec<Vec<u8>>, Decoded), DecodeFailure> {
@@ -577,9 +579,7 @@ mod tests {
 
     #[test]
     fn a_lossless_source_decodes_to_its_codes() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let frames = distinct_sample_frames();
         let not_cancelled = AtomicBool::new(false);
@@ -618,9 +618,9 @@ mod tests {
             failed: |errors| JobError::Measure { errors },
             io: JobError::MeasureIo,
         };
-        let ffmpeg = Path::new("no-such-ffmpeg");
+        let ffmpeg = ToolProgram::External("no-such-ffmpeg".into());
         let mut job = crate::local::spawn(move |sink| {
-            run_on_decoder(ffmpeg, &DecodeOn::Cpu, step, NAME, sink, |hardware| {
+            run_on_decoder(&ffmpeg, &DecodeOn::Cpu, step, NAME, sink, |hardware| {
                 assert!(hardware.is_none(), "the software decoder");
                 Ok(DecodedWork {
                     warnings: Vec::new(),
@@ -642,9 +642,7 @@ mod tests {
 
     #[test]
     fn a_hardware_decode_gives_the_same_frames_as_software() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let not_cancelled = AtomicBool::new(false);
         let default = DecodeOn::Default;
         let Some(hardware) = hardware_decoder(&ffmpeg, &default, &not_cancelled).unwrap() else {
@@ -716,7 +714,8 @@ mod tests {
 
     #[test]
     fn a_stream_cut_at_a_cra_leaves_out_its_rasl_pictures_alone() {
-        let (Some(ffmpeg), Some(mkvmerge)) = (dev_tool("ffmpeg"), dev_tool("mkvmerge")) else {
+        let ffmpeg = testing::ffmpeg();
+        let Some(mkvmerge) = dev_tool("mkvmerge") else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
@@ -724,7 +723,7 @@ mod tests {
         open_gop_cut_at_cra(&ffmpeg, &stream);
         let matroska = dir.path().join("cut.mkv");
         let (to, from) = (matroska.to_str().unwrap(), stream.to_str().unwrap());
-        run_tool(&mkvmerge, &["--quiet", "-o", to, from]);
+        run_mkvmerge(&mkvmerge, &["--quiet", "-o", to, from]);
         let not_cancelled = AtomicBool::new(false);
 
         for (input, format) in [
@@ -760,9 +759,7 @@ mod tests {
 
     #[test]
     fn a_receiver_that_fails_ends_the_decode_with_its_failure() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.mkv");
         lossless_hevc(&ffmpeg, &distinct_sample_frames(), SIZE, "matroska", &input);
@@ -801,9 +798,7 @@ mod tests {
 
     #[test]
     fn an_ffmpeg_that_fails_on_its_input_returns_its_error() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.hevc");
         fs::write(&input, vec![0x55; 4096]).unwrap();
@@ -827,9 +822,7 @@ mod tests {
 
     #[test]
     fn a_cancel_before_the_first_frame_or_after_one_ends_the_decode() {
-        let Some(ffmpeg) = dev_tool("ffmpeg") else {
-            return;
-        };
+        let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.mkv");
         lossless_hevc(&ffmpeg, &distinct_sample_frames(), SIZE, "matroska", &input);
