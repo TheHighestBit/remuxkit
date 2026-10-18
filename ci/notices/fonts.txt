@@ -1,0 +1,20 @@
+The remuxkit binary embeds these fonts for its window.
+
+IBM Plex Sans and IBM Plex Mono are licensed under the SIL Open Font
+License, Version 1.1. Their notice and the licence follow.
+
+Lucide's icons are licensed under the ISC licence. Its icons derived from
+Feather are licensed under the MIT licence. Their notices come after the
+Open Font License.
+
+On Linux, the title bar the window draws itself uses Cantarell 0.05 when the
+system's own title bar font does not load. Cantarell is licensed under
+the SIL Open Font License, Version 1.1, as IBM Plex is. Its copyright
+lines are:
+  Copyright (c) 2009-2011, Understanding Limited (dave@understandinglimited.com),
+  Copyright (c) 2010-2011, Jakub Steiner (jimmac@gmail.com).
+
+iced_graphics embeds Iced-Icons.ttf. Its icons came from fontello.com, and
+its copyright line is "Copyright (C) 2020 by original authors @
+fontello.com". The font comes with the iced_graphics crate, under the
+crate's MIT licence, which is listed with the Rust crates above.

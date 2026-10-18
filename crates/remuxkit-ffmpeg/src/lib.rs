@@ -6,6 +6,11 @@ use std::ffi::{CString, OsStr, OsString, c_char, c_int};
 /// The version of the linked ffmpeg, such as `8.1.3`
 pub const FFMPEG_VERSION: &str = env!("REMUXKIT_FFMPEG_VERSION");
 
+/// The notices of remuxkit's binaries. The licence the binaries are
+/// conveyed under comes first. The licences and notices of what they link
+/// and embed follow
+pub const NOTICES: &str = include_str!(concat!(env!("OUT_DIR"), "/notices.txt"));
+
 /// The path of the bundle's `remuxkit-ffmpeg-tool`. It is a C program that
 /// runs a `LinkedTool` on its selector. Test binaries have libtest's
 /// `main`, so they cannot start themselves as a tool
@@ -117,5 +122,28 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let expected = format!("ffprobe version {FFMPEG_VERSION} ");
         assert!(stdout.starts_with(&expected), "{stdout}");
+    }
+
+    /// The crates' part is there only after ci/notices/crates.sh has run
+    #[test]
+    fn notices_hold_every_part_but_the_crates() {
+        let parts = [
+            "GNU GENERAL PUBLIC LICENSE",
+            "--- x265/COPYING ---",
+            "--- ffmpeg/MODIFIED.txt ---",
+            "--- permissive-notices.txt ---",
+            "Copyright notices for The Rust Standard Library",
+            "--- crates/remuxkit/fonts/OFL.txt ---",
+            "Cantarell",
+            "Lucide Icons and Contributors",
+        ];
+        for part in parts {
+            assert!(NOTICES.contains(part), "the notices lack {part}");
+        }
+
+        // Rust's notices come as HTML
+        for markup in ["<p>", "</pre>", "&#"] {
+            assert!(!NOTICES.contains(markup), "the notices hold {markup}");
+        }
     }
 }

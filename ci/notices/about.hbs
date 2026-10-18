@@ -1,0 +1,13 @@
+{{!-- One block per licence text, with the crates that use it. A crate
+whose text is the licence's canonical one, because cargo-about found none
+in the package, names its authors and repository: the copyright holders'
+best record there --}}
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}}, used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}{{#unless ../source_path}}{{#if crate.authors}} by {{#each crate.authors}}{{#unless @first}}, {{/unless}}{{{this}}}{{/each}}{{/if}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}{{/unless}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

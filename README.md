@@ -19,3 +19,26 @@
      Xcode, and `brew install cmake meson ninja pkgconf autoconf automake libtool`,
      then run `bash ci/ffmpeg/build.sh`.
 2. Run `cargo build --release`. The binaries are in `target/release`.
+   Binaries you give away need the Rust crates' notices first: install
+   cargo-about with `cargo install cargo-about --version 0.9.2 --locked --features cli`
+   and run `bash ci/notices/crates.sh` before the build.
+
+# Licence
+
+remuxkit's source code is licensed under either of
+
+- the MIT licence ([LICENSE-MIT](LICENSE-MIT)), or
+- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)),
+
+at your option.
+
+The `remuxkit` and `remuxkit-cli` binaries link ffmpeg and x265. Both are
+licensed under the GPL, so each binary as a whole is licensed under the GNU
+General Public License, version 3 or later ([COPYING](COPYING)).
+`remuxkit-cli licences` prints the notices of what remuxkit's binaries link
+and embed. Each release publishes remuxkit's source beside the binaries. It
+also publishes the source of the ffmpeg build the binaries link.
+
+The binaries contain encoders and decoders for HEVC, H.264, AAC, AC-3 and
+other formats. These codecs may be covered by patents in some countries.
+None of this is legal advice.

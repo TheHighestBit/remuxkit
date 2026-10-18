@@ -1,0 +1,5 @@
+# The crates' notices that crates.sh writes. The folder itself stays in the
+# repository. remuxkit-ffmpeg's build.rs watches the folder while a target's
+# file is missing
+*
+!.gitignore

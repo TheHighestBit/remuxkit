@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::env;
 use std::fmt::Display;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 
 fn main() {
@@ -49,6 +49,8 @@ fn main() {
         "cargo:rustc-env=REMUXKIT_FFMPEG_TEST_HELPER={}",
         bundle.join("bin").join(helper).display()
     );
+
+    write_notices(repo, &target, &bundle);
 
     let manifest_path = bundle.join("manifest.txt");
     let link_path = bundle.join("link.txt");
@@ -225,6 +227,269 @@ fn emit_link_lines(bundle: &Path, link_txt: &str) {
             )),
         }
     }
+}
+
+/// Writes the binaries' notices to notices.txt in OUT_DIR. lib.rs includes
+/// the file as `NOTICES`. A part that is missing is replaced by a line that
+/// says so
+fn write_notices(repo: &Path, target: &str, bundle: &Path) {
+    let notices_dir = repo.join("ci").join("notices");
+    let gpl = watched_text(&repo.join("COPYING"));
+    let parts = [
+        ("The GNU General Public License, version 3", gpl.clone()),
+        (
+            "ffmpeg and the libraries it links",
+            bundle_notices(bundle, &gpl),
+        ),
+        (
+            "Rust crates",
+            crate_notices(repo, &notices_dir.join("crates"), target),
+        ),
+        ("The Rust standard library", standard_library_notices()),
+        ("Fonts", font_notices(repo, &notices_dir)),
+    ];
+
+    let mut notices = watched_text(&notices_dir.join("header.txt"));
+    for (title, text) in parts {
+        let rule = "=".repeat(80);
+        notices.push_str(&format!("\n\n{rule}\n{title}\n{rule}\n\n{text}"));
+    }
+    let out_dir = env::var_os("OUT_DIR").expect("cargo sets OUT_DIR");
+    let path = Path::new(&out_dir).join("notices.txt");
+    fs::write(&path, notices).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+}
+
+/// Reads a file and makes cargo rerun this script when the file changes
+fn watched_text(path: &Path) -> String {
+    println!("cargo:rerun-if-changed={}", path.display());
+    read_text(path)
+}
+
+/// A file's text. Bytes that are not UTF-8 become U+FFFD, and line ends
+/// become `\n`
+fn read_text(path: &Path) -> String {
+    let bytes = fs::read(path).unwrap_or_else(|e| fail(format!("{}: {e}", path.display())));
+
+    String::from_utf8_lossy(&bytes).replace("\r\n", "\n")
+}
+
+fn push_file(notices: &mut String, name: &str, text: &str) {
+    notices.push_str(&format!("\n--- {name} ---\n\n{}\n", text.trim_end()));
+}
+
+/// The texts of the files in the bundle's `licences/` folder, each under its
+/// path, README.txt first. A copy of the GPL text is named, not repeated.
+/// The files are not watched one by one: they come with the bundle's
+/// manifest, which cargo watches
+fn bundle_notices(bundle: &Path, gpl: &str) -> String {
+    let licences = bundle.join("licences");
+    let mut files = Vec::new();
+    collect_files(&licences, &mut files);
+    if files.is_empty() {
+        return format!(
+            "No ffmpeg bundle at {}, so its notices are missing.\n",
+            bundle.display()
+        );
+    }
+
+    let readme = licences.join("README.txt");
+    files.sort_by(|a, b| (*a != readme, a).cmp(&(*b != readme, b)));
+    let mut notices = String::new();
+    for file in files {
+        let name = file.strip_prefix(&licences).unwrap_or(&file);
+        let name = name.to_string_lossy().replace('\\', "/");
+        let text = read_text(&file);
+        if text.trim() == gpl.trim() {
+            push_file(
+                &mut notices,
+                &name,
+                "The GNU General Public License, version 3, above.",
+            );
+        } else {
+            push_file(&mut notices, &name, &text);
+        }
+    }
+
+    notices
+}
+
+fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.is_dir() {
+            collect_files(&path, files);
+        } else {
+            files.push(path);
+        }
+    }
+}
+
+/// The crates' notices that ci/notices/crates.sh writes for `target`
+fn crate_notices(repo: &Path, crates_dir: &Path, target: &str) -> String {
+    let release = env::var("PROFILE").as_deref() == Ok("release");
+    let path = crates_dir.join(format!("{target}.txt"));
+    if !path.is_file() {
+        // A named path that does not exist makes cargo rerun this script on
+        // every build. A new file changes its folder, which exists
+        println!("cargo:rerun-if-changed={}", crates_dir.display());
+        if release {
+            println!(
+                "cargo:warning=The notices lack the Rust crates' licences. Run \
+                 ci/notices/crates.sh, then build again."
+            );
+        }
+        return "This build has no notices for the Rust crates. ci/notices/crates.sh writes \
+                them.\n"
+            .to_owned();
+    }
+
+    // A dependency added or updated after crates.sh ran is missing from the
+    // file
+    let lock = repo.join("Cargo.lock");
+    println!("cargo:rerun-if-changed={}", lock.display());
+    let modified = |path: &Path| {
+        fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    };
+    if release && modified(&lock) > modified(&path) {
+        println!(
+            "cargo:warning=Cargo.lock changed after ci/notices/crates.sh wrote the Rust crates' \
+             notices. Run it again, then build again."
+        );
+    }
+
+    watched_text(&path)
+}
+
+/// The toolchain's notices of Rust's standard library, as text
+fn standard_library_notices() -> String {
+    let sysroot = rust_sysroot();
+    let path = sysroot
+        .join("share")
+        .join("doc")
+        .join("rust")
+        .join("COPYRIGHT-library.html");
+    let Ok(html) = fs::read_to_string(&path) else {
+        // A distribution's rustc can keep its documents elsewhere
+        return format!(
+            "The Rust standard library is licensed under the MIT licence or the Apache \
+             License, Version 2.0. The toolchain at {} has no COPYRIGHT-library.html with \
+             its notices.\n",
+            sysroot.display()
+        );
+    };
+
+    println!("cargo:rerun-if-changed={}", path.display());
+    html_text(&html)
+}
+
+fn rust_sysroot() -> PathBuf {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = process::Command::new(&rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .unwrap_or_else(|| {
+            let rustc = Path::new(&rustc).display();
+            fail(format!("{rustc} --print sysroot failed"))
+        });
+
+    PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// fonts.txt, then the licences of the fonts the GUI embeds
+fn font_notices(repo: &Path, notices_dir: &Path) -> String {
+    let mut notices = watched_text(&notices_dir.join("fonts.txt"));
+    for name in [
+        "crates/remuxkit/fonts/OFL.txt",
+        "crates/remuxkit/fonts/ISC.txt",
+    ] {
+        push_file(&mut notices, name, &watched_text(&repo.join(name)));
+    }
+
+    notices
+}
+
+/// The text of an HTML page's body. Tags are dropped and entities are
+/// decoded. A run of blank lines becomes one blank line
+fn html_text(html: &str) -> String {
+    let body = (html.find("<body"))
+        .and_then(|start| html[start..].split_once('>'))
+        .map_or(html, |(_, body)| body);
+
+    let mut page = String::with_capacity(body.len());
+    let mut blank_lines = 0;
+    for line in decoded_entities(&without_tags(body))
+        .lines()
+        .map(str::trim_end)
+    {
+        blank_lines = if line.is_empty() { blank_lines + 1 } else { 0 };
+        if blank_lines < 2 {
+            page.push_str(line);
+            page.push('\n');
+        }
+    }
+
+    page
+}
+
+fn without_tags(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        text.push_str(&rest[..start]);
+        rest = rest[start..].split_once('>').map_or("", |(_, after)| after);
+    }
+    text.push_str(rest);
+
+    text
+}
+
+/// `text` with its HTML entities, such as `&lt;` and `&#60;`, decoded
+fn decoded_entities(text: &str) -> String {
+    let mut decoded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        decoded.push_str(&rest[..start]);
+        rest = &rest[start + 1..];
+        let entity =
+            (rest.split_once(';')).and_then(|(name, after)| Some((entity_character(name)?, after)));
+        match entity {
+            Some((character, after)) => {
+                decoded.push(character);
+                rest = after;
+            }
+            None => decoded.push('&'),
+        }
+    }
+    decoded.push_str(rest);
+
+    decoded
+}
+
+/// The character an HTML entity's name stands for, such as `lt` or `#60`
+fn entity_character(name: &str) -> Option<char> {
+    let character = match name {
+        "lt" => '<',
+        "gt" => '>',
+        "amp" => '&',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        _ => {
+            let code = match name.strip_prefix("#x") {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => name.strip_prefix('#')?.parse().ok()?,
+            };
+            char::from_u32(code)?
+        }
+    };
+
+    Some(character)
 }
 
 fn fail(message: impl Display) -> ! {

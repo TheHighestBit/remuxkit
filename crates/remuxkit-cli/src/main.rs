@@ -13,9 +13,25 @@ use remuxkit_core::spec::{
 };
 use remuxkit_core::tools::{DecodeOn, Tools, platform_encoders};
 
+/// What `--version` prints after the program's name. The GNU Coding
+/// Standards ask for the copyright and licence lines after the version.
+/// `-V` prints the version alone
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nCopyright (C) 2026 Joosep Orasmäe",
+    "\nLicense GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>",
+    "\nThis is free software: you are free to change and redistribute it.",
+    "\nThere is NO WARRANTY, to the extent permitted by law.",
+    "\n`remuxkit-cli licences` prints the notices of what remuxkit's binaries link and embed."
+);
+
 #[derive(Parser)]
 #[allow(clippy::large_enum_variant)]
-#[command(version, about = "A toolkit for working with video files")]
+#[command(
+    version,
+    long_version = LONG_VERSION,
+    about = "A toolkit for working with video files"
+)]
 enum Cli {
     /// Inspect a media file and print its tracks
     Probe {
@@ -104,6 +120,10 @@ enum Cli {
         #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
         color: ColorMode,
     },
+
+    /// Print remuxkit's licence and the notices of what its binaries link
+    /// and embed
+    Licences,
 }
 
 /// Explicit tool locations, overriding discovery. Also what decodes a
@@ -1268,9 +1288,24 @@ async fn run() -> anyhow::Result<()> {
             tools.verify().await?;
             commands::devices::run(&tools).await;
         }
+        Cli::Licences => print_licences()?,
     }
 
     Ok(())
+}
+
+/// Prints the notices. A reader that stops early, such as `head`, is not
+/// an error
+fn print_licences() -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    match std::io::stdout()
+        .lock()
+        .write_all(remuxkit_ffmpeg::NOTICES.as_bytes())
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,101 @@
+# The settings crates.sh runs cargo-about with, for the Rust crates' part of
+# the binaries' notices.
+
+# The licences cargo-about accepts. For a crate that offers a choice, it
+# picks the first accepted licence in this order, so `MIT OR Apache-2.0`
+# gives MIT. Each is compatible with GPL-3.0. A dependency under another
+# licence stops crates.sh until that licence is judged and added here
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CC0-1.0",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# A `clarify` names a crate's licence file where cargo-about finds none. A
+# crate without one gets the licence's canonical text, whose copyright line
+# is a placeholder. The checksum is the file's SHA-256: cargo-about only
+# warns when it differs, and crates.sh stops on that warning.
+
+# remuxkit's own crates have no licence file in their folders. Each takes
+# LICENSE-MIT at the repository's root, so an edit to that file means new
+# checksums here
+
+[remuxkit.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "7e096b2d01126742c372fe66fa0d193f4a55c0b9b6af9dd0d2cf1888abe6bff8" }]
+
+[remuxkit-cli.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "7e096b2d01126742c372fe66fa0d193f4a55c0b9b6af9dd0d2cf1888abe6bff8" }]
+
+[remuxkit-core.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "7e096b2d01126742c372fe66fa0d193f4a55c0b9b6af9dd0d2cf1888abe6bff8" }]
+
+[remuxkit-ffmpeg.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "../../LICENSE-MIT", license = "MIT", checksum = "7e096b2d01126742c372fe66fa0d193f4a55c0b9b6af9dd0d2cf1888abe6bff8" }]
+
+# windows-rs names its licence files in lower case, which cargo-about's
+# scan misses. The file is the same in every version
+
+[windows.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-core.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-implement.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-interface.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-link.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-result.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-strings.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-sys.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-targets.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows_x86_64_msvc.clarify]
+license = "MIT OR Apache-2.0"
+files = [{ path = "license-mit", license = "MIT", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+# libm's one file holds both of its licences and the notices of the code it
+# ports, too mixed for cargo-about to tell
+[libm.clarify]
+license = "MIT"
+files = [{ path = "LICENSE.txt", license = "MIT", checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7" }]
+
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+files = [
+    { path = "LICENSE", license = "Apache-2.0", checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a" },
+    { path = "LICENSE-LIBM-MIT", license = "MIT", checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997" },
+]
