@@ -1,5 +1,10 @@
 #[cfg(test)]
 mod components_tests;
+pub mod decode;
+#[cfg(test)]
+mod decode_tests;
+#[cfg(not(target_os = "macos"))]
+pub mod vulkan;
 
 use std::ffi::{CString, OsStr, OsString, c_char, c_int};
 
@@ -87,6 +92,23 @@ unsafe extern "C" {
     /// Defined in the bundle's `run_tool.c`. The process exits with the
     /// tool's exit code
     fn remuxkit_run_tool(tool: c_int, argc: c_int, argv: *mut *mut c_char) -> !;
+
+    /// Defined in the bundle's `run_tool.c`
+    fn remuxkit_prepare_process();
+}
+
+/// Sets up a remuxkit child that runs its own code, as
+/// `remuxkit_run_tool` sets up a tool. On Windows a crash shows no dialog
+/// and writes no report. On Windows the child counts as input-idle, so no
+/// busy cursor shows. On Windows a child without standard handles takes
+/// its parent's console. On other systems a write to a closed pipe ends the
+/// process
+// `#[inline]` compiles the body only into the crates that call it. A test
+// binary that never calls it then links no ffmpeg
+#[inline]
+pub fn prepare_process() {
+    // SAFETY: the function takes nothing and only sets process-wide modes
+    unsafe { remuxkit_prepare_process() }
 }
 
 /// Runs a linked tool when the first argument is its selector. The tool

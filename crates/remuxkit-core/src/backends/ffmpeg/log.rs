@@ -4,7 +4,7 @@ use crate::spec::TrackRef;
 
 /// The error lines a failure keeps, the last ones: a damaged source can
 /// print one per frame before the line that ends the run
-const KEPT_ERRORS: usize = 20;
+pub(crate) const KEPT_ERRORS: usize = 20;
 
 /// The names ffmpeg tags a log line's level with
 const LEVELS: [&str; 8] = [
@@ -70,6 +70,16 @@ impl<'a> LogLine<'a> {
     }
 }
 
+/// What a run says once ffmpeg left its hardware decoder for its software
+/// one
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecoderFallback {
+    /// How the job names the decoder then: `CPU (Vulkan failed)`
+    pub(crate) name: String,
+    /// A warning for each video track the run decodes
+    pub(crate) warnings: Vec<String>,
+}
+
 /// What ffmpeg's log says of a run
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Log {
@@ -101,6 +111,9 @@ pub(crate) struct Log {
     /// Whether a hardware decoder failed to start. ffmpeg then decoded in
     /// software
     pub(crate) software_fallback: bool,
+    /// What the run says once its hardware decoder failed to start. `None`
+    /// for a run without one
+    decoder_fallback: Option<DecoderFallback>,
 }
 
 impl Log {
@@ -111,6 +124,31 @@ impl Log {
             tracks,
             gpu_encoder,
             ..Log::default()
+        }
+    }
+
+    /// `self`, for a run that says `decoder_fallback` once its hardware
+    /// decoder failed to start
+    pub(crate) fn with_decoder_fallback(self, decoder_fallback: Option<DecoderFallback>) -> Log {
+        Log {
+            decoder_fallback,
+            ..self
+        }
+    }
+
+    /// How the job names the decoder once the run's hardware decoder failed
+    /// to start. `None` before, and for a run without a hardware decoder
+    pub(crate) fn fallback_decoder_name(&self) -> Option<&str> {
+        let fallback = self.decoder_fallback.as_ref()?;
+
+        self.software_fallback.then_some(fallback.name.as_str())
+    }
+
+    /// The warnings of a run whose hardware decoder failed to start
+    pub(crate) fn decoder_fallback_warnings(&self) -> &[String] {
+        match &self.decoder_fallback {
+            Some(fallback) if self.software_fallback => &fallback.warnings,
+            _ => &[],
         }
     }
 
@@ -243,6 +281,7 @@ impl Log {
     pub(crate) fn warnings(&self) -> Vec<String> {
         let mut warnings: Vec<String> = self.trackless_warnings().collect();
         warnings.extend(self.change_warnings());
+        warnings.extend_from_slice(self.decoder_fallback_warnings());
 
         warnings
     }
@@ -256,11 +295,7 @@ impl Log {
     /// the GPU encoder's. Each such line is a decode error that ffmpeg
     /// concealed. `None` when there was none
     pub(crate) fn concealed_warning(&self) -> Option<String> {
-        match self.error_count - self.gpu_encoder_error_count {
-            0 => None,
-            1 => Some("ffmpeg concealed 1 decode error".to_owned()),
-            count => Some(format!("ffmpeg concealed {count} decode errors")),
-        }
+        concealed_errors_warning((self.error_count - self.gpu_encoder_error_count) as u64)
     }
 
     /// The warning of a successful run whose GPU encoder printed error
@@ -308,6 +343,28 @@ impl Log {
 /// A kept line starts with them
 fn bracketed(contexts: &[&str]) -> String {
     contexts.iter().map(|name| format!("[{name}] ")).collect()
+}
+
+/// `line`, a line of ffmpeg's log, as a job's error: its contexts without
+/// their addresses, then its message. A line without a level comes back
+/// trimmed
+pub(crate) fn error_message(line: &str) -> String {
+    match LogLine::parse(line) {
+        Some(LogLine {
+            contexts, message, ..
+        }) => format!("{}{message}", bracketed(&contexts)),
+        None => line.trim().to_owned(),
+    }
+}
+
+/// The warning of `count` decode errors that ffmpeg concealed. `None` when
+/// it concealed none
+pub(crate) fn concealed_errors_warning(count: u64) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("ffmpeg concealed 1 decode error".to_owned()),
+        count => Some(format!("ffmpeg concealed {count} decode errors")),
+    }
 }
 
 #[cfg(test)]

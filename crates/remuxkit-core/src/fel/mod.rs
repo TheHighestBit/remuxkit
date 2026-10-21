@@ -23,7 +23,7 @@ use mapping::{
 };
 use residual::{ElDequantization, ElPlane, upsampled_el_row};
 
-use crate::backends::ffmpeg::HardwareDecoder;
+use crate::backends::ffmpeg::HardwareDecoding;
 use crate::dovi::{Failure, StreamBuf, StreamFormat};
 use crate::raw_frames::{self, DecodeFailure, DecodedTrack};
 use crate::tools::ToolProgram;
@@ -141,7 +141,7 @@ pub(crate) fn compose_track(
     ffmpeg: &ToolProgram,
     track: &DecodedTrack,
     (width, height): (usize, usize),
-    hardware: Option<&HardwareDecoder>,
+    hardware: Option<HardwareDecoding<'_>>,
     cancel: &AtomicBool,
     progress: &(dyn Fn(f32) + Sync),
     frame: &mut ReceiveComposedFrame,

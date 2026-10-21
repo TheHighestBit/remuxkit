@@ -1,3 +1,7 @@
+// Proving that a measurement holding wgpu's types is Send takes rustc past
+// its default depth of 128
+#![recursion_limit = "256"]
+
 pub mod backends;
 pub mod changes;
 pub(crate) mod copy;
@@ -12,6 +16,7 @@ pub mod job;
 pub mod languages;
 pub(crate) mod local;
 pub(crate) mod matroska;
+pub mod measure_child;
 pub mod ops;
 pub mod plan;
 pub mod probe;

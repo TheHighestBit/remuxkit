@@ -31,6 +31,7 @@ use crate::fel;
 use crate::hdr10plus_measure;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
+use crate::measure_child;
 use crate::plan::{PlanContext, StepInfo, StepKind};
 use crate::spec::{CodecEncoder, Destination, ExtractRef, RemuxSpec, TrackRef};
 use crate::tools::Tools;
@@ -83,6 +84,9 @@ pub(crate) enum Step {
         /// The encoders of the run's video tracks. Empty for a run that
         /// encodes no video
         encoders: Vec<CodecEncoder>,
+        /// The run's video tracks. A warning names them once their hardware
+        /// decoder failed to start
+        videos: Vec<TrackRef>,
     },
     /// Composes a profile 7 track's layers and encodes the composed
     /// picture, outside the copy
@@ -279,6 +283,9 @@ struct StepCoders {
     /// The encoder resolved for the run. `None` for a run that encodes no
     /// video
     encoder: Option<ffmpeg::StepEncoder>,
+    /// What the run says once its hardware decoder failed to start. `None`
+    /// for a run that decodes on the CPU
+    decoder_fallback: Option<ffmpeg::DecoderFallback>,
 }
 
 impl StepCoders {
@@ -427,7 +434,10 @@ impl Step {
     /// cancel stops the resolve. Empty for a run that encodes no video, and
     /// for every other step
     async fn coders(&self, ctx: &StepContext<'_>) -> Result<StepCoders, Error> {
-        let Step::Encode { encoders, .. } = self else {
+        let Step::Encode {
+            encoders, videos, ..
+        } = self
+        else {
             return Ok(StepCoders::default());
         };
         let Some(opened) = CodecEncoder::of_step(encoders.iter().copied()) else {
@@ -460,6 +470,13 @@ impl Step {
             })
         });
         let (decoder, resolved) = resolved.map_err(Error::Job)?;
+        let decoder_fallback =
+            (decoder.hardware.as_ref()).map(|hardware| ffmpeg::DecoderFallback {
+                name: hardware.fallback_name(),
+                warnings: (videos.iter())
+                    .map(|video| hardware.fallback_warning(&format!("video #{video}")))
+                    .collect(),
+            });
         let _ = ctx.events.send(JobEvent::Decoder(decoder.name)).await;
         let _ = ctx
             .events
@@ -469,6 +486,7 @@ impl Step {
         Ok(StepCoders {
             decoder_args: decoder.args,
             encoder: Some(resolved),
+            decoder_fallback,
         })
     }
 
@@ -498,7 +516,7 @@ impl Step {
                     tools.decode_on.clone(),
                 );
                 Ok(local::spawn(move |sink| {
-                    hdr10plus_measure::run(&measurement, &ffmpeg, &decode_on, sink)
+                    measure_child::run_measurement(&measurement, &ffmpeg, &decode_on, sink)
                 }))
             }
             Step::Encode {
@@ -507,10 +525,12 @@ impl Step {
                 tracks,
                 counted,
                 encoders,
+                ..
             } => {
                 let gpu_encoder =
                     (encoders.iter().copied()).find_map(CodecEncoder::gpu_ffmpeg_encoder);
-                let log = ffmpeg::Log::of(tracks.clone(), gpu_encoder);
+                let log = ffmpeg::Log::of(tracks.clone(), gpu_encoder)
+                    .with_decoder_fallback(coders.decoder_fallback.clone());
                 let args = match &coders.encoder {
                     Some(resolved) => resolved.with_vulkan_quality_level(args),
                     None => args.clone(),

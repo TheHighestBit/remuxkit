@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 use std::mem;
 use std::ops::Range;
 
-use super::max_rgb::TEN_BIT_CODES;
+use super::frame_planes::FramePlanes;
+use super::max_rgb::{TEN_BIT_CODES, sample_code};
 
 /// About how many blocks wide a picture is. A block's side is the width
 /// over this, rounded
@@ -84,21 +85,21 @@ impl LumaBlocks {
         self.len() * self.side * self.side
     }
 
-    /// Sums the luma codes of each block in `block_rows`. `luma_plane` is
-    /// the frame's luma plane. Each sample is two bytes, little-endian.
-    /// `sums` receives one sum per block of those rows, row by row
+    /// Sums the luma codes of each block of `frame` in `block_rows`. `sums`
+    /// receives one sum per block of those rows, row by row
     pub(crate) fn sum_block_rows(
         &self,
-        luma_plane: &[u8],
+        frame: &FramePlanes<'_>,
         block_rows: Range<usize>,
         sums: &mut [u32],
     ) {
-        let row_len = 2 * self.width;
+        debug_assert_eq!(frame.size.0, self.width);
+        let mut scratch = Vec::new();
         for (block_row, row_sums) in block_rows.zip(sums.chunks_exact_mut(self.columns)) {
             row_sums.fill(0);
             let first = block_row * self.side;
             for row in first..first + self.side {
-                let (samples, _) = luma_plane[row * row_len..][..row_len].as_chunks();
+                let samples = frame.luma_row(row, &mut scratch);
                 add_row_to_block_sums(self.side, row_sums, samples);
             }
         }
@@ -113,7 +114,10 @@ fn add_row_to_block_sums(side: usize, sums: &mut [u32], samples: &[[u8; 2]]) {
         2 => add_row_to_sums_of_blocks::<2>(sums, samples),
         _ => {
             for (sum, block) in sums.iter_mut().zip(samples.chunks_exact(side)) {
-                *sum += block.iter().map(|&s| sample_value(s)).sum::<u32>();
+                *sum += block
+                    .iter()
+                    .map(|&s| u32::from(sample_code(s)))
+                    .sum::<u32>();
             }
         }
     }
@@ -125,13 +129,11 @@ fn add_row_to_block_sums(side: usize, sums: &mut [u32], samples: &[[u8; 2]]) {
 fn add_row_to_sums_of_blocks<const SIDE: usize>(sums: &mut [u32], samples: &[[u8; 2]]) {
     let (blocks, _) = samples.as_chunks::<SIDE>();
     for (sum, block) in sums.iter_mut().zip(blocks) {
-        *sum += block.iter().map(|&s| sample_value(s)).sum::<u32>();
+        *sum += block
+            .iter()
+            .map(|&s| u32::from(sample_code(s)))
+            .sum::<u32>();
     }
-}
-
-/// The value of a luma sample's two bytes, little-endian
-fn sample_value(sample: [u8; 2]) -> u32 {
-    u32::from(u16::from_le_bytes(sample))
 }
 
 /// Finds the frames that open a scene, one frame at a time in display
@@ -194,7 +196,7 @@ impl ShotCuts {
     /// Decides the frames `add_frame` left undecided, in order. They are
     /// the last `NEIGHBOURS` frames, or every frame of a shorter stream.
     /// Each entry is whether that frame opens a scene
-    pub(crate) fn finish(self) -> Vec<bool> {
+    pub(crate) fn finish(&self) -> Vec<bool> {
         let undecided = self.frames.saturating_sub(NEIGHBOURS)..self.frames;
 
         undecided.map(|frame| self.opens_scene(frame)).collect()
@@ -240,6 +242,7 @@ impl ShotCuts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hdr10plus_measure::frame_planes::PlaneLayout;
 
     /// Four block codes close together
     const CLOSE_CODES: [u32; 4] = [400, 420, 440, 460];
@@ -296,15 +299,21 @@ mod tests {
         // 1922 by 3: blocks of 2, the last column and the last row left out
         let blocks = LumaBlocks::new(1922, 3);
         let codes: Vec<u16> = (0..3)
-            .flat_map(|row| (0..1922).map(move |x| x + row))
+            .flat_map(|row| (0..1922).map(move |x| x / 2 + row))
             .collect();
         let plane: Vec<u8> = codes.iter().flat_map(|code| code.to_le_bytes()).collect();
+        let luma_only = FramePlanes {
+            layout: PlaneLayout::Planar,
+            size: (1922, 3),
+            planes: [&plane, &[], &[]],
+            strides: [2 * 1922, 0, 0],
+        };
         let mut sums = vec![0; blocks.len()];
-        blocks.sum_block_rows(&plane, 0..blocks.rows(), &mut sums);
+        blocks.sum_block_rows(&luma_only, 0..blocks.rows(), &mut sums);
 
         assert_eq!((blocks.len(), blocks.rows()), (961, 1));
         // columns 2b and 2b + 1 of rows 0 and 1
-        let expected: Vec<u32> = (0..961).map(|b| 8 * b + 4).collect();
+        let expected: Vec<u32> = (0..961).map(|b| 4 * b + 2).collect();
         assert_eq!(sums, expected);
     }
 

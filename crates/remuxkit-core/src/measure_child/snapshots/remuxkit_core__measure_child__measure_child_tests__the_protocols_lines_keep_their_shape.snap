@@ -1,0 +1,15 @@
+---
+source: crates/remuxkit-core/src/measure_child/measure_child_tests.rs
+expression: "lines.join(\"\\n\")"
+---
+{"protocol":1,"name":"video #0","container":"matroska","filters":[],"picture":{"full_range":false,"siting":"TopLeft"},"hardware":null,"decode_on":"Default","share_gpu":true}
+{"decoder":"CPU"}
+{"measuring_device":{"name":"CPU","on_gpu":false}}
+{"phase":"sharing_gpu"}
+"shared_gpu"
+{"phase":"opening_kernel"}
+{"frames":100}
+{"warning":"video #0: a warning"}
+{"ended":{"frames":0,"scenes":[],"concealed":0}}
+{"failed":{"read":{"message":"gone","code":32}}}
+{"failed":{"gpu_lost":"lost"}}

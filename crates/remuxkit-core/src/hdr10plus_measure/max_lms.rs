@@ -5,7 +5,7 @@ use super::pq::PqInverseEotf;
 /// The matrix from linear BT.2020 R, G and B to Dolby's L, M and S. Each
 /// row gives one of L, M and S. Dolby Vision RPUs carry it as
 /// `rgb_to_lms_coef`, in 16384ths
-const RGB_TO_LMS: [[f64; 3]; 3] = [
+pub(super) const RGB_TO_LMS: [[f64; 3]; 3] = [
     [7222.0 / 16384.0, 8771.0 / 16384.0, 390.0 / 16384.0],
     [2654.0 / 16384.0, 12430.0 / 16384.0, 1300.0 / 16384.0],
     [0.0, 422.0 / 16384.0, 15962.0 / 16384.0],
@@ -22,7 +22,7 @@ pub(super) const LMS_SAMPLE_STEP: usize = 4;
 /// every pixel. Sampling even rows and columns alone moved the L1 average
 /// of 27 shots in 56 by a code against every pixel's mean, 24 of them up.
 /// This pattern moved none
-const FIRST_SAMPLED_COLUMNS: [usize; 4] = [0, 1, 3, 2];
+pub(super) const FIRST_SAMPLED_COLUMNS: [usize; 4] = [0, 1, 3, 2];
 
 /// The first column of the row at `row_index` that the L1 average samples
 pub(super) fn first_sampled_column(row_index: usize) -> usize {
@@ -51,6 +51,10 @@ impl MaxLms {
             RGB_TO_LMS.map(|[from_r, from_g, from_b]| from_r * r + from_g * g + from_b * b);
 
         self.inverse_eotf.encode(l.max(m).max(s))
+    }
+
+    pub(super) fn inverse_eotf(&self) -> &PqInverseEotf {
+        &self.inverse_eotf
     }
 
     /// `max_lms_e` of each of four pixels. `r`, `g` and `b` hold the four

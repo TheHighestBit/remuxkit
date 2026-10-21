@@ -4,22 +4,22 @@ use fearless_simd::{
 };
 
 /// ST 2084's m1
-const M1: f64 = 2610.0 / 16384.0;
+pub(super) const M1: f64 = 2610.0 / 16384.0;
 
 /// ST 2084's m2
-const M2: f64 = 2523.0 / 4096.0 * 128.0;
+pub(super) const M2: f64 = 2523.0 / 4096.0 * 128.0;
 
 /// ST 2084's c1
-const C1: f64 = 3424.0 / 4096.0;
+pub(super) const C1: f64 = 3424.0 / 4096.0;
 
 /// ST 2084's c2
-const C2: f64 = 2413.0 / 4096.0 * 32.0;
+pub(super) const C2: f64 = 2413.0 / 4096.0 * 32.0;
 
 /// ST 2084's c3
-const C3: f64 = 2392.0 / 4096.0 * 32.0;
+pub(super) const C3: f64 = 2392.0 / 4096.0 * 32.0;
 
 /// How many steps of equal width the EOTF's table splits [0, 1] into
-const EOTF_STEPS: usize = 4096;
+pub(super) const EOTF_STEPS: usize = 4096;
 
 /// How many bits an f64 keeps of its mantissa
 const MANTISSA_BITS: u32 = f64::MANTISSA_DIGITS - 1;
@@ -28,10 +28,10 @@ const MANTISSA_BITS: u32 = f64::MANTISSA_DIGITS - 1;
 const EXPONENT_BIAS: u64 = 1023;
 
 /// How many octaves below 1 the inverse EOTF's table covers
-const OCTAVES: u64 = 40;
+pub(super) const OCTAVES: u64 = 40;
 
 /// How many bits of the mantissa pick a piece of an octave
-const PIECE_BITS: u32 = 7;
+pub(super) const PIECE_BITS: u32 = 7;
 
 /// The bits of the mantissa below those that pick the piece
 const FRACTION_BITS: u32 = MANTISSA_BITS - PIECE_BITS;
@@ -86,6 +86,17 @@ impl PqEotf {
 
         value + t * (first + t * (second + t * third))
     }
+
+    /// The cubic of each of the table's steps, as `linear` takes them
+    pub(super) fn steps(&self) -> &[[f64; 4]] {
+        &self.steps
+    }
+
+    /// The E' up to which the EOTF is 0
+    pub(super) fn black(&self) -> f64 {
+        self.black
+    }
+
     /// `linear` of each of the four values of `e`. The results are
     /// `linear`'s bit for bit: the same operations in the same order
     #[inline(always)]
@@ -167,6 +178,17 @@ impl PqInverseEotf {
         let [start, rise] = self.pieces[((octave << PIECE_BITS) | piece) as usize];
 
         start + fraction * rise
+    }
+
+    /// Each piece of the table, as `encode` takes them: octave by octave
+    /// from 2^-40, 128 pieces an octave
+    pub(super) fn pieces(&self) -> &[[f64; 2]] {
+        &self.pieces
+    }
+
+    /// The E' of a linear 0
+    pub(super) fn black(&self) -> f64 {
+        self.black
     }
 
     /// `encode` of each of the four values of `linear`. The results are

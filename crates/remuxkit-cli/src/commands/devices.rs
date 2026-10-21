@@ -46,7 +46,7 @@ fn render_decode(gpus: &[DecodeGpu], platform_refusal: Option<&str>, th: &Theme)
         } else {
             ""
         };
-        out.push_str(&format!("  {}{marked}\n", gpu.name));
+        out.push_str(&format!("  {}{marked}\n", gpu.label()));
     }
 
     if cpu_by_default && let Some(reason) = platform_refusal {
@@ -121,7 +121,7 @@ mod tests {
         ];
         assert_eq!(
             render_decode(&gpus, None, &Theme::plain()),
-            "Decode on:\n  CPU\n  Discrete GPU  default\n  Integrated GPU\n"
+            "Decode on:\n  CPU\n  Discrete GPU (Vulkan)  default\n  Integrated GPU (Vulkan)\n"
         );
 
         // the platform's own decoder takes over when no GPU decodes by
@@ -134,7 +134,7 @@ mod tests {
         let lone = [decode_gpu("Integrated GPU", false)];
         assert_eq!(
             render_decode(&lone, None, &Theme::plain()),
-            format!("Decode on:\n  CPU\n  {platform}  default\n  Integrated GPU\n")
+            format!("Decode on:\n  CPU\n  {platform}  default\n  Integrated GPU (Vulkan)\n")
         );
 
         // the CPU decodes by default where the platform's own decoder
@@ -147,13 +147,13 @@ mod tests {
         assert_eq!(
             render_decode(&lone, missing, &Theme::plain()),
             format!(
-                "Decode on:\n  CPU  default\n  Integrated GPU\n  \
+                "Decode on:\n  CPU  default\n  Integrated GPU (Vulkan)\n  \
                  {platform}  libva-drm.so.2 is not installed\n"
             )
         );
         assert_eq!(
             render_decode(&gpus, missing, &Theme::plain()),
-            "Decode on:\n  CPU\n  Discrete GPU  default\n  Integrated GPU\n",
+            "Decode on:\n  CPU\n  Discrete GPU (Vulkan)  default\n  Integrated GPU (Vulkan)\n",
             "a GPU that decodes by default leaves the platform's decoder out"
         );
     }
@@ -189,7 +189,7 @@ mod tests {
 
         assert_eq!(
             render(&devices, &Theme::plain()),
-            "Decode on:\n  CPU\n  GPU X  default\n\
+            "Decode on:\n  CPU\n  GPU X (Vulkan)  default\n\
              Encode on:\n  CPU  hevc, av1\n\
              \x20 GPU X · nvenc  hevc  default\n\
              \x20 GPU X · vulkan  hevc  default\n\

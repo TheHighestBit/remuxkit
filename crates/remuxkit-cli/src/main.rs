@@ -148,8 +148,12 @@ struct ToolArgs {
 
     /// What decodes a track for a measurement, an encode or a bake. `cpu` is
     /// the CPU. Any part of a GPU's name picks that GPU. The `devices`
-    /// command lists the names. By default the first discrete GPU decodes.
-    /// On macOS VideoToolbox picks the GPU, so the value can only be `cpu`
+    /// command lists the GPUs. By default the first discrete GPU decodes.
+    /// On macOS VideoToolbox picks the GPU, so the value can only be `cpu`.
+    /// An HDR10+ measurement runs on the GPU that decodes through Vulkan.
+    /// Through another API, or on the CPU, the first discrete GPU measures.
+    /// The CPU measures with `cpu`. It also measures in place of an
+    /// integrated GPU, unless the GPU is Apple's
     #[arg(long, value_name = "cpu|NAME", value_parser = parse_decode_on)]
     decode_on: Option<DecodeOn>,
 
@@ -1232,8 +1236,10 @@ impl std::fmt::Display for Reported {
 impl std::error::Error for Reported {}
 
 fn main() -> std::process::ExitCode {
-    // A tool must not start a tokio runtime it never uses
+    // A tool or a measuring child must not start a tokio runtime it never
+    // uses
     remuxkit_ffmpeg::run_tool_if_selected();
+    remuxkit_core::measure_child::run_if_selected();
     let runtime = tokio::runtime::Runtime::new().expect("the tokio runtime starts");
 
     match runtime.block_on(run()) {

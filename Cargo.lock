@@ -3007,7 +3007,9 @@ name = "remuxkit-core"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "ash",
  "bitvec_helpers",
+ "bytemuck",
  "crc32fast",
  "dolby_vision",
  "fearless_simd",
@@ -3017,9 +3019,11 @@ dependencies = [
  "humantime",
  "imagesize",
  "insta",
+ "libc",
  "libloading",
  "matroska-demuxer",
  "petgraph",
+ "pollster",
  "rayon",
  "regex-lite",
  "remuxkit-core",
@@ -3031,12 +3035,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "wgpu",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "remuxkit-ffmpeg"
 version = "0.0.0"
+dependencies = [
+ "cc",
+ "tempfile",
+]
 
 [[package]]
 name = "renderdoc-sys"

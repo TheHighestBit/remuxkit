@@ -97,6 +97,8 @@ pub struct JobSteps {
     took: Vec<Option<Duration>>,
     /// What decoded each step's picture, for the steps that decode one
     decoders: Vec<Option<String>>,
+    /// What measured each step's HDR10+, for the steps that measure it
+    measuring_devices: Vec<Option<String>>,
     /// What encoded each step's picture, for the steps that encode one
     encoders: Vec<Option<String>>,
     verify_took: Option<Duration>,
@@ -131,6 +133,7 @@ impl JobSteps {
         JobSteps {
             took: vec![None; steps.len()],
             decoders: vec![None; steps.len()],
+            measuring_devices: vec![None; steps.len()],
             encoders: vec![None; steps.len()],
             steps,
             phase: Phase::Preparing,
@@ -159,6 +162,11 @@ impl JobSteps {
             JobEvent::Decoder(ref decoder) => {
                 if let Phase::Step(step) = self.phase {
                     self.decoders[step] = Some(decoder.clone());
+                }
+            }
+            JobEvent::MeasuringDevice(ref device) => {
+                if let Phase::Step(step) = self.phase {
+                    self.measuring_devices[step] = Some(device.clone());
                 }
             }
             JobEvent::Encoder(ref encoder) => {
@@ -281,6 +289,12 @@ impl JobSteps {
     /// that encodes none, and until the step says
     pub fn encoder(&self, step: usize) -> Option<&str> {
         self.encoders.get(step)?.as_deref()
+    }
+
+    /// What measures the HDR10+ of the step at `step`. `None` for a step
+    /// that measures none, and until the step says
+    pub fn measuring_device(&self, step: usize) -> Option<&str> {
+        self.measuring_devices.get(step)?.as_deref()
     }
 
     /// Where the verify is
@@ -475,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn each_step_keeps_what_decoded_and_encoded_its_picture() {
+    fn each_step_keeps_what_decoded_measured_and_encoded_it() {
         let now = Instant::now();
         let mut steps = two_steps();
         let encoder = || JobEvent::Encoder("GPU X (NVENC)".to_owned());
@@ -485,13 +499,25 @@ mod tests {
 
         steps.event(&JobEvent::Step(0), now);
         steps.event(&JobEvent::Decoder("CPU".to_owned()), now);
+        steps.event(&JobEvent::MeasuringDevice("GPU X".to_owned()), now);
         steps.event(&encoder(), now);
         steps.event(&JobEvent::Step(1), now);
         assert_eq!(
-            (steps.decoder(0), steps.encoder(0)),
-            (Some("CPU"), Some("GPU X (NVENC)"))
+            (
+                steps.decoder(0),
+                steps.measuring_device(0),
+                steps.encoder(0)
+            ),
+            (Some("CPU"), Some("GPU X"), Some("GPU X (NVENC)"))
         );
-        assert_eq!((steps.decoder(1), steps.encoder(1)), (None, None));
+        assert_eq!(
+            (
+                steps.decoder(1),
+                steps.measuring_device(1),
+                steps.encoder(1)
+            ),
+            (None, None, None)
+        );
     }
 
     #[test]

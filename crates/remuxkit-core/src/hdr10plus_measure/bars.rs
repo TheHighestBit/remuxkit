@@ -102,25 +102,14 @@ impl SideColumns {
 /// The pixels of a frame's bars and pillars. `bands` holds the edges of the
 /// frame's bands, top to bottom.
 ///
-/// The bars are the black rows at the top and the bottom. Both bars are as
-/// tall as the shorter of the top and bottom runs of black rows. The pillars
-/// are the black columns at the left and the right of the rows that are not
-/// black throughout. Both pillars are as wide as the narrower of the left and
+/// The bars are as `bar_pixels` finds them. The pillars are the black
+/// columns at the left and the right of the rows that are not black
+/// throughout. Both pillars are as wide as the narrower of the left and
 /// right runs of black columns. No pixel of a black row between the bars is
-/// part of a pillar. A frame has no bars when they are taller than a quarter
-/// of its height. A frame has no pillars when they are wider than a quarter
-/// of its width
+/// part of a pillar. A frame has no pillars when they are wider than a
+/// quarter of its width
 pub(crate) fn frame_bars(bands: &[&BandEdges]) -> BlackPixels {
-    let rows = || bands.iter().flat_map(|band| &band.rows);
-    let top = rows().take_while(|row| row.is_some()).count();
-    let bottom = rows().rev().take_while(|row| row.is_some()).count();
-    let bar = top.min(bottom);
-    let bar = if bar > rows().count() / 4 { 0 } else { bar };
-
-    let mut black = BlackPixels::default();
-    for &row in rows().take(bar).chain(rows().rev().take(bar)).flatten() {
-        black += row;
-    }
+    let mut black = bar_pixels(bands.iter().flat_map(|band| band.rows.iter().copied()));
 
     let pillar = bands
         .iter()
@@ -136,6 +125,30 @@ pub(crate) fn frame_bars(bands: &[&BandEdges]) -> BlackPixels {
         for &column in sides {
             black += column;
         }
+    }
+
+    black
+}
+
+/// The pixels of a frame's bars. `rows` gives the frame's rows, top to
+/// bottom. A row is its pixels when every one of them is black. It is
+/// `None` otherwise.
+///
+/// The bars are the black rows at the top and the bottom. Both bars are as
+/// tall as the shorter of the top and bottom runs of black rows. A frame
+/// has no bars when they are taller than a quarter of its height
+pub(crate) fn bar_pixels(
+    rows: impl DoubleEndedIterator<Item = Option<BlackPixels>> + Clone,
+) -> BlackPixels {
+    let height = rows.clone().count();
+    let top = rows.clone().take_while(Option::is_some).count();
+    let bottom = rows.clone().rev().take_while(Option::is_some).count();
+    let bar = top.min(bottom);
+    let bar = if bar > height / 4 { 0 } else { bar };
+
+    let mut black = BlackPixels::default();
+    for row in rows.clone().take(bar).chain(rows.rev().take(bar)).flatten() {
+        black += row;
     }
 
     black

@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use fearless_simd::{Level, Simd, SimdBase, SimdFrom, dispatch, f64x4};
 
+use super::frame_planes::{Chroma, FramePlanes};
 use super::max_lms::{LMS_SAMPLE_STEP, MaxLms, first_sampled_column};
 use super::pq::PqEotf;
 use super::scene_statistics::{larger_per_channel, units_up};
@@ -16,27 +17,27 @@ const KB: f64 = 0.0593;
 const KG: f64 = 1.0 - KR - KB;
 
 /// The share of Cr in R'
-const R_CR: f64 = 2.0 * (1.0 - KR);
+pub(super) const R_CR: f64 = 2.0 * (1.0 - KR);
 
 /// The share of Cb subtracted from G'
-const G_CB: f64 = 2.0 * KB * (1.0 - KB) / KG;
+pub(super) const G_CB: f64 = 2.0 * KB * (1.0 - KB) / KG;
 
 /// The share of Cr subtracted from G'
-const G_CR: f64 = 2.0 * KR * (1.0 - KR) / KG;
+pub(super) const G_CR: f64 = 2.0 * KR * (1.0 - KR) / KG;
 
 /// The share of Cb in B'
-const B_CB: f64 = 2.0 * (1.0 - KB);
+pub(super) const B_CB: f64 = 2.0 * (1.0 - KB);
 
 /// The zero of the interpolated chroma. The interpolation keeps chroma
 /// times 16
-const CHROMA_ZERO: f64 = 512.0 * 16.0;
+pub(super) const CHROMA_ZERO: f64 = 512.0 * 16.0;
 
 /// How many codes a 10-bit sample has
 pub(super) const TEN_BIT_CODES: u16 = 1 << 10;
 
 /// Where the chroma samples of a 4:2:0 picture sit among its luma samples.
 /// The variants are HEVC's `chroma_sample_loc_type` 0 to 5
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ChromaSiting {
     /// Type 0: on the even columns, halfway between two rows
     Left,
@@ -68,7 +69,7 @@ impl ChromaSiting {
 
     /// How far chroma sample 0 sits past luma sample 0, across and then
     /// down. The unit is half a luma sample
-    fn offsets(self) -> (usize, usize) {
+    pub(super) fn offsets(self) -> (usize, usize) {
         match self {
             ChromaSiting::Left => (0, 1),
             ChromaSiting::Center => (1, 1),
@@ -249,22 +250,27 @@ impl YcbcrToRgb {
         YcbcrToRgb { kernel, ..self }
     }
 
-    /// How many bytes the luma plane of a frame takes. A frame starts with
-    /// it
-    pub(crate) fn luma_plane_len(&self) -> usize {
-        2 * self.width * self.height
-    }
-
-    fn chroma_plane_len(&self) -> usize {
-        2 * self.chroma_width() * self.chroma_height()
-    }
-
-    fn chroma_width(&self) -> usize {
+    pub(super) fn chroma_width(&self) -> usize {
         self.width.div_ceil(2)
     }
 
-    fn chroma_height(&self) -> usize {
+    pub(super) fn chroma_height(&self) -> usize {
         self.height.div_ceil(2)
+    }
+
+    /// The Y' of each luma code
+    pub(super) fn luma_of_code(&self) -> &[f64] {
+        &self.luma_of_code
+    }
+
+    /// The size in Cb or Cr of one unit of the interpolated chroma. The
+    /// interpolated chroma is 16 times the chroma
+    pub(super) fn chroma_scale(&self) -> f64 {
+        self.chroma_scale
+    }
+
+    pub(super) fn siting(&self) -> ChromaSiting {
+        self.siting
     }
 
     /// Converts the pixels of `rows` in `frame` to R', G' and B', a row at a
@@ -278,26 +284,28 @@ impl YcbcrToRgb {
     /// in it runs about twice as fast as one call per pixel
     pub(crate) fn each_row(
         &self,
-        frame: &[u8],
+        frame: &FramePlanes<'_>,
         rows: Range<usize>,
         eotf: &PqEotf,
         lms: &MaxLms,
         mut row: impl FnMut(&RowMaxima<'_>),
     ) {
-        let chroma_len = self.chroma_plane_len();
-        let (luma_plane, chroma_planes) = frame.split_at(self.luma_plane_len());
-        let (cb_plane, cr_plane) = chroma_planes[..2 * chroma_len].split_at(chroma_len);
+        debug_assert_eq!(frame.size, (self.width, self.height));
         let mut blend = vec![0; self.chroma_width()];
         let mut cb_row = vec![0; self.width];
         let mut cr_row = vec![0; self.width];
         let mut converted = ConvertedRow::new(self.width);
+        let mut luma_scratch = Vec::new();
+        let mut chroma_rows = [Vec::new(), Vec::new()];
 
         for row_index in rows {
-            self.interpolate_chroma_row(cb_plane, row_index, &mut blend, &mut cb_row);
-            self.interpolate_chroma_row(cr_plane, row_index, &mut blend, &mut cr_row);
-            let luma_row = &luma_plane[2 * row_index * self.width..][..2 * self.width];
+            for (chroma, out) in [(Chroma::Cb, &mut cb_row), (Chroma::Cr, &mut cr_row)] {
+                let scratch = &mut chroma_rows;
+                self.interpolate_chroma_row(frame, chroma, row_index, scratch, &mut blend, out);
+            }
+
             let pixels = RowPixels {
-                luma: luma_row.as_chunks().0,
+                luma: frame.luma_row(row_index, &mut luma_scratch),
                 cb: &cb_row,
                 cr: &cr_row,
                 lms_first_column: first_sampled_column(row_index),
@@ -462,15 +470,23 @@ impl YcbcrToRgb {
         larger_per_channel(groups_largest, tail_largest)
     }
 
-    /// Writes the chroma of `plane` at each luma sample of `row` into `out`.
-    /// The chroma is kept times 16. `blend` is scratch space for the
-    /// weighted sum of the two chroma rows
-    fn interpolate_chroma_row(&self, plane: &[u8], row: usize, blend: &mut [u16], out: &mut [u16]) {
+    /// Writes the `chroma` of `frame` at each luma sample of `row` into
+    /// `out`. The chroma is kept times 16. `rows` is scratch space for the
+    /// two chroma rows. `blend` is scratch space for their weighted sum
+    fn interpolate_chroma_row(
+        &self,
+        frame: &FramePlanes<'_>,
+        chroma: Chroma,
+        row: usize,
+        rows: &mut [Vec<[u8; 2]>; 2],
+        blend: &mut [u16],
+        out: &mut [u16],
+    ) {
         let (across, down) = self.siting.offsets();
         let row_neighbours = ChromaNeighbours::new(row, down, self.chroma_height());
-        let row_len = 2 * self.chroma_width();
-        let (first_row, _) = plane[row_neighbours.first * row_len..][..row_len].as_chunks();
-        let (second_row, _) = plane[row_neighbours.second * row_len..][..row_len].as_chunks();
+        let [first_scratch, second_scratch] = rows;
+        let first_row = frame.chroma_row(chroma, row_neighbours.first, first_scratch);
+        let second_row = frame.chroma_row(chroma, row_neighbours.second, second_scratch);
         for ((blended, &first), &second) in blend.iter_mut().zip(first_row).zip(second_row) {
             *blended = row_neighbours.weighted_sum(sample_code(first), sample_code(second));
         }
@@ -527,13 +543,14 @@ fn interpolate_chroma_columns(blend: &[u16], across: usize, out: &mut [u16]) {
 
 /// The 10-bit code of a sample's two bytes. Dropping the top six bits keeps
 /// the code inside the luma table
-fn sample_code(sample: [u8; 2]) -> u16 {
+pub(super) fn sample_code(sample: [u8; 2]) -> u16 {
     u16::from_le_bytes(sample) & (TEN_BIT_CODES - 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hdr10plus_measure::frame_planes::PlaneLayout;
     use crate::raw_frames::frame_len;
 
     const SITINGS: [ChromaSiting; 6] = [
@@ -586,11 +603,23 @@ mod tests {
         frame
     }
 
+    /// A frame of `to_rgb`'s size whose Cb plane is `plane` and whose
+    /// other planes are empty
+    fn cb_alone<'a>(to_rgb: &YcbcrToRgb, plane: &'a [u8]) -> FramePlanes<'a> {
+        FramePlanes {
+            layout: PlaneLayout::Planar,
+            size: (to_rgb.width, to_rgb.height),
+            planes: [&[], plane, &[]],
+            strides: [0, 2 * to_rgb.chroma_width(), 0],
+        }
+    }
+
     /// The linear maxRGB of each pixel of `frame`
     fn max_rgb(to_rgb: &YcbcrToRgb, frame: &[u8]) -> Vec<f64> {
         let mut values = Vec::new();
         let (eotf, lms) = (PqEotf::new(), MaxLms::new());
-        to_rgb.each_row(frame, 0..to_rgb.height, &eotf, &lms, |row| {
+        let frame = FramePlanes::packed(frame, (to_rgb.width, to_rgb.height));
+        to_rgb.each_row(&frame, 0..to_rgb.height, &eotf, &lms, |row| {
             values.extend_from_slice(row.max_linear);
         });
 
@@ -649,12 +678,14 @@ mod tests {
             plane[row * chroma_width + column] += impulse;
             let plane = plane_bytes(&plane);
             let (across, down) = siting.offsets();
-            let mut blend = vec![0; chroma_width];
+            let (mut rows, mut blend) = (Default::default(), vec![0; chroma_width]);
             let mut out = vec![0; width];
             let mut responses = Vec::new();
+            let frame = cb_alone(&to_rgb, &plane);
 
             for y in 0..height {
-                to_rgb.interpolate_chroma_row(&plane, y, &mut blend, &mut out);
+                let cb = Chroma::Cb;
+                to_rgb.interpolate_chroma_row(&frame, cb, y, &mut rows, &mut blend, &mut out);
                 for (x, &chroma) in out.iter().enumerate() {
                     let share = weight(x, column, across) * weight(y, row, down);
                     assert_eq!(chroma, 16 * 512 + impulse * share, "{siting:?} at {x},{y}");
@@ -718,6 +749,7 @@ mod tests {
         let (eotf, lms) = (PqEotf::new(), MaxLms::new());
         let (mut converted, mut sampled) = (Vec::new(), Vec::new());
         let mut y = 0;
+        let frame = FramePlanes::packed(&frame, (width, height));
         to_rgb.each_row(&frame, 0..height, &eotf, &lms, |row| {
             converted.extend_from_slice(row.max_e);
             let sample_at = |x| row.max_lms_e_at(x).map(|max_lms_e| (x, y, max_lms_e));
@@ -795,6 +827,7 @@ mod tests {
                         let to_rgb =
                             YcbcrToRgb::new(width, height, full_range, siting).with_kernel(kernel);
                         let mut rows = Vec::new();
+                        let frame = FramePlanes::packed(&frame, (width, height));
                         to_rgb.each_row(&frame, 0..height, &eotf, &lms, |row| {
                             rows.push(RowBits::of(row));
                         });
@@ -819,12 +852,13 @@ mod tests {
     fn a_sample_past_an_edge_is_the_edge_sample() {
         let to_rgb = YcbcrToRgb::new(4, 4, false, ChromaSiting::Center);
         let plane = plane_bytes(&[500, 600, 700, 800]);
-        let mut blend = vec![0; 2];
+        let frame = cb_alone(&to_rgb, &plane);
+        let (mut rows, mut blend) = (Default::default(), vec![0; 2]);
         let mut out = vec![0; 4];
 
-        to_rgb.interpolate_chroma_row(&plane, 0, &mut blend, &mut out);
+        to_rgb.interpolate_chroma_row(&frame, Chroma::Cb, 0, &mut rows, &mut blend, &mut out);
         assert_eq!(out[0], 16 * 500);
-        to_rgb.interpolate_chroma_row(&plane, 3, &mut blend, &mut out);
+        to_rgb.interpolate_chroma_row(&frame, Chroma::Cb, 3, &mut rows, &mut blend, &mut out);
         assert_eq!(out[3], 16 * 800);
     }
 

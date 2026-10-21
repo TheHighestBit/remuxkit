@@ -477,6 +477,10 @@ async fn execute(
                     let line = th.paint(DIM, format!("  decoding: {decoder}"));
                     step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
                 }
+                Some(JobEvent::MeasuringDevice(device)) => {
+                    let line = th.paint(DIM, format!("  measuring: {device}"));
+                    step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
+                }
                 Some(JobEvent::Encoder(encoder)) => {
                     let line = th.paint(DIM, format!("  encoding: {encoder}"));
                     step.as_ref().unwrap_or(&status).suspend(|| anstream::println!("{line}"));
@@ -661,7 +665,8 @@ fn render_steps(steps: &JobSteps, verification: Option<&Verification>, th: &Them
     let mut out = label(th, "Steps");
     for (i, s) in steps.steps().iter().enumerate() {
         let engine = th.paint(DIM, format!("({})", s.engine));
-        let coders: String = [steps.decoder(i), steps.encoder(i)]
+        let measured_on = (steps.measuring_device(i)).map(|device| format!("measured on {device}"));
+        let coders: String = [steps.decoder(i), measured_on.as_deref(), steps.encoder(i)]
             .into_iter()
             .flatten()
             .map(|coder| th.paint(DIM, format!(" · {coder}")))

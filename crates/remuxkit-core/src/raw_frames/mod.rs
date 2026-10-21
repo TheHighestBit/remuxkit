@@ -18,15 +18,18 @@ pub(crate) use frame_stdout::frame_len;
 pub(crate) use frame_stdout::{
     FrameFormat, FramesFailure, frame_reader, receive_frames_off_stdout, set_frame_stdout,
 };
-pub(crate) use picture_count::FirstLeading;
-use picture_count::{NalScanner, PictureCount};
+use picture_count::NalScanner;
+pub(crate) use picture_count::{FirstLeading, PictureCount};
 
 use crate::backends::blocking_spawn_child;
 use crate::backends::ffmpeg::{
-    HardwareDecoder, Log, SOFTWARE_DECODER, decode_args, device_setup_failed, fed_command,
-    hardware_decoder, read_log_blocking,
+    HardwareDecoding, Log, SOFTWARE_DECODER, decode_args, device_setup_failed, fed_command,
+    hardware_decoder, read_decode_log_blocking,
 };
 use crate::dovi::{self, Failure, Progress, Source, StreamBuf, StreamFormat, is_irap};
+use crate::hdr10plus_measure::{
+    CPU_AFTER_GPU_FAILED, GpuMeasuring, measuring_device_name, measuring_gpu,
+};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
@@ -102,11 +105,11 @@ impl From<io::Error> for DecodeFailure {
 }
 
 /// Why the feed stopped short
-enum FeedFailure {
+pub(crate) enum FeedFailure {
     /// The source could not be read, or it holds what the decode cannot
     /// handle
     Source(Failure),
-    /// ffmpeg stopped taking the feed
+    /// The decoder stopped taking the feed
     Write,
 }
 
@@ -141,7 +144,7 @@ pub(crate) fn decode(
     ffmpeg: &ToolProgram,
     track: &DecodedTrack,
     filters: &[String],
-    hardware: Option<&HardwareDecoder>,
+    hardware: Option<HardwareDecoding<'_>>,
     cancel: &AtomicBool,
     progress: &(dyn Fn(f32) + Sync),
     frame: &mut ReceiveFrame,
@@ -164,7 +167,7 @@ pub(crate) fn decode_sent_stream(
     ffmpeg: &ToolProgram,
     name: &str,
     chunks: Receiver<StreamBuf>,
-    hardware: Option<&HardwareDecoder>,
+    hardware: Option<HardwareDecoding<'_>>,
     cancel: &AtomicBool,
     frame: &mut ReceiveFrame,
 ) -> Result<Decoded, DecodeFailure> {
@@ -196,7 +199,7 @@ fn decode_fed(
     ffmpeg: &ToolProgram,
     source: FedSource<'_>,
     filters: &[String],
-    hardware: Option<&HardwareDecoder>,
+    hardware: Option<HardwareDecoding<'_>>,
     cancel: &AtomicBool,
     feed_stdin: impl FnOnce(ChildStdin) -> Result<PictureCount, FeedFailure> + Send,
     frame: &mut ReceiveFrame,
@@ -217,7 +220,7 @@ fn decode_fed(
         source.format,
         source.uncropped,
         filters,
-        hardware,
+        hardware.map(|hardware| hardware.decoder),
         p010_size,
     );
     let mut command = fed_command(ffmpeg, &[], &args);
@@ -245,7 +248,14 @@ fn decode_fed(
             }
             fed
         });
-        let log = scope.spawn(move || read_log_blocking(stderr, Log::default()));
+        let fell_back = hardware.map(|hardware| hardware.fell_back);
+        let log = scope.spawn(move || {
+            read_decode_log_blocking(stderr, Log::default(), || {
+                if let Some(fell_back) = fell_back {
+                    fell_back();
+                }
+            })
+        });
         // dropped when the decode ends, also by a panic. That ends the
         // watcher
         let _decoding = decoding;
@@ -281,17 +291,8 @@ fn decode_fed(
         return Err(DecodeFailure::Ffmpeg { code, errors });
     }
 
-    let Ok(count) = fed else {
-        let early = format!("ffmpeg exited before the feed of {} ended", source.name);
-        return Err(Failure::Stream(early).into());
-    };
     let decoded = decoded.map_err(Failure::from)?;
-    let expected = count.pictures - count.leading;
-    if decoded != expected {
-        let name = source.name;
-        let short = format!("the decode of {name} returned {decoded} frames of {expected}");
-        return Err(Failure::Stream(short).into());
-    }
+    let count = check_decoded_frames(source.name, fed, decoded)?;
 
     let concealed = log.concealed_warning();
     Ok(Decoded {
@@ -300,6 +301,27 @@ fn decode_fed(
         concealed: concealed.map(|warning| format!("{}: {warning}", source.name)),
         software_fallback: log.software_fallback,
     })
+}
+
+/// The pictures the feed of the track `name` counted, once the decode gave
+/// `decoded` frames. Fails unless the feed ran to its end and every picture
+/// but the leading ones came back
+pub(crate) fn check_decoded_frames(
+    name: &str,
+    fed: Result<PictureCount, FeedFailure>,
+    decoded: u64,
+) -> Result<PictureCount, Failure> {
+    let Ok(count) = fed else {
+        let early = format!("the decode of {name} ended before its feed did");
+        return Err(Failure::Stream(early));
+    };
+    let expected = count.pictures - count.leading;
+    if decoded != expected {
+        let short = format!("the decode of {name} returned {decoded} frames of {expected}");
+        return Err(Failure::Stream(short));
+    }
+
+    Ok(count)
 }
 
 /// What a step's work on a track's decodes reports once it ran to its end
@@ -318,39 +340,83 @@ pub(crate) struct DecodingStep {
     pub(crate) failed: fn(Vec<String>) -> JobError,
     /// The step's error for a file it could not read or write
     pub(crate) io: fn(io::Error) -> JobError,
+    /// Whether the work measures the decoded frames' HDR10+. The job then
+    /// names the device that measures
+    pub(crate) measures: bool,
 }
 
 /// `attempt` as a job's work, the work of `step` on the track `name`. The
 /// decodes run on the decoder that `hardware_decoder` picks by `decode_on`.
-/// The job names the decoder. It names it again when ffmpeg falls back to
-/// software.
+/// A step that measures does so on the GPU that `measuring_gpu` picks, or on
+/// the CPU when it picks none. The job names the decoder, and the device
+/// that measures. It names the decoder again as soon as ffmpeg falls back
+/// to software. It names the device again once the CPU kernel takes over
+/// from the GPU kernel.
 ///
 /// When the decoder's device fails to open, `attempt` runs once more in
 /// software, and the job names that too. The probe here has opened the
 /// device already. A driver reset, or the GPUs listed in another order,
-/// can make it fail to open again
+/// can make it fail to open again.
+///
+/// A job that decoded on the CPU in place of the hardware decoder ends with
+/// a warning
 pub(crate) fn run_on_decoder(
     ffmpeg: &ToolProgram,
     decode_on: &DecodeOn,
     step: DecodingStep,
     name: &str,
     sink: &Sink,
-    attempt: impl Fn(Option<&HardwareDecoder>) -> Result<DecodedWork, DecodeFailure>,
+    attempt: impl Fn(
+        Option<HardwareDecoding<'_>>,
+        Option<GpuMeasuring<'_>>,
+    ) -> Result<DecodedWork, DecodeFailure>,
 ) -> Result<JobOutcome, JobError> {
     let hardware = hardware_decoder(ffmpeg, decode_on, sink.cancel())
         .map_err(|reason| (step.failed)(vec![format!("the decode of {name}: {reason}")]))?;
-    let decoder = hardware
-        .as_ref()
-        .map_or(SOFTWARE_DECODER, |hardware| &hardware.name);
+    let gpu = if step.measures {
+        measuring_gpu(hardware.as_ref(), decode_on)
+    } else {
+        None
+    };
+    let decoder = (hardware.as_ref()).map_or(SOFTWARE_DECODER, |hardware| &hardware.name);
     sink.decoder(decoder.to_owned());
+    if step.measures {
+        sink.measuring_device(measuring_device_name(gpu.as_ref()));
+    }
 
-    let caught = |hardware| panic::catch_unwind(AssertUnwindSafe(|| attempt(hardware)));
-    let mut attempted = caught(hardware.as_ref());
-    if let (Some(hardware), Ok(Err(DecodeFailure::Ffmpeg { errors, .. }))) = (&hardware, &attempted)
+    // each of the work's decodes can fall back. The job hears of it once
+    let fallback_named = AtomicBool::new(false);
+    let fell_back = || {
+        if let Some(hardware) = &hardware
+            && !fallback_named.swap(true, Relaxed)
+        {
+            sink.decoder(hardware.fallback_name());
+        }
+    };
+    let decoding = (hardware.as_ref()).map(|decoder| HardwareDecoding {
+        decoder,
+        fell_back: &fell_back,
+    });
+    let gpu_fallback_named = AtomicBool::new(false);
+    let gpu_fell_back = || {
+        if !gpu_fallback_named.swap(true, Relaxed) {
+            sink.measuring_device(CPU_AFTER_GPU_FAILED.to_owned());
+        }
+    };
+    let measuring = (gpu.as_ref()).map(|gpu| GpuMeasuring {
+        gpu,
+        fell_back: &gpu_fell_back,
+    });
+
+    let caught = |hardware| panic::catch_unwind(AssertUnwindSafe(|| attempt(hardware, measuring)));
+    let mut attempted = caught(decoding);
+    let mut reran_in_software = false;
+    if let (Some(_), Ok(Err(DecodeFailure::Ffmpeg { errors, .. }))) = (&hardware, &attempted)
         && device_setup_failed(errors)
     {
-        sink.decoder(hardware.fallback_name());
+        fell_back();
         attempted = caught(None);
+        reran_in_software = true;
     }
 
     // the job would report a panic as a failed conversion
@@ -361,11 +427,11 @@ pub(crate) fn run_on_decoder(
         )]));
     };
     match attempted {
-        Ok(done) => {
-            if done.software_fallback
+        Ok(mut done) => {
+            if (done.software_fallback || reran_in_software)
                 && let Some(hardware) = &hardware
             {
-                sink.decoder(hardware.fallback_name());
+                done.warnings.push(hardware.fallback_warning(name));
             }
 
             Ok(dovi::job_outcome(done.warnings, sink))
@@ -379,9 +445,9 @@ pub(crate) fn run_on_decoder(
     }
 }
 
-/// Kills ffmpeg once `cancel` is set. A feeder that waits on a write to
-/// ffmpeg's stdin never reads the flag itself. Returns once the sender of
-/// `ended` is dropped
+/// Kills `child` once `cancel` is set. A feeder that waits on a write to
+/// the child's stdin never reads the flag itself. Returns once the sender
+/// of `ended` is dropped
 pub(crate) fn kill_at_cancel(child: &Mutex<Child>, cancel: &AtomicBool, ended: &Receiver<()>) {
     while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(CANCEL_POLL) {
         if cancel.load(Relaxed) {
@@ -391,8 +457,8 @@ pub(crate) fn kill_at_cancel(child: &Mutex<Child>, cancel: &AtomicBool, ended: &
     }
 }
 
-/// Kills ffmpeg. An ffmpeg that has exited already is left as it is
-fn kill_child(child: &Mutex<Child>) {
+/// Kills `child`. A child that has exited already is left as it is
+pub(crate) fn kill_child(child: &Mutex<Child>) {
     let _ = lock_child(child).kill();
 }
 
@@ -408,12 +474,12 @@ pub(crate) fn lock_child(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
     child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Feeds `track` to ffmpeg's `stdin` and counts its pictures. A Matroska
-/// track goes as a Matroska stream of its own, a bare stream as it is.
-/// stdin is closed at the end
-fn feed(
+/// Feeds `track` to `stdin`, and counts its pictures. A Matroska track goes
+/// as a Matroska stream of its own, a bare stream as it is. `stdin` is
+/// dropped at the end, which closes a child's stdin
+pub(crate) fn feed(
     track: &DecodedTrack,
-    stdin: ChildStdin,
+    stdin: impl Write,
     progress: &(dyn Fn(f32) + Sync),
 ) -> Result<PictureCount, FeedFailure> {
     let mut report = |share| progress(share);
@@ -430,7 +496,7 @@ fn feed(
 /// entry
 fn feed_matroska(
     track: &DecodedTrack,
-    mut stdin: ChildStdin,
+    mut stdin: impl Write,
     count: &mut PictureCount,
     report: &mut dyn FnMut(f32),
 ) -> Result<(), FeedFailure> {
@@ -458,7 +524,7 @@ fn feed_matroska(
 /// Feeds the bare stream `track` as it is, a chunk at a time
 fn feed_stream(
     track: &DecodedTrack,
-    mut stdin: ChildStdin,
+    mut stdin: impl Write,
     count: &mut PictureCount,
     report: &mut dyn FnMut(f32),
 ) -> Result<(), FeedFailure> {
@@ -527,7 +593,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::backends::ffmpeg::hardware_decoder;
+    use crate::backends::ffmpeg::{HardwareDecoder, hardware_decoder};
     use crate::job::JobEvent;
     use crate::testing::{
         self, dev_tool, hevc_source, lossless_hevc, open_gop_cut_at_cra, run_mkvmerge,
@@ -617,16 +683,25 @@ mod tests {
             work: "measurement",
             failed: |errors| JobError::Measure { errors },
             io: JobError::MeasureIo,
+            measures: true,
         };
         let ffmpeg = ToolProgram::External("no-such-ffmpeg".into());
         let mut job = crate::local::spawn(move |sink| {
-            run_on_decoder(&ffmpeg, &DecodeOn::Cpu, step, NAME, sink, |hardware| {
-                assert!(hardware.is_none(), "the software decoder");
-                Ok(DecodedWork {
-                    warnings: Vec::new(),
-                    software_fallback: false,
-                })
-            })
+            run_on_decoder(
+                &ffmpeg,
+                &DecodeOn::Cpu,
+                step,
+                NAME,
+                sink,
+                |hardware, gpu| {
+                    assert!(hardware.is_none(), "the software decoder");
+                    assert!(gpu.is_none(), "the CPU kernel");
+                    Ok(DecodedWork {
+                        warnings: Vec::new(),
+                        software_fallback: false,
+                    })
+                },
+            )
         });
 
         let mut decoders = Vec::new();
@@ -677,6 +752,10 @@ mod tests {
         };
         let decode_by = |hardware: Option<&HardwareDecoder>, size| {
             let track = DecodedTrack { size, ..track };
+            let hardware = hardware.map(|decoder| HardwareDecoding {
+                decoder,
+                fell_back: &|| {},
+            });
             let mut frames = Vec::new();
             let mut keep = |_, frame: &[u8]| {
                 frames.push(frame.to_vec());

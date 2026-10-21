@@ -193,6 +193,9 @@ pub(crate) fn add(
         .filter(|(track, _)| !carried.contains(track))
         .and_then(|(track, source)| Some((track, source.common.frames?)));
     let video_encoders = made.iter().filter_map(|(_, made)| made.video_encoder());
+    let videos = (made.iter())
+        .filter(|(_, made)| matches!(made, EncodedTrack::Video { .. }))
+        .map(|(track, _)| *track);
     let files = (written_by_ffmpeg.iter()).map(|(path, ..)| path.to_path_buf());
     graph.add(Node {
         step: Step::Encode {
@@ -203,6 +206,7 @@ pub(crate) fn add(
             tracks,
             counted,
             encoders: video_encoders.collect(),
+            videos: videos.collect(),
         },
         reads: vec![input.to_owned()],
         writes: scratch.iter().cloned().chain(files).collect(),

@@ -3,6 +3,7 @@ mod piped_encode;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -10,7 +11,9 @@ use std::{fs, io, thread};
 
 use piped_encode::{Killer, PipedEncode};
 
-use crate::backends::ffmpeg::{StepEncoder, step_decoder, step_encoders};
+use crate::backends::ffmpeg::{
+    DecoderFallback, HardwareDecoding, StepEncoder, step_decoder, step_encoders,
+};
 use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::job::{JobError, JobOutcome};
@@ -122,6 +125,7 @@ pub(crate) fn rewrite(
     job: &Rewrite,
     ffmpeg: &ToolProgram,
     decoder_args: &[OsString],
+    hardware: Option<HardwareDecoding<'_>>,
     encoder: Option<&StepEncoder>,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
@@ -142,14 +146,28 @@ pub(crate) fn rewrite(
     let len = fs::metadata(&job.input)?.len();
     let mut progress = Progress::new(len, progress);
     let copier = Copier::open(&job.input, &job.output, job.edits.clone())?;
+    let left_hardware = Arc::new(AtomicBool::new(false));
     let encodes = (job.encodes.iter())
         .map(|encoding| {
             let carry = carries.remove(&encoding.fed);
             let is_video = encoding.encoder.is_some();
             let decoder_args = if is_video { decoder_args } else { &[] };
+            let fallback = hardware
+                .filter(|_| is_video)
+                .map(|hardware| DecoderFallback {
+                    name: hardware.decoder.fallback_name(),
+                    warnings: vec![hardware.decoder.fallback_warning(&encoding.name())],
+                });
             let on_gpu = (encoding.encoder).is_some_and(CodecEncoder::on_gpu);
             let Some(encoder) = encoder.filter(|_| on_gpu) else {
-                return PipedEncode::spawn(ffmpeg, decoder_args, encoding, carry);
+                return PipedEncode::spawn(
+                    ffmpeg,
+                    decoder_args,
+                    encoding,
+                    carry,
+                    fallback,
+                    &left_hardware,
+                );
             };
 
             let with_level = Encoding {
@@ -158,7 +176,14 @@ pub(crate) fn rewrite(
             };
             let coder_args = [decoder_args, &encoder.device_args].concat();
 
-            PipedEncode::spawn(ffmpeg, &coder_args, &with_level, carry)
+            PipedEncode::spawn(
+                ffmpeg,
+                &coder_args,
+                &with_level,
+                carry,
+                fallback,
+                &left_hardware,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
     let killers: Vec<Killer> = encodes.iter().map(PipedEncode::killer).collect();
@@ -169,19 +194,32 @@ pub(crate) fn rewrite(
         false => len.saturating_sub(1),
     };
 
+    let tell_fallback = || {
+        if let Some(hardware) = hardware
+            && left_hardware.load(Relaxed)
+        {
+            (hardware.fell_back)();
+        }
+    };
+
     let (copying, copy_ended) = mpsc::channel::<()>();
     let copied = thread::scope(|scope| {
         let killers = &killers;
         scope.spawn(move || kill_at_cancel(killers, cancel, &copy_ended));
         // dropped when the copy ends, also by a panic. That ends the watcher
         let _copying = copying;
-        let mut report = |position: u64| progress.at(position.min(highest_position));
+        let mut report = |position: u64| {
+            progress.at(position.min(highest_position));
+            tell_fallback();
+        };
 
         copy_clusters(copier, conversions, encodes, cancel, &mut report)
     });
 
     match copied {
+        // every ffmpeg has exited, and its log has been read
         Ok(warnings) => {
+            tell_fallback();
             progress.at(len);
             Ok(warnings)
         }
@@ -202,21 +240,45 @@ pub(crate) fn run(job: &Rewrite, tools: &Tools, sink: &Sink) -> Result<JobOutcom
     let encoders: Vec<CodecEncoder> = (job.encodes.iter())
         .filter_map(|encoding| encoding.encoder)
         .collect();
-    let (decoder_args, resolved) = match CodecEncoder::of_step(encoders.iter().copied()) {
+    let (decoder, resolved) = match CodecEncoder::of_step(encoders.iter().copied()) {
         Some(opened) => {
             let decoder = step_decoder(ffmpeg, &tools.decode_on, sink.cancel())?;
             let gpus = &tools.encode_gpus;
             let resolved = step_encoders(ffmpeg, gpus, opened, &encoders, sink.cancel())?;
-            sink.decoder(decoder.name);
+            sink.decoder(decoder.name.clone());
             sink.encoder(resolved.name.clone());
-            (decoder.args, Some(resolved))
+            (Some(decoder), Some(resolved))
         }
-        None => (Vec::new(), None),
+        None => (None, None),
     };
+    let decoder_args = (decoder.as_ref()).map_or(&[][..], |decoder| &decoder.args);
+    let hardware = (decoder.as_ref()).and_then(|decoder| decoder.hardware.as_ref());
+    // the copy tells of a fallback after each cluster. The job hears of it
+    // once
+    let fallback_named = AtomicBool::new(false);
+    let fell_back = || {
+        if let Some(hardware) = hardware
+            && !fallback_named.swap(true, Relaxed)
+        {
+            sink.decoder(hardware.fallback_name());
+        }
+    };
+    let hardware = hardware.map(|decoder| HardwareDecoding {
+        decoder,
+        fell_back: &fell_back,
+    });
 
     let progress = &mut |p| sink.progress(p);
     let encoder = resolved.as_ref();
-    match rewrite(job, ffmpeg, &decoder_args, encoder, progress, sink.cancel()) {
+    match rewrite(
+        job,
+        ffmpeg,
+        decoder_args,
+        hardware,
+        encoder,
+        progress,
+        sink.cancel(),
+    ) {
         Ok(warnings) => Ok(dovi::job_outcome(warnings, sink)),
         Err(Failure::Pass(failure)) if job.conversions.is_empty() => {
             Err(match dovi::job_error(failure, sink) {
@@ -336,7 +398,7 @@ mod tests {
         progress: &mut dyn FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, Failure> {
-        rewrite(job, ffmpeg, &[], None, progress, cancel)
+        rewrite(job, ffmpeg, &[], None, None, progress, cancel)
     }
 
     /// Track `number` with UID `uid` kept as it is
