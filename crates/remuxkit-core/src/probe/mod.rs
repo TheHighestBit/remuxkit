@@ -241,9 +241,11 @@ fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError
     let mut de = serde_json::Deserializer::from_slice(json);
     let mut raw: RawProbeOutput =
         serde_path_to_error::deserialize(&mut de).map_err(ProbeError::Parse)?;
-    if !convert::statistics_valid(&raw.streams, raw.format.size, writing_app) {
-        raw.streams.iter_mut().for_each(convert::drop_statistics);
-    }
+    let duration = raw.format.duration;
+    raw.streams
+        .iter_mut()
+        .filter(|s| convert::statistics_stale(s, duration, writing_app))
+        .for_each(convert::drop_statistics);
 
     Ok(MediaInfo {
         container: raw.format.into(),
@@ -309,6 +311,26 @@ mod tests {
         assert_eq!(c.size_bytes, Some(34_215_479_539));
         assert_eq!(c.bit_rate, Some(24_189_987));
         assert_eq!(c.title.as_deref(), Some("Some Movie"));
+    }
+
+    #[test]
+    fn only_the_stale_track_loses_its_statistics() {
+        let json = r#"{
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160,
+                 "tags": {"_STATISTICS_WRITING_APP-eng": "remuxkit 0.0.0",
+                          "NUMBER_OF_BYTES-eng": "25000000", "BPS-eng": "20000000"}},
+                {"index": 1, "codec_type": "audio", "codec_name": "dts",
+                 "tags": {"_STATISTICS_WRITING_APP-eng": "mkvmerge v101.0",
+                          "NUMBER_OF_BYTES-eng": "1700000000", "BPS-eng": "2000000"}}
+            ],
+            "format": {"duration": "10.000000", "size": "26000000"}
+        }"#;
+
+        let info = parse(json.as_bytes(), Some("remuxkit 0.0.0")).unwrap();
+        let size = |track: &Track| track.common().and_then(|c| c.size_bytes);
+        assert_eq!(size(&info.tracks[0]), Some(25_000_000));
+        assert_eq!(size(&info.tracks[1]), None, "counted from a 6800 s film");
     }
 
     #[test]

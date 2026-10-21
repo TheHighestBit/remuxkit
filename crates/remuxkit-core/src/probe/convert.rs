@@ -413,28 +413,34 @@ fn is_tag(key: &str, name: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
 
-/// Whether the tracks' statistics tags are valid for the file. They are
-/// when every track's `_STATISTICS_WRITING_APP` is the file's
-/// `writing_app`. Otherwise they are valid only when the tracks'
-/// `NUMBER_OF_BYTES` add up to no more than the file's `size`
-pub(crate) fn statistics_valid(
-    streams: &[RawStream],
-    size: Option<u64>,
+/// Whether the track's statistics tags were counted from a longer file.
+/// Tags whose `_STATISTICS_WRITING_APP` is the file's `writing_app` were
+/// counted from this file. Tags from another app were copied from an
+/// earlier file. `NUMBER_OF_BYTES` at `BPS` gives how long a track they
+/// were counted from. Copied tags are stale when that is longer than the
+/// file's `duration`. Copied tags without both values are stale too
+pub(crate) fn statistics_stale(
+    raw: &RawStream,
+    duration: Option<f64>,
     writing_app: Option<&str>,
 ) -> bool {
-    let same_app = streams
-        .iter()
-        .filter_map(|s| tag(s, "_STATISTICS_WRITING_APP"))
-        .all(|app| Some(app.as_str()) == writing_app);
-    if same_app {
-        return true;
+    let app = tag(raw, "_STATISTICS_WRITING_APP");
+    if app.is_some_and(|app| Some(app.as_str()) == writing_app) {
+        return false;
     }
 
-    let bytes: u64 = streams
-        .iter()
-        .filter_map(|s| tag(s, "NUMBER_OF_BYTES")?.parse::<u64>().ok())
-        .sum();
-    size.is_some_and(|size| bytes <= size)
+    let number = |name| tag(raw, name)?.parse::<u64>().ok();
+    let (Some(bytes), Some(bps), Some(duration)) =
+        (number("NUMBER_OF_BYTES"), number("BPS"), duration)
+    else {
+        return true;
+    };
+
+    // BPS is rounded down, so this is the shortest track the tags fit.
+    // The extra second allows for a track that ends just after the file's
+    // duration
+    let counted = bytes as f64 * 8.0 / (bps + 1) as f64;
+    counted > duration + 1.0
 }
 
 /// Take the bit rate, byte count and frame count tags out of `raw`, so
@@ -722,42 +728,42 @@ mod tests {
     }
 
     #[test]
-    fn statistics_are_valid_when_the_apps_match_or_the_bytes_fit() {
-        let stats = |app: &str, bytes: &str| {
+    fn statistics_are_stale_when_another_app_counted_a_longer_file() {
+        let stats = |app: &str, bytes: &str, bps: &str| {
             let mut r = raw("video");
             let tags = [
                 ("_STATISTICS_WRITING_APP-eng", app),
                 ("NUMBER_OF_BYTES-eng", bytes),
                 ("NUMBER_OF_FRAMES-eng", "170000"),
-                ("BPS-eng", "20000000"),
+                ("BPS-eng", bps),
                 ("DURATION-eng", "00:00:10.000000000"),
             ];
             r.tags
                 .extend(tags.map(|(key, value)| (key.to_owned(), value.to_owned())));
             r
         };
-        let film = "17000000000";
-        let clip = Some(20_000_000);
+        let mkvmerge = Some("mkvmerge v101.0");
+        let remuxkit = Some("remuxkit 0.0.0");
+        let ffmpeg = Some("Lavf62.12.102");
+        // 17 GB at 20 Mb/s lasts 6800 s
+        let film = stats("mkvmerge v101.0", "17000000000", "20000000");
+        let (film_secs, clip_secs) = (Some(6800.0), Some(10.0));
 
-        let mkvmerge = stats("mkvmerge v101.0", film);
-        assert!(statistics_valid(
-            std::slice::from_ref(&mkvmerge),
-            Some(17_100_000_000),
-            Some("mkvmerge v101.0")
-        ));
-        let mkvpropedit = stats("mkvpropedit v100.0", "19000000");
+        assert!(!statistics_stale(&film, clip_secs, mkvmerge), "the file's own");
         assert!(
-            statistics_valid(&[mkvpropedit], clip, Some("Lavf62.12.102")),
-            "mkvpropedit's tags fit the file"
+            !statistics_stale(&film, film_secs, remuxkit),
+            "copied with the track's blocks"
         );
+        // 45 kB over 5440 s is 66.2 b/s, rounded down to 66
+        let subtitles = stats("mkvmerge v101.0", "45000", "66");
+        assert!(!statistics_stale(&subtitles, Some(5440.0), remuxkit));
+        let mut no_bps = film.clone();
+        no_bps.tags.remove("BPS-eng");
+        assert!(statistics_stale(&no_bps, film_secs, remuxkit));
 
         // ffmpeg cut the clip from the film, and kept the film's tags
-        let mut cut = mkvmerge;
-        assert!(!statistics_valid(
-            std::slice::from_ref(&cut),
-            clip,
-            Some("Lavf62.12.102")
-        ));
+        let mut cut = film;
+        assert!(statistics_stale(&cut, clip_secs, ffmpeg));
         drop_statistics(&mut cut);
         let c = common(&cut);
         assert_eq!((c.bit_rate, c.size_bytes, c.frames), (None, None, None));
