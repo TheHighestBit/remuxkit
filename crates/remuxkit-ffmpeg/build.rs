@@ -114,9 +114,46 @@ fn main() {
         check_c_runtime(manifest_value(&manifest, "crt"));
     }
 
+    // The shim links before the libraries it calls. GNU ld takes a
+    // library's symbols only for the objects before it
+    compile_decoding_shim(&bundle);
+
     let link_txt = fs::read_to_string(&link_path)
         .unwrap_or_else(|e| fail(format!("{}: {e}", link_path.display())));
     emit_link_lines(&bundle, &link_txt);
+}
+
+/// Compiles shim/decode.c against the bundle's headers, into a static
+/// library in OUT_DIR. shim/vulkan.c joins it on Windows and Linux, whose
+/// bundles carry the Vulkan headers. The library stays out of this crate's
+/// rlib, as the bundle's libraries do
+fn compile_decoding_shim(bundle: &Path) {
+    let mut files = vec![Path::new("shim").join("decode.c")];
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        files.push(Path::new("shim").join("vulkan.c"));
+    }
+    for file in &files {
+        println!("cargo:rerun-if-changed={}", file.display());
+    }
+    // Without the bundle's headers, a C compiler on Linux finds the
+    // system's ffmpeg headers. Their structs need not match the bundle's
+    let include = bundle.join("include");
+    if !include.join("libavutil").join("avconfig.h").is_file() {
+        fail(format!(
+            "The ffmpeg bundle at {} has no headers in include/",
+            bundle.display()
+        ));
+    }
+
+    cc::Build::new()
+        .files(&files)
+        .include(&include)
+        .cargo_metadata(false)
+        .compile("remuxkit_decode");
+
+    let out_dir = env::var("OUT_DIR").expect("cargo sets OUT_DIR");
+    println!("cargo:rustc-link-search=native={out_dir}");
+    println!("cargo:rustc-link-lib=static:-bundle=remuxkit_decode");
 }
 
 /// The field after `name` on its pins.txt line

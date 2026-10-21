@@ -72,7 +72,8 @@ pub type Payload<'a> = &'a [u8];
 pub type PayloadBuf = Vec<u8>;
 
 /// How the HEVC stream is stored
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum StreamFormat {
     /// A bare Annex B stream
     Raw,

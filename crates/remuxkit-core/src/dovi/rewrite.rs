@@ -276,7 +276,7 @@ mod tests {
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, copy::Failure> {
         let no_ffmpeg = ToolProgram::External("no-such-ffmpeg".into());
-        copy::rewrite(job, &no_ffmpeg, &[], None, progress, cancel)
+        copy::rewrite(job, &no_ffmpeg, &[], None, None, progress, cancel)
     }
 
     /// The blocks of `file` in file order, each with its track, timestamp

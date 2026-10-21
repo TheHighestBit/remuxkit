@@ -24,11 +24,12 @@ pub(crate) use encode_args::{
     h265_siting, is_known_siting, known_siting, measure_filters,
 };
 pub(crate) use hardware::{
-    HardwareDecoder, SOFTWARE_DECODER, StepEncoder, device_setup_failed, hardware_decoder,
-    platform_decoder_name, platform_gpu_encoders, step_decoder, step_encoder, step_encoders,
-    survey_devices, unlisted_gpu,
+    GpuIdentity, HardwareDecoder, HardwareDecoding, SOFTWARE_DECODER, StepEncoder,
+    device_setup_failed, hardware_decoder, platform_decoder_name, platform_gpu_encoders,
+    step_decoder, step_encoder, step_encoders, survey_devices, unlisted_gpu, vulkan_decoder_name,
+    wanted_gpu_name,
 };
-pub(crate) use log::Log;
+pub(crate) use log::{DecoderFallback, KEPT_ERRORS, Log, concealed_errors_warning, error_message};
 pub(crate) use video_encoder_args::goes_through_hevc_metadata;
 
 use super::{Job, JobHandle, pump, spawn_child};
@@ -262,9 +263,9 @@ fn start(
         .filter(|d| d.is_finite() && *d > 0.0)
         .map(|d| d * 1e6);
 
-    // drained beside stdout, since a full stderr pipe would stall ffmpeg
-    let log = tokio::spawn(read_log(stderr, log));
     let (events_tx, events) = mpsc::channel(256);
+    // drained beside stdout, since a full stderr pipe would stall ffmpeg
+    let log = tokio::spawn(read_log(stderr, log, events_tx.clone()));
     let cancel = Arc::new(Notify::new());
     let (done_tx, done_rx) = oneshot::channel();
     let driver_cancel = Arc::clone(&cancel);
@@ -379,8 +380,14 @@ fn share(line: &str, total_us: f64) -> Option<f32> {
 }
 
 /// `log` with the log on `stderr` read into it. The log is read as bytes
-/// so a message with a path that is not UTF-8 cannot stop the draining
-async fn read_log(stderr: impl AsyncRead + Unpin, mut log: Log) -> Log {
+/// so a message with a path that is not UTF-8 cannot stop the draining.
+/// `events` is sent the decoder's new name once the run's hardware decoder
+/// failed to start
+async fn read_log(
+    stderr: impl AsyncRead + Unpin,
+    mut log: Log,
+    events: mpsc::Sender<JobEvent>,
+) -> Log {
     let mut reader = BufReader::new(stderr);
     let mut buf = Vec::new();
     while reader
@@ -388,7 +395,11 @@ async fn read_log(stderr: impl AsyncRead + Unpin, mut log: Log) -> Log {
         .await
         .is_ok_and(|n| n > 0)
     {
+        let fell_back_before = log.software_fallback;
         log.read(&String::from_utf8_lossy(&buf));
+        if !fell_back_before && let Some(name) = log.fallback_decoder_name() {
+            let _ = events.send(JobEvent::Decoder(name.to_owned())).await;
+        }
         buf.clear();
     }
 
@@ -397,11 +408,25 @@ async fn read_log(stderr: impl AsyncRead + Unpin, mut log: Log) -> Log {
 
 /// `read_log` for a blocking thread. It returns once `stderr` ends. ffmpeg
 /// closes its stderr when it exits
-pub(crate) fn read_log_blocking(stderr: impl Read, mut log: Log) -> Log {
+pub(crate) fn read_log_blocking(stderr: impl Read, log: Log) -> Log {
+    read_decode_log_blocking(stderr, log, || {})
+}
+
+/// `read_log_blocking` of a decode's log. `fell_back` is called once the
+/// log says that the hardware decoder failed to start
+pub(crate) fn read_decode_log_blocking(
+    stderr: impl Read,
+    mut log: Log,
+    fell_back: impl Fn(),
+) -> Log {
     let mut reader = std::io::BufReader::new(stderr);
     let mut buf = Vec::new();
     while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+        let fell_back_before = log.software_fallback;
         log.read(&String::from_utf8_lossy(&buf));
+        if log.software_fallback && !fell_back_before {
+            fell_back();
+        }
         buf.clear();
     }
 

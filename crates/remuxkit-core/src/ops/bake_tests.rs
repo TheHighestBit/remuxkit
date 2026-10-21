@@ -21,7 +21,7 @@ use crate::testing::{
     audio, brighter_fel, dev_tools, matroska_info, nvenc_encode, plan_context, run_tool,
     x265_encode,
 };
-use crate::tools::ToolProgram;
+use crate::tools::{DecodeOn, ToolProgram, Tools};
 
 const VIDEO: TrackRef = TrackRef::input(0);
 
@@ -528,7 +528,12 @@ fn a_baked_track_is_described_and_verified_by_the_l6_of_its_fel() {
 /// output passes the job's verify, and its RPU maps by the identity
 #[tokio::test]
 async fn a_bake_runs_through_a_whole_job() {
-    let tools = dev_tools();
+    let tools = Tools {
+        // the source is smaller than a hardware decoder takes. The
+        // decoder's fallback to the CPU would end the job with a warning
+        decode_on: DecodeOn::Cpu,
+        ..dev_tools()
+    };
     if !(tools.mkvmerge.is_file() && tools.mediainfo.is_file()) {
         return;
     }

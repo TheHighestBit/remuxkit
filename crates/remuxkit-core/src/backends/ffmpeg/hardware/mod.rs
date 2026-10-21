@@ -11,8 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) use decode::{
-    HardwareDecoder, SOFTWARE_DECODER, device_setup_failed, hardware_decoder,
-    platform_decoder_name, step_decoder,
+    GpuIdentity, HardwareDecoder, HardwareDecoding, SOFTWARE_DECODER, device_setup_failed,
+    hardware_decoder, platform_decoder_name, step_decoder, vulkan_decoder_name, wanted_gpu_name,
 };
 pub(crate) use encode::survey_devices;
 pub(crate) use step_encoder::{StepEncoder, step_encoder, step_encoders};
@@ -206,7 +206,8 @@ fn unique_name(name: String, gpus: &[ListedGpu]) -> String {
         .expect("an endless range always finds a free number")
 }
 
-/// The GPU named `wanted`, ignoring case. Else it is the GPU whose name
+/// The GPU named `wanted`, ignoring case and a ` (Vulkan)` after the name.
+/// Else it is the GPU whose name
 /// holds `wanted`. When several names hold it and they are twins, it is
 /// the first twin. Fails when they are not twins. Without `wanted` it is
 /// the first discrete GPU, else the first GPU
@@ -215,7 +216,7 @@ fn chosen_gpu<'a>(gpus: &'a [ListedGpu], wanted: Option<&str>) -> Result<&'a Lis
         return default_gpu(gpus.iter()).ok_or_else(|| NO_GPU_LISTED.to_owned());
     };
 
-    let wanted_lowercase = wanted.to_lowercase();
+    let wanted_lowercase = wanted_gpu_name(wanted);
     let named = |gpu: &&ListedGpu| gpu.name.to_lowercase() == wanted_lowercase;
     if let Some(gpu) = gpus.iter().find(named) {
         return Ok(gpu);
@@ -552,6 +553,9 @@ mod tests {
             chosen_gpu(&integrated_first, Some("radeon")).unwrap().index,
             0
         );
+        // the name as `devices` lists it
+        let listed = Some("AMD Radeon(TM) Graphics (Vulkan)");
+        assert_eq!(chosen_gpu(&integrated_first, listed).unwrap().index, 0);
 
         // the first name holds the second. Part of both names picks
         // neither

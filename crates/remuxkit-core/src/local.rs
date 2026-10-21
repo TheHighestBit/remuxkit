@@ -22,6 +22,10 @@ impl Sink {
         let _ = self.events.blocking_send(JobEvent::Decoder(decoder));
     }
 
+    pub(crate) fn measuring_device(&self, device: String) {
+        let _ = self.events.blocking_send(JobEvent::MeasuringDevice(device));
+    }
+
     pub(crate) fn encoder(&self, encoder: String) {
         let _ = self.events.blocking_send(JobEvent::Encoder(encoder));
     }

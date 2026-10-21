@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds the ffmpeg bundle that remuxkit links.
 # The bundle holds ffmpeg's static libraries and the libraries they call.
-# It also holds the fftools archive with remuxkit's glue, the tests'
-# helper, link.txt, the listings, the licences and the manifest.
+# It also holds ffmpeg's public headers, the fftools archive with
+# remuxkit's glue, the tests' helper, link.txt, the listings, the licences
+# and the manifest. On Windows and Linux it holds the Vulkan C headers too.
 #
 # Usage: ci/ffmpeg/build.sh [--offline] [--portable] [--work DIR] [--out DIR] [--jobs N]
 #   --offline   fetch nothing: the sources must already be in ci/ffmpeg/dl/
@@ -495,7 +496,8 @@ for tool in ffmpeg ffprobe; do
 done
 member remuxkit/run_tool.o
 (cd "$ff" && bundle_py check-archive \
-  --main remuxkit_ffmpeg_main --main remuxkit_ffprobe_main --main remuxkit_run_tool \
+  --entry remuxkit_ffmpeg_main --entry remuxkit_ffprobe_main --entry remuxkit_run_tool \
+  --entry remuxkit_prepare_process \
   --renamed remuxkit/ffprobe_tool.o --renamed remuxkit/cmdutils_ffprobe.o \
   --renamed remuxkit/opt_common_ffprobe.o "${members[@]}")
 
@@ -525,6 +527,23 @@ for l in $ffmpeg_libs; do
     *) cp "$ff/lib$l/lib$l.a" "$next/lib/" ;;
   esac
 done
+
+# ffmpeg's public headers, for remuxkit-ffmpeg's decoding shim. Two of
+# them, avconfig.h and ffversion.h, exist only in ffmpeg's build tree.
+# install-headers also writes each library's .pc file. The bundle leaves
+# those out
+run_logged ffmpeg-headers make -C "$ff" install-headers INCDIR="$next/include" \
+  PKGCONFIGDIR="$bld/ffmpeg-pkgconfig"
+# hwcontext_vulkan.h includes vulkan/vulkan.h. vulkan_core.h includes the
+# vk_video headers. The *.h glob leaves out the C++ headers. They come from
+# the pinned source, since the prefix keeps headers an earlier pin installed
+case $platform in
+  windows|linux)
+    for dir in vulkan vk_video; do
+      mkdir -p "$next/include/$dir"
+      cp "$src/vulkan-headers/include/$dir"/*.h "$next/include/$dir/"
+    done ;;
+esac
 
 # Implib.so turns libva.so.2 and libva-drm.so.2 into static stub libraries.
 # The stubs hold only the libva functions the bundle calls. libva-drm.so.2

@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::process::{Child, ChildStdin, ChildStdout};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -8,7 +9,8 @@ use std::thread::{self, JoinHandle};
 use super::{Encoding, Failure};
 use crate::backends::blocking_spawn_child;
 use crate::backends::ffmpeg::{
-    Log, MOST_REORDERED_FRAMES, leading_frames_warning, piped_command, read_log_blocking,
+    DecoderFallback, Log, MOST_REORDERED_FRAMES, leading_frames_warning, piped_command,
+    read_decode_log_blocking,
 };
 use crate::dovi::{self, SplicedCarry, SplicedGpuStreamPatch};
 use crate::matroska::{self, Copier, Encoded, EncodedBlock, EncodedStream, FeedPart};
@@ -68,12 +70,16 @@ impl Killer {
 impl PipedEncode {
     /// Starts the ffmpeg of `encoding`. `coder_args` pick a video encode's
     /// decoder and open the GPU a GPU encode runs on. `carry` is the carry
-    /// of the fed track, when it has one
+    /// of the fed track, when it has one. `fallback` is what the run says
+    /// once its hardware decoder failed to start. ffmpeg's log then sets
+    /// `left_hardware`
     pub(super) fn spawn(
         ffmpeg: &ToolProgram,
         coder_args: &[OsString],
         encoding: &Encoding,
         carry: Option<SplicedCarry<EncodedBlock>>,
+        fallback: Option<DecoderFallback>,
+        left_hardware: &Arc<AtomicBool>,
     ) -> Result<PipedEncode, Failure> {
         let mut command = piped_command(ffmpeg, coder_args, &encoding.args);
         let mut child = blocking_spawn_child(&mut command).map_err(|error| {
@@ -86,8 +92,11 @@ impl PipedEncode {
         let (found, returned) = mpsc::channel();
         let stdout_reader = thread::spawn(move || read_stream(stdout, &found));
         let gpu_encoder = (encoding.encoder).and_then(CodecEncoder::gpu_ffmpeg_encoder);
-        let log = Log::of(encoding.tracks.clone(), gpu_encoder);
-        let stderr_reader = thread::spawn(move || read_log_blocking(stderr, log));
+        let log = Log::of(encoding.tracks.clone(), gpu_encoder).with_decoder_fallback(fallback);
+        let left_hardware = Arc::clone(left_hardware);
+        let stderr_reader = thread::spawn(move || {
+            read_decode_log_blocking(stderr, log, || left_hardware.store(true, Relaxed))
+        });
 
         Ok(PipedEncode {
             fed: encoding.fed,
@@ -207,6 +216,7 @@ impl PipedEncode {
             .map(|warning| format!("{}: {warning}", self.name))
             .collect();
         warnings.extend(log.change_warnings());
+        warnings.extend_from_slice(log.decoder_fallback_warnings());
 
         // a carry gives the leading-frames warning itself, from the
         // frames' times

@@ -18,9 +18,10 @@ use iced::{Settings, window};
 use app::App;
 
 fn main() -> iced::Result {
-    // A tool runs before iced starts and before `App::boot` opens the
-    // arguments as files
+    // A tool or a measuring child runs before iced starts and before
+    // `App::boot` opens the arguments as files
     remuxkit_ffmpeg::run_tool_if_selected();
+    remuxkit_core::measure_child::run_if_selected();
 
     iced::application(App::boot, App::update, App::view)
         .title("remuxkit")

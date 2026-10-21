@@ -513,7 +513,8 @@ fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
 }
 
 /// Every step of the plan in order, then the verify. Under a step's title
-/// stand its decoder and its encoder, once the step has named them. A
+/// stand its decoder, the device that measures and its encoder, once the
+/// step has named them. A
 /// finished step shows how long it took. The one that runs shows how long
 /// it has run at `now`
 fn step_list(steps: &JobSteps, verify: String, now: Instant) -> Element<'_, Message> {
@@ -529,6 +530,7 @@ fn step_list(steps: &JobSteps, verify: String, now: Instant) -> Element<'_, Mess
         let state = steps.state(i);
         let mut coders = Vec::new();
         coders.extend(steps.decoder(i).map(|d| format!("decoding: {d}")));
+        coders.extend(steps.measuring_device(i).map(|m| format!("measuring: {m}")));
         coders.extend(steps.encoder(i).map(|e| format!("encoding: {e}")));
         let label = format!("{} · {}", s.title, s.engine);
         let took = time(state, steps.took(i));
@@ -606,7 +608,11 @@ fn step_row<'a>(
     }
 
     let coders = coders.into_iter().map(|coder| {
-        let coder = mono(coder).size(theme::text::SMALL).style(theme::text::dim);
+        // a GPU's name can be wider than the pane
+        let coder = mono(coder)
+            .size(theme::text::SMALL)
+            .style(theme::text::dim)
+            .wrapping(Wrapping::WordOrGlyph);
         container(coder)
             .padding(Padding::ZERO.left(STEP_TITLE_X))
             .into()

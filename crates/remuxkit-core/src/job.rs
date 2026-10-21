@@ -24,6 +24,9 @@ pub enum JobEvent {
     /// What decodes the current step's picture: `NVIDIA GeForce RTX 3090
     /// (Vulkan)`, `Direct3D 11`, `CPU`
     Decoder(String),
+    /// What measures the current step's HDR10+: `NVIDIA GeForce RTX 3090`,
+    /// `CPU`, `CPU (GPU failed)`
+    MeasuringDevice(String),
     /// What encodes the current step's picture: `NVIDIA GeForce RTX 3090
     /// (NVENC)`, `CPU (x265)`
     Encoder(String),

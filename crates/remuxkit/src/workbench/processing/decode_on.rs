@@ -31,9 +31,9 @@ impl std::fmt::Display for DecodeOnChoice {
     }
 }
 
-/// The picker of what decodes measured, encoded and baked tracks. The
-/// platform's own decoder shows dimmed below the picker when the CPU
-/// decodes in its place. Its tooltip gives the reason
+/// The picker of what decodes measured, encoded and baked tracks, and of
+/// what measures HDR10+. The platform's own decoder shows dimmed below the
+/// picker when the CPU decodes in its place. Its tooltip gives the reason
 pub(super) fn decode_on_picker<'a>(
     focus: &Focus,
     facts: DecodeOnFacts<'_>,
@@ -47,7 +47,7 @@ pub(super) fn decode_on_picker<'a>(
     });
     let list = widgets::hinted(
         list,
-        "decodes measured, encoded and baked tracks · CPU is slower",
+        "decodes measured, encoded and baked tracks · picks what measures HDR10+ · CPU is slower",
     );
 
     let refused = (refusal.filter(|_| cpu_by_default(gpus, refusal)))
@@ -77,8 +77,9 @@ fn shown_choice(choices: &[DecodeOnChoice], picked: &DecodeOn) -> Option<DecodeO
 }
 
 /// The entries of the `Decode on` picker. The default entry comes first.
-/// Its label names the GPU or the API it decodes on. It reads `automatic`
-/// while the survey runs. `CPU` comes second, then the GPUs that do not
+/// Its label names the GPU it decodes on through Vulkan, or the API that
+/// picks the GPU. It reads `automatic` while the survey runs. `CPU` comes
+/// second, then the GPUs that do not
 /// decode by default. `platform_refusal` is why the platform's own decoder
 /// does not decode here. Where that decoder would decode by default, the
 /// CPU is the default entry. The CPU then has no entry of its own
@@ -90,22 +91,19 @@ fn decode_on_choices(
     let default_gpu = listed.iter().find(|gpu| gpu.decodes_by_default);
     let cpu_by_default = cpu_by_default(gpus, platform_refusal);
     let default_label = match (gpus, default_gpu) {
-        (None, _) => "automatic",
-        (Some(_), Some(gpu)) => gpu.name.as_str(),
-        (Some(_), None) if cpu_by_default => "CPU",
-        (Some(_), None) => platform_decoder_name(),
+        (None, _) => "automatic".to_owned(),
+        (Some(_), Some(gpu)) => gpu.label(),
+        (Some(_), None) if cpu_by_default => "CPU".to_owned(),
+        (Some(_), None) => platform_decoder_name().to_owned(),
     };
-    let choice = |label: &str, decode_on| DecodeOnChoice {
-        label: label.to_owned(),
-        decode_on,
-    };
+    let choice = |label, decode_on| DecodeOnChoice { label, decode_on };
     let mut choices = vec![choice(default_label, DecodeOn::Default)];
     if !cpu_by_default {
-        choices.push(choice("CPU", DecodeOn::Cpu));
+        choices.push(choice("CPU".to_owned(), DecodeOn::Cpu));
     }
 
     let others = listed.iter().filter(|gpu| !gpu.decodes_by_default);
-    choices.extend(others.map(|gpu| choice(&gpu.name, DecodeOn::Gpu(gpu.name.clone()))));
+    choices.extend(others.map(|gpu| choice(gpu.label(), DecodeOn::Gpu(gpu.name.clone()))));
 
     choices
 }
@@ -131,7 +129,7 @@ mod tests {
         let gpus = [gpu("Integrated GPU", false), gpu("Discrete GPU", true)];
         assert_eq!(
             labels(Some(&gpus)),
-            ["Discrete GPU", "CPU", "Integrated GPU"]
+            ["Discrete GPU (Vulkan)", "CPU", "Integrated GPU (Vulkan)"]
         );
         assert_eq!(labels(Some(&[])), [platform_decoder_name(), "CPU"]);
 
@@ -167,7 +165,7 @@ mod tests {
                 .map(ToString::to_string)
                 .collect()
         };
-        assert_eq!(labels(&integrated), ["CPU", "Integrated GPU"]);
+        assert_eq!(labels(&integrated), ["CPU", "Integrated GPU (Vulkan)"]);
 
         // a GPU that decodes by default keeps its entry. The CPU keeps its
         // own entry
@@ -175,7 +173,7 @@ mod tests {
             name: "Discrete GPU".to_owned(),
             decodes_by_default: true,
         }];
-        assert_eq!(labels(&discrete), ["Discrete GPU", "CPU"]);
+        assert_eq!(labels(&discrete), ["Discrete GPU (Vulkan)", "CPU"]);
     }
 
     #[test]
@@ -196,7 +194,7 @@ mod tests {
         let gpu = DecodeOn::Gpu("Integrated GPU".to_owned());
         assert_eq!(
             shown(missing, &gpu),
-            "Integrated GPU = Gpu(\"Integrated GPU\")"
+            "Integrated GPU (Vulkan) = Gpu(\"Integrated GPU\")"
         );
     }
 }

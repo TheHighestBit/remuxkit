@@ -6,7 +6,9 @@ use tokio::process::Command;
 
 pub use remuxkit_ffmpeg::LinkedTool;
 
-use crate::backends::ffmpeg::{hardware_decoder, survey_devices, unlisted_gpu};
+use crate::backends::ffmpeg::{
+    hardware_decoder, survey_devices, unlisted_gpu, vulkan_decoder_name,
+};
 use crate::backends::{
     TOOL_TIMEOUT, blocking_command, blocking_linked_command, command, linked_command, output_within,
 };
@@ -30,15 +32,16 @@ pub struct Tools {
     pub encode_gpus: BTreeMap<VideoEncoder, String>,
 }
 
-/// What decodes a video track's picture
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What decodes a video track's picture. It also picks the GPU that
+/// measures HDR10+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DecodeOn {
     /// The first discrete GPU in ffmpeg's Vulkan listing, else the first
     /// GPU. When its Vulkan decodes no HEVC, the platform's own hardware
     /// API. Without that, the CPU
     #[default]
     Default,
-    /// ffmpeg's software decoder
+    /// ffmpeg's software decoder. The CPU kernel measures HDR10+
     Cpu,
     /// The GPU ffmpeg's Vulkan lists by this name, ignoring case. Else the
     /// GPU whose name holds it. When several names hold it, they must be
@@ -166,13 +169,21 @@ pub fn platform_decoder_name() -> &'static str {
     crate::backends::ffmpeg::platform_decoder_name()
 }
 
-/// A GPU a measured track can decode on
+/// A GPU that decodes HEVC through Vulkan
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeGpu {
     /// The GPU's name, as `DecodeOn::Gpu` takes it
     pub name: String,
     /// Whether a decode runs on it with `DecodeOn::Default`
     pub decodes_by_default: bool,
+}
+
+impl DecodeGpu {
+    /// How a frontend lists the GPU: `NVIDIA GeForce RTX 3090 (Vulkan)`. It
+    /// is also how a job names a decode on the GPU
+    pub fn label(&self) -> String {
+        vulkan_decoder_name(&self.name)
+    }
 }
 
 /// What this machine decodes and encodes on. One survey makes it

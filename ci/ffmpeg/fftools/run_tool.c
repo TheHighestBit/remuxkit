@@ -52,7 +52,7 @@ static void attach_parent_console(void)
 }
 #endif
 
-static void prepare_process(void)
+void remuxkit_prepare_process(void)
 {
 #ifdef _WIN32
     /* A crash ends the process within milliseconds. With Windows Error
@@ -74,7 +74,7 @@ void remuxkit_run_tool(int tool, int argc, char **argv)
 {
     int ret;
 
-    prepare_process();
+    remuxkit_prepare_process();
     switch (tool) {
     case REMUXKIT_TOOL_FFMPEG:
         ret = remuxkit_ffmpeg_main(argc, argv);

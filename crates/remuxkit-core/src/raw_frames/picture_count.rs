@@ -77,10 +77,10 @@ impl FirstLeading {
 /// picture after an end of sequence or of the bitstream. Leading pictures
 /// come before every other picture of their IRAP picture in decode order
 #[derive(Debug, Default)]
-pub(super) struct PictureCount {
-    pub(super) pictures: u64,
+pub(crate) struct PictureCount {
+    pub(crate) pictures: u64,
     /// The RASL pictures of the stream's first picture
-    pub(super) leading: u64,
+    pub(crate) leading: u64,
     first_leading: FirstLeading,
     /// An end of sequence or of the bitstream came, so the next IRAP
     /// picture starts the decode anew

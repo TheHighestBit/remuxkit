@@ -214,8 +214,15 @@ pub(crate) fn linked_command(exe: &Path, tool: LinkedTool) -> tokio::process::Co
 
 /// `exe` as a command for a blocking thread that runs its linked `tool`
 pub(crate) fn blocking_linked_command(exe: &Path, tool: LinkedTool) -> std::process::Command {
+    blocking_selected_command(exe, tool.selector())
+}
+
+/// `exe`, a remuxkit binary, as a command for a blocking thread that runs
+/// the part of it `selector` picks. The part must start no console
+/// program
+pub(crate) fn blocking_selected_command(exe: &Path, selector: &str) -> std::process::Command {
     let mut cmd = blocking_command(running_file(exe));
-    cmd.arg(tool.selector());
+    cmd.arg(selector);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;

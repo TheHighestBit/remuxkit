@@ -1,38 +1,50 @@
 mod bars;
+#[cfg(test)]
+pub(crate) mod command_line_measure_tests;
+mod cpu_kernel;
+mod frame_planes;
+mod gpu_counts;
+mod gpu_kernel;
+#[cfg(test)]
+mod gpu_kernel_tests;
 mod max_lms;
 mod max_rgb;
+mod measuring_gpu;
 mod pq;
 mod scene_statistics;
+#[cfg_attr(target_os = "macos", path = "no_shared_gpu.rs")]
+mod shared_gpu;
+#[cfg(all(test, not(target_os = "macos")))]
+mod shared_gpu_tests;
 mod shot_cuts;
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
-use std::ops::Range;
+use std::mem;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 
-use rayon::prelude::*;
-use rayon::{ThreadPool, ThreadPoolBuilder};
+use remuxkit_ffmpeg::decode::DecodedFrame;
 
-use bars::BandEdges;
+use cpu_kernel::CpuKernel;
+use frame_planes::TakenFrame;
+pub(crate) use frame_planes::{FramePlanes, HeldFrame, PlaneLayout};
+use gpu_counts::GpuCounts;
+pub(crate) use gpu_kernel::GpuFailure;
+use gpu_kernel::{GpuKernel, KernelGpu};
 use max_lms::MaxLms;
 pub(crate) use max_rgb::ChromaSiting;
 use max_rgb::YcbcrToRgb;
+pub(crate) use measuring_gpu::{
+    CPU_AFTER_GPU_FAILED, GpuMeasuring, MeasuringGpu, measuring_device_name, measuring_gpu,
+};
 use pq::PqEotf;
-use scene_statistics::{BlockMeans, FrameStatistics, Hdr10PlusValues, SceneStatistics};
+pub(crate) use scene_statistics::Hdr10PlusValues;
+use scene_statistics::{FrameStatistics, SceneStatistics};
 use shot_cuts::{LumaBlocks, ShotCuts};
 
-use crate::backends::ffmpeg::{HardwareDecoder, measured_leading_frames_warning};
 use crate::dovi::{self, Failure, Hdr10PlusJsonWriter, MeasuredLevel1, StreamFormat};
-use crate::job::{JobError, JobOutcome};
-use crate::local::Sink;
-use crate::raw_frames::{self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep};
-use crate::tools::{DecodeOn, ToolProgram};
-
-/// How many bands of rows a frame is cut into for the workers. More bands
-/// than workers keep each worker busy to the frame's end
-const BANDS: usize = 32;
+use crate::raw_frames::DecodedTrack;
 
 /// The largest 12-bit PQ code. It stands for 10 000 cd/m² in L1
 const LARGEST_PQ_CODE: f64 = 4_095.0;
@@ -57,8 +69,27 @@ pub(crate) struct Measurement {
     pub(crate) files: MeasuredFiles,
 }
 
+impl Measurement {
+    /// The track the measurement decodes
+    pub(crate) fn decoded_track(&self) -> DecodedTrack<'_> {
+        DecodedTrack {
+            input: &self.input,
+            format: self.format,
+            track: self.track,
+            name: &self.name,
+            uncropped: false,
+            size: self.size,
+        }
+    }
+}
+
+/// How many frames `FrameMeasurement::add_held_frame` holds at most. The
+/// GPU kernel keeps one in each slot. It holds one more while it waits for a
+/// free slot
+pub(crate) const HELD_FRAMES: usize = gpu_kernel::FRAMES_IN_FLIGHT + 1;
+
 /// How a measured picture's codes are read
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MeasuredPicture {
     /// Whether the picture's black is at code 0 and its white at 1023. A
     /// limited range picture has them at 64 and 940
@@ -76,84 +107,42 @@ pub(crate) struct MeasuredFiles {
     pub(crate) level1: Option<PathBuf>,
 }
 
-/// The measurement's work and errors, as a job names them
-const MEASURING: DecodingStep = DecodingStep {
-    work: "measurement",
-    failed: |errors| JobError::Measure { errors },
-    io: JobError::MeasureIo,
-};
-
-/// `measure` as a job's work, on the decoder that `run_on_decoder` picks by
-/// `decode_on`
-pub(crate) fn run(
-    measurement: &Measurement,
-    ffmpeg: &ToolProgram,
-    decode_on: &DecodeOn,
-    sink: &Sink,
-) -> Result<JobOutcome, JobError> {
-    let progress = |p| sink.progress(p);
-    raw_frames::run_on_decoder(
-        ffmpeg,
-        decode_on,
-        MEASURING,
-        &measurement.name,
-        sink,
-        |hardware| measure(measurement, ffmpeg, hardware, &progress, sink.cancel()),
-    )
+/// Why a measurement of frames stopped short
+#[derive(Debug)]
+pub(crate) enum MeasureFailure {
+    /// The frames or the files failed the measurement
+    Measure(Failure),
+    /// The GPU failed while it held the only copies of frames: frames
+    /// copied from their decoder's images on the GPU. Only a new decode can
+    /// measure them
+    GpuLost(GpuFailure),
 }
 
-/// Measures the HDR10+ of `measurement`'s track and writes it as a JSON.
-/// `hardware` decodes the track when it is set. `progress` receives the
-/// share of the source read. Once `cancel` is set, the decode stops.
-///
-/// The JSON has an entry for each frame of the source. The decode leaves
-/// out the RASL pictures of a CRA that starts the stream. Their entries
-/// come first and take the first scene's values
-fn measure(
-    measurement: &Measurement,
-    ffmpeg: &ToolProgram,
-    hardware: Option<&HardwareDecoder>,
-    progress: &(dyn Fn(f32) + Sync),
-    cancel: &AtomicBool,
-) -> Result<DecodedWork, DecodeFailure> {
-    let name = &measurement.name;
-    let track = DecodedTrack {
-        input: &measurement.input,
-        format: measurement.format,
-        track: measurement.track,
-        name,
-        uncropped: false,
-        size: measurement.size,
-    };
-    let mut measuring = FrameMeasurement::new(name, measurement.picture, &measurement.files);
-    let decoded = raw_frames::decode(
-        ffmpeg,
-        &track,
-        &measurement.filters,
-        hardware,
-        cancel,
-        progress,
-        &mut |size, frame| measuring.add_frame(size, frame),
-    )?;
-    measuring.write(decoded.leading)?;
-
-    let leading =
-        (decoded.leading > 0).then(|| measured_leading_frames_warning(name, decoded.leading));
-
-    Ok(DecodedWork {
-        warnings: decoded.concealed.into_iter().chain(leading).collect(),
-        software_fallback: decoded.software_fallback,
-    })
+impl From<Failure> for MeasureFailure {
+    fn from(failure: Failure) -> MeasureFailure {
+        MeasureFailure::Measure(failure)
+    }
 }
 
-/// A measurement of frames handed to it one at a time, in display order.
-/// It writes nothing before `write`, so a failed measurement leaves no JSON
+impl From<MeasureFailure> for Failure {
+    fn from(failure: MeasureFailure) -> Failure {
+        match failure {
+            MeasureFailure::Measure(failure) => failure,
+            MeasureFailure::GpuLost(failure) => {
+                Failure::Stream(format!("the GPU lost decoded frames ({failure})"))
+            }
+        }
+    }
+}
+
+/// A measurement of frames handed to it one at a time, in display order
 pub(crate) struct FrameMeasurement<'a> {
     /// How a message names the track: `video #0`
     name: &'a str,
     picture: MeasuredPicture,
-    files: &'a MeasuredFiles,
-    /// `None` until the first frame gives the frames' size
+    /// The GPU the kernel runs on. `None` measures on the CPU
+    gpu: Option<&'a MeasuringGpu>,
+    /// `None` until the first frame gives the frames' size and layout
     started: Option<MeasuringLoop>,
 }
 
@@ -161,203 +150,369 @@ impl<'a> FrameMeasurement<'a> {
     pub(crate) fn new(
         name: &'a str,
         picture: MeasuredPicture,
-        files: &'a MeasuredFiles,
+        gpu: Option<&'a MeasuringGpu>,
     ) -> FrameMeasurement<'a> {
         FrameMeasurement {
             name,
             picture,
-            files,
+            gpu,
             started: None,
         }
     }
 
-    /// Measures the next frame. `size` is its width and height
-    pub(crate) fn add_frame(&mut self, size: (usize, usize), frame: &[u8]) -> Result<(), Failure> {
+    /// Measures the next frame, `frame` of `size`, as `FramePlanes::packed`
+    /// reads it. A GPU that fails leaves the frames in memory to the CPU,
+    /// so no frame is lost
+    pub(crate) fn add_packed_frame(
+        &mut self,
+        size: (usize, usize),
+        frame: &[u8],
+    ) -> Result<(), Failure> {
+        let packed = TakenFrame::Packed { bytes: frame, size };
+        self.add_taken_frame(packed).map_err(Failure::from)
+    }
+
+    /// Measures the next frame. `frame` is dropped once it is counted. Up to
+    /// `HELD_FRAMES` frames are held at once
+    pub(crate) fn add_held_frame(
+        &mut self,
+        frame: Box<dyn HeldFrame>,
+    ) -> Result<(), MeasureFailure> {
+        self.add_taken_frame(TakenFrame::Held(frame))
+    }
+
+    /// Measures the next frame, whose picture stays in its decoder's image
+    /// on the device that the measuring GPU shares. `frame` is dropped once
+    /// it is copied
+    pub(crate) fn add_image_frame(&mut self, frame: DecodedFrame) -> Result<(), MeasureFailure> {
+        self.add_taken_frame(TakenFrame::InImage(frame))
+    }
+
+    /// Measures `frame`. Fails when its size or the layout of its planes is
+    /// not the first frame's
+    fn add_taken_frame(&mut self, frame: TakenFrame<'_>) -> Result<(), MeasureFailure> {
+        let (size, layout) = frame.size_and_layout();
         let measuring = match &mut self.started {
+            Some(measuring) if measuring.conversion.size != size => {
+                let (width, height) = size;
+                return Err(MeasureFailure::Measure(Failure::Stream(format!(
+                    "a frame of {} changes the picture's size to {width}x{height}",
+                    self.name
+                ))));
+            }
+            Some(measuring) if measuring.layout != layout => {
+                return Err(MeasureFailure::Measure(Failure::Stream(format!(
+                    "a frame of {} changes the picture's sample layout",
+                    self.name
+                ))));
+            }
             Some(measuring) => measuring,
-            None => (self.started).insert(MeasuringLoop::new(size, self.name, self.picture)?),
+            None => {
+                let gpu = self.gpu.map(MeasuringGpu::kernel_gpu);
+                let started = MeasuringLoop::new(size, layout, self.name, self.picture, gpu)?;
+                (self.started).insert(started)
+            }
         };
 
         measuring.add_frame(frame)
     }
 
-    /// Writes the HDR10+ JSON of the frames measured. The `leading` frames
-    /// before the first measured one take the first scene's values. Each
-    /// scene's L1 values are written after the JSON when the files name one
-    /// for them. Fails when no frame came
-    pub(crate) fn write(self, leading: u64) -> Result<(), Failure> {
-        let name = self.name;
-        let mut scenes = match self.started {
-            Some(measuring) => measuring.finish()?,
-            None => Vec::new(),
+    /// Whether the CPU kernel measures in place of a GPU kernel that failed
+    pub(crate) fn left_the_gpu(&self) -> bool {
+        (self.started.as_ref()).is_some_and(|measuring| measuring.gpu_fallback.is_some())
+    }
+
+    /// Places the frames still undecided into their scenes. No scene comes
+    /// back when no frame came
+    pub(crate) fn finish(self) -> Result<FinishedMeasurement, MeasureFailure> {
+        let Some(measuring) = self.started else {
+            return Ok(FinishedMeasurement {
+                scenes: Vec::new(),
+                gpu_fallback: None,
+            });
         };
-        let Some(first) = scenes.first_mut() else {
-            return Err(Failure::Stream(format!(
-                "the measurement of {name} got no frames"
-            )));
-        };
-        first.frames += leading as usize;
+        let finished = measuring.finish()?;
 
-        let out = BufWriter::new(File::create(&self.files.json)?);
-        let mut json = Hdr10PlusJsonWriter::new(out)?;
-        for scene in &scenes {
-            json.write_scene(&scene.values.luminance_parameters(), scene.frames)?;
-        }
-
-        json.finish()?;
-        if let Some(path) = &self.files.level1 {
-            let level1: Vec<MeasuredLevel1> = scenes.iter().map(EndedScene::level1).collect();
-            dovi::write_measured_level1(path, &level1)?;
-        }
-
-        Ok(())
+        Ok(FinishedMeasurement {
+            scenes: finished.scenes.iter().map(EndedScene::measured).collect(),
+            gpu_fallback: (finished.gpu_fallback).map(|fallback| fallback.warning(self.name)),
+        })
     }
 }
 
-/// The frames measured so far, and the workers that measure them
-struct MeasuringLoop {
+/// The scenes of a finished measurement
+pub(crate) struct FinishedMeasurement {
+    pub(crate) scenes: Vec<MeasuredScene>,
+    /// The warning of a GPU that left frames to the CPU
+    pub(crate) gpu_fallback: Option<String>,
+}
+
+/// A measured scene's values, as integers. They cross from a measuring
+/// child to its parent. Floats would not survive JSON bit for bit
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MeasuredScene {
+    pub(crate) values: Hdr10PlusValues,
+    /// The scene's L1, with its frame count
+    pub(crate) level1: MeasuredLevel1,
+}
+
+/// Writes the HDR10+ JSON of `scenes`, the measured scenes of the track
+/// `name`, to `files`. The `leading` frames before the first measured one
+/// take the first scene's values. Each scene's L1 values are written after
+/// the JSON when the files name one for them. Fails when no scene came,
+/// before it creates the JSON
+pub(crate) fn write_measured_scenes(
+    name: &str,
+    files: &MeasuredFiles,
+    mut scenes: Vec<MeasuredScene>,
+    leading: u64,
+) -> Result<(), Failure> {
+    let Some(first) = scenes.first_mut() else {
+        return Err(Failure::Stream(format!(
+            "the measurement of {name} got no frames"
+        )));
+    };
+    first.level1.frames += leading as usize;
+
+    let out = BufWriter::new(File::create(&files.json)?);
+    let mut json = Hdr10PlusJsonWriter::new(out)?;
+    for scene in &scenes {
+        json.write_scene(&scene.values.luminance_parameters(), scene.level1.frames)?;
+    }
+
+    json.finish()?;
+    if let Some(path) = &files.level1 {
+        let level1: Vec<MeasuredLevel1> = scenes.iter().map(|scene| scene.level1).collect();
+        dovi::write_measured_level1(path, &level1)?;
+    }
+
+    Ok(())
+}
+
+/// How a frame's codes become what the measurement counts. Both kernels
+/// take their tables from it
+struct CodeConversion {
     to_rgb: YcbcrToRgb,
     eotf: PqEotf,
     lms: MaxLms,
     blocks: LumaBlocks,
-    shot_cuts: ShotCuts,
-    /// The block sums of the frame being added. The detector hands back
-    /// the buffer of the frame before
-    block_sums: Vec<u32>,
-    bands: Vec<Band>,
-    workers: ThreadPool,
+    /// The frames' width and height
+    size: (usize, usize),
+}
+
+impl CodeConversion {
+    /// The conversion of `picture`'s frames of `width` by `height`
+    fn new((width, height): (usize, usize), picture: MeasuredPicture) -> CodeConversion {
+        CodeConversion {
+            to_rgb: YcbcrToRgb::new(width, height, picture.full_range, picture.siting),
+            eotf: PqEotf::new(),
+            lms: MaxLms::new(),
+            blocks: LumaBlocks::new(width, height),
+            size: (width, height),
+        }
+    }
+}
+
+/// The kernel that counts the pixels of each frame
+enum FrameKernel {
+    Cpu(CpuKernel),
+    Gpu(Box<GpuKernel>),
+}
+
+/// What a measuring loop found once its last frame was placed
+struct FinishedLoop {
+    scenes: Vec<EndedScene>,
+    /// The GPU kernel's failure, when it left frames to the CPU kernel
+    gpu_fallback: Option<GpuFallback>,
+}
+
+/// A GPU kernel that failed, and the frames the CPU kernel took over
+#[derive(Debug)]
+struct GpuFallback {
+    failure: GpuFailure,
+    /// The first frame the CPU kernel measured. Frame 0 when the GPU
+    /// kernel did not start
+    first_cpu_frame: usize,
+}
+
+impl GpuFallback {
+    /// The job's warning of the fallback. `name` is how a message names
+    /// the track
+    fn warning(&self, name: &str) -> String {
+        let failure = &self.failure;
+        match self.first_cpu_frame {
+            0 => format!(
+                "{name}: the GPU did not measure the HDR10+ ({failure}), so the CPU measured it"
+            ),
+            frame => format!(
+                "{name}: the GPU stopped measuring the HDR10+ at decoded frame {frame} ({failure}), so the CPU measured the rest"
+            ),
+        }
+    }
+}
+
+/// The frames measured so far, and the kernel that measures them
+struct MeasuringLoop {
+    conversion: CodeConversion,
+    /// The layout every frame must have
+    layout: PlaneLayout,
+    kernel: FrameKernel,
+    /// The GPU kernel's failure, when it left frames to the CPU kernel
+    gpu_fallback: Option<GpuFallback>,
+    /// How many frames were added
+    frames: usize,
     scenes: MeasuredScenes,
 }
 
 impl MeasuringLoop {
-    /// The measurement of `picture`'s frames of `width` by `height`.
-    /// `name` is how a message names the track
+    /// The measurement of `picture`'s frames of `size`, whose samples lie
+    /// in their planes as `layout` says. `name` is how a message names the
+    /// track. The GPU kernel measures on `gpu` when it is set and the kernel
+    /// starts there. The CPU kernel measures otherwise
     fn new(
-        (width, height): (usize, usize),
+        size: (usize, usize),
+        layout: PlaneLayout,
         name: &str,
         picture: MeasuredPicture,
+        gpu: Option<KernelGpu<'_>>,
     ) -> Result<MeasuringLoop, Failure> {
-        let to_rgb = YcbcrToRgb::new(width, height, picture.full_range, picture.siting);
-        let blocks = LumaBlocks::new(width, height);
-        let workers = ThreadPoolBuilder::new()
-            .thread_name(|worker| format!("measure {worker}"))
-            .build()
-            .map_err(|e| {
-                Failure::Stream(format!("the measurement's workers did not start: {e}"))
-            })?;
+        let conversion = CodeConversion::new(size, picture);
+        let started = gpu.map(|gpu| GpuKernel::new(gpu, &conversion, layout));
+        let (kernel, gpu_fallback) = match started {
+            Some(Ok(gpu)) => (FrameKernel::Gpu(Box::new(gpu)), None),
+            Some(Err(failure)) => {
+                let fallback = GpuFallback {
+                    failure,
+                    first_cpu_frame: 0,
+                };
+                (
+                    FrameKernel::Cpu(CpuKernel::new(&conversion)?),
+                    Some(fallback),
+                )
+            }
+            None => (FrameKernel::Cpu(CpuKernel::new(&conversion)?), None),
+        };
 
         Ok(MeasuringLoop {
-            to_rgb,
-            eotf: PqEotf::new(),
-            lms: MaxLms::new(),
-            blocks,
-            shot_cuts: ShotCuts::new(blocks),
-            block_sums: Vec::with_capacity(blocks.len()),
-            bands: bands(&blocks, width, height),
-            workers,
-            scenes: MeasuredScenes::new(name),
+            layout,
+            kernel,
+            gpu_fallback,
+            frames: 0,
+            scenes: MeasuredScenes::new(name, conversion.blocks),
+            conversion,
         })
     }
 
     /// Counts the pixels of the next frame and sums its blocks. Takes the
     /// frame's bars out of its counts. Places the frame the detector has
-    /// decided on into its scene
-    fn add_frame(&mut self, frame: &[u8]) -> Result<(), Failure> {
-        let MeasuringLoop {
-            to_rgb,
-            eotf,
-            lms,
-            blocks,
-            shot_cuts,
-            block_sums,
-            bands,
-            workers,
-            scenes,
-        } = self;
-        let luma_plane = &frame[..to_rgb.luma_plane_len()];
-        workers.install(|| {
-            bands.par_iter_mut().for_each(|band| {
-                band.edges.clear();
-                to_rgb.each_row(frame, band.luma_rows.clone(), eotf, lms, |row| {
-                    let black_row = band.statistics.count_row(row);
-                    band.block_means.add_row(row.max_e);
-                    band.edges.add_row(black_row, row);
-                });
-                band.statistics.take_brightest_block(&mut band.block_means);
-                blocks.sum_block_rows(luma_plane, band.block_rows.clone(), &mut band.sums);
-            });
-        });
+    /// decided on into its scene. With the GPU kernel, a frame is counted
+    /// when the frame two after it is added
+    fn add_frame(&mut self, frame: TakenFrame<'_>) -> Result<(), MeasureFailure> {
+        self.frames += 1;
+        self.measure_frame(frame)
+    }
 
-        let mut statistics = scenes.spare.pop().unwrap_or_else(FrameStatistics::new);
-        block_sums.clear();
-        for band in bands.iter_mut() {
-            statistics.take_band(&mut band.statistics);
-            block_sums.extend_from_slice(&band.sums);
+    /// `add_frame` of `frame`, as `FramePlanes::packed` reads a frame
+    #[cfg(test)]
+    fn add_packed_frame(&mut self, frame: &[u8]) -> Result<(), MeasureFailure> {
+        let size = self.conversion.size;
+        self.add_frame(TakenFrame::Packed { bytes: frame, size })
+    }
+
+    /// `add_frame` of a frame that `frames` already counts
+    fn measure_frame(&mut self, frame: TakenFrame<'_>) -> Result<(), MeasureFailure> {
+        let MeasuringLoop {
+            conversion,
+            kernel,
+            scenes,
+            ..
+        } = self;
+        let gpu = match kernel {
+            FrameKernel::Cpu(cpu) => {
+                let Some(planes) = frame.planes() else {
+                    return Err(self.lost_on_cpu());
+                };
+                let mut statistics = scenes.next_statistics();
+                cpu.count_frame(conversion, &planes, &mut statistics, &mut scenes.block_sums);
+                return Ok(scenes.add_frame(statistics, &conversion.eotf)?);
+            }
+            FrameKernel::Gpu(gpu) => gpu,
+        };
+
+        let place = |counts: &GpuCounts<'_>| scenes.add_counted_frame(counts, &conversion.eotf);
+        if !gpu.has_free_slot() {
+            match gpu.read_oldest(place) {
+                Ok(placed) => placed?,
+                Err(failure) => return self.leave_gpu(failure, Some(frame)),
+            }
         }
 
-        let edges: Vec<&BandEdges> = bands.iter().map(|band| &band.edges).collect();
-        statistics.leave_out(bars::frame_bars(&edges));
+        match gpu.submit(frame) {
+            Ok(()) => Ok(()),
+            // the kernel holds the frame once it is submitted
+            Err(failure) => self.leave_gpu(failure, None),
+        }
+    }
 
-        scenes.undecided.push_back(statistics);
-        match shot_cuts.add_frame(block_sums) {
-            Some(opens_scene) => scenes.place_oldest(opens_scene, eotf),
+    /// The failure of a frame in its decoder's image that came to the CPU
+    /// kernel. Only a GPU kernel on the decoder's device takes one
+    fn lost_on_cpu(&self) -> MeasureFailure {
+        let failure = match &self.gpu_fallback {
+            Some(fallback) => fallback.failure.clone(),
+            None => GpuFailure("the CPU kernel got a frame on the GPU".to_owned()),
+        };
+
+        MeasureFailure::GpuLost(failure)
+    }
+
+    /// Measures on the CPU from now on, once the GPU failed with `failure`.
+    /// The CPU kernel first measures the frames the GPU kept, then
+    /// `unsubmitted`, a frame the GPU never got. Fails when the GPU held
+    /// frames copied from their decoder's images
+    fn leave_gpu(
+        &mut self,
+        failure: GpuFailure,
+        unsubmitted: Option<TakenFrame<'_>>,
+    ) -> Result<(), MeasureFailure> {
+        let cpu = FrameKernel::Cpu(CpuKernel::new(&self.conversion)?);
+        let FrameKernel::Gpu(gpu) = mem::replace(&mut self.kernel, cpu) else {
+            unreachable!("only the GPU kernel fails with a GpuFailure");
+        };
+        let Some(kept) = gpu.into_kept_frames() else {
+            return Err(MeasureFailure::GpuLost(failure));
+        };
+        self.gpu_fallback = Some(GpuFallback {
+            failure,
+            first_cpu_frame: self.frames - kept.len() - usize::from(unsubmitted.is_some()),
+        });
+
+        for frame in kept {
+            self.measure_frame(frame.into_taken())?;
+        }
+        match unsubmitted {
+            Some(frame) => self.measure_frame(frame),
             None => Ok(()),
         }
     }
 
-    /// Places the last frames and ends the last scene. Returns every scene
-    fn finish(self) -> Result<Vec<EndedScene>, Failure> {
-        let MeasuringLoop {
-            eotf,
-            shot_cuts,
-            mut scenes,
-            ..
-        } = self;
-        for opens_scene in shot_cuts.finish() {
-            scenes.place_oldest(opens_scene, &eotf)?;
+    /// Places the last frames and ends the last scene
+    fn finish(mut self) -> Result<FinishedLoop, MeasureFailure> {
+        while let FrameKernel::Gpu(gpu) = &mut self.kernel
+            && gpu.holds_frames()
+        {
+            let scenes = &mut self.scenes;
+            let eotf = &self.conversion.eotf;
+            match gpu.read_oldest(|counts| scenes.add_counted_frame(counts, eotf)) {
+                Ok(placed) => placed?,
+                Err(failure) => self.leave_gpu(failure, None)?,
+            }
         }
 
-        scenes.end_scene(&eotf)?;
-
-        Ok(scenes.ended)
+        Ok(FinishedLoop {
+            scenes: self.scenes.finish(&self.conversion.eotf)?,
+            gpu_fallback: self.gpu_fallback,
+        })
     }
-}
-
-/// A band of a frame's rows, and what its worker counted in them
-struct Band {
-    luma_rows: Range<usize>,
-    block_rows: Range<usize>,
-    statistics: FrameStatistics,
-    block_means: BlockMeans,
-    edges: BandEdges,
-    /// The luma sums of the band's blocks
-    sums: Vec<u32>,
-}
-
-/// The bands a frame of `width` by `height` is cut into. A band holds whole
-/// rows of `blocks`. The last band also holds the rows that fill no block
-fn bands(blocks: &LumaBlocks, width: usize, height: usize) -> Vec<Band> {
-    let block_row_count = blocks.rows();
-    let count = BANDS.min(block_row_count).max(1);
-    let band = |index: usize| {
-        let block_rows = index * block_row_count / count..(index + 1) * block_row_count / count;
-        let mut luma_rows = blocks.luma_rows(block_rows.clone());
-        if index + 1 == count {
-            luma_rows.end = height;
-        }
-
-        let sums = vec![0; block_rows.len() * blocks.columns()];
-        Band {
-            luma_rows,
-            block_rows,
-            statistics: FrameStatistics::new(),
-            block_means: BlockMeans::new(blocks),
-            edges: BandEdges::new(width),
-            sums,
-        }
-    };
-
-    (0..count).map(band).collect()
 }
 
 /// A scene's HDR10+ values, the values its L1 takes and how many frames
@@ -372,14 +527,18 @@ struct EndedScene {
 }
 
 impl EndedScene {
-    /// The scene's L1 values as the generated shot takes them
-    fn level1(&self) -> MeasuredLevel1 {
+    /// The scene's values, with its L1 values as the generated shot takes
+    /// them
+    fn measured(&self) -> MeasuredScene {
         let code = |e: f64| (e * LARGEST_PQ_CODE).round() as u16;
 
-        MeasuredLevel1 {
-            frames: self.frames,
-            max_pq: code(self.brightest_block),
-            avg_pq: code(self.mean_max_lms),
+        MeasuredScene {
+            values: self.values,
+            level1: MeasuredLevel1 {
+                frames: self.frames,
+                max_pq: code(self.brightest_block),
+                avg_pq: code(self.mean_max_lms),
+            },
         }
     }
 }
@@ -389,6 +548,10 @@ impl EndedScene {
 struct MeasuredScenes {
     /// How a message names the track: `video #0`
     name: String,
+    shot_cuts: ShotCuts,
+    /// The block sums of the frame being added. The detector hands back
+    /// the buffer of the frame before
+    block_sums: Vec<u32>,
     /// The frames not yet placed, oldest first
     undecided: VecDeque<FrameStatistics>,
     /// Frames emptied into their scene, to count the next frames in
@@ -401,9 +564,13 @@ struct MeasuredScenes {
 }
 
 impl MeasuredScenes {
-    fn new(name: &str) -> MeasuredScenes {
+    /// The scenes of frames cut into `blocks` for the shot detector. `name`
+    /// is how a message names the track
+    fn new(name: &str, blocks: LumaBlocks) -> MeasuredScenes {
         MeasuredScenes {
             name: name.to_owned(),
+            shot_cuts: ShotCuts::new(blocks),
+            block_sums: Vec::with_capacity(blocks.len()),
             undecided: VecDeque::new(),
             spare: Vec::new(),
             scene: SceneStatistics::new(),
@@ -411,6 +578,44 @@ impl MeasuredScenes {
             placed: 0,
             ended: Vec::new(),
         }
+    }
+
+    /// Statistics that hold no pixel, to count the next frame in
+    fn next_statistics(&mut self) -> FrameStatistics {
+        self.spare.pop().unwrap_or_else(FrameStatistics::new)
+    }
+
+    /// Adds the next frame. `statistics` holds its pixels. `self.block_sums`
+    /// must hold its block sums. Places the frame the detector has decided
+    /// on
+    fn add_frame(&mut self, statistics: FrameStatistics, eotf: &PqEotf) -> Result<(), Failure> {
+        self.undecided.push_back(statistics);
+        match self.shot_cuts.add_frame(&mut self.block_sums) {
+            Some(opens_scene) => self.place_oldest(opens_scene, eotf),
+            None => Ok(()),
+        }
+    }
+
+    /// `add_frame` of the frame that the GPU kernel counted into `counts`
+    fn add_counted_frame(&mut self, counts: &GpuCounts<'_>, eotf: &PqEotf) -> Result<(), Failure> {
+        let mut statistics = self.next_statistics();
+        counts.count_into(&mut statistics);
+        self.block_sums.clear();
+        self.block_sums.extend_from_slice(counts.block_sums());
+
+        self.add_frame(statistics, eotf)
+    }
+
+    /// Places the frames the detector left undecided and ends the last
+    /// scene. Returns every scene
+    fn finish(mut self, eotf: &PqEotf) -> Result<Vec<EndedScene>, Failure> {
+        for opens_scene in self.shot_cuts.finish() {
+            self.place_oldest(opens_scene, eotf)?;
+        }
+
+        self.end_scene(eotf)?;
+
+        Ok(self.ended)
     }
 
     /// Places the oldest undecided frame. When `opens_scene` is set, the
@@ -458,33 +663,21 @@ impl MeasuredScenes {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::atomic::AtomicBool;
 
     use hdr10plus::metadata_json::{Hdr10PlusJsonMetadata, MetadataJsonRoot};
 
+    use super::command_line_measure_tests::measure_on_command_line;
     use super::*;
+    use crate::backends::ffmpeg::measured_leading_frames_warning;
+    use crate::raw_frames;
     use crate::testing::{self, lossless_hevc, open_gop_cut_at_cra};
+    use crate::tools::DecodeOn;
 
     const NAME: &str = "video #0";
 
     /// The width and height of the test frames
     const SIZE: (usize, usize) = (64, 48);
-
-    #[test]
-    fn the_bands_hold_every_row_once_in_order() {
-        for (width, height) in [(3840, 1634), (1920, 1081), (64, 48), (7, 3)] {
-            let blocks = LumaBlocks::new(width, height);
-            let bands = bands(&blocks, width, height);
-            let (mut luma_row, mut block_row) = (0, 0);
-
-            for band in &bands {
-                assert_eq!(band.luma_rows.start, luma_row, "{width}x{height}");
-                assert_eq!(band.block_rows.start, block_row, "{width}x{height}");
-                (luma_row, block_row) = (band.luma_rows.end, band.block_rows.end);
-            }
-            assert_eq!(luma_row, height, "{width}x{height}");
-            assert_eq!(block_row, blocks.rows(), "{width}x{height}");
-        }
-    }
 
     /// Frames of `SIZE` with grey luma, yuv420p10le. The first `left`
     /// columns of a frame have luma `left_code`, the rest `right_code`
@@ -555,12 +748,13 @@ mod tests {
     fn scenes(frames: &[Vec<u8>], size: (usize, usize)) -> Vec<EndedScene> {
         let unread = Path::new("in.mkv");
         let source = measurement(unread, StreamFormat::Matroska, Path::new("out.json"));
-        let mut measuring = MeasuringLoop::new(size, NAME, source.picture).unwrap();
+        let mut measuring =
+            MeasuringLoop::new(size, PlaneLayout::Planar, NAME, source.picture, None).unwrap();
         for frame in frames {
-            measuring.add_frame(frame).unwrap();
+            measuring.add_packed_frame(frame).unwrap();
         }
 
-        measuring.finish().unwrap()
+        measuring.finish().unwrap().scenes
     }
 
     #[test]
@@ -584,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lossless_source_measures_to_the_values_of_its_codes() {
+    fn a_lossless_source_measures_to_the_values_of_its_codes_on_the_cpu_and_the_gpu() {
         let ffmpeg = testing::ffmpeg();
         let dir = tempfile::tempdir().unwrap();
         let (input, output) = (dir.path().join("in.mkv"), dir.path().join("out.json"));
@@ -596,41 +790,50 @@ mod tests {
         ]
         .concat();
         lossless_hevc(&ffmpeg, &frames, SIZE, "matroska", &input);
-
         let mut source = measurement(&input, StreamFormat::Matroska, &output);
         let level1 = dir.path().join("level1.json");
         source.files.level1 = Some(level1.clone());
-        let measured = measure(&source, &ffmpeg, None, &|_| {}, &AtomicBool::new(false)).unwrap();
-        assert_eq!(measured.warnings, Vec::<String>::new());
 
-        // the first grey is just below 100 cd/m²
-        let grey = vec![1_000, 1_000, 100, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000];
-        let halves = vec![
-            1_000, 16_251, 50, 1_000, 1_000, 16_251, 16_251, 16_251, 16_251,
-        ];
-        let frame = |index: usize| match index {
-            0..6 => (999, vec![1_000; 3], grey.clone(), 0),
-            _ => (8_625, vec![16_251; 3], halves.clone(), 1),
-        };
-        assert_eq!(json_frames(&output), (0..12).map(frame).collect::<Vec<_>>());
+        // the GPU that measures a software decode, on a machine with one
+        let measuring = measuring_gpu(None, &DecodeOn::Default);
+        for gpu in std::iter::once(None).chain(measuring.as_ref().map(Some)) {
+            let not_cancelled = AtomicBool::new(false);
+            let measured =
+                measure_on_command_line(&source, &ffmpeg, None, gpu, &|_| {}, &not_cancelled)
+                    .unwrap();
+            let on = gpu.map_or("the CPU", |gpu| &gpu.name);
+            assert_eq!(measured.warnings, Vec::<String>::new(), "{on}");
 
-        // a block of the 64-wide picture is one pixel. Code 509 is E' 0.508,
-        // 769 is 0.805. A grey's largest of L', M' and S' is its E'
-        let measured: Vec<MeasuredLevel1> =
-            serde_json::from_slice(&std::fs::read(&level1).unwrap()).unwrap();
-        let expected = [
-            MeasuredLevel1 {
-                frames: 6,
-                max_pq: 2_080,
-                avg_pq: 2_080,
-            },
-            MeasuredLevel1 {
-                frames: 6,
-                max_pq: 3_296,
-                avg_pq: 2_688,
-            },
-        ];
-        assert_eq!(measured, expected);
+            // the first grey is just below 100 cd/m²
+            let grey = vec![1_000, 1_000, 100, 1_000, 1_000, 1_000, 1_000, 1_000, 1_000];
+            let halves = vec![
+                1_000, 16_251, 50, 1_000, 1_000, 16_251, 16_251, 16_251, 16_251,
+            ];
+            let frame = |index: usize| match index {
+                0..6 => (999, vec![1_000; 3], grey.clone(), 0),
+                _ => (8_625, vec![16_251; 3], halves.clone(), 1),
+            };
+            let expected: Vec<_> = (0..12).map(frame).collect();
+            assert_eq!(json_frames(&output), expected, "{on}");
+
+            // a block of the 64-wide picture is one pixel. Code 509 is E'
+            // 0.508, 769 is 0.805. A grey's largest of L', M' and S' is its E'
+            let measured: Vec<MeasuredLevel1> =
+                serde_json::from_slice(&std::fs::read(&level1).unwrap()).unwrap();
+            let expected = [
+                MeasuredLevel1 {
+                    frames: 6,
+                    max_pq: 2_080,
+                    avg_pq: 2_080,
+                },
+                MeasuredLevel1 {
+                    frames: 6,
+                    max_pq: 3_296,
+                    avg_pq: 2_688,
+                },
+            ];
+            assert_eq!(measured, expected, "{on}");
+        }
     }
 
     #[test]
@@ -660,7 +863,8 @@ mod tests {
         .unwrap();
 
         let source = measurement(&input, StreamFormat::Raw, &output);
-        let measured = measure(&source, &ffmpeg, None, &|_| {}, &not_cancelled).unwrap();
+        let measured =
+            measure_on_command_line(&source, &ffmpeg, None, None, &|_| {}, &not_cancelled).unwrap();
         assert_eq!(
             measured.warnings,
             [measured_leading_frames_warning(NAME, decoded.leading)]
@@ -675,26 +879,5 @@ mod tests {
                 .all(|frame| *frame == frames[leading]),
             "{frames:?}"
         );
-    }
-
-    #[tokio::test]
-    async fn a_failed_decode_fails_the_job_as_ffmpegs_and_an_unread_source_as_the_measurements() {
-        let ffmpeg = testing::ffmpeg();
-        let dir = tempfile::tempdir().unwrap();
-        let (garbage, output) = (dir.path().join("in.hevc"), dir.path().join("out.json"));
-        std::fs::write(&garbage, vec![0x55; 4096]).unwrap();
-        let missing = dir.path().join("missing.hevc");
-        let outcome = |input: PathBuf| {
-            let (ffmpeg, output) = (ffmpeg.clone(), output.clone());
-            let measurement = measurement(&input, StreamFormat::Raw, &output);
-            crate::local::spawn(move |sink| run(&measurement, &ffmpeg, &DecodeOn::Default, sink))
-                .handle
-                .wait()
-        };
-
-        let failed = outcome(garbage).await;
-        assert!(matches!(failed, Err(JobError::Failed { .. })), "{failed:?}");
-        let unread = outcome(missing).await;
-        assert!(matches!(unread, Err(JobError::MeasureIo(_))), "{unread:?}");
     }
 }

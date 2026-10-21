@@ -12,10 +12,10 @@ use super::shot_cuts::LumaBlocks;
 
 /// The largest HDR10+ value in units of 0.00001. It stands for
 /// 10 000 cd/m². One unit is 0.1 cd/m²
-const LARGEST_UNIT: u32 = 100_000;
+pub(super) const LARGEST_UNIT: u32 = 100_000;
 
 /// How many units the 0.00001 grid has
-const UNIT_COUNT: usize = LARGEST_UNIT as usize + 1;
+pub(super) const UNIT_COUNT: usize = LARGEST_UNIT as usize + 1;
 
 /// DistributionIndex of an HDR10+ JSON, in percent. 99 stands for 99.98 %
 const DISTRIBUTION_INDEX: [u8; 9] = [1, 5, 10, 25, 50, 75, 90, 95, 99];
@@ -37,7 +37,7 @@ const FRAME_POINT_SHARE: u64 = PERCENTILE_SHARES[8];
 const DIM_UNITS: usize = 1_000;
 
 /// 0.1 cd/m² in units of 0.00001. A pixel at or below it is black
-const BLACK_UNITS: u32 = 1;
+pub(super) const BLACK_UNITS: u32 = 1;
 
 /// The pixels of a frame, or of a band of its rows, counted for HDR10+
 #[derive(Debug)]
@@ -55,8 +55,29 @@ pub(crate) struct FrameStatistics {
     max_lms_samples: u64,
     /// The largest R', G' and B'
     largest: [f64; 3],
+    /// The largest R, G and B in units, as the GPU kernel gives them
+    largest_units: [u32; 3],
     /// The largest block mean of the pixels' largest of R', G' and B'
     brightest_block: f64,
+}
+
+/// A whole frame's counts, as the GPU kernel gives them
+pub(crate) struct WholeFrame<'a> {
+    /// How many pixels are in each unit, up to the brightest unit counted
+    pub(crate) histogram: &'a [u32],
+    pub(crate) pixels: u64,
+    /// The sum of the pixels' linear maxRGB
+    pub(crate) sum: f64,
+    /// The sum of the sampled pixels' largest of L', M' and S'
+    pub(crate) max_lms_sum: f64,
+    /// How many sampled pixels `max_lms_sum` holds
+    pub(crate) max_lms_samples: u64,
+    /// The largest R, G and B in units. The kernel counts them through the
+    /// same f32 table as the histogram. The brightest of them is never below
+    /// the histogram's brightest unit
+    pub(crate) largest_units: [u32; 3],
+    /// The largest block mean of the pixels' largest of R', G' and B'
+    pub(crate) brightest_block: f64,
 }
 
 impl FrameStatistics {
@@ -69,8 +90,26 @@ impl FrameStatistics {
             max_lms_sum: 0.0,
             max_lms_samples: 0,
             largest: [0.0; 3],
+            largest_units: [0; 3],
             brightest_block: 0.0,
         }
+    }
+
+    /// Counts the pixels of a frame that the GPU kernel measured whole. The
+    /// statistics must hold no pixel yet
+    pub(crate) fn count_whole_frame(&mut self, frame: WholeFrame<'_>) {
+        let Some(brightest_unit) = frame.histogram.len().checked_sub(1) else {
+            return;
+        };
+
+        self.histogram[..frame.histogram.len()].copy_from_slice(frame.histogram);
+        self.brightest_unit = brightest_unit as u32;
+        self.pixels = frame.pixels;
+        self.sum = frame.sum;
+        self.max_lms_sum = frame.max_lms_sum;
+        self.max_lms_samples = frame.max_lms_samples;
+        self.largest_units = frame.largest_units;
+        self.brightest_block = frame.brightest_block;
     }
 
     /// Counts the pixels of one row. Returns the row's pixels when every one
@@ -101,8 +140,12 @@ impl FrameStatistics {
     /// Takes `black` out of the frame's counts. Every one of its pixels was
     /// counted in the frame
     pub(crate) fn leave_out(&mut self, black: BlackPixels) {
-        self.histogram[0] -= (black.pixels - black.in_unit_one) as u32;
-        self.histogram[1] -= black.in_unit_one as u32;
+        // the GPU kernel counts a pillar's pixels in a pipeline of its own.
+        // Its driver can round a pixel at black's edge into the other of
+        // units 0 and 1
+        let in_unit_zero = (black.pixels - black.in_unit_one) as u32;
+        self.histogram[0] = self.histogram[0].saturating_sub(in_unit_zero);
+        self.histogram[1] = self.histogram[1].saturating_sub(black.in_unit_one as u32);
         self.pixels -= black.pixels;
         self.sum -= black.sum;
         self.max_lms_sum -= black.max_lms_sum;
@@ -130,9 +173,40 @@ impl FrameStatistics {
         self.max_lms_sum += mem::take(&mut band.max_lms_sum);
         self.max_lms_samples += mem::take(&mut band.max_lms_samples);
         self.largest = larger_per_channel(self.largest, mem::take(&mut band.largest));
+        self.largest_units =
+            larger_units_per_channel(self.largest_units, mem::take(&mut band.largest_units));
         self.brightest_block = self
             .brightest_block
             .max(mem::take(&mut band.brightest_block));
+    }
+}
+
+/// What tests compare of a frame's counts
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct FrameSummary {
+    pub(crate) pixels: u64,
+    /// The frame's percentiles at `PERCENTILE_SHARES`
+    pub(crate) percentiles: [u32; 9],
+    pub(crate) max_scl: [u32; 3],
+    pub(crate) sum: f64,
+    pub(crate) max_lms_sum: f64,
+    pub(crate) max_lms_samples: u64,
+    pub(crate) brightest_block: f64,
+}
+
+#[cfg(test)]
+impl FrameStatistics {
+    pub(crate) fn summary(&self, eotf: &PqEotf) -> FrameSummary {
+        FrameSummary {
+            pixels: self.pixels,
+            percentiles: percentiles(&self.histogram, self.pixels, PERCENTILE_SHARES),
+            max_scl: max_scl(self.largest, self.largest_units, eotf),
+            sum: self.sum,
+            max_lms_sum: self.max_lms_sum,
+            max_lms_samples: self.max_lms_samples,
+            brightest_block: self.brightest_block,
+        }
     }
 }
 
@@ -140,15 +214,15 @@ impl FrameStatistics {
 /// is in unit 0 or 1
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct BlackPixels {
-    pixels: u64,
+    pub(super) pixels: u64,
     /// How many of the pixels are in unit 1
-    in_unit_one: u64,
+    pub(super) in_unit_one: u64,
     /// The sum of the pixels' linear maxRGB
-    sum: f64,
+    pub(super) sum: f64,
     /// The sum of the sampled pixels' largest of L', M' and S'
-    max_lms_sum: f64,
+    pub(super) max_lms_sum: f64,
     /// How many sampled pixels `max_lms_sum` holds
-    max_lms_samples: u64,
+    pub(super) max_lms_samples: u64,
 }
 
 impl BlackPixels {
@@ -197,6 +271,8 @@ pub(crate) struct SceneStatistics {
     max_lms_samples: u64,
     /// The largest R', G' and B'
     largest: [f64; 3],
+    /// The largest R, G and B in units, as the GPU kernel gives them
+    largest_units: [u32; 3],
     /// The largest 99.98 % point of a frame, in units
     largest_frame_point: u32,
     /// The largest block mean of the pixels' largest of R', G' and B'
@@ -212,6 +288,7 @@ impl SceneStatistics {
             max_lms_sum: 0.0,
             max_lms_samples: 0,
             largest: [0.0; 3],
+            largest_units: [0; 3],
             largest_frame_point: 0,
             brightest_block: 0.0,
         }
@@ -234,6 +311,8 @@ impl SceneStatistics {
         self.max_lms_sum += mem::take(&mut frame.max_lms_sum);
         self.max_lms_samples += mem::take(&mut frame.max_lms_samples);
         self.largest = larger_per_channel(self.largest, mem::take(&mut frame.largest));
+        self.largest_units =
+            larger_units_per_channel(self.largest_units, mem::take(&mut frame.largest_units));
         self.brightest_block = self
             .brightest_block
             .max(mem::take(&mut frame.brightest_block));
@@ -257,6 +336,7 @@ impl SceneStatistics {
         self.max_lms_sum = 0.0;
         self.max_lms_samples = 0;
         self.largest = [0.0; 3];
+        self.largest_units = [0; 3];
         self.largest_frame_point = 0;
         self.brightest_block = 0.0;
     }
@@ -275,7 +355,7 @@ impl SceneStatistics {
     /// MaxSCL. The metadata passes the hdr10plus crate's `validate`. The
     /// counting keeps all four. A failed check is a bug
     pub(crate) fn hdr10plus_values(&self, eotf: &PqEotf) -> Result<Hdr10PlusValues, String> {
-        let max_scl = self.largest.map(|e| units_up(eotf.linear(e)));
+        let max_scl = max_scl(self.largest, self.largest_units, eotf);
         let average_max_rgb = units_half_up(self.sum / self.pixels.max(1) as f64);
         let mut distribution = percentiles(&self.histogram, self.pixels, PERCENTILE_SHARES);
         distribution[1] = self.largest_frame_point;
@@ -326,7 +406,7 @@ impl SceneStatistics {
 }
 
 /// The HDR10+ values of one scene, in units of 0.00001
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Hdr10PlusValues {
     /// The largest linear R, G and B
     pub(crate) max_scl: [u32; 3],
@@ -354,6 +434,19 @@ impl Hdr10PlusValues {
 /// The larger of `a` and `b` in each of R', G' and B'
 pub(super) fn larger_per_channel(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
+}
+
+/// The larger of `a` and `b` in each of R, G and B
+fn larger_units_per_channel(a: [u32; 3], b: [u32; 3]) -> [u32; 3] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
+}
+
+/// MaxSCL's units: the largest R, G and B of the CPU kernel's `largest`
+/// R', G' and B', and of the GPU kernel's `largest_units`
+fn max_scl(largest: [f64; 3], largest_units: [u32; 3], eotf: &PqEotf) -> [u32; 3] {
+    let cpu_units = largest.map(|e| units_up(eotf.linear(e)));
+
+    larger_units_per_channel(cpu_units, largest_units)
 }
 
 /// The percentile of each of `shares` in `histogram`. A share is in

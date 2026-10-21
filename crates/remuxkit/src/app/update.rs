@@ -666,6 +666,7 @@ impl App {
                             | JobEvent::Verifying
                             | JobEvent::Progress(_)
                             | JobEvent::Decoder(_)
+                            | JobEvent::MeasuringDevice(_)
                             | JobEvent::Encoder(_)),
                         ) => {
                             if let Some(JobState::Running { run, .. }) = &mut file.job {

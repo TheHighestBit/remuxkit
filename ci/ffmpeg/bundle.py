@@ -191,9 +191,9 @@ def check_archive(args):
     for main in ("main", "wmain"):
         if main in where:
             problems.append(f"{main} is defined in {where[main][0]}")
-    for main in args.mains:
-        if main not in where:
-            problems.append(f"{main} is not defined")
+    for entry in args.entries:
+        if entry not in where:
+            problems.append(f"{entry} is not defined")
     # The rename header renames only clashing definitions. A pick-any one in
     # ffprobe's copy, such as a non-static inline function, would keep its
     # name and be merged with ffmpeg's copy without a word.
@@ -857,7 +857,7 @@ def main():
     p.add_argument("objects", nargs="+")
 
     p = add_step(steps, check_archive)
-    p.add_argument("--main", dest="mains", action="append", default=[], help="a main that must be defined")
+    p.add_argument("--entry", dest="entries", action="append", default=[], help="an entry point that must be defined")
     p.add_argument("--renamed", action="append", default=[], help="a member compiled with the rename header")
     p.add_argument("objects", nargs="+")
 

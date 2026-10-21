@@ -17,4 +17,8 @@ __attribute__((noreturn))
 #endif
 void remuxkit_run_tool(int tool, int argc, char **argv);
 
+/* Prepares the process as remuxkit_run_tool does before a tool runs.
+ * remuxkit calls it in a child that runs its own code, not a tool. */
+void remuxkit_prepare_process(void);
+
 #endif

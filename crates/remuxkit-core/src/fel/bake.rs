@@ -10,12 +10,14 @@ use std::thread;
 use super::{ComposedTrack, compose_track};
 use crate::backends::blocking_spawn_child;
 use crate::backends::ffmpeg::{
-    HardwareDecoder, Log, StepEncoder, fed_command, leading_frames_warning, read_log_blocking,
+    HardwareDecoding, Log, StepEncoder, fed_command, leading_frames_warning, read_log_blocking,
     step_encoder,
 };
 use crate::backends::mkvmerge;
 use crate::dovi::{Failure, StreamFormat};
-use crate::hdr10plus_measure::{FrameMeasurement, MeasuredFiles, MeasuredPicture};
+use crate::hdr10plus_measure::{
+    FrameMeasurement, GpuMeasuring, MeasuredFiles, MeasuredPicture, write_measured_scenes,
+};
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::raw_frames::{
@@ -67,6 +69,7 @@ const BAKING: DecodingStep = DecodingStep {
     work: "bake",
     failed: |errors| JobError::Encode { errors },
     io: JobError::EncodeIo,
+    measures: false,
 };
 
 /// `bake_track` as a job's work, on the decoder that `run_on_decoder` picks
@@ -83,23 +86,44 @@ pub(crate) fn run(
     sink.encoder(resolved.name.clone());
 
     let progress = |p| sink.progress(p);
-    raw_frames::run_on_decoder(ffmpeg, decode_on, BAKING, &bake.name, sink, |hardware| {
-        bake_track(bake, ffmpeg, &resolved, hardware, &progress, sink.cancel())
-    })
+    let step = DecodingStep {
+        measures: bake.hdr10plus_measurement.is_some(),
+        ..BAKING
+    };
+    raw_frames::run_on_decoder(
+        ffmpeg,
+        decode_on,
+        step,
+        &bake.name,
+        sink,
+        |hardware, gpu| {
+            bake_track(
+                bake,
+                ffmpeg,
+                &resolved,
+                hardware,
+                gpu,
+                &progress,
+                sink.cancel(),
+            )
+        },
+    )
 }
 
 /// Composes the frames of `bake`'s track and encodes them. The encode runs
 /// on `encoder`, the bake's resolved encoder. `hardware` decodes both
-/// layers when it is set. `progress` receives the share of the source the
-/// BL's decode read. Once `cancel` is set, the decodes and the encode are
-/// killed. A measured bake measures the dithered frames the encode writes
-/// on stdout. The measurement and the file of the frames' times are written
-/// once the encode has ended
+/// layers when it is set. `gpu` measures when it is set, else the CPU does.
+/// `progress` receives the share of the source the BL's decode read. Once
+/// `cancel` is set, the decodes and the encode are killed. A measured bake
+/// measures the dithered frames the encode writes on stdout. The
+/// measurement and the file of the frames' times are written once the
+/// encode has ended
 fn bake_track(
     bake: &Bake,
     ffmpeg: &ToolProgram,
     encoder: &StepEncoder,
-    hardware: Option<&HardwareDecoder>,
+    hardware: Option<HardwareDecoding<'_>>,
+    gpu: Option<GpuMeasuring<'_>>,
     progress: &(dyn Fn(f32) + Sync),
     cancel: &AtomicBool,
 ) -> Result<DecodedWork, DecodeFailure> {
@@ -133,8 +157,10 @@ fn bake_track(
     let mut stdin = child.stdin.take().expect("stdin was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
     let measured_frames = (bake.hdr10plus_measurement.as_ref()).map(|measured| {
-        let measurement = FrameMeasurement::new(&bake.name, measured.picture, &measured.files);
-        (measurement, frame_reader(&mut child, pipe_read_end))
+        let measuring_gpu = gpu.map(|measuring| measuring.gpu);
+        let measurement = FrameMeasurement::new(&bake.name, measured.picture, measuring_gpu);
+        let stdout = frame_reader(&mut child, pipe_read_end);
+        (measurement, &measured.files, stdout)
     });
     let child = Mutex::new(child);
 
@@ -146,9 +172,18 @@ fn bake_track(
         scope.spawn(move || kill_at_cancel(child, cancel, &encode_ended));
         let gpu_encoder = bake.encoder.gpu_ffmpeg_encoder();
         let log = scope.spawn(move || read_log_blocking(stderr, Log::of(Vec::new(), gpu_encoder)));
-        let measuring = measured_frames.map(|(mut measurement, stdout)| {
+        let measuring = measured_frames.map(|(mut measurement, files, stdout)| {
             scope.spawn(move || {
-                let mut measure = |size, frame: &[u8]| measurement.add_frame(size, frame);
+                let mut measure = |size, frame: &[u8]| {
+                    let added = measurement.add_packed_frame(size, frame);
+                    if let Some(gpu) = gpu
+                        && measurement.left_the_gpu()
+                    {
+                        (gpu.fell_back)();
+                    }
+
+                    added
+                };
                 let received = receive_frames_off_stdout(
                     child,
                     stdout,
@@ -156,7 +191,7 @@ fn bake_track(
                     cancel,
                     &mut measure,
                 );
-                (measurement, received.frames, received.killed)
+                (measurement, files, received.frames, received.killed)
             })
         });
         // dropped when the bake ends, also by a panic. That ends the watcher
@@ -197,11 +232,11 @@ fn bake_track(
     // a measurement that failed, or that killed the encode, says why the
     // bake stopped
     let measured = match measured {
-        Some((_, Err(FramesFailure::Receiver(failure)), _))
-        | Some((_, Err(FramesFailure::Stream(failure)), true)) => return Err(failure.into()),
+        Some((_, _, Err(FramesFailure::Receiver(failure)), _))
+        | Some((_, _, Err(FramesFailure::Stream(failure)), true)) => return Err(failure.into()),
         measured => measured,
     };
-    let killed = killed || measured.as_ref().is_some_and(|(_, _, killed)| *killed);
+    let killed = killed || measured.as_ref().is_some_and(|(_, _, _, killed)| *killed);
     // an encode that exited on its own says in its log why the bake stopped
     if !killed && code != Some(0) {
         let mut errors = vec![format!("the encode of {} failed", bake.name)];
@@ -210,8 +245,17 @@ fn bake_track(
     }
 
     let composed = composed?;
-    if let Some((measurement, frames, _)) = measured {
-        write_measurement(&bake.name, measurement, frames, &composed)?;
+    let gpu_fallback = match measured {
+        Some((measurement, files, frames, _)) => {
+            write_measurement(&bake.name, measurement, files, frames, &composed)?
+        }
+        None => None,
+    };
+    // the GPU can fail on the last frames, once the encode has ended
+    if let Some(gpu) = gpu
+        && gpu_fallback.is_some()
+    {
+        (gpu.fell_back)();
     }
 
     mkvmerge::write_timestamps(&bake.timestamps, &times, bake.frame_duration)?;
@@ -219,6 +263,7 @@ fn bake_track(
         (composed.leading > 0).then(|| leading_frames_warning(&bake.name, composed.leading));
     let warnings = (composed.concealed.into_iter())
         .chain(log.warnings())
+        .chain(gpu_fallback)
         .chain(leading)
         .collect();
 
@@ -228,16 +273,18 @@ fn bake_track(
     })
 }
 
-/// Writes `measurement`, the HDR10+ of the track `name`. `frames` is how
-/// the encode's frames on stdout ended. Fails unless every
+/// Writes `measurement`, the HDR10+ of the track `name`, to `files`.
+/// `frames` is how the encode's frames on stdout ended. Fails unless every
 /// frame of `composed` came. The frames the decodes left out at the start
-/// take the first scene's values
+/// take the first scene's values. Returns the warning of a GPU that left
+/// frames to the CPU
 fn write_measurement(
     name: &str,
     measurement: FrameMeasurement,
+    files: &MeasuredFiles,
     frames: Result<u64, FramesFailure>,
     composed: &ComposedTrack,
-) -> Result<(), Failure> {
+) -> Result<Option<String>, Failure> {
     let measured = frames?;
     if measured != composed.frames {
         let short = format!(
@@ -247,7 +294,10 @@ fn write_measurement(
         return Err(Failure::Stream(short));
     }
 
-    measurement.write(composed.leading)
+    let finished = measurement.finish()?;
+    write_measured_scenes(name, files, finished.scenes, composed.leading)?;
+
+    Ok(finished.gpu_fallback)
 }
 
 #[cfg(test)]
@@ -372,7 +422,7 @@ mod tests {
             name: "CPU (x265)".to_owned(),
             vulkan_quality_level: None,
         };
-        let baked = bake_track(&bake, &ffmpeg, &x265, None, &|_| {}, &not_cancelled).unwrap();
+        let baked = bake_track(&bake, &ffmpeg, &x265, None, None, &|_| {}, &not_cancelled).unwrap();
         assert_eq!(baked.warnings, Vec::<String>::new());
 
         let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
@@ -400,11 +450,12 @@ mod tests {
 
         // the dithered frames, measured on their own
         let expected = measured_files(dir.path(), "expected");
-        let mut measurement = FrameMeasurement::new(&bake.name, SOURCE_PICTURE, &expected);
+        let mut measurement = FrameMeasurement::new(&bake.name, SOURCE_PICTURE, None);
         for frame in dithered.chunks_exact(frame_len(BL_SIZE.0, BL_SIZE.1)) {
-            measurement.add_frame(BL_SIZE, frame).unwrap();
+            measurement.add_packed_frame(BL_SIZE, frame).unwrap();
         }
-        measurement.write(0).unwrap();
+        let scenes = measurement.finish().unwrap().scenes;
+        write_measured_scenes(&bake.name, &expected, scenes, 0).unwrap();
         let written = |files: &MeasuredFiles| {
             let level1 = files.level1.as_ref().unwrap();
             [fs::read(&files.json).unwrap(), fs::read(level1).unwrap()]

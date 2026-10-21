@@ -6,3 +6,9 @@ readme = "README.md"
 description = "ffmpeg and ffprobe linked into remuxkit's binaries, with the binaries' notices"
 license = "MIT OR Apache-2.0"
 links = "ffmpeg"
+
+[build-dependencies]
+cc = "1.4.3"
+
+[dev-dependencies]
+tempfile = "3"

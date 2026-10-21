@@ -170,6 +170,37 @@ pub fn hevc_source(
     run_tool(ffmpeg, &args);
 }
 
+/// A 10-bit HEVC track of 48 frames in Matroska, written to `to`. Its
+/// picture is larger than the smallest a hardware decoder takes
+#[cfg(test)]
+pub(crate) fn hardware_hevc_source(ffmpeg: &ToolProgram, to: &Path) {
+    hevc_source(ffmpeg, &["scale=384:216"], &["-f", "matroska"], to);
+}
+
+/// This machine's Vulkan decoder, when it decodes on a GPU that measures,
+/// with that GPU. The GPU's device is shared. `None` on a machine without
+/// such a decoder. Panics when the GPU cannot share its device
+#[cfg(test)]
+pub(crate) fn shared_vulkan_decoder() -> Option<(
+    crate::backends::ffmpeg::HardwareDecoder,
+    crate::hdr10plus_measure::MeasuringGpu,
+)> {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::backends::ffmpeg::hardware_decoder;
+    use crate::hdr10plus_measure::measuring_gpu;
+
+    let not_cancelled = AtomicBool::new(false);
+    let hardware = hardware_decoder(&ffmpeg(), &DecodeOn::Default, &not_cancelled).unwrap()?;
+    hardware.gpu()?;
+    let mut gpu = measuring_gpu(Some(&hardware), &DecodeOn::Default)?;
+    if let Err(failure) = gpu.share_with_decoder() {
+        panic!("{} shares no device: {failure}", gpu.name);
+    }
+
+    Some((hardware, gpu))
+}
+
 /// Runs the encode of `input` into `outputs`, with errors alone in the
 /// log. Returns the log when ffmpeg fails
 #[cfg(test)]
