@@ -162,8 +162,10 @@ struct ToolArgs {
     /// The GPU a GPU encoder runs on, as `ENCODER:NAME`: `--encode-gpu
     /// nvenc:3090`. Any part of one GPU's name picks that GPU. The `devices`
     /// command lists the encoders and the names. By default an encoder runs
-    /// on the GPU that `devices` marks `default`. On macOS VideoToolbox
-    /// picks the GPU, so macOS refuses `--encode-gpu` (repeatable)
+    /// on the GPU that `devices` marks `default`, and an AV1 encode on the
+    /// first GPU that encodes AV1, which may be another. On macOS
+    /// VideoToolbox picks the GPU, so macOS refuses `--encode-gpu`
+    /// (repeatable)
     #[arg(long, value_name = "ENCODER:NAME", value_parser = parse_encode_gpu)]
     encode_gpu: Vec<(VideoEncoder, String)>,
 }
