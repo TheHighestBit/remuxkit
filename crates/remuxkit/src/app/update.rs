@@ -1198,7 +1198,7 @@ mod tests {
             let pick = workbench::EncodeOnPick {
                 encoder: spec::VideoEncoder::Nvenc,
                 gpu: Some(gpu.to_owned()),
-                quality_start: Some(24),
+                codecs: vec![(spec::VideoCodec::Hevc, 24)],
             };
             Message::Workbench(workbench::Message::PickEncodeOn(track, pick, None))
         };
@@ -2334,6 +2334,22 @@ mod tests {
             dolby_vision(&app).is_some(),
             "an encode cannot keep profile 7"
         );
+        send(&mut app, workbench::VideoEdit::Encode(false));
+        assert_eq!(dolby_vision(&app), None);
+
+        // so does the set an encode made when a GPU without AV1 took it
+        // back to HEVC
+        send(&mut app, workbench::VideoEdit::Encode(true));
+        let av1 = workbench::VideoEdit::Codec(spec::VideoCodec::Av1, None);
+        send(&mut app, av1);
+        assert_eq!(dolby_vision(&app), None, "AV1 carries no RPUs");
+        let vulkan = workbench::EncodeOnPick {
+            encoder: spec::VideoEncoder::Vulkan,
+            gpu: Some("GPU".to_owned()),
+            codecs: vec![(spec::VideoCodec::Hevc, 16)],
+        };
+        send(&mut app, workbench::VideoEdit::EncodeOn(vulkan, None));
+        assert!(dolby_vision(&app).is_some());
         send(&mut app, workbench::VideoEdit::Encode(false));
         assert_eq!(dolby_vision(&app), None);
 

@@ -294,9 +294,9 @@ pub enum Message {
     /// Encode the track on this encoder, and run the encoder on this GPU.
     /// The app holds the GPU. Every job queued after the pick runs the
     /// encoder there. A pick switches no encode on. An encode switched on
-    /// after the pick starts on the encoder, at the pick's quality start.
-    /// The third value is the quality start of the entry the picker showed
-    /// before the pick
+    /// after the pick starts on the encoder, at the pick's start of HEVC.
+    /// The third value is the quality start of the encode's codec on the
+    /// entry the picker showed before the pick
     PickEncodeOn(TrackRef, EncodeOnPick, Option<u8>),
     /// One control of a video section says what it now holds
     VideoEdit(TrackRef, VideoEdit),

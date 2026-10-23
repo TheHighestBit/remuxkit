@@ -8,7 +8,7 @@ use remuxkit_core::spec::{
 };
 use remuxkit_core::tools::EncodeDevice;
 
-use super::{Side, VideoEdit, fact, number, number_input};
+use super::{EncodeOnPick, Side, VideoEdit, fact, number, number_input};
 use crate::files::{CropDetection, describe};
 use crate::focus::{Area as FocusArea, Focus};
 use crate::theme::{self, Element};
@@ -37,35 +37,33 @@ fn starting_encode_to(codec: VideoCodec, encoder: VideoEncoder) -> VideoEncode {
     }
 }
 
-/// The encode the switch starts a track at, on `encoder`. Its quality is
-/// `quality_start`, else the encoder's start
-pub(super) fn starting_encode(encoder: VideoEncoder, quality_start: Option<u8>) -> VideoEncode {
-    let encode = starting_encode_to(VideoCodec::Hevc, encoder);
+/// The encode the switch starts a track at, on the `Encode on` entry
+/// `pick`. It is HEVC, at the entry's start of HEVC, else at the encoder's
+/// start
+pub(super) fn starting_encode(pick: &EncodeOnPick) -> VideoEncode {
+    let encode = starting_encode_to(VideoCodec::Hevc, pick.encoder);
 
     VideoEncode {
-        quality: quality_start.unwrap_or(encode.quality),
+        quality: (pick.quality_start(VideoCodec::Hevc)).unwrap_or(encode.quality),
         ..encode
     }
 }
 
-/// `encode` with `encoder` picked. The quality goes to `quality_start`,
-/// else to the encoder's start. The preset goes to the encoder's start. An
-/// encoder not offered for the codec restarts the encode at HEVC first.
-/// The crop, the size and the FEL use stay
-pub(super) fn restart_at_encoder(
-    encode: VideoEncode,
-    encoder: VideoEncoder,
-    quality_start: Option<u8>,
-) -> VideoEncode {
-    let encode = if encoder.offers(encode.codec) {
+/// `encode` with the `Encode on` entry `pick` picked. An entry without the
+/// encode's codec restarts the encode at HEVC first. The quality goes to
+/// the entry's start for the codec, else to the encoder's start. The
+/// preset goes to the encoder's start. The crop, the size and the FEL use
+/// stay
+pub(super) fn restart_at_encoder(encode: VideoEncode, pick: &EncodeOnPick) -> VideoEncode {
+    let encode = if pick.encodes(encode.codec) {
         encode
     } else {
-        restart_at_codec(encode, VideoCodec::Hevc)
+        restart_at_codec(encode, VideoCodec::Hevc, None)
     };
-    let started = starting_encode_to(encode.codec, encoder);
+    let started = starting_encode_to(encode.codec, pick.encoder);
 
     VideoEncode {
-        quality: quality_start.unwrap_or(started.quality),
+        quality: pick.quality_start(encode.codec).unwrap_or(started.quality),
         crop: encode.crop,
         scale: encode.scale,
         fel: encode.fel,
@@ -73,17 +71,25 @@ pub(super) fn restart_at_encoder(
     }
 }
 
-/// `encode` with `codec` picked. The quality and the preset go back to the
-/// starting values of `codec` on the encode's encoder. The encoder, the
-/// crop and the size stay. A choice of the base layer alone stays. A
-/// choice to bake goes back to the track's default. Only an HEVC encode
-/// bakes
-pub(super) fn restart_at_codec(encode: VideoEncode, codec: VideoCodec) -> VideoEncode {
+/// `encode` with `codec` picked. The quality goes back to `quality_start`,
+/// the start of `codec` on the GPU the encode runs on, else to the
+/// encoder's start. The preset goes back to the encoder's start. The
+/// encoder, the crop and the size stay. A choice of the base layer alone
+/// stays. A choice to bake goes back to the track's default. Only an HEVC
+/// encode bakes
+pub(super) fn restart_at_codec(
+    encode: VideoEncode,
+    codec: VideoCodec,
+    quality_start: Option<u8>,
+) -> VideoEncode {
+    let started = starting_encode_to(codec, encode.encoder);
+
     VideoEncode {
+        quality: quality_start.unwrap_or(started.quality),
         crop: encode.crop,
         scale: encode.scale,
         fel: encode.fel.filter(|&fel| fel == FelUse::BaseLayer),
-        ..starting_encode_to(codec, encode.encoder)
+        ..started
     }
 }
 
@@ -346,8 +352,9 @@ fn quality_field<'a>(
 /// The encode section of a video track: its switch, then the codec, the
 /// quality, the preset, the crop, the size and the Bake FEL switch.
 /// `device` is the GPU and the encoder a job encodes on. The quality field
-/// is on the device's scale. The codec picker lists the device's codecs.
-/// Without a `device`, both come from the encoder. `detection` is the
+/// is on the device's scale. The codec picker lists the device's codecs,
+/// and each codec the device refuses shows dimmed below the picker. Without
+/// a `device`, the scale and the codecs come from the encoder. `detection` is the
 /// track's crop detection that is running, or that ended without a crop.
 /// `fel_default` is the FEL use of an encode whose `fel` is `None`. A
 /// track without both layers has no `fel_default`, and no Bake FEL switch
@@ -389,9 +396,16 @@ pub(super) fn view<'a>(
         presets.push(preset);
     }
 
+    // a picked codec starts at its start on the device's scale. The picker
+    // outlives `device`, so it holds the device's entry
+    let entry = device.map(EncodeOnPick::of);
     let codec = super::picker(focus, CODEC, codecs, Some(encode.codec), move |codec| {
-        edit(VideoEdit::Codec(codec))
+        let start = entry.as_ref().and_then(|entry| entry.quality_start(codec));
+        edit(VideoEdit::Codec(codec, start))
     });
+    let refused = (device.iter())
+        .flat_map(|device| &device.refused_codecs)
+        .map(|refusal| super::refusal_line(refusal.codec.to_string(), refusal.reason.clone()));
     let encoder_scale = encode.encoder.quality_scale(encode.codec);
     // the row and CHANGES name the quality with the encoder's word
     let word = encoder_scale.word;
@@ -459,19 +473,17 @@ pub(super) fn view<'a>(
         super::labelled("Bake FEL", switch)
     });
 
-    let body = column![
-        header,
-        super::labelled("Codec", codec),
-        super::labelled(word, quality),
-    ]
-    .extend(preset)
-    .push(super::labelled("Crop", detection_line))
-    .push(crop_sides)
-    .extend(failure)
-    .push(super::labelled("Size", size))
-    .push(super::labelled("", fit_line))
-    .extend(bake_fel)
-    .spacing(8);
+    let body = column![header, super::labelled("Codec", codec)]
+        .extend(refused.map(|line| super::labelled("", line)))
+        .push(super::labelled(word, quality))
+        .extend(preset)
+        .push(super::labelled("Crop", detection_line))
+        .push(crop_sides)
+        .extend(failure)
+        .push(super::labelled("Size", size))
+        .push(super::labelled("", fit_line))
+        .extend(bake_fel)
+        .spacing(8);
 
     super::section(body, true)
 }
@@ -511,20 +523,29 @@ mod tests {
         })
     }
 
+    /// The `Encode on` entry of `encoder` on a GPU that encodes `codecs`,
+    /// each from its start
+    fn on_gpu(encoder: VideoEncoder, codecs: &[(VideoCodec, u8)]) -> EncodeOnPick {
+        EncodeOnPick {
+            encoder,
+            gpu: Some("GPU".to_owned()),
+            codecs: codecs.to_vec(),
+        }
+    }
+
     #[test]
     fn the_switch_starts_at_hevc_and_a_codec_at_its_own_quality_and_preset() {
-        let on = starting_encode(VideoEncoder::Cpu, None);
+        let on = starting_encode(&EncodeOnPick::CPU);
         let slow = Preset::X265(X265Preset::Slow);
         let hevc = (VideoCodec::Hevc, 18, Some(slow));
         assert_eq!((on.codec, on.quality, on.preset), hevc);
 
-        let av1 = restart_at_codec(on, VideoCodec::Av1);
+        let av1 = restart_at_codec(on, VideoCodec::Av1, None);
         assert_eq!(
             (av1.codec, av1.quality, av1.preset),
             (VideoCodec::Av1, 25, Some(Preset::SvtAv1(4)))
         );
-        assert_eq!(restart_at_codec(av1, VideoCodec::Hevc), on);
-        assert_eq!(starting_encode(VideoEncoder::Amf, None).quality, 17);
+        assert_eq!(restart_at_codec(av1, VideoCodec::Hevc, None), on);
     }
 
     #[test]
@@ -532,35 +553,62 @@ mod tests {
         let cropped = VideoEncode {
             crop: letterbox(276),
             fel: Some(FelUse::Composed),
-            ..starting_encode(VideoEncoder::Cpu, None)
+            ..starting_encode(&EncodeOnPick::CPU)
         };
-        let nvenc = restart_at_encoder(cropped, VideoEncoder::Nvenc, Some(22));
+        // each GPU starts away from its encoder's own start, which a pick
+        // must not fall back to
+        let ampere = on_gpu(VideoEncoder::Nvenc, &[(VideoCodec::Hevc, 24)]);
+        let nvenc = restart_at_encoder(cropped, &ampere);
         let p7 = Some(Preset::Nvenc(NvencPreset::P7));
         assert_eq!(
             (nvenc.encoder, nvenc.quality, nvenc.preset),
-            (VideoEncoder::Nvenc, 22, p7)
+            (VideoEncoder::Nvenc, 24, p7)
         );
         assert_eq!((nvenc.crop, nvenc.fel), (cropped.crop, cropped.fel));
 
-        // Vulkan encodes HEVC alone, so an AV1 encode goes back to HEVC
-        let av1 = restart_at_codec(cropped, VideoCodec::Av1);
-        let vulkan = restart_at_encoder(av1, VideoEncoder::Vulkan, Some(16));
+        // a GPU that encodes HEVC alone takes an AV1 encode back to HEVC.
+        // NVENC encodes AV1 on some GPUs and not on others
+        let av1 = restart_at_codec(cropped, VideoCodec::Av1, None);
+        let vulkan_gpu = on_gpu(VideoEncoder::Vulkan, &[(VideoCodec::Hevc, 15)]);
+        let vulkan = restart_at_encoder(av1, &vulkan_gpu);
         assert_eq!(
             (vulkan.codec, vulkan.quality, vulkan.preset),
-            (VideoCodec::Hevc, 16, None)
+            (VideoCodec::Hevc, 15, None)
         );
         assert_eq!(vulkan.crop, cropped.crop);
+        let nvenc_av1 = VideoEncode {
+            encoder: VideoEncoder::Nvenc,
+            ..av1
+        };
+        let on_ampere = restart_at_encoder(nvenc_av1, &ampere);
+        assert_eq!((on_ampere.codec, on_ampere.quality), (VideoCodec::Hevc, 24));
+
+        // a GPU that encodes AV1 keeps it, at the GPU's start of AV1
+        let arc = on_gpu(
+            VideoEncoder::Qsv,
+            &[(VideoCodec::Hevc, 21), (VideoCodec::Av1, 17)],
+        );
+        let qsv = restart_at_encoder(av1, &arc);
+        assert_eq!(
+            (qsv.codec, qsv.quality, qsv.preset),
+            (VideoCodec::Av1, 17, None)
+        );
     }
 
     #[test]
-    fn the_picks_quality_start_comes_before_the_encoders() {
-        // VA-API on an Intel GPU starts on Quick Sync's scale
-        let cpu = starting_encode(VideoEncoder::Cpu, None);
-        let restarted = restart_at_encoder(cpu, VideoEncoder::Vaapi, Some(20));
+    fn the_pick_s_quality_start_comes_before_the_encoder_s() {
+        // VA-API on an Intel GPU starts HEVC on Quick Sync's scale
+        let intel = on_gpu(VideoEncoder::Vaapi, &[(VideoCodec::Hevc, 20)]);
+        assert_eq!(starting_encode(&intel).quality, 20);
+        let restarted = restart_at_encoder(starting_encode(&EncodeOnPick::CPU), &intel);
         assert_eq!(restarted.quality, 20);
-        let started = starting_encode(VideoEncoder::Vaapi, Some(20));
-        assert_eq!(started.quality, 20);
-        assert_eq!(starting_encode(VideoEncoder::Vaapi, None).quality, 17);
+
+        // so does the start a codec pick carries. Without one, the codec
+        // goes back to the encoder's start
+        let av1 = restart_at_codec(restarted, VideoCodec::Av1, None);
+        let hevc = |start| restart_at_codec(av1, VideoCodec::Hevc, start).quality;
+        assert_eq!(hevc(Some(20)), 20);
+        assert_eq!(hevc(None), 17);
     }
 
     #[test]
@@ -612,7 +660,8 @@ mod tests {
     #[test]
     fn the_summary_names_the_picture_the_track_has_and_becomes() {
         assert_eq!(summary(&source(), None), "HEVC 3840×2160");
-        let av1 = restart_at_codec(starting_encode(VideoEncoder::Cpu, None), VideoCodec::Av1);
+        let cpu = starting_encode(&EncodeOnPick::CPU);
+        let av1 = restart_at_codec(cpu, VideoCodec::Av1, None);
         assert_eq!(
             summary(&source(), Some(av1)),
             "HEVC 3840×2160 → AV1 3840×2160"
@@ -621,7 +670,7 @@ mod tests {
         let cropped_and_scaled = VideoEncode {
             crop: letterbox(276),
             scale: Some(full_hd()),
-            ..starting_encode(VideoEncoder::Cpu, None)
+            ..starting_encode(&EncodeOnPick::CPU)
         };
         assert_eq!(
             summary(&source(), Some(cropped_and_scaled)),
@@ -673,7 +722,7 @@ mod tests {
 
     #[test]
     fn the_size_fields_show_the_box_and_a_box_the_picture_fits_in_scales_nothing() {
-        let mut encode = starting_encode(VideoEncoder::Cpu, None);
+        let mut encode = starting_encode(&EncodeOnPick::CPU);
         let own = ScaleToFit {
             width: 3840,
             height: 2160,
@@ -693,7 +742,7 @@ mod tests {
     fn a_crop_takes_back_a_scale_the_cropped_picture_fits_in() {
         let mut encode = VideoEncode {
             scale: Some(full_hd()),
-            ..starting_encode(VideoEncoder::Cpu, None)
+            ..starting_encode(&EncodeOnPick::CPU)
         };
         set_crop(&mut encode, letterbox(276), &source());
         assert_eq!(

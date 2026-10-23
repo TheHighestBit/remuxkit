@@ -219,7 +219,11 @@ pub fn update(
                         dv_by_encode.remove(at);
                     }
                 },
-                (VideoEdit::Encode(true) | VideoEdit::Codec(_), None) if dv_before.is_none() => {
+                // a pick of a GPU without the encode's codec restarts it too
+                (
+                    VideoEdit::Encode(true) | VideoEdit::Codec(..) | VideoEdit::EncodeOn(..),
+                    None,
+                ) if dv_before.is_none() => {
                     if let Some(set) = dv_of(Some(&intents)) {
                         dv_by_encode.push((track, set));
                     }
@@ -2778,7 +2782,7 @@ mod tests {
         assert_eq!(encode(&b), Some((VideoCodec::Hevc, 22, Some(slower))));
 
         // AV1 starts at its own CRF and preset, and is extracted as IVF
-        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1)));
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
         let preset_4 = Preset::SvtAv1(4);
         assert_eq!(encode(&b), Some((VideoCodec::Av1, 25, Some(preset_4))));
         assert_eq!(extracted_ext(&b).as_deref(), Some("ivf"));
