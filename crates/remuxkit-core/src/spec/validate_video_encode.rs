@@ -45,9 +45,9 @@ pub(super) fn video_encode_blockers(
     {
         errors.push(SpecError::DolbyVisionRpuUnread { track });
     }
-    // only an encoder of the codec has formats, settings and sizes to check
-    let encodes_codec = encoder.ffmpeg_encoder(codec).is_some();
-    if encodes_codec {
+    // only an offered encode has formats, settings and sizes to check
+    let offered = encoder.offers(codec);
+    if offered {
         errors.extend(encoder_blockers(track, encode, video));
     } else {
         errors.push(SpecError::EncodeEncoderCodec {
@@ -72,7 +72,7 @@ pub(super) fn video_encode_blockers(
         errors.push(SpecError::CropExceedsFrame { track });
     } else if scale.is_some_and(|scale| scale.fits(width, height)) {
         errors.push(SpecError::ScaleNotSmaller { track });
-    } else if !crop_is_odd && encodes_codec {
+    } else if !crop_is_odd && offered {
         // an odd crop is named above, and the odd size it leaves is its
         // doing
         let (width, height) = encode.picture_size(shown_width, shown_height);
@@ -204,7 +204,9 @@ fn bake_blockers(
 }
 
 /// An error for each file whose video encodes in `spec` ask for two
-/// different GPU encoders. A CPU encode beside a GPU encoder is allowed
+/// different GPU encoders, or one GPU encoder of two codecs. A step's
+/// trial runs once, of one encoder and one codec. A CPU encode beside a
+/// GPU encoder is allowed
 pub(super) fn mixed_gpu_encoders(spec: &RemuxSpec) -> Vec<SpecError> {
     let gpu_encodes = |source: usize| {
         let transforms = spec
@@ -212,7 +214,7 @@ pub(super) fn mixed_gpu_encoders(spec: &RemuxSpec) -> Vec<SpecError> {
             .iter()
             .filter(move |t| t.track.source == source);
         transforms.filter_map(|t| {
-            let encoder = t.intents.video()?.encode?.encoder;
+            let encoder = t.intents.video()?.encode?.codec_encoder();
             encoder.on_gpu().then_some((t.track, encoder))
         })
     };

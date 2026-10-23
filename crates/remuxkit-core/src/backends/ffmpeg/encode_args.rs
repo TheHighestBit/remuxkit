@@ -16,7 +16,8 @@ use crate::spec::{
 pub(super) const KNOWN_SITINGS: [&str; 6] =
     ["left", "center", "topleft", "top", "bottomleft", "bottom"];
 
-/// The chroma sitings an AV1 stream can declare, by ffprobe's names
+/// The chroma sitings an AV1 stream can declare, by ffprobe's names. A
+/// siting's index here, plus one, is its `chroma_sample_position` in AV1
 const AV1_SITINGS: [&str; 2] = ["left", "topleft"];
 
 /// The largest FLAC frame Android's FLAC decoder takes, in bytes. Playback
@@ -375,6 +376,16 @@ pub(crate) fn h265_siting(source: &VideoTrack) -> Option<u8> {
     let at = KNOWN_SITINGS.iter().position(|known| *known == siting)?;
 
     u8::try_from(at).ok()
+}
+
+/// The chroma siting of `source` as AV1's `chroma_sample_position`: 1 for
+/// left, 2 for top-left. `None` for a siting AV1 has no value for, and
+/// when it is unknown or unspecified
+pub(super) fn av1_siting(source: &VideoTrack) -> Option<u8> {
+    let siting = known_siting(source)?;
+    let at = AV1_SITINGS.iter().position(|known| *known == siting)?;
+
+    u8::try_from(at + 1).ok()
 }
 
 /// Whether `siting` names a chroma siting by ffprobe's name. `unknown` and

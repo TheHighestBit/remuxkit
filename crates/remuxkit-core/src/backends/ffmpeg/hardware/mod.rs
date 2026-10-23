@@ -45,16 +45,20 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a probe's wait looks at the clock and the cancel flag
 const PROBE_POLL: Duration = Duration::from_millis(20);
 
-/// A platform whose GPUs the survey tries. Each has its own encoders
+/// A platform remuxkit runs on. Each has its own GPU encoders, and offers
+/// its own codecs on them
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Platform {
+pub(crate) enum Platform {
     Windows,
     Linux,
     MacOs,
 }
 
 impl Platform {
-    pub(super) fn current() -> Platform {
+    #[cfg(test)]
+    pub(crate) const ALL: [Platform; 3] = [Platform::Windows, Platform::Linux, Platform::MacOs];
+
+    pub(crate) fn current() -> Platform {
         if cfg!(windows) {
             Platform::Windows
         } else if cfg!(target_os = "macos") {

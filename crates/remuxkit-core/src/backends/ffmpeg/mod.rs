@@ -24,7 +24,7 @@ pub(crate) use encode_args::{
     h265_siting, is_known_siting, known_siting, measure_filters,
 };
 pub(crate) use hardware::{
-    GpuIdentity, HardwareDecoder, HardwareDecoding, SOFTWARE_DECODER, StepEncoder,
+    GpuIdentity, HardwareDecoder, HardwareDecoding, Platform, SOFTWARE_DECODER, StepEncoder,
     device_setup_failed, hardware_decoder, platform_decoder_name, platform_gpu_encoders,
     step_decoder, step_encoder, step_encoders, survey_devices, unlisted_gpu, vulkan_decoder_name,
     wanted_gpu_name,

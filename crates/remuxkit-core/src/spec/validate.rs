@@ -328,9 +328,9 @@ pub enum SpecError {
     },
 
     /// One ffmpeg run encodes every video track of a file. The run opens
-    /// one GPU device
+    /// one GPU device, tried for one codec
     #[error(
-        "tracks {}: one file's video encodes take one GPU encoder",
+        "tracks {}: one file's GPU encodes take one encoder and one codec",
         tracks.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
     )]
     EncodeEncodersMixed { tracks: Vec<TrackRef> },
@@ -499,9 +499,11 @@ pub enum SpecError {
 fn quality_problem(encoder: VideoEncoder, codec: VideoCodec, quality: u8) -> String {
     let scale = encoder.quality_scale(codec);
     let (start, end) = (scale.range.start(), scale.range.end());
+    // each word but ICQ is read from a consonant
+    let article = if scale.word == "ICQ" { "an" } else { "a" };
 
     format!(
-        "{} encodes at a {} of {start} to {end}, not {quality}",
+        "{} encodes at {article} {} of {start} to {end}, not {quality}",
         encoder.codec_encoder_name(codec),
         scale.word
     )

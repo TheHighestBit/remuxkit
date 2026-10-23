@@ -1,6 +1,7 @@
 use std::ops::RangeInclusive;
 
 use super::FelUse;
+use crate::backends::ffmpeg::Platform;
 
 /// The track encoded anew by ffmpeg
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -64,8 +65,8 @@ pub(crate) struct CodecEncoder {
 impl CodecEncoder {
     /// The encoder of the step's `encoders` that the step opens a GPU for.
     /// It is the step's GPU encoder, else its first encoder.
-    /// Validate allows one GPU encoder among one file's video encodes.
-    /// `None` for a step without an encoder
+    /// Validate allows one GPU encoder, of one codec, among one file's
+    /// video encodes. `None` for a step without an encoder
     pub(crate) fn of_step(
         encoders: impl IntoIterator<Item = CodecEncoder>,
     ) -> Option<CodecEncoder> {
@@ -219,19 +220,47 @@ impl VideoEncoder {
     ];
 
     /// ffmpeg's encoder of `codec`, such as `libx265` or `hevc_nvenc`.
-    /// `None` where remuxkit offers no such encode
+    /// `None` where remuxkit has no arguments for such an encode.
+    /// [`VideoEncoder::offers`] says whether remuxkit offers it
     pub fn ffmpeg_encoder(self, codec: VideoCodec) -> Option<&'static str> {
         match (self, codec) {
             (VideoEncoder::Cpu, VideoCodec::Hevc) => Some("libx265"),
             (VideoEncoder::Cpu, VideoCodec::Av1) => Some("libsvtav1"),
-            // TODO: hardware AV1 arrives in an arc of its own
-            (_, VideoCodec::Av1) => None,
             (VideoEncoder::Nvenc, VideoCodec::Hevc) => Some("hevc_nvenc"),
+            (VideoEncoder::Nvenc, VideoCodec::Av1) => Some("av1_nvenc"),
             (VideoEncoder::Amf, VideoCodec::Hevc) => Some("hevc_amf"),
             (VideoEncoder::Vulkan, VideoCodec::Hevc) => Some("hevc_vulkan"),
             (VideoEncoder::Vaapi, VideoCodec::Hevc) => Some("hevc_vaapi"),
+            (VideoEncoder::Vaapi, VideoCodec::Av1) => Some("av1_vaapi"),
             (VideoEncoder::Qsv, VideoCodec::Hevc) => Some("hevc_qsv"),
+            (VideoEncoder::Qsv, VideoCodec::Av1) => Some("av1_qsv"),
             (VideoEncoder::VideoToolbox, VideoCodec::Hevc) => Some("hevc_videotoolbox"),
+            // TODO: AMF's and Vulkan's AV1, once a GPU here can try them.
+            // Apple's GPUs encode no AV1
+            (
+                VideoEncoder::Amf | VideoEncoder::Vulkan | VideoEncoder::VideoToolbox,
+                VideoCodec::Av1,
+            ) => None,
+        }
+    }
+
+    /// Whether remuxkit offers encodes of `codec` by the encoder on this
+    /// platform
+    pub fn offers(self, codec: VideoCodec) -> bool {
+        self.offered_on(codec, Platform::current())
+    }
+
+    /// Whether remuxkit offers encodes of `codec` by the encoder on
+    /// `platform`. Every encoder of HEVC is offered. A GPU's AV1 is offered
+    /// on a platform where it was tried on a GPU. Whether the encoder runs
+    /// on the platform at all shows when a job starts
+    pub(crate) fn offered_on(self, codec: VideoCodec, platform: Platform) -> bool {
+        match (self, codec, platform) {
+            (_, VideoCodec::Hevc, _) | (VideoEncoder::Cpu, VideoCodec::Av1, _) => true,
+            (VideoEncoder::Qsv, VideoCodec::Av1, Platform::Windows) => true,
+            // TODO: NVENC's AV1 on Windows, once tried on an RTX 40 or 50.
+            // Every GPU's AV1 on Linux, once tried there
+            (_, VideoCodec::Av1, _) => false,
         }
     }
 
@@ -290,13 +319,23 @@ impl VideoEncoder {
             // a GPU encoder's start keeps as much of the picture as x265
             // `slow` at CRF 18. ffmpeg reads a CQ of 0 as automatic
             // TODO: Quick Sync's and VA-API's starts, measured on their GPUs
-            (VideoEncoder::Nvenc, _) => lower_keeps_more("CQ", 1..=51, 22),
+            (VideoEncoder::Nvenc, VideoCodec::Hevc) => lower_keeps_more("CQ", 1..=51, 22),
+            // AV1's CQ runs to 63
+            // TODO: NVENC's AV1 start, measured on an RTX 40 or 50
+            (VideoEncoder::Nvenc, VideoCodec::Av1) => lower_keeps_more("CQ", 1..=63, 27),
             (VideoEncoder::Amf, _) => lower_keeps_more("QP", 0..=51, 17),
             (VideoEncoder::Vulkan, _) => lower_keeps_more("QP", 0..=51, 16),
             // on an Intel GPU, VA-API reads this number as an ICQ.
             // `EncodeDevice::quality_scale` then gives Quick Sync's scale
-            (VideoEncoder::Vaapi, _) => lower_keeps_more("QP", 1..=51, 17),
-            (VideoEncoder::Qsv, _) => lower_keeps_more("ICQ", 1..=51, 20),
+            (VideoEncoder::Vaapi, VideoCodec::Hevc) => lower_keeps_more("QP", 1..=51, 17),
+            (VideoEncoder::Qsv, VideoCodec::Hevc) => lower_keeps_more("ICQ", 1..=51, 20),
+            // Quick Sync's AV1 kept as much as x265 `slow` at CRF 18 at an
+            // ICQ of about 18.7, on one clip. VA-API's AV1 asks for ICQ,
+            // which Intel's driver alone has, and takes Quick Sync's start
+            // TODO: Quick Sync's AV1 start, calibrated over more clips
+            (VideoEncoder::Vaapi | VideoEncoder::Qsv, VideoCodec::Av1) => {
+                lower_keeps_more("ICQ", 1..=51, 18)
+            }
             (VideoEncoder::VideoToolbox, _) => QualityScale {
                 word: "quality",
                 range: 1..=100,
@@ -673,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn each_encoder_has_its_ffmpeg_encoder_label_and_quality_scale() {
+    fn each_encoder_has_its_ffmpeg_encoders_label_and_quality_scales() {
         let hevc = |encoder: VideoEncoder| {
             let scale = encoder.quality_scale(VideoCodec::Hevc);
             (
@@ -702,16 +741,60 @@ mod tests {
                 ),
             ]
         );
-        let cpu_av1 = VideoEncoder::Cpu.quality_scale(VideoCodec::Av1);
-        assert_eq!((cpu_av1.range, cpu_av1.start), (1..=63, 25));
-
         // only VideoToolbox's quality keeps more as it rises
         let higher = VideoEncoder::ALL.map(|e| e.quality_scale(VideoCodec::Hevc).higher_keeps_more);
         assert_eq!(higher, [false, false, false, false, false, false, true]);
 
-        // AV1 is encoded on the CPU alone
-        let av1 = VideoEncoder::ALL.map(|e| e.ffmpeg_encoder(VideoCodec::Av1));
-        assert_eq!(av1, [Some("libsvtav1"), None, None, None, None, None, None]);
+        let av1 = |encoder: VideoEncoder| {
+            let scale = encoder.quality_scale(VideoCodec::Av1);
+            (
+                encoder.ffmpeg_encoder(VideoCodec::Av1),
+                scale.word,
+                scale.range,
+                scale.start,
+            )
+        };
+        let [cpu, nvenc, amf, vulkan, vaapi, qsv, videotoolbox] = VideoEncoder::ALL.map(av1);
+        assert_eq!(cpu, (Some("libsvtav1"), "CRF", 1..=63, 25));
+        assert_eq!(nvenc, (Some("av1_nvenc"), "CQ", 1..=63, 27));
+        assert_eq!(vaapi, (Some("av1_vaapi"), "ICQ", 1..=51, 18));
+        assert_eq!(qsv, (Some("av1_qsv"), "ICQ", 1..=51, 18));
+        for (ffmpeg_encoder, ..) in [amf, vulkan, videotoolbox] {
+            assert_eq!(ffmpeg_encoder, None);
+        }
+    }
+
+    #[test]
+    fn a_gpus_av1_is_offered_where_it_was_tried_and_hevc_everywhere() {
+        let offered_on = |platform| {
+            let offered = |encoder: VideoEncoder| {
+                VideoCodec::ALL.map(|codec| encoder.offered_on(codec, platform))
+            };
+            VideoEncoder::ALL.map(offered)
+        };
+        let hevc_alone = [true, false];
+        let both = [true, true];
+
+        let [cpu, nvenc, amf, vulkan, vaapi, qsv, videotoolbox] = offered_on(Platform::Windows);
+        assert_eq!([cpu, qsv], [both; 2]);
+        assert_eq!([nvenc, amf, vulkan, vaapi, videotoolbox], [hevc_alone; 5]);
+        for platform in [Platform::Linux, Platform::MacOs] {
+            let [cpu, rest @ ..] = offered_on(platform);
+            assert_eq!(cpu, both);
+            assert_eq!(rest, [hevc_alone; 6], "{platform:?}");
+        }
+
+        // an offered encode has an encoder
+        for platform in Platform::ALL {
+            for encoder in VideoEncoder::ALL {
+                for codec in VideoCodec::ALL {
+                    if encoder.offered_on(codec, platform) {
+                        let has_encoder = encoder.ffmpeg_encoder(codec).is_some();
+                        assert!(has_encoder, "{encoder:?} {codec:?} on {platform:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -739,12 +822,15 @@ mod tests {
         assert_eq!(named(VideoEncoder::Cpu, VideoCodec::Av1), svt_av1);
         let nvenc = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
         assert_eq!(named(VideoEncoder::Nvenc, VideoCodec::Hevc), nvenc);
+        assert_eq!(named(VideoEncoder::Nvenc, VideoCodec::Av1), nvenc);
         assert!(named(VideoEncoder::Vulkan, VideoCodec::Hevc).is_empty());
+        assert!(named(VideoEncoder::Qsv, VideoCodec::Av1).is_empty());
 
         let defaults = [
             VideoEncoder::Cpu.default_preset(VideoCodec::Hevc),
             VideoEncoder::Cpu.default_preset(VideoCodec::Av1),
             VideoEncoder::Nvenc.default_preset(VideoCodec::Hevc),
+            VideoEncoder::Nvenc.default_preset(VideoCodec::Av1),
             VideoEncoder::Amf.default_preset(VideoCodec::Hevc),
         ];
         assert_eq!(
@@ -752,6 +838,7 @@ mod tests {
             [
                 Some(Preset::X265(X265Preset::Medium)),
                 Some(Preset::SvtAv1(8)),
+                Some(Preset::Nvenc(NvencPreset::P7)),
                 Some(Preset::Nvenc(NvencPreset::P7)),
                 None
             ]

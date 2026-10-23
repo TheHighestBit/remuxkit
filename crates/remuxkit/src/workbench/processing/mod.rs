@@ -1861,12 +1861,12 @@ mod tests {
 
         // so does a GPU encoder without AV1. Its pick restarts the encode at
         // HEVC
-        let nvenc = EncodeOnPick {
-            encoder: VideoEncoder::Nvenc,
+        let vulkan = EncodeOnPick {
+            encoder: VideoEncoder::Vulkan,
             gpu: Some("GPU".to_owned()),
-            quality_start: Some(22),
+            quality_start: Some(16),
         };
-        let on_gpu = apply(Some(av1), VideoEdit::EncodeOn(nvenc, None));
+        let on_gpu = apply(Some(av1), VideoEdit::EncodeOn(vulkan, None));
         assert_eq!(
             on_gpu.encode.map(|encode| encode.codec),
             Some(VideoCodec::Hevc)

@@ -34,6 +34,9 @@ encoder hevc_vulkan windows,linux
 encoder hevc_qsv windows,linux
 encoder hevc_vaapi linux
 encoder hevc_videotoolbox macos
+encoder av1_nvenc windows,linux
+encoder av1_qsv windows,linux
+encoder av1_vaapi linux
 
 decoder hevc
 decoder h264
@@ -158,6 +161,7 @@ bsf hevc_metadata
 bsf filter_units
 bsf av1_metadata
 bsf hevc_mp4toannexb
+bsf extract_extradata windows,linux  # av1_qsv looks it up by name
 
 hwaccel cuda windows,linux
 hwaccel d3d11va windows

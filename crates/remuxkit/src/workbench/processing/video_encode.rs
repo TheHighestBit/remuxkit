@@ -50,14 +50,14 @@ pub(super) fn starting_encode(encoder: VideoEncoder, quality_start: Option<u8>) 
 
 /// `encode` with `encoder` picked. The quality goes to `quality_start`,
 /// else to the encoder's start. The preset goes to the encoder's start. An
-/// encoder that lacks the codec restarts the encode at HEVC first. The
-/// crop, the size and the FEL use stay
+/// encoder not offered for the codec restarts the encode at HEVC first.
+/// The crop, the size and the FEL use stay
 pub(super) fn restart_at_encoder(
     encode: VideoEncode,
     encoder: VideoEncoder,
     quality_start: Option<u8>,
 ) -> VideoEncode {
-    let encode = if encoder.ffmpeg_encoder(encode.codec).is_some() {
+    let encode = if encoder.offers(encode.codec) {
         encode
     } else {
         restart_at_codec(encode, VideoCodec::Hevc)
@@ -119,12 +119,12 @@ fn offered_presets(encoder: VideoEncoder, codec: VideoCodec) -> Vec<Preset> {
 
 /// The codecs the codec picker offers on `encoder`. With a `device`, they
 /// are the codecs whose trial passed on it. Without one, they are the
-/// codecs remuxkit encodes on `encoder`
+/// codecs remuxkit offers on `encoder` on this platform
 fn offered_codecs(encoder: VideoEncoder, device: Option<&EncodeDevice>) -> Vec<VideoCodec> {
     match device {
         Some(device) => device.codecs.clone(),
         None => (VideoCodec::ALL.into_iter())
-            .filter(|&codec| encoder.ffmpeg_encoder(codec).is_some())
+            .filter(|&codec| encoder.offers(codec))
             .collect(),
     }
 }
@@ -541,7 +541,7 @@ mod tests {
         );
         assert_eq!((nvenc.crop, nvenc.fel), (cropped.crop, cropped.fel));
 
-        // a GPU encodes HEVC alone, so an AV1 encode goes back to HEVC
+        // Vulkan encodes HEVC alone, so an AV1 encode goes back to HEVC
         let av1 = restart_at_codec(cropped, VideoCodec::Av1);
         let vulkan = restart_at_encoder(av1, VideoEncoder::Vulkan, Some(16));
         assert_eq!(
@@ -590,6 +590,9 @@ mod tests {
             [VideoCodec::Hevc, VideoCodec::Av1]
         );
         assert_eq!(offered_codecs(VideoEncoder::Amf, None), [VideoCodec::Hevc]);
+        // Quick Sync's AV1 is offered on Windows alone
+        let qsv_av1 = offered_codecs(VideoEncoder::Qsv, None).contains(&VideoCodec::Av1);
+        assert_eq!(qsv_av1, cfg!(windows));
         // a GPU whose trial of AV1 passed
         let device = EncodeDevice {
             gpu: Some("GPU".to_owned()),
