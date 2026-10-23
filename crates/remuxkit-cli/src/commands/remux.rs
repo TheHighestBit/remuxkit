@@ -1728,6 +1728,39 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_renders_a_gpu_av1_encode_with_static_values_on_mkvmerges_route() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        let av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            quality: 18,
+            ..hevc_at_22()
+        };
+        opts.encode.encode = vec![(video, Encode::Video(av1))];
+        opts.encode.encoder = vec![(video, VideoEncoder::Qsv)];
+        // a synced track takes the job to mkvmerge's route
+        opts.sync = vec![(TrackRef::input(1), shift(40))];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        // Quick Sync's AV1 is offered on Windows alone
+        let validated = spec.validate(&plan_context(&info));
+        assert_eq!(validated.is_ok(), cfg!(windows), "{validated:?}");
+
+        // Quick Sync writes the static values into AV1 itself, and nothing
+        // carries the Dolby Vision
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        assert!(!rendered.contains("write hdr10"), "{rendered}");
+        insta::assert_snapshot!("dry-run-green-mile-gpu-av1-encode", rendered);
+    }
+
+    #[test]
     fn dry_run_renders_a_gpu_bake_that_carries_nothing() {
         let info = transformers_with_el_units();
         let video = TrackRef::input(0);

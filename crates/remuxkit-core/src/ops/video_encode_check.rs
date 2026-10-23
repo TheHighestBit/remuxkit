@@ -570,7 +570,7 @@ mod tests {
     use super::*;
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track, TrackCommon};
     use crate::spec::{NvencPreset, PictureCrop, Preset, ScaleToFit, VideoCodec, VideoEncoder};
-    use crate::testing::{hdr10, x265_encode};
+    use crate::testing::{hdr10, qsv_av1_encode, x265_encode};
 
     /// The BT.2020 primaries and the D65 white point
     const BT2020: MasteringPrimaries = MasteringPrimaries {
@@ -838,17 +838,6 @@ mod tests {
         );
     }
 
-    /// The encode of `source()` to AV1 on Quick Sync
-    fn qsv_av1() -> VideoEncode {
-        VideoEncode {
-            codec: VideoCodec::Av1,
-            encoder: VideoEncoder::Qsv,
-            quality: 18,
-            preset: None,
-            ..x265_encode()
-        }
-    }
-
     /// What an AV1 stream of `source()` carries, with each value right
     fn faithful() -> Av1InBand {
         Av1InBand {
@@ -879,7 +868,7 @@ mod tests {
 
     #[test]
     fn an_av1_stream_s_own_siting_and_static_values_are_checked_beside_the_container_s() {
-        let checked = |in_band| kept(qsv_av1(), &av1_written(in_band));
+        let checked = |in_band| kept(qsv_av1_encode(), &av1_written(in_band));
         assert_eq!(checked(faithful()), Vec::<String>::new());
 
         // av1_qsv writes no siting without av1_metadata. The container and
@@ -955,7 +944,7 @@ mod tests {
         let mut half_lit = source();
         half_lit.hdr10.as_mut().unwrap().max_fall = None;
         assert_eq!(
-            lines(qsv_av1(), &half_lit, &av1_written(unlit), Some(0.0)),
+            lines(qsv_av1_encode(), &half_lit, &av1_written(unlit), Some(0.0)),
             Vec::<String>::new()
         );
     }
@@ -982,7 +971,7 @@ mod tests {
             ..faithful()
         };
         assert_eq!(
-            kept(qsv_av1(), &av1_written(zero_filled)),
+            kept(qsv_av1_encode(), &av1_written(zero_filled)),
             [format!(
                 "mastering display primaries in the stream: expected R(0.708, 0.292) \
                  G(0.17, 0.797) B(0.131, 0.046) WP(0.3127, 0.329), got {ZEROS_NAMED}"
@@ -999,7 +988,7 @@ mod tests {
         let unprimaried = lacking(|values| values.mastering_primaries = None);
         assert_eq!(
             lines(
-                qsv_av1(),
+                qsv_av1_encode(),
                 &unprimaried,
                 &av1_written(zero_filled),
                 Some(0.0)
@@ -1011,7 +1000,12 @@ mod tests {
         );
         let floorless = lacking(|values| values.min_luminance = None);
         assert_eq!(
-            lines(qsv_av1(), &floorless, &av1_written(faithful()), Some(0.0)),
+            lines(
+                qsv_av1_encode(),
+                &floorless,
+                &av1_written(faithful()),
+                Some(0.0)
+            ),
             [format!(
                 "mastering display in the stream: expected (none), got {BT2020_DISPLAY}"
             )]
@@ -1029,7 +1023,7 @@ mod tests {
             ..BitstreamInfo::default()
         });
         assert_eq!(
-            lines(qsv_av1(), &source(), &written, None),
+            lines(qsv_av1_encode(), &source(), &written, None),
             ["chroma siting in the stream: expected topleft, got left"]
         );
     }

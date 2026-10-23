@@ -9,7 +9,9 @@ use super::encode_args::tests::{encoded, encoding, source};
 use super::*;
 use crate::probe::{Hdr10Info, MediaInfo, VideoTrack};
 use crate::spec::{AudioCodec, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder};
-use crate::testing::{self, hevc_source, nvenc_encode, run_encode, run_mkvmerge};
+use crate::testing::{
+    self, PQ_COLOUR, hevc_source, nvenc_encode, pq_source, run_encode, run_mkvmerge,
+};
 use crate::tools::ToolProgram;
 
 const RATE: usize = 48_000;
@@ -744,10 +746,7 @@ fn keeps_the_colour_and_the_static_hdr_values_of_its_source() {
     let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pq.mkv");
-    let colour = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
-    let display = "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)";
-    let x265_params = format!("{display}L(10000000,50):max-cll=1000,400:chromaloc=2");
-    hevc_source(&ffmpeg, &[colour], &["-x265-params", &x265_params], &source);
+    pq_source(&ffmpeg, &[], &source);
     let info = probed(&source);
     let video = info.video(0).expect("the source has its video track");
     let hdr10 = video.hdr10.expect("the source has its static values");
@@ -800,8 +799,7 @@ fn an_av1_encode_writes_no_mastering_display_its_source_lacks_a_half_of() {
     let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pq.mkv");
-    let colour = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
-    hevc_source(&ffmpeg, &[colour], &[], &source);
+    hevc_source(&ffmpeg, &[PQ_COLOUR], &[], &source);
     let luminances = [
         "--set",
         "max-luminance=1000",

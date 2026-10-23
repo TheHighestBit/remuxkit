@@ -1133,13 +1133,7 @@ pub(crate) mod tests {
     #[test]
     fn quick_syncs_av1_on_stdout_is_written_as_nut_and_rewrapped_into_matroska() {
         let picture = uhd_picture();
-        let qsv_av1 = VideoEncode {
-            codec: VideoCodec::Av1,
-            encoder: VideoEncoder::Qsv,
-            quality: 18,
-            preset: None,
-            ..x265(18, X265Preset::Slow)
-        };
+        let qsv_av1 = crate::testing::qsv_av1_encode();
         let encoded = |encode| EncodedTrack::Video {
             stream: 0,
             encode,

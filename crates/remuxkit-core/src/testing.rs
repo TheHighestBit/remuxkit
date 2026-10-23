@@ -192,6 +192,22 @@ pub fn hevc_source(
     run_tool(ffmpeg, &args);
 }
 
+/// The colour of `pq_source`'s picture: BT.2020's primaries and matrix,
+/// and PQ
+pub const PQ_COLOUR: &str =
+    "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+
+/// Writes `hevc_source`'s frames with `PQ_COLOUR`, top-left chroma and
+/// HDR10's static values in their SEI, to `to`. The values are a display
+/// with P3's primaries and D65's white, from 0.005 to 1000 cd/m², a MaxCLL
+/// of 1000 and a MaxFALL of 400. `picture_filters` run ahead of the colour
+pub fn pq_source(ffmpeg: &ToolProgram, picture_filters: &[&str], to: &Path) {
+    let display = "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)";
+    let x265_params = format!("{display}L(10000000,50):max-cll=1000,400:chromaloc=2");
+    let filters = [picture_filters, &[PQ_COLOUR]].concat();
+    hevc_source(ffmpeg, &filters, &["-x265-params", &x265_params], to);
+}
+
 /// A 10-bit HEVC track of 48 frames in Matroska, written to `to`. Its
 /// picture is larger than the smallest a hardware decoder takes
 #[cfg(test)]
@@ -518,6 +534,18 @@ pub fn amf_encode() -> VideoEncode {
         quality: 17,
         preset: None,
         ..nvenc_encode()
+    }
+}
+
+/// A Quick Sync encode of AV1 at ICQ 18, Quick Sync's start. The picture
+/// is neither cropped nor scaled
+pub fn qsv_av1_encode() -> VideoEncode {
+    VideoEncode {
+        codec: VideoCodec::Av1,
+        encoder: VideoEncoder::Qsv,
+        quality: 18,
+        preset: None,
+        ..x265_encode()
     }
 }
 

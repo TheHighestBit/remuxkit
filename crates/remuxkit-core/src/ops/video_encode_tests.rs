@@ -17,7 +17,8 @@ use crate::spec::{
 };
 use crate::static_hdr10::tests::P3_1000_PROBED;
 use crate::testing::{
-    amf_encode, audio, hdr10, matroska_info, nvenc_encode, plan_context, x265_encode,
+    amf_encode, audio, hdr10, matroska_info, nvenc_encode, plan_context, qsv_av1_encode,
+    x265_encode,
 };
 
 const VIDEO: TrackRef = TrackRef::input(0);
@@ -88,6 +89,13 @@ fn with_static_values(video: &mut VideoTrack) {
     video.hdr10 = Some(P3_1000_PROBED);
 }
 
+/// Gives `video` top-left chroma, and BT.2020's primaries and matrix
+fn with_topleft_bt2020(video: &mut VideoTrack) {
+    video.chroma_location = Some("topleft".to_owned());
+    video.color.primaries = Some("bt2020".to_owned());
+    video.color.matrix = Some("bt2020nc".to_owned());
+}
+
 /// The film with static values and no dynamic metadata
 fn static_film() -> MediaInfo {
     let mut probe = film();
@@ -133,9 +141,9 @@ fn encoding(probe: &MediaInfo, encode: VideoEncode) -> RemuxSpec {
     )
 }
 
-/// `spec` with the film's audio moved by 40 ms. The copy moves no track's
-/// times, so the job goes through mkvmerge
-fn through_mkvmerge(mut spec: RemuxSpec) -> RemuxSpec {
+/// `spec` with its audio, track 1, moved by 40 ms. The copy moves no
+/// track's times, so the job goes through mkvmerge
+pub(super) fn through_mkvmerge(mut spec: RemuxSpec) -> RemuxSpec {
     let shift = Some(TrackSync {
         shift_ms: 40,
         stretch: None,
@@ -355,6 +363,20 @@ fn an_extracted_encode_of_an_untouched_container_needs_no_remux() {
     assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
     assert!(graph.scratch().is_empty());
     insta::assert_snapshot!("video-extracted-only", render(&graph));
+
+    // so does Quick Sync's AV1, which needs no rewrap into a file. The
+    // sequence headers are all an IVF file holds of the siting and the
+    // colour
+    let mut sited = film();
+    edit_video(&mut sited, with_topleft_bt2020);
+    let mut spec = encoding(&sited, qsv_av1_encode());
+    spec.destination = Destination::Untouched;
+    spec.tracks.clear();
+    spec.extracts = vec![Extraction::track(VIDEO, "in.ivf")];
+    let graph = compiled(&spec, &sited);
+    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
+    assert!(graph.scratch().is_empty());
+    insta::assert_snapshot!("video-extracted-only-av1-qsv", render(&graph));
 
     // the carry reads the encode out of a scratch file, and needs no
     // times for mkvmerge
@@ -612,9 +634,7 @@ fn an_amf_encode_takes_the_sources_siting_from_the_pass() {
     let mut probe = film();
     edit_video(&mut probe, |video| {
         without_dynamic_metadata(video);
-        video.chroma_location = Some("topleft".to_owned());
-        video.color.primaries = Some("bt2020".to_owned());
-        video.color.matrix = Some("bt2020nc".to_owned());
+        with_topleft_bt2020(video);
     });
     let amf = amf_encode();
     let graph = compiled(&through_mkvmerge(encoding(&probe, amf)), &probe);
@@ -638,6 +658,19 @@ fn an_amf_encode_takes_the_sources_siting_from_the_pass() {
 }
 
 #[test]
+fn a_quick_sync_av1_encode_writes_its_siting_and_static_values_without_a_pass() {
+    let mut probe = static_film();
+    edit_video(&mut probe, with_topleft_bt2020);
+    let spec = through_mkvmerge(encoding(&probe, qsv_av1_encode()));
+    let graph = compiled(&spec, &probe);
+
+    // av1_metadata writes the siting, and av1_qsv the static values of the
+    // frames, so no pass writes into the stream
+    assert_eq!(steps(&graph), ["encode (ffmpeg)", "remux (mkvmerge)"]);
+    insta::assert_snapshot!("video-kept-av1-qsv-siting", render(&graph));
+}
+
+#[test]
 fn the_copy_takes_a_kept_video_encode() {
     let probe = film();
     let graph = compiled(&encoding(&probe, svt_av1()), &probe);
@@ -657,13 +690,7 @@ fn the_copy_takes_a_kept_video_encode() {
 #[test]
 fn the_copy_rewraps_quick_syncs_av1_into_matroska_with_a_second_ffmpeg() {
     let probe = film();
-    let qsv_av1 = VideoEncode {
-        encoder: VideoEncoder::Qsv,
-        quality: 18,
-        preset: None,
-        ..svt_av1()
-    };
-    let graph = compiled(&encoding(&probe, qsv_av1), &probe);
+    let graph = compiled(&encoding(&probe, qsv_av1_encode()), &probe);
     assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
 
     // the snapshot shows the encode's NUT and the rewrap's arguments
