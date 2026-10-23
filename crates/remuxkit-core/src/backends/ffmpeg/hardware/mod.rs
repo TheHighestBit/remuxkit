@@ -4,7 +4,7 @@ mod platform_devices;
 mod step_encoder;
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
@@ -354,15 +354,36 @@ fn blank_frame_args(devices: &[&str], level: &str) -> Vec<OsString> {
 /// log. `None` when ffmpeg cannot start, outlasts `PROBE_TIMEOUT` or is
 /// cancelled
 fn run_probe(ffmpeg: &ToolProgram, args: &[OsString], cancel: &AtomicBool) -> Option<ProbeRun> {
+    run_fed_probe(ffmpeg, args, None, cancel)
+}
+
+/// `run_probe`, with `input` written to ffmpeg's stdin. `-nostdin` stops
+/// ffmpeg reading keys from it, not reading `pipe:0`. Without `input`,
+/// stdin is empty
+fn run_fed_probe(
+    ffmpeg: &ToolProgram,
+    args: &[OsString],
+    input: Option<&'static [u8]>,
+    cancel: &AtomicBool,
+) -> Option<ProbeRun> {
     let mut probe = ffmpeg.blocking_command();
+    let stdin = match input {
+        Some(_) => Stdio::piped(),
+        None => Stdio::null(),
+    };
     probe
         .args(["-nostdin", "-hide_banner"])
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = blocking_spawn_child(&mut probe).ok()?;
-    // read on a thread, so a full pipe cannot stall ffmpeg
+    // write and read on threads, so a full pipe cannot stall ffmpeg. A
+    // write that fails leaves the run to fail. Dropping stdin ends ffmpeg's
+    // input
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        thread::spawn(move || stdin.write_all(input));
+    }
     let mut stderr = child.stderr.take()?;
     let reader = thread::spawn(move || {
         let mut log = Vec::new();
@@ -371,10 +392,12 @@ fn run_probe(ffmpeg: &ToolProgram, args: &[OsString], cancel: &AtomicBool) -> Op
 
     let started = Instant::now();
     let status = loop {
-        if let Some(status) = child.try_wait().ok()? {
+        let waited = child.try_wait();
+        if let Ok(Some(status)) = waited {
             break Some(status);
         }
-        if cancel.load(Relaxed) || started.elapsed() > PROBE_TIMEOUT {
+        // a wait that fails stops ffmpeg too, rather than leave it running
+        if waited.is_err() || cancel.load(Relaxed) || started.elapsed() > PROBE_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
             break None;

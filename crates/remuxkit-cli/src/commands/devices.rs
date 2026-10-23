@@ -1,6 +1,6 @@
 use remuxkit_core::spec::{VideoCodec, VideoEncoder};
 use remuxkit_core::tools::{
-    DecodeGpu, Devices, EncodeDevice, RefusedEncode, Tools, platform_decoder_name,
+    DecodeGpu, Devices, EncodeDevice, RefusedDecodeGpu, RefusedEncode, Tools, platform_decoder_name,
 };
 
 use crate::progress;
@@ -8,7 +8,7 @@ use crate::theme::{DIM, Theme};
 
 /// Print what this machine decodes and encodes on, one entry per line
 pub(crate) async fn run(tools: &Tools) {
-    let surveying = progress::spinner("Trying the encoders on each GPU…");
+    let surveying = progress::spinner("Trying each GPU's decode and encoders…");
     let devices = tools.devices().await;
     surveying.finish_and_clear();
 
@@ -18,19 +18,30 @@ pub(crate) async fn run(tools: &Tools) {
 /// The `Decode on` entries, then the `Encode on` entries
 fn render(devices: &Devices, th: &Theme) -> String {
     let refusal = devices.platform_decoder_refusal.as_deref();
-    let mut out = render_decode(&devices.decode_gpus, refusal, th);
+    let mut out = render_decode(
+        &devices.decode_gpus,
+        &devices.refused_decode_gpus,
+        refusal,
+        th,
+    );
     out.push_str(&render_encode(&devices.encode, &devices.refused, th));
 
     out
 }
 
 /// A `Decode on` heading, then a line for the CPU and one for each GPU.
-/// The entry that decodes by default ends in `default`. With no GPU that
+/// Each GPU of `refused` follows the GPUs, dimmed, with its reason. The
+/// entry that decodes by default ends in `default`. With no GPU that
 /// decodes by default, a line for the platform's own decoder carries that
 /// mark. With `platform_refusal`, the CPU carries the mark in that
 /// decoder's place. The decoder's line then comes last, dimmed, with the
 /// reason
-fn render_decode(gpus: &[DecodeGpu], platform_refusal: Option<&str>, th: &Theme) -> String {
+fn render_decode(
+    gpus: &[DecodeGpu],
+    refused: &[RefusedDecodeGpu],
+    platform_refusal: Option<&str>,
+    th: &Theme,
+) -> String {
     let default = th.paint(DIM, "  default");
     let no_default_gpu = !gpus.iter().any(|gpu| gpu.decodes_by_default);
     let cpu_by_default = no_default_gpu && platform_refusal.is_some();
@@ -47,6 +58,11 @@ fn render_decode(gpus: &[DecodeGpu], platform_refusal: Option<&str>, th: &Theme)
             ""
         };
         out.push_str(&format!("  {}{marked}\n", gpu.label()));
+    }
+
+    for refusal in refused {
+        let line = format!("{}  {}", refusal.label(), refusal.reason);
+        out.push_str(&format!("  {}\n", th.paint(DIM, line)));
     }
 
     if cpu_by_default && let Some(reason) = platform_refusal {
@@ -120,7 +136,7 @@ mod tests {
             decode_gpu("Integrated GPU", false),
         ];
         assert_eq!(
-            render_decode(&gpus, None, &Theme::plain()),
+            render_decode(&gpus, &[], None, &Theme::plain()),
             "Decode on:\n  CPU\n  Discrete GPU (Vulkan)  default\n  Integrated GPU (Vulkan)\n"
         );
 
@@ -128,12 +144,12 @@ mod tests {
         // default
         let platform = platform_decoder_name();
         assert_eq!(
-            render_decode(&[], None, &Theme::plain()),
+            render_decode(&[], &[], None, &Theme::plain()),
             format!("Decode on:\n  CPU\n  {platform}  default\n")
         );
         let lone = [decode_gpu("Integrated GPU", false)];
         assert_eq!(
-            render_decode(&lone, None, &Theme::plain()),
+            render_decode(&lone, &[], None, &Theme::plain()),
             format!("Decode on:\n  CPU\n  {platform}  default\n  Integrated GPU (Vulkan)\n")
         );
 
@@ -141,20 +157,50 @@ mod tests {
         // cannot decode. That decoder's line comes last with the reason
         let missing = Some("libva-drm.so.2 is not installed");
         assert_eq!(
-            render_decode(&[], missing, &Theme::plain()),
+            render_decode(&[], &[], missing, &Theme::plain()),
             format!("Decode on:\n  CPU  default\n  {platform}  libva-drm.so.2 is not installed\n")
         );
         assert_eq!(
-            render_decode(&lone, missing, &Theme::plain()),
+            render_decode(&lone, &[], missing, &Theme::plain()),
             format!(
                 "Decode on:\n  CPU  default\n  Integrated GPU (Vulkan)\n  \
                  {platform}  libva-drm.so.2 is not installed\n"
             )
         );
         assert_eq!(
-            render_decode(&gpus, missing, &Theme::plain()),
+            render_decode(&gpus, &[], missing, &Theme::plain()),
             "Decode on:\n  CPU\n  Discrete GPU (Vulkan)  default\n  Integrated GPU (Vulkan)\n",
             "a GPU that decodes by default leaves the platform's decoder out"
+        );
+    }
+
+    #[test]
+    fn a_gpu_that_decodes_wrong_frames_follows_the_gpus_with_the_reason() {
+        // its decode is refused, so the platform's own decoder decodes by
+        // default
+        let wrong = [RefusedDecodeGpu {
+            name: "Intel(R) Graphics".to_owned(),
+            reason: "decodes 10-bit HEVC into frames other than the CPU's".to_owned(),
+        }];
+        let platform = platform_decoder_name();
+        assert_eq!(
+            render_decode(&[], &wrong, None, &Theme::plain()),
+            format!(
+                "Decode on:\n  CPU\n  {platform}  default\n  \
+                 Intel(R) Graphics (Vulkan)  decodes 10-bit HEVC into frames other than the CPU's\n"
+            )
+        );
+
+        // without libva, the CPU decodes by default. The refused GPU comes
+        // ahead of the platform's decoder
+        let missing = Some("libva-drm.so.2 is not installed");
+        assert_eq!(
+            render_decode(&[], &wrong, missing, &Theme::plain()),
+            format!(
+                "Decode on:\n  CPU  default\n  \
+                 Intel(R) Graphics (Vulkan)  decodes 10-bit HEVC into frames other than the CPU's\n  \
+                 {platform}  libva-drm.so.2 is not installed\n"
+            )
         );
     }
 
@@ -184,6 +230,7 @@ mod tests {
                 refusal("GPU X", VideoEncoder::Amf, "no AMF on it", false),
                 refusal("iGPU", VideoEncoder::Vulkan, "no Main 10", true),
             ],
+            refused_decode_gpus: Vec::new(),
             platform_decoder_refusal: None,
         };
 

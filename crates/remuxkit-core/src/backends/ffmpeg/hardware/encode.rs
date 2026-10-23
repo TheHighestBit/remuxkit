@@ -2,7 +2,9 @@ use std::ffi::OsString;
 use std::sync::atomic::AtomicBool;
 use std::thread;
 
-use super::decode::{decode_gpus, platform_decoder_refusal};
+use super::decode::{
+    decode_gpus, platform_decoder_refusal, tried_platform_decoder_refusal, vulkan_decode_refusal,
+};
 use super::platform_devices::{
     AMD_VENDOR_ID, INTEL_VENDOR_ID, NVIDIA_VENDOR_ID, PlatformDevice, gpu_vendor_id,
     missing_libva_reason, render_node_paths,
@@ -13,7 +15,7 @@ use crate::backends::ffmpeg::video_encoder_args::{
     ENCODE_DEVICE, device_args, encoder_args, gpu_frame_filters,
 };
 use crate::spec::{QualityScale, VideoCodec, VideoEncode, VideoEncoder};
-use crate::tools::{Devices, EncodeDevice, RefusedEncode, ToolProgram};
+use crate::tools::{Devices, EncodeDevice, RefusedDecodeGpu, RefusedEncode, ToolProgram};
 
 /// One gray frame of 640 by 384 pixels, the trial's picture. 640 is a
 /// multiple of 64, RADV's HEVC width alignment. RADV's largest minimum
@@ -73,7 +75,11 @@ pub(super) enum VulkanEncode {
 struct TriedGpu {
     /// The GPU's number, as `ListedGpu::index` gives it
     index: usize,
+    /// Whether the GPU's Vulkan has what HEVC is decoded with
     decodes_hevc: bool,
+    /// Why that Vulkan does not decode HEVC here, as its decode trial gave
+    /// wrong frames
+    decode_refusal: Option<&'static str>,
     /// The PCI vendor id, from the GPU's device, else from its name
     vendor_id: Option<u16>,
     /// The encoders whose trial passed
@@ -84,16 +90,22 @@ struct TriedGpu {
 
 /// What this machine decodes and encodes on. The survey lists the GPUs as
 /// `list_gpus` does, each with its device in the platform's own device
-/// space. It then runs a one-frame trial of each encoder on each GPU. Each
-/// GPU is tried on a thread of its own. The encoders of one GPU are tried
-/// in turn. On macOS the survey lists no GPU. It runs VideoToolbox's trial
-/// alone. Once `cancel` is set, a running probe stops and counts as failed
+/// space. It then runs a one-frame trial of each encoder on each GPU. A GPU
+/// whose Vulkan has what HEVC is decoded with also decodes a two-frame
+/// 10-bit trial clip. Each GPU is tried on a thread of its own. The
+/// encoders of one GPU are tried in turn. Where no GPU decodes by default,
+/// the platform's own decoder decodes the trial clip too. On macOS the
+/// survey lists no GPU. It runs VideoToolbox's trials alone. Once `cancel`
+/// is set, a running probe stops and counts as failed
 pub(crate) fn survey_devices(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Devices {
     let platform = Platform::current();
     if platform == Platform::MacOs {
         let encoder = VideoEncoder::VideoToolbox;
         let outcome = trial(ffmpeg, encoder, &[], cancel).map(|_| ());
-        return videotoolbox_devices(outcome);
+        let mut devices = videotoolbox_devices(outcome);
+        devices.platform_decoder_refusal =
+            tried_platform_decoder_refusal(ffmpeg, cancel).map(str::to_owned);
+        return devices;
     }
 
     let listing = list_gpus(platform, ffmpeg, cancel);
@@ -119,7 +131,12 @@ pub(crate) fn survey_devices(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Devic
         devices.refused.extend(refused);
     }
 
-    devices.platform_decoder_refusal = platform_decoder_refusal().map(str::to_owned);
+    let decodes_by_default = (devices.decode_gpus.iter()).any(|gpu| gpu.decodes_by_default);
+    let platform_refusal = match decodes_by_default {
+        true => platform_decoder_refusal(),
+        false => tried_platform_decoder_refusal(ffmpeg, cancel),
+    };
+    devices.platform_decoder_refusal = platform_refusal.map(str::to_owned);
     devices
 }
 
@@ -145,9 +162,12 @@ fn tried_gpu(
         }
         None => (false, VulkanEncode::Unlisted),
     };
+    let decode_refusal = (vulkan.filter(|_| decodes_hevc))
+        .and_then(|vulkan| vulkan_decode_refusal(ffmpeg, vulkan, gpu, cancel));
     let mut tried = TriedGpu {
         index: gpu.index,
         decodes_hevc,
+        decode_refusal,
         vendor_id: gpu_vendor_id(gpu, device),
         passed: Vec::new(),
         refused: Vec::new(),
@@ -164,11 +184,23 @@ fn tried_gpu(
 }
 
 /// The devices of `gpus`, a listing of `list_gpus`, from what the survey
-/// found on each. An encoder's default GPU is the first discrete GPU whose
-/// trial passed, else the first GPU whose trial passed
+/// found on each. A GPU decodes when its Vulkan has what HEVC is decoded
+/// with, and its trial gave no reason to refuse it. An encoder's default
+/// GPU is the first discrete GPU whose trial passed, else the first GPU
+/// whose trial passed
 fn devices_of(gpus: &[ListedGpu], tried_gpus: Vec<TriedGpu>) -> Devices {
     let found = |gpu: &ListedGpu| tried_gpus.iter().find(|entry| entry.index == gpu.index);
-    let decode_gpus = decode_gpus(gpus, |gpu| found(gpu).is_some_and(|t| t.decodes_hevc));
+    let decodes = |tried: &TriedGpu| tried.decodes_hevc && tried.decode_refusal.is_none();
+    let decode_gpus = decode_gpus(gpus, |gpu| found(gpu).is_some_and(decodes));
+    let refused_decode_gpus = (gpus.iter())
+        .filter_map(|gpu| {
+            let reason = found(gpu)?.decode_refusal?;
+            Some(RefusedDecodeGpu {
+                name: gpu.name.clone(),
+                reason: reason.to_owned(),
+            })
+        })
+        .collect();
     let default_index = |encoder| {
         let passed =
             move |gpu: &&ListedGpu| found(gpu).is_some_and(|t| t.passed.contains(&encoder));
@@ -177,6 +209,7 @@ fn devices_of(gpus: &[ListedGpu], tried_gpus: Vec<TriedGpu>) -> Devices {
 
     let mut devices = Devices {
         decode_gpus,
+        refused_decode_gpus,
         ..Devices::default()
     };
     for gpu in gpus {
@@ -853,6 +886,7 @@ pub(super) mod tests {
             TriedGpu {
                 index: 0,
                 decodes_hevc: true,
+                decode_refusal: None,
                 vendor_id: Some(AMD_VENDOR_ID),
                 passed: vec![VideoEncoder::Amf, VideoEncoder::Vulkan],
                 refused: vec![(
@@ -863,6 +897,7 @@ pub(super) mod tests {
             TriedGpu {
                 index: 1,
                 decodes_hevc: true,
+                decode_refusal: None,
                 vendor_id: Some(NVIDIA_VENDOR_ID),
                 passed: vec![VideoEncoder::Nvenc, VideoEncoder::Vulkan],
                 refused: vec![(
@@ -906,6 +941,36 @@ pub(super) mod tests {
                 ("AMD Radeon(TM) Graphics", false),
                 ("NVIDIA GeForce RTX 3090", true)
             ]
+        );
+        assert!(devices.refused_decode_gpus.is_empty());
+    }
+
+    #[test]
+    fn a_gpu_whose_decode_trial_gives_wrong_frames_decodes_nothing_and_says_why() {
+        let gpus = amd_and_nvidia();
+        let tried = |index, decode_refusal| TriedGpu {
+            index,
+            decodes_hevc: true,
+            decode_refusal,
+            vendor_id: None,
+            passed: Vec::new(),
+            refused: Vec::new(),
+        };
+        let wrong = "decodes HEVC into wrong frames";
+        let devices = devices_of(&gpus, vec![tried(0, None), tried(1, Some(wrong))]);
+
+        // the RTX 3090 would decode by default. The platform's own decoder
+        // now does
+        let decode_gpus: Vec<(&str, bool)> = (devices.decode_gpus.iter())
+            .map(|gpu| (gpu.name.as_str(), gpu.decodes_by_default))
+            .collect();
+        assert_eq!(decode_gpus, [("AMD Radeon(TM) Graphics", false)]);
+        assert_eq!(
+            devices.refused_decode_gpus,
+            [RefusedDecodeGpu {
+                name: "NVIDIA GeForce RTX 3090".to_owned(),
+                reason: wrong.to_owned(),
+            }]
         );
     }
 

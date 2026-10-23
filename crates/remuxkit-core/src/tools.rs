@@ -141,7 +141,8 @@ impl Tools {
     }
 
     /// What this machine decodes and encodes on, from one survey of its
-    /// GPUs. It runs a one-frame trial of each encoder on each GPU
+    /// GPUs. It runs a one-frame trial of each encoder on each GPU, and a
+    /// two-frame decode trial of each GPU that decodes HEVC through Vulkan
     pub async fn devices(&self) -> Devices {
         let ffmpeg = self.ffmpeg.clone();
         tokio::task::spawn_blocking(move || survey_devices(&ffmpeg, &AtomicBool::new(false)))
@@ -163,7 +164,8 @@ pub fn platform_encoders() -> Vec<VideoEncoder> {
 /// How a job names the decoder of this platform's own hardware API, such
 /// as `VideoToolbox`. `DecodeOn::Default` decodes on it when no
 /// [`DecodeGpu`] has `decodes_by_default` set and
-/// [`Devices::platform_decoder_refusal`] is `None`. `CPU` on a platform
+/// [`Devices::platform_decoder_refusal`] is `None`. The CPU decodes in its
+/// place when a job finds that it does not open. `CPU` on a platform
 /// without such an API
 pub fn platform_decoder_name() -> &'static str {
     crate::backends::ffmpeg::platform_decoder_name()
@@ -186,10 +188,31 @@ impl DecodeGpu {
     }
 }
 
+/// A GPU whose Vulkan has what HEVC is decoded with, and that decodes no
+/// HEVC here
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedDecodeGpu {
+    /// The GPU's name, as the survey lists it
+    pub name: String,
+    /// Why no decode runs on it, such as its trial giving wrong frames
+    pub reason: String,
+}
+
+impl RefusedDecodeGpu {
+    /// How a frontend lists the GPU, as [`DecodeGpu::label`] does
+    pub fn label(&self) -> String {
+        vulkan_decoder_name(&self.name)
+    }
+}
+
 /// What this machine decodes and encodes on. One survey makes it
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Devices {
     pub decode_gpus: Vec<DecodeGpu>,
+    /// Each GPU whose Vulkan has what HEVC is decoded with, but that
+    /// decodes no HEVC here, with the reason. `DecodeOn::Default` passes
+    /// over it
+    pub refused_decode_gpus: Vec<RefusedDecodeGpu>,
     /// Each GPU and encoder whose one-frame trial passed. The GPUs come in
     /// the order of the survey's listing
     pub encode: Vec<EncodeDevice>,
@@ -197,7 +220,8 @@ pub struct Devices {
     pub refused: Vec<RefusedEncode>,
     /// Why the platform's own hardware decoder does not decode here.
     /// [`platform_decoder_name`] gives its name. `None` when no reason is
-    /// known. It is set even when a GPU decodes by default
+    /// known. A missing library or device is set even when a GPU decodes
+    /// by default. The decoder's trial runs only when none does
     pub platform_decoder_refusal: Option<String>,
 }
 

@@ -1,10 +1,13 @@
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
 
 use remuxkit_ffmpeg::decode;
 
 use super::platform_devices::{missing_libva_reason, render_node_paths};
-use super::{ListedGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_vulkan_probe};
+use super::{
+    ListedGpu, VulkanProbe, chosen_gpu, probe_log, read_gpu_probe, run_fed_probe, run_vulkan_probe,
+};
 use crate::job::JobError;
 use crate::tools::{DecodeGpu, DecodeOn, ToolProgram};
 
@@ -17,6 +20,35 @@ const NO_RENDER_NODE: &str = "/dev/dri has no render node";
 /// How the error line starts that ffmpeg prints when the decode's own
 /// device fails to open. ffmpeg then stops
 const DEVICE_SETUP_FAILED: &str = "Hardware device setup failed";
+
+/// Two 10-bit frames of HEVC, 384 by 216 pixels. NVDEC takes no HEVC
+/// picture under 144 pixels a side. x265 codes the 216 rows as 224, with
+/// a crop, so a trial takes in the decoder's crop too. ffmpeg wrote them
+/// from `-f lavfi -i testsrc2=size=384x216:rate=24,format=yuv420p10le`
+/// with `-c:v libx265 -preset ultrafast -x265-params
+/// info=0:keyint=2:bframes=0`
+const TRIAL_CLIP: &[u8] = include_bytes!("decode_trial.hevc");
+
+/// The MD5 of `TRIAL_CLIP`'s frames as ffmpeg's software decoder decodes
+/// them, in yuv420p10le
+const TRIAL_FRAMES_MD5: &str = "3d04020b8dd699dd8d938e71ed37e8a6";
+
+/// How the error line starts that ffmpeg prints when a decoder fails to
+/// set up for a stream. ffmpeg then decodes it on the CPU
+const HWACCEL_SETUP_FAILED: &str = "Failed setup for format";
+
+/// Why a decoder whose trial gave other frames than the CPU's does not
+/// decode here. It follows the decoder's name
+const WRONG_FRAMES: &str = "decodes 10-bit HEVC into frames other than the CPU's";
+
+/// Why a GPU whose Vulkan lacks what HEVC is decoded with does not decode
+/// here. It follows the GPU's name
+const NO_VULKAN_DECODE: &str = "decodes no HEVC through Vulkan";
+
+/// The verdicts of the decode trials this process ran: the ffmpeg that ran
+/// each, its decoder, and whether the frames were wrong. A trial that could
+/// not tell is left out, and runs again
+static TRIAL_VERDICTS: Mutex<Vec<(ToolProgram, HardwareDecoder, bool)>> = Mutex::new(Vec::new());
 
 /// A hardware API that ffmpeg decodes HEVC through
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -98,6 +130,24 @@ impl DecodingGpu {
 }
 
 impl HardwareDecoder {
+    /// A decode through Vulkan on `gpu` of the Vulkan listing `gpus`
+    fn vulkan(gpu: &ListedGpu, gpus: &[ListedGpu]) -> HardwareDecoder {
+        HardwareDecoder {
+            api: HardwareApi::Vulkan,
+            gpu: Some(DecodingGpu::of(gpu, gpus)),
+            name: vulkan_decoder_name(&gpu.name),
+        }
+    }
+
+    /// A decode through `api`, which picks the GPU itself
+    fn platform(api: HardwareApi) -> HardwareDecoder {
+        HardwareDecoder {
+            api,
+            gpu: None,
+            name: api.label().to_owned(),
+        }
+    }
+
     /// ffmpeg's arguments for the decoder. They go before `-i`
     pub(crate) fn args(&self) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec!["-hwaccel".into(), self.api.ffmpeg_name().into()];
@@ -233,10 +283,12 @@ pub(crate) fn step_decoder(
 /// picked. With `DecodeOn::Default` it runs on the first discrete GPU,
 /// else on the first GPU. Without a Vulkan GPU that decodes HEVC, it is
 /// Direct3D 11 on Windows and VA-API on Linux. The API then picks the
-/// GPU. On macOS it is VideoToolbox, which ignores `name`. Fails when
-/// `name` matches no GPU Vulkan lists, or a GPU whose Vulkan does not
-/// decode HEVC, or the names of GPUs that are not twins. Once `cancel` is
-/// set, a running probe stops and counts as failed
+/// GPU. On macOS it is VideoToolbox, which ignores `name`. A decoder
+/// whose trial gives wrong frames is passed over, as a GPU that decodes
+/// no HEVC is. Fails when `name` matches no GPU Vulkan lists, or a GPU
+/// whose Vulkan does not decode HEVC or decodes it wrong, or the names of
+/// GPUs that are not twins. Once `cancel` is set, a running probe stops
+/// and counts as failed
 pub(crate) fn hardware_decoder(
     ffmpeg: &ToolProgram,
     decode_on: &DecodeOn,
@@ -255,19 +307,15 @@ pub(crate) fn hardware_decoder(
     let listed = run_vulkan_probe(ffmpeg, None, cancel).filter(|listed| !listed.gpus.is_empty());
     if let Some(listed) = &listed {
         let chosen = chosen_gpu(&listed.gpus, gpu)?;
-        let decodes_hevc = vulkan_decodes_hevc(ffmpeg, listed, chosen, cancel);
-
-        if !decodes_hevc && let Some(gpu) = gpu {
-            return Err(format!(
-                "the GPU named {gpu:?} decodes no HEVC through Vulkan"
-            ));
-        }
-        if decodes_hevc {
-            return Ok(Some(HardwareDecoder {
-                api: HardwareApi::Vulkan,
-                gpu: Some(DecodingGpu::of(chosen, &listed.gpus)),
-                name: vulkan_decoder_name(&chosen.name),
-            }));
+        let refusal = match vulkan_decodes_hevc(ffmpeg, listed, chosen, cancel) {
+            true => vulkan_decode_refusal(ffmpeg, listed, chosen, cancel),
+            false => Some(NO_VULKAN_DECODE),
+        };
+        match (refusal, gpu) {
+            (None, _) => return Ok(Some(HardwareDecoder::vulkan(chosen, &listed.gpus))),
+            (Some(reason), Some(gpu)) => return Err(format!("the GPU named {gpu:?} {reason}")),
+            // the platform's own decoder takes over
+            (Some(_), None) => {}
         }
     } else if let Some(gpu) = gpu {
         return Err(format!(
@@ -350,9 +398,9 @@ pub(crate) fn device_setup_failed(errors: &[String]) -> bool {
 }
 
 /// The decoder of this platform's own hardware API. The API picks the
-/// GPU. `None` on a platform without such an API, or when ffmpeg opens no
-/// device of it. It is `None` without a probe when
-/// `platform_decoder_refusal` gives a reason
+/// GPU. `None` on a platform without such an API, when ffmpeg opens no
+/// device of it, or when its trial gives wrong frames. It is `None`
+/// without a probe when `platform_decoder_refusal` gives a reason
 fn platform_decoder(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Option<HardwareDecoder> {
     let api = platform_api()?;
     if platform_decoder_refusal().is_some() {
@@ -360,18 +408,113 @@ fn platform_decoder(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Option<Hardwar
     }
 
     let opens = probe_log(ffmpeg, api.ffmpeg_name(), "error", cancel).is_some();
+    let decoder = HardwareDecoder::platform(api);
 
-    opens.then(|| HardwareDecoder {
-        api,
-        gpu: None,
-        name: api.label().to_owned(),
-    })
+    (opens && !gives_wrong_frames(ffmpeg, &decoder, cancel)).then_some(decoder)
+}
+
+/// Why the decoder of this platform's own hardware API does not decode
+/// here: `platform_decoder_refusal`'s reason, else its trial's. `None`
+/// when neither gives one
+pub(super) fn tried_platform_decoder_refusal(
+    ffmpeg: &ToolProgram,
+    cancel: &AtomicBool,
+) -> Option<&'static str> {
+    if let Some(reason) = platform_decoder_refusal() {
+        return Some(reason);
+    }
+
+    let decoder = HardwareDecoder::platform(platform_api()?);
+
+    gives_wrong_frames(ffmpeg, &decoder, cancel).then_some(WRONG_FRAMES)
+}
+
+/// Why the Vulkan of `gpu`, which has what HEVC is decoded with, does not
+/// decode HEVC here. `listed` is the probe whose list holds `gpu`. `None`
+/// when its trial gives the CPU's frames, or cannot tell
+pub(super) fn vulkan_decode_refusal(
+    ffmpeg: &ToolProgram,
+    listed: &VulkanProbe,
+    gpu: &ListedGpu,
+    cancel: &AtomicBool,
+) -> Option<&'static str> {
+    let decoder = HardwareDecoder::vulkan(gpu, &listed.gpus);
+
+    gives_wrong_frames(ffmpeg, &decoder, cancel).then_some(WRONG_FRAMES)
+}
+
+/// Whether `decoder` decodes `TRIAL_CLIP` into other frames than ffmpeg's
+/// software decoder makes of it. On Intel's Windows driver 32.0.101.8826,
+/// ffmpeg's Vulkan copied frames out of the GPU as zeros, and logged
+/// nothing. Frames a decoder drops count as wrong. `false` when the trial
+/// cannot tell, and a job's decode then shows whether the decoder works.
+/// The verdict of a trial that could tell is kept for the rest of the
+/// process
+fn gives_wrong_frames(
+    ffmpeg: &ToolProgram,
+    decoder: &HardwareDecoder,
+    cancel: &AtomicBool,
+) -> bool {
+    let verdicts = || {
+        TRIAL_VERDICTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    };
+    let kept = (verdicts().iter())
+        .find(|(program, tried, _)| program == ffmpeg && tried == decoder)
+        .map(|&(_, _, wrong)| wrong);
+    if let Some(wrong) = kept {
+        return wrong;
+    }
+
+    let args = decode_trial_args(decoder.args());
+    let run = run_fed_probe(ffmpeg, &args, Some(TRIAL_CLIP), cancel);
+    let Some(wrong) = run.and_then(|run| wrong_frames_in_log(&run.log)) else {
+        return false;
+    };
+    verdicts().push((ffmpeg.clone(), decoder.clone(), wrong));
+
+    wrong
+}
+
+/// The arguments of a run that decodes `TRIAL_CLIP` from stdin with the
+/// decoder `decoder_args` pick, and logs the MD5 of its frames
+fn decode_trial_args(decoder_args: Vec<OsString>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-v", "level+error"].map(OsString::from).into();
+    args.extend(decoder_args);
+    let input = ["-f", "hevc", "-i", "pipe:0", "-map", "0:v:0"];
+    let frames = ["-c:v", "rawvideo", "-pix_fmt", "yuv420p10le"];
+    let hash = ["-f", "md5", "pipe:2"];
+    args.extend(
+        input
+            .into_iter()
+            .chain(frames)
+            .chain(hash)
+            .map(OsString::from),
+    );
+
+    args
+}
+
+/// Whether the trial whose log is `log` gave other frames than
+/// `TRIAL_FRAMES_MD5`. The MD5 muxer logs `MD5=` and the hash. `None` when
+/// the log cannot tell: it has no MD5, as when ffmpeg fails to open the
+/// device or is stopped, or the decoder failed to set up and the CPU
+/// decoded the clip
+fn wrong_frames_in_log(log: &str) -> Option<bool> {
+    if log.contains(HWACCEL_SETUP_FAILED) {
+        return None;
+    }
+    let md5 = (log.lines()).find_map(|line| line.trim().strip_prefix("MD5="))?;
+
+    Some(md5 != TRIAL_FRAMES_MD5)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::gpu;
     use super::*;
+    use crate::backends::ffmpeg::encode_args::tests::strs;
 
     #[test]
     fn a_decode_on_the_cpu_needs_no_ffmpeg() {
@@ -462,5 +605,49 @@ mod tests {
         let twins_before = |at: usize| DecodingGpu::of(&gpus[at], &gpus).identity.twins_before;
 
         assert_eq!([0, 1, 2].map(twins_before), [0, 0, 1]);
+    }
+
+    #[test]
+    fn the_trial_clips_frames_decoded_on_the_cpu_have_the_kept_md5() {
+        let not_cancelled = AtomicBool::new(false);
+        let args = decode_trial_args(Vec::new());
+        let ffmpeg = crate::testing::ffmpeg();
+        let run = run_fed_probe(&ffmpeg, &args, Some(TRIAL_CLIP), &not_cancelled);
+        let run = run.expect("the trial runs");
+
+        assert!(run.succeeded, "{}", run.log);
+        assert_eq!(wrong_frames_in_log(&run.log), Some(false), "{}", run.log);
+    }
+
+    #[test]
+    fn a_trial_gives_wrong_frames_when_it_logs_another_md5() {
+        // Intel's Vulkan on driver 32.0.101.8826
+        let zeros = "MD5=ea8743052a822e688016b669900b6eca\n";
+        assert_eq!(wrong_frames_in_log(zeros), Some(true));
+        let right = format!("MD5={TRIAL_FRAMES_MD5}\r\n");
+        assert_eq!(wrong_frames_in_log(&right), Some(false));
+
+        // a trial whose device did not open, or that ended early, logs no
+        // MD5 and cannot tell
+        let failed = "[hevc @ 000001] [error] Hardware device setup failed for decoder\n";
+        assert_eq!(wrong_frames_in_log(failed), None);
+        assert_eq!(wrong_frames_in_log(""), None);
+        // nor can a trial that the CPU decoded in the decoder's place
+        let fell_back = format!(
+            "[hevc @ 000001] [error] Failed setup for format vulkan: hwaccel initialisation \
+             returned error.\n{right}"
+        );
+        assert_eq!(wrong_frames_in_log(&fell_back), None);
+    }
+
+    #[test]
+    fn a_trial_decodes_the_clip_from_stdin_and_logs_its_md5() {
+        let gpus = [gpu(1, "Intel(R) Graphics", false, 0x7d41)];
+        let decoder = HardwareDecoder::vulkan(&gpus[0], &gpus);
+        assert_eq!(
+            strs(&decode_trial_args(decoder.args())).join(" "),
+            "-v level+error -hwaccel vulkan -hwaccel_device 1 -f hevc -i pipe:0 -map 0:v:0 \
+             -c:v rawvideo -pix_fmt yuv420p10le -f md5 pipe:2"
+        );
     }
 }

@@ -32,8 +32,9 @@ impl std::fmt::Display for DecodeOnChoice {
 }
 
 /// The picker of what decodes measured, encoded and baked tracks, and of
-/// what measures HDR10+. The platform's own decoder shows dimmed below the
-/// picker when the CPU decodes in its place. Its tooltip gives the reason
+/// what measures HDR10+. Each GPU whose decode is refused shows dimmed
+/// below the picker. So does the platform's own decoder when the CPU
+/// decodes in its place. The tooltip of each gives the reason
 pub(super) fn decode_on_picker<'a>(
     focus: &Focus,
     facts: DecodeOnFacts<'_>,
@@ -50,8 +51,12 @@ pub(super) fn decode_on_picker<'a>(
         "decodes measured, encoded and baked tracks · picks what measures HDR10+ · CPU is slower",
     );
 
-    let refused = (refusal.filter(|_| cpu_by_default(gpus, refusal)))
+    let refused_gpus = (facts.devices.iter())
+        .flat_map(|devices| &devices.refused_decode_gpus)
+        .map(|refused| super::refusal_line(refused.label(), refused.reason.clone()));
+    let refused_platform = (refusal.filter(|_| cpu_by_default(gpus, refusal)))
         .map(|reason| super::refusal_line(platform_decoder_name().to_owned(), reason.to_owned()));
+    let refused = refused_gpus.chain(refused_platform);
 
     super::labelled_above("Decode on", column![list].extend(refused).spacing(6))
 }

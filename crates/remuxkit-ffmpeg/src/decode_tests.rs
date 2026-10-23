@@ -42,19 +42,23 @@ fn test_source(dir: &Path, container: Container) -> PathBuf {
 }
 
 /// The frames the command line decodes from `source`, yuv420p10le one after
-/// another. `filters` run on the decoded picture
-fn command_line_frames(source: &Path, container: Container, filters: Option<&str>) -> Vec<u8> {
+/// another. `filters` run on the decoded picture. `hwaccel` names the
+/// hardware API that decodes, where the CPU does not
+fn command_line_frames(
+    source: &Path,
+    container: Container,
+    filters: Option<&str>,
+    hwaccel: Option<&str>,
+) -> Vec<u8> {
     let mut command = Command::new(TEST_HELPER);
     command
         .arg(LinkedTool::Ffmpeg.selector())
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-f",
-            ffmpeg_format(container),
-            "-i",
-        ])
+        .args(["-nostdin", "-v", "error"]);
+    if let Some(hwaccel) = hwaccel {
+        command.args(["-hwaccel", hwaccel]);
+    }
+    command
+        .args(["-f", ffmpeg_format(container), "-i"])
         .arg(source)
         .args(["-map", "0:v:0"]);
     if let Some(filters) = filters {
@@ -115,7 +119,7 @@ fn assert_decodes_as_the_command_line(
     let dir = tempfile::tempdir().unwrap();
     let source = test_source(dir.path(), container);
 
-    let expected = command_line_frames(&source, container, filters);
+    let expected = command_line_frames(&source, container, filters, None);
     let (decoded, stats) = shim_frames(File::open(&source).unwrap(), container, filters).unwrap();
 
     assert_eq!(decoded.len(), FRAMES * frame_len(width, height));
@@ -190,6 +194,21 @@ fn a_failed_read_ends_the_decode_with_its_error() {
 }
 
 /// The hardware APIs ffmpeg decodes HEVC through on this platform
+/// Whether the command line, decoding the Matroska `source` through `api`,
+/// gives the frames it gives on the CPU. Intel's Windows driver
+/// 32.0.101.8826 gave frames of zeros through Vulkan
+fn command_line_decodes_right(source: &Path, api: HardwareApi) -> bool {
+    let hwaccel = match api {
+        HardwareApi::Vulkan => "vulkan",
+        HardwareApi::D3d11va => "d3d11va",
+        HardwareApi::Vaapi => "vaapi",
+        HardwareApi::VideoToolbox => "videotoolbox",
+    };
+    let through_api = command_line_frames(source, Container::Matroska, None, Some(hwaccel));
+
+    through_api == command_line_frames(source, Container::Matroska, None, None)
+}
+
 fn platform_apis() -> &'static [HardwareApi] {
     if cfg!(target_os = "macos") {
         &[HardwareApi::VideoToolbox]
@@ -247,8 +266,9 @@ fn a_hardware_decode_gives_the_command_lines_frames() {
             };
             let (mut decoder, opened) =
                 Decoder::open(&config, File::open(&source).unwrap()).unwrap();
-            // this machine has no such device
-            if opened.device_error.is_some() {
+            // this machine has no such device, or a driver whose own decode
+            // gives other frames, which proves nothing about the shim
+            if opened.device_error.is_some() || !command_line_decodes_right(&source, api) {
                 continue;
             }
 
@@ -270,7 +290,7 @@ fn a_hardware_decode_gives_the_command_lines_frames() {
             };
             assert!(layouts.iter().all(|&layout| layout == expected), "{api:?}");
 
-            let expected = command_line_frames(&source, Container::Matroska, filters);
+            let expected = command_line_frames(&source, Container::Matroska, filters, None);
             let context = format!("{api:?} with {filters:?}");
             assert!(
                 decoded == expected,

@@ -109,9 +109,10 @@ enum Cli {
 
     /// List what this machine decodes and encodes on
     ///
-    /// Each GPU encoder is tried on each GPU with one frame. `--decode-on`
-    /// takes `cpu`, or any part of one listed GPU's name. `--encode-gpu`
-    /// takes an encoder and any part of a listed GPU's name.
+    /// Each GPU encoder is tried on each GPU with one frame. Each GPU's
+    /// decode is tried on a two-frame 10-bit clip. `--decode-on` takes
+    /// `cpu`, or any part of one listed GPU's name. `--encode-gpu` takes an
+    /// encoder and any part of a listed GPU's name.
     Devices {
         #[command(flatten)]
         tools: ToolArgs,
@@ -148,7 +149,9 @@ struct ToolArgs {
 
     /// What decodes a track for a measurement, an encode or a bake. `cpu` is
     /// the CPU. Any part of a GPU's name picks that GPU. The `devices`
-    /// command lists the GPUs. By default the first discrete GPU decodes.
+    /// command lists the GPUs. By default the first discrete GPU decodes. A
+    /// GPU whose trial decodes a test clip into wrong frames is passed over.
+    /// Direct3D 11 or VA-API then decodes, and `devices` shows why.
     /// On macOS VideoToolbox picks the GPU, so the value can only be `cpu`.
     /// An HDR10+ measurement runs on the GPU that decodes through Vulkan.
     /// Through another API, or on the CPU, the first discrete GPU measures.
