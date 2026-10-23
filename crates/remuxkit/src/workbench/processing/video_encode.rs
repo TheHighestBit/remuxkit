@@ -122,7 +122,7 @@ fn offered_presets(encoder: VideoEncoder, codec: VideoCodec) -> Vec<Preset> {
 /// codecs remuxkit offers on `encoder` on this platform
 fn offered_codecs(encoder: VideoEncoder, device: Option<&EncodeDevice>) -> Vec<VideoCodec> {
     match device {
-        Some(device) => device.codecs.clone(),
+        Some(device) => device.codecs.iter().map(|encoded| encoded.codec).collect(),
         None => (VideoCodec::ALL.into_iter())
             .filter(|&codec| encoder.offers(codec))
             .collect(),
@@ -392,12 +392,12 @@ pub(super) fn view<'a>(
     let codec = super::picker(focus, CODEC, codecs, Some(encode.codec), move |codec| {
         edit(VideoEdit::Codec(codec))
     });
-    // a GPU's scale is HEVC's, the one codec it encodes. The CPU's depends
-    // on the codec
     let encoder_scale = encode.encoder.quality_scale(encode.codec);
     // the row and CHANGES name the quality with the encoder's word
     let word = encoder_scale.word;
-    let scale = device.map_or(encoder_scale, |device| device.quality_scale.clone());
+    // a codec the device does not encode keeps the encoder's own scale
+    let device_scale = device.and_then(|device| device.quality_scale(encode.codec));
+    let scale = device_scale.cloned().unwrap_or(encoder_scale);
     let quality = quality_field(focus, encode, &scale, move |quality| {
         edit(VideoEdit::Quality(quality))
     });
@@ -480,6 +480,7 @@ pub(super) fn view<'a>(
 mod tests {
     use remuxkit_core::probe::Track;
     use remuxkit_core::testing::hdr10;
+    use remuxkit_core::tools::DeviceCodec;
 
     use super::*;
 
@@ -594,15 +595,16 @@ mod tests {
         let qsv_av1 = offered_codecs(VideoEncoder::Qsv, None).contains(&VideoCodec::Av1);
         assert_eq!(qsv_av1, cfg!(windows));
         // a GPU whose trial of AV1 passed
+        let on_qsv = |codec| DeviceCodec::own(VideoEncoder::Qsv, codec);
         let device = EncodeDevice {
             gpu: Some("GPU".to_owned()),
-            encoder: VideoEncoder::Nvenc,
-            codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
-            quality_scale: VideoEncoder::Nvenc.quality_scale(VideoCodec::Hevc),
+            encoder: VideoEncoder::Qsv,
+            codecs: vec![on_qsv(VideoCodec::Hevc), on_qsv(VideoCodec::Av1)],
+            refused_codecs: Vec::new(),
             encodes_by_default: true,
         };
         assert_eq!(
-            offered_codecs(VideoEncoder::Nvenc, Some(&device)),
+            offered_codecs(VideoEncoder::Qsv, Some(&device)),
             [VideoCodec::Hevc, VideoCodec::Av1]
         );
     }

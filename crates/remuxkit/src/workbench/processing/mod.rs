@@ -183,6 +183,8 @@ pub(super) fn edited(
             video.encode = on
                 .then(|| video_encode::starting_encode(starts_on.encoder, starts_on.quality_start));
         }
+        // TODO: a pick's start is HEVC's. An AV1 encode takes it too, and
+        // an AV1 encode moved to a GPU without AV1 keeps AV1
         VideoEdit::EncodeOn(pick, shown_start) => with_encode(&mut video, |encode| {
             if encode.encoder != pick.encoder {
                 *encode =

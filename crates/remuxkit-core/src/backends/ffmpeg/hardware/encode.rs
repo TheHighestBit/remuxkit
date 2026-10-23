@@ -7,13 +7,15 @@ use super::platform_devices::{
     AMD_VENDOR_ID, INTEL_VENDOR_ID, NVIDIA_VENDOR_ID, PlatformDevice, gpu_vendor_id,
     missing_libva_reason, render_node_paths,
 };
-use super::{ListedGpu, Platform, VulkanProbe, default_gpu, list_gpus, read_gpu_probe, run_probe};
+use super::{
+    ListedGpu, Platform, ProbeRun, VulkanProbe, default_gpu, list_gpus, read_gpu_probe, run_probe,
+};
 use crate::backends::ffmpeg::log::LogLine;
 use crate::backends::ffmpeg::video_encoder_args::{
     ENCODE_DEVICE, device_args, encoder_args, gpu_frame_filters,
 };
 use crate::spec::{QualityScale, VideoCodec, VideoEncode, VideoEncoder};
-use crate::tools::{Devices, EncodeDevice, RefusedEncode, ToolProgram};
+use crate::tools::{DeviceCodec, Devices, EncodeDevice, RefusedCodec, RefusedEncode, ToolProgram};
 
 /// One gray frame of 640 by 384 pixels, the trial's picture. 640 is a
 /// multiple of 64, RADV's HEVC width alignment. RADV's largest minimum
@@ -38,6 +40,23 @@ const NO_VULKAN_ENCODE: &str = "no Vulkan HEVC encode in this driver";
 /// The reason of a trial whose ffmpeg did not start, outlasted
 /// `PROBE_TIMEOUT` or was cancelled
 const TRIAL_STOPPED: &str = "the trial did not finish";
+
+/// The first VPL runtime whose Quick Sync writes HDR10's static values
+/// into AV1. Before it, ffmpeg's `av1_qsv` leaves them out, and logs
+/// nothing
+const FIRST_VPL_WRITING_AV1_HDR10: (u16, u16) = (2, 11);
+
+/// How Quick Sync's verbose log names its VPL runtime's version:
+/// `Initialize MFX session: implementation version is 2.16`. The line
+/// ahead of it, `the required implementation version is 1.3`, names the
+/// least version ffmpeg asks for, not the runtime's
+const VPL_RUNTIME_LINE: &str = "Initialize MFX session: implementation version is ";
+
+/// The reason of Quick Sync's AV1 when its trial's log names no VPL
+/// runtime. Whether the runtime writes HDR10's static values into AV1 is
+/// then unknown
+const NO_VPL_RUNTIME: &str =
+    "the trial named no VPL runtime, so whether it writes HDR10 values into AV1 is unknown";
 
 /// What a trial that passed read from its log
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,23 +95,34 @@ struct TriedGpu {
     decodes_hevc: bool,
     /// The PCI vendor id, from the GPU's device, else from its name
     vendor_id: Option<u16>,
-    /// The encoders whose trial passed
-    passed: Vec<VideoEncoder>,
+    /// The encoders whose trial of HEVC passed
+    passed: Vec<PassedEncoder>,
     /// The encoders that cannot encode on it, each with the reason
     refused: Vec<(VideoEncoder, String)>,
 }
 
+/// An encoder whose trial of HEVC passed on a GPU
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PassedEncoder {
+    encoder: VideoEncoder,
+    /// HEVC, then AV1 where its trial passed
+    codecs: Vec<VideoCodec>,
+    /// The codecs refused after HEVC's trial passed, each with the reason
+    refused_codecs: Vec<RefusedCodec>,
+}
+
 /// What this machine decodes and encodes on. The survey lists the GPUs as
 /// `list_gpus` does, each with its device in the platform's own device
-/// space. It then runs a one-frame trial of each encoder on each GPU. Each
-/// GPU is tried on a thread of its own. The encoders of one GPU are tried
-/// in turn. On macOS the survey lists no GPU. It runs VideoToolbox's trial
+/// space. It then runs a one-frame trial of each encoder on each GPU, of
+/// HEVC, then of AV1 where `av1_trial_allowed` allows it. Each GPU is
+/// tried on a thread of its own. The encoders of one GPU are tried in
+/// turn. On macOS the survey lists no GPU. It runs VideoToolbox's trial
 /// alone. Once `cancel` is set, a running probe stops and counts as failed
 pub(crate) fn survey_devices(ffmpeg: &ToolProgram, cancel: &AtomicBool) -> Devices {
     let platform = Platform::current();
     if platform == Platform::MacOs {
         let encoder = VideoEncoder::VideoToolbox;
-        let outcome = trial(ffmpeg, encoder, &[], cancel).map(|_| ());
+        let outcome = trial(ffmpeg, encoder, VideoCodec::Hevc, &[], cancel).map(|_| ());
         return videotoolbox_devices(outcome);
     }
 
@@ -145,33 +175,97 @@ fn tried_gpu(
         }
         None => (false, VulkanEncode::Unlisted),
     };
-    let mut tried = TriedGpu {
+    let vendor_id = gpu_vendor_id(gpu, device);
+    let to_try = candidates(platform, gpu, vulkan_encode, device, missing_libva_reason());
+    let run_trial = |encoder, codec, init: &[String]| trial(ffmpeg, encoder, codec, init, cancel);
+    let (passed, refused) = tried_encoders(platform, vendor_id, to_try, run_trial);
+
+    TriedGpu {
         index: gpu.index,
         decodes_hevc,
-        vendor_id: gpu_vendor_id(gpu, device),
-        passed: Vec::new(),
-        refused: Vec::new(),
-    };
-    let to_try = candidates(platform, gpu, vulkan_encode, device, missing_libva_reason());
+        vendor_id,
+        passed,
+        refused,
+    }
+}
+
+/// The encoders of `to_try`, the candidates of one GPU of `vendor_id` on
+/// `platform`, that passed, then those refused, each with the reason.
+/// `run_trial` runs each trial. An encoder whose trial of HEVC passes is
+/// tried with AV1 where `av1_trial_allowed` allows it. One whose device
+/// does not open, or whose HEVC fails, is refused whole, with no other
+/// trial
+fn tried_encoders(
+    platform: Platform,
+    vendor_id: Option<u16>,
+    to_try: Vec<Candidate>,
+    mut run_trial: impl FnMut(VideoEncoder, VideoCodec, &[String]) -> Result<PassedTrial, String>,
+) -> (Vec<PassedEncoder>, Vec<(VideoEncoder, String)>) {
+    let (mut passed, mut refused) = (Vec::new(), Vec::new());
     for Candidate { encoder, init } in to_try {
-        match init.and_then(|init| trial(ffmpeg, encoder, &init, cancel)) {
-            Ok(_) => tried.passed.push(encoder),
-            Err(reason) => tried.refused.push((encoder, reason)),
+        let hevc = init.and_then(|init| run_trial(encoder, VideoCodec::Hevc, &init).map(|_| init));
+        let init = match hevc {
+            Ok(init) => init,
+            Err(reason) => {
+                refused.push((encoder, reason));
+                continue;
+            }
+        };
+
+        let mut entry = PassedEncoder {
+            encoder,
+            codecs: vec![VideoCodec::Hevc],
+            refused_codecs: Vec::new(),
+        };
+        if av1_trial_allowed(encoder, platform, vendor_id) {
+            match run_trial(encoder, VideoCodec::Av1, &init) {
+                Ok(_) => entry.codecs.push(VideoCodec::Av1),
+                Err(reason) => entry.refused_codecs.push(RefusedCodec {
+                    codec: VideoCodec::Av1,
+                    reason,
+                }),
+            }
         }
+        passed.push(entry);
     }
 
-    tried
+    (passed, refused)
+}
+
+/// Whether the survey tries the AV1 of `encoder` on a GPU of `vendor_id`
+/// on `platform`. Only AV1 that remuxkit offers on the platform is tried,
+/// on a GPU `av1_fits_vendor` allows
+pub(super) fn av1_trial_allowed(
+    encoder: VideoEncoder,
+    platform: Platform,
+    vendor_id: Option<u16>,
+) -> bool {
+    av1_fits_vendor(encoder, vendor_id) && encoder.offered_on(VideoCodec::Av1, platform)
+}
+
+/// Whether the AV1 of `encoder` is tried on a GPU of `vendor_id`, the GPU's
+/// PCI vendor id. It is tried on a GPU the encoder fits. VA-API's is tried
+/// on an Intel GPU alone, whose driver has AV1's ICQ. No AV1 is tried on a
+/// GPU whose vendor is unknown
+fn av1_fits_vendor(encoder: VideoEncoder, vendor_id: Option<u16>) -> bool {
+    match encoder {
+        VideoEncoder::Vaapi => vendor_id == Some(INTEL_VENDOR_ID),
+        _ => vendor_id.is_some() && encoder_fits_vendor(encoder, vendor_id),
+    }
 }
 
 /// The devices of `gpus`, a listing of `list_gpus`, from what the survey
 /// found on each. An encoder's default GPU is the first discrete GPU whose
-/// trial passed, else the first GPU whose trial passed
+/// trial of HEVC passed, else the first GPU whose trial of HEVC passed
 fn devices_of(gpus: &[ListedGpu], tried_gpus: Vec<TriedGpu>) -> Devices {
     let found = |gpu: &ListedGpu| tried_gpus.iter().find(|entry| entry.index == gpu.index);
     let decode_gpus = decode_gpus(gpus, |gpu| found(gpu).is_some_and(|t| t.decodes_hevc));
     let default_index = |encoder| {
-        let passed =
-            move |gpu: &&ListedGpu| found(gpu).is_some_and(|t| t.passed.contains(&encoder));
+        let passed = move |gpu: &&ListedGpu| {
+            let passed_on =
+                |tried: &TriedGpu| (tried.passed.iter()).any(|passed| passed.encoder == encoder);
+            found(gpu).is_some_and(passed_on)
+        };
         default_gpu(gpus.iter().filter(passed)).map(|gpu| gpu.index)
     };
 
@@ -184,15 +278,20 @@ fn devices_of(gpus: &[ListedGpu], tried_gpus: Vec<TriedGpu>) -> Devices {
             continue;
         };
 
-        devices
-            .encode
-            .extend(tried.passed.iter().map(|&encoder| EncodeDevice {
+        devices.encode.extend(tried.passed.iter().map(|passed| {
+            let encoder = passed.encoder;
+            let codecs = (passed.codecs.iter()).map(|&codec| DeviceCodec {
+                codec,
+                quality_scale: device_quality_scale(encoder, codec, tried.vendor_id),
+            });
+            EncodeDevice {
                 gpu: Some(gpu.name.clone()),
                 encoder,
-                codecs: vec![VideoCodec::Hevc],
-                quality_scale: device_quality_scale(encoder, tried.vendor_id),
+                codecs: codecs.collect(),
+                refused_codecs: passed.refused_codecs.clone(),
                 encodes_by_default: default_index(encoder) == Some(gpu.index),
-            }));
+            }
+        }));
         devices
             .refused
             .extend(tried.refused.iter().map(|(encoder, reason)| RefusedEncode {
@@ -235,8 +334,8 @@ fn videotoolbox_devices(outcome: Result<(), String>) -> Devices {
         Ok(()) => devices.encode.push(EncodeDevice {
             gpu: None,
             encoder,
-            codecs: vec![VideoCodec::Hevc],
-            quality_scale: encoder.quality_scale(VideoCodec::Hevc),
+            codecs: vec![DeviceCodec::own(encoder, VideoCodec::Hevc)],
+            refused_codecs: Vec::new(),
             encodes_by_default: true,
         }),
         Err(reason) => devices.refused.push(RefusedEncode {
@@ -348,15 +447,19 @@ pub(super) fn libva_refusal(
     missing_libva.filter(|_| platform == Platform::Linux && needs_libva)
 }
 
-/// The scale of `encoder`'s quality for HEVC on a GPU of `vendor_id`.
-/// VA-API on an Intel GPU encodes at ICQ, on Quick Sync's scale. Elsewhere
-/// it is the encoder's own
-fn device_quality_scale(encoder: VideoEncoder, vendor_id: Option<u16>) -> QualityScale {
-    match (encoder, vendor_id) {
-        (VideoEncoder::Vaapi, Some(INTEL_VENDOR_ID)) => {
+/// The scale of `encoder`'s quality for `codec` on a GPU of `vendor_id`.
+/// VA-API's HEVC on an Intel GPU encodes at ICQ, on Quick Sync's scale.
+/// Elsewhere it is the encoder's own
+fn device_quality_scale(
+    encoder: VideoEncoder,
+    codec: VideoCodec,
+    vendor_id: Option<u16>,
+) -> QualityScale {
+    match (encoder, codec, vendor_id) {
+        (VideoEncoder::Vaapi, VideoCodec::Hevc, Some(INTEL_VENDOR_ID)) => {
             VideoEncoder::Qsv.quality_scale(VideoCodec::Hevc)
         }
-        _ => encoder.quality_scale(VideoCodec::Hevc),
+        _ => encoder.quality_scale(codec),
     }
 }
 
@@ -367,35 +470,89 @@ fn init_args(devices: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Runs the one-frame trial of `encoder` on the device `init` opens.
-/// `Err` holds why it failed. A failed trial whose log names no reason
-/// runs once more without `-profile`. Given the profile, AMD's Vulkan
-/// driver logs no line that says why
+/// Runs the one-frame trial of `encoder` encoding `codec` on the device
+/// `init` opens. `Err` holds why it failed. A failed trial that had a
+/// `-profile`, and whose log names no reason, runs once more without it.
+/// Given the profile, AMD's Vulkan driver logs no line that says why.
+/// Quick Sync's AV1 is refused on a VPL runtime that writes no static
+/// HDR10 values into AV1
 pub(super) fn trial(
     ffmpeg: &ToolProgram,
     encoder: VideoEncoder,
+    codec: VideoCodec,
     init: &[String],
     cancel: &AtomicBool,
 ) -> Result<PassedTrial, String> {
-    let ffmpeg_encoder =
-        (encoder.ffmpeg_encoder(VideoCodec::Hevc)).expect("every GPU encoder encodes HEVC");
-    let Some(run) = run_probe(ffmpeg, &trial_args(encoder, init, true), cancel) else {
+    trial_with(encoder, codec, init, |args| run_probe(ffmpeg, args, cancel))
+}
+
+/// `trial`, with `run` running each of its ffmpeg runs
+fn trial_with(
+    encoder: VideoEncoder,
+    codec: VideoCodec,
+    init: &[String],
+    mut run: impl FnMut(&[OsString]) -> Option<ProbeRun>,
+) -> Result<PassedTrial, String> {
+    let ffmpeg_encoder = (encoder.ffmpeg_encoder(codec)).expect("a tried encode has an encoder");
+    let args = trial_args(encoder, codec, init, true);
+    let Some(first) = run(&args) else {
         return Err(TRIAL_STOPPED.to_owned());
     };
-    if run.succeeded {
+    if first.succeeded {
+        if let Some(reason) = vpl_refusal(encoder, codec, &first.log) {
+            return Err(reason);
+        }
         return Ok(PassedTrial {
-            vulkan_quality_levels: vulkan_quality_levels(&run.log),
+            vulkan_quality_levels: vulkan_quality_levels(&first.log),
         });
     }
 
-    if let Some(reason) = trial_reason(&run.log, ffmpeg_encoder) {
+    if let Some(reason) = trial_reason(&first.log, ffmpeg_encoder) {
         return Err(reason);
     }
 
-    let rerun = run_probe(ffmpeg, &trial_args(encoder, init, false), cancel);
-    let reason = rerun.and_then(|run| trial_reason(&run.log, ffmpeg_encoder));
+    // an encode that takes no profile, as a GPU's AV1, would only run the
+    // same arguments again
+    let without_profile = trial_args(encoder, codec, init, false);
+    let rerun = (without_profile != args)
+        .then(|| run(&without_profile))
+        .flatten();
+    let reason = rerun.and_then(|rerun| trial_reason(&rerun.log, ffmpeg_encoder));
 
     Err(reason.unwrap_or_else(|| format!("{ffmpeg_encoder} failed to open")))
+}
+
+/// Why Quick Sync's AV1 is refused, from the verbose log of a trial that
+/// passed: its VPL runtime writes no static HDR10 values into AV1, or the
+/// log names no runtime. `None` for another encoder or codec
+fn vpl_refusal(encoder: VideoEncoder, codec: VideoCodec, log: &str) -> Option<String> {
+    if (encoder, codec) != (VideoEncoder::Qsv, VideoCodec::Av1) {
+        return None;
+    }
+
+    let Some((major, minor)) = vpl_runtime_version(log) else {
+        return Some(NO_VPL_RUNTIME.to_owned());
+    };
+    let (first_major, first_minor) = FIRST_VPL_WRITING_AV1_HDR10;
+
+    ((major, minor) < (first_major, first_minor)).then(|| {
+        format!(
+            "this driver's VPL runtime {major}.{minor} writes no HDR10 values into AV1. \
+             {first_major}.{first_minor} and later do"
+        )
+    })
+}
+
+/// The version of the VPL runtime that Quick Sync's verbose log names,
+/// such as `(2, 16)`. The QSV device names it. `None` when the log names
+/// none
+fn vpl_runtime_version(log: &str) -> Option<(u16, u16)> {
+    let version = (log.lines().filter_map(LogLine::parse))
+        .filter(|line| line.contexts == ["QSV"])
+        .find_map(|line| line.message.trim().strip_prefix(VPL_RUNTIME_LINE))?;
+    let (major, minor) = version.trim().split_once('.')?;
+
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 /// How many quality levels the Vulkan encode of a trial's log has, from
@@ -408,13 +565,18 @@ fn vulkan_quality_levels(log: &str) -> Option<u8> {
         .and_then(|levels| levels.trim().parse().ok())
 }
 
-/// The arguments of the trial of `encoder` on the device that `init`
-/// opens. The trial encodes one 10-bit frame into nothing, at the
-/// encoder's start and its default preset. `with_profile` says whether the
-/// encoder is given its profile. Vulkan's trial logs at `verbose`. Only
-/// that level prints its quality levels
-fn trial_args(encoder: VideoEncoder, init: &[String], with_profile: bool) -> Vec<OsString> {
-    let codec = VideoCodec::Hevc;
+/// The arguments of the trial of `encoder` encoding `codec` on the device
+/// that `init` opens. The trial encodes one 10-bit frame into nothing, at
+/// the encoder's start and its default preset. `with_profile` says whether
+/// the encoder is given its profile. Vulkan's trial and Quick Sync's AV1
+/// trial log at `verbose`. Only that level prints Vulkan's quality levels
+/// and Quick Sync's VPL runtime
+fn trial_args(
+    encoder: VideoEncoder,
+    codec: VideoCodec,
+    init: &[String],
+    with_profile: bool,
+) -> Vec<OsString> {
     let ten_bit = true;
     let encode = VideoEncode {
         codec,
@@ -431,8 +593,8 @@ fn trial_args(encoder: VideoEncoder, init: &[String], with_profile: bool) -> Vec
         encoding.drain(at..at + 2);
     }
 
-    let level = match encoder {
-        VideoEncoder::Vulkan => "level+verbose",
+    let level = match (encoder, codec) {
+        (VideoEncoder::Vulkan, _) | (VideoEncoder::Qsv, VideoCodec::Av1) => "level+verbose",
         _ => "level+warning",
     };
     let mut args: Vec<OsString> = ["-v", level].map(OsString::from).into();
@@ -591,8 +753,8 @@ pub(super) mod tests {
             encode: vec![EncodeDevice {
                 gpu: None,
                 encoder,
-                codecs: vec![VideoCodec::Hevc],
-                quality_scale: encoder.quality_scale(VideoCodec::Hevc),
+                codecs: vec![DeviceCodec::own(encoder, VideoCodec::Hevc)],
+                refused_codecs: Vec::new(),
                 encodes_by_default: true,
             }],
             ..Devices::default()
@@ -615,8 +777,10 @@ pub(super) mod tests {
     #[test]
     fn a_trial_encodes_one_frame_on_its_device_at_the_encoders_start() {
         let init = init_args(&["vulkan=enc:1".to_owned()]);
-        let args =
-            |with_profile| strs(&trial_args(VideoEncoder::Vulkan, &init, with_profile)).join(" ");
+        let args = |with_profile| {
+            let args = trial_args(VideoEncoder::Vulkan, VideoCodec::Hevc, &init, with_profile);
+            strs(&args).join(" ")
+        };
         assert_eq!(
             args(true),
             "-v level+verbose -init_hw_device vulkan=enc:1 -filter_hw_device enc \
@@ -627,10 +791,102 @@ pub(super) mod tests {
         assert!(!args(false).contains("-profile"));
 
         // NVENC at its start and its default preset
-        let nvenc = trial_args(VideoEncoder::Nvenc, &[], true);
+        let nvenc = trial_args(VideoEncoder::Nvenc, VideoCodec::Hevc, &[], true);
         let nvenc = strs(&nvenc);
         assert!(nvenc.windows(2).any(|pair| pair == ["-cq:v:0", "22"]));
         assert!(nvenc.windows(2).any(|pair| pair == ["-preset:v:0", "p7"]));
+    }
+
+    #[test]
+    fn quick_syncs_av1_trial_logs_its_runtime_and_takes_no_profile() {
+        let init = init_args(&["qsv=enc:hw,child_device=0".to_owned()]);
+        let args = trial_args(VideoEncoder::Qsv, VideoCodec::Av1, &init, true);
+        assert_eq!(
+            strs(&args).join(" "),
+            "-v level+verbose -init_hw_device qsv=enc:hw,child_device=0 \
+             -f lavfi -i color=c=gray:s=640x384:d=0.04 -frames:v 1 \
+             -c:v:0 av1_qsv -global_quality:v:0 18 -g:v:0 248 \
+             -filter:v:0 format=p010le -f null -"
+        );
+        // Quick Sync's HEVC keeps the level it had
+        let hevc = trial_args(VideoEncoder::Qsv, VideoCodec::Hevc, &init, true);
+        assert_eq!(strs(&hevc)[..2], ["-v", "level+warning"]);
+    }
+
+    /// The first lines of ffmpeg 8.1's verbose trial of Quick Sync's AV1 on
+    /// an Arrow Lake GPU. The QSV device names the version ffmpeg asks for,
+    /// then the runtime's
+    const QSV_AV1_VERBOSE: &str = "\
+[QSV @ 0000021DFAE55FC0] [verbose] Defaulting child_device_type to AV_HWDEVICE_TYPE_D3D11VA for oneVPL.Please explicitly set child device type via \"-init_hw_device\" option if needed.
+[QSV @ 0000021DFAE55FC0] [verbose] Use Intel(R) oneVPL to create MFX session, API version is 2.17, the required implementation version is 1.3
+[QSV @ 0000021DFAE55FC0] [verbose] Initialize MFX session: implementation version is 2.16
+[av1_qsv @ 0000021D85816780] [verbose] Use Intel(R) oneVPL to create MFX session with the specified MFX loader
+[av1_qsv @ 0000021D85816780] [verbose] Using the intelligent constant quality (ICQ) ratecontrol method
+";
+
+    #[test]
+    fn quick_syncs_av1_is_refused_on_a_vpl_runtime_that_writes_no_hdr10_into_it() {
+        // the runtime's version, not the one ffmpeg asks for
+        assert_eq!(vpl_runtime_version(QSV_AV1_VERBOSE), Some((2, 16)));
+        assert_eq!(vpl_runtime_version(NVENC_ON_AMD), None);
+
+        let qsv = VideoEncoder::Qsv;
+        assert_eq!(vpl_refusal(qsv, VideoCodec::Av1, QSV_AV1_VERBOSE), None);
+        let older = QSV_AV1_VERBOSE.replace("version is 2.16", "version is 2.9");
+        assert_eq!(
+            vpl_refusal(qsv, VideoCodec::Av1, &older).as_deref(),
+            Some(
+                "this driver's VPL runtime 2.9 writes no HDR10 values into AV1. 2.11 and later do"
+            )
+        );
+        let first = QSV_AV1_VERBOSE.replace("version is 2.16", "version is 2.11");
+        assert_eq!(vpl_refusal(qsv, VideoCodec::Av1, &first), None);
+        // Quick Sync's HEVC takes the static values through the pass
+        assert_eq!(vpl_refusal(qsv, VideoCodec::Hevc, &older), None);
+        // a log that names no runtime cannot vouch for one
+        let unnamed = QSV_AV1_VERBOSE.replace("implementation version is 2.16", "");
+        assert_eq!(
+            vpl_refusal(qsv, VideoCodec::Av1, &unnamed).as_deref(),
+            Some(NO_VPL_RUNTIME)
+        );
+
+        // a trial that passed on such a runtime is refused
+        let passed_on = |log: &str| {
+            let passed = ProbeRun {
+                succeeded: true,
+                log: log.to_owned(),
+            };
+            trial_with(qsv, VideoCodec::Av1, &[], |_| Some(passed.clone()))
+        };
+        assert!(passed_on(QSV_AV1_VERBOSE).is_ok());
+        let refused = passed_on(&older).unwrap_err();
+        assert!(refused.contains("VPL runtime 2.9"), "{refused}");
+    }
+
+    #[test]
+    fn a_failed_trial_runs_again_without_a_profile_only_when_it_had_one() {
+        // a log that names no reason
+        let failed = ProbeRun {
+            succeeded: false,
+            log: String::new(),
+        };
+        let runs_of = |encoder, codec| {
+            let mut runs = Vec::new();
+            let outcome = trial_with(encoder, codec, &[], |args| {
+                runs.push(strs(args).contains(&"-profile:v:0"));
+                Some(failed.clone())
+            });
+            (outcome, runs)
+        };
+
+        // AMD's Vulkan says why only when it is not given the profile
+        let (outcome, runs) = runs_of(VideoEncoder::Vulkan, VideoCodec::Hevc);
+        assert_eq!(runs, [true, false]);
+        assert_eq!(outcome, Err("hevc_vulkan failed to open".to_owned()));
+        // an AV1 trial has no profile to leave out
+        let (outcome, runs) = runs_of(VideoEncoder::Qsv, VideoCodec::Av1);
+        assert_eq!(runs, [false]);
+        assert_eq!(outcome, Err("av1_qsv failed to open".to_owned()));
     }
 
     /// `-init_hw_device` before each of `devices`, as a candidate holds them
@@ -826,15 +1082,29 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn va_api_on_an_intel_gpu_takes_quick_syncs_icq() {
+    fn va_apis_hevc_on_an_intel_gpu_takes_quick_syncs_icq_and_each_av1_its_own_scale() {
         let hevc = |encoder: VideoEncoder| encoder.quality_scale(VideoCodec::Hevc);
-        let on_intel = device_quality_scale(VideoEncoder::Vaapi, Some(INTEL_VENDOR_ID));
-        assert_eq!(on_intel, hevc(VideoEncoder::Qsv));
-        let on_amd = device_quality_scale(VideoEncoder::Vaapi, Some(AMD_VENDOR_ID));
-        assert_eq!(on_amd, hevc(VideoEncoder::Vaapi));
+        let vaapi_hevc =
+            |vendor| device_quality_scale(VideoEncoder::Vaapi, VideoCodec::Hevc, vendor);
+        assert_eq!(vaapi_hevc(Some(INTEL_VENDOR_ID)), hevc(VideoEncoder::Qsv));
+        assert_eq!(vaapi_hevc(Some(AMD_VENDOR_ID)), hevc(VideoEncoder::Vaapi));
         assert_eq!(
-            device_quality_scale(VideoEncoder::Nvenc, Some(NVIDIA_VENDOR_ID)),
+            device_quality_scale(
+                VideoEncoder::Nvenc,
+                VideoCodec::Hevc,
+                Some(NVIDIA_VENDOR_ID)
+            ),
             hevc(VideoEncoder::Nvenc)
+        );
+
+        // each encoder's AV1 is on its own scale
+        let av1 = |encoder: VideoEncoder| encoder.quality_scale(VideoCodec::Av1);
+        let vaapi_av1 =
+            device_quality_scale(VideoEncoder::Vaapi, VideoCodec::Av1, Some(INTEL_VENDOR_ID));
+        assert_eq!(vaapi_av1, av1(VideoEncoder::Vaapi));
+        assert_eq!(
+            device_quality_scale(VideoEncoder::Nvenc, VideoCodec::Av1, Some(NVIDIA_VENDOR_ID)),
+            av1(VideoEncoder::Nvenc)
         );
     }
 
@@ -846,6 +1116,170 @@ pub(super) mod tests {
         ]
     }
 
+    /// `encoder`, whose trial of HEVC alone passed
+    fn passed_hevc(encoder: VideoEncoder) -> PassedEncoder {
+        PassedEncoder {
+            encoder,
+            codecs: vec![VideoCodec::Hevc],
+            refused_codecs: Vec::new(),
+        }
+    }
+
+    /// A candidate of `encoder` whose device opens
+    fn opening(encoder: VideoEncoder) -> Candidate {
+        Candidate {
+            encoder,
+            init: Ok(Vec::new()),
+        }
+    }
+
+    /// What `tried_encoders` gave for one candidate, and the trials it ran
+    struct Tried {
+        passed: Vec<PassedEncoder>,
+        refused: Vec<(VideoEncoder, String)>,
+        ran: Vec<(VideoEncoder, VideoCodec)>,
+    }
+
+    /// The trials of `candidate` on a GPU of `vendor_id` on `platform`.
+    /// Each trial passes, but those of `refusing`
+    fn tried_one(
+        platform: Platform,
+        vendor_id: Option<u16>,
+        candidate: Candidate,
+        refusing: &[(VideoEncoder, VideoCodec)],
+    ) -> Tried {
+        let mut ran = Vec::new();
+        let (passed, refused) =
+            tried_encoders(platform, vendor_id, vec![candidate], |encoder, codec, _| {
+                ran.push((encoder, codec));
+                match refusing.contains(&(encoder, codec)) {
+                    true => Err(format!("no {codec} here")),
+                    false => Ok(PassedTrial::default()),
+                }
+            });
+
+        Tried {
+            passed,
+            refused,
+            ran,
+        }
+    }
+
+    #[test]
+    fn an_encoder_whose_hevc_passes_is_tried_with_av1_where_it_is_offered() {
+        let (intel, qsv) = (Some(INTEL_VENDOR_ID), VideoEncoder::Qsv);
+        let tried = tried_one(Platform::Windows, intel, opening(qsv), &[]);
+        assert_eq!(tried.ran, [(qsv, VideoCodec::Hevc), (qsv, VideoCodec::Av1)]);
+        let both = PassedEncoder {
+            codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+            ..passed_hevc(qsv)
+        };
+        assert_eq!(tried.passed, [both]);
+        assert!(tried.refused.is_empty());
+
+        // a GPU without AV1 keeps HEVC, and says why
+        let refusing = [(qsv, VideoCodec::Av1)];
+        let tried = tried_one(Platform::Windows, intel, opening(qsv), &refusing);
+        let hevc_alone = PassedEncoder {
+            refused_codecs: vec![RefusedCodec {
+                codec: VideoCodec::Av1,
+                reason: "no AV1 here".to_owned(),
+            }],
+            ..passed_hevc(qsv)
+        };
+        assert_eq!(tried.passed, [hevc_alone]);
+
+        // an encoder refused at HEVC is tried no further
+        let refusing = [(qsv, VideoCodec::Hevc)];
+        let tried = tried_one(Platform::Windows, intel, opening(qsv), &refusing);
+        assert_eq!(tried.ran, [(qsv, VideoCodec::Hevc)]);
+        assert!(tried.passed.is_empty());
+        assert_eq!(tried.refused, [(qsv, "no HEVC here".to_owned())]);
+        // and so is one whose device does not open
+        let unopened = Candidate {
+            encoder: qsv,
+            init: Err("no adapter".to_owned()),
+        };
+        let tried = tried_one(Platform::Windows, intel, unopened, &[]);
+        assert!(tried.ran.is_empty());
+        assert_eq!(tried.refused, [(qsv, "no adapter".to_owned())]);
+    }
+
+    #[test]
+    fn no_av1_is_tried_where_it_is_not_offered_or_on_another_vendors_gpu() {
+        let (intel, nvidia, amd) = (
+            Some(INTEL_VENDOR_ID),
+            Some(NVIDIA_VENDOR_ID),
+            Some(AMD_VENDOR_ID),
+        );
+        // Quick Sync's AV1 is offered on Windows alone. NVENC's waits for
+        // an RTX 40 or 50. AMF and Vulkan have no AV1 encoder
+        let hevc_alone = [
+            (Platform::Linux, intel, VideoEncoder::Qsv),
+            (Platform::Windows, nvidia, VideoEncoder::Nvenc),
+            (Platform::Windows, amd, VideoEncoder::Amf),
+            (Platform::Windows, amd, VideoEncoder::Vulkan),
+            // a GPU of an unknown vendor
+            (Platform::Windows, None, VideoEncoder::Qsv),
+        ];
+        for (platform, vendor_id, encoder) in hevc_alone {
+            let tried = tried_one(platform, vendor_id, opening(encoder), &[]);
+            let codecs: Vec<VideoCodec> = tried.ran.into_iter().map(|(_, codec)| codec).collect();
+            let context = format!("{encoder:?} of {vendor_id:?} on {platform:?}");
+            assert_eq!(codecs, [VideoCodec::Hevc], "{context}");
+        }
+
+        // VA-API's AV1 is tried on an Intel GPU alone. An encoder of one
+        // vendor tries no AV1 on another's GPU
+        assert!(av1_fits_vendor(VideoEncoder::Vaapi, intel));
+        assert!(!av1_fits_vendor(VideoEncoder::Vaapi, amd));
+        assert!(av1_fits_vendor(VideoEncoder::Qsv, intel));
+        assert!(!av1_fits_vendor(VideoEncoder::Qsv, amd));
+        assert!(av1_fits_vendor(VideoEncoder::Nvenc, nvidia));
+        // a common API too needs the GPU's vendor known
+        assert!(av1_fits_vendor(VideoEncoder::Vulkan, amd));
+        assert!(!av1_fits_vendor(VideoEncoder::Vulkan, None));
+    }
+
+    #[test]
+    fn a_device_lists_each_codec_that_passed_on_its_scale_and_each_refused_one() {
+        let gpus = [gpu(0, "Intel(R) Graphics", false, 0x7d41)];
+        let qsv = PassedEncoder {
+            codecs: vec![VideoCodec::Hevc, VideoCodec::Av1],
+            ..passed_hevc(VideoEncoder::Qsv)
+        };
+        let no_icq = RefusedCodec {
+            codec: VideoCodec::Av1,
+            reason: "no AV1 ICQ".to_owned(),
+        };
+        let vaapi = PassedEncoder {
+            refused_codecs: vec![no_icq.clone()],
+            ..passed_hevc(VideoEncoder::Vaapi)
+        };
+        let tried = TriedGpu {
+            index: 0,
+            decodes_hevc: true,
+            vendor_id: Some(INTEL_VENDOR_ID),
+            passed: vec![qsv, vaapi],
+            refused: Vec::new(),
+        };
+        let devices = devices_of(&gpus, vec![tried]);
+
+        let [qsv, vaapi] = &devices.encode[..] else {
+            panic!("two devices: {devices:#?}");
+        };
+        let quick_sync = |codec| DeviceCodec::own(VideoEncoder::Qsv, codec);
+        assert_eq!(
+            qsv.codecs,
+            [quick_sync(VideoCodec::Hevc), quick_sync(VideoCodec::Av1)]
+        );
+        assert!(qsv.encodes(VideoCodec::Av1) && qsv.refused_codecs.is_empty());
+        // VA-API's HEVC on an Intel GPU is on Quick Sync's scale
+        assert_eq!(vaapi.codecs, [quick_sync(VideoCodec::Hevc)]);
+        assert_eq!(vaapi.quality_scale(VideoCodec::Av1), None);
+        assert_eq!(vaapi.refused_codecs, [no_icq]);
+    }
+
     #[test]
     fn an_encoder_encodes_by_default_on_the_first_discrete_gpu_it_passed_on() {
         let gpus = amd_and_nvidia();
@@ -854,7 +1288,9 @@ pub(super) mod tests {
                 index: 0,
                 decodes_hevc: true,
                 vendor_id: Some(AMD_VENDOR_ID),
-                passed: vec![VideoEncoder::Amf, VideoEncoder::Vulkan],
+                passed: [VideoEncoder::Amf, VideoEncoder::Vulkan]
+                    .map(passed_hevc)
+                    .into(),
                 refused: vec![(
                     VideoEncoder::Nvenc,
                     "Could not derive CUDA device".to_owned(),
@@ -864,7 +1300,9 @@ pub(super) mod tests {
                 index: 1,
                 decodes_hevc: true,
                 vendor_id: Some(NVIDIA_VENDOR_ID),
-                passed: vec![VideoEncoder::Nvenc, VideoEncoder::Vulkan],
+                passed: [VideoEncoder::Nvenc, VideoEncoder::Vulkan]
+                    .map(passed_hevc)
+                    .into(),
                 refused: vec![(
                     VideoEncoder::Amf,
                     "AMF failed to initialise on the given D3D11 device: 4".to_owned(),
@@ -928,21 +1366,28 @@ pub(super) mod tests {
     }
 
     /// Runs on a GPU. `REMUXKIT_GPU_ENCODERS` names the encoders this
-    /// machine has, such as `nvenc,vulkan,amf`. The survey lists each
+    /// machine has, such as `nvenc,vulkan,amf`. `REMUXKIT_GPU_AV1_ENCODERS`
+    /// names those whose AV1 it has, such as `qsv`. The survey lists each
+    /// with its codecs
     #[test]
     #[ignore = "needs a GPU"]
     fn gpu_the_survey_lists_the_encoders_this_machine_has() {
         let expected = crate::testing::gpu_encoders();
+        let expected_av1 = crate::testing::gpu_av1_encoders();
         let _gpu = crate::testing::gpu_lock();
         let ffmpeg = crate::testing::ffmpeg();
         let devices = survey_devices(&ffmpeg, &AtomicBool::new(false));
 
+        let encodes = |encoder, codec| {
+            (devices.encode.iter()).any(|device| device.encoder == encoder && device.encodes(codec))
+        };
         for encoder in expected {
-            let listed = devices
-                .encode
-                .iter()
-                .any(|device| device.encoder == encoder);
+            let listed = encodes(encoder, VideoCodec::Hevc);
             assert!(listed, "{encoder:?} is not listed: {devices:#?}");
+        }
+        for encoder in expected_av1 {
+            let listed = encodes(encoder, VideoCodec::Av1);
+            assert!(listed, "{encoder:?}'s AV1 is not listed: {devices:#?}");
         }
     }
 }

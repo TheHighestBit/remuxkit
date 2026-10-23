@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use iced::widget::{Id, column};
-use remuxkit_core::spec::{TrackRef, VideoEncode, VideoEncoder};
+use remuxkit_core::spec::{TrackRef, VideoCodec, VideoEncode, VideoEncoder};
 use remuxkit_core::tools::{Devices, EncodeDevice};
 
 use crate::focus::Focus;
@@ -30,9 +30,9 @@ pub struct EncodeOnPick {
     pub encoder: VideoEncoder,
     /// `None` for the CPU, and for VideoToolbox, which picks its own GPU
     pub gpu: Option<String>,
-    /// The quality an encode on the entry starts at, on the GPU's scale.
-    /// VA-API on an Intel GPU starts at Quick Sync's ICQ. `None` for the
-    /// CPU. The CPU's start depends on the codec
+    /// The quality an HEVC encode on the entry starts at, on the GPU's
+    /// scale. VA-API on an Intel GPU starts at Quick Sync's ICQ. `None` for
+    /// the CPU. The CPU's start depends on the codec
     pub quality_start: Option<u8>,
 }
 
@@ -47,7 +47,7 @@ impl EncodeOnPick {
         EncodeOnPick {
             encoder: device.encoder,
             gpu: device.gpu.clone(),
-            quality_start: Some(device.quality_scale.start),
+            quality_start: (device.quality_scale(VideoCodec::Hevc)).map(|scale| scale.start),
         }
     }
 }
@@ -145,7 +145,7 @@ pub(super) fn picked_device<'f>(
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::spec::VideoCodec;
+    use remuxkit_core::tools::DeviceCodec;
 
     use super::*;
 
@@ -153,8 +153,8 @@ mod tests {
         EncodeDevice {
             gpu: Some(gpu.to_owned()),
             encoder,
-            codecs: vec![VideoCodec::Hevc],
-            quality_scale: encoder.quality_scale(VideoCodec::Hevc),
+            codecs: vec![DeviceCodec::own(encoder, VideoCodec::Hevc)],
+            refused_codecs: Vec::new(),
             encodes_by_default,
         }
     }
@@ -211,7 +211,7 @@ mod tests {
     fn an_entry_starts_at_its_gpus_quality() {
         let intel = Devices {
             encode: vec![EncodeDevice {
-                quality_scale: VideoEncoder::Qsv.quality_scale(VideoCodec::Hevc),
+                codecs: vec![DeviceCodec::own(VideoEncoder::Qsv, VideoCodec::Hevc)],
                 ..device("GPU", VideoEncoder::Vaapi, true)
             }],
             ..Devices::default()

@@ -74,6 +74,10 @@ pub fn simd_levels() -> Vec<Level> {
 /// tests: `nvenc,vulkan,amf`
 const GPU_ENCODERS: &str = "REMUXKIT_GPU_ENCODERS";
 
+/// The variable that names the encoders whose AV1 this machine has, for
+/// the GPU tests: `qsv`. Unset, or empty, it names none
+const GPU_AV1_ENCODERS: &str = "REMUXKIT_GPU_AV1_ENCODERS";
+
 /// The encoders `REMUXKIT_GPU_ENCODERS` names. A GPU test fails when the
 /// variable is not set, or names an encoder remuxkit does not know
 pub fn gpu_encoders() -> Vec<VideoEncoder> {
@@ -81,6 +85,24 @@ pub fn gpu_encoders() -> Vec<VideoEncoder> {
         panic!("{GPU_ENCODERS} names this machine's encoders: nvenc,vulkan,amf")
     });
 
+    encoders_named(&names)
+}
+
+/// The encoders `REMUXKIT_GPU_AV1_ENCODERS` names, whose AV1 this machine
+/// has. A GPU test fails when the variable names an encoder remuxkit does
+/// not know
+pub fn gpu_av1_encoders() -> Vec<VideoEncoder> {
+    let names = std::env::var(GPU_AV1_ENCODERS).unwrap_or_default();
+    if names.trim().is_empty() {
+        return Vec::new();
+    }
+
+    encoders_named(&names)
+}
+
+/// The encoders of `names`, a list such as `nvenc,vulkan`. Panics at a
+/// name remuxkit does not know, an empty one too
+fn encoders_named(names: &str) -> Vec<VideoEncoder> {
     (names.split(',').map(str::trim))
         .map(|name| {
             serde_json::from_value(name.into())

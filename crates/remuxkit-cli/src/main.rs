@@ -109,9 +109,11 @@ enum Cli {
 
     /// List what this machine decodes and encodes on
     ///
-    /// Each GPU encoder is tried on each GPU with one frame. `--decode-on`
-    /// takes `cpu`, or any part of one listed GPU's name. `--encode-gpu`
-    /// takes an encoder and any part of a listed GPU's name.
+    /// Each GPU encoder is tried on each GPU with one frame of HEVC, then
+    /// of AV1 where remuxkit offers it. A codec a GPU refuses follows its
+    /// line, dimmed, with the reason. `--decode-on` takes `cpu`, or any part
+    /// of one listed GPU's name. `--encode-gpu` takes an encoder and any
+    /// part of a listed GPU's name.
     Devices {
         #[command(flatten)]
         tools: ToolArgs,
@@ -598,7 +600,8 @@ struct EncodeOpts {
     /// A video track takes `ID:CODEC,QUALITY` or `ID:CODEC,QUALITY,PRESET`.
     /// The video codecs are `hevc` and `av1`. On the CPU, x265 encodes HEVC
     /// and SVT-AV1 encodes AV1. `--encoder` picks a GPU encoder. A GPU
-    /// encoder encodes HEVC alone. QUALITY is the encoder's own setting. It
+    /// encoder encodes HEVC, and AV1 where `devices` lists it. QUALITY is
+    /// the encoder's own setting. It
     /// is x265's and SVT-AV1's CRF, NVENC's CQ, AMF's and Vulkan's QP, Quick
     /// Sync's ICQ, and VideoToolbox's quality. VA-API takes an ICQ on an
     /// Intel GPU and a QP on an AMD GPU. A lower number keeps more of the

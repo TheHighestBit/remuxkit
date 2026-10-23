@@ -9,7 +9,7 @@ use super::platform_devices::{gpu_vendor_id, missing_device, missing_libva_reaso
 use super::{ListedGpu, NO_GPU_LISTED, Platform, chosen_gpu, list_gpus, read_gpu_probe};
 use crate::backends::ffmpeg::video_encoder_args::device_args;
 use crate::job::JobError;
-use crate::spec::{CodecEncoder, VideoEncoder};
+use crate::spec::{CodecEncoder, VideoCodec, VideoEncoder};
 use crate::tools::ToolProgram;
 
 /// What encodes a step's picture, once the step has started
@@ -143,7 +143,7 @@ fn hardware_encoder(
     }
 
     if encoder == VideoEncoder::VideoToolbox {
-        trial(ffmpeg, encoder, &[], cancel)
+        trial(ffmpeg, encoder, VideoCodec::Hevc, &[], cancel)
             .map_err(|reason| format!("{label} does not encode HEVC here ({reason})"))?;
         return Ok(StepEncoder {
             device_args: Vec::new(),
@@ -183,7 +183,7 @@ fn hardware_encoder(
         };
 
         let init = init?;
-        let passed = trial(ffmpeg, encoder, &init, cancel)?;
+        let passed = trial(ffmpeg, encoder, VideoCodec::Hevc, &init, cancel)?;
         Ok((init, passed))
     };
     let (gpu, (init, passed)) =
@@ -271,7 +271,6 @@ mod tests {
     use super::super::platform_devices::{AMD_VENDOR_ID, NVIDIA_VENDOR_ID};
     use super::super::tests::gpu;
     use super::*;
-    use crate::spec::VideoCodec;
     use crate::testing::x265_encode;
 
     /// The `-init_hw_device` arguments a passing trial gives the GPU at

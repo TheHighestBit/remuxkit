@@ -190,8 +190,8 @@ impl DecodeGpu {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Devices {
     pub decode_gpus: Vec<DecodeGpu>,
-    /// Each GPU and encoder whose one-frame trial passed. The GPUs come in
-    /// the order of the survey's listing
+    /// Each GPU and encoder whose one-frame trial of HEVC passed. The GPUs
+    /// come in the order of the survey's listing
     pub encode: Vec<EncodeDevice>,
     /// Each GPU and encoder that cannot encode here, with the reason
     pub refused: Vec<RefusedEncode>,
@@ -201,21 +201,65 @@ pub struct Devices {
     pub platform_decoder_refusal: Option<String>,
 }
 
-/// A GPU and an encoder whose one-frame trial passed
+/// A GPU and an encoder whose one-frame trial of HEVC passed
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodeDevice {
     /// The GPU's name, as `Tools::encode_gpus` takes it. `None` for
     /// VideoToolbox, which picks its own
     pub gpu: Option<String>,
     pub encoder: VideoEncoder,
-    /// The codecs whose trial passed. HEVC alone in the first round
-    pub codecs: Vec<VideoCodec>,
-    /// The scale of the encoder's quality on this GPU, for HEVC. VA-API's
-    /// scale depends on the GPU's vendor
-    pub quality_scale: QualityScale,
+    /// The codecs whose trial passed, HEVC first, each on its scale
+    pub codecs: Vec<DeviceCodec>,
+    /// The codecs refused on this GPU after HEVC's trial passed, each with
+    /// the reason. A driver or a runtime may lift the refusal. A codec the
+    /// survey does not try on the GPU has no entry
+    pub refused_codecs: Vec<RefusedCodec>,
     /// Whether a job runs `encoder` on this GPU when `Tools::encode_gpus`
     /// names none for it
     pub encodes_by_default: bool,
+}
+
+impl EncodeDevice {
+    /// Whether the encoder encodes `codec` on this GPU
+    pub fn encodes(&self, codec: VideoCodec) -> bool {
+        self.codecs.iter().any(|encoded| encoded.codec == codec)
+    }
+
+    /// The scale of the encoder's quality for `codec` on this GPU. `None`
+    /// for a codec it does not encode here
+    pub fn quality_scale(&self, codec: VideoCodec) -> Option<&QualityScale> {
+        (self.codecs.iter())
+            .find(|encoded| encoded.codec == codec)
+            .map(|encoded| &encoded.quality_scale)
+    }
+}
+
+/// A codec whose trial passed on a GPU and an encoder
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCodec {
+    pub codec: VideoCodec,
+    /// The scale of the encoder's quality on the GPU. VA-API's scale for
+    /// HEVC depends on the GPU's vendor
+    pub quality_scale: QualityScale,
+}
+
+impl DeviceCodec {
+    /// `codec` on `encoder`'s own scale
+    pub fn own(encoder: VideoEncoder, codec: VideoCodec) -> DeviceCodec {
+        DeviceCodec {
+            codec,
+            quality_scale: encoder.quality_scale(codec),
+        }
+    }
+}
+
+/// A codec refused on a GPU whose encoder encodes HEVC there
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedCodec {
+    pub codec: VideoCodec,
+    /// Why the encoder does not encode the codec on the GPU, from ffmpeg's
+    /// log of its trial
+    pub reason: String,
 }
 
 /// A GPU and an encoder that cannot encode here
