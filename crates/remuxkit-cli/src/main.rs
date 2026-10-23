@@ -603,16 +603,17 @@ struct EncodeOpts {
     /// The video codecs are `hevc` and `av1`. On the CPU, x265 encodes HEVC
     /// and SVT-AV1 encodes AV1. `--encoder` picks a GPU encoder. A GPU
     /// encoder encodes HEVC, and AV1 where `devices` lists it. QUALITY is
-    /// the encoder's own setting. It
-    /// is x265's and SVT-AV1's CRF, NVENC's CQ, AMF's and Vulkan's QP, Quick
-    /// Sync's ICQ, and VideoToolbox's quality. VA-API takes an ICQ on an
-    /// Intel GPU and a QP on an AMD GPU. A lower number keeps more of the
-    /// picture and makes a larger file. With VideoToolbox a higher number
-    /// keeps more of the picture. The preset is one of x265's names, an
-    /// SVT-AV1 number from 0 to 13, or NVENC's `p1` to `p7`: `--encode
-    /// 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a preset, x265
-    /// encodes at `medium`, SVT-AV1 at 8 and NVENC at `p7`. The other GPU
-    /// encoders take no preset.
+    /// the encoder's own setting. It is x265's and SVT-AV1's CRF, NVENC's
+    /// CQ, AMF's and Vulkan's QP, Quick Sync's ICQ, and VideoToolbox's
+    /// quality. VA-API takes an ICQ on an Intel GPU and a QP on an AMD GPU.
+    /// SVT-AV1's CRF and NVENC's CQ for AV1 go up to 63, VideoToolbox's
+    /// quality up to 100, and every other setting up to 51. A lower number
+    /// keeps more of the picture and makes a larger file. With VideoToolbox
+    /// a higher number keeps more of the picture. The preset is one of
+    /// x265's names, an SVT-AV1 number from 0 to 13, or NVENC's `p1` to
+    /// `p7`: `--encode 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a
+    /// preset, x265 encodes at `medium`, SVT-AV1 at 8 and NVENC at `p7`.
+    /// The other GPU encoders take no preset.
     #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,QUALITY[,PRESET]]")]
     encode: Vec<(TrackRef, Encode)>,
 
@@ -746,6 +747,9 @@ const REMUX_EXAMPLES: &str = "Examples:
 
   Encode the video to HEVC, cut off its black bars and scale it down to 1080p:
       remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --crop 0:0,0,276,276 --scale 0:1080p
+
+  Encode the video to AV1 on Quick Sync, where `devices` lists its AV1:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,18 --encoder 0:qsv
 
   Encode a profile 7 video with its FEL baked in, as profile 8.1:
       remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --fel 0:composed --dolby-vision 0:8.1";

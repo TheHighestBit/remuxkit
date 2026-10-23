@@ -30,6 +30,19 @@ const SKIPPED_NAL: &str = "Skipping invalid undecodable NALU";
 /// cannot take the stream. ffmpeg then decodes it in software
 const FAILED_HARDWARE_SETUP: &str = "Failed setup for format ";
 
+/// Each GPU encoder and a warning it prints that says nothing of why it
+/// fails later
+const BENIGN_GPU_ENCODER_WARNINGS: [(&str, &str); 1] = [
+    // for a picture at least 3840 pixels wide that it takes from system
+    // memory, whose tile columns the driver raises: to three at 3840. The
+    // warning names no parameter, so it is passed over whatever the driver
+    // changed
+    (
+        "av1_qsv",
+        "Warning in encoder initialization: incompatible video parameters (5)",
+    ),
+];
+
 /// One line of ffmpeg's log at `level+info`, such as
 /// `[ac3 @ 000002a19ed4b400] [error] exponent -2 is out-of-range`
 pub(super) struct LogLine<'a> {
@@ -93,7 +106,8 @@ pub(crate) struct Log {
     /// `None` for a run without one
     gpu_encoder: Option<&'static str>,
     /// The GPU encoder's latest warning line, until one of its error lines
-    /// follows. NVENC says there why it refuses a stream
+    /// follows. NVENC says there why it refuses a stream. A warning in
+    /// `BENIGN_GPU_ENCODER_WARNINGS` is passed over
     last_gpu_encoder_warning: Option<String>,
     /// How many of the error lines were the GPU encoder's
     gpu_encoder_error_count: usize,
@@ -201,7 +215,7 @@ impl Log {
                 }
                 self.keep_error(error);
             }
-            "warning" if self.is_gpu_encoders_own(&contexts) => {
+            "warning" if self.is_gpu_encoders_own(&contexts) && !self.is_benign(rest) => {
                 self.last_gpu_encoder_warning = Some(format!("{}{rest}", bracketed(&contexts)));
             }
             // the error line before it was of a skipped slice, and nothing
@@ -252,6 +266,13 @@ impl Log {
     /// `[hevc_nvenc]`. A line of its output stream does not count
     fn is_gpu_encoders_own(&self, contexts: &[&str]) -> bool {
         (self.gpu_encoder).is_some_and(|encoder| contexts.first() == Some(&encoder))
+    }
+
+    /// Whether `warning`, a line of the GPU encoder's own, is one of
+    /// `BENIGN_GPU_ENCODER_WARNINGS`
+    fn is_benign(&self, warning: &str) -> bool {
+        (BENIGN_GPU_ENCODER_WARNINGS.iter())
+            .any(|&(encoder, benign)| self.gpu_encoder == Some(encoder) && warning == benign)
     }
 
     /// Counts the error line `error` and keeps it among the last ones
@@ -438,6 +459,14 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
 [av1_nvenc @ 0000012bbe1aef40] [fatal] No capable devices found
 ";
 
+    /// Its log of a 4K picture `av1_qsv` takes from system memory and
+    /// writes to Matroska on a pipe, which it cannot do
+    const AV1_TILED_BY_QSV: &str = "\
+[av1_qsv @ 00000213DE605B40] [warning] Warning in encoder initialization: incompatible video parameters (5)
+[vost#0:0/av1_qsv @ 00000213DDDE6EC0] [error] Error submitting a packet to the muxer: Invalid data found when processing input
+[out#0/matroska @ 00000213DE4E4D40] [error] Error muxing a packet
+";
+
     /// The log of `lines`, read one line at a time
     fn read(lines: &str) -> Log {
         read_encoded_by(None, lines)
@@ -528,6 +557,26 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
                 "[av1_nvenc] No capable devices found"
             ]
         );
+
+        // a warning that says nothing of the failure is passed over. A warning
+        // before it stays the one kept. Another encoder's same warning stays
+        let qsv = read_encoded_by(Some("av1_qsv"), AV1_TILED_BY_QSV);
+        let muxer_errors = [
+            "[vost#0:0/av1_qsv] Error submitting a packet to the muxer: Invalid data found when processing input",
+            "[out#0/matroska] Error muxing a packet",
+        ];
+        assert_eq!(qsv.errors, muxer_errors);
+        let partial =
+            "[av1_qsv @ 00000213DE605B40] [warning] Encoder will work with partial HW acceleration";
+        let warned_before =
+            read_encoded_by(Some("av1_qsv"), &format!("{partial}\n{AV1_TILED_BY_QSV}"));
+        assert_eq!(
+            warned_before.errors.front().map(String::as_str),
+            Some("[av1_qsv] Encoder will work with partial HW acceleration")
+        );
+        let hevc = AV1_TILED_BY_QSV.replace("av1_qsv", "hevc_qsv");
+        let hevc_qsv = read_encoded_by(Some("hevc_qsv"), &hevc);
+        assert_eq!(hevc_qsv.errors.len(), 3, "{:?}", hevc_qsv.errors);
 
         // a run without the GPU encoder passes its warnings over
         assert_eq!(read(REFUSED_BY_NVENC).errors.len(), 3);
