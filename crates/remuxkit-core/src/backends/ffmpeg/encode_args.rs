@@ -4,6 +4,7 @@ use std::path::Path;
 use super::file;
 use super::video_encoder_args::{
     encode_level, encoder_args, encodes_10_bits, gpu_frame_filters, stream_metadata_args,
+    writes_header_late,
 };
 use crate::probe::{AudioTrack, ExtendedSurround, TrackCommon, VideoTrack, known_colour};
 use crate::spec::{
@@ -49,7 +50,9 @@ pub(crate) enum EncodeOutput<'a> {
         start_secs: Option<f64>,
         tracks: Vec<EncodedTrack<'a>>,
     },
-    /// The encoded tracks the copy keeps, as one Matroska stream on stdout
+    /// The encoded tracks the copy keeps, as one stream on stdout. It is
+    /// NUT where `writes_nut` holds, for a second ffmpeg to rewrap into
+    /// Matroska, else Matroska
     Stdout { tracks: Vec<EncodedTrack<'a>> },
     /// One encoded track in a file of its codec's own format
     Extraction {
@@ -164,6 +167,13 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
                 }
                 args.extend(["-f".into(), "matroska".into(), file(path)]);
             }
+            // NUT moves every stream's times when one stream's first
+            // decoding time is below 0, as a stream of B-frames' is. The
+            // copy places the blocks by the times as they are
+            EncodeOutput::Stdout { tracks } if writes_nut(tracks) => {
+                let nut = ["-avoid_negative_ts", "disabled", "-f", "nut", "pipe:1"];
+                args.extend(nut.map(OsString::from));
+            }
             EncodeOutput::Stdout { .. } => {
                 args.extend(["-f", "matroska", "pipe:1"].map(OsString::from));
             }
@@ -181,6 +191,53 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
     }
 
     args
+}
+
+/// Whether a run writes `tracks` to its stdout as NUT, for a second ffmpeg
+/// to rewrap into Matroska.
+///
+/// An encoder that writes its stream's header late, such as Quick Sync's
+/// AV1, writes it with its first packet. ffmpeg's Matroska muxer has
+/// written the track's entry by then. It goes back to put the header in
+/// only in a file it can seek in, and fails on a pipe. NUT takes the
+/// header as it comes. The second ffmpeg's demuxer finds the header in the
+/// first packets, before its muxer writes the entry
+fn writes_nut(tracks: &[EncodedTrack]) -> bool {
+    (tracks.iter())
+        .filter_map(EncodedTrack::video_encoder)
+        .any(writes_header_late)
+}
+
+/// The arguments of the ffmpeg that rewraps a run's stdout into Matroska,
+/// when the run encodes `tracks` there. `None` when the run writes
+/// Matroska itself
+pub(crate) fn stdout_rewrap_args(tracks: &[EncodedTrack]) -> Option<Vec<OsString>> {
+    writes_nut(tracks).then(rewrap_args)
+}
+
+/// The arguments of an ffmpeg that rewraps the NUT on its stdin into
+/// Matroska on its stdout, with the times and the streams as they are
+pub(crate) fn rewrap_args() -> Vec<OsString> {
+    // the times are the ones the copy places the blocks by
+    let input = ["-copyts", "-f", "nut", "-i", "pipe:0"];
+    // the encode's tags land in the output otherwise
+    let output = [
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-map_metadata",
+        "-1",
+        "-f",
+        "matroska",
+        "pipe:1",
+    ];
+
+    input
+        .into_iter()
+        .chain(output)
+        .map(OsString::from)
+        .collect()
 }
 
 /// The arguments of one encode of an output. It is the output's `n`th
@@ -952,6 +1009,49 @@ pub(crate) mod tests {
                 "-map_metadata", "-1", "-map_chapters", "-1", "-f", "opus", "file:out.opus",
             ]
         );
+    }
+
+    #[test]
+    fn quick_syncs_av1_on_stdout_is_written_as_nut_and_rewrapped_into_matroska() {
+        let picture = uhd_picture();
+        let qsv_av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            encoder: VideoEncoder::Qsv,
+            quality: 18,
+            preset: None,
+            ..x265(18, X265Preset::Slow)
+        };
+        let encoded = |encode| EncodedTrack::Video {
+            stream: 0,
+            encode,
+            source: &picture,
+        };
+        let outputs = [EncodeOutput::Stdout {
+            tracks: vec![encoded(qsv_av1)],
+        }];
+        let args = strs(&encode_args(&EncodeInput::Feed, &outputs)).join(" ");
+        assert!(
+            args.ends_with(" -avoid_negative_ts disabled -f nut pipe:1"),
+            "{args}"
+        );
+        // the stream's siting and colour are written before the rewrap
+        assert!(args.contains("-bsf:v:0 av1_metadata="), "{args}");
+
+        let rewrap = stdout_rewrap_args(&[encoded(qsv_av1)]).unwrap();
+        assert_eq!(
+            strs(&rewrap).join(" "),
+            "-copyts -f nut -i pipe:0 -map 0 -c copy -map_metadata -1 -f matroska pipe:1"
+        );
+        // each other encoder writes its header when it opens
+        let software = encoded(x265(18, X265Preset::Slow));
+        assert_eq!(stdout_rewrap_args(&[software]), None);
+        let qsv_hevc = VideoEncode {
+            codec: VideoCodec::Hevc,
+            ..qsv_av1
+        };
+        assert_eq!(stdout_rewrap_args(&[encoded(qsv_hevc)]), None);
+        // a stream of two encodes is rewrapped when one of them needs it
+        assert!(stdout_rewrap_args(&[software, encoded(qsv_av1)]).is_some());
     }
 
     #[test]

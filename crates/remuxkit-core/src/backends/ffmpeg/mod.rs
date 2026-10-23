@@ -19,9 +19,11 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub(crate) use crop_detect::detect_crop;
+#[cfg(test)]
+pub(crate) use encode_args::rewrap_args;
 pub(crate) use encode_args::{
     EncodeInput, EncodeOutput, EncodedTrack, decodes_full_range, encode_args, encode_siting,
-    h265_siting, is_known_siting, known_siting, measure_filters,
+    h265_siting, is_known_siting, known_siting, measure_filters, stdout_rewrap_args,
 };
 pub(crate) use hardware::{
     GpuIdentity, HardwareDecoder, HardwareDecoding, Platform, SOFTWARE_DECODER, StepEncoder,

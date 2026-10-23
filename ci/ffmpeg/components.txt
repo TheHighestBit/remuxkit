@@ -118,6 +118,7 @@ muxer ivf
 muxer yuv4mpegpipe
 muxer rawvideo
 muxer null
+muxer nut
 muxer mp4
 muxer image2
 muxer md5
@@ -144,6 +145,7 @@ demuxer aac
 demuxer mp3
 demuxer ogg
 demuxer ivf
+demuxer nut
 demuxer caf
 demuxer tta
 demuxer wv

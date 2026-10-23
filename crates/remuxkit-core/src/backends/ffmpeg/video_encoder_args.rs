@@ -5,7 +5,7 @@ use hevc_parser::hevc::NAL_UNSPEC62;
 use super::encode_args::{av1_siting, encode_siting, h265_siting};
 use crate::gpu_stream::{UNSPECIFIED_COLOUR, UnspecifiedColour};
 use crate::probe::VideoTrack;
-use crate::spec::{VideoCodec, VideoEncode, VideoEncoder};
+use crate::spec::{CodecEncoder, VideoCodec, VideoEncode, VideoEncoder};
 
 /// The name a GPU encode's run gives the device it encodes on
 pub(super) const ENCODE_DEVICE: &str = "enc";
@@ -317,6 +317,12 @@ fn hevc_level(width: u32, height: u32, frame_rate: f64) -> Option<u8> {
                 && samples_a_second <= max_samples_a_second as f64
         })
         .map(|&(level, _, _)| level)
+}
+
+/// Whether `encoder` writes its stream's header only with its first
+/// packet. Quick Sync's AV1 has no sequence header when it opens
+pub(super) fn writes_header_late(encoder: CodecEncoder) -> bool {
+    (encoder.encoder, encoder.codec) == (VideoEncoder::Qsv, VideoCodec::Av1)
 }
 
 /// Whether `encoder` takes its frames in the GPU's memory

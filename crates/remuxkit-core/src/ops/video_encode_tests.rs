@@ -655,6 +655,31 @@ fn the_copy_takes_a_kept_video_encode() {
 }
 
 #[test]
+fn the_copy_rewraps_quick_syncs_av1_into_matroska_with_a_second_ffmpeg() {
+    let probe = film();
+    let qsv_av1 = VideoEncode {
+        encoder: VideoEncoder::Qsv,
+        quality: 18,
+        preset: None,
+        ..svt_av1()
+    };
+    let graph = compiled(&encoding(&probe, qsv_av1), &probe);
+    assert_eq!(steps(&graph), ["encode (ffmpeg)"]);
+
+    // the snapshot shows the encode's NUT and the rewrap's arguments
+    let copy = the_copy(&graph);
+    let [encode] = &copy.encodes[..] else {
+        panic!("one encode");
+    };
+    assert!(encode.rewrap.is_some());
+    insta::assert_snapshot!("copy-video-av1-qsv", render(&graph));
+
+    // the copy writes each other encode as Matroska itself
+    let graph = compiled(&encoding(&probe, svt_av1()), &probe);
+    assert_eq!(the_copy(&graph).encodes[0].rewrap, None);
+}
+
+#[test]
 fn the_copy_carries_the_metadata_of_a_kept_encode() {
     let probe = film();
     let graph = compiled(&encoding(&probe, x265_encode()), &probe);

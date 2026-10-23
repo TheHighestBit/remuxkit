@@ -53,8 +53,9 @@ impl Rewrite {
 }
 
 /// One ffmpeg of the copy. It reads the feed of one source track on its
-/// stdin. It writes the track's kept encodes on its stdout as one Matroska
-/// stream. It writes each encoded extraction of the track to a file
+/// stdin. It writes the track's kept encodes on its stdout as one stream:
+/// Matroska, or NUT that the ffmpeg of `rewrap` turns into Matroska. It
+/// writes each encoded extraction of the track to a file
 #[derive(Debug, Clone)]
 pub(crate) struct Encoding {
     /// The input number of the track ffmpeg is fed
@@ -67,6 +68,10 @@ pub(crate) struct Encoding {
     /// The track of each output stream, by output then by stream. A
     /// warning names a stream by its track
     pub(crate) tracks: Vec<Vec<TrackRef>>,
+    /// The arguments of a second ffmpeg that rewraps the first one's stdout
+    /// into Matroska, after the global ones. `None` when the first ffmpeg
+    /// writes Matroska itself
+    pub(crate) rewrap: Option<Vec<OsString>>,
     /// What is written into the frames of the fed track's GPU encode, when
     /// it carries nothing dynamic
     pub(crate) gpu_stream_patch: Option<GpuStreamPatch>,
@@ -377,7 +382,9 @@ mod tests {
     use matroska_demuxer::MatroskaFile;
 
     use super::*;
-    use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
+    use crate::backends::ffmpeg::{
+        EncodeInput, EncodeOutput, EncodedTrack, encode_args, rewrap_args,
+    };
     use crate::matroska::{
         FrameBuf, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, check, id,
     };
@@ -552,6 +559,7 @@ mod tests {
             kind: TrackKind::Audio,
             args: encode_args(&EncodeInput::Feed, outputs),
             tracks: Vec::new(),
+            rewrap: None,
             gpu_stream_patch: None,
             encoder: None,
         }
@@ -749,6 +757,58 @@ mod tests {
     }
 
     #[test]
+    fn an_encode_written_as_nut_is_rewrapped_into_matroska_and_copied_alike() {
+        let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (input, [video, audio]) = sample(&ffmpeg, &mkvmerge, dir.path(), 30, 3);
+        let source = sample_audio();
+        // the FLAC on the run's stdout as NUT, when a rewrap reads it
+        let copied = |rewrap: Option<Vec<OsString>>, name: &str| {
+            let output = dir.path().join(name);
+            let flac = encoded(&source, AudioCodec::Flac, None);
+            let mut encoding = fed_track_2(&[EncodeOutput::Stdout { tracks: vec![flac] }]);
+            if rewrap.is_some() {
+                let muxer = encoding.args.len() - 2;
+                assert_eq!(encoding.args[muxer], "matroska");
+                encoding.args[muxer] = "nut".into();
+            }
+            encoding.rewrap = rewrap;
+            let job = job(
+                &input,
+                &output,
+                vec![kept(video), replaced(audio)],
+                vec![encoding],
+            );
+            let copy = rewrite_on_cpu(&job, &ffmpeg, &mut |_| {}, &AtomicBool::new(false));
+            (copy, output)
+        };
+
+        let (copy, direct) = copied(None, "direct.mkv");
+        assert_eq!(copy.unwrap(), Vec::<String>::new());
+        let (copy, rewrapped) = copied(Some(rewrap_args()), "rewrapped.mkv");
+        assert_eq!(copy.unwrap(), Vec::<String>::new());
+        check(&rewrapped).expect("the copy passes the checker");
+        assert_eq!(codec_ids(&rewrapped), ["V_MPEG4/ISO/ASP", "A_FLAC"]);
+        assert_eq!(track_blocks(&rewrapped, 2), track_blocks(&direct, 2));
+
+        // a rewrap that fails fails the copy, and says so
+        let broken = ["-f", "nut", "-i", "pipe:0", "-f", "no_such_muxer", "pipe:1"];
+        let broken = broken.map(OsString::from).to_vec();
+        let (failed, _) = copied(Some(broken), "broken.mkv");
+        let Err(Failure::Encode { code, errors }) = failed else {
+            panic!("expected the rewrap's failure, got: {failed:?}");
+        };
+        assert!(code.is_some_and(|code| code != 0), "{code:?}");
+        let rewrap_failed = "the ffmpeg that turns the encode of audio #1 into Matroska failed";
+        assert!(
+            errors.iter().any(|line| line == rewrap_failed),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
     fn a_video_encoder_that_refuses_its_settings_fails_the_copy_with_its_error_line() {
         let Some((ffmpeg, mkvmerge)) = ffmpeg_and_mkvmerge() else {
             return;
@@ -783,6 +843,7 @@ mod tests {
             kind: TrackKind::Video,
             args: encode_args(&EncodeInput::Feed, &[stdout]),
             tracks: Vec::new(),
+            rewrap: None,
             gpu_stream_patch: None,
             encoder: Some(encode.codec_encoder()),
         };
@@ -862,6 +923,7 @@ mod tests {
             kind: TrackKind::Audio,
             args: idle.map(OsString::from).to_vec(),
             tracks: Vec::new(),
+            rewrap: None,
             gpu_stream_patch: None,
             encoder: None,
         };
@@ -927,6 +989,7 @@ mod tests {
                 &[EncodeOutput::Stdout { tracks: vec![flac] }],
             ),
             tracks: Vec::new(),
+            rewrap: None,
             gpu_stream_patch: None,
             encoder: None,
         };
