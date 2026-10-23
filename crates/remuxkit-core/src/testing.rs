@@ -414,6 +414,7 @@ pub fn video(index: u32) -> Track {
         bitstream: None,
         rpu: None,
         header: None,
+        av1_in_band: None,
     }))
 }
 

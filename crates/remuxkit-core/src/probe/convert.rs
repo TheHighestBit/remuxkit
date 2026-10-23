@@ -252,6 +252,13 @@ pub(crate) fn attach_rpu(tracks: &mut [Track], nth: usize, rpu: RpuInfo) {
     v.rpu = Some(rpu);
 }
 
+/// Attaches what the `nth` video track carries in its own AV1 stream
+pub(crate) fn attach_av1_in_band(tracks: &mut [Track], nth: usize, in_band: Av1InBand) {
+    if let Some(video) = video_mut(tracks, nth) {
+        video.av1_in_band = Some(in_band);
+    }
+}
+
 fn video_mut(tracks: &mut [Track], nth: usize) -> Option<&mut VideoTrack> {
     tracks
         .iter_mut()
@@ -331,9 +338,10 @@ impl From<RawStream> for Track {
                     dovi: dovi_info(&raw),
                     hdr: hdr_format(&raw),
                     hdr10: hdr10_info(&raw),
-                    bitstream: None, // attached later via frame analysis
-                    rpu: None,       // attached later from the first RPU
-                    header: None,    // attached later from mkvmerge
+                    bitstream: None,   // attached later via frame analysis
+                    rpu: None,         // attached later from the first RPU
+                    header: None,      // attached later from mkvmerge
+                    av1_in_band: None, // attached later from the stream
                     common: common(&raw),
                 })),
                 _ => other(raw),

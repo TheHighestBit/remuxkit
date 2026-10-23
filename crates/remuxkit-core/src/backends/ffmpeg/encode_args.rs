@@ -6,10 +6,13 @@ use super::video_encoder_args::{
     encode_level, encoder_args, encodes_10_bits, gpu_frame_filters, stream_metadata_args,
     writes_header_late,
 };
-use crate::probe::{AudioTrack, ExtendedSurround, TrackCommon, VideoTrack, known_colour};
+use crate::probe::{
+    AudioTrack, ExtendedSurround, MasteringPrimaries, TrackCommon, VideoTrack, known_colour,
+};
 use crate::spec::{
     AudioCodec, AudioEncode, CodecEncoder, Downmix, Encode, Takes, VideoCodec, VideoEncode,
 };
+use crate::static_hdr10::MasteringDisplay;
 
 /// The chroma sitings by ffprobe's names. zscale and ffmpeg's
 /// `-chroma_sample_location` take the same names. A siting's index here is
@@ -357,9 +360,10 @@ fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -
         args.extend([format!("-dolbyvision:v:{n}"), "0".to_owned()]);
     }
 
-    // measure_filters reuses video_filters, so the format and the upload
-    // stay out of it
+    // measure_filters reuses video_filters, so the side data, the format
+    // and the upload stay out of it
     let mut filters = video_filters(encode, source);
+    filters.extend(half_display_filter(encode, source));
     filters.extend(gpu_frame_filters(encode.encoder, ten_bit));
     if !filters.is_empty() {
         args.extend([format!("-filter:v:{n}"), filters.join(",")]);
@@ -390,6 +394,48 @@ fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
     }
 
     filters
+}
+
+/// The filter that takes the mastering display of `source` off the frames
+/// of its AV1 encode when the display is not whole. ffmpeg hands an
+/// encoder a display's primaries and its luminances apart. SVT-AV1 and
+/// NVENC write zeros in place of the half a display lacks. `None` for an
+/// encode of another codec, and for a source with a whole display or none
+fn half_display_filter(encode: VideoEncode, source: &VideoTrack) -> Option<String> {
+    let values = source.static_values()?;
+    let luminance = values.min_luminance.is_some() || values.max_luminance.is_some();
+    let display = luminance || values.mastering_primaries.is_some();
+    let half = display && whole_mastering_display(source).is_none();
+
+    (encode.codec == VideoCodec::Av1 && half)
+        .then(|| "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA".to_owned())
+}
+
+/// The mastering display of `source` that ffmpeg hands an encoder whole.
+/// ffmpeg reads a display's primaries from Matroska only with every
+/// coordinate above 0, and its luminances only with their floor, and
+/// their peak above it. `None` when `source` has no such display
+pub(crate) fn whole_mastering_display(source: &VideoTrack) -> Option<MasteringDisplay> {
+    let values = source.static_values()?;
+    let primaries = values.mastering_primaries?;
+    let (max_luminance, min_luminance) = (values.max_luminance?, values.min_luminance?);
+    let MasteringPrimaries {
+        red,
+        green,
+        blue,
+        white_point,
+    } = primaries;
+    let mut coordinates = [red, green, blue, white_point]
+        .into_iter()
+        .flat_map(|(x, y)| [x, y]);
+    let whole = (min_luminance >= 0.0 && max_luminance > min_luminance)
+        && coordinates.all(|coordinate| coordinate > 0.0);
+
+    whole.then_some(MasteringDisplay {
+        primaries,
+        max_luminance,
+        min_luminance,
+    })
 }
 
 /// The crop filter of an encode of `source`, and the width and height the
@@ -443,6 +489,15 @@ pub(super) fn av1_siting(source: &VideoTrack) -> Option<u8> {
     let at = AV1_SITINGS.iter().position(|known| *known == siting)?;
 
     u8::try_from(at + 1).ok()
+}
+
+/// AV1's `chroma_sample_position` `position` by ffprobe's name. 0 is
+/// unspecified, and 3 is reserved
+pub(crate) fn av1_siting_name(position: u8) -> &'static str {
+    match position {
+        0 => "unspecified",
+        _ => (AV1_SITINGS.get(usize::from(position) - 1)).map_or("reserved", |siting| siting),
+    }
 }
 
 /// Whether `siting` names a chroma siting by ffprobe's name. `unknown` and
@@ -523,8 +578,9 @@ pub(super) fn muxer(track: &EncodedTrack) -> &'static str {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track};
+    use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Hdr10Info, Track};
     use crate::spec::{PictureCrop, Preset, ScaleToFit, VideoEncoder, X265Preset};
+    use crate::static_hdr10::tests::{P3_1000, P3_1000_PROBED, P3_D65};
 
     pub(crate) fn strs(args: &[OsString]) -> Vec<&str> {
         args.iter().map(|a| a.to_str().unwrap()).collect()
@@ -715,6 +771,69 @@ pub(crate) mod tests {
         };
         assert_eq!(encode_siting(av1, &center), None);
         assert_eq!(encode_siting(x265, &center), Some("center"));
+
+        // an AV1 stream declares its siting by number
+        let names = [0, 1, 2, 3].map(av1_siting_name);
+        assert_eq!(names, ["unspecified", "left", "topleft", "reserved"]);
+    }
+
+    #[test]
+    fn an_av1_encode_takes_a_mastering_display_that_is_not_whole_off_its_frames() {
+        let svt_av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            preset: Some(Preset::SvtAv1(4)),
+            ..x265(30, X265Preset::Slow)
+        };
+        let source = |hdr10| VideoTrack {
+            hdr10: Some(hdr10),
+            ..topleft_picture()
+        };
+        let delete = "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA";
+
+        let whole = source(P3_1000_PROBED);
+        assert_eq!(whole_mastering_display(&whole), Some(P3_1000));
+        assert_eq!(half_display_filter(svt_av1, &whole), None);
+
+        // ffmpeg reads no primaries with a coordinate of 0, and no luminance
+        // without its floor or with its peak no higher than it
+        let mut zeroed = P3_D65;
+        zeroed.white_point.1 = 0.0;
+        let halves = [
+            Hdr10Info {
+                mastering_primaries: None,
+                ..P3_1000_PROBED
+            },
+            Hdr10Info {
+                mastering_primaries: Some(zeroed),
+                ..P3_1000_PROBED
+            },
+            Hdr10Info {
+                min_luminance: None,
+                ..P3_1000_PROBED
+            },
+            Hdr10Info {
+                max_luminance: Some(0.005),
+                ..P3_1000_PROBED
+            },
+        ];
+        for half in halves {
+            let half = source(half);
+            assert_eq!(whole_mastering_display(&half), None, "{:?}", half.hdr10);
+            let args = video_args(0, svt_av1, &half, 0);
+            let filters = args.iter().position(|arg| arg == "-filter:v:0");
+            assert_eq!(filters.map(|at| &args[at + 1][..]), Some(delete));
+        }
+
+        // an HEVC encode is left as it was. A source with a light level alone
+        // has no display to take off
+        let half = source(halves[0]);
+        assert_eq!(half_display_filter(x265(18, X265Preset::Slow), &half), None);
+        let unlit = Hdr10Info {
+            max_cll: Some(1000),
+            max_fall: Some(400),
+            ..Hdr10Info::default()
+        };
+        assert_eq!(half_display_filter(svt_av1, &source(unlit)), None);
     }
 
     #[test]

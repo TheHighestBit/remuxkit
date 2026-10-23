@@ -1,8 +1,11 @@
 use super::encode::{LENGTH_SLACK_SECS, START_SLACK_SECS, length_bounds};
-use crate::backends::ffmpeg::{MOST_REORDERED_FRAMES, encode_siting, is_known_siting};
+use crate::backends::ffmpeg::{
+    MOST_REORDERED_FRAMES, av1_siting_name, encode_siting, is_known_siting, whole_mastering_display,
+};
 use crate::job::Divergence;
-use crate::probe::{ColourValue, Hdr10Info, MasteringPrimaries, Rational, VideoTrack};
+use crate::probe::{Av1InBand, ColourValue, Hdr10Info, MasteringPrimaries, Rational, VideoTrack};
 use crate::spec::VideoEncode;
+use crate::static_hdr10::{ContentLightLevel, MasteringDisplay, StaticHdr10};
 
 /// How far the display aspect of an encoded picture may be from its
 /// source's, as a share of it. A scaled side is rounded to an even
@@ -35,13 +38,15 @@ const AV1_PEAK_STEP: f64 = 1.0 / 256.0;
 
 /// What is wrong with `written`, the track ffmpeg made of `source` for
 /// `encode`. The codec, the picture, its colour, its profile and its
-/// static HDR values are checked. A track in a container also has its
-/// frame rate, its frame count, its length and its start checked.
-/// `moved_secs` is given for such a track. It is how far mkvmerge moves
-/// the times of the source file, in seconds. A bare stream has no times
-/// and no frame count. A static HDR value that `source` has and
-/// `written` lacks is reported lost when the probe could have read it.
-/// Any other value the probe does not know on either side is not checked
+/// static HDR values are checked. An AV1 track of a Matroska file has the
+/// siting and the static values in its own stream checked too. A track in
+/// a container also has its frame rate, its frame count, its length and
+/// its start checked. `moved_secs` is given for such a track. It is how
+/// far mkvmerge moves the times of the source file, in seconds. A bare
+/// stream has no times and no frame count. A static HDR value that
+/// `source` has and `written` lacks is reported lost when the probe could
+/// have read it. Any other value the probe does not know on either side
+/// is not checked
 pub(super) fn check(
     encode: &VideoEncode,
     source: &VideoTrack,
@@ -129,16 +134,29 @@ pub(super) fn check(
         }
     }
 
-    // a first frame without a known siting has lost the source's. An AV1
-    // stream that lost it declares no siting at all
-    if let (Some(expected), Some(frame)) = (encode_siting(*encode, source), &written.bitstream) {
-        let actual = (frame.chroma_location.as_deref())
-            .filter(|siting| is_known_siting(siting))
-            .unwrap_or("unspecified");
-        if actual != expected {
-            let field = "chroma siting in the stream";
-            out.push(diverged(field, expected.to_owned(), actual.to_owned()));
+    // a first frame without a known siting has lost the source's. ffmpeg's
+    // decoder gives the frames of a Matroska AV1 track the container's
+    // siting, so an AV1 stream's own is read from its av1C. One that lost
+    // the siting declares none
+    let stream_siting = match &written.av1_in_band {
+        Some(in_band) => {
+            let expected = encode_siting(*encode, source).unwrap_or("unspecified");
+            Some((expected, av1_siting_name(in_band.chroma_sample_position)))
         }
+        None => (encode_siting(*encode, source).zip(written.bitstream.as_ref())).map(
+            |(expected, frame)| {
+                let actual = (frame.chroma_location.as_deref())
+                    .filter(|siting| is_known_siting(siting))
+                    .unwrap_or("unspecified");
+                (expected, actual)
+            },
+        ),
+    };
+    if let Some((expected, actual)) = stream_siting
+        && actual != expected
+    {
+        let field = "chroma siting in the stream";
+        out.push(diverged(field, expected.to_owned(), actual.to_owned()));
     }
 
     push_if_different(
@@ -149,6 +167,9 @@ pub(super) fn check(
     );
 
     out.extend(static_value_divergences(source, written));
+    if let Some(in_band) = &written.av1_in_band {
+        out.extend(av1_static_value_divergences(source, in_band));
+    }
 
     let Some(moved_secs) = moved_secs else {
         return out;
@@ -298,7 +319,6 @@ fn static_value_divergences(source: &VideoTrack, written: &VideoTrack) -> Vec<Di
         }
     }
 
-    let nits = |nits: f64| format!("{nits} nits");
     let luminances = [
         (
             "mastering display floor",
@@ -318,9 +338,7 @@ fn static_value_divergences(source: &VideoTrack, written: &VideoTrack) -> Vec<Di
             continue;
         };
         match actual {
-            Some(actual)
-                if (actual - expected).abs() > (LUMINANCE_SLACK * expected.abs()).max(step) =>
-            {
+            Some(actual) if !same_luminance(expected, actual, step) => {
                 out.push(diverged(field, nits(expected), nits(actual)));
             }
             None if display_complete && display_known => out.push(lost(field, nits(expected))),
@@ -354,6 +372,91 @@ fn static_value_divergences(source: &VideoTrack, written: &VideoTrack) -> Vec<Di
     }
 
     out
+}
+
+/// What the metadata of an AV1 stream lacks or holds wrong of the static
+/// HDR10 values of `source`, its encode's source. The stream holds the
+/// mastering display ffmpeg hands its encoder whole, and no other. SVT-AV1
+/// and NVENC write zeros in place of the half a display lacks. The
+/// stream holds the light level of `source` when both its values are
+/// known. ffmpeg reads no other from Matroska
+fn av1_static_value_divergences(source: &VideoTrack, in_band: &Av1InBand) -> Vec<Divergence> {
+    let actual = StaticHdr10::from(in_band.hdr10);
+    let mut out = Vec::new();
+
+    let field = "mastering display in the stream";
+    match (whole_mastering_display(source), actual.mastering_display) {
+        (Some(expected), Some(actual)) => out.extend(display_divergences(expected, actual)),
+        (Some(expected), None) => out.push(lost(field, mastering_display(expected))),
+        (None, Some(actual)) => {
+            out.push(diverged(
+                field,
+                "(none)".to_owned(),
+                mastering_display(actual),
+            ));
+        }
+        (None, None) => {}
+    }
+
+    let values = source.static_values().unwrap_or_default();
+    if let (Some(max_cll), Some(max_fall)) =
+        (known_light(values.max_cll), known_light(values.max_fall))
+    {
+        let field = "light level in the stream";
+        let expected = ContentLightLevel { max_cll, max_fall };
+        match actual.light_level {
+            Some(actual) if actual != expected => {
+                out.push(diverged(field, light_level(expected), light_level(actual)));
+            }
+            Some(_) => {}
+            None => out.push(lost(field, light_level(expected))),
+        }
+    }
+
+    out
+}
+
+/// What the mastering display `actual` of an AV1 stream holds wrong of
+/// `expected`, field by field. A luminance may be one AV1 step off
+fn display_divergences(expected: MasteringDisplay, actual: MasteringDisplay) -> Vec<Divergence> {
+    let mut out = Vec::new();
+    let luminances = [
+        (
+            "mastering display floor in the stream",
+            expected.min_luminance,
+            actual.min_luminance,
+            AV1_FLOOR_STEP,
+        ),
+        (
+            "mastering display peak in the stream",
+            expected.max_luminance,
+            actual.max_luminance,
+            AV1_PEAK_STEP,
+        ),
+    ];
+    for (field, expected, actual, step) in luminances {
+        if !same_luminance(expected, actual, step) {
+            out.push(diverged(field, nits(expected), nits(actual)));
+        }
+    }
+
+    let (expected, actual) = (expected.primaries, actual.primaries);
+    if !same_primaries(expected, actual) {
+        let field = "mastering display primaries in the stream";
+        out.push(diverged(
+            field,
+            chromaticities(expected),
+            chromaticities(actual),
+        ));
+    }
+
+    out
+}
+
+/// Whether the luminance `actual` is within the slack of `expected`, or
+/// within one AV1 `step` of it
+fn same_luminance(expected: f64, actual: f64, step: f64) -> bool {
+    (actual - expected).abs() <= (LUMINANCE_SLACK * expected.abs()).max(step)
 }
 
 /// The static HDR values the first frame of `video` carries. `None` when
@@ -418,6 +521,31 @@ fn same_primaries(expected: MasteringPrimaries, actual: MasteringPrimaries) -> b
         .all(|(expected, actual)| (actual - expected).abs() <= CHROMATICITY_SLACK)
 }
 
+/// `nits` as a divergence names a luminance
+fn nits(nits: f64) -> String {
+    format!("{nits} nits")
+}
+
+/// `display` as its primaries, then its floor and its peak
+fn mastering_display(display: MasteringDisplay) -> String {
+    let MasteringDisplay {
+        primaries,
+        max_luminance,
+        min_luminance,
+    } = display;
+
+    format!(
+        "{} {min_luminance} to {}",
+        chromaticities(primaries),
+        nits(max_luminance)
+    )
+}
+
+/// `level` as `MaxCLL n, MaxFALL n`
+fn light_level(level: ContentLightLevel) -> String {
+    format!("MaxCLL {}, MaxFALL {}", level.max_cll, level.max_fall)
+}
+
 /// `primaries` as `R(x, y) G(x, y) B(x, y) WP(x, y)`
 fn chromaticities(primaries: MasteringPrimaries) -> String {
     let point = |(x, y): (f64, f64)| format!("({x}, {y})");
@@ -440,7 +568,7 @@ fn chromaticities(primaries: MasteringPrimaries) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track};
+    use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track, TrackCommon};
     use crate::spec::{NvencPreset, PictureCrop, Preset, ScaleToFit, VideoCodec, VideoEncoder};
     use crate::testing::{hdr10, x265_encode};
 
@@ -706,6 +834,202 @@ mod tests {
         );
         assert_eq!(
             lines(nvenc, &sited("left"), &sited("left"), Some(0.0)),
+            ["chroma siting in the stream: expected topleft, got left"]
+        );
+    }
+
+    /// The encode of `source()` to AV1 on Quick Sync
+    fn qsv_av1() -> VideoEncode {
+        VideoEncode {
+            codec: VideoCodec::Av1,
+            encoder: VideoEncoder::Qsv,
+            quality: 18,
+            preset: None,
+            ..x265_encode()
+        }
+    }
+
+    /// What an AV1 stream of `source()` carries, with each value right
+    fn faithful() -> Av1InBand {
+        Av1InBand {
+            chroma_sample_position: 2,
+            hdr10: source().hdr10.unwrap(),
+        }
+    }
+
+    /// `source()` encoded to AV1 in a Matroska file, its stream carrying
+    /// `in_band`. The container keeps the source's values, and so does
+    /// the first frame ffprobe decodes
+    fn av1_written(in_band: Av1InBand) -> VideoTrack {
+        VideoTrack {
+            common: TrackCommon {
+                codec: "av1".to_owned(),
+                ..source().common
+            },
+            profile: Some("Main".to_owned()),
+            bitstream: Some(encoded_frame()),
+            av1_in_band: Some(in_band),
+            ..source()
+        }
+    }
+
+    /// The BT.2020 display of `source()` as a divergence names it
+    const BT2020_DISPLAY: &str =
+        "R(0.708, 0.292) G(0.17, 0.797) B(0.131, 0.046) WP(0.3127, 0.329) 0.005 to 1000 nits";
+
+    #[test]
+    fn an_av1_stream_s_own_siting_and_static_values_are_checked_beside_the_container_s() {
+        let checked = |in_band| kept(qsv_av1(), &av1_written(in_band));
+        assert_eq!(checked(faithful()), Vec::<String>::new());
+
+        // av1_qsv writes no siting without av1_metadata. The container and
+        // the first frame still say topleft
+        let unsited = Av1InBand {
+            chroma_sample_position: 0,
+            ..faithful()
+        };
+        assert_eq!(
+            checked(unsited),
+            ["chroma siting in the stream: expected topleft, got unspecified"]
+        );
+
+        // a VPL runtime before 2.11 writes no metadata into the stream
+        let bare = Av1InBand {
+            hdr10: Hdr10Info::default(),
+            ..faithful()
+        };
+        assert_eq!(
+            checked(bare),
+            [
+                format!("mastering display in the stream: expected {BT2020_DISPLAY}, got (none)"),
+                "light level in the stream: expected MaxCLL 1000, MaxFALL 400, got (none)"
+                    .to_owned(),
+            ]
+        );
+
+        // values one AV1 step off are the same values
+        let stepped = Av1InBand {
+            hdr10: Hdr10Info {
+                min_luminance: Some(0.005 + AV1_FLOOR_STEP),
+                max_luminance: Some(1000.0 - AV1_PEAK_STEP),
+                ..faithful().hdr10
+            },
+            ..faithful()
+        };
+        assert_eq!(checked(stepped), Vec::<String>::new());
+        // a display is checked field by field
+        let brighter = Av1InBand {
+            hdr10: Hdr10Info {
+                max_luminance: Some(4000.0),
+                ..faithful().hdr10
+            },
+            ..faithful()
+        };
+        assert_eq!(
+            checked(brighter),
+            ["mastering display peak in the stream: expected 1000 nits, got 4000 nits"]
+        );
+        let other_light = Av1InBand {
+            hdr10: Hdr10Info {
+                max_cll: Some(4000),
+                ..faithful().hdr10
+            },
+            ..faithful()
+        };
+        assert_eq!(
+            checked(other_light),
+            [
+                "light level in the stream: expected MaxCLL 1000, MaxFALL 400, got MaxCLL 4000, MaxFALL 400"
+            ]
+        );
+
+        // ffmpeg reads no light level from Matroska without both its values
+        let unlit = Av1InBand {
+            hdr10: Hdr10Info {
+                max_cll: None,
+                max_fall: None,
+                ..faithful().hdr10
+            },
+            ..faithful()
+        };
+        let mut half_lit = source();
+        half_lit.hdr10.as_mut().unwrap().max_fall = None;
+        assert_eq!(
+            lines(qsv_av1(), &half_lit, &av1_written(unlit), Some(0.0)),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A mastering display's primaries of zeros. SVT-AV1 and NVENC write
+    /// them in place of the primaries a display lacks
+    const ZEROS: MasteringPrimaries = MasteringPrimaries {
+        red: (0.0, 0.0),
+        green: (0.0, 0.0),
+        blue: (0.0, 0.0),
+        white_point: (0.0, 0.0),
+    };
+
+    /// `ZEROS` as a divergence names them
+    const ZEROS_NAMED: &str = "R(0, 0) G(0, 0) B(0, 0) WP(0, 0)";
+
+    #[test]
+    fn an_av1_stream_holds_no_mastering_display_its_source_lacks_a_half_of() {
+        let zero_filled = Av1InBand {
+            hdr10: Hdr10Info {
+                mastering_primaries: Some(ZEROS),
+                ..faithful().hdr10
+            },
+            ..faithful()
+        };
+        assert_eq!(
+            kept(qsv_av1(), &av1_written(zero_filled)),
+            [format!(
+                "mastering display primaries in the stream: expected R(0.708, 0.292) \
+                 G(0.17, 0.797) B(0.131, 0.046) WP(0.3127, 0.329), got {ZEROS_NAMED}"
+            )]
+        );
+
+        // a source without its primaries has no display to write. Nor has a
+        // source without its floor: ffmpeg reads no luminance without it
+        let lacking = |edit: fn(&mut Hdr10Info)| {
+            let mut source = source();
+            edit(source.hdr10.as_mut().unwrap());
+            source
+        };
+        let unprimaried = lacking(|values| values.mastering_primaries = None);
+        assert_eq!(
+            lines(
+                qsv_av1(),
+                &unprimaried,
+                &av1_written(zero_filled),
+                Some(0.0)
+            ),
+            [format!(
+                "mastering display in the stream: expected (none), got {ZEROS_NAMED} 0.005 to \
+                 1000 nits"
+            )]
+        );
+        let floorless = lacking(|values| values.min_luminance = None);
+        assert_eq!(
+            lines(qsv_av1(), &floorless, &av1_written(faithful()), Some(0.0)),
+            [format!(
+                "mastering display in the stream: expected (none), got {BT2020_DISPLAY}"
+            )]
+        );
+    }
+
+    #[test]
+    fn an_av1_stream_without_its_own_facts_is_checked_by_its_first_frame() {
+        // an extraction is a bare stream, which the first frame shows as it
+        // is
+        let mut written = av1_written(faithful());
+        written.av1_in_band = None;
+        written.bitstream = Some(BitstreamInfo {
+            chroma_location: Some("left".to_owned()),
+            ..BitstreamInfo::default()
+        });
+        assert_eq!(
+            lines(qsv_av1(), &source(), &written, None),
             ["chroma siting in the stream: expected topleft, got left"]
         );
     }

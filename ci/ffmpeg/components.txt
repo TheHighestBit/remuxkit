@@ -83,6 +83,7 @@ decoder mjpeg
 filter zscale
 filter crop
 filter setparams
+filter sidedata
 filter format
 filter hwupload
 filter aresample

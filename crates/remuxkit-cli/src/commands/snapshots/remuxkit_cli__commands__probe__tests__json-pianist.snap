@@ -167,7 +167,8 @@ expression: json_report(&info)
           "max_luminance": null,
           "chromaticity_coordinates": null,
           "white_color_coordinates": null
-        }
+        },
+        "av1_in_band": null
       }
     },
     {

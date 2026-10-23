@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use super::encode_args::muxer;
 use super::encode_args::tests::{encoded, encoding, source};
 use super::*;
-use crate::probe::{MediaInfo, VideoTrack};
+use crate::probe::{Hdr10Info, MediaInfo, VideoTrack};
 use crate::spec::{AudioCodec, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder};
 use crate::testing::{self, hevc_source, nvenc_encode, run_encode, run_mkvmerge};
 use crate::tools::ToolProgram;
@@ -777,7 +777,61 @@ fn keeps_the_colour_and_the_static_hdr_values_of_its_source() {
         // AV1 stores the luminance in other units than HEVC
         let (floor, source_floor) = (written.min_luminance.unwrap(), hdr10.min_luminance.unwrap());
         assert!((floor - source_floor).abs() < 0.0001, "{codec}: {floor}");
+
+        // the container's values mask the stream's own in the first
+        // frame. The probe reads an AV1 stream's own
+        if codec == VideoCodec::Av1 {
+            let in_band = encoded.av1_in_band.expect("the probe reads the AV1 stream");
+            assert_eq!(in_band.chroma_sample_position, 2, "topleft");
+            let values = in_band.hdr10;
+            assert_eq!((values.max_cll, values.max_fall), (Some(1000), Some(400)));
+            assert!(values.mastering_primaries.is_some() && values.max_luminance.is_some());
+        } else {
+            assert_eq!(encoded.av1_in_band, None, "{codec}");
+        }
     }
+}
+
+/// A PQ source whose container holds the luminances of a mastering
+/// display without its primaries is encoded to AV1. SVT-AV1 would write
+/// the display with primaries of zeros. The stream holds no display
+#[test]
+fn an_av1_encode_writes_no_mastering_display_its_source_lacks_a_half_of() {
+    let ffmpeg = testing::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("pq.mkv");
+    let colour = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+    hevc_source(&ffmpeg, &[colour], &[], &source);
+    let luminances = [
+        "--set",
+        "max-luminance=1000",
+        "--set",
+        "min-luminance=0.005",
+    ];
+    let edit = [&[utf8(&source), "--edit", "track:v1"][..], &luminances].concat();
+    let mut mkvpropedit = std::process::Command::new(testing::dev_tools().mkvpropedit);
+    let edited = mkvpropedit.args(&edit).output().unwrap();
+    assert!(edited.status.success(), "{edit:?}: {edited:?}");
+    let info = probed(&source);
+    let video = info.video(0).expect("the source has its video track");
+    let hdr10 = video.hdr10.expect("the container holds the luminances");
+    assert_eq!(
+        (hdr10.max_luminance, hdr10.mastering_primaries),
+        (Some(1000.0), None)
+    );
+
+    let scratch = dir.path().join("av1.mkv");
+    let outputs = [EncodeOutput::Scratch {
+        path: &scratch,
+        start_secs: None,
+        tracks: vec![fast_encode(VideoCodec::Av1, video)],
+    }];
+    run_encode(&ffmpeg, &source, &outputs).unwrap();
+
+    let encoded = probed(&scratch);
+    let encoded = encoded.video(0).expect("the encode has its video track");
+    let in_band = encoded.av1_in_band.expect("the probe reads the AV1 stream");
+    assert_eq!(in_band.hdr10, Hdr10Info::default());
 }
 
 /// A video and an audio track of one source are encoded into one output.
