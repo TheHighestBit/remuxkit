@@ -286,6 +286,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         spec.transforms = vec![TrackTransform {
             track: TrackRef::input(0),

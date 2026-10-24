@@ -352,8 +352,7 @@ async fn an_sps_with_predicted_reference_sets_takes_the_siting() {
         patch: TOPLEFT_PATCH,
         ..gpu_stream_pass(&dir)
     };
-    let colour = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
-    hevc_source(&ffmpeg, &[colour], &[], &pass.encoded.0);
+    hevc_source(&ffmpeg, &[crate::testing::PQ_COLOUR], &[], &pass.encoded.0);
 
     patch_gpu_stream(&pass, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     let info = crate::probe::probe_with(&dev_tools(), &pass.output)
@@ -726,6 +725,7 @@ pub(super) fn ultrafast_hevc() -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 

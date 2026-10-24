@@ -833,6 +833,9 @@ mod tests {
                     }
                     for e in &rewrite.encodes {
                         line.push_str(&format!(" · fed {}: {}", e.fed, joined(&e.args)));
+                        if let Some(rewrap) = &e.rewrap {
+                            line.push_str(&format!(" | {}", joined(rewrap)));
+                        }
                         if let Some(patch) = &e.gpu_stream_patch {
                             let values = gpu_stream_patch_lines(patch).join(", ");
                             line.push_str(&format!(" · {values}"));

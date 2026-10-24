@@ -34,6 +34,9 @@ encoder hevc_vulkan windows,linux
 encoder hevc_qsv windows,linux
 encoder hevc_vaapi linux
 encoder hevc_videotoolbox macos
+encoder av1_nvenc windows,linux
+encoder av1_qsv windows,linux
+encoder av1_vaapi linux
 
 decoder hevc
 decoder h264
@@ -80,6 +83,7 @@ decoder mjpeg
 filter zscale
 filter crop
 filter setparams
+filter sidedata
 filter format
 filter hwupload
 filter aresample
@@ -115,6 +119,7 @@ muxer ivf
 muxer yuv4mpegpipe
 muxer rawvideo
 muxer null
+muxer nut
 muxer mp4
 muxer image2
 muxer md5
@@ -141,6 +146,7 @@ demuxer aac
 demuxer mp3
 demuxer ogg
 demuxer ivf
+demuxer nut
 demuxer caf
 demuxer tta
 demuxer wv
@@ -158,6 +164,7 @@ bsf hevc_metadata
 bsf filter_units
 bsf av1_metadata
 bsf hevc_mp4toannexb
+bsf extract_extradata windows,linux  # av1_qsv looks it up by name
 
 hwaccel cuda windows,linux
 hwaccel d3d11va windows

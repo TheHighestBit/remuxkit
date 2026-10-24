@@ -3,13 +3,14 @@ use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::encode::{
-    Candidate, PassedTrial, VulkanEncode, candidate, encoder_fits_vendor, libva_refusal, trial,
+    Candidate, PassedTrial, VulkanEncode, av1_trial_allowed, candidate, encoder_fits_vendor,
+    libva_refusal, trial,
 };
 use super::platform_devices::{gpu_vendor_id, missing_device, missing_libva_reason};
 use super::{ListedGpu, NO_GPU_LISTED, Platform, chosen_gpu, list_gpus, read_gpu_probe};
 use crate::backends::ffmpeg::video_encoder_args::device_args;
 use crate::job::JobError;
-use crate::spec::{CodecEncoder, VideoEncoder};
+use crate::spec::{CodecEncoder, VideoCodec, VideoEncoder};
 use crate::tools::ToolProgram;
 
 /// What encodes a step's picture, once the step has started
@@ -50,9 +51,10 @@ impl StepEncoder {
 
 /// The device arguments, the job's name and the Vulkan quality level of
 /// `encoder`, for a step that starts now. A CPU encoder opens no device. A
-/// GPU encoder runs on the GPU `encode_gpus` names for it, else on its
-/// default GPU. Fails with `JobError::EncodeGpu` when no GPU tried can
-/// encode. A resolve that fails once `cancel` is set fails with
+/// GPU encoder runs on the GPU `encode_gpus` names for it, else on the
+/// first GPU, in `passing_gpu`'s order, whose trial of its codec passes.
+/// Fails with `JobError::EncodeGpu` when no GPU tried can encode the
+/// codec. A resolve that fails once `cancel` is set fails with
 /// `JobError::Cancelled`
 pub(crate) fn step_encoder(
     ffmpeg: &ToolProgram,
@@ -68,8 +70,7 @@ pub(crate) fn step_encoder(
         });
     }
 
-    let encoder = encoder.encoder;
-    let wanted = encode_gpus.get(&encoder).map(String::as_str);
+    let wanted = encode_gpus.get(&encoder.encoder).map(String::as_str);
     match hardware_encoder(ffmpeg, encoder, wanted, cancel) {
         Ok(found) => Ok(found),
         Err(_) if cancel.load(Relaxed) => Err(JobError::Cancelled),
@@ -113,8 +114,8 @@ fn library_name(encoder: CodecEncoder) -> String {
     )
 }
 
-/// The GPU that `encoder` encodes HEVC on, with the arguments that open it
-/// and the Vulkan quality level. `wanted` names the GPU, as
+/// The GPU that `codec_encoder` encodes on, with the arguments that open
+/// it and the Vulkan quality level. `wanted` names the GPU, as
 /// `Tools::encode_gpus` holds it. It lists the GPUs as `list_gpus` does.
 /// Vulkan also reads the encode probe of each GPU it tries. The trials run
 /// on the GPUs `passing_gpu` picks. Fails with the reason of each GPU
@@ -126,11 +127,12 @@ fn library_name(encoder: CodecEncoder) -> String {
 /// stops and counts as failed
 fn hardware_encoder(
     ffmpeg: &ToolProgram,
-    encoder: VideoEncoder,
+    codec_encoder: CodecEncoder,
     wanted: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<StepEncoder, String> {
     let platform = Platform::current();
+    let CodecEncoder { encoder, codec } = codec_encoder;
     let label = encoder.label();
     if !platform.gpu_encoders().contains(&encoder) {
         return Err(format!(
@@ -139,12 +141,16 @@ fn hardware_encoder(
     }
 
     if let Some(reason) = libva_refusal(platform, encoder, missing_libva_reason()) {
-        return Err(format!("{label} does not encode HEVC here ({reason})"));
+        return Err(format!("{label} does not encode {codec} here ({reason})"));
     }
 
     if encoder == VideoEncoder::VideoToolbox {
-        trial(ffmpeg, encoder, &[], cancel)
-            .map_err(|reason| format!("{label} does not encode HEVC here ({reason})"))?;
+        // VideoToolbox's GPU is Apple's own, of no vendor the gate knows
+        if let Some(reason) = codec_refusal(codec_encoder, platform, None) {
+            return Err(format!("{label} does not encode {codec} here ({reason})"));
+        }
+        trial(ffmpeg, encoder, codec, &[], cancel)
+            .map_err(|reason| format!("{label} does not encode {codec} here ({reason})"))?;
         return Ok(StepEncoder {
             device_args: Vec::new(),
             name: label.to_owned(),
@@ -155,7 +161,7 @@ fn hardware_encoder(
     let listing = list_gpus(platform, ffmpeg, cancel);
     if listing.gpus.is_empty() {
         return Err(format!(
-            "no GPU encodes HEVC through {label} here. {NO_GPU_LISTED}"
+            "no GPU encodes {codec} through {label} here. {NO_GPU_LISTED}"
         ));
     }
 
@@ -183,17 +189,41 @@ fn hardware_encoder(
         };
 
         let init = init?;
-        let passed = trial(ffmpeg, encoder, &init, cancel)?;
+        let passed = trial(ffmpeg, encoder, codec, &init, cancel)?;
         Ok((init, passed))
     };
-    let (gpu, (init, passed)) =
-        passing_gpu(&listing.gpus, &vendor_ids, encoder, wanted, run_trial)?;
+    let (gpu, (init, passed)) = passing_gpu(
+        &listing.gpus,
+        &vendor_ids,
+        platform,
+        codec_encoder,
+        wanted,
+        run_trial,
+    )?;
 
     Ok(StepEncoder {
         device_args: device_args(encoder, &init),
         name: format!("{} ({label})", gpu.name),
         vulkan_quality_level: vulkan_quality_level(gpu, passed),
     })
+}
+
+/// Why a step runs no trial of `encoder` on a GPU of `vendor_id` on
+/// `platform`. HEVC is tried on every GPU. AV1 is tried where
+/// `av1_trial_allowed` allows it. Unlike the survey, a step tries AV1
+/// without HEVC first. `None` when the trial runs
+fn codec_refusal(
+    encoder: CodecEncoder,
+    platform: Platform,
+    vendor_id: Option<u16>,
+) -> Option<&'static str> {
+    let CodecEncoder { encoder, codec } = encoder;
+    let tried = match codec {
+        VideoCodec::Hevc => true,
+        VideoCodec::Av1 => av1_trial_allowed(encoder, platform, vendor_id),
+    };
+
+    (!tried).then_some("remuxkit does not offer it on this GPU")
 }
 
 /// The Vulkan quality level of an encode on `gpu`. `passed` is what the
@@ -207,9 +237,11 @@ fn vulkan_quality_level(gpu: &ListedGpu, passed: PassedTrial) -> Option<u8> {
     gpu.name.contains("RADV").then(|| levels.saturating_sub(1))
 }
 
-/// The GPU of `gpus` whose trial of `encoder` passes, with what its trial
-/// gave. `run_trial` runs the trial on the GPU at a place of `gpus`.
-/// `vendor_ids` holds each GPU's PCI vendor id, where it is known.
+/// The GPU of `gpus` whose trial of `codec_encoder` passes on `platform`,
+/// with what its trial gave. `run_trial` runs the trial on the GPU at a
+/// place of `gpus`. `vendor_ids` holds each GPU's PCI vendor id, where it
+/// is known. A GPU `codec_refusal` refuses runs no trial, and counts as
+/// refused.
 ///
 /// The GPU named `wanted` is tried alone. When it fails, the other GPUs
 /// are tried. The error then names the first of them that passes. Without
@@ -219,14 +251,21 @@ fn vulkan_quality_level(gpu: &ListedGpu, passed: PassedTrial) -> Option<u8> {
 fn passing_gpu<'a, T>(
     gpus: &'a [ListedGpu],
     vendor_ids: &[Option<u16>],
-    encoder: VideoEncoder,
+    platform: Platform,
+    codec_encoder: CodecEncoder,
     wanted: Option<&str>,
     mut run_trial: impl FnMut(usize) -> Result<T, String>,
 ) -> Result<(&'a ListedGpu, T), String> {
+    let CodecEncoder { encoder, codec } = codec_encoder;
     let label = encoder.label();
+    let vendor_id = |at: usize| vendor_ids.get(at).copied().flatten();
+    let mut run_trial = |at: usize| match codec_refusal(codec_encoder, platform, vendor_id(at)) {
+        Some(reason) => Err(reason.to_owned()),
+        None => run_trial(at),
+    };
     let mut order: Vec<usize> = (0..gpus.len()).collect();
     order.sort_by_key(|&at| {
-        let fits = encoder_fits_vendor(encoder, vendor_ids.get(at).copied().flatten());
+        let fits = encoder_fits_vendor(encoder, vendor_id(at));
         (!fits, !gpus[at].discrete)
     });
 
@@ -246,7 +285,7 @@ fn passing_gpu<'a, T>(
             passing_other.map_or_else(String::new, |other| format!(". {} does", gpus[other].name));
 
         return Err(format!(
-            "{} does not encode HEVC through {label} ({reason}){does}",
+            "{} does not encode {codec} through {label} ({reason}){does}",
             gpu.name
         ));
     }
@@ -260,7 +299,7 @@ fn passing_gpu<'a, T>(
     }
 
     Err(format!(
-        "no GPU encodes HEVC through {label} here. {}",
+        "no GPU encodes {codec} through {label} here. {}",
         refused.join(". ")
     ))
 }
@@ -268,10 +307,9 @@ fn passing_gpu<'a, T>(
 #[cfg(test)]
 mod tests {
     use super::super::encode::tests::amd_and_nvidia;
-    use super::super::platform_devices::{AMD_VENDOR_ID, NVIDIA_VENDOR_ID};
+    use super::super::platform_devices::{AMD_VENDOR_ID, INTEL_VENDOR_ID, NVIDIA_VENDOR_ID};
     use super::super::tests::gpu;
     use super::*;
-    use crate::spec::VideoCodec;
     use crate::testing::x265_encode;
 
     /// The `-init_hw_device` arguments a passing trial gives the GPU at
@@ -284,18 +322,26 @@ mod tests {
     /// error
     type Found = Result<(usize, Vec<String>), String>;
 
-    /// The GPU `passing_gpu` picks for `encoder`, then the places of the
-    /// GPUs it tried, in turn. The trial passes on the GPU at `passing`
-    /// alone
-    fn tried_in_turn(
-        encoder: VideoEncoder,
+    /// `encoder`, encoding HEVC
+    fn hevc_on(encoder: VideoEncoder) -> CodecEncoder {
+        CodecEncoder {
+            encoder,
+            codec: VideoCodec::Hevc,
+        }
+    }
+
+    /// The GPU `passing_gpu` picks for `encoder` on Windows among `gpus`,
+    /// then the places of the GPUs whose trial it ran, in turn. The trial
+    /// passes on the GPU at `passing` alone
+    fn tried_on(
+        gpus: &[ListedGpu],
+        encoder: CodecEncoder,
         vendor_ids: &[Option<u16>],
         wanted: Option<&str>,
         passing: Option<usize>,
     ) -> (Found, Vec<usize>) {
-        let gpus = amd_and_nvidia();
         let mut tried = Vec::new();
-        let found = passing_gpu(&gpus, vendor_ids, encoder, wanted, |at| {
+        let found = passing_gpu(gpus, vendor_ids, Platform::Windows, encoder, wanted, |at| {
             tried.push(at);
             match Some(at) == passing {
                 true => Ok(init_of(at)),
@@ -304,6 +350,16 @@ mod tests {
         });
 
         (found.map(|(gpu, init)| (gpu.index, init)), tried)
+    }
+
+    /// `tried_on` this machine's listing, of an AMD and an NVIDIA GPU
+    fn tried_in_turn(
+        encoder: CodecEncoder,
+        vendor_ids: &[Option<u16>],
+        wanted: Option<&str>,
+        passing: Option<usize>,
+    ) -> (Found, Vec<usize>) {
+        tried_on(&amd_and_nvidia(), encoder, vendor_ids, wanted, passing)
     }
 
     #[test]
@@ -317,7 +373,8 @@ mod tests {
         let found = passing_gpu(
             &gpus,
             &[None, None],
-            VideoEncoder::Nvenc,
+            Platform::Windows,
+            hevc_on(VideoEncoder::Nvenc),
             Some("3090"),
             |at| {
                 tried.push(at);
@@ -377,17 +434,18 @@ mod tests {
 
         // AMF tries the AMD GPU first, and its pass ends the search
         assert_eq!(
-            tried_in_turn(VideoEncoder::Amf, &vendor_ids, None, Some(0)),
+            tried_in_turn(hevc_on(VideoEncoder::Amf), &vendor_ids, None, Some(0)),
             (Ok((0, init_of(0))), vec![0])
         );
         // Vulkan fits both, and the discrete GPU goes first
         assert_eq!(
-            tried_in_turn(VideoEncoder::Vulkan, &vendor_ids, None, Some(0)),
+            tried_in_turn(hevc_on(VideoEncoder::Vulkan), &vendor_ids, None, Some(0)),
             (Ok((0, init_of(0))), vec![1, 0])
         );
         // with no vendor known, NVENC fits none, and the discrete GPU goes
         // first
-        let (refused, tried) = tried_in_turn(VideoEncoder::Nvenc, &[None, None], None, None);
+        let nvenc = hevc_on(VideoEncoder::Nvenc);
+        let (refused, tried) = tried_in_turn(nvenc, &[None, None], None, None);
         assert_eq!(tried, [1, 0]);
         assert_eq!(
             refused.unwrap_err(),
@@ -400,7 +458,12 @@ mod tests {
     fn a_named_gpu_is_tried_alone_and_its_refusal_names_one_that_passes() {
         let vendor_ids = [Some(AMD_VENDOR_ID), Some(NVIDIA_VENDOR_ID)];
         let named = |wanted, passing| {
-            tried_in_turn(VideoEncoder::Vulkan, &vendor_ids, Some(wanted), passing)
+            tried_in_turn(
+                hevc_on(VideoEncoder::Vulkan),
+                &vendor_ids,
+                Some(wanted),
+                passing,
+            )
         };
 
         // Vulkan's order puts the RTX 3090 first. Named, the Radeon goes
@@ -424,6 +487,58 @@ mod tests {
             unknown.unwrap_err(),
             "no GPU is named \"Arc\". \
              ffmpeg lists AMD Radeon(TM) Graphics, NVIDIA GeForce RTX 3090"
+        );
+    }
+
+    #[test]
+    fn an_av1_step_runs_no_trial_where_its_av1_is_not_offered() {
+        let qsv_av1 = CodecEncoder {
+            encoder: VideoEncoder::Qsv,
+            codec: VideoCodec::Av1,
+        };
+        let intel = Some(INTEL_VENDOR_ID);
+        assert_eq!(codec_refusal(qsv_av1, Platform::Windows, intel), None);
+        let nvidia = Some(NVIDIA_VENDOR_ID);
+        assert_eq!(
+            codec_refusal(qsv_av1, Platform::Windows, nvidia),
+            Some("remuxkit does not offer it on this GPU")
+        );
+        // Quick Sync's AV1 is not offered on Linux
+        assert!(codec_refusal(qsv_av1, Platform::Linux, intel).is_some());
+        // HEVC is tried on every GPU
+        let qsv_hevc = hevc_on(VideoEncoder::Qsv);
+        assert_eq!(codec_refusal(qsv_hevc, Platform::Windows, None), None);
+    }
+
+    #[test]
+    fn an_av1_step_tries_only_the_gpus_whose_av1_is_offered_and_names_its_codec() {
+        let gpus = [
+            gpu(0, "Intel(R) Graphics", false, 0x7d41),
+            gpu(1, "NVIDIA GeForce RTX 3090", true, 0x2204),
+        ];
+        let vendor_ids = [Some(INTEL_VENDOR_ID), Some(NVIDIA_VENDOR_ID)];
+        let qsv_av1 = CodecEncoder {
+            encoder: VideoEncoder::Qsv,
+            codec: VideoCodec::Av1,
+        };
+
+        // the RTX 3090 runs no trial of Quick Sync's AV1
+        let (found, tried) = tried_on(&gpus, qsv_av1, &vendor_ids, None, Some(0));
+        assert_eq!((found, tried), (Ok((0, init_of(0))), vec![0]));
+        let (refused, _) = tried_on(&gpus, qsv_av1, &vendor_ids, None, None);
+        assert_eq!(
+            refused.unwrap_err(),
+            "no GPU encodes AV1 through Quick Sync here. Intel(R) Graphics: refused on 0. \
+             NVIDIA GeForce RTX 3090: remuxkit does not offer it on this GPU"
+        );
+
+        // named, the RTX 3090 runs none either, and the Intel GPU passes
+        let (named, tried) = tried_on(&gpus, qsv_av1, &vendor_ids, Some("3090"), Some(0));
+        assert_eq!(tried, [0]);
+        assert_eq!(
+            named.unwrap_err(),
+            "NVIDIA GeForce RTX 3090 does not encode AV1 through Quick Sync \
+             (remuxkit does not offer it on this GPU). Intel(R) Graphics does"
         );
     }
 
@@ -476,10 +591,7 @@ mod tests {
                 "no GPU encodes HEVC through NVENC here. ffmpeg lists no GPU",
             ),
         };
-        let encoder = CodecEncoder {
-            encoder,
-            codec: VideoCodec::Hevc,
-        };
+        let encoder = hevc_on(encoder);
         let ffmpeg = &ToolProgram::External("no ffmpeg here".into());
         let resolved =
             |cancel| step_encoder(ffmpeg, &BTreeMap::new(), encoder, &AtomicBool::new(cancel));

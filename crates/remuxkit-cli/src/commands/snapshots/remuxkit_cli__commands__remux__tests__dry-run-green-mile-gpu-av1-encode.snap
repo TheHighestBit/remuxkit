@@ -1,0 +1,16 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  video #0 encode: hevc → av1 · Quick Sync · icq 18
+  audio #1 sync: +40 ms
+
+Warnings:
+  ! video #0 loses its Dolby Vision: AV1 does not carry it here
+
+Steps:
+  1. encode (ffmpeg)
+  2. remux (mkvmerge)
+
+Estimate: 31.9 GiB → ?

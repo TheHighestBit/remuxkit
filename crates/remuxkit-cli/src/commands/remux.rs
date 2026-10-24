@@ -1540,6 +1540,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         }
     }
 
@@ -1555,6 +1556,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let crop = PictureCrop {
             left: 0,
@@ -1628,6 +1630,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let mut opts = remux_opts();
         opts.encode.encode = vec![(video, Encode::Video(x265))];
@@ -1664,6 +1667,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         }
     }
 
@@ -1704,6 +1708,32 @@ mod tests {
     }
 
     #[test]
+    fn a_level_of_parallelism_goes_into_the_tracks_encode() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(svt_av1_encode()))];
+        let parallelism = |opts: &RemuxOpts| {
+            let spec = build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            )
+            .unwrap();
+            spec.transforms[0]
+                .intents
+                .video_encode()
+                .unwrap()
+                .parallelism
+        };
+
+        assert_eq!(parallelism(&opts), None, "SVT-AV1 picks its own");
+        opts.encode.parallelism = vec![(video, 3)];
+        assert_eq!(parallelism(&opts), Some(3));
+    }
+
+    #[test]
     fn dry_run_renders_a_gpu_encode_with_static_values_on_mkvmerges_route() {
         let info = fixture("green-mile");
         let video = TrackRef::input(0);
@@ -1725,6 +1755,47 @@ mod tests {
 
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-gpu-encode", rendered);
+    }
+
+    #[test]
+    fn dry_run_renders_a_gpu_av1_encode_with_static_values_on_mkvmerges_route() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        let av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            quality: 18,
+            ..hevc_at_22()
+        };
+        opts.encode.encode = vec![(video, Encode::Video(av1))];
+        opts.encode.encoder = vec![(video, VideoEncoder::Qsv)];
+        // a synced track takes the job to mkvmerge's route
+        opts.sync = vec![(TrackRef::input(1), shift(40))];
+
+        let spec = build_spec(
+            from_ref(&info),
+            "in.mkv".into(),
+            Some("out.mkv".into()),
+            &opts,
+        )
+        .unwrap();
+        // Quick Sync's AV1 is offered on Windows alone
+        let validated = spec.validate(&plan_context(&info));
+        assert_eq!(validated.is_ok(), cfg!(windows), "{validated:?}");
+
+        // Quick Sync writes the static values into AV1 itself, and nothing
+        // carries the Dolby Vision
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
+        assert!(!rendered.contains("write hdr10"), "{rendered}");
+        // off Windows the plan also says why it cannot run
+        if cfg!(windows) {
+            insta::assert_snapshot!("dry-run-green-mile-gpu-av1-encode", rendered);
+        } else {
+            assert!(
+                rendered.contains("Quick Sync does not encode AV1 here"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]
@@ -1782,7 +1853,8 @@ mod tests {
     }
 
     #[test]
-    fn a_crop_a_scale_a_fel_an_encoder_and_a_downmix_each_need_an_encode_of_their_kind() {
+    fn a_crop_a_scale_a_fel_an_encoder_a_parallelism_and_a_downmix_each_need_an_encode_of_their_kind()
+     {
         let info = fixture("green-mile");
         let error = |opts: &RemuxOpts| {
             build_spec(
@@ -1819,6 +1891,10 @@ mod tests {
         assert_eq!(error(&opts), "--encoder: track 0 has no --encode");
 
         opts.encode.encoder.clear();
+        opts.encode.parallelism = vec![(video, 3)];
+        assert_eq!(error(&opts), "--parallelism: track 0 has no --encode");
+
+        opts.encode.parallelism.clear();
         opts.encode.encode = vec![(audio, encode(AudioCodec::Flac, None))];
         opts.encode.scale = vec![(audio, scale)];
         assert_eq!(error(&opts), "--scale: track 1 has an audio --encode");

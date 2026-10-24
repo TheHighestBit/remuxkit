@@ -618,6 +618,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let mut opts = extract_opts();
         opts.encode.encode = vec![(TrackRef::input(0), Encode::Video(av1))];
@@ -631,6 +632,41 @@ mod tests {
         );
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-extract-video-encode", rendered);
+    }
+
+    #[test]
+    fn a_gpu_av1_encode_alone_writes_an_ivf_file() {
+        let green = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            encoder: VideoEncoder::Cpu,
+            quality: 18,
+            preset: None,
+            crop: None,
+            scale: None,
+            fel: None,
+            parallelism: None,
+        };
+        let mut opts = extract_opts();
+        opts.encode.encode = vec![(video, Encode::Video(av1))];
+        opts.encode.encoder = vec![(video, VideoEncoder::Qsv)];
+
+        let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("in.ivf")]);
+        // Quick Sync's AV1 is offered on Windows alone
+        let validated = spec.validate(&plan_context(&green));
+        assert_eq!(validated.is_ok(), cfg!(windows), "{validated:?}");
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
+        // off Windows the plan also says why it cannot run
+        if cfg!(windows) {
+            insta::assert_snapshot!("dry-run-green-mile-extract-gpu-av1-encode", rendered);
+        } else {
+            assert!(
+                rendered.contains("Quick Sync does not encode AV1 here"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]

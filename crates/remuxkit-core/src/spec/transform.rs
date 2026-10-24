@@ -1735,6 +1735,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         assert_eq!(
             set,
@@ -2068,6 +2069,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let audio = Intents::of(TrackKind::Audio).with_audio_encode(Some(ac3));
         let video = Intents::Video(VideoIntents {
@@ -2238,6 +2240,7 @@ mod tests {
                 crop: None,
                 scale: None,
                 fel: None,
+                parallelism: None,
             }),
             ..VideoIntents::default()
         };

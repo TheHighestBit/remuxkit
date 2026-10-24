@@ -68,6 +68,9 @@ impl fmt::Display for Node {
                 for encoding in &rewrite.encodes {
                     field(f, "ffmpeg", [format!("fed track {}", encoding.fed)])?;
                     field(f, "args", self.encode_lines(&encoding.args))?;
+                    if let Some(rewrap) = &encoding.rewrap {
+                        field(f, "rewrap", self.encode_lines(rewrap))?;
+                    }
                     if let Some(patch) = &encoding.gpu_stream_patch {
                         field(f, "patch", gpu_stream_patch_lines(patch))?;
                     }

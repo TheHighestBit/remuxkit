@@ -188,6 +188,21 @@ pub(crate) fn read_int(data: &[u8]) -> Result<i64, Error> {
         .fold(sign, |value, b| value << 8 | i64::from(*b)))
 }
 
+/// The first child `id` of the master whose data is `data`. The children
+/// are walked one at a time, and those after it are not read
+pub(crate) fn first_child(data: &[u8], id: Id) -> Result<Option<Child<'_>>, Error> {
+    let mut at = 0;
+    while at < data.len() {
+        let found = child(data, at)?;
+        if found.header.id == id {
+            return Ok(Some(found));
+        }
+        at += found.bytes.len();
+    }
+
+    Ok(None)
+}
+
 /// The value of the first unsigned integer `id` among `children`
 pub(crate) fn uint_child(children: &[Child], id: Id) -> Result<Option<u64>, Error> {
     match children.iter().find(|c| c.header.id == id) {

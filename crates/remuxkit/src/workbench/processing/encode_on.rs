@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use iced::widget::{Id, column};
-use remuxkit_core::spec::{TrackRef, VideoEncode, VideoEncoder};
+use remuxkit_core::spec::{TrackRef, VideoCodec, VideoEncode, VideoEncoder};
 use remuxkit_core::tools::{Devices, EncodeDevice};
 
 use crate::focus::Focus;
@@ -30,25 +30,44 @@ pub struct EncodeOnPick {
     pub encoder: VideoEncoder,
     /// `None` for the CPU, and for VideoToolbox, which picks its own GPU
     pub gpu: Option<String>,
-    /// The quality an encode on the entry starts at, on the GPU's scale.
-    /// VA-API on an Intel GPU starts at Quick Sync's ICQ. `None` for the
-    /// CPU. The CPU's start depends on the codec
-    pub quality_start: Option<u8>,
+    /// The codecs the entry encodes, HEVC first, each with the quality an
+    /// encode of it starts at on the GPU's scale. VA-API on an Intel GPU
+    /// starts HEVC at Quick Sync's ICQ. Empty for the CPU, which encodes
+    /// every codec at the encoder's own start
+    pub codecs: Vec<(VideoCodec, u8)>,
 }
 
 impl EncodeOnPick {
     pub const CPU: EncodeOnPick = EncodeOnPick {
         encoder: VideoEncoder::Cpu,
         gpu: None,
-        quality_start: None,
+        codecs: Vec::new(),
     };
 
-    fn of(device: &EncodeDevice) -> EncodeOnPick {
+    /// The entry of `device`, with each codec it encodes at its start on
+    /// the GPU's scale
+    pub(super) fn of(device: &EncodeDevice) -> EncodeOnPick {
+        let codecs = (device.codecs.iter())
+            .map(|encoded| (encoded.codec, encoded.quality_scale.start))
+            .collect();
+
         EncodeOnPick {
             encoder: device.encoder,
             gpu: device.gpu.clone(),
-            quality_start: Some(device.quality_scale.start),
+            codecs,
         }
+    }
+
+    /// Whether the entry encodes `codec`. The CPU encodes every codec
+    pub(super) fn encodes(&self, codec: VideoCodec) -> bool {
+        self.encoder == VideoEncoder::Cpu || self.quality_start(codec).is_some()
+    }
+
+    /// The quality an encode of `codec` starts at on the entry, on the
+    /// GPU's scale. `None` for the CPU, and for a codec the entry does not
+    /// encode
+    pub(super) fn quality_start(&self, codec: VideoCodec) -> Option<u8> {
+        (self.codecs.iter()).find_map(|&(encoded, start)| (encoded == codec).then_some(start))
     }
 }
 
@@ -71,7 +90,7 @@ pub(super) fn encode_on_picker<'a>(
     let encoder = encode.map_or(facts.starts_on, |encode| encode.encoder);
     let choices = encode_on_choices(facts.devices);
     let shown = shown_pick(facts, encoder);
-    let shown_start = shown.as_ref().and_then(|shown| shown.quality_start);
+    let shown_start = encode.and_then(|encode| shown.as_ref()?.quality_start(encode.codec));
     // a pick sets the encoder's GPU for every file. Stepping with ←/→ would
     // set it for each entry passed
     let list = super::picker(focus, ENCODE_ON, choices, shown, move |pick| {
@@ -145,7 +164,7 @@ pub(super) fn picked_device<'f>(
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::spec::VideoCodec;
+    use remuxkit_core::tools::DeviceCodec;
 
     use super::*;
 
@@ -153,8 +172,8 @@ mod tests {
         EncodeDevice {
             gpu: Some(gpu.to_owned()),
             encoder,
-            codecs: vec![VideoCodec::Hevc],
-            quality_scale: encoder.quality_scale(VideoCodec::Hevc),
+            codecs: vec![DeviceCodec::own(encoder, VideoCodec::Hevc)],
+            refused_codecs: Vec::new(),
             encodes_by_default,
         }
     }
@@ -208,16 +227,31 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_starts_at_its_gpus_quality() {
+    fn an_entry_starts_each_codec_at_its_gpu_s_quality() {
         let intel = Devices {
             encode: vec![EncodeDevice {
-                quality_scale: VideoEncoder::Qsv.quality_scale(VideoCodec::Hevc),
+                codecs: vec![DeviceCodec::own(VideoEncoder::Qsv, VideoCodec::Hevc)],
                 ..device("GPU", VideoEncoder::Vaapi, true)
             }],
             ..Devices::default()
         };
         let pick = shown_pick(facts(Some(&intel), &BTreeMap::new()), VideoEncoder::Vaapi);
-        assert_eq!(pick.and_then(|pick| pick.quality_start), Some(20));
+        let pick = pick.expect("the survey found VA-API");
+        assert_eq!(pick.quality_start(VideoCodec::Hevc), Some(14));
+        assert!(!pick.encodes(VideoCodec::Av1));
+
+        // the CPU encodes every codec, at the encoder's own start
+        assert!(EncodeOnPick::CPU.encodes(VideoCodec::Av1));
+        assert_eq!(EncodeOnPick::CPU.quality_start(VideoCodec::Hevc), None);
+
+        // Quick Sync starts AV1 on a scale of its own
+        let on_qsv = |codec| DeviceCodec::own(VideoEncoder::Qsv, codec);
+        let arc = EncodeDevice {
+            codecs: vec![on_qsv(VideoCodec::Hevc), on_qsv(VideoCodec::Av1)],
+            ..device("GPU", VideoEncoder::Qsv, true)
+        };
+        let pick = EncodeOnPick::of(&arc);
+        assert_eq!(pick.codecs, [(VideoCodec::Hevc, 14), (VideoCodec::Av1, 17)]);
     }
 
     #[test]

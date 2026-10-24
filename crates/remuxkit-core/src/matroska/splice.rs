@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::io::{self, Read};
 
 use super::copy::{
-    block_data, block_head, cut_short, read_data, timestamp_scale, unknown_size, write_block,
-    write_frame,
+    DEFAULT_TIMESTAMP_SCALE, block_data, block_head, cut_short, read_data, timestamp_scale,
+    unknown_size, write_block, write_frame,
 };
 use super::ebml::{
     Header, child, children, read_int, read_uint, rebuild, uint_child, write_int, write_uint,
@@ -101,7 +101,7 @@ impl<R: Read> EncodedStream<R> {
 
         Ok(EncodedStream {
             input,
-            timestamp_scale: 1_000_000,
+            timestamp_scale: DEFAULT_TIMESTAMP_SCALE,
             queued: VecDeque::new(),
         })
     }

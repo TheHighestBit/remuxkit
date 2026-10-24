@@ -5,7 +5,9 @@ use super::Step;
 use super::encode::Encodes;
 use super::graph::{Graph, Node};
 use super::transform::{Chain, Rewritten};
-use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
+use crate::backends::ffmpeg::{
+    EncodeInput, EncodeOutput, EncodedTrack, encode_args, stdout_rewrap_args,
+};
 use crate::backends::{mkvmerge, mkvpropedit};
 use crate::copy::{Encoding, Rewrite};
 use crate::dovi::{Carry, carried_mappings, mapping_edits};
@@ -244,8 +246,10 @@ fn carried_track_mappings(
 
 /// The ffmpegs that make `encodes` inside the copy of `input`. Each input
 /// track with an encode is fed to an ffmpeg of its own. That ffmpeg writes
-/// the track's kept encodes to its stdout as one stream. It writes each
-/// encoded extraction of the track to a file
+/// the track's kept encodes to its stdout as one stream. A second ffmpeg
+/// rewraps that stream into Matroska where an encoder writes its header
+/// late. The first ffmpeg writes each encoded extraction of the track to a
+/// file
 fn fed_encodings(
     encodes: &Encodes,
     input: &MediaInfo,
@@ -278,6 +282,7 @@ fn fed_encodings(
         let (kept_tracks, kept_encodes): (Vec<TrackRef>, Vec<EncodedTrack>) = kept
             .map(|(track, made)| (*track, reading_the_feed(*made)))
             .unzip();
+        let rewrap = stdout_rewrap_args(&kept_encodes);
         if !kept_tracks.is_empty() {
             outputs.push(EncodeOutput::Stdout {
                 tracks: kept_encodes,
@@ -299,6 +304,7 @@ fn fed_encodings(
             kind,
             args: encode_args(&EncodeInput::Feed, &outputs),
             tracks,
+            rewrap,
             gpu_stream_patch: (patch_by_track.iter())
                 .find(|(track, _)| *track == number)
                 .map(|&(_, patch)| patch),

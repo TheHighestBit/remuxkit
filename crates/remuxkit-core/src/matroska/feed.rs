@@ -2,12 +2,10 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
-use super::copy::{read_data, unknown_size, write_block};
-use super::ebml::{
-    Child, Header, children, rebuild, uint_child, write_element, write_uint, write_uint_like,
-    write_vint,
-};
+use super::copy::{read_data, skip, write_block};
+use super::ebml::{Child, Header, rebuild, write_element, write_uint, write_uint_like, write_vint};
 use super::id;
+use super::track_start::{open_segment, track_entry};
 use super::{Error, Frame, FrameBuf};
 
 /// The number a fed track has in its feed
@@ -122,28 +120,13 @@ pub(crate) fn write_feed_frame(out: &mut Vec<u8>, timestamp: u64, frame: Frame, 
 /// first Cluster
 pub(crate) fn read_track_entry(path: &Path, number: u64) -> Result<Vec<u8>, Error> {
     let mut input = BufReader::new(File::open(path)?);
-    let not_matroska = || Error::Format("the input is not a Matroska file".to_owned());
-    let ebml = Header::read(&mut input)?.filter(|header| header.id == id::EBML);
-    skip(&mut input, ebml.ok_or_else(not_matroska)?)?;
-    let segment = Header::read(&mut input)?.filter(|header| header.id == id::SEGMENT);
-    segment.ok_or_else(not_matroska)?;
-
+    open_segment(&mut input)?;
     while let Some(header) = Header::read(&mut input)? {
         match header.id {
             id::TRACKS => {
                 let tracks = read_data(&mut input, header)?;
-                let entries = children(&tracks)?;
-                for entry in entries
-                    .iter()
-                    .filter(|child| child.header.id == id::TRACK_ENTRY)
-                {
-                    let fields = children(entry.data)?;
-                    if uint_child(&fields, id::TRACK_NUMBER)? == Some(number) {
-                        return Ok(entry.data.to_vec());
-                    }
-                }
-
-                return Err(Error::Format(format!("the file has no track {number}")));
+                return track_entry(&tracks, number)?
+                    .ok_or_else(|| Error::Format(format!("the file has no track {number}")));
             }
             id::CLUSTER => break,
             _ => skip(&mut input, header)?,
@@ -155,19 +138,10 @@ pub(crate) fn read_track_entry(path: &Path, number: u64) -> Result<Vec<u8>, Erro
     ))
 }
 
-/// Reads past the element of `header`
-fn skip(input: &mut BufReader<File>, header: Header) -> Result<(), Error> {
-    let size = header.size.ok_or_else(|| unknown_size(header.id))?;
-    let size = i64::try_from(size)
-        .map_err(|_| Error::Format(format!("element {:#x} is too large", header.id)))?;
-    input.seek_relative(size)?;
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matroska::ebml::{children, uint_child};
     use crate::testing::{Element, block, cluster, matroska_hevc, track_entry};
 
     #[test]

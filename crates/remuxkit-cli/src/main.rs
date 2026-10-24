@@ -9,8 +9,8 @@ use clap::Parser;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
     AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, FelUse, Level6, NvencPreset,
-    PeakSource, PictureCrop, Preset, Rational, ScaleToFit, TrackRef, TrackSync, VideoCodec,
-    VideoEncode, VideoEncoder, X265Preset,
+    PeakSource, PictureCrop, Preset, Rational, SVT_AV1_PARALLELISM, ScaleToFit, TrackRef,
+    TrackSync, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::{DecodeOn, Tools, platform_encoders};
 use remuxkit_ffmpeg::LICENCE_LINES;
@@ -109,10 +109,12 @@ enum Cli {
 
     /// List what this machine decodes and encodes on
     ///
-    /// Each GPU encoder is tried on each GPU with one frame. Each GPU's
-    /// decode is tried on a two-frame 10-bit clip. `--decode-on` takes
-    /// `cpu`, or any part of one listed GPU's name. `--encode-gpu` takes an
-    /// encoder and any part of a listed GPU's name.
+    /// Each GPU encoder is tried on each GPU with one frame of HEVC, then
+    /// of AV1 where remuxkit offers it. A codec a GPU refuses follows its
+    /// line, dimmed, with the reason. Each GPU's decode is tried on a
+    /// two-frame 10-bit clip. `--decode-on` takes `cpu`, or any part of one
+    /// listed GPU's name. `--encode-gpu` takes an encoder and any part of a
+    /// listed GPU's name.
     Devices {
         #[command(flatten)]
         tools: ToolArgs,
@@ -163,8 +165,10 @@ struct ToolArgs {
     /// The GPU a GPU encoder runs on, as `ENCODER:NAME`: `--encode-gpu
     /// nvenc:3090`. Any part of one GPU's name picks that GPU. The `devices`
     /// command lists the encoders and the names. By default an encoder runs
-    /// on the GPU that `devices` marks `default`. On macOS VideoToolbox
-    /// picks the GPU, so macOS refuses `--encode-gpu` (repeatable)
+    /// on the GPU that `devices` marks `default`, and an AV1 encode on the
+    /// first GPU that encodes AV1, which may be another. On macOS
+    /// VideoToolbox picks the GPU, so macOS refuses `--encode-gpu`
+    /// (repeatable)
     #[arg(long, value_name = "ENCODER:NAME", value_parser = parse_encode_gpu)]
     encode_gpu: Vec<(VideoEncoder, String)>,
 }
@@ -192,6 +196,18 @@ impl ToolArgs {
         tools.encode_gpus.extend(self.encode_gpu);
 
         tools
+    }
+
+    /// The tools, once each one starts. A spinner shows while they are
+    /// checked, since the check starts six tools in turn, and lists the
+    /// GPUs when one is named
+    async fn verified(self) -> anyhow::Result<Tools> {
+        let tools = self.resolve();
+        let checking = progress::spinner("Checking the tools…");
+        tools.verify().await?;
+        checking.finish_and_clear();
+
+        Ok(tools)
     }
 }
 
@@ -366,6 +382,11 @@ impl RemuxOpts {
         let scales = self.encode.scale.iter().map(|(t, _)| ("--scale", *t));
         let fel_uses = self.encode.fel.iter().map(|(t, _)| ("--fel", *t));
         let encoders = self.encode.encoder.iter().map(|(t, _)| ("--encoder", *t));
+        let levels = self
+            .encode
+            .parallelism
+            .iter()
+            .map(|(t, _)| ("--parallelism", *t));
         let syncs = self.sync.iter().map(|(t, _)| ("--sync", *t));
         let extractions = [
             ("--extract", &self.extract),
@@ -386,6 +407,7 @@ impl RemuxOpts {
             .chain(scales)
             .chain(fel_uses)
             .chain(encoders)
+            .chain(levels)
             .chain(syncs)
             .chain(extracted)
             .collect()
@@ -601,16 +623,18 @@ struct EncodeOpts {
     /// A video track takes `ID:CODEC,QUALITY` or `ID:CODEC,QUALITY,PRESET`.
     /// The video codecs are `hevc` and `av1`. On the CPU, x265 encodes HEVC
     /// and SVT-AV1 encodes AV1. `--encoder` picks a GPU encoder. A GPU
-    /// encoder encodes HEVC alone. QUALITY is the encoder's own setting. It
-    /// is x265's and SVT-AV1's CRF, NVENC's CQ, AMF's and Vulkan's QP, Quick
-    /// Sync's ICQ, and VideoToolbox's quality. VA-API takes an ICQ on an
-    /// Intel GPU and a QP on an AMD GPU. A lower number keeps more of the
-    /// picture and makes a larger file. With VideoToolbox a higher number
-    /// keeps more of the picture. The preset is one of x265's names, an
-    /// SVT-AV1 number from 0 to 13, or NVENC's `p1` to `p7`: `--encode
-    /// 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a preset, x265
-    /// encodes at `medium`, SVT-AV1 at 8 and NVENC at `p7`. The other GPU
-    /// encoders take no preset.
+    /// encoder encodes HEVC, and AV1 where `devices` lists it. QUALITY is
+    /// the encoder's own setting. It is x265's and SVT-AV1's CRF, NVENC's
+    /// CQ, AMF's and Vulkan's QP, Quick Sync's ICQ, and VideoToolbox's
+    /// quality. VA-API takes an ICQ on an Intel GPU and a QP on an AMD GPU.
+    /// SVT-AV1's CRF and NVENC's CQ for AV1 go up to 63, VideoToolbox's
+    /// quality up to 100, and every other setting up to 51. A lower number
+    /// keeps more of the picture and makes a larger file. With VideoToolbox
+    /// a higher number keeps more of the picture. The preset is one of
+    /// x265's names, an SVT-AV1 number from 0 to 13, or NVENC's `p1` to
+    /// `p7`: `--encode 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a
+    /// preset, x265 encodes at `medium`, SVT-AV1 at 8 and NVENC at `p7`.
+    /// The other GPU encoders take no preset.
     #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,QUALITY[,PRESET]]")]
     encode: Vec<(TrackRef, Encode)>,
 
@@ -621,6 +645,14 @@ struct EncodeOpts {
     /// this machine has (repeatable)
     #[arg(long = "encoder", value_parser = parse_encoder, value_name = "ID:ENCODER")]
     encoder: Vec<(TrackRef, VideoEncoder)>,
+
+    /// SVT-AV1's level of parallelism for a track's `--encode` to AV1 on the
+    /// CPU, as `ID:LEVEL` from 1 to 6: `--encode 0:av1,25,4 --parallelism
+    /// 0:2`. A lower level takes less memory and encodes slower. The stream
+    /// is the same at every level. Without `--parallelism`, SVT-AV1 picks a
+    /// level from the CPU's threads (repeatable)
+    #[arg(long = "parallelism", value_parser = parse_parallelism, value_name = "ID:LEVEL")]
+    parallelism: Vec<(TrackRef, u8)>,
 
     /// Mix an encoded audio track down to stereo or to 5.1, as `ID:2.0`
     /// or `ID:5.1` (repeatable)
@@ -744,6 +776,9 @@ const REMUX_EXAMPLES: &str = "Examples:
 
   Encode the video to HEVC, cut off its black bars and scale it down to 1080p:
       remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --crop 0:0,0,276,276 --scale 0:1080p
+
+  Encode the video to AV1 on Quick Sync, where `devices` lists its AV1:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,17 --encoder 0:qsv
 
   Encode a profile 7 video with its FEL baked in, as profile 8.1:
       remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --fel 0:composed --dolby-vision 0:8.1";
@@ -1043,6 +1078,7 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     })
 }
 
@@ -1072,6 +1108,23 @@ fn parse_encoder_name(s: &str) -> Result<VideoEncoder, String> {
                 "`{s}` is not an encoder; the encoders are cpu, nvenc, amf, vulkan, vaapi, qsv and videotoolbox"
             )
         })
+}
+
+/// "0:3" -> (0, level 3). A level outside SVT-AV1's is refused. Whether
+/// the encode takes a level is validate's to say
+fn parse_parallelism(s: &str) -> Result<(TrackRef, u8), String> {
+    let (id, level) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected ID:LEVEL, got `{s}`"))?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+    let (first, last) = (SVT_AV1_PARALLELISM.start(), SVT_AV1_PARALLELISM.end());
+    let level = (level.parse::<u8>().ok())
+        .filter(|level| SVT_AV1_PARALLELISM.contains(level))
+        .ok_or_else(|| {
+            format!("`{level}` is not a level of parallelism; SVT-AV1's go from {first} to {last}")
+        })?;
+
+    Ok((id, level))
 }
 
 /// "0:nvenc" -> (0, NVENC). An encoder remuxkit does not run on this
@@ -1264,8 +1317,7 @@ async fn run() -> anyhow::Result<()> {
             json,
         } => {
             apply_color(color);
-            let tools = tools.resolve();
-            tools.verify().await?;
+            let tools = tools.verified().await?;
             commands::probe::run(&tools, &path, json).await?;
         }
         Cli::Remux {
@@ -1276,8 +1328,7 @@ async fn run() -> anyhow::Result<()> {
             color,
         } => {
             apply_color(color);
-            let tools = tools.resolve();
-            tools.verify().await?;
+            let tools = tools.verified().await?;
             commands::remux::run(&tools, path, output, *opts).await?;
         }
         Cli::Extract {
@@ -1287,14 +1338,12 @@ async fn run() -> anyhow::Result<()> {
             color,
         } => {
             apply_color(color);
-            let tools = tools.resolve();
-            tools.verify().await?;
+            let tools = tools.verified().await?;
             commands::extract::run(&tools, path, opts).await?;
         }
         Cli::Devices { tools, color } => {
             apply_color(color);
-            let tools = tools.resolve();
-            tools.verify().await?;
+            let tools = tools.verified().await?;
             commands::devices::run(&tools).await;
         }
         Cli::Licences => print_licences()?,
@@ -1519,6 +1568,7 @@ mod tests {
                 crop: None,
                 scale: None,
                 fel: None,
+                parallelism: None,
             })
         };
         let input = TrackRef::input;
@@ -1732,6 +1782,8 @@ mod tests {
             "0:composed",
             "--encoder",
             encoder.as_str(),
+            "--parallelism",
+            "0:3",
         ]) else {
             panic!("the video encode CLI options parse");
         };
@@ -1740,6 +1792,20 @@ mod tests {
         assert_eq!(opts.encode.scale.len(), 1);
         assert_eq!(opts.encode.fel, [(input(0), FelUse::Composed)]);
         assert_eq!(opts.encode.encoder, [(input(0), gpu_encoder)]);
+        assert_eq!(opts.encode.parallelism, [(input(0), 3)]);
+    }
+
+    #[test]
+    fn a_level_of_parallelism_goes_from_1_to_6() {
+        let input = TrackRef::input;
+        assert_eq!(parse_parallelism("0:1"), Ok((input(0), 1)));
+        assert_eq!(parse_parallelism("2:6"), Ok((input(2), 6)));
+        assert_eq!(
+            parse_parallelism("0:7"),
+            Err("`7` is not a level of parallelism; SVT-AV1's go from 1 to 6".to_owned())
+        );
+        assert!(parse_parallelism("0:fast").is_err());
+        assert!(parse_parallelism("3").is_err());
     }
 
     #[test]

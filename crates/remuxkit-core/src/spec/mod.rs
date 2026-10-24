@@ -31,8 +31,8 @@ pub(crate) use transform::{
 pub use validate::{MeasureBlocker, SpecError, exceeds_flac};
 pub(crate) use video_encode::CodecEncoder;
 pub use video_encode::{
-    NvencPreset, PictureCrop, Preset, QualityScale, ScaleToFit, VideoCodec, VideoEncode,
-    VideoEncoder, X265Preset,
+    NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM, ScaleToFit, VideoCodec,
+    VideoEncode, VideoEncoder, X265Preset,
 };
 
 /// What each HDR metadata file a spec names holds, by path

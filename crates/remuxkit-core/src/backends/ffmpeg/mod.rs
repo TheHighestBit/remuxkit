@@ -19,12 +19,15 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub(crate) use crop_detect::detect_crop;
+#[cfg(test)]
+pub(crate) use encode_args::rewrap_args;
 pub(crate) use encode_args::{
-    EncodeInput, EncodeOutput, EncodedTrack, decodes_full_range, encode_args, encode_siting,
-    h265_siting, is_known_siting, known_siting, measure_filters,
+    EncodeInput, EncodeOutput, EncodedTrack, av1_siting_name, decodes_full_range, encode_args,
+    encode_siting, h265_siting, is_known_siting, known_siting, measure_filters, stdout_rewrap_args,
+    whole_mastering_display,
 };
 pub(crate) use hardware::{
-    GpuIdentity, HardwareDecoder, HardwareDecoding, SOFTWARE_DECODER, StepEncoder,
+    GpuIdentity, HardwareDecoder, HardwareDecoding, Platform, SOFTWARE_DECODER, StepEncoder,
     device_setup_failed, hardware_decoder, platform_decoder_name, platform_gpu_encoders,
     step_decoder, step_encoder, step_encoders, survey_devices, unlisted_gpu, vulkan_decoder_name,
     wanted_gpu_name,

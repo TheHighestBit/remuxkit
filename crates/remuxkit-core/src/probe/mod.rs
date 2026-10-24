@@ -1,3 +1,4 @@
+mod av1;
 mod convert;
 pub mod display;
 mod types;
@@ -35,7 +36,8 @@ const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// the container's own track data. Both of those are best-effort. Any
 /// further video tracks get their frame decoded in a second round. Every
 /// HEVC video track gets its first RPU read, once the tracks' numbers
-/// are known.
+/// are known. Every AV1 video track of a Matroska file gets its av1C and
+/// its first block read.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
@@ -75,6 +77,7 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
 
     enrich(&mut info, &frames, ident, mi.ok().flatten().as_deref(), &[]);
     attach_rpus(input, &mut info).await;
+    attach_av1_in_band(input, &mut info).await;
 
     Ok(info)
 }
@@ -131,6 +134,36 @@ async fn attach_rpus(input: &Path, info: &mut MediaInfo) {
     while let Some(joined) = probes.join_next().await {
         if let Ok((nth, Some(rpu))) = joined {
             convert::attach_rpu(&mut info.tracks, nth, rpu);
+        }
+    }
+}
+
+/// What every AV1 video track of a Matroska file carries in its own
+/// stream, the tracks in parallel on the blocking pool
+async fn attach_av1_in_band(input: &Path, info: &mut MediaInfo) {
+    if !info.container.is_matroska() {
+        return;
+    }
+
+    let mut probes = tokio::task::JoinSet::new();
+    let videos = info.tracks.iter().filter_map(|track| match track {
+        Track::Video(video) => Some(video),
+        _ => None,
+    });
+    for (nth, video) in videos.enumerate() {
+        if video.common.codec != "av1" {
+            continue;
+        }
+        let Some(number) = video.common.number else {
+            continue;
+        };
+        let input = input.to_owned();
+        probes.spawn_blocking(move || (nth, av1::in_band(&input, number)));
+    }
+
+    while let Some(joined) = probes.join_next().await {
+        if let Ok((nth, Some(in_band))) = joined {
+            convert::attach_av1_in_band(&mut info.tracks, nth, in_band);
         }
     }
 }

@@ -387,6 +387,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let output = dir.join("baked.hevc");
         let mut encode_args = bake_args(encode, &probed_source(), P3_1000_HDR10, measured, &output);

@@ -62,7 +62,9 @@ pub(crate) struct GpuStreamPatch {
 /// What the pass writes into the stream that `encode` makes of `video`.
 /// `static_values` are the static HDR10 values the stream declares. Only a
 /// GPU encode of HEVC takes anything. x265 and SVT-AV1 write it all
-/// themselves. `None` when the encode needs nothing written
+/// themselves. A GPU encoder of AV1 writes the static values itself, from
+/// the frames' side data, and `av1_metadata` writes its siting and colour.
+/// `None` when the encode needs nothing written
 pub(crate) fn gpu_stream_patch(
     video: &VideoTrack,
     encode: VideoEncode,
@@ -75,7 +77,7 @@ pub(crate) fn gpu_stream_patch(
     let static_hdr10 =
         (static_values.map(StaticHdr10::from)).filter(|values| *values != StaticHdr10::default());
     // hevc_metadata writes the SPS colour of every GPU encode but AMF's
-    let sps_colour = (!goes_through_hevc_metadata(encode.encoder))
+    let sps_colour = (!goes_through_hevc_metadata(encode))
         .then(|| SpsColour {
             siting: h265_siting(video),
             unspecified: UnspecifiedColour::of(video),

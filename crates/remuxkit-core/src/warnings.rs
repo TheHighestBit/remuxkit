@@ -684,6 +684,7 @@ mod tests {
                 crop: None,
                 scale: None,
                 fel: None,
+                parallelism: None,
             };
             TrackTransform {
                 track: TrackRef::input(0),

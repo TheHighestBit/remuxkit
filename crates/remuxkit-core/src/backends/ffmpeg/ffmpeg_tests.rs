@@ -7,9 +7,11 @@ use rayon::prelude::*;
 use super::encode_args::muxer;
 use super::encode_args::tests::{encoded, encoding, source};
 use super::*;
-use crate::probe::{MediaInfo, VideoTrack};
+use crate::probe::{Hdr10Info, MediaInfo, VideoTrack};
 use crate::spec::{AudioCodec, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder};
-use crate::testing::{self, hevc_source, nvenc_encode, run_encode, run_mkvmerge};
+use crate::testing::{
+    self, PQ_COLOUR, hevc_source, nvenc_encode, pq_source, run_encode, run_mkvmerge,
+};
 use crate::tools::ToolProgram;
 
 const RATE: usize = 48_000;
@@ -665,6 +667,7 @@ fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     };
 
     EncodedTrack::Video {
@@ -736,6 +739,70 @@ fn keeps_the_time_of_each_frame_from_a_file_and_from_a_feed() {
     }
 }
 
+/// SVT-AV1 encodes a source at level 1 of parallelism and at a level of
+/// its own. It takes the level it is given, and the two streams are the
+/// same
+#[test]
+fn svt_av1_encodes_the_same_stream_at_level_1_as_at_its_own() {
+    let ffmpeg = testing::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.mkv");
+    hevc_source(&ffmpeg, &[], &[], &source);
+    let info = probed(&source);
+    let video = info.video(0).expect("the source has its video track");
+
+    // SVT-AV1 names the level it runs at on stderr, whatever ffmpeg's log
+    // level. ffmpeg would only warn of a level SVT-AV1 did not take
+    let EncodedTrack::Video { encode, .. } = fast_encode(VideoCodec::Av1, video) else {
+        unreachable!("a video encode")
+    };
+    let level_1 = VideoEncode {
+        parallelism: Some(1),
+        ..encode
+    };
+    let mut args: Vec<String> = ["-v", "warning", "-i", utf8(&source), "-map", "0:v:0"]
+        .map(str::to_owned)
+        .into();
+    args.extend(video_encoder_args::encoder_args(level_1, true, None, 0));
+    args.extend(["-f", "null", "-"].map(str::to_owned));
+    let run = ffmpeg.blocking_command().args(&args).output().unwrap();
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    assert!(log.contains("Level of Parallelism: 1"), "{log}");
+    assert!(!log.contains("Error parsing option"), "{log}");
+
+    let packets_at = |parallelism: Option<u8>| {
+        let scratch = dir
+            .path()
+            .join(format!("lp{}.mkv", parallelism.unwrap_or(0)));
+        let mut track = fast_encode(VideoCodec::Av1, video);
+        if let EncodedTrack::Video { encode, .. } = &mut track {
+            encode.parallelism = parallelism;
+        }
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: None,
+            tracks: vec![track],
+        }];
+        run_encode(&ffmpeg, &source, &outputs).unwrap();
+
+        // an md5 of the video packets alone, which leaves the container's
+        // fields out
+        let args = [
+            "-v",
+            "error",
+            "-i",
+            utf8(&scratch),
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+        ];
+        output(&ffmpeg, &[&args[..], &["-f", "md5", "-"]].concat()).unwrap()
+    };
+    assert_eq!(packets_at(Some(1)), packets_at(None));
+}
+
 /// A PQ source with a mastering display, MaxCLL and MaxFALL and top-left
 /// chroma is encoded by each video encoder. The encode declares the colour,
 /// the chroma siting and the static values of its source
@@ -744,10 +811,7 @@ fn keeps_the_colour_and_the_static_hdr_values_of_its_source() {
     let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pq.mkv");
-    let colour = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
-    let display = "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)";
-    let x265_params = format!("{display}L(10000000,50):max-cll=1000,400:chromaloc=2");
-    hevc_source(&ffmpeg, &[colour], &["-x265-params", &x265_params], &source);
+    pq_source(&ffmpeg, &[], &source);
     let info = probed(&source);
     let video = info.video(0).expect("the source has its video track");
     let hdr10 = video.hdr10.expect("the source has its static values");
@@ -777,6 +841,121 @@ fn keeps_the_colour_and_the_static_hdr_values_of_its_source() {
         // AV1 stores the luminance in other units than HEVC
         let (floor, source_floor) = (written.min_luminance.unwrap(), hdr10.min_luminance.unwrap());
         assert!((floor - source_floor).abs() < 0.0001, "{codec}: {floor}");
+
+        // the container's values mask the stream's own in the first
+        // frame. The probe reads an AV1 stream's own
+        if codec == VideoCodec::Av1 {
+            let in_band = encoded.av1_in_band.expect("the probe reads the AV1 stream");
+            assert_eq!(in_band.chroma_sample_position, 2, "topleft");
+            let values = in_band.hdr10;
+            assert_eq!((values.max_cll, values.max_fall), (Some(1000), Some(400)));
+            assert!(values.mastering_primaries.is_some() && values.max_luminance.is_some());
+        } else {
+            assert_eq!(encoded.av1_in_band, None, "{codec}");
+            let types = sei_payload_types(&ffmpeg, &scratch);
+            assert!(types.contains(&MASTERING_DISPLAY_SEI), "{types:?}");
+        }
+    }
+}
+
+/// The payload type of SMPTE ST 2086's mastering display colour volume
+const MASTERING_DISPLAY_SEI: u8 = 137;
+
+/// The payload types of the messages of each SEI prefix NAL in the HEVC
+/// stream of `file`
+fn sei_payload_types(ffmpeg: &ToolProgram, file: &Path) -> Vec<u8> {
+    let args = [
+        "-v",
+        "error",
+        "-i",
+        utf8(file),
+        "-map",
+        "0:v:0",
+        "-c",
+        "copy",
+        "-f",
+        "hevc",
+        "-",
+    ];
+    let stream = output(ffmpeg, &args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+
+    // a start code, 00 00 01, opens each NAL in Annex B. A four-byte one
+    // leaves a 0 at the end of the NAL ahead
+    let starts: Vec<usize> = (stream.windows(3).enumerate())
+        .filter(|(_, bytes)| *bytes == [0, 0, 1])
+        .map(|(at, _)| at + 3)
+        .collect();
+    let mut types = Vec::new();
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).map_or(stream.len(), |next| next - 3);
+        let nal = &stream[start..end];
+        let nal = &nal[..nal
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |at| at + 1)];
+        // NAL type 39 is an SEI prefix
+        if nal.len() < 2 || (nal[0] >> 1) & 0x3F != 39 {
+            continue;
+        }
+        let unescaped = hevc_parser::utils::clear_start_code_emulation_prevention_3_byte(nal);
+        let messages = hevc_parser::hevc::SeiMessage::parse_sei_rbsp(&unescaped).unwrap();
+        types.extend(messages.iter().map(|message| message.payload_type));
+    }
+
+    types
+}
+
+/// A PQ source whose container holds the luminances of a mastering
+/// display without its primaries is encoded by each video encoder. x265
+/// and SVT-AV1 would write the display with primaries of zeros. No
+/// encode's stream holds a display
+#[test]
+fn an_encode_writes_no_mastering_display_its_source_lacks_a_half_of() {
+    let ffmpeg = testing::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("pq.mkv");
+    hevc_source(&ffmpeg, &[PQ_COLOUR], &[], &source);
+    let luminances = [
+        "--set",
+        "max-luminance=1000",
+        "--set",
+        "min-luminance=0.005",
+    ];
+    let edit = [&[utf8(&source), "--edit", "track:v1"][..], &luminances].concat();
+    let mut mkvpropedit = std::process::Command::new(testing::dev_tools().mkvpropedit);
+    let edited = mkvpropedit.args(&edit).output().unwrap();
+    assert!(edited.status.success(), "{edit:?}: {edited:?}");
+    let info = probed(&source);
+    let video = info.video(0).expect("the source has its video track");
+    let hdr10 = video.hdr10.expect("the container holds the luminances");
+    assert_eq!(
+        (hdr10.max_luminance, hdr10.mastering_primaries),
+        (Some(1000.0), None)
+    );
+
+    for codec in VideoCodec::ALL {
+        let scratch = dir.path().join(format!("{codec}.mkv"));
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: None,
+            tracks: vec![fast_encode(codec, video)],
+        }];
+        run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
+
+        // the probe drops a display whose primaries are 0, so each arm
+        // reads the stream itself
+        match codec {
+            VideoCodec::Hevc => {
+                let types = sei_payload_types(&ffmpeg, &scratch);
+                assert!(!types.contains(&MASTERING_DISPLAY_SEI), "{types:?}");
+            }
+            VideoCodec::Av1 => {
+                let encoded = probed(&scratch);
+                let encoded = encoded.video(0).expect("the encode has its video track");
+                let in_band = encoded.av1_in_band.expect("the probe reads the AV1 stream");
+                assert_eq!(in_band.hdr10, Hdr10Info::default());
+            }
+        }
     }
 }
 

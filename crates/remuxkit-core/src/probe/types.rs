@@ -607,6 +607,9 @@ pub struct VideoTrack {
     /// What mkvmerge declares about the track, see `TrackHeader`. `None`
     /// when the identification did not name the track
     pub header: Option<TrackHeader>,
+    /// What an AV1 track of a Matroska file carries in its own stream.
+    /// `None` for another track, and when the stream could not be read
+    pub av1_in_band: Option<Av1InBand>,
 }
 
 impl VideoTrack {
@@ -654,7 +657,8 @@ pub struct TrackHeader {
 }
 
 /// Ground truth decoded from the first video frame, as opposed to the
-/// declared stream/container metadata
+/// declared stream/container metadata. The frames of a Matroska AV1 track
+/// carry the container's mastering display and siting, see `Av1InBand`
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct BitstreamInfo {
     pub hdr10plus: bool,          // SMPTE 2094-40 dynamic metadata SEI present
@@ -662,7 +666,8 @@ pub struct BitstreamInfo {
     pub hdr10: Option<Hdr10Info>, // static HDR10 metadata carried as SEI
     pub color: ColorInfo,
     /// The chroma siting the stream itself declares. An HEVC stream that
-    /// declares none decodes as `left`
+    /// declares none decodes as `left`. A Matroska AV1 track's frames carry
+    /// the container's
     pub chroma_location: Option<String>,
     pub interlaced: bool,
 }
@@ -720,6 +725,21 @@ impl HdrFormat {
             HdrFormat::Sdr | HdrFormat::Hdr10 | HdrFormat::Hdr10Plus => None,
         }
     }
+}
+
+/// What an AV1 track of a Matroska file carries in its own stream, read
+/// from its av1C and its first block. ffmpeg's decoder gives each frame
+/// the container's mastering display and siting, so the first frame
+/// ffprobe decodes shows them even where the stream lacks them
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct Av1InBand {
+    /// The av1C's `chroma_sample_position`: 0 for unknown, 1 for left and
+    /// 2 for top-left
+    pub chroma_sample_position: u8,
+    /// The static HDR10 values of the metadata OBUs of the first block. The
+    /// av1C's are not read, since an extraction leaves the av1C behind. A
+    /// value the block leaves out is `None`
+    pub hdr10: Hdr10Info,
 }
 
 /// Static HDR10 metadata (SMPTE 2086 mastering display + CTA-861.3 content

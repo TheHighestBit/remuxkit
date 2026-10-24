@@ -57,6 +57,7 @@ fn x265(crf: u8) -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 
@@ -69,6 +70,7 @@ fn svt_av1(crf: u8) -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 
@@ -85,6 +87,16 @@ fn vulkan(qp: u8) -> VideoEncode {
     VideoEncode {
         encoder: VideoEncoder::Vulkan,
         quality: qp,
+        preset: None,
+        ..x265(18)
+    }
+}
+
+fn qsv(codec: VideoCodec, icq: u8) -> VideoEncode {
+    VideoEncode {
+        codec,
+        encoder: VideoEncoder::Qsv,
+        quality: icq,
         preset: None,
         ..x265(18)
     }
@@ -285,6 +297,48 @@ fn a_preset_is_one_of_its_encoders_own() {
 
     assert_eq!(number.to_string(), "track 0: x265 has no preset 6");
     assert_eq!(name.to_string(), "track 0: SVT-AV1 has no preset slow");
+}
+
+#[test]
+fn svt_av1_alone_takes_a_level_of_parallelism_from_1_to_6() {
+    let at = |encode: VideoEncode, level| {
+        let with_level = VideoEncode {
+            parallelism: Some(level),
+            ..encode
+        };
+        refused(&pq(), encoded(with_level))
+    };
+    let error = |encoder, codec, level| SpecError::EncodeParallelism {
+        track: VIDEO,
+        encoder,
+        codec,
+        level,
+    };
+
+    assert_eq!(at(svt_av1(25), 1), []);
+    assert_eq!(at(svt_av1(25), 6), []);
+    let past = error(VideoEncoder::Cpu, VideoCodec::Av1, 7);
+    assert_eq!(at(svt_av1(25), 7), from_ref(&past));
+    assert_eq!(
+        at(svt_av1(25), 0),
+        [error(VideoEncoder::Cpu, VideoCodec::Av1, 0)]
+    );
+    // x265 and the GPU encoders take none
+    let on_x265 = error(VideoEncoder::Cpu, VideoCodec::Hevc, 3);
+    assert_eq!(at(x265(18), 3), from_ref(&on_x265));
+    assert_eq!(
+        at(nvenc(22), 3),
+        [error(VideoEncoder::Nvenc, VideoCodec::Hevc, 3)]
+    );
+
+    assert_eq!(
+        past.to_string(),
+        "track 0: SVT-AV1 has no level of parallelism 7. Its levels go from 1 to 6"
+    );
+    assert_eq!(
+        on_x265.to_string(),
+        "track 0: x265 takes no level of parallelism. SVT-AV1 alone does"
+    );
 }
 
 #[test]
@@ -885,14 +939,14 @@ fn a_gpu_encode_is_checked_on_its_encoders_own_scale_and_presets() {
     };
     assert_eq!(refused(&pq(), encoded(vulkan_p7)), from_ref(&foreign));
 
-    // no GPU encodes AV1 in remuxkit
+    // Vulkan has no AV1 encoder here
     let av1 = VideoEncode {
         codec: VideoCodec::Av1,
-        ..nvenc(22)
+        ..vulkan(16)
     };
     let no_av1 = SpecError::EncodeEncoderCodec {
         track: VIDEO,
-        encoder: VideoEncoder::Nvenc,
+        encoder: VideoEncoder::Vulkan,
         codec: VideoCodec::Av1,
     };
     assert_eq!(refused(&pq(), encoded(av1)), from_ref(&no_av1));
@@ -905,7 +959,7 @@ fn a_gpu_encode_is_checked_on_its_encoders_own_scale_and_presets() {
     assert_eq!(foreign.to_string(), "track 0: Vulkan has no preset p7");
     assert_eq!(
         no_av1.to_string(),
-        "track 0: NVENC does not encode AV1 here"
+        "track 0: Vulkan does not encode AV1 here"
     );
 }
 
@@ -954,7 +1008,7 @@ fn a_gpu_encode_takes_limited_range_4_2_0_up_to_8192_wide() {
 }
 
 #[test]
-fn the_video_encodes_of_one_file_take_one_gpu_encoder() {
+fn the_video_encodes_of_one_file_take_one_gpu_encoder_of_one_codec() {
     let mut probe = pq();
     probe.tracks.push(hdr10(2));
     let second = TrackRef::input(2);
@@ -975,8 +1029,66 @@ fn the_video_encodes_of_one_file_take_one_gpu_encoder() {
     assert_eq!(both(nvenc(22), vulkan(16)), from_ref(&mixed));
     assert_eq!(both(nvenc(22), nvenc(22)), []);
     assert_eq!(both(nvenc(22), x265(18)), []);
+    assert_eq!(both(svt_av1(25), qsv(VideoCodec::Hevc, 20)), []);
+    // one encoder of two codecs. Quick Sync's AV1 is offered on Windows
+    // alone, and is refused too elsewhere
+    let two_codecs = both(qsv(VideoCodec::Hevc, 20), qsv(VideoCodec::Av1, 18));
+    if cfg!(windows) {
+        assert_eq!(two_codecs, from_ref(&mixed));
+    } else {
+        assert!(two_codecs.contains(&mixed), "{two_codecs:?}");
+    }
     assert_eq!(
         mixed.to_string(),
-        "tracks 0, 2: one file's video encodes take one GPU encoder"
+        "tracks 0, 2: one file's GPU encodes take one encoder and one codec"
+    );
+}
+
+#[test]
+fn a_gpu_encode_of_av1_carries_no_rpus_and_takes_no_bake() {
+    // as on the CPU. Where Quick Sync's AV1 is not offered, that is refused
+    // too
+    let cannot_carry = SpecError::EncodeCannotCarry {
+        track: VIDEO,
+        codec: VideoCodec::Av1,
+    };
+    let set = encoded_to(qsv(VideoCodec::Av1, 18), DvTarget::Profile81);
+    let carried = refused(&profile_7(), set);
+    assert!(carried.contains(&cannot_carry), "{carried:?}");
+    let baked = choosing(qsv(VideoCodec::Av1, 18), FelUse::Composed);
+    let bake_codec = SpecError::BakeCodec {
+        track: VIDEO,
+        codec: VideoCodec::Av1,
+    };
+    let baking = refused(&baked_by_default(), encoded(baked));
+    assert!(baking.contains(&bake_codec), "{baking:?}");
+}
+
+#[test]
+fn quick_syncs_av1_is_checked_on_its_own_scale_on_windows() {
+    let av1 = |icq| encoded(qsv(VideoCodec::Av1, icq));
+    // Quick Sync's AV1 is offered on Windows alone
+    if !cfg!(windows) {
+        let not_offered = SpecError::EncodeEncoderCodec {
+            track: VIDEO,
+            encoder: VideoEncoder::Qsv,
+            codec: VideoCodec::Av1,
+        };
+        assert_eq!(refused(&pq(), av1(18)), from_ref(&not_offered));
+        return;
+    }
+
+    assert_eq!(refused(&pq(), av1(18)), []);
+    assert_eq!(refused(&pq(), av1(51)), []);
+    let outside = SpecError::EncodeQuality {
+        track: VIDEO,
+        encoder: VideoEncoder::Qsv,
+        codec: VideoCodec::Av1,
+        quality: 52,
+    };
+    assert_eq!(refused(&pq(), av1(52)), from_ref(&outside));
+    assert_eq!(
+        outside.to_string(),
+        "track 0: Quick Sync encodes at an ICQ of 1 to 51, not 52"
     );
 }

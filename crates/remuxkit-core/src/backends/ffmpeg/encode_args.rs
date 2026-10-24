@@ -4,11 +4,15 @@ use std::path::Path;
 use super::file;
 use super::video_encoder_args::{
     encode_level, encoder_args, encodes_10_bits, gpu_frame_filters, stream_metadata_args,
+    writes_header_late,
 };
-use crate::probe::{AudioTrack, ExtendedSurround, TrackCommon, VideoTrack, known_colour};
+use crate::probe::{
+    AudioTrack, ExtendedSurround, MasteringPrimaries, TrackCommon, VideoTrack, known_colour,
+};
 use crate::spec::{
     AudioCodec, AudioEncode, CodecEncoder, Downmix, Encode, Takes, VideoCodec, VideoEncode,
 };
+use crate::static_hdr10::MasteringDisplay;
 
 /// The chroma sitings by ffprobe's names. zscale and ffmpeg's
 /// `-chroma_sample_location` take the same names. A siting's index here is
@@ -16,7 +20,8 @@ use crate::spec::{
 pub(super) const KNOWN_SITINGS: [&str; 6] =
     ["left", "center", "topleft", "top", "bottomleft", "bottom"];
 
-/// The chroma sitings an AV1 stream can declare, by ffprobe's names
+/// The chroma sitings an AV1 stream can declare, by ffprobe's names. A
+/// siting's index here, plus one, is its `chroma_sample_position` in AV1
 const AV1_SITINGS: [&str; 2] = ["left", "topleft"];
 
 /// The largest FLAC frame Android's FLAC decoder takes, in bytes. Playback
@@ -48,7 +53,9 @@ pub(crate) enum EncodeOutput<'a> {
         start_secs: Option<f64>,
         tracks: Vec<EncodedTrack<'a>>,
     },
-    /// The encoded tracks the copy keeps, as one Matroska stream on stdout
+    /// The encoded tracks the copy keeps, as one stream on stdout. It is
+    /// NUT where `writes_nut` holds, for a second ffmpeg to rewrap into
+    /// Matroska, else Matroska
     Stdout { tracks: Vec<EncodedTrack<'a>> },
     /// One encoded track in a file of its codec's own format
     Extraction {
@@ -163,6 +170,13 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
                 }
                 args.extend(["-f".into(), "matroska".into(), file(path)]);
             }
+            // NUT moves every stream's times when one stream's first
+            // decoding time is below 0, as a stream of B-frames' is. The
+            // copy places the blocks by the times as they are
+            EncodeOutput::Stdout { tracks } if writes_nut(tracks) => {
+                let nut = ["-avoid_negative_ts", "disabled", "-f", "nut", "pipe:1"];
+                args.extend(nut.map(OsString::from));
+            }
             EncodeOutput::Stdout { .. } => {
                 args.extend(["-f", "matroska", "pipe:1"].map(OsString::from));
             }
@@ -180,6 +194,53 @@ pub(crate) fn encode_args(input: &EncodeInput, outputs: &[EncodeOutput]) -> Vec<
     }
 
     args
+}
+
+/// Whether a run writes `tracks` to its stdout as NUT, for a second ffmpeg
+/// to rewrap into Matroska.
+///
+/// An encoder that writes its stream's header late, such as Quick Sync's
+/// AV1, writes it with its first packet. ffmpeg's Matroska muxer has
+/// written the track's entry by then. It goes back to put the header in
+/// only in a file it can seek in, and fails on a pipe. NUT takes the
+/// header as it comes. The second ffmpeg's demuxer finds the header in the
+/// first packets, before its muxer writes the entry
+fn writes_nut(tracks: &[EncodedTrack]) -> bool {
+    (tracks.iter())
+        .filter_map(EncodedTrack::video_encoder)
+        .any(writes_header_late)
+}
+
+/// The arguments of the ffmpeg that rewraps a run's stdout into Matroska,
+/// when the run encodes `tracks` there. `None` when the run writes
+/// Matroska itself
+pub(crate) fn stdout_rewrap_args(tracks: &[EncodedTrack]) -> Option<Vec<OsString>> {
+    writes_nut(tracks).then(rewrap_args)
+}
+
+/// The arguments of an ffmpeg that rewraps the NUT on its stdin into
+/// Matroska on its stdout, with the times and the streams as they are
+pub(crate) fn rewrap_args() -> Vec<OsString> {
+    // the times are the ones the copy places the blocks by
+    let input = ["-copyts", "-f", "nut", "-i", "pipe:0"];
+    // the encode's tags land in the output otherwise
+    let output = [
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-map_metadata",
+        "-1",
+        "-f",
+        "matroska",
+        "pipe:1",
+    ];
+
+    input
+        .into_iter()
+        .chain(output)
+        .map(OsString::from)
+        .collect()
 }
 
 /// The arguments of one encode of an output. It is the output's `n`th
@@ -299,9 +360,10 @@ fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -
         args.extend([format!("-dolbyvision:v:{n}"), "0".to_owned()]);
     }
 
-    // measure_filters reuses video_filters, so the format and the upload
-    // stay out of it
+    // measure_filters reuses video_filters, so the side data, the format
+    // and the upload stay out of it
     let mut filters = video_filters(encode, source);
+    filters.extend(half_display_filter(source));
     filters.extend(gpu_frame_filters(encode.encoder, ten_bit));
     if !filters.is_empty() {
         args.extend([format!("-filter:v:{n}"), filters.join(",")]);
@@ -332,6 +394,47 @@ fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
     }
 
     filters
+}
+
+/// The filter that takes the mastering display of `source` off the frames
+/// of its encode when the display is not whole. ffmpeg hands an encoder a
+/// display's primaries and its luminances apart. x265, SVT-AV1 and NVENC
+/// take the display as it is, and write zeros in place of the half it
+/// lacks. `None` for a source with a whole display or none
+fn half_display_filter(source: &VideoTrack) -> Option<String> {
+    let values = source.static_values()?;
+    let luminance = values.min_luminance.is_some() || values.max_luminance.is_some();
+    let display = luminance || values.mastering_primaries.is_some();
+    let half = display && whole_mastering_display(source).is_none();
+
+    half.then(|| "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA".to_owned())
+}
+
+/// The mastering display of `source` that ffmpeg hands an encoder whole.
+/// ffmpeg reads a display's primaries from Matroska only with every
+/// coordinate above 0, and its luminances only with their floor, and
+/// their peak above it. `None` when `source` has no such display
+pub(crate) fn whole_mastering_display(source: &VideoTrack) -> Option<MasteringDisplay> {
+    let values = source.static_values()?;
+    let primaries = values.mastering_primaries?;
+    let (max_luminance, min_luminance) = (values.max_luminance?, values.min_luminance?);
+    let MasteringPrimaries {
+        red,
+        green,
+        blue,
+        white_point,
+    } = primaries;
+    let mut coordinates = [red, green, blue, white_point]
+        .into_iter()
+        .flat_map(|(x, y)| [x, y]);
+    let whole = (min_luminance >= 0.0 && max_luminance > min_luminance)
+        && coordinates.all(|coordinate| coordinate > 0.0);
+
+    whole.then_some(MasteringDisplay {
+        primaries,
+        max_luminance,
+        min_luminance,
+    })
 }
 
 /// The crop filter of an encode of `source`, and the width and height the
@@ -375,6 +478,25 @@ pub(crate) fn h265_siting(source: &VideoTrack) -> Option<u8> {
     let at = KNOWN_SITINGS.iter().position(|known| *known == siting)?;
 
     u8::try_from(at).ok()
+}
+
+/// The chroma siting of `source` as AV1's `chroma_sample_position`: 1 for
+/// left, 2 for top-left. `None` for a siting AV1 has no value for, and
+/// when it is unknown or unspecified
+pub(super) fn av1_siting(source: &VideoTrack) -> Option<u8> {
+    let siting = known_siting(source)?;
+    let at = AV1_SITINGS.iter().position(|known| *known == siting)?;
+
+    u8::try_from(at + 1).ok()
+}
+
+/// AV1's `chroma_sample_position` `position` by ffprobe's name. 0 is
+/// unspecified, and 3 is reserved
+pub(crate) fn av1_siting_name(position: u8) -> &'static str {
+    match position {
+        0 => "unspecified",
+        _ => (AV1_SITINGS.get(usize::from(position) - 1)).map_or("reserved", |siting| siting),
+    }
 }
 
 /// Whether `siting` names a chroma siting by ffprobe's name. `unknown` and
@@ -455,8 +577,9 @@ pub(super) fn muxer(track: &EncodedTrack) -> &'static str {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Track};
+    use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Hdr10Info, Track};
     use crate::spec::{PictureCrop, Preset, ScaleToFit, VideoEncoder, X265Preset};
+    use crate::static_hdr10::tests::{P3_1000, P3_1000_PROBED, P3_D65};
 
     pub(crate) fn strs(args: &[OsString]) -> Vec<&str> {
         args.iter().map(|a| a.to_str().unwrap()).collect()
@@ -517,6 +640,7 @@ pub(crate) mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         }
     }
 
@@ -647,6 +771,74 @@ pub(crate) mod tests {
         };
         assert_eq!(encode_siting(av1, &center), None);
         assert_eq!(encode_siting(x265, &center), Some("center"));
+
+        // an AV1 stream declares its siting by number
+        let names = [0, 1, 2, 3].map(av1_siting_name);
+        assert_eq!(names, ["unspecified", "left", "topleft", "reserved"]);
+    }
+
+    #[test]
+    fn an_encode_takes_a_mastering_display_that_is_not_whole_off_its_frames() {
+        let svt_av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            preset: Some(Preset::SvtAv1(4)),
+            ..x265(30, X265Preset::Slow)
+        };
+        let source = |hdr10| VideoTrack {
+            hdr10: Some(hdr10),
+            ..topleft_picture()
+        };
+        let delete = "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA";
+
+        let whole = source(P3_1000_PROBED);
+        assert_eq!(whole_mastering_display(&whole), Some(P3_1000));
+        assert_eq!(half_display_filter(&whole), None);
+
+        // ffmpeg reads no primaries with a coordinate of 0, and no luminance
+        // without its floor or with its peak no higher than it
+        let mut zeroed = P3_D65;
+        zeroed.white_point.1 = 0.0;
+        let halves = [
+            Hdr10Info {
+                mastering_primaries: None,
+                ..P3_1000_PROBED
+            },
+            Hdr10Info {
+                mastering_primaries: Some(zeroed),
+                ..P3_1000_PROBED
+            },
+            Hdr10Info {
+                min_luminance: None,
+                ..P3_1000_PROBED
+            },
+            Hdr10Info {
+                max_luminance: Some(0.005),
+                ..P3_1000_PROBED
+            },
+        ];
+        let encodes = [svt_av1, x265(18, X265Preset::Slow)];
+        let cases = halves
+            .into_iter()
+            .flat_map(|half| encodes.map(|encode| (half, encode)));
+        for (half, encode) in cases {
+            let half = source(half);
+            assert_eq!(whole_mastering_display(&half), None, "{:?}", half.hdr10);
+            let args = video_args(0, encode, &half, 0);
+            let filters = args.iter().position(|arg| arg == "-filter:v:0");
+            assert_eq!(
+                filters.map(|at| &args[at + 1][..]),
+                Some(delete),
+                "{encode:?}"
+            );
+        }
+
+        // a source with a light level alone has no display to take off
+        let unlit = Hdr10Info {
+            max_cll: Some(1000),
+            max_fall: Some(400),
+            ..Hdr10Info::default()
+        };
+        assert_eq!(half_display_filter(&source(unlit)), None);
     }
 
     #[test]
@@ -671,6 +863,7 @@ pub(crate) mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let av1 = EncodedTrack::Video {
             stream: 0,
@@ -941,6 +1134,43 @@ pub(crate) mod tests {
                 "-map_metadata", "-1", "-map_chapters", "-1", "-f", "opus", "file:out.opus",
             ]
         );
+    }
+
+    #[test]
+    fn quick_syncs_av1_on_stdout_is_written_as_nut_and_rewrapped_into_matroska() {
+        let picture = uhd_picture();
+        let qsv_av1 = crate::testing::qsv_av1_encode();
+        let encoded = |encode| EncodedTrack::Video {
+            stream: 0,
+            encode,
+            source: &picture,
+        };
+        let outputs = [EncodeOutput::Stdout {
+            tracks: vec![encoded(qsv_av1)],
+        }];
+        let args = strs(&encode_args(&EncodeInput::Feed, &outputs)).join(" ");
+        assert!(
+            args.ends_with(" -avoid_negative_ts disabled -f nut pipe:1"),
+            "{args}"
+        );
+        // the stream's siting and colour are written before the rewrap
+        assert!(args.contains("-bsf:v:0 av1_metadata="), "{args}");
+
+        let rewrap = stdout_rewrap_args(&[encoded(qsv_av1)]).unwrap();
+        assert_eq!(
+            strs(&rewrap).join(" "),
+            "-copyts -f nut -i pipe:0 -map 0 -c copy -map_metadata -1 -f matroska pipe:1"
+        );
+        // each other encoder writes its header when it opens
+        let software = encoded(x265(18, X265Preset::Slow));
+        assert_eq!(stdout_rewrap_args(&[software]), None);
+        let qsv_hevc = VideoEncode {
+            codec: VideoCodec::Hevc,
+            ..qsv_av1
+        };
+        assert_eq!(stdout_rewrap_args(&[encoded(qsv_hevc)]), None);
+        // a stream of two encodes is rewrapped when one of them needs it
+        assert!(stdout_rewrap_args(&[software, encoded(qsv_av1)]).is_some());
     }
 
     #[test]

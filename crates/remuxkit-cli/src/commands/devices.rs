@@ -75,17 +75,15 @@ fn render_decode(
 
 /// An `Encode on` heading, then a line for the CPU with its codecs, and one
 /// for each GPU and encoder whose trial passed, with its codecs. The line
-/// of an encoder's default GPU ends in `default`. Then each refusal an
-/// update may lift, dimmed, with its reason. A refusal of another vendor's
-/// encoder is left out
+/// of an encoder's default GPU ends in `default`. Each codec refused on
+/// the GPU follows its line, indented and dimmed, with its reason. Then
+/// each encoder refused on a GPU, where an update may lift the refusal,
+/// dimmed, with its reason. A refusal of another vendor's encoder is left
+/// out
 fn render_encode(encode: &[EncodeDevice], refused: &[RefusedEncode], th: &Theme) -> String {
-    let codec_list = |codecs: &[VideoCodec]| {
-        let names: Vec<&str> = codecs.iter().map(|codec| codec.probe_name()).collect();
-        names.join(", ")
-    };
     let default = th.paint(DIM, "  default");
     let mut out = super::remux::label(th, "Encode on");
-    out.push_str(&format!("  CPU  {}\n", codec_list(&VideoCodec::ALL)));
+    out.push_str(&format!("  CPU  {}\n", codec_list(VideoCodec::ALL)));
     for device in encode {
         let marked = if device.encodes_by_default {
             default.as_str()
@@ -93,10 +91,13 @@ fn render_encode(encode: &[EncodeDevice], refused: &[RefusedEncode], th: &Theme)
             ""
         };
         let entry = encode_entry(device.gpu.as_deref(), device.encoder);
-        out.push_str(&format!(
-            "  {entry}  {}{marked}\n",
-            codec_list(&device.codecs)
-        ));
+        let codecs = codec_list(device.codecs.iter().map(|encoded| encoded.codec));
+        out.push_str(&format!("  {entry}  {codecs}{marked}\n"));
+
+        for refusal in &device.refused_codecs {
+            let line = format!("{}  {}", refusal.codec.probe_name(), refusal.reason);
+            out.push_str(&format!("    {}\n", th.paint(DIM, line)));
+        }
     }
 
     for refusal in refused.iter().filter(|refusal| refusal.encoder_fits_gpu) {
@@ -106,6 +107,14 @@ fn render_encode(encode: &[EncodeDevice], refused: &[RefusedEncode], th: &Theme)
     }
 
     out
+}
+
+/// The names of `codecs` as `--encode` takes them, joined by commas:
+/// `hevc, av1`
+fn codec_list(codecs: impl IntoIterator<Item = VideoCodec>) -> String {
+    let names: Vec<&str> = codecs.into_iter().map(VideoCodec::probe_name).collect();
+
+    names.join(", ")
 }
 
 /// How an `Encode on` line names a GPU and an encoder: `NVIDIA GeForce
@@ -120,6 +129,8 @@ fn encode_entry(gpu: Option<&str>, encoder: VideoEncoder) -> String {
 
 #[cfg(test)]
 mod tests {
+    use remuxkit_core::tools::{DeviceCodec, RefusedCodec};
+
     use super::*;
 
     fn decode_gpu(name: &str, decodes_by_default: bool) -> DecodeGpu {
@@ -209,8 +220,8 @@ mod tests {
         let passed = |gpu: &str, encoder: VideoEncoder, encodes_by_default| EncodeDevice {
             gpu: Some(gpu.to_owned()),
             encoder,
-            codecs: vec![VideoCodec::Hevc],
-            quality_scale: encoder.quality_scale(VideoCodec::Hevc),
+            codecs: vec![DeviceCodec::own(encoder, VideoCodec::Hevc)],
+            refused_codecs: Vec::new(),
             encodes_by_default,
         };
         let refusal = |gpu: &str, encoder, reason: &str, encoder_fits_gpu| RefusedEncode {
@@ -248,13 +259,49 @@ mod tests {
         let videotoolbox = EncodeDevice {
             gpu: None,
             encoder: VideoEncoder::VideoToolbox,
-            codecs: vec![VideoCodec::Hevc],
-            quality_scale: VideoEncoder::VideoToolbox.quality_scale(VideoCodec::Hevc),
+            codecs: vec![DeviceCodec::own(
+                VideoEncoder::VideoToolbox,
+                VideoCodec::Hevc,
+            )],
+            refused_codecs: Vec::new(),
             encodes_by_default: true,
         };
         assert_eq!(
             render_encode(&[videotoolbox], &[], &Theme::plain()),
             "Encode on:\n  CPU  hevc, av1\n  videotoolbox  hevc  default\n"
+        );
+    }
+
+    #[test]
+    fn a_gpus_codecs_are_listed_and_a_refused_one_follows_its_line_with_the_reason() {
+        let quick_sync = |codec| DeviceCodec::own(VideoEncoder::Qsv, codec);
+        let arc = EncodeDevice {
+            gpu: Some("Intel(R) Arc(TM) A770 Graphics".to_owned()),
+            encoder: VideoEncoder::Qsv,
+            codecs: vec![quick_sync(VideoCodec::Hevc), quick_sync(VideoCodec::Av1)],
+            refused_codecs: Vec::new(),
+            encodes_by_default: true,
+        };
+        let old_runtime =
+            "this driver's VPL runtime 2.9 writes no HDR10 values into AV1. 2.11 and later do";
+        let iris = EncodeDevice {
+            gpu: Some("Intel(R) Iris(R) Xe Graphics".to_owned()),
+            codecs: vec![quick_sync(VideoCodec::Hevc)],
+            refused_codecs: vec![RefusedCodec {
+                codec: VideoCodec::Av1,
+                reason: old_runtime.to_owned(),
+            }],
+            encodes_by_default: false,
+            ..arc.clone()
+        };
+        assert_eq!(
+            render_encode(&[arc, iris], &[], &Theme::plain()),
+            format!(
+                "Encode on:\n  CPU  hevc, av1\n\
+                 \x20 Intel(R) Arc(TM) A770 Graphics · qsv  hevc, av1  default\n\
+                 \x20 Intel(R) Iris(R) Xe Graphics · qsv  hevc\n\
+                 \x20   av1  {old_runtime}\n"
+            )
         );
     }
 }

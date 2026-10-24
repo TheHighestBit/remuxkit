@@ -2,10 +2,10 @@ use std::ffi::OsString;
 
 use hevc_parser::hevc::NAL_UNSPEC62;
 
-use super::encode_args::{encode_siting, h265_siting};
+use super::encode_args::{av1_siting, encode_siting, h265_siting};
 use crate::gpu_stream::{UNSPECIFIED_COLOUR, UnspecifiedColour};
 use crate::probe::VideoTrack;
-use crate::spec::{VideoEncode, VideoEncoder};
+use crate::spec::{CodecEncoder, VideoCodec, VideoEncode, VideoEncoder};
 
 /// The name a GPU encode's run gives the device it encodes on
 pub(super) const ENCODE_DEVICE: &str = "enc";
@@ -14,6 +14,44 @@ pub(super) const ENCODE_DEVICE: &str = "enc";
 /// AMF's own default is 30. VideoToolbox takes ffmpeg's default of 12.
 /// At 250, AMF's files came out 2 to 5 % smaller at the same QP
 const KEYFRAME_INTERVAL: &str = "250";
+
+/// The keyframe interval, in frames, that Quick Sync's AV1 is given. Left
+/// to choose, it takes the driver's, 248 on an Arrow Lake GPU. Pinned, it
+/// holds on every driver, and matches ffmpeg's default for Quick Sync's
+/// HEVC
+const QSV_AV1_KEYFRAME_INTERVAL: &str = "248";
+
+/// A bitstream filter that writes the siting and the undeclared colour
+/// values into a GPU encode's stream, with the names it gives them
+struct MetadataFilter {
+    name: &'static str,
+    siting: &'static str,
+    /// The names of the primaries, the transfer and the matrix, in the
+    /// order of `UnspecifiedColour::in_vui_order`
+    colour: [&'static str; 3],
+}
+
+/// The filter of HEVC's parameter sets
+const HEVC_METADATA: MetadataFilter = MetadataFilter {
+    name: "hevc_metadata",
+    siting: "chroma_sample_loc_type",
+    colour: [
+        "colour_primaries",
+        "transfer_characteristics",
+        "matrix_coefficients",
+    ],
+};
+
+/// The filter of AV1's sequence headers
+const AV1_METADATA: MetadataFilter = MetadataFilter {
+    name: "av1_metadata",
+    siting: "chroma_sample_position",
+    colour: [
+        "color_primaries",
+        "transfer_characteristics",
+        "matrix_coefficients",
+    ],
+};
 
 /// Each HEVC level's `general_level_idc`, its largest picture in luma
 /// samples and its most luma samples a second (H.265 tables A.8 and A.9).
@@ -35,7 +73,8 @@ const HEVC_LEVELS: [(u8, u64, u64); 13] = [
 ];
 
 /// The arguments that pick the encoder of `encode` and set its quality, its
-/// preset and its profile. The encode is the output's `n`th video encode.
+/// preset, SVT-AV1's level of parallelism and an HEVC profile. The encode is
+/// the output's `n`th video encode.
 /// `ten_bit` says whether it encodes 10-bit frames. `level` is the HEVC
 /// level of the encoded picture, from [`encode_level`]. Only AMF is given
 /// `level`
@@ -50,6 +89,7 @@ pub(super) fn encoder_args(
         encoder,
         quality,
         preset,
+        parallelism,
         ..
     } = encode;
     // the plan compiles a spec before validate refuses an encoder without
@@ -63,19 +103,19 @@ pub(super) fn encoder_args(
     let quality = quality.as_str();
 
     let mut args = vec![stream_option("c", ffmpeg_encoder)];
-    match encoder {
-        VideoEncoder::Cpu => args.push(stream_option("crf", quality)),
+    match (encoder, codec) {
+        (VideoEncoder::Cpu, _) => args.push(stream_option("crf", quality)),
         // AQ stays off, as in the calibration against x265. `-s12m_tc 0`
         // stops NVENC writing a time code SEI from the source's time codes.
         // `hevc_metadata` fails to read that SEI
-        VideoEncoder::Nvenc => args.extend([
+        (VideoEncoder::Nvenc, _) => args.extend([
             stream_option("tune", "hq"),
             stream_option("rc", "vbr"),
             stream_option("cq", quality),
             stream_option("b", "0"),
             stream_option("s12m_tc", "0"),
         ]),
-        VideoEncoder::Amf => {
+        (VideoEncoder::Amf, _) => {
             args.extend([
                 stream_option("rc", "cqp"),
                 stream_option("qp_i", quality),
@@ -93,7 +133,7 @@ pub(super) fn encoder_args(
         // without `-qp`, ffmpeg's Vulkan encode runs at the driver's lowest
         // QP, whatever the log says. RADV before Mesa 26.1 takes its preset
         // from `-tune`
-        VideoEncoder::Vulkan => args.extend([
+        (VideoEncoder::Vulkan, _) => args.extend([
             stream_option("rc_mode", "cqp"),
             stream_option("qp", quality),
             stream_option("quality", "0"),
@@ -102,12 +142,22 @@ pub(super) fn encoder_args(
         // without `-rc_mode` and `-qp`, VA-API reads `-global_quality` as
         // an ICQ where the driver has ICQ, as Intel's does. Other drivers
         // read it as a constant QP
-        VideoEncoder::Vaapi | VideoEncoder::Qsv => {
+        (VideoEncoder::Vaapi | VideoEncoder::Qsv, VideoCodec::Hevc) => {
             args.push(stream_option("global_quality", quality));
         }
+        // a driver without ICQ then fails to open, rather than read the
+        // number as AV1's q-index of 0 to 255
+        (VideoEncoder::Vaapi, VideoCodec::Av1) => args.extend([
+            stream_option("rc_mode", "ICQ"),
+            stream_option("global_quality", quality),
+        ]),
+        (VideoEncoder::Qsv, VideoCodec::Av1) => args.extend([
+            stream_option("global_quality", quality),
+            stream_option("g", QSV_AV1_KEYFRAME_INTERVAL),
+        ]),
         // without `-bf`, VideoToolbox writes I and P frames only.
         // `-allow_sw 0` refuses Apple's software encoder
-        VideoEncoder::VideoToolbox => args.extend([
+        (VideoEncoder::VideoToolbox, _) => args.extend([
             stream_option("q", quality),
             stream_option("bf", "2"),
             stream_option("allow_sw", "0"),
@@ -118,10 +168,17 @@ pub(super) fn encoder_args(
     if let Some(preset) = preset {
         args.push(stream_option("preset", &preset.to_string()));
     }
+    // ffmpeg's libsvtav1 has no option of its own for the level, so it
+    // goes in `-svtav1-params`
+    if let Some(level) = parallelism.filter(|_| encoder.takes_parallelism(codec)) {
+        args.push(stream_option("svtav1-params", &format!("lp={level}")));
+    }
 
     // AMF labels a 10-bit stream Main without `-profile`. The other GPU
-    // encoders take the profile from the frames' format
-    if encoder.on_gpu() {
+    // encoders take the profile from the frames' format. Every GPU encoder
+    // picks AV1's Main itself. Quick Sync's and VA-API's AV1 take no
+    // `main10`, and NVENC's AV1 takes no `main`
+    if encoder.on_gpu() && codec == VideoCodec::Hevc {
         let profile = if ten_bit { "main10" } else { "main" };
         args.push(stream_option("profile", profile));
     }
@@ -160,8 +217,8 @@ pub(super) fn gpu_frame_filters(encoder: VideoEncoder, ten_bit: bool) -> Vec<Str
 /// in the encoder and in the container. x265 and SVT-AV1 write it into the
 /// stream. NVENC, AMF, Quick Sync and VideoToolbox write no siting of their
 /// own. `hevc_metadata` writes the siting and the unspecified values into
-/// a GPU encode's parameter sets. The pass writes AMF's. Every GPU encode
-/// is an HEVC encode
+/// a GPU encode's parameter sets. The pass writes AMF's. `av1_metadata`
+/// writes them into a GPU encode's AV1 sequence headers
 pub(super) fn stream_metadata_args(
     encode: VideoEncode,
     source: &VideoTrack,
@@ -180,28 +237,32 @@ pub(super) fn stream_metadata_args(
     let mut filters = Vec::new();
     // VideoToolbox writes RPUs of its own into an HLG stream. A carried
     // RPU would then be the frame's second
-    if encoder == VideoEncoder::VideoToolbox {
+    if encoder == VideoEncoder::VideoToolbox && encode.codec == VideoCodec::Hevc {
         filters.push(format!("filter_units=remove_types={NAL_UNSPEC62}"));
     }
 
+    let (filter, siting) = match encode.codec {
+        VideoCodec::Hevc => (HEVC_METADATA, h265_siting(source)),
+        VideoCodec::Av1 => (AV1_METADATA, av1_siting(source)),
+    };
     let mut fields = Vec::new();
-    if let Some(siting_type) = h265_siting(source) {
-        fields.push(format!("chroma_sample_loc_type={siting_type}"));
+    if let Some(siting) = siting {
+        fields.push(format!("{}={siting}", filter.siting));
     }
 
-    let names = [
-        "colour_primaries",
-        "transfer_characteristics",
-        "matrix_coefficients",
-    ];
     let unspecified = UnspecifiedColour::of(source).in_vui_order();
-    let unspecified_fields = (names.into_iter().zip(unspecified))
+    let unspecified_fields = (filter.colour.into_iter().zip(unspecified))
         .filter(|&(_, unspecified)| unspecified)
         .map(|(field, _)| format!("{field}={UNSPECIFIED_COLOUR}"));
     fields.extend(unspecified_fields);
 
-    if !fields.is_empty() && goes_through_hevc_metadata(encoder) {
-        filters.push(format!("hevc_metadata={}", fields.join(":")));
+    // AMF's stream does not go through `hevc_metadata`
+    let goes_through_filter = match encode.codec {
+        VideoCodec::Hevc => goes_through_hevc_metadata(encode),
+        VideoCodec::Av1 => true,
+    };
+    if !fields.is_empty() && goes_through_filter {
+        filters.push(format!("{}={}", filter.name, fields.join(":")));
     }
 
     if !filters.is_empty() {
@@ -211,11 +272,13 @@ pub(super) fn stream_metadata_args(
     args
 }
 
-/// Whether the stream of an encode by `encoder` goes through
-/// `hevc_metadata`. `false` for a CPU encode and for AMF. AMF's extradata
-/// holds its SPS ahead of its VPS. The filter fails to read that extradata
-pub(crate) fn goes_through_hevc_metadata(encoder: VideoEncoder) -> bool {
-    encoder.on_gpu() && encoder != VideoEncoder::Amf
+/// Whether the stream of `encode` goes through `hevc_metadata`. `true` for
+/// a GPU encode of HEVC, but AMF's. AMF's extradata holds its SPS ahead of
+/// its VPS. The filter fails to read that extradata
+pub(crate) fn goes_through_hevc_metadata(encode: VideoEncode) -> bool {
+    let encoder = encode.encoder;
+
+    encode.codec == VideoCodec::Hevc && encoder.on_gpu() && encoder != VideoEncoder::Amf
 }
 
 /// The arguments ahead of a run's input that open the GPU the run's
@@ -263,6 +326,12 @@ fn hevc_level(width: u32, height: u32, frame_rate: f64) -> Option<u8> {
         .map(|&(level, _, _)| level)
 }
 
+/// Whether `encoder` writes its stream's header only with its first
+/// packet. Quick Sync's AV1 has no sequence header when it opens
+pub(super) fn writes_header_late(encoder: CodecEncoder) -> bool {
+    (encoder.encoder, encoder.codec) == (VideoEncoder::Qsv, VideoCodec::Av1)
+}
+
 /// Whether `encoder` takes its frames in the GPU's memory
 fn takes_frames_in_gpu_memory(encoder: VideoEncoder) -> bool {
     matches!(encoder, VideoEncoder::Vulkan | VideoEncoder::Vaapi)
@@ -280,7 +349,7 @@ mod tests {
     use super::super::encode_args::tests::uhd_picture;
     use super::*;
     use crate::probe::{BitstreamInfo, ColorInfo, Rational};
-    use crate::spec::{NvencPreset, Preset, ScaleToFit, VideoCodec, X265Preset};
+    use crate::spec::{NvencPreset, Preset, ScaleToFit, X265Preset};
 
     fn hevc_encode(encoder: VideoEncoder, quality: u8, preset: Option<Preset>) -> VideoEncode {
         VideoEncode {
@@ -291,6 +360,14 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
+        }
+    }
+
+    fn av1_encode(encoder: VideoEncoder, quality: u8, preset: Option<Preset>) -> VideoEncode {
+        VideoEncode {
+            codec: VideoCodec::Av1,
+            ..hevc_encode(encoder, quality, preset)
         }
     }
 
@@ -529,6 +606,61 @@ mod tests {
     }
 
     #[test]
+    fn a_gpu_encode_of_av1_writes_its_siting_and_undeclared_colour_through_av1_metadata() {
+        let args = |encoder, source: &VideoTrack| {
+            stream_metadata_args(av1_encode(encoder, 18, None), source, 0)
+        };
+        let qsv = VideoEncoder::Qsv;
+        assert_eq!(
+            args(qsv, &declared_picture(Some("topleft"))),
+            [
+                "-chroma_sample_location:v:0",
+                "topleft",
+                "-bsf:v:0",
+                "av1_metadata=chroma_sample_position=2",
+            ]
+        );
+        assert_eq!(
+            args(qsv, &declared_picture(Some("left")))[3],
+            "av1_metadata=chroma_sample_position=1"
+        );
+        // AV1 has no value for the other sitings. The encoder's 0, unknown,
+        // stays
+        for siting in ["center", "top", "bottomleft", "bottom", "unspecified"] {
+            let written = args(qsv, &declared_picture(Some(siting)));
+            assert!(written.is_empty(), "{siting}: {written:?}");
+        }
+
+        let undeclared = VideoTrack {
+            color: ColorInfo {
+                primaries: Some("bt2020".to_owned()),
+                ..ColorInfo::default()
+            },
+            chroma_location: Some("topleft".to_owned()),
+            ..uhd_picture()
+        };
+        for encoder in [VideoEncoder::Qsv, VideoEncoder::Nvenc, VideoEncoder::Vaapi] {
+            assert_eq!(
+                args(encoder, &undeclared),
+                [
+                    "-chroma_sample_location:v:0",
+                    "topleft",
+                    "-bsf:v:0",
+                    "av1_metadata=chroma_sample_position=2:\
+                     transfer_characteristics=2:matrix_coefficients=2",
+                ],
+                "{encoder:?}"
+            );
+        }
+
+        // SVT-AV1 writes the siting itself
+        assert_eq!(
+            args(VideoEncoder::Cpu, &undeclared),
+            ["-chroma_sample_location:v:0", "topleft"]
+        );
+    }
+
+    #[test]
     fn videotoolboxs_own_rpus_are_taken_out_of_its_stream() {
         let encode = hevc_encode(VideoEncoder::VideoToolbox, 70, None);
         assert_eq!(
@@ -566,14 +698,80 @@ mod tests {
     }
 
     #[test]
+    fn svt_av1_takes_its_level_of_parallelism_among_its_own_options() {
+        let preset_4 = Some(Preset::SvtAv1(4));
+        let svt_av1 = |parallelism| VideoEncode {
+            parallelism,
+            ..av1_encode(VideoEncoder::Cpu, 25, preset_4)
+        };
+        #[rustfmt::skip]
+        assert_eq!(
+            encoder_args(svt_av1(Some(3)), true, None, 0),
+            [
+                "-c:v:0", "libsvtav1",
+                "-crf:v:0", "25",
+                "-preset:v:0", "4",
+                "-svtav1-params:v:0", "lp=3",
+            ]
+        );
+        // without a level, SVT-AV1 picks its own
+        let own = encoder_args(svt_av1(None), true, None, 0);
+        assert!(
+            !own.iter().any(|arg| arg.starts_with("-svtav1-params")),
+            "{own:?}"
+        );
+    }
+
+    #[test]
     fn an_encoder_without_the_codec_gets_arguments_no_job_runs() {
         // validate refuses it after the plan compiles it
-        let av1_on_nvenc = VideoEncode {
-            codec: VideoCodec::Av1,
-            ..hevc_encode(VideoEncoder::Nvenc, 22, None)
-        };
-        let args = encoder_args(av1_on_nvenc, true, None, 0);
+        let av1_on_amf = av1_encode(VideoEncoder::Amf, 17, None);
+        let args = encoder_args(av1_on_amf, true, None, 0);
         assert_eq!(args[..2], ["-c:v:0", "libsvtav1"]);
+    }
+
+    #[test]
+    fn each_gpu_encoder_of_av1_takes_its_own_arguments_and_no_profile() {
+        let args = |encoder, quality, preset, ten_bit| {
+            encoder_args(av1_encode(encoder, quality, preset), ten_bit, None, 0)
+        };
+        let p7 = Some(Preset::Nvenc(NvencPreset::P7));
+
+        #[rustfmt::skip]
+        assert_eq!(
+            args(VideoEncoder::Qsv, 18, None, true),
+            [
+                "-c:v:0", "av1_qsv",
+                "-global_quality:v:0", "18",
+                "-g:v:0", "248",
+            ]
+        );
+        #[rustfmt::skip]
+        assert_eq!(
+            args(VideoEncoder::Nvenc, 27, p7, false),
+            [
+                "-c:v:0", "av1_nvenc",
+                "-tune:v:0", "hq",
+                "-rc:v:0", "vbr",
+                "-cq:v:0", "27",
+                "-b:v:0", "0",
+                "-s12m_tc:v:0", "0",
+                "-preset:v:0", "p7",
+            ]
+        );
+        #[rustfmt::skip]
+        assert_eq!(
+            args(VideoEncoder::Vaapi, 18, None, true),
+            [
+                "-c:v:0", "av1_vaapi",
+                "-rc_mode:v:0", "ICQ",
+                "-global_quality:v:0", "18",
+            ]
+        );
+
+        // VA-API's HEVC keeps the mode the driver picks
+        let hevc = encoder_args(hevc_encode(VideoEncoder::Vaapi, 17, None), true, None, 0);
+        assert!(!hevc.iter().any(|arg| arg.starts_with("-rc_mode")));
     }
 
     #[test]

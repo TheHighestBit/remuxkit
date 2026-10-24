@@ -208,6 +208,7 @@ fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
             kind: TrackKind::Video,
             args,
             tracks: vec![vec![TrackRef::input(0)]],
+            rewrap: None,
             gpu_stream_patch: None,
             encoder: Some(x265_encode().codec_encoder()),
         }],

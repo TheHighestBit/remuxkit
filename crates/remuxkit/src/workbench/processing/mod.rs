@@ -53,14 +53,18 @@ pub const BACK: Id = Id::new("processing.back");
 pub enum VideoEdit {
     /// The encode switch
     Encode(bool),
-    /// An `Encode on` pick, with the quality start of the entry the picker
-    /// showed before the pick
+    /// An `Encode on` pick, with the quality start of the encode's codec on
+    /// the entry the picker showed before the pick
     EncodeOn(EncodeOnPick, Option<u8>),
-    Codec(VideoCodec),
+    /// The codec picker, with the codec's quality start on the GPU the
+    /// encode runs on. `None` for the encoder's own start
+    Codec(VideoCodec, Option<u8>),
     /// The quality field
     Quality(u8),
     /// The encode's preset picker
     Preset(Preset),
+    /// The encode's parallelism picker. `None` is SVT-AV1's own pick
+    Parallelism(Option<u8>),
     /// One field of the encode's crop
     CropSide(Side, u16),
     /// What a crop detection found. `None` is a picture without bars
@@ -174,32 +178,30 @@ pub(super) fn edited(
     let Some(probed) = probe.video(track.id) else {
         return Intents::Video(video);
     };
-    let starts_encode = matches!(edit, VideoEdit::Encode(true) | VideoEdit::Codec(_));
+    let starts_encode = matches!(edit, VideoEdit::Encode(true) | VideoEdit::Codec(..));
     let picks_encoder = matches!(edit, VideoEdit::EncodeOn(..));
     let encode_before = video.encode;
 
     match edit {
         VideoEdit::Encode(on) => {
-            video.encode = on
-                .then(|| video_encode::starting_encode(starts_on.encoder, starts_on.quality_start));
+            video.encode = on.then(|| video_encode::starting_encode(starts_on));
         }
         VideoEdit::EncodeOn(pick, shown_start) => with_encode(&mut video, |encode| {
-            if encode.encoder != pick.encoder {
-                *encode =
-                    video_encode::restart_at_encoder(*encode, pick.encoder, pick.quality_start);
-            } else if pick.quality_start != shown_start
-                && let Some(start) = pick.quality_start
+            if encode.encoder != pick.encoder || !pick.encodes(encode.codec) {
+                *encode = video_encode::restart_at_encoder(*encode, &pick);
+            } else if let Some(start) = pick.quality_start(encode.codec)
+                && Some(start) != shown_start
             {
                 // a GPU with another start reads the quality on another
                 // scale. VA-API on an Intel GPU reads it as Quick Sync's ICQ
                 encode.quality = start;
             }
         }),
-        VideoEdit::Codec(codec) => {
+        VideoEdit::Codec(codec, quality_start) => {
             // a pick of the codec that is set keeps its quality and preset
             with_encode(&mut video, |encode| {
                 if encode.codec != codec {
-                    *encode = video_encode::restart_at_codec(*encode, codec);
+                    *encode = video_encode::restart_at_codec(*encode, codec, quality_start);
                 }
             });
             // the pass writes no RPUs and no HDR10+ into this codec, so
@@ -210,6 +212,13 @@ pub(super) fn edited(
         }
         VideoEdit::Quality(quality) => with_encode(&mut video, |encode| encode.quality = quality),
         VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = Some(preset)),
+        // a pick still in flight when the encoder or the codec changed is
+        // dropped, so no level is left that the encode refuses
+        VideoEdit::Parallelism(level) => with_encode(&mut video, |encode| {
+            if encode.encoder.takes_parallelism(encode.codec) {
+                encode.parallelism = level;
+            }
+        }),
         VideoEdit::CropSide(side, pixels) => with_encode(&mut video, |encode| {
             let crop = video_encode::with_crop_side(encode.crop, side, pixels);
             video_encode::set_crop(encode, crop, probed);
@@ -843,9 +852,6 @@ fn labelled<'a>(
 /// Wide enough for the longest name, `Active area`
 const LABEL_WIDTH: f32 = 76.0;
 
-/// A control with the name of what it sets above it. The control gets the
-/// frame's whole width. iced's pick list wraps a label wider than itself
-/// onto a second line
 /// A refusal under a picker: `label` dimmed, with `reason` in its tooltip
 fn refusal_line<'a>(label: String, reason: String) -> Element<'a, Message> {
     let entry = mono(label).size(theme::text::SMALL).style(theme::text::dim);
@@ -853,6 +859,9 @@ fn refusal_line<'a>(label: String, reason: String) -> Element<'a, Message> {
     widgets::hinted(entry, reason)
 }
 
+/// A control with the name of what it sets above it. The control gets the
+/// frame's whole width. iced's pick list wraps a label wider than itself
+/// onto a second line
 fn labelled_above<'a>(
     name: &'static str,
     control: impl Into<Element<'a, Message>>,
@@ -1789,7 +1798,7 @@ mod tests {
         // with the HDR10+ switch off, the track keeps its own HDR10+ until a
         // bake starts
         let kept = apply(Some(encoded), VideoEdit::Hdr10Plus(false));
-        let repicked = apply(Some(kept.clone()), VideoEdit::Codec(VideoCodec::Hevc));
+        let repicked = apply(Some(kept.clone()), VideoEdit::Codec(VideoCodec::Hevc, None));
         let starts_no_bake = "a pick of the codec that is set starts no bake";
         assert_eq!(repicked.hdr10plus, None, "{starts_no_bake}");
         let base_layer = apply(Some(kept), VideoEdit::BakeFel(false));
@@ -1808,14 +1817,14 @@ mod tests {
 
         let encoded = apply(None, VideoEdit::Encode(true));
         let base_layer = apply(Some(encoded), VideoEdit::BakeFel(false));
-        let av1 = apply(Some(base_layer), VideoEdit::Codec(VideoCodec::Av1));
+        let av1 = apply(Some(base_layer), VideoEdit::Codec(VideoCodec::Av1, None));
         assert_eq!(fel_use(&av1), Some(FelUse::BaseLayer));
-        let hevc = apply(Some(av1), VideoEdit::Codec(VideoCodec::Hevc));
+        let hevc = apply(Some(av1), VideoEdit::Codec(VideoCodec::Hevc, None));
         assert_eq!(fel_use(&hevc), Some(FelUse::BaseLayer));
 
         // only HEVC bakes, so a bake that is switched on goes
         let baked = apply(Some(hevc), VideoEdit::BakeFel(true));
-        let baked_then_av1 = apply(Some(baked), VideoEdit::Codec(VideoCodec::Av1));
+        let baked_then_av1 = apply(Some(baked), VideoEdit::Codec(VideoCodec::Av1, None));
         assert_eq!(fel_use(&baked_then_av1), None);
     }
 
@@ -1841,7 +1850,7 @@ mod tests {
         assert!(encoded_targets.contains(&DvTarget::Profile81));
 
         // nothing is written into AV1, so nothing is ruled out
-        let av1 = apply(Some(encoded), VideoEdit::Codec(VideoCodec::Av1));
+        let av1 = apply(Some(encoded), VideoEdit::Codec(VideoCodec::Av1, None));
         assert_eq!(offered(&av1), plain);
     }
 
@@ -1851,22 +1860,22 @@ mod tests {
         let both = apply(Some(encoded), VideoEdit::Hdr10Plus(true));
         assert!(both.dolby_vision.is_some() && both.hdr10plus.is_some());
 
-        let av1 = apply(Some(both), VideoEdit::Codec(VideoCodec::Av1));
+        let av1 = apply(Some(both), VideoEdit::Codec(VideoCodec::Av1, None));
         assert!(av1.dolby_vision.is_none() && av1.hdr10plus.is_none());
 
         // HEVC converts the RPUs again
         let converted = Some((RpuSource::Track, DvTarget::Profile81));
-        let hevc = apply(Some(av1.clone()), VideoEdit::Codec(VideoCodec::Hevc));
+        let hevc = apply(Some(av1.clone()), VideoEdit::Codec(VideoCodec::Hevc, None));
         assert_eq!(source_and_target(&hevc), converted);
 
         // so does a GPU encoder without AV1. Its pick restarts the encode at
         // HEVC
-        let nvenc = EncodeOnPick {
-            encoder: VideoEncoder::Nvenc,
+        let vulkan = EncodeOnPick {
+            encoder: VideoEncoder::Vulkan,
             gpu: Some("GPU".to_owned()),
-            quality_start: Some(22),
+            codecs: vec![(VideoCodec::Hevc, 16)],
         };
-        let on_gpu = apply(Some(av1), VideoEdit::EncodeOn(nvenc, None));
+        let on_gpu = apply(Some(av1), VideoEdit::EncodeOn(vulkan, None));
         assert_eq!(
             on_gpu.encode.map(|encode| encode.codec),
             Some(VideoCodec::Hevc)
@@ -1876,26 +1885,53 @@ mod tests {
 
     #[test]
     fn a_pick_of_the_encoder_on_a_gpu_of_another_scale_restarts_the_quality() {
-        let vaapi = |quality_start| EncodeOnPick {
+        let vaapi = |hevc_start| EncodeOnPick {
             encoder: VideoEncoder::Vaapi,
             gpu: Some("GPU".to_owned()),
-            quality_start: Some(quality_start),
+            codecs: vec![(VideoCodec::Hevc, hevc_start)],
         };
         let quality = |video: &VideoIntents| video.encode.map(|encode| encode.quality);
         // VA-API on an Intel GPU starts at Quick Sync's ICQ
         let encoded = apply(None, VideoEdit::Encode(true));
-        let intel = apply(Some(encoded), VideoEdit::EncodeOn(vaapi(20), None));
-        assert_eq!(quality(&intel), Some(20));
+        let intel = apply(Some(encoded), VideoEdit::EncodeOn(vaapi(14), None));
+        assert_eq!(quality(&intel), Some(14));
         let typed = apply(Some(intel), VideoEdit::Quality(24));
 
         // a GPU on the same scale keeps the typed quality
         let same_scale = apply(
             Some(typed.clone()),
-            VideoEdit::EncodeOn(vaapi(20), Some(20)),
+            VideoEdit::EncodeOn(vaapi(14), Some(14)),
         );
         assert_eq!(quality(&same_scale), Some(24));
-        let amd = apply(Some(typed), VideoEdit::EncodeOn(vaapi(17), Some(20)));
+        let amd = apply(Some(typed), VideoEdit::EncodeOn(vaapi(17), Some(14)));
         assert_eq!(quality(&amd), Some(17));
+    }
+
+    #[test]
+    fn a_pick_of_the_encoder_on_a_gpu_without_the_codec_restarts_it_at_hevc() {
+        let nvenc = |gpu: &str, codecs: &[(VideoCodec, u8)]| EncodeOnPick {
+            encoder: VideoEncoder::Nvenc,
+            gpu: Some(gpu.to_owned()),
+            codecs: codecs.to_vec(),
+        };
+        // each GPU starts away from NVENC's own starts, 22 and 27
+        let blackwell = nvenc("RTX 5060", &[(VideoCodec::Hevc, 24), (VideoCodec::Av1, 30)]);
+        let ampere = nvenc("RTX 3090", &[(VideoCodec::Hevc, 23)]);
+        let encode = |video: &VideoIntents| video.encode.map(|e| (e.codec, e.quality));
+
+        // AV1 starts at the GPU's start of AV1
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let on_blackwell = apply(Some(encoded), VideoEdit::EncodeOn(blackwell.clone(), None));
+        let to_av1 = VideoEdit::Codec(VideoCodec::Av1, Some(30));
+        let av1 = apply(Some(on_blackwell), to_av1);
+        assert_eq!(encode(&av1), Some((VideoCodec::Av1, 30)));
+        let typed = apply(Some(av1), VideoEdit::Quality(33));
+
+        // the same GPU picked again keeps the typed quality. A GPU of the same
+        // encoder without AV1 takes the encode back to HEVC, at its start
+        let repick = |pick| apply(Some(typed.clone()), VideoEdit::EncodeOn(pick, Some(30)));
+        assert_eq!(encode(&repick(blackwell)), Some((VideoCodec::Av1, 33)));
+        assert_eq!(encode(&repick(ampere)), Some((VideoCodec::Hevc, 23)));
     }
 
     #[test]
@@ -1945,10 +1981,22 @@ mod tests {
     }
 
     #[test]
+    fn the_parallelism_picker_sets_svt_av1_s_level_or_leaves_it_to_svt_av1() {
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let av1 = apply(Some(encoded), VideoEdit::Codec(VideoCodec::Av1, None));
+        let level = |video: &VideoIntents| video.encode.and_then(|encode| encode.parallelism);
+        let set = apply(Some(av1), VideoEdit::Parallelism(Some(3)));
+        assert_eq!(level(&set), Some(3));
+        let auto = apply(Some(set), VideoEdit::Parallelism(None));
+        assert_eq!(level(&auto), None);
+    }
+
+    #[test]
     fn picking_the_codec_that_is_set_keeps_its_quality_and_preset() {
         let encoded = apply(None, VideoEdit::Encode(true));
         let tuned = apply(Some(encoded), VideoEdit::Quality(22));
-        let picked_again = apply(Some(tuned.clone()), VideoEdit::Codec(VideoCodec::Hevc));
+        let hevc = VideoEdit::Codec(VideoCodec::Hevc, None);
+        let picked_again = apply(Some(tuned.clone()), hevc);
         assert_eq!(picked_again, tuned);
     }
 
