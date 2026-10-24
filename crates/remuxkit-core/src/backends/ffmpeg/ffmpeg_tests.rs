@@ -787,15 +787,65 @@ fn keeps_the_colour_and_the_static_hdr_values_of_its_source() {
             assert!(values.mastering_primaries.is_some() && values.max_luminance.is_some());
         } else {
             assert_eq!(encoded.av1_in_band, None, "{codec}");
+            let types = sei_payload_types(&ffmpeg, &scratch);
+            assert!(types.contains(&MASTERING_DISPLAY_SEI), "{types:?}");
         }
     }
 }
 
+/// The payload type of SMPTE ST 2086's mastering display colour volume
+const MASTERING_DISPLAY_SEI: u8 = 137;
+
+/// The payload types of the messages of each SEI prefix NAL in the HEVC
+/// stream of `file`
+fn sei_payload_types(ffmpeg: &ToolProgram, file: &Path) -> Vec<u8> {
+    let args = [
+        "-v",
+        "error",
+        "-i",
+        utf8(file),
+        "-map",
+        "0:v:0",
+        "-c",
+        "copy",
+        "-f",
+        "hevc",
+        "-",
+    ];
+    let stream = output(ffmpeg, &args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+
+    // a start code, 00 00 01, opens each NAL in Annex B. A four-byte one
+    // leaves a 0 at the end of the NAL ahead
+    let starts: Vec<usize> = (stream.windows(3).enumerate())
+        .filter(|(_, bytes)| *bytes == [0, 0, 1])
+        .map(|(at, _)| at + 3)
+        .collect();
+    let mut types = Vec::new();
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).map_or(stream.len(), |next| next - 3);
+        let nal = &stream[start..end];
+        let nal = &nal[..nal
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |at| at + 1)];
+        // NAL type 39 is an SEI prefix
+        if nal.len() < 2 || (nal[0] >> 1) & 0x3F != 39 {
+            continue;
+        }
+        let unescaped = hevc_parser::utils::clear_start_code_emulation_prevention_3_byte(nal);
+        let messages = hevc_parser::hevc::SeiMessage::parse_sei_rbsp(&unescaped).unwrap();
+        types.extend(messages.iter().map(|message| message.payload_type));
+    }
+
+    types
+}
+
 /// A PQ source whose container holds the luminances of a mastering
-/// display without its primaries is encoded to AV1. SVT-AV1 would write
-/// the display with primaries of zeros. The stream holds no display
+/// display without its primaries is encoded by each video encoder. x265
+/// and SVT-AV1 would write the display with primaries of zeros. No
+/// encode's stream holds a display
 #[test]
-fn an_av1_encode_writes_no_mastering_display_its_source_lacks_a_half_of() {
+fn an_encode_writes_no_mastering_display_its_source_lacks_a_half_of() {
     let ffmpeg = testing::ffmpeg();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("pq.mkv");
@@ -818,18 +868,30 @@ fn an_av1_encode_writes_no_mastering_display_its_source_lacks_a_half_of() {
         (Some(1000.0), None)
     );
 
-    let scratch = dir.path().join("av1.mkv");
-    let outputs = [EncodeOutput::Scratch {
-        path: &scratch,
-        start_secs: None,
-        tracks: vec![fast_encode(VideoCodec::Av1, video)],
-    }];
-    run_encode(&ffmpeg, &source, &outputs).unwrap();
+    for codec in VideoCodec::ALL {
+        let scratch = dir.path().join(format!("{codec}.mkv"));
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: None,
+            tracks: vec![fast_encode(codec, video)],
+        }];
+        run_encode(&ffmpeg, &source, &outputs).unwrap_or_else(|e| panic!("{codec}: {e}"));
 
-    let encoded = probed(&scratch);
-    let encoded = encoded.video(0).expect("the encode has its video track");
-    let in_band = encoded.av1_in_band.expect("the probe reads the AV1 stream");
-    assert_eq!(in_band.hdr10, Hdr10Info::default());
+        // the probe drops a display whose primaries are 0, so each arm
+        // reads the stream itself
+        match codec {
+            VideoCodec::Hevc => {
+                let types = sei_payload_types(&ffmpeg, &scratch);
+                assert!(!types.contains(&MASTERING_DISPLAY_SEI), "{types:?}");
+            }
+            VideoCodec::Av1 => {
+                let encoded = probed(&scratch);
+                let encoded = encoded.video(0).expect("the encode has its video track");
+                let in_band = encoded.av1_in_band.expect("the probe reads the AV1 stream");
+                assert_eq!(in_band.hdr10, Hdr10Info::default());
+            }
+        }
+    }
 }
 
 /// A video and an audio track of one source are encoded into one output.

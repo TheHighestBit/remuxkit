@@ -363,7 +363,7 @@ fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -
     // measure_filters reuses video_filters, so the side data, the format
     // and the upload stay out of it
     let mut filters = video_filters(encode, source);
-    filters.extend(half_display_filter(encode, source));
+    filters.extend(half_display_filter(source));
     filters.extend(gpu_frame_filters(encode.encoder, ten_bit));
     if !filters.is_empty() {
         args.extend([format!("-filter:v:{n}"), filters.join(",")]);
@@ -397,18 +397,17 @@ fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
 }
 
 /// The filter that takes the mastering display of `source` off the frames
-/// of its AV1 encode when the display is not whole. ffmpeg hands an
-/// encoder a display's primaries and its luminances apart. SVT-AV1 and
-/// NVENC write zeros in place of the half a display lacks. `None` for an
-/// encode of another codec, and for a source with a whole display or none
-fn half_display_filter(encode: VideoEncode, source: &VideoTrack) -> Option<String> {
+/// of its encode when the display is not whole. ffmpeg hands an encoder a
+/// display's primaries and its luminances apart. x265, SVT-AV1 and NVENC
+/// take the display as it is, and write zeros in place of the half it
+/// lacks. `None` for a source with a whole display or none
+fn half_display_filter(source: &VideoTrack) -> Option<String> {
     let values = source.static_values()?;
     let luminance = values.min_luminance.is_some() || values.max_luminance.is_some();
     let display = luminance || values.mastering_primaries.is_some();
     let half = display && whole_mastering_display(source).is_none();
 
-    (encode.codec == VideoCodec::Av1 && half)
-        .then(|| "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA".to_owned())
+    half.then(|| "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA".to_owned())
 }
 
 /// The mastering display of `source` that ffmpeg hands an encoder whole.
@@ -778,7 +777,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_av1_encode_takes_a_mastering_display_that_is_not_whole_off_its_frames() {
+    fn an_encode_takes_a_mastering_display_that_is_not_whole_off_its_frames() {
         let svt_av1 = VideoEncode {
             codec: VideoCodec::Av1,
             preset: Some(Preset::SvtAv1(4)),
@@ -792,7 +791,7 @@ pub(crate) mod tests {
 
         let whole = source(P3_1000_PROBED);
         assert_eq!(whole_mastering_display(&whole), Some(P3_1000));
-        assert_eq!(half_display_filter(svt_av1, &whole), None);
+        assert_eq!(half_display_filter(&whole), None);
 
         // ffmpeg reads no primaries with a coordinate of 0, and no luminance
         // without its floor or with its peak no higher than it
@@ -816,24 +815,29 @@ pub(crate) mod tests {
                 ..P3_1000_PROBED
             },
         ];
-        for half in halves {
+        let encodes = [svt_av1, x265(18, X265Preset::Slow)];
+        let cases = halves
+            .into_iter()
+            .flat_map(|half| encodes.map(|encode| (half, encode)));
+        for (half, encode) in cases {
             let half = source(half);
             assert_eq!(whole_mastering_display(&half), None, "{:?}", half.hdr10);
-            let args = video_args(0, svt_av1, &half, 0);
+            let args = video_args(0, encode, &half, 0);
             let filters = args.iter().position(|arg| arg == "-filter:v:0");
-            assert_eq!(filters.map(|at| &args[at + 1][..]), Some(delete));
+            assert_eq!(
+                filters.map(|at| &args[at + 1][..]),
+                Some(delete),
+                "{encode:?}"
+            );
         }
 
-        // an HEVC encode is left as it was. A source with a light level alone
-        // has no display to take off
-        let half = source(halves[0]);
-        assert_eq!(half_display_filter(x265(18, X265Preset::Slow), &half), None);
+        // a source with a light level alone has no display to take off
         let unlit = Hdr10Info {
             max_cll: Some(1000),
             max_fall: Some(400),
             ..Hdr10Info::default()
         };
-        assert_eq!(half_display_filter(svt_av1, &source(unlit)), None);
+        assert_eq!(half_display_filter(&source(unlit)), None);
     }
 
     #[test]
