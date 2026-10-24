@@ -194,6 +194,18 @@ impl ToolArgs {
 
         tools
     }
+
+    /// The tools, once each one starts. A spinner shows while they are
+    /// checked, since the check starts six tools in turn, and lists the
+    /// GPUs when one is named
+    async fn verified(self) -> anyhow::Result<Tools> {
+        let tools = self.resolve();
+        let checking = progress::spinner("Checking the tools…");
+        tools.verify().await?;
+        checking.finish_and_clear();
+
+        Ok(tools)
+    }
 }
 
 /// The remux edits, mapped onto a `RemuxSpec` by the remux command
@@ -1270,8 +1282,7 @@ async fn run() -> anyhow::Result<()> {
             json,
         } => {
             apply_color(color);
-            let tools = tools.resolve();
-            tools.verify().await?;
+            let tools = tools.verified().await?;
             commands::probe::run(&tools, &path, json).await?;
         }
         Cli::Remux {
@@ -1282,8 +1293,7 @@ async fn run() -> anyhow::Result<()> {
             color,
         } => {
             apply_color(color);
-            let tools = tools.resolve();
-            tools.verify().await?;
+            let tools = tools.verified().await?;
             commands::remux::run(&tools, path, output, *opts).await?;
         }
         Cli::Extract {
@@ -1293,14 +1303,12 @@ async fn run() -> anyhow::Result<()> {
             color,
         } => {
             apply_color(color);
-            let tools = tools.resolve();
-            tools.verify().await?;
+            let tools = tools.verified().await?;
             commands::extract::run(&tools, path, opts).await?;
         }
         Cli::Devices { tools, color } => {
             apply_color(color);
-            let tools = tools.resolve();
-            tools.verify().await?;
+            let tools = tools.verified().await?;
             commands::devices::run(&tools).await;
         }
         Cli::Licences => print_licences()?,
