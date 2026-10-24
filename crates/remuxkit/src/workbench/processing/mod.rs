@@ -1884,17 +1884,17 @@ mod tests {
         let quality = |video: &VideoIntents| video.encode.map(|encode| encode.quality);
         // VA-API on an Intel GPU starts at Quick Sync's ICQ
         let encoded = apply(None, VideoEdit::Encode(true));
-        let intel = apply(Some(encoded), VideoEdit::EncodeOn(vaapi(20), None));
-        assert_eq!(quality(&intel), Some(20));
+        let intel = apply(Some(encoded), VideoEdit::EncodeOn(vaapi(14), None));
+        assert_eq!(quality(&intel), Some(14));
         let typed = apply(Some(intel), VideoEdit::Quality(24));
 
         // a GPU on the same scale keeps the typed quality
         let same_scale = apply(
             Some(typed.clone()),
-            VideoEdit::EncodeOn(vaapi(20), Some(20)),
+            VideoEdit::EncodeOn(vaapi(14), Some(14)),
         );
         assert_eq!(quality(&same_scale), Some(24));
-        let amd = apply(Some(typed), VideoEdit::EncodeOn(vaapi(17), Some(20)));
+        let amd = apply(Some(typed), VideoEdit::EncodeOn(vaapi(17), Some(14)));
         assert_eq!(quality(&amd), Some(17));
     }
 

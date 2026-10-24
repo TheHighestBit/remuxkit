@@ -237,7 +237,7 @@ mod tests {
         };
         let pick = shown_pick(facts(Some(&intel), &BTreeMap::new()), VideoEncoder::Vaapi);
         let pick = pick.expect("the survey found VA-API");
-        assert_eq!(pick.quality_start(VideoCodec::Hevc), Some(20));
+        assert_eq!(pick.quality_start(VideoCodec::Hevc), Some(14));
         assert!(!pick.encodes(VideoCodec::Av1));
 
         // the CPU encodes every codec, at the encoder's own start
@@ -251,7 +251,7 @@ mod tests {
             ..device("GPU", VideoEncoder::Qsv, true)
         };
         let pick = EncodeOnPick::of(&arc);
-        assert_eq!(pick.codecs, [(VideoCodec::Hevc, 20), (VideoCodec::Av1, 17)]);
+        assert_eq!(pick.codecs, [(VideoCodec::Hevc, 14), (VideoCodec::Av1, 17)]);
     }
 
     #[test]

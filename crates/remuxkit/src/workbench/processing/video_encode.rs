@@ -598,16 +598,19 @@ mod tests {
     #[test]
     fn the_pick_s_quality_start_comes_before_the_encoder_s() {
         // VA-API on an Intel GPU starts HEVC on Quick Sync's scale
-        let intel = on_gpu(VideoEncoder::Vaapi, &[(VideoCodec::Hevc, 20)]);
-        assert_eq!(starting_encode(&intel).quality, 20);
+        let intel = on_gpu(VideoEncoder::Vaapi, &[(VideoCodec::Hevc, 14)]);
+        assert_eq!(starting_encode(&intel).quality, 14);
         let restarted = restart_at_encoder(starting_encode(&EncodeOnPick::CPU), &intel);
-        assert_eq!(restarted.quality, 20);
+        assert_eq!(restarted.quality, 14);
 
         // so does the start a codec pick carries. Without one, the codec
-        // goes back to the encoder's start
-        let av1 = restart_at_codec(restarted, VideoCodec::Av1, None);
+        // goes back to the encoder's start, not to the quality it had
+        let av1 = VideoEncode {
+            quality: 30,
+            ..restart_at_codec(restarted, VideoCodec::Av1, None)
+        };
         let hevc = |start| restart_at_codec(av1, VideoCodec::Hevc, start).quality;
-        assert_eq!(hevc(Some(20)), 20);
+        assert_eq!(hevc(Some(14)), 14);
         assert_eq!(hevc(None), 17);
     }
 

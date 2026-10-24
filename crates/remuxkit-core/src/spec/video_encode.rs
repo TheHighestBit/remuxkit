@@ -318,7 +318,6 @@ impl VideoEncoder {
             (VideoEncoder::Cpu, VideoCodec::Av1) => lower_keeps_more("CRF", 1..=63, 25),
             // a GPU encoder's start keeps as much of the picture as x265
             // `slow` at CRF 18. ffmpeg reads a CQ of 0 as automatic
-            // TODO: Quick Sync's and VA-API's HEVC starts, measured on their GPUs
             (VideoEncoder::Nvenc, VideoCodec::Hevc) => lower_keeps_more("CQ", 1..=51, 22),
             // AV1's CQ runs to 63
             // TODO: NVENC's AV1 start, measured on an RTX 40 or 50
@@ -326,15 +325,19 @@ impl VideoEncoder {
             (VideoEncoder::Amf, _) => lower_keeps_more("QP", 0..=51, 17),
             (VideoEncoder::Vulkan, _) => lower_keeps_more("QP", 0..=51, 16),
             // on an Intel GPU, VA-API reads this number as an ICQ.
-            // `EncodeDevice::quality_scale` then gives Quick Sync's scale
+            // `EncodeDevice::quality_scale` then gives Quick Sync's scale,
+            // unmeasured. Elsewhere it is a QP
+            // TODO: VA-API's HEVC start, measured on an AMD GPU
             (VideoEncoder::Vaapi, VideoCodec::Hevc) => lower_keeps_more("QP", 1..=51, 17),
-            (VideoEncoder::Qsv, VideoCodec::Hevc) => lower_keeps_more("ICQ", 1..=51, 20),
-            // by XPSNR, Quick Sync's AV1 kept as much as x265 `slow` at
-            // CRF 18 at an ICQ of 17.3 to 18.5 on three clips: 4K HLG,
-            // 1080p PQ and 1080p SDR. The start is their mean, rounded
-            // toward more quality. VA-API's AV1 asks for ICQ, which
-            // Intel's driver alone has. It takes Quick Sync's start,
-            // unmeasured
+            // by XPSNR, Quick Sync's HEVC matched x265 `slow` at CRF 18 on
+            // three clips, 4K HLG, 1080p PQ and 1080p SDR, at an ICQ of
+            // 16.3, 12.9 and 15.0. The start is their mean, rounded toward
+            // more quality
+            (VideoEncoder::Qsv, VideoCodec::Hevc) => lower_keeps_more("ICQ", 1..=51, 14),
+            // on the same clips, Quick Sync's AV1 matched x265 at an ICQ of
+            // 18.5, 17.3 and 17.5. Its start is their mean, rounded toward
+            // more quality too. VA-API's AV1 asks for ICQ, which Intel's
+            // driver alone has. It takes Quick Sync's start, unmeasured
             (VideoEncoder::Vaapi | VideoEncoder::Qsv, VideoCodec::Av1) => {
                 lower_keeps_more("ICQ", 1..=51, 17)
             }
@@ -733,7 +736,7 @@ mod tests {
                 (Some("hevc_amf"), "AMF", "QP", 0..=51, 17),
                 (Some("hevc_vulkan"), "Vulkan", "QP", 0..=51, 16),
                 (Some("hevc_vaapi"), "VA-API", "QP", 1..=51, 17),
-                (Some("hevc_qsv"), "Quick Sync", "ICQ", 1..=51, 20),
+                (Some("hevc_qsv"), "Quick Sync", "ICQ", 1..=51, 14),
                 (
                     Some("hevc_videotoolbox"),
                     "VideoToolbox",
