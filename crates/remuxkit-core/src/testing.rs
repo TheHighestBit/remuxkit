@@ -537,13 +537,13 @@ pub fn amf_encode() -> VideoEncode {
     }
 }
 
-/// A Quick Sync encode of AV1 at ICQ 18, Quick Sync's start. The picture
+/// A Quick Sync encode of AV1 at ICQ 17, Quick Sync's start. The picture
 /// is neither cropped nor scaled
 pub fn qsv_av1_encode() -> VideoEncode {
     VideoEncode {
         codec: VideoCodec::Av1,
         encoder: VideoEncoder::Qsv,
-        quality: 18,
+        quality: 17,
         preset: None,
         ..x265_encode()
     }

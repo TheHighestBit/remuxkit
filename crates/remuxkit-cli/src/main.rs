@@ -761,7 +761,7 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --crop 0:0,0,276,276 --scale 0:1080p
 
   Encode the video to AV1 on Quick Sync, where `devices` lists its AV1:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,18 --encoder 0:qsv
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,17 --encoder 0:qsv
 
   Encode a profile 7 video with its FEL baked in, as profile 8.1:
       remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --fel 0:composed --dolby-vision 0:8.1";

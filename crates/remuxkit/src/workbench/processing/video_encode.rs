@@ -586,12 +586,12 @@ mod tests {
         // a GPU that encodes AV1 keeps it, at the GPU's start of AV1
         let arc = on_gpu(
             VideoEncoder::Qsv,
-            &[(VideoCodec::Hevc, 21), (VideoCodec::Av1, 17)],
+            &[(VideoCodec::Hevc, 21), (VideoCodec::Av1, 16)],
         );
         let qsv = restart_at_encoder(av1, &arc);
         assert_eq!(
             (qsv.codec, qsv.quality, qsv.preset),
-            (VideoCodec::Av1, 17, None)
+            (VideoCodec::Av1, 16, None)
         );
     }
 

@@ -805,7 +805,7 @@ pub(super) mod tests {
             strs(&args).join(" "),
             "-v level+verbose -init_hw_device qsv=enc:hw,child_device=0 \
              -f lavfi -i color=c=gray:s=640x384:d=0.04 -frames:v 1 \
-             -c:v:0 av1_qsv -global_quality:v:0 18 -g:v:0 248 \
+             -c:v:0 av1_qsv -global_quality:v:0 17 -g:v:0 248 \
              -filter:v:0 format=p010le -f null -"
         );
         // Quick Sync's HEVC keeps the level it had

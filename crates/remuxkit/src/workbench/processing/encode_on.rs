@@ -251,7 +251,7 @@ mod tests {
             ..device("GPU", VideoEncoder::Qsv, true)
         };
         let pick = EncodeOnPick::of(&arc);
-        assert_eq!(pick.codecs, [(VideoCodec::Hevc, 20), (VideoCodec::Av1, 18)]);
+        assert_eq!(pick.codecs, [(VideoCodec::Hevc, 20), (VideoCodec::Av1, 17)]);
     }
 
     #[test]

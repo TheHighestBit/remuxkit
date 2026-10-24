@@ -318,7 +318,7 @@ impl VideoEncoder {
             (VideoEncoder::Cpu, VideoCodec::Av1) => lower_keeps_more("CRF", 1..=63, 25),
             // a GPU encoder's start keeps as much of the picture as x265
             // `slow` at CRF 18. ffmpeg reads a CQ of 0 as automatic
-            // TODO: Quick Sync's and VA-API's starts, measured on their GPUs
+            // TODO: Quick Sync's and VA-API's HEVC starts, measured on their GPUs
             (VideoEncoder::Nvenc, VideoCodec::Hevc) => lower_keeps_more("CQ", 1..=51, 22),
             // AV1's CQ runs to 63
             // TODO: NVENC's AV1 start, measured on an RTX 40 or 50
@@ -329,12 +329,14 @@ impl VideoEncoder {
             // `EncodeDevice::quality_scale` then gives Quick Sync's scale
             (VideoEncoder::Vaapi, VideoCodec::Hevc) => lower_keeps_more("QP", 1..=51, 17),
             (VideoEncoder::Qsv, VideoCodec::Hevc) => lower_keeps_more("ICQ", 1..=51, 20),
-            // Quick Sync's AV1 kept as much as x265 `slow` at CRF 18 at an
-            // ICQ of about 18.7, on one clip. VA-API's AV1 asks for ICQ,
-            // which Intel's driver alone has, and takes Quick Sync's start
-            // TODO: Quick Sync's AV1 start, calibrated over more clips
+            // by XPSNR, Quick Sync's AV1 kept as much as x265 `slow` at
+            // CRF 18 at an ICQ of 17.3 to 18.5 on three clips: 4K HLG,
+            // 1080p PQ and 1080p SDR. The start is their mean, rounded
+            // toward more quality. VA-API's AV1 asks for ICQ, which
+            // Intel's driver alone has. It takes Quick Sync's start,
+            // unmeasured
             (VideoEncoder::Vaapi | VideoEncoder::Qsv, VideoCodec::Av1) => {
-                lower_keeps_more("ICQ", 1..=51, 18)
+                lower_keeps_more("ICQ", 1..=51, 17)
             }
             (VideoEncoder::VideoToolbox, _) => QualityScale {
                 word: "quality",
@@ -757,8 +759,8 @@ mod tests {
         let [cpu, nvenc, amf, vulkan, vaapi, qsv, videotoolbox] = VideoEncoder::ALL.map(av1);
         assert_eq!(cpu, (Some("libsvtav1"), "CRF", 1..=63, 25));
         assert_eq!(nvenc, (Some("av1_nvenc"), "CQ", 1..=63, 27));
-        assert_eq!(vaapi, (Some("av1_vaapi"), "ICQ", 1..=51, 18));
-        assert_eq!(qsv, (Some("av1_qsv"), "ICQ", 1..=51, 18));
+        assert_eq!(vaapi, (Some("av1_vaapi"), "ICQ", 1..=51, 17));
+        assert_eq!(qsv, (Some("av1_qsv"), "ICQ", 1..=51, 17));
         for (ffmpeg_encoder, ..) in [amf, vulkan, videotoolbox] {
             assert_eq!(ffmpeg_encoder, None);
         }
