@@ -438,6 +438,9 @@ impl Change {
                         .maybe(to.preset, |line, preset| {
                             line.joiner(" · ").quiet(preset_label(preset))
                         })
+                        .maybe(to.parallelism, |line, level| {
+                            line.joiner(" · ").quiet(format!("parallelism {level}"))
+                        })
                         .maybe(*cropped, |line, (width, height)| {
                             line.joiner(" · ").quiet(format!("crop {width}×{height}"))
                         })
@@ -2098,6 +2101,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
 
         let plain = lines(encoded(x265));
@@ -2122,6 +2126,15 @@ mod tests {
         assert_eq!(
             lines(encoded(svt_av1))[0].to_string(),
             "video #0 encode: hevc → av1 · crf 28 · preset 6"
+        );
+        // a level of parallelism follows the preset
+        let parallel = VideoEncode {
+            parallelism: Some(3),
+            ..svt_av1
+        };
+        assert_eq!(
+            lines(encoded(parallel))[0].to_string(),
+            "video #0 encode: hevc → av1 · crf 28 · preset 6 · parallelism 3"
         );
 
         // a GPU encoder is named, with its own quality word

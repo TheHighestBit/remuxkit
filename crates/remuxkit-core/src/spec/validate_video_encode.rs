@@ -1,8 +1,9 @@
 use super::transform::is_interlaced;
 use super::video_encode::chroma_halved;
 use super::{
-    DvTarget, RemuxSpec, RpuSource, SpecError, TrackRef, VideoCodec, VideoEncode, VideoIntents,
-    bakes_fel, encode_carries_dynamic_metadata, encode_rules_out, has_bakeable_layers,
+    DvTarget, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, SpecError, TrackRef, VideoCodec,
+    VideoEncode, VideoIntents, bakes_fel, encode_carries_dynamic_metadata, encode_rules_out,
+    has_bakeable_layers,
 };
 use crate::backends::ffmpeg::decodes_full_range;
 use crate::probe::{ContainerInfo, VideoTrack};
@@ -24,6 +25,7 @@ pub(super) fn video_encode_blockers(
         crop,
         scale,
         fel: _,
+        parallelism: _,
     } = encode;
     let mut errors = Vec::new();
 
@@ -113,14 +115,15 @@ pub(super) fn video_encode_blockers(
 }
 
 /// What stops the encoder of `encode` from taking the picture of the
-/// video `track`, the encode's quality or its preset. The encoder must
-/// encode the codec
+/// video `track`, the encode's quality, its preset or its level of
+/// parallelism. The encoder must encode the codec
 fn encoder_blockers(track: TrackRef, encode: VideoEncode, video: &VideoTrack) -> Vec<SpecError> {
     let VideoEncode {
         codec,
         encoder,
         quality,
         preset,
+        parallelism,
         ..
     } = encode;
     let mut errors = Vec::new();
@@ -164,6 +167,17 @@ fn encoder_blockers(track: TrackRef, encode: VideoEncode, video: &VideoTrack) ->
             encoder,
             codec,
             preset,
+        });
+    }
+
+    if let Some(level) = parallelism
+        && (!encoder.takes_parallelism(codec) || !SVT_AV1_PARALLELISM.contains(&level))
+    {
+        errors.push(SpecError::EncodeParallelism {
+            track,
+            encoder,
+            codec,
+            level,
         });
     }
 

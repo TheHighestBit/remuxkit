@@ -63,14 +63,23 @@ pub(super) async fn detect_crops(
     Ok(())
 }
 
-/// Fails for a `--crop`, a `--scale`, a `--fel` or an `--encoder` of a
-/// track without a video `--encode`
+/// Fails for a `--crop`, a `--scale`, a `--fel`, an `--encoder` or a
+/// `--parallelism` of a track without a video `--encode`
 fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
     let crops = encodes.crop.iter().map(|(t, _)| ("--crop", *t));
     let scales = encodes.scale.iter().map(|(t, _)| ("--scale", *t));
     let fel_uses = encodes.fel.iter().map(|(t, _)| ("--fel", *t));
     let encoders = encodes.encoder.iter().map(|(t, _)| ("--encoder", *t));
-    for (cli_option, track) in crops.chain(scales).chain(fel_uses).chain(encoders) {
+    let levels = encodes
+        .parallelism
+        .iter()
+        .map(|(t, _)| ("--parallelism", *t));
+    let named = crops
+        .chain(scales)
+        .chain(fel_uses)
+        .chain(encoders)
+        .chain(levels);
+    for (cli_option, track) in named {
         match of(&encodes.encode, track) {
             Some(Encode::Video(_)) => {}
             Some(Encode::Audio(_)) => {
@@ -85,9 +94,9 @@ fn require_video_encodes(encodes: &EncodeOpts) -> anyhow::Result<()> {
 
 /// One transform per video track that a CLI option names. The track's
 /// Dolby Vision, HDR10+ and `--encode` CLI options all go into that one
-/// transform. A video encode gets the track's `--crop`, `--scale`, `--fel`
-/// and `--encoder`. An encode without a preset takes its encoder's default
-/// preset. When an encode bakes the FEL of a track with HDR10+ of its own,
+/// transform. A video encode gets the track's `--crop`, `--scale`, `--fel`,
+/// `--encoder` and `--parallelism`. An encode without a preset takes its
+/// encoder's default preset. When an encode bakes the FEL of a track with HDR10+ of its own,
 /// new HDR10+ is measured from the composed picture. An HDR10+ CLI option
 /// of the track holds over that. `probes` holds the probe of each source,
 /// the input's first
@@ -125,6 +134,7 @@ pub(super) fn add_video_transforms(
     twice("--scale", encodes.scale.iter().map(|(t, _)| *t))?;
     twice("--fel", encodes.fel.iter().map(|(t, _)| *t))?;
     twice("--encoder", encodes.encoder.iter().map(|(t, _)| *t))?;
+    twice("--parallelism", encodes.parallelism.iter().map(|(t, _)| *t))?;
     require_video_encodes(encodes)?;
 
     let mut tracks = opts.tracks();
@@ -230,6 +240,7 @@ pub(super) fn add_video_transforms(
                 crop,
                 scale: of(&encodes.scale, track),
                 fel: of(&encodes.fel, track),
+                parallelism: of(&encodes.parallelism, track),
                 ..encode
             }
         });

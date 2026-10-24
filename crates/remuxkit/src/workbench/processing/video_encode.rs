@@ -3,8 +3,8 @@ use iced::widget::{Id, column, row, text, text_input};
 use remuxkit_core::error::Error;
 use remuxkit_core::probe::VideoTrack;
 use remuxkit_core::spec::{
-    FelUse, Intents, NvencPreset, PictureCrop, Preset, QualityScale, ScaleToFit, TrackRef,
-    VideoCodec, VideoEncode, VideoEncoder, X265Preset,
+    FelUse, Intents, NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM,
+    ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::EncodeDevice;
 
@@ -34,6 +34,7 @@ fn starting_encode_to(codec: VideoCodec, encoder: VideoEncoder) -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 
@@ -52,8 +53,8 @@ pub(super) fn starting_encode(pick: &EncodeOnPick) -> VideoEncode {
 /// `encode` with the `Encode on` entry `pick` picked. An entry without the
 /// encode's codec restarts the encode at HEVC first. The quality goes to
 /// the entry's start for the codec, else to the encoder's start. The
-/// preset goes to the encoder's start. The crop, the size and the FEL use
-/// stay
+/// preset goes to the encoder's start, and the level of parallelism to
+/// SVT-AV1's own pick. The crop, the size and the FEL use stay
 pub(super) fn restart_at_encoder(encode: VideoEncode, pick: &EncodeOnPick) -> VideoEncode {
     let encode = if pick.encodes(encode.codec) {
         encode
@@ -73,10 +74,10 @@ pub(super) fn restart_at_encoder(encode: VideoEncode, pick: &EncodeOnPick) -> Vi
 
 /// `encode` with `codec` picked. The quality goes back to `quality_start`,
 /// the start of `codec` on the GPU the encode runs on, else to the
-/// encoder's start. The preset goes back to the encoder's start. The
-/// encoder, the crop and the size stay. A choice of the base layer alone
-/// stays. A choice to bake goes back to the track's default. Only an HEVC
-/// encode bakes
+/// encoder's start. The preset goes back to the encoder's start, and the
+/// level of parallelism to SVT-AV1's own pick. The encoder, the crop and
+/// the size stay. A choice of the base layer alone stays. A choice to bake
+/// goes back to the track's default. Only an HEVC encode bakes
 pub(super) fn restart_at_codec(
     encode: VideoEncode,
     codec: VideoCodec,
@@ -91,6 +92,31 @@ pub(super) fn restart_at_codec(
         fel: encode.fel.filter(|&fel| fel == FelUse::BaseLayer),
         ..started
     }
+}
+
+/// An entry of the parallelism picker: a level of SVT-AV1's, or `None` for
+/// SVT-AV1's own pick
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParallelismChoice(Option<u8>);
+
+impl std::fmt::Display for ParallelismChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(level) => write!(f, "{level}"),
+            None => f.write_str("auto"),
+        }
+    }
+}
+
+/// The entries of the parallelism picker: `auto`, then each of SVT-AV1's
+/// levels, the lowest first
+fn offered_parallelism() -> Vec<ParallelismChoice> {
+    let levels = SVT_AV1_PARALLELISM.map(Some);
+
+    std::iter::once(None)
+        .chain(levels)
+        .map(ParallelismChoice)
+        .collect()
 }
 
 /// The presets the preset picker offers for `codec` on `encoder`, the
@@ -243,6 +269,7 @@ const SWITCH: Id = Id::new("processing.video_encode");
 const CODEC: Id = Id::new("processing.video_encode.codec");
 const QUALITY: Id = Id::new("processing.video_encode.quality");
 const PRESET: Id = Id::new("processing.video_encode.preset");
+const PARALLELISM: Id = Id::new("processing.video_encode.parallelism");
 const DETECT: Id = Id::new("processing.video_encode.detect");
 const LEFT: Id = Id::new("processing.video_encode.left");
 const RIGHT: Id = Id::new("processing.video_encode.right");
@@ -350,8 +377,8 @@ fn quality_field<'a>(
 }
 
 /// The encode section of a video track: its switch, then the codec, the
-/// quality, the preset, the crop, the size and the Bake FEL switch.
-/// `device` is the GPU and the encoder a job encodes on. The quality field
+/// quality, the preset, SVT-AV1's parallelism, the crop, the size and the
+/// Bake FEL switch. `device` is the GPU and the encoder a job encodes on. The quality field
 /// is on the device's scale. The codec picker lists the device's codecs,
 /// and each codec the device refuses shows dimmed below the picker. Without
 /// a `device`, the scale and the codecs come from the encoder. `detection` is the
@@ -421,6 +448,15 @@ pub(super) fn view<'a>(
         });
         super::labelled("Preset", picker)
     });
+    let parallelism = (encode.encoder.takes_parallelism(encode.codec)).then(|| {
+        let chosen = Some(ParallelismChoice(encode.parallelism));
+        let on_pick = move |ParallelismChoice(level)| edit(VideoEdit::Parallelism(level));
+        let picker = super::picker(focus, PARALLELISM, offered_parallelism(), chosen, on_pick);
+        let tip = "a lower level takes less memory and encodes slower · the picture is the \
+                   same at every level · auto is SVT-AV1's own pick";
+
+        super::labelled("Parallelism", widgets::hinted(picker, tip))
+    });
 
     let [left, right, top, bottom] = encode.crop.map_or([0; 4], PictureCrop::offsets);
     let side = move |side| move |pixels| edit(VideoEdit::CropSide(side, pixels));
@@ -477,6 +513,7 @@ pub(super) fn view<'a>(
         .extend(refused.map(|line| super::labelled("", line)))
         .push(super::labelled(word, quality))
         .extend(preset)
+        .extend(parallelism)
         .push(super::labelled("Crop", detection_line))
         .push(crop_sides)
         .extend(failure)
@@ -546,6 +583,31 @@ mod tests {
             (VideoCodec::Av1, 25, Some(Preset::SvtAv1(4)))
         );
         assert_eq!(restart_at_codec(av1, VideoCodec::Hevc, None), on);
+    }
+
+    #[test]
+    fn the_parallelism_picker_offers_auto_then_each_level() {
+        let labels: Vec<String> = (offered_parallelism().iter())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(labels, ["auto", "1", "2", "3", "4", "5", "6"]);
+    }
+
+    #[test]
+    fn svt_av1_starts_at_its_own_parallelism_and_goes_back_to_it_on_a_new_codec_or_encoder() {
+        let av1 = restart_at_codec(starting_encode(&EncodeOnPick::CPU), VideoCodec::Av1, None);
+        assert_eq!(av1.parallelism, None, "SVT-AV1 picks its own");
+        let level_3 = VideoEncode {
+            parallelism: Some(3),
+            ..av1
+        };
+        let hevc = restart_at_codec(level_3, VideoCodec::Hevc, None);
+        assert_eq!(hevc.parallelism, None);
+        let arc = on_gpu(
+            VideoEncoder::Qsv,
+            &[(VideoCodec::Hevc, 21), (VideoCodec::Av1, 16)],
+        );
+        assert_eq!(restart_at_encoder(level_3, &arc).parallelism, None);
     }
 
     #[test]

@@ -116,6 +116,7 @@ fn svt_av1() -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 

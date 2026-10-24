@@ -73,7 +73,8 @@ const HEVC_LEVELS: [(u8, u64, u64); 13] = [
 ];
 
 /// The arguments that pick the encoder of `encode` and set its quality, its
-/// preset and an HEVC profile. The encode is the output's `n`th video encode.
+/// preset, SVT-AV1's level of parallelism and an HEVC profile. The encode is
+/// the output's `n`th video encode.
 /// `ten_bit` says whether it encodes 10-bit frames. `level` is the HEVC
 /// level of the encoded picture, from [`encode_level`]. Only AMF is given
 /// `level`
@@ -88,6 +89,7 @@ pub(super) fn encoder_args(
         encoder,
         quality,
         preset,
+        parallelism,
         ..
     } = encode;
     // the plan compiles a spec before validate refuses an encoder without
@@ -165,6 +167,11 @@ pub(super) fn encoder_args(
 
     if let Some(preset) = preset {
         args.push(stream_option("preset", &preset.to_string()));
+    }
+    // ffmpeg's libsvtav1 has no option of its own for the level, so it
+    // goes in `-svtav1-params`
+    if let Some(level) = parallelism.filter(|_| encoder.takes_parallelism(codec)) {
+        args.push(stream_option("svtav1-params", &format!("lp={level}")));
     }
 
     // AMF labels a 10-bit stream Main without `-profile`. The other GPU
@@ -353,6 +360,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         }
     }
 
@@ -686,6 +694,31 @@ mod tests {
         assert_eq!(
             device_args(VideoEncoder::Amf, &init),
             ["-init_hw_device", "d3d11va=enc:1"]
+        );
+    }
+
+    #[test]
+    fn svt_av1_takes_its_level_of_parallelism_among_its_own_options() {
+        let preset_4 = Some(Preset::SvtAv1(4));
+        let svt_av1 = |parallelism| VideoEncode {
+            parallelism,
+            ..av1_encode(VideoEncoder::Cpu, 25, preset_4)
+        };
+        #[rustfmt::skip]
+        assert_eq!(
+            encoder_args(svt_av1(Some(3)), true, None, 0),
+            [
+                "-c:v:0", "libsvtav1",
+                "-crf:v:0", "25",
+                "-preset:v:0", "4",
+                "-svtav1-params:v:0", "lp=3",
+            ]
+        );
+        // without a level, SVT-AV1 picks its own
+        let own = encoder_args(svt_av1(None), true, None, 0);
+        assert!(
+            !own.iter().any(|arg| arg.starts_with("-svtav1-params")),
+            "{own:?}"
         );
     }
 

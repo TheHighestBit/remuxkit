@@ -640,6 +640,7 @@ pub(crate) mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         }
     }
 
@@ -862,6 +863,7 @@ pub(crate) mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let av1 = EncodedTrack::Video {
             stream: 0,

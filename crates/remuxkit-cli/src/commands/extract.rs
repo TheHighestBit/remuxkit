@@ -618,6 +618,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let mut opts = extract_opts();
         opts.encode.encode = vec![(TrackRef::input(0), Encode::Video(av1))];
@@ -645,6 +646,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let mut opts = extract_opts();
         opts.encode.encode = vec![(video, Encode::Video(av1))];

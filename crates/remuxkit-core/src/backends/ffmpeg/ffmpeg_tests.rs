@@ -667,6 +667,7 @@ fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     };
 
     EncodedTrack::Video {
@@ -736,6 +737,70 @@ fn keeps_the_time_of_each_frame_from_a_file_and_from_a_feed() {
         assert!(run.status.success(), "{codec} from a feed: {printed}");
         assert_eq!(frame_times(&ffprobe, &fed), times, "{codec} from a feed");
     }
+}
+
+/// SVT-AV1 encodes a source at level 1 of parallelism and at a level of
+/// its own. It takes the level it is given, and the two streams are the
+/// same
+#[test]
+fn svt_av1_encodes_the_same_stream_at_level_1_as_at_its_own() {
+    let ffmpeg = testing::ffmpeg();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("in.mkv");
+    hevc_source(&ffmpeg, &[], &[], &source);
+    let info = probed(&source);
+    let video = info.video(0).expect("the source has its video track");
+
+    // SVT-AV1 names the level it runs at on stderr, whatever ffmpeg's log
+    // level. ffmpeg would only warn of a level SVT-AV1 did not take
+    let EncodedTrack::Video { encode, .. } = fast_encode(VideoCodec::Av1, video) else {
+        unreachable!("a video encode")
+    };
+    let level_1 = VideoEncode {
+        parallelism: Some(1),
+        ..encode
+    };
+    let mut args: Vec<String> = ["-v", "warning", "-i", utf8(&source), "-map", "0:v:0"]
+        .map(str::to_owned)
+        .into();
+    args.extend(video_encoder_args::encoder_args(level_1, true, None, 0));
+    args.extend(["-f", "null", "-"].map(str::to_owned));
+    let run = ffmpeg.blocking_command().args(&args).output().unwrap();
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    assert!(log.contains("Level of Parallelism: 1"), "{log}");
+    assert!(!log.contains("Error parsing option"), "{log}");
+
+    let packets_at = |parallelism: Option<u8>| {
+        let scratch = dir
+            .path()
+            .join(format!("lp{}.mkv", parallelism.unwrap_or(0)));
+        let mut track = fast_encode(VideoCodec::Av1, video);
+        if let EncodedTrack::Video { encode, .. } = &mut track {
+            encode.parallelism = parallelism;
+        }
+        let outputs = [EncodeOutput::Scratch {
+            path: &scratch,
+            start_secs: None,
+            tracks: vec![track],
+        }];
+        run_encode(&ffmpeg, &source, &outputs).unwrap();
+
+        // an md5 of the video packets alone, which leaves the container's
+        // fields out
+        let args = [
+            "-v",
+            "error",
+            "-i",
+            utf8(&scratch),
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+        ];
+        output(&ffmpeg, &[&args[..], &["-f", "md5", "-"]].concat()).unwrap()
+    };
+    assert_eq!(packets_at(Some(1)), packets_at(None));
 }
 
 /// A PQ source with a mastering display, MaxCLL and MaxFALL and top-left

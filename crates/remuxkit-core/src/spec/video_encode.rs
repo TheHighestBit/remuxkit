@@ -28,6 +28,12 @@ pub struct VideoEncode {
     /// takes the track's default
     #[serde(default)]
     pub fel: Option<FelUse>,
+    /// SVT-AV1's level of parallelism, one of [`SVT_AV1_PARALLELISM`]. A
+    /// higher level encodes faster and takes more memory. The stream is the
+    /// same at every level. `None` leaves the level to SVT-AV1, and is the
+    /// only value for any other encoder
+    #[serde(default)]
+    pub parallelism: Option<u8>,
 }
 
 impl VideoEncode {
@@ -146,6 +152,10 @@ const SVT_AV1_FASTEST_PRESET: u8 = 13;
 
 /// The preset SVT-AV1 encodes with when it is given none
 const SVT_AV1_DEFAULT_PRESET: u8 = 8;
+
+/// SVT-AV1's levels of parallelism. SVT-AV1 reads 0 as its own pick, which
+/// an encode gives as `None`
+pub const SVT_AV1_PARALLELISM: RangeInclusive<u8> = 1..=6;
 
 /// The pixel formats x265 encodes without converting: 4:2:0, 4:2:2 and
 /// 4:4:4, each at 8, 10 and 12 bits. x265 also lists RGB, grey and alpha
@@ -362,6 +372,12 @@ impl VideoEncoder {
             (VideoEncoder::Nvenc, _) => NvencPreset::ALL.map(Preset::Nvenc).to_vec(),
             _ => Vec::new(),
         }
+    }
+
+    /// Whether the encoder takes a level of parallelism for `codec`. Only
+    /// SVT-AV1 does
+    pub fn takes_parallelism(self, codec: VideoCodec) -> bool {
+        (self, codec) == (VideoEncoder::Cpu, VideoCodec::Av1)
     }
 
     /// The preset an encode takes when the CLI is given none. It is
@@ -651,6 +667,7 @@ mod tests {
             crop,
             scale,
             fel: None,
+            parallelism: None,
         }
     }
 
@@ -681,6 +698,7 @@ mod tests {
                 height: 1080,
             }),
             fel: None,
+            parallelism: None,
         };
         assert_eq!(av1, expected);
 

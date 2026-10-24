@@ -920,6 +920,7 @@ fn to_small_hevc(track: TrackRef) -> TrackTransform {
             height: 120,
         }),
         fel: None,
+        parallelism: None,
     };
 
     TrackTransform {

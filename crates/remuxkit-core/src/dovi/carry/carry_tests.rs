@@ -725,6 +725,7 @@ pub(super) fn ultrafast_hevc() -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 

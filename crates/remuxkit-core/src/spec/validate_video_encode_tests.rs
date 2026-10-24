@@ -57,6 +57,7 @@ fn x265(crf: u8) -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 
@@ -69,6 +70,7 @@ fn svt_av1(crf: u8) -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 
@@ -295,6 +297,48 @@ fn a_preset_is_one_of_its_encoders_own() {
 
     assert_eq!(number.to_string(), "track 0: x265 has no preset 6");
     assert_eq!(name.to_string(), "track 0: SVT-AV1 has no preset slow");
+}
+
+#[test]
+fn svt_av1_alone_takes_a_level_of_parallelism_from_1_to_6() {
+    let at = |encode: VideoEncode, level| {
+        let with_level = VideoEncode {
+            parallelism: Some(level),
+            ..encode
+        };
+        refused(&pq(), encoded(with_level))
+    };
+    let error = |encoder, codec, level| SpecError::EncodeParallelism {
+        track: VIDEO,
+        encoder,
+        codec,
+        level,
+    };
+
+    assert_eq!(at(svt_av1(25), 1), []);
+    assert_eq!(at(svt_av1(25), 6), []);
+    let past = error(VideoEncoder::Cpu, VideoCodec::Av1, 7);
+    assert_eq!(at(svt_av1(25), 7), from_ref(&past));
+    assert_eq!(
+        at(svt_av1(25), 0),
+        [error(VideoEncoder::Cpu, VideoCodec::Av1, 0)]
+    );
+    // x265 and the GPU encoders take none
+    let on_x265 = error(VideoEncoder::Cpu, VideoCodec::Hevc, 3);
+    assert_eq!(at(x265(18), 3), from_ref(&on_x265));
+    assert_eq!(
+        at(nvenc(22), 3),
+        [error(VideoEncoder::Nvenc, VideoCodec::Hevc, 3)]
+    );
+
+    assert_eq!(
+        past.to_string(),
+        "track 0: SVT-AV1 has no level of parallelism 7. Its levels go from 1 to 6"
+    );
+    assert_eq!(
+        on_x265.to_string(),
+        "track 0: x265 takes no level of parallelism. SVT-AV1 alone does"
+    );
 }
 
 #[test]

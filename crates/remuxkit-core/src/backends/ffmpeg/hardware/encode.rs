@@ -586,6 +586,7 @@ fn trial_args(
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     };
     // AMF picks its own level for a frame no player reads
     let mut encoding = encoder_args(encode, ten_bit, None, 0);

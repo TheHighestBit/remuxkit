@@ -9,8 +9,8 @@ use clap::Parser;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::{
     AudioCodec, AudioEncode, Downmix, DvTarget, Encode, ExtractRef, FelUse, Level6, NvencPreset,
-    PeakSource, PictureCrop, Preset, Rational, ScaleToFit, TrackRef, TrackSync, VideoCodec,
-    VideoEncode, VideoEncoder, X265Preset,
+    PeakSource, PictureCrop, Preset, Rational, SVT_AV1_PARALLELISM, ScaleToFit, TrackRef,
+    TrackSync, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
 use remuxkit_core::tools::{DecodeOn, Tools, platform_encoders};
 use remuxkit_ffmpeg::LICENCE_LINES;
@@ -379,6 +379,11 @@ impl RemuxOpts {
         let scales = self.encode.scale.iter().map(|(t, _)| ("--scale", *t));
         let fel_uses = self.encode.fel.iter().map(|(t, _)| ("--fel", *t));
         let encoders = self.encode.encoder.iter().map(|(t, _)| ("--encoder", *t));
+        let levels = self
+            .encode
+            .parallelism
+            .iter()
+            .map(|(t, _)| ("--parallelism", *t));
         let syncs = self.sync.iter().map(|(t, _)| ("--sync", *t));
         let extractions = [
             ("--extract", &self.extract),
@@ -399,6 +404,7 @@ impl RemuxOpts {
             .chain(scales)
             .chain(fel_uses)
             .chain(encoders)
+            .chain(levels)
             .chain(syncs)
             .chain(extracted)
             .collect()
@@ -636,6 +642,14 @@ struct EncodeOpts {
     /// this machine has (repeatable)
     #[arg(long = "encoder", value_parser = parse_encoder, value_name = "ID:ENCODER")]
     encoder: Vec<(TrackRef, VideoEncoder)>,
+
+    /// SVT-AV1's level of parallelism for a track's `--encode` to AV1 on the
+    /// CPU, as `ID:LEVEL` from 1 to 6: `--encode 0:av1,25,4 --parallelism
+    /// 0:2`. A lower level takes less memory and encodes slower. The stream
+    /// is the same at every level. Without `--parallelism`, SVT-AV1 picks a
+    /// level from the CPU's threads (repeatable)
+    #[arg(long = "parallelism", value_parser = parse_parallelism, value_name = "ID:LEVEL")]
+    parallelism: Vec<(TrackRef, u8)>,
 
     /// Mix an encoded audio track down to stereo or to 5.1, as `ID:2.0`
     /// or `ID:5.1` (repeatable)
@@ -1061,6 +1075,7 @@ fn parse_video_encode(codec: VideoCodec, settings: &[&str]) -> Result<VideoEncod
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     })
 }
 
@@ -1090,6 +1105,23 @@ fn parse_encoder_name(s: &str) -> Result<VideoEncoder, String> {
                 "`{s}` is not an encoder; the encoders are cpu, nvenc, amf, vulkan, vaapi, qsv and videotoolbox"
             )
         })
+}
+
+/// "0:3" -> (0, level 3). A level outside SVT-AV1's is refused. Whether
+/// the encode takes a level is validate's to say
+fn parse_parallelism(s: &str) -> Result<(TrackRef, u8), String> {
+    let (id, level) = s
+        .split_once(':')
+        .ok_or_else(|| format!("expected ID:LEVEL, got `{s}`"))?;
+    let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
+    let (first, last) = (SVT_AV1_PARALLELISM.start(), SVT_AV1_PARALLELISM.end());
+    let level = (level.parse::<u8>().ok())
+        .filter(|level| SVT_AV1_PARALLELISM.contains(level))
+        .ok_or_else(|| {
+            format!("`{level}` is not a level of parallelism; SVT-AV1's go from {first} to {last}")
+        })?;
+
+    Ok((id, level))
 }
 
 /// "0:nvenc" -> (0, NVENC). An encoder remuxkit does not run on this
@@ -1533,6 +1565,7 @@ mod tests {
                 crop: None,
                 scale: None,
                 fel: None,
+                parallelism: None,
             })
         };
         let input = TrackRef::input;
@@ -1746,6 +1779,8 @@ mod tests {
             "0:composed",
             "--encoder",
             encoder.as_str(),
+            "--parallelism",
+            "0:3",
         ]) else {
             panic!("the video encode CLI options parse");
         };
@@ -1754,6 +1789,20 @@ mod tests {
         assert_eq!(opts.encode.scale.len(), 1);
         assert_eq!(opts.encode.fel, [(input(0), FelUse::Composed)]);
         assert_eq!(opts.encode.encoder, [(input(0), gpu_encoder)]);
+        assert_eq!(opts.encode.parallelism, [(input(0), 3)]);
+    }
+
+    #[test]
+    fn a_level_of_parallelism_goes_from_1_to_6() {
+        let input = TrackRef::input;
+        assert_eq!(parse_parallelism("0:1"), Ok((input(0), 1)));
+        assert_eq!(parse_parallelism("2:6"), Ok((input(2), 6)));
+        assert_eq!(
+            parse_parallelism("0:7"),
+            Err("`7` is not a level of parallelism; SVT-AV1's go from 1 to 6".to_owned())
+        );
+        assert!(parse_parallelism("0:fast").is_err());
+        assert!(parse_parallelism("3").is_err());
     }
 
     #[test]

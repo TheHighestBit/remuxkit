@@ -509,6 +509,7 @@ pub fn x265_encode() -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 
@@ -523,6 +524,7 @@ pub fn nvenc_encode() -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 

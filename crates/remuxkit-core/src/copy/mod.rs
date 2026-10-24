@@ -830,6 +830,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let refused = EncodedTrack::Video {
             stream: 0,

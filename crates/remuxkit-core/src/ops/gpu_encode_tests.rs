@@ -208,6 +208,7 @@ fn encode_on(encoder: VideoEncoder, codec: VideoCodec) -> VideoEncode {
         crop: None,
         scale: None,
         fel: None,
+        parallelism: None,
     }
 }
 

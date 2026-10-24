@@ -63,6 +63,8 @@ pub enum VideoEdit {
     Quality(u8),
     /// The encode's preset picker
     Preset(Preset),
+    /// The encode's parallelism picker. `None` is SVT-AV1's own pick
+    Parallelism(Option<u8>),
     /// One field of the encode's crop
     CropSide(Side, u16),
     /// What a crop detection found. `None` is a picture without bars
@@ -210,6 +212,13 @@ pub(super) fn edited(
         }
         VideoEdit::Quality(quality) => with_encode(&mut video, |encode| encode.quality = quality),
         VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = Some(preset)),
+        // a pick still in flight when the encoder or the codec changed is
+        // dropped, so no level is left that the encode refuses
+        VideoEdit::Parallelism(level) => with_encode(&mut video, |encode| {
+            if encode.encoder.takes_parallelism(encode.codec) {
+                encode.parallelism = level;
+            }
+        }),
         VideoEdit::CropSide(side, pixels) => with_encode(&mut video, |encode| {
             let crop = video_encode::with_crop_side(encode.crop, side, pixels);
             video_encode::set_crop(encode, crop, probed);
@@ -1969,6 +1978,17 @@ mod tests {
         assert_eq!(scale(&wide), fit(1920, 720));
         let whole = apply(Some(wide), VideoEdit::ScaleHeight(1080));
         assert_eq!(scale(&whole), None);
+    }
+
+    #[test]
+    fn the_parallelism_picker_sets_svt_av1_s_level_or_leaves_it_to_svt_av1() {
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let av1 = apply(Some(encoded), VideoEdit::Codec(VideoCodec::Av1, None));
+        let level = |video: &VideoIntents| video.encode.and_then(|encode| encode.parallelism);
+        let set = apply(Some(av1), VideoEdit::Parallelism(Some(3)));
+        assert_eq!(level(&set), Some(3));
+        let auto = apply(Some(set), VideoEdit::Parallelism(None));
+        assert_eq!(level(&auto), None);
     }
 
     #[test]

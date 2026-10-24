@@ -8,9 +8,9 @@ use super::validate_video_encode::{mixed_gpu_encoders, video_encode_blockers};
 use super::{
     ActiveArea, AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, Destination,
     DolbyVision, Downmix, DvTarget, ExtractRef, Hdr10Plus, HdrMetadataFiles, Intents, Preset,
-    Rates, Rational, RemuxSpec, RpuSource, Takes, TrackRef, TrackSelection, TrackSync,
-    TrackTransform, VideoCodec, VideoEncoder, carries_hdr10plus, carries_rpu, default_layout,
-    same_path,
+    Rates, Rational, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, Takes, TrackRef, TrackSelection,
+    TrackSync, TrackTransform, VideoCodec, VideoEncoder, carries_hdr10plus, carries_rpu,
+    default_layout, same_path,
 };
 use crate::backends::{mkvextract, mkvmerge};
 use crate::changes::{Change, changes};
@@ -320,6 +320,16 @@ pub enum SpecError {
         preset: Option<Preset>,
     },
 
+    /// A level of parallelism for an encoder that takes none, or a level
+    /// outside SVT-AV1's
+    #[error("track {track}: {}", parallelism_problem(*encoder, *codec, *level))]
+    EncodeParallelism {
+        track: TrackRef,
+        encoder: VideoEncoder,
+        codec: VideoCodec,
+        level: u8,
+    },
+
     #[error("track {track}: {} does not encode {codec} here", encoder.codec_encoder_name(*codec))]
     EncodeEncoderCodec {
         track: TrackRef,
@@ -517,6 +527,18 @@ fn preset_problem(encoder: VideoEncoder, codec: VideoCodec, preset: Option<Prese
         Some(preset) => format!("{name} has no preset {preset}"),
         None => format!("{name} needs a preset"),
     }
+}
+
+/// What is wrong with the level of parallelism `level` of an encode by
+/// `encoder` of `codec`
+fn parallelism_problem(encoder: VideoEncoder, codec: VideoCodec, level: u8) -> String {
+    let name = encoder.codec_encoder_name(codec);
+    if !encoder.takes_parallelism(codec) {
+        return format!("{name} takes no level of parallelism. SVT-AV1 alone does");
+    }
+
+    let (first, last) = (SVT_AV1_PARALLELISM.start(), SVT_AV1_PARALLELISM.end());
+    format!("{name} has no level of parallelism {level}. Its levels go from {first} to {last}")
 }
 
 impl RemuxSpec {

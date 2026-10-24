@@ -1540,6 +1540,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         }
     }
 
@@ -1555,6 +1556,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let crop = PictureCrop {
             left: 0,
@@ -1628,6 +1630,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         };
         let mut opts = remux_opts();
         opts.encode.encode = vec![(video, Encode::Video(x265))];
@@ -1664,6 +1667,7 @@ mod tests {
             crop: None,
             scale: None,
             fel: None,
+            parallelism: None,
         }
     }
 
@@ -1701,6 +1705,32 @@ mod tests {
         };
         opts.encode.encode = vec![(video, Encode::Video(given))];
         assert_eq!(encoder_and_preset(&opts), (VideoEncoder::Amf, slow));
+    }
+
+    #[test]
+    fn a_level_of_parallelism_goes_into_the_tracks_encode() {
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(svt_av1_encode()))];
+        let parallelism = |opts: &RemuxOpts| {
+            let spec = build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                opts,
+            )
+            .unwrap();
+            spec.transforms[0]
+                .intents
+                .video_encode()
+                .unwrap()
+                .parallelism
+        };
+
+        assert_eq!(parallelism(&opts), None, "SVT-AV1 picks its own");
+        opts.encode.parallelism = vec![(video, 3)];
+        assert_eq!(parallelism(&opts), Some(3));
     }
 
     #[test]
@@ -1823,7 +1853,8 @@ mod tests {
     }
 
     #[test]
-    fn a_crop_a_scale_a_fel_an_encoder_and_a_downmix_each_need_an_encode_of_their_kind() {
+    fn a_crop_a_scale_a_fel_an_encoder_a_parallelism_and_a_downmix_each_need_an_encode_of_their_kind()
+     {
         let info = fixture("green-mile");
         let error = |opts: &RemuxOpts| {
             build_spec(
@@ -1860,6 +1891,10 @@ mod tests {
         assert_eq!(error(&opts), "--encoder: track 0 has no --encode");
 
         opts.encode.encoder.clear();
+        opts.encode.parallelism = vec![(video, 3)];
+        assert_eq!(error(&opts), "--parallelism: track 0 has no --encode");
+
+        opts.encode.parallelism.clear();
         opts.encode.encode = vec![(audio, encode(AudioCodec::Flac, None))];
         opts.encode.scale = vec![(audio, scale)];
         assert_eq!(error(&opts), "--scale: track 1 has an audio --encode");
