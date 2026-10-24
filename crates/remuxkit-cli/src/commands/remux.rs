@@ -1757,7 +1757,15 @@ mod tests {
         // carries the Dolby Vision
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         assert!(!rendered.contains("write hdr10"), "{rendered}");
-        insta::assert_snapshot!("dry-run-green-mile-gpu-av1-encode", rendered);
+        // off Windows the plan also says why it cannot run
+        if cfg!(windows) {
+            insta::assert_snapshot!("dry-run-green-mile-gpu-av1-encode", rendered);
+        } else {
+            assert!(
+                rendered.contains("Quick Sync does not encode AV1 here"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]

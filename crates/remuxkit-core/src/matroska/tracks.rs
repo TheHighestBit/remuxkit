@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use super::Error;
 use super::ebml::{
-    Child, Header, children, read_uint, rebuild, uint_child, write_element, write_uint,
-    write_uint_like,
+    Child, Header, children, first_child, read_uint, rebuild, uint_child, write_element,
+    write_uint, write_uint_like,
 };
 use super::flac::{self, FlacTotals};
 use super::id::{self, Id};
@@ -764,8 +764,7 @@ fn write_spliced_video(out: &mut Vec<u8>, encoded: &[u8], fed: Option<&[u8]>) ->
 /// The CodecPrivate of `entry`, the data of a TrackEntry. `None` when the
 /// entry has none
 pub(crate) fn codec_private(entry: &[u8]) -> Result<Option<&[u8]>, Error> {
-    let fields = children(entry)?;
-    let found = fields.iter().find(|f| f.header.id == id::CODEC_PRIVATE);
+    let found = first_child(entry, id::CODEC_PRIVATE)?;
 
     Ok(found.map(|field| field.data))
 }

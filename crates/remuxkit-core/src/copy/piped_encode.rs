@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use super::{Encoding, Failure};
 use crate::backends::blocking_spawn_child;
@@ -62,34 +63,42 @@ enum FrameRewrite {
     GpuStreamPatch(SplicedGpuStreamPatch),
 }
 
-/// An ffmpeg of an encode, with the thread that reads its log on stderr
+/// An ffmpeg of an encode, with the thread that reads its log on stderr.
+/// The thread gives the log, and the time its stderr closed, which is
+/// when the ffmpeg exited
 struct LoggedChild {
     child: Arc<Mutex<Child>>,
-    stderr_reader: Option<JoinHandle<Log>>,
+    stderr_reader: Option<JoinHandle<(Log, Instant)>>,
 }
 
 impl LoggedChild {
-    fn new(child: Child, stderr_reader: JoinHandle<Log>) -> LoggedChild {
+    fn new(child: Child, stderr_reader: JoinHandle<(Log, Instant)>) -> LoggedChild {
         LoggedChild {
             child: Arc::new(Mutex::new(child)),
             stderr_reader: Some(stderr_reader),
         }
     }
 
-    /// Waits for the ffmpeg to exit. Returns its exit code and its log.
-    /// The log is empty once the ffmpeg has been waited for.
+    /// Waits for the ffmpeg to exit. Returns its exit code, its log and
+    /// when it exited. The log is empty once the ffmpeg has been waited
+    /// for.
     ///
     /// ffmpeg holds its stderr open until it exits, and the thread that
     /// reads it ends then. That thread is waited for first. The lock on the
     /// child is only taken once it has ended, so a `Killer` can still kill
     /// an ffmpeg that does not exit
     fn wait(&mut self) -> Exit {
-        let log = self.stderr_reader.take().and_then(|log| log.join().ok());
+        let read = self
+            .stderr_reader
+            .take()
+            .and_then(|reader| reader.join().ok());
         let exited = lock_child(&self.child).wait();
+        let (log, ended) = read.unzip();
 
         Exit {
             code: exited.ok().and_then(|status| status.code()),
             log: log.unwrap_or_default(),
+            ended,
         }
     }
 }
@@ -98,11 +107,19 @@ impl LoggedChild {
 struct Exit {
     code: Option<i32>,
     log: Log,
+    /// When it exited. `None` when the thread that read its log panicked
+    ended: Option<Instant>,
 }
 
 impl Exit {
     fn failed(&self) -> bool {
         self.code != Some(0)
+    }
+
+    /// Whether this ffmpeg exited before `other`. `false` when either time
+    /// is unknown
+    fn ended_before(&self, other: &Exit) -> bool {
+        (self.ended.zip(other.ended)).is_some_and(|(this, that)| this < that)
     }
 }
 
@@ -120,7 +137,8 @@ fn spawn_rewrap(
     let mut child = blocking_spawn_child(&mut command)?;
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
-    let stderr_reader = thread::spawn(move || read_log_blocking(stderr, Log::default()));
+    let stderr_reader =
+        thread::spawn(move || (read_log_blocking(stderr, Log::default()), Instant::now()));
 
     Ok((LoggedChild::new(child, stderr_reader), stdout))
 }
@@ -181,7 +199,8 @@ impl PipedEncode {
         let log = Log::of(encoding.tracks.clone(), gpu_encoder).with_decoder_fallback(fallback);
         let left_hardware = Arc::clone(left_hardware);
         let stderr_reader = thread::spawn(move || {
-            read_decode_log_blocking(stderr, log, || left_hardware.store(true, Relaxed))
+            let log = read_decode_log_blocking(stderr, log, || left_hardware.store(true, Relaxed));
+            (log, Instant::now())
         });
 
         Ok(PipedEncode {
@@ -447,32 +466,10 @@ impl PipedEncode {
     }
 
     /// The failure of the encode's ffmpeg, which exited as `encode`, and
-    /// of the rewrap's, which exited as `rewrap`. It holds the last error
-    /// lines of each that failed, the encode's first, and the encode's exit
-    /// code where it failed, else the rewrap's. Either may stop the other:
-    /// a rewrap that fails leaves the encode no pipe to write to. `None`
-    /// when each exited with 0
+    /// of the rewrap's, which exited as `rewrap`, as `exit_errors` gives
+    /// it. `None` when each exited with 0
     fn exit_failure(&self, encode: &Exit, rewrap: Option<&Exit>) -> Option<Failure> {
-        let rewrap_failed = rewrap.filter(|rewrap| rewrap.failed());
-        if !encode.failed() && rewrap_failed.is_none() {
-            return None;
-        }
-
-        let mut errors = Vec::new();
-        if encode.failed() {
-            errors.extend(encode.log.errors.iter().cloned());
-        }
-        if let Some(rewrap) = rewrap_failed {
-            let name = &self.name;
-            errors.push(format!(
-                "the ffmpeg that turns the encode of {name} into Matroska failed"
-            ));
-            errors.extend(rewrap.log.errors.iter().cloned());
-        }
-        let code = match (encode.failed(), rewrap_failed) {
-            (false, Some(rewrap)) => rewrap.code,
-            _ => encode.code,
-        };
+        let (code, errors) = exit_errors(&self.name, encode, rewrap)?;
 
         Some(self.failure(code, errors))
     }
@@ -503,6 +500,43 @@ impl Drop for PipedEncode {
         self.close_stdin();
         self.killer().kill();
         self.wait();
+    }
+}
+
+/// The exit code and the last error lines of the encode's ffmpeg, which
+/// exited as `encode`, and of the rewrap's, which exited as `rewrap`, for
+/// the encode of the track `name`. Each that failed gives its lines. Either
+/// may stop the other: a rewrap that fails leaves the encode no pipe to
+/// write to, and an encode that fails leaves the rewrap no stream. So the
+/// rewrap's lines come first, and its exit code is given, when it failed
+/// alone or ended first. Otherwise the encode's do. `None` when each
+/// exited with 0
+fn exit_errors(
+    name: &str,
+    encode: &Exit,
+    rewrap: Option<&Exit>,
+) -> Option<(Option<i32>, Vec<String>)> {
+    let rewrap = rewrap.filter(|rewrap| rewrap.failed());
+    if !encode.failed() && rewrap.is_none() {
+        return None;
+    }
+
+    let encode_lines: Vec<String> = match encode.failed() {
+        true => encode.log.errors.iter().cloned().collect(),
+        false => Vec::new(),
+    };
+    let Some(rewrap) = rewrap else {
+        return Some((encode.code, encode_lines));
+    };
+
+    let failed = format!("the ffmpeg that turns the encode of {name} into Matroska failed");
+    let rewrap_lines = std::iter::once(failed).chain(rewrap.log.errors.iter().cloned());
+    let rewrap_first = !encode.failed() || rewrap.ended_before(encode);
+    if rewrap_first {
+        Some((rewrap.code, rewrap_lines.chain(encode_lines).collect()))
+    } else {
+        let lines = encode_lines.into_iter().chain(rewrap_lines).collect();
+        Some((encode.code, lines))
     }
 }
 
@@ -540,4 +574,83 @@ fn send_stream(stdout: &mut ChildStdout, found: &Sender<Returned>) -> Result<(),
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// How an ffmpeg exited with `code` at `ended`, having logged `errors`
+    fn exit(code: i32, ended: Instant, errors: &[&str]) -> Exit {
+        let mut log = Log::default();
+        log.errors.extend(errors.iter().map(ToString::to_string));
+
+        Exit {
+            code: Some(code),
+            log,
+            ended: Some(ended),
+        }
+    }
+
+    #[test]
+    fn the_ffmpeg_that_ended_first_comes_first_in_a_failed_rewrap() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(5);
+        let lines = |encode: &Exit, rewrap: Option<&Exit>| exit_errors("video #0", encode, rewrap);
+        let rewrap_failed = "the ffmpeg that turns the encode of video #0 into Matroska failed";
+        let pipe_closed =
+            "[vost#0:0/av1_qsv] Error submitting a packet to the muxer: Invalid argument";
+        let no_muxer = "[out#0] Requested output format is not known";
+
+        // a rewrap that refused its output closed the encode's pipe
+        let encode = exit(1, later, &[pipe_closed]);
+        let rewrap = exit(2, start, &[no_muxer]);
+        assert_eq!(
+            lines(&encode, Some(&rewrap)),
+            Some((
+                Some(2),
+                vec![rewrap_failed.into(), no_muxer.into(), pipe_closed.into()]
+            ))
+        );
+
+        // an encoder that refused its settings left the rewrap no stream
+        let refused = "[av1_qsv] Error initializing the encoder";
+        let no_stream = "[in#0] Error opening input: End of file";
+        let encode = exit(1, start, &[refused]);
+        let rewrap = exit(1, later, &[no_stream]);
+        assert_eq!(
+            lines(&encode, Some(&rewrap)),
+            Some((
+                Some(1),
+                vec![refused.into(), rewrap_failed.into(), no_stream.into()]
+            ))
+        );
+
+        // the encode's come first when either time is unknown
+        let untimed = Exit {
+            ended: None,
+            ..exit(2, start, &[no_muxer])
+        };
+        assert_eq!(
+            lines(&encode, Some(&untimed)),
+            Some((
+                Some(1),
+                vec![refused.into(), rewrap_failed.into(), no_muxer.into()]
+            ))
+        );
+
+        // each alone, and neither
+        let clean = exit(0, later, &[]);
+        assert_eq!(
+            lines(&clean, Some(&rewrap)),
+            Some((Some(1), vec![rewrap_failed.into(), no_stream.into()]))
+        );
+        assert_eq!(
+            lines(&encode, Some(&clean)),
+            Some((Some(1), vec![refused.into()]))
+        );
+        assert_eq!(lines(&clean, Some(&clean)), None);
+    }
 }

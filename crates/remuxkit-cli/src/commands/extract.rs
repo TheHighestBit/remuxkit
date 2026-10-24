@@ -656,7 +656,15 @@ mod tests {
         let validated = spec.validate(&plan_context(&green));
         assert_eq!(validated.is_ok(), cfg!(windows), "{validated:?}");
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
-        insta::assert_snapshot!("dry-run-green-mile-extract-gpu-av1-encode", rendered);
+        // off Windows the plan also says why it cannot run
+        if cfg!(windows) {
+            insta::assert_snapshot!("dry-run-green-mile-extract-gpu-av1-encode", rendered);
+        } else {
+            assert!(
+                rendered.contains("Quick Sync does not encode AV1 here"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]

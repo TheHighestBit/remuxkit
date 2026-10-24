@@ -1,10 +1,7 @@
-use std::fs::File;
-use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
-use matroska_demuxer::{Frame, MatroskaFile};
-
 use super::{Av1InBand, Hdr10Info, MasteringPrimaries};
+use crate::matroska::{codec_private, read_track_start};
 
 /// The first byte of an av1C: its marker bit, then version 1
 const AV1C_MARKER_AND_VERSION: u8 = 0x81;
@@ -35,38 +32,20 @@ const PEAK_STEPS_PER_NIT: f64 = 256.0;
 /// How many steps make a floor of 1 nit in AV1, 18.14 fixed point
 const FLOOR_STEPS_PER_NIT: f64 = 16384.0;
 
-/// How many blocks of other tracks a read passes before it gives up on
-/// finding the track's first block
-const MOST_OTHER_BLOCKS: usize = 10_000;
+/// How far past the file's first block a read looks for the track's first
+/// block, in nanoseconds. A time, not a count of blocks: TrueHD alone has
+/// 1,200 a second
+const MOST_LEAD_NANOS: u64 = 60_000_000_000;
 
 /// What the AV1 track `number` of the Matroska file `input` carries in its
 /// own stream, from its av1C and its first block. `None` when the file
-/// cannot be read, the track has no av1C, or its first block is not found
+/// cannot be read, the track has no av1C, or `read_track_start` gives no
+/// first frame
 pub(crate) fn in_band(input: &Path, number: u64) -> Option<Av1InBand> {
-    let file = BufReader::new(File::open(input).ok()?);
-    let mut demuxer = MatroskaFile::open(file).ok()?;
-    let track = (demuxer.tracks().iter()).find(|track| track.track_number().get() == number)?;
-    let av1c = track.codec_private()?.to_vec();
-    let first_block = first_block(&mut demuxer, number)?;
+    let start = read_track_start(input, number, MOST_LEAD_NANOS).ok()?;
+    let av1c = codec_private(&start.entry).ok().flatten()?;
 
-    in_band_of(&av1c, &first_block)
-}
-
-/// The frame of the first block of track `number` in `demuxer`. `None`
-/// when the file ends first, cannot be read further, or holds more than
-/// `MOST_OTHER_BLOCKS` blocks of other tracks first
-fn first_block(demuxer: &mut MatroskaFile<impl Read + Seek>, number: u64) -> Option<Vec<u8>> {
-    let mut frame = Frame::default();
-    for _ in 0..=MOST_OTHER_BLOCKS {
-        if !demuxer.next_frame(&mut frame).ok()? {
-            return None;
-        }
-        if frame.track == number {
-            return Some(frame.data);
-        }
-    }
-
-    None
+    in_band_of(av1c, &start.first_frame?)
 }
 
 /// What a track whose av1C is `av1c` and whose first block is

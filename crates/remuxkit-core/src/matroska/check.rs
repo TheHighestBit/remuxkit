@@ -4,17 +4,13 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::Error;
-use super::copy::{block_head, read_data};
+use super::copy::{MAX_BLOCK_HEAD, block_head, read_data};
 use super::ebml::{Header, children, read_uint, uint_child};
 use super::id::{self, Id};
 use super::index::seek_entries;
 
 /// Small, since the check reads headers and skips what lies between them
 const READ_BUFFER: usize = 4 << 10;
-
-/// The longest block head: an eight-byte track number, the timecode and
-/// the flags
-const MAX_BLOCK_HEAD: u64 = 8 + 2 + 1;
 
 /// How many positions a check confirmed
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -185,7 +181,7 @@ impl Cluster {
         };
         let mut head = Vec::new();
         input
-            .take(size.min(MAX_BLOCK_HEAD))
+            .take(size.min(MAX_BLOCK_HEAD as u64))
             .read_to_end(&mut head)?;
         let head = block_head(&head)?;
 

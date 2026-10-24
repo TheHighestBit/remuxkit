@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::ebml::{
-    Child, Header, Rebuilt, child, children, read_uint, read_vint, rebuild, rebuild_to_end,
-    uint_child, vint_length, write_element, write_uint, write_uint_like, write_vint, write_void,
+    Child, Header, Rebuilt, child, children, first_child, read_uint, read_vint, rebuild,
+    rebuild_to_end, uint_child, vint_length, write_element, write_uint, write_uint_like,
+    write_vint, write_void,
 };
 use super::feed::{FeedPart, write_feed_cluster, write_feed_start};
 use super::flac::FlacTotals;
@@ -60,6 +61,14 @@ const MAX_HELD: u64 = 1 << 30;
 /// The bits of a block's flags that say how its frames are laced. Both
 /// are 0 for a block of one frame
 const LACED: u8 = 0x06;
+
+/// The longest block head: an eight-byte track number, the timecode and
+/// the flags
+pub(super) const MAX_BLOCK_HEAD: usize = 8 + 2 + 1;
+
+/// Matroska's TimestampScale where Info gives none: a tick lasts a
+/// millisecond
+pub(super) const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 
 /// A fed audio track with no block for this long has ended. The copy then
 /// ends its feed. ffmpeg keeps an encode's last blocks until its feed
@@ -368,7 +377,7 @@ impl Copier {
             held_bytes: 0,
             max_held: MAX_HELD,
             clusters: 0,
-            timestamp_scale: 1_000_000,
+            timestamp_scale: DEFAULT_TIMESTAMP_SCALE,
             handed: HashMap::new(),
             decoded: HashMap::new(),
             prev_size: None,
@@ -968,7 +977,7 @@ impl Copier {
 
     fn skip(&mut self, header: Header) -> Result<(), Error> {
         let size = header.size.ok_or_else(|| unknown_size(header.id))?;
-        let size = i64::try_from(size).map_err(|_| too_large(header.id))?;
+        let size = i64::try_from(size).map_err(|_| too_large(header.id, MAX_READ))?;
         self.input.seek_relative(size)?;
         Ok(())
     }
@@ -1403,7 +1412,7 @@ impl Copier {
             header.write(&mut data);
             data.extend(read_data(&mut self.input, header)?);
             if data.len() as u64 > MAX_READ {
-                return Err(too_large(id::CLUSTER));
+                return Err(too_large(id::CLUSTER, MAX_READ));
             }
         }
 
@@ -1573,19 +1582,16 @@ impl Copier {
     }
 }
 
-/// Info's TimestampScale, nanoseconds per tick
 /// How a message names fed track `number`, of the names in `names`
 fn fed_name(names: &BTreeMap<u64, String>, number: u64) -> String {
     (names.get(&number).cloned()).unwrap_or_else(|| format!("track {number}"))
 }
 
+/// Info's TimestampScale, nanoseconds per tick
 pub(super) fn timestamp_scale(info: &[u8]) -> Result<u64, Error> {
-    match children(info)?
-        .into_iter()
-        .find(|c| c.header.id == id::TIMESTAMP_SCALE)
-    {
+    match first_child(info, id::TIMESTAMP_SCALE)? {
         Some(scale) => read_uint(scale.data),
-        None => Ok(1_000_000),
+        None => Ok(DEFAULT_TIMESTAMP_SCALE),
     }
 }
 
@@ -1725,6 +1731,13 @@ pub(super) struct BlockHead {
     pub(super) length: usize,
 }
 
+impl BlockHead {
+    /// Whether the block's flags give it a lacing
+    pub(super) fn laced(&self) -> bool {
+        self.flags & LACED != 0
+    }
+}
+
 pub(super) fn block_head(data: &[u8]) -> Result<BlockHead, Error> {
     let cut = || Error::Format("a block is cut short".to_owned());
     let (track, n) = read_vint(data).ok_or_else(cut)?;
@@ -1742,7 +1755,7 @@ pub(super) fn block_head(data: &[u8]) -> Result<BlockHead, Error> {
 /// Fails for a laced block. The frames of a laced block are not one
 /// access unit
 fn refuse_laced(head: &BlockHead) -> Result<(), Error> {
-    if head.flags & LACED != 0 {
+    if head.laced() {
         return Err(Error::Format(format!(
             "a block of track {} is laced",
             head.track
@@ -1803,6 +1816,16 @@ fn block_duration(element: &Child) -> Result<Option<u64>, Error> {
     uint_child(&children(element.data)?, id::BLOCK_DURATION)
 }
 
+/// Reads past the element of `header`
+pub(super) fn skip(input: &mut BufReader<impl Read + Seek>, header: Header) -> Result<(), Error> {
+    let size = header.size.ok_or_else(|| unknown_size(header.id))?;
+    let size = i64::try_from(size)
+        .map_err(|_| Error::Format(format!("element {:#x} is too large", header.id)))?;
+    input.seek_relative(size)?;
+
+    Ok(())
+}
+
 /// The data of `header`'s element, read whole
 pub(super) fn read_data(input: &mut impl Read, header: Header) -> Result<Vec<u8>, Error> {
     read_data_into(input, header, Vec::new())
@@ -1816,7 +1839,7 @@ fn read_data_into(
 ) -> Result<Vec<u8>, Error> {
     let size = header.size.ok_or_else(|| unknown_size(header.id))?;
     if size > MAX_READ {
-        return Err(too_large(header.id));
+        return Err(too_large(header.id, MAX_READ));
     }
 
     data.clear();
@@ -1830,7 +1853,7 @@ fn read_data_into(
 
 /// A Segment's children, and what starts a file or a Segment. Any of them
 /// ends a cluster of unknown size
-fn ends_cluster(id: Id) -> bool {
+pub(super) fn ends_cluster(id: Id) -> bool {
     matches!(
         id,
         id::SEEK_HEAD
@@ -1854,9 +1877,10 @@ pub(super) fn cut_short(id: Id) -> Error {
     Error::Format(format!("the file ends inside element {id:#x}"))
 }
 
-fn too_large(id: Id) -> Error {
+/// Why an element `id` is not read: it is larger than `most` bytes
+pub(super) fn too_large(id: Id, most: u64) -> Error {
     Error::Format(format!(
-        "element {id:#x} is larger than {MAX_READ} bytes, likely a damaged size"
+        "element {id:#x} is larger than {most} bytes, likely a damaged size"
     ))
 }
 

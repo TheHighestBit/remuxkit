@@ -7,8 +7,8 @@ use crate::gpu_stream::tests::{P3_1000_PATCH, TOPLEFT};
 use crate::matroska::OutputTrack;
 use crate::ops::graph::Graph;
 use crate::probe::{
-    BitstreamInfo, ContainerCrop, DoviInfo, DvProfile, Hdr10Info, HdrFormat, MediaInfo, RpuInfo,
-    Track, TrackHeader, TrackKind, VideoTrack,
+    Av1InBand, BitstreamInfo, ContainerCrop, DoviInfo, DvProfile, Hdr10Info, HdrFormat, MediaInfo,
+    RpuInfo, Track, TrackHeader, TrackKind, VideoTrack,
 };
 use crate::spec::{
     AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Extraction,
@@ -865,7 +865,14 @@ fn an_encode_the_pass_cannot_carry_across_is_verified_to_hold_no_dynamic_metadat
     // AV1 holds neither RPUs nor HDR10+ metadata
     let spec = encoding(&probe, svt_av1());
     let mut av1 = probe.clone();
-    edit_video(&mut av1, |video| video.common.codec = "av1".to_owned());
+    edit_video(&mut av1, |video| {
+        video.common.codec = "av1".to_owned();
+        // the stream holds what the film has: no siting and no static values
+        video.av1_in_band = Some(Av1InBand {
+            chroma_sample_position: 0,
+            hdr10: Hdr10Info::default(),
+        });
+    });
     assert_eq!(verified(&spec, &probe, &av1), carried);
     edit_video(&mut av1, without_dynamic_metadata);
     assert_eq!(verified(&spec, &probe, &av1), Vec::<String>::new());

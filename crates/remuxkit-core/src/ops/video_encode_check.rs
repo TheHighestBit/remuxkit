@@ -4,7 +4,7 @@ use crate::backends::ffmpeg::{
 };
 use crate::job::Divergence;
 use crate::probe::{Av1InBand, ColourValue, Hdr10Info, MasteringPrimaries, Rational, VideoTrack};
-use crate::spec::VideoEncode;
+use crate::spec::{VideoCodec, VideoEncode};
 use crate::static_hdr10::{ContentLightLevel, MasteringDisplay, StaticHdr10};
 
 /// How far the display aspect of an encoded picture may be from its
@@ -39,14 +39,14 @@ const AV1_PEAK_STEP: f64 = 1.0 / 256.0;
 /// What is wrong with `written`, the track ffmpeg made of `source` for
 /// `encode`. The codec, the picture, its colour, its profile and its
 /// static HDR values are checked. An AV1 track of a Matroska file has the
-/// siting and the static values in its own stream checked too. A track in
-/// a container also has its frame rate, its frame count, its length and
-/// its start checked. `moved_secs` is given for such a track. It is how
-/// far mkvmerge moves the times of the source file, in seconds. A bare
-/// stream has no times and no frame count. A static HDR value that
-/// `source` has and `written` lacks is reported lost when the probe could
-/// have read it. Any other value the probe does not know on either side
-/// is not checked
+/// siting and the static values in its own stream checked too, and is
+/// reported when its stream cannot be read. A track in a container also
+/// has its frame rate, its frame count, its length and its start checked.
+/// `moved_secs` is given for such a track. It is how far mkvmerge moves
+/// the times of the source file, in seconds. A bare stream has no times
+/// and no frame count. A static HDR value that `source` has and `written`
+/// lacks is reported lost when the probe could have read it. Any other
+/// value the probe does not know on either side is not checked
 pub(super) fn check(
     encode: &VideoEncode,
     source: &VideoTrack,
@@ -167,8 +167,20 @@ pub(super) fn check(
     );
 
     out.extend(static_value_divergences(source, written));
-    if let Some(in_band) = &written.av1_in_band {
-        out.extend(av1_static_value_divergences(source, in_band));
+    match &written.av1_in_band {
+        Some(in_band) => out.extend(av1_static_value_divergences(source, in_band)),
+        // an AV1 track in a container is in Matroska, whose decoded frames
+        // carry the container's siting and static values. The checks above
+        // pass them even where the stream lost them
+        None if moved_secs.is_some() && encode.codec == VideoCodec::Av1 => {
+            let field = "siting and static HDR10 in the stream";
+            out.push(diverged(
+                field,
+                "readable".to_owned(),
+                "(unreadable)".to_owned(),
+            ));
+        }
+        None => {}
     }
 
     let Some(moved_secs) = moved_secs else {
@@ -1025,6 +1037,17 @@ mod tests {
         assert_eq!(
             lines(qsv_av1_encode(), &source(), &written, None),
             ["chroma siting in the stream: expected topleft, got left"]
+        );
+    }
+
+    #[test]
+    fn an_unread_av1_stream_of_a_matroska_file_is_reported() {
+        // its first frame carries the container's values, and would pass
+        let mut written = av1_written(faithful());
+        written.av1_in_band = None;
+        assert_eq!(
+            kept(qsv_av1_encode(), &written),
+            ["siting and static HDR10 in the stream: expected readable, got (unreadable)"]
         );
     }
 

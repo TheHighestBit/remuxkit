@@ -793,7 +793,8 @@ mod tests {
         assert_eq!(codec_ids(&rewrapped), ["V_MPEG4/ISO/ASP", "A_FLAC"]);
         assert_eq!(track_blocks(&rewrapped, 2), track_blocks(&direct, 2));
 
-        // a rewrap that fails fails the copy, and says so
+        // a rewrap that fails fails the copy, and says so first: it left the
+        // encode no pipe to write to
         let broken = ["-f", "nut", "-i", "pipe:0", "-f", "no_such_muxer", "pipe:1"];
         let broken = broken.map(OsString::from).to_vec();
         let (failed, _) = copied(Some(broken), "broken.mkv");
@@ -802,8 +803,9 @@ mod tests {
         };
         assert!(code.is_some_and(|code| code != 0), "{code:?}");
         let rewrap_failed = "the ffmpeg that turns the encode of audio #1 into Matroska failed";
-        assert!(
-            errors.iter().any(|line| line == rewrap_failed),
+        assert_eq!(
+            errors[..2],
+            ["the encode of audio #1 failed", rewrap_failed],
             "{errors:?}"
         );
     }

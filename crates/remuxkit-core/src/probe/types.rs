@@ -736,8 +736,9 @@ pub struct Av1InBand {
     /// The av1C's `chroma_sample_position`: 0 for unknown, 1 for left and
     /// 2 for top-left
     pub chroma_sample_position: u8,
-    /// The static HDR10 values of the metadata OBUs of the av1C and of
-    /// the first block. A value they leave out is `None`
+    /// The static HDR10 values of the metadata OBUs of the first block. The
+    /// av1C's are not read, since an extraction leaves the av1C behind. A
+    /// value the block leaves out is `None`
     pub hdr10: Hdr10Info,
 }
 

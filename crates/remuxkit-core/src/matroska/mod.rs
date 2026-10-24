@@ -11,6 +11,7 @@ mod index;
 mod info;
 mod splice;
 mod tags;
+mod track_start;
 mod tracks;
 
 use std::io;
@@ -20,6 +21,7 @@ pub(crate) use check::check;
 pub(crate) use copy::{Copier, CopyEdits};
 pub(crate) use feed::{FeedPart, read_track_entry, write_feed_frame, write_feed_start};
 pub(crate) use splice::{Encoded, EncodedBlock, EncodedStream};
+pub(crate) use track_start::read_track_start;
 pub(crate) use tracks::{
     BlockAdditionMapping, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, codec_private,
     with_codec_private,
