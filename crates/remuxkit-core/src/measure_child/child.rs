@@ -6,18 +6,22 @@ use std::thread;
 use std::time::Duration;
 
 use remuxkit_ffmpeg::decode::{
-    self, Container, DecodeError, DecodeStats, DecodedFrame, Decoder, DecoderConfig, FrameLayout,
+    self, Codec, Container, DecodeError, DecodeStats, DecodedFrame, Decoder, DecoderConfig,
+    FrameLayout,
 };
 
 use super::protocol::{
     ChildEvent, ChildFailure, ChildPhase, FRAMES_EVENT_STEP, MeasureSpec, MeasuredTrack,
 };
-use crate::backends::ffmpeg::{HardwareDecoder, KEPT_ERRORS, SOFTWARE_DECODER, error_message};
+use crate::backends::ffmpeg::{
+    HardwareDecoder, KEPT_ERRORS, SOFTWARE_DECODER, error_message, names_only_null_context,
+};
 use crate::dovi::{Failure, StreamFormat};
 use crate::hdr10plus_measure::{
     CPU_AFTER_GPU_FAILED, FrameMeasurement, FramePlanes, HELD_FRAMES, HeldFrame, MeasureFailure,
     MeasuringGpu, PlaneLayout, measuring_device_name, measuring_gpu,
 };
+use crate::spec::VideoCodec;
 
 /// How many decoded frames wait between the decoder's thread and the
 /// measurement's
@@ -91,6 +95,16 @@ fn decode_and_measure(
         )));
     }
 
+    let container = match spec.container {
+        StreamFormat::Matroska => Container::Matroska,
+        StreamFormat::Raw => Container::Hevc,
+        StreamFormat::Ivf => Container::Ivf,
+    };
+    let codec = match spec.codec {
+        VideoCodec::Hevc => Codec::Hevc,
+        VideoCodec::Av1 => Codec::Av1,
+    };
+
     lock_error_lines().clear();
     decode::set_log(decode::LOG_WARNING, keep_error_line);
 
@@ -103,10 +117,8 @@ fn decode_and_measure(
 
     send(ChildEvent::Phase(ChildPhase::OpeningDecoder))?;
     let config = DecoderConfig {
-        container: match spec.container {
-            StreamFormat::Matroska => Container::Matroska,
-            StreamFormat::Raw => Container::Hevc,
-        },
+        container,
+        codec,
         hardware: (spec.hardware.as_ref()).map(HardwareDecoder::shim_device),
         filters: (!spec.filters.is_empty()).then(|| spec.filters.join(",")),
         frames_held: QUEUED_FRAMES + SENDING_FRAMES + HELD_FRAMES,
@@ -195,7 +207,7 @@ fn pick_gpu_to_share(
         send(ChildEvent::Phase(ChildPhase::SharingGpu))?;
         // a GPU that cannot share leaves the decoder a device of its own
         // TODO: the debug output says why a GPU did not share its device
-        if gpu.share_with_decoder().is_ok() {
+        if gpu.share_with_decoder(spec.codec).is_ok() {
             send(ChildEvent::SharedGpu)?;
         }
     }
@@ -324,9 +336,11 @@ fn lock_error_lines() -> MutexGuard<'static, VecDeque<String>> {
 }
 
 /// Keeps ffmpeg's error lines, the last `KEPT_ERRORS` of them, as a job's
-/// errors
+/// errors. A line whose only context is `NULL` is left out. ffmpeg names so
+/// a codec context without a codec, such as its AV1 parser's. The decoder
+/// logs a line of its own for the fault. libdav1d's line names no cause
 fn keep_error_line(level: c_int, line: &str) {
-    if level > decode::LOG_ERROR {
+    if level > decode::LOG_ERROR || names_only_null_context(line) {
         return;
     }
 

@@ -11,14 +11,11 @@ use serde::Serialize;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::rpu::describe;
-use super::{CHUNK, NalBuf};
+use super::{CHUNK, NalBuf, RPU_NAL_HEADER};
 use crate::probe::{HdrMetadataFile, HdrMetadataFileError};
 
 /// The most bytes one RPU runs to. An RPU is a few kilobytes at most
 const RPU_LIMIT: usize = 1 << 20;
-
-/// The NAL header of an RPU, which an RPU file leaves out
-const RPU_HEADER: [u8; 2] = [0x7C, 0x01];
 
 /// Why an RPU file cannot be read
 #[derive(Debug)]
@@ -121,12 +118,12 @@ fn end_rpu(
         return Err(RpuFileError::Invalid(format!("{name} is empty")));
     }
 
-    if body.starts_with(&RPU_HEADER) {
+    if body.starts_with(&RPU_NAL_HEADER) {
         let reason = format!("{name} carries its NAL header, which an RPU file leaves out");
         return Err(RpuFileError::Invalid(reason));
     }
 
-    let nal: NalBuf = [&RPU_HEADER[..], &body].concat();
+    let nal: NalBuf = [&RPU_NAL_HEADER[..], &body].concat();
     let parsed = DoviRpu::parse_unspec62_nalu(&nal)
         .map_err(|e| RpuFileError::Invalid(format!("{name} cannot be read: {e}")))?;
     rpu(nal, &parsed);

@@ -4,14 +4,14 @@ use std::fmt;
 use petgraph::dot::Dot;
 
 use super::{Graph, Node};
-use crate::dovi::{Carry, Conversion, Generate, GpuStreamPass, ShotPeakSource};
+use crate::dovi::{Carry, Conversion, Generate, GpuStreamPass, ShotPeakSource, StreamFormat};
 use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
-use crate::matroska::{BlockAdditionMapping, MappingEdits, OutputTrack};
+use crate::matroska::{BlockAdditionMapping, CodecPrivateEdit, MappingEdits, OutputTrack};
 use crate::ops::Step;
 use crate::probe::Level6;
-use crate::spec::{DolbyVision, Hdr10Plus, RpuSource};
+use crate::spec::{DolbyVision, Hdr10Plus, RpuSource, VideoCodec};
 
 /// Verbose Node representation for debugging purposes.
 impl fmt::Display for Node {
@@ -27,7 +27,10 @@ impl fmt::Display for Node {
                 field(f, "args", self.arg_lines(args))
             }
             Step::Encode { args, .. } => field(f, "args", self.encode_lines(args)),
-            Step::Convert(c) => conversion_fields(f, c),
+            Step::Convert(c) => {
+                conversion_fields(f, c)?;
+                written_stream_fields(f, c)
+            }
             Step::Carry(carry) => carry_fields(f, carry),
             Step::PatchGpuStream(pass) => gpu_stream_pass_fields(f, pass),
             Step::Rewrite(rewrite) => {
@@ -52,7 +55,7 @@ impl fmt::Display for Node {
                     conversion_fields(f, c)?;
                     let mut kept = edits.tracks.iter().filter_map(OutputTrack::kept);
                     if let Some(track) = kept.find(|t| Some(t.number) == c.track) {
-                        field(f, "mappings", mapping_lines(&track.mappings))?;
+                        entry_edit_fields(f, &track.mappings, track.codec_private)?;
                     }
                 }
 
@@ -175,6 +178,49 @@ fn conversion_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Result 
     }
 }
 
+/// How the pass of `c` stores the stream it writes, where that is not a
+/// bare HEVC stream. A Matroska copy's entry takes mapping edits, and an
+/// av1C edit. The track muxed from an IVF file takes its frames' times from
+/// it, and the track's IVF extraction is written out of the copy
+fn written_stream_fields(f: &mut fmt::Formatter<'_>, c: &Conversion) -> fmt::Result {
+    if c.output.is_none() {
+        return Ok(());
+    }
+
+    match c.output_format {
+        StreamFormat::Raw => Ok(()),
+        StreamFormat::Ivf => field(f, "written", ["IVF"]),
+        StreamFormat::Matroska => {
+            field(f, "written", ["Matroska, the track alone"])?;
+            entry_edit_fields(f, &c.mappings, c.av1c_edit())?;
+            if let Some(muxed) = &c.muxed_ivf {
+                field(f, "times", [format!("of {}", muxed.ivf.display())])?;
+            }
+
+            match &c.extraction {
+                Some(_) => field(f, "extraction", ["IVF, out of the copy"]),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+/// What a Matroska copy writes into a kept track's entry: `mappings`, and
+/// the av1C edit `codec_private`
+fn entry_edit_fields(
+    f: &mut fmt::Formatter<'_>,
+    mappings: &MappingEdits,
+    codec_private: CodecPrivateEdit,
+) -> fmt::Result {
+    field(f, "mappings", mapping_lines(mappings))?;
+    match codec_private {
+        CodecPrivateEdit::WithoutDynamicMetadata => {
+            field(f, "av1C", ["without its RPU and HDR10+"])
+        }
+        CodecPrivateEdit::Keep => Ok(()),
+    }
+}
+
 fn bake_fields(f: &mut fmt::Formatter<'_>, node: &Node, bake: &Bake) -> fmt::Result {
     let source =
         (bake.track).map_or_else(|| "first HEVC track".to_owned(), |n| format!("track {n}"));
@@ -228,9 +274,18 @@ pub(in crate::ops) fn gpu_stream_patch_lines(patch: &GpuStreamPatch) -> Vec<Stri
 }
 
 fn carry_fields(f: &mut fmt::Formatter<'_>, carry: &Carry) -> fmt::Result {
-    field(f, "source", [format!("track {}", carry.track)])?;
+    // the field names an AV1 source's codec alone
+    let codec = match carry.source_codec {
+        VideoCodec::Hevc => "",
+        VideoCodec::Av1 => ", AV1",
+    };
+    field(f, "source", [format!("track {}{codec}", carry.track)])?;
     if let Some((_, number)) = &carry.encoded {
         field(f, "encode", [format!("track {number}")])?;
+    }
+
+    if carry.extraction.is_some() {
+        field(f, "extraction", ["IVF, beside the copy"])?;
     }
 
     if let Some(patch) = &carry.gpu_stream_patch {
@@ -276,7 +331,7 @@ fn hdr10plus_line(hdr10plus: &Hdr10Plus) -> String {
 }
 
 /// `remove dvcC, hvcE`, `add dvvC 01 00 10 35 10`
-fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
+pub(in crate::ops) fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
     let mut lines = Vec::new();
     if !mappings.remove.is_empty() {
         let removed: Vec<String> = mappings.remove.iter().map(|t| id_type(*t)).collect();
@@ -354,8 +409,15 @@ fn dolby_vision_lines(dolby_vision: &DolbyVision) -> Vec<String> {
 }
 
 fn measurement_fields(f: &mut fmt::Formatter<'_>, measurement: &Measurement) -> fmt::Result {
-    let track = measurement.track.map(|number| format!(", track {number}"));
-    let stream = format!("{:?}{}", measurement.format, track.unwrap_or_default());
+    let track = (measurement.track)
+        .map(|number| format!(", track {number}"))
+        .unwrap_or_default();
+    // the field names an AV1 track's codec alone
+    let codec = match measurement.codec {
+        VideoCodec::Hevc => "",
+        VideoCodec::Av1 => ", AV1",
+    };
+    let stream = format!("{:?}{track}{codec}", measurement.format);
     field(f, "stream", [stream])?;
     field(f, "filters", &measurement.filters)?;
     field(f, "picture", [picture_line(&measurement.picture)])

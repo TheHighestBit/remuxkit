@@ -7,6 +7,7 @@ use hevc_parser::hevc::{NAL_PPS, NAL_SPS, NAL_VPS};
 use super::mapping::tests::{fraction, identity, mapping, polynomial};
 use super::*;
 use crate::dovi::Source;
+use crate::spec::VideoCodec;
 use crate::testing::{
     self, Nal, NalBuf, Unit, lossless_hevc_with_options, matroska_hevc_timed, rpu_nal,
 };
@@ -15,7 +16,7 @@ use crate::testing::{
 pub(super) const BL_SIZE: (usize, usize) = (128, 64);
 
 /// How many frames the source holds
-pub(super) const FRAMES: usize = 12;
+pub(crate) const FRAMES: usize = 12;
 
 /// x265's options for both layers. Their B-frames follow a fixed pattern,
 /// so both layers hold their frames in one order
@@ -85,27 +86,17 @@ impl DualLayerSource {
         times.sort_unstable();
         assert_ne!(decode_order, times, "the GOP reorders no frame");
         let shown_at = |time: u64| times.binary_search(&time).unwrap();
-        let units: Vec<(i16, Vec<NalBuf>)> = (bl_blocks.into_iter().zip(el_blocks))
+        let units: Vec<(u64, Vec<NalBuf>)> = (bl_blocks.into_iter().zip(el_blocks))
             .map(|((time, bl), (el_time, el))| {
                 assert_eq!(time, el_time, "the layers' GOPs differ");
                 let rpu = rpu_shown_at(shown_at(time));
                 let rpu = rpu.write_hevc_unspec62_nalu().unwrap();
                 let el = el.into_iter().map(|nal| [&EL_WRAPPER[..], &nal].concat());
-                (time as i16, bl.into_iter().chain([rpu]).chain(el).collect())
+                (time, bl.into_iter().chain([rpu]).chain(el).collect())
             })
             .collect();
-        let parameter_sets: Vec<Nal> = (units[0].1.iter())
-            .filter(|nal| matches!(nal[0] >> 1, NAL_VPS | NAL_SPS | NAL_PPS))
-            .map(Vec::as_slice)
-            .collect();
-        let unit_nals: Vec<Vec<Nal>> = (units.iter())
-            .map(|(_, nals)| nals.iter().map(Vec::as_slice).collect())
-            .collect();
-        let timed: Vec<(i16, Unit)> = (units.iter().zip(&unit_nals))
-            .map(|((time, _), nals)| (*time, nals.as_slice()))
-            .collect();
         let path = dir.join("dual.mkv");
-        std::fs::write(&path, matroska_hevc_timed(&parameter_sets, &timed)).unwrap();
+        write_blocks(&units, &path);
 
         DualLayerSource {
             path,
@@ -116,11 +107,21 @@ impl DualLayerSource {
         }
     }
 
+    /// Writes the source again to `path` without the EL's units in its
+    /// last block. The EL then holds a frame fewer than the BL
+    pub(super) fn write_without_last_el(&self, path: &Path) {
+        let mut units = blocks(&self.path);
+        let (_, last) = units.last_mut().expect("the source holds frames");
+        last.retain(|nal| !nal.starts_with(&EL_WRAPPER));
+        write_blocks(&units, path);
+    }
+
     /// The track as a decode reads it
     pub(super) fn track(&self) -> DecodedTrack<'_> {
         DecodedTrack {
             input: &self.path,
             format: StreamFormat::Matroska,
+            codec: VideoCodec::Hevc,
             track: None,
             name: "video #0",
             uncropped: true,
@@ -165,6 +166,23 @@ fn patterned_frame(
     samples
         .flat_map(|(index, x, y)| sample(index, x, y).to_le_bytes())
         .collect()
+}
+
+/// Writes a Matroska file of `blocks` to `path`. Each block is its time in
+/// milliseconds and its units. The first block's parameter sets go into
+/// the track's codec private data
+fn write_blocks(blocks: &[(u64, Vec<NalBuf>)], path: &Path) {
+    let parameter_sets: Vec<Nal> = (blocks[0].1.iter())
+        .filter(|nal| matches!(nal[0] >> 1, NAL_VPS | NAL_SPS | NAL_PPS))
+        .map(Vec::as_slice)
+        .collect();
+    let block_nals: Vec<Vec<Nal>> = (blocks.iter())
+        .map(|(_, nals)| nals.iter().map(Vec::as_slice).collect())
+        .collect();
+    let timed: Vec<(i16, Unit)> = (blocks.iter().zip(&block_nals))
+        .map(|((time, _), nals)| (*time as i16, nals.as_slice()))
+        .collect();
+    std::fs::write(path, matroska_hevc_timed(&parameter_sets, &timed)).unwrap();
 }
 
 /// Each block of the Matroska file `path`: its time and its units

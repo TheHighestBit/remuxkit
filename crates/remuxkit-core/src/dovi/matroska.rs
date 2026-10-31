@@ -9,15 +9,21 @@ use matroska_demuxer::{DemuxError, Frame, MatroskaFile, TrackEntry, TrackType};
 
 use super::convert::{Pass, Summary};
 use super::display_order::{Timestamps, is_irap};
-use super::writer::NalWriter;
-use super::{Failure, Nal, NalBuf, Progress, sps};
+use super::obu::SequenceHeader;
+use super::writer::{UnitTime, UnitWriter};
+use super::{Failure, Nal, NalBuf, Progress, TemporalUnit, TemporalUnitBuf, sps};
 use crate::gpu_stream::SpsColour;
-
-const HEVC: &str = "V_MPEGH/ISO/HEVC";
+use crate::matroska::{codec_id, codec_private, read_track_start};
+use crate::spec::VideoCodec;
 
 /// The read buffer under the demuxer. Most blocks fit in it, so the
 /// demuxer's seeks past a block and back stay within it
 const BUFFER: usize = 1 << 20;
+
+/// How far past a file's first block a read looks for a track's first
+/// block, in nanoseconds. A time, not a count of blocks: TrueHD alone has
+/// 1,200 a second
+const MOST_FIRST_BLOCK_LEAD_NANOS: u64 = 60_000_000_000;
 
 /// A buffered reader for the demuxer, which seeks at every block. It skips
 /// each element's data and seeks back to read it. It seeks to the end of
@@ -109,17 +115,126 @@ impl<R: Read + Seek> Seek for Lazy<R> {
     }
 }
 
-/// An open Matroska file with its HEVC track picked
-pub(crate) struct Source {
+/// A Matroska file read block by block through `Lazy`
+struct LazyDemuxer {
     file: MatroskaFile<Lazy<File>>,
     /// The file again, for its length when the demuxer fails
     handle: File,
     position: Arc<AtomicU64>,
     read_error: Arc<Mutex<Option<io::Error>>>,
     len: u64,
+    frame: Frame,
+}
+
+impl LazyDemuxer {
+    fn open(input: &Path) -> Result<LazyDemuxer, Failure> {
+        let file = File::open(input)?;
+        let len = file.metadata()?.len();
+        let handle = file.try_clone()?;
+        let position = Arc::new(AtomicU64::new(0));
+        let read_error = Arc::default();
+        let reader = Lazy::new(file, len, Arc::clone(&position), Arc::clone(&read_error));
+        let file = MatroskaFile::open(reader).map_err(|e| demux(e, &handle, len))?;
+
+        Ok(LazyDemuxer {
+            file,
+            handle,
+            position,
+            read_error,
+            len,
+            frame: Frame::default(),
+        })
+    }
+
+    /// The entry of track `track`, or of the first video track of `codec`.
+    /// Fails unless the track is there and is of `codec`
+    fn picked_entry(&self, track: Option<u64>, codec: VideoCodec) -> Result<&TrackEntry, Failure> {
+        let entry = match track {
+            Some(number) => self.numbered_entry(number)?,
+            None => (self.file.tracks().iter())
+                .find(|t| is_video_of(t, codec))
+                .ok_or_else(|| Failure::Stream(format!("the file has no {codec} video track")))?,
+        };
+        if !is_video_of(entry, codec) {
+            return Err(Failure::Stream(format!(
+                "track {} is not {codec}",
+                entry.track_number()
+            )));
+        }
+
+        Ok(entry)
+    }
+
+    /// The number and the codec of track `track`, or of the first video
+    /// track of a codec the pass reads. Fails unless the track is there and
+    /// is HEVC or AV1
+    fn picked_video_track(&self, track: Option<u64>) -> Result<(u64, VideoCodec), Failure> {
+        let codec_of = |entry: &TrackEntry| {
+            (VideoCodec::ALL.into_iter()).find(|&codec| is_video_of(entry, codec))
+        };
+        let entry = match track {
+            Some(number) => self.numbered_entry(number)?,
+            None => (self.file.tracks().iter())
+                .find(|t| codec_of(t).is_some())
+                .ok_or_else(|| {
+                    Failure::Stream("the file has no HEVC or AV1 video track".to_owned())
+                })?,
+        };
+        let number = entry.track_number().get();
+        let codec = codec_of(entry)
+            .ok_or_else(|| Failure::Stream(format!("track {number} is neither HEVC nor AV1")))?;
+
+        Ok((number, codec))
+    }
+
+    /// The entry of track `number`. Fails unless the file has it
+    fn numbered_entry(&self, number: u64) -> Result<&TrackEntry, Failure> {
+        (self.file.tracks().iter())
+            .find(|t| t.track_number().get() == number)
+            .ok_or_else(|| Failure::Stream(format!("the file has no track {number}")))
+    }
+
+    /// The length of the file in bytes
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// How many bytes of the file have been read
+    fn bytes_read(&self) -> u64 {
+        self.position.load(Relaxed)
+    }
+
+    /// The nanoseconds one tick of a block's timestamp lasts
+    fn timestamp_scale(&self) -> u64 {
+        self.file.info().timestamp_scale().get()
+    }
+
+    /// The next frame of track `number`. `None` at the end
+    fn next_frame_of(&mut self, number: u64) -> Result<Option<&Frame>, Failure> {
+        loop {
+            let more = self
+                .file
+                .next_frame(&mut self.frame)
+                .map_err(|e| demux(e, &self.handle, self.len))?;
+            if !more {
+                // the demuxer ends at a failed read as it does at the end
+                return match self.read_error.lock().unwrap().take() {
+                    Some(error) => Err(Failure::Io(error)),
+                    None => Ok(None),
+                };
+            }
+            if self.frame.track == number {
+                return Ok(Some(&self.frame));
+            }
+        }
+    }
+}
+
+/// An open Matroska file with its HEVC track picked
+pub(crate) struct Source {
+    demuxer: LazyDemuxer,
     number: u64,
     record: Record,
-    frame: Frame,
 }
 
 /// One block of the track: one access unit
@@ -133,57 +248,31 @@ pub(crate) struct Block<'a> {
 impl Source {
     /// `input` with track `track` picked, or its first HEVC video track
     pub(crate) fn open(input: &Path, track: Option<u64>) -> Result<Source, Failure> {
-        let file = File::open(input)?;
-        let len = file.metadata()?.len();
-        let handle = file.try_clone()?;
-        let position = Arc::new(AtomicU64::new(0));
-        let read_error = Arc::default();
-        let reader = Lazy::new(file, len, Arc::clone(&position), Arc::clone(&read_error));
-        let file = MatroskaFile::open(reader).map_err(|e| demux(e, &handle, len))?;
+        Source::picked(LazyDemuxer::open(input)?, track)
+    }
 
-        let entry =
-            match track {
-                Some(number) => file
-                    .tracks()
-                    .iter()
-                    .find(|t| t.track_number().get() == number)
-                    .ok_or_else(|| Failure::Stream(format!("the file has no track {number}")))?,
-                None => file.tracks().iter().find(|t| is_hevc(t)).ok_or_else(|| {
-                    Failure::Stream("the file has no HEVC video track".to_owned())
-                })?,
-            };
-        if !is_hevc(entry) {
-            return Err(Failure::Stream(format!(
-                "track {} is not HEVC",
-                entry.track_number()
-            )));
-        }
+    /// The file `demuxer` reads, with track `track` picked, or its first
+    /// HEVC video track
+    fn picked(demuxer: LazyDemuxer, track: Option<u64>) -> Result<Source, Failure> {
+        let entry = demuxer.picked_entry(track, VideoCodec::Hevc)?;
         let number = entry.track_number().get();
-        let record =
-            Record::parse(entry.codec_private().ok_or_else(|| {
-                Failure::Stream("the track has no codec private data".to_owned())
-            })?)?;
+        let record = Record::parse(entry.codec_private().ok_or_else(no_codec_private)?)?;
 
         Ok(Source {
-            file,
-            handle,
-            position,
-            read_error,
-            len,
+            demuxer,
             number,
             record,
-            frame: Frame::default(),
         })
     }
 
     /// The length of the file in bytes
     pub(crate) fn len(&self) -> u64 {
-        self.len
+        self.demuxer.len()
     }
 
     /// How many bytes of the file have been read
     pub(crate) fn bytes_read(&self) -> u64 {
-        self.position.load(Relaxed)
+        self.demuxer.bytes_read()
     }
 
     /// The number of the picked track
@@ -193,7 +282,7 @@ impl Source {
 
     /// The nanoseconds one tick of a block's timestamp lasts
     pub(crate) fn timestamp_scale(&self) -> u64 {
-        self.file.info().timestamp_scale().get()
+        self.demuxer.timestamp_scale()
     }
 
     /// The VPS, SPS and PPS of the track's configuration record
@@ -203,31 +292,146 @@ impl Source {
 
     /// The next block of the track. `None` at the end
     pub(crate) fn next(&mut self) -> Result<Option<Block<'_>>, Failure> {
-        loop {
-            let more = self
-                .file
-                .next_frame(&mut self.frame)
-                .map_err(|e| demux(e, &self.handle, self.len))?;
-            if !more {
-                // the demuxer ends at a failed read as it does at the end
-                return match self.read_error.lock().unwrap().take() {
-                    Some(error) => Err(Failure::Io(error)),
-                    None => Ok(None),
-                };
-            }
-            if self.frame.track == self.number {
-                return Ok(Some(Block {
-                    timestamp: self.frame.timestamp,
-                    nals: units(&self.frame.data, self.record.length_size),
-                    frame: &self.frame.data,
-                }));
-            }
-        }
+        let length_size = self.record.length_size;
+        let frame = self.demuxer.next_frame_of(self.number)?;
+
+        Ok(frame.map(|frame| Block {
+            timestamp: frame.timestamp,
+            nals: units(&frame.data, length_size),
+            frame: &frame.data,
+        }))
     }
 }
 
-fn is_hevc(track: &TrackEntry) -> bool {
-    track.track_type() == TrackType::Video && track.codec_id() == HEVC
+/// An open Matroska file with its AV1 track picked
+pub(crate) struct Av1Source {
+    demuxer: LazyDemuxer,
+    number: u64,
+    uid: u64,
+    /// The track's CodecPrivate
+    av1c: Vec<u8>,
+    /// The track's width and height in pixels. `None` when its entry has
+    /// no video fields
+    picture_size: Option<(u64, u64)>,
+}
+
+/// One block of an AV1 track: one temporal unit
+pub(crate) struct Av1Block<'a> {
+    pub(crate) timestamp: u64,
+    pub(crate) unit: TemporalUnit<'a>,
+    /// The keyframe flag of a SimpleBlock. A block in a BlockGroup states
+    /// none, and is taken as no keyframe
+    pub(crate) keyframe: bool,
+}
+
+impl Av1Source {
+    /// `input` with track `track` picked, or its first AV1 video track.
+    /// Fails unless the track is AV1 and has its av1C
+    pub(crate) fn open(input: &Path, track: Option<u64>) -> Result<Av1Source, Failure> {
+        Av1Source::picked(LazyDemuxer::open(input)?, track)
+    }
+
+    /// The file `demuxer` reads, with track `track` picked, or its first
+    /// AV1 video track. Fails unless the track is AV1 and has its av1C
+    fn picked(demuxer: LazyDemuxer, track: Option<u64>) -> Result<Av1Source, Failure> {
+        let entry = demuxer.picked_entry(track, VideoCodec::Av1)?;
+        let (number, uid) = (entry.track_number().get(), entry.track_uid().get());
+        let av1c = entry.codec_private().ok_or_else(no_codec_private)?.to_vec();
+        let picture_size =
+            (entry.video()).map(|video| (video.pixel_width().get(), video.pixel_height().get()));
+
+        Ok(Av1Source {
+            demuxer,
+            number,
+            uid,
+            av1c,
+            picture_size,
+        })
+    }
+
+    /// The length of the file in bytes
+    pub(crate) fn len(&self) -> u64 {
+        self.demuxer.len()
+    }
+
+    /// How many bytes of the file have been read
+    pub(crate) fn bytes_read(&self) -> u64 {
+        self.demuxer.bytes_read()
+    }
+
+    /// The number of the picked track
+    pub(crate) fn track_number(&self) -> u64 {
+        self.number
+    }
+
+    /// The UID of the picked track
+    pub(crate) fn track_uid(&self) -> u64 {
+        self.uid
+    }
+
+    /// The picked track's av1C
+    pub(crate) fn av1c(&self) -> &[u8] {
+        &self.av1c
+    }
+
+    /// The picked track's width and height in pixels. `None` when its entry
+    /// has no video fields
+    pub(crate) fn picture_size(&self) -> Option<(u64, u64)> {
+        self.picture_size
+    }
+
+    /// The nanoseconds one tick of a block's timestamp lasts
+    pub(crate) fn timestamp_scale(&self) -> u64 {
+        self.demuxer.timestamp_scale()
+    }
+
+    /// The next block of the track. `None` at the end
+    pub(crate) fn next(&mut self) -> Result<Option<Av1Block<'_>>, Failure> {
+        let frame = self.demuxer.next_frame_of(self.number)?;
+
+        Ok(frame.map(|frame| Av1Block {
+            timestamp: frame.timestamp,
+            unit: &frame.data,
+            keyframe: frame.is_keyframe.unwrap_or(false),
+        }))
+    }
+}
+
+/// The CodecPrivate and the first block of an AV1 track of a Matroska file
+pub(crate) struct Av1TrackStart {
+    /// The track's av1C, as its CodecPrivate holds it. `None` without a
+    /// CodecPrivate
+    pub(crate) codec_private: Option<Vec<u8>>,
+    /// The temporal unit of the track's first block. `None` when the block
+    /// is laced, or is missing. `None` too when it lies more than
+    /// `MOST_FIRST_BLOCK_LEAD_NANOS` past the file's first block, or more
+    /// than 512 MiB into the clusters
+    pub(crate) first_unit: Option<TemporalUnitBuf>,
+}
+
+/// The CodecPrivate and the first block of AV1 track `number` of the
+/// Matroska file `input`. The file is read at the byte level, as the copy
+/// reads it. Fails when the file cannot be read, and when the track's
+/// CodecID is not AV1's
+pub(crate) fn read_av1_track_start(input: &Path, number: u64) -> Result<Av1TrackStart, Failure> {
+    let start = read_track_start(input, number, MOST_FIRST_BLOCK_LEAD_NANOS)?;
+    if codec_id(&start.entry)? != Some(VideoCodec::Av1.codec_id().as_bytes()) {
+        return Err(Failure::Stream(format!("track {number} is not AV1")));
+    }
+
+    Ok(Av1TrackStart {
+        codec_private: codec_private(&start.entry)?.map(<[u8]>::to_vec),
+        first_unit: start.first_frame,
+    })
+}
+
+/// The failure of a track entry without its codec's configuration record
+fn no_codec_private() -> Failure {
+    Failure::Stream("the track has no codec private data".to_owned())
+}
+
+fn is_video_of(track: &TrackEntry, codec: VideoCodec) -> bool {
+    track.track_type() == TrackType::Video && track.codec_id() == codec.codec_id()
 }
 
 /// The failure for a demuxer error. The demuxer checks each element's size
@@ -399,17 +603,39 @@ pub(super) fn with_parameter_sets<'a>(
         .collect()
 }
 
-/// One pass over the HEVC track `track` of the Matroska file `input`.
-/// The record's parameter sets go out in front of the first block and of
-/// each IRAP that carries none. Each block is one access unit
-pub(crate) fn matroska<W: NalWriter>(
+/// One pass over the video track `track` of the Matroska file `input`, or
+/// over its first HEVC or AV1 video track. The track's codec picks how its
+/// blocks reach the pass
+pub(crate) fn matroska<W: UnitWriter>(
     input: &Path,
     track: Option<u64>,
+    pass: Pass<W>,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<(Summary, W), Failure> {
+    let demuxer = LazyDemuxer::open(input)?;
+    let (number, codec) = demuxer.picked_video_track(track)?;
+    match codec {
+        VideoCodec::Hevc => {
+            let source = Source::picked(demuxer, Some(number))?;
+            pass_over_hevc_track(source, pass, progress, cancel)
+        }
+        VideoCodec::Av1 => {
+            let source = Av1Source::picked(demuxer, Some(number))?;
+            pass_over_av1_track(source, pass, progress, cancel)
+        }
+    }
+}
+
+/// One pass over the HEVC track of `source`. The record's parameter sets go
+/// out in front of the first block and of each IRAP that carries none. Each
+/// block is one access unit
+fn pass_over_hevc_track<W: UnitWriter>(
+    mut source: Source,
     mut pass: Pass<W>,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<(Summary, W), Failure> {
-    let mut source = Source::open(input, track)?;
     let mut progress = Progress::new(source.len(), progress);
     let parameter_sets = source.parameter_sets().to_vec();
     let mut timestamps = Timestamps::default();
@@ -419,6 +645,7 @@ pub(crate) fn matroska<W: NalWriter>(
         if cancel.load(Relaxed) {
             return Err(Failure::Cancelled);
         }
+
         pass.placed(timestamps.push(block.timestamp, is_irap(&block.nals)))?;
         pass.begin_unit(decoded)?;
 
@@ -426,12 +653,47 @@ pub(crate) fn matroska<W: NalWriter>(
         for nal in nals {
             pass.nal(nal)?;
         }
+
         pass.end_unit()?;
 
         decoded += 1;
         progress.at(source.bytes_read());
     }
+
     pass.placed(timestamps.finish())?;
+    progress.at(source.len());
+
+    pass.finish()
+}
+
+/// One pass over the AV1 track of `source`. Each block is one temporal
+/// unit, and is its own display frame. The sequence header in force starts
+/// as the one among the track's config OBUs. The writer is told each
+/// block's time
+fn pass_over_av1_track<W: UnitWriter>(
+    mut source: Av1Source,
+    mut pass: Pass<W>,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<(Summary, W), Failure> {
+    let mut progress = Progress::new(source.len(), progress);
+    let mut sequence = SequenceHeader::in_source_av1c(source.av1c()).map_err(Failure::Stream)?;
+    let tick = source.timestamp_scale();
+    let mut decoded = 0;
+
+    while let Some(block) = source.next()? {
+        if cancel.load(Relaxed) {
+            return Err(Failure::Cancelled);
+        }
+
+        let time = UnitTime::MatroskaNanos(block.timestamp * tick);
+        pass.writer().time_next_unit(time);
+        pass.temporal_unit(decoded, block.unit, &mut sequence)?;
+
+        decoded += 1;
+        progress.at(source.bytes_read());
+    }
+
     progress.at(source.len());
 
     pass.finish()

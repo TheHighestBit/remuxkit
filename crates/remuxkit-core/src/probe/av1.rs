@@ -1,89 +1,102 @@
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
-use super::{Av1InBand, Hdr10Info, MasteringPrimaries};
-use crate::matroska::{codec_private, read_track_start};
-
-/// The first byte of an av1C: its marker bit, then version 1
-const AV1C_MARKER_AND_VERSION: u8 = 0x81;
-
-/// The bytes of an av1C ahead of its OBUs
-const AV1C_HEADER_LEN: usize = 4;
-
-/// AV1's OBU type of metadata
-const OBU_METADATA: u8 = 5;
-
-/// The metadata type of a content light level
-const METADATA_HDR_CLL: u64 = 1;
-
-/// The metadata type of a mastering display
-const METADATA_HDR_MDCV: u64 = 2;
+use super::{Av1InBand, Hdr10Info, MasteringPrimaries, Rational, TrackStart};
+use crate::dovi::{
+    Av1TrackStart, Av1c, IvfReader, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, ObuMetadata,
+    TemporalUnit, TypedMetadata, av1_unit_rpu, is_scalable_unit, obus, read_av1_track_start,
+    whole_ivf_frame_times,
+};
+use crate::static_hdr10::{
+    AV1_CHROMATICITY_STEPS_PER_UNIT, AV1_FLOOR_STEPS_PER_NIT, AV1_PEAK_STEPS_PER_NIT,
+};
 
 /// The bytes of a mastering display's eight chromaticity coordinates,
 /// red's, green's, blue's and the white point's
 const MDCV_COORDINATES_LEN: usize = 16;
 
-/// How many steps make a chromaticity coordinate of 1 in AV1, 0.16 fixed
-/// point
-const CHROMATICITY_STEPS_PER_UNIT: f64 = 65536.0;
+/// The start of AV1 track `number` of the Matroska file `input`: its first
+/// RPU, what the track carries in its own stream, and whether its first
+/// block belongs to a scalable stream. One read of the track's start gives
+/// all three. They are `None` and false when the file cannot be read, when
+/// the track is not AV1, and when `read_av1_track_start` gives no first
+/// block. The RPU is `None` without one in that block. What the stream
+/// carries is `None` without an av1C, and for bytes that are no av1C of
+/// version 1. It is `None` too for config OBUs that cannot be read, and
+/// for a block that cannot be split into OBUs
+pub(crate) fn read_matroska_track_start(input: &Path, number: u64) -> TrackStart {
+    let Ok(Av1TrackStart {
+        codec_private,
+        first_unit: Some(first_unit),
+    }) = read_av1_track_start(input, number)
+    else {
+        return TrackStart::default();
+    };
 
-/// How many steps make a peak of 1 nit in AV1, 24.8 fixed point
-const PEAK_STEPS_PER_NIT: f64 = 256.0;
-
-/// How many steps make a floor of 1 nit in AV1, 18.14 fixed point
-const FLOOR_STEPS_PER_NIT: f64 = 16384.0;
-
-/// How far past the file's first block a read looks for the track's first
-/// block, in nanoseconds. A time, not a count of blocks: TrueHD alone has
-/// 1,200 a second
-const MOST_LEAD_NANOS: u64 = 60_000_000_000;
-
-/// What the AV1 track `number` of the Matroska file `input` carries in its
-/// own stream, from its av1C and its first block. `None` when the file
-/// cannot be read, the track has no av1C, or `read_track_start` gives no
-/// first frame
-pub(crate) fn in_band(input: &Path, number: u64) -> Option<Av1InBand> {
-    let start = read_track_start(input, number, MOST_LEAD_NANOS).ok()?;
-    let av1c = codec_private(&start.entry).ok().flatten()?;
-
-    in_band_of(av1c, &start.first_frame?)
+    TrackStart {
+        rpu: av1_unit_rpu(&first_unit),
+        in_band: codec_private.and_then(|av1c| in_band_of(&av1c, &first_unit)),
+        scalable: is_scalable_unit(&first_unit),
+    }
 }
 
-/// What a track whose av1C is `av1c` and whose first block is
-/// `first_block` carries in its stream. The siting is the av1C's. The
-/// static values are the first block's alone: a stream an extraction
-/// takes out of the file leaves the av1C behind. `None` for an av1C of
-/// another version
-fn in_band_of(av1c: &[u8], first_block: &[u8]) -> Option<Av1InBand> {
-    if av1c.len() < AV1C_HEADER_LEN || av1c[0] != AV1C_MARKER_AND_VERSION {
-        return None;
+/// The start of the AV1 IVF file `input`: the first RPU of its first frame,
+/// and whether that frame belongs to a scalable stream. `None` and false
+/// when the file cannot be read. The RPU is `None` without one in that
+/// frame
+pub(crate) fn read_ivf_track_start(input: &Path) -> TrackStart {
+    let first_frame = File::open(input)
+        .ok()
+        .and_then(|file| IvfReader::new(BufReader::new(file)).ok())
+        .and_then(|mut reader| reader.next_frame().ok().flatten());
+    let Some(frame) = first_frame else {
+        return TrackStart::default();
+    };
+
+    TrackStart {
+        rpu: av1_unit_rpu(&frame.unit),
+        in_band: None,
+        scalable: is_scalable_unit(&frame.unit),
     }
+}
+
+/// What a track whose av1C is `av1c` and whose first block holds
+/// `first_unit` carries in its stream. The siting is the av1C's. The
+/// static values are the first unit's alone: a stream an extraction takes
+/// out of the file leaves the av1C behind. `None` for bytes that are no
+/// av1C of version 1, for config OBUs that cannot be read, and for a unit
+/// that cannot be split into OBUs
+fn in_band_of(av1c: &[u8], first_unit: TemporalUnit) -> Option<Av1InBand> {
+    let av1c = Av1c::read(av1c).ok()?;
 
     Some(Av1InBand {
-        // the low two bits of the av1C's third byte
-        chroma_sample_position: av1c[2] & 0b11,
-        hdr10: metadata_hdr10(first_block),
+        chroma_sample_position: av1c.chroma_sample_position,
+        hdr10: metadata_hdr10(first_unit)?,
+        dynamic_metadata_in_av1c: av1c.holds_dynamic_metadata().ok()?,
     })
 }
 
-/// The static HDR10 values the metadata OBUs of `obus` hold. A value they
-/// leave out is `None`
-fn metadata_hdr10(obus: &[u8]) -> Hdr10Info {
+/// The static HDR10 values the metadata OBUs of `unit` hold. A value they
+/// leave out is `None`. `None` for a unit that cannot be split into OBUs
+fn metadata_hdr10(unit: TemporalUnit) -> Option<Hdr10Info> {
     let mut values = Hdr10Info::default();
-    for (obu_type, payload) in Obus(obus) {
-        if obu_type != OBU_METADATA {
-            continue;
-        }
-        let Some((metadata_type, read)) = leb128(payload) else {
+    for obu in obus(unit).ok()? {
+        // a metadata OBU whose type cannot be read is passed over
+        let Ok(Some(TypedMetadata {
+            metadata_type,
+            metadata,
+        })) = obu.metadata()
+        else {
             continue;
         };
-        let metadata = &payload[read..];
         match metadata_type {
-            METADATA_HDR_CLL => {
+            METADATA_TYPE_HDR_CLL => {
                 if let Some([max_cll, max_fall]) = big_endian::<2, 2>(metadata) {
                     (values.max_cll, values.max_fall) = (Some(max_cll), Some(max_fall));
                 }
             }
-            METADATA_HDR_MDCV => {
+            METADATA_TYPE_HDR_MDCV => {
                 if let Some((primaries, peak, floor)) = mastering_display(metadata) {
                     values.mastering_primaries = Some(primaries);
                     values.max_luminance = Some(peak);
@@ -94,18 +107,18 @@ fn metadata_hdr10(obus: &[u8]) -> Hdr10Info {
         }
     }
 
-    values
+    Some(values)
 }
 
 /// The primaries, the peak and the floor of the mastering display whose
 /// metadata is `metadata`. AV1 lists red, green and blue, unlike HEVC's
 /// SEI. `None` when `metadata` is shorter than a display
-fn mastering_display(metadata: &[u8]) -> Option<(MasteringPrimaries, f64, f64)> {
+fn mastering_display(metadata: ObuMetadata) -> Option<(MasteringPrimaries, f64, f64)> {
     let (coordinates, luminances) = metadata.split_at_checked(MDCV_COORDINATES_LEN)?;
     let coordinates = big_endian::<2, 8>(coordinates)?;
     let [peak, floor] = big_endian::<4, 2>(luminances)?;
     let point = |at: usize| {
-        let steps = |coordinate: u32| f64::from(coordinate) / CHROMATICITY_STEPS_PER_UNIT;
+        let steps = |coordinate: u32| f64::from(coordinate) / AV1_CHROMATICITY_STEPS_PER_UNIT;
         (steps(coordinates[at]), steps(coordinates[at + 1]))
     };
     let primaries = MasteringPrimaries {
@@ -117,9 +130,26 @@ fn mastering_display(metadata: &[u8]) -> Option<(MasteringPrimaries, f64, f64)> 
 
     Some((
         primaries,
-        f64::from(peak) / PEAK_STEPS_PER_NIT,
-        f64::from(floor) / FLOOR_STEPS_PER_NIT,
+        f64::from(peak) / AV1_PEAK_STEPS_PER_NIT,
+        f64::from(floor) / AV1_FLOOR_STEPS_PER_NIT,
     ))
+}
+
+/// How long the IVF file `input` runs by its frames' times: from its
+/// earliest frame to its latest, and one frame more. A frame lasts a frame
+/// of `frame_rate`, the track's, else a step of the header's rate. The times
+/// count steps of the header's rate whatever the codec. A last frame that
+/// the file ends inside does not count. `None` for a file that cannot be
+/// read, for one without frames, and for a header that names no rate
+pub(crate) fn ivf_duration_secs(input: &Path, frame_rate: Option<Rational>) -> Option<f64> {
+    let (header, steps) = whole_ivf_frame_times(input).ok()?;
+    let (earliest, latest) = (*steps.iter().min()?, *steps.iter().max()?);
+    let fps = frame_rate
+        .and_then(Rational::to_f64)
+        .filter(|fps| *fps > 0.0);
+    let frame_secs = fps.map(|fps| 1.0 / fps).or(header.secs(1))?;
+
+    Some(header.secs(latest - earliest)? + frame_secs)
 }
 
 /// The first `N` big-endian numbers of `BYTES` bytes each in `data`.
@@ -136,123 +166,65 @@ fn big_endian<const BYTES: usize, const N: usize>(data: &[u8]) -> Option<[u32; N
     Some(std::array::from_fn(number))
 }
 
-/// The OBUs of a run of AV1's low overhead bitstream, each as its type and
-/// its payload. An OBU without a size runs to the end. The walk stops at
-/// an OBU that runs past the end
-struct Obus<'a>(&'a [u8]);
-
-impl<'a> Iterator for Obus<'a> {
-    type Item = (u8, &'a [u8]);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (&header, rest) = self.0.split_first()?;
-        let obu_type = (header >> 3) & 0b1111;
-        let has_extension = header & 0b100 != 0;
-        let has_size = header & 0b10 != 0;
-        let rest = if has_extension { rest.get(1..)? } else { rest };
-
-        let (payload, rest) = match has_size {
-            true => {
-                let (size, read) = leb128(rest)?;
-                let size = usize::try_from(size).ok()?;
-                rest[read..].split_at_checked(size)?
-            }
-            false => (rest, &[][..]),
-        };
-        self.0 = rest;
-
-        Some((obu_type, payload))
-    }
-}
-
-/// The unsigned LEB128 number at the start of `data`, and how many bytes it
-/// takes. AV1 takes at most 8. `None` when `data` ends inside it
-fn leb128(data: &[u8]) -> Option<(u64, usize)> {
-    let mut value = 0;
-    for (at, &byte) in data.iter().take(8).enumerate() {
-        value |= u64::from(byte & 0x7f) << (7 * at);
-        if byte & 0x80 == 0 {
-            return Some((value, at + 1));
-        }
-    }
-
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::static_hdr10::tests::P3_1000;
+    use crate::dovi::{
+        IvfHeader, ObuBuf, TemporalUnitBuf, av1c, delimiter, rpu_info, scalable_shown, shown,
+        static_hdr10_obus, unit,
+    };
+    use crate::probe::RpuInfo;
+    use crate::static_hdr10::StaticHdr10;
+    use crate::static_hdr10::tests::{P3_1000, P3_1000_HDR10};
+    use crate::testing::av1::{IVF_HEADER, hdr10plus_obu, matroska_av1, rpu_obu, write_ivf_at};
+    use crate::testing::rpu_nal;
 
-    /// An OBU of `obu_type` with a size field, holding `payload`
-    fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
-        let mut obu = vec![(obu_type << 3) | 0b10];
-        obu.push(u8::try_from(payload.len()).unwrap());
-        obu.extend_from_slice(payload);
+    /// The metadata OBU of `P3_1000`, as av1_qsv and SVT-AV1 write it
+    fn p3_1000() -> ObuBuf {
+        let display = StaticHdr10 {
+            mastering_display: Some(P3_1000),
+            light_level: None,
+        };
+        let [obu] = &static_hdr10_obus(display)[..] else {
+            unreachable!("one OBU of the display");
+        };
 
-        obu
-    }
-
-    /// The metadata OBU of `P3_1000`, in the layout av1_qsv and SVT-AV1
-    /// write
-    fn p3_1000() -> Vec<u8> {
-        let primaries = P3_1000.primaries;
-        let points = [
-            primaries.red,
-            primaries.green,
-            primaries.blue,
-            primaries.white_point,
-        ];
-        let mut payload = vec![METADATA_HDR_MDCV as u8];
-        for (x, y) in points {
-            for coordinate in [x, y] {
-                let steps = (coordinate * CHROMATICITY_STEPS_PER_UNIT).round() as u16;
-                payload.extend(steps.to_be_bytes());
-            }
-        }
-        let peak = (P3_1000.max_luminance * PEAK_STEPS_PER_NIT) as u32;
-        let floor = (P3_1000.min_luminance * FLOOR_STEPS_PER_NIT) as u32;
-        payload.extend(peak.to_be_bytes());
-        payload.extend(floor.to_be_bytes());
-
-        obu(OBU_METADATA, &payload)
+        obu.clone()
     }
 
     /// The metadata OBU of a content light level of 1000 and 400 nits
-    fn cll_1000_400() -> Vec<u8> {
-        let mut payload = vec![METADATA_HDR_CLL as u8];
-        payload.extend(1000_u16.to_be_bytes());
-        payload.extend(400_u16.to_be_bytes());
+    fn cll_1000_400() -> ObuBuf {
+        let light_level = StaticHdr10 {
+            mastering_display: None,
+            ..P3_1000_HDR10
+        };
+        let [obu] = &static_hdr10_obus(light_level)[..] else {
+            unreachable!("one OBU of the light level");
+        };
 
-        obu(OBU_METADATA, &payload)
+        obu.clone()
     }
 
-    /// An av1C whose `chroma_sample_position` is `siting`, holding `obus`
-    fn av1c(siting: u8, obus: &[u8]) -> Vec<u8> {
-        // Main, 10-bit 4:2:0
-        let mut av1c = vec![AV1C_MARKER_AND_VERSION, 0x0c, 0x4c | siting, 0x00];
-        av1c.extend_from_slice(obus);
-
-        av1c
-    }
-
-    /// A temporal delimiter, then a frame OBU of a few bytes
-    fn frame() -> Vec<u8> {
-        [obu(2, &[]), obu(6, &[0x10, 0x00, 0x80])].concat()
+    /// A temporal delimiter, then a shown frame
+    fn frame() -> TemporalUnitBuf {
+        unit(&[delimiter(), shown()])
     }
 
     #[test]
     fn the_stream_gives_its_siting_and_the_static_values_of_its_first_block() {
         // av1_qsv writes the mastering display into the av1C and each frame
         let block = [p3_1000(), frame()].concat();
-        let qsv = in_band_of(&av1c(2, &p3_1000()), &block).unwrap();
+        let qsv = in_band_of(&av1c(2, &[p3_1000()]), &block).unwrap();
         assert_eq!(qsv.chroma_sample_position, 2);
         let primaries = qsv.hdr10.mastering_primaries.unwrap();
         assert!((primaries.red.0 - 0.68).abs() < 0.0001, "{primaries:?}");
         assert!((primaries.blue.1 - 0.06).abs() < 0.0001, "{primaries:?}");
         assert_eq!(qsv.hdr10.max_luminance, Some(1000.0));
         let floor = qsv.hdr10.min_luminance.unwrap();
-        assert!((floor - 0.005).abs() < 1.0 / FLOOR_STEPS_PER_NIT, "{floor}");
+        assert!(
+            (floor - 0.005).abs() < 1.0 / AV1_FLOOR_STEPS_PER_NIT,
+            "{floor}"
+        );
         assert_eq!((qsv.hdr10.max_cll, qsv.hdr10.max_fall), (None, None));
 
         // SVT-AV1 writes them into its keyframes alone
@@ -264,7 +236,7 @@ mod tests {
         assert!(svt.hdr10.mastering_primaries.is_some());
 
         // values in the av1C alone leave the stream with its frames
-        let bare = in_band_of(&av1c(1, &p3_1000()), &frame()).unwrap();
+        let bare = in_band_of(&av1c(1, &[p3_1000()]), &frame()).unwrap();
         assert_eq!(bare.hdr10, Hdr10Info::default());
         assert_eq!(bare.chroma_sample_position, 1);
 
@@ -273,25 +245,126 @@ mod tests {
     }
 
     #[test]
-    fn an_obu_that_runs_past_the_end_ends_the_walk() {
+    fn the_stream_says_whether_its_av1c_holds_an_rpu_or_hdr10plus() {
+        let held = |config: &[ObuBuf]| {
+            let in_band = in_band_of(&av1c(0, config), &frame());
+            in_band.map(|values| values.dynamic_metadata_in_av1c)
+        };
+        assert_eq!(held(&[p3_1000()]), Some(false));
+        assert_eq!(held(&[p3_1000(), rpu_obu("pianist")]), Some(true));
+        assert_eq!(held(&[hdr10plus_obu(400)]), Some(true));
+
+        // config OBUs that cannot be read give nothing
+        let mut cut = rpu_obu("pianist");
+        cut.truncate(10);
+        assert_eq!(held(&[cut]), None);
+    }
+
+    #[test]
+    fn a_first_block_that_cannot_be_split_into_obus_is_not_read() {
         let mut cut = p3_1000();
         cut.truncate(10);
-        assert_eq!(metadata_hdr10(&cut), Hdr10Info::default());
-        let walked: Vec<u8> = Obus(&frame()).map(|(obu_type, _)| obu_type).collect();
-        assert_eq!(walked, [2, 6]);
+        assert_eq!(in_band_of(&av1c(2, &[]), &cut), None);
     }
 
     #[test]
-    fn an_obu_without_a_size_runs_to_the_end() {
-        let unsized_frame = [0x30, 0x10, 0x00];
-        let walked: Vec<(u8, &[u8])> = Obus(&unsized_frame).collect();
-        assert_eq!(walked, [(6, &[0x10, 0x00][..])]);
+    fn one_read_of_a_matroska_av1_track_gives_its_first_rpu_and_its_stream_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.mkv");
+        let write = |av1c: &[u8], units: &[TemporalUnitBuf]| {
+            std::fs::write(&path, matroska_av1(av1c, units)).unwrap();
+        };
+        let profile = |rpu: Option<RpuInfo>| rpu.map(|rpu| rpu.profile);
+        let first_block = unit(&[rpu_obu("pianist"), p3_1000(), shown()]);
+        let expected_rpu = rpu_info(&rpu_nal("pianist"));
+
+        write(&av1c(2, &[]), &[first_block.clone(), shown()]);
+        let start = read_matroska_track_start(&path, 1);
+        assert_eq!(start.rpu, expected_rpu);
+        assert!(!start.scalable);
+        let in_band = start.in_band.expect("the stream's values");
+        assert_eq!(in_band.chroma_sample_position, 2);
+        assert_eq!(in_band.hdr10.max_luminance, Some(1000.0));
+        // track 2 is HEVC
+        assert_eq!(read_matroska_track_start(&path, 2), TrackStart::default());
+
+        // the RPU needs no av1C
+        write(b"no av1C", &[first_block.clone(), shown()]);
+        let start = read_matroska_track_start(&path, 1);
+        assert_eq!((profile(start.rpu), start.in_band), (Some(8), None));
+
+        // the read ends with the first block
+        write(&av1c(2, &[]), &[shown(), first_block]);
+        let start = read_matroska_track_start(&path, 1);
+        assert_eq!(start.rpu, None);
+        assert_eq!(
+            start.in_band.map(|values| values.hdr10),
+            Some(Hdr10Info::default())
+        );
+
+        // a frame with an extension header is a layer of a scalable stream
+        let layered = unit(&[rpu_obu("pianist"), scalable_shown()]);
+        write(&av1c(2, &[]), &[layered, shown()]);
+        let start = read_matroska_track_start(&path, 1);
+        assert_eq!((profile(start.rpu), start.scalable), (Some(8), true));
     }
 
     #[test]
-    fn a_leb128_number_ends_at_its_first_byte_without_the_high_bit() {
-        assert_eq!(leb128(&[0x96, 0x01]), Some((150, 2)));
-        assert_eq!(leb128(&[0x05, 0xff]), Some((5, 1)));
-        assert_eq!(leb128(&[0x96]), None);
+    fn one_read_of_an_ivf_file_gives_its_first_rpu_and_whether_it_is_scalable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.ivf");
+        let write = |units: &[TemporalUnitBuf]| write_ivf_at(&path, IVF_HEADER, units, &[0, 1]);
+        let read = || {
+            let start = read_ivf_track_start(&path);
+            (start.rpu.map(|rpu| rpu.profile), start.scalable)
+        };
+        let rpu = rpu_obu("pianist");
+
+        write(&[unit(&[rpu.clone(), shown()]), unit(&[shown()])]);
+        assert_eq!(read(), (Some(8), false));
+        // the read ends with the first frame
+        write(&[unit(&[shown()]), unit(&[rpu.clone(), shown()])]);
+        assert_eq!(read(), (None, false));
+        // a frame with an extension header is a layer of a scalable stream
+        write(&[unit(&[rpu, scalable_shown()]), unit(&[scalable_shown()])]);
+        assert_eq!(read(), (Some(8), true));
+        // a file cut inside its header is not read
+        std::fs::write(&path, b"DKIF").unwrap();
+        assert_eq!(read_ivf_track_start(&path), TrackStart::default());
+    }
+
+    #[test]
+    fn an_ivf_file_lasts_as_long_as_its_frames_times_say_whatever_its_headers_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.ivf");
+        let units = vec![frame(); 4];
+        let fps = Some(Rational {
+            num: 24000,
+            den: 1001,
+        });
+        let frame_secs = 1001.0 / 24000.0;
+        let lasts = |frame_rate| ivf_duration_secs(&path, frame_rate).unwrap();
+
+        // four frames at 23.976 fps, counted in its steps
+        write_ivf_at(&path, IVF_HEADER, &units, &[0, 1, 2, 3]);
+        assert!((lasts(fps) - 4.0 * frame_secs).abs() < 1e-9);
+        // the same frames counted in milliseconds, the third left out. The
+        // header's frame count would give 3 ms
+        let millis = IvfHeader {
+            rate: 1000,
+            scale: 1,
+            ..IVF_HEADER
+        };
+        write_ivf_at(&path, millis, &units[..3], &[0, 42, 125]);
+        assert!((lasts(fps) - (0.125 + frame_secs)).abs() < 1e-9);
+        // without a frame rate, the last frame lasts a step of the header's
+        assert!((lasts(None) - 0.126).abs() < 1e-9);
+
+        // the times count steps whatever the codec. A last frame the file
+        // ends inside does not count
+        let mut vp9 = std::fs::read(&path).unwrap();
+        vp9[8..12].copy_from_slice(b"VP90");
+        std::fs::write(&path, &vp9[..vp9.len() - 1]).unwrap();
+        assert!((lasts(fps) - (0.042 + frame_secs)).abs() < 1e-9);
     }
 }

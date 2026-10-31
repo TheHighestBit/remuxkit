@@ -6,7 +6,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::AcqRel};
 
-use ash::vk::{self, Handle as _};
+use ash::vk::{self, Handle as _, TaggedStructure as _};
 use remuxkit_ffmpeg::decode::{DecodeError, DecodedFrame, Decoder, DecoderConfig, Opened};
 use remuxkit_ffmpeg::vulkan::{
     ImageRelease, QueueFamily, SharedVulkanDevice, VulkanDevice, VulkanImage,
@@ -17,13 +17,79 @@ use wgpu::hal::vulkan::CreateDeviceCallbackArgs;
 use super::gpu_kernel::{
     DeviceError, FRAME_TIMEOUT, GpuFailure, KernelDevice, KernelHold, watch_device,
 };
+use crate::spec::VideoCodec;
 
-/// The device extensions that ffmpeg's HEVC decoder needs
-const DECODE_EXTENSIONS: [&CStr; 3] = [
+/// The device extensions that ffmpeg's Vulkan decoders need, besides the
+/// extension of their codec
+const DECODE_EXTENSIONS: [&CStr; 2] = [
     ash::khr::video_queue::NAME,
     ash::khr::video_decode_queue::NAME,
-    ash::khr::video_decode_h265::NAME,
 ];
+
+/// VK_KHR_video_maintenance2, which ash 0.38 predates. With it, ffmpeg
+/// hands each AV1 frame's decode its sequence header. Without it, the
+/// bundle's AV1 decode gave other inter frames than the CPU's on an RTX
+/// 3090 (driver 621.01), on ffmpeg's own device too. The decode trial
+/// refuses a decoder that decodes so
+const VIDEO_MAINTENANCE_2: &CStr = c"VK_KHR_video_maintenance2";
+
+/// What a Vulkan decode of one codec needs of the shared device
+struct VulkanDecodeNeeds {
+    /// The device extension of the codec's decode
+    extension: &'static CStr,
+    /// The operation of a queue family that decodes the codec
+    operation: vk::VideoCodecOperationFlagsKHR,
+}
+
+/// What a Vulkan decode of `codec` needs of the shared device
+fn vulkan_decode_needs(codec: VideoCodec) -> VulkanDecodeNeeds {
+    match codec {
+        VideoCodec::Hevc => VulkanDecodeNeeds {
+            extension: ash::khr::video_decode_h265::NAME,
+            operation: vk::VideoCodecOperationFlagsKHR::DECODE_H265,
+        },
+        VideoCodec::Av1 => VulkanDecodeNeeds {
+            extension: ash::khr::video_decode_av1::NAME,
+            operation: vk::VideoCodecOperationFlagsKHR::DECODE_AV1,
+        },
+    }
+}
+
+/// VkPhysicalDeviceVideoMaintenance2FeaturesKHR, which ash 0.38 predates
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct VideoMaintenance2Features {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    video_maintenance2: vk::Bool32,
+}
+
+impl Default for VideoMaintenance2Features {
+    fn default() -> VideoMaintenance2Features {
+        VideoMaintenance2Features {
+            s_type: VideoMaintenance2Features::STRUCTURE_TYPE,
+            p_next: std::ptr::null_mut(),
+            video_maintenance2: vk::FALSE,
+        }
+    }
+}
+
+impl VideoMaintenance2Features {
+    fn video_maintenance2(mut self, video_maintenance2: bool) -> VideoMaintenance2Features {
+        self.video_maintenance2 = video_maintenance2.into();
+        self
+    }
+}
+
+// SAFETY: s_type and p_next come first, as in BaseOutStructure. The type is
+// VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_2_FEATURES_KHR
+unsafe impl vk::TaggedStructure for VideoMaintenance2Features {
+    const STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1_000_586_000);
+}
+
+// SAFETY: VkPhysicalDeviceVideoMaintenance2FeaturesKHR extends
+// VkDeviceCreateInfo
+unsafe impl vk::ExtendsDeviceCreateInfo for VideoMaintenance2Features {}
 
 /// The format of ffmpeg's P010 images. Each of its two planes holds 10-bit
 /// codes in the top bits of 16-bit samples
@@ -54,10 +120,13 @@ pub(crate) struct SharedGpu {
 }
 
 impl SharedGpu {
-    /// Opens the device on `adapter`. Fails when the GPU decodes no HEVC on
-    /// Vulkan, has no queue families apart from wgpu's for ffmpeg, or the
-    /// device does not open
-    pub(crate) fn open(adapter: &wgpu::Adapter) -> Result<SharedGpu, GpuFailure> {
+    /// Opens the device on `adapter` for a decode of `codec`. Fails when the
+    /// GPU decodes no `codec` on Vulkan, has no queue families apart from
+    /// wgpu's for ffmpeg, or the device does not open
+    pub(crate) fn open(
+        adapter: &wgpu::Adapter,
+        codec: VideoCodec,
+    ) -> Result<SharedGpu, GpuFailure> {
         // SAFETY: the hal adapter is only read, and dropped before the
         // device is made
         let hal_adapter = unsafe { adapter.as_hal::<Vulkan>() }
@@ -66,8 +135,10 @@ impl SharedGpu {
         if capabilities.properties().api_version < vk::API_VERSION_1_3 {
             return Err(GpuFailure("the GPU's Vulkan is older than 1.3".to_owned()));
         }
-        if let Some(missing) = (DECODE_EXTENSIONS.iter())
-            .find(|&&extension| !capabilities.supports_extension(extension))
+        let needs = vulkan_decode_needs(codec);
+        let mut extensions = [&DECODE_EXTENSIONS[..], &[needs.extension]].concat();
+        if let Some(missing) =
+            (extensions.iter()).find(|&&extension| !capabilities.supports_extension(extension))
         {
             let missing = missing.to_string_lossy();
             return Err(GpuFailure(format!("the GPU's Vulkan lacks {missing}")));
@@ -78,16 +149,21 @@ impl SharedGpu {
         // the video queue extension
         let family_capabilities =
             unsafe { queue_family_capabilities(instance, hal_adapter.raw_physical_device()) };
-        let families = decoder_families(&family_capabilities).ok_or_else(|| {
-            GpuFailure("the GPU has no queues apart from wgpu's for decoding".to_owned())
-        })?;
+        let families =
+            decoder_families(&family_capabilities, needs.operation).ok_or_else(|| {
+                GpuFailure("the GPU has no queues apart from wgpu's for decoding".to_owned())
+            })?;
 
-        let mut extensions = DECODE_EXTENSIONS.to_vec();
-        // ffmpeg takes the extension's feature to be on when it is listed
+        // ffmpeg takes an extension's feature to be on when it is listed. Its
+        // own device lists both where the GPU has them
         let maintenance1 = capabilities.supports_extension(ash::khr::video_maintenance1::NAME);
-        if maintenance1 {
-            extensions.push(ash::khr::video_maintenance1::NAME);
-        }
+        let maintenance2 = capabilities.supports_extension(VIDEO_MAINTENANCE_2);
+        let listed = [
+            (maintenance1, ash::khr::video_maintenance1::NAME),
+            (maintenance2, VIDEO_MAINTENANCE_2),
+        ];
+        let present = (listed.into_iter()).filter_map(|(has, name)| has.then_some(name));
+        extensions.extend(present);
         let extensions = &extensions;
         let queues: &Vec<vk::DeviceQueueCreateInfo<'static>> = &(families.distinct())
             .map(|family| {
@@ -102,6 +178,7 @@ impl SharedGpu {
             &mut vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
         let video_maintenance1 =
             &mut vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default().video_maintenance1(true);
+        let video_maintenance2 = &mut VideoMaintenance2Features::default().video_maintenance2(true);
 
         let features = wgpu::Features::empty();
         // SAFETY: the callback adds extensions the GPU has, queues of its
@@ -121,6 +198,9 @@ impl SharedGpu {
                     *args.create_info = args.create_info.push_next(synchronization2);
                     if maintenance1 {
                         *args.create_info = args.create_info.push_next(video_maintenance1);
+                    }
+                    if maintenance2 {
+                        *args.create_info = args.create_info.push_next(video_maintenance2);
                     }
                 })),
             )
@@ -329,16 +409,19 @@ unsafe fn queue_family_capabilities(
 }
 
 /// The families of `families`, capabilities by index, that ffmpeg decodes
-/// on. Decoding takes the first that decodes HEVC. Compute takes the first
-/// that computes and draws nothing. Transfer takes the first that copies and
-/// neither computes nor draws, else compute's. Video families take neither.
-/// None of them is wgpu's family 0. `None` when no family decodes or
-/// computes so
-fn decoder_families(families: &[FamilyCapabilities]) -> Option<DecoderFamilies> {
+/// on. Decoding takes the first whose video operations hold `operation`.
+/// Compute takes the first that computes and draws nothing. Transfer takes
+/// the first that copies and neither computes nor draws, else compute's.
+/// Video families take neither. None of them is wgpu's family 0. `None`
+/// when no family decodes or computes so
+fn decoder_families(
+    families: &[FamilyCapabilities],
+    operation: vk::VideoCodecOperationFlagsKHR,
+) -> Option<DecoderFamilies> {
     use vk::QueueFlags as Flags;
 
     let decode = first_family(families, |family| {
-        (family.video_operations).contains(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
+        family.video_operations.contains(operation)
     })?;
     let compute = first_family(families, |family| {
         !family.is_video()
@@ -741,7 +824,7 @@ mod tests {
         let transfer = family(Flags::TRANSFER, Operations::empty());
         let decode = family(
             Flags::VIDEO_DECODE_KHR | Flags::TRANSFER,
-            Operations::DECODE_H264 | Operations::DECODE_H265,
+            Operations::DECODE_H264 | Operations::DECODE_H265 | Operations::DECODE_AV1,
         );
         let encode = family(Flags::VIDEO_ENCODE_KHR, Operations::ENCODE_H265);
         let families = |decode, compute, transfer| {
@@ -751,30 +834,53 @@ mod tests {
                 transfer,
             })
         };
+        let hevc = Operations::DECODE_H265;
 
         // an RTX 3090's families
         let nvidia = [general, transfer, compute, decode, encode];
-        assert_eq!(decoder_families(&nvidia), families(3, 2, 1));
+        assert_eq!(decoder_families(&nvidia, hevc), families(3, 2, 1));
         // an AMD Radeon iGPU's, whose decode family copies nothing
         let amd_decode = family(Flags::VIDEO_DECODE_KHR, Operations::DECODE_H265);
         let amd = [general, compute, transfer, encode, amd_decode];
-        assert_eq!(decoder_families(&amd), families(4, 1, 2));
+        assert_eq!(decoder_families(&amd, hevc), families(4, 1, 2));
 
         // compute copies too when no family only copies
-        let picked = decoder_families(&[general, compute, decode]).unwrap();
+        let picked = decoder_families(&[general, compute, decode], hevc).unwrap();
         assert_eq!(picked.distinct().collect::<Vec<_>>(), [2, 1]);
 
         assert_eq!(
-            decoder_families(&[general, decode]),
+            decoder_families(&[general, decode], hevc),
             None,
             "no compute family"
         );
         assert_eq!(
-            decoder_families(&[general, compute]),
+            decoder_families(&[general, compute], hevc),
             None,
             "no decode family"
         );
         let decodes_on_wgpus = family(general.flags, Operations::DECODE_H265);
-        assert_eq!(decoder_families(&[decodes_on_wgpus, compute]), None);
+        assert_eq!(decoder_families(&[decodes_on_wgpus, compute], hevc), None);
+    }
+
+    #[test]
+    fn a_decode_takes_the_first_family_that_decodes_its_codec() {
+        let general = family(
+            Flags::GRAPHICS | Flags::COMPUTE | Flags::TRANSFER,
+            Operations::empty(),
+        );
+        let compute = family(Flags::COMPUTE | Flags::TRANSFER, Operations::empty());
+        let hevc_alone = family(Flags::VIDEO_DECODE_KHR, Operations::DECODE_H265);
+        let both = family(
+            Flags::VIDEO_DECODE_KHR,
+            Operations::DECODE_H265 | Operations::DECODE_AV1,
+        );
+        let decode = |families: &[FamilyCapabilities], operation| {
+            decoder_families(families, operation).map(|picked| picked.decode)
+        };
+
+        let families = [general, compute, hevc_alone, both];
+        assert_eq!(decode(&families, Operations::DECODE_H265), Some(2));
+        assert_eq!(decode(&families, Operations::DECODE_AV1), Some(3));
+        assert_eq!(decode(&families[..3], Operations::DECODE_AV1), None);
     }
 }

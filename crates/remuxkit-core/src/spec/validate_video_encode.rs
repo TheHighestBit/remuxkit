@@ -2,20 +2,23 @@ use super::transform::is_interlaced;
 use super::video_encode::chroma_halved;
 use super::{
     DvTarget, RemuxSpec, RpuSource, SVT_AV1_PARALLELISM, SpecError, TrackRef, VideoCodec,
-    VideoEncode, VideoIntents, bakes_fel, encode_carries_dynamic_metadata, encode_rules_out,
-    has_bakeable_layers,
+    VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus, encode_carries_own_rpus,
+    encode_rules_out, encodes_video_of, has_bakeable_layers, implied_dolby_vision, is_pq,
+    is_wide_gamut,
 };
 use crate::backends::ffmpeg::decodes_full_range;
 use crate::probe::{ContainerInfo, VideoTrack};
 
 /// What stops `encode` of the video `track`, by what the probe says of
-/// the track and its container. `set` holds every intent of the track
+/// the track and its container. `set` holds every intent of the track.
+/// `into_webm` says whether the output is a WebM file that keeps the track
 pub(super) fn video_encode_blockers(
     track: TrackRef,
     set: &VideoIntents,
     encode: VideoEncode,
     video: &VideoTrack,
     container: &ContainerInfo,
+    into_webm: bool,
 ) -> Vec<SpecError> {
     let VideoEncode {
         codec,
@@ -29,7 +32,7 @@ pub(super) fn video_encode_blockers(
     } = encode;
     let mut errors = Vec::new();
 
-    if !container.is_matroska() && !container.is_mp4() {
+    if !encodes_video_of(container) {
         errors.push(SpecError::EncodeVideoContainer { track });
     }
     if is_interlaced(video) {
@@ -43,10 +46,20 @@ pub(super) fn video_encode_blockers(
     let rpus_unread = video.rpu.is_none() && video.bitstream.as_ref().is_some_and(|b| b.dv_rpu);
     if set.dolby_vision.is_none()
         && rpus_unread
-        && encode_carries_dynamic_metadata(video, Some(set), container)
+        && encode_carries_own_rpus(video, Some(set), container, into_webm)
     {
         errors.push(SpecError::DolbyVisionRpuUnread { track });
     }
+
+    // `Hdr10PlusNeedsPq` refuses HDR10+ from a file or a measurement on a
+    // picture that is not PQ
+    let refused_as_not_pq = set.hdr10plus.is_some() && !is_pq(video);
+    let pq_bt2020 = is_pq(video) && is_wide_gamut(video);
+    let hdr10plus_carried = carries_hdr10plus(video, Some(set), container);
+    if codec == VideoCodec::Av1 && hdr10plus_carried && !pq_bt2020 && !refused_as_not_pq {
+        errors.push(SpecError::Av1Hdr10PlusColour { track });
+    }
+
     // only an offered encode has formats, settings and sizes to check
     let offered = encoder.offers(codec);
     if offered {
@@ -99,16 +112,17 @@ pub(super) fn video_encode_blockers(
         errors.push(SpecError::EncodeOddContainerCrop { track });
     }
 
-    // a track without a set keeps its own RPUs as they are
-    let dolby_vision = set.dolby_vision.as_ref();
+    // an encode without a Dolby Vision intent implies one
+    let implied = implied_dolby_vision(video, set, container, into_webm);
+    let dolby_vision = set.dolby_vision.as_ref().or(implied.as_ref());
     let source = dolby_vision.map_or(&RpuSource::Track, |dv| &dv.source);
     let target = dolby_vision.map_or(DvTarget::Keep, |dv| dv.target);
     if bakes_fel(encode, video, container) {
         errors.extend(bake_blockers(
-            track, codec, source, target, video, container,
+            track, encode, source, target, video, container,
         ));
-    } else if encode_rules_out(source, target, video, Some(set), container) {
-        errors.push(SpecError::EncodeDropsEnhancementLayer { track });
+    } else if encode_rules_out(source, target, video, Some(set), container, into_webm) {
+        errors.push(SpecError::EncodeDropsEnhancementLayer { track, codec });
     }
 
     errors
@@ -184,23 +198,20 @@ fn encoder_blockers(track: TrackRef, encode: VideoEncode, video: &VideoTrack) ->
     errors
 }
 
-/// What stops an encode to `codec` from baking the layers of the video
-/// `track`. Its RPUs come from `source` and are written as `target`.
-/// `container` is the file the track is in
+/// What stops `encode` from baking the layers of the video `track`. Its
+/// RPUs come from `source` and are written as `target`. `container` is the
+/// file the track is in
 fn bake_blockers(
     track: TrackRef,
-    codec: VideoCodec,
+    encode: VideoEncode,
     source: &RpuSource,
     target: DvTarget,
     video: &VideoTrack,
     container: &ContainerInfo,
 ) -> Vec<SpecError> {
-    // either one stops the bake, so its RPUs are not checked
+    // the missing layers stop the bake, so its RPUs are not checked
     if !has_bakeable_layers(video, container) {
         return vec![SpecError::BakeWithoutLayers { track }];
-    }
-    if !codec.carries_dynamic_metadata() {
-        return vec![SpecError::BakeCodec { track, codec }];
     }
 
     let mut errors = Vec::new();
@@ -210,7 +221,10 @@ fn bake_blockers(
             errors.push(SpecError::BakeForeignRpus { track });
         }
         if target != DvTarget::Profile81 {
-            errors.push(SpecError::BakeDolbyVisionTarget { track });
+            errors.push(SpecError::BakeDolbyVisionTarget {
+                track,
+                codec: encode.codec,
+            });
         }
     }
 

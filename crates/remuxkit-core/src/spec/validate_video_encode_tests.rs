@@ -2,16 +2,20 @@ use std::slice::from_ref;
 
 use crate::plan::PlanContext;
 use crate::probe::{
-    BitstreamInfo, ContainerCrop, Enhancement, HdrMetadataFile, MediaInfo, RpuInfo, Track,
-    VideoTrack,
+    BitstreamInfo, ContainerCrop, DvProfile, Enhancement, HdrFormat, HdrMetadataFile, MediaInfo,
+    RpuInfo, Track, TrackKind, VideoTrack,
 };
 use crate::spec::{
-    ActiveArea, Destination, DolbyVision, DvTarget, ExtractRef, Extraction, FelUse, Hdr10Plus,
-    HdrMetadataFiles, Intents, NvencPreset, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit,
-    SpecError, TrackRef, TrackTransform, VideoCodec, VideoEncode, VideoEncoder, VideoIntents,
-    X265Preset,
+    ActiveArea, Destination, DolbyVision, DvTarget, Extraction, FelUse, Hdr10Plus,
+    HdrMetadataFiles, Intents, KeptRpus, NvencPreset, PeakSource, PictureCrop, Preset, RemuxSpec,
+    RpuSource, ScaleToFit, SpecError, TrackRef, TrackSync, TrackTransform, VideoCodec, VideoEncode,
+    VideoEncoder, VideoIntents, X265Preset,
 };
-use crate::testing::{audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, plan_context};
+use crate::testing::{
+    as_av1_track, audio, brighter_fel, dolby_vision_7, hdr10, matroska_info, plan_context,
+    wide_pq_dolby_vision,
+};
+use crate::warnings::{Warning, warnings};
 
 const VIDEO: TrackRef = TrackRef::input(0);
 
@@ -139,6 +143,55 @@ fn refused(probe: &MediaInfo, set: VideoIntents) -> Vec<SpecError> {
     checked.err().unwrap_or_default()
 }
 
+/// `spec` with the audio, track 1, moved by 40 ms. The copy moves no
+/// track's times, so the job runs through mkvmerge
+fn through_mkvmerge(mut spec: RemuxSpec) -> RemuxSpec {
+    let shift = Some(TrackSync {
+        shift_ms: 40,
+        stretch: None,
+    });
+    spec.transforms.push(TrackTransform {
+        track: TrackRef::input(1),
+        intents: Intents::of(TrackKind::Audio).with_sync(shift),
+    });
+
+    spec
+}
+
+/// `refused` with the job through mkvmerge
+fn refused_through_mkvmerge(probe: &MediaInfo, set: VideoIntents) -> Vec<SpecError> {
+    let spec = through_mkvmerge(keeping(probe, set));
+
+    spec.validate(&plan_context(probe))
+        .err()
+        .unwrap_or_default()
+}
+
+/// `refused` with the video alone kept, in a WebM file
+fn refused_into_webm(probe: &MediaInfo, set: VideoIntents) -> Vec<SpecError> {
+    let mut spec = keeping(probe, set);
+    spec.destination = Destination::new_file("out.webm");
+    spec.select_tracks(&[VIDEO]).unwrap();
+
+    spec.validate(&plan_context(probe))
+        .err()
+        .unwrap_or_default()
+}
+
+/// `matroska` with a PQ picture of BT.2020 primaries and matrix, whose
+/// first frame has HDR10+ metadata at application `version`
+fn hdr10plus_at(version: u8) -> MediaInfo {
+    matroska(hdr10(0), |video| {
+        video.color.primaries = Some("bt2020".to_owned());
+        video.color.matrix = Some("bt2020nc".to_owned());
+        video.bitstream = Some(BitstreamInfo {
+            hdr10plus: true,
+            hdr10plus_version: Some(version),
+            ..BitstreamInfo::default()
+        });
+    })
+}
+
 #[test]
 fn a_video_track_of_a_matroska_or_an_mp4_file_takes_an_encode() {
     for encode in [x265(18), svt_av1(25)] {
@@ -167,6 +220,56 @@ fn a_video_is_encoded_only_from_a_matroska_or_an_mp4_file() {
         error.to_string(),
         "track 0 cannot be encoded: a video track is encoded only from a Matroska or an MP4 file"
     );
+}
+
+#[test]
+fn an_encode_of_a_bare_stream_is_refused_for_its_container_alone() {
+    // an AV1 track of IVF and an HEVC stream, each with RPUs and HDR10+
+    let bare_streams = [
+        ("ivf", VideoCodec::Av1, DvProfile::Other(10)),
+        ("hevc", VideoCodec::Hevc, DvProfile::Other(8)),
+    ];
+    for (format, codec, profile) in bare_streams {
+        let mut bare = matroska(wide_pq_dolby_vision(0, profile, 8, None), |video| {
+            if codec == VideoCodec::Av1 {
+                as_av1_track(video);
+            }
+            video.bitstream = Some(BitstreamInfo {
+                dv_rpu: true,
+                hdr10plus: true,
+                hdr10plus_version: Some(1),
+                ..BitstreamInfo::default()
+            });
+        });
+        bare.container.format = Some(format.to_owned());
+        bare.tracks.truncate(1);
+        let mut spec = RemuxSpec::keeping_all_to(&bare, "in.video", Destination::Untouched);
+        spec.transforms.push(TrackTransform {
+            track: VIDEO,
+            intents: Intents::Video(encoded(x265(18))),
+        });
+        spec.extracts.push(Extraction::track(VIDEO, "out.hevc"));
+        spec.extracts.push(Extraction::rpu(VIDEO, "out.rpu.bin"));
+        spec.extracts
+            .push(Extraction::hdr10plus(VIDEO, "out.hdr10plus.json"));
+
+        // the extractions would read the encode, which is never made
+        let context = plan_context(&bare);
+        let refused = spec.validate(&context).err().unwrap_or_default();
+        assert_eq!(
+            refused,
+            [SpecError::EncodeVideoContainer { track: VIDEO }],
+            "{format}"
+        );
+        // and it loses nothing
+        let lost = |warning: &Warning| {
+            matches!(
+                warning,
+                Warning::DynamicMetadataLost { .. } | Warning::IptPictureLosesDolbyVision { .. }
+            )
+        };
+        assert!(!warnings(&spec, &context).iter().any(lost), "{format}");
+    }
 }
 
 #[test]
@@ -512,7 +615,10 @@ fn a_scale_makes_the_cropped_picture_smaller() {
 #[test]
 fn an_hevc_encode_of_a_profile_7_track_needs_a_target_without_the_layer() {
     let p7 = profile_7();
-    let error = SpecError::EncodeDropsEnhancementLayer { track: VIDEO };
+    let error = SpecError::EncodeDropsEnhancementLayer {
+        track: VIDEO,
+        codec: VideoCodec::Hevc,
+    };
 
     assert_eq!(refused(&p7, encoded(x265(18))), from_ref(&error));
     assert_eq!(
@@ -528,14 +634,93 @@ fn an_hevc_encode_of_a_profile_7_track_needs_a_target_without_the_layer() {
         assert_eq!(refused(&p7, encoded_to(x265(18), target)), [], "{target}");
     }
 
-    // nothing is carried into AV1 or out of an MP4 file, so no RPU is
-    // left to name the layer
-    assert_eq!(refused(&p7, encoded(svt_av1(25))), []);
-    assert_eq!(refused(&in_mp4(profile_7()), encoded(x265(18))), []);
+    // an AV1 encode drops the layer too. AV1 has no MEL to offer
+    let into_av1 = SpecError::EncodeDropsEnhancementLayer {
+        track: VIDEO,
+        codec: VideoCodec::Av1,
+    };
+    assert_eq!(refused(&p7, encoded(svt_av1(25))), from_ref(&into_av1));
+    let no_mel = SpecError::DolbyVisionTargetUnavailable {
+        track: VIDEO,
+        target: DvTarget::Mel,
+        allowed: vec![
+            DvTarget::Profile81,
+            DvTarget::Profile81Mapped,
+            DvTarget::Removed,
+            DvTarget::Keep,
+        ],
+        codec: Some(VideoCodec::Av1),
+        kept: None,
+    };
+    let to_mel = encoded_to(svt_av1(25), DvTarget::Mel);
+    assert_eq!(refused(&p7, to_mel), [into_av1.clone(), no_mel]);
+    let through_mkvmerge = refused_through_mkvmerge(&p7, encoded(svt_av1(25)));
+    assert_eq!(through_mkvmerge, from_ref(&into_av1));
 
+    // nothing is carried out of an MP4 file, and no RPU into a WebM file,
+    // so no RPU is left to name the layer
+    assert_eq!(refused(&in_mp4(profile_7()), encoded(x265(18))), []);
+    assert_eq!(refused_into_webm(&p7, encoded(svt_av1(25))), []);
+}
+
+/// The first RPU of a profile 8 stream, CM v4.0, unmapped
+fn profile_8_rpu() -> RpuInfo {
+    RpuInfo {
+        profile: 8,
+        enhancement: None,
+        dm_version: 2,
+        active_area: None,
+        level6: None,
+        mapped: false,
+        el_units: false,
+        rpus_in_access_unit: 1,
+    }
+}
+
+#[test]
+fn an_av1_encode_writes_a_single_layer_track_as_profile_10() {
+    let single_layer = |profile, rpu_profile| {
+        matroska(wide_pq_dolby_vision(0, profile, rpu_profile, None), |_| {})
+    };
+    let p81 = single_layer(DvProfile::P8 { compat_id: 1 }, 8);
+    let already = |profile| SpecError::DolbyVisionAlready81 {
+        track: VIDEO,
+        kept: KeptRpus {
+            profile,
+            mapped: false,
+        },
+    };
+
+    // the RPUs kept come out as 10.1 in AV1, so keeping them asks for a
+    // change there. In HEVC they come out as they are
+    assert_eq!(refused(&p81, encoded_to(svt_av1(25), DvTarget::Keep)), []);
     assert_eq!(
-        error.to_string(),
-        "track 0 is encoded, which drops its enhancement layer: convert its Dolby Vision to 8.1 or remove it"
+        refused(&p81, encoded_to(x265(18), DvTarget::Keep)),
+        [SpecError::DolbyVisionChangesNothing { track: VIDEO }]
+    );
+
+    // converting 8.1 RPUs to 8.1 changes nothing. The refusal names the
+    // profile the output's codec writes them as
+    assert_eq!(
+        refused(&p81, encoded_to(svt_av1(25), DvTarget::Profile81)),
+        [already(DvProfile::P10 { compat_id: 1 })]
+    );
+    assert_eq!(
+        refused(&p81, encoded_to(x265(18), DvTarget::Profile81)),
+        [already(DvProfile::P8 { compat_id: 1 })]
+    );
+
+    // a P5 track goes into AV1 as 10.0 kept. Its picture is IPT, which the
+    // RPUs of 10.1 misread
+    let p5 = single_layer(DvProfile::P5, 5);
+    assert_eq!(refused(&p5, encoded_to(svt_av1(25), DvTarget::Keep)), []);
+    assert_eq!(
+        refused(&p5, encoded_to(svt_av1(25), DvTarget::Profile81)),
+        [SpecError::IptPictureNeedsProfile5 {
+            track: VIDEO,
+            picture: DvProfile::P5,
+            rpus: 8,
+        }]
     );
 }
 
@@ -544,16 +729,7 @@ fn an_rpu_file_on_an_encoded_profile_7_track_names_no_layer() {
     let p7 = profile_7();
     let rpus = HdrMetadataFile::Rpu {
         count: 100,
-        first: RpuInfo {
-            profile: 8,
-            enhancement: None,
-            dm_version: 2,
-            active_area: None,
-            level6: None,
-            mapped: false,
-            el_units: false,
-            rpus_in_access_unit: 1,
-        },
+        first: profile_8_rpu(),
     };
     let from_file = VideoIntents {
         dolby_vision: Some(DolbyVision {
@@ -570,8 +746,8 @@ fn an_rpu_file_on_an_encoded_profile_7_track_names_no_layer() {
     assert_eq!(keeping(&p7, from_file).validate(&context), Ok(()));
 }
 
-/// `matroska` with `testing::brighter_fel` on a PQ picture, which an HEVC
-/// encode bakes by default
+/// `matroska` with `testing::brighter_fel` on a PQ picture, which an encode
+/// bakes by default
 fn baked_by_default() -> MediaInfo {
     matroska(brighter_fel(0), |video| {
         video.color.transfer = Some("smpte2084".to_owned());
@@ -589,32 +765,60 @@ fn choosing(encode: VideoEncode, fel: FelUse) -> VideoEncode {
 #[test]
 fn a_bake_writes_the_tracks_rpus_at_8_1_or_none() {
     let fel = baked_by_default();
-    for target in [DvTarget::Profile81, DvTarget::Removed] {
-        assert_eq!(refused(&fel, encoded_to(x265(18), target)), [], "{target}");
+    // an AV1 encode bakes by default, as an HEVC encode does
+    for encode in [x265(18), svt_av1(25)] {
+        let codec = encode.codec;
+        let error = SpecError::BakeDolbyVisionTarget {
+            track: VIDEO,
+            codec,
+        };
+        let composed = choosing(encode, FelUse::Composed);
+        for target in [DvTarget::Profile81, DvTarget::Removed] {
+            let by_default = refused(&fel, encoded_to(encode, target));
+            assert_eq!(by_default, [], "{codec} {target}");
+            let asked = refused(&fel, encoded_to(composed, target));
+            assert_eq!(asked, [], "{codec} {target}");
+        }
+
+        // RPUs left at profile 7 name a layer the bake leaves out, and a
+        // mapping would map the baked picture again
+        assert_eq!(refused(&fel, encoded(encode)), from_ref(&error), "{codec}");
+        let mapped = encoded_to(encode, DvTarget::Profile81Mapped);
+        assert_eq!(refused(&fel, mapped), from_ref(&error), "{codec}");
+        // AV1 also refuses MEL as a target, since it has no enhancement
+        // layer
+        let no_mel = SpecError::DolbyVisionTargetUnavailable {
+            track: VIDEO,
+            target: DvTarget::Mel,
+            allowed: vec![
+                DvTarget::Profile81,
+                DvTarget::Profile81Mapped,
+                DvTarget::Removed,
+                DvTarget::Keep,
+            ],
+            codec: Some(codec),
+            kept: None,
+        };
+        let refusals = match codec {
+            VideoCodec::Hevc => vec![error.clone()],
+            VideoCodec::Av1 => vec![error.clone(), no_mel],
+        };
+        let to_mel = refused(&fel, encoded_to(encode, DvTarget::Mel));
+        assert_eq!(to_mel, refusals, "{codec}");
+
+        // an encode of the base layer alone drops the enhancement layer
+        let base_layer = choosing(encode, FelUse::BaseLayer);
+        assert_eq!(
+            refused(&fel, encoded(base_layer)),
+            [SpecError::EncodeDropsEnhancementLayer {
+                track: VIDEO,
+                codec
+            }],
+            "{codec}"
+        );
+        let set = encoded_to(base_layer, DvTarget::Profile81Mapped);
+        assert_eq!(refused(&fel, set), [], "{codec}");
     }
-
-    // RPUs left at profile 7 name a layer the bake leaves out, and a
-    // mapping would map the baked picture again
-    let error = SpecError::BakeDolbyVisionTarget { track: VIDEO };
-    assert_eq!(refused(&fel, encoded(x265(18))), from_ref(&error));
-    for target in [DvTarget::Mel, DvTarget::Profile81Mapped] {
-        let set = encoded_to(x265(18), target);
-        assert_eq!(refused(&fel, set), from_ref(&error), "{target}");
-    }
-
-    // an encode of the base layer alone drops the enhancement layer
-    let base_layer = choosing(x265(18), FelUse::BaseLayer);
-    assert_eq!(
-        refused(&fel, encoded(base_layer)),
-        [SpecError::EncodeDropsEnhancementLayer { track: VIDEO }]
-    );
-    let set = encoded_to(base_layer, DvTarget::Profile81Mapped);
-    assert_eq!(refused(&fel, set), []);
-
-    assert_eq!(
-        error.to_string(),
-        "track 0 bakes its FEL into one layer: convert its Dolby Vision to 8.1 or remove it"
-    );
 }
 
 #[test]
@@ -657,30 +861,21 @@ fn a_bake_composes_by_the_tracks_own_rpus() {
 }
 
 #[test]
-fn a_bake_needs_both_layers_in_the_frames_and_an_hevc_encode() {
-    // the fixture's RPU alone, with no enhancement layer beside it
-    let composed = choosing(x265(18), FelUse::Composed);
-    let set = encoded_to(composed, DvTarget::Profile81);
+fn a_bake_needs_both_layers_in_the_frames() {
     let error = SpecError::BakeWithoutLayers { track: VIDEO };
-    assert_eq!(refused(&profile_7(), set), from_ref(&error));
-    let from_mp4 = refused(&in_mp4(baked_by_default()), encoded(composed));
-    assert_eq!(from_mp4, from_ref(&error));
+    for encode in [x265(18), svt_av1(25)] {
+        let codec = encode.codec;
+        // the fixture's RPU alone, with no enhancement layer beside it
+        let composed = choosing(encode, FelUse::Composed);
+        let set = encoded_to(composed, DvTarget::Profile81);
+        assert_eq!(refused(&profile_7(), set), from_ref(&error), "{codec}");
+        let from_mp4 = refused(&in_mp4(baked_by_default()), encoded(composed));
+        assert_eq!(from_mp4, from_ref(&error), "{codec}");
+    }
+
     assert_eq!(
         error.to_string(),
         "track 0 bakes its FEL, and a bake reads both layers only out of the frames of a profile 7 HEVC track in a Matroska file"
-    );
-
-    // AV1 is baked only when asked to, and then refused
-    assert_eq!(refused(&baked_by_default(), encoded(svt_av1(25))), []);
-    let av1 = choosing(svt_av1(25), FelUse::Composed);
-    let error = SpecError::BakeCodec {
-        track: VIDEO,
-        codec: VideoCodec::Av1,
-    };
-    assert_eq!(refused(&baked_by_default(), encoded(av1)), from_ref(&error));
-    assert_eq!(
-        error.to_string(),
-        "track 0 bakes its FEL into AV1, and only an HEVC encode takes a bake"
     );
 }
 
@@ -700,35 +895,203 @@ fn an_encode_does_not_drop_rpus_the_probe_could_not_read() {
         refused(&unread, encoded_to(x265(18), DvTarget::Profile81)),
         from_ref(&error)
     );
-    // removing them reads none, and neither does AV1, which carries none
+    // removing them reads none, and neither does a WebM file, which takes
+    // none
     assert_eq!(
         refused(&unread, encoded_to(x265(18), DvTarget::Removed)),
         []
     );
-    assert_eq!(refused(&unread, encoded(svt_av1(30))), []);
+    assert_eq!(refused(&unread, encoded(svt_av1(30))), from_ref(&error));
+    assert_eq!(refused_into_webm(&unread, encoded(svt_av1(30))), []);
 }
 
 #[test]
-fn an_av1_encode_takes_no_dolby_vision_or_hdr10plus_intent() {
-    let error = SpecError::EncodeCannotCarry {
-        track: VIDEO,
-        codec: VideoCodec::Av1,
-    };
+fn an_av1_encode_takes_dolby_vision_and_hdr10plus_on_either_route() {
     let p7 = profile_7();
+    let to_81 = encoded_to(svt_av1(25), DvTarget::Profile81);
+    assert_eq!(refused(&p7, to_81.clone()), []);
+    assert_eq!(refused_through_mkvmerge(&p7, to_81), []);
+    // a PQ picture of BT.2020 primaries and matrix, which takes HDR10+
+    let wide = matroska(hdr10(0), |video| {
+        video.color.primaries = Some("bt2020".to_owned());
+        video.color.matrix = Some("bt2020nc".to_owned());
+    });
+    let measured = VideoIntents {
+        hdr10plus: Some(Hdr10Plus::Measured),
+        ..encoded(svt_av1(25))
+    };
+    assert_eq!(refused_through_mkvmerge(&wide, measured), []);
+    let removed = encoded_to(svt_av1(25), DvTarget::Removed);
+    assert_eq!(refused_through_mkvmerge(&p7, removed), []);
+}
 
-    for target in [DvTarget::Profile81, DvTarget::Removed] {
-        let set = encoded_to(svt_av1(25), target);
-        assert_eq!(refused(&p7, set), from_ref(&error), "{target}");
-    }
+#[test]
+fn dolby_vision_goes_into_no_webm_file() {
+    let error = SpecError::DolbyVisionInWebm { track: VIDEO };
+
+    let to_81 = encoded_to(svt_av1(25), DvTarget::Profile81);
+    assert_eq!(refused_into_webm(&profile_7(), to_81), from_ref(&error));
+    let removed = encoded_to(svt_av1(25), DvTarget::Removed);
+    assert_eq!(refused_into_webm(&profile_7(), removed), []);
+    // the track's own RPUs stay out of it. Its HDR10+ goes in
+    let plus = hdr10plus_at(1);
+    assert_eq!(refused_into_webm(&plus, encoded(svt_av1(25))), []);
+
+    // a bake writes the picture the FEL composes, and leaves the RPUs out
+    let fel = baked_by_default();
+    assert_eq!(refused_into_webm(&fel, encoded(svt_av1(25))), []);
+    let baked_to_81 = encoded_to(svt_av1(25), DvTarget::Profile81);
+    assert_eq!(refused_into_webm(&fel, baked_to_81), from_ref(&error));
+}
+
+#[test]
+fn hdr10plus_goes_into_av1_only_on_a_pq_picture_with_bt2020_primaries_and_matrix() {
+    let error = SpecError::Av1Hdr10PlusColour { track: VIDEO };
+    let wide = hdr10plus_at(1);
+    let narrow = matroska(hdr10(0), |video| {
+        video.bitstream = wide.video(0).unwrap().bitstream.clone();
+    });
+
+    assert_eq!(refused(&wide, encoded(svt_av1(25))), []);
+    assert_eq!(refused(&narrow, encoded(svt_av1(25))), from_ref(&error));
+    assert_eq!(refused(&narrow, encoded(x265(18))), []);
     let dropped = VideoIntents {
         hdr10plus: Some(Hdr10Plus::Drop),
         ..encoded(svt_av1(25))
     };
-    assert_eq!(refused(&pq(), dropped), from_ref(&error));
+    assert_eq!(refused(&narrow, dropped), []);
+    let through_mkvmerge = refused_through_mkvmerge(&narrow, encoded(svt_av1(25)));
+    assert_eq!(through_mkvmerge, from_ref(&error));
+}
 
+#[test]
+fn hdr10plus_at_a_version_other_than_1_is_refused_for_what_asks_a_pass_to_read_it() {
+    let version_0 = hdr10plus_at(0);
+    let error = SpecError::Hdr10PlusVersion {
+        track: VIDEO,
+        version: 0,
+    };
+
+    // an encode leaves it behind, which a warning says
+    for encode in [x265(18), svt_av1(25)] {
+        assert_eq!(refused(&version_0, encoded(encode)), []);
+        let dropped = VideoIntents {
+            hdr10plus: Some(Hdr10Plus::Drop),
+            ..encoded(encode)
+        };
+        assert_eq!(refused(&version_0, dropped), []);
+    }
+
+    // a pass without an encode would keep the track's own messages beside
+    // the ones it writes, and drop none of them. An encode leaves them out
+    let json = HdrMetadataFile::Hdr10Plus {
+        count: 100,
+        scenes_cover_frames: true,
+    };
+    let context = PlanContext {
+        sources: vec![version_0.clone()],
+        files: HdrMetadataFiles::from([("other.json".into(), Ok(json))]),
+    };
+    let rewrites = [
+        Hdr10Plus::Drop,
+        Hdr10Plus::File("other.json".into()),
+        Hdr10Plus::Measured,
+    ];
+    for hdr10plus in rewrites {
+        let set = |encode| VideoIntents {
+            encode,
+            hdr10plus: Some(hdr10plus.clone()),
+            ..VideoIntents::default()
+        };
+        let checked = keeping(&version_0, set(None)).validate(&context);
+        assert_eq!(checked, Err(vec![error.clone()]), "{hdr10plus:?}");
+        let encoded = keeping(&version_0, set(Some(x265(18)))).validate(&context);
+        assert_eq!(encoded, Ok(()), "{hdr10plus:?}");
+    }
+
+    // its extraction, with an encode or without, and the RPUs generated
+    // from it
+    let mut extracted = RemuxSpec::keeping_all(&version_0, "in.mkv", "out.mkv");
+    extracted.extracts = vec![Extraction::hdr10plus(VIDEO, "in.json")];
+    let checked = extracted.validate(&plan_context(&version_0));
+    assert_eq!(checked, Err(vec![error.clone()]));
+    let mut encoded_extracted = keeping(&version_0, encoded(x265(18)));
+    encoded_extracted.extracts = extracted.extracts;
+    let checked = encoded_extracted.validate(&plan_context(&version_0));
+    assert_eq!(checked, Err(vec![error.clone()]));
+    let generated = VideoIntents {
+        dolby_vision: Some(DolbyVision {
+            source: RpuSource::Hdr10Plus {
+                peak: PeakSource::MaxScl,
+                file: None,
+            },
+            ..DolbyVision::default()
+        }),
+        ..VideoIntents::default()
+    };
+    assert!(refused(&version_0, generated).contains(&error));
+}
+
+#[test]
+fn an_encode_carries_the_dolby_vision_and_hdr10plus_of_an_av1_source() {
+    // 10.1 with HDR10+, its first RPU read
+    let av1 = matroska(hdr10(0), |video| {
+        as_av1_track(video);
+        video.hdr = HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 1 });
+        video.color.primaries = Some("bt2020".to_owned());
+        video.color.matrix = Some("bt2020nc".to_owned());
+        video.rpu = Some(profile_8_rpu());
+        video.bitstream = Some(BitstreamInfo {
+            dv_rpu: true,
+            hdr10plus: true,
+            hdr10plus_version: Some(1),
+            ..BitstreamInfo::default()
+        });
+    });
+    let edited = |encode| VideoIntents {
+        dolby_vision: Some(DolbyVision {
+            active_area: Some(ActiveArea::Crop),
+            ..DolbyVision::default()
+        }),
+        hdr10plus: Some(Hdr10Plus::File("other.json".into())),
+        ..encoded(encode)
+    };
+    let json = HdrMetadataFile::Hdr10Plus {
+        count: 100,
+        scenes_cover_frames: true,
+    };
+    let context = PlanContext {
+        sources: vec![av1.clone()],
+        files: HdrMetadataFiles::from([("other.json".into(), Ok(json))]),
+    };
+    for encode in [x265(18), svt_av1(30)] {
+        let codec = encode.codec;
+        // the track's own kept, edited, replaced and removed
+        assert_eq!(refused(&av1, encoded(encode)), [], "{codec}");
+        let checked = keeping(&av1, edited(encode)).validate(&context);
+        assert_eq!(checked, Ok(()), "{codec}");
+        let removed = encoded_to(encode, DvTarget::Removed);
+        assert_eq!(refused(&av1, removed), [], "{codec}");
+    }
+
+    // RPUs that say 8.1 come out of an HEVC encode as P8.1 kept
+    let already = SpecError::DolbyVisionAlready81 {
+        track: VIDEO,
+        kept: KeptRpus {
+            profile: DvProfile::P8 { compat_id: 1 },
+            mapped: false,
+        },
+    };
+    let converted = encoded_to(x265(18), DvTarget::Profile81);
+    assert_eq!(refused(&av1, converted), from_ref(&already));
+    // an AV1 track bakes nothing, having no enhancement layer
+    let baked = VideoEncode {
+        fel: Some(FelUse::Composed),
+        ..x265(18)
+    };
     assert_eq!(
-        error.to_string(),
-        "track 0 is encoded to AV1, and nothing writes Dolby Vision or HDR10+ into AV1"
+        refused(&av1, encoded(baked)),
+        [SpecError::BakeWithoutLayers { track: VIDEO }]
     );
 }
 
@@ -740,10 +1103,6 @@ fn an_mp4_track_takes_an_encode_and_no_dolby_vision_intent() {
     let converted = encoded_to(x265(18), DvTarget::Profile81);
     let error = SpecError::TransformNotMatroska { track: VIDEO };
     assert_eq!(refused(&mp4, converted), from_ref(&error));
-    assert_eq!(
-        error.to_string(),
-        "track 0: Dolby Vision and HDR10+ are read and written only in a Matroska file or a bare HEVC stream"
-    );
 }
 
 #[test]
@@ -796,35 +1155,72 @@ fn an_extracted_av1_file_holds_square_pixels_only() {
 }
 
 #[test]
-fn an_av1_encode_has_no_rpus_and_no_hdr10plus_to_extract() {
+fn an_encode_has_rpus_and_hdr10plus_to_extract_on_either_route() {
     let source = matroska(dolby_vision_7(0), |video| {
+        video.color.primaries = Some("bt2020".to_owned());
+        video.color.matrix = Some("bt2020nc".to_owned());
+        video.color.transfer = Some("smpte2084".to_owned());
         video.bitstream = Some(BitstreamInfo {
             hdr10plus: true,
+            hdr10plus_version: Some(1),
             ..BitstreamInfo::default()
         });
     });
-    let extracted = |encode: VideoEncode| {
-        let set = match encode.codec {
-            VideoCodec::Hevc => encoded_to(encode, DvTarget::Profile81),
-            VideoCodec::Av1 => encoded(encode),
-        };
-        let mut spec = keeping(&source, set);
+    let extracted = |encode: VideoEncode, synced: bool| {
+        let mut spec = keeping(&source, encoded_to(encode, DvTarget::Profile81));
         spec.extracts = vec![
             Extraction::rpu(VIDEO, "in.rpu.bin"),
             Extraction::hdr10plus(VIDEO, "in.json"),
         ];
+        if synced {
+            spec = through_mkvmerge(spec);
+        }
+
         spec.validate(&plan_context(&source))
     };
-    let nothing = |subject| SpecError::NothingToExtract { subject };
 
-    assert_eq!(extracted(x265(18)), Ok(()));
-    assert_eq!(
-        extracted(svt_av1(25)),
-        Err(vec![
-            nothing(ExtractRef::Rpu(VIDEO)),
-            nothing(ExtractRef::Hdr10Plus(VIDEO)),
-        ])
-    );
+    for encode in [x265(18), svt_av1(25)] {
+        for synced in [false, true] {
+            assert_eq!(extracted(encode, synced), Ok(()), "{encode:?} {synced}");
+        }
+    }
+}
+
+#[test]
+fn an_extracted_av1_encode_with_dynamic_metadata_needs_a_frame_rate() {
+    // the probe of `profile_7` declares no frame rate
+    let without_rate = profile_7();
+    let with_rate = matroska(dolby_vision_7(0), |video| {
+        video.color.transfer = Some("smpte2084".to_owned());
+        video.frame_rate = Some(crate::probe::Rational {
+            num: 24000,
+            den: 1001,
+        });
+    });
+    let extracting = |probe: &MediaInfo, set: VideoIntents, kept: bool| {
+        let mut spec = keeping(probe, set);
+        spec.extracts = vec![Extraction::track(VIDEO, "in.ivf")];
+        if !kept {
+            spec.select_tracks(&[TrackRef::input(1)]).unwrap();
+        }
+
+        spec.validate(&plan_context(probe))
+            .err()
+            .unwrap_or_default()
+    };
+    let to_81 = encoded_to(svt_av1(25), DvTarget::Profile81);
+    let error = SpecError::ExtractedAv1FrameRate { track: VIDEO };
+
+    // the carry writes an IVF file whose times count frames, of a kept track
+    // too
+    for kept in [false, true] {
+        let refused = extracting(&without_rate, to_81.clone(), kept);
+        assert_eq!(refused, from_ref(&error), "{kept}");
+        assert_eq!(extracting(&with_rate, to_81.clone(), kept), [], "{kept}");
+    }
+    // ffmpeg writes an extraction without metadata
+    let removed = encoded_to(svt_av1(25), DvTarget::Removed);
+    assert_eq!(extracting(&without_rate, removed, false), []);
 }
 
 #[test]
@@ -843,7 +1239,8 @@ fn a_track_with_encoded_frames_is_encoded_unless_the_pass_reads_it() {
     let p7 = compressed(dolby_vision_7(0));
     let carried = encoded_to(x265(18), DvTarget::Profile81);
     assert_eq!(refused(&p7, carried), [error]);
-    assert_eq!(refused(&p7, encoded(svt_av1(25))), []);
+    let removed = encoded_to(svt_av1(25), DvTarget::Removed);
+    assert_eq!(refused(&p7, removed), []);
 }
 
 #[test]
@@ -1045,23 +1442,51 @@ fn the_video_encodes_of_one_file_take_one_gpu_encoder_of_one_codec() {
 }
 
 #[test]
-fn a_gpu_encode_of_av1_carries_no_rpus_and_takes_no_bake() {
-    // as on the CPU. Where Quick Sync's AV1 is not offered, that is refused
-    // too
-    let cannot_carry = SpecError::EncodeCannotCarry {
+fn a_gpu_encode_of_av1_carries_the_metadata_and_bakes_a_fel() {
+    let qsv_av1 = qsv(VideoCodec::Av1, 18);
+    // Quick Sync's AV1 is offered on Windows alone. Elsewhere that is
+    // refused too
+    let not_offered = SpecError::EncodeEncoderCodec {
         track: VIDEO,
+        encoder: VideoEncoder::Qsv,
         codec: VideoCodec::Av1,
     };
-    let set = encoded_to(qsv(VideoCodec::Av1, 18), DvTarget::Profile81);
-    let carried = refused(&profile_7(), set);
-    assert!(carried.contains(&cannot_carry), "{carried:?}");
-    let baked = choosing(qsv(VideoCodec::Av1, 18), FelUse::Composed);
-    let bake_codec = SpecError::BakeCodec {
-        track: VIDEO,
-        codec: VideoCodec::Av1,
+    let refused_here = |refusals: Vec<SpecError>| {
+        (refusals.into_iter())
+            .filter(|refusal| *refusal != not_offered)
+            .collect::<Vec<_>>()
     };
-    let baking = refused(&baked_by_default(), encoded(baked));
-    assert!(baking.contains(&bake_codec), "{baking:?}");
+
+    // the RPUs and the HDR10+ go into its frames, as into SVT-AV1's
+    let p7 = profile_7();
+    let to_81 = encoded_to(qsv_av1, DvTarget::Profile81);
+    assert_eq!(refused_here(refused(&p7, to_81.clone())), []);
+    assert_eq!(refused_here(refused_through_mkvmerge(&p7, to_81)), []);
+    let wide = matroska(hdr10(0), |video| {
+        video.color.primaries = Some("bt2020".to_owned());
+        video.color.matrix = Some("bt2020nc".to_owned());
+    });
+    let measured = VideoIntents {
+        hdr10plus: Some(Hdr10Plus::Measured),
+        ..encoded(qsv_av1)
+    };
+    assert_eq!(refused_here(refused(&wide, measured)), []);
+
+    // a pass writes the baked picture's static values. A bake runs by
+    // default or asked for, and so does the base layer alone
+    let fel = baked_by_default();
+    let fel_uses = [None, Some(FelUse::Composed), Some(FelUse::BaseLayer)];
+    for fel_use in fel_uses {
+        let encode = VideoEncode {
+            fel: fel_use,
+            ..qsv_av1
+        };
+        let to_81 = encoded_to(encode, DvTarget::Profile81);
+        assert_eq!(refused_here(refused(&fel, to_81)), [], "{fel_use:?}");
+    }
+    // with nothing to carry, too
+    let removed = encoded_to(qsv_av1, DvTarget::Removed);
+    assert_eq!(refused_here(refused(&fel, removed)), []);
 }
 
 #[test]

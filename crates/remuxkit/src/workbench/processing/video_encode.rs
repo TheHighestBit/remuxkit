@@ -76,8 +76,8 @@ pub(super) fn restart_at_encoder(encode: VideoEncode, pick: &EncodeOnPick) -> Vi
 /// the start of `codec` on the GPU the encode runs on, else to the
 /// encoder's start. The preset goes back to the encoder's start, and the
 /// level of parallelism to SVT-AV1's own pick. The encoder, the crop and
-/// the size stay. A choice of the base layer alone stays. A choice to bake
-/// goes back to the track's default. Only an HEVC encode bakes
+/// the size stay. A choice to bake the FEL or to encode the base layer
+/// alone stays too
 pub(super) fn restart_at_codec(
     encode: VideoEncode,
     codec: VideoCodec,
@@ -89,7 +89,7 @@ pub(super) fn restart_at_codec(
         quality: quality_start.unwrap_or(started.quality),
         crop: encode.crop,
         scale: encode.scale,
-        fel: encode.fel.filter(|&fel| fel == FelUse::BaseLayer),
+        fel: encode.fel,
         ..started
     }
 }
@@ -496,8 +496,6 @@ pub(super) fn view<'a>(
     .spacing(6)
     .align_y(Center);
 
-    // the switch is for an encode that carries Dolby Vision
-    let fel_default = fel_default.filter(|_| encode.codec.carries_dynamic_metadata());
     let bake_fel = fel_default.map(|default| {
         let baked = encode.fel.unwrap_or(default) == FelUse::Composed;
         let switch = super::switch(focus, BAKE_FEL, baked, move |bake| {

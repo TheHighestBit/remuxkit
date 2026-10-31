@@ -112,8 +112,10 @@ struct Exit {
 }
 
 impl Exit {
+    /// Whether the ffmpeg failed. A hardware decode of AV1 that stopped
+    /// fails it also with exit code 0, since frames are missing
     fn failed(&self) -> bool {
-        self.code != Some(0)
+        self.code != Some(0) || self.log.stopped_hardware_decode()
     }
 
     /// Whether this ffmpeg exited before `other`. `false` when either time
@@ -244,11 +246,11 @@ impl PipedEncode {
         self.fed_block_count += part.block_count;
         if let Some(FrameRewrite::Carry(carry)) = &mut self.rewrite {
             if !carry.has_source_codec_private() && !part.frames.is_empty() {
-                let Some(hvcc) = copier.fed_codec_private(self.fed)? else {
+                let Some(codec_private) = copier.fed_codec_private(self.fed)? else {
                     let missing = format!("{} has no codec private data", self.name);
                     return Err(dovi::Failure::Stream(missing).into());
                 };
-                carry.source_codec_private(hvcc)?;
+                carry.source_codec_private(codec_private)?;
             }
 
             let tick = copier.timestamp_scale();
@@ -355,14 +357,16 @@ impl PipedEncode {
         match returned {
             Ok(Encoded::Entry { number, mut data }) => {
                 if let Some(rewrite) = &mut self.rewrite {
-                    let Some(hvcc) = matroska::codec_private(&data)? else {
+                    let Some(codec_private) = matroska::codec_private(&data)? else {
                         let name = &self.name;
                         let missing = format!("the encode of {name} has no codec private data");
                         return Err(dovi::Failure::Stream(missing).into());
                     };
                     let patched = match rewrite {
-                        FrameRewrite::Carry(carry) => carry.encoded_codec_private(hvcc)?,
-                        FrameRewrite::GpuStreamPatch(patch) => patch.encoded_codec_private(hvcc)?,
+                        FrameRewrite::Carry(carry) => carry.encoded_codec_private(codec_private)?,
+                        FrameRewrite::GpuStreamPatch(patch) => {
+                            patch.encoded_codec_private(codec_private)?
+                        }
                     };
                     // the SPS of the CodecPrivate takes the patch's colour too
                     if let Some(hvcc) = patched {
@@ -522,7 +526,7 @@ fn exit_errors(
     }
 
     let encode_lines: Vec<String> = match encode.failed() {
-        true => encode.log.errors.iter().cloned().collect(),
+        true => encode.log.failure_errors(),
         false => Vec::new(),
     };
     let Some(rewrap) = rewrap else {
@@ -652,5 +656,25 @@ mod tests {
             Some((Some(1), vec![refused.into()]))
         );
         assert_eq!(lines(&clean, Some(&clean)), None);
+    }
+
+    #[test]
+    fn an_encode_whose_hardware_decode_of_av1_stopped_failed_though_it_exited_with_0() {
+        let mut log = Log::default();
+        log.read(
+            "[av1 @ 0000024293EC0C80] [error] Your platform doesn't support hardware \
+             accelerated AV1 decoding.",
+        );
+        let stopped = Exit {
+            code: Some(0),
+            log,
+            ended: None,
+        };
+
+        let stop = "[av1] Your platform doesn't support hardware accelerated AV1 decoding.";
+        assert_eq!(
+            exit_errors("video #0", &stopped, None),
+            Some((Some(0), vec![stop.into()]))
+        );
     }
 }

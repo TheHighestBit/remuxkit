@@ -3,13 +3,17 @@ use std::io::Read;
 use remuxkit_ffmpeg::decode::{DecodeError, DecodedFrame, Decoder, DecoderConfig, Opened};
 
 use super::gpu_kernel::{GpuFailure, KernelDevice};
+use crate::spec::VideoCodec;
 
 /// macOS shares no device between a decoder and the GPU kernel.
 /// VideoToolbox's frames reach Metal through memory
 pub(crate) enum SharedGpu {}
 
 impl SharedGpu {
-    pub(crate) fn open(_adapter: &wgpu::Adapter) -> Result<SharedGpu, GpuFailure> {
+    pub(crate) fn open(
+        _adapter: &wgpu::Adapter,
+        _codec: VideoCodec,
+    ) -> Result<SharedGpu, GpuFailure> {
         Err(GpuFailure(
             "macOS shares no device with a decoder".to_owned(),
         ))

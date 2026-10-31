@@ -2,6 +2,10 @@
 resolver = "3"
 members = ["crates/*"]
 
+[patch.crates-io]
+# TODO: crates.io again once a dolby_vision release writes a 256-byte AV1 RPU
+dolby_vision = { git = "https://github.com/quietvoid/dovi_tool", rev = "fd0b28c420d6deceb4be4cb0257fb898504afaa0" }
+
 # hevc_parser keeps a picture order count unsigned, so a count below zero
 # overflows. That panics in a debug build and wraps in a release build.
 # Debug builds wrap too, so both reach the check in

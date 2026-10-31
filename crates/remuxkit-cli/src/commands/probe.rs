@@ -333,6 +333,7 @@ mod tests {
             rpu: None,
             header: None,
             av1_in_band: None,
+            av1_scalable: false,
         }));
 
         assert_eq!(
@@ -408,6 +409,7 @@ mod tests {
             rpu: None,
             header: None,
             av1_in_band: None,
+            av1_scalable: false,
         }));
         let info = info(vec![t]);
 
@@ -554,6 +556,7 @@ mod tests {
             rpu: None,
             header: None,
             av1_in_band: None,
+            av1_scalable: false,
         }));
         let info = MediaInfo {
             attachments: Vec::new(),

@@ -1,0 +1,14 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  video #0 Dolby Vision: P10.0 → P10.1
+
+Steps:
+  1. convert (dolby_vision)
+
+Estimate: 31.9 GiB → 31.9 GiB
+
+Cannot run:
+  ! track 0 is Dolby Vision P10.0: its picture is IPT, which RPUs of profile 8 read as YCbCr

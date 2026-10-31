@@ -1,0 +1,12 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  video #0 Dolby Vision: P10.1 → none
+
+Steps:
+  1. convert (dolby_vision)
+  2. remux (mkvmerge)
+
+Estimate: 31.9 GiB → 31.9 GiB

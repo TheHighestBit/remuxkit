@@ -22,7 +22,7 @@ pub(crate) async fn run(tools: &Tools, path: PathBuf, mut opts: ExtractOpts) -> 
     super::transform::detect_crops(tools, &probes, &paths, &mut opts.encode).await?;
     let spec = build_spec(&probes, path, &opts)?;
 
-    finish(tools, &spec, probes, opts.dry_run).await
+    finish(tools, spec, probes, opts.dry_run).await
 }
 
 /// The input left alone, every item and every extractable track of a
@@ -38,13 +38,17 @@ fn build_spec(
         .chain(&opts.extract_hdr10plus)
         .cloned()
         .collect();
-    let converted_stream = probes[0].container.is_hevc_stream()
-        && (!opts.dolby_vision.tracks().is_empty() || !metadata.is_empty());
+    // the pass reads the metadata of a bare HEVC stream or an IVF file, and
+    // writes its conversion. Validation refuses an AV1 stream of OBUs, and
+    // names IVF
+    let container = &probes[0].container;
+    let stream_for_the_pass = container.is_bare_or_obu_stream()
+        && (!metadata.is_empty() || !opts.dolby_vision.tracks().is_empty());
     // ffmpeg reads containers other than Matroska. `extractable` still
     // refuses such a file for a track without an encode
     let any_encode = !opts.encode.encode.is_empty();
     anyhow::ensure!(
-        probes[0].container.is_matroska() || converted_stream || any_encode,
+        container.is_matroska() || stream_for_the_pass || any_encode,
         "`{}` is not a Matroska file",
         input.display()
     );
@@ -214,8 +218,10 @@ fn extractable<'p>(
     };
 
     // a bare stream's converted track is written by its last pass, and an
-    // encoded track by ffmpeg, which reads more than Matroska
-    let converted_stream = probe.container.is_hevc_stream() && spec.transform(track).is_some();
+    // encoded track by ffmpeg, which reads more than Matroska. Validation
+    // refuses the conversion of an AV1 stream of OBUs
+    let converted_stream =
+        probe.container.is_bare_or_obu_stream() && spec.transform(track).is_some();
     let encoded = spec.transform(track).and_then(Intents::encode).is_some();
     anyhow::ensure!(
         !track.is_derived() || encoded,
@@ -248,16 +254,19 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
-    use crate::Kind;
     use crate::commands::remux::render_plan;
     use crate::theme::Theme;
+    use crate::{Kind, parse_dolby_vision};
     use remuxkit_core::plan::plan;
-    use remuxkit_core::probe::Track;
+    use remuxkit_core::probe::{DvProfile, Track};
     use remuxkit_core::spec::{
-        AudioCodec, AudioEncode, Downmix, DvTarget, Encode, Preset, VideoCodec, VideoEncode,
+        AudioCodec, AudioEncode, Downmix, Encode, Preset, SpecError, VideoCodec, VideoEncode,
         VideoEncoder,
     };
-    use remuxkit_core::testing::{attachment, audio, fixture, info, plan_context, subtitle, video};
+    use remuxkit_core::testing::{
+        attachment, audio, fixture, green_mile_in_av1, green_mile_in_ivf, green_mile_in_p10_0,
+        info, plan_context, subtitle, video,
+    };
 
     fn extract_opts() -> ExtractOpts {
         ExtractOpts {
@@ -455,7 +464,7 @@ mod tests {
 
         // the conversion's id, named by its CLI option
         opts.kind.clear();
-        opts.dolby_vision.dolby_vision = vec![(TrackRef::input(99), DvTarget::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("99:8.1").unwrap()];
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
         assert!(
             err.to_string()
@@ -487,7 +496,7 @@ mod tests {
             "got: {err}"
         );
 
-        opts.dolby_vision.dolby_vision = vec![(TrackRef::input(0), DvTarget::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
         let spec = build_spec(from_ref(&bare), "in.hevc".into(), &opts).unwrap();
         assert_eq!(spec.transforms.len(), 1);
         assert_eq!(paths(&spec).len(), 1);
@@ -532,7 +541,7 @@ mod tests {
     fn the_cli_option_alone_converts_and_writes() {
         let clip = fixture("transformers");
         let mut opts = extract_opts();
-        opts.dolby_vision.dolby_vision = vec![(TrackRef::input(0), DvTarget::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
 
         let spec = build_spec(from_ref(&clip), "in.mkv".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.en.hevc")]);
@@ -759,5 +768,132 @@ mod tests {
         let spec = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap();
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&green)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-extract-subtitles", rendered);
+    }
+
+    #[test]
+    fn the_rpus_and_hdr10plus_of_an_av1_track_are_extracted() {
+        let av1 = green_mile_in_av1();
+        let video = TrackRef::input(0);
+        let mut opts = extract_opts();
+        opts.extract_rpus = vec![(ExtractRef::Rpu(video), None)];
+        opts.extract_hdr10plus = vec![(ExtractRef::Hdr10Plus(video), None)];
+
+        let spec = build_spec(from_ref(&av1), "movies/in.mkv".into(), &opts).unwrap();
+        assert_eq!(
+            paths(&spec),
+            [
+                Path::new("movies/in.rpu.bin"),
+                Path::new("movies/in.hdr10plus.json")
+            ]
+        );
+        assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-extract-metadata", rendered);
+
+        // an IVF file hands its metadata to the pass, and no track to
+        // mkvextract
+        let ivf = green_mile_in_ivf();
+        let spec = build_spec(from_ref(&ivf), "movies/in.ivf".into(), &opts).unwrap();
+        assert_eq!(spec.validate(&plan_context(&ivf)), Ok(()));
+        opts.extract_rpus.clear();
+        opts.extract_hdr10plus.clear();
+        opts.items = vec![(track(0), None)];
+        assert!(build_spec(from_ref(&ivf), "movies/in.ivf".into(), &opts).is_err());
+    }
+
+    #[test]
+    fn the_converted_stream_of_an_av1_track_is_written_as_ivf() {
+        let av1 = green_mile_in_av1();
+        let mut opts = extract_opts();
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:none").unwrap()];
+
+        let spec = build_spec(from_ref(&av1), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("in.ivf")]);
+        assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-extract-converted", rendered);
+    }
+
+    #[test]
+    fn an_encode_of_an_av1_track_writes_the_stream_with_its_metadata() {
+        let av1 = green_mile_in_av1();
+        let video = TrackRef::input(0);
+        let encode = |codec, quality| VideoEncode {
+            codec,
+            encoder: VideoEncoder::Cpu,
+            quality,
+            preset: None,
+            crop: None,
+            scale: None,
+            fel: None,
+            parallelism: None,
+        };
+        let encodes = [
+            (encode(VideoCodec::Hevc, 22), "in.hevc", "hevc"),
+            (encode(VideoCodec::Av1, 28), "in.ivf", "av1"),
+        ];
+        for (encode, path, codec) in encodes {
+            let mut opts = extract_opts();
+            opts.encode.encode = vec![(video, Encode::Video(encode))];
+            opts.extract_rpus = vec![(ExtractRef::Rpu(video), None)];
+
+            let spec = build_spec(from_ref(&av1), "in.mkv".into(), &opts).unwrap();
+            assert_eq!(paths(&spec), [Path::new("in.rpu.bin"), Path::new(path)]);
+            assert_eq!(spec.validate(&plan_context(&av1)), Ok(()), "{codec}");
+            let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+            let snapshot = format!("dry-run-green-mile-av1-extract-encode-{codec}");
+            insta::assert_snapshot!(snapshot, rendered);
+        }
+    }
+
+    #[test]
+    fn the_rpus_of_a_p10_0_track_converted_are_written_alone() {
+        let p10_0 = green_mile_in_p10_0();
+        let track_0 = TrackRef::input(0);
+        let mut opts = extract_opts();
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:10.1").unwrap()];
+        opts.extract_rpus = vec![(ExtractRef::Rpu(track_0), None)];
+
+        let spec = build_spec(from_ref(&p10_0), "in.mkv".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("in.rpu.bin")]);
+        assert_eq!(spec.validate(&plan_context(&p10_0)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&p10_0)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-p10-0-extract-rpu", rendered);
+
+        // the stream beside it would keep the IPT picture
+        opts.items = vec![(track(0), None)];
+        let spec = build_spec(from_ref(&p10_0), "in.mkv".into(), &opts).unwrap();
+        let refused = SpecError::IptPictureNeedsProfile5 {
+            track: track_0,
+            picture: DvProfile::P10 { compat_id: 0 },
+            rpus: 8,
+        };
+        assert_eq!(spec.validate(&plan_context(&p10_0)), Err(vec![refused]));
+    }
+
+    #[test]
+    fn the_track_of_an_ivf_file_is_converted_and_an_obu_stream_is_refused() {
+        // an IVF file names no codec id
+        let ivf = green_mile_in_ivf();
+        let mut opts = extract_opts();
+        opts.dolby_vision.dv_active_area = vec![(TrackRef::input(0), [0, 0, 8, 8])];
+
+        // its pass writes the track converted into IVF, named as a bare
+        // HEVC stream's is
+        let spec = build_spec(from_ref(&ivf), "movies/in.ivf".into(), &opts).unwrap();
+        assert_eq!(paths(&spec), [Path::new("movies/in.0.ivf")]);
+        assert_eq!(spec.validate(&plan_context(&ivf)), Ok(()));
+        let spec = build_spec(from_ref(&ivf), "in.ivf".into(), &opts).unwrap();
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&ivf)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-ivf-extract-converted", rendered);
+
+        // an AV1 stream of OBUs has no frame times
+        let mut obu = ivf;
+        obu.container.format = Some("obu".to_owned());
+        let spec = build_spec(from_ref(&obu), "movies/in.obu".into(), &opts).unwrap();
+        let refused = SpecError::ObuStreamWithoutTimes {
+            track: TrackRef::input(0),
+        };
+        assert_eq!(spec.validate(&plan_context(&obu)), Err(vec![refused]));
     }
 }

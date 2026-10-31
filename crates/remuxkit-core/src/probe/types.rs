@@ -239,6 +239,9 @@ pub struct RawFrameSideData {
 
     pub max_content: Option<u32>, // 1114 (MaxCLL, nits)
     pub max_average: Option<u32>, // 109 (MaxFALL, nits)
+    /// The ST 2094-40 application version, when the side data is HDR10+
+    #[serde(rename = "application version")]
+    pub application_version: Option<u8>, // 1
     /// The mastering display's fields, when the side data is one
     #[serde(flatten)]
     pub mastering: RawMasteringDisplay,
@@ -438,6 +441,30 @@ impl ContainerInfo {
     pub fn is_hevc_stream(&self) -> bool {
         self.format.as_deref() == Some("hevc")
     }
+
+    /// Whether the file is an IVF file, a bare AV1 stream with a frame
+    /// header in front of each temporal unit
+    pub fn is_ivf(&self) -> bool {
+        self.format.as_deref() == Some("ivf")
+    }
+
+    /// Whether the file is a bare stream: HEVC, or AV1 in IVF. It has no
+    /// container to declare a Dolby Vision record in
+    pub fn is_bare_stream(&self) -> bool {
+        self.is_hevc_stream() || self.is_ivf()
+    }
+
+    /// Whether the file is an AV1 stream of OBUs alone, without IVF's frame
+    /// headers and so without frame times
+    pub fn is_obu_stream(&self) -> bool {
+        self.format.as_deref() == Some("obu")
+    }
+
+    /// Whether the file is a bare stream or an AV1 stream of OBUs. Either
+    /// holds one video stream alone, which a pass reads itself
+    pub fn is_bare_or_obu_stream(&self) -> bool {
+        self.is_bare_stream() || self.is_obu_stream()
+    }
 }
 
 /// Typed stream element
@@ -610,6 +637,10 @@ pub struct VideoTrack {
     /// What an AV1 track of a Matroska file carries in its own stream.
     /// `None` for another track, and when the stream could not be read
     pub av1_in_band: Option<Av1InBand>,
+    /// Whether the track is a scalable AV1 stream: its first unit has an
+    /// extension header on a frame header, a tile group or a frame. Each
+    /// layer of such a stream shows a frame of its own
+    pub av1_scalable: bool,
 }
 
 impl VideoTrack {
@@ -664,6 +695,9 @@ pub struct BitstreamInfo {
     pub hdr10plus: bool,          // SMPTE 2094-40 dynamic metadata SEI present
     pub dv_rpu: bool,             // Dolby Vision RPUs actually in the frames
     pub hdr10: Option<Hdr10Info>, // static HDR10 metadata carried as SEI
+    /// The application version of the frame's HDR10+ metadata. `None`
+    /// without it
+    pub hdr10plus_version: Option<u8>,
     pub color: ColorInfo,
     /// The chroma siting the stream itself declares. An HEVC stream that
     /// declares none decodes as `left`. A Matroska AV1 track's frames carry
@@ -740,6 +774,10 @@ pub struct Av1InBand {
     /// av1C's are not read, since an extraction leaves the av1C behind. A
     /// value the block leaves out is `None`
     pub hdr10: Hdr10Info,
+    /// Whether the av1C's config OBUs hold a Dolby Vision RPU or HDR10+
+    /// metadata. mkvmerge copies the first unit's RPU and HDR10+ there when
+    /// it muxes an IVF file
+    pub dynamic_metadata_in_av1c: bool,
 }
 
 /// Static HDR10 metadata (SMPTE 2086 mastering display + CTA-861.3 content
@@ -802,6 +840,23 @@ impl Hdr10Info {
             max_content_light_level: light(self.max_cll),
             max_frame_average_light_level: light(self.max_fall),
         }
+    }
+}
+
+impl MasteringPrimaries {
+    /// The x and the y of red, green, blue and the white point, in that
+    /// order
+    pub fn coordinates(self) -> impl Iterator<Item = f64> {
+        let MasteringPrimaries {
+            red,
+            green,
+            blue,
+            white_point,
+        } = self;
+
+        [red, green, blue, white_point]
+            .into_iter()
+            .flat_map(|(x, y)| [x, y])
     }
 }
 
@@ -868,22 +923,49 @@ impl VideoTrack {
     }
 }
 
+/// A track's Dolby Vision profile. Profile 10 is AV1's. An AV1 track's
+/// RPUs say 5 or 8. Only its record says 10
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum DvProfile {
     P5,
     P7,
     P8 { compat_id: u8 },
+    P10 { compat_id: u8 },
     Other(u8),
 }
 
 impl DvProfile {
+    /// The profile a configuration record names by its `profile` and its
+    /// `compat_id`. Only profiles 8 and 10 keep the compatibility id
+    pub(crate) fn of_record(profile: u8, compat_id: u8) -> DvProfile {
+        match profile {
+            5 => DvProfile::P5,
+            7 => DvProfile::P7,
+            8 => DvProfile::P8 { compat_id },
+            10 => DvProfile::P10 { compat_id },
+            other => DvProfile::Other(other),
+        }
+    }
+
     /// The profile's number: 8 for 8.1 and for 8.4
     pub fn number(self) -> u8 {
         match self {
             DvProfile::P5 => 5,
             DvProfile::P7 => 7,
             DvProfile::P8 { .. } => 8,
+            DvProfile::P10 { .. } => 10,
             DvProfile::Other(number) => number,
+        }
+    }
+
+    /// The profile the RPUs of a track of this profile say. A profile 10
+    /// track's RPUs say 5 under 10.0. Under any other compatibility id they
+    /// say 8 with that id. Any other profile's RPUs say that profile
+    pub(crate) fn said_by_rpus(self) -> DvProfile {
+        match self {
+            DvProfile::P10 { compat_id: 0 } => DvProfile::P5,
+            DvProfile::P10 { compat_id } => DvProfile::P8 { compat_id },
+            other => other,
         }
     }
 }
@@ -959,6 +1041,24 @@ impl Level6 {
                 self.max_frame_average_light_level,
                 fallback.max_frame_average_light_level,
             ),
+        }
+    }
+
+    /// The static HDR10 values these give a picture of `primaries`. L6 has
+    /// no primaries of its own. A value of 0 is unknown. A floor of 0 beside
+    /// a peak is a floor of 0 nits. A mastering display may reach black
+    pub fn static_values(self, primaries: Option<MasteringPrimaries>) -> Hdr10Info {
+        let known = |value: u16| (value > 0).then_some(value);
+        let min_nits = |steps: u16| f64::from(steps) / L6_MIN_LUMINANCE_STEPS_PER_NIT;
+        let floor = self.min_display_mastering_luminance;
+        let floor_known = floor > 0 || self.max_display_mastering_luminance > 0;
+
+        Hdr10Info {
+            max_cll: known(self.max_content_light_level).map(u32::from),
+            max_fall: known(self.max_frame_average_light_level).map(u32::from),
+            min_luminance: floor_known.then(|| min_nits(floor)),
+            max_luminance: known(self.max_display_mastering_luminance).map(f64::from),
+            mastering_primaries: primaries,
         }
     }
 }

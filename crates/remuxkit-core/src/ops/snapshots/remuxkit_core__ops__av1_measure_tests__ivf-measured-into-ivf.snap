@@ -1,0 +1,6 @@
+---
+source: crates/remuxkit-core/src/ops/av1_measure_tests.rs
+expression: "plan_of(&into_ivf, &ivf)"
+---
+measure (ffmpeg): in.ivf Ivf track None -> out.ivf.remuxkit-tmp.0.json · of AV1
+convert (dolby_vision): in.ivf Ivf track None -> out.ivf None Some(Measured) · written Ivf · hdr10+ in out.ivf.remuxkit-tmp.0.json

@@ -286,12 +286,7 @@ impl Session {
     /// Recompute the plan; after a job its validation is stale, since the
     /// output now exists.
     pub fn refresh(&mut self) {
-        self.edits.sync_destination(&self.context);
-        let in_place = self.edits.spec.in_place();
-        if in_place && !self.edits.spec.in_place_possible(&self.context) {
-            self.edits.set_in_place(false);
-        }
-
+        self.edits.sync_destination_and_dolby_vision(&self.context);
         self.plan = plan(&self.edits.spec, &self.context);
     }
 }
@@ -316,17 +311,60 @@ pub struct Edits {
     /// track. Switching the encode off takes the set away while it is
     /// still as the encode made it
     pub dv_by_encode: Vec<(TrackRef, DolbyVision)>,
+    /// The user's Dolby Vision set that a WebM output refused, by track.
+    /// It was parked when the track went into WebM. It comes back when the
+    /// track leaves WebM with no set
+    pub dv_parked_for_webm: Vec<(TrackRef, DolbyVision)>,
+    /// The tracks the container keeps in a WebM file, as of the last
+    /// refresh (`Edits::keeps_in_webm`)
+    pub kept_in_webm: Vec<TrackRef>,
 }
 
 impl Edits {
     pub fn new(spec: RemuxSpec) -> Edits {
+        let order: Vec<TrackRef> = spec.tracks.iter().map(TrackSelection::track_ref).collect();
+        let kept_in_webm = (order.iter().copied())
+            .filter(|&track| spec.keeps_in_webm(track))
+            .collect();
+
         Edits {
-            order: spec.tracks.iter().map(TrackSelection::track_ref).collect(),
+            order,
             spec,
             parked: Vec::new(),
             parked_output: None,
             parked_destination: None,
             dv_by_encode: Vec::new(),
+            dv_parked_for_webm: Vec::new(),
+            kept_in_webm,
+        }
+    }
+
+    /// Makes the destination and the Dolby Vision sets follow the edits:
+    /// `sync_destination`, the end of an in-place consent that no longer
+    /// holds, then the sets of the tracks that went into WebM or out of it
+    pub fn sync_destination_and_dolby_vision(&mut self, context: &PlanContext) {
+        self.sync_destination(context);
+        if self.spec.in_place() && !self.spec.in_place_possible(context) {
+            self.set_in_place(false);
+        }
+
+        // a changed set may start or end the job's changes to the container
+        if crate::workbench::match_dolby_vision_to_webm(self, context) {
+            self.sync_destination(context);
+        }
+    }
+
+    /// Whether the container, written anew, keeps `track` in a WebM file.
+    /// A destination parked while the job only extracts counts, since a
+    /// Dolby Vision set brings it back
+    pub fn keeps_in_webm(&self, track: TrackRef) -> bool {
+        match (&self.spec.destination, &self.parked_destination) {
+            (Destination::Untouched, Some(parked)) => RemuxSpec {
+                destination: parked.clone(),
+                ..self.spec.clone()
+            }
+            .keeps_in_webm(track),
+            _ => self.spec.keeps_in_webm(track),
         }
     }
 

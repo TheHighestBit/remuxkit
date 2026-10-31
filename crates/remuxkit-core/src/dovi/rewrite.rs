@@ -1,10 +1,16 @@
-use super::convert::Pass;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use super::convert::{Pass, Summary};
 use super::display_order::{Timestamps, is_irap};
 use super::inject::Injection;
-use super::matroska::{Record, units};
+use super::matroska::{Av1Source, Record, units};
+use super::obu::SequenceHeader;
 use super::writer::FrameWriter;
-use super::{Conversion, Failure, require_rpus, summary_warnings};
-use crate::matroska::{Copier, Frame};
+use super::{Conversion, Failure, Progress, require_rpus};
+use crate::matroska::{Block, Copier, CopyEdits, Frame, KeptTrack, OutputTrack};
+use crate::spec::VideoCodec;
 
 /// The conversions of a Matroska copy, one per converted track. The copy
 /// hands out the blocks of those tracks, and takes their new frames back
@@ -19,30 +25,97 @@ struct Track<'a> {
     /// The metadata files the pass writes
     injection: Option<Injection>,
     converting: Option<Converting>,
+    /// How many of the track's blocks the pass has been given
+    blocks: u64,
 }
 
 /// A converted track's pass
 struct Converting {
     pass: Pass<FrameWriter>,
-    timestamps: Timestamps,
-    /// Bytes in front of every NAL unit of a block
-    length_size: usize,
+    reading: BlockReading,
+}
+
+/// How the blocks of a converted track reach its pass
+enum BlockReading {
+    /// Each block is an HEVC access unit. Each NAL unit in it follows its
+    /// length, in `length_size` bytes. `timestamps` gives each unit its
+    /// display place
+    Hevc {
+        timestamps: Timestamps,
+        length_size: usize,
+    },
+    /// Each block is an AV1 temporal unit, which shows one frame.
+    /// `sequence` is the sequence header in force
+    Av1 { sequence: SequenceHeader },
 }
 
 impl Converting {
+    /// The pass of `conversion` over the track whose first block is
+    /// `first`. `injection` holds the metadata files the pass writes. The
+    /// track's CodecID and CodecPrivate say how its blocks are read. A
+    /// track of any codec but AV1 is read as HEVC
+    fn begin(
+        conversion: &Conversion,
+        injection: Option<Injection>,
+        first: &Block,
+    ) -> Result<Converting, Failure> {
+        let codec_private = first.codec_private.ok_or_else(|| {
+            Failure::Stream(format!("track {} has no codec private data", first.track))
+        })?;
+        let av1 = first.codec_id == Some(VideoCodec::Av1.codec_id().as_bytes());
+        let (frames, reading) = match av1 {
+            true => {
+                let sequence =
+                    SequenceHeader::in_source_av1c(codec_private).map_err(Failure::Stream)?;
+                let reading = BlockReading::Av1 { sequence };
+                (FrameWriter::of_temporal_units(), reading)
+            }
+            false => {
+                let length_size = Record::parse(codec_private)?.length_size;
+                let reading = BlockReading::Hevc {
+                    timestamps: Timestamps::default(),
+                    length_size,
+                };
+                (FrameWriter::of_access_units(length_size), reading)
+            }
+        };
+
+        Ok(Converting {
+            pass: conversion.pass(frames, injection),
+            reading,
+        })
+    }
+
     /// Block `decoded` of the track
     fn block(&mut self, decoded: u64, timestamp: u64, frame: Frame) -> Result<(), Failure> {
-        // a converted frame is about as long as its source frame
-        self.pass.writer().reserve_frame(decoded, frame.len());
-        let nals = units(frame, self.length_size);
-        self.pass
-            .placed(self.timestamps.push(timestamp, is_irap(&nals)))?;
-        self.pass.begin_unit(decoded)?;
-        for nal in nals {
-            self.pass.nal(nal)?;
+        match &mut self.reading {
+            BlockReading::Av1 { sequence } => self.pass.temporal_unit(decoded, frame, sequence),
+            BlockReading::Hevc {
+                timestamps,
+                length_size,
+            } => {
+                // a converted frame is about as long as its source frame
+                self.pass.writer().reserve_frame(decoded, frame.len());
+                let nals = units(frame, *length_size);
+                self.pass
+                    .placed(timestamps.push(timestamp, is_irap(&nals)))?;
+                self.pass.begin_unit(decoded)?;
+                for nal in nals {
+                    self.pass.nal(nal)?;
+                }
+
+                self.pass.end_unit()
+            }
+        }
+    }
+
+    /// Ends the pass. Returns what it counted, and the frames it still held
+    fn finish(mut self) -> Result<(Summary, FrameWriter), Failure> {
+        if let BlockReading::Hevc { timestamps, .. } = &mut self.reading {
+            self.pass.placed(timestamps.finish())?;
         }
 
-        self.pass.end_unit()
+        self.pass.finish()
     }
 }
 
@@ -66,6 +139,7 @@ impl<'a> Conversions<'a> {
                 conversion,
                 injection,
                 converting: None,
+                blocks: 0,
             });
         }
 
@@ -87,20 +161,13 @@ impl<'a> Conversions<'a> {
             let converting = match &mut track.converting {
                 Some(converting) => converting,
                 none => {
-                    let codec_private = block.codec_private.ok_or_else(|| {
-                        Failure::Stream(format!("track {number} has no codec private data"))
-                    })?;
-                    let length_size = Record::parse(codec_private)?.length_size;
-                    let frames = FrameWriter::new(length_size);
-                    none.insert(Converting {
-                        pass: track.conversion.pass(frames, track.injection.take()),
-                        timestamps: Timestamps::default(),
-                        length_size,
-                    })
+                    let injection = track.injection.take();
+                    none.insert(Converting::begin(track.conversion, injection, &block)?)
                 }
             };
 
             converting.block(block.decoded, block.timestamp, block.frame)?;
+            track.blocks += 1;
             for (decoded, frame) in converting.pass.writer().take() {
                 copier.replace(number, decoded, frame)?;
             }
@@ -114,30 +181,107 @@ impl<'a> Conversions<'a> {
     /// conversions. A converted track without a block fails
     pub(crate) fn finish(self, copier: &mut Copier) -> Result<Vec<String>, Failure> {
         let mut warnings = Vec::new();
+        for (conversion, summary) in self.end_passes(copier)? {
+            require_rpus(conversion.requires_rpus(), &summary)?;
+            warnings.extend(conversion.warnings(&summary));
+        }
+
+        Ok(warnings)
+    }
+
+    /// Ends each pass, and gives `copier` the frames the pass still held.
+    /// Returns what each pass counted, in the order of the conversions. A
+    /// converted track without a block fails
+    fn end_passes(self, copier: &mut Copier) -> Result<Vec<(&'a Conversion, Summary)>, Failure> {
+        let mut ended = Vec::new();
         for track in self.tracks {
-            let Some(mut converting) = track.converting else {
+            let Some(converting) = track.converting else {
                 return Err(Failure::Stream(format!(
                     "track {} has no block to convert",
                     track.number
                 )));
             };
 
-            converting.pass.placed(converting.timestamps.finish())?;
-            let (summary, mut frames) = converting.pass.finish()?;
+            let (summary, mut frames) = converting.finish()?;
             for (decoded, frame) in frames.take() {
                 copier.replace(track.number, decoded, frame)?;
             }
 
-            require_rpus(track.conversion.requires_rpus(), &summary)?;
-            warnings.extend(summary_warnings(&summary));
+            ended.push((track.conversion, summary));
         }
 
-        Ok(warnings)
+        Ok(ended)
     }
 }
 
+/// Copies the AV1 track `conversion` reads into the Matroska file `output`,
+/// with that track alone, as its pass converts it. mkvmerge takes the track
+/// from the copy. `injection` holds the metadata files the pass writes.
+///
+/// The track's number and UID are read from the file. mkvmerge draws the
+/// UID of a scratch file it writes of an IVF input. The track's entry takes
+/// the conversion's mapping edits and its av1C edit. Each block keeps its
+/// time. The file's chapters are left out. `cancel` is read once per
+/// cluster. Returns what the pass counted, the copy's warnings, and how many
+/// blocks it copied
+pub(super) fn copy_converted_av1_track(
+    conversion: &Conversion,
+    injection: Option<Injection>,
+    output: &Path,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<(Summary, Vec<String>, u64), Failure> {
+    let input = &conversion.input;
+    let picked = Av1Source::open(input, conversion.track)?;
+    let (number, uid) = (picked.track_number(), picked.track_uid());
+
+    let mut conversions = Conversions {
+        tracks: vec![Track {
+            number,
+            conversion,
+            injection,
+            converting: None,
+            blocks: 0,
+        }],
+    };
+    let kept = KeptTrack {
+        number,
+        uid,
+        rewritten: true,
+        mappings: conversion.mappings.clone(),
+        codec_private: conversion.av1c_edit(),
+    };
+    let edits = CopyEdits {
+        tracks: vec![OutputTrack::Kept(kept)],
+        drop_chapters: true,
+        ..CopyEdits::default()
+    };
+
+    let len = fs::metadata(input)?.len();
+    let mut progress = Progress::new(len, progress);
+    let mut copier = Copier::open(input, output, edits)?;
+    while copier.read_next_cluster()? {
+        if cancel.load(Relaxed) {
+            return Err(Failure::Cancelled);
+        }
+
+        conversions.convert_blocks(&mut copier)?;
+        progress.at(copier.input_position());
+    }
+
+    let blocks = conversions.tracks.iter().map(|track| track.blocks).sum();
+    let mut ended = conversions.end_passes(&mut copier)?;
+    let warnings = copier.finish()?;
+    progress.at(len);
+    // `end_passes` gives one entry for each of the conversions, which hold
+    // one track
+    let (_, summary) = ended.pop().expect("the copy converts one track");
+
+    Ok((summary, warnings, blocks))
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::ffi::OsString;
     use std::fs::File;
     use std::io::{BufReader, Read};
@@ -152,9 +296,11 @@ mod tests {
     use crate::backends::mkvmerge::header_elements;
     use crate::copy::{self, Rewrite};
     use crate::matroska::ebml::{Child, Header, children, uint_child};
-    use crate::matroska::{CopyEdits, FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id};
+    use crate::matroska::{
+        CodecPrivateEdit, CopyEdits, FrameBuf, KeptTrack, MappingEdits, OutputTrack, check, id,
+    };
     use crate::probe::{self, Track};
-    use crate::spec::{DolbyVision, DvTarget, HdrMetadataFiles};
+    use crate::spec::{DolbyVision, DvTarget, HdrMetadataFiles, VideoCodec};
     use crate::testing::{
         Element, annex_b, cluster, dev_tools, hevc_frame, hvcc, matroska, nals, rpu_nal,
         simple_block, track_entry,
@@ -226,7 +372,14 @@ mod tests {
             input: input.to_owned(),
             format: StreamFormat::Matroska,
             track: Some(track),
+            name: "video #0".to_owned(),
             output: output.map(Path::to_owned),
+            output_format: StreamFormat::Raw,
+            mappings: MappingEdits::default(),
+            frame_rate: None,
+            picture: None,
+            muxed_ivf: None,
+            extraction: None,
             dolby_vision: Some(DolbyVision {
                 target: DvTarget::Profile81,
                 ..DolbyVision::default()
@@ -249,6 +402,7 @@ mod tests {
                 uid: 100 + number,
                 rewritten,
                 mappings: MappingEdits::default(),
+                codec_private: CodecPrivateEdit::Keep,
             })
         };
 
@@ -270,18 +424,18 @@ mod tests {
 
     /// The copy of `job`. The job has no encode, so the copy never starts
     /// ffmpeg
-    fn rewrite(
+    pub(in crate::dovi) fn rewrite(
         job: &Rewrite,
         progress: &mut dyn FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, copy::Failure> {
         let no_ffmpeg = ToolProgram::External("no-such-ffmpeg".into());
-        copy::rewrite(job, &no_ffmpeg, &[], None, None, progress, cancel)
+        copy::rewrite(job, &no_ffmpeg, None, None, progress, cancel)
     }
 
     /// The blocks of `file` in file order, each with its track, timestamp
     /// and frame, read as they are asked for
-    fn blocks(file: &Path) -> impl Iterator<Item = (u64, u64, FrameBuf)> {
+    pub(in crate::dovi) fn blocks(file: &Path) -> impl Iterator<Item = (u64, u64, FrameBuf)> {
         let input = BufReader::new(File::open(file).unwrap());
         let mut demuxer = MatroskaFile::open(input).unwrap();
         std::iter::from_fn(move || {
@@ -379,10 +533,10 @@ mod tests {
     }
 
     /// A mapping's name, BlockAddIDType and BlockAddIDExtraData
-    type Mapping = (Vec<u8>, u64, Vec<u8>);
+    pub(in crate::dovi) type Mapping = (Vec<u8>, u64, Vec<u8>);
 
     /// Track `number`'s entry in `file`: its CodecPrivate and its mappings
-    fn entry(file: &Path, number: u64) -> (Vec<u8>, Vec<Mapping>) {
+    pub(in crate::dovi) fn entry(file: &Path, number: u64) -> (Vec<u8>, Vec<Mapping>) {
         let mut input = BufReader::new(File::open(file).unwrap());
         let ebml = Header::read(&mut input).unwrap().unwrap();
         input.seek_relative(ebml.size.unwrap() as i64).unwrap();
@@ -449,7 +603,7 @@ mod tests {
         let conversion = to_81(&clip, number, None, None);
         let dolby_vision = conversion.dolby_vision.as_ref();
         let files = HdrMetadataFiles::default();
-        let mappings = mapping_edits(dolby_vision, None, video, &files).unwrap();
+        let mappings = mapping_edits(dolby_vision, None, video, VideoCodec::Hevc, &files).unwrap();
 
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("copy.mkv");
@@ -463,6 +617,7 @@ mod tests {
                     true => mappings.clone(),
                     false => MappingEdits::default(),
                 },
+                codec_private: CodecPrivateEdit::Keep,
             })
         });
         let job = Rewrite {

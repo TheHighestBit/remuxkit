@@ -1,4 +1,5 @@
 mod decode;
+mod decode_trial;
 mod encode;
 mod platform_devices;
 mod step_encoder;
@@ -11,14 +12,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) use decode::{
-    GpuIdentity, HardwareDecoder, HardwareDecoding, SOFTWARE_DECODER, device_setup_failed,
-    hardware_decoder, platform_decoder_name, step_decoder, vulkan_decoder_name, wanted_gpu_name,
+    DecodedStream, GpuIdentity, HARDWARE_AV1_DECODER, HardwareDecoder, HardwareDecoding,
+    SOFTWARE_DECODER, decoder_pick_codec, device_setup_failed, hardware_decoder,
+    platform_decoder_name, step_decoder, stream_decoder_args, unlisted_decode_gpu,
+    vulkan_decoder_name, wanted_gpu_name,
 };
+#[cfg(test)]
+pub(crate) use decode::{HardwareApi, av1_decoder_through};
 pub(crate) use encode::survey_devices;
 pub(crate) use step_encoder::{StepEncoder, step_encoder, step_encoders};
 
 use crate::backends::blocking_spawn_child;
-use crate::spec::VideoEncoder;
+use crate::spec::{VideoCodec, VideoEncoder};
 use crate::tools::ToolProgram;
 use platform_devices::{PlatformDevice, missing_libva_reason, paired_devices, platform_devices};
 
@@ -27,6 +32,9 @@ const NO_GPU_LISTED: &str = "ffmpeg lists no GPU";
 
 /// The extension a Vulkan GPU decodes HEVC with
 const VULKAN_HEVC_DECODE: &str = "VK_KHR_video_decode_h265";
+
+/// The extension a Vulkan GPU decodes AV1 with
+const VULKAN_AV1_DECODE: &str = "VK_KHR_video_decode_av1";
 
 /// The extensions ffmpeg's Vulkan encodes HEVC with. It needs all three
 const VULKAN_HEVC_ENCODE: [&str; 3] = [
@@ -142,8 +150,8 @@ struct VulkanProbe {
     gpus: Vec<ListedGpu>,
     /// The index of the GPU that ffmpeg's Vulkan opened
     opened: usize,
-    /// Whether the opened GPU decodes HEVC
-    decodes_hevc: bool,
+    /// The codecs whose decode extension the opened GPU has, HEVC first
+    decode_codecs: Vec<VideoCodec>,
     /// Whether the opened GPU has what ffmpeg's Vulkan encodes HEVC with
     encodes_hevc: bool,
 }
@@ -438,13 +446,20 @@ fn vulkan_probe_of_log(log: &str) -> Option<VulkanProbe> {
     })?;
     let a_line_ends_with = |end: &str| vulkan.clone().any(|line| line.ends_with(end));
     let encodes_hevc = VULKAN_HEVC_ENCODE.into_iter().all(a_line_ends_with);
+    let decode_extensions = [
+        (VideoCodec::Hevc, VULKAN_HEVC_DECODE),
+        (VideoCodec::Av1, VULKAN_AV1_DECODE),
+    ];
+    let decode_codecs = (decode_extensions.into_iter())
+        .filter(|&(_, extension)| a_line_ends_with(extension))
+        .map(|(codec, _)| codec);
     // TODO: the entries two Vulkan drivers list for one render node merge into one GPU
     let gpus = with_repeats_numbered(vulkan.clone().filter_map(listed_gpu).collect());
 
     Some(VulkanProbe {
         gpus,
         opened,
-        decodes_hevc: a_line_ends_with(VULKAN_HEVC_DECODE),
+        decode_codecs: decode_codecs.collect(),
         encodes_hevc: encodes_hevc && a_line_ends_with(ENCODE_QUEUE),
     })
 }
@@ -503,6 +518,7 @@ mod tests {
 [Vulkan @ 000001561e69b100] Using device extension VK_KHR_video_decode_queue
 [Vulkan @ 000001561e69b100] Using device extension VK_KHR_video_encode_h265
 [Vulkan @ 000001561e69b100] Using device extension VK_KHR_video_decode_h265
+[Vulkan @ 000001561e69b100] Using device extension VK_KHR_video_decode_av1
 [Vulkan @ 000001561e69b100]     0: graphics compute transfer sparse (queues: 16)
 [Vulkan @ 000001561e69b100]     3: transfer decode sparse (queues: 1)
 [Vulkan @ 000001561e69b100]     4: transfer encode sparse (queues: 1)
@@ -520,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn the_log_gives_the_gpus_the_one_opened_and_its_hevc_decode_and_encode() {
+    fn the_log_gives_the_gpus_the_one_opened_and_its_decodes_and_hevc_encode() {
         let probe = vulkan_probe_of_log(OPENED).unwrap();
         assert_eq!(
             probe.gpus,
@@ -530,12 +546,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            (probe.opened, probe.decodes_hevc, probe.encodes_hevc),
-            (0, true, true)
+            (probe.opened, &probe.decode_codecs[..], probe.encodes_hevc),
+            (0, &[VideoCodec::Hevc, VideoCodec::Av1][..], true)
         );
 
-        let without_hevc = OPENED.replace(VULKAN_HEVC_DECODE, "VK_KHR_video_decode_h264");
-        assert!(!vulkan_probe_of_log(&without_hevc).unwrap().decodes_hevc);
+        // each codec's decode needs its own extension
+        let decoded_without = |extension| {
+            let log = OPENED.replace(extension, "VK_KHR_video_decode_h264");
+            vulkan_probe_of_log(&log).unwrap().decode_codecs
+        };
+        assert_eq!(decoded_without(VULKAN_HEVC_DECODE), [VideoCodec::Av1]);
+        assert_eq!(decoded_without(VULKAN_AV1_DECODE), [VideoCodec::Hevc]);
         // each of the three extensions and the queue are needed to encode
         for needed in VULKAN_HEVC_ENCODE.into_iter().chain([ENCODE_QUEUE]) {
             let without = OPENED.replace(needed, " left out");
@@ -628,7 +649,7 @@ mod tests {
         let vulkan = VulkanProbe {
             gpus: vec![gpu(0, "AMD Radeon(TM) Graphics", false, 0x164e)],
             opened: 0,
-            decodes_hevc: true,
+            decode_codecs: vec![VideoCodec::Hevc],
             encodes_hevc: false,
         };
         let devices = [

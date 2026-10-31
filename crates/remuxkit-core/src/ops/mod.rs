@@ -1,14 +1,27 @@
+#[cfg(test)]
+mod av1_carry_tests;
+#[cfg(test)]
+mod av1_conversion_route_tests;
+#[cfg(test)]
+mod av1_conversion_tests;
+#[cfg(test)]
+mod av1_measure_tests;
+#[cfg(test)]
+mod av1_source_tests;
 pub(crate) mod bake;
 #[cfg(test)]
 mod bake_tests;
 pub(crate) mod encode;
 pub mod extract;
 #[cfg(test)]
+mod gpu_av1_bake_tests;
+#[cfg(test)]
 mod gpu_encode_tests;
 pub(crate) mod graph;
 mod patch_gpu_stream;
 pub(crate) mod remux;
 pub(crate) mod rewrite;
+pub(crate) mod source_of_encode;
 pub(crate) mod transform;
 mod video_encode_check;
 #[cfg(test)]
@@ -33,8 +46,9 @@ use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
 use crate::measure_child;
 use crate::plan::{PlanContext, StepInfo, StepKind};
-use crate::spec::{CodecEncoder, Destination, ExtractRef, RemuxSpec, TrackRef};
-use crate::tools::Tools;
+use crate::raw_frames;
+use crate::spec::{CodecEncoder, Destination, ExtractRef, RemuxSpec, TrackRef, VideoCodec};
+use crate::tools::{DecodeOn, Tools};
 use graph::{Graph, Node};
 
 /// Appended to a path while a job is writing it
@@ -84,9 +98,10 @@ pub(crate) enum Step {
         /// The encoders of the run's video tracks. Empty for a run that
         /// encodes no video
         encoders: Vec<CodecEncoder>,
-        /// The run's video tracks. A warning names them once their hardware
-        /// decoder failed to start
-        videos: Vec<TrackRef>,
+        /// The run's video tracks, each with the input's stream the run
+        /// decodes. A warning names a track once its hardware decoder failed
+        /// to start
+        videos: Vec<(TrackRef, ffmpeg::DecodedStream)>,
     },
     /// Composes a profile 7 track's layers and encodes the composed
     /// picture, outside the copy
@@ -111,8 +126,8 @@ pub(crate) enum Step {
 pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) -> Graph {
     let probes = &context.sources;
     let mut graph = Graph::new(anchor);
-    let chains = transform::chains(spec, probes);
-    let copying = rewrite::copies(spec, context, &chains);
+    let chains = transform::chains(spec, context);
+    let copying = rewrite::copies(spec, probes);
 
     // mkvextract's extractions first: a cancel during the long read is a clean
     // cancel even when the container step cannot be interrupted. A chain
@@ -245,7 +260,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
                     args: mkvmerge::args(
                         &lowered.spec,
                         &lowered.probes,
-                        &lowered.encoded,
+                        &lowered.scratch_matroska,
                         &lowered.moved_ms,
                         &lowered.timestamps,
                     ),
@@ -446,10 +461,14 @@ impl Step {
 
         let tools = ctx.tools.clone();
         let encoders = encoders.clone();
+        let streams: Vec<ffmpeg::DecodedStream> =
+            videos.iter().map(|&(_, stream)| stream).collect();
+        let codecs: Vec<VideoCodec> = streams.iter().map(|stream| stream.codec).collect();
         let flag = Arc::new(AtomicBool::new(false));
         let resolve_flag = Arc::clone(&flag);
         let mut resolving = tokio::task::spawn_blocking(move || {
-            let decoder = ffmpeg::step_decoder(&tools.ffmpeg, &tools.decode_on, &resolve_flag)?;
+            let decode_on = &tools.decode_on;
+            let decoder = ffmpeg::step_decoder(&tools.ffmpeg, decode_on, &codecs, &resolve_flag)?;
             let gpus = &tools.encode_gpus;
             let resolved =
                 ffmpeg::step_encoders(&tools.ffmpeg, gpus, opened, &encoders, &resolve_flag)?;
@@ -470,13 +489,11 @@ impl Step {
             })
         });
         let (decoder, resolved) = resolved.map_err(Error::Job)?;
+        let named_videos =
+            (videos.iter()).map(|&(video, stream)| (format!("video #{video}"), stream));
         let decoder_fallback =
-            (decoder.hardware.as_ref()).map(|hardware| ffmpeg::DecoderFallback {
-                name: hardware.fallback_name(),
-                warnings: (videos.iter())
-                    .map(|video| hardware.fallback_warning(&format!("video #{video}")))
-                    .collect(),
-            });
+            (decoder.hardware.as_ref()).and_then(|hardware| hardware.fallback(named_videos));
+        let decoder_args = ffmpeg::stream_decoder_args(decoder.hardware.as_ref(), &streams);
         let _ = ctx.events.send(JobEvent::Decoder(decoder.name)).await;
         let _ = ctx
             .events
@@ -484,10 +501,27 @@ impl Step {
             .await;
 
         Ok(StepCoders {
-            decoder_args: decoder.args,
+            decoder_args,
             encoder: Some(resolved),
             decoder_fallback,
         })
+    }
+
+    /// The codecs of the sources the step decodes. The step picks its
+    /// decoder for them when it starts. Empty for a step that decodes
+    /// nothing
+    fn decoded_codecs(&self) -> Vec<VideoCodec> {
+        match self {
+            Step::Encode {
+                encoders, videos, ..
+            } if CodecEncoder::of_step(encoders.iter().copied()).is_some() => {
+                videos.iter().map(|(_, stream)| stream.codec).collect()
+            }
+            Step::Rewrite(rewrite) => rewrite.decoded_codecs(),
+            Step::Bake(_) => vec![raw_frames::DECODED_CODEC],
+            Step::MeasureHdr10Plus(measurement) => vec![measurement.codec],
+            _ => Vec::new(),
+        }
     }
 
     /// Starts the step. `coders` are the decoder and the encoder resolved
@@ -562,6 +596,51 @@ impl Step {
     }
 }
 
+/// Fails with `JobError::DecodeGpu` when `Tools::decode_on` names a GPU
+/// that does not decode the sources of one of `steps`. A job runs it before
+/// its first step, so a job is not refused part way. Each step picks its
+/// decoder again when it starts. The trials' verdicts are kept, so that
+/// pick runs no trial again. Nothing is checked unless `Tools::decode_on`
+/// names a GPU. `cancel` stops the check
+pub(crate) async fn check_decode_gpu<'a>(
+    tools: &Tools,
+    steps: impl IntoIterator<Item = &'a Step>,
+    cancel: &Notify,
+) -> Result<(), Error> {
+    if !matches!(tools.decode_on, DecodeOn::Gpu(_)) {
+        return Ok(());
+    }
+    let mut decodes: Vec<Vec<VideoCodec>> = Vec::new();
+    for codecs in steps.into_iter().map(Step::decoded_codecs) {
+        if !codecs.is_empty() && !decodes.contains(&codecs) {
+            decodes.push(codecs);
+        }
+    }
+    if decodes.is_empty() {
+        return Ok(());
+    }
+
+    let tools = tools.clone();
+    let flag = Arc::new(AtomicBool::new(false));
+    let check_flag = Arc::clone(&flag);
+    let mut checking = tokio::task::spawn_blocking(move || {
+        (decodes.iter()).try_for_each(|codecs| {
+            ffmpeg::step_decoder(&tools.ffmpeg, &tools.decode_on, codecs, &check_flag).map(drop)
+        })
+    });
+    let checked = tokio::select! {
+        checked = &mut checking => checked,
+        _ = cancel.notified() => {
+            flag.store(true, Relaxed);
+            let _ = checking.await;
+            return Err(Error::Job(JobError::Cancelled));
+        }
+    };
+
+    // a check that panicked leaves the question to the steps
+    checked.unwrap_or(Ok(())).map_err(Error::Job)
+}
+
 /// What the driver lends a step
 pub(crate) struct StepContext<'a> {
     pub(crate) tools: &'a Tools,
@@ -575,17 +654,24 @@ mod tests {
 
     use std::slice::from_ref;
 
-    use super::graph::gpu_stream_patch_lines;
+    use super::graph::{gpu_stream_patch_lines, mapping_lines};
     use super::*;
+    use crate::dovi::{rpu_info, write_real_source};
+    use crate::job::Verification;
     use crate::matroska::OutputTrack;
-    use crate::probe::MediaInfo;
+    use crate::probe::{MediaInfo, RpuInfo};
     use crate::spec::{
         AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget, Edit,
         Extraction, Hdr10Plus, Intents, PeakSource, RpuSource, TrackRef, TrackSelection, TrackSync,
         TrackTransform, VideoIntents,
     };
+    use crate::testing::av1::{
+        DecodedFrameMetadata, DynamicMetadataObu, av1_units, dav1d_frame_metadata,
+        shown_frame_metadata,
+    };
     use crate::testing::{
-        audio, dolby_vision_7, hdr10, info, matroska_info, plan_context, subtitle, video,
+        audio, dev_tools, dolby_vision_7, hdr10, info, matroska_info, plan_context, run_mkvmerge,
+        run_tool, subtitle, video,
     };
 
     pub(super) struct TestCtx {
@@ -611,6 +697,148 @@ mod tests {
                 events: &self.events,
                 cancel: &self.cancel,
             }
+        }
+    }
+
+    /// The tools of a test that runs a whole job on a synthetic source,
+    /// which decodes on the CPU. `None` without MKVToolNix and MediaInfo in
+    /// tools/
+    pub(super) fn whole_job_tools() -> Option<Tools> {
+        let tools = Tools {
+            // a synthetic source is smaller than a hardware decoder takes.
+            // The decoder's fallback to the CPU would end the job with a
+            // warning
+            decode_on: DecodeOn::Cpu,
+            ..dev_tools()
+        };
+
+        (tools.mkvmerge.is_file() && tools.mediainfo.is_file()).then_some(tools)
+    }
+
+    /// Writes `source.mkv` into `dir` and returns its path. Its video is the
+    /// 48 frames of `write_real_source`, each with an RPU and an HDR10+
+    /// message. `picture_filters` run on the picture before it is encoded.
+    /// A FLAC track of two seconds is beside the video
+    pub(super) fn dolby_vision_source_with_tone(
+        tools: &Tools,
+        dir: &Path,
+        picture_filters: &[&str],
+    ) -> PathBuf {
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let video = dir.join("video");
+        std::fs::create_dir(&video).unwrap();
+        write_real_source(&tools.ffmpeg, &tools.mkvmerge, &video, picture_filters);
+        let tone = flac_tone(tools, dir);
+        let source = dir.join("source.mkv");
+        let video_only = text(&video.join("source.mkv"));
+        let mux = ["-q", "-o", &text(&source), &video_only, &tone];
+        run_mkvmerge(&tools.mkvmerge, &mux);
+
+        source
+    }
+
+    /// Writes `source.mkv` into `dir` and returns its path. Its video is
+    /// SVT-AV1's encode of two seconds of ffmpeg's 10-bit test picture, of
+    /// `width` by `height` pixels. A FLAC track of two seconds is beside the
+    /// video
+    pub(super) fn av1_source_with_tone(
+        tools: &Tools,
+        dir: &Path,
+        (width, height): (usize, usize),
+    ) -> PathBuf {
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let video = text(&dir.join("av1.mkv"));
+        let picture = format!("testsrc2=size={width}x{height}:rate=24,format=yuv420p10le");
+        let input = ["-v", "error", "-f", "lavfi", "-i", &picture];
+        let encode = [
+            "-frames:v",
+            "48",
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "12",
+            "-g",
+            "24",
+        ];
+        run_tool(&tools.ffmpeg, &[&input[..], &encode, &[&video]].concat());
+        let tone = flac_tone(tools, dir);
+        let source = dir.join("source.mkv");
+        let mux = ["-q", "-o", &text(&source), &video, &tone];
+        run_mkvmerge(&tools.mkvmerge, &mux);
+
+        source
+    }
+
+    /// Writes `with-tone.mkv` into `dir` and returns its path. It is the
+    /// Matroska file `video` with a FLAC track of two seconds beside it
+    pub(super) fn muxed_with_tone(tools: &Tools, dir: &Path, video: &Path) -> PathBuf {
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let tone = flac_tone(tools, dir);
+        let muxed = dir.join("with-tone.mkv");
+        let mux = ["-q", "-o", &text(&muxed), &text(video), &tone];
+        run_mkvmerge(&tools.mkvmerge, &mux);
+
+        muxed
+    }
+
+    /// Writes a FLAC track of two seconds to `tone.flac` in `dir`, and
+    /// returns its path
+    pub(super) fn flac_tone(tools: &Tools, dir: &Path) -> String {
+        let tone = dir.join("tone.flac").to_string_lossy().into_owned();
+        let sine = "sine=frequency=440:duration=2";
+        let encode_tone = [
+            "-v", "error", "-f", "lavfi", "-i", sine, "-c:a", "flac", &tone,
+        ];
+        run_tool(&tools.ffmpeg, &encode_tone);
+
+        tone
+    }
+
+    /// Runs the job of `spec` with `tools`, and asserts that it succeeds
+    /// and verifies clean
+    pub(super) async fn run_clean(tools: &Tools, spec: &RemuxSpec) {
+        let mut running = crate::job::run(tools, spec);
+        while running.events.recv().await.is_some() {}
+        let report = running.wait().await.unwrap();
+        assert!(
+            matches!(report.outcome, JobOutcome::Success),
+            "{:?}",
+            report.outcome
+        );
+        assert!(
+            matches!(report.verification, Verification::Clean),
+            "{:?}",
+            report.verification
+        );
+    }
+
+    /// Asserts that each frame of the AV1 track of `file` decodes with one
+    /// HDR10+ entry and one Dolby Vision entry, in display order. The
+    /// HDR10+ of frame i has the average maxRGB `averages[i]`. Each frame
+    /// holds HDR10+, then an RPU, before its shown frame. `check_rpu` is
+    /// given each frame's index and its RPU
+    pub(super) fn assert_hdr10plus_then_rpu_on_each_frame(
+        file: &Path,
+        averages: &[u32],
+        check_rpu: impl Fn(usize, RpuInfo),
+    ) {
+        let decoded: Vec<DecodedFrameMetadata> = (averages.iter())
+            .map(|&average| DecodedFrameMetadata {
+                hdr10plus_averages: vec![average],
+                dolby_vision_entries: 1,
+            })
+            .collect();
+        assert_eq!(dav1d_frame_metadata(file), decoded, "{file:?}");
+        let units = av1_units(file);
+        for (frame, metadata) in shown_frame_metadata(&units).iter().enumerate() {
+            let [
+                DynamicMetadataObu::Hdr10Plus(_),
+                DynamicMetadataObu::Rpu(rpu),
+            ] = &metadata[..]
+            else {
+                panic!("frame {frame} holds HDR10+, then an RPU: {metadata:?}");
+            };
+            check_rpu(frame, rpu_info(rpu).unwrap());
         }
     }
 
@@ -854,6 +1082,9 @@ mod tests {
                     let (input, output) = (m.input.display(), m.files.json.display());
                     let mut line =
                         format!("{input} {:?} track {:?} -> {output}", m.format, m.track);
+                    if m.codec == VideoCodec::Av1 {
+                        line.push_str(" · of AV1");
+                    }
                     if let Some(level1) = &m.files.level1 {
                         line.push_str(&format!(" · L1 out {}", level1.display()));
                     }
@@ -899,9 +1130,21 @@ mod tests {
             c.dolby_vision.as_ref().map(|dv| dv.target),
             c.hdr10plus.as_ref()
         );
+        // a bare HEVC stream is the written format of every HEVC pass
+        if c.output.is_some() && c.output_format != StreamFormat::Raw {
+            line.push_str(&format!(" · written {:?}", c.output_format));
+            let mappings = mapping_lines(&c.mappings);
+            if c.output_format == StreamFormat::Matroska && !mappings.is_empty() {
+                line.push_str(&format!(" · mappings {}", mappings.join(", ")));
+            }
+        }
+        let muxed_ivf = c.muxed_ivf.as_ref();
         let files = [
             ("rpu in", c.rpu_in.as_ref()),
             ("hdr10+ in", c.hdr10plus_in.as_ref()),
+            ("times of", muxed_ivf.map(|muxed| &muxed.ivf)),
+            ("times", muxed_ivf.map(|muxed| &muxed.timestamps)),
+            ("extraction", c.extraction.as_ref()),
             ("rpu out", c.rpu_out.as_ref()),
             ("hdr10+ out", c.hdr10plus_out.as_ref()),
             ("generated", c.generate.as_ref().map(|g| &g.path)),
@@ -931,8 +1174,8 @@ mod tests {
     }
 
     /// A carry as one line: its source track, its encode, the stream and
-    /// the timestamps file it writes, its intents, its patch, then its
-    /// metadata files
+    /// the timestamps file it writes, its intents, the source's codec when
+    /// AV1, its patch, then its extraction and its metadata files
     fn carry_line(carry: &dovi::Carry) -> String {
         let shown = |path: &Option<PathBuf>| {
             path.as_ref()
@@ -951,6 +1194,10 @@ mod tests {
             carry.dolby_vision.as_ref().map(|dv| dv.target),
             carry.hdr10plus.as_ref()
         );
+        if carry.source_codec == VideoCodec::Av1 {
+            line.push_str(" · from AV1");
+        }
+
         if let Some(patch) = &carry.gpu_stream_patch {
             line.push_str(&format!(" · {}", gpu_stream_patch_lines(patch).join(", ")));
         }
@@ -970,6 +1217,7 @@ mod tests {
         let files = [
             ("rpu in", carry.rpu_in.as_ref()),
             ("hdr10+ in", carry.hdr10plus_in.as_ref()),
+            ("extraction", carry.extraction.as_ref()),
             ("rpu out", carry.rpu_out.as_ref()),
             ("hdr10+ out", carry.hdr10plus_out.as_ref()),
         ];

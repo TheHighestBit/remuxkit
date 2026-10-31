@@ -7,7 +7,7 @@ use tokio::process::Command;
 pub use remuxkit_ffmpeg::LinkedTool;
 
 use crate::backends::ffmpeg::{
-    hardware_decoder, survey_devices, unlisted_gpu, vulkan_decoder_name,
+    survey_devices, unlisted_decode_gpu, unlisted_gpu, vulkan_decoder_name,
 };
 use crate::backends::{
     TOOL_TIMEOUT, blocking_command, blocking_linked_command, command, linked_command, output_within,
@@ -37,8 +37,8 @@ pub struct Tools {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DecodeOn {
     /// The first discrete GPU in ffmpeg's Vulkan listing, else the first
-    /// GPU. When its Vulkan decodes no HEVC, the platform's own hardware
-    /// API. Without that, the CPU
+    /// GPU. When its Vulkan does not decode the source's codec, the
+    /// platform's own hardware API. Without that, the CPU
     #[default]
     Default,
     /// ffmpeg's software decoder. The CPU kernel measures HDR10+
@@ -141,8 +141,9 @@ impl Tools {
     }
 
     /// What this machine decodes and encodes on, from one survey of its
-    /// GPUs. It runs a one-frame trial of each encoder on each GPU, and a
-    /// two-frame decode trial of each GPU that decodes HEVC through Vulkan
+    /// GPUs. It runs a one-frame trial of each encoder on each GPU. It runs
+    /// a decode trial of each codec on a short clip on each GPU whose Vulkan
+    /// has a decode extension
     pub async fn devices(&self) -> Devices {
         let ffmpeg = self.ffmpeg.clone();
         tokio::task::spawn_blocking(move || survey_devices(&ffmpeg, &AtomicBool::new(false)))
@@ -162,22 +163,27 @@ pub fn platform_encoders() -> Vec<VideoEncoder> {
 }
 
 /// How a job names the decoder of this platform's own hardware API, such
-/// as `VideoToolbox`. `DecodeOn::Default` decodes on it when no
-/// [`DecodeGpu`] has `decodes_by_default` set and
-/// [`Devices::platform_decoder_refusal`] is `None`. The CPU decodes in its
-/// place when a job finds that it does not open. `CPU` on a platform
-/// without such an API
+/// as `VideoToolbox`. `DecodeOn::Default` decodes a codec on it where
+/// [`Devices::default_decoder`] gives [`DefaultDecoder::Platform`]. The CPU
+/// decodes in its place when a job finds that it does not open. `CPU` on a
+/// platform without such an API
 pub fn platform_decoder_name() -> &'static str {
     crate::backends::ffmpeg::platform_decoder_name()
 }
 
-/// A GPU that decodes HEVC through Vulkan
+/// A GPU that decodes a codec through Vulkan
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeGpu {
     /// The GPU's name, as `DecodeOn::Gpu` takes it
     pub name: String,
-    /// Whether a decode runs on it with `DecodeOn::Default`
+    /// Whether a decode of each codec it decodes runs on it with
+    /// `DecodeOn::Default`
     pub decodes_by_default: bool,
+    /// The codecs it decodes, HEVC first. It is not empty
+    pub codecs: Vec<VideoCodec>,
+    /// The other codecs, each with the reason it does not decode them. A
+    /// source of such a codec decodes elsewhere by default
+    pub refused_codecs: Vec<RefusedCodec>,
 }
 
 impl DecodeGpu {
@@ -188,14 +194,15 @@ impl DecodeGpu {
     }
 }
 
-/// A GPU whose Vulkan has what HEVC is decoded with, and that decodes no
-/// HEVC here
+/// A GPU whose Vulkan has a decode extension, and that decodes no codec
+/// here
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedDecodeGpu {
     /// The GPU's name, as the survey lists it
     pub name: String,
-    /// Why no decode runs on it, such as its trial giving wrong frames
-    pub reason: String,
+    /// Each codec, HEVC first, with the reason it does not decode it here.
+    /// A trial that gave wrong frames is such a reason
+    pub refused_codecs: Vec<RefusedCodec>,
 }
 
 impl RefusedDecodeGpu {
@@ -205,24 +212,65 @@ impl RefusedDecodeGpu {
     }
 }
 
+/// What the survey found of this platform's own hardware decoder.
+/// [`platform_decoder_name`] gives its name
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlatformDecoder {
+    /// Why it decodes nothing here, such as a missing library. `None` when
+    /// no reason is known. It is set even when the GPU that decodes by
+    /// default decodes every codec. No trial runs where it is set
+    pub refusal: Option<String>,
+    /// The codecs it decodes by default. It is tried on each codec the GPU
+    /// that decodes by default does not decode
+    pub codecs: Vec<VideoCodec>,
+    /// The codecs of its trials that refused it, each with the reason
+    pub refused_codecs: Vec<RefusedCodec>,
+}
+
+/// What decodes a source of a codec with `DecodeOn::Default`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultDecoder<'a> {
+    /// The GPU that decodes by default, through Vulkan
+    Gpu(&'a DecodeGpu),
+    /// The platform's own hardware decoder, which [`platform_decoder_name`]
+    /// names
+    Platform,
+    Cpu,
+}
+
 /// What this machine decodes and encodes on. One survey makes it
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Devices {
     pub decode_gpus: Vec<DecodeGpu>,
-    /// Each GPU whose Vulkan has what HEVC is decoded with, but that
-    /// decodes no HEVC here, with the reason. `DecodeOn::Default` passes
-    /// over it
+    /// Each GPU whose Vulkan has a decode extension, but that decodes no
+    /// codec here, with the reasons. `DecodeOn::Default` passes over it
     pub refused_decode_gpus: Vec<RefusedDecodeGpu>,
     /// Each GPU and encoder whose one-frame trial of HEVC passed. The GPUs
     /// come in the order of the survey's listing
     pub encode: Vec<EncodeDevice>,
     /// Each GPU and encoder that cannot encode here, with the reason
     pub refused: Vec<RefusedEncode>,
-    /// Why the platform's own hardware decoder does not decode here.
-    /// [`platform_decoder_name`] gives its name. `None` when no reason is
-    /// known. A missing library or device is set even when a GPU decodes
-    /// by default. The decoder's trial runs only when none does
-    pub platform_decoder_refusal: Option<String>,
+    pub platform_decoder: PlatformDecoder,
+}
+
+impl Devices {
+    /// What decodes a source of `codec` with `DecodeOn::Default`. It is the
+    /// GPU that decodes by default, where that GPU decodes `codec`. Else it
+    /// is the platform's own decoder, where its trial of `codec` passed.
+    /// Else it is the CPU. A job's pick for a source of `codec` alone
+    /// agrees
+    pub fn default_decoder(&self, codec: VideoCodec) -> DefaultDecoder<'_> {
+        let gpu = (self.decode_gpus.iter())
+            .find(|gpu| gpu.decodes_by_default && gpu.codecs.contains(&codec));
+        if let Some(gpu) = gpu {
+            return DefaultDecoder::Gpu(gpu);
+        }
+
+        match self.platform_decoder.codecs.contains(&codec) {
+            true => DefaultDecoder::Platform,
+            false => DefaultDecoder::Cpu,
+        }
+    }
 }
 
 /// A GPU and an encoder whose one-frame trial of HEVC passed
@@ -277,12 +325,14 @@ impl DeviceCodec {
     }
 }
 
-/// A codec refused on a GPU whose encoder encodes HEVC there
+/// A codec refused on a GPU whose encoder encodes HEVC there, or on a
+/// hardware decoder
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedCodec {
     pub codec: VideoCodec,
     /// Why the encoder does not encode the codec on the GPU, from ffmpeg's
-    /// log of its trial
+    /// log of its trial. Else why the decoder does not decode it. A decoder's
+    /// reason does not name the codec
     pub reason: String,
 }
 
@@ -302,18 +352,19 @@ pub struct RefusedEncode {
     pub encoder_fits_gpu: bool,
 }
 
-/// Fails when `ffmpeg` cannot decode on the GPU named `gpu`. A probe that
-/// panicked leaves the question to the measurement
+/// Fails when `ffmpeg`'s Vulkan lists no GPU by the name `gpu`. Whether
+/// the GPU decodes a job's sources shows before the job's first step. A
+/// probe that panicked leaves the question to the job
 async fn check_decode_gpu(ffmpeg: &ToolProgram, gpu: &str) -> Result<(), Error> {
     let (ffmpeg, gpu) = (ffmpeg.clone(), gpu.to_owned());
-    let chosen = tokio::task::spawn_blocking(move || {
-        hardware_decoder(&ffmpeg, &DecodeOn::Gpu(gpu), &AtomicBool::new(false)).map(drop)
+    let unlisted = tokio::task::spawn_blocking(move || {
+        unlisted_decode_gpu(&ffmpeg, &gpu, &AtomicBool::new(false))
     })
     .await;
 
-    match chosen {
-        Ok(Err(reason)) => Err(Error::DecodeGpu { reason }),
-        Ok(Ok(())) | Err(_) => Ok(()),
+    match unlisted {
+        Ok(Some(reason)) => Err(Error::DecodeGpu { reason }),
+        Ok(None) | Err(_) => Ok(()),
     }
 }
 

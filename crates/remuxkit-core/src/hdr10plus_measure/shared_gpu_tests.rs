@@ -1,6 +1,6 @@
 use std::fs::File;
 
-use remuxkit_ffmpeg::decode::{Container, Decoder, DecoderConfig, FrameLayout};
+use remuxkit_ffmpeg::decode::{Codec, Container, Decoder, DecoderConfig, FrameLayout};
 
 use super::frame_planes::TakenFrame;
 use super::gpu_kernel::FailingStep;
@@ -19,10 +19,11 @@ const PICTURE: MeasuredPicture = MeasuredPicture {
     siting: ChromaSiting::TopLeft,
 };
 
-/// The configuration of `hardware`'s decoder of a Matroska track
+/// The configuration of `hardware`'s decoder of an HEVC track in Matroska
 fn decoder_config(hardware: &HardwareDecoder) -> DecoderConfig {
     DecoderConfig {
         container: Container::Matroska,
+        codec: Codec::Hevc,
         hardware: Some(hardware.shim_device()),
         filters: None,
         frames_held: HELD_FRAMES,

@@ -16,6 +16,8 @@ pub enum Container {
     Matroska,
     /// A bare HEVC stream
     Hevc,
+    /// An IVF file of an AV1 track
+    Ivf,
 }
 
 impl Container {
@@ -24,11 +26,31 @@ impl Container {
         match self {
             Container::Matroska => 1,
             Container::Hevc => 2,
+            Container::Ivf => 3,
         }
     }
 }
 
-/// A hardware API that ffmpeg decodes HEVC through
+/// The codec of the track a `Decoder` decodes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    Hevc,
+    /// Decoded by ffmpeg's own AV1 decoder on a hardware device, else by
+    /// dav1d. ffmpeg's own decodes through a hardware API alone
+    Av1,
+}
+
+impl Codec {
+    /// The codec's value in decode.c's `rk_codec`
+    fn c_value(self) -> c_int {
+        match self {
+            Codec::Hevc => 1,
+            Codec::Av1 => 2,
+        }
+    }
+}
+
+/// A hardware API that ffmpeg decodes through
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwareApi {
     Vulkan,
@@ -87,6 +109,7 @@ impl FrameLayout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecoderConfig {
     pub container: Container,
+    pub codec: Codec,
     /// `None` decodes on the CPU
     pub hardware: Option<HardwareDevice>,
     /// ffmpeg's filters after the container's crop, as one filter string
@@ -225,7 +248,7 @@ extern "C" fn read_input(opaque: *mut c_void, buf: *mut u8, size: c_int) -> c_in
     }
 }
 
-/// An HEVC track's decoder that reads the track from a `Read`. Its frames
+/// A video track's decoder that reads the track from a `Read`. Its frames
 /// are those ffmpeg's command line decodes for a measurement
 pub struct Decoder {
     raw: *mut RkDecoder,
@@ -271,6 +294,7 @@ impl Decoder {
         }));
         let raw_config = RkDecoderConfig {
             container: config.container.c_value(),
+            codec: config.codec.c_value(),
             read: read_input,
             read_opaque: input.cast(),
             hardware: (config.hardware.as_ref())
@@ -489,6 +513,7 @@ struct RkDecoder {
 #[repr(C)]
 struct RkDecoderConfig {
     container: c_int,
+    codec: c_int,
     read: extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int,
     read_opaque: *mut c_void,
     hardware: c_int,

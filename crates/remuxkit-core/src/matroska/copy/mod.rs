@@ -108,6 +108,8 @@ pub(crate) struct Block<'a> {
     pub(crate) timestamp: u64,
     /// Its track's CodecPrivate, which says how the frame is read
     pub(crate) codec_private: Option<&'a [u8]>,
+    /// Its track's CodecID, which names the frame's codec
+    pub(crate) codec_id: Option<&'a [u8]>,
     pub(crate) frame: Frame<'a>,
 }
 
@@ -414,13 +416,15 @@ impl Copier {
         let data = block_data(&child(&cluster.data, at)?)?;
         let head = block_head(data)?;
         let decoded = self.decoded.entry(head.track).or_default();
+        let codec = self.tracks.frame_codec(head.track);
         let block = Block {
             track: head.track,
             decoded: *decoded,
             timestamp: cluster
                 .timestamp
                 .saturating_add_signed(head.timecode.into()),
-            codec_private: self.tracks.codec_private(head.track),
+            codec_private: codec.and_then(|codec| codec.codec_private.as_deref()),
+            codec_id: codec.and_then(|codec| codec.codec_id.as_deref()),
             frame: &data[head.length..],
         };
         *decoded += 1;
@@ -1893,7 +1897,7 @@ mod tests {
     use crate::matroska::ebml::write_master;
     use crate::matroska::info::{APP, date_utc};
     use crate::matroska::splice::{Encoded, EncodedStream};
-    use crate::matroska::tracks::{KeptTrack, MappingEdits, SplicedTrack};
+    use crate::matroska::tracks::{CodecPrivateEdit, KeptTrack, MappingEdits, SplicedTrack};
     use crate::testing::{
         self, Element, block, block_group, cluster, cue_point, dev_tool, ebml_header, matroska,
         mpeg4_ac3_file, run_mkvmerge, run_tool, seek_head, simple_block, tag, track_entry,
@@ -2005,6 +2009,7 @@ mod tests {
                 uid: uid(number),
                 rewritten: rewritten.contains(&number),
                 mappings: MappingEdits::default(),
+                codec_private: CodecPrivateEdit::Keep,
             })
         });
         CopyEdits {
@@ -3995,6 +4000,7 @@ mod tests {
                 uid,
                 rewritten: rewritten.contains(&number),
                 mappings: MappingEdits::default(),
+                codec_private: CodecPrivateEdit::Keep,
             })
         });
         CopyEdits {

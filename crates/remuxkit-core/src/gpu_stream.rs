@@ -1,4 +1,4 @@
-use crate::backends::ffmpeg::{goes_through_hevc_metadata, h265_siting};
+use crate::backends::ffmpeg::{goes_through_hevc_metadata, h265_siting, whole_mastering_display};
 use crate::probe::{Hdr10Info, VideoTrack};
 use crate::spec::{VideoCodec, VideoEncode};
 use crate::static_hdr10::StaticHdr10;
@@ -60,24 +60,37 @@ pub(crate) struct GpuStreamPatch {
 }
 
 /// What the pass writes into the stream that `encode` makes of `video`.
-/// `static_values` are the static HDR10 values the stream declares. Only a
-/// GPU encode of HEVC takes anything. x265 and SVT-AV1 write it all
-/// themselves. A GPU encoder of AV1 writes the static values itself, from
-/// the frames' side data, and `av1_metadata` writes its siting and colour.
-/// `None` when the encode needs nothing written
+/// `written_values` are static HDR10 values that the frames the encoder
+/// reads do not carry: a bake's, or those an encode takes from L6. Only a
+/// GPU encode takes anything. x265 and SVT-AV1 write it all themselves. A
+/// GPU's HEVC takes `written_values`, else the source's own values. A GPU's
+/// AV1 takes `written_values` alone. Its encoder writes the frames' own
+/// values from their side data, and `av1_metadata` writes its siting and
+/// colour. The display written into AV1 is one that ffmpeg would hand an
+/// encoder whole, as verify expects. `None` when the encode needs nothing
+/// written
 pub(crate) fn gpu_stream_patch(
     video: &VideoTrack,
     encode: VideoEncode,
-    static_values: Option<Hdr10Info>,
+    written_values: Option<Hdr10Info>,
 ) -> Option<GpuStreamPatch> {
-    if !encode.encoder.on_gpu() || encode.codec != VideoCodec::Hevc {
+    if !encode.encoder.on_gpu() {
         return None;
     }
 
-    let static_hdr10 =
-        (static_values.map(StaticHdr10::from)).filter(|values| *values != StaticHdr10::default());
-    // hevc_metadata writes the SPS colour of every GPU encode but AMF's
-    let sps_colour = (!goes_through_hevc_metadata(encode))
+    let static_hdr10 = match encode.codec {
+        VideoCodec::Hevc => {
+            (written_values.or_else(|| video.static_values())).map(StaticHdr10::from)
+        }
+        VideoCodec::Av1 => written_values.map(|values| StaticHdr10 {
+            mastering_display: whole_mastering_display(values),
+            ..StaticHdr10::from(values)
+        }),
+    };
+    let static_hdr10 = static_hdr10.filter(|values| *values != StaticHdr10::default());
+    // hevc_metadata writes the SPS colour of every GPU encode of HEVC but
+    // AMF's
+    let sps_colour = (encode.codec == VideoCodec::Hevc && !goes_through_hevc_metadata(encode))
         .then(|| SpsColour {
             siting: h265_siting(video),
             unspecified: UnspecifiedColour::of(video),
@@ -95,10 +108,12 @@ pub(crate) mod tests {
     use super::*;
     use crate::probe::{ColorInfo, Track};
     use crate::static_hdr10::tests::{P3_1000_HDR10, P3_1000_PROBED};
-    use crate::testing::{amf_encode, hdr10, nvenc_encode, x265_encode};
+    use crate::testing::{
+        amf_encode, hdr10, nvenc_encode, qsv_av1_encode, svt_av1_encode, x265_encode,
+    };
 
-    /// A patch of `P3_1000_HDR10` alone, as a GPU encode through
-    /// `hevc_metadata` gets it
+    /// A patch of `P3_1000_HDR10` alone, with no SPS colour. A GPU's HEVC
+    /// through `hevc_metadata` gets one, and a GPU's AV1 too
     pub(crate) const P3_1000_PATCH: GpuStreamPatch = GpuStreamPatch {
         static_hdr10: Some(P3_1000_HDR10),
         sps_colour: None,
@@ -131,10 +146,10 @@ pub(crate) mod tests {
         },
     };
 
-    /// The patch of an encode of `video` by `encode`, with the source's
-    /// static values
+    /// The patch of an encode of `video` by `encode`, whose frames carry
+    /// the source's own static values
     fn patch_of(video: &VideoTrack, encode: VideoEncode) -> Option<GpuStreamPatch> {
-        gpu_stream_patch(video, encode, video.static_values())
+        gpu_stream_patch(video, encode, None)
     }
 
     /// A PQ picture in BT.2020 with topleft chroma, with `hdr10_values` as
@@ -172,6 +187,52 @@ pub(crate) mod tests {
         assert_eq!(patch_of(&sited_picture(None), nvenc), None);
         let empty = Some(Hdr10Info::default());
         assert_eq!(patch_of(&sited_picture(empty), nvenc), None);
+
+        // a bake's values, or L6's, take the place of the source's
+        let written = Hdr10Info {
+            max_cll: Some(800),
+            ..P3_1000_PROBED
+        };
+        let patch = gpu_stream_patch(&video, nvenc, Some(written)).unwrap();
+        assert_eq!(patch.static_hdr10, Some(StaticHdr10::from(written)));
+    }
+
+    #[test]
+    fn a_gpu_encode_of_av1_takes_the_values_its_frames_do_not_carry() {
+        let video = sited_picture(Some(P3_1000_PROBED));
+        let qsv_av1 = qsv_av1_encode();
+        // the encoder writes the frames' own values
+        assert_eq!(patch_of(&video, qsv_av1), None);
+
+        // a bake's values, or L6's, go into the stream. av1_metadata writes
+        // the siting
+        let patch = gpu_stream_patch(&video, qsv_av1, Some(P3_1000_PROBED));
+        assert_eq!(patch, Some(P3_1000_PATCH));
+
+        // a display ffmpeg would not hand an encoder whole is left out
+        let floorless = Hdr10Info {
+            min_luminance: None,
+            ..P3_1000_PROBED
+        };
+        let patch = gpu_stream_patch(&video, qsv_av1, Some(floorless)).unwrap();
+        let light_alone = StaticHdr10 {
+            mastering_display: None,
+            ..P3_1000_HDR10
+        };
+        assert_eq!(patch.static_hdr10, Some(light_alone));
+        let unlit = Hdr10Info {
+            max_cll: None,
+            max_fall: None,
+            ..floorless
+        };
+        assert_eq!(gpu_stream_patch(&video, qsv_av1, Some(unlit)), None);
+
+        // SVT-AV1 writes the values itself
+        let svt_av1 = svt_av1_encode();
+        assert_eq!(
+            gpu_stream_patch(&video, svt_av1, Some(P3_1000_PROBED)),
+            None
+        );
     }
 
     #[test]

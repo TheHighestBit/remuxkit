@@ -7,13 +7,15 @@ use iced::widget::{
     Id, TextInput, button, column, container, pick_list, row, space, text, text_input, toggler,
 };
 use iced::{Center, Fill, Right};
+use remuxkit_core::changes::dolby_vision_change;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, CmVersion, DolbyVision, DvTarget, ExtractRef, FelUse, Hdr10Plus, HdrMetadataFiles,
     Intents, Offer, PeakSource, PictureCrop, Preset, RemuxSpec, RpuSource, ScaleToFit, TrackRef,
-    TrackSelection, VideoCodec, VideoEncode, VideoIntents, bake_measures_hdr10plus,
-    carries_hdr10plus, carries_rpu, class_offers, encode_rules_out, offers, starting_rpu, targets,
+    TrackSelection, VideoCodec, VideoEncode, VideoIntents, WrittenInto, bake_measures_hdr10plus,
+    carries_hdr10plus, carries_rpu, class_offers, encode_rules_out, kept_rpus, offers,
+    output_codec, starting_rpu, webm_rules_out, written_stream_targets,
 };
 
 use super::Message;
@@ -162,7 +164,8 @@ pub enum Luminance {
 
 /// The track's intents with `edit` applied to `current`. `files` holds
 /// what each picked file was read to hold. An encode switched on starts on
-/// `starts_on`
+/// `starts_on`. `into_webm` says whether the output is a WebM file that
+/// keeps the track
 pub(super) fn edited(
     current: Option<&Intents>,
     track: TrackRef,
@@ -170,6 +173,7 @@ pub(super) fn edited(
     files: &HdrMetadataFiles,
     edit: VideoEdit,
     starts_on: &EncodeOnPick,
+    into_webm: bool,
 ) -> Intents {
     let mut video = current
         .and_then(Intents::video)
@@ -181,6 +185,9 @@ pub(super) fn edited(
     let starts_encode = matches!(edit, VideoEdit::Encode(true) | VideoEdit::Codec(..));
     let picks_encoder = matches!(edit, VideoEdit::EncodeOn(..));
     let encode_before = video.encode;
+    // the output's codec, whose targets leave out MEL in AV1. The Dolby
+    // Vision edits leave the encode as it is
+    let codec_before = output_codec(probed, encode_before);
 
     match edit {
         VideoEdit::Encode(on) => {
@@ -197,19 +204,12 @@ pub(super) fn edited(
                 encode.quality = start;
             }
         }),
-        VideoEdit::Codec(codec, quality_start) => {
+        VideoEdit::Codec(codec, quality_start) => with_encode(&mut video, |encode| {
             // a pick of the codec that is set keeps its quality and preset
-            with_encode(&mut video, |encode| {
-                if encode.codec != codec {
-                    *encode = video_encode::restart_at_codec(*encode, codec, quality_start);
-                }
-            });
-            // the pass writes no RPUs and no HDR10+ into this codec, so
-            // validation would refuse both sections
-            if video.encode.is_some() && !codec.carries_dynamic_metadata() {
-                (video.dolby_vision, video.hdr10plus) = (None, None);
+            if encode.codec != codec {
+                *encode = video_encode::restart_at_codec(*encode, codec, quality_start);
             }
-        }
+        }),
         VideoEdit::Quality(quality) => with_encode(&mut video, |encode| encode.quality = quality),
         VideoEdit::Preset(preset) => with_encode(&mut video, |encode| encode.preset = Some(preset)),
         // a pick still in flight when the encoder or the codec changed is
@@ -255,7 +255,7 @@ pub(super) fn edited(
         // convert starts at `Keep`
         VideoEdit::DolbyVision(on) => {
             video.dolby_vision = on.then(|| {
-                let own = targets(probed, &RpuSource::Track, files);
+                let own = written_stream_targets(probed, &RpuSource::Track, files, codec_before);
                 let source = if !own.is_empty() {
                     RpuSource::Track
                 } else if hdr10plus_present(track, probe) {
@@ -270,8 +270,9 @@ pub(super) fn edited(
                 } else {
                     RpuSource::Track
                 };
+                let targets = written_stream_targets(probed, &source, files, codec_before);
                 DolbyVision {
-                    target: first_target(&targets(probed, &source, files)),
+                    target: first_target(&targets),
                     source,
                     ..DolbyVision::default()
                 }
@@ -289,11 +290,11 @@ pub(super) fn edited(
                 },
                 RpuSourceChoice::File | RpuSourceChoice::GeneratedFile => return,
             };
-            match_target_to_source(dv, probed, files);
+            match_target_to_source(dv, probed, files, codec_before);
         }),
         VideoEdit::FilePicked(HdrFilePurpose::Rpu, path) => with_dolby_vision(&mut video, |dv| {
             dv.source = RpuSource::File(path);
-            match_target_to_source(dv, probed, files);
+            match_target_to_source(dv, probed, files, codec_before);
         }),
         VideoEdit::FilePicked(HdrFilePurpose::Generate, path) => {
             with_dolby_vision(&mut video, |dv| {
@@ -301,7 +302,7 @@ pub(super) fn edited(
                     peak: peak_for_hdr10plus(&dv.source),
                     file: Some(path),
                 };
-                match_target_to_source(dv, probed, files);
+                match_target_to_source(dv, probed, files, codec_before);
             })
         }
         VideoEdit::FilePicked(HdrFilePurpose::Hdr10Plus, path) => {
@@ -309,7 +310,7 @@ pub(super) fn edited(
         }
         VideoEdit::FileRead(path) => with_dolby_vision(&mut video, |dv| {
             if dv.source.file() == Some(path.as_path()) {
-                match_target_to_source(dv, probed, files);
+                match_target_to_source(dv, probed, files, codec_before);
             }
         }),
         VideoEdit::Peak(peak) => with_dolby_vision(&mut video, |dv| {
@@ -384,6 +385,7 @@ pub(super) fn edited(
         &probe.container,
         files,
         starts_encode || restarts_codec,
+        into_webm,
     );
     match_hdr10plus_to_bake(&mut video, probed, &probe.container, encode_before);
 
@@ -414,16 +416,20 @@ fn match_hdr10plus_to_bake(
 }
 
 /// Make the target of the Dolby Vision set one that the track's encode
-/// allows. A target that the encode rules out is replaced by the first
-/// target the section offers, `Removed` aside. When `starts_encode` is
-/// set, a track without a set gets one. Without that set, the track's
-/// own RPUs would be kept as they are
+/// and the output allow. A target that the encode rules out is replaced by
+/// the first target the section offers, `Removed` aside. A WebM output
+/// takes no RPUs into an AV1 track, so a set there becomes a removal. When
+/// `starts_encode` is set, a track without a set gets one. Without that
+/// set, the track's own RPUs would be kept as they are. An encode into WebM
+/// needs none, since it leaves those RPUs out itself. `into_webm` says
+/// whether the output is a WebM file that keeps the track
 fn match_dolby_vision_to_encode(
     video: &mut VideoIntents,
     probed: &VideoTrack,
     container: &ContainerInfo,
     files: &HdrMetadataFiles,
     starts_encode: bool,
+    into_webm: bool,
 ) {
     let set = video.dolby_vision.as_ref();
     if set.is_none() && !starts_encode {
@@ -431,29 +437,112 @@ fn match_dolby_vision_to_encode(
     }
     let source = set.map_or(&RpuSource::Track, |dv| &dv.source);
     let target = set.map_or(DvTarget::Keep, |dv| dv.target);
-    if !encode_rules_out(source, target, probed, Some(video), container) {
+    if set.is_some() && webm_rules_out(target, probed, Some(video), into_webm) {
+        video.dolby_vision = Some(DolbyVision {
+            target: DvTarget::Removed,
+            ..DolbyVision::default()
+        });
         return;
     }
 
-    let offered = offered_targets(probed, Some(video), source, container, files);
+    if !encode_rules_out(source, target, probed, Some(video), container, into_webm) {
+        return;
+    }
+
+    let offered = offered_targets(probed, Some(video), source, container, files, into_webm);
     let set = video.dolby_vision.get_or_insert_with(DolbyVision::default);
     set.target = first_target(&offered);
 }
 
+/// Match the Dolby Vision set of `track`, a track of `probe`, to an output
+/// that went into WebM or out of it. `into_webm` says whether the output is
+/// now a WebM file that keeps the track. A target the encode rules out is
+/// replaced. An encode without a set gets the one it needs, as an encode
+/// that starts does. `files` holds what each picked file was read to hold
+pub(super) fn match_dolby_vision_to_output(
+    video: &mut VideoIntents,
+    probe: &MediaInfo,
+    track: TrackRef,
+    files: &HdrMetadataFiles,
+    into_webm: bool,
+) {
+    let Some(probed) = probe.video(track.id) else {
+        return;
+    };
+    let starts_encode = video.encode.is_some() && video.dolby_vision.is_none();
+
+    match_dolby_vision_to_encode(
+        video,
+        probed,
+        &probe.container,
+        files,
+        starts_encode,
+        into_webm,
+    );
+}
+
 /// The targets the Dolby Vision section offers for RPUs from `source`.
 /// `video` holds the track's intents. The targets that the track's encode
-/// rules out are left out
+/// or a WebM output rules out are left out. `into_webm` says whether the
+/// output is a WebM file that keeps the track
 fn offered_targets(
     probed: &VideoTrack,
     video: Option<&VideoIntents>,
     source: &RpuSource,
     container: &ContainerInfo,
     files: &HdrMetadataFiles,
+    into_webm: bool,
 ) -> Vec<DvTarget> {
-    let mut targets = targets(probed, source, files);
-    targets.retain(|target| !encode_rules_out(source, *target, probed, video, container));
+    let codec = output_codec(probed, video.and_then(|set| set.encode));
+    let mut targets = written_stream_targets(probed, source, files, codec);
+    targets.retain(|&target| {
+        !encode_rules_out(source, target, probed, video, container, into_webm)
+            && !webm_rules_out(target, probed, video, into_webm)
+    });
 
     targets
+}
+
+/// What the Dolby Vision section of `probed` shows and offers. `container`
+/// is the file the track is in. `video` holds the track's intents. `files`
+/// holds what each picked file was read to hold. `written_into` is the file
+/// that holds the output's copy of the track. `into_webm` says whether the
+/// container keeps the track in a WebM file, parked or not
+/// (`Edits::keeps_in_webm`). `rpu_sources` are the RPU sources the track
+/// offers
+fn dolby_vision_facts(
+    probed: &VideoTrack,
+    container: &ContainerInfo,
+    video: Option<&VideoIntents>,
+    files: &HdrMetadataFiles,
+    written_into: WrittenInto,
+    into_webm: bool,
+    rpu_sources: Vec<RpuSourceChoice>,
+) -> dolby_vision::Facts {
+    let set = video.and_then(|v| v.dolby_vision.clone());
+    let set = set.unwrap_or_default();
+    let (rpu, start_profile) = starting_rpu(&set, probed, files);
+    let codec = output_codec(probed, video.and_then(|v| v.encode));
+    let offered = offered_targets(probed, video, &set.source, container, files, into_webm);
+    let kept_as = kept_rpus(&set, probed, files, codec);
+    let name = |target: DvTarget| target.output_name(start_profile, codec, probed);
+    let choice = |target| dolby_vision::TargetChoice::new(target, &offered, kept_as, name);
+    // a track without intents may still gain a record
+    let unset = VideoIntents::default();
+    let intents = video.unwrap_or(&unset);
+
+    dolby_vision::Facts {
+        from: probed.hdr.dolby_vision_profile(),
+        enhancement: probed.rpu.and_then(|rpu| rpu.enhancement),
+        change: dolby_vision_change(intents, probed, container, files, written_into),
+        rpu_sources,
+        targets: offered.iter().map(|&target| choice(target)).collect(),
+        target: choice(set.target),
+        active_area: rpu.and_then(|rpu| rpu.active_area),
+        level6: level6_of(&set, probed, files),
+        // a generated RPU is CM v4.0
+        cm_v40: rpu.map_or(start_profile.is_some(), |rpu| rpu.dm_version == 2),
+    }
 }
 
 /// Apply `edit` to the Dolby Vision set. A section that is off has none,
@@ -472,19 +561,23 @@ fn with_encode(video: &mut VideoIntents, edit: impl FnOnce(&mut VideoEncode)) {
     }
 }
 
-/// The first of `targets` that is not `Removed`
+/// The first of `targets` that is not `Removed`. `Removed` when it is the
+/// only one. `Keep` when there is none
 fn first_target(targets: &[DvTarget]) -> DvTarget {
-    targets
-        .iter()
-        .copied()
-        .find(|target| *target != DvTarget::Removed)
-        .unwrap_or_default()
+    let not_removed = (targets.iter().copied()).find(|target| *target != DvTarget::Removed);
+
+    not_removed.or(targets.first().copied()).unwrap_or_default()
 }
 
 /// Make the target one the RPU source allows, after the source changed or
-/// its file was read.
-fn match_target_to_source(dv: &mut DolbyVision, video: &VideoTrack, files: &HdrMetadataFiles) {
-    let targets = targets(video, &dv.source, files);
+/// its file was read. The output's copy of the track is of `codec`
+fn match_target_to_source(
+    dv: &mut DolbyVision,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+    codec: Option<VideoCodec>,
+) {
+    let targets = written_stream_targets(video, &dv.source, files, codec);
     if !targets.is_empty() && !targets.contains(&dv.target) {
         dv.target = first_target(&targets);
     }
@@ -673,6 +766,7 @@ pub fn processing<'a>(
     let inputs = SectionInputs {
         pane,
         spec,
+        kept_in_webm: &edits.kept_in_webm,
         tracks: &tracks,
         sources,
         files,
@@ -1081,6 +1175,9 @@ fn class_name(kind: TrackKind) -> &'static str {
 struct SectionInputs<'a, 's> {
     pane: &'s Pane,
     spec: &'s RemuxSpec,
+    /// The tracks the container keeps in a WebM file
+    /// (`Edits::kept_in_webm`)
+    kept_in_webm: &'s [TrackRef],
     /// The tracks in the pane's scope
     tracks: &'s [TrackRef],
     sources: &'s [MediaInfo],
@@ -1099,6 +1196,7 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
     let SectionInputs {
         pane,
         spec,
+        kept_in_webm,
         tracks,
         sources,
         files,
@@ -1117,46 +1215,27 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         Some((probe, probe.video(track.id)?))
     };
     Some(match offer {
-        Offer::DolbyVision {
-            from,
-            enhancement,
-            targets: own,
-            generate,
-            measurable,
-            ..
-        } => {
+        offer @ Offer::DolbyVision { .. } => {
             let track = track?;
             let (probe, probed) = probed(track)?;
-            let set = video.and_then(|v| v.dolby_vision.clone());
-            let set = set.unwrap_or_default();
-            let (rpu, start_profile) = starting_rpu(&set, probed, files);
-            let rpu_sources = [
-                (RpuSourceChoice::Track, !own.is_empty()),
-                (RpuSourceChoice::File, true),
-                (RpuSourceChoice::Generated, hdr10plus_present(track, probe)),
-                (RpuSourceChoice::GeneratedFile, generate),
-                (RpuSourceChoice::GeneratedMeasured, measurable),
-            ];
-            let facts = dolby_vision::Facts {
-                from,
-                enhancement,
-                rpu_sources: (rpu_sources.into_iter())
-                    .filter_map(|(source, offered)| offered.then_some(source))
-                    .collect(),
-                targets: offered_targets(probed, video, &set.source, &probe.container, files),
-                start_profile,
-                start_enhancement: rpu.and_then(|rpu| rpu.enhancement),
-                active_area: rpu.and_then(|rpu| rpu.active_area),
-                level6: level6_of(&set, probed, files),
-                // a generated RPU is CM v4.0
-                cm_v40: rpu.map_or(start_profile.is_some(), |rpu| rpu.dm_version == 2),
-            };
+            let into_webm = kept_in_webm.contains(&track);
+            let takes_rpus = output_takes_written_rpus(probed, video, into_webm);
+            let rpu_sources = rpu_sources(&offer, hdr10plus_present(track, probe), takes_rpus);
+            let facts = dolby_vision_facts(
+                probed,
+                &probe.container,
+                video,
+                files,
+                spec.written_into(track),
+                into_webm,
+                rpu_sources,
+            );
             let pill = metadata_pill(
                 focus,
                 dolby_vision::EXTRACT,
                 spec,
                 ExtractRef::Rpu(track),
-                carries_rpu(probed, video, &probe.container),
+                carries_rpu(probed, video, &probe.container, into_webm),
                 Message::ExtractRpu(track),
             );
             dolby_vision::view(track, facts, intents, files, pill, focus)
@@ -1167,15 +1246,20 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
         } => {
             let track = track?;
             let (probe, probed) = probed(track)?;
+            let facts = hdr10plus::Facts {
+                present,
+                measurable,
+                carried: carries_hdr10plus(probed, video, &probe.container),
+            };
             let pill = metadata_pill(
                 focus,
                 hdr10plus::EXTRACT,
                 spec,
                 ExtractRef::Hdr10Plus(track),
-                carries_hdr10plus(probed, video, &probe.container),
+                facts.carried,
                 Message::ExtractHdr10Plus(track),
             );
-            hdr10plus::view(track, present, measurable, intents, files, pill, focus)
+            hdr10plus::view(track, facts, intents, files, pill, focus)
         }
         Offer::AudioEncode { .. } => {
             let track = track?;
@@ -1205,6 +1289,51 @@ fn widget<'a>(inputs: SectionInputs<'a, '_>, offer: Offer) -> Option<Element<'a,
             sync::view(pane.scope, kind, &syncs, &pane.drafts, focus)
         }
     })
+}
+
+/// Whether the output takes RPUs that a pass writes into `probed`, a track
+/// whose intents are `video`. A WebM output takes none into an AV1 track,
+/// from any source. `into_webm` says whether the output is a WebM file that
+/// keeps the track
+fn output_takes_written_rpus(
+    probed: &VideoTrack,
+    video: Option<&VideoIntents>,
+    into_webm: bool,
+) -> bool {
+    !webm_rules_out(DvTarget::Keep, probed, video, into_webm)
+}
+
+/// The RPU sources the Dolby Vision section offers, from its `offer`. The
+/// track's own RPUs are offered while they have targets. RPUs are generated
+/// from the track's own HDR10+ while its frames carry it (`hdr10plus`), and
+/// generation allows it. `takes_rpus` says whether the output takes RPUs
+/// into the track (`output_takes_written_rpus`). Without, no source is
+/// offered. An offer of another kind gives none
+fn rpu_sources(offer: &Offer, hdr10plus: bool, takes_rpus: bool) -> Vec<RpuSourceChoice> {
+    let Offer::DolbyVision {
+        targets,
+        takes_rpu_file,
+        generate,
+        measurable,
+    } = offer
+    else {
+        return Vec::new();
+    };
+    if !takes_rpus {
+        return Vec::new();
+    }
+
+    let offered = [
+        (RpuSourceChoice::Track, !targets.is_empty()),
+        (RpuSourceChoice::File, *takes_rpu_file),
+        (RpuSourceChoice::Generated, *generate && hdr10plus),
+        (RpuSourceChoice::GeneratedFile, *generate),
+        (RpuSourceChoice::GeneratedMeasured, *measurable),
+    ];
+
+    (offered.into_iter())
+        .filter_map(|(source, offered)| offered.then_some(source))
+        .collect()
 }
 
 /// `‹ back`, to the job the pane shows otherwise
@@ -1239,9 +1368,17 @@ fn dot<'a>() -> text::Text<'a, Theme> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remuxkit_core::probe::{BitstreamInfo, Hdr10Info, HdrMetadataFile, RpuInfo, Track};
-    use remuxkit_core::spec::VideoEncoder;
-    use remuxkit_core::testing::{brighter_fel, dolby_vision_7, hdr10, info, matroska_info};
+    use remuxkit_core::changes::{Change, TransformChange, changes};
+    use remuxkit_core::probe::{
+        BitstreamInfo, ColorInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, HdrMetadataFile,
+        RpuInfo, Track,
+    };
+    use remuxkit_core::span::Role;
+    use remuxkit_core::spec::{Extraction, TrackTransform, VideoEncoder};
+    use remuxkit_core::testing::{
+        as_av1_track, brighter_fel, dolby_vision_7, green_mile_in_av1, green_mile_in_ivf, hdr10,
+        info, matroska_info, wide_pq_dolby_vision,
+    };
 
     /// A Matroska file holding the profile 7 FEL track
     fn probe() -> MediaInfo {
@@ -1261,7 +1398,8 @@ mod tests {
     }
 
     /// The video set `edit` leaves behind on track 0 of `probe`, starting
-    /// from `current`. `files` holds what each picked file was read to hold
+    /// from `current`. `files` holds what each picked file was read to hold.
+    /// The output is a Matroska file
     fn apply_to(
         probe: &MediaInfo,
         files: &HdrMetadataFiles,
@@ -1276,6 +1414,7 @@ mod tests {
             files,
             edit,
             &EncodeOnPick::CPU,
+            false,
         ) {
             Intents::Video(video) => video,
             other => panic!("a video track keeps its kind: {other:?}"),
@@ -1296,11 +1435,22 @@ mod tests {
         files: &HdrMetadataFiles,
         edits: &[VideoEdit],
     ) -> DolbyVision {
-        let mut video = apply_to(probe, files, None, VideoEdit::DolbyVision(true));
-        for edit in edits {
-            video = apply_to(probe, files, Some(video), edit.clone());
-        }
+        let on = [VideoEdit::DolbyVision(true)];
+        let video = applied(probe, files, &[&on[..], edits].concat());
+
         video.dolby_vision.expect("the section is on")
+    }
+
+    /// The video set `edits` leave behind on track 0 of `probe`, each
+    /// applied in turn from no set. `files` holds what each picked file was
+    /// read to hold
+    fn applied(probe: &MediaInfo, files: &HdrMetadataFiles, edits: &[VideoEdit]) -> VideoIntents {
+        let mut video = None;
+        for edit in edits {
+            video = Some(apply_to(probe, files, video, edit.clone()));
+        }
+
+        video.unwrap_or_default()
     }
 
     /// The FEL use of the encode `video` holds
@@ -1313,6 +1463,127 @@ mod tests {
         let dv = video.dolby_vision.as_ref()?;
 
         Some((dv.source.clone(), dv.target))
+    }
+
+    /// The Dolby Vision section's facts on track 0 of `probe` with `video`
+    /// set. No file has been picked. The output is a Matroska file
+    fn section_facts(probe: &MediaInfo, video: &VideoIntents) -> dolby_vision::Facts {
+        let probed = probe.video(0).expect("track 0 is the video track");
+        let none = HdrMetadataFiles::new();
+        let (container, no_sources) = (&probe.container, Vec::new());
+        let matroska = WrittenInto::Matroska;
+
+        dolby_vision_facts(
+            probed,
+            container,
+            Some(video),
+            &none,
+            matroska,
+            false,
+            no_sources,
+        )
+    }
+
+    /// The names of the profile picker's choices on track 0 of `probe`
+    /// with `video` set
+    fn target_names(probe: &MediaInfo, video: &VideoIntents) -> Vec<String> {
+        let choices = section_facts(probe, video).targets;
+
+        choices.iter().map(ToString::to_string).collect()
+    }
+
+    /// The Dolby Vision header's line on track 0 of `probe` with `video`
+    /// set
+    fn dolby_vision_summary(probe: &MediaInfo, video: &VideoIntents) -> String {
+        dolby_vision::summary(&section_facts(probe, video))
+    }
+
+    /// The profiles of the Dolby Vision line that CHANGES prints for track
+    /// 0 of `probe` with `video` set, such as `P8.1 → P10.1`. `None` without
+    /// that line. No file has been picked. The output is a Matroska file
+    fn changes_dolby_vision(probe: &MediaInfo, video: &VideoIntents) -> Option<String> {
+        let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track: track(),
+            intents: Intents::Video(video.clone()),
+        });
+        let context = PlanContext {
+            sources: vec![probe.clone()],
+            files: HdrMetadataFiles::new(),
+        };
+        let lines = changes(&spec, &context);
+        let line = lines.into_iter().find(|line| {
+            matches!(
+                line,
+                Change::Transform {
+                    change: TransformChange::DolbyVision { .. },
+                    ..
+                }
+            )
+        })?;
+        let spans = line.spans().into_iter();
+        let profiles = spans.filter(|span| span.role == Role::DolbyVision);
+
+        Some(profiles.map(|span| span.text).collect())
+    }
+
+    /// The edits that switch the Dolby Vision section on and encode the
+    /// track to AV1
+    fn section_on_into_av1() -> [VideoEdit; 3] {
+        [
+            VideoEdit::DolbyVision(true),
+            VideoEdit::Encode(true),
+            VideoEdit::Codec(VideoCodec::Av1, None),
+        ]
+    }
+
+    /// The HDR10+ header's word on track 0 of `probe` with `video` set
+    fn hdr10plus_summary(probe: &MediaInfo, video: &VideoIntents) -> &'static str {
+        let probed = probe.video(0).expect("track 0 is the video track");
+        let offer = (offers(track(), probe).into_iter()).find_map(|offer| match offer {
+            Offer::Hdr10Plus {
+                present,
+                measurable,
+            } => Some((present, measurable)),
+            _ => None,
+        });
+        let (present, measurable) = offer.expect("the track is offered HDR10+");
+        let facts = hdr10plus::Facts {
+            present,
+            measurable,
+            carried: carries_hdr10plus(probed, Some(video), &probe.container),
+        };
+
+        hdr10plus::summary(video.hdr10plus.as_ref(), facts)
+    }
+
+    /// A Matroska file holding a Dolby Vision track of `profile` with
+    /// BT.2020 primaries and PQ. Its RPUs are of `rpu_profile`, with the
+    /// enhancement layer `layer`
+    fn wide_pq_probe(profile: DvProfile, rpu_profile: u8, layer: Option<Enhancement>) -> MediaInfo {
+        matroska_info(vec![wide_pq_dolby_vision(0, profile, rpu_profile, layer)])
+    }
+
+    /// A Matroska file holding a P8.4 track: profile 8 RPUs on an HLG picture
+    fn hlg_p8_4_probe() -> MediaInfo {
+        let mut probe = wide_pq_probe(DvProfile::P8 { compat_id: 4 }, 8, None);
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        video.color.transfer = Some("arib-std-b67".to_owned());
+
+        probe
+    }
+
+    /// A Matroska file holding a profile 5 track whose picture declares no
+    /// colour, as profile 5 pictures do
+    fn profile_5_probe() -> MediaInfo {
+        let mut probe = wide_pq_probe(DvProfile::P5, 5, None);
+        let Track::Video(video) = &mut probe.tracks[0] else {
+            unreachable!()
+        };
+        video.color = ColorInfo::default();
+        probe
     }
 
     /// A Matroska file holding a PQ track without Dolby Vision. Its frames
@@ -1384,6 +1655,14 @@ mod tests {
                 }
             )
         );
+
+        // an AV1 track is measured as an HEVC track is
+        let mut av1 = measurable_probe(false);
+        let Track::Video(video) = &mut av1.tracks[0] else {
+            unreachable!()
+        };
+        as_av1_track(video);
+        assert_eq!(switched(&av1), switched(&measurable_probe(false)), "AV1");
     }
 
     #[test]
@@ -1610,10 +1889,7 @@ mod tests {
 
         let on = VideoEdit::DolbyVision(true);
         let files = HdrMetadataFiles::new();
-        let Intents::Video(set) = edited(None, track(), &probe, &files, on, &EncodeOnPick::CPU)
-        else {
-            unreachable!()
-        };
+        let set = apply_to(&probe, &files, None, on);
         assert_eq!(set.dolby_vision.unwrap().target, DvTarget::Keep);
     }
 
@@ -1731,7 +2007,7 @@ mod tests {
 
     #[test]
     fn the_dolby_vision_target_follows_the_bake_fel_switch() {
-        // a FEL that brightens the picture, which an HEVC encode bakes by
+        // a FEL that brightens the picture, which an encode bakes by
         // default
         let probe = matroska_info(vec![brighter_fel(0)]);
         let none = HdrMetadataFiles::new();
@@ -1760,6 +2036,12 @@ mod tests {
             (fel_use(&baked), target(&baked)),
             (Some(FelUse::Composed), Some(DvTarget::Profile81))
         );
+
+        // an AV1 encode bakes as well. The track declares no BT.2020 colour,
+        // so its 8.1 is recorded as 10.2
+        let baked_av1 = apply(Some(baked), VideoEdit::Codec(VideoCodec::Av1, None));
+        assert_eq!(target(&baked_av1), Some(DvTarget::Profile81));
+        assert_eq!(target_names(&probe, &baked_av1), ["P10.2", "none"]);
     }
 
     #[test]
@@ -1780,10 +2062,18 @@ mod tests {
 
         let encoded = apply(None, VideoEdit::Encode(true));
         assert_eq!(encoded.hdr10plus, Some(Hdr10Plus::Measured));
+        // an AV1 encode bakes and measures as well
+        let av1 = apply(
+            Some(encoded.clone()),
+            VideoEdit::Codec(VideoCodec::Av1, None),
+        );
+        assert_eq!(av1.hdr10plus, Some(Hdr10Plus::Measured));
 
-        // a bake that stops keeps the track's own HDR10+
+        // a bake that stops keeps the track's own HDR10+, in either codec
         let stopped = apply(Some(encoded.clone()), VideoEdit::BakeFel(false));
         assert_eq!(stopped.hdr10plus, None);
+        let av1_base_layer = apply(Some(av1), VideoEdit::BakeFel(false));
+        assert_eq!(av1_base_layer.hdr10plus, None);
         let unencoded = apply(Some(encoded.clone()), VideoEdit::Encode(false));
         assert_eq!(unencoded.hdr10plus, None);
 
@@ -1808,8 +2098,8 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_codec_keeps_the_base_layer_and_takes_back_a_bake() {
-        // a FEL that brightens the picture, which an HEVC encode bakes by
+    fn a_change_of_codec_keeps_the_choice_of_what_a_fel_encode_starts_from() {
+        // a FEL that brightens the picture, which an encode bakes by
         // default
         let probe = matroska_info(vec![brighter_fel(0)]);
         let none = HdrMetadataFiles::new();
@@ -1822,20 +2112,64 @@ mod tests {
         let hevc = apply(Some(av1), VideoEdit::Codec(VideoCodec::Hevc, None));
         assert_eq!(fel_use(&hevc), Some(FelUse::BaseLayer));
 
-        // only HEVC bakes, so a bake that is switched on goes
+        // AV1 bakes too, so a bake that is switched on stays
         let baked = apply(Some(hevc), VideoEdit::BakeFel(true));
         let baked_then_av1 = apply(Some(baked), VideoEdit::Codec(VideoCodec::Av1, None));
-        assert_eq!(fel_use(&baked_then_av1), None);
+        assert_eq!(fel_use(&baked_then_av1), Some(FelUse::Composed));
+    }
+
+    #[test]
+    fn a_gpus_av1_bakes_a_fel_by_default_and_keeps_a_choice_of_what_it_starts_from() {
+        // a FEL that brightens the picture, which an encode bakes by
+        // default
+        let probe = matroska_info(vec![brighter_fel(0)]);
+        let none = HdrMetadataFiles::new();
+        let apply = |current, edit| apply_to(&probe, &none, current, edit);
+        let qsv = EncodeOnPick {
+            encoder: VideoEncoder::Qsv,
+            gpu: Some("GPU".to_owned()),
+            codecs: vec![(VideoCodec::Hevc, 14), (VideoCodec::Av1, 17)],
+        };
+
+        // Quick Sync's AV1 keeps the default, which bakes
+        let encoded = apply(None, VideoEdit::Encode(true));
+        let on_qsv = apply(Some(encoded), VideoEdit::EncodeOn(qsv.clone(), None));
+        let av1 = apply(Some(on_qsv), VideoEdit::Codec(VideoCodec::Av1, Some(17)));
+        assert_eq!(fel_use(&av1), None);
+        let target = av1.dolby_vision.as_ref().map(|dv| dv.target);
+        assert_eq!(target, Some(DvTarget::Profile81), "a bake writes 8.1");
+
+        // a choice of either stays across a move onto Quick Sync's AV1
+        for chosen in [true, false] {
+            let picked = apply(None, VideoEdit::Encode(true));
+            let picked = apply(Some(picked), VideoEdit::BakeFel(chosen));
+            let on_qsv = apply(Some(picked), VideoEdit::EncodeOn(qsv.clone(), None));
+            let av1 = apply(Some(on_qsv), VideoEdit::Codec(VideoCodec::Av1, Some(17)));
+            let expected = if chosen {
+                FelUse::Composed
+            } else {
+                FelUse::BaseLayer
+            };
+            assert_eq!(fel_use(&av1), Some(expected), "{chosen}");
+        }
     }
 
     #[test]
     fn the_targets_leave_out_what_the_encode_rules_out() {
         let (probe, none) = (probe(), HdrMetadataFiles::new());
         let probed = probe.video(0).expect("track 0 is the video track");
-        let offered = |video: &VideoIntents| {
+        let offered_into = |video: &VideoIntents, into_webm| {
             let own = RpuSource::Track;
-            offered_targets(probed, Some(video), &own, &probe.container, &none)
+            offered_targets(
+                probed,
+                Some(video),
+                &own,
+                &probe.container,
+                &none,
+                into_webm,
+            )
         };
+        let offered = |video: &VideoIntents| offered_into(video, false);
         let keeps_layer = [DvTarget::Mel, DvTarget::Keep];
 
         let plain = offered(&VideoIntents::default());
@@ -1849,27 +2183,105 @@ mod tests {
         );
         assert!(encoded_targets.contains(&DvTarget::Profile81));
 
-        // nothing is written into AV1, so nothing is ruled out
+        // the RPUs go into AV1 as they go into HEVC, and lose the layer. A
+        // WebM output takes no RPUs into AV1, and offers the removal alone
         let av1 = apply(Some(encoded), VideoEdit::Codec(VideoCodec::Av1, None));
-        assert_eq!(offered(&av1), plain);
+        assert_eq!(offered(&av1), encoded_targets);
+        assert_eq!(offered_into(&av1, true), [DvTarget::Removed]);
     }
 
     #[test]
-    fn picking_av1_takes_back_the_dolby_vision_and_the_hdr10plus() {
+    fn a_webm_output_offers_an_av1_track_the_removal_of_its_dolby_vision_alone() {
+        let probe = green_mile_in_av1();
+        let probed = probe.video(0).expect("track 0 is the video");
+        let none = HdrMetadataFiles::new();
+        let kept = VideoIntents::default();
+        let own = RpuSource::Track;
+        let offered = |into_webm| {
+            offered_targets(
+                probed,
+                Some(&kept),
+                &own,
+                &probe.container,
+                &none,
+                into_webm,
+            )
+        };
+        assert_eq!(offered(true), [DvTarget::Removed]);
+        assert!(offered(false).contains(&DvTarget::Keep));
+
+        // no source of RPUs, where Matroska offers several
+        let offer = (offers(track(), &probe).into_iter())
+            .find(|offer| matches!(offer, Offer::DolbyVision { .. }))
+            .expect("the track is offered Dolby Vision");
+        let hdr10plus = hdr10plus_present(track(), &probe);
+        assert!(rpu_sources(&offer, hdr10plus, false).is_empty());
+        assert!(!rpu_sources(&offer, hdr10plus, true).is_empty());
+
+        // the switch starts at the removal, which validation runs
+        let switched = |into_webm| {
+            let on = VideoEdit::DolbyVision(true);
+            let cpu = &EncodeOnPick::CPU;
+            match edited(None, track(), &probe, &none, on, cpu, into_webm) {
+                Intents::Video(video) => video,
+                other => panic!("a video track keeps its kind: {other:?}"),
+            }
+        };
+        let removed = DolbyVision {
+            target: DvTarget::Removed,
+            ..DolbyVision::default()
+        };
+        let in_webm = switched(true);
+        assert_eq!(in_webm.dolby_vision, Some(removed));
+        assert_eq!(
+            source_and_target(&switched(false)).map(|(_, t)| t),
+            Some(DvTarget::Keep)
+        );
+        // the video alone, since WebM takes none of the other tracks
+        let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.webm");
+        spec.tracks.retain(|t| t.track_ref() == track());
+        spec.transforms.push(TrackTransform {
+            track: track(),
+            intents: Intents::Video(in_webm),
+        });
+        let context = PlanContext {
+            sources: vec![probe.clone()],
+            files: none,
+        };
+        assert_eq!(spec.validate(&context), Ok(()));
+    }
+
+    #[test]
+    fn the_dolby_vision_header_of_a_track_without_intents_is_its_line_of_changes() {
+        // the AV1 `green-mile` alone in an IVF file gains a record in
+        // Matroska
+        let ivf = green_mile_in_ivf();
+        let probed = ivf.video(0).expect("track 0 is the video");
+        let none = HdrMetadataFiles::new();
+        let matroska = WrittenInto::Matroska;
+        let container = &ivf.container;
+        let facts = dolby_vision_facts(probed, container, None, &none, matroska, false, Vec::new());
+        let line = changes_dolby_vision(&ivf, &VideoIntents::default());
+        assert_eq!(line.as_deref(), Some("P10 → P10.1"));
+        assert_eq!(Some(dolby_vision::summary(&facts)), line);
+    }
+
+    #[test]
+    fn picking_av1_keeps_the_dolby_vision_and_the_hdr10plus() {
         let encoded = apply(None, VideoEdit::Encode(true));
         let both = apply(Some(encoded), VideoEdit::Hdr10Plus(true));
         assert!(both.dolby_vision.is_some() && both.hdr10plus.is_some());
 
-        let av1 = apply(Some(both), VideoEdit::Codec(VideoCodec::Av1, None));
-        assert!(av1.dolby_vision.is_none() && av1.hdr10plus.is_none());
-
-        // HEVC converts the RPUs again
+        // the pass writes both into AV1, as it does into HEVC
         let converted = Some((RpuSource::Track, DvTarget::Profile81));
+        let av1 = apply(Some(both.clone()), VideoEdit::Codec(VideoCodec::Av1, None));
+        assert_eq!(source_and_target(&av1), converted);
+        assert_eq!(av1.hdr10plus, both.hdr10plus);
         let hevc = apply(Some(av1.clone()), VideoEdit::Codec(VideoCodec::Hevc, None));
         assert_eq!(source_and_target(&hevc), converted);
 
-        // so does a GPU encoder without AV1. Its pick restarts the encode at
-        // HEVC
+        // a GPU encoder without AV1 restarts the encode at HEVC, which keeps
+        // the set
         let vulkan = EncodeOnPick {
             encoder: VideoEncoder::Vulkan,
             gpu: Some("GPU".to_owned()),
@@ -1881,6 +2293,388 @@ mod tests {
             Some(VideoCodec::Hevc)
         );
         assert_eq!(source_and_target(&on_gpu), converted);
+    }
+
+    #[test]
+    fn the_target_choices_take_the_names_of_the_outputs_codec() {
+        let fel = wide_pq_probe(DvProfile::P7, 7, Some(Enhancement::Fel));
+        let none = HdrMetadataFiles::new();
+        let apply = |current, edit| apply_to(&fel, &none, current, edit);
+
+        let on = apply(None, VideoEdit::DolbyVision(true));
+        assert_eq!(
+            target_names(&fel, &on),
+            ["P8.1", "P7 MEL", "P8.1 mapped", "none", "keep"]
+        );
+
+        // an encode drops the enhancement layer. AV1 takes profile 10's
+        // names
+        let hevc = apply(Some(on), VideoEdit::Encode(true));
+        assert_eq!(target_names(&fel, &hevc), ["P8.1", "P8.1 mapped", "none"]);
+        let av1 = apply(Some(hevc), VideoEdit::Codec(VideoCodec::Av1, None));
+        assert_eq!(target_names(&fel, &av1), ["P10.1", "P10.1 mapped", "none"]);
+    }
+
+    #[test]
+    fn keep_takes_the_name_of_the_profile_it_writes() {
+        let none = HdrMetadataFiles::new();
+
+        // a P8.1 track keeps its profile in HEVC and becomes P10.1 in AV1
+        let p81 = wide_pq_probe(DvProfile::P8 { compat_id: 1 }, 8, None);
+        let into_hevc = [VideoEdit::DolbyVision(true), VideoEdit::Encode(true)];
+        let hevc = applied(&p81, &none, &into_hevc);
+        assert_eq!(target_names(&p81, &hevc), ["none", "keep"]);
+        let av1 = apply_to(
+            &p81,
+            &none,
+            Some(hevc),
+            VideoEdit::Codec(VideoCodec::Av1, None),
+        );
+        assert_eq!(target_names(&p81, &av1), ["none", "P10.1"]);
+
+        // a P5 track's RPUs keep their profile, which AV1 records as 10.0.
+        // Their mapping is the IPT reshaping, which every P5 track has, so
+        // the name leaves it out
+        let p5 = wide_pq_probe(DvProfile::P5, 5, None);
+        assert!(p5.video(0).unwrap().rpu.unwrap().mapped);
+        let av1 = applied(&p5, &none, &section_on_into_av1());
+        assert_eq!(target_names(&p5, &av1), ["none", "P10.0"]);
+
+        // a P8.4 track's keep stays `keep` beside the conversion to P10.4.
+        // Its mapping is the HLG curve, which every P8.4 track has
+        let p84 = hlg_p8_4_probe();
+        assert!(p84.video(0).unwrap().rpu.unwrap().mapped);
+        let av1 = applied(&p84, &none, &section_on_into_av1());
+        assert_eq!(target_names(&p84, &av1), ["P10.4", "none", "keep"]);
+
+        // a mapped P8.1 track's keep keeps the mapping. It stays `keep` beside
+        // the conversion to P10.1 mapped, and no pill reads P10.1
+        let mut mapped = wide_pq_probe(DvProfile::P8 { compat_id: 1 }, 8, None);
+        let Track::Video(video) = &mut mapped.tracks[0] else {
+            unreachable!()
+        };
+        video.rpu.as_mut().unwrap().mapped = true;
+        let av1 = applied(&mapped, &none, &section_on_into_av1());
+        assert_eq!(
+            target_names(&mapped, &av1),
+            ["P10.1 mapped", "none", "keep"]
+        );
+    }
+
+    #[test]
+    fn an_hlg_track_starts_at_8_4_and_is_offered_no_8_1_mapped() {
+        let none = HdrMetadataFiles::new();
+        let on = [VideoEdit::DolbyVision(true)];
+        let into_hevc = [VideoEdit::DolbyVision(true), VideoEdit::Encode(true)];
+        let starts_at_8_4 = Some((RpuSource::Track, DvTarget::Profile84));
+
+        // the record over an HLG picture says 8.4, so 8.1 mapped would fail
+        // verify
+        let p84 = hlg_p8_4_probe();
+        let kept = applied(&p84, &none, &on);
+        assert_eq!(source_and_target(&kept), starts_at_8_4);
+        assert_eq!(target_names(&p84, &kept), ["P8.4", "none", "keep"]);
+        let hevc = applied(&p84, &none, &into_hevc);
+        assert_eq!(source_and_target(&hevc), starts_at_8_4);
+
+        // a P10.4 AV1 track, kept and encoded to HEVC
+        let mut p104 = hlg_p8_4_probe();
+        let Track::Video(video) = &mut p104.tracks[0] else {
+            unreachable!()
+        };
+        as_av1_track(video);
+        video.hdr = HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 4 });
+        let kept = applied(&p104, &none, &on);
+        assert_eq!(source_and_target(&kept), starts_at_8_4);
+        assert_eq!(target_names(&p104, &kept), ["P10.4", "none", "keep"]);
+        let hevc = applied(&p104, &none, &into_hevc);
+        assert_eq!(source_and_target(&hevc), starts_at_8_4);
+        assert_eq!(target_names(&p104, &hevc), ["P8.4", "none", "keep"]);
+    }
+
+    #[test]
+    fn an_av1_track_of_matroska_is_converted_under_the_names_of_av1() {
+        let none = HdrMetadataFiles::new();
+        let mut p10 = wide_pq_probe(DvProfile::P10 { compat_id: 1 }, 8, None);
+        let Track::Video(video) = &mut p10.tracks[0] else {
+            unreachable!()
+        };
+        as_av1_track(video);
+        video.rpu.as_mut().unwrap().mapped = true;
+
+        // the track stays AV1, and its RPUs keep their profile and mapping
+        let on = applied(&p10, &none, &[VideoEdit::DolbyVision(true)]);
+        assert_eq!(target_names(&p10, &on), ["P10.1 mapped", "none", "keep"]);
+        let removed = apply_to(&p10, &none, Some(on), VideoEdit::Target(DvTarget::Removed));
+        assert_eq!(dolby_vision_summary(&p10, &removed), "P10.1 → none");
+    }
+
+    #[test]
+    fn an_encode_of_an_av1_track_carries_its_metadata_under_the_names_of_the_output() {
+        let none = HdrMetadataFiles::new();
+        let mut p10 = wide_pq_probe(DvProfile::P10 { compat_id: 1 }, 8, None);
+        let Track::Video(video) = &mut p10.tracks[0] else {
+            unreachable!()
+        };
+        as_av1_track(video);
+        video.bitstream = Some(BitstreamInfo {
+            hdr10plus: true,
+            hdr10plus_version: Some(1),
+            ..BitstreamInfo::default()
+        });
+
+        // into HEVC, the kept RPUs say P8.1
+        let section_on_into_hevc = [
+            VideoEdit::DolbyVision(true),
+            VideoEdit::Encode(true),
+            VideoEdit::Codec(VideoCodec::Hevc, None),
+        ];
+        let into_hevc = applied(&p10, &none, &section_on_into_hevc);
+        assert_eq!(target_names(&p10, &into_hevc), ["none", "P8.1"]);
+        assert_eq!(dolby_vision_summary(&p10, &into_hevc), "P10.1 → P8.1");
+        assert_eq!(hdr10plus_summary(&p10, &into_hevc), "kept");
+        // into AV1, they stay P10.1
+        let into_av1 = applied(&p10, &none, &section_on_into_av1());
+        assert_eq!(target_names(&p10, &into_av1), ["none", "keep"]);
+        assert_eq!(hdr10plus_summary(&p10, &into_av1), "kept");
+    }
+
+    /// The RPU sources the Dolby Vision offer of track 0 of `probe` gives
+    /// the section, and the offer's targets
+    fn offered_sources(probe: &MediaInfo) -> (Vec<RpuSourceChoice>, Vec<DvTarget>) {
+        let offer = offers(track(), probe)
+            .into_iter()
+            .find(|offer| matches!(offer, Offer::DolbyVision { .. }))
+            .expect("a Dolby Vision offer");
+        let sources = rpu_sources(&offer, hdr10plus_present(track(), probe), true);
+        let Offer::DolbyVision { targets, .. } = offer else {
+            unreachable!("the offer found is of Dolby Vision");
+        };
+
+        (sources, targets)
+    }
+
+    #[test]
+    fn a_p5_or_p10_0_track_keeps_its_own_rpus_in_every_stream() {
+        let none = HdrMetadataFiles::new();
+        let on = [VideoEdit::DolbyVision(true)];
+
+        // a P5 track starts at keep, and is offered no conversion. AV1
+        // records its RPUs as 10.0
+        let p5 = profile_5_probe();
+        let kept = applied(&p5, &none, &on);
+        assert_eq!(
+            source_and_target(&kept),
+            Some((RpuSource::Track, DvTarget::Keep))
+        );
+        assert_eq!(target_names(&p5, &kept), ["none", "keep"]);
+        let into_av1 = applied(&p5, &none, &section_on_into_av1());
+        assert_eq!(target_names(&p5, &into_av1), ["none", "P10.0"]);
+        assert_eq!(dolby_vision_summary(&p5, &into_av1), "P5 → P10.0");
+
+        // a P10.0 AV1 track comes out of HEVC as P5
+        let mut p10_0 = wide_pq_probe(DvProfile::P10 { compat_id: 0 }, 5, None);
+        let Track::Video(video) = &mut p10_0.tracks[0] else {
+            unreachable!()
+        };
+        as_av1_track(video);
+        let kept = applied(&p10_0, &none, &on);
+        assert_eq!(target_names(&p10_0, &kept), ["none", "keep"]);
+        let section_on_into_hevc = [
+            VideoEdit::DolbyVision(true),
+            VideoEdit::Encode(true),
+            VideoEdit::Codec(VideoCodec::Hevc, None),
+        ];
+        let into_hevc = applied(&p10_0, &none, &section_on_into_hevc);
+        assert_eq!(target_names(&p10_0, &into_hevc), ["none", "P5"]);
+        assert_eq!(dolby_vision_summary(&p10_0, &into_hevc), "P10.0 → P5");
+
+        // no RPU file, no generation and no measurement brings RPUs of
+        // profile 5. A PQ track without Dolby Vision is offered all three
+        for probe in [&p5, &p10_0] {
+            assert_eq!(offered_sources(probe).0, [RpuSourceChoice::Track]);
+        }
+        let hdr10 = measurable_probe(true);
+        assert_eq!(
+            offered_sources(&hdr10).0,
+            [
+                RpuSourceChoice::File,
+                RpuSourceChoice::Generated,
+                RpuSourceChoice::GeneratedFile,
+                RpuSourceChoice::GeneratedMeasured,
+            ]
+        );
+    }
+
+    #[test]
+    fn every_edit_the_gear_offers_on_an_ivf_files_av1_track_runs() {
+        // the AV1 `green-mile` alone in an IVF file, which holds no record
+        let ivf = green_mile_in_ivf();
+        let video = ivf.video(0).expect("track 0 is the video");
+        let count = video.common.frames.expect("the fixture counts its frames");
+        let first = video.rpu.expect("the fixture's first RPU");
+        let (rpus, json) = (PathBuf::from("other.rpu.bin"), PathBuf::from("other.json"));
+        let files = HdrMetadataFiles::from([
+            (rpus.clone(), Ok(HdrMetadataFile::Rpu { count, first })),
+            (
+                json.clone(),
+                Ok(HdrMetadataFile::Hdr10Plus {
+                    count,
+                    scenes_cover_frames: true,
+                }),
+            ),
+        ]);
+
+        // the gear shows both sections, and every source of RPUs
+        let (sources, targets) = offered_sources(&ivf);
+        assert_eq!(
+            sources,
+            [
+                RpuSourceChoice::Track,
+                RpuSourceChoice::File,
+                RpuSourceChoice::Generated,
+                RpuSourceChoice::GeneratedFile,
+                RpuSourceChoice::GeneratedMeasured,
+            ]
+        );
+        assert!(hdr10plus_present(track(), &ivf) && hdr10plus_measurable(track(), &ivf));
+
+        // each target, with an edit so that keep changes something, and
+        // each other source of RPUs or of HDR10+
+        let dolby_vision = |edit| {
+            let on = [VideoEdit::DolbyVision(true), VideoEdit::Area(Area::Crop)];
+            [&on[..], &[edit]].concat()
+        };
+        let mut edits: Vec<Vec<VideoEdit>> = (targets.into_iter())
+            .map(|target| dolby_vision(VideoEdit::Target(target)))
+            .collect();
+        edits.extend(
+            [
+                VideoEdit::RpuSource(RpuSourceChoice::Generated),
+                VideoEdit::RpuSource(RpuSourceChoice::GeneratedMeasured),
+                VideoEdit::FilePicked(HdrFilePurpose::Rpu, rpus),
+                VideoEdit::FilePicked(HdrFilePurpose::Generate, json.clone()),
+            ]
+            .map(dolby_vision),
+        );
+        edits.extend([
+            vec![VideoEdit::Hdr10Plus(true)],
+            vec![VideoEdit::MeasureHdr10Plus],
+            vec![VideoEdit::FilePicked(HdrFilePurpose::Hdr10Plus, json)],
+        ]);
+
+        // kept, which mkvmerge muxes into Matroska, and also extracted as
+        // IVF
+        let context = PlanContext {
+            sources: vec![ivf.clone()],
+            files: files.clone(),
+        };
+        for edits in edits {
+            let video = applied(&ivf, &files, &edits);
+            let mut spec = RemuxSpec::keeping_all(&ivf, "in.ivf", "out.mkv");
+            spec.transforms.push(TrackTransform {
+                track: track(),
+                intents: Intents::Video(video),
+            });
+            assert_eq!(spec.validate(&context), Ok(()), "{edits:?}");
+            spec.extracts.push(Extraction::track(track(), "in.0.ivf"));
+            assert_eq!(spec.validate(&context), Ok(()), "{edits:?} extracted");
+        }
+    }
+
+    #[test]
+    fn the_dolby_vision_summary_is_the_line_changes_prints() {
+        let none = HdrMetadataFiles::new();
+        let set = |dolby_vision| VideoIntents {
+            dolby_vision: Some(dolby_vision),
+            ..VideoIntents::default()
+        };
+        let target = |target| {
+            set(DolbyVision {
+                target,
+                ..DolbyVision::default()
+            })
+        };
+        let reads_as_changes = |probe: &MediaInfo, video: &VideoIntents| {
+            let line = changes_dolby_vision(probe, video);
+            assert_eq!(Some(dolby_vision_summary(probe, video)), line, "{video:?}");
+        };
+
+        let fel = probe();
+        for to in [DvTarget::Profile81, DvTarget::Mel, DvTarget::Removed] {
+            reads_as_changes(&fel, &target(to));
+        }
+        // a P8.1 track kept in AV1, with the section on and off. Off, the
+        // line is the one the encode implies
+        let p81 = wide_pq_probe(DvProfile::P8 { compat_id: 1 }, 8, None);
+        reads_as_changes(&p81, &applied(&p81, &none, &section_on_into_av1()));
+        let into_av1 = [
+            VideoEdit::Encode(true),
+            VideoEdit::Codec(VideoCodec::Av1, None),
+        ];
+        let off = applied(&p81, &none, &into_av1);
+        assert_eq!(off.dolby_vision, None);
+        reads_as_changes(&p81, &off);
+        // a P5 track kept in AV1
+        let p5 = profile_5_probe();
+        reads_as_changes(&p5, &applied(&p5, &none, &section_on_into_av1()));
+        // RPUs generated for a track without Dolby Vision
+        let hdr10 = hdr10_probe(true);
+        let generated = set(DolbyVision {
+            source: RpuSource::Hdr10Plus {
+                peak: PeakSource::default(),
+                file: None,
+            },
+            ..DolbyVision::default()
+        });
+        reads_as_changes(&hdr10, &generated);
+
+        // without that line, the track reads as it is
+        let unset = VideoIntents::default();
+        for video in [unset.clone(), target(DvTarget::Keep)] {
+            assert_eq!(changes_dolby_vision(&fel, &video), None);
+            assert_eq!(dolby_vision_summary(&fel, &video), "P7 FEL");
+        }
+        assert_eq!(dolby_vision_summary(&hdr10, &unset), "none");
+        // a file that was not read gives nothing to name
+        let unread = set(DolbyVision {
+            source: RpuSource::File("in.rpu.bin".into()),
+            ..DolbyVision::default()
+        });
+        assert_eq!(changes_dolby_vision(&hdr10, &unread), None);
+        assert_eq!(dolby_vision_summary(&hdr10, &unread), "none");
+    }
+
+    #[test]
+    fn the_hdr10plus_header_reads_dropped_under_an_encode_that_loses_it() {
+        let at_version = |version| {
+            let mut probe = hdr10_probe(true);
+            let Track::Video(video) = &mut probe.tracks[0] else {
+                unreachable!()
+            };
+            let bitstream = video.bitstream.as_mut().expect("the probe read the frames");
+            bitstream.hdr10plus_version = Some(version);
+            probe
+        };
+        let none = HdrMetadataFiles::new();
+        let encoded_into = |probe: &MediaInfo, codec| {
+            let edits = [VideoEdit::Encode(true), VideoEdit::Codec(codec, None)];
+            applied(probe, &none, &edits)
+        };
+
+        // no pass reads the frames' HDR10+ at application version 0, so an
+        // encode loses it
+        let version_0 = at_version(0);
+        let unset = VideoIntents::default();
+        assert_eq!(hdr10plus_summary(&version_0, &unset), "kept");
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            let encoded = encoded_into(&version_0, codec);
+            let summary = hdr10plus_summary(&version_0, &encoded);
+            assert_eq!(summary, "dropped", "{codec:?}");
+        }
+        let version_1 = at_version(1);
+        let encoded = encoded_into(&version_1, VideoCodec::Av1);
+        assert_eq!(hdr10plus_summary(&version_1, &encoded), "kept");
     }
 
     #[test]

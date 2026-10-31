@@ -1,4 +1,6 @@
 mod fel;
+#[cfg(test)]
+mod ipt_picture_tests;
 mod track;
 mod transform;
 mod validate;
@@ -11,6 +13,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use crate::backends::mkvmerge;
 use crate::probe::{
     self, HdrMetadataFile, HdrMetadataFileError, MediaInfo, Track, TrackCommon, TrackKind,
 };
@@ -20,16 +23,20 @@ pub(crate) use fel::{bakes_fel, default_fel_use, fel_expands_brightness, has_bak
 pub use track::{InvalidTrackRef, TrackFlag, TrackRef};
 pub use transform::{
     ActiveArea, AudioCodec, AudioEncode, AudioIntents, CmVersion, DolbyVision, Downmix, DvTarget,
-    Encode, Hdr10Plus, Intents, Level6, Offer, PeakSource, Rates, Rational, RpuSource,
+    Encode, Hdr10Plus, Intents, KeptRpus, Level6, Offer, PeakSource, Rates, Rational, RpuSource,
     SubtitleIntents, Takes, TrackSync, TrackTransform, VideoIntents, carries_hdr10plus,
-    carries_rpu, class_offers, default_layout, encode_rules_out, kbps_label, offers, quality_label,
-    starting_rpu, targets,
+    carries_rpu, class_offers, default_layout, encode_rules_out, kbps_label, kept_rpus, offers,
+    output_codec, quality_label, starting_rpu, target_for_named_profile, targets, webm_rules_out,
+    written_stream_targets,
 };
 pub(crate) use transform::{
-    encode_carries_dynamic_metadata, has_hdr10plus, is_hlg, is_pq, is_wide_gamut, transfer_is,
+    carries_rpu_or_hdr10plus, drops_own_rpus_for_webm, encode_carries_dynamic_metadata,
+    encode_carries_own_hdr10plus, encode_carries_own_rpus, gains_record, has_dolby_vision,
+    has_hdr10plus, implied_dolby_vision, ipt_picture, is_hlg, is_pq, is_wide_gamut, rpu_of_source,
+    rpus_without_record, transfer_is, unread_hdr10plus_version,
 };
 pub use validate::{MeasureBlocker, SpecError, exceeds_flac};
-pub(crate) use video_encode::CodecEncoder;
+pub(crate) use video_encode::{CodecEncoder, container_refuses_encode, encodes_video_of};
 pub use video_encode::{
     NvencPreset, PictureCrop, Preset, QualityScale, SVT_AV1_PARALLELISM, ScaleToFit, VideoCodec,
     VideoEncode, VideoEncoder, X265Preset,
@@ -113,6 +120,19 @@ impl Destination {
     pub fn writes_container(&self) -> bool {
         !matches!(self, Destination::Untouched)
     }
+}
+
+/// The file that holds the output's copy of a track
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrittenInto {
+    /// A Matroska file written anew. It records the track's Dolby Vision
+    Matroska,
+    /// A WebM file written anew. mkvmerge writes no Dolby Vision record
+    /// into one
+    Webm,
+    /// No container written anew: a file of the track's own, such as its
+    /// stream or its RPUs alone. Neither holds a record
+    OwnFile,
 }
 
 /// One kept track and the edits applied to it.
@@ -572,13 +592,35 @@ impl RemuxSpec {
         })
     }
 
-    /// Whether the extractions carry every intent of `intents`
     /// Whether the container written anew keeps `track`
     pub(crate) fn new_file_keeps(&self, track: TrackRef) -> bool {
         matches!(self.destination, Destination::NewFile { .. })
             && self.tracks.iter().any(|t| t.track_ref() == track)
     }
 
+    /// Whether the job writes the stream of `track`: the container written
+    /// anew keeps it, or it is extracted as a file of its own. An extraction
+    /// of its metadata alone writes no stream
+    pub(crate) fn writes_stream(&self, track: TrackRef) -> bool {
+        self.new_file_keeps(track) || self.extraction_carries(track, None)
+    }
+
+    /// The file that holds the output's copy of `track`
+    pub fn written_into(&self, track: TrackRef) -> WrittenInto {
+        match self.new_file_keeps(track) {
+            true if mkvmerge::wants_webm(self.target()) => WrittenInto::Webm,
+            true => WrittenInto::Matroska,
+            false => WrittenInto::OwnFile,
+        }
+    }
+
+    /// Whether a WebM file written anew keeps `track`. mkvmerge writes no
+    /// Dolby Vision record into one
+    pub fn keeps_in_webm(&self, track: TrackRef) -> bool {
+        self.written_into(track) == WrittenInto::Webm
+    }
+
+    /// Whether the extractions carry every intent of `intents`
     pub fn extractions_carry(&self, track: TrackRef, intents: &Intents) -> bool {
         match intents {
             Intents::Video(set) => {

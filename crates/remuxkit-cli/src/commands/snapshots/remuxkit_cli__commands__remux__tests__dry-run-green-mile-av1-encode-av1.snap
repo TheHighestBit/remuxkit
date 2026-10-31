@@ -1,0 +1,12 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  video #0 encode: av1 → av1 · crf 28 · preset 6
+  video #0 active area: 0/0/0/0 → 0/0/276/276
+
+Steps:
+  1. encode (ffmpeg)
+
+Estimate: 31.9 GiB → ?

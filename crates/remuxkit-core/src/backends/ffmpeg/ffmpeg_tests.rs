@@ -7,10 +7,12 @@ use rayon::prelude::*;
 use super::encode_args::muxer;
 use super::encode_args::tests::{encoded, encoding, source};
 use super::*;
-use crate::probe::{Hdr10Info, MediaInfo, VideoTrack};
+use crate::dovi::{self, IvfReader, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV};
+use crate::probe::{Hdr10Info, VideoTrack};
 use crate::spec::{AudioCodec, Rates, Takes, VideoCodec, VideoEncode, VideoEncoder};
+use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::testing::{
-    self, PQ_COLOUR, hevc_source, nvenc_encode, pq_source, run_encode, run_mkvmerge,
+    self, PQ_COLOUR, hevc_source, nvenc_encode, pq_source, probed, run_encode, run_mkvmerge,
 };
 use crate::tools::ToolProgram;
 
@@ -643,19 +645,6 @@ fn cpu_encoder(codec: VideoCodec) -> &'static str {
     encoder.expect("the CPU encodes every codec")
 }
 
-/// The probe of `file` by the tools of `dev_tools`
-fn probed(file: &Path) -> MediaInfo {
-    let tools = crate::testing::dev_tools();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    runtime
-        .block_on(crate::probe::probe_with(&tools, file))
-        .unwrap()
-}
-
 /// The encode of `source`, stream 0 of its file, at the fastest preset of
 /// `codec`
 fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
@@ -674,6 +663,7 @@ fn fast_encode(codec: VideoCodec, source: &VideoTrack) -> EncodedTrack<'_> {
         stream: 0,
         encode,
         source,
+        written_hdr10: None,
     }
 }
 
@@ -740,8 +730,9 @@ fn keeps_the_time_of_each_frame_from_a_file_and_from_a_feed() {
 }
 
 /// SVT-AV1 encodes a source at level 1 of parallelism and at a level of
-/// its own. It takes the level it is given, and the two streams are the
-/// same
+/// its own. It takes the level it is given. It writes the static values it
+/// is given in the same option into its first unit. The two streams are
+/// the same
 #[test]
 fn svt_av1_encodes_the_same_stream_at_level_1_as_at_its_own() {
     let ffmpeg = testing::ffmpeg();
@@ -764,12 +755,22 @@ fn svt_av1_encodes_the_same_stream_at_level_1_as_at_its_own() {
         .map(str::to_owned)
         .into();
     args.extend(video_encoder_args::encoder_args(level_1, true, None, 0));
-    args.extend(["-f", "null", "-"].map(str::to_owned));
+    let params = video_encoder_args::cpu_encoder_params(level_1, Some(P3_1000_HDR10), 0);
+    args.extend(params.into_iter().flatten());
+    let ivf = dir.path().join("lp1.ivf");
+    args.extend(["-f", "ivf", utf8(&ivf)].map(str::to_owned));
     let run = ffmpeg.blocking_command().args(&args).output().unwrap();
     let log = String::from_utf8_lossy(&run.stderr);
     assert!(run.status.success(), "{log}");
     assert!(log.contains("Level of Parallelism: 1"), "{log}");
-    assert!(!log.contains("Error parsing option"), "{log}");
+    let mut frames = IvfReader::new(fs::File::open(&ivf).unwrap()).unwrap();
+    let first = frames.next_frame().unwrap().expect("a first unit");
+    let obus = dovi::obus(&first.unit).unwrap();
+    let metadata = obus.iter().filter_map(|obu| obu.metadata().unwrap());
+    let types: Vec<u32> = metadata.map(|metadata| metadata.metadata_type).collect();
+    for written in [METADATA_TYPE_HDR_MDCV, METADATA_TYPE_HDR_CLL] {
+        assert!(types.contains(&written), "{types:?}");
+    }
 
     let packets_at = |parallelism: Option<u8>| {
         let scratch = dir

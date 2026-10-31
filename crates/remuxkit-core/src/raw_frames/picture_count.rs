@@ -75,7 +75,8 @@ impl FirstLeading {
 /// starts the decode, and leaves them out without a word. The stream's
 /// first picture starts the decode. So does a BLA picture, or a CRA
 /// picture after an end of sequence or of the bitstream. Leading pictures
-/// come before every other picture of their IRAP picture in decode order
+/// come before every other picture of their IRAP picture in decode order.
+/// An AV1 stream has none
 #[derive(Debug, Default)]
 pub(crate) struct PictureCount {
     pub(crate) pictures: u64,
@@ -117,6 +118,13 @@ impl PictureCount {
         }
 
         Ok(())
+    }
+
+    /// Counts the next temporal unit of an AV1 stream. The decoders give one
+    /// picture a unit. A frame the unit hides gives none. A frame header
+    /// with `show_existing_frame` gives the frame it shows
+    pub(super) fn temporal_unit(&mut self) {
+        self.pictures += 1;
     }
 
     /// Counts a picture whose first slice is of NAL unit type `kind`

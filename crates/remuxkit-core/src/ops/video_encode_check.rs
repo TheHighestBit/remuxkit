@@ -5,7 +5,10 @@ use crate::backends::ffmpeg::{
 use crate::job::Divergence;
 use crate::probe::{Av1InBand, ColourValue, Hdr10Info, MasteringPrimaries, Rational, VideoTrack};
 use crate::spec::{VideoCodec, VideoEncode};
-use crate::static_hdr10::{ContentLightLevel, MasteringDisplay, StaticHdr10};
+use crate::static_hdr10::{
+    AV1_FLOOR_STEPS_PER_NIT, AV1_PEAK_STEPS_PER_NIT, ContentLightLevel, MasteringDisplay,
+    StaticHdr10,
+};
 
 /// How far the display aspect of an encoded picture may be from its
 /// source's, as a share of it. A scaled side is rounded to an even
@@ -14,7 +17,7 @@ const DISPLAY_ASPECT_SLACK: f64 = 0.01;
 
 /// How far an encoded track's frame rate may be from its source's, in
 /// frames a second
-const FRAME_RATE_SLACK: f64 = 0.005;
+pub(super) const FRAME_RATE_SLACK: f64 = 0.005;
 
 /// How far a mastering display's luminance may be from its source's, as
 /// a share of it. AV1 stores the two luminances in other units than HEVC
@@ -31,10 +34,10 @@ const CHROMATICITY_SLACK: f64 = HEVC_CHROMATICITY_STEP + 0.000001;
 /// One step of a mastering display's floor in AV1, in nits. A written
 /// floor may be one step off its source's, however low it is. AV1 stores
 /// a floor of 0.0001 nits as two steps, 0.000122 nits
-const AV1_FLOOR_STEP: f64 = 1.0 / 16384.0;
+pub(super) const AV1_FLOOR_STEP: f64 = 1.0 / AV1_FLOOR_STEPS_PER_NIT;
 
 /// One step of a mastering display's peak in AV1, in nits
-const AV1_PEAK_STEP: f64 = 1.0 / 256.0;
+const AV1_PEAK_STEP: f64 = 1.0 / AV1_PEAK_STEPS_PER_NIT;
 
 /// What is wrong with `written`, the track ffmpeg made of `source` for
 /// `encode`. The codec, the picture, its colour, its profile and its
@@ -387,17 +390,19 @@ fn static_value_divergences(source: &VideoTrack, written: &VideoTrack) -> Vec<Di
 }
 
 /// What the metadata of an AV1 stream lacks or holds wrong of the static
-/// HDR10 values of `source`, its encode's source. The stream holds the
-/// mastering display ffmpeg hands its encoder whole, and no other. SVT-AV1
-/// and NVENC write zeros in place of the half a display lacks. The
-/// stream holds the light level of `source` when both its values are
-/// known. ffmpeg reads no other from Matroska
+/// HDR10 values of `source`, its encode's source as `source_of_encode`
+/// describes it. The stream holds the mastering display ffmpeg hands its
+/// encoder whole, and no other. A display an encode takes from L6 is in
+/// `source` as such a display. SVT-AV1 and NVENC write zeros in place of
+/// the half a display lacks. The stream holds the light level of `source`
+/// when both its values are known. ffmpeg reads no other from Matroska
 fn av1_static_value_divergences(source: &VideoTrack, in_band: &Av1InBand) -> Vec<Divergence> {
     let actual = StaticHdr10::from(in_band.hdr10);
     let mut out = Vec::new();
 
     let field = "mastering display in the stream";
-    match (whole_mastering_display(source), actual.mastering_display) {
+    let expected = source.static_values().and_then(whole_mastering_display);
+    match (expected, actual.mastering_display) {
         (Some(expected), Some(actual)) => out.extend(display_divergences(expected, actual)),
         (Some(expected), None) => out.push(lost(field, mastering_display(expected))),
         (None, Some(actual)) => {
@@ -516,20 +521,8 @@ fn is_writable(values: &Hdr10Info) -> bool {
 /// Whether two mastering displays have the same primaries and white
 /// point. Each coordinate may be one HEVC step off
 fn same_primaries(expected: MasteringPrimaries, actual: MasteringPrimaries) -> bool {
-    let coordinates = |primaries: MasteringPrimaries| {
-        let MasteringPrimaries {
-            red,
-            green,
-            blue,
-            white_point,
-        } = primaries;
-        [red, green, blue, white_point]
-            .into_iter()
-            .flat_map(|(x, y)| [x, y])
-    };
-
-    coordinates(expected)
-        .zip(coordinates(actual))
+    (expected.coordinates())
+        .zip(actual.coordinates())
         .all(|(expected, actual)| (actual - expected).abs() <= CHROMATICITY_SLACK)
 }
 
@@ -855,6 +848,7 @@ mod tests {
         Av1InBand {
             chroma_sample_position: 2,
             hdr10: source().hdr10.unwrap(),
+            dynamic_metadata_in_av1c: false,
         }
     }
 

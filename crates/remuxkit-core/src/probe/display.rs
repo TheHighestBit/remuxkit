@@ -19,16 +19,25 @@ impl std::fmt::Display for DvProfile {
             DvProfile::P5 => f.write_str("P5"),
             DvProfile::P7 => f.write_str("P7"),
             DvProfile::P8 { compat_id } => {
-                let compat = match compat_id {
-                    1 | 6 => " (HDR10 compatible)",
-                    2 => " (SDR compatible)",
-                    4 => " (HLG compatible)",
-                    _ => "",
-                };
-                write!(f, "P8.{compat_id}{compat}")
+                write!(f, "P8.{compat_id}{}", compatible_with(*compat_id))
+            }
+            DvProfile::P10 { compat_id } => {
+                write!(f, "P10.{compat_id}{}", compatible_with(*compat_id))
             }
             DvProfile::Other(p) => write!(f, "P{p}"),
         }
+    }
+}
+
+/// What a base layer of the compatibility id `compat_id` plays as without
+/// Dolby Vision, such as ` (HDR10 compatible)`. Empty for an id that
+/// names nothing
+fn compatible_with(compat_id: u8) -> &'static str {
+    match compat_id {
+        1 | 6 => " (HDR10 compatible)",
+        2 => " (SDR compatible)",
+        4 => " (HLG compatible)",
+        _ => "",
     }
 }
 
@@ -156,6 +165,14 @@ mod tests {
             (
                 HdrFormat::DolbyVision(DvProfile::P8 { compat_id: 4 }),
                 "Dolby Vision P8.4 (HLG compatible)",
+            ),
+            (
+                HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 1 }),
+                "Dolby Vision P10.1 (HDR10 compatible)",
+            ),
+            (
+                HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 0 }),
+                "Dolby Vision P10.0",
             ),
             (
                 HdrFormat::DolbyVision(DvProfile::Other(4)),

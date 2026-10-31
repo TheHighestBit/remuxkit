@@ -1,14 +1,15 @@
 use std::path::PathBuf;
 
-use remuxkit_core::probe::{self, MediaInfo, TrackKind};
+use remuxkit_core::probe::{self, MediaInfo, TrackKind, VideoTrack};
 use remuxkit_core::spec::{
     ActiveArea, AudioEncode, AudioIntents, CmVersion, DolbyVision, DvTarget, Encode, Hdr10Plus,
-    Intents, PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync, TrackTransform,
-    VideoEncode, VideoEncoder, VideoIntents, bake_measures_hdr10plus,
+    HdrMetadataFiles, Intents, PeakSource, RemuxSpec, RpuSource, SpecError, TrackRef, TrackSync,
+    TrackTransform, VideoEncode, VideoEncoder, VideoIntents, WrittenInto, bake_measures_hdr10plus,
+    output_codec, target_for_named_profile,
 };
 use remuxkit_core::tools::Tools;
 
-use crate::{Crop, DolbyVisionOpts, EncodeOpts, progress};
+use crate::{Crop, DolbyVisionOpts, DvTargetName, EncodeOpts, dolby_vision_targets, progress};
 
 /// Runs the crop detection for each `--crop ID:detect` and prints what it
 /// finds. The offsets found take the place of `detect`. A track whose
@@ -145,7 +146,6 @@ pub(super) fn add_video_transforms(
     }
 
     for track in tracks {
-        let target = of(&opts.dolby_vision, track);
         let rpu_file = of(&opts.dv_rpu, track);
         let generate = of(&opts.dv_generate, track);
         let generate_measured = opts.dv_generate_measured.contains(&track);
@@ -211,18 +211,6 @@ pub(super) fn add_video_transforms(
             },
             (None, None) => RpuSource::Track,
         };
-        let edited = source != RpuSource::Track
-            || target.is_some()
-            || active_area.is_some()
-            || level6.is_some()
-            || cm29;
-        let dolby_vision = edited.then(|| DolbyVision {
-            source,
-            target: target.unwrap_or_default(),
-            active_area,
-            level6,
-            cm_version: cm29.then_some(CmVersion::V29),
-        });
         let crop = match of(&encodes.crop, track) {
             Some(Crop::Offsets(offsets)) => Some(offsets),
             // `detect_crops` runs before the spec is built
@@ -244,11 +232,27 @@ pub(super) fn add_video_transforms(
                 ..encode
             }
         });
-        let source_video = || {
-            let probe = probes.get(track.source)?;
-            Some((probe.video(track.id)?, &probe.container))
+        let source_video = probes
+            .get(track.source)
+            .and_then(|probe| Some((probe.video(track.id)?, &probe.container)));
+        let probed = source_video.map(|(video, _)| video);
+        let target = match of(&opts.dolby_vision, track) {
+            Some(named) => Some(named_target(track, named, probed, encode)?),
+            None => None,
         };
-        let bake_measures = match (encode, source_video()) {
+        let edited = source != RpuSource::Track
+            || target.is_some()
+            || active_area.is_some()
+            || level6.is_some()
+            || cm29;
+        let dolby_vision = edited.then(|| DolbyVision {
+            source,
+            target: target.unwrap_or_default(),
+            active_area,
+            level6,
+            cm_version: cm29.then_some(CmVersion::V29),
+        });
+        let bake_measures = match (encode, source_video) {
             (Some(encode), Some((video, container))) => {
                 bake_measures_hdr10plus(encode, video, container)
             }
@@ -260,15 +264,6 @@ pub(super) fn add_video_transforms(
             None if drop => Some(Hdr10Plus::Drop),
             None => bake_measures.then_some(Hdr10Plus::Measured),
         };
-        // an encode to a codec without dynamic metadata leaves both behind,
-        // so a removal asks for nothing more
-        let carried = encode.is_none_or(|e| e.codec.carries_dynamic_metadata());
-        let removal = DolbyVision {
-            target: DvTarget::Removed,
-            ..DolbyVision::default()
-        };
-        let dolby_vision = dolby_vision.filter(|dv| carried || *dv != removal);
-        let hdr10plus = hdr10plus.filter(|h| carried || *h != Hdr10Plus::Drop);
 
         spec.transforms.push(TrackTransform {
             track,
@@ -281,6 +276,58 @@ pub(super) fn add_video_transforms(
     }
 
     Ok(())
+}
+
+/// The target `named` asks of `track`. `probed` is the track as the probe
+/// saw it, and `encode` its encode. A name of one codec's family is
+/// refused for an output of the other codec. `resolve_named_targets` turns
+/// the target into the profile it names, once the RPU files are read
+fn named_target(
+    track: TrackRef,
+    named: DvTargetName,
+    probed: Option<&VideoTrack>,
+    encode: Option<VideoEncode>,
+) -> anyhow::Result<DvTarget> {
+    // a track that is not video, or of a codec remuxkit does not write, is
+    // validate's to refuse
+    let codec = probed.and_then(|video| output_codec(video, encode));
+    if let (Some(family), Some(codec)) = (named.codec, codec)
+        && family != codec
+    {
+        anyhow::bail!(
+            "--dolby-vision: track {track} is written as {codec}, so its targets are {}",
+            dolby_vision_targets(codec)
+        );
+    }
+
+    Ok(named.target)
+}
+
+/// Each Dolby Vision target of `spec` as the profile it names. A target
+/// names the profile the track comes out as, so a target that kept RPUs
+/// come out as once an encode changes the codec is `Keep`. So is one that
+/// kept RPUs come out as once a Matroska output gives them a record.
+/// `probes` holds the probe of each source, the input's first. `files`
+/// holds what each picked file was read to hold
+pub(super) fn resolve_named_targets(
+    spec: &mut RemuxSpec,
+    probes: &[MediaInfo],
+    files: &HdrMetadataFiles,
+) {
+    let written_into: Vec<WrittenInto> = (spec.transforms.iter())
+        .map(|transform| spec.written_into(transform.track))
+        .collect();
+    for (transform, written_into) in spec.transforms.iter_mut().zip(written_into) {
+        let track = transform.track;
+        let probed = probes.get(track.source).and_then(|p| p.video(track.id));
+        let (Some(video), Intents::Video(set)) = (probed, &mut transform.intents) else {
+            continue;
+        };
+        let codec = output_codec(video, set.encode);
+        if let (Some(dv), Some(codec)) = (&mut set.dolby_vision, codec) {
+            dv.target = target_for_named_profile(dv, video, files, codec, written_into);
+        }
+    }
 }
 
 /// One transform per audio track with an `--encode`, with the `--downmix`

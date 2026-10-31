@@ -2,17 +2,18 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use super::file;
+use super::hardware::{DecodedStream, decoder_pick_codec};
 use super::video_encoder_args::{
-    encode_level, encoder_args, encodes_10_bits, gpu_frame_filters, stream_metadata_args,
-    writes_header_late,
+    cpu_encoder_params, encode_level, encoder_args, encoder_rpus_off, encodes_10_bits,
+    gpu_frame_filters, stream_metadata_args, writes_header_late,
 };
 use crate::probe::{
-    AudioTrack, ExtendedSurround, MasteringPrimaries, TrackCommon, VideoTrack, known_colour,
+    AudioTrack, ExtendedSurround, Hdr10Info, TrackCommon, VideoTrack, known_colour,
 };
 use crate::spec::{
     AudioCodec, AudioEncode, CodecEncoder, Downmix, Encode, Takes, VideoCodec, VideoEncode,
 };
-use crate::static_hdr10::MasteringDisplay;
+use crate::static_hdr10::{MasteringDisplay, StaticHdr10};
 
 /// The chroma sitings by ffprobe's names. zscale and ffmpeg's
 /// `-chroma_sample_location` take the same names. A siting's index here is
@@ -80,6 +81,11 @@ pub(crate) enum EncodedTrack<'a> {
         encode: VideoEncode,
         /// The source track as probed
         source: &'a VideoTrack,
+        /// The static HDR10 values the stream gets in place of those the
+        /// decoder hands the encoder. A CPU encoder takes them as an
+        /// option. A pass writes them into a GPU encoder's stream. `None`
+        /// leaves the encoder the decoder's
+        written_hdr10: Option<StaticHdr10>,
     },
 }
 
@@ -105,6 +111,18 @@ impl<'a> EncodedTrack<'a> {
     pub(crate) fn video_encoder(&self) -> Option<CodecEncoder> {
         match self {
             EncodedTrack::Video { encode, .. } => Some(encode.codec_encoder()),
+            EncodedTrack::Audio { .. } => None,
+        }
+    }
+
+    /// The input's stream a video encode decodes. `None` for an audio
+    /// encode
+    pub(crate) fn decoded_stream(&self) -> Option<DecodedStream> {
+        match *self {
+            EncodedTrack::Video { stream, source, .. } => Some(DecodedStream {
+                index: stream,
+                codec: decoder_pick_codec(source),
+            }),
             EncodedTrack::Audio { .. } => None,
         }
     }
@@ -256,7 +274,8 @@ fn track_args(track: &EncodedTrack, n: usize) -> Vec<String> {
             stream,
             encode,
             source,
-        } => video_args(stream, encode, source, n),
+            written_hdr10,
+        } => video_args(stream, encode, source, written_hdr10, n),
     }
 }
 
@@ -344,8 +363,16 @@ fn flac_block_size(channels: u32, bits: u32) -> u32 {
 }
 
 /// The arguments of the `n`th video encode of an output. It encodes
-/// stream `stream` of the input, which the probe has as `source`
-fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -> Vec<String> {
+/// stream `stream` of the input, which the probe has as `source`. The
+/// stream gets `written_hdr10` in place of the values the decoder hands
+/// the encoder
+fn video_args(
+    stream: u64,
+    encode: VideoEncode,
+    source: &VideoTrack,
+    written_hdr10: Option<StaticHdr10>,
+    n: usize,
+) -> Vec<String> {
     let mut args = vec!["-map".to_owned(), format!("0:{stream}")];
     let ten_bit = encodes_10_bits(source);
     let level = encode_level(encode, source);
@@ -354,22 +381,23 @@ fn video_args(stream: u64, encode: VideoEncode, source: &VideoTrack, n: usize) -
     // by the frame rate and rounds their times again
     args.extend([format!("-fps_mode:v:{n}"), "passthrough".to_owned()]);
     args.extend([format!("-enc_time_base:v:{n}"), "demux".to_owned()]);
-    // x265 and SVT-AV1 write no RPUs of their own, whatever their default
-    // is. A GPU encoder writes none and has no such option
-    if !encode.encoder.on_gpu() {
-        args.extend([format!("-dolbyvision:v:{n}"), "0".to_owned()]);
-    }
+    args.extend(encoder_rpus_off(encode.encoder, n));
 
     // measure_filters reuses video_filters, so the side data, the format
     // and the upload stay out of it
     let mut filters = video_filters(encode, source);
-    filters.extend(half_display_filter(source));
+    filters.extend(static_side_data_filter(encode, source, written_hdr10));
     filters.extend(gpu_frame_filters(encode.encoder, ten_bit));
     if !filters.is_empty() {
         args.extend([format!("-filter:v:{n}"), filters.join(",")]);
     }
 
     args.extend(stream_metadata_args(encode, source, n));
+    args.extend(
+        cpu_encoder_params(encode, written_hdr10, n)
+            .into_iter()
+            .flatten(),
+    );
 
     args
 }
@@ -396,6 +424,35 @@ fn video_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
     filters
 }
 
+/// The filter that takes static HDR10 side data off the frames of the
+/// encode of `source`. An encode that `frames_lose_static_side_data` names
+/// loses the mastering display and the light level alike, when a pass
+/// gives its stream `written_hdr10`. Any other encode loses a display that
+/// is not whole (`half_display_filter`)
+fn static_side_data_filter(
+    encode: VideoEncode,
+    source: &VideoTrack,
+    written_hdr10: Option<StaticHdr10>,
+) -> Option<String> {
+    if !frames_lose_static_side_data(encode) || written_hdr10.is_none() {
+        return half_display_filter(source);
+    }
+
+    let deleted = ["MASTERING_DISPLAY_METADATA", "CONTENT_LIGHT_LEVEL"]
+        .map(|side_data| format!("sidedata=mode=delete:type={side_data}"));
+
+    Some(deleted.join(","))
+}
+
+/// Whether the frames of `encode` lose their static HDR10 side data when a
+/// pass writes other values into its stream. A GPU's AV1 does. Its encoder
+/// would write the frames' values into its av1C. That av1C would disagree
+/// with the frames the pass writes. ffmpeg's track entry of the encode then
+/// holds no light level
+pub(crate) fn frames_lose_static_side_data(encode: VideoEncode) -> bool {
+    encode.codec == VideoCodec::Av1 && encode.encoder.on_gpu()
+}
+
 /// The filter that takes the mastering display of `source` off the frames
 /// of its encode when the display is not whole. ffmpeg hands an encoder a
 /// display's primaries and its luminances apart. x265, SVT-AV1 and NVENC
@@ -405,30 +462,21 @@ fn half_display_filter(source: &VideoTrack) -> Option<String> {
     let values = source.static_values()?;
     let luminance = values.min_luminance.is_some() || values.max_luminance.is_some();
     let display = luminance || values.mastering_primaries.is_some();
-    let half = display && whole_mastering_display(source).is_none();
+    let half = display && whole_mastering_display(values).is_none();
 
     half.then(|| "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA".to_owned())
 }
 
-/// The mastering display of `source` that ffmpeg hands an encoder whole.
-/// ffmpeg reads a display's primaries from Matroska only with every
-/// coordinate above 0, and its luminances only with their floor, and
-/// their peak above it. `None` when `source` has no such display
-pub(crate) fn whole_mastering_display(source: &VideoTrack) -> Option<MasteringDisplay> {
-    let values = source.static_values()?;
+/// The mastering display of the static values `values`, when ffmpeg would
+/// hand it an encoder whole. ffmpeg reads a display's primaries from
+/// Matroska only with every coordinate above 0, and its luminances only
+/// with their floor, and their peak above it. `None` without such a
+/// display
+pub(crate) fn whole_mastering_display(values: Hdr10Info) -> Option<MasteringDisplay> {
     let primaries = values.mastering_primaries?;
     let (max_luminance, min_luminance) = (values.max_luminance?, values.min_luminance?);
-    let MasteringPrimaries {
-        red,
-        green,
-        blue,
-        white_point,
-    } = primaries;
-    let mut coordinates = [red, green, blue, white_point]
-        .into_iter()
-        .flat_map(|(x, y)| [x, y]);
     let whole = (min_luminance >= 0.0 && max_luminance > min_luminance)
-        && coordinates.all(|coordinate| coordinate > 0.0);
+        && primaries.coordinates().all(|coordinate| coordinate > 0.0);
 
     whole.then_some(MasteringDisplay {
         primaries,
@@ -567,10 +615,15 @@ pub(super) fn muxer(track: &EncodedTrack) -> &'static str {
             AudioCodec::Eac3 => "eac3",
             AudioCodec::Ac3 => "ac3",
         },
-        EncodedTrack::Video { encode, .. } => match encode.codec {
-            VideoCodec::Hevc => "hevc",
-            VideoCodec::Av1 => "ivf",
-        },
+        EncodedTrack::Video { encode, .. } => video_muxer(encode.codec),
+    }
+}
+
+/// The muxer of a bare stream of `codec`: Annex B for HEVC, IVF for AV1
+pub(super) fn video_muxer(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::Hevc => "hevc",
+        VideoCodec::Av1 => "ivf",
     }
 }
 
@@ -651,6 +704,7 @@ pub(crate) mod tests {
             stream: 0,
             encode: x265(18, X265Preset::Slow),
             source: &source,
+            written_hdr10: None,
         };
         let outputs = [EncodeOutput::Scratch {
             path: Path::new("scratch.mkv"),
@@ -710,6 +764,7 @@ pub(crate) mod tests {
             stream,
             encode: vulkan,
             source: &source,
+            written_hdr10: None,
         };
         let outputs = [EncodeOutput::Scratch {
             path: Path::new("scratch.mkv"),
@@ -791,7 +846,7 @@ pub(crate) mod tests {
         let delete = "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA";
 
         let whole = source(P3_1000_PROBED);
-        assert_eq!(whole_mastering_display(&whole), Some(P3_1000));
+        assert_eq!(whole_mastering_display(P3_1000_PROBED), Some(P3_1000));
         assert_eq!(half_display_filter(&whole), None);
 
         // ffmpeg reads no primaries with a coordinate of 0, and no luminance
@@ -821,9 +876,9 @@ pub(crate) mod tests {
             .into_iter()
             .flat_map(|half| encodes.map(|encode| (half, encode)));
         for (half, encode) in cases {
+            assert_eq!(whole_mastering_display(half), None, "{half:?}");
             let half = source(half);
-            assert_eq!(whole_mastering_display(&half), None, "{:?}", half.hdr10);
-            let args = video_args(0, encode, &half, 0);
+            let args = video_args(0, encode, &half, None, 0);
             let filters = args.iter().position(|arg| arg == "-filter:v:0");
             assert_eq!(
                 filters.map(|at| &args[at + 1][..]),
@@ -869,6 +924,7 @@ pub(crate) mod tests {
             stream: 0,
             encode: svt_av1,
             source: &picture,
+            written_hdr10: None,
         };
         let flac = encoded(1, encoding(AudioCodec::Flac, None), &truehd);
         let ac3 = encoded(1, encoding(AudioCodec::Ac3, Some(640)), &truehd);
@@ -914,6 +970,7 @@ pub(crate) mod tests {
                 stream: 0,
                 encode,
                 source: &picture,
+                written_hdr10: None,
             })
         };
         let hevc = x265(18, X265Preset::Slow);
@@ -1144,6 +1201,7 @@ pub(crate) mod tests {
             stream: 0,
             encode,
             source: &picture,
+            written_hdr10: None,
         };
         let outputs = [EncodeOutput::Stdout {
             tracks: vec![encoded(qsv_av1)],

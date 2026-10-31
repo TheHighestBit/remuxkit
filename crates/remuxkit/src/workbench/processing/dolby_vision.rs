@@ -1,9 +1,10 @@
 use iced::Center;
 use iced::widget::{Id, column, row};
-use remuxkit_core::changes::{area, enhancement, level6, profile};
+use remuxkit_core::changes::{TransformChange, area, level6, profile_and_layer};
 use remuxkit_core::probe::{DvProfile, Enhancement};
+use remuxkit_core::span::Role;
 use remuxkit_core::spec::{
-    ActiveArea, DolbyVision, DvTarget, HdrMetadataFiles, Intents, Level6, PeakSource, RpuSource,
+    ActiveArea, DvTarget, HdrMetadataFiles, Intents, KeptRpus, Level6, PeakSource, RpuSource,
     TrackRef,
 };
 
@@ -13,22 +14,24 @@ use crate::focus::Focus;
 use crate::theme::Element;
 use crate::workbench::Message;
 
-/// What the section shows and offers: the track's profile now, the RPU
-/// sources and targets it can pick, and the RPU the pass starts from
+/// What the section shows and offers: the track's profile now and the one
+/// it becomes, the RPU sources and targets it can pick, and the RPU the
+/// pass starts from
 pub(super) struct Facts {
     /// `None` for a track without Dolby Vision
     pub from: Option<DvProfile>,
     pub enhancement: Option<Enhancement>,
+    /// The Dolby Vision line of CHANGES for the track. `None` while the
+    /// profile and the layer stay. `None` too while the RPUs the pass starts
+    /// from are unknown, such as a file not yet read
+    pub change: Option<TransformChange>,
     /// The RPU sources the picker offers
     pub rpu_sources: Vec<RpuSourceChoice>,
     /// The targets of the set's source, `Keep` last
-    pub targets: Vec<DvTarget>,
-    /// The profile the pass starts from. `None` while no RPU is known: a
-    /// file that is being read or could not be read, or a track without
-    /// RPUs of its own
-    pub start_profile: Option<DvProfile>,
-    /// The enhancement layer of the RPU the pass starts from
-    pub start_enhancement: Option<Enhancement>,
+    pub targets: Vec<TargetChoice>,
+    /// The set target. It shows while the source does not offer it, such as
+    /// one set before a picked file was read
+    pub target: TargetChoice,
     pub active_area: Option<[u16; 4]>,
     pub level6: Option<Level6>,
     pub cm_v40: bool,
@@ -80,6 +83,48 @@ impl std::fmt::Display for RpuSourceChoice {
             RpuSourceChoice::GeneratedFile => "HDR10+ file…",
             RpuSourceChoice::GeneratedMeasured => "HDR10+ measured",
         })
+    }
+}
+
+/// A choice of the profile picker: a target under its name in the output
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TargetChoice {
+    target: DvTarget,
+    name: String,
+}
+
+impl TargetChoice {
+    /// `target` as the picker shows it beside `offered`, the targets it
+    /// offers. `name` gives a target's name in the output. `Keep` takes the
+    /// name of `kept_as`, the RPUs kept when the output's codec changes
+    /// their profile. A P8.1 track's `Keep` reads `P10.1` under an AV1
+    /// encode. It reads `keep` while another of `offered` has that name,
+    /// such as a P8.4 track's conversion to `P10.4`, or a mapped P8.1
+    /// track's conversion to `P10.1 mapped`
+    pub(super) fn new(
+        target: DvTarget,
+        offered: &[DvTarget],
+        kept_as: Option<KeptRpus>,
+        name: impl Fn(DvTarget) -> String,
+    ) -> TargetChoice {
+        let taken = |kept: &String| {
+            (offered.iter()).any(|&other| other != DvTarget::Keep && name(other) == *kept)
+        };
+        let kept_as = kept_as
+            .map(|kept| kept.to_string())
+            .filter(|kept| !taken(kept));
+        let name = match (target, kept_as) {
+            (DvTarget::Keep, Some(kept_as)) => kept_as,
+            _ => name(target),
+        };
+
+        TargetChoice { target, name }
+    }
+}
+
+impl std::fmt::Display for TargetChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
     }
 }
 
@@ -174,7 +219,7 @@ const CLL: Id = Id::new("processing.dolby_vision.cll");
 const FALL: Id = Id::new("processing.dolby_vision.fall");
 
 /// The Dolby Vision section: the switch, the name, the profile the track
-/// has or becomes, and the RPU extraction.
+/// has or becomes, and the RPU extraction
 pub(super) fn view<'a>(
     track: TrackRef,
     facts: Facts,
@@ -185,24 +230,25 @@ pub(super) fn view<'a>(
 ) -> Element<'a, Message> {
     let video = intents.and_then(Intents::video);
     let on = video.is_some_and(|v| v.dolby_vision.is_some());
-    let dv = video
-        .and_then(|v| v.dolby_vision.clone())
-        .unwrap_or_default();
     let edit = move |edit| Message::VideoEdit(track, edit);
-
-    let mut body = column![super::header(
+    let header = super::header(
         focus,
         SWITCH,
         "Dolby Vision",
         on,
         move |on| edit(VideoEdit::DolbyVision(on)),
-        summary(on, &dv, &facts),
+        summary(&facts),
         extract,
-    )]
-    .spacing(8);
+    );
+
+    let mut body = column![header].spacing(8);
     if !on {
         return super::section(body, on);
     }
+
+    let dv = video
+        .and_then(|v| v.dolby_vision.clone())
+        .unwrap_or_default();
 
     // a track with no RPUs, no HDR10+ and a picture that cannot be measured
     // starts with none chosen
@@ -239,9 +285,9 @@ pub(super) fn view<'a>(
     let target = super::picker(
         focus,
         TARGET,
-        facts.targets.clone(),
-        Some(dv.target),
-        move |target| edit(VideoEdit::Target(target)),
+        facts.targets,
+        Some(facts.target),
+        move |choice| edit(VideoEdit::Target(choice.target)),
     );
     body = body.push(super::labelled("Profile", target));
     // none leaves nothing to edit
@@ -361,92 +407,24 @@ pub(super) fn view<'a>(
     super::section(body, on)
 }
 
-/// The profile the track has, and the one it becomes while the section
-/// changes it. A track without Dolby Vision reads `none`
-fn summary(on: bool, dv: &DolbyVision, facts: &Facts) -> String {
-    let none = || "none".to_owned();
-    let was = facts
-        .from
-        .map_or_else(none, |p| named(p, facts.enhancement));
-    let Some(start) = facts.start_profile.filter(|_| on) else {
-        return was;
+/// The header's line: the profiles of the Dolby Vision line of CHANGES for
+/// the track, such as `P8.1 → P10.1`. Without that line, the track reads
+/// as it is. A track without Dolby Vision reads `none`
+pub(super) fn summary(facts: &Facts) -> String {
+    let Some(change) = &facts.change else {
+        let none = || "none".to_owned();
+        return (facts.from).map_or_else(none, |p| profile_and_layer(p, facts.enhancement));
     };
-    let to = dv.target.profile(start);
-    let to_layer = dv.target.enhancement(facts.start_enhancement);
-    if (to, to_layer) == (facts.from, facts.enhancement) {
-        return was;
-    }
 
-    let becomes = to.map_or_else(none, |p| named(p, to_layer));
-    format!("{was} → {becomes}")
-}
-
-/// `P7 FEL`, or the profile alone
-fn named(p: DvProfile, layer: Option<Enhancement>) -> String {
-    match layer {
-        Some(layer) => format!("{} {}", profile(p), enhancement(layer)),
-        None => profile(p),
-    }
+    (change.spans().into_iter())
+        .filter(|span| span.role == Role::DolbyVision)
+        .map(|span| span.text)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn facts() -> Facts {
-        Facts {
-            from: Some(DvProfile::P7),
-            enhancement: Some(Enhancement::Fel),
-            rpu_sources: vec![RpuSourceChoice::Track, RpuSourceChoice::File],
-            targets: vec![DvTarget::Profile81, DvTarget::Mel, DvTarget::Keep],
-            start_profile: Some(DvProfile::P7),
-            start_enhancement: Some(Enhancement::Fel),
-            active_area: Some([0, 0, 280, 280]),
-            level6: None,
-            cm_v40: true,
-        }
-    }
-
-    #[test]
-    fn the_summary_names_what_the_track_is_and_becomes() {
-        let target = |target| DolbyVision {
-            target,
-            ..DolbyVision::default()
-        };
-        assert_eq!(summary(false, &DolbyVision::default(), &facts()), "P7 FEL");
-        assert_eq!(summary(true, &target(DvTarget::Keep), &facts()), "P7 FEL");
-        assert_eq!(
-            summary(true, &target(DvTarget::Profile81), &facts()),
-            "P7 FEL → P8.1"
-        );
-        assert_eq!(
-            summary(true, &target(DvTarget::Mel), &facts()),
-            "P7 FEL → P7 MEL"
-        );
-        assert_eq!(
-            summary(true, &target(DvTarget::Removed), &facts()),
-            "P7 FEL → none"
-        );
-
-        // RPUs generated for a track without Dolby Vision
-        let hdr10 = Facts {
-            from: None,
-            enhancement: None,
-            start_profile: Some(DvProfile::P8 { compat_id: 1 }),
-            start_enhancement: None,
-            ..facts()
-        };
-        assert_eq!(summary(false, &target(DvTarget::Keep), &hdr10), "none");
-        assert_eq!(
-            summary(true, &target(DvTarget::Keep), &hdr10),
-            "none → P8.1"
-        );
-        let unread = Facts {
-            start_profile: None,
-            ..hdr10
-        };
-        assert_eq!(summary(true, &target(DvTarget::Keep), &unread), "none");
-    }
 
     #[test]
     fn the_picker_reads_the_area() {

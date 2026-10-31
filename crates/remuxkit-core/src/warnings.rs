@@ -1,13 +1,19 @@
 use std::fmt;
 
+use crate::backends::ffmpeg::whole_mastering_display;
 use crate::cover::is_cover_name;
+use crate::ops::source_of_encode::source_of_encode;
 use crate::plan::PlanContext;
 use crate::probe::display::format_duration;
-use crate::probe::{DvProfile, HdrFormat, MediaInfo, SpatialAudio, TrackKind};
+use crate::probe::{
+    ContainerInfo, DvProfile, HdrFormat, MediaInfo, SpatialAudio, TrackKind, VideoTrack,
+};
 use crate::spec::{
-    AudioCodec, AudioIntents, DvTarget, Intents, RemuxSpec, RpuSource, TrackRef, VideoCodec,
-    attachment_name, encode_carries_dynamic_metadata, fel_expands_brightness, has_bakeable_layers,
-    has_hdr10plus,
+    AudioCodec, AudioIntents, DvTarget, ExtractRef, Hdr10Plus, Intents, RemuxSpec, RpuSource,
+    TrackRef, TrackSelection, VideoCodec, VideoIntents, attachment_name, bakes_fel,
+    carries_hdr10plus, carries_rpu, container_refuses_encode, encode_carries_dynamic_metadata,
+    fel_expands_brightness, has_bakeable_layers, has_dolby_vision, has_hdr10plus, ipt_picture,
+    unread_hdr10plus_version,
 };
 
 /// How far a borrowed track's length may stray from the input's before it
@@ -61,24 +67,32 @@ pub enum Warning {
         dialnorm: i8,
         to: AudioCodec,
     },
-    /// A video track with Dolby Vision or HDR10+ encoded where the pass
-    /// cannot carry them across: to AV1, or from a track the pass does
-    /// not read
+    /// A video track whose Dolby Vision or HDR10+ the output leaves out.
+    /// An encode may not carry them across. A WebM file holds no Dolby
+    /// Vision record
     DynamicMetadataLost {
         track: TrackRef,
         lost: DynamicMetadata,
-        to: VideoCodec,
+        cause: MetadataLossCause,
     },
+    /// An AV1 track given HDR10+ but no mastering display: an encode to
+    /// AV1, or a JSON written into an AV1 track. HDR10+ AV1 2.1 asks for
+    /// one, in a paragraph that AOM's open issues question
+    Av1Hdr10PlusWithoutMasteringDisplay { track: TrackRef },
     /// A profile 7 track written without its FEL and with no encode to bake
     /// it in. The FEL makes the picture brighter than the base layer
     BrighterFelDropped {
         track: TrackRef,
         by: FelDroppedBy,
-        /// Whether an HEVC encode of the track could bake the FEL in. A
+        /// Whether an encode of the track could bake the FEL in. A
         /// bake composes the layers by the track's own RPUs. It converts
         /// them to 8.1. False for other RPUs and for another target
         bakeable: bool,
     },
+    /// A P5 or P10.0 track written without its Dolby Vision. Its picture is
+    /// IPT, which shows in wrong colours without it. `picture` is the
+    /// track's profile
+    IptPictureLosesDolbyVision { track: TrackRef, picture: DvProfile },
 }
 
 /// What leaves a track's FEL out of its output
@@ -88,6 +102,24 @@ pub enum FelDroppedBy {
     Conversion(DvTarget),
     /// RPUs from a file, or generated ones, in place of the track's own
     ReplacedRpus,
+}
+
+/// Why an encode leaves a track's dynamic HDR metadata behind
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataLossCause {
+    /// The pass reads the metadata only out of an HEVC or AV1 track of a
+    /// Matroska file
+    UnreadSource,
+    /// The output is a WebM file. mkvmerge writes no Dolby Vision record
+    /// into one. An encode leaves the track's own RPUs out of it too
+    Webm,
+    /// The output is a WebM file, and the track's encode is extracted beside
+    /// it. The encode is carried once, so its extraction leaves the track's
+    /// own RPUs out too
+    WebmAndItsExtraction,
+    /// The track's HDR10+ is at this application version. The pass finds
+    /// version 1 alone
+    Hdr10PlusVersion(u8),
 }
 
 /// The dynamic HDR metadata a video track has
@@ -125,7 +157,9 @@ impl Warning {
             | Warning::Downmixed { track, .. }
             | Warning::DialnormLost { track, .. }
             | Warning::DynamicMetadataLost { track, .. }
-            | Warning::BrighterFelDropped { track, .. } => Some(*track),
+            | Warning::Av1Hdr10PlusWithoutMasteringDisplay { track }
+            | Warning::BrighterFelDropped { track, .. }
+            | Warning::IptPictureLosesDolbyVision { track, .. } => Some(*track),
             Warning::CoverNaming { .. } | Warning::NameClash { .. } | Warning::NoDefaultAudio => {
                 None
             }
@@ -141,7 +175,9 @@ impl Warning {
             | Warning::Downmixed { .. }
             | Warning::DialnormLost { .. }
             | Warning::DynamicMetadataLost { .. }
+            | Warning::Av1Hdr10PlusWithoutMasteringDisplay { .. }
             | Warning::BrighterFelDropped { .. }
+            | Warning::IptPictureLosesDolbyVision { .. }
             | Warning::NoDefaultAudio => None,
             Warning::CoverNaming { id, .. } | Warning::NameClash { id, .. } => Some(*id),
         }
@@ -193,7 +229,7 @@ impl Warning {
                 to.probe_name(),
                 i16::from(*dialnorm) + 31
             ),
-            Warning::DynamicMetadataLost { lost, to, .. } => {
+            Warning::DynamicMetadataLost { lost, cause, .. } => {
                 let names = lost.names();
                 let list = match &names[..] {
                     [rest @ .., last] if !rest.is_empty() => {
@@ -201,20 +237,31 @@ impl Warning {
                     }
                     _ => names.concat(),
                 };
-                let reason = match (to.carries_dynamic_metadata(), names.len()) {
-                    (true, 1) => {
-                        "an encode carries it only from an HEVC track of a Matroska file".to_owned()
-                    }
-                    (true, _) => {
-                        "an encode carries them only from an HEVC track of a Matroska file"
-                            .to_owned()
-                    }
-                    (false, 1) => format!("{to} does not carry it here"),
-                    (false, 2) => format!("{to} carries neither here"),
-                    (false, _) => format!("{to} carries none of them here"),
+                let them = if names.len() == 1 { "it" } else { "them" };
+                let webm = "a WebM file holds no Dolby Vision record";
+                let (beside, reason) = match cause {
+                    MetadataLossCause::UnreadSource => (
+                        "",
+                        format!(
+                            "an encode carries {them} only from an HEVC or AV1 track of a Matroska file"
+                        ),
+                    ),
+                    MetadataLossCause::Webm => ("", webm.to_owned()),
+                    MetadataLossCause::WebmAndItsExtraction => (
+                        ", in its extraction too",
+                        format!("{webm}, and the two share one encode"),
+                    ),
+                    MetadataLossCause::Hdr10PlusVersion(version) => (
+                        "",
+                        format!("it is at application version {version}, and only version 1 is read"),
+                    ),
                 };
 
-                format!("loses its {list}: {reason}")
+                format!("loses its {list}{beside}: {reason}")
+            }
+            Warning::Av1Hdr10PlusWithoutMasteringDisplay { .. } => {
+                "writes HDR10+ into AV1 without a mastering display, which HDR10+ in AV1 asks for"
+                    .to_owned()
             }
             Warning::BrighterFelDropped { by, bakeable, .. } => {
                 let cause = match by {
@@ -229,6 +276,10 @@ impl Warning {
 
                 format!("loses the brightness its FEL adds: {cause} drops the FEL{bake}")
             }
+            Warning::IptPictureLosesDolbyVision { picture, .. } => format!(
+                "loses its Dolby Vision: its {} picture is IPT, which shows in wrong colours without it",
+                crate::changes::profile(*picture)
+            ),
         }
     }
 }
@@ -250,7 +301,9 @@ impl fmt::Display for Warning {
                 write!(f, "{} #{track} {}", TrackKind::Audio, self.detail())
             }
             Warning::DynamicMetadataLost { track, .. }
-            | Warning::BrighterFelDropped { track, .. } => {
+            | Warning::Av1Hdr10PlusWithoutMasteringDisplay { track }
+            | Warning::BrighterFelDropped { track, .. }
+            | Warning::IptPictureLosesDolbyVision { track, .. } => {
                 write!(f, "{} #{track} {}", TrackKind::Video, self.detail())
             }
         }
@@ -263,7 +316,9 @@ pub fn warnings(spec: &RemuxSpec, context: &PlanContext) -> Vec<Warning> {
     let mut out = duration_gaps(spec, probes);
     out.extend(encode_losses(spec, probes));
     out.extend(dynamic_metadata_losses(spec, probes));
+    out.extend(av1_hdr10plus_without_mastering_display(spec, probes));
     out.extend(brighter_fel_drops(spec, probes));
+    out.extend(ipt_pictures_losing_dolby_vision(spec, probes));
     // the attachment set only matters where a container is written
     if spec.destination.writes_container() {
         out.extend(no_default_audio(spec, probes));
@@ -371,40 +426,133 @@ fn encode_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     out
 }
 
-/// The Dolby Vision and the HDR10+ each video encode leaves behind. The
-/// pass carries them only into HEVC, and only from an HEVC track of a
-/// Matroska file. The track's HDR format and its first frame say what it
-/// has. The probe reads no RPU out of an MP4 file
+/// The Dolby Vision and the HDR10+ each video track the output keeps or
+/// encodes leaves behind. The pass carries them across an encode only from
+/// an HEVC or AV1 track of a Matroska file. The track's HDR format and its
+/// first frame say what it has. The probe reads no RPU out of an MP4 file.
+/// mkvmerge writes no Dolby Vision record into a WebM file, so an encode
+/// leaves the track's own RPUs out of one, and out of the encode's
+/// extraction beside it. Validation refuses a copy with Dolby Vision into
+/// one. An encode carries the track's own HDR10+ only at version 1. A
+/// Dolby Vision intent stops the WebM loss, and an HDR10+ intent stops the
+/// version loss. An IPT picture's own warning names the loss of its Dolby
+/// Vision
 fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let mut out = Vec::new();
+    for track in kept_or_transformed(spec) {
+        let Some(probe) = probes.get(track.source) else {
+            continue;
+        };
+        let Some(video) = probe.video(track.id) else {
+            continue;
+        };
+        let set = spec.transform(track).and_then(Intents::video);
+        // a copy keeps the track's metadata
+        let Some(encode) = set.and_then(|set| set.encode) else {
+            continue;
+        };
+
+        // validation refuses an encode of a file whose video takes none
+        if container_refuses_encode(set, &probe.container) {
+            continue;
+        }
+
+        let profile = video.hdr.dolby_vision_profile();
+        let ipt_warned =
+            ipt_picture_losing_dolby_vision(spec, track, set, video, &probe.container).is_some();
+        let has = DynamicMetadata {
+            dolby_vision: has_dolby_vision(video) && !ipt_warned,
+            enhancement_layer: profile == Some(DvProfile::P7)
+                || video.rpu.is_some_and(|rpu| rpu.profile == 7),
+            hdr10plus: video.hdr == HdrFormat::Hdr10Plus || has_hdr10plus(video),
+        };
+        let mut warn = |lost: DynamicMetadata, cause| {
+            out.push(Warning::DynamicMetadataLost { track, lost, cause });
+        };
+        if !encode_carries_dynamic_metadata(video, set, &probe.container) {
+            if has.dolby_vision || has.hdr10plus {
+                warn(has, MetadataLossCause::UnreadSource);
+            }
+            continue;
+        }
+
+        let dolby_vision_intent = set.and_then(|set| set.dolby_vision.as_ref());
+        let into_webm = spec.keeps_in_webm(track);
+        if has.dolby_vision && into_webm && dolby_vision_intent.is_none() {
+            // a bake keeps the picture the enhancement layer composes
+            let baked = bakes_fel(encode, video, &probe.container);
+            let rpus = DynamicMetadata {
+                hdr10plus: false,
+                enhancement_layer: has.enhancement_layer && !baked,
+                ..has
+            };
+            let extracted = (spec.extracts.iter()).any(|e| e.subject() == ExtractRef::Track(track));
+            let cause = match extracted {
+                true => MetadataLossCause::WebmAndItsExtraction,
+                false => MetadataLossCause::Webm,
+            };
+            warn(rpus, cause);
+        }
+
+        let hdr10plus_intent = set.and_then(|set| set.hdr10plus.as_ref());
+        if hdr10plus_intent.is_none()
+            && let Some(version) = unread_hdr10plus_version(video)
+        {
+            let hdr10plus = DynamicMetadata {
+                dolby_vision: false,
+                enhancement_layer: false,
+                ..has
+            };
+            warn(hdr10plus, MetadataLossCause::Hdr10PlusVersion(version));
+        }
+    }
+
+    out
+}
+
+/// The AV1 tracks given HDR10+ in a stream without a mastering display:
+/// the AV1 encodes that carry HDR10+, and the AV1 tracks a JSON or a
+/// measurement is written into. Such a track is kept, or extracted as a
+/// file of its own. An encode writes the display that ffmpeg hands its
+/// encoder whole.
+/// An encode also writes a display from the L6 of the RPUs it carries,
+/// SVT-AV1 as an option and a GPU's encode through a pass. A bake writes
+/// the composed picture's display. A track without an encode keeps its own
+/// mastering display
+fn av1_hdr10plus_without_mastering_display(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = Vec::new();
     for t in &spec.transforms {
         let Some(set) = t.intents.video() else {
             continue;
         };
-        let (Some(encode), Some(probe)) = (set.encode, probes.get(t.track.source)) else {
+        let Some(probe) = probes.get(t.track.source) else {
             continue;
         };
         let Some(video) = probe.video(t.track.id) else {
             continue;
         };
-        if encode_carries_dynamic_metadata(video, Some(set), &probe.container) {
-            continue;
-        }
 
-        let profile = video.hdr.dolby_vision_profile();
-        let first_frame_has_rpu = video.bitstream.as_ref().is_some_and(|frame| frame.dv_rpu);
-        let lost = DynamicMetadata {
-            dolby_vision: profile.is_some() || video.rpu.is_some() || first_frame_has_rpu,
-            enhancement_layer: profile == Some(DvProfile::P7)
-                || video.rpu.is_some_and(|rpu| rpu.profile == 7),
-            hdr10plus: video.hdr == HdrFormat::Hdr10Plus || has_hdr10plus(video),
+        let hdr10plus_into_av1 = match set.encode {
+            Some(encode) => {
+                encode.codec == VideoCodec::Av1
+                    && carries_hdr10plus(video, Some(set), &probe.container)
+            }
+            // the track's own HDR10+ stays as it was without an encode. An
+            // extraction of the metadata alone writes no stream
+            None => {
+                VideoCodec::of(video) == Some(VideoCodec::Av1)
+                    && matches!(
+                        set.hdr10plus,
+                        Some(Hdr10Plus::File(_) | Hdr10Plus::Measured)
+                    )
+                    && spec.writes_stream(t.track)
+            }
         };
-        if lost.dolby_vision || lost.hdr10plus {
-            out.push(Warning::DynamicMetadataLost {
-                track: t.track,
-                lost,
-                to: encode.codec,
-            });
+        let into_webm = spec.keeps_in_webm(t.track);
+        let encoded_from = source_of_encode(&t.intents, video, &probe.container, into_webm);
+        let display = (encoded_from.static_values()).and_then(whole_mastering_display);
+        if hdr10plus_into_av1 && display.is_none() {
+            out.push(Warning::Av1Hdr10PlusWithoutMasteringDisplay { track: t.track });
         }
     }
 
@@ -414,8 +562,8 @@ fn dynamic_metadata_losses(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warnin
 /// The FELs the spec leaves out of the output where each makes its
 /// track's picture brighter. A conversion to 8.1 or to a MEL leaves the
 /// FEL out. RPUs that are not the track's own leave it out too. A track
-/// with an encode gets no warning here. An HEVC encode of a track with
-/// both layers bakes its FEL unless the user picks the base layer
+/// with an encode gets no warning here. An encode of a track with both
+/// layers bakes its FEL unless the user picks the base layer
 fn brighter_fel_drops(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     let mut out = Vec::new();
     for t in &spec.transforms {
@@ -453,6 +601,64 @@ fn brighter_fel_drops(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
     }
 
     out
+}
+
+/// The P5 and P10.0 tracks the spec writes without their Dolby Vision
+fn ipt_pictures_losing_dolby_vision(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Warning> {
+    let mut out = Vec::new();
+    for track in kept_or_transformed(spec) {
+        let Some(probe) = probes.get(track.source) else {
+            continue;
+        };
+        let Some(video) = probe.video(track.id) else {
+            continue;
+        };
+        let set = spec.transform(track).and_then(Intents::video);
+        if let Some(picture) =
+            ipt_picture_losing_dolby_vision(spec, track, set, video, &probe.container)
+        {
+            out.push(Warning::IptPictureLosesDolbyVision { track, picture });
+        }
+    }
+
+    out
+}
+
+/// The profile of `video` when its picture is IPT and the spec writes its
+/// stream without its Dolby Vision. Such a picture shows in wrong colours.
+/// `set` holds the track's intents. `container` is the file the track is
+/// in. A removal leaves the RPUs out. So does an encode that does not carry
+/// them. Validation refuses a copy with them into WebM. RPUs from a file
+/// replace the track's own, so the stream keeps RPUs. Validation refuses
+/// an encode of a file whose video takes none (neither Matroska nor MP4),
+/// which loses nothing
+fn ipt_picture_losing_dolby_vision(
+    spec: &RemuxSpec,
+    track: TrackRef,
+    set: Option<&VideoIntents>,
+    video: &VideoTrack,
+    container: &ContainerInfo,
+) -> Option<DvProfile> {
+    let picture = ipt_picture(video)?;
+    if container_refuses_encode(set, container) {
+        return None;
+    }
+
+    let into_webm = spec.keeps_in_webm(track);
+    // an HDR10+ intent alone leaves the track's RPUs as they are
+    let changes_rpus = set.is_some_and(|set| set.encode.is_some() || set.dolby_vision.is_some());
+    let carried = carries_rpu(video, set, container, into_webm);
+    let lost = changes_rpus && !carried;
+
+    (lost && spec.writes_stream(track)).then_some(picture)
+}
+
+/// The tracks the spec keeps or transforms, each once
+fn kept_or_transformed(spec: &RemuxSpec) -> impl Iterator<Item = TrackRef> + '_ {
+    let untransformed = (spec.tracks.iter().map(TrackSelection::track_ref))
+        .filter(|&track| spec.transform(track).is_none());
+
+    spec.transforms.iter().map(|t| t.track).chain(untransformed)
 }
 
 /// Kept image attachments players will not find
@@ -668,9 +874,10 @@ mod tests {
     fn a_video_encode_is_warned_of_the_dynamic_metadata_it_leaves_behind() {
         use crate::probe::BitstreamInfo;
         use crate::spec::{
-            Preset, TrackTransform, VideoEncode, VideoEncoder, VideoIntents, X265Preset,
+            DolbyVision, Extraction, Hdr10Plus, Preset, TrackTransform, VideoEncode, VideoEncoder,
+            VideoIntents, X265Preset,
         };
-        use crate::testing::{dolby_vision_7, hdr10, matroska_info};
+        use crate::testing::{as_av1_track, brighter_fel, dolby_vision_7, hdr10, matroska_info};
         let encoded_to = |codec| {
             let preset = match codec {
                 VideoCodec::Hevc => Preset::X265(X265Preset::Slow),
@@ -694,52 +901,110 @@ mod tests {
                 }),
             }
         };
-        let lines = |probe: &MediaInfo, codec| -> Vec<String> {
+        // the loss warnings of `spec` on `probe`
+        let losses = |spec: &RemuxSpec, probe: &MediaInfo| -> Vec<Warning> {
+            let found = warnings(spec, &plan_context(probe));
+            let lost = |warning: &Warning| matches!(warning, Warning::DynamicMetadataLost { .. });
+            found.into_iter().filter(lost).collect()
+        };
+        // the warning that track 0 loses each kind passed as true, for
+        // `cause`
+        let loss = |dolby_vision, enhancement_layer, hdr10plus, cause| {
+            let lost = DynamicMetadata {
+                dolby_vision,
+                enhancement_layer,
+                hdr10plus,
+            };
+            [Warning::DynamicMetadataLost {
+                track: TrackRef::input(0),
+                lost,
+                cause,
+            }]
+        };
+        // `output` keeps the track, its encode given `set`
+        let losses_of = |probe: &MediaInfo, set: VideoIntents, output: &str| {
+            let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", output);
+            spec.transforms = vec![TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(set),
+            }];
+            losses(&spec, probe)
+        };
+        let encoded = |codec| encoded_to(codec).intents.video().unwrap().clone();
+        let losses_of_encode =
+            |probe: &MediaInfo, codec| losses_of(probe, encoded(codec), "out.mkv");
+        // an extracted encode runs through mkvmerge
+        let losses_through_mkvmerge = |probe: &MediaInfo, codec| {
             let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
             spec.transforms = vec![encoded_to(codec)];
-            let found = warnings(&spec, &plan_context(probe));
-            found.iter().map(ToString::to_string).collect()
+            spec.extracts = vec![Extraction::track(TrackRef::input(0), "in.ivf")];
+            losses(&spec, probe)
         };
-        let with_hdr10plus = |mut track: Track| {
+        let with_hdr10plus_at = |version, mut track: Track| {
             if let Track::Video(video) = &mut track {
                 video.bitstream = Some(BitstreamInfo {
                     hdr10plus: true,
+                    hdr10plus_version: Some(version),
                     ..BitstreamInfo::default()
                 });
             }
             track
         };
 
-        // the pass carries HDR10+ into HEVC
-        let plus = matroska_info(vec![with_hdr10plus(hdr10(0))]);
-        assert!(lines(&plus, VideoCodec::Hevc).is_empty());
+        // the pass carries both into either codec, on either route. It
+        // carries HDR10+ out of an AV1 track too
+        let all = matroska_info(vec![with_hdr10plus_at(1, dolby_vision_7(0))]);
+        let mut av1 = matroska_info(vec![with_hdr10plus_at(1, hdr10(0))]);
+        if let Track::Video(video) = &mut av1.tracks[0] {
+            as_av1_track(video);
+        }
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+            for source in [&all, &av1] {
+                assert_eq!(losses_of_encode(source, codec), [], "{codec}");
+                assert_eq!(losses_through_mkvmerge(source, codec), [], "{codec}");
+            }
+        }
+
+        // a WebM file takes the HDR10+ and not the track's own RPUs. A
+        // removal asks for that loss
         assert_eq!(
-            lines(&plus, VideoCodec::Av1),
-            ["video #0 loses its HDR10+: AV1 does not carry it here"]
+            losses_of(&all, encoded(VideoCodec::Av1), "out.webm"),
+            loss(true, true, false, MetadataLossCause::Webm)
         );
-        let p7 = matroska_info(vec![dolby_vision_7(0)]);
+        let removed = VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Removed,
+                ..DolbyVision::default()
+            }),
+            ..encoded(VideoCodec::Av1)
+        };
+        assert!(losses_of(&all, removed, "out.webm").is_empty());
+        // a bake keeps the picture the enhancement layer composes
+        let fel = matroska_info(vec![brighter_fel(0)]);
         assert_eq!(
-            lines(&p7, VideoCodec::Av1),
-            ["video #0 loses its Dolby Vision and enhancement layer: AV1 carries neither here"]
+            losses_of(&fel, encoded(VideoCodec::Av1), "out.webm"),
+            loss(true, false, false, MetadataLossCause::Webm)
         );
-        let all = matroska_info(vec![with_hdr10plus(dolby_vision_7(0))]);
+
+        // the pass finds HDR10+ at version 1 alone. A drop asks for the loss
+        let version_0 = matroska_info(vec![with_hdr10plus_at(0, hdr10(0))]);
         assert_eq!(
-            lines(&all, VideoCodec::Av1),
-            [
-                "video #0 loses its Dolby Vision, enhancement layer and HDR10+: AV1 carries none of them here"
-            ]
+            losses_of_encode(&version_0, VideoCodec::Hevc),
+            loss(false, false, true, MetadataLossCause::Hdr10PlusVersion(0))
         );
-        // a picture without dynamic metadata loses nothing
-        assert!(lines(&matroska_info(vec![hdr10(0)]), VideoCodec::Av1).is_empty());
+        let dropped = VideoIntents {
+            hdr10plus: Some(Hdr10Plus::Drop),
+            ..encoded(VideoCodec::Av1)
+        };
+        assert!(losses_of(&version_0, dropped, "out.mkv").is_empty());
+        let plus = matroska_info(vec![with_hdr10plus_at(1, hdr10(0))]);
 
         // nothing reads them out of an MP4 file
         let mut mp4 = plus;
         mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
         assert_eq!(
-            lines(&mp4, VideoCodec::Hevc),
-            [
-                "video #0 loses its HDR10+: an encode carries it only from an HEVC track of a Matroska file"
-            ]
+            losses_of_encode(&mp4, VideoCodec::Hevc),
+            loss(false, false, true, MetadataLossCause::UnreadSource)
         );
         let mut spec = RemuxSpec::keeping_all(&mp4, "in.mp4", "out.mkv");
         spec.transforms = vec![encoded_to(VideoCodec::Hevc)];
@@ -752,11 +1017,235 @@ mod tests {
     }
 
     #[test]
+    fn an_encode_into_webm_extracted_beside_it_is_warned_of_both_losses() {
+        use crate::spec::{Extraction, TrackTransform, VideoIntents};
+        use crate::testing::{matroska_info, svt_av1_encode, wide_pq_dolby_vision};
+
+        let p81 = DvProfile::P8 { compat_id: 1 };
+        let probe = matroska_info(vec![wide_pq_dolby_vision(0, p81, 8, None)]);
+        let causes = |extracted: bool| {
+            let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.webm");
+            spec.transforms = vec![TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(VideoIntents {
+                    encode: Some(svt_av1_encode()),
+                    ..VideoIntents::default()
+                }),
+            }];
+            if extracted {
+                spec.extracts = vec![Extraction::track(TrackRef::input(0), "in.ivf")];
+            }
+
+            let found = warnings(&spec, &plan_context(&probe)).into_iter();
+            let causes = found.filter_map(|warning| match warning {
+                Warning::DynamicMetadataLost { cause, .. } => Some(cause),
+                _ => None,
+            });
+            causes.collect::<Vec<_>>()
+        };
+
+        // the encode is carried once, for the WebM and its extraction
+        assert_eq!(causes(false), [MetadataLossCause::Webm]);
+        assert_eq!(causes(true), [MetadataLossCause::WebmAndItsExtraction]);
+    }
+
+    #[test]
+    fn hdr10plus_into_av1_without_a_mastering_display_is_warned_of() {
+        use std::slice::from_ref;
+
+        use crate::probe::{BitstreamInfo, DvProfile, Hdr10Info};
+        use crate::spec::{
+            Destination, DolbyVision, Extraction, Hdr10Plus, TrackTransform, VideoIntents,
+        };
+        use crate::static_hdr10::tests::{LEVEL6_1000, P3_1000_PROBED, P3_D65};
+        use crate::testing::{
+            as_av1_track, brighter_fel, hdr10, matroska_info, qsv_av1_encode, svt_av1_encode,
+            wide_pq_dolby_vision, x265_encode,
+        };
+
+        let hdr10plus = |mastered: bool| {
+            let mut track = hdr10(0);
+            if let Track::Video(video) = &mut track {
+                video.bitstream = Some(BitstreamInfo {
+                    hdr10plus: true,
+                    hdr10plus_version: Some(1),
+                    ..BitstreamInfo::default()
+                });
+                video.hdr10 = mastered.then_some(P3_1000_PROBED);
+            }
+            matroska_info(vec![track])
+        };
+        let svt_av1 = svt_av1_encode();
+        let without_display = |warning: &Warning| {
+            matches!(warning, Warning::Av1Hdr10PlusWithoutMasteringDisplay { .. })
+        };
+        let found = |probe: &MediaInfo, set: VideoIntents| {
+            let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
+            spec.transforms = vec![TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(set),
+            }];
+            let found = warnings(&spec, &plan_context(probe));
+            found
+                .into_iter()
+                .filter(without_display)
+                .collect::<Vec<_>>()
+        };
+        let encoded = |encode| VideoIntents {
+            encode: Some(encode),
+            ..VideoIntents::default()
+        };
+
+        let warned = Warning::Av1Hdr10PlusWithoutMasteringDisplay {
+            track: TrackRef::input(0),
+        };
+        assert_eq!(
+            found(&hdr10plus(false), encoded(svt_av1)),
+            from_ref(&warned)
+        );
+        assert_eq!(found(&hdr10plus(true), encoded(svt_av1)), []);
+        assert_eq!(found(&hdr10plus(false), encoded(x265_encode())), []);
+        let dropped = VideoIntents {
+            hdr10plus: Some(Hdr10Plus::Drop),
+            ..encoded(svt_av1)
+        };
+        assert_eq!(found(&hdr10plus(false), dropped), []);
+
+        // a JSON written into an AV1 track without an encode. The track's
+        // own HDR10+ stays as it was
+        let in_av1 = |mastered| {
+            let mut probe = hdr10plus(mastered);
+            if let Track::Video(video) = &mut probe.tracks[0] {
+                as_av1_track(video);
+            }
+            probe
+        };
+        let json = VideoIntents {
+            hdr10plus: Some(Hdr10Plus::File("in.json".into())),
+            ..VideoIntents::default()
+        };
+        assert_eq!(found(&in_av1(false), json.clone()), from_ref(&warned));
+        assert_eq!(found(&in_av1(true), json.clone()), []);
+        assert_eq!(found(&hdr10plus(false), json.clone()), []);
+        // and a measurement, as a JSON
+        let measured = VideoIntents {
+            hdr10plus: Some(Hdr10Plus::Measured),
+            ..VideoIntents::default()
+        };
+        assert_eq!(found(&in_av1(false), measured.clone()), from_ref(&warned));
+        assert_eq!(found(&in_av1(true), measured.clone()), []);
+        assert_eq!(found(&hdr10plus(false), measured.clone()), []);
+        // an extraction of the metadata alone writes no AV1
+        for set in [json, measured] {
+            let probe = in_av1(false);
+            let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
+            spec.extracts = vec![Extraction::hdr10plus(TrackRef::input(0), "out.json")];
+            spec.transforms = vec![TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(set),
+            }];
+            let listed = warnings(&spec, &plan_context(&probe));
+            assert!(!listed.iter().any(without_display), "{listed:?}");
+        }
+
+        let own_rpus_removed = VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Removed,
+                ..DolbyVision::default()
+            }),
+            ..VideoIntents::default()
+        };
+        assert_eq!(found(&in_av1(false), own_rpus_removed), []);
+
+        // a bake writes the static values of the composed picture: L6's
+        // peak with the track's primaries. This track has no mastering
+        // peak, and its FEL's L6 gives the bake one of 4000 nits
+        let fel = |primaries| {
+            let mut track = brighter_fel(0);
+            if let Track::Video(video) = &mut track {
+                let hdr10 = video.hdr10.as_mut().unwrap();
+                (hdr10.max_luminance, hdr10.mastering_primaries) = (None, primaries);
+            }
+            matroska_info(vec![track])
+        };
+        let baked_to_81 = VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Profile81,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: Some(Hdr10Plus::Measured),
+            ..encoded(svt_av1)
+        };
+        assert_eq!(found(&fel(Some(P3_D65)), baked_to_81.clone()), []);
+        // an L6 floor of 0 is a floor of 0 nits, where the track gives none
+        let mut black_floor = fel(Some(P3_D65));
+        if let Track::Video(video) = &mut black_floor.tracks[0] {
+            video.hdr10.as_mut().unwrap().min_luminance = None;
+            let level6 = video.rpu.as_mut().unwrap().level6.as_mut().unwrap();
+            level6.min_display_mastering_luminance = 0;
+        }
+        assert_eq!(found(&black_floor, baked_to_81.clone()), []);
+        // a bake into a GPU's AV1 gets no warning. A pass writes its values
+        let baked_on_qsv = VideoIntents {
+            encode: Some(qsv_av1_encode()),
+            ..baked_to_81.clone()
+        };
+        assert_eq!(found(&fel(Some(P3_D65)), baked_on_qsv), []);
+        // L6 has no primaries, so the bake writes no mastering display
+        // without the track's
+        assert_eq!(found(&fel(None), baked_to_81), from_ref(&warned));
+
+        // a P8.1 track whose display has no valid luminance, as a swapped
+        // floor and peak leave it. An encode that carries its RPUs takes
+        // the luminance from their L6
+        let p81 = |primaries| {
+            let mut track = wide_pq_dolby_vision(0, DvProfile::P8 { compat_id: 1 }, 8, None);
+            if let Track::Video(video) = &mut track {
+                video.bitstream = Some(BitstreamInfo {
+                    hdr10plus: true,
+                    hdr10plus_version: Some(1),
+                    ..BitstreamInfo::default()
+                });
+                video.hdr10 = Some(Hdr10Info {
+                    max_luminance: None,
+                    min_luminance: None,
+                    mastering_primaries: primaries,
+                    ..P3_1000_PROBED
+                });
+                video.rpu.as_mut().unwrap().level6 = Some(LEVEL6_1000);
+            }
+            matroska_info(vec![track])
+        };
+        assert_eq!(found(&p81(Some(P3_D65)), encoded(svt_av1)), []);
+        assert_eq!(found(&p81(None), encoded(svt_av1)), from_ref(&warned));
+        // an L6 floor of 0 is a floor of 0 nits
+        let mut black_floor = p81(Some(P3_D65));
+        if let Track::Video(video) = &mut black_floor.tracks[0] {
+            let level6 = video.rpu.as_mut().unwrap().level6.as_mut().unwrap();
+            level6.min_display_mastering_luminance = 0;
+        }
+        assert_eq!(found(&black_floor, encoded(svt_av1)), []);
+        // a pass writes L6's display into a GPU's AV1. Neither the track nor
+        // L6 gives one without the track's primaries
+        let qsv_av1 = encoded(qsv_av1_encode());
+        assert_eq!(found(&p81(Some(P3_D65)), qsv_av1.clone()), []);
+        assert_eq!(found(&p81(None), qsv_av1), from_ref(&warned));
+        let removed = VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                target: DvTarget::Removed,
+                ..DolbyVision::default()
+            }),
+            ..encoded(svt_av1)
+        };
+        assert_eq!(found(&p81(Some(P3_D65)), removed), from_ref(&warned));
+    }
+
+    #[test]
     fn a_brighter_fel_left_out_without_a_bake_is_warned_of() {
         use crate::spec::{
             DolbyVision, FelUse, PeakSource, TrackTransform, VideoEncode, VideoIntents,
         };
-        use crate::testing::{brighter_fel, matroska_info, x265_encode};
+        use crate::testing::{brighter_fel, matroska_info, qsv_av1_encode, x265_encode};
 
         let lines = |probe: &MediaInfo, set: VideoIntents| -> Vec<String> {
             let mut spec = RemuxSpec::keeping_all(probe, "in.mkv", "out.mkv");
@@ -836,6 +1325,12 @@ mod tests {
         };
         assert!(lines(&fel, encoded(None)).is_empty());
         assert!(lines(&fel, encoded(Some(FelUse::BaseLayer))).is_empty());
+        // a GPU's AV1 bakes it as the CPU does
+        let on_qsv_av1 = VideoIntents {
+            encode: Some(qsv_av1_encode()),
+            ..to(DvTarget::Profile81)
+        };
+        assert!(lines(&fel, on_qsv_av1).is_empty());
 
         // a FEL that only adds precision. The HDR10 metadata gives its L6
         // values

@@ -3,12 +3,13 @@ use serde::{Deserialize, Serialize};
 use crate::backends::ffmpeg::HardwareDecoder;
 use crate::dovi::StreamFormat;
 use crate::hdr10plus_measure::{MeasuredPicture, MeasuredScene};
+use crate::spec::VideoCodec;
 use crate::tools::DecodeOn;
 
 /// The version of the spec and of the events. A child refuses a spec of
 /// another version. An update in place can start a new child under an
 /// old parent
-pub(super) const PROTOCOL: u32 = 1;
+pub(super) const PROTOCOL: u32 = 2;
 
 /// How many frames apart a child says how far it got
 pub(super) const FRAMES_EVENT_STEP: u64 = 100;
@@ -45,6 +46,8 @@ pub(super) struct MeasureSpec {
     /// The container of the fed track. A Matroska track comes as a stream
     /// of its own
     pub(super) container: StreamFormat,
+    /// The codec of the fed track, which picks its decoder
+    pub(super) codec: VideoCodec,
     /// ffmpeg's filters on the decoded picture
     pub(super) filters: Vec<String>,
     pub(super) picture: MeasuredPicture,

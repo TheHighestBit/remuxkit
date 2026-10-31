@@ -125,6 +125,7 @@ expression: json_report(&info)
               ]
             }
           },
+          "hdr10plus_version": null,
           "color": {
             "primaries": "bt2020",
             "transfer": "smpte2084",
@@ -168,7 +169,8 @@ expression: json_report(&info)
           "chromaticity_coordinates": "0.68,0.32,0.265,0.69,0.15,0.06",
           "white_color_coordinates": "0.3127,0.329"
         },
-        "av1_in_band": null
+        "av1_in_band": null,
+        "av1_scalable": false
       }
     },
     {

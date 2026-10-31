@@ -23,7 +23,7 @@ pub(crate) enum Sei {
 
 /// The country code, provider code, provider oriented code, application
 /// identifier and version of an HDR10+ ITU-T T.35 message
-const HDR10PLUS: [u8; 7] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01];
+pub(super) const HDR10PLUS: [u8; 7] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01];
 
 /// The payload type of SMPTE ST 2086's mastering display colour volume
 const MASTERING_DISPLAY_COLOUR_VOLUME: u8 = 137;
@@ -94,6 +94,12 @@ pub(crate) fn hdr10plus_alone(nal: Nal) -> Option<NalBuf> {
     Some(alone)
 }
 
+/// An SEI prefix NAL that holds one ST 2094-40 message of `payload`.
+/// `payload` starts at the country code, as `hdr10plus_payload` gives it
+pub(crate) fn hdr10plus_nal(payload: Payload) -> NalBuf {
+    sei_nal(USER_DATA_REGISTERED_ITU_T_35, payload)
+}
+
 /// The SEI prefix NALs that hold `hdr10`, one message in each. Each has
 /// prevention bytes. The light level comes first, as discs and x265 write
 /// it. Empty when `hdr10` holds nothing
@@ -146,16 +152,15 @@ fn mastering_display_payload(display: MasteringDisplay) -> PayloadBuf {
 
 /// An SEI prefix NAL that holds one message of `payload_type` with
 /// `payload`, and the bit that ends the payload. It has prevention bytes.
-/// The payload is shorter than 255 bytes
+/// The payload's size takes a byte of 0xFF for each whole 255 bytes, then
+/// a byte of the rest (HEVC 7.3.5)
 fn sei_nal(payload_type: u8, payload: Payload) -> NalBuf {
-    let size = u8::try_from(payload.len()).expect("a static HDR10 payload is short");
-    let mut nal = [
-        &SEI_PREFIX_HEADER[..],
-        &[payload_type, size],
-        payload,
-        &[0x80],
-    ]
-    .concat();
+    let mut nal = SEI_PREFIX_HEADER.to_vec();
+    nal.push(payload_type);
+    nal.extend(std::iter::repeat_n(0xFF, payload.len() / 255));
+    nal.push((payload.len() % 255) as u8);
+    nal.extend_from_slice(payload);
+    nal.push(0x80);
     add_start_code_emulation_prevention_3_byte(&mut nal);
 
     nal
@@ -388,6 +393,25 @@ mod tests {
             without_static_hdr10(&[0x4E, 0x01, 0x05, 0x20, 0, 0]),
             Sei::Unread
         );
+    }
+
+    #[test]
+    fn a_size_of_255_or_more_takes_a_byte_of_0xff_for_each_whole_255() {
+        // zeros that take prevention bytes, which the size does not count
+        let payload = |len: usize| -> PayloadBuf {
+            let filler = (HDR10PLUS.len()..len).map(|i| [0, 0, 1][i % 3]);
+            HDR10PLUS.iter().copied().chain(filler).collect()
+        };
+        for (len, size) in [
+            (254, &[254][..]),
+            (255, &[0xFF, 0]),
+            (600, &[0xFF, 0xFF, 90]),
+        ] {
+            let nal = hdr10plus_nal(&payload(len));
+            assert_eq!(nal[2], USER_DATA_REGISTERED_ITU_T_35, "{len}");
+            assert_eq!(&nal[3..3 + size.len()], size, "{len}");
+            assert_eq!(hdr10plus_payload(&nal), Some(payload(len)), "{len}");
+        }
     }
 
     #[test]

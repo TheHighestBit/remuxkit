@@ -33,15 +33,15 @@ pub(crate) async fn identify(tools: &Tools, input: &Path) -> Option<Vec<u8>> {
 
 /// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing
 /// it. `probes` holds one probe per source, the input's first; only the
-/// input's attachment set is consulted. `encoded` names the sources ffmpeg
-/// wrote for the job. `moved_ms` holds the milliseconds added to every
-/// time of a source's tracks, by the source's id. `timestamps` holds the
-/// file a bare stream's frame times are read from, by the stream's
-/// source id
+/// input's attachment set is consulted. `scratch_matroska` names the
+/// scratch Matroska files of the job: ffmpeg's encodes, and the copies of a
+/// carry or a pass. `moved_ms` holds the milliseconds added to every time of
+/// a source's tracks, by the source's id. `timestamps` holds the file a
+/// stream's frame times are read from, by the stream's source id
 pub fn args(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
-    encoded: &[usize],
+    scratch_matroska: &[usize],
     moved_ms: &[(usize, i64)],
     timestamps: &[(usize, PathBuf)],
 ) -> Vec<OsString> {
@@ -82,7 +82,7 @@ pub fn args(
         // tracks; a bare stream left without its track has nothing else
         let bare = probes
             .get(source_id)
-            .is_some_and(|p| p.container.is_hevc_stream());
+            .is_some_and(|p| p.container.is_bare_stream());
         if tracks.is_empty() && (source_id != 0 || bare) {
             continue;
         }
@@ -96,10 +96,12 @@ pub fn args(
             &probes[0],
             probes.get(source_id),
             moved.map_or(0, |(_, ms)| *ms),
-            encoded.contains(&source_id),
+            scratch_matroska.contains(&source_id),
         );
-        // ffmpeg tags each track it writes with its encoder's name
-        if encoded.contains(&source_id) {
+        // ffmpeg tags each track it writes with its encoder's name. A pass's
+        // copy holds its source track's tags. They go, as from a bare stream
+        // of the track, which carries none
+        if scratch_matroska.contains(&source_id) {
             args.push("--no-track-tags".into());
         }
 
@@ -138,7 +140,24 @@ pub(crate) fn timed_stream_args(stream: &Path, timestamps: &Path, output: &Path)
     args
 }
 
-/// The option that reads the times of a bare stream's frames from the
+/// The arguments that mux the IVF file `ivf` into the Matroska file
+/// `output`. mkvmerge numbers the AV1 frames of IVF at one rate, and leaves
+/// out the times the file gives them. That rate is `frame_rate`, the rate
+/// those times lie on. The track's DefaultDuration takes it
+pub(crate) fn ivf_args(ivf: &Path, frame_rate: Option<(u32, u32)>, output: &Path) -> Vec<OsString> {
+    let mut args = vec!["--output".into(), safe_path(output)];
+    if let Some((num, den)) = frame_rate {
+        args.extend([
+            "--default-duration".into(),
+            format!("0:{num}/{den}p").into(),
+        ]);
+    }
+    args.push(safe_path(ivf));
+
+    args
+}
+
+/// The option that reads the times of a stream's frames from the
 /// timestamps file `file`. The stream is its file's only track, numbered 0
 fn timestamps_of_track_0(file: &Path) -> [OsString; 2] {
     let mut times_of_track_0 = OsString::from("0:");
@@ -148,8 +167,9 @@ fn timestamps_of_track_0(file: &Path) -> [OsString; 2] {
 }
 
 /// One file's block ahead of its path: its selected tracks by class.
-/// `moved_ms` is added to every time of its tracks. `encoded` says
-/// whether ffmpeg wrote the file for the job
+/// `moved_ms` is added to every time of its tracks. `scratch_matroska`
+/// says whether the file is a scratch Matroska file: an encode ffmpeg
+/// wrote, or the copy of a carry or a pass
 #[expect(
     clippy::too_many_arguments,
     reason = "one caller hands over all a file has"
@@ -162,7 +182,7 @@ fn file_args(
     input: &MediaInfo,
     own: Option<&MediaInfo>,
     moved_ms: i64,
-    encoded: bool,
+    scratch_matroska: bool,
 ) {
     for (kind, keep_flag, none_flag) in [
         (TrackKind::Video, "--video-tracks", "--no-video"),
@@ -204,8 +224,9 @@ fn file_args(
     // a bare stream declares nothing about itself, so what its probe
     // knows of the header goes on the command line. ffmpeg's entry for
     // an encode holds only what the stream declares, so the source
-    // track's header values go on the command line too
-    if let Some(probe) = own.filter(|p| p.container.is_hevc_stream() || encoded) {
+    // track's header values go on the command line too. A pass's copy
+    // holds them too, and they go on the command line equal to its entry's
+    if let Some(probe) = own.filter(|p| p.container.is_bare_stream() || scratch_matroska) {
         for track in tracks.iter().filter(|t| t.kind == TrackKind::Video) {
             if let Some(header) = probe.video(track.id).and_then(|v| v.header.as_ref()) {
                 header_args(args, track.id, header);
@@ -817,7 +838,7 @@ mod tests {
         ]);
         s.extras = vec!["scratch.mka".into()];
 
-        let encoded = args(&s, from_ref(&probe()), &[1], &[], &[]);
+        let scratch = args(&s, from_ref(&probe()), &[1], &[], &[]);
         let block = [
             "--no-chapters",
             "--no-attachments",
@@ -825,7 +846,7 @@ mod tests {
             "--no-track-tags",
             "scratch.mka",
         ];
-        assert!(strs(&encoded).windows(5).any(|w| w == block));
+        assert!(strs(&scratch).windows(5).any(|w| w == block));
         assert!(!strs(&compile(&s, from_ref(&probe()))).contains(&"--no-track-tags"));
     }
 
@@ -854,18 +875,20 @@ mod tests {
     #[test]
     fn a_bare_input_left_without_tracks_is_left_out() {
         // lowering moved the only track to its converted stream
-        let mut bare = info(Vec::new());
-        bare.container.format = Some("hevc".to_owned());
-        let mut s = spec(vec![sel_from(1, 0, TrackKind::Video)]);
-        s.input = "in.hevc".into();
-        s.extras = vec!["conv.hevc".into()];
-        s.attachments = Vec::new();
+        for (format, input) in [("hevc", "in.hevc"), ("ivf", "in.ivf")] {
+            let mut bare = info(Vec::new());
+            bare.container.format = Some(format.to_owned());
+            let mut s = spec(vec![sel_from(1, 0, TrackKind::Video)]);
+            s.input = input.into();
+            s.extras = vec!["conv.mkv".into()];
+            s.attachments = Vec::new();
 
-        let args = compile(&s, from_ref(&bare));
-        let args = strs(&args);
-        assert!(!args.contains(&"in.hevc"), "got: {args:?}");
-        let order = args.iter().position(|a| *a == "--track-order").unwrap();
-        assert_eq!(args[order + 1], "0:0");
+            let args = compile(&s, from_ref(&bare));
+            let args = strs(&args);
+            assert!(!args.contains(&input), "got: {args:?}");
+            let order = args.iter().position(|a| *a == "--track-order").unwrap();
+            assert_eq!(args[order + 1], "0:0");
+        }
     }
 
     #[test]

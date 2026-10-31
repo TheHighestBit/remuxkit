@@ -2337,12 +2337,12 @@ mod tests {
         send(&mut app, workbench::VideoEdit::Encode(false));
         assert_eq!(dolby_vision(&app), None);
 
-        // so does the set an encode made when a GPU without AV1 took it
-        // back to HEVC
+        // so does the set an encode made when it moved to AV1, and then to
+        // a GPU without AV1, which took it back to HEVC
         send(&mut app, workbench::VideoEdit::Encode(true));
         let av1 = workbench::VideoEdit::Codec(spec::VideoCodec::Av1, None);
         send(&mut app, av1);
-        assert_eq!(dolby_vision(&app), None, "AV1 carries no RPUs");
+        assert!(dolby_vision(&app).is_some(), "AV1 cannot keep profile 7");
         let vulkan = workbench::EncodeOnPick {
             encoder: spec::VideoEncoder::Vulkan,
             gpu: Some("GPU".to_owned()),

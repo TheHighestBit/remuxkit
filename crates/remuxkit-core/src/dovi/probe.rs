@@ -8,36 +8,70 @@ use hevc_parser::hevc::{
 };
 use hevc_parser::io::IoProcessor;
 
-use super::convert::{self, Counted};
+use super::bare_hevc::{self, Counted};
 use super::matroska::Source;
-use super::{CHUNK, Nal, StreamFormat, rpu_info};
+use super::obu::{self, DynamicMetadata};
+use super::{CHUNK, Nal, StreamFormat, T35, TemporalUnit, rpu_info, t35};
 use crate::probe::RpuInfo;
+use crate::spec::VideoCodec;
 
 /// How far into a bare stream the first access unit is looked for
 const LIMIT: usize = 64 << 20;
 
-/// The first RPU of the stream, out of its first access unit. Its
-/// `el_units` says whether that access unit holds NAL units of the
-/// enhancement layer. Its `rpus_in_access_unit` counts the access unit's
-/// RPUs. `None` when there is no RPU, or the file cannot be read
-pub(crate) fn first_rpu(input: &Path, format: StreamFormat, track: Option<u64>) -> Option<RpuInfo> {
-    match format {
-        StreamFormat::Raw => raw(input),
-        StreamFormat::Matroska => {
-            let mut source = Source::open(input, track).ok()?;
-            let block = source.next().ok()??;
-            let rpus = || (block.nals.iter().copied()).filter(|&nal| is_rpu(nal));
-            let rpu = rpus().find_map(rpu_info)?;
-            let el_units = block.nals.iter().copied().any(is_el_unit);
-            let rpus = rpus().count();
-
-            Some(RpuInfo {
-                el_units,
-                rpus_in_access_unit: u8::try_from(rpus).unwrap_or(u8::MAX),
-                ..rpu
-            })
-        }
+/// The first RPU of the HEVC stream, out of its first access unit. Its
+/// `el_units` says whether that unit holds NAL units of the enhancement
+/// layer. Its `rpus_in_access_unit` counts the unit's RPUs. `None` when
+/// there is no RPU, or the file cannot be read. `None` for an AV1 track
+/// too. The probe reads the first unit of such a track once, for its RPU
+/// through `av1_unit_rpu` and for what else the unit says
+pub(crate) fn first_rpu(
+    input: &Path,
+    format: StreamFormat,
+    codec: VideoCodec,
+    track: Option<u64>,
+) -> Option<RpuInfo> {
+    match (codec, format) {
+        (VideoCodec::Hevc, StreamFormat::Raw) => raw(input),
+        (VideoCodec::Hevc, StreamFormat::Matroska) => matroska_hevc_rpu(input, track),
+        // an IVF file holds AV1 alone
+        (VideoCodec::Av1, _) | (VideoCodec::Hevc, StreamFormat::Ivf) => None,
     }
+}
+
+fn matroska_hevc_rpu(input: &Path, track: Option<u64>) -> Option<RpuInfo> {
+    let mut source = Source::open(input, track).ok()?;
+    let block = source.next().ok()??;
+    let rpus = || (block.nals.iter().copied()).filter(|&nal| is_rpu(nal));
+    let rpu = rpus().find_map(rpu_info)?;
+    let el_units = block.nals.iter().copied().any(is_el_unit);
+    let rpus = rpus().count();
+
+    Some(RpuInfo {
+        el_units,
+        rpus_in_access_unit: u8::try_from(rpus).unwrap_or(u8::MAX),
+        ..rpu
+    })
+}
+
+/// What the first readable RPU of the AV1 temporal unit `unit` says. The
+/// RPU's metadata OBU may lie anywhere in the unit. Its
+/// `rpus_in_access_unit` counts the unit's RPUs. `None` without a readable
+/// RPU, and for a unit that cannot be split into OBUs
+pub(crate) fn av1_unit_rpu(unit: TemporalUnit) -> Option<RpuInfo> {
+    let obus = obu::obus(unit).ok()?;
+    // a metadata OBU that cannot be read is passed over, as dav1d drops it
+    let rpus: Vec<T35> = (obus.iter())
+        .filter_map(|found| match found.dynamic_metadata() {
+            Ok(Some(DynamicMetadata::Rpu(payload))) => Some(payload),
+            _ => None,
+        })
+        .collect();
+    let rpu = (rpus.iter()).find_map(|&payload| rpu_info(&t35::to_rpu_nal(payload).ok()?))?;
+
+    Some(RpuInfo {
+        rpus_in_access_unit: u8::try_from(rpus.len()).unwrap_or(u8::MAX),
+        ..rpu
+    })
 }
 
 fn is_rpu(nal: Nal) -> bool {
@@ -62,7 +96,7 @@ fn raw(input: &Path) -> Option<RpuInfo> {
     };
     // the finder stops the read with an error at the end of the first
     // access unit
-    let _ = convert::split(&mut reader, &mut finder, false);
+    let _ = bare_hevc::split(&mut reader, &mut finder, false);
     let (el_units, rpus) = (finder.el_units, finder.rpus);
 
     finder.rpu.map(|rpu| RpuInfo {
@@ -140,9 +174,14 @@ impl IoProcessor for Finder {
 
 #[cfg(test)]
 mod tests {
+    use super::super::obu::{TEMPORAL_DELIMITER, metadata_obu};
+    use super::super::obu_tests::{rpu_t35, shown, unit};
     use super::*;
-    use crate::probe::Enhancement;
-    use crate::testing::{annex_b, matroska_hevc, rpu_nal};
+    use crate::probe::{DvProfile, Enhancement, HdrFormat};
+    use crate::testing::av1::{DynamicHdrAv1Source, hdr10plus_obu, rpu_obu};
+    use crate::testing::{self, annex_b, dev_tool, matroska_hevc, probed, rpu_nal};
+
+    const HEVC: VideoCodec = VideoCodec::Hevc;
 
     const IDR: Nal = &[0x26, 0x01, 0xAF, 0x10];
     const TRAIL: Nal = &[0x02, 0x01, 0xD0, 0x30];
@@ -159,7 +198,7 @@ mod tests {
         let rpu = rpu_nal("transformers");
 
         let with = write("dv.hevc", &annex_b(&[IDR, &rpu, EL, TRAIL, &rpu, EL]));
-        let info = first_rpu(&with, StreamFormat::Raw, None).unwrap();
+        let info = first_rpu(&with, StreamFormat::Raw, HEVC, None).unwrap();
         assert_eq!(
             (info.profile, info.enhancement, info.el_units),
             (7, Some(Enhancement::Fel), true)
@@ -169,7 +208,7 @@ mod tests {
         // there
         let el_units = |name, nals: &[Nal]| {
             let path = write(name, &annex_b(nals));
-            first_rpu(&path, StreamFormat::Raw, None).map(|info| info.el_units)
+            first_rpu(&path, StreamFormat::Raw, HEVC, None).map(|info| info.el_units)
         };
         assert_eq!(
             el_units("el-first.hevc", &[IDR, EL, &rpu, TRAIL]),
@@ -187,21 +226,21 @@ mod tests {
         // two access units without an RPU, then one: the search ends
         // with the first unit
         let late = write("late.hevc", &annex_b(&[IDR, &[0x26, 0x01, 0x80], &rpu]));
-        assert_eq!(first_rpu(&late, StreamFormat::Raw, None), None);
+        assert_eq!(first_rpu(&late, StreamFormat::Raw, HEVC, None), None);
         let plain = write("plain.hevc", &annex_b(&[IDR, TRAIL, TRAIL]));
-        assert_eq!(first_rpu(&plain, StreamFormat::Raw, None), None);
+        assert_eq!(first_rpu(&plain, StreamFormat::Raw, HEVC, None), None);
         assert_eq!(
-            first_rpu(&write("empty.hevc", b""), StreamFormat::Raw, None),
+            first_rpu(&write("empty.hevc", b""), StreamFormat::Raw, HEVC, None),
             None
         );
         assert_eq!(
-            first_rpu(&dir.path().join("none.hevc"), StreamFormat::Raw, None),
+            first_rpu(&dir.path().join("none.hevc"), StreamFormat::Raw, HEVC, None),
             None
         );
         // a start code with no NAL behind it: no panic, no RPU
         let empty_unit = write("empty-unit.hevc", &annex_b(&[&[], IDR, &rpu]));
-        assert_eq!(first_rpu(&empty_unit, StreamFormat::Raw, None), None);
-        assert_eq!(first_rpu(&plain, StreamFormat::Matroska, None), None);
+        assert_eq!(first_rpu(&empty_unit, StreamFormat::Raw, HEVC, None), None);
+        assert_eq!(first_rpu(&plain, StreamFormat::Matroska, HEVC, None), None);
     }
 
     #[test]
@@ -210,7 +249,8 @@ mod tests {
         let rpu = rpu_nal("transformers");
         let path = dir.path().join("in.mkv");
         std::fs::write(&path, matroska_hevc(&[], &[&[IDR, &rpu, EL], &[TRAIL]])).unwrap();
-        let profile = |track| first_rpu(&path, StreamFormat::Matroska, track).map(|r| r.profile);
+        let profile =
+            |track| first_rpu(&path, StreamFormat::Matroska, HEVC, track).map(|r| r.profile);
         assert_eq!(profile(Some(1)), Some(7));
         assert_eq!(profile(None), Some(7));
         assert_eq!(profile(Some(2)), None);
@@ -218,7 +258,7 @@ mod tests {
         // the EL's units count anywhere in the first block, and only there
         let el_units = |blocks: &[&[Nal]]| {
             std::fs::write(&path, matroska_hevc(&[], blocks)).unwrap();
-            first_rpu(&path, StreamFormat::Matroska, None).map(|info| info.el_units)
+            first_rpu(&path, StreamFormat::Matroska, HEVC, None).map(|info| info.el_units)
         };
         assert_eq!(el_units(&[&[IDR, &rpu, EL], &[TRAIL]]), Some(true));
         assert_eq!(el_units(&[&[IDR, EL, &rpu], &[TRAIL]]), Some(true));
@@ -227,5 +267,70 @@ mod tests {
         // the search ends with the first block
         std::fs::write(&path, matroska_hevc(&[], &[&[IDR], &[TRAIL, &rpu]])).unwrap();
         assert_eq!(profile(None), None);
+    }
+
+    #[test]
+    fn the_first_rpu_of_an_av1_unit_is_read_wherever_it_lies() {
+        let rpu = rpu_obu("pianist");
+        // the RPU comes back as its NAL says
+        let expected = rpu_info(&rpu_nal("pianist")).unwrap();
+
+        let delimiter = TEMPORAL_DELIMITER.to_vec();
+        let delimited = unit(&[delimiter, hdr10plus_obu(400), rpu.clone(), shown()]);
+        assert_eq!(av1_unit_rpu(&delimited), Some(expected));
+        let two_after_the_frame = unit(&[shown(), rpu.clone(), rpu_obu("green-mile")]);
+        let info = av1_unit_rpu(&two_after_the_frame).unwrap();
+        assert_eq!((info.profile, info.rpus_in_access_unit), (8, 2));
+        assert_eq!(av1_unit_rpu(&unit(&[hdr10plus_obu(400), shown()])), None);
+
+        // an OBU cut short leaves the unit unread
+        assert_eq!(av1_unit_rpu(&rpu[..rpu.len() - 1]), None);
+        // an HDR10+ OBU that does not end in its trailing byte, and an RPU
+        // the crate cannot read, are passed over
+        let mut cut_hdr10plus = hdr10plus_obu(400);
+        *cut_hdr10plus.last_mut().unwrap() = 0x01;
+        let unreadable = metadata_obu(&rpu_t35(&[0x00, 0x01]));
+        let info = av1_unit_rpu(&unit(&[cut_hdr10plus, unreadable.clone(), rpu, shown()]));
+        assert_eq!(
+            info,
+            Some(RpuInfo {
+                rpus_in_access_unit: 2,
+                ..expected
+            })
+        );
+        assert_eq!(av1_unit_rpu(&unit(&[unreadable, shown()])), None);
+    }
+
+    /// The synthetic AV1 source probes as Dolby Vision 10.1 in Matroska, by
+    /// its record. Its IVF has no record, and a bare stream needs none. Both
+    /// files have the first frame's RPU attached. Their first frame has
+    /// HDR10+, an RPU and static HDR10 metadata. mkvmerge reads both, when
+    /// it is in tools/
+    #[test]
+    fn the_synthetic_av1_source_probes_with_its_first_rpu_in_matroska_and_in_ivf() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = DynamicHdrAv1Source::write(&testing::ffmpeg(), dir.path());
+        let expected_rpu = rpu_info(&source.rpus[0]).expect("the fixture's RPU reads");
+
+        let p10_1 = DvProfile::P10 { compat_id: 1 };
+        let probed_as = [
+            (&source.matroska, StreamFormat::Matroska, p10_1),
+            (&source.ivf, StreamFormat::Ivf, DvProfile::Other(10)),
+        ];
+        for (file, format, profile) in probed_as {
+            let info = probed(file);
+            let video = info.video(0).expect("a video track");
+            assert_eq!(StreamFormat::of(&info.container), Some(format));
+            assert_eq!(video.hdr, HdrFormat::DolbyVision(profile), "{format:?}");
+            assert_eq!(video.rpu, Some(expected_rpu), "{format:?}");
+            let first_frame = video.bitstream.as_ref().expect("the first frame was read");
+            assert!(first_frame.hdr10plus && first_frame.dv_rpu, "{format:?}");
+            let max_cll = video.hdr10.as_ref().and_then(|hdr10| hdr10.max_cll);
+            assert_eq!(max_cll, Some(1000), "{format:?}");
+            assert_eq!(video.mismatches(&info.container), [], "{format:?}");
+            if dev_tool("mkvmerge").is_some() {
+                assert_eq!(info.container.mkvmerge_reads, Some(true), "{format:?}");
+            }
+        }
     }
 }

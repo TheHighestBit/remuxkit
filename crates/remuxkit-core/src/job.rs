@@ -73,7 +73,8 @@ pub enum JobError {
     #[error("the encode could not read or write a file")]
     EncodeIo(#[source] std::io::Error),
 
-    /// `Tools::decode_on` names a GPU that decodes no HEVC here
+    /// `Tools::decode_on` names a GPU that does not decode a step's sources
+    /// here. The job checks it before its first step
     #[error("the GPU to decode on: {reason}")]
     DecodeGpu { reason: String },
 
@@ -335,6 +336,8 @@ async fn drive(
     if cancel_requested(cancel).await {
         return Err(Error::Job(JobError::Cancelled));
     }
+    let steps = order.iter().map(|&ix| &graph[ix].step);
+    ops::check_decode_gpu(tools, steps, cancel).await?;
 
     // mkvextract creates the folders of its extractions. ffmpeg and the
     // passes in process create none. A failed job takes away the folders

@@ -1,0 +1,8 @@
+---
+source: crates/remuxkit-core/src/ops/gpu_av1_bake_tests.rs
+expression: render(&graph)
+---
+bake (ffmpeg): in.mkv track Some(1) · times out.mkv.remuxkit-tmp.0.txt · -f rawvideo -pix_fmt yuv420p12le -video_size 3840x2160 -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv -i pipe:0 -c:v:0 av1_qsv -global_quality:v:0 17 -g:v:0 248 -filter:v zscale=dither=error_diffusion,format=yuv420p10le,format=p010le -f ivf file:out.mkv.remuxkit-tmp.0.ivf
+remux (mkvmerge): --output out.mkv.remuxkit-tmp.1.mkv --timestamps 0:out.mkv.remuxkit-tmp.0.txt out.mkv.remuxkit-tmp.0.ivf
+convert (dolby_vision): in.mkv track 1 + out.mkv.remuxkit-tmp.1.mkv track 1 -> out.mkv.remuxkit-tmp.2.mkv · times out.mkv.remuxkit-tmp.2.txt · Some(Profile81) Some(Drop) · mastering display 0.005 to 4000 cd/m², MaxCLL 5183, MaxFALL 1180 · unmapped
+remux (mkvmerge): --output out.mkv --no-video --audio-tracks 1 --no-subtitles in.mkv --video-tracks 0 --no-audio --no-subtitles --no-chapters --no-attachments --no-global-tags --default-track-flag 0:0 --forced-display-flag 0:0 --hearing-impaired-flag 0:0 --visual-impaired-flag 0:0 --commentary-flag 0:0 --original-flag 0:0 --text-descriptions-flag 0:0 --colour-primaries 0:9 --colour-transfer-characteristics 0:16 --colour-matrix-coefficients 0:9 --max-content-light 0:5183 --max-frame-light 0:1180 --min-luminance 0:0.004999999888241291 --max-luminance 0:4000 --no-track-tags --timestamps 0:out.mkv.remuxkit-tmp.2.txt out.mkv.remuxkit-tmp.2.mkv --track-order 1:0,0:1

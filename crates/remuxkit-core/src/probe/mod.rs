@@ -13,7 +13,7 @@ use std::path::Path;
 use crate::backends::{ffmpeg, ffprobe, mediainfo, mkvmerge};
 use crate::dovi::{self, StreamFormat};
 use crate::error::{Error, ProbeError};
-use crate::spec::PictureCrop;
+use crate::spec::{PictureCrop, VideoCodec};
 use crate::tools::Tools;
 
 /// Top-level document shape of `ffprobe -print_format json` output
@@ -35,9 +35,10 @@ const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// of the first video track for the bitstream facts. `mkvmerge -J` reads
 /// the container's own track data. Both of those are best-effort. Any
 /// further video tracks get their frame decoded in a second round. Every
-/// HEVC video track gets its first RPU read, once the tracks' numbers
-/// are known. Every AV1 video track of a Matroska file gets its av1C and
-/// its first block read.
+/// HEVC and AV1 video track gets its first RPU read, once the tracks'
+/// numbers are known. Every AV1 video track of a Matroska file gets its
+/// av1C and its first block read. An IVF file's frame times give its
+/// length and its bit rate.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
@@ -77,9 +78,40 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
 
     enrich(&mut info, &frames, ident, mi.ok().flatten().as_deref(), &[]);
     attach_rpus(input, &mut info).await;
-    attach_av1_in_band(input, &mut info).await;
+    if info.container.is_ivf() {
+        set_ivf_length_from_frame_times(input, &mut info).await;
+    }
 
     Ok(info)
+}
+
+/// Gives the IVF file `input` the length its frames' times give, and the bit
+/// rate its size has over that length. ffprobe counts the frames in steps of
+/// the header's rate, which need not be the frames' own: ffmpeg's IVF of a
+/// Matroska track has a header of 1000/1. A file that cannot be read keeps
+/// ffprobe's values
+async fn set_ivf_length_from_frame_times(input: &Path, info: &mut MediaInfo) {
+    let frame_rate = (info.tracks.iter())
+        .find_map(|track| match track {
+            Track::Video(video) => Some(video.frame_rate),
+            _ => None,
+        })
+        .flatten();
+    let input = input.to_owned();
+    let read = tokio::task::spawn_blocking(move || av1::ivf_duration_secs(&input, frame_rate));
+    let Ok(Some(secs)) = read.await else {
+        return;
+    };
+
+    let bit_rate =
+        (info.container.size_bytes).map(|size| (size as f64 * 8.0 / secs).round() as u64);
+    info.container.duration_secs = Some(secs);
+    info.container.bit_rate = bit_rate.or(info.container.bit_rate);
+    for track in &mut info.tracks {
+        if let Track::Video(video) = track {
+            video.common.duration_secs = Some(secs);
+        }
+    }
 }
 
 /// The crop that cuts the black bars off `video`, a track of `input`.
@@ -111,8 +143,11 @@ pub async fn detect_crop(
     ffmpeg::detect_crop(tools, input, stream, shown_size, duration_secs).await
 }
 
-/// The first RPU of every HEVC video track, the tracks in parallel on
-/// the blocking pool
+/// The first RPU of every HEVC and AV1 video track, what every AV1 track
+/// of a Matroska file carries in its own stream, and whether an AV1 track
+/// is scalable. The tracks are read in parallel on the blocking pool. One
+/// read of an AV1 track's first unit gives all three. An AV1 track of a
+/// Matroska file needs the track's number from mkvmerge
 async fn attach_rpus(input: &Path, info: &mut MediaInfo) {
     let Some(format) = StreamFormat::of(&info.container) else {
         return;
@@ -124,48 +159,51 @@ async fn attach_rpus(input: &Path, info: &mut MediaInfo) {
 
     let mut probes = tokio::task::JoinSet::new();
     for (nth, v) in videos.enumerate() {
-        if v.common.codec != "hevc" {
+        let Some(codec) = VideoCodec::of(v) else {
             continue;
-        }
+        };
         let (input, number) = (input.to_owned(), v.common.number);
-        probes.spawn_blocking(move || (nth, dovi::first_rpu(&input, format, number)));
+        probes.spawn_blocking(move || {
+            let read = match (codec, format, number) {
+                (VideoCodec::Av1, StreamFormat::Matroska, Some(number)) => {
+                    av1::read_matroska_track_start(&input, number)
+                }
+                (VideoCodec::Av1, StreamFormat::Matroska, None) => TrackStart::default(),
+                (VideoCodec::Av1, StreamFormat::Ivf, _) => av1::read_ivf_track_start(&input),
+                _ => TrackStart {
+                    rpu: dovi::first_rpu(&input, format, codec, number),
+                    ..TrackStart::default()
+                },
+            };
+            (nth, read)
+        });
     }
 
     while let Some(joined) = probes.join_next().await {
-        if let Ok((nth, Some(rpu))) = joined {
+        let Ok((nth, start)) = joined else {
+            continue;
+        };
+        if let Some(rpu) = start.rpu {
             convert::attach_rpu(&mut info.tracks, nth, rpu);
+        }
+        if let Some(in_band) = start.in_band {
+            convert::attach_av1_in_band(&mut info.tracks, nth, in_band);
+        }
+        if start.scalable {
+            convert::mark_av1_scalable(&mut info.tracks, nth);
         }
     }
 }
 
-/// What every AV1 video track of a Matroska file carries in its own
-/// stream, the tracks in parallel on the blocking pool
-async fn attach_av1_in_band(input: &Path, info: &mut MediaInfo) {
-    if !info.container.is_matroska() {
-        return;
-    }
-
-    let mut probes = tokio::task::JoinSet::new();
-    let videos = info.tracks.iter().filter_map(|track| match track {
-        Track::Video(video) => Some(video),
-        _ => None,
-    });
-    for (nth, video) in videos.enumerate() {
-        if video.common.codec != "av1" {
-            continue;
-        }
-        let Some(number) = video.common.number else {
-            continue;
-        };
-        let input = input.to_owned();
-        probes.spawn_blocking(move || (nth, av1::in_band(&input, number)));
-    }
-
-    while let Some(joined) = probes.join_next().await {
-        if let Ok((nth, Some(in_band))) = joined {
-            convert::attach_av1_in_band(&mut info.tracks, nth, in_band);
-        }
-    }
+/// What the probe reads of the start of a video track: its first RPU, and
+/// what an AV1 track's first unit and av1C say
+#[derive(Debug, Default, PartialEq)]
+struct TrackStart {
+    rpu: Option<RpuInfo>,
+    /// What an AV1 track of a Matroska file carries in its own stream
+    in_band: Option<Av1InBand>,
+    /// Whether an AV1 track's first unit belongs to a scalable stream
+    scalable: bool,
 }
 
 /// The first frame of the `nth` video track, for bitstream analysis
@@ -466,6 +504,29 @@ mod tests {
                 HdrFormat::DolbyVision(DvProfile::P7)
             )
         );
+    }
+
+    #[test]
+    fn an_av1_track_without_a_record_is_profile_10_whatever_its_rpus_say() {
+        let metadata = br#"{"streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "av1", "width": 3840, "height": 2160,
+             "color_primaries": "bt2020", "color_space": "bt2020nc", "color_transfer": "smpte2084"},
+            {"index": 1, "codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160,
+             "color_primaries": "bt2020", "color_space": "bt2020nc", "color_transfer": "smpte2084"}
+        ]}"#;
+        // a profile 8 RPU
+        let rpu = crate::testing::rpu_nal("pianist");
+
+        let rpus = [Some(&rpu[..]); 2];
+        let info = assemble(metadata, &[], None, None, &rpus).unwrap();
+        let video = |i: usize| match &info.tracks[i] {
+            Track::Video(v) => (v.rpu.map(|rpu| rpu.profile), v.hdr),
+            _ => panic!("expected video track"),
+        };
+        // without a record, neither names a compatibility id
+        let unrecorded = |number| HdrFormat::DolbyVision(DvProfile::Other(number));
+        assert_eq!(video(0), (Some(8), unrecorded(10)));
+        assert_eq!(video(1), (Some(8), unrecorded(8)));
     }
 
     #[test]

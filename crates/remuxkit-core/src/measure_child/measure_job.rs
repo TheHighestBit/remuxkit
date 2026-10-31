@@ -13,10 +13,11 @@ use crate::tools::{DecodeOn, ToolProgram};
 
 /// The measurement of `measurement`'s track as a job's work. A measuring
 /// child of the binary that carries `ffmpeg` decodes on the decoder that
-/// `hardware_decoder` picks by `decode_on`. It measures on the GPU that
-/// `decode_on` picks. The job names both. A child that crashes runs once
-/// more, with what crashed moved to the CPU. A child that crashed or lost
-/// its frames on a device it shared runs once more without sharing
+/// `hardware_decoder` picks by `decode_on` for the track's codec. It
+/// measures on the GPU that `decode_on` picks. The job names both. A child
+/// that crashes runs once more, with what crashed moved to the CPU. A child
+/// that crashed or lost its frames on a device it shared runs once more
+/// without sharing
 pub(crate) fn run_measurement(
     measurement: &Measurement,
     ffmpeg: &ToolProgram,
@@ -31,13 +32,15 @@ pub(crate) fn run_measurement(
         let unlinked = format!("the measurement of {name} needs remuxkit's linked ffmpeg");
         return Err(failed(unlinked));
     };
-    let hardware = hardware_decoder(ffmpeg, decode_on, sink.cancel()).map_err(|reason| {
-        // a probe that a cancel stopped fails too
-        match sink.cancel().load(Relaxed) {
-            true => JobError::Cancelled,
-            false => failed(format!("the decode of {name}: {reason}")),
-        }
-    })?;
+    let codecs = [measurement.codec];
+    let hardware =
+        hardware_decoder(ffmpeg, decode_on, &codecs, sink.cancel()).map_err(|reason| {
+            // a probe that a cancel stopped fails too
+            match sink.cancel().load(Relaxed) {
+                true => JobError::Cancelled,
+                false => failed(format!("the decode of {name}: {reason}")),
+            }
+        })?;
 
     let attempt = |route: &ChildRoute<'_>| {
         let mut named = |name| match name {

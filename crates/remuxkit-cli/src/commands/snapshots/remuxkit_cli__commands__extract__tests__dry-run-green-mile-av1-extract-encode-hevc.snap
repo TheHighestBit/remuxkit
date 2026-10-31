@@ -1,0 +1,13 @@
+---
+source: crates/remuxkit-cli/src/commands/extract.rs
+expression: rendered
+---
+Changes:
+  video #0 encode: av1 → hevc · crf 22 · medium
+  video #0 Dolby Vision: P10.1 → P8.1
+  extract video #0 RPU · in.rpu.bin
+  extract video #0 · in.hevc
+
+Steps:
+  1. encode (ffmpeg)
+  2. convert (dolby_vision)

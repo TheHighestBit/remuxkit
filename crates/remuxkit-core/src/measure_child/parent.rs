@@ -136,6 +136,7 @@ pub(super) fn child_spec(measurement: &Measurement, route: &ChildRoute<'_>) -> M
         protocol: PROTOCOL,
         name: measurement.name.clone(),
         container: measurement.format,
+        codec: measurement.codec,
         filters: measurement.filters.clone(),
         picture: measurement.picture,
         hardware: route.hardware.cloned(),

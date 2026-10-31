@@ -1,6 +1,7 @@
 use remuxkit_core::spec::{VideoCodec, VideoEncoder};
 use remuxkit_core::tools::{
-    DecodeGpu, Devices, EncodeDevice, RefusedDecodeGpu, RefusedEncode, Tools, platform_decoder_name,
+    DefaultDecoder, Devices, EncodeDevice, RefusedCodec, RefusedEncode, Tools,
+    platform_decoder_name,
 };
 
 use crate::progress;
@@ -17,57 +18,71 @@ pub(crate) async fn run(tools: &Tools) {
 
 /// The `Decode on` entries, then the `Encode on` entries
 fn render(devices: &Devices, th: &Theme) -> String {
-    let refusal = devices.platform_decoder_refusal.as_deref();
-    let mut out = render_decode(
-        &devices.decode_gpus,
-        &devices.refused_decode_gpus,
-        refusal,
-        th,
-    );
+    let mut out = render_decode(devices, th);
     out.push_str(&render_encode(&devices.encode, &devices.refused, th));
 
     out
 }
 
-/// A `Decode on` heading, then a line for the CPU and one for each GPU.
-/// Each GPU of `refused` follows the GPUs, dimmed, with its reason. The
-/// entry that decodes by default ends in `default`. With no GPU that
-/// decodes by default, a line for the platform's own decoder carries that
-/// mark. With `platform_refusal`, the CPU carries the mark in that
-/// decoder's place. The decoder's line then comes last, dimmed, with the
-/// reason
-fn render_decode(
-    gpus: &[DecodeGpu],
-    refused: &[RefusedDecodeGpu],
-    platform_refusal: Option<&str>,
-    th: &Theme,
-) -> String {
+/// A `Decode on` heading, then a line for the CPU with its codecs. A line
+/// for the platform's own decoder follows where it decodes a codec by
+/// default. Then comes a line for each GPU. Each of these lines lists the
+/// codecs its decoder decodes. A line ends in `default` where each of its
+/// codecs decodes there by default. The CPU's line names its codecs after
+/// `default` where it decodes only some by default. Each codec refused on
+/// a decoder follows the decoder's line, indented and dimmed, with the
+/// reason. Each GPU that decodes no codec follows the GPUs, dimmed, with
+/// its refused codecs. Where the CPU decodes a codec in place of the
+/// platform's own decoder, that decoder's line comes last, dimmed. Its
+/// reason follows on the line, or its refused codecs under it
+fn render_decode(devices: &Devices, th: &Theme) -> String {
     let default = th.paint(DIM, "  default");
-    let no_default_gpu = !gpus.iter().any(|gpu| gpu.decodes_by_default);
-    let cpu_by_default = no_default_gpu && platform_refusal.is_some();
-    let cpu_mark = if cpu_by_default { default.as_str() } else { "" };
-    let mut out = format!("{}  CPU{cpu_mark}\n", super::remux::label(th, "Decode on"));
-    if no_default_gpu && platform_refusal.is_none() {
-        out.push_str(&format!("  {}{default}\n", platform_decoder_name()));
+    let on_cpu: Vec<VideoCodec> = (VideoCodec::ALL.into_iter())
+        .filter(|&codec| matches!(devices.default_decoder(codec), DefaultDecoder::Cpu))
+        .collect();
+    let cpu_mark = match on_cpu.len() {
+        0 => String::new(),
+        all if all == VideoCodec::ALL.len() => default.clone(),
+        _ => th.paint(DIM, format!("  default for {}", codec_list(on_cpu.clone()))),
+    };
+    let cpu = decode_entry("CPU", &VideoCodec::ALL);
+    let label = super::remux::label(th, "Decode on");
+    let mut out = format!("{label}  {cpu}{cpu_mark}\n");
+    let platform = &devices.platform_decoder;
+    if !platform.codecs.is_empty() {
+        let entry = decode_entry(platform_decoder_name(), &platform.codecs);
+        out.push_str(&format!("  {entry}{default}\n"));
+        out.push_str(&refused_codec_lines(&platform.refused_codecs, th));
     }
 
-    for gpu in gpus {
+    for gpu in &devices.decode_gpus {
         let marked = if gpu.decodes_by_default {
             default.as_str()
         } else {
             ""
         };
-        out.push_str(&format!("  {}{marked}\n", gpu.label()));
+        let entry = decode_entry(&gpu.label(), &gpu.codecs);
+        out.push_str(&format!("  {entry}{marked}\n"));
+        out.push_str(&refused_codec_lines(&gpu.refused_codecs, th));
     }
 
-    for refusal in refused {
-        let line = format!("{}  {}", refusal.label(), refusal.reason);
-        out.push_str(&format!("  {}\n", th.paint(DIM, line)));
+    for refused in &devices.refused_decode_gpus {
+        out.push_str(&format!("  {}\n", th.paint(DIM, refused.label())));
+        out.push_str(&refused_codec_lines(&refused.refused_codecs, th));
     }
 
-    if cpu_by_default && let Some(reason) = platform_refusal {
-        let line = format!("{}  {reason}", platform_decoder_name());
-        out.push_str(&format!("  {}\n", th.paint(DIM, line)));
+    // the platform's own decoder decodes none of the codecs left to it
+    if !on_cpu.is_empty() && platform.codecs.is_empty() {
+        let name = platform_decoder_name();
+        if let Some(reason) = &platform.refusal {
+            out.push_str(&format!(
+                "  {}\n",
+                th.paint(DIM, format!("{name}  {reason}"))
+            ));
+        } else if !platform.refused_codecs.is_empty() {
+            out.push_str(&format!("  {}\n", th.paint(DIM, name)));
+            out.push_str(&refused_codec_lines(&platform.refused_codecs, th));
+        }
     }
 
     out
@@ -93,11 +108,7 @@ fn render_encode(encode: &[EncodeDevice], refused: &[RefusedEncode], th: &Theme)
         let entry = encode_entry(device.gpu.as_deref(), device.encoder);
         let codecs = codec_list(device.codecs.iter().map(|encoded| encoded.codec));
         out.push_str(&format!("  {entry}  {codecs}{marked}\n"));
-
-        for refusal in &device.refused_codecs {
-            let line = format!("{}  {}", refusal.codec.probe_name(), refusal.reason);
-            out.push_str(&format!("    {}\n", th.paint(DIM, line)));
-        }
+        out.push_str(&refused_codec_lines(&device.refused_codecs, th));
     }
 
     for refusal in refused.iter().filter(|refusal| refusal.encoder_fits_gpu) {
@@ -107,6 +118,23 @@ fn render_encode(encode: &[EncodeDevice], refused: &[RefusedEncode], th: &Theme)
     }
 
     out
+}
+
+/// How a `Decode on` line names a decoder and its codecs: `NVIDIA GeForce
+/// RTX 3090 (Vulkan)  hevc, av1`
+fn decode_entry(name: &str, codecs: &[VideoCodec]) -> String {
+    format!("{name}  {}", codec_list(codecs.iter().copied()))
+}
+
+/// A line for each codec of `refused`, indented under its device's line
+/// and dimmed, with the reason
+fn refused_codec_lines(refused: &[RefusedCodec], th: &Theme) -> String {
+    let line = |refusal: &RefusedCodec| {
+        let line = format!("{}  {}", refusal.codec.probe_name(), refusal.reason);
+        format!("    {}\n", th.paint(DIM, line))
+    };
+
+    refused.iter().map(line).collect()
 }
 
 /// The names of `codecs` as `--encode` takes them, joined by commas:
@@ -129,15 +157,58 @@ fn encode_entry(gpu: Option<&str>, encoder: VideoEncoder) -> String {
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::tools::{DeviceCodec, RefusedCodec};
+    use remuxkit_core::tools::{DecodeGpu, DeviceCodec, PlatformDecoder, RefusedDecodeGpu};
 
     use super::*;
 
+    /// A GPU that decodes HEVC and AV1
     fn decode_gpu(name: &str, decodes_by_default: bool) -> DecodeGpu {
         DecodeGpu {
             name: name.to_owned(),
             decodes_by_default,
+            codecs: VideoCodec::ALL.to_vec(),
+            refused_codecs: Vec::new(),
         }
+    }
+
+    /// `codec`, refused for `reason`
+    fn refused(codec: VideoCodec, reason: &str) -> RefusedCodec {
+        RefusedCodec {
+            codec,
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// The platform's own decoder, which decodes `codecs`
+    fn platform_decoding(codecs: &[VideoCodec]) -> PlatformDecoder {
+        PlatformDecoder {
+            codecs: codecs.to_vec(),
+            ..PlatformDecoder::default()
+        }
+    }
+
+    /// The platform's own decoder, which does not decode for `refusal`
+    fn platform_refused(refusal: &str) -> PlatformDecoder {
+        PlatformDecoder {
+            refusal: Some(refusal.to_owned()),
+            ..PlatformDecoder::default()
+        }
+    }
+
+    /// The `Decode on` lines of `gpus`, `refused` and `platform_decoder`
+    fn decode_lines(
+        gpus: &[DecodeGpu],
+        refused: &[RefusedDecodeGpu],
+        platform_decoder: PlatformDecoder,
+    ) -> String {
+        let devices = Devices {
+            decode_gpus: gpus.to_vec(),
+            refused_decode_gpus: refused.to_vec(),
+            platform_decoder,
+            ..Devices::default()
+        };
+
+        render_decode(&devices, &Theme::plain())
     }
 
     #[test]
@@ -147,40 +218,49 @@ mod tests {
             decode_gpu("Integrated GPU", false),
         ];
         assert_eq!(
-            render_decode(&gpus, &[], None, &Theme::plain()),
-            "Decode on:\n  CPU\n  Discrete GPU (Vulkan)  default\n  Integrated GPU (Vulkan)\n"
+            decode_lines(&gpus, &[], PlatformDecoder::default()),
+            "Decode on:\n  CPU  hevc, av1\n  Discrete GPU (Vulkan)  hevc, av1  default\n  \
+             Integrated GPU (Vulkan)  hevc, av1\n"
         );
 
         // the platform's own decoder takes over when no GPU decodes by
         // default
         let platform = platform_decoder_name();
+        let decodes_all = platform_decoding(&VideoCodec::ALL);
         assert_eq!(
-            render_decode(&[], &[], None, &Theme::plain()),
-            format!("Decode on:\n  CPU\n  {platform}  default\n")
+            decode_lines(&[], &[], decodes_all.clone()),
+            format!("Decode on:\n  CPU  hevc, av1\n  {platform}  hevc, av1  default\n")
         );
         let lone = [decode_gpu("Integrated GPU", false)];
         assert_eq!(
-            render_decode(&lone, &[], None, &Theme::plain()),
-            format!("Decode on:\n  CPU\n  {platform}  default\n  Integrated GPU (Vulkan)\n")
+            decode_lines(&lone, &[], decodes_all),
+            format!(
+                "Decode on:\n  CPU  hevc, av1\n  {platform}  hevc, av1  default\n  \
+                 Integrated GPU (Vulkan)  hevc, av1\n"
+            )
         );
 
         // the CPU decodes by default where the platform's own decoder
         // cannot decode. That decoder's line comes last with the reason
-        let missing = Some("libva-drm.so.2 is not installed");
+        let missing = platform_refused("libva-drm.so.2 is not installed");
         assert_eq!(
-            render_decode(&[], &[], missing, &Theme::plain()),
-            format!("Decode on:\n  CPU  default\n  {platform}  libva-drm.so.2 is not installed\n")
-        );
-        assert_eq!(
-            render_decode(&lone, &[], missing, &Theme::plain()),
+            decode_lines(&[], &[], missing.clone()),
             format!(
-                "Decode on:\n  CPU  default\n  Integrated GPU (Vulkan)\n  \
+                "Decode on:\n  CPU  hevc, av1  default\n  \
                  {platform}  libva-drm.so.2 is not installed\n"
             )
         );
         assert_eq!(
-            render_decode(&gpus, &[], missing, &Theme::plain()),
-            "Decode on:\n  CPU\n  Discrete GPU (Vulkan)  default\n  Integrated GPU (Vulkan)\n",
+            decode_lines(&lone, &[], missing.clone()),
+            format!(
+                "Decode on:\n  CPU  hevc, av1  default\n  Integrated GPU (Vulkan)  hevc, av1\n  \
+                 {platform}  libva-drm.so.2 is not installed\n"
+            )
+        );
+        assert_eq!(
+            decode_lines(&gpus, &[], missing),
+            "Decode on:\n  CPU  hevc, av1\n  Discrete GPU (Vulkan)  hevc, av1  default\n  \
+             Integrated GPU (Vulkan)  hevc, av1\n",
             "a GPU that decodes by default leaves the platform's decoder out"
         );
     }
@@ -189,28 +269,78 @@ mod tests {
     fn a_gpu_that_decodes_wrong_frames_follows_the_gpus_with_the_reason() {
         // its decode is refused, so the platform's own decoder decodes by
         // default
+        let wrong_frames = "decodes 10-bit frames other than the CPU's";
         let wrong = [RefusedDecodeGpu {
             name: "Intel(R) Graphics".to_owned(),
-            reason: "decodes 10-bit HEVC into frames other than the CPU's".to_owned(),
+            refused_codecs: VideoCodec::ALL
+                .map(|codec| refused(codec, wrong_frames))
+                .into(),
         }];
         let platform = platform_decoder_name();
         assert_eq!(
-            render_decode(&[], &wrong, None, &Theme::plain()),
+            decode_lines(&[], &wrong, platform_decoding(&VideoCodec::ALL)),
             format!(
-                "Decode on:\n  CPU\n  {platform}  default\n  \
-                 Intel(R) Graphics (Vulkan)  decodes 10-bit HEVC into frames other than the CPU's\n"
+                "Decode on:\n  CPU  hevc, av1\n  {platform}  hevc, av1  default\n  \
+                 Intel(R) Graphics (Vulkan)\n    hevc  {wrong_frames}\n    av1  {wrong_frames}\n"
             )
         );
 
         // without libva, the CPU decodes by default. The refused GPU comes
         // ahead of the platform's decoder
-        let missing = Some("libva-drm.so.2 is not installed");
+        let missing = platform_refused("libva-drm.so.2 is not installed");
         assert_eq!(
-            render_decode(&[], &wrong, missing, &Theme::plain()),
+            decode_lines(&[], &wrong, missing),
             format!(
-                "Decode on:\n  CPU  default\n  \
-                 Intel(R) Graphics (Vulkan)  decodes 10-bit HEVC into frames other than the CPU's\n  \
+                "Decode on:\n  CPU  hevc, av1  default\n  \
+                 Intel(R) Graphics (Vulkan)\n    hevc  {wrong_frames}\n    av1  {wrong_frames}\n  \
                  {platform}  libva-drm.so.2 is not installed\n"
+            )
+        );
+    }
+
+    #[test]
+    fn each_codec_shows_what_decodes_it_by_default_and_why_a_decoder_does_not() {
+        let older = DecodeGpu {
+            codecs: vec![VideoCodec::Hevc],
+            refused_codecs: vec![refused(VideoCodec::Av1, "no Vulkan decode here")],
+            ..decode_gpu("Older GPU", true)
+        };
+        let older_lines = "  Older GPU (Vulkan)  hevc  default\n    av1  no Vulkan decode here\n";
+        let platform = platform_decoder_name();
+        // the platform's own decoder decodes AV1 in the GPU's place
+        assert_eq!(
+            decode_lines(
+                std::slice::from_ref(&older),
+                &[],
+                platform_decoding(&[VideoCodec::Av1])
+            ),
+            format!("Decode on:\n  CPU  hevc, av1\n  {platform}  av1  default\n{older_lines}")
+        );
+
+        // else the CPU does. The platform's decoder comes last with why
+        let no_av1 = PlatformDecoder {
+            refused_codecs: vec![refused(VideoCodec::Av1, "no decode there")],
+            ..PlatformDecoder::default()
+        };
+        assert_eq!(
+            decode_lines(std::slice::from_ref(&older), &[], no_av1.clone()),
+            format!(
+                "Decode on:\n  CPU  hevc, av1  default for av1\n{older_lines}  \
+                 {platform}\n    av1  no decode there\n"
+            )
+        );
+
+        // the platform's own decoder, by default, with the codecs its
+        // trials passed
+        let hevc_only = PlatformDecoder {
+            codecs: vec![VideoCodec::Hevc],
+            ..no_av1
+        };
+        assert_eq!(
+            decode_lines(&[], &[], hevc_only),
+            format!(
+                "Decode on:\n  CPU  hevc, av1  default for av1\n  \
+                 {platform}  hevc  default\n    av1  no decode there\n"
             )
         );
     }
@@ -241,13 +371,12 @@ mod tests {
                 refusal("GPU X", VideoEncoder::Amf, "no AMF on it", false),
                 refusal("iGPU", VideoEncoder::Vulkan, "no Main 10", true),
             ],
-            refused_decode_gpus: Vec::new(),
-            platform_decoder_refusal: None,
+            ..Devices::default()
         };
 
         assert_eq!(
             render(&devices, &Theme::plain()),
-            "Decode on:\n  CPU\n  GPU X (Vulkan)  default\n\
+            "Decode on:\n  CPU  hevc, av1\n  GPU X (Vulkan)  hevc, av1  default\n\
              Encode on:\n  CPU  hevc, av1\n\
              \x20 GPU X · nvenc  hevc  default\n\
              \x20 GPU X · vulkan  hevc  default\n\

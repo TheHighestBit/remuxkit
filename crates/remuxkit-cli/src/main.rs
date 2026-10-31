@@ -93,7 +93,8 @@ enum Cli {
     /// extension, `in.en.2.aac`. Ids are given apart, not as a list.
     #[command(after_help = EXTRACT_EXAMPLES)]
     Extract {
-        /// The Matroska file to read
+        /// The Matroska file to read; a bare HEVC stream or an IVF file
+        /// gives its RPUs and HDR10+ metadata, or its stream converted
         path: PathBuf,
 
         #[command(flatten)]
@@ -111,9 +112,9 @@ enum Cli {
     ///
     /// Each GPU encoder is tried on each GPU with one frame of HEVC, then
     /// of AV1 where remuxkit offers it. A codec a GPU refuses follows its
-    /// line, dimmed, with the reason. Each GPU's decode is tried on a
-    /// two-frame 10-bit clip. `--decode-on` takes `cpu`, or any part of one
-    /// listed GPU's name. `--encode-gpu` takes an encoder and any part of a
+    /// line, dimmed, with the reason. Each GPU's decode is tried on a short
+    /// 10-bit clip of each codec. `--decode-on` takes `cpu`, or any part of
+    /// one listed GPU's name. `--encode-gpu` takes an encoder and any part of a
     /// listed GPU's name.
     Devices {
         #[command(flatten)]
@@ -153,7 +154,10 @@ struct ToolArgs {
     /// the CPU. Any part of a GPU's name picks that GPU. The `devices`
     /// command lists the GPUs. By default the first discrete GPU decodes. A
     /// GPU whose trial decodes a test clip into wrong frames is passed over.
-    /// Direct3D 11 or VA-API then decodes, and `devices` shows why.
+    /// So is a GPU that decodes no AV1, for an AV1 track. Direct3D 11 or
+    /// VA-API then decodes, else the CPU. `devices` shows what decodes each
+    /// codec, and why. A GPU named here that does not decode a track the
+    /// job decodes fails the job before its first step.
     /// On macOS VideoToolbox picks the GPU, so the value can only be `cpu`.
     /// An HDR10+ measurement runs on the GPU that decodes through Vulkan.
     /// Through another API, or on the CPU, the first discrete GPU measures.
@@ -487,27 +491,31 @@ type ExtractItem = (ExtractRef, Option<PathBuf>);
 /// or replacement
 #[derive(Debug, Default, clap::Args)]
 struct DolbyVisionOpts {
-    /// Convert a Dolby Vision track, as `ID:TARGET`: `8.1` (profile 7
-    /// or 5 to 8.1, the enhancement layer dropped), `8.1-mapped` (8.1
-    /// with the mapping kept), `mel` (FEL to MEL), `8.4` (an HLG base
-    /// layer) or `none` (Dolby Vision removed). The edits below need no
-    /// target; without one the profile stays (repeatable)
+    /// Convert a Dolby Vision track, as `ID:TARGET`. A track written as
+    /// HEVC takes `8.1` (profile 7 to 8.1, the enhancement layer dropped),
+    /// `8.1-mapped` (8.1 with the mapping kept), `mel` (FEL to MEL), `8.4`
+    /// (an HLG base layer) or `none` (Dolby Vision removed). A track written
+    /// as AV1 takes `10.1`, `10.1-mapped`, `10.4` or `none`. A target names
+    /// the profile the track comes out as, so `10.1` keeps the RPUs of a
+    /// P8.1 track. A P5 or P10.0 track converts into an RPU file alone,
+    /// written without the track. The edits below need no target; without
+    /// one the RPUs keep their profile (repeatable)
     #[arg(long = "dolby-vision", value_parser = parse_dolby_vision, value_name = "ID:TARGET")]
-    dolby_vision: Vec<(TrackRef, DvTarget)>,
+    dolby_vision: Vec<(TrackRef, DvTargetName)>,
 
     /// Take a track's RPUs from a file, one per frame in display order.
     /// The track's own RPUs and enhancement layer are dropped (repeatable)
     #[arg(long = "dv-rpu", value_parser = parse_ref_path, value_name = "ID:PATH")]
     dv_rpu: Vec<(TrackRef, PathBuf)>,
 
-    /// Generate profile 8.1 Dolby Vision from HDR10+ metadata, one shot per
-    /// scene: the track's own, or the JSON at PATH (repeatable)
+    /// Generate Dolby Vision from HDR10+ metadata, one shot per scene: the
+    /// track's own, or the JSON at PATH (repeatable)
     #[arg(long = "dv-generate", value_parser = parse_optional_path, value_name = "ID[:PATH]")]
     dv_generate: Vec<(TrackRef, Option<PathBuf>)>,
 
-    /// Generate profile 8.1 Dolby Vision from HDR10+ measured from the
-    /// track's decoded picture, one shot per measured scene. Decoding the
-    /// track with ffmpeg takes a while (repeatable)
+    /// Generate Dolby Vision from HDR10+ measured from the track's decoded
+    /// picture, one shot per measured scene. Decoding the track with ffmpeg
+    /// takes a while (repeatable)
     #[arg(long = "dv-generate-measured", value_name = "ID")]
     dv_generate_measured: Vec<TrackRef>,
 
@@ -675,9 +683,9 @@ struct EncodeOpts {
     /// What the encode of a profile 7 FEL track starts from, as
     /// `ID:composed` or `ID:base-layer`. `composed` bakes the picture the
     /// two layers compose into one layer. `base-layer` encodes the base
-    /// layer alone. Without `--fel`, an HEVC encode bakes a FEL that makes
-    /// the picture brighter than its base layer. A bake of a track with
-    /// HDR10+ of its own measures new HDR10+ from the composed picture.
+    /// layer alone. Without `--fel`, an encode bakes a FEL that makes the
+    /// picture brighter than its base layer. A bake of a track with HDR10+
+    /// of its own measures new HDR10+ from the composed picture.
     /// `--drop-hdr10plus` and `--hdr10plus-json` take the place of that
     /// measurement. Composing every frame takes a while (repeatable)
     #[arg(long = "fel", value_parser = parse_fel, value_name = "ID:composed|ID:base-layer")]
@@ -704,6 +712,18 @@ impl EncodeOpts {
                 Encode::Audio(_) => None,
             })
     }
+}
+
+/// A `--dolby-vision` target as named. A name of the `8.x` family names a
+/// profile of an HEVC output, and one of the `10.x` family a profile of an
+/// AV1 output. `8.1` and `10.1` both stand for `Profile81`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DvTargetName {
+    target: DvTarget,
+    /// The codec of the output whose profile the name says. `None` for
+    /// `mel` and `none`, whose names hold no profile number. Validation
+    /// refuses a MEL in AV1
+    codec: Option<VideoCodec>,
 }
 
 /// What `--crop` asks of a track's picture
@@ -765,7 +785,7 @@ const REMUX_EXAMPLES: &str = "Examples:
   Keep the Dolby Vision but zero its letterbox offsets:
       remuxkit-cli remux in.mkv -o out.mkv --dv-crop 0
 
-  Make Dolby Vision profile 8.1 from the video's HDR10+ metadata:
+  Make Dolby Vision from the video's HDR10+ metadata:
       remuxkit-cli remux in.mkv -o out.mkv --dv-generate 0
 
   Encode the first audio track to FLAC and the second to Opus at 256 kbps:
@@ -781,7 +801,10 @@ const REMUX_EXAMPLES: &str = "Examples:
       remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,17 --encoder 0:qsv
 
   Encode a profile 7 video with its FEL baked in, as profile 8.1:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --fel 0:composed --dolby-vision 0:8.1";
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --fel 0:composed --dolby-vision 0:8.1
+
+  Encode a Dolby Vision video to AV1, as profile 10.1:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,28 --dolby-vision 0:10.1";
 
 const EXTRACT_EXAMPLES: &str = "Examples:
   Write the English SDH subtitles beside the input, as in.en.sdh.sup:
@@ -867,26 +890,41 @@ fn parse_attachment_id(s: &str) -> Result<u64, String> {
         .map_err(|_| format!("expected an attachment id, got `{s}`"))
 }
 
-/// "0:8.1" -> (0, Profile81); the target is required
-fn parse_dolby_vision(s: &str) -> Result<(TrackRef, DvTarget), String> {
-    let (id, target) = s
+/// "0:8.1" -> (0, Profile81 named for HEVC), "0:10.1" -> (0, Profile81
+/// named for AV1); the target is required
+fn parse_dolby_vision(s: &str) -> Result<(TrackRef, DvTargetName), String> {
+    let (id, name) = s
         .split_once(':')
         .ok_or_else(|| format!("expected ID:TARGET, got `{s}`"))?;
     let id = id.parse::<TrackRef>().map_err(|e| e.to_string())?;
 
-    let target = match target {
-        "8.1" => DvTarget::Profile81,
-        "8.1-mapped" => DvTarget::Profile81Mapped,
-        "mel" => DvTarget::Mel,
-        "8.4" => DvTarget::Profile84,
-        "none" => DvTarget::Removed,
+    let (hevc, av1) = (Some(VideoCodec::Hevc), Some(VideoCodec::Av1));
+    let (target, codec) = match name {
+        "8.1" => (DvTarget::Profile81, hevc),
+        "8.1-mapped" => (DvTarget::Profile81Mapped, hevc),
+        "8.4" => (DvTarget::Profile84, hevc),
+        "10.1" => (DvTarget::Profile81, av1),
+        "10.1-mapped" => (DvTarget::Profile81Mapped, av1),
+        "10.4" => (DvTarget::Profile84, av1),
+        "mel" => (DvTarget::Mel, None),
+        "none" => (DvTarget::Removed, None),
         other => {
             return Err(format!(
-                "`{other}` is not a Dolby Vision target; the targets are 8.1, 8.1-mapped, mel, 8.4 and none"
+                "`{other}` is not a Dolby Vision target; an HEVC output takes {}, and an AV1 output {}",
+                dolby_vision_targets(VideoCodec::Hevc),
+                dolby_vision_targets(VideoCodec::Av1)
             ));
         }
     };
-    Ok((id, target))
+    Ok((id, DvTargetName { target, codec }))
+}
+
+/// The `--dolby-vision` targets an output of `codec` takes
+fn dolby_vision_targets(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::Hevc => "8.1, 8.1-mapped, mel, 8.4 and none",
+        VideoCodec::Av1 => "10.1, 10.1-mapped, 10.4 and none",
+    }
 }
 
 /// "0:other.rpu.bin" -> (0, "other.rpu.bin"); the path is required
@@ -1914,25 +1952,35 @@ mod tests {
 
     #[test]
     fn parses_dolby_vision_targets() {
+        let named = |target, codec| DvTargetName { target, codec };
+        let (hevc, av1) = (Some(VideoCodec::Hevc), Some(VideoCodec::Av1));
         assert_eq!(
             parse_dolby_vision("0:8.1"),
-            Ok((TrackRef::input(0), DvTarget::Profile81))
+            Ok((TrackRef::input(0), named(DvTarget::Profile81, hevc)))
         );
         assert_eq!(
             parse_dolby_vision("A0:8.1"),
-            Ok((TrackRef::new(1, 0), DvTarget::Profile81))
+            Ok((TrackRef::new(1, 0), named(DvTarget::Profile81, hevc)))
         );
-        for (word, target) in [
-            ("8.1-mapped", DvTarget::Profile81Mapped),
-            ("mel", DvTarget::Mel),
-            ("8.4", DvTarget::Profile84),
-            ("none", DvTarget::Removed),
+        // each family names the profiles of one codec's output
+        for (word, target, codec) in [
+            ("8.1-mapped", DvTarget::Profile81Mapped, hevc),
+            ("8.4", DvTarget::Profile84, hevc),
+            ("10.1", DvTarget::Profile81, av1),
+            ("10.1-mapped", DvTarget::Profile81Mapped, av1),
+            ("10.4", DvTarget::Profile84, av1),
+            ("mel", DvTarget::Mel, None),
+            ("none", DvTarget::Removed, None),
         ] {
             assert_eq!(
                 parse_dolby_vision(&format!("1:{word}")),
-                Ok((TrackRef::input(1), target))
+                Ok((TrackRef::input(1), named(target, codec)))
             );
         }
+        assert!(
+            parse_dolby_vision("0:10.0").is_err(),
+            "a P5 track comes out as 10.0 kept, and no conversion makes it"
+        );
         assert!(
             parse_dolby_vision("0:keep").is_err(),
             "the edit CLI options alone keep the profile"

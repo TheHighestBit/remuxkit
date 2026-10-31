@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
+use super::hardware::HARDWARE_AV1_DECODER;
 use crate::spec::TrackRef;
 
 /// The error lines a failure keeps, the last ones: a damaged source can
@@ -27,8 +28,15 @@ const ENCODER_ERRORS: [(&str, &str); 2] = [("x265 [error]: ", "x265"), ("Svt[err
 const SKIPPED_NAL: &str = "Skipping invalid undecodable NALU";
 
 /// How the error line starts that ffmpeg prints when a hardware decoder
-/// cannot take the stream. ffmpeg then decodes it in software
-const FAILED_HARDWARE_SETUP: &str = "Failed setup for format ";
+/// cannot take the stream. ffmpeg then decodes it in software. ffmpeg's own
+/// AV1 decoder decodes only through a hardware API, so a setup that failed
+/// leaves it nothing to decode with
+pub(super) const FAILED_HARDWARE_SETUP: &str = "Failed setup for format ";
+
+/// How the error line starts that ffmpeg's own AV1 decoder prints when no
+/// hardware API decodes the stream. The decoder then gives no frame
+pub(super) const NO_HARDWARE_AV1_DECODE: &str =
+    "Your platform doesn't support hardware accelerated AV1 decoding";
 
 /// Each GPU encoder and a warning it prints that says nothing of why it
 /// fails later
@@ -128,6 +136,9 @@ pub(crate) struct Log {
     /// What the run says once its hardware decoder failed to start. `None`
     /// for a run without one
     decoder_fallback: Option<DecoderFallback>,
+    /// The first error line of ffmpeg's own AV1 decoder that says no
+    /// hardware API decodes the stream, as the kept error lines hold it
+    stopped_hardware_decode: Option<String>,
 }
 
 impl Log {
@@ -166,6 +177,25 @@ impl Log {
         }
     }
 
+    /// Whether a hardware decode of AV1 stopped. ffmpeg's own AV1 decoder
+    /// has no software to go on in, so frames are missing. The run failed,
+    /// also when ffmpeg exited with 0
+    pub(crate) fn stopped_hardware_decode(&self) -> bool {
+        self.stopped_hardware_decode.is_some()
+    }
+
+    /// The error lines a failed run reports: the last ones. Where a
+    /// hardware decode of AV1 stopped, the line that says so comes first.
+    /// That line is not repeated among the others
+    pub(crate) fn failure_errors(&self) -> Vec<String> {
+        let Some(stop) = &self.stopped_hardware_decode else {
+            return self.errors.iter().cloned().collect();
+        };
+        let others = (self.errors.iter()).filter(|error| *error != stop);
+
+        std::iter::once(stop).chain(others).cloned().collect()
+    }
+
     /// Takes one line of the log at `level+info`
     pub(crate) fn read(&mut self, line: &str) {
         let line = line.trim();
@@ -189,7 +219,10 @@ impl Log {
 
         match level {
             // the error lines before it came from the decoder failing to start
-            "error" if rest.starts_with(FAILED_HARDWARE_SETUP) => {
+            "error"
+                if rest.starts_with(FAILED_HARDWARE_SETUP)
+                    && !contexts.contains(&HARDWARE_AV1_DECODER) =>
+            {
                 self.software_fallback = true;
                 self.errors.clear();
                 self.error_count = 0;
@@ -212,6 +245,9 @@ impl Log {
                 if let Some(context) = first_context {
                     self.latest_error_of
                         .insert(context.to_owned(), error.clone());
+                }
+                if rest.starts_with(NO_HARDWARE_AV1_DECODE) {
+                    (self.stopped_hardware_decode).get_or_insert_with(|| error.clone());
                 }
                 self.keep_error(error);
             }
@@ -378,6 +414,13 @@ pub(crate) fn error_message(line: &str) -> String {
     }
 }
 
+/// Whether `line`, a line of ffmpeg's log, names no context but `NULL`.
+/// ffmpeg names a codec context without a codec so. Any such context's
+/// line is told apart, the AV1 parser's among them
+pub(crate) fn names_only_null_context(line: &str) -> bool {
+    LogLine::parse(line).is_some_and(|parsed| parsed.contexts == ["NULL"])
+}
+
 /// The warning of `count` decode errors that ffmpeg concealed. `None` when
 /// it concealed none
 pub(crate) fn concealed_errors_warning(count: u64) -> Option<String> {
@@ -391,6 +434,17 @@ pub(crate) fn concealed_errors_warning(count: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_of_the_null_context_alone_is_told_apart() {
+        let parser = "[NULL @ 000001c4a1b2c3d0] [error] Invalid repeated frame header OBU.";
+        assert!(names_only_null_context(parser));
+        let decoder = "[libdav1d @ 000001c4a1b2c3d0] [error] Error parsing OBU data";
+        assert!(!names_only_null_context(decoder));
+        let nested = "[NULL @ 000001c4a1b2c3d0] [av1 @ 000001c4a1b2c3e0] [error] Failed";
+        assert!(!names_only_null_context(nested));
+        assert!(!names_only_null_context("Failed to parse temporal unit."));
+    }
 
     /// ffmpeg 8.1's log of an AC-3 track that turns from stereo to 5.1,
     /// encoded to FLAC
@@ -509,6 +563,45 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
 
         assert!(log.software_fallback);
         assert_eq!(log.warnings(), Vec::<String>::new());
+    }
+
+    /// ffmpeg's log of an AV1 track whose stream the GPU's Vulkan cannot
+    /// decode, from a decode of `-c:v av1` with `-hwaccel vulkan`
+    const AV1_NOT_ON_THE_GPU: &str = "\
+[av1 @ 0000024293EC0C80] [error] Failed setup for format vulkan: hwaccel initialisation returned error.
+[av1 @ 0000024293EC0C80] [error] Your platform doesn't support hardware accelerated AV1 decoding.
+[av1 @ 0000024293EC0C80] [error] Failed to get pixel format.
+[av1 @ 0000024293EC0C80] [error] Get current frame error
+[vist#0:0/av1 @ 0000024293EBB9C0] [dec:av1 @ 0000024293EB5B40] [error] Error submitting packet to decoder: Function not implemented
+";
+
+    #[test]
+    fn an_av1_decode_whose_hardware_fails_to_set_up_stops_without_a_fallback() {
+        let mut log = read(AV1_NOT_ON_THE_GPU);
+        assert!(!log.software_fallback);
+        assert!(log.stopped_hardware_decode());
+        assert_eq!(log.error_count, 5);
+        let failed_setup =
+            "[av1] Failed setup for format vulkan: hwaccel initialisation returned error.";
+        assert_eq!(log.errors.front().map(String::as_str), Some(failed_setup));
+
+        // the line where the decode stopped comes first, also once later
+        // lines push it out
+        let stop = "[av1] Your platform doesn't support hardware accelerated AV1 decoding.";
+        let errors = log.failure_errors();
+        assert_eq!((errors.len(), errors[0].as_str()), (5, stop));
+        assert_eq!(errors[1], failed_setup);
+        for _ in 0..KEPT_ERRORS {
+            log.read("[av1 @ 0000024293EC0C80] [error] Missing Sequence Header.");
+        }
+        let errors = log.failure_errors();
+        assert_eq!(errors.len(), KEPT_ERRORS + 1);
+        assert_eq!(errors[0], stop);
+
+        // a run without the line has no stop
+        let no_stop = read(REFUSED);
+        assert!(!no_stop.stopped_hardware_decode());
+        assert_eq!(no_stop.failure_errors(), Vec::from(no_stop.errors.clone()));
     }
 
     #[test]

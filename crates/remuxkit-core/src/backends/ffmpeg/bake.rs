@@ -1,16 +1,15 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use super::encode_args::{crop_and_scale, crop_filter, known_siting};
+use super::encode_args::{crop_and_scale, crop_filter, known_siting, video_muxer};
 use super::video_encoder_args::{
-    encode_level, encoder_args, gpu_frame_filters, stream_metadata_args,
+    cpu_encoder_params, encode_level, encoder_args, encoder_rpus_off, gpu_frame_filters,
+    stream_metadata_args,
 };
 use super::{FRAMES_ON_STDOUT, file};
 use crate::probe::VideoTrack;
-use crate::spec::{VideoCodec, VideoEncode};
-use crate::static_hdr10::{
-    CHROMATICITY_STEPS_PER_UNIT, LUMINANCE_STEPS_PER_NIT, MasteringDisplay, StaticHdr10, in_steps,
-};
+use crate::spec::VideoEncode;
+use crate::static_hdr10::StaticHdr10;
 
 /// The pixel format of the composed frames: 12-bit 4:2:0, little-endian
 const COMPOSED_PIXEL_FORMAT: &str = "yuv420p12le";
@@ -24,11 +23,12 @@ const ENCODED_PIXEL_FORMAT: &str = "yuv420p10le";
 /// frames of the track's whole coded picture, so the container's crop is
 /// still on them. ffmpeg takes it off, then crops and scales the picture
 /// as `encode` asks, and dithers it to 10 bits. The encoder of `encode`
-/// encodes the picture at its quality and preset. x265 writes `hdr10`
-/// into its stream. A GPU encoder takes the picture as P010. A later pass
-/// writes `hdr10` into a GPU encoder's stream. The bare stream goes to
-/// `output`. With `measured`, ffmpeg also writes the dithered picture's
-/// frames on stdout in YUV4MPEG2, for the HDR10+ measurement
+/// encodes the picture at its quality and preset. x265 and SVT-AV1 write
+/// `hdr10` into their streams. A GPU encoder takes the picture as P010. A
+/// later pass writes `hdr10` into a GPU encoder's stream, HEVC or AV1. The
+/// bare stream goes to `output`: HEVC in Annex B, or AV1 in IVF.
+/// With `measured`, ffmpeg also writes the dithered picture's frames on
+/// stdout in YUV4MPEG2, for the HDR10+ measurement
 pub(crate) fn bake_args(
     encode: VideoEncode,
     source: &VideoTrack,
@@ -36,8 +36,6 @@ pub(crate) fn bake_args(
     measured: bool,
     output: &Path,
 ) -> Vec<OsString> {
-    // validate refuses a bake into any codec but HEVC
-    debug_assert_eq!(encode.codec, VideoCodec::Hevc);
     let on_gpu = encode.encoder.on_gpu();
     // the bake dithers to 10 bits
     let ten_bit = true;
@@ -57,10 +55,8 @@ pub(crate) fn bake_args(
 
     args.extend(colour_args(source));
     args.extend(["-i", "pipe:0"].map(str::to_owned));
-    match on_gpu {
-        true => args.extend(encoder_args(encode, ten_bit, level, stream)),
-        false => args.extend(x265_args(encode)),
-    }
+    args.extend(encoder_args(encode, ten_bit, level, stream));
+    args.extend(encoder_rpus_off(encode.encoder, stream));
 
     let filters = bake_filters(encode, source);
     let gpu_filters = gpu_frame_filters(encode.encoder, ten_bit);
@@ -92,32 +88,21 @@ pub(crate) fn bake_args(
         args.extend(stream_metadata_args(encode, source, stream));
     } else {
         args.extend(["-pix_fmt", ENCODED_PIXEL_FORMAT].map(str::to_owned));
-        if let Some(params) = x265_params(hdr10) {
-            args.extend(["-x265-params".to_owned(), params]);
-        }
+        // the composed frames reach ffmpeg without side data. The encoder
+        // is given the static values
+        args.extend(
+            cpu_encoder_params(encode, Some(hdr10), stream)
+                .into_iter()
+                .flatten(),
+        );
     }
 
     let mut args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-    args.extend(["-f".into(), "hevc".into(), file(output)]);
+    args.extend(["-f".into(), video_muxer(encode.codec).into(), file(output)]);
     if measured {
         args.extend(["-map", "[measured]"].map(OsString::from));
         args.extend(FRAMES_ON_STDOUT.map(OsString::from));
     }
-
-    args
-}
-
-/// The arguments that pick x265 and set the rate factor and the preset of
-/// `encode`. They also keep x265 from writing RPUs of its own
-fn x265_args(encode: VideoEncode) -> Vec<String> {
-    let mut args: Vec<String> = ["-c:v", "libx265"].map(str::to_owned).into();
-    args.extend(["-crf".to_owned(), encode.quality.to_string()]);
-    if let Some(preset) = encode.preset {
-        args.extend(["-preset".to_owned(), preset.to_string()]);
-    }
-
-    // the encoder writes no RPUs of its own, whatever its default is
-    args.extend(["-dolbyvision", "0"].map(str::to_owned));
 
     args
 }
@@ -171,37 +156,6 @@ fn bake_filters(encode: VideoEncode, source: &VideoTrack) -> Vec<String> {
     filters
 }
 
-/// x265's options that write `hdr10`. `None` when it holds nothing
-fn x265_params(hdr10: StaticHdr10) -> Option<String> {
-    let display = (hdr10.mastering_display)
-        .map(|display| format!("master-display={}", master_display(display)));
-    let light_level =
-        (hdr10.light_level).map(|light| format!("max-cll={},{}", light.max_cll, light.max_fall));
-    let params: Vec<String> = display.into_iter().chain(light_level).collect();
-
-    (!params.is_empty()).then(|| params.join(":"))
-}
-
-/// `display` in x265's form:
-/// `G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)`
-fn master_display(display: MasteringDisplay) -> String {
-    let chromaticity = |(x, y): (f64, f64)| {
-        let x = in_steps(x, CHROMATICITY_STEPS_PER_UNIT);
-        let y = in_steps(y, CHROMATICITY_STEPS_PER_UNIT);
-        format!("({x},{y})")
-    };
-    let primaries = display.primaries;
-    let (green, blue) = (chromaticity(primaries.green), chromaticity(primaries.blue));
-    let (red, white) = (
-        chromaticity(primaries.red),
-        chromaticity(primaries.white_point),
-    );
-    let max = in_steps(display.max_luminance, LUMINANCE_STEPS_PER_NIT);
-    let min = in_steps(display.min_luminance, LUMINANCE_STEPS_PER_NIT);
-
-    format!("G{green}B{blue}R{red}WP{white}L({max},{min})")
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -209,7 +163,7 @@ pub(crate) mod tests {
     use crate::probe::{BitstreamInfo, ColorInfo, ContainerCrop, Rational};
     use crate::spec::{PictureCrop, ScaleToFit, VideoEncoder, X265Preset};
     use crate::static_hdr10::tests::P3_1000_HDR10;
-    use crate::testing::{amf_encode, nvenc_encode};
+    use crate::testing::{amf_encode, nvenc_encode, svt_av1_encode};
 
     /// A UHD picture tagged as a disc's profile 7 BL
     fn disc_picture() -> VideoTrack {
@@ -247,15 +201,44 @@ pub(crate) mod tests {
                 "-colorspace", "bt2020nc", "-color_range", "tv",
                 "-chroma_sample_location", "topleft",
                 "-i", "pipe:0",
-                "-c:v", "libx265", "-crf", "18", "-preset", "slow", "-dolbyvision", "0",
+                "-c:v:0", "libx265", "-crf:v:0", "18", "-preset:v:0", "slow",
+                "-dolbyvision:v:0", "0",
                 "-filter:v", "zscale=dither=error_diffusion",
                 "-pix_fmt", "yuv420p10le",
-                "-x265-params",
+                "-x265-params:v:0",
                 "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)\
                  L(10000000,50):max-cll=1000,400",
                 "-f", "hevc", "file:baked.hevc",
             ]
         );
+    }
+
+    #[test]
+    fn an_av1_bake_encodes_with_svt_av1_into_ivf_with_its_hdr10() {
+        let encode = svt_av1_encode();
+        let output = Path::new("baked.ivf");
+        let args = bake_args(encode, &disc_picture(), P3_1000_HDR10, false, output);
+        let args = strs(&args);
+        let input_end = args.iter().position(|arg| *arg == "pipe:0").unwrap() + 1;
+
+        #[rustfmt::skip]
+        assert_eq!(
+            args[input_end..],
+            [
+                "-c:v:0", "libsvtav1", "-crf:v:0", "25", "-preset:v:0", "4",
+                "-dolbyvision:v:0", "0",
+                "-filter:v", "zscale=dither=error_diffusion",
+                "-pix_fmt", "yuv420p10le",
+                "-svtav1-params:v:0",
+                "mastering-display=G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)\
+                 L(1000,0.005):content-light=1000,400",
+                "-f", "ivf", "file:baked.ivf",
+            ]
+        );
+
+        let no_hdr10 = StaticHdr10::default();
+        let args = bake_args(encode, &disc_picture(), no_hdr10, false, output);
+        assert!(!strs(&args).contains(&"-svtav1-params:v:0"));
     }
 
     #[test]
@@ -291,7 +274,7 @@ pub(crate) mod tests {
                 "-color_primaries", "bt2020", "-colorspace", "bt2020nc",
             ]
         );
-        assert!(!args.contains(&"-x265-params"));
+        assert!(!args.contains(&"-x265-params:v:0"));
     }
 
     #[test]
@@ -412,9 +395,9 @@ pub(crate) mod tests {
         // the pass writes AMF's siting and its undeclared colour
         assert!(!args.contains(&"-bsf:v:0"));
         // the pass writes the static values of every GPU bake
-        assert!(!args.contains(&"-x265-params"));
+        assert!(!args.contains(&"-x265-params:v:0"));
         // a GPU encoder writes no RPUs of its own and has no such option
-        assert!(!args.contains(&"-dolbyvision"));
+        assert!(!args.contains(&"-dolbyvision:v:0"));
     }
 
     #[test]

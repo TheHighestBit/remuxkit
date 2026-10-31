@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::bake::source_of_encode;
+use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, encode, transform, video_encode_check};
 use crate::backends::mkvmerge;
 use crate::job::Divergence;
@@ -135,9 +135,10 @@ pub(crate) fn verify(
         let encoded = encode.zip(probe.and_then(|p| p.audio(selected.id)));
         let remade = (converted.map(|(_, source, _)| &source.common))
             .or(encoded.map(|(_, source)| &source.common));
-        let resolved = remade.map(|source| {
+        let resolved = remade.zip(probe).map(|(source, probe)| {
             let mut selection = selected.clone();
-            transform::resolve(&mut selection, &kept_values(selected.track_ref(), source));
+            let kept = kept_values(selected.track_ref(), source);
+            transform::resolve(&mut selection, &kept, &probe.container);
             selection
         });
         let selected = resolved.as_ref().unwrap_or(selected);
@@ -254,7 +255,9 @@ pub(crate) fn verify(
         if let Some((intents, source, source_probe)) = converted
             && let Some(video) = output.video(u64::from(common.index))
         {
-            let encoded_from = source_of_encode(intents, source, &source_probe.container);
+            let into_webm = spec.keeps_in_webm(selected.track_ref());
+            let encoded_from =
+                source_of_encode(intents, source, &source_probe.container, into_webm);
             // each header element the lowering passed on must be back.
             // The lowering does not pass on an encoded track's
             // DefaultDuration. `video_encode_check::check` checks its
@@ -291,7 +294,22 @@ pub(crate) fn verify(
                 video,
                 &output.container,
                 files,
+                into_webm,
             ));
+            out.extend(short.into_iter().map(|d| Divergence {
+                track: Some(position),
+                ..d
+            }));
+        }
+
+        // an AV1 track of an IVF file kept without an encode goes through
+        // mkvmerge's mux and a pass, changed or not
+        if let Some(source_probe) = probe
+            && transform::keeps_av1_of_ivf(spec, source_probe, selected.track_ref())
+            && let Some(source) = source_probe.video(selected.id)
+            && let Some(video) = output.video(u64::from(common.index))
+        {
+            let short = transform::muxed_ivf_check(source, video);
             out.extend(short.into_iter().map(|d| Divergence {
                 track: Some(position),
                 ..d
@@ -445,14 +463,14 @@ mod tests {
 
     use super::*;
     use crate::probe::{
-        DoviInfo, DvProfile, Enhancement, HdrFormat, RpuInfo, Track, TrackCommon, TrackHeader,
-        VideoTrack,
+        Av1InBand, DoviInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, Rational, RpuInfo,
+        Track, TrackCommon, TrackHeader, VideoTrack,
     };
     use crate::spec::{
         AttachmentSelection, AudioCodec, AudioEncode, AudioIntents, DolbyVision, DvTarget,
-        TrackRef, TrackSync, TrackTransform, VideoIntents,
+        Hdr10Plus, TrackRef, TrackSync, TrackTransform, VideoIntents,
     };
-    use crate::testing::{common, info, plan_context, subtitle, video};
+    use crate::testing::{as_av1_track, common, info, plan_context, subtitle, video};
 
     #[test]
     fn staging_path_is_a_sibling() {
@@ -868,6 +886,108 @@ mod tests {
                 "track 0 colour primaries: expected 9, got (none)",
             ]
         );
+    }
+
+    #[test]
+    fn a_track_muxed_from_an_ivf_file_keeps_its_frame_rate() {
+        let rate = |num, den| Some(Rational { num, den });
+        let with_rate = |file: &MediaInfo, format: &str, frame_rate| {
+            let mut file = file.clone();
+            file.container.format = Some(format.to_owned());
+            let Track::Video(video) = &mut file.tracks[0] else {
+                unreachable!("track 0 is the video")
+            };
+            video.frame_rate = frame_rate;
+
+            file
+        };
+        let mut av1 = info(vec![video(0)]);
+        let Track::Video(v) = &mut av1.tracks[0] else {
+            unreachable!("track 0 is the video")
+        };
+        as_av1_track(v);
+        let source = with_rate(&av1, "ivf", rate(24000, 1001));
+        let mut spec = RemuxSpec::keeping_all(&source, "in.ivf", "out.mkv");
+        spec.transforms.push(TrackTransform {
+            track: TrackRef::input(0),
+            intents: Intents::Video(VideoIntents {
+                hdr10plus: Some(Hdr10Plus::Drop),
+                ..VideoIntents::default()
+            }),
+        });
+        let fields = |spec: &RemuxSpec, frame_rate| -> Vec<String> {
+            let output = with_rate(&source, "matroska,webm", frame_rate);
+            let checked = verify(spec, &plan_context(&source), &output);
+
+            checked.into_iter().map(|d| d.field).collect()
+        };
+
+        let mut stale = with_rate(&source, "matroska,webm", rate(24000, 1001));
+        let Track::Video(v) = &mut stale.tracks[0] else {
+            unreachable!("track 0 is the video")
+        };
+        v.av1_in_band = Some(Av1InBand {
+            chroma_sample_position: 0,
+            hdr10: Hdr10Info::default(),
+            dynamic_metadata_in_av1c: true,
+        });
+        let stale_fields = |spec: &RemuxSpec| -> Vec<String> {
+            let checked = verify(spec, &plan_context(&source), &stale);
+
+            checked.into_iter().map(|d| d.field).collect()
+        };
+
+        assert_eq!(fields(&spec, rate(24000, 1001)), Vec::<String>::new());
+        // mkvmerge numbers the frames at the rate of a header that counts
+        // milliseconds
+        assert_eq!(fields(&spec, rate(1000, 1)), ["frame rate"]);
+        assert_eq!(stale_fields(&spec), ["av1C"]);
+
+        // a plain remux of the file goes through its pass too, and is checked
+        // the same way. Its av1C holds no copy of the first unit's metadata
+        spec.transforms.clear();
+        assert_eq!(fields(&spec, rate(24000, 1001)), Vec::<String>::new());
+        assert_eq!(fields(&spec, rate(1000, 1)), ["frame rate"]);
+        assert_eq!(stale_fields(&spec), ["av1C"]);
+
+        // mkvmerge takes the frames of a VP9 track of IVF at their times, and
+        // gives the track the header's rate. No pass writes it
+        let mut vp9 = info(vec![video(0)]);
+        let Track::Video(v) = &mut vp9.tracks[0] else {
+            unreachable!("track 0 is the video")
+        };
+        (v.common.codec, v.common.codec_id) = ("vp9".to_owned(), None);
+        let vp9 = with_rate(&vp9, "ivf", rate(24000, 1001));
+        let plain = RemuxSpec::keeping_all(&vp9, "in.ivf", "out.mkv");
+        let muxed = with_rate(&vp9, "matroska,webm", rate(1000, 1));
+        assert_eq!(verify(&plain, &plan_context(&vp9), &muxed), []);
+    }
+
+    #[test]
+    fn a_converted_bare_streams_track_keeps_the_flags_mkvmerge_gives_it() {
+        // ffprobe gives a bare stream's track no flag, and mkvmerge gives it
+        // the default flag, as in a plain remux
+        for format in ["hevc", "ivf"] {
+            let mut source = info(vec![video(0)]);
+            source.container.format = Some(format.to_owned());
+            let mut spec = RemuxSpec::keeping_all(&source, "in.video", "out.mkv");
+            spec.transforms.push(TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(VideoIntents {
+                    hdr10plus: Some(Hdr10Plus::Drop),
+                    ..VideoIntents::default()
+                }),
+            });
+            let mut output = source.clone();
+            output.container.format = Some("matroska,webm".to_owned());
+            let Track::Video(v) = &mut output.tracks[0] else {
+                unreachable!("track 0 is the video")
+            };
+            v.common.default = true;
+
+            let checked = verify(&spec, &plan_context(&source), &output);
+            assert_eq!(checked, [], "{format}");
+        }
     }
 
     #[test]

@@ -529,8 +529,9 @@ async fn webm_output_enforces_webm_compliance() {
         "nothing may be left behind"
     );
 
-    // mkvmerge names no codec of an MP4's tracks, so its own refusal of
-    // them in WebM is what stops the job
+    // mkvmerge names no codec of an MP4's tracks. The HEVC video is
+    // refused by the codec it probes as. mkvmerge's own refusal of the AC-3
+    // tracks in WebM is what stops the job without it
     let mp4 = dir.join("input.mp4");
     let status = tools
         .ffmpeg
@@ -544,8 +545,18 @@ async fn webm_output_enforces_webm_compliance() {
         .expect("ffmpeg launches");
     assert!(status.success(), "ffmpeg copies the input into an MP4");
     let info = probe::probe_with(&tools, &mp4).await.unwrap();
-    let spec = RemuxSpec::keeping_all(&info, mp4.clone(), dir.join("out.webm"));
+    let mut spec = RemuxSpec::keeping_all(&info, mp4.clone(), dir.join("out.webm"));
+    let refused = SpecError::NotInWebm {
+        track: TrackRef::input(0),
+        codec: "hevc".to_owned(),
+    };
+    match job::run(&tools, &spec).wait().await {
+        Err(Error::InvalidSpec { errors }) => assert_eq!(errors, [refused]),
+        other => panic!("expected the video to be refused, got: {other:?}"),
+    }
 
+    spec.select_tracks(&[TrackRef::input(1), TrackRef::input(2)])
+        .unwrap();
     let mut running = job::run(&tools, &spec);
     while running.events.recv().await.is_some() {}
     match running.wait().await {

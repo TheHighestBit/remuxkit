@@ -63,21 +63,23 @@ pub(crate) async fn run(
     let paths: Vec<PathBuf> = [path.clone()].into_iter().chain(adds).collect();
     super::transform::detect_crops(tools, &probes, &paths, &mut opts.encode).await?;
     let spec = build_spec(&probes, path, output, &opts)?;
-    finish(tools, &spec, probes, opts.dry_run).await
+    finish(tools, spec, probes, opts.dry_run).await
 }
 
 /// Print the plan, or run it. `sources` holds one probe per source, the
 /// input's first
 pub(super) async fn finish(
     tools: &Tools,
-    spec: &RemuxSpec,
+    mut spec: RemuxSpec,
     sources: Vec<MediaInfo>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    let context = PlanContext {
-        files: read_hdr_metadata_files(spec),
-        sources,
-    };
+    let files = read_hdr_metadata_files(&spec);
+    // a target names the profile the track comes out as. An RPU file's
+    // first RPU says which profile that is
+    super::transform::resolve_named_targets(&mut spec, &sources, &files);
+    let spec = &spec;
+    let context = PlanContext { files, sources };
     let plan = plan(spec, &context);
     let th = Theme::detect();
     if dry_run {
@@ -701,17 +703,18 @@ mod tests {
     use std::slice::from_ref;
 
     use super::*;
-    use crate::Crop;
-    use crate::commands::transform::detect_crops;
-    use remuxkit_core::probe::{Track, TrackKind};
+    use crate::commands::transform::{detect_crops, resolve_named_targets};
+    use crate::{Crop, parse_dolby_vision};
+    use remuxkit_core::probe::{DvProfile, HdrFormat, HdrMetadataFile, Track, TrackKind};
     use remuxkit_core::spec::{
         ActiveArea, AudioCodec, AudioEncode, AudioIntents, DolbyVision, Downmix, DvTarget, Encode,
-        ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, NvencPreset, PeakSource, PictureCrop,
-        Preset, RpuSource, ScaleToFit, TrackSync, TrackTransform, VideoCodec, VideoEncode,
-        VideoEncoder, VideoIntents, X265Preset,
+        ExtractRef, Extraction, FelUse, Hdr10Plus, Intents, KeptRpus, NvencPreset, PeakSource,
+        PictureCrop, Preset, RpuSource, ScaleToFit, TrackSync, TrackTransform, VideoCodec,
+        VideoEncode, VideoEncoder, VideoIntents, X265Preset,
     };
     use remuxkit_core::testing::{
-        dev_tools, fixture, jpeg_file, letterboxed_file, plan_context, png_file, x265_encode,
+        dev_tools, fixture, green_mile_in_av1, green_mile_in_ivf, green_mile_in_p10_0, jpeg_file,
+        letterboxed_file, plan_context, png_file, x265_encode,
     };
 
     fn remux_opts() -> RemuxOpts {
@@ -1226,7 +1229,7 @@ mod tests {
     fn dry_run_renders_a_dolby_vision_conversion() {
         let info = fixture("transformers");
         let mut opts = remux_opts();
-        opts.dolby_vision.dolby_vision = vec![(TrackRef::input(0), DvTarget::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
 
         let spec = build_spec(
             from_ref(&info),
@@ -1245,7 +1248,7 @@ mod tests {
         // the profile is validate's to check; the plan reports it
         let info = fixture("green-mile");
         let mut opts = remux_opts();
-        opts.dolby_vision.dolby_vision = vec![(TrackRef::input(0), DvTarget::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
         let spec = build_spec(
             from_ref(&info),
             "in.mkv".into(),
@@ -1253,15 +1256,18 @@ mod tests {
             &opts,
         )
         .unwrap();
-        let out = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
-        assert!(
-            out.contains("Cannot run:\n  ! track 0 is Dolby Vision P8.1 already"),
-            "got: {out}"
-        );
+        let already = SpecError::DolbyVisionAlready81 {
+            track: TrackRef::input(0),
+            kept: KeptRpus {
+                profile: DvProfile::P8 { compat_id: 1 },
+                mapped: false,
+            },
+        };
+        assert_eq!(plan(&spec, &plan_context(&info)).errors, [already]);
 
         opts.dolby_vision
             .dolby_vision
-            .push((TrackRef::input(0), DvTarget::Profile81));
+            .push(parse_dolby_vision("0:8.1").unwrap());
         let err = build_spec(
             from_ref(&info),
             "in.mkv".into(),
@@ -1270,6 +1276,325 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "--dolby-vision: track 0 is listed twice");
+    }
+
+    #[test]
+    fn a_dolby_vision_target_takes_the_name_of_the_outputs_codec() {
+        // the fixture is P8.1
+        let info = fixture("green-mile");
+        let video = TrackRef::input(0);
+        let built = |encode: Option<VideoEncode>, name: &str| {
+            let mut opts = remux_opts();
+            opts.encode.encode = Vec::from_iter(encode.map(|e| (video, Encode::Video(e))));
+            let named = parse_dolby_vision(&format!("0:{name}")).unwrap();
+            opts.dolby_vision.dolby_vision = vec![named];
+            build_spec(
+                from_ref(&info),
+                "in.mkv".into(),
+                Some("out.mkv".into()),
+                &opts,
+            )
+        };
+
+        // each family is refused for an output of the other codec
+        assert!(built(None, "10.1").is_err());
+        assert!(built(Some(hevc_at_22()), "10.4").is_err());
+        assert!(built(Some(svt_av1_encode()), "8.1").is_err());
+        assert!(built(Some(svt_av1_encode()), "8.1-mapped").is_err());
+        for both in ["none", "mel"] {
+            assert!(built(Some(svt_av1_encode()), both).is_ok(), "{both}");
+        }
+
+        // the track's own RPUs come out as 10.1 in AV1, so 10.1 keeps them
+        let mut context = plan_context(&info);
+        let resolved = |mut spec: RemuxSpec, context: &PlanContext| {
+            resolve_named_targets(&mut spec, &context.sources, &context.files);
+            spec
+        };
+        let target = |spec: &RemuxSpec| {
+            let set = spec.transform(video).and_then(Intents::video);
+            set.and_then(|set| Some(set.dolby_vision.as_ref()?.target))
+        };
+        let spec = resolved(built(Some(svt_av1_encode()), "10.1").unwrap(), &context);
+        assert_eq!(spec.validate(&context), Ok(()));
+        assert_eq!(target(&spec), Some(DvTarget::Keep));
+
+        // so do the RPUs of a profile 8 file, once it is read
+        let mut opts = remux_opts();
+        opts.encode.encode = vec![(video, Encode::Video(svt_av1_encode()))];
+        opts.dolby_vision.dv_rpu = vec![(video, "other.rpu.bin".into())];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:10.1").unwrap()];
+        let output = Some("out.mkv".into());
+        let spec = build_spec(from_ref(&info), "in.mkv".into(), output, &opts).unwrap();
+        let first = info.video(0).and_then(|video| video.rpu).unwrap();
+        let read = Ok(HdrMetadataFile::Rpu { count: 10, first });
+        context.files.insert("other.rpu.bin".into(), read);
+        assert_eq!(target(&resolved(spec, &context)), Some(DvTarget::Keep));
+    }
+
+    /// The remux of the AV1 `green-mile` with `opts`, its targets resolved
+    fn av1_spec(opts: &RemuxOpts) -> RemuxSpec {
+        let av1 = green_mile_in_av1();
+        let output = Some("out.mkv".into());
+        let mut spec = build_spec(from_ref(&av1), "in.mkv".into(), output, opts).unwrap();
+        let context = plan_context(&av1);
+        resolve_named_targets(&mut spec, &context.sources, &context.files);
+
+        spec
+    }
+
+    #[test]
+    fn dry_run_renders_a_metadata_change_of_an_av1_track() {
+        let av1 = green_mile_in_av1();
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.dolby_vision.dv_active_area = vec![(video, [0, 0, 276, 276])];
+        opts.dolby_vision.drop_hdr10plus = vec![video];
+
+        let spec = av1_spec(&opts);
+        assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-metadata-change", rendered);
+
+        // on mkvmerge's route the pass writes a Matroska copy of the track
+        opts.sync = vec![(TrackRef::input(1), shift(250))];
+        let spec = av1_spec(&opts);
+        assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-metadata-change-sync", rendered);
+    }
+
+    #[test]
+    fn dry_run_renders_a_measurement_of_an_av1_track() {
+        let av1 = green_mile_in_av1();
+        let mut opts = remux_opts();
+        opts.dolby_vision.measure_hdr10plus = vec![TrackRef::input(0)];
+
+        let spec = av1_spec(&opts);
+        assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-measure", rendered);
+
+        // on mkvmerge's route the pass writes a Matroska copy of the track
+        opts.sync = vec![(TrackRef::input(1), shift(250))];
+        let spec = av1_spec(&opts);
+        assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-measure-sync", rendered);
+    }
+
+    #[test]
+    fn dry_run_renders_an_encode_of_an_av1_track() {
+        let av1 = green_mile_in_av1();
+        let video = TrackRef::input(0);
+        // the track's own RPUs come out of HEVC as 8.1, so 8.1 keeps them
+        let encodes = [
+            (hevc_at_22(), Some("0:8.1"), "hevc"),
+            (svt_av1_encode(), None, "av1"),
+        ];
+        for (encode, target, codec) in encodes {
+            for (route, synced) in [("", false), ("-sync", true)] {
+                let mut opts = remux_opts();
+                opts.encode.encode = vec![(video, Encode::Video(encode))];
+                opts.dolby_vision.dolby_vision =
+                    Vec::from_iter(target.map(|target| parse_dolby_vision(target).unwrap()));
+                opts.dolby_vision.dv_active_area = vec![(video, [0, 0, 276, 276])];
+                if synced {
+                    opts.sync = vec![(TrackRef::input(1), shift(250))];
+                }
+
+                let spec = av1_spec(&opts);
+                assert_eq!(spec.validate(&plan_context(&av1)), Ok(()), "{codec}{route}");
+                let set = spec.transform(video).and_then(Intents::video);
+                let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
+                assert_eq!(dolby_vision.map(|dv| dv.target), Some(DvTarget::Keep));
+                let plan = plan(&spec, &plan_context(&av1));
+                let rendered = render_plan(&spec, &plan, &Theme::plain());
+                let snapshot = format!("dry-run-green-mile-av1-encode-{codec}{route}");
+                insta::assert_snapshot!(snapshot, rendered);
+            }
+        }
+    }
+
+    #[test]
+    fn an_av1_track_takes_the_targets_of_av1() {
+        let av1 = green_mile_in_av1();
+        let video = TrackRef::input(0);
+        let with_target = |name: &str| {
+            let mut opts = remux_opts();
+            opts.dolby_vision.dolby_vision = vec![parse_dolby_vision(name).unwrap()];
+            opts
+        };
+        let built = |name: &str| {
+            let output = Some("out.mkv".into());
+            build_spec(from_ref(&av1), "in.mkv".into(), output, &with_target(name))
+        };
+
+        // the track stays AV1, so the names of HEVC are refused
+        assert!(built("0:8.1").is_err());
+        assert_eq!(
+            av1_spec(&with_target("0:none")).validate(&plan_context(&av1)),
+            Ok(())
+        );
+        // its RPUs come out as 10.1 already
+        let already = SpecError::DolbyVisionAlready81 {
+            track: video,
+            kept: KeptRpus {
+                profile: DvProfile::P10 { compat_id: 1 },
+                mapped: false,
+            },
+        };
+        let spec = av1_spec(&with_target("0:10.1"));
+        assert_eq!(plan(&spec, &plan_context(&av1)).errors, [already]);
+    }
+
+    #[test]
+    fn dry_run_renders_a_metadata_change_of_an_av1_track_kept_and_extracted() {
+        // the copy converts the track, and the pass writes its IVF out of
+        // the copy
+        let av1 = green_mile_in_av1();
+        let video = TrackRef::input(0);
+        let mut opts = remux_opts();
+        opts.dolby_vision.dv_active_area = vec![(video, [0, 0, 276, 276])];
+        opts.extract = vec![(ExtractRef::Track(video), Some("video.ivf".into()))];
+
+        let spec = av1_spec(&opts);
+        assert_eq!(spec.validate(&plan_context(&av1)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-metadata-change-extract", rendered);
+    }
+
+    #[test]
+    fn dry_run_renders_an_ivf_file_muxed_and_converted() {
+        // an IVF file names no codec id and holds no record
+        let ivf = green_mile_in_ivf();
+        let mut opts = remux_opts();
+        opts.dolby_vision.drop_hdr10plus = vec![TrackRef::input(0)];
+
+        let output = Some("out.mkv".into());
+        let spec = build_spec(from_ref(&ivf), "in.ivf".into(), output, &opts).unwrap();
+        assert_eq!(spec.validate(&plan_context(&ivf)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&ivf)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-ivf-muxed-and-converted", rendered);
+    }
+
+    #[test]
+    fn dry_run_renders_a_plain_remux_of_an_ivf_file() {
+        // mkvmerge muxes the file at its frame rate, and a pass takes the
+        // first unit's metadata out of the av1C and writes the frames' times
+        let ivf = green_mile_in_ivf();
+        let output = Some("out.mkv".into());
+        let spec = build_spec(from_ref(&ivf), "in.ivf".into(), output, &remux_opts()).unwrap();
+        assert_eq!(spec.validate(&plan_context(&ivf)), Ok(()));
+        let rendered = render_plan(&spec, &plan(&spec, &plan_context(&ivf)), &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-av1-ivf-muxed-alone", rendered);
+    }
+
+    #[test]
+    fn a_track_without_a_record_named_the_profile_of_its_rpus_gains_the_record() {
+        // the AV1 and the HEVC `green-mile`, with RPUs and no record
+        let unrecorded = |mut probe: MediaInfo, number| {
+            let Track::Video(video) = &mut probe.tracks[0] else {
+                unreachable!("track 0 is the video");
+            };
+            (video.hdr, video.dovi) = (HdrFormat::DolbyVision(DvProfile::Other(number)), None);
+            probe
+        };
+        let sources = [
+            (unrecorded(green_mile_in_av1(), 10), "0:10.1", "av1"),
+            (unrecorded(fixture("green-mile"), 8), "0:8.1", "hevc"),
+        ];
+        for (probe, target, codec) in sources {
+            let mut opts = remux_opts();
+            opts.dolby_vision.dolby_vision = vec![parse_dolby_vision(target).unwrap()];
+            let output = Some("out.mkv".into());
+            let mut spec = build_spec(from_ref(&probe), "in.mkv".into(), output, &opts).unwrap();
+            let context = plan_context(&probe);
+            resolve_named_targets(&mut spec, &context.sources, &context.files);
+
+            // the RPUs are kept, and the pass writes their record
+            let set = spec.transform(TrackRef::input(0)).and_then(Intents::video);
+            let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
+            assert_eq!(
+                dolby_vision.map(|dv| dv.target),
+                Some(DvTarget::Keep),
+                "{codec}"
+            );
+            let planned = plan(&spec, &context);
+            assert_eq!(planned.errors, [], "{codec}");
+            let rendered = render_plan(&spec, &planned, &Theme::plain());
+            let snapshot = format!("dry-run-green-mile-unrecorded-{codec}-recorded");
+            insta::assert_snapshot!(snapshot, rendered);
+        }
+    }
+
+    #[test]
+    fn dry_run_renders_a_p10_0_track_refused_another_profile_and_removed() {
+        let p10_0 = green_mile_in_p10_0();
+        let video = TrackRef::input(0);
+        let with_target = |name: &str| {
+            let mut opts = remux_opts();
+            opts.dolby_vision.dolby_vision = vec![parse_dolby_vision(name).unwrap()];
+            let output = Some("out.mkv".into());
+            let mut spec = build_spec(from_ref(&p10_0), "in.mkv".into(), output, &opts).unwrap();
+            let context = plan_context(&p10_0);
+            resolve_named_targets(&mut spec, &context.sources, &context.files);
+            spec
+        };
+
+        // its RPUs at 10.1 would read the IPT picture as YCbCr
+        let spec = with_target("0:10.1");
+        let converted = plan(&spec, &plan_context(&p10_0));
+        let refused = SpecError::IptPictureNeedsProfile5 {
+            track: video,
+            picture: DvProfile::P10 { compat_id: 0 },
+            rpus: 8,
+        };
+        assert_eq!(converted.errors, [refused]);
+        let rendered = render_plan(&spec, &converted, &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-p10-0-converted", rendered);
+
+        // removed, the picture shows in wrong colours, which a warning says
+        let spec = with_target("0:none");
+        let removed = plan(&spec, &plan_context(&p10_0));
+        assert_eq!(removed.errors, []);
+        let rendered = render_plan(&spec, &removed, &Theme::plain());
+        insta::assert_snapshot!("dry-run-green-mile-p10-0-removed", rendered);
+    }
+
+    #[test]
+    fn dry_run_renders_a_dolby_vision_av1_track_removed_for_webm() {
+        for (mut probe, profile) in [
+            (green_mile_in_av1(), "p10-1"),
+            (green_mile_in_p10_0(), "p10-0"),
+        ] {
+            // the video alone, which WebM takes
+            probe.tracks.truncate(1);
+            let with_opts = |opts: &RemuxOpts| {
+                let output = Some("out.webm".into());
+                build_spec(from_ref(&probe), "in.mkv".into(), output, opts).unwrap()
+            };
+
+            // a WebM file would keep the RPUs in the frames, without the
+            // record a player needs to apply them
+            let spec = with_opts(&remux_opts());
+            let kept = plan(&spec, &plan_context(&probe));
+            let refused = SpecError::DolbyVisionInWebm {
+                track: TrackRef::input(0),
+            };
+            assert_eq!(kept.errors, [refused], "{profile}");
+
+            // removed, a P10.0 picture shows in wrong colours, which a
+            // warning says
+            let mut opts = remux_opts();
+            opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:none").unwrap()];
+            let spec = with_opts(&opts);
+            let removed = plan(&spec, &plan_context(&probe));
+            assert_eq!(removed.errors, [], "{profile}");
+            let rendered = render_plan(&spec, &removed, &Theme::plain());
+            let snapshot = format!("dry-run-green-mile-{profile}-removed-for-webm");
+            insta::assert_snapshot!(snapshot, rendered);
+        }
     }
 
     #[test]
@@ -1572,7 +1897,7 @@ mod tests {
         opts.encode.encode = vec![(video, Encode::Video(x265))];
         opts.encode.crop = vec![(video, Crop::Offsets(crop))];
         opts.encode.scale = vec![(video, scale)];
-        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
 
         let spec = build_spec(
             from_ref(&info),
@@ -1635,7 +1960,7 @@ mod tests {
         let mut opts = remux_opts();
         opts.encode.encode = vec![(video, Encode::Video(x265))];
         opts.encode.fel = vec![(video, FelUse::Composed)];
-        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
 
         let spec = build_spec(
             from_ref(&info),
@@ -1740,7 +2065,7 @@ mod tests {
         let mut opts = remux_opts();
         opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
         opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
-        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Removed)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:none").unwrap()];
         // a synced track takes the job to mkvmerge's route
         opts.sync = vec![(TrackRef::input(1), shift(40))];
 
@@ -1783,8 +2108,8 @@ mod tests {
         let validated = spec.validate(&plan_context(&info));
         assert_eq!(validated.is_ok(), cfg!(windows), "{validated:?}");
 
-        // Quick Sync writes the static values into AV1 itself, and nothing
-        // carries the Dolby Vision
+        // Quick Sync writes the static values into AV1 itself. The carry
+        // writes the Dolby Vision, as profile 10
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         assert!(!rendered.contains("write hdr10"), "{rendered}");
         // off Windows the plan also says why it cannot run
@@ -1806,7 +2131,7 @@ mod tests {
         opts.encode.encode = vec![(video, Encode::Video(hevc_at_22()))];
         opts.encode.encoder = vec![(video, VideoEncoder::Nvenc)];
         opts.encode.fel = vec![(video, FelUse::Composed)];
-        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Removed)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:none").unwrap()];
 
         let spec = build_spec(
             from_ref(&info),
@@ -1833,7 +2158,7 @@ mod tests {
         let mut opts = remux_opts();
         opts.encode.encode = vec![(video, Encode::Video(x265_encode()))];
         opts.encode.fel = vec![(video, FelUse::Composed)];
-        opts.dolby_vision.dolby_vision = vec![(video, DvTarget::Profile81)];
+        opts.dolby_vision.dolby_vision = vec![parse_dolby_vision("0:8.1").unwrap()];
         let hdr10plus = |opts: &RemuxOpts| {
             let spec = build_spec(
                 from_ref(&info),
@@ -2160,7 +2485,7 @@ mod tests {
 
     #[test]
     fn dry_run_renders_rpus_generated_and_the_metadata_extracted() {
-        let info = fixture("expanse-s02e01");
+        let mut info = fixture("expanse-s02e01");
         let video = TrackRef::input(0);
         let mut opts = remux_opts();
         opts.dolby_vision.dv_generate = vec![(video, None)];
@@ -2175,6 +2500,19 @@ mod tests {
             &opts,
         )
         .unwrap();
+        // the file's HDR10+ is at application version 0, which no pass
+        // reads. The generation and the extraction would each lose it
+        let version_0 = SpecError::Hdr10PlusVersion {
+            track: video,
+            version: 0,
+        };
+        let refused = Err(vec![version_0.clone(), version_0]);
+        assert_eq!(spec.validate(&plan_context(&info)), refused);
+        let Some(Track::Video(probed)) = info.tracks.first_mut() else {
+            panic!("track 0 is the video");
+        };
+        let frame = probed.bitstream.as_mut().expect("its first frame was read");
+        frame.hdr10plus_version = Some(1);
         assert_eq!(spec.validate(&plan_context(&info)), Ok(()));
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&info)), &Theme::plain());
         insta::assert_snapshot!("dry-run-expanse-dv-generate-extract-metadata", rendered);

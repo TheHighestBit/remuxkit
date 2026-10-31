@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::decode::{
-    Container, DecodeError, DecodeStats, DecodedFrame, Decoder, DecoderConfig, FrameLayout,
+    Codec, Container, DecodeError, DecodeStats, DecodedFrame, Decoder, DecoderConfig, FrameLayout,
     HardwareApi, HardwareDevice, libraries_match_headers,
 };
 use super::{LinkedTool, TEST_HELPER};
@@ -17,21 +17,32 @@ fn ffmpeg_format(container: Container) -> &'static str {
     match container {
         Container::Matroska => "matroska",
         Container::Hevc => "hevc",
+        Container::Ivf => "ivf",
     }
 }
 
-/// A second of ffmpeg's test picture as 10-bit HEVC in `container`, written
-/// by the bundle's ffmpeg into `dir`. x265 codes its 382 by 214 as 384 by
-/// 216, with a conformance window. A keyframe every 8 frames and B-frames
-/// make several IRAP pictures and reordered frames
-fn test_source(dir: &Path, container: Container) -> PathBuf {
+/// A second of ffmpeg's test picture as 10-bit `codec` in `container`,
+/// written by the bundle's ffmpeg into `dir`. A keyframe every 8 frames
+/// makes several key pictures. x265 codes its 382 by 214 as 384 by 216,
+/// with a conformance window, and its B-frames are reordered. SVT-AV1's
+/// mini-GOPs hide frames and show them later
+fn test_source(dir: &Path, container: Container, codec: Codec) -> PathBuf {
     let path = dir.join("source");
+    let encoder: &[&str] = match codec {
+        Codec::Hevc => &[
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "log-level=error:keyint=8:bframes=3",
+        ],
+        Codec::Av1 => &["-c:v", "libsvtav1", "-preset", "12", "-g", "8"],
+    };
     let output = Command::new(TEST_HELPER)
         .arg(LinkedTool::Ffmpeg.selector())
         .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi"])
         .args(["-i", "testsrc2=size=382x214:rate=24:duration=1"])
-        .args(["-pix_fmt", "yuv420p10le", "-c:v", "libx265"])
-        .args(["-x265-params", "log-level=error:keyint=8:bframes=3"])
+        .args(["-pix_fmt", "yuv420p10le"])
+        .args(encoder)
         .args(["-f", ffmpeg_format(container)])
         .arg(&path)
         .output()
@@ -41,21 +52,28 @@ fn test_source(dir: &Path, container: Container) -> PathBuf {
     path
 }
 
-/// The frames the command line decodes from `source`, yuv420p10le one after
-/// another. `filters` run on the decoded picture. `hwaccel` names the
-/// hardware API that decodes, where the CPU does not
+/// The frames the command line decodes from `source`, a track of `codec`,
+/// yuv420p10le one after another. `filters` run on the decoded picture.
+/// `hwaccel` names the hardware API that decodes, where the CPU does not.
+/// An AV1 track's decoder is named, as remuxkit names it. `None` when the
+/// command line fails
 fn command_line_frames(
     source: &Path,
     container: Container,
+    codec: Codec,
     filters: Option<&str>,
     hwaccel: Option<&str>,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let mut command = Command::new(TEST_HELPER);
     command
         .arg(LinkedTool::Ffmpeg.selector())
         .args(["-nostdin", "-v", "error"]);
     if let Some(hwaccel) = hwaccel {
         command.args(["-hwaccel", hwaccel]);
+    }
+    if codec == Codec::Av1 {
+        let decoder = if hwaccel.is_some() { "av1" } else { "libdav1d" };
+        command.args(["-c:v", decoder]);
     }
     command
         .args(["-f", ffmpeg_format(container), "-i"])
@@ -70,20 +88,22 @@ fn command_line_frames(
         .args(["-pix_fmt", "yuv420p10le", "pipe:1"])
         .output()
         .expect("the bundle has its helper");
-    assert!(output.status.success(), "{output:?}");
 
-    output.stdout
+    output.status.success().then_some(output.stdout)
 }
 
-/// The frames the shim decodes from `input`, as `command_line_frames` lays
-/// them out, and what the decoder counted
+/// The frames the shim decodes on the CPU from `input`, a track of
+/// `codec`, as `command_line_frames` lays them out, and what the decoder
+/// counted
 fn shim_frames(
     input: impl Read + Send + 'static,
     container: Container,
+    codec: Codec,
     filters: Option<&str>,
 ) -> Result<(Vec<u8>, DecodeStats), DecodeError> {
     let config = DecoderConfig {
         container,
+        codec,
         hardware: None,
         filters: filters.map(str::to_owned),
         frames_held: 0,
@@ -109,18 +129,21 @@ fn frame_len(width: usize, height: usize) -> usize {
     2 * (width * height + 2 * width.div_ceil(2) * height.div_ceil(2))
 }
 
-/// Asserts that the shim decodes a `test_source` in `container` to the
-/// command line's frames, of `size` after `filters`
+/// Asserts that the shim decodes a `test_source` of `codec` in `container`
+/// on the CPU to the command line's frames, of `size` after `filters`
 fn assert_decodes_as_the_command_line(
     container: Container,
+    codec: Codec,
     filters: Option<&str>,
     (width, height): (usize, usize),
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let source = test_source(dir.path(), container);
+    let source = test_source(dir.path(), container, codec);
 
-    let expected = command_line_frames(&source, container, filters, None);
-    let (decoded, stats) = shim_frames(File::open(&source).unwrap(), container, filters).unwrap();
+    let expected = command_line_frames(&source, container, codec, filters, None)
+        .expect("the command line decodes the source");
+    let input = File::open(&source).unwrap();
+    let (decoded, stats) = shim_frames(input, container, codec, filters).unwrap();
 
     assert_eq!(decoded.len(), FRAMES * frame_len(width, height));
     assert!(
@@ -141,19 +164,29 @@ fn the_libraries_are_those_of_the_headers() {
 
 #[test]
 fn a_matroska_track_decodes_to_the_command_lines_frames() {
-    assert_decodes_as_the_command_line(Container::Matroska, None, (382, 214));
+    assert_decodes_as_the_command_line(Container::Matroska, Codec::Hevc, None, (382, 214));
 }
 
 #[test]
 fn a_bare_stream_decodes_to_the_command_lines_frames() {
-    assert_decodes_as_the_command_line(Container::Hevc, None, (382, 214));
+    assert_decodes_as_the_command_line(Container::Hevc, Codec::Hevc, None, (382, 214));
+}
+
+#[test]
+fn an_av1_track_decodes_to_the_command_lines_frames_through_dav1d() {
+    assert_decodes_as_the_command_line(Container::Matroska, Codec::Av1, None, (382, 214));
+}
+
+#[test]
+fn an_ivf_file_decodes_to_the_command_lines_frames_through_dav1d() {
+    assert_decodes_as_the_command_line(Container::Ivf, Codec::Av1, None, (382, 214));
 }
 
 #[test]
 fn the_filters_change_the_frames_as_on_the_command_line() {
     let filters = "crop=372:206:4:6,scale=190:104";
 
-    assert_decodes_as_the_command_line(Container::Matroska, Some(filters), (190, 104));
+    assert_decodes_as_the_command_line(Container::Matroska, Codec::Hevc, Some(filters), (190, 104));
 }
 
 /// Reads its bytes until `left` runs out, then fails
@@ -178,14 +211,14 @@ impl Read for FailingRead {
 #[test]
 fn a_failed_read_ends_the_decode_with_its_error() {
     let dir = tempfile::tempdir().unwrap();
-    let source = test_source(dir.path(), Container::Matroska);
+    let source = test_source(dir.path(), Container::Matroska, Codec::Hevc);
     let bytes = std::fs::read(&source).unwrap();
     let input = FailingRead {
         left: bytes.len() / 2,
         bytes: io::Cursor::new(bytes),
     };
 
-    let failure = shim_frames(input, Container::Matroska, None).unwrap_err();
+    let failure = shim_frames(input, Container::Matroska, Codec::Hevc, None).unwrap_err();
 
     let DecodeError::Read(error) = failure else {
         panic!("the decode failed otherwise: {failure}");
@@ -193,22 +226,29 @@ fn a_failed_read_ends_the_decode_with_its_error() {
     assert_eq!(error.to_string(), "the source went away");
 }
 
-/// The hardware APIs ffmpeg decodes HEVC through on this platform
-/// Whether the command line, decoding the Matroska `source` through `api`,
-/// gives the frames it gives on the CPU. Intel's Windows driver
-/// 32.0.101.8826 gave frames of zeros through Vulkan
-fn command_line_decodes_right(source: &Path, api: HardwareApi) -> bool {
+/// Whether the command line, decoding `source`, a track of `codec` in
+/// `container`, through `api`, gives the frames it gives on the CPU.
+/// Intel's Windows driver 32.0.101.8826 gave frames of zeros through
+/// Vulkan. An API without a decode of AV1 fails the command line
+fn command_line_decodes_right(
+    source: &Path,
+    container: Container,
+    codec: Codec,
+    api: HardwareApi,
+) -> bool {
     let hwaccel = match api {
         HardwareApi::Vulkan => "vulkan",
         HardwareApi::D3d11va => "d3d11va",
         HardwareApi::Vaapi => "vaapi",
         HardwareApi::VideoToolbox => "videotoolbox",
     };
-    let through_api = command_line_frames(source, Container::Matroska, None, Some(hwaccel));
+    let frames = |hwaccel| command_line_frames(source, container, codec, None, hwaccel);
+    let through_api = frames(Some(hwaccel));
 
-    through_api == command_line_frames(source, Container::Matroska, None, None)
+    through_api.is_some() && through_api == frames(None)
 }
 
+/// The hardware APIs ffmpeg decodes through on this platform
 fn platform_apis() -> &'static [HardwareApi] {
     if cfg!(target_os = "macos") {
         &[HardwareApi::VideoToolbox]
@@ -255,47 +295,66 @@ fn push_planar_codes(frame: &DecodedFrame, codes: &mut Vec<u8>) {
 #[test]
 fn a_hardware_decode_gives_the_command_lines_frames() {
     let dir = tempfile::tempdir().unwrap();
-    let source = test_source(dir.path(), Container::Matroska);
-    for &api in platform_apis() {
-        for filters in [None, Some("crop=372:206:4:6")] {
-            let config = DecoderConfig {
-                container: Container::Matroska,
-                hardware: Some(HardwareDevice { api, device: None }),
-                filters: filters.map(str::to_owned),
-                frames_held: 0,
-            };
-            let (mut decoder, opened) =
-                Decoder::open(&config, File::open(&source).unwrap()).unwrap();
-            // this machine has no such device, or a driver whose own decode
-            // gives other frames, which proves nothing about the shim
-            if opened.device_error.is_some() || !command_line_decodes_right(&source, api) {
+    let tracks = [
+        (Codec::Hevc, Container::Matroska),
+        (Codec::Av1, Container::Matroska),
+        (Codec::Av1, Container::Ivf),
+    ];
+    for (codec, container) in tracks {
+        let source_dir = dir.path().join(format!("{codec:?}-{container:?}"));
+        std::fs::create_dir(&source_dir).unwrap();
+        let source = test_source(&source_dir, container, codec);
+        for &api in platform_apis() {
+            // a machine without such a device or such a decode, or a driver
+            // whose own decode gives other frames, proves nothing about the
+            // shim
+            if !command_line_decodes_right(&source, container, codec, api) {
                 continue;
             }
 
-            let mut decoded = Vec::new();
-            let mut layouts = Vec::new();
-            while let Some(frame) = decoder.next_frame().unwrap() {
-                layouts.push(frame.layout());
-                push_planar_codes(&frame, &mut decoded);
-            }
-            // a GPU that cannot take the stream proves nothing here
-            if decoder.stats().software_fallback {
-                continue;
-            }
+            for filters in [None, Some("crop=372:206:4:6")] {
+                let config = DecoderConfig {
+                    container,
+                    codec,
+                    hardware: Some(HardwareDevice { api, device: None }),
+                    filters: filters.map(str::to_owned),
+                    frames_held: 0,
+                };
+                let (mut decoder, opened) =
+                    Decoder::open(&config, File::open(&source).unwrap()).unwrap();
+                if opened.device_error.is_some() {
+                    continue;
+                }
 
-            // a graph gives planar frames
-            let expected = match filters {
-                Some(_) => FrameLayout::Planar,
-                None => FrameLayout::P010,
-            };
-            assert!(layouts.iter().all(|&layout| layout == expected), "{api:?}");
+                let mut decoded = Vec::new();
+                let mut layouts = Vec::new();
+                while let Some(frame) = decoder.next_frame().unwrap() {
+                    layouts.push(frame.layout());
+                    push_planar_codes(&frame, &mut decoded);
+                }
+                // a GPU that cannot take the stream proves nothing here
+                if decoder.stats().software_fallback {
+                    continue;
+                }
 
-            let expected = command_line_frames(&source, Container::Matroska, filters, None);
-            let context = format!("{api:?} with {filters:?}");
-            assert!(
-                decoded == expected,
-                "{context}: the frames differ from the command line's"
-            );
+                // a graph gives planar frames
+                let expected = match filters {
+                    Some(_) => FrameLayout::Planar,
+                    None => FrameLayout::P010,
+                };
+                let context =
+                    format!("{codec:?} in {container:?} through {api:?} with {filters:?}");
+                assert!(
+                    layouts.iter().all(|&layout| layout == expected),
+                    "{context}"
+                );
+
+                let expected = command_line_frames(&source, container, codec, filters, None);
+                assert!(
+                    Some(decoded) == expected,
+                    "{context}: the frames differ from the command line's"
+                );
+            }
         }
     }
 }

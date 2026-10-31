@@ -53,6 +53,11 @@ impl Chip {
         self.tip = tip;
         self
     }
+
+    #[cfg(test)]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
 }
 
 /// The fact on its tinted ground

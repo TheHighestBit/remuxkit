@@ -35,6 +35,18 @@ impl std::fmt::Display for Hdr10PlusChoice {
     }
 }
 
+/// What the section shows and offers
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Facts {
+    /// Whether the track's frames carry HDR10+ now
+    pub present: bool,
+    /// Whether the picture can be measured for HDR10+
+    pub measurable: bool,
+    /// Whether the output's copy of the track carries HDR10+. An encode
+    /// loses the track's own HDR10+ at an application version other than 1
+    pub carried: bool,
+}
+
 /// The stop of the section's extract pill
 pub(super) const EXTRACT: Id = Id::new("processing.hdr10plus.extract");
 const SWITCH: Id = Id::new("processing.hdr10plus");
@@ -48,32 +60,29 @@ const FILE: Id = Id::new("processing.hdr10plus.file");
 /// Validation refuses that drop until a file is picked
 pub(super) fn view<'a>(
     track: TrackRef,
-    present: bool,
-    measurable: bool,
+    facts: Facts,
     intents: Option<&Intents>,
     files: &HdrMetadataFiles,
     extract: Option<Element<'a, Message>>,
     focus: &Focus,
 ) -> Element<'a, Message> {
+    let Facts {
+        present,
+        measurable,
+        ..
+    } = facts;
     let set = intents
         .and_then(Intents::video)
         .and_then(|video| video.hdr10plus.clone());
     let on = set.is_some();
     let pick = Message::PickFile(track, HdrFilePurpose::Hdr10Plus);
-    let summary = match (&set, present) {
-        (None | Some(Hdr10Plus::Drop), false) => "none",
-        (None, true) => "kept",
-        (Some(Hdr10Plus::Drop), true) => "dropped",
-        (Some(Hdr10Plus::File(_) | Hdr10Plus::Measured), true) => "replaced",
-        (Some(Hdr10Plus::File(_) | Hdr10Plus::Measured), false) => "added",
-    };
     let header = super::header(
         focus,
         SWITCH,
         "HDR10+",
         on,
         move |on| Message::VideoEdit(track, VideoEdit::Hdr10Plus(on)),
-        summary.to_owned(),
+        summary(set.as_ref(), facts).to_owned(),
         extract,
     );
     let Some(set) = set else {
@@ -122,4 +131,18 @@ pub(super) fn view<'a>(
     }
 
     super::section(body, on)
+}
+
+/// The header's word for what the output does with the track's HDR10+
+/// under `set`, the section's intent
+pub(super) fn summary(set: Option<&Hdr10Plus>, facts: Facts) -> &'static str {
+    match (set, facts.present) {
+        (None | Some(Hdr10Plus::Drop), false) => "none",
+        // an encode that cannot carry the track's own HDR10+ loses it
+        (None, true) if !facts.carried => "dropped",
+        (None, true) => "kept",
+        (Some(Hdr10Plus::Drop), true) => "dropped",
+        (Some(Hdr10Plus::File(_) | Hdr10Plus::Measured), true) => "replaced",
+        (Some(Hdr10Plus::File(_) | Hdr10Plus::Measured), false) => "added",
+    }
 }

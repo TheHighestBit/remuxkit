@@ -1,5 +1,8 @@
 use iced::widget::{Id, column};
-use remuxkit_core::tools::{DecodeGpu, DecodeOn, Devices, platform_decoder_name};
+use remuxkit_core::spec::VideoCodec;
+use remuxkit_core::tools::{
+    DecodeOn, DefaultDecoder, Devices, RefusedCodec, platform_decoder_name,
+};
 
 use crate::focus::Focus;
 use crate::theme::Element;
@@ -12,7 +15,7 @@ const DECODE_ON: Id = Id::new("processing.decode_on");
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeOnFacts<'a> {
     /// What this machine decodes on. `None` while the survey runs. Its
-    /// GPUs are empty on macOS, and when no GPU decodes HEVC through Vulkan
+    /// GPUs are empty on macOS, and when no GPU decodes through Vulkan
     pub devices: Option<&'a Devices>,
     pub picked: &'a DecodeOn,
 }
@@ -32,16 +35,15 @@ impl std::fmt::Display for DecodeOnChoice {
 }
 
 /// The picker of what decodes measured, encoded and baked tracks, and of
-/// what measures HDR10+. Each GPU whose decode is refused shows dimmed
-/// below the picker. So does the platform's own decoder when the CPU
-/// decodes in its place. The tooltip of each gives the reason
+/// what measures HDR10+. Each codec that the picked entry does not decode
+/// shows dimmed below the picker. So does each GPU whose decode is refused.
+/// So does the platform's own decoder where the CPU decodes a codec in its
+/// place. The tooltip of each gives the reason
 pub(super) fn decode_on_picker<'a>(
     focus: &Focus,
     facts: DecodeOnFacts<'_>,
 ) -> Element<'a, Message> {
-    let gpus = (facts.devices).map(|devices| devices.decode_gpus.as_slice());
-    let refusal = (facts.devices).and_then(|devices| devices.platform_decoder_refusal.as_deref());
-    let choices = decode_on_choices(gpus, refusal);
+    let choices = decode_on_choices(facts.devices);
     let shown = shown_choice(&choices, facts.picked);
     let list = super::picker(focus, DECODE_ON, choices, shown, |choice| {
         Message::PickDecodeOn(choice.decode_on)
@@ -51,22 +53,97 @@ pub(super) fn decode_on_picker<'a>(
         "decodes measured, encoded and baked tracks · picks what measures HDR10+ · CPU is slower",
     );
 
+    let elsewhere = (facts.devices.iter())
+        .flat_map(|devices| codecs_decoded_elsewhere(devices, facts.picked))
+        .map(|(label, reason)| super::refusal_line(label, reason));
     let refused_gpus = (facts.devices.iter())
         .flat_map(|devices| &devices.refused_decode_gpus)
-        .map(|refused| super::refusal_line(refused.label(), refused.reason.clone()));
-    let refused_platform = (refusal.filter(|_| cpu_by_default(gpus, refusal)))
-        .map(|reason| super::refusal_line(platform_decoder_name().to_owned(), reason.to_owned()));
-    let refused = refused_gpus.chain(refused_platform);
+        .map(|refused| super::refusal_line(refused.label(), reasons(&refused.refused_codecs)));
+    let refused_platform = (facts.devices)
+        .and_then(platform_refusal)
+        .map(|reason| super::refusal_line(platform_decoder_name().to_owned(), reason));
+    let refused = elsewhere.chain(refused_gpus).chain(refused_platform);
 
     super::labelled_above("Decode on", column![list].extend(refused).spacing(6))
 }
 
-/// Whether the CPU decodes by default because the platform's own decoder
-/// does not decode here. `platform_refusal` is why it does not
-fn cpu_by_default(gpus: Option<&[DecodeGpu]>, platform_refusal: Option<&str>) -> bool {
-    let no_default_gpu = gpus.is_some_and(|gpus| !gpus.iter().any(|gpu| gpu.decodes_by_default));
+/// What the default entry decodes on: the GPU that decodes by default.
+/// Without one, it is the platform's own decoder where that decodes a
+/// codec, else the CPU
+fn default_entry(devices: &Devices) -> DefaultDecoder<'_> {
+    let gpu = (devices.decode_gpus.iter()).find(|gpu| gpu.decodes_by_default);
 
-    no_default_gpu && platform_refusal.is_some()
+    match gpu {
+        Some(gpu) => DefaultDecoder::Gpu(gpu),
+        None if !devices.platform_decoder.codecs.is_empty() => DefaultDecoder::Platform,
+        None => DefaultDecoder::Cpu,
+    }
+}
+
+/// How the picker names `decoder`
+fn decoder_label(decoder: DefaultDecoder<'_>) -> String {
+    match decoder {
+        DefaultDecoder::Gpu(gpu) => gpu.label(),
+        DefaultDecoder::Platform => platform_decoder_name().to_owned(),
+        DefaultDecoder::Cpu => "CPU".to_owned(),
+    }
+}
+
+/// Each codec that what `picked` decodes on does not decode, as a label
+/// and the reason. With `DecodeOn::Default` the label also names what
+/// decodes the codec in its place: `AV1 on Direct3D 11`. A GPU named alone
+/// fails a job for such a codec, so its label names the codec alone. The
+/// CPU decodes every codec
+fn codecs_decoded_elsewhere(devices: &Devices, picked: &DecodeOn) -> Vec<(String, String)> {
+    let refused: &[RefusedCodec] = match picked {
+        DecodeOn::Cpu => &[],
+        DecodeOn::Gpu(name) => (devices.decode_gpus.iter())
+            .find(|gpu| gpu.name == *name)
+            .map_or(&[], |gpu| &gpu.refused_codecs),
+        DecodeOn::Default => match default_entry(devices) {
+            DefaultDecoder::Gpu(gpu) => &gpu.refused_codecs,
+            DefaultDecoder::Platform => &devices.platform_decoder.refused_codecs,
+            DefaultDecoder::Cpu => &[],
+        },
+    };
+    let label = |codec| match picked {
+        DecodeOn::Default => {
+            let decoder = decoder_label(devices.default_decoder(codec));
+            format!("{codec} on {decoder}")
+        }
+        _ => codec.to_string(),
+    };
+
+    (refused.iter())
+        .map(|refusal| (label(refusal.codec), refusal.reason.clone()))
+        .collect()
+}
+
+/// Why the platform's own decoder does not decode the codecs the CPU
+/// decodes in its place. `None` where it decodes a codec, or the CPU
+/// decodes none by default
+fn platform_refusal(devices: &Devices) -> Option<String> {
+    let platform = &devices.platform_decoder;
+    let cpu_decodes_one = (VideoCodec::ALL.into_iter())
+        .any(|codec| matches!(devices.default_decoder(codec), DefaultDecoder::Cpu));
+    if !cpu_decodes_one || !platform.codecs.is_empty() {
+        return None;
+    }
+
+    match &platform.refusal {
+        Some(reason) => Some(reason.clone()),
+        None => (!platform.refused_codecs.is_empty()).then(|| reasons(&platform.refused_codecs)),
+    }
+}
+
+/// The reasons of `refused`, each after its codec: `HEVC: decodes 10-bit
+/// frames other than the CPU's`
+fn reasons(refused: &[RefusedCodec]) -> String {
+    let reasons: Vec<String> = (refused.iter())
+        .map(|refusal| format!("{}: {}", refusal.codec, refusal.reason))
+        .collect();
+
+    reasons.join(" · ")
 }
 
 /// The entry of `choices` that shows `picked`. A pick of the CPU shows as
@@ -82,31 +159,20 @@ fn shown_choice(choices: &[DecodeOnChoice], picked: &DecodeOn) -> Option<DecodeO
 }
 
 /// The entries of the `Decode on` picker. The default entry comes first.
-/// Its label names the GPU it decodes on through Vulkan, or the API that
-/// picks the GPU. It reads `automatic` while the survey runs. `CPU` comes
-/// second, then the GPUs that do not
-/// decode by default. `platform_refusal` is why the platform's own decoder
-/// does not decode here. Where that decoder would decode by default, the
-/// CPU is the default entry. The CPU then has no entry of its own
-fn decode_on_choices(
-    gpus: Option<&[DecodeGpu]>,
-    platform_refusal: Option<&str>,
-) -> Vec<DecodeOnChoice> {
-    let listed = gpus.unwrap_or_default();
-    let default_gpu = listed.iter().find(|gpu| gpu.decodes_by_default);
-    let cpu_by_default = cpu_by_default(gpus, platform_refusal);
-    let default_label = match (gpus, default_gpu) {
-        (None, _) => "automatic".to_owned(),
-        (Some(_), Some(gpu)) => gpu.label(),
-        (Some(_), None) if cpu_by_default => "CPU".to_owned(),
-        (Some(_), None) => platform_decoder_name().to_owned(),
-    };
+/// Its label names what `default_entry` decodes on. It reads `automatic`
+/// while the survey runs. `CPU` comes second, then the GPUs that do not
+/// decode by default. Where the CPU is the default entry, it has no entry
+/// of its own
+fn decode_on_choices(devices: Option<&Devices>) -> Vec<DecodeOnChoice> {
+    let default = devices.map(default_entry);
+    let default_label = default.map_or_else(|| "automatic".to_owned(), decoder_label);
     let choice = |label, decode_on| DecodeOnChoice { label, decode_on };
     let mut choices = vec![choice(default_label, DecodeOn::Default)];
-    if !cpu_by_default {
+    if default != Some(DefaultDecoder::Cpu) {
         choices.push(choice("CPU".to_owned(), DecodeOn::Cpu));
     }
 
+    let listed = devices.map_or(&[][..], |devices| &devices.decode_gpus);
     let others = listed.iter().filter(|gpu| !gpu.decodes_by_default);
     choices.extend(others.map(|gpu| choice(gpu.label(), DecodeOn::Gpu(gpu.name.clone()))));
 
@@ -115,31 +181,71 @@ fn decode_on_choices(
 
 #[cfg(test)]
 mod tests {
+    use remuxkit_core::tools::{DecodeGpu, PlatformDecoder};
+
     use super::*;
+
+    /// A GPU that decodes HEVC and AV1
+    fn decode_gpu(name: &str, decodes_by_default: bool) -> DecodeGpu {
+        DecodeGpu {
+            name: name.to_owned(),
+            decodes_by_default,
+            codecs: VideoCodec::ALL.to_vec(),
+            refused_codecs: Vec::new(),
+        }
+    }
+
+    /// The devices of `gpus`, where the platform's own decoder decodes
+    /// every codec
+    fn devices(gpus: &[DecodeGpu]) -> Devices {
+        Devices {
+            decode_gpus: gpus.to_vec(),
+            platform_decoder: PlatformDecoder {
+                codecs: VideoCodec::ALL.to_vec(),
+                ..PlatformDecoder::default()
+            },
+            ..Devices::default()
+        }
+    }
+
+    /// The devices of `gpus`, where the platform's own decoder does not
+    /// decode, for want of libva
+    fn devices_without_libva(gpus: &[DecodeGpu]) -> Devices {
+        Devices {
+            decode_gpus: gpus.to_vec(),
+            platform_decoder: PlatformDecoder {
+                refusal: Some("libva-drm.so.2 is not installed".to_owned()),
+                ..PlatformDecoder::default()
+            },
+            ..Devices::default()
+        }
+    }
+
+    /// The labels of the entries of the picker of `devices`
+    fn labels(devices: Option<&Devices>) -> Vec<String> {
+        (decode_on_choices(devices).iter())
+            .map(ToString::to_string)
+            .collect()
+    }
 
     #[test]
     fn the_default_entry_comes_first_and_the_cpu_second() {
-        let labels = |gpus: Option<&[DecodeGpu]>| -> Vec<String> {
-            decode_on_choices(gpus, None)
-                .iter()
-                .map(ToString::to_string)
-                .collect()
-        };
-        let gpu = |name: &str, decodes_by_default| DecodeGpu {
-            name: name.to_owned(),
-            decodes_by_default,
-        };
-
         assert_eq!(labels(None), ["automatic", "CPU"]);
-        let gpus = [gpu("Integrated GPU", false), gpu("Discrete GPU", true)];
+        let gpus = devices(&[
+            decode_gpu("Integrated GPU", false),
+            decode_gpu("Discrete GPU", true),
+        ]);
         assert_eq!(
             labels(Some(&gpus)),
             ["Discrete GPU (Vulkan)", "CPU", "Integrated GPU (Vulkan)"]
         );
-        assert_eq!(labels(Some(&[])), [platform_decoder_name(), "CPU"]);
+        assert_eq!(
+            labels(Some(&devices(&[]))),
+            [platform_decoder_name(), "CPU"]
+        );
 
         // the default entry decodes by default, whatever it is named
-        let picks: Vec<DecodeOn> = (decode_on_choices(Some(&gpus), None).into_iter())
+        let picks: Vec<DecodeOn> = (decode_on_choices(Some(&gpus)).into_iter())
             .map(|choice| choice.decode_on)
             .collect();
         assert_eq!(
@@ -154,52 +260,105 @@ mod tests {
 
     #[test]
     fn the_cpu_is_the_default_entry_where_the_platforms_decoder_cannot_decode() {
-        let missing = Some("libva-drm.so.2 is not installed");
-        let choices = decode_on_choices(Some(&[]), missing);
+        let without_libva = devices_without_libva(&[]);
+        let choices = decode_on_choices(Some(&without_libva));
         let entries: Vec<(&str, &DecodeOn)> = (choices.iter())
             .map(|choice| (choice.label.as_str(), &choice.decode_on))
             .collect();
         assert_eq!(entries, [("CPU", &DecodeOn::Default)]);
+        assert_eq!(
+            platform_refusal(&without_libva).as_deref(),
+            Some("libva-drm.so.2 is not installed")
+        );
 
-        let integrated = [DecodeGpu {
-            name: "Integrated GPU".to_owned(),
-            decodes_by_default: false,
-        }];
-        let labels = |gpus: &[DecodeGpu]| -> Vec<String> {
-            (decode_on_choices(Some(gpus), missing).iter())
-                .map(ToString::to_string)
-                .collect()
-        };
-        assert_eq!(labels(&integrated), ["CPU", "Integrated GPU (Vulkan)"]);
+        let integrated = devices_without_libva(&[decode_gpu("Integrated GPU", false)]);
+        assert_eq!(
+            labels(Some(&integrated)),
+            ["CPU", "Integrated GPU (Vulkan)"]
+        );
 
         // a GPU that decodes by default keeps its entry. The CPU keeps its
         // own entry
-        let discrete = [DecodeGpu {
-            name: "Discrete GPU".to_owned(),
-            decodes_by_default: true,
-        }];
-        assert_eq!(labels(&discrete), ["Discrete GPU (Vulkan)", "CPU"]);
+        let discrete = devices_without_libva(&[decode_gpu("Discrete GPU", true)]);
+        assert_eq!(labels(Some(&discrete)), ["Discrete GPU (Vulkan)", "CPU"]);
+        assert_eq!(platform_refusal(&discrete), None);
     }
 
     #[test]
     fn a_pick_of_the_cpu_shows_as_the_default_entry_where_the_cpu_has_none() {
-        let integrated = [DecodeGpu {
-            name: "Integrated GPU".to_owned(),
-            decodes_by_default: false,
-        }];
-        let shown = |refusal, picked: &DecodeOn| -> String {
-            let choices = decode_on_choices(Some(&integrated), refusal);
+        let integrated = [decode_gpu("Integrated GPU", false)];
+        let shown = |devices: &Devices, picked: &DecodeOn| -> String {
+            let choices = decode_on_choices(Some(devices));
             let choice = shown_choice(&choices, picked).expect("an entry shows the pick");
             format!("{choice} = {:?}", choice.decode_on)
         };
 
-        let missing = Some("libva-drm.so.2 is not installed");
-        assert_eq!(shown(missing, &DecodeOn::Cpu), "CPU = Default");
-        assert_eq!(shown(None, &DecodeOn::Cpu), "CPU = Cpu");
+        let missing = devices_without_libva(&integrated);
+        assert_eq!(shown(&missing, &DecodeOn::Cpu), "CPU = Default");
+        assert_eq!(shown(&devices(&integrated), &DecodeOn::Cpu), "CPU = Cpu");
         let gpu = DecodeOn::Gpu("Integrated GPU".to_owned());
         assert_eq!(
-            shown(missing, &gpu),
+            shown(&missing, &gpu),
             "Integrated GPU (Vulkan) = Gpu(\"Integrated GPU\")"
         );
+    }
+
+    #[test]
+    fn each_codec_the_pick_does_not_decode_is_listed_with_what_decodes_it() {
+        let no_av1 = |reason: &str| RefusedCodec {
+            codec: VideoCodec::Av1,
+            reason: reason.to_owned(),
+        };
+        let older = |decodes_by_default| DecodeGpu {
+            codecs: vec![VideoCodec::Hevc],
+            refused_codecs: vec![no_av1("no Vulkan decode here")],
+            ..decode_gpu("Older GPU", decodes_by_default)
+        };
+        let elsewhere = |devices: &Devices, picked: &DecodeOn| -> Vec<String> {
+            (codecs_decoded_elsewhere(devices, picked).into_iter())
+                .map(|(label, reason)| format!("{label}: {reason}"))
+                .collect()
+        };
+
+        let newer_first = devices(&[decode_gpu("Newer GPU", true), older(false)]);
+        assert!(elsewhere(&newer_first, &DecodeOn::Default).is_empty());
+        assert!(elsewhere(&newer_first, &DecodeOn::Cpu).is_empty());
+        // a GPU named alone fails a job for AV1
+        let named = DecodeOn::Gpu("Older GPU".to_owned());
+        assert_eq!(
+            elsewhere(&newer_first, &named),
+            ["AV1: no Vulkan decode here"]
+        );
+
+        // by default, the platform's own decoder decodes AV1 in the GPU's
+        // place, else the CPU does
+        let older_first = devices(&[older(true)]);
+        let platform = platform_decoder_name();
+        assert_eq!(
+            elsewhere(&older_first, &DecodeOn::Default),
+            [format!("AV1 on {platform}: no Vulkan decode here")]
+        );
+        let without_libva = devices_without_libva(&[older(true)]);
+        assert_eq!(
+            elsewhere(&without_libva, &DecodeOn::Default),
+            ["AV1 on CPU: no Vulkan decode here"]
+        );
+        assert!(platform_refusal(&without_libva).is_some());
+
+        // without a GPU that decodes by default, the platform's own decoder
+        // is the default entry
+        let hevc_only = Devices {
+            platform_decoder: PlatformDecoder {
+                codecs: vec![VideoCodec::Hevc],
+                refused_codecs: vec![no_av1("no decode there")],
+                ..PlatformDecoder::default()
+            },
+            ..Devices::default()
+        };
+        assert_eq!(
+            elsewhere(&hevc_only, &DecodeOn::Default),
+            ["AV1 on CPU: no decode there"]
+        );
+        assert_eq!(platform_refusal(&hevc_only), None);
     }
 }

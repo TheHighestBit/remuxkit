@@ -1,4 +1,4 @@
-/* Decodes an HEVC track through ffmpeg's libraries for remuxkit's
+/* Decodes an HEVC or AV1 track through ffmpeg's libraries for remuxkit's
  * measurement. Its frames are those of ffmpeg's command line.
  * fftools/ffmpeg_dec.c and fftools/ffmpeg_filter.c are the reference for
  * each behaviour. A callback gives the demuxer its bytes. The decoder runs
@@ -35,7 +35,9 @@ static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
 /* rk_decoder_receive's results besides an AVERROR */
 enum rk_received { RK_FRAME = 0, RK_END = 1 };
 
-enum rk_container { RK_MATROSKA = 1, RK_HEVC = 2 };
+enum rk_container { RK_MATROSKA = 1, RK_HEVC = 2, RK_IVF = 3 };
+
+enum rk_codec { RK_CODEC_HEVC = 1, RK_CODEC_AV1 = 2 };
 
 enum rk_hardware {
     RK_SOFTWARE = 0,
@@ -66,6 +68,8 @@ typedef void (*rk_log_fn)(int level, const char *line);
 
 typedef struct RkDecoderConfig {
     int container;
+    /* The track's codec, an rk_codec */
+    int codec;
     rk_read_fn read;
     void *read_opaque;
     int hardware;
@@ -294,6 +298,31 @@ void rk_decoder_close(RkDecoder *decoder)
     av_free(decoder);
 }
 
+/* ffmpeg's demuxer of `container`, an rk_container. An IVF file holds an
+ * AV1 track. NULL for another value, which leaves ffmpeg to probe the
+ * input */
+static const char *demuxer_name(int container)
+{
+    switch (container) {
+    case RK_MATROSKA: return "matroska";
+    case RK_HEVC: return "hevc";
+    case RK_IVF: return "ivf";
+    default: return NULL;
+    }
+}
+
+/* The decoder of a track of `codec`, an rk_codec. AV1's decoder is named,
+ * as remuxkit's command lines name it. ffmpeg's own AV1 decoder runs
+ * `on_device`, since it decodes through a hardware API alone. dav1d
+ * decodes AV1 without a device */
+static const AVCodec *find_decoder(int codec, int on_device)
+{
+    if (codec == RK_CODEC_AV1)
+        return avcodec_find_decoder_by_name(on_device ? "av1" : "libdav1d");
+
+    return avcodec_find_decoder(AV_CODEC_ID_HEVC);
+}
+
 /* Opens the demuxer on `config`'s bytes and the decoder of its first video
  * stream. `opened` reports a hardware device that did not open. The CPU
  * then decodes. The decoder keeps no pointer into `config` but its read
@@ -301,7 +330,7 @@ void rk_decoder_close(RkDecoder *decoder)
 int rk_decoder_open(RkDecoder **out, const RkDecoderConfig *config, RkOpened *opened)
 {
     RkDecoder *decoder;
-    const AVCodec *hevc = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+    const AVCodec *video_decoder;
     const AVInputFormat *input_format;
     AVDictionary *options = NULL;
     unsigned char *buffer;
@@ -347,7 +376,7 @@ int rk_decoder_open(RkDecoder **out, const RkDecoderConfig *config, RkOpened *op
 
     decoder->demuxer->pb = decoder->io;
     decoder->demuxer->flags |= AVFMT_FLAG_CUSTOM_IO;
-    input_format = av_find_input_format(config->container == RK_MATROSKA ? "matroska" : "hevc");
+    input_format = av_find_input_format(demuxer_name(config->container));
     if ((ret = avformat_open_input(&decoder->demuxer, NULL, input_format, NULL)) < 0)
         goto fail;
 
@@ -374,20 +403,6 @@ int rk_decoder_open(RkDecoder **out, const RkDecoderConfig *config, RkOpened *op
         decoder->crop.right = AV_RL32(crop->data + 12);
     }
 
-    decoder->codec = avcodec_alloc_context3(hevc);
-    if (!decoder->codec) {
-        ret = AVERROR(ENOMEM);
-        goto fail;
-    }
-    if ((ret = avcodec_parameters_to_context(decoder->codec, stream->codecpar)) < 0)
-        goto fail;
-    decoder->codec->pkt_timebase = stream->time_base;
-    decoder->codec->opaque = decoder;
-    decoder->codec->get_format = get_format;
-    /* fftools crops each frame itself, after the download */
-    decoder->codec->apply_cropping = 0;
-    av_dict_set(&options, "threads", "auto", 0);
-
     decoder->device_type = hardware_device_type(config->hardware);
     if (config->shared_device) {
         decoder->device = av_buffer_ref(config->shared_device);
@@ -405,9 +420,29 @@ int rk_decoder_open(RkDecoder **out, const RkDecoderConfig *config, RkOpened *op
             decoder->device_type = AV_HWDEVICE_TYPE_NONE;
         }
     }
+
+    video_decoder = find_decoder(config->codec, decoder->device != NULL);
+    if (!video_decoder) {
+        ret = AVERROR_DECODER_NOT_FOUND;
+        goto fail;
+    }
+    decoder->codec = avcodec_alloc_context3(video_decoder);
+    if (!decoder->codec) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    if ((ret = avcodec_parameters_to_context(decoder->codec, stream->codecpar)) < 0)
+        goto fail;
+    decoder->codec->pkt_timebase = stream->time_base;
+    decoder->codec->opaque = decoder;
+    decoder->codec->get_format = get_format;
+    /* fftools crops each frame itself, after the download */
+    decoder->codec->apply_cropping = 0;
+    av_dict_set(&options, "threads", "auto", 0);
+
     if (decoder->device) {
         decoder->codec->hw_device_ctx = av_buffer_ref(decoder->device);
-        decoder->hardware_format = hardware_pixel_format(hevc, decoder->device_type);
+        decoder->hardware_format = hardware_pixel_format(video_decoder, decoder->device_type);
         /* fftools adds its queue's frames after avcodec_open2. Frame
          * threads copy the context at open and miss that. The caller's
          * held frames come on top */
@@ -415,7 +450,7 @@ int rk_decoder_open(RkDecoder **out, const RkDecoderConfig *config, RkOpened *op
                         FFTOOLS_QUEUED_FRAMES + config->frames_held, 0);
     }
 
-    ret = avcodec_open2(decoder->codec, hevc, &options);
+    ret = avcodec_open2(decoder->codec, video_decoder, &options);
     av_dict_free(&options);
     if (ret < 0)
         goto fail;

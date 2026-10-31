@@ -8,5 +8,6 @@ ci/ffmpeg/fftools/*.mk text eol=lf
 # ci/notices/about.toml pins LICENSE-MIT by the SHA-256 of its LF bytes
 LICENSE-* text eol=lf
 COPYING text eol=lf
-# the decode trial's clip is bytes include_bytes! embeds as they are
+# the decode trials' clips are bytes include_bytes! embeds as they are
 *.hevc binary
+*.ivf binary

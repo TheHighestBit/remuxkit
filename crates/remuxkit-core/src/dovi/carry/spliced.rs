@@ -2,10 +2,12 @@ use std::collections::VecDeque;
 
 use super::super::Failure;
 use super::super::matroska::{Record, hvcc_with_sps_colour, units};
+use super::super::obu::SequenceHeader;
 use super::super::writer::FrameWriter;
 use super::{Carry, Carrying, FrameMetadata, UnitPatch, failed, nearest_millis, write_unit};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::matroska::{Frame, FrameBuf};
+use crate::spec::VideoCodec;
 
 /// A frame an encode returned, with the metadata of its source frame
 /// written into it
@@ -22,6 +24,64 @@ pub(crate) struct CarriedFrame<B> {
 const NO_ENCODED_CODEC_PRIVATE: &str =
     "an encoded frame came before its track's codec private data";
 
+/// The writer of the carried frames of an encoded track, by the track's
+/// codec
+enum CarriedFrameWriter {
+    Hevc {
+        /// Bytes in front of every NAL unit of an encoded frame
+        length_size: usize,
+        writer: FrameWriter,
+    },
+    Av1 {
+        /// The sequence header in force before the next encoded frame
+        sequence: SequenceHeader,
+    },
+}
+
+impl CarriedFrameWriter {
+    /// `frame`, which the encode returned at `time` milliseconds, with the
+    /// metadata `carrying` holds for it. Returns the time of its source
+    /// frame in nanoseconds too
+    fn carried(
+        &mut self,
+        carrying: &mut Carrying,
+        time: u64,
+        frame: Frame,
+    ) -> Result<(FrameBuf, u64), Failure> {
+        match self {
+            CarriedFrameWriter::Hevc {
+                length_size,
+                writer,
+            } => {
+                let nals = units(frame, *length_size);
+                let source_time = carrying.encoded_hevc_frame(time, &nals, writer)?;
+                let Some((_, with_metadata)) = writer.take().next() else {
+                    return Err(failed("the carry wrote no frame for an encoded frame"));
+                };
+
+                Ok((with_metadata, source_time))
+            }
+            CarriedFrameWriter::Av1 { sequence } => {
+                carrying.encoded_av1_unit(time, frame, sequence)
+            }
+        }
+    }
+}
+
+/// How a source frame reaches the carry, by the source track's codec
+enum SourceFrameReader {
+    /// An HEVC frame is split into its NAL units
+    Hevc {
+        /// Bytes in front of every NAL unit of a source frame
+        length_size: usize,
+    },
+    /// An AV1 frame is one temporal unit, which goes on whole
+    Av1 {
+        /// The sequence header in force before the next source frame
+        sequence: SequenceHeader,
+    },
+}
+
 /// A returned frame that waits for the metadata of its source frame
 struct WaitingFrame<B> {
     /// Its time in milliseconds
@@ -35,19 +95,23 @@ struct WaitingFrame<B> {
 /// gives back each returned frame with the metadata and the time of its
 /// source frame.
 ///
-/// A pass that writes a metadata file into the frames knows a frame's
-/// metadata once the next keyframe has come. A frame the encode returns
-/// before that waits here. The frames leave in the order the encode
-/// returned them
+/// A pass that writes a metadata file into HEVC source frames knows a
+/// frame's metadata once the next keyframe has come. A frame the encode
+/// returns before that waits here. An AV1 source frame is its own display
+/// frame, so its metadata is known as it comes. The frames leave in the
+/// order the encode returned them
 pub(crate) struct SplicedCarry<B> {
     carrying: Carrying,
-    /// Bytes in front of every NAL unit of a source frame. `None` until
-    /// the source track's CodecPrivate is given
-    source_length_size: Option<usize>,
-    /// Bytes in front of every NAL unit of an encoded frame, and the
-    /// writer of the carried frames. `None` until the encoded track's
+    /// The codec of the source track
+    source_codec: VideoCodec,
+    /// The reader of the source frames. `None` until the source track's
     /// CodecPrivate is given
-    encoded: Option<(usize, FrameWriter)>,
+    source: Option<SourceFrameReader>,
+    /// The codec of the encoded track
+    codec: VideoCodec,
+    /// The writer of the carried frames. `None` until the encoded track's
+    /// CodecPrivate is given
+    encoded: Option<CarriedFrameWriter>,
     waiting: VecDeque<WaitingFrame<B>>,
 }
 
@@ -57,7 +121,9 @@ impl<B> SplicedCarry<B> {
     pub(crate) fn begin(carry: &Carry) -> Result<SplicedCarry<B>, Failure> {
         Ok(SplicedCarry {
             carrying: Carrying::begin(carry)?,
-            source_length_size: None,
+            source_codec: carry.source_codec,
+            source: None,
+            codec: carry.codec,
             encoded: None,
             waiting: VecDeque::new(),
         })
@@ -65,39 +131,74 @@ impl<B> SplicedCarry<B> {
 
     /// Whether the source track's CodecPrivate has been given
     pub(crate) fn has_source_codec_private(&self) -> bool {
-        self.source_length_size.is_some()
+        self.source.is_some()
     }
 
-    /// Takes `hvcc`, the CodecPrivate of the source track. It says how a
-    /// source frame is split into NAL units
-    pub(crate) fn source_codec_private(&mut self, hvcc: &[u8]) -> Result<(), Failure> {
-        self.source_length_size = Some(Record::parse(hvcc)?.length_size);
+    /// Takes `codec_private`, the CodecPrivate of the source track. An hvcC
+    /// says how a source frame is split into NAL units. An av1C holds the
+    /// sequence header in force at the first frame. Its RPU and HDR10+, a
+    /// copy of the first frame's, are not read
+    pub(crate) fn source_codec_private(&mut self, codec_private: &[u8]) -> Result<(), Failure> {
+        let reader = match self.source_codec {
+            VideoCodec::Hevc => SourceFrameReader::Hevc {
+                length_size: Record::parse(codec_private)?.length_size,
+            },
+            VideoCodec::Av1 => SourceFrameReader::Av1 {
+                sequence: SequenceHeader::in_source_av1c(codec_private).map_err(Failure::Stream)?,
+            },
+        };
+        self.source = Some(reader);
 
         Ok(())
     }
 
-    /// Takes `hvcc`, the CodecPrivate of the encoded track. It says how an
-    /// encoded frame is split into NAL units. Returns `hvcc` with the SPS
-    /// colour written into it. `None` when the carry has no SPS colour
+    /// Takes `codec_private`, the CodecPrivate of the encoded track. An
+    /// hvcC says how an encoded frame is split into NAL units. Returns it
+    /// with the SPS colour written into it, and `None` when the carry has
+    /// no SPS colour. An av1C holds the sequence header in force at the
+    /// first frame. It is kept as it is, and `None` is returned. An av1C
+    /// that holds an RPU or HDR10+ fails
     pub(crate) fn encoded_codec_private(
         &mut self,
-        hvcc: &[u8],
+        codec_private: &[u8],
     ) -> Result<Option<Vec<u8>>, Failure> {
-        self.encoded = Some(encoded_frames(hvcc)?);
+        let (encoded, patched) = match self.codec {
+            VideoCodec::Hevc => {
+                let (length_size, writer) = encoded_frames(codec_private)?;
+                let patch = self.carrying.unit_patch.as_ref();
+                let patched = patched_codec_private(codec_private, patch)?;
+                let encoded = CarriedFrameWriter::Hevc {
+                    length_size,
+                    writer,
+                };
+                (encoded, patched)
+            }
+            VideoCodec::Av1 => {
+                let sequence =
+                    SequenceHeader::in_encoded_av1c(codec_private).map_err(Failure::Stream)?;
+                (CarriedFrameWriter::Av1 { sequence }, None)
+            }
+        };
+        self.encoded = Some(encoded);
 
-        patched_codec_private(hvcc, self.carrying.unit_patch.as_ref())
+        Ok(patched)
     }
 
     /// The next frame of the source track in stream order, at `time`
     /// nanoseconds
     pub(crate) fn source_frame(&mut self, time: u64, frame: Frame) -> Result<(), Failure> {
-        let Some(length_size) = self.source_length_size else {
-            return Err(failed(
+        match &mut self.source {
+            Some(SourceFrameReader::Hevc { length_size }) => {
+                let nals = units(frame, *length_size);
+                self.carrying.source_hevc_frame(time, &nals)
+            }
+            Some(SourceFrameReader::Av1 { sequence }) => {
+                self.carrying.source_av1_unit(time, frame, sequence)
+            }
+            None => Err(failed(
                 "a source frame came before its track's codec private data",
-            ));
-        };
-
-        self.carrying.source_frame(time, &units(frame, length_size))
+            )),
+        }
     }
 
     /// The source track has no more frames. The metadata of every source
@@ -125,15 +226,11 @@ impl<B> SplicedCarry<B> {
         while let Some(WaitingFrame { time, frame, block }) =
             (self.waiting).pop_front_if(|next| self.carrying.can_take_encoded_frame_at(next.time))
         {
-            let Some((length_size, frames)) = &mut self.encoded else {
+            let Some(encoded) = &mut self.encoded else {
                 return Err(failed(NO_ENCODED_CODEC_PRIVATE));
             };
 
-            let nals = units(&frame, *length_size);
-            let source_time = self.carrying.encoded_frame(time, &nals, frames)?;
-            let Some((_, with_metadata)) = frames.take().next() else {
-                return Err(failed("the carry wrote no frame for an encoded frame"));
-            };
+            let (with_metadata, source_time) = encoded.carried(&mut self.carrying, time, &frame)?;
             carried.push(CarriedFrame {
                 source_time,
                 frame: with_metadata,
@@ -235,5 +332,5 @@ fn patched_codec_private(
 fn encoded_frames(hvcc: &[u8]) -> Result<(usize, FrameWriter), Failure> {
     let length_size = Record::parse(hvcc)?.length_size;
 
-    Ok((length_size, FrameWriter::new(length_size)))
+    Ok((length_size, FrameWriter::of_access_units(length_size)))
 }

@@ -1,16 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use super::Step;
-use super::bake::plans_fel_bake;
 use super::graph::{Graph, Node};
+use super::source_of_encode::level6_static_values;
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
 use crate::backends::mkvextract;
 use crate::job::Divergence;
 use crate::probe::{AudioTrack, MediaInfo, TrackCommon};
 use crate::spec::{
-    AudioCodec, AudioEncode, Destination, Encode, Extraction, Intents, RemuxSpec, TrackRef,
-    TrackSelection,
+    AudioCodec, AudioEncode, Destination, Encode, Extraction, RemuxSpec, TrackRef, TrackSelection,
+    bakes_fel,
 };
+use crate::static_hdr10::StaticHdr10;
 
 /// How far an encoded track's length may be from its source's, in seconds
 pub(super) const LENGTH_SLACK_SECS: f64 = 1.0;
@@ -61,7 +62,8 @@ impl<'a> Encodes<'a> {
     /// its own
     pub(crate) fn of(spec: &'a RemuxSpec, probe: &'a MediaInfo, source: usize) -> Encodes<'a> {
         let encoded = |track: TrackRef| {
-            let made = match spec.transform(track).and_then(Intents::encode)? {
+            let intents = spec.transform(track)?;
+            let made = match intents.encode()? {
                 Encode::Audio(encode) => EncodedTrack::Audio {
                     stream: track.id,
                     encode,
@@ -70,14 +72,18 @@ impl<'a> Encodes<'a> {
                 Encode::Video(encode) => {
                     let source = probe.video(track.id)?;
                     // a bake runs its own encode
-                    if plans_fel_bake(encode, source, &probe.container) {
+                    if bakes_fel(encode, source, &probe.container) {
                         return None;
                     }
 
+                    let into_webm = spec.keeps_in_webm(track);
+                    let from_level6 =
+                        level6_static_values(intents, source, &probe.container, into_webm);
                     EncodedTrack::Video {
                         stream: track.id,
                         encode,
                         source,
+                        written_hdr10: from_level6.map(StaticHdr10::from),
                     }
                 }
             };
@@ -115,10 +121,11 @@ impl<'a> Encodes<'a> {
 /// track is encoded once. `read_by_a_pass` holds the video tracks whose
 /// encodes a pass reads: a carry, or the pass of a GPU encode's patch. Such
 /// a pass reads its track out of the scratch file, and writes the track's
-/// extraction. mkvextract writes the extraction of a kept video track
-/// that no pass reads, out of the scratch file. ffmpeg writes the
-/// extraction of any other video track. `carried` holds the tracks of
-/// `read_by_a_pass` whose carry counts their frames
+/// extraction. The carry of a kept AV1 track writes a Matroska copy that
+/// mkvextract writes the extraction out of. mkvextract writes the
+/// extraction of a kept video track that no pass reads, out of the scratch
+/// file. ffmpeg writes the extraction of any other video track. `carried`
+/// holds the tracks of `read_by_a_pass` whose carry counts their frames
 pub(crate) fn add(
     graph: &mut Graph,
     spec: &RemuxSpec,
@@ -149,7 +156,9 @@ pub(crate) fn add(
             (false, false) => written_by_ffmpeg.push((path, track, made)),
             (true, false) => taken_from_scratch.push((path, track)),
             (false, true) => in_scratch.push((track, made)),
-            // the pass reads the kept encode, and writes the extraction
+            // the pass reads the kept encode, and writes the extraction.
+            // The carry of a kept AV1 track leaves the extraction to
+            // mkvextract
             (true, true) => {}
         }
     }
@@ -193,9 +202,7 @@ pub(crate) fn add(
         .filter(|(track, _)| !carried.contains(track))
         .and_then(|(track, source)| Some((track, source.common.frames?)));
     let video_encoders = made.iter().filter_map(|(_, made)| made.video_encoder());
-    let videos = (made.iter())
-        .filter(|(_, made)| matches!(made, EncodedTrack::Video { .. }))
-        .map(|(track, _)| *track);
+    let videos = (made.iter()).filter_map(|(track, made)| Some((*track, made.decoded_stream()?)));
     let files = (written_by_ffmpeg.iter()).map(|(path, ..)| path.to_path_buf());
     graph.add(Node {
         step: Step::Encode {
@@ -411,7 +418,8 @@ mod tests {
     use crate::plan::{PlanContext, StepInfo, StepKind};
     use crate::probe::Track;
     use crate::spec::{
-        AudioCodec, AudioIntents, DolbyVision, DvTarget, TrackSync, TrackTransform, VideoIntents,
+        AudioCodec, AudioIntents, DolbyVision, DvTarget, Intents, TrackSync, TrackTransform,
+        VideoIntents,
     };
     use crate::testing::{audio, dolby_vision_7, matroska_info, plan_context, subtitle, video};
 

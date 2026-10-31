@@ -3,14 +3,14 @@ use std::time::Duration;
 use crate::matroska::{BlockAdditionMapping, MappingEdits};
 use crate::probe::{DvProfile, VideoTrack};
 use crate::spec::{
-    DolbyVision, DvTarget, Hdr10Plus, HdrMetadataFiles, is_hlg, is_pq, is_wide_gamut, starting_rpu,
-    transfer_is,
+    DolbyVision, DvTarget, Hdr10Plus, HdrMetadataFiles, VideoCodec, is_hlg, is_pq, is_wide_gamut,
+    starting_rpu, transfer_is,
 };
 
 /// The BlockAddIDTypes of a Dolby Vision configuration record: up to
 /// profile 7, profiles 8 to 10, and past them
 const DVCC: u64 = u32::from_be_bytes(*b"dvcC") as u64;
-const DVVC: u64 = u32::from_be_bytes(*b"dvvC") as u64;
+pub(super) const DVVC: u64 = u32::from_be_bytes(*b"dvvC") as u64;
 const DVWC: u64 = u32::from_be_bytes(*b"dvwC") as u64;
 
 /// The BlockAddIDType of the enhancement layer's HEVC configuration record
@@ -30,14 +30,17 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    /// The record of RPUs of `profile` over `video`'s base layer
-    pub(crate) fn new(profile: u8, video: &VideoTrack) -> Record {
+    /// The record of RPUs of `rpu_profile` over `video`'s base layer, in a
+    /// track of `codec`
+    pub(crate) fn new(rpu_profile: u8, codec: VideoCodec, video: &VideoTrack) -> Record {
+        let profile = record_profile(rpu_profile, codec);
+
         Record {
             profile,
             level: level(video),
             // mkvmerge sets it for the profiles that carry the layer
             enhancement: matches!(profile, 4 | 7),
-            compatibility_id: compatibility_id(profile, video),
+            compatibility_id: compatibility_id(profile, rpu_profile, video),
         }
     }
 
@@ -64,12 +67,14 @@ impl Record {
 }
 
 /// What a pass with `dolby_vision` and `hdr10plus` makes of `video`'s
-/// block addition mappings. `None` when the profile of the RPUs it writes
-/// is unknown, which an RPU file that was not read leaves
+/// block addition mappings. The pass writes a track of `codec`. `None`
+/// when the profile of the RPUs it writes is unknown, which an RPU file
+/// that was not read leaves
 pub(crate) fn mapping_edits(
     dolby_vision: Option<&DolbyVision>,
     hdr10plus: Option<&Hdr10Plus>,
     video: &VideoTrack,
+    codec: VideoCodec,
     files: &HdrMetadataFiles,
 ) -> Option<MappingEdits> {
     let mut edits = MappingEdits::default();
@@ -83,7 +88,7 @@ pub(crate) fn mapping_edits(
 
     edits.remove.extend([DVCC, DVVC, DVWC]);
     let profile = target_profile(dolby_vision, video, files)?;
-    let record = profile.map(|profile| Record::new(profile, video));
+    let record = profile.map(|profile| Record::new(profile, codec, video));
     if !record.is_some_and(|record| record.enhancement) {
         edits.remove.push(HVCE);
     }
@@ -98,12 +103,13 @@ pub(crate) fn mapping_edits(
 /// The block addition mappings of the track that a carry of `video`
 /// writes. The track gets the Dolby Vision record of the RPUs the carry
 /// writes, and no mapping when it writes none. The record's level is
-/// counted in the encoded picture, whose width and height are given.
-/// `None` when the profile of the RPUs is unknown, which an RPU file that
-/// was not read leaves
+/// counted in the encoded picture, whose width and height are given. The
+/// encoded track is of `codec`. `None` when the profile of the RPUs is
+/// unknown, which an RPU file that was not read leaves
 pub(crate) fn carried_mappings(
     dolby_vision: Option<&DolbyVision>,
     video: &VideoTrack,
+    codec: VideoCodec,
     (width, height): (u32, u32),
     files: &HdrMetadataFiles,
 ) -> Option<Vec<BlockAdditionMapping>> {
@@ -116,9 +122,48 @@ pub(crate) fn carried_mappings(
         height,
         ..video.clone()
     };
-    let record = profile.map(|profile| Record::new(profile, &encoded).mapping());
+    let record = profile.map(|profile| Record::new(profile, codec, &encoded).mapping());
 
     Some(record.into_iter().collect())
+}
+
+/// The profile a record names for RPUs of `rpu_profile` in a track of
+/// `codec`. An AV1 track's record says 10, whatever its RPUs say
+fn record_profile(rpu_profile: u8, codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::Hevc => rpu_profile,
+        VideoCodec::Av1 => 10,
+    }
+}
+
+/// The profile the record of a track of `codec` names over `video`'s base
+/// layer, when the track's RPUs are of `rpu_profile`. An HEVC track's
+/// record names `rpu_profile` itself, with the compatibility id it is given.
+/// An AV1 track's names profile 10 with the id of `video`'s colour, as the
+/// record a pass writes does (`written_record_profile`)
+pub(crate) fn recorded_profile(
+    rpu_profile: DvProfile,
+    codec: VideoCodec,
+    video: &VideoTrack,
+) -> DvProfile {
+    match codec {
+        VideoCodec::Av1 => written_record_profile(rpu_profile.number(), codec, video),
+        VideoCodec::Hevc => rpu_profile,
+    }
+}
+
+/// The profile the record a pass writes names, over RPUs of `rpu_profile` on
+/// `video`'s base layer in a track of `codec`. Its compatibility id comes
+/// from `video`'s colour, in HEVC as in AV1. So it names the id that a
+/// track without a record lacks
+pub(crate) fn written_record_profile(
+    rpu_profile: u8,
+    codec: VideoCodec,
+    video: &VideoTrack,
+) -> DvProfile {
+    let record = Record::new(rpu_profile, codec, video);
+
+    DvProfile::of_record(record.profile, record.compatibility_id)
 }
 
 /// The profile of the RPUs a pass with `dolby_vision` writes into
@@ -144,14 +189,9 @@ fn written_profile(
     files: &HdrMetadataFiles,
 ) -> Option<u8> {
     let (rpu, profile) = starting_rpu(dolby_vision, video, files);
-    let number = |profile| match profile {
-        DvProfile::P5 => 5,
-        DvProfile::P7 => 7,
-        DvProfile::P8 { .. } => 8,
-        DvProfile::Other(number) => number,
-    };
 
-    rpu.map(|rpu| rpu.profile).or(profile.map(number))
+    rpu.map(|rpu| rpu.profile)
+        .or(profile.map(DvProfile::number))
 }
 
 /// The pixels per second at the frame rate truncated to a whole number.
@@ -193,6 +233,15 @@ pub(crate) fn frame_nanos(video: &VideoTrack) -> Option<u64> {
     frame_duration(video).and_then(|duration| u64::try_from(duration.as_nanos()).ok())
 }
 
+/// The frame rate of `video` as a numerator and a denominator: 24000 and
+/// 1001 at 23.976 fps. `None` when the track declares no frame rate, or one
+/// past 32 bits
+pub(crate) fn frame_rate_fraction(video: &VideoTrack) -> Option<(u32, u32)> {
+    let rate = video.frame_rate.filter(|r| r.num > 0 && r.den > 0)?;
+
+    Some((u32::try_from(rate.num).ok()?, u32::try_from(rate.den).ok()?))
+}
+
 /// The track's DefaultDuration, or else its frame rate's
 pub(crate) fn frame_duration(video: &VideoTrack) -> Option<Duration> {
     let header = video.header.as_ref().and_then(|h| h.default_duration);
@@ -205,17 +254,21 @@ pub(crate) fn frame_duration(video: &VideoTrack) -> Option<Duration> {
     Some(Duration::from_nanos(nanoseconds))
 }
 
-/// The base layer's compatibility id, as mkvmerge derives it from the
-/// profile and the stream's colour
-fn compatibility_id(profile: u8, video: &VideoTrack) -> u8 {
+/// The base layer's compatibility id in a record of `profile`, as mkvmerge
+/// derives it from the stream's colour. `rpu_profile` is the profile the
+/// RPUs say. Profile 10 takes profile 8's ids. A profile 10 record over
+/// RPUs of profile 5's kind has id 0. Their base layer is IPT, which plays
+/// as nothing else
+fn compatibility_id(profile: u8, rpu_profile: u8, video: &VideoTrack) -> u8 {
     match profile {
         4 | 9 => 2,
         7 => 6,
+        10 if rpu_profile == 5 => 0,
         // an SDR base layer
-        8 if !is_wide_gamut(video) => 2,
-        8 if is_pq(video) => 1,
+        8 | 10 if !is_wide_gamut(video) => 2,
+        8 | 10 if is_pq(video) => 1,
         // mkvmerge counts BT.2020's own 10-bit transfer as HLG
-        8 if is_hlg(video) || transfer_is(video, 14, "bt2020-10") => 4,
+        8 | 10 if is_hlg(video) || transfer_is(video, 14, "bt2020-10") => 4,
         _ => 0,
     }
 }
@@ -281,20 +334,26 @@ mod tests {
         }
     }
 
-    fn edits(dolby_vision: &DolbyVision, video: &VideoTrack) -> MappingEdits {
-        mapping_edits(Some(dolby_vision), None, video, &HdrMetadataFiles::new()).unwrap()
+    fn edits(dolby_vision: &DolbyVision, video: &VideoTrack, codec: VideoCodec) -> MappingEdits {
+        let files = HdrMetadataFiles::new();
+        mapping_edits(Some(dolby_vision), None, video, codec, &files).unwrap()
+    }
+
+    /// The record of RPUs of `rpu_profile` in an HEVC track
+    fn hevc_record(rpu_profile: u8, video: &VideoTrack) -> Record {
+        Record::new(rpu_profile, VideoCodec::Hevc, video)
     }
 
     #[test]
     fn the_records_are_the_ones_mkvmerge_wrote() {
         // mkvmerge v100 on the 161 MB clip at 8.1 and as MEL
         let clip = uhd(PQ);
-        let mapping = Record::new(8, &clip).mapping();
+        let mapping = hevc_record(8, &clip).mapping();
         assert_eq!(mapping.name.as_deref(), Some("Dolby Vision configuration"));
         assert_eq!(mapping.id_type, DVVC);
         assert_eq!(mapping.extra_data, record([1, 0, 0x10, 0x35, 0x10]));
 
-        let mapping = Record::new(7, &clip).mapping();
+        let mapping = hevc_record(7, &clip).mapping();
         assert_eq!(mapping.id_type, DVCC);
         assert_eq!(mapping.extra_data, record([1, 0, 0x0E, 0x37, 0x60]));
     }
@@ -303,26 +362,26 @@ mod tests {
     fn a_carried_track_gets_the_record_of_its_rpus_at_the_encodes_size() {
         let files = HdrMetadataFiles::new();
         let mappings = |dolby_vision: Option<&DolbyVision>, video: &VideoTrack, size| {
-            carried_mappings(dolby_vision, video, size, &files).unwrap()
+            carried_mappings(dolby_vision, video, VideoCodec::Hevc, size, &files).unwrap()
         };
         let mut source = uhd(PQ);
         source.rpu = Some(rpu(8));
 
         // the track's own RPUs, written as they are
         let own = mappings(None, &source, (3840, 2160));
-        assert_eq!(own, [Record::new(8, &source).mapping()]);
+        assert_eq!(own, [hevc_record(8, &source).mapping()]);
         // a smaller picture has a lower level
         let scaled = mappings(None, &source, (1920, 804));
         assert_eq!(
             scaled,
-            [Record::new(8, &picture(1920, 804, 41_708_333, PQ)).mapping()]
+            [hevc_record(8, &picture(1920, 804, 41_708_333, PQ)).mapping()]
         );
         assert_ne!(scaled, own);
 
         // a profile 7 track converted on the way
         let p7 = uhd(PQ);
         let converted = mappings(Some(&target(DvTarget::Profile81)), &p7, (3840, 2160));
-        assert_eq!(converted, [Record::new(8, &p7).mapping()]);
+        assert_eq!(converted, [hevc_record(8, &p7).mapping()]);
         assert!(mappings(Some(&target(DvTarget::Removed)), &p7, (3840, 2160)).is_empty());
 
         // a track without RPUs gets no mapping
@@ -334,15 +393,52 @@ mod tests {
             source: RpuSource::File(PathBuf::from("other.rpu.bin")),
             ..DolbyVision::default()
         };
-        assert_eq!(
-            carried_mappings(Some(&from_file), &source, (3840, 2160), &files),
-            None
+        let unread = carried_mappings(
+            Some(&from_file),
+            &source,
+            VideoCodec::Hevc,
+            (3840, 2160),
+            &files,
         );
+        assert_eq!(unread, None);
+    }
+
+    #[test]
+    fn an_av1_encode_gets_a_record_of_profile_10_with_or_without_an_intent() {
+        let files = HdrMetadataFiles::new();
+        let written = |dolby_vision: Option<&DolbyVision>, video: &VideoTrack| {
+            let size = (video.width, video.height);
+            let mappings =
+                carried_mappings(dolby_vision, video, VideoCodec::Av1, size, &files).unwrap();
+            assert!(mappings.iter().all(|mapping| mapping.id_type == DVVC));
+            mappings
+                .into_iter()
+                .map(|mapping| mapping.extra_data)
+                .collect::<Vec<_>>()
+        };
+
+        // a P8.1 track at 24 fps with nothing asked: 10.1 at level 6
+        let mut p81 = picture(3840, 2160, 41_666_667, PQ);
+        p81.rpu = Some(rpu(8));
+        assert_eq!(written(None, &p81), [record([1, 0, 0x14, 0x35, 0x10])]);
+        // the target's RPUs over an HLG picture: 10.4
+        let mut p7_on_hlg = uhd(HLG);
+        p7_on_hlg.rpu = Some(rpu(7));
+        let to_84 = target(DvTarget::Profile84);
+        assert_eq!(
+            written(Some(&to_84), &p7_on_hlg),
+            [record([1, 0, 0x14, 0x35, 0x40])]
+        );
+        // RPUs of profile 5's kind: 10.0
+        let mut p5 = uhd(PQ);
+        p5.rpu = Some(rpu(5));
+        assert_eq!(written(None, &p5), [record([1, 0, 0x14, 0x35, 0x00])]);
+        assert!(written(Some(&target(DvTarget::Removed)), &p81).is_empty());
     }
 
     #[test]
     fn the_compatibility_id_follows_the_picture() {
-        let id = |profile, video: &VideoTrack| Record::new(profile, video).compatibility_id;
+        let id = |profile, video: &VideoTrack| hevc_record(profile, video).compatibility_id;
         assert_eq!(id(8, &uhd(PQ)), 1);
         assert_eq!(id(8, &uhd(HLG)), 4);
         assert_eq!(id(8, &uhd([9, 9, 14])), 4, "BT.2020's 10-bit transfer");
@@ -361,8 +457,45 @@ mod tests {
     }
 
     #[test]
+    fn profile_10_takes_profile_8s_compatibility_ids_but_over_rpus_of_profile_5s_kind() {
+        for colour in [PQ, HLG, [9, 9, 14], [9, 9, 1], SDR] {
+            let video = uhd(colour);
+            let of_profile_8 = compatibility_id(8, 8, &video);
+            assert_eq!(compatibility_id(10, 8, &video), of_profile_8, "{colour:?}");
+            assert_eq!(compatibility_id(10, 5, &video), 0, "{colour:?}");
+        }
+    }
+
+    #[test]
+    fn the_record_a_pass_writes_names_the_compatibility_id_a_track_without_one_lacks() {
+        let (pq, hlg, sdr) = (uhd(PQ), uhd(HLG), uhd(SDR));
+        let (hevc, av1) = (VideoCodec::Hevc, VideoCodec::Av1);
+
+        let written = [
+            (8, av1, &pq, DvProfile::P10 { compat_id: 1 }),
+            (8, av1, &hlg, DvProfile::P10 { compat_id: 4 }),
+            (5, av1, &pq, DvProfile::P10 { compat_id: 0 }),
+            (8, hevc, &pq, DvProfile::P8 { compat_id: 1 }),
+            (8, hevc, &hlg, DvProfile::P8 { compat_id: 4 }),
+            (8, hevc, &sdr, DvProfile::P8 { compat_id: 2 }),
+            (5, hevc, &pq, DvProfile::P5),
+            (7, hevc, &pq, DvProfile::P7),
+        ];
+        for (rpus, codec, video, profile) in written {
+            assert_eq!(written_record_profile(rpus, codec, video), profile);
+        }
+        // an HEVC record keeps the compatibility id it is given
+        let given = DvProfile::P8 { compat_id: 1 };
+        assert_eq!(recorded_profile(given, hevc, &hlg), given);
+        assert_eq!(
+            recorded_profile(given, av1, &hlg),
+            DvProfile::P10 { compat_id: 4 }
+        );
+    }
+
+    #[test]
     fn the_level_comes_from_the_frame_size_and_the_whole_frame_rate() {
-        let level = |video: VideoTrack| Record::new(8, &video).level;
+        let level = |video: VideoTrack| hevc_record(8, &video).level;
         assert_eq!(level(picture(1920, 1080, 41_666_667, PQ)), 3);
         assert_eq!(level(uhd(PQ)), 6);
         // a remux mkvmerge v92 wrote says 10
@@ -381,6 +514,26 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_rate_is_a_fraction_of_32_bit_parts() {
+        let mut video = uhd(PQ);
+        video.frame_rate = None;
+        assert_eq!(frame_rate_fraction(&video), None);
+        video.frame_rate = Some(Rational {
+            num: 24000,
+            den: 1001,
+        });
+        assert_eq!(frame_rate_fraction(&video), Some((24000, 1001)));
+        // ffprobe's rate of a track without one
+        video.frame_rate = Some(Rational { num: 0, den: 0 });
+        assert_eq!(frame_rate_fraction(&video), None);
+        video.frame_rate = Some(Rational {
+            num: 1 << 32,
+            den: 1,
+        });
+        assert_eq!(frame_rate_fraction(&video), None);
+    }
+
+    #[test]
     fn a_conversion_replaces_the_dolby_vision_mapping() {
         let dolby_vision = [DVCC, DVVC, DVWC];
         let with_layer = |add: Vec<BlockAdditionMapping>| MappingEdits {
@@ -393,25 +546,26 @@ mod tests {
             ..with_layer(add)
         };
 
+        let hevc = VideoCodec::Hevc;
         let (pq, hlg) = (uhd(PQ), uhd(HLG));
-        let record = |profile, video| vec![Record::new(profile, video).mapping()];
+        let recorded = |profile, video| vec![hevc_record(profile, video).mapping()];
         assert_eq!(
-            edits(&target(DvTarget::Profile81Mapped), &pq),
-            without_layer(record(8, &pq))
+            edits(&target(DvTarget::Profile81Mapped), &pq, hevc),
+            without_layer(recorded(8, &pq))
         );
         // the id follows the picture, not the target's name
-        let mapped_on_hlg = edits(&target(DvTarget::Profile81Mapped), &hlg);
+        let mapped_on_hlg = edits(&target(DvTarget::Profile81Mapped), &hlg, hevc);
         assert_eq!(mapped_on_hlg.add[0].extra_data[4] >> 4, 4);
         assert_eq!(
-            edits(&target(DvTarget::Profile84), &hlg),
-            without_layer(record(8, &hlg))
+            edits(&target(DvTarget::Profile84), &hlg, hevc),
+            without_layer(recorded(8, &hlg))
         );
         assert_eq!(
-            edits(&target(DvTarget::Mel), &pq),
-            with_layer(record(7, &pq))
+            edits(&target(DvTarget::Mel), &pq, hevc),
+            with_layer(recorded(7, &pq))
         );
         assert_eq!(
-            edits(&target(DvTarget::Removed), &pq),
+            edits(&target(DvTarget::Removed), &pq, hevc),
             MappingEdits {
                 max_block_addition_id: None,
                 ..without_layer(Vec::new())
@@ -420,9 +574,14 @@ mod tests {
 
         let mut profile_5 = uhd(PQ);
         profile_5.rpu = Some(rpu(5));
-        let kept = edits(&target(DvTarget::Keep), &profile_5);
-        assert_eq!(kept, without_layer(record(5, &profile_5)));
+        let kept = edits(&target(DvTarget::Keep), &profile_5, hevc);
+        assert_eq!(kept, without_layer(recorded(5, &profile_5)));
         assert_eq!(kept.add[0].id_type, DVCC);
+
+        // an AV1 track's record says 10 and carries no layer
+        let in_av1 = edits(&target(DvTarget::Profile81Mapped), &pq, VideoCodec::Av1);
+        assert_eq!(in_av1.remove, without_layer(Vec::new()).remove);
+        assert_eq!(in_av1.add[0].extra_data, record([1, 0, 0x14, 0x35, 0x10]));
     }
 
     #[test]
@@ -438,7 +597,7 @@ mod tests {
             ..target(DvTarget::Keep)
         };
         let written = |video: &VideoTrack, files: &HdrMetadataFiles| {
-            let edits = mapping_edits(Some(&dolby_vision), None, video, files)?;
+            let edits = mapping_edits(Some(&dolby_vision), None, video, VideoCodec::Hevc, files)?;
             Some(edits.add[0].extra_data[..5].to_vec())
         };
 
@@ -458,6 +617,7 @@ mod tests {
             None,
             Some(&Hdr10Plus::Drop),
             &uhd(PQ),
+            VideoCodec::Hevc,
             &HdrMetadataFiles::new(),
         );
         assert_eq!(

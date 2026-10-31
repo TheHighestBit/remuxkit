@@ -1,27 +1,34 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use super::bake::{Baked, MUXED_TRACK_NUMBER, plans_fel_bake, source_of_encode, written_level6};
+use super::bake::{Baked, MUXED_TRACK_NUMBER, written_level6};
 use super::graph::{Graph, Node};
+use super::source_of_encode::{level6_static_values, source_of_encode};
+use super::video_encode_check::FRAME_RATE_SLACK;
 use super::{Step, encode, patch_gpu_stream};
-use crate::backends::ffmpeg;
+use crate::backends::{ffmpeg, mkvmerge};
 use crate::changes;
 use crate::dovi::{
-    self, Carry, Conversion, Generate, GpuStreamPass, PictureChange, ShotPeakSource, StreamFormat,
+    self, Carry, Conversion, Generate, GpuStreamPass, MuxedIvf, PictureChange, ShotPeakSource,
+    StreamFormat,
 };
 use crate::gpu_stream::{GpuStreamPatch, gpu_stream_patch};
 use crate::hdr10plus_measure::{ChromaSiting, MeasuredFiles, MeasuredPicture, Measurement};
 use crate::job::Divergence;
+use crate::matroska::{BlockAdditionMapping, MappingEdits};
+use crate::plan::PlanContext;
 use crate::probe::{
-    ContainerInfo, DoviInfo, DvProfile, Enhancement, HdrFormat, Level6, MediaInfo, RpuInfo, Track,
-    TrackCommon, VideoTrack,
+    ContainerInfo, DoviInfo, DvProfile, Enhancement, Hdr10Info, HdrFormat, Level6, MediaInfo,
+    RpuInfo, Track, TrackCommon, TrackHeader, VideoTrack,
 };
 use crate::spec::{
     CmVersion, DolbyVision, DvTarget, Edit, Encode, ExtractRef, Hdr10Plus, HdrMetadataFiles,
     Intents, PeakSource, PictureCrop, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    TrackTransform, VideoEncode, VideoIntents, carries_hdr10plus, carries_rpu, has_hdr10plus,
-    kept_values, starting_rpu,
+    TrackTransform, VideoCodec, VideoEncode, VideoIntents, bakes_fel, carries_hdr10plus,
+    carries_rpu_or_hdr10plus, drops_own_rpus_for_webm, encode_carries_own_hdr10plus, has_hdr10plus,
+    implied_dolby_vision, kept_values, output_codec, starting_rpu,
 };
+use crate::static_hdr10::StaticHdr10;
 
 /// One track's conversion: the passes that make its stream what the spec
 /// asks for. Each pass reads the previous pass's output
@@ -53,6 +60,10 @@ pub(crate) struct Chain {
     pub(crate) hdr10plus_out: Option<PathBuf>,
     /// Whether the passes only add metadata the track lacks
     pub(crate) injects: bool,
+    /// Whether the track is an AV1 track of an IVF file that a container
+    /// written anew keeps without an encode. Its pass writes it for the
+    /// remux, changed or not (`keeps_av1_of_ivf`)
+    pub(crate) kept_ivf: bool,
 }
 
 /// RPUs generated from HDR10+ metadata
@@ -76,6 +87,9 @@ pub(crate) enum Hdr10PlusOrigin {
 /// What the measuring step needs of a chain's picture. `chain` takes it
 /// from the probe
 pub(crate) struct Hdr10PlusMeasure {
+    /// The codec the track's decoder is picked for. Validation lets HEVC and
+    /// AV1 alone be measured
+    pub(crate) codec: VideoCodec,
     /// ffmpeg's filters on the decoded picture. An encoded track gets the
     /// encode's crop and scale
     pub(crate) filters: Vec<String>,
@@ -92,6 +106,7 @@ impl Hdr10PlusMeasure {
         let size = (video.width as usize, video.height as usize);
 
         Hdr10PlusMeasure {
+            codec: ffmpeg::decoder_pick_codec(video),
             filters: ffmpeg::measure_filters(encode, video),
             size: video.cropping.is_none().then_some(size),
             picture: measured_picture(video),
@@ -110,9 +125,9 @@ fn measured_picture(video: &VideoTrack) -> MeasuredPicture {
 /// What the Matroska copy makes of a kept track's chain
 pub(crate) enum Rewritten {
     /// The copy converts the track's frames as it copies them
-    Conversion(Conversion),
+    Conversion(Box<Conversion>),
     /// The copy carries the track's metadata across the track's encode
-    Carry(Carry),
+    Carry(Box<Carry>),
     /// The copy writes a patch into the frames of the track's GPU encode.
     /// The encode carries nothing dynamic
     GpuStreamPatch {
@@ -137,10 +152,20 @@ impl Rewritten {
 
 /// One pass over the stream
 pub(crate) enum Pass {
-    /// The in-process pass over the RPUs and the HDR10+ SEI messages
+    /// The in-process pass over the RPUs and the HDR10+ metadata of the
+    /// track's frames
     Dovi {
         dolby_vision: Option<DolbyVision>,
         hdr10plus: Option<Hdr10Plus>,
+        /// The codec of the track, which the pass keeps
+        codec: VideoCodec,
+        /// What the pass makes of the block addition mappings of the
+        /// track's entry, where a Matroska copy writes it
+        mappings: MappingEdits,
+        /// The track's frame rate, as `dovi::frame_rate_fraction` gives it
+        frame_rate: Option<(u32, u32)>,
+        /// The track's picture size, as the probe reads it from the stream
+        picture: (u32, u32),
     },
     /// The pass that writes into the encoded frames the RPUs and the
     /// HDR10+ metadata the output carries. The encode itself is not a
@@ -148,10 +173,20 @@ pub(crate) enum Pass {
     Carry {
         dolby_vision: Option<DolbyVision>,
         hdr10plus: Option<Hdr10Plus>,
+        /// The codec of the source track
+        source_codec: VideoCodec,
+        /// The codec the encode writes
+        codec: VideoCodec,
         /// What the encode does to the picture
         picture: PictureChange,
         /// The nanoseconds one frame of the source track lasts
         frame_duration: Option<u64>,
+        /// The source track's frame rate, as `dovi::frame_rate_fraction`
+        /// gives it
+        frame_rate: Option<(u32, u32)>,
+        /// The block addition mappings of the encoded track: the Dolby
+        /// Vision record of the RPUs the pass writes
+        mappings: Vec<BlockAdditionMapping>,
         /// What is written into a GPU encode's frames beside the metadata
         gpu_stream_patch: Option<GpuStreamPatch>,
     },
@@ -159,8 +194,13 @@ pub(crate) enum Pass {
     /// carries nothing dynamic. It reads the encode alone
     PatchGpuStream {
         patch: GpuStreamPatch,
+        /// The codec the encode writes
+        codec: VideoCodec,
         /// The nanoseconds one frame of the source track lasts
         frame_duration: Option<u64>,
+        /// The source track's frame rate, as `dovi::frame_rate_fraction`
+        /// gives it
+        frame_rate: Option<(u32, u32)>,
     },
 }
 
@@ -185,12 +225,16 @@ pub(crate) struct ScratchEncode<'a> {
 impl Pass {
     /// The carry of `video` across `encode`, with the Dolby Vision and
     /// HDR10+ intents of `set`. `gpu_stream_patch` is written into a GPU
-    /// encode's frames beside the carried metadata
+    /// encode's frames beside the carried metadata. `files` holds what the
+    /// intents' metadata files hold. `into_webm` says whether the output is
+    /// a WebM file that keeps the track
     fn carry(
         set: &VideoIntents,
         encode: VideoEncode,
         video: &VideoTrack,
         gpu_stream_patch: Option<GpuStreamPatch>,
+        files: &HdrMetadataFiles,
+        into_webm: bool,
     ) -> Pass {
         // an L5 offset counts from the edge of the coded picture. The
         // container's crop moves it, and so does the encode's
@@ -198,10 +242,34 @@ impl Pass {
         let crop = encode.crop.map_or([0; 4], PictureCrop::offsets);
         let [left, right, top, bottom] = crop.map(u32::from);
         let (shown_width, shown_height) = video.shown_size();
+        let encoded = encode.picture_size(shown_width, shown_height);
+        let dolby_vision = match drops_own_rpus_for_webm(set, into_webm) {
+            true => Some(DolbyVision {
+                target: DvTarget::Removed,
+                ..DolbyVision::default()
+            }),
+            false => set.dolby_vision.clone(),
+        };
+        // every shown frame of AV1 has HDR10+ or none does (HDR10+ AV1
+        // 2.2.2). A frame repeats the HDR10+ of the frame before it, so the
+        // track's own goes in only from a first frame that has it at version
+        // 1, the one version the pass reads
+        let hdr10plus = match &set.hdr10plus {
+            None if encode.codec == VideoCodec::Av1 && !encode_carries_own_hdr10plus(video) => {
+                Some(Hdr10Plus::Drop)
+            }
+            hdr10plus => hdr10plus.clone(),
+        };
+        let mappings =
+            dovi::carried_mappings(dolby_vision.as_ref(), video, encode.codec, encoded, files);
 
         Pass::Carry {
-            dolby_vision: set.dolby_vision.clone(),
-            hdr10plus: set.hdr10plus.clone(),
+            dolby_vision,
+            hdr10plus,
+            // the gate (`encode_carries_dynamic_metadata`) lets no other
+            // codec reach the carry
+            source_codec: VideoCodec::of(video).unwrap_or(VideoCodec::Hevc),
+            codec: encode.codec,
             picture: PictureChange {
                 cut: [
                     container_crop.left + left,
@@ -210,40 +278,108 @@ impl Pass {
                     container_crop.bottom + bottom,
                 ],
                 source: (video.width, video.height),
-                encoded: encode.picture_size(shown_width, shown_height),
+                encoded,
             },
             frame_duration: dovi::frame_nanos(video),
+            frame_rate: dovi::frame_rate_fraction(video),
+            // validate refuses an RPU file whose profile is unknown
+            mappings: mappings.unwrap_or_default(),
             gpu_stream_patch,
         }
     }
 
     /// The pass that writes `patch` alone into the frames of the GPU
-    /// encode of `video`
-    fn patch_gpu_stream(patch: GpuStreamPatch, video: &VideoTrack) -> Pass {
+    /// encode of `video` into `codec`
+    fn patch_gpu_stream(patch: GpuStreamPatch, video: &VideoTrack, codec: VideoCodec) -> Pass {
         Pass::PatchGpuStream {
             patch,
+            codec,
             frame_duration: dovi::frame_nanos(video),
+            frame_rate: dovi::frame_rate_fraction(video),
         }
     }
 
-    /// The passes `set` needs of a track that is not encoded, in the
-    /// order the stream goes through them
-    fn all(set: &VideoIntents) -> Vec<Pass> {
-        if set.dolby_vision.is_none() && set.hdr10plus.is_none() {
+    /// The passes `set` needs of `video`, a track that is not encoded, in
+    /// the order the stream goes through them. `container` is the file the
+    /// track is in. `files` holds what the intents' metadata files hold
+    fn all(
+        set: &VideoIntents,
+        video: &VideoTrack,
+        container: &ContainerInfo,
+        files: &HdrMetadataFiles,
+    ) -> Vec<Pass> {
+        if !set.asks_metadata_pass() {
             return Vec::new();
         }
 
-        vec![Pass::Dovi {
-            dolby_vision: set.dolby_vision.clone(),
-            hdr10plus: set.hdr10plus.clone(),
-        }]
+        let (dolby_vision, hdr10plus) = (set.dolby_vision.clone(), set.hdr10plus.clone());
+        vec![Pass::dovi(dolby_vision, hdr10plus, video, container, files)]
     }
 
-    /// The extension of the stream the pass writes. Every pass writes a
-    /// bare HEVC stream
-    pub(crate) fn extension(&self) -> &'static str {
+    /// The pass over the frames of `video` with `dolby_vision` and
+    /// `hdr10plus`. `container` is the file the track is in. `files` holds
+    /// what the intents' metadata files hold
+    fn dovi(
+        dolby_vision: Option<DolbyVision>,
+        hdr10plus: Option<Hdr10Plus>,
+        video: &VideoTrack,
+        container: &ContainerInfo,
+        files: &HdrMetadataFiles,
+    ) -> Pass {
+        // mkvmerge's mux of an IVF file has a record made from the first
+        // unit's RPU. mkvmerge misreads an RPU of 512 bytes, so the record
+        // of the RPUs the pass keeps replaces it
+        let recorded = match &dolby_vision {
+            None if container.is_ivf() && video.rpu.is_some() => Some(DolbyVision::default()),
+            dolby_vision => dolby_vision.clone(),
+        };
+        // VideoCodec::of names HEVC and AV1 alone, and validate refuses a
+        // conversion of any other codec. An RPU file not read has no
+        // profile, and validate refuses it
+        let codec = VideoCodec::of(video);
+        let edits = |codec| {
+            let (dolby_vision, hdr10plus) = (recorded.as_ref(), hdr10plus.as_ref());
+            dovi::mapping_edits(dolby_vision, hdr10plus, video, codec, files)
+        };
+
+        Pass::Dovi {
+            mappings: codec.and_then(edits).unwrap_or_default(),
+            codec: codec.unwrap_or(VideoCodec::Hevc),
+            dolby_vision,
+            hdr10plus,
+            frame_rate: dovi::frame_rate_fraction(video),
+            picture: (video.width, video.height),
+        }
+    }
+
+    /// How the stream the pass writes is stored. `kept` says whether the
+    /// container keeps the track. A pass over an AV1 track, and a carry into
+    /// AV1, write a Matroska copy of the track for the remux: mkvmerge would
+    /// move a bare stream's first metadata into the av1C. They write IVF for
+    /// an extraction alone. The pass of a GPU's AV1 patch writes IVF. Its
+    /// units hold no dynamic metadata. mkvmerge copies the first unit's
+    /// static values into the av1C. Every unit with a sequence header holds
+    /// those values. Every other pass writes a bare HEVC stream
+    pub(crate) fn written_format(&self, kept: bool) -> StreamFormat {
         match self {
-            Pass::Dovi { .. } | Pass::Carry { .. } | Pass::PatchGpuStream { .. } => "hevc",
+            Pass::Dovi {
+                codec: VideoCodec::Av1,
+                ..
+            }
+            | Pass::Carry {
+                codec: VideoCodec::Av1,
+                ..
+            } => match kept {
+                true => StreamFormat::Matroska,
+                false => StreamFormat::Ivf,
+            },
+            Pass::PatchGpuStream {
+                codec: VideoCodec::Av1,
+                ..
+            } => StreamFormat::Ivf,
+            Pass::Dovi { .. } | Pass::Carry { .. } | Pass::PatchGpuStream { .. } => {
+                StreamFormat::Raw
+            }
         }
     }
 
@@ -254,6 +390,7 @@ impl Pass {
             Pass::Dovi {
                 dolby_vision,
                 hdr10plus,
+                ..
             } => dolby_vision.is_some() || hdr10plus.is_some(),
             Pass::Carry { .. } | Pass::PatchGpuStream { .. } => true,
         }
@@ -264,8 +401,9 @@ impl Pass {
     ///
     /// `name` is how a message names the track. `made_before` holds the
     /// metadata files that the steps before the passes write. The carry
-    /// reads no encode, writes no file and is not marked as injecting. The
-    /// caller sets those fields
+    /// reads no encode, writes no file, writes its frames into the copy's
+    /// Matroska output, and is not marked as injecting. The caller sets
+    /// those fields
     fn carry_of(
         &self,
         name: String,
@@ -276,8 +414,12 @@ impl Pass {
         let Pass::Carry {
             dolby_vision,
             hdr10plus,
+            source_codec,
+            codec,
             picture,
             frame_duration,
+            frame_rate,
+            mappings,
             gpu_stream_patch,
         } = self
         else {
@@ -288,14 +430,20 @@ impl Pass {
         Some(Carry {
             source,
             track,
+            source_codec: *source_codec,
             name,
             frame_duration: *frame_duration,
+            frame_rate: *frame_rate,
             encoded: None,
             file_start: 0,
             output: None,
+            output_format: StreamFormat::Matroska,
             timestamps: None,
+            extraction: None,
             dolby_vision: dolby_vision.clone(),
             hdr10plus: hdr10plus.clone(),
+            codec: *codec,
+            mappings: mappings.clone(),
             rpu_in,
             hdr10plus_in,
             rpu_out: None,
@@ -313,6 +461,7 @@ impl Pass {
             Pass::Dovi {
                 dolby_vision,
                 hdr10plus,
+                ..
             }
             | Pass::Carry {
                 dolby_vision,
@@ -325,25 +474,47 @@ impl Pass {
 
     /// The Dolby Vision pass from `input` to `output`, with the intents
     /// of this pass and the metadata files it writes into the frames. It
-    /// writes no metadata file, and is not marked as injecting. The caller
-    /// sets those fields. `made_before` holds the metadata files that the
-    /// steps before the passes write
+    /// writes its frames into a Matroska copy, as on the copy's route. It
+    /// reads no IVF file beside its input, writes no extraction and no
+    /// metadata file, and is not marked as injecting. The caller sets those
+    /// fields for a stream it writes. `name` is how a message names the
+    /// track. `made_before` holds the metadata files that the steps before
+    /// the passes write
     fn conversion(
         &self,
         input: PathBuf,
         format: StreamFormat,
         track: Option<u64>,
+        name: String,
         output: Option<PathBuf>,
         made_before: &MadeBefore,
     ) -> Conversion {
         let (dolby_vision, hdr10plus) = self.intents();
         let (rpu_in, hdr10plus_in) = self.metadata_files_read(made_before);
+        let (mappings, frame_rate, picture) = match self {
+            Pass::Dovi {
+                mappings,
+                frame_rate,
+                picture,
+                ..
+            } => (mappings.clone(), *frame_rate, Some(*picture)),
+            Pass::Carry { .. } | Pass::PatchGpuStream { .. } => {
+                (MappingEdits::default(), None, None)
+            }
+        };
 
         Conversion {
             input,
             format,
             track,
+            name,
             output,
+            output_format: StreamFormat::Matroska,
+            mappings,
+            frame_rate,
+            picture,
+            muxed_ivf: None,
+            extraction: None,
             dolby_vision: dolby_vision.clone(),
             hdr10plus: hdr10plus.clone(),
             rpu_in,
@@ -378,15 +549,21 @@ impl Pass {
 }
 
 /// The chains `spec` asks for: one per video track it transforms or
-/// extracts HDR metadata from
-pub(crate) fn chains(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Chain> {
+/// extracts HDR metadata from, and one per AV1 track of an IVF file that a
+/// container written anew keeps without an encode. `context` holds the
+/// probe of each source, and what the metadata files hold
+pub(crate) fn chains(spec: &RemuxSpec, context: &PlanContext) -> Vec<Chain> {
     let transformed = spec.transforms.iter().map(|t| t.track);
     let extracted = spec.extracts.iter().filter_map(|e| match e.subject() {
         ExtractRef::Rpu(track) | ExtractRef::Hdr10Plus(track) => Some(track),
         ExtractRef::Track(_) | ExtractRef::Attachment(_) => None,
     });
+    let kept_ivf = (spec.tracks.iter().map(TrackSelection::track_ref)).filter(|&track| {
+        let probe = context.sources.get(track.source);
+        probe.is_some_and(|probe| keeps_av1_of_ivf(spec, probe, track))
+    });
     let mut tracks: Vec<TrackRef> = Vec::new();
-    for track in transformed.chain(extracted) {
+    for track in transformed.chain(extracted).chain(kept_ivf) {
         if !tracks.contains(&track) {
             tracks.push(track);
         }
@@ -394,15 +571,34 @@ pub(crate) fn chains(spec: &RemuxSpec, probes: &[MediaInfo]) -> Vec<Chain> {
 
     tracks
         .into_iter()
-        .filter_map(|track| chain(spec, probes, track))
+        .filter_map(|track| chain(spec, context, track))
         .collect()
 }
 
+/// Whether `track`, a track of the file `probe` describes, is an AV1 track
+/// of an IVF file that a container written anew keeps without an encode.
+/// mkvmerge's own mux of such a file copies the first unit's RPU and HDR10+
+/// into the av1C. HDR10+ AV1 keeps HDR10+ out of it. The mux numbers the
+/// frames at the header's rate, and leaves out their times. ffmpeg's IVF of
+/// a Matroska track has a header of 1000/1. So such a track goes through
+/// the IVF file's mux at the track's frame rate and a pass, as a converted
+/// one does. A track without that metadata needs the pass for its times
+/// alone. Verify checks each such track's frame rate and av1C
+/// (`muxed_ivf_check`)
+pub(crate) fn keeps_av1_of_ivf(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> bool {
+    let av1 =
+        (probe.video(track.id)).is_some_and(|video| VideoCodec::of(video) == Some(VideoCodec::Av1));
+    let encoded = (spec.transform(track)).is_some_and(|intents| intents.video_encode().is_some());
+
+    av1 && !encoded && probe.container.is_ivf() && !track.is_derived() && spec.new_file_keeps(track)
+}
+
 /// The chain of `track`. A track whose metadata is extracted but whose
-/// stream stays as it is gets a pass that only reads. A track whose
+/// stream stays as it is gets a pass that only reads. A kept AV1 track of an
+/// IVF file gets a pass that writes it, changed or not. A track whose
 /// measured HDR10+ alone is extracted gets no pass
-fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chain> {
-    let probe = probes.get(track.source)?;
+fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Chain> {
+    let probe = context.sources.get(track.source)?;
     let video = probe.video(track.id)?;
     let set = match spec.transform(track) {
         Some(Intents::Video(set)) => Some(set),
@@ -423,12 +619,15 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
     let encode = set.and_then(|set| set.encode);
     let dolby_vision = set.and_then(|set| set.dolby_vision.as_ref());
     let measures_hdr10plus = set.is_some_and(|set| set.hdr10plus == Some(Hdr10Plus::Measured));
-    let injects = set.is_some_and(|set| only_adds_metadata(video, set));
+    let into_webm = spec.keeps_in_webm(track);
+    let drops_own_rpus =
+        video.rpu.is_some() && set.is_some_and(|set| drops_own_rpus_for_webm(set, into_webm));
+    let injects = set.is_some_and(|set| only_adds_metadata(video, set)) && !drops_own_rpus;
     let generates_from_measurement =
         dolby_vision.is_some_and(|dv| matches!(dv.source, RpuSource::MeasuredHdr10Plus { .. }));
     let measures = measures_hdr10plus || generates_from_measurement;
     // a bake measures the picture it encodes, in its own pass
-    let bake = (encode.filter(|&encode| plans_fel_bake(encode, video, container))).map(|encode| {
+    let bake = (encode.filter(|&encode| bakes_fel(encode, video, container))).map(|encode| {
         let written_level6 = set.and_then(written_level6);
         let measured = measures.then(|| measured_picture(video));
         Baked::new(video, encode, written_level6, measured)
@@ -455,42 +654,57 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
             rpu_out: None,
             hdr10plus_out,
             injects,
+            kept_ivf: false,
         });
     }
 
-    let carried = carries_rpu(video, set, container) || carries_hdr10plus(video, set, container);
-    // a bake's stream declares the static values of the composed picture
-    let static_values = match &bake {
+    let carried = carries_rpu_or_hdr10plus(video, set, container, into_webm);
+    // a bake's stream declares the static values of the composed picture,
+    // and an encode that takes a display from L6 declares those. The frames
+    // the encoder reads carry neither
+    let written_values = match &bake {
         Some(bake) => Some(bake.hdr10()),
-        None => video.static_values(),
+        None => (spec.transform(track))
+            .and_then(|intents| level6_static_values(intents, video, container, into_webm)),
     };
-    let gpu_stream_patch = encode.and_then(|encode| gpu_stream_patch(video, encode, static_values));
+    let gpu_stream_patch =
+        encode.and_then(|encode| gpu_stream_patch(video, encode, written_values));
     let mut passes = match (set, encode) {
         (Some(set), Some(encode)) if carried => {
-            vec![Pass::carry(set, encode, video, gpu_stream_patch)]
+            let files = &context.files;
+            let carry = Pass::carry(set, encode, video, gpu_stream_patch, files, into_webm);
+            vec![carry]
         }
         // a bake with nothing to carry writes the track's stream itself. A
         // pass writes a GPU bake's patch into it
-        (_, Some(_)) if bake.is_some() => (gpu_stream_patch.into_iter())
-            .map(|patch| Pass::patch_gpu_stream(patch, video))
+        (_, Some(encode)) if bake.is_some() => (gpu_stream_patch.into_iter())
+            .map(|patch| Pass::patch_gpu_stream(patch, video, encode.codec))
             .collect(),
         // nothing dynamic is carried across the encode. A pass of its own
         // writes a GPU encode's patch. Without one, the encode run alone
         // makes the track
-        (_, Some(_)) => vec![Pass::patch_gpu_stream(gpu_stream_patch?, video)],
-        (set, None) => set.map(Pass::all).unwrap_or_default(),
+        (_, Some(encode)) => vec![Pass::patch_gpu_stream(
+            gpu_stream_patch?,
+            video,
+            encode.codec,
+        )],
+        (set, None) => {
+            let all = |set| Pass::all(set, video, container, &context.files);
+            set.map(all).unwrap_or_default()
+        }
     };
+    let kept_ivf = keeps_av1_of_ivf(spec, probe, track);
     let extraction = if passes.is_empty() && bake.is_none() {
-        if rpu_out.is_none() && hdr10plus_out.is_none() {
+        if !kept_ivf && rpu_out.is_none() && hdr10plus_out.is_none() {
             return None;
         }
 
-        passes.push(Pass::Dovi {
-            dolby_vision: None,
-            hdr10plus: None,
-        });
-        // mkvextract writes the track's own extraction
-        None
+        // a pass without an intent writes a kept IVF file's track for the
+        // remux, and the track's own extraction out of its copy. Otherwise
+        // it only reads the metadata, and mkvextract writes the track's own
+        // extraction
+        passes.push(Pass::dovi(None, None, video, container, &context.files));
+        track_out.filter(|_| kept_ivf)
     } else {
         track_out
     };
@@ -528,6 +742,7 @@ fn chain(spec: &RemuxSpec, probes: &[MediaInfo], track: TrackRef) -> Option<Chai
         rpu_out,
         hdr10plus_out,
         injects,
+        kept_ivf,
     })
 }
 
@@ -551,21 +766,27 @@ fn only_adds_metadata(video: &VideoTrack, set: &VideoIntents) -> bool {
     (adds_rpus || adds_hdr10plus) && !changes_rpus && !changes_hdr10plus
 }
 
-/// The bare stream a chain wrote for the remux
+/// The stream a chain wrote for the remux
 pub(crate) struct Converted {
     pub(crate) track: TrackRef,
     pub(crate) stream: PathBuf,
-    /// The file of the times of the stream's frames, when the stream is
-    /// an encode's. mkvmerge counts the times of a bare stream from 0
-    /// without one
+    /// How the stream is stored: a bare HEVC stream, a bake's AV1 in IVF,
+    /// or a Matroska copy with the track alone of an AV1 encode, of a
+    /// converted AV1 track, or of a kept IVF file's track
+    pub(crate) format: StreamFormat,
+    /// The file of the times of the stream's frames, when the stream is an
+    /// encode's or the copy of an IVF file's track. mkvmerge counts the
+    /// times of a bare stream from 0 without one. It numbers the AV1 frames
+    /// of IVF at one rate
     pub(crate) timestamps: Option<PathBuf>,
 }
 
 impl Chain {
     /// Whether a bake or a pass rewrites the stream. A chain that only
-    /// reads leaves the track as its source has it
+    /// reads leaves the track as its source has it. A kept AV1 track of an
+    /// IVF file is written anew, changed or not
     pub(crate) fn changes_stream(&self) -> bool {
-        self.bake.is_some() || self.passes.iter().any(Pass::changes_stream)
+        self.bake.is_some() || self.kept_ivf || self.passes.iter().any(Pass::changes_stream)
     }
 
     /// Whether the chain is the carry of an encoded track
@@ -582,12 +803,23 @@ impl Chain {
         )
     }
 
+    /// Whether a bake or a pass writes the stream of the track's encode.
+    /// Either writes an AV1 encode's IVF at one frame per step
+    pub(crate) fn writes_its_encode(&self) -> bool {
+        self.bake.is_some() || self.reads_its_encode()
+    }
+
     /// Adds the chain's steps to `graph` and returns the stream the last
     /// pass writes. The first pass reads the track out of `source`, whose
     /// `format` numbers the track `number`. The last pass writes the
     /// track's own extraction, scratch for the remux when the container
     /// keeps the track, and no stream otherwise. It also writes the
-    /// metadata extractions.
+    /// metadata extractions. A kept AV1 track, carried or converted, is
+    /// written to scratch for the remux. The pass writes the track's own
+    /// extraction beside it, as the IVF it writes of the track extracted
+    /// alone. mkvmerge muxes a kept IVF file into Matroska before the pass
+    /// reads it. The pass writes the times of the IVF file's frames for the
+    /// remux.
     ///
     /// A carry also reads the track's encode out of the scratch file
     /// ffmpeg wrote, `encoded`. So does the pass that writes the static
@@ -606,17 +838,21 @@ impl Chain {
         let mut muxed_bake = None;
         match &self.bake {
             Some(bake) if self.passes.is_empty() => {
-                let stream = self.stream_output(graph, kept, "hevc")?;
-                let baked = bake.add(graph, source, number, self.name(), stream);
+                let baked_format = bake.stream_format();
+                let stream = self.stream_output(graph, kept, baked_format)?;
+                // a bare stream goes to the extraction
+                let extracted = self.extraction.is_some();
+                let baked = bake.add(graph, source, number, self.name(), stream, extracted);
                 return kept.then_some(Converted {
                     track: self.track,
                     stream: baked.stream,
+                    format: baked_format,
                     timestamps: Some(baked.timestamps),
                 });
             }
             Some(bake) => {
-                let stream = graph.scratch_path("hevc");
-                let baked = bake.add(graph, source, number, self.name(), stream);
+                let stream = graph.scratch_path(bake.stream_format().extension());
+                let baked = bake.add(graph, source, number, self.name(), stream, false);
                 muxed_bake = Some(baked.muxed(graph));
                 made_before.measured = baked.hdr10plus;
             }
@@ -633,26 +869,51 @@ impl Chain {
             None => encoded,
         };
         let (mut input, mut format, mut number) = (source.to_owned(), format, number);
+        // mkvmerge copies the first unit's metadata of an IVF file into the
+        // av1C, and makes a record of its RPU. The pass over the Matroska
+        // file takes both out. A GPU encode's patch reads the encode alone
+        let mut muxed_ivf = match self.passes.first() {
+            Some(Pass::Dovi { frame_rate, .. }) if format == StreamFormat::Ivf && kept => {
+                let muxed = ivf_muxed_into_matroska(graph, source, *frame_rate);
+                (input, format) = (muxed, StreamFormat::Matroska);
+                Some(source)
+            }
+            _ => None,
+        };
         let mut converted = None;
         for (i, pass) in self.passes.iter().enumerate() {
             let last = i + 1 == self.passes.len();
+            let written_format = pass.written_format(kept);
             let output = match last {
-                true => self.stream_output(graph, kept, pass.extension()),
-                false => Some(graph.scratch_path(pass.extension())),
+                true => self.stream_output(graph, kept, written_format),
+                false => Some(graph.scratch_path(written_format.extension())),
             };
             let (rpu_out, hdr10plus_out) = match last {
                 true => (self.rpu_out.clone(), self.hdr10plus_out.clone()),
                 false => (None, None),
             };
-            let mut timestamps = None;
+            // a Matroska stream is scratch for the remux. Its pass writes the
+            // track's own extraction beside it
+            let mut extraction = (self.extraction.clone())
+                .filter(|_| last && written_format == StreamFormat::Matroska);
+            let timestamps;
             let node = match pass {
                 Pass::Dovi { .. } => {
-                    let written = output.clone();
+                    // the final mux gives the copy the IVF file's frame times
+                    let muxed_ivf = muxed_ivf.take().map(|ivf| MuxedIvf {
+                        ivf: ivf.to_owned(),
+                        timestamps: graph.scratch_path("txt"),
+                    });
+                    timestamps = muxed_ivf.as_ref().map(|muxed| muxed.timestamps.clone());
+                    let (name, written) = (self.name(), output.clone());
                     converting(Conversion {
+                        output_format: written_format,
+                        muxed_ivf,
+                        extraction: extraction.take(),
                         rpu_out,
                         hdr10plus_out,
                         injects: self.injects,
-                        ..pass.conversion(input, format, number, written, &made_before)
+                        ..pass.conversion(input, format, number, name, written, &made_before)
                     })
                 }
                 Pass::Carry { .. } => {
@@ -667,7 +928,9 @@ impl Chain {
                         encoded: encoded.map(|e| (e.path.to_owned(), e.number)),
                         file_start: encoded.map_or(0, |e| e.file_start),
                         output: output.clone(),
+                        output_format: written_format,
                         timestamps: timestamps.clone(),
+                        extraction: extraction.take(),
                         rpu_out,
                         hdr10plus_out,
                         injects: self.injects,
@@ -677,7 +940,9 @@ impl Chain {
                 }
                 Pass::PatchGpuStream {
                     patch,
+                    codec,
                     frame_duration,
+                    frame_rate,
                 } => {
                     let (Some(encoded), Some(written)) = (encoded, &output) else {
                         break;
@@ -687,23 +952,29 @@ impl Chain {
                         encoded: (encoded.path.to_owned(), encoded.number),
                         name: self.name(),
                         output: written.clone(),
+                        // the last pass writes a bare stream to the extraction
+                        output_is_extraction: last && self.extraction.is_some(),
+                        codec: *codec,
                         timestamps: timestamps.clone(),
                         frame_duration: *frame_duration,
+                        frame_rate: *frame_rate,
                         patch: *patch,
                     })
                 }
             };
             graph.add(node);
 
-            // a later pass reads the bare stream the one before wrote. Only
-            // the last pass may write none
+            // a later pass reads the stream the one before wrote. Only the
+            // last pass may write none
             let Some(written) = output else {
                 break;
             };
-            (input, format, number) = (written.clone(), StreamFormat::Raw, None);
+
+            (input, format, number) = (written.clone(), written_format, None);
             converted = last.then_some(Converted {
                 track: self.track,
                 stream: written,
+                format: written_format,
                 timestamps,
             });
         }
@@ -730,31 +1001,41 @@ impl Chain {
         let made_before = self.made_before(graph, source, format, Some(number));
         let (rpu_out, hdr10plus_out) = (self.rpu_out.clone(), self.hdr10plus_out.clone());
 
-        match pass.carry_of(self.name(), source.to_owned(), number, &made_before) {
-            Some(carry) => Rewritten::Carry(Carry {
+        let (source, name) = (source.to_owned(), self.name());
+        match pass.carry_of(name.clone(), source.clone(), number, &made_before) {
+            Some(carry) => Rewritten::Carry(Box::new(Carry {
                 rpu_out,
                 hdr10plus_out,
                 injects: self.injects,
                 ..carry
-            }),
-            None => Rewritten::Conversion(Conversion {
+            })),
+            None => Rewritten::Conversion(Box::new(Conversion {
                 rpu_out,
                 hdr10plus_out,
                 injects: self.injects,
-                ..pass.conversion(source.to_owned(), format, Some(number), None, &made_before)
-            }),
+                ..pass.conversion(source, format, Some(number), name, None, &made_before)
+            })),
         }
     }
 
-    /// Where the chain's last step writes the track's stream: the track's
-    /// own extraction, scratch for the remux when the container keeps the
-    /// track, and nowhere otherwise. A scratch stream gets the extension
-    /// `extension`
-    fn stream_output(&self, graph: &mut Graph, kept: bool, extension: &str) -> Option<PathBuf> {
+    /// Where the chain's last step writes the track's stream, stored as
+    /// `format`: the track's own extraction, scratch for the remux when the
+    /// container keeps the track, and nowhere otherwise. A Matroska stream
+    /// is scratch for the remux, and its pass writes the extraction beside
+    /// it
+    fn stream_output(
+        &self,
+        graph: &mut Graph,
+        kept: bool,
+        format: StreamFormat,
+    ) -> Option<PathBuf> {
         match &self.extraction {
+            Some(_) if format == StreamFormat::Matroska => {
+                Some(graph.scratch_path(format.extension()))
+            }
             Some(extraction) => Some(extraction.clone()),
             None if !kept => None,
-            None => Some(graph.scratch_path(extension)),
+            None => Some(graph.scratch_path(format.extension())),
         }
     }
 
@@ -795,7 +1076,8 @@ impl Chain {
     ) -> Option<PathBuf> {
         let generated = self.generate.as_ref()?;
         let path = graph.scratch_path("rpu.bin");
-        graph.add(generated.node(source, format, number, path.clone(), measured));
+        let node = generated.node(source, format, number, self.name(), path.clone(), measured);
+        graph.add(node);
 
         Some(path)
     }
@@ -825,6 +1107,7 @@ impl Chain {
         let measurement = Measurement {
             input: source.to_owned(),
             format,
+            codec: measure.codec,
             track: number,
             name: self.name(),
             filters: measure.filters.clone(),
@@ -852,13 +1135,14 @@ impl Chain {
 impl Generated {
     /// The step that writes the RPU file `path`. It reads the HDR10+
     /// metadata of the track numbered `track` in `source`, the picked JSON,
-    /// or the JSON in `measured`. With a measurement it also reads the L1
-    /// values in `measured`
+    /// or the JSON in `measured`. A message names that track `name`. With a
+    /// measurement it also reads the L1 values in `measured`
     fn node(
         &self,
         source: &Path,
         format: StreamFormat,
         track: Option<u64>,
+        name: String,
         path: PathBuf,
         measured: Option<&MeasuredFiles>,
     ) -> Node {
@@ -882,7 +1166,14 @@ impl Generated {
                     input: source.to_owned(),
                     format,
                     track,
+                    name,
                     output: None,
+                    output_format: StreamFormat::Raw,
+                    mappings: MappingEdits::default(),
+                    frame_rate: None,
+                    picture: None,
+                    muxed_ivf: None,
+                    extraction: None,
                     dolby_vision: None,
                     hdr10plus: None,
                     rpu_in: None,
@@ -907,17 +1198,22 @@ impl Generated {
     }
 }
 
-/// The node of `conversion`: it reads its input and the metadata files it
-/// takes, and writes its output and the files it makes
+/// The node of `conversion`: it reads its input, the IVF file its input was
+/// muxed from and the metadata files it takes. It writes its output, the
+/// track's extraction and the files it makes
 fn converting(conversion: Conversion) -> Node {
+    let muxed_ivf = conversion.muxed_ivf.as_ref();
     let reads = [
         Some(&conversion.input),
+        muxed_ivf.map(|muxed| &muxed.ivf),
         conversion.rpu_in.as_ref(),
         conversion.hdr10plus_in.as_ref(),
     ];
     let generated = conversion.generate.as_ref().map(|g| &g.path);
     let writes = [
         conversion.output.as_ref(),
+        conversion.extraction.as_ref(),
+        muxed_ivf.map(|muxed| &muxed.timestamps),
         conversion.rpu_out.as_ref(),
         conversion.hdr10plus_out.as_ref(),
         generated,
@@ -929,6 +1225,28 @@ fn converting(conversion: Conversion) -> Node {
         step: Step::Convert(Box::new(conversion)),
         rewrites: None,
     }
+}
+
+/// Adds the step that muxes the IVF file `ivf` into a scratch Matroska file,
+/// and returns that file. Its frames lie at `frame_rate`, the track's frame
+/// rate. The pass that reads the file writes the frames' own times for the
+/// remux
+fn ivf_muxed_into_matroska(
+    graph: &mut Graph,
+    ivf: &Path,
+    frame_rate: Option<(u32, u32)>,
+) -> PathBuf {
+    let path = graph.scratch_path(StreamFormat::Matroska.extension());
+    graph.add(Node {
+        step: Step::Remux {
+            args: mkvmerge::ivf_args(ivf, frame_rate, &path),
+        },
+        reads: vec![ivf.to_owned()],
+        writes: vec![path.clone()],
+        rewrites: None,
+    });
+
+    path
 }
 
 /// The node of `carry`: it reads the source, the encode and the metadata
@@ -944,6 +1262,7 @@ fn carrying(carry: Carry) -> Node {
     let writes = [
         carry.output.as_ref(),
         carry.timestamps.as_ref(),
+        carry.extraction.as_ref(),
         carry.rpu_out.as_ref(),
         carry.hdr10plus_out.as_ref(),
     ];
@@ -964,23 +1283,26 @@ pub(crate) struct Lowered {
     /// The probe of each file `spec` reads: the input's, then each
     /// extra's
     pub(crate) probes: Vec<MediaInfo>,
-    /// The mkvmerge file ids of the scratch files ffmpeg wrote. mkvmerge
-    /// drops the track tags of these files
-    pub(crate) encoded: Vec<usize>,
+    /// The mkvmerge file ids of the scratch Matroska files: ffmpeg's
+    /// encodes, and the copies of a carry or a pass. mkvmerge drops the track
+    /// tags of these files
+    pub(crate) scratch_matroska: Vec<usize>,
     /// The milliseconds mkvmerge adds to the times of every track it reads
     /// from a file, by the file's id
     pub(crate) moved_ms: Vec<(usize, i64)>,
-    /// The file mkvmerge reads the times of a bare stream's frames from,
-    /// by the stream's file id
+    /// The file mkvmerge reads the times of a stream's frames from, by the
+    /// stream's file id: a carried stream, or the copy of an IVF file's
+    /// track
     pub(crate) timestamps: Vec<(usize, PathBuf)>,
 }
 
 /// Rewrites `spec` for mkvmerge. Each converted track is taken from its
-/// own scratch file, where it is track 0. The encoded tracks of a source
-/// are taken from that source's scratch file, in the order `scratches`
-/// lists them. Every scratch file becomes an extra. A moved track's
-/// `Keep` edits become its source track's values, since the scratch file
-/// has nothing to keep.
+/// own scratch file, where it is track 0. A Matroska one counts among the
+/// scratch Matroska files, whose track tags mkvmerge drops. The encoded
+/// tracks of a source are taken from that source's scratch file, in the
+/// order `scratches` lists them. Every scratch file becomes an extra. A
+/// moved track's `Keep` edits become its source track's values, since the
+/// scratch file has nothing to keep.
 pub(crate) fn lower(
     spec: &RemuxSpec,
     probes: &[MediaInfo],
@@ -991,6 +1313,7 @@ pub(crate) fn lower(
     let mut probes = probes.to_vec();
 
     let mut timestamps = Vec::new();
+    let mut scratch_matroska = Vec::new();
     for converted in converted {
         let track = converted.track;
         let video = probes
@@ -1001,7 +1324,8 @@ pub(crate) fn lower(
             continue;
         };
         let to = TrackRef::new(lowered.extras.len() + 1, 0);
-        if !point_selection_at_scratch(&mut lowered, track, to, &video.common) {
+        let container = &probes[track.source].container;
+        if !point_selection_at_scratch(&mut lowered, track, to, &video.common, container) {
             continue;
         }
 
@@ -1010,21 +1334,45 @@ pub(crate) fn lower(
             && let Some(encode) = intents.video_encode()
         {
             let container = &probes[track.source].container;
-            if let Cow::Owned(baked) = source_of_encode(intents, &video, container) {
-                video = baked;
+            let into_webm = spec.keeps_in_webm(track);
+            let from_level6 = level6_static_values(intents, &video, container, into_webm);
+            if let Cow::Owned(encoded_from) =
+                source_of_encode(intents, &video, container, into_webm)
+            {
+                video = encoded_from;
             }
 
             describe_as_encoded(&mut video, encode);
+            // ffmpeg's track entry holds the light level of the frames its
+            // encoder reads. The frames of a GPU's AV1 lose theirs. A pass
+            // writes the light level of `from_level6` into its stream
+            if ffmpeg::frames_lose_static_side_data(encode)
+                && let Some(hdr10) = from_level6
+            {
+                give_header_light_level(&mut video, hdr10);
+            }
         }
 
         if let Some(file) = &converted.timestamps {
             timestamps.push((to.source, file.clone()));
         }
 
+        // mkvmerge drops the track tags of a Matroska copy: an encode's are
+        // ffmpeg's, and a converted track's would not come with a bare
+        // stream of it either. The copy's blocks keep their times, which a
+        // DefaultDuration on the command line would count anew from 0. The
+        // copy's entry holds the DefaultDuration
+        if converted.format == StreamFormat::Matroska {
+            scratch_matroska.push(to.source);
+            if let Some(header) = &mut video.header {
+                header.default_duration = None;
+            }
+        }
+
         video.common.index = 0;
         probes.push(MediaInfo {
             container: ContainerInfo {
-                format: Some("hevc".to_owned()),
+                format: Some(converted.format.probe_format().to_owned()),
                 ..ContainerInfo::default()
             },
             tracks: vec![Track::Video(Box::new(video))],
@@ -1032,7 +1380,6 @@ pub(crate) fn lower(
         });
     }
 
-    let mut encoded = Vec::new();
     for scratch in scratches {
         lowered.extras.push(scratch.path.clone());
         let source = lowered.extras.len();
@@ -1066,7 +1413,7 @@ pub(crate) fn lower(
             // Neither selection is changed here
             let to = TrackRef::new(source, id as u64);
             let kept = kept_values(*track, common);
-            point_selection_at_scratch(&mut lowered, *track, to, &kept);
+            point_selection_at_scratch(&mut lowered, *track, to, &kept, &probe.container);
 
             common.index = id as u32;
             common.codec = encode.probe_name().to_owned();
@@ -1082,7 +1429,7 @@ pub(crate) fn lower(
             tracks,
             attachments: Vec::new(),
         });
-        encoded.push(source);
+        scratch_matroska.push(source);
     }
 
     // mkvmerge shifts an MP4's times so that the earliest track it reads
@@ -1108,7 +1455,7 @@ pub(crate) fn lower(
     Lowered {
         spec: lowered,
         probes,
-        encoded,
+        scratch_matroska,
         moved_ms,
         timestamps,
     }
@@ -1127,6 +1474,20 @@ fn describe_as_encoded(video: &mut VideoTrack, encode: VideoEncode) {
     }
 }
 
+/// Gives the header of `video` the light level of `hdr10`, where it holds
+/// none. A light level with one value known gives the other as 0, as the
+/// stream holds it. A value the header holds stays. mkvmerge's route passes
+/// the header on
+fn give_header_light_level(video: &mut VideoTrack, hdr10: Hdr10Info) {
+    let Some(light) = StaticHdr10::from(hdr10).light_level else {
+        return;
+    };
+
+    let header = video.header.get_or_insert_with(TrackHeader::default);
+    header.max_content_light.get_or_insert(light.max_cll.into());
+    header.max_frame_light.get_or_insert(light.max_fall.into());
+}
+
 /// Points the selection of `track` at `scratch_track`, the track of a
 /// scratch file that holds its converted or encoded stream. mkvmerge
 /// takes each kept track from the file and the track id its selection
@@ -1134,9 +1495,10 @@ fn describe_as_encoded(video: &mut VideoTrack, encode: VideoEncode) {
 /// keeps its place in the output's track order.
 ///
 /// The UID is dropped, since the scratch track has a new one. Each `Keep`
-/// edit becomes the value of `kept`. Those are the source track's values,
-/// or the baseline of a derived track. The scratch file has no language,
-/// name or flags to keep.
+/// edit becomes the value of `kept` (`resolve`). Those are the source
+/// track's values, or the baseline of a derived track. The scratch file has
+/// no language, name or flags to keep. `container` is the file the source
+/// track is in.
 ///
 /// Returns `false` when the spec keeps no such track
 fn point_selection_at_scratch(
@@ -1144,6 +1506,7 @@ fn point_selection_at_scratch(
     track: TrackRef,
     scratch_track: TrackRef,
     kept: &TrackCommon,
+    container: &ContainerInfo,
 ) -> bool {
     let Some(selection) = lowered.track_mut(track) else {
         return false;
@@ -1152,7 +1515,7 @@ fn point_selection_at_scratch(
     selection.id = scratch_track.id;
     selection.derived = scratch_track.derived;
     selection.uid = None;
-    resolve(selection, kept);
+    resolve(selection, kept, container);
     let kind = selection.kind;
 
     // mkvmerge looks a sync up by the track its selection names. The rest
@@ -1169,12 +1532,21 @@ fn point_selection_at_scratch(
     true
 }
 
-/// Replaces each `Keep` edit of `selection` with the value of `kept`
-pub(crate) fn resolve(selection: &mut TrackSelection, kept: &TrackCommon) {
-    for flag in TrackFlag::ALL {
-        let edit = selection.flag_mut(flag);
-        if edit.is_none() {
-            *edit = Some(flag.of(kept));
+/// Replaces each `Keep` edit of `selection` with the value of `kept`.
+/// `container` is the file the track is in. A bare stream has no flags, so
+/// the flags of its track stay `Keep`. mkvmerge then gives the track the
+/// flags it gives a bare stream's track in a plain remux
+pub(crate) fn resolve(
+    selection: &mut TrackSelection,
+    kept: &TrackCommon,
+    container: &ContainerInfo,
+) {
+    if !container.is_bare_stream() {
+        for flag in TrackFlag::ALL {
+            let edit = selection.flag_mut(flag);
+            if edit.is_none() {
+                *edit = Some(flag.of(kept));
+            }
         }
     }
     if selection.language.is_none() {
@@ -1188,15 +1560,21 @@ pub(crate) fn resolve(selection: &mut TrackSelection, kept: &TrackCommon) {
 /// The disagreements between `video`, a track a conversion or an encode
 /// wrote, and what `intents` asked of `source`. `source_container` is
 /// the file the source track is in. `container` is the file `video` is
-/// in. A bare stream has no configuration record, so there only the RPU
-/// speaks. `files` holds what the intents' metadata files hold.
+/// in. A bare stream, HEVC or IVF, has no configuration record, so there
+/// only the RPU speaks. `files` holds what the intents' metadata files
+/// hold. `into_webm` says whether the output is a WebM file that keeps
+/// the track.
 ///
 /// An encoded track without a Dolby Vision intent must keep its RPUs
 /// when `carries_rpu` says the encode carries them. Otherwise it must
 /// hold none. An encoded track without an HDR10+ intent must hold HDR10+
 /// metadata when `carries_hdr10plus` says the encode carries it.
 /// Otherwise it must hold none. A baked track's RPUs must map by the
-/// identity, since its picture is already mapped
+/// identity, since its picture is already mapped. An AV1 track must have
+/// a record of profile 10, with the compatibility id of its colour. Its
+/// RPUs must be of the profile the target gives them. Its av1C must hold
+/// no RPU and no HDR10+. Verify checks the av1C of an IVF file's track
+/// muxed without an encode beside its frame rate (`muxed_ivf_check`)
 pub(crate) fn check(
     intents: &Intents,
     source: &VideoTrack,
@@ -1204,32 +1582,31 @@ pub(crate) fn check(
     video: &VideoTrack,
     container: &ContainerInfo,
     files: &HdrMetadataFiles,
+    into_webm: bool,
 ) -> Vec<Divergence> {
     let Intents::Video(set) = intents else {
         // nothing to check for sync
         return Vec::new();
     };
     let encoded = set.encode.is_some();
-    let implied = (encoded && set.dolby_vision.is_none()).then(|| DolbyVision {
-        target: match carries_rpu(source, Some(set), source_container) {
-            true => DvTarget::Keep,
-            false => DvTarget::Removed,
-        },
-        ..DolbyVision::default()
-    });
+    let implied = implied_dolby_vision(source, set, source_container, into_webm);
     let dolby_vision = set.dolby_vision.as_ref().or(implied.as_ref());
     let mut out = Vec::new();
 
     if let Some(dv) = dolby_vision {
         let (start, from) = starting_rpu(dv, source, files);
-        let expected = from.and_then(|p| dv.target.profile(p));
+        // the profile the RPUs say
+        let expected = from.and_then(|p| dv.target.rpu_profile(p));
+        // the profile the record names, which follows the output's codec
+        let codec = output_codec(source, set.encode);
+        let recorded = from.and_then(|p| dv.target.output_profile(p, codec, source));
 
-        if !container.is_hevc_stream() {
+        if !container.is_bare_stream() {
             let actual = match video.hdr {
                 HdrFormat::DolbyVision(p) => changes::profile(p),
                 other => other.to_string(),
             };
-            match expected {
+            match recorded {
                 Some(profile) if !is_profile(video.hdr, profile) => {
                     out.push(diverged("Dolby Vision", changes::profile(profile), actual));
                 }
@@ -1258,8 +1635,7 @@ pub(crate) fn check(
 
         out.extend(rpu_check(dv, expected, video.rpu));
         // a baked picture is already mapped
-        let baked =
-            (set.encode).is_some_and(|encode| plans_fel_bake(encode, source, source_container));
+        let baked = (set.encode).is_some_and(|encode| bakes_fel(encode, source, source_container));
         if baked && video.rpu.is_some_and(|rpu| rpu.mapped) {
             out.push(diverged(
                 "RPU mapping",
@@ -1282,7 +1658,43 @@ pub(crate) fn check(
         _ => {}
     }
 
+    // verify checks the av1C of an IVF file's track muxed without an
+    // encode, beside its frame rate. An IVF file of its own holds no av1C
+    if !source_container.is_ivf() || encoded {
+        out.extend(stale_av1c_check(video));
+    }
+
     out
+}
+
+/// The disagreements between `video`, the AV1 track of an IVF file muxed
+/// into a container without an encode, and `source`, the IVF file's track
+/// (`keeps_av1_of_ivf`). mkvmerge numbers the frames of IVF at one rate,
+/// which may be the header's alone. The track's frame rate must be the
+/// source's. Its av1C must hold no RPU and no HDR10+
+pub(crate) fn muxed_ivf_check(source: &VideoTrack, video: &VideoTrack) -> Vec<Divergence> {
+    let mut out: Vec<Divergence> = stale_av1c_check(video).into_iter().collect();
+    if let (Some(expected), Some(actual)) = (source.frame_rate, video.frame_rate)
+        && let (Some(expected_fps), Some(actual_fps)) = (expected.to_f64(), actual.to_f64())
+        && (actual_fps - expected_fps).abs() > FRAME_RATE_SLACK
+    {
+        out.push(diverged(
+            "frame rate",
+            expected.to_string(),
+            actual.to_string(),
+        ));
+    }
+
+    out
+}
+
+/// The disagreement of an AV1 track whose av1C holds an RPU or HDR10+. The
+/// frames hold what the job wrote. A copy of the first frame's metadata in
+/// the av1C would be stale. An encode's av1C holds none
+fn stale_av1c_check(video: &VideoTrack) -> Option<Divergence> {
+    let stale = (video.av1_in_band).is_some_and(|b| b.dynamic_metadata_in_av1c);
+
+    stale.then(|| diverged("av1C", none(), "RPU or HDR10+".to_owned()))
 }
 
 /// The disagreements between `first`, the first RPU of an RPU file a
@@ -1298,7 +1710,7 @@ pub(crate) fn check_rpu_file(
     };
     let (_, from) = starting_rpu(dv, source, files);
 
-    rpu_check(dv, from.and_then(|p| dv.target.profile(p)), Some(first))
+    rpu_check(dv, from.and_then(|p| dv.target.rpu_profile(p)), Some(first))
 }
 
 /// Whether `written` is the profile `expected`. A source without a
@@ -1414,9 +1826,12 @@ mod tests {
 
     use super::*;
     use crate::backends::mkvmerge;
-    use crate::probe::{BitstreamInfo, HdrMetadataFile, TrackHeader};
+    use crate::probe::{Av1InBand, BitstreamInfo, HdrMetadataFile, TrackHeader};
     use crate::spec::{ActiveArea, AudioCodec, AudioEncode, AudioIntents, Extraction, TrackSync};
-    use crate::testing::{audio, dolby_vision_7, hdr10, info, matroska_info, video};
+    use crate::testing::{
+        as_av1_track, audio, dolby_vision_7, hdr10, info, matroska_info, plan_context, video,
+        wide_pq_dolby_vision,
+    };
 
     fn dolby_vision(track: TrackRef, dolby_vision: Option<DolbyVision>) -> TrackTransform {
         TrackTransform {
@@ -1452,7 +1867,7 @@ mod tests {
             dolby_vision(TrackRef::input(9), to81()),
         ];
 
-        let found = chains(&spec, &[probe]);
+        let found = chains(&spec, &plan_context(&probe));
         let summary: Vec<(u64, usize, Option<&str>)> = found
             .iter()
             .map(|c| {
@@ -1474,7 +1889,8 @@ mod tests {
                 encode: None,
             }),
         }];
-        assert_eq!(chains(&spec, &[info(vec![audio(0), video(1)])]).len(), 1);
+        let probe = info(vec![audio(0), video(1)]);
+        assert_eq!(chains(&spec, &plan_context(&probe)).len(), 1);
     }
 
     fn render(args: Vec<OsString>) -> String {
@@ -1512,16 +1928,17 @@ mod tests {
         let converted = [Converted {
             track: TrackRef::input(0),
             stream: PathBuf::from("out.mkv.remuxkit-tmp.0.hevc"),
+            format: StreamFormat::Raw,
             timestamps: None,
         }];
 
         let Lowered {
             spec: lowered,
             probes,
-            encoded,
+            scratch_matroska,
             ..
         } = lower(&spec, from_ref(&probe), &converted, &[]);
-        assert!(encoded.is_empty());
+        assert!(scratch_matroska.is_empty());
         assert_eq!(
             lowered.extras,
             [PathBuf::from("out.mkv.remuxkit-tmp.0.hevc")]
@@ -1565,6 +1982,7 @@ mod tests {
         let converted = [Converted {
             track: TrackRef::input(0),
             stream: PathBuf::from("video.hevc"),
+            format: StreamFormat::Raw,
             timestamps: None,
         }];
 
@@ -1575,6 +1993,27 @@ mod tests {
         assert_eq!(moved.name, Edit::Clear);
         // only what was left alone comes from the source
         assert_eq!(moved.default, Some(false));
+    }
+
+    #[test]
+    fn lowering_leaves_the_flags_of_a_bare_streams_track_to_mkvmerge() {
+        // ffprobe gives a bare stream's track no flag, and mkvmerge gives it
+        // the default flag, as in a plain remux
+        let mut probe = info(vec![video(0)]);
+        let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
+        let converted = [Converted {
+            track: TrackRef::input(0),
+            stream: PathBuf::from("video.hevc"),
+            format: StreamFormat::Raw,
+            timestamps: None,
+        }];
+        for format in ["hevc", "ivf"] {
+            probe.container.format = Some(format.to_owned());
+            let lowered = lower(&spec, from_ref(&probe), &converted, &[]).spec;
+            let moved = &lowered.tracks[0];
+            let flags = TrackFlag::ALL.map(|flag| moved.flag(flag));
+            assert_eq!(flags, [None; 7], "{format}");
+        }
     }
 
     #[test]
@@ -1681,11 +2120,11 @@ mod tests {
         let Lowered {
             spec: lowered,
             probes,
-            encoded,
+            scratch_matroska,
             ..
         } = lower(&spec, from_ref(&probe), &[], from_ref(&scratch));
         assert_eq!(lowered.extras, from_ref(&scratch.path));
-        assert_eq!(encoded, [1]);
+        assert_eq!(scratch_matroska, [1]);
         let places: Vec<TrackRef> = lowered.tracks.iter().map(|t| t.track_ref()).collect();
         let scratch_track = |id| TrackRef::new(1, id);
         assert_eq!(
@@ -1750,7 +2189,7 @@ mod tests {
         });
         let matroska = matroska_info(Vec::new()).container;
         let files = HdrMetadataFiles::new();
-        check(&intents, &source, &matroska, &written, &bare, &files)
+        check(&intents, &source, &matroska, &written, &bare, &files, false)
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -1764,6 +2203,69 @@ mod tests {
         assert!(!is_profile(written, DvProfile::P8 { compat_id: 4 }));
         assert!(!is_profile(written, DvProfile::Other(5)));
         assert!(!is_profile(HdrFormat::Hdr10, DvProfile::Other(8)));
+
+        // an AV1 track that lost its record reads 10 without an id
+        let unrecorded = HdrFormat::DolbyVision(DvProfile::Other(10));
+        assert!(!is_profile(unrecorded, DvProfile::P10 { compat_id: 1 }));
+        let recorded = HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 1 });
+        assert!(is_profile(recorded, DvProfile::Other(10)));
+    }
+
+    #[test]
+    fn a_converted_av1_track_is_checked_for_its_record_its_rpus_and_its_av1c() {
+        // a P10.1 track, whose RPUs say 8.1, kept with an L5 edit
+        let p10 = DvProfile::P10 { compat_id: 1 };
+        let Track::Video(mut source) = wide_pq_dolby_vision(0, p10, 8, None) else {
+            unreachable!()
+        };
+        as_av1_track(&mut source);
+        let mut written = source.clone();
+        (written.rpu.as_mut().unwrap()).active_area = Some([0, 0, 8, 8]);
+        written.av1_in_band = Some(Av1InBand {
+            chroma_sample_position: 0,
+            hdr10: Hdr10Info::default(),
+            dynamic_metadata_in_av1c: false,
+        });
+        let offsets = ActiveArea::Offsets {
+            left: 0,
+            right: 0,
+            top: 8,
+            bottom: 8,
+        };
+        let intents = Intents::Video(VideoIntents {
+            dolby_vision: Some(DolbyVision {
+                active_area: Some(offsets),
+                ..DolbyVision::default()
+            }),
+            ..VideoIntents::default()
+        });
+        let matroska = matroska_info(Vec::new()).container;
+        let files = HdrMetadataFiles::new();
+        let fields_from = |source: &VideoTrack, written: &VideoTrack| -> Vec<String> {
+            let found = check(
+                &intents, source, &matroska, written, &matroska, &files, false,
+            );
+            found
+                .into_iter()
+                .map(|divergence| divergence.field)
+                .collect()
+        };
+        let fields = |written: &VideoTrack| fields_from(&source, written);
+        assert_eq!(fields(&written), Vec::<String>::new());
+        // a source without a record gets one of 10.1 over the same RPUs
+        let mut unrecorded = source.clone();
+        unrecorded.hdr = HdrFormat::DolbyVision(DvProfile::Other(10));
+        assert_eq!(fields_from(&unrecorded, &written), Vec::<String>::new());
+
+        // the av1C still holds the first frame's metadata
+        let mut stale = written.clone();
+        (stale.av1_in_band.as_mut().unwrap()).dynamic_metadata_in_av1c = true;
+        assert_eq!(fields(&stale), ["av1C"]);
+        // the record names another profile, and the RPUs say another
+        let mut other = written;
+        other.hdr = HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 2 });
+        (other.rpu.as_mut().unwrap()).profile = 5;
+        assert_eq!(fields(&other), ["Dolby Vision", "RPU profile"]);
     }
 
     #[test]
@@ -1867,10 +2369,10 @@ mod tests {
         let matroska = matroska_info(Vec::new()).container;
         let lines = |set: VideoIntents, video: &VideoTrack| -> Vec<String> {
             let intents = Intents::Video(set);
-            check(&intents, &source, &matroska, video, &matroska, &files)
-                .iter()
-                .map(ToString::to_string)
-                .collect()
+            let found = check(
+                &intents, &source, &matroska, video, &matroska, &files, false,
+            );
+            found.iter().map(ToString::to_string).collect()
         };
         let from = |source: RpuSource| VideoIntents {
             dolby_vision: Some(DolbyVision {

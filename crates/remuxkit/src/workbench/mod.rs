@@ -42,7 +42,10 @@ pub use processing::{
 };
 use skeleton::skeleton;
 use tracks::tracks;
-pub use update::{add, attach, borrow, offers, reset, reset_all, update};
+pub use update::{
+    add, attach, borrow, has_edit_behind, match_dolby_vision_to_webm, offers, reset, reset_all,
+    update,
+};
 
 /// Widget state kept between views
 #[derive(Debug)]

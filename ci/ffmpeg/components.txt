@@ -44,6 +44,7 @@ decoder vc1
 decoder mpeg2video
 decoder mpeg4
 decoder libdav1d
+decoder av1
 decoder vp9
 decoder vp8
 decoder mpeg1video
@@ -177,6 +178,10 @@ hwdecoder hevc_vulkan windows,linux
 hwdecoder hevc_d3d11va windows
 hwdecoder hevc_vaapi linux
 hwdecoder hevc_videotoolbox macos
+hwdecoder av1_vulkan windows,linux
+hwdecoder av1_d3d11va windows
+hwdecoder av1_vaapi linux
+hwdecoder av1_videotoolbox macos
 
 protocol file
 protocol pipe

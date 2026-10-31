@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use super::bake::source_of_encode;
+use super::encode::{LENGTH_SLACK_SECS, length_bounds};
+use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, encode, transform, video_encode_check};
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
 use crate::backends::mkvextract;
+use crate::dovi::{self, IvfHeader};
 use crate::job::{Divergence, Extracted};
 use crate::languages;
 use crate::plan::PlanContext;
@@ -13,7 +15,7 @@ use crate::probe::{
 };
 use crate::spec::{
     AudioEncode, Destination, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec,
-    TrackFlag, TrackRef, TrackSelection, same_path,
+    TrackFlag, TrackRef, TrackSelection, VideoCodec, VideoIntents, same_path,
 };
 use crate::tools::Tools;
 
@@ -53,16 +55,21 @@ fn probeable(ext: &str) -> bool {
     !matches!(ext, "usf" | "textst")
 }
 
-/// The Matroska codec id the output carries for `track`
+/// The Matroska codec id the output carries for `track`. A pass writes the
+/// stream of a track it converts in the track's codec. A bare stream's
+/// track has no codec id, and takes its codec's, converted or not
 pub fn output_codec_id<'a>(
     spec: &RemuxSpec,
     track: TrackRef,
     common: &'a TrackCommon,
 ) -> Option<&'a str> {
-    match spec.transform(track).and_then(Intents::encode) {
-        Some(encode) => Some(encode.codec_id()),
-        None => common.codec_id.as_deref(),
+    if let Some(encode) = spec.transform(track).and_then(Intents::encode) {
+        return Some(encode.codec_id());
     }
+
+    let codec = || VideoCodec::of_common(common).map(VideoCodec::codec_id);
+
+    common.codec_id.as_deref().or_else(codec)
 }
 
 /// `<stem>[.<lang>][.forced][.sdh].<ext>`. The track's ref goes before
@@ -314,6 +321,7 @@ pub(crate) async fn verify(
     } = context;
     let mut extracted = Vec::with_capacity(spec.extracts.len());
     let mut divergences = Vec::new();
+    let chains = transform::chains(spec, context);
     for e in &spec.extracts {
         let written = e.files(spec, probes);
         let Some((path, twins)) = written.split_first() else {
@@ -404,9 +412,23 @@ pub(crate) async fn verify(
         }
 
         let intents = spec.transform(track);
+        // the pass writes the IVF of an AV1 track it converts. It writes a
+        // kept track's out of its Matroska copy
+        let ivf = matches!(&found, Found::Probed(file) if file.container.is_ivf());
+        let ivf_by_the_pass = ivf
+            && (intents.and_then(Intents::video)).is_some_and(VideoIntents::asks_metadata_pass)
+            && intents.and_then(Intents::encode).is_none();
+        // a pass writes the IVF of an encode it reads, and so does a bake
+        let encoded_ivf_by_a_pass = ivf
+            && intents.and_then(Intents::encode).is_some()
+            && (chains.iter()).any(|chain| chain.track == track && chain.writes_its_encode());
         let converted = intents.zip(probe).and_then(|(intents, probe)| {
-            let source = probe.video(track.id)?;
-            Some(Made::FromVideoIntents(intents, source, &probe.container))
+            Some(Made::FromVideoIntents {
+                intents,
+                source: probe.video(track.id)?,
+                source_container: &probe.container,
+                into_webm: spec.keeps_in_webm(track),
+            })
         });
         let encoded = (intents.and_then(Intents::audio_encode))
             .zip(probe.and_then(|p| p.audio(track.id)))
@@ -419,16 +441,177 @@ pub(crate) async fn verify(
             found,
             files,
         ));
+
+        if encoded_ivf_by_a_pass {
+            let (written, name) = (path.clone(), name.to_string());
+            let unreadable = unreadable_ivf(&name);
+            // the read blocks, so it runs off the async threads
+            let checked = tokio::task::spawn_blocking(move || encoded_ivf_check(&name, &written));
+            divergences.extend(checked.await.unwrap_or_else(|_| vec![unreadable]));
+        }
+
+        let probe = probe.filter(|_| ivf_by_the_pass);
+        let source = (probe.zip(spec.source_path(track.source))).and_then(|(probe, input)| {
+            let source = probe.video(track.id)?.clone();
+            Some((source, probe.container.is_ivf(), input.to_owned()))
+        });
+        if let Some((source, input_is_ivf, input)) = source {
+            let (written, name) = (path.clone(), name.into_owned());
+            let unreadable = unreadable_ivf(&name);
+            // the reads block, so they run off the async threads
+            let checked = tokio::task::spawn_blocking(move || match input_is_ivf {
+                true => ivf_of_ivf_check(&name, &written, &input),
+                false => ivf_of_matroska_check(&name, &written, &source),
+            });
+            divergences.extend(checked.await.unwrap_or_else(|_| vec![unreadable]));
+        }
     }
 
     (extracted, divergences)
 }
 
+/// A disagreement of the extracted IVF file `name` over `what`
+fn ivf_divergence(name: &str, what: &str, expected: String, actual: String) -> Divergence {
+    Divergence {
+        track: None,
+        field: format!("extracted {name} {what}"),
+        expected,
+        actual,
+    }
+}
+
+/// The disagreement of the extracted IVF file `name` that cannot be read
+fn unreadable_ivf(name: &str) -> Divergence {
+    ivf_divergence(name, "IVF", "a file".to_owned(), "(unreadable)".to_owned())
+}
+
+/// The IVF file `written`, which a pass wrote of the track of the IVF file
+/// `input`, against that file. Its file header and its frames' times stay.
+/// A last frame that `input` ends inside is not among them, since
+/// mkvmerge's mux of the file leaves it out
+fn ivf_of_ivf_check(name: &str, written: &Path, input: &Path) -> Vec<Divergence> {
+    let Ok((header, times)) = dovi::ivf_frame_times(written) else {
+        return vec![unreadable_ivf(name)];
+    };
+    let Ok((input_header, input_times)) = dovi::whole_ivf_frame_times(input) else {
+        return Vec::new();
+    };
+    let header_text = |h: IvfHeader| format!("{}x{} at {}/{}", h.width, h.height, h.rate, h.scale);
+    let mut out = Vec::new();
+
+    if header != input_header {
+        let (expected, actual) = (header_text(input_header), header_text(header));
+        out.push(ivf_divergence(name, "IVF header", expected, actual));
+    }
+
+    let moved = (input_times.iter().zip(&times)).position(|(input, written)| input != written);
+    if input_times.len() != times.len() {
+        let count = |times: &[u64]| times.len().to_string();
+        let (expected, actual) = (count(&input_times), count(&times));
+        out.push(ivf_divergence(name, "frames", expected, actual));
+    } else if let Some(frame) = moved {
+        let (expected, actual) = (input_times[frame].to_string(), times[frame].to_string());
+        out.push(ivf_divergence(
+            name,
+            &format!("frame {frame}'s time"),
+            expected,
+            actual,
+        ));
+    }
+
+    out
+}
+
+/// The IVF file `written`, which a pass or a bake wrote of an AV1 encode.
+/// Its header's rate is its frames' own (`empty_steps_check`)
+fn encoded_ivf_check(name: &str, written: &Path) -> Vec<Divergence> {
+    let Ok((_, times)) = dovi::ivf_frame_times(written) else {
+        return vec![unreadable_ivf(name)];
+    };
+
+    empty_steps_check(name, &times).into_iter().collect()
+}
+
+/// The disagreement of the IVF file `name` whose frames at `times`, in
+/// steps of its header's rate, leave more steps empty than
+/// `dovi::most_empty_steps_at_a_frame_rate` allows. The rate is then finer
+/// than the frames' own. mkvmerge numbers the frames of IVF one per step,
+/// and would play such a file too fast. Fewer empty steps are frames the
+/// track lacks, and the job warns of them
+fn empty_steps_check(name: &str, times: &[u64]) -> Option<Divergence> {
+    let (empty, most) = (
+        dovi::empty_steps(times.iter().copied()),
+        dovi::most_empty_steps_at_a_frame_rate(times.len()),
+    );
+
+    (empty > most).then(|| {
+        let (expected, actual) = (format!("at most {most}"), empty.to_string());
+        ivf_divergence(name, "empty steps", expected, actual)
+    })
+}
+
+/// The IVF file `written`, which a pass wrote of `source`, a video track of
+/// a Matroska file, against its source. It names the track's picture size,
+/// and holds as many frames as the track does. Its header's rate is its
+/// frames' own (`empty_steps_check`). Its first frame lies
+/// within a frame of the track's start, and its frames last as long as the
+/// track
+fn ivf_of_matroska_check(name: &str, written: &Path, source: &VideoTrack) -> Vec<Divergence> {
+    let Ok((header, times)) = dovi::ivf_frame_times(written) else {
+        return vec![unreadable_ivf(name)];
+    };
+    let diverged = |what: &str, expected, actual| ivf_divergence(name, what, expected, actual);
+    let mut out = Vec::new();
+
+    let size = (u32::from(header.width), u32::from(header.height));
+    if size != (source.width, source.height) {
+        let expected = format!("{}x{}", source.width, source.height);
+        let actual = format!("{}x{}", header.width, header.height);
+        out.push(diverged("IVF picture size", expected, actual));
+    }
+
+    if let Some(frames) = source.common.frames
+        && frames != times.len() as u64
+    {
+        let (expected, actual) = (frames.to_string(), times.len().to_string());
+        out.push(diverged("frames", expected, actual));
+    }
+
+    out.extend(empty_steps_check(name, &times));
+
+    let (first, last) = (times.iter().min(), times.iter().max());
+    let Some(((first, last), step_secs)) = first.zip(last).zip(header.secs(1)) else {
+        return out;
+    };
+    let secs = |secs: f64| format!("{secs:.3} s");
+    let start = *first as f64 * step_secs;
+    if let Some(expected) = source.common.start_secs
+        && (start - expected).abs() > step_secs
+    {
+        out.push(diverged("start", secs(expected), secs(start)));
+    }
+
+    let length = (last - first + 1) as f64 * step_secs;
+    if let Some((shortest, longest)) = length_bounds(&source.common)
+        && (length < shortest - LENGTH_SLACK_SECS || length > longest + LENGTH_SLACK_SECS)
+    {
+        out.push(diverged("length", secs(longest), secs(length)));
+    }
+
+    out
+}
+
 /// The step that made an extracted file's stream out of its source track
 enum Made<'a> {
-    /// A conversion or an encode that follows the video track's intents.
-    /// The container is the one the source track is in
-    FromVideoIntents(&'a Intents, &'a VideoTrack, &'a ContainerInfo),
+    /// A conversion or an encode that follows the video track's intents
+    FromVideoIntents {
+        intents: &'a Intents,
+        source: &'a VideoTrack,
+        /// The file the source track is in
+        source_container: &'a ContainerInfo,
+        /// Whether a WebM output keeps the track
+        into_webm: bool,
+    },
     /// An encode of the audio track
     Encoded(AudioEncode, &'a AudioTrack),
 }
@@ -480,8 +663,14 @@ fn track_check(
                 [(k, c)] if k == kind && same_codec(codec, &c.codec) => {
                     let id = u64::from(c.index);
                     let short = match made {
-                        Some(Made::FromVideoIntents(intents, source, source_container)) => {
-                            let encoded_from = source_of_encode(intents, source, source_container);
+                        Some(Made::FromVideoIntents {
+                            intents,
+                            source,
+                            source_container,
+                            into_webm,
+                        }) => {
+                            let encoded_from =
+                                source_of_encode(intents, source, source_container, into_webm);
                             file.video(id).map(|video| {
                                 let mut short = (intents.video_encode())
                                     .map(|encode| {
@@ -500,6 +689,7 @@ fn track_check(
                                     video,
                                     &file.container,
                                     files,
+                                    into_webm,
                                 ));
 
                                 short
@@ -1076,6 +1266,21 @@ mod tests {
         track
     }
 
+    /// What `intents` make of `source`, a track of the Matroska file
+    /// `matroska` that no WebM output keeps
+    fn made_from<'a>(
+        intents: &'a Intents,
+        source: &'a VideoTrack,
+        matroska: &'a ContainerInfo,
+    ) -> Made<'a> {
+        Made::FromVideoIntents {
+            intents,
+            source,
+            source_container: matroska,
+            into_webm: false,
+        }
+    }
+
     #[test]
     fn extracted_files_check_presence_kind_and_codec() {
         let coded = |mut track: Track, codec: &str| {
@@ -1192,7 +1397,7 @@ mod tests {
         };
         let matroska = crate::testing::matroska_info(Vec::new()).container;
         let check = |intents: Option<&Intents>, found: Found| {
-            let converted = intents.map(|i| Made::FromVideoIntents(i, &source, &matroska));
+            let converted = intents.map(|i| made_from(i, &source, &matroska));
             track_check(
                 "clip.hevc",
                 TrackKind::Video,
@@ -1246,7 +1451,7 @@ mod tests {
         };
         let matroska = crate::testing::matroska_info(Vec::new()).container;
         let check = |found: Found| {
-            let made = Made::FromVideoIntents(&intents, &source, &matroska);
+            let made = made_from(&intents, &source, &matroska);
             track_check(
                 "clip.hevc",
                 TrackKind::Video,
@@ -1336,7 +1541,7 @@ mod tests {
                 "clip.hevc",
                 TrackKind::Video,
                 "hevc",
-                Some(Made::FromVideoIntents(&intents, &source, &matroska)),
+                Some(made_from(&intents, &source, &matroska)),
                 Found::Probed(file),
                 &HdrMetadataFiles::new(),
             )
@@ -1348,6 +1553,80 @@ mod tests {
             check(1920, 1080).as_deref(),
             Some("extracted clip.hevc picture size: expected 1280x720, got 1920x1080")
         );
+    }
+
+    #[test]
+    fn a_converted_ivf_file_keeps_the_header_and_the_times_of_its_source() {
+        use crate::dovi::{shown, unit};
+        use crate::testing::av1::write_ivf_at;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uhd = IvfHeader {
+            width: 3840,
+            height: 2160,
+            rate: 24000,
+            scale: 1001,
+        };
+        let write = |name: &str, header: IvfHeader, times: &[u64]| {
+            let path = dir.path().join(name);
+            write_ivf_at(&path, header, &vec![unit(&[shown()]); times.len()], times);
+
+            path
+        };
+        let fields = |checked: Vec<Divergence>| -> Vec<String> {
+            checked.into_iter().map(|d| d.field).collect()
+        };
+
+        // of an IVF input: its header and each frame's time
+        let input = write("in.ivf", uhd, &[0, 1, 3]);
+        let of_ivf = |written: &Path| fields(ivf_of_ivf_check("out.ivf", written, &input));
+        assert!(of_ivf(&write("same.ivf", uhd, &[0, 1, 3])).is_empty());
+        let moved = write("moved.ivf", uhd, &[0, 2, 3]);
+        assert_eq!(of_ivf(&moved), ["extracted out.ivf frame 1's time"]);
+        let pal = IvfHeader {
+            rate: 25,
+            scale: 1,
+            ..uhd
+        };
+        let pal = write("pal.ivf", pal, &[0, 1, 3]);
+        assert_eq!(of_ivf(&pal), ["extracted out.ivf IVF header"]);
+
+        // of a Matroska track: its picture size, its frames, its start and
+        // its length
+        let Track::Video(mut source) = crate::testing::hdr10(0) else {
+            unreachable!()
+        };
+        (source.width, source.height) = (3840, 2160);
+        source.common.frames = Some(11);
+        (source.common.start_secs, source.common.duration_secs) = (Some(0.0), Some(0.5));
+        // eleven frames, one step left empty
+        let eleven: Vec<u64> = (0..10).chain([11]).collect();
+        let fitted = write("fitted.ivf", uhd, &eleven);
+        let of_matroska =
+            |source: &VideoTrack| fields(ivf_of_matroska_check("out.ivf", &fitted, source));
+        assert!(of_matroska(&source).is_empty());
+        source.common.frames = Some(12);
+        source.common.start_secs = Some(1.0);
+        assert_eq!(
+            of_matroska(&source),
+            ["extracted out.ivf frames", "extracted out.ivf start"]
+        );
+
+        // frames that leave every other step empty, of a Matroska track and
+        // of an encode
+        let field_rate = IvfHeader { rate: 48000, ..uhd };
+        let doubled = write("doubled.ivf", field_rate, &[0, 2, 4]);
+        let empty_steps = "extracted out.ivf empty steps".to_owned();
+        let of_doubled = fields(ivf_of_matroska_check("out.ivf", &doubled, &source));
+        assert!(of_doubled.contains(&empty_steps), "{of_doubled:?}");
+        let of_encode = |written: &Path| fields(encoded_ivf_check("out.ivf", written));
+        assert_eq!(of_encode(&doubled), [empty_steps]);
+        assert!(
+            of_encode(&fitted).is_empty(),
+            "one step in eleven left empty"
+        );
+        let missing = dir.path().join("missing.ivf");
+        assert_eq!(of_encode(&missing), ["extracted out.ivf IVF"]);
     }
 
     #[test]

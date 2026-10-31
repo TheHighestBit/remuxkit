@@ -4,30 +4,29 @@ use std::path::Path;
 use super::Step;
 use super::encode::Encodes;
 use super::graph::{Graph, Node};
-use super::transform::{Chain, Rewritten};
+use super::transform::Rewritten;
 use crate::backends::ffmpeg::{
     EncodeInput, EncodeOutput, EncodedTrack, encode_args, stdout_rewrap_args,
 };
 use crate::backends::{mkvmerge, mkvpropedit};
 use crate::copy::{Encoding, Rewrite};
-use crate::dovi::{Carry, carried_mappings, mapping_edits};
 use crate::gpu_stream::GpuStreamPatch;
 use crate::matroska::{
-    BlockAdditionMapping, CopyEdits, KeptTrack, MappingEdits, OutputTrack, SplicedTrack,
+    CodecPrivateEdit, CopyEdits, KeptTrack, MappingEdits, OutputTrack, SplicedTrack,
 };
 use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
 use crate::spec::{
-    CodecEncoder, Destination, ExtractRef, HdrMetadataFiles, RemuxSpec, TrackRef, TrackTransform,
+    CodecEncoder, Destination, ExtractRef, RemuxSpec, TrackRef, TrackTransform, VideoCodec,
+    VideoIntents, bakes_fel,
 };
 
-/// Whether the Matroska copy writes the output of `spec`, whose chains are
-/// `chains`, in place of the scratch files and mkvmerge. It does for a new
-/// Matroska file of the input's tracks, when a track is converted or
-/// encoded
-pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) -> bool {
-    let (Destination::NewFile { path }, Some(input)) = (&spec.destination, context.sources.first())
-    else {
+/// Whether the Matroska copy writes the output of `spec`, in place of the
+/// scratch files and mkvmerge. `probes` holds one probe per source. It
+/// does for a new Matroska file of the input's tracks, when a track is
+/// converted or encoded
+pub(crate) fn copies(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
+    let (Destination::NewFile { path }, Some(input)) = (&spec.destination, probes.first()) else {
         return false;
     };
     // the copy writes Matroska, from a WebM input too
@@ -56,8 +55,20 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
         return false;
     }
 
+    // the video track `track` names, as its probe has it, with the file it
+    // is in
+    let probed = |track: TrackRef| {
+        let probe = probes.get(track.source)?;
+        Some((probe.video(track.id)?, &probe.container))
+    };
+
     // a bake composes and encodes its track in a step of its own
-    if chains.iter().any(|c| c.bake.is_some()) {
+    let bakes = |t: &TrackTransform| {
+        let encode = t.intents.video_encode();
+        let baked = encode.zip(probed(t.track));
+        baked.is_some_and(|(encode, (video, container))| bakes_fel(encode, video, container))
+    };
+    if spec.transforms.iter().any(bakes) {
         return false;
     }
 
@@ -80,22 +91,24 @@ pub(crate) fn copies(spec: &RemuxSpec, context: &PlanContext, chains: &[Chain]) 
         return false;
     }
 
+    // the tracks a pass converts without an encode. Each has one pass
+    let converted: Vec<TrackRef> = (spec.transforms.iter())
+        .filter(|t| {
+            let set = t.intents.video();
+            let asks = set.is_some_and(VideoIntents::asks_metadata_pass);
+            asks && t.intents.encode().is_none() && probed(t.track).is_some()
+        })
+        .map(|t| t.track)
+        .collect();
     // with its own extraction, a chain writes no scratch for the copy to save
-    let converted: Vec<&Chain> = chains.iter().filter(|c| c.changes_stream()).collect();
-    if converted.iter().any(|c| c.extraction.is_some()) {
-        return false;
-    }
-
-    // the copy runs one pass per track
-    let kept = |track: TrackRef| spec.tracks.iter().any(|t| t.track_ref() == track);
-    let converted: Vec<&Chain> = converted.into_iter().filter(|c| kept(c.track)).collect();
-    if converted.iter().any(|c| c.passes.len() != 1) {
+    if converted.iter().any(|&track| extracted(track)) {
         return false;
     }
 
     // an encode that is only extracted is enough. The feed spares ffmpeg
     // a read of the input of its own
-    !converted.is_empty() || !encoded.is_empty()
+    let kept = |track: &TrackRef| spec.tracks.iter().any(|t| t.track_ref() == *track);
+    converted.iter().any(kept) || !encoded.is_empty()
 }
 
 /// Adds to `graph` the copy of the input of `spec` into `output`. The
@@ -122,8 +135,8 @@ pub(crate) fn add(
     let mut patch_by_track = Vec::new();
     for made_by_the_copy in rewritten {
         match made_by_the_copy {
-            Rewritten::Conversion(conversion) => conversions.push(conversion),
-            Rewritten::Carry(carry) => carries.push(carry),
+            Rewritten::Conversion(conversion) => conversions.push(*conversion),
+            Rewritten::Carry(carry) => carries.push(*carry),
             Rewritten::GpuStreamPatch { track, patch } => patch_by_track.push((track, patch)),
         }
     }
@@ -143,15 +156,19 @@ pub(crate) fn add(
         // ffmpeg numbers the tracks of its stream from 1, in the order of
         // the kept encodes of the fed track
         let derived = track.is_derived();
-        let mut kept_of_fed_track = encodes.kept.iter().filter(|(kept, _)| kept.id == track.id);
-        if let Some(index) = kept_of_fed_track.position(|(kept, _)| *kept == track) {
+        let mut kept_of_fed_track = (encodes.kept.iter())
+            .filter(|(kept, _)| kept.id == track.id)
+            .enumerate();
+        if let Some((index, _)) = kept_of_fed_track.find(|(_, (kept, _))| *kept == track) {
+            // the Dolby Vision record of the RPUs a carry writes. An audio
+            // track has no carry
             let carry = carries.iter().find(|carry| carry.track == number);
             tracks.push(OutputTrack::Spliced(SplicedTrack {
                 from: number,
                 number: index as u64 + 1,
                 uid: if derived { None } else { common.uid },
                 derived,
-                mappings: carried_track_mappings(carry, input, selection.id, &context.files),
+                mappings: carry.map_or_else(Vec::new, |carry| carry.mappings.clone()),
             }));
             continue;
         }
@@ -165,19 +182,18 @@ pub(crate) fn add(
         };
 
         let conversion = conversions.iter().find(|c| c.track == Some(number));
-        let mappings = match (conversion, input.video(selection.id)) {
-            // an RPU file not read has no profile, and validate refuses it
-            (Some(c), Some(video)) => {
-                let (dolby_vision, hdr10plus) = (c.dolby_vision.as_ref(), c.hdr10plus.as_ref());
-                mapping_edits(dolby_vision, hdr10plus, video, &context.files).unwrap_or_default()
-            }
-            _ => MappingEdits::default(),
+        let video = input.video(selection.id);
+        let av1 = video.and_then(VideoCodec::of) == Some(VideoCodec::Av1);
+        let codec_private = match conversion {
+            Some(c) if av1 => c.av1c_edit(),
+            _ => CodecPrivateEdit::Keep,
         };
         tracks.push(OutputTrack::Kept(KeptTrack {
             number,
             uid,
             rewritten: conversion.is_some(),
-            mappings,
+            mappings: conversion.map_or_else(MappingEdits::default, |c| c.mappings.clone()),
+            codec_private,
         }));
     }
 
@@ -225,25 +241,6 @@ pub(crate) fn add(
     }
 }
 
-/// The block addition mappings of the spliced track that `carry` writes
-/// RPUs into. They hold the Dolby Vision record of those RPUs. The track
-/// is track `id` of `input`. Empty without a carry. Empty when the
-/// profile of the RPUs is unknown. Validate refuses such a job
-fn carried_track_mappings(
-    carry: Option<&Carry>,
-    input: &MediaInfo,
-    id: u64,
-    files: &HdrMetadataFiles,
-) -> Vec<BlockAdditionMapping> {
-    let (Some(carry), Some(video)) = (carry, input.video(id)) else {
-        return Vec::new();
-    };
-    let dolby_vision = carry.dolby_vision.as_ref();
-    let mappings = carried_mappings(dolby_vision, video, carry.picture.encoded, files);
-
-    mappings.unwrap_or_default()
-}
-
 /// The ffmpegs that make `encodes` inside the copy of `input`. Each input
 /// track with an encode is fed to an ffmpeg of its own. That ffmpeg writes
 /// the track's kept encodes to its stdout as one stream. A second ffmpeg
@@ -274,6 +271,7 @@ fn fed_encodings(
             .filter(|(_, track, _)| track.id == id);
         let made =
             (kept.clone().map(|(_, made)| made)).chain(extracted.clone().map(|(.., made)| made));
+        let decoded = (made.clone()).find_map(|made| reading_the_feed(*made).decoded_stream());
         let video_encoders = made.filter_map(EncodedTrack::video_encoder);
         let encoder = CodecEncoder::of_step(video_encoders);
 
@@ -309,6 +307,7 @@ fn fed_encodings(
                 .find(|(track, _)| *track == number)
                 .map(|&(_, patch)| patch),
             encoder,
+            decoded,
         });
     }
 

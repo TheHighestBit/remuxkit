@@ -1,4 +1,5 @@
 use super::types::*;
+use crate::spec::VideoCodec;
 
 impl From<RawFormat> for ContainerInfo {
     fn from(raw: RawFormat) -> Self {
@@ -23,15 +24,18 @@ impl From<RawFrame> for BitstreamInfo {
                 .any(|sd| sd.side_data_type.as_deref() == Some(tag))
         };
 
+        // ffprobe's label is "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"
+        let hdr10plus = f.side_data_list.iter().find(|sd| {
+            sd.side_data_type
+                .as_deref()
+                .is_some_and(|t| t.contains("SMPTE2094-40"))
+        });
+
         BitstreamInfo {
-            // ffprobe's label is "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"
-            hdr10plus: f.side_data_list.iter().any(|sd| {
-                sd.side_data_type
-                    .as_deref()
-                    .is_some_and(|t| t.contains("SMPTE2094-40"))
-            }),
+            hdr10plus: hdr10plus.is_some(),
             dv_rpu: has("Dolby Vision RPU Data") || has("Dolby Vision Metadata"),
             hdr10: frame_hdr10(&f),
+            hdr10plus_version: hdr10plus.and_then(|sd| sd.application_version),
             interlaced: f.interlaced_frame.unwrap_or(0) != 0,
             color: ColorInfo {
                 primaries: f.color_primaries,
@@ -242,12 +246,7 @@ pub(crate) fn attach_rpu(tracks: &mut [Track], nth: usize, rpu: RpuInfo) {
     };
 
     if v.dovi.is_none() {
-        v.hdr = HdrFormat::DolbyVision(match rpu.profile {
-            5 => DvProfile::P5,
-            7 => DvProfile::P7,
-            // the summary names no compatibility id
-            p => DvProfile::Other(p),
-        });
+        v.hdr = HdrFormat::DolbyVision(profile_without_record(rpu, v));
     }
     v.rpu = Some(rpu);
 }
@@ -256,6 +255,29 @@ pub(crate) fn attach_rpu(tracks: &mut [Track], nth: usize, rpu: RpuInfo) {
 pub(crate) fn attach_av1_in_band(tracks: &mut [Track], nth: usize, in_band: Av1InBand) {
     if let Some(video) = video_mut(tracks, nth) {
         video.av1_in_band = Some(in_band);
+    }
+}
+
+/// Marks the `nth` video track as a scalable AV1 stream
+pub(crate) fn mark_av1_scalable(tracks: &mut [Track], nth: usize) {
+    if let Some(video) = video_mut(tracks, nth) {
+        video.av1_scalable = true;
+    }
+}
+
+/// The profile of `video` by its first RPU, `rpu`, alone. An AV1 track is
+/// profile 10, whatever its RPUs say. Only a record names a compatibility
+/// id
+pub(crate) fn profile_without_record(rpu: RpuInfo, video: &VideoTrack) -> DvProfile {
+    if VideoCodec::of(video) == Some(VideoCodec::Av1) {
+        return DvProfile::Other(10);
+    }
+
+    match rpu.profile {
+        5 => DvProfile::P5,
+        7 => DvProfile::P7,
+        // the summary names no compatibility id
+        p => DvProfile::Other(p),
     }
 }
 
@@ -280,7 +302,7 @@ impl VideoTrack {
         match (self.dovi.is_some(), bs.dv_rpu) {
             (true, false) => out.push(Mismatch::DvDeclaredButNoRpu),
             // a bare stream has no container to declare one in
-            (false, true) if !container.is_hevc_stream() => {
+            (false, true) if !container.is_bare_stream() => {
                 out.push(Mismatch::RpuWithoutConfigRecord);
             }
             _ => {}
@@ -338,10 +360,11 @@ impl From<RawStream> for Track {
                     dovi: dovi_info(&raw),
                     hdr: hdr_format(&raw),
                     hdr10: hdr10_info(&raw),
-                    bitstream: None,   // attached later via frame analysis
-                    rpu: None,         // attached later from the first RPU
-                    header: None,      // attached later from mkvmerge
-                    av1_in_band: None, // attached later from the stream
+                    bitstream: None,     // attached later via frame analysis
+                    rpu: None,           // attached later from the first RPU
+                    header: None,        // attached later from mkvmerge
+                    av1_in_band: None,   // attached later from the stream
+                    av1_scalable: false, // read later from the stream
                     common: common(&raw),
                 })),
                 _ => other(raw),
@@ -563,14 +586,7 @@ fn hdr10_info(raw: &RawStream) -> Option<Hdr10Info> {
 
 fn hdr_format(raw: &RawStream) -> HdrFormat {
     if let Some(d) = dovi_info(raw) {
-        return HdrFormat::DolbyVision(match d.profile {
-            5 => DvProfile::P5,
-            7 => DvProfile::P7,
-            8 => DvProfile::P8 {
-                compat_id: d.compat_id,
-            },
-            p => DvProfile::Other(p),
-        });
+        return HdrFormat::DolbyVision(DvProfile::of_record(d.profile, d.compat_id));
     }
 
     match raw.color_transfer.as_deref() {
@@ -659,6 +675,11 @@ mod tests {
                 None,
                 Some(dovi(5, 0, 0)),
                 HdrFormat::DolbyVision(DvProfile::P5),
+            ),
+            (
+                Some("smpte2084"),
+                Some(dovi(10, 0, 4)),
+                HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 4 }),
             ),
             (
                 Some("smpte2084"),
@@ -757,7 +778,10 @@ mod tests {
         let film = stats("mkvmerge v101.0", "17000000000", "20000000");
         let (film_secs, clip_secs) = (Some(6800.0), Some(10.0));
 
-        assert!(!statistics_stale(&film, clip_secs, mkvmerge), "the file's own");
+        assert!(
+            !statistics_stale(&film, clip_secs, mkvmerge),
+            "the file's own"
+        );
         assert!(
             !statistics_stale(&film, film_secs, remuxkit),
             "copied with the track's blocks"
@@ -1189,11 +1213,15 @@ mod tests {
         });
         assert_eq!(v.mismatches(&mkv), vec![Mismatch::RpuWithoutConfigRecord]);
         // unless there is no container to declare it in
-        let hevc = ContainerInfo {
-            format: Some("hevc".into()),
-            ..Default::default()
-        };
-        assert!(v.mismatches(&hevc).is_empty());
+        for format in ["hevc", "ivf"] {
+            let bare = ContainerInfo {
+                format: Some(format.into()),
+                ..Default::default()
+            };
+            assert!(bare.is_bare_stream());
+            assert!(v.mismatches(&bare).is_empty(), "{:?}", bare.format);
+        }
+        assert!(!mkv.is_bare_stream());
 
         // HDR10 metadata only at container level
         let mut r = raw_video();

@@ -23,23 +23,28 @@ pub(crate) use crop_detect::detect_crop;
 pub(crate) use encode_args::rewrap_args;
 pub(crate) use encode_args::{
     EncodeInput, EncodeOutput, EncodedTrack, av1_siting_name, decodes_full_range, encode_args,
-    encode_siting, h265_siting, is_known_siting, known_siting, measure_filters, stdout_rewrap_args,
-    whole_mastering_display,
+    encode_siting, frames_lose_static_side_data, h265_siting, is_known_siting, known_siting,
+    measure_filters, stdout_rewrap_args, whole_mastering_display,
 };
 pub(crate) use hardware::{
-    GpuIdentity, HardwareDecoder, HardwareDecoding, Platform, SOFTWARE_DECODER, StepEncoder,
-    device_setup_failed, hardware_decoder, platform_decoder_name, platform_gpu_encoders,
-    step_decoder, step_encoder, step_encoders, survey_devices, unlisted_gpu, vulkan_decoder_name,
-    wanted_gpu_name,
+    DecodedStream, GpuIdentity, HardwareDecoder, HardwareDecoding, Platform, SOFTWARE_DECODER,
+    StepEncoder, decoder_pick_codec, device_setup_failed, hardware_decoder, platform_decoder_name,
+    platform_gpu_encoders, step_decoder, step_encoder, step_encoders, stream_decoder_args,
+    survey_devices, unlisted_decode_gpu, unlisted_gpu, vulkan_decoder_name, wanted_gpu_name,
 };
-pub(crate) use log::{DecoderFallback, KEPT_ERRORS, Log, concealed_errors_warning, error_message};
+#[cfg(test)]
+pub(crate) use hardware::{HardwareApi, av1_decoder_through};
+pub(crate) use log::{
+    DecoderFallback, KEPT_ERRORS, Log, concealed_errors_warning, error_message,
+    names_only_null_context,
+};
 pub(crate) use video_encoder_args::goes_through_hevc_metadata;
 
 use super::{Job, JobHandle, pump, spawn_child};
 use crate::dovi::StreamFormat;
 use crate::error::Error;
 use crate::job::{JobError, JobEvent, JobOutcome};
-use crate::spec::TrackRef;
+use crate::spec::{TrackRef, VideoCodec};
 use crate::tools::{ToolProgram, Tools};
 
 /// Ahead of a run's own arguments: no prompt and no banner, the log down
@@ -167,11 +172,13 @@ fn missing_leading_frames_warning(
 }
 
 /// The arguments, after the global ones, of a decode into raw frames. The
-/// stream comes on stdin. `format` says whether it is Matroska or a bare
-/// HEVC stream. `filters` run on the decoded picture. The frames go to
-/// stdout one per decoded frame, in display order. `hardware` decodes the
-/// stream when it is set. ffmpeg takes a Matroska track's crop off the
-/// picture, unless `uncropped` is set.
+/// stream comes on stdin. `format` says whether it is Matroska, a bare
+/// HEVC stream or IVF. `codec` is the stream's. `filters` run on the
+/// decoded picture. The frames go to stdout one per decoded frame, in
+/// display order. `hardware` decodes the stream when it is set. An AV1
+/// stream's decoder is named, as `stream_decoder_args` names it. ffmpeg
+/// takes a Matroska track's crop off the picture, unless `uncropped` is
+/// set.
 ///
 /// The frames are YUV4MPEG2. Its header gives the frames' size. ffmpeg may
 /// round a crop, so the size is unknown beforehand. With `p010_size` the
@@ -183,6 +190,7 @@ fn missing_leading_frames_warning(
 /// size
 pub(crate) fn decode_args(
     format: StreamFormat,
+    codec: VideoCodec,
     uncropped: bool,
     filters: &[String],
     hardware: Option<&HardwareDecoder>,
@@ -191,8 +199,10 @@ pub(crate) fn decode_args(
     let demuxer = match format {
         StreamFormat::Matroska => "matroska",
         StreamFormat::Raw => "hevc",
+        StreamFormat::Ivf => "ivf",
     };
-    let mut args = hardware.map(HardwareDecoder::args).unwrap_or_default();
+    // the fed stream holds the track alone
+    let mut args = stream_decoder_args(hardware, &[DecodedStream { index: 0, codec }]);
     // the codec's own crop, its conformance window, still comes off
     if uncropped {
         args.extend(["-apply_cropping", "codec"].map(OsString::from));
@@ -296,7 +306,7 @@ fn start(
 /// through the handle. Exit code 0 is success, with a warning for each
 /// thing `log` says went wrong on the way, and for leading frames of
 /// `counted` that were left out. Anything else fails with the last error
-/// lines of the log
+/// lines of the log. So does a run whose hardware decode of AV1 stopped
 #[expect(
     clippy::too_many_arguments,
     reason = "one caller hands over all a run has"
@@ -326,9 +336,19 @@ async fn drive(
         return;
     };
 
+    let ended = match ended {
+        Ok((code, _)) => Ok((code, log.await.unwrap_or_default())),
+        Err(e) => Err(e),
+    };
     let result = match ended {
-        Ok((Some(0), _)) => {
-            let mut warnings = log.await.unwrap_or_default().warnings();
+        // ffmpeg's own AV1 decoder has no software to go on in, so frames
+        // are missing
+        Ok((Some(0), log)) if log.stopped_hardware_decode() => Err(JobError::Failed {
+            code: Some(0),
+            errors: log.failure_errors(),
+        }),
+        Ok((Some(0), log)) => {
+            let mut warnings = log.warnings();
             warnings.extend(missing_leading_frames_warning(counted, encoded_frames));
             let outcome = if warnings.is_empty() {
                 JobOutcome::Success
@@ -346,9 +366,9 @@ async fn drive(
                 None => return,
             }
         }
-        Ok((code, _)) => Err(JobError::Failed {
+        Ok((code, log)) => Err(JobError::Failed {
             code,
-            errors: log.await.unwrap_or_default().errors.into(),
+            errors: log.failure_errors(),
         }),
         Err(e) => Err(e),
     };
@@ -470,7 +490,7 @@ progress=end
     fn a_decode_reads_its_feed_and_writes_10_bit_frames_with_their_size() {
         let args = |format, uncropped, filters: &[&str]| {
             let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
-            let args = decode_args(format, uncropped, &filters, None, None);
+            let args = decode_args(format, VideoCodec::Hevc, uncropped, &filters, None, None);
             args.iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -496,11 +516,26 @@ progress=end
             format!("-apply_cropping codec -f matroska -i pipe:0 -map 0:v:0 {output}")
         );
 
-        let p010 = decode_args(StreamFormat::Matroska, false, &[], None, Some((1920, 1080)));
+        let hevc = VideoCodec::Hevc;
+        let p010 = decode_args(
+            StreamFormat::Matroska,
+            hevc,
+            false,
+            &[],
+            None,
+            Some((1920, 1080)),
+        );
         assert_eq!(
             strs(&p010).join(" "),
             "-f matroska -i pipe:0 -map 0:v:0 -s 1920x1080 -fps_mode passthrough -f rawvideo \
              -pix_fmt p010le -avioflags direct pipe:1"
+        );
+
+        // dav1d decodes AV1 on the CPU, in IVF as in Matroska
+        let av1 = decode_args(StreamFormat::Ivf, VideoCodec::Av1, false, &[], None, None);
+        assert_eq!(
+            strs(&av1).join(" "),
+            format!("-c:0 libdav1d -f ivf -i pipe:0 -map 0:v:0 {output}")
         );
     }
 

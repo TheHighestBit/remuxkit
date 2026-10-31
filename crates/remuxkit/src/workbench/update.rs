@@ -13,7 +13,7 @@ use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
     AttachmentSelection, Edit, ExtractRef, Extraction, Intents, RemuxSpec, TrackFlag, TrackRef,
-    TrackSelection, TrackTransform, VideoIntents, kept_values, same_path,
+    TrackSelection, TrackTransform, VideoIntents, kept_values, same_path, webm_rules_out,
 };
 
 use super::keys;
@@ -57,6 +57,8 @@ pub fn update(
         parked,
         order,
         dv_by_encode,
+        dv_parked_for_webm,
+        kept_in_webm,
         ..
     } = edits;
     // the field lost focus
@@ -196,7 +198,21 @@ pub fn update(
             };
             let dv_before = dv_of(current);
             let starts_on = &state.encode_starts_on;
-            let mut intents = processing::edited(current, track, probe, files, edit.clone(), starts_on);
+            let into_webm = kept_in_webm.contains(&track);
+            // a set the user makes in WebM stands in for the one parked
+            if edit.edits_dolby_vision() {
+                dv_parked_for_webm.retain(|(t, _)| *t != track);
+            }
+
+            let mut intents = processing::edited(
+                current,
+                track,
+                probe,
+                files,
+                edit.clone(),
+                starts_on,
+                into_webm,
+            );
             let made = dv_by_encode.iter().position(|(t, _)| *t == track);
             match (&edit, made) {
                 // the set goes with the encode that made it
@@ -511,9 +527,20 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                 (TransformChange::AudioEncode { .. }, _) if track.is_derived() => {
                     remove(spec, parked, order, *track);
                 }
+                // an encode's line takes the encode back. So does a Dolby
+                // Vision line without a Dolby Vision intent, since it shows
+                // the pass the encode implies
                 (
                     TransformChange::AudioEncode { .. } | TransformChange::VideoEncode { .. },
                     Some(intents),
+                )
+                | (
+                    TransformChange::DolbyVision { .. },
+                    Some(
+                        intents @ Intents::Video(VideoIntents {
+                            dolby_vision: None, ..
+                        }),
+                    ),
                 ) => {
                     follow_codec(spec, parked, sources, *track, |spec| {
                         set_intents(spec, *track, intents.without_encode());
@@ -523,13 +550,16 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
                     set_intents(spec, *track, intents.with_sync(None));
                 }
                 // a Dolby Vision or HDR10+ line takes back every video intent
-                // but the encode
+                // but the encode. A bare stream's track is extracted only
+                // while it is converted
                 (_, Some(Intents::Video(video))) => {
                     let encode_alone = VideoIntents {
                         encode: video.encode,
                         ..VideoIntents::default()
                     };
-                    set_intents(spec, *track, Intents::Video(encode_alone));
+                    follow_codec(spec, parked, sources, *track, |spec| {
+                        set_intents(spec, *track, Intents::Video(encode_alone));
+                    });
                 }
                 _ => spec.transforms.retain(|t| t.track != *track),
             }
@@ -561,6 +591,140 @@ pub fn reset(state: &mut State, edits: &mut Edits, sources: &[MediaInfo], change
 
     keep_unextracted_derived(spec, parked, order, sources);
     state.close_missing(order);
+}
+
+/// Whether `change` has an edit of `spec` behind it for `reset` to take
+/// back. A Dolby Vision line of a track with neither a Dolby Vision intent
+/// nor an encode has none. The output's container gives that line: the
+/// record a bare stream's track gains in Matroska
+pub fn has_edit_behind(spec: &RemuxSpec, change: &Change) -> bool {
+    let Change::Transform {
+        track,
+        change: TransformChange::DolbyVision { .. },
+        ..
+    } = change
+    else {
+        return true;
+    };
+
+    match spec.transform(*track) {
+        Some(Intents::Video(set)) => set.dolby_vision.is_some() || set.encode.is_some(),
+        _ => false,
+    }
+}
+
+/// Matches the Dolby Vision set of each track that went into WebM or out
+/// of it since the last match (`Edits::kept_in_webm`). Every edit comes
+/// here once the destination follows it: a picked output, a destination
+/// brought back, the end of in-place consent, and a track included again.
+/// Returns whether a set changed.
+///
+/// Into WebM, the set an encode made is dropped. An encode into WebM leaves
+/// the track's RPUs out itself. A set of the user's that the output refuses
+/// is parked, and the track is left with no set. Validation then refuses a
+/// copy of a track with Dolby Vision until the user removes it.
+///
+/// Out of WebM, a parked set comes back while the track still has no set.
+/// A set of the user's since then stays, and the parked one is dropped. An
+/// encode that needs a set and has none gets one, as an encode that starts
+/// does
+pub fn match_dolby_vision_to_webm(edits: &mut Edits, context: &PlanContext) -> bool {
+    let kept_in_webm: Vec<TrackRef> = (edits.order.iter().copied())
+        .filter(|&track| edits.keeps_in_webm(track))
+        .collect();
+    let order = &edits.order;
+    edits
+        .dv_parked_for_webm
+        .retain(|(track, _)| order.contains(track));
+    let mut tracks: Vec<TrackRef> = Vec::new();
+    let transformed = edits.spec.transforms.iter().map(|t| t.track);
+    for track in transformed.chain(edits.dv_parked_for_webm.iter().map(|(track, _)| *track)) {
+        if !tracks.contains(&track) {
+            tracks.push(track);
+        }
+    }
+
+    let mut changed = false;
+    for track in tracks {
+        let into_webm = kept_in_webm.contains(&track);
+        let moved = into_webm != edits.kept_in_webm.contains(&track);
+        let Some(probe) = context.sources.get(track.source).filter(|_| moved) else {
+            continue;
+        };
+        let mut video = match edits.spec.transform(track) {
+            Some(Intents::Video(video)) => video.clone(),
+            Some(_) => continue,
+            None => VideoIntents::default(),
+        };
+
+        let before = video.clone();
+        match into_webm {
+            true => leave_dolby_vision_out_of_webm(edits, track, probe, &mut video),
+            false => bring_parked_dolby_vision_back(edits, track, &mut video),
+        }
+
+        let had_set = video.dolby_vision.is_some();
+        processing::match_dolby_vision_to_output(
+            &mut video,
+            probe,
+            track,
+            &context.files,
+            into_webm,
+        );
+        // a set the encode needed is the encode's own
+        if let Some(set) = video.dolby_vision.clone().filter(|_| !had_set) {
+            edits.dv_by_encode.push((track, set));
+        }
+
+        if video != before {
+            set_intents(&mut edits.spec, track, Intents::Video(video));
+            changed = true;
+        }
+    }
+
+    edits.kept_in_webm = kept_in_webm;
+
+    changed
+}
+
+/// Takes out of `video`, the intents of `track` of `probe`, the Dolby
+/// Vision set that a WebM output takes no RPUs of. The set an encode made
+/// is dropped. A set of the user's is parked in `edits`
+fn leave_dolby_vision_out_of_webm(
+    edits: &mut Edits,
+    track: TrackRef,
+    probe: &MediaInfo,
+    video: &mut VideoIntents,
+) {
+    let made = (edits.dv_by_encode.iter())
+        .position(|(t, set)| *t == track && video.dolby_vision.as_ref() == Some(set));
+    if let Some(at) = made {
+        edits.dv_by_encode.remove(at);
+        video.dolby_vision = None;
+        return;
+    }
+
+    let Some(probed) = probe.video(track.id) else {
+        return;
+    };
+    let refused_by_webm = (video.dolby_vision.as_ref())
+        .is_some_and(|dv| webm_rules_out(dv.target, probed, Some(video), true));
+    if let Some(set) = video.dolby_vision.take_if(|_| refused_by_webm) {
+        edits.dv_parked_for_webm.retain(|(t, _)| *t != track);
+        edits.dv_parked_for_webm.push((track, set));
+    }
+}
+
+/// Gives `video`, the intents of `track`, back the Dolby Vision set parked
+/// in `edits` when the track went into WebM. A set made since then stays,
+/// and the parked one is dropped
+fn bring_parked_dolby_vision_back(edits: &mut Edits, track: TrackRef, video: &mut VideoIntents) {
+    let parked = (edits.dv_parked_for_webm.iter()).position(|(t, _)| *t == track);
+    let Some((_, set)) = parked.map(|at| edits.dv_parked_for_webm.remove(at)) else {
+        return;
+    };
+
+    video.dolby_vision.get_or_insert(set);
 }
 
 /// Back to the identity remux; only the destination survives, with
@@ -869,17 +1033,20 @@ fn extract_path(
 
 /// Whether the track can be written to a file of its own, as the output
 /// of `spec` would carry it. mkvextract writes it out of a Matroska file.
-/// ffmpeg writes an encoded track out of any file
+/// ffmpeg writes an encoded track out of any file. The last pass writes
+/// the converted track of a bare HEVC stream or an IVF file
 pub(super) fn extractable(
     spec: &RemuxSpec,
     sources: &[MediaInfo],
     selection: &TrackSelection,
 ) -> bool {
     let r = selection.track_ref();
-    let encoded = spec.transform(r).and_then(Intents::encode).is_some();
+    let intents = spec.transform(r);
+    let encoded = intents.and_then(Intents::encode).is_some();
+    let converted_stream = |s: &MediaInfo| s.container.is_bare_stream() && intents.is_some();
     sources
         .get(r.source)
-        .is_some_and(|s| encoded || s.container.is_matroska())
+        .is_some_and(|s| encoded || s.container.is_matroska() || converted_stream(s))
         && source_track(sources, r)
             .and_then(|t| extraction_extension(spec, r, t))
             .is_some()
@@ -946,7 +1113,7 @@ fn source_track(sources: &[MediaInfo], r: TrackRef) -> Option<&TrackCommon> {
 #[cfg(test)]
 mod tests {
     use remuxkit_core::changes::changes;
-    use remuxkit_core::probe::Attachment;
+    use remuxkit_core::probe::{Attachment, DvProfile};
     use remuxkit_core::spec::{
         AudioCodec, AudioEncode, AudioIntents, Destination, DolbyVision, DvTarget, Offer, Preset,
         SpecError, TrackSync, VideoCodec, VideoIntents, X265Preset,
@@ -979,6 +1146,11 @@ mod tests {
         /// `update`, dropping the task as to not trigger `must_use` lints
         fn send(&mut self, message: Message) {
             let _ = update(&mut self.state, &mut self.edits, &self.context, message);
+        }
+
+        /// What a session's refresh does to the edits after each edit
+        fn refresh(&mut self) {
+            self.edits.sync_destination_and_dolby_vision(&self.context);
         }
 
         fn reset(&mut self, change: &Change) {
@@ -2381,6 +2553,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_av1_track_extracts_to_ivf_and_an_ivf_files_track_once_converted() {
+        // an AV1 track of Matroska: its stream as IVF, its metadata files
+        // as an HEVC track's
+        let mut b = Bench::new(vec![testing::green_mile_in_av1()]);
+        b.send(Message::Extract(input(0)));
+        b.send(Message::ExtractRpu(input(0)));
+        b.send(Message::ExtractHdr10Plus(input(0)));
+        assert_eq!(
+            b.edits.spec.extracts,
+            [
+                Extraction::track(input(0), "in.ivf"),
+                Extraction::rpu(input(0), "in.rpu.bin"),
+                Extraction::hdr10plus(input(0), "in.hdr10plus.json"),
+            ]
+        );
+
+        // the track alone in an IVF file, which gives it no codec ID. The
+        // last pass writes it once it converts it
+        let mut b = Bench::new(vec![testing::green_mile_in_ivf()]);
+        b.edits.spec.input = "in.ivf".into();
+        b.send(Message::Extract(input(0)));
+        assert_eq!(extracted(&b.edits.spec), [], "not converted");
+        let converted = |b: &mut Bench| {
+            b.send(Message::VideoEdit(input(0), VideoEdit::Hdr10Plus(true)));
+            b.send(Message::Extract(input(0)));
+            assert_eq!(
+                extracted(&b.edits.spec),
+                [(input(0), Path::new("in.0.ivf"))]
+            );
+            assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+        };
+        converted(&mut b);
+
+        // the conversion off takes the extraction along
+        b.send(Message::VideoEdit(input(0), VideoEdit::Hdr10Plus(false)));
+        assert_eq!(extracted(&b.edits.spec), []);
+        // so does the ↺ of the conversion's line. The Matroska output gives
+        // the track a record, which has a line of its own
+        converted(&mut b);
+        let line = changes(&b.edits.spec, &b.context)
+            .into_iter()
+            .find(|c| {
+                matches!(
+                    c,
+                    Change::Transform {
+                        change: TransformChange::Hdr10Plus(_),
+                        ..
+                    }
+                )
+            })
+            .expect("the conversion has a line");
+        b.reset(&line);
+        assert_eq!(b.edits.spec.transforms, []);
+        assert_eq!(extracted(&b.edits.spec), []);
+    }
+
     /// A Matroska file with a subtitle at track 2
     fn subtitle_file() -> Bench {
         let tracks = vec![dolby_vision_7(0), audio(1, true), subtitle(2)];
@@ -2758,6 +2987,195 @@ mod tests {
             ..VideoIntents::default()
         };
         assert_eq!(video(&b), Some(encode_alone));
+    }
+
+    #[test]
+    fn the_reset_of_the_dolby_vision_line_an_encode_implies_takes_the_encode_back() {
+        let p81 = testing::wide_pq_dolby_vision(0, DvProfile::P8 { compat_id: 1 }, 8, None);
+        let mut b = Bench::new(vec![info(vec![p81, audio(1, true)])]);
+        matroska(&mut b.context.sources[0]);
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        b.send(video_edit(VideoEdit::Encode(true)));
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
+        let set = b.edits.spec.transform(input(0)).and_then(Intents::video);
+        assert_eq!(set.expect("the encode is on").dolby_vision, None);
+
+        // the encode keeps the RPUs, which AV1 records as profile 10
+        let is_dolby_vision = |c: &&Change| {
+            matches!(
+                c,
+                Change::Transform {
+                    change: TransformChange::DolbyVision { .. },
+                    ..
+                }
+            )
+        };
+        let lines = changes(&b.edits.spec, &b.context);
+        let line = lines.iter().find(is_dolby_vision);
+        b.reset(line.expect("the encode implies a line"));
+        let lines = changes(&b.edits.spec, &b.context);
+        assert_eq!(lines.iter().find(is_dolby_vision), None);
+        let transform = b.edits.spec.transform(input(0));
+        assert_eq!(transform.and_then(Intents::video_encode), None);
+    }
+
+    #[test]
+    fn a_dolby_vision_line_the_container_gives_has_no_edit_behind_it() {
+        let is_dolby_vision = |c: &&Change| {
+            matches!(
+                c,
+                Change::Transform {
+                    change: TransformChange::DolbyVision { .. },
+                    ..
+                }
+            )
+        };
+        // the track alone in an IVF file, whose RPUs have no record. The
+        // Matroska output gives it one
+        let mut b = Bench::new(vec![testing::green_mile_in_ivf()]);
+        b.edits.spec.input = "in.ivf".into();
+        b.refresh();
+        let lines = changes(&b.edits.spec, &b.context);
+        let gained = lines.iter().find(is_dolby_vision).expect("P10 → P10.1");
+        assert!(!has_edit_behind(&b.edits.spec, gained));
+
+        // a set the user turns on is an edit
+        b.send(Message::VideoEdit(input(0), VideoEdit::DolbyVision(true)));
+        b.refresh();
+        let lines = changes(&b.edits.spec, &b.context);
+        let kept = lines.iter().find(is_dolby_vision).expect("the set's line");
+        assert!(has_edit_behind(&b.edits.spec, kept));
+    }
+
+    /// The Dolby Vision set of track 0
+    fn dolby_vision_set(b: &Bench) -> Option<DolbyVision> {
+        let video = b.edits.spec.transform(input(0)).and_then(Intents::video);
+        video.and_then(|video| video.dolby_vision.clone())
+    }
+
+    /// A bench of the AV1 `green-mile` alone, P10.1, whose own RPUs are kept
+    /// with an L6 of its own. The output is `out.mkv`
+    fn av1_with_a_dolby_vision_set() -> (Bench, DolbyVision) {
+        let av1 = testing::green_mile_in_av1().tracks[0].clone();
+        let mut b = Bench::new(vec![info(vec![av1])]);
+        matroska(&mut b.context.sources[0]);
+        b.send(Message::VideoEdit(input(0), VideoEdit::DolbyVision(true)));
+        b.send(Message::VideoEdit(input(0), VideoEdit::Level6(true)));
+        b.refresh();
+        let set = dolby_vision_set(&b).expect("the switch is on");
+        assert_eq!((set.target, set.level6.is_some()), (DvTarget::Keep, true));
+
+        (b, set)
+    }
+
+    #[test]
+    fn a_dolby_vision_set_follows_the_output_into_webm_and_out_of_it() {
+        let mut b = Bench::new(vec![info(vec![dolby_vision_7(0)])]);
+        matroska(&mut b.context.sources[0]);
+        let video_edit = |edit| Message::VideoEdit(input(0), edit);
+        let pick = |b: &mut Bench, path: &str| {
+            b.edits.spec.destination = Destination::new_file(path);
+            b.refresh();
+        };
+        b.send(video_edit(VideoEdit::Encode(true)));
+        b.send(video_edit(VideoEdit::Codec(VideoCodec::Av1, None)));
+        b.refresh();
+        let made = dolby_vision_set(&b).expect("the encode makes a set");
+        assert_eq!(b.edits.dv_by_encode, [(input(0), made.clone())]);
+
+        // a WebM output takes no RPUs into AV1. The encode leaves them out
+        // itself, so the set it made goes
+        pick(&mut b, "out.webm");
+        assert_eq!(dolby_vision_set(&b), None);
+        assert!(b.edits.dv_by_encode.is_empty());
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+
+        // out of WebM, the encode gets its set again
+        pick(&mut b, "out.mkv");
+        assert_eq!(dolby_vision_set(&b), Some(made.clone()));
+        assert_eq!(b.edits.dv_by_encode, [(input(0), made)]);
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+
+        // a set of the user's is parked in WebM. A copy would keep the RPUs
+        // without a record, which validation refuses
+        let (mut b, own) = av1_with_a_dolby_vision_set();
+        pick(&mut b, "out.webm");
+        assert_eq!(dolby_vision_set(&b), None);
+        assert_eq!(b.edits.dv_parked_for_webm, [(input(0), own.clone())]);
+        assert!(b.edits.dv_by_encode.is_empty());
+        let in_webm = SpecError::DolbyVisionInWebm { track: input(0) };
+        assert_eq!(b.edits.spec.validate(&b.context), Err(vec![in_webm]));
+
+        // out of WebM, it comes back whole
+        pick(&mut b, "out.mkv");
+        assert_eq!(dolby_vision_set(&b), Some(own.clone()));
+        assert!(b.edits.dv_parked_for_webm.is_empty());
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+
+        // a choice made in WebM stays: the switch there starts at the
+        // removal, and the parked set is dropped
+        pick(&mut b, "out.webm");
+        b.send(video_edit(VideoEdit::DolbyVision(true)));
+        b.refresh();
+        let removed = dolby_vision_set(&b).map(|dv| dv.target);
+        assert_eq!(removed, Some(DvTarget::Removed));
+        assert!(b.edits.dv_parked_for_webm.is_empty());
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
+        pick(&mut b, "out.mkv");
+        assert_eq!(dolby_vision_set(&b).map(|dv| dv.target), removed);
+    }
+
+    #[test]
+    fn a_dolby_vision_set_is_parked_when_in_place_consent_ends_into_webm() {
+        let (mut b, own) = av1_with_a_dolby_vision_set();
+        b.edits.spec.destination = Destination::new_file("out.webm");
+        b.edits.set_in_place(true);
+        // the set's remux ends the consent, and the picked output is back
+        b.refresh();
+        assert_eq!(b.edits.spec.destination, Destination::new_file("out.webm"));
+        assert_eq!(dolby_vision_set(&b), None);
+        assert_eq!(b.edits.dv_parked_for_webm, [(input(0), own)]);
+    }
+
+    #[test]
+    fn a_dolby_vision_set_is_parked_when_its_track_is_kept_again_in_webm() {
+        for keep_again in [
+            Message::Toggle(input(0)),
+            Message::KeepAll(TrackKind::Video),
+        ] {
+            let (mut b, own) = av1_with_a_dolby_vision_set();
+            b.send(Message::Toggle(input(0)));
+            b.edits.spec.destination = Destination::new_file("out.webm");
+            b.refresh();
+            assert_eq!(dolby_vision_set(&b), Some(own.clone()), "not kept");
+
+            b.send(keep_again.clone());
+            b.refresh();
+            assert_eq!(dolby_vision_set(&b), None, "{keep_again:?}");
+            assert_eq!(b.edits.dv_parked_for_webm, [(input(0), own)]);
+        }
+    }
+
+    #[test]
+    fn the_switch_starts_at_the_removal_while_a_webm_output_waits_behind_an_extraction() {
+        // nothing changes the container, so the job only extracts, and the
+        // output waits
+        let av1 = testing::green_mile_in_ivf().tracks[0].clone();
+        let mut b = Bench::new(vec![info(vec![av1])]);
+        matroska(&mut b.context.sources[0]);
+        b.edits.spec.destination = Destination::new_file("out.webm");
+        b.send(Message::Extract(input(0)));
+        b.refresh();
+        assert_eq!(b.edits.spec.destination, Destination::Untouched);
+        assert_eq!(b.edits.kept_in_webm, [input(0)]);
+
+        // the removal changes the container, and the output comes back
+        b.send(Message::VideoEdit(input(0), VideoEdit::DolbyVision(true)));
+        b.refresh();
+        let set = dolby_vision_set(&b).map(|dv| dv.target);
+        assert_eq!(set, Some(DvTarget::Removed));
+        assert_eq!(b.edits.spec.destination, Destination::new_file("out.webm"));
+        assert_eq!(b.edits.spec.validate(&b.context), Ok(()));
     }
 
     #[test]

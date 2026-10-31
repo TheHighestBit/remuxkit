@@ -66,6 +66,7 @@ expression: json_report(&info)
           "hdr10plus": false,
           "dv_rpu": false,
           "hdr10": null,
+          "hdr10plus_version": null,
           "color": {
             "primaries": "bt709",
             "transfer": "bt709",
@@ -90,7 +91,8 @@ expression: json_report(&info)
           "chromaticity_coordinates": null,
           "white_color_coordinates": null
         },
-        "av1_in_band": null
+        "av1_in_band": null,
+        "av1_scalable": false
       }
     },
     {

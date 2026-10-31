@@ -9,6 +9,7 @@ use super::ebml::{
 };
 use super::flac::{self, FlacTotals};
 use super::id::{self, Id};
+use crate::dovi::av1c_without_dynamic_metadata;
 
 /// The TrackType of a video track
 const VIDEO_TRACK_TYPE: u64 = 1;
@@ -100,6 +101,34 @@ pub(crate) struct KeptTrack {
     /// Its blocks are handed out and their frames replaced
     pub(crate) rewritten: bool,
     pub(crate) mappings: MappingEdits,
+    pub(crate) codec_private: CodecPrivateEdit,
+}
+
+/// What the copy changes of a kept track's CodecPrivate. The copy writes
+/// Tracks before it reads a block, so an edit reads the old CodecPrivate
+/// alone
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodecPrivateEdit {
+    /// The CodecPrivate stays byte for byte
+    Keep,
+    /// The av1C loses the config OBUs that hold a Dolby Vision RPU or
+    /// HDR10+ metadata. mkvmerge copies the first unit's RPU and HDR10+
+    /// there when it muxes an IVF file. The frames hold what the track's
+    /// pass writes
+    WithoutDynamicMetadata,
+}
+
+impl CodecPrivateEdit {
+    /// `codec_private` with the edit made. `None` when it stays as it is
+    fn edited(self, codec_private: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            CodecPrivateEdit::Keep => Ok(None),
+            CodecPrivateEdit::WithoutDynamicMetadata => {
+                let edited = av1c_without_dynamic_metadata(codec_private)?;
+                Ok((edited != codec_private).then_some(edited))
+            }
+        }
+    }
 }
 
 /// What the copy changes of a track's block addition mappings.
@@ -132,6 +161,13 @@ impl BlockAdditionMapping {
     }
 }
 
+/// What a rewritten track's entry says of how its frames are read
+#[derive(Debug)]
+pub(super) struct FrameCodec {
+    pub(super) codec_id: Option<Vec<u8>>,
+    pub(super) codec_private: Option<Vec<u8>>,
+}
+
 /// The output's tracks, and what the copy makes of the input's others
 #[derive(Debug)]
 pub(super) struct TrackSet {
@@ -156,8 +192,9 @@ pub(super) struct TrackSet {
     removed_additions: HashMap<u64, HashSet<u64>>,
     /// The rewritten tracks' DefaultDurations, once Tracks is read
     default_durations: HashMap<u64, Duration>,
-    /// The rewritten tracks' CodecPrivates, once Tracks is read
-    codec_privates: HashMap<u64, Vec<u8>>,
+    /// The rewritten tracks' CodecIDs and CodecPrivates, once Tracks is
+    /// read
+    frame_codecs: HashMap<u64, FrameCodec>,
 }
 
 impl TrackSet {
@@ -221,7 +258,7 @@ impl TrackSet {
             has_video: false,
             removed_additions: HashMap::new(),
             default_durations: HashMap::new(),
-            codec_privates: HashMap::new(),
+            frame_codecs: HashMap::new(),
         })
     }
 
@@ -356,16 +393,16 @@ impl TrackSet {
             .unwrap_or_default()
     }
 
-    /// Rewritten track `number`'s CodecPrivate
-    pub(super) fn codec_private(&self, number: u64) -> Option<&[u8]> {
-        self.codec_privates.get(&number).map(Vec::as_slice)
+    /// Rewritten track `number`'s CodecID and CodecPrivate
+    pub(super) fn frame_codec(&self, number: u64) -> Option<&FrameCodec> {
+        self.frame_codecs.get(&number)
     }
 
-    /// Checks Tracks' `data` against the plan, and notes the rewritten
-    /// tracks' DefaultDurations and CodecPrivates, and the BlockAddIDs of
-    /// the mappings to remove. The entry of each track an encode reads is
-    /// kept, for its feed and for the spliced tracks made of it. Each
-    /// spliced track notes whether the track its encode reads is video
+    /// Checks Tracks' `data` against the plan. Notes the rewritten tracks'
+    /// DefaultDurations, CodecIDs and CodecPrivates, and the BlockAddIDs of
+    /// the mappings to remove. Keeps the entry of each track an encode
+    /// reads, for its feed and for the spliced tracks made of it. Notes for
+    /// each spliced track whether the track its encode reads is video
     pub(super) fn read_tracks(&mut self, data: &[u8]) -> Result<(), Error> {
         let entries = self.entries(data)?;
         for (number, fed_entry) in &mut self.fed {
@@ -394,12 +431,16 @@ impl TrackSet {
                 self.default_durations.insert(track.number, duration);
             }
 
-            let codec_private = fields.iter().find(|f| f.header.id == id::CODEC_PRIVATE);
-            if track.rewritten
-                && let Some(field) = codec_private
-            {
-                let data = field.data.to_vec();
-                self.codec_privates.insert(track.number, data);
+            if track.rewritten {
+                let data_of = |field_id| {
+                    let field = fields.iter().find(|f| f.header.id == field_id);
+                    field.map(|field| field.data.to_vec())
+                };
+                let codec = FrameCodec {
+                    codec_id: data_of(id::CODEC_ID),
+                    codec_private: data_of(id::CODEC_PRIVATE),
+                };
+                self.frame_codecs.insert(track.number, codec);
             }
 
             let mut ids = HashSet::new();
@@ -446,7 +487,7 @@ impl TrackSet {
                         match (track, flac_totals) {
                             (OutputTrack::Kept(track), _) => {
                                 let entry = &entries[&track.number];
-                                self.write_entry(out, entry, number, &track.mappings)?;
+                                self.write_entry(out, entry, number, track)?;
                             }
                             (OutputTrack::Spliced(track), Some(flac_totals)) => {
                                 self.write_spliced_entry(out, track, flac_totals)?;
@@ -603,15 +644,17 @@ impl TrackSet {
         Ok(entries)
     }
 
-    /// `entry` with its output number, `mappings` applied. A TrackOperation
+    /// `entry`, the entry of the kept `track`, with its output number and
+    /// the track's mapping and CodecPrivate edits made. A TrackOperation
     /// that names a dropped track is left out
     fn write_entry(
         &self,
         out: &mut Vec<u8>,
         entry: &Child,
         number: u64,
-        mappings: &MappingEdits,
+        track: &KeptTrack,
     ) -> Result<(), Error> {
+        let mappings = &track.mappings;
         let fields = children(entry.data)?;
         let has_max = (fields.iter()).any(|f| f.header.id == id::MAX_BLOCK_ADDITION_ID);
 
@@ -622,6 +665,18 @@ impl TrackSet {
                 (id::MAX_BLOCK_ADDITION_ID, Some(max)) => write_uint_like(out, &field, max),
                 (id::BLOCK_ADDITION_MAPPING, _)
                     if mappings.remove.contains(&mapping_type(field.data)?) => {}
+                (id::CODEC_PRIVATE, _) => {
+                    let edited = track.codec_private.edited(field.data).map_err(|reason| {
+                        let track = track.number;
+                        Error::Format(format!(
+                            "the av1C of track {track} cannot be read: {reason}"
+                        ))
+                    })?;
+                    match edited {
+                        Some(edited) => write_element(out, id::CODEC_PRIVATE, &edited),
+                        None => out.extend_from_slice(field.bytes),
+                    }
+                }
                 _ => out.extend_from_slice(field.bytes),
             }
             // after the last field
@@ -769,6 +824,14 @@ pub(crate) fn codec_private(entry: &[u8]) -> Result<Option<&[u8]>, Error> {
     Ok(found.map(|field| field.data))
 }
 
+/// The CodecID of `entry`, the data of a TrackEntry. `None` when the entry
+/// has none
+pub(crate) fn codec_id(entry: &[u8]) -> Result<Option<&[u8]>, Error> {
+    let found = first_child(entry, id::CODEC_ID)?;
+
+    Ok(found.map(|field| field.data))
+}
+
 /// `entry`, the data of a TrackEntry, with `codec_private` in place of its
 /// CodecPrivate
 pub(crate) fn with_codec_private(entry: &[u8], codec_private: &[u8]) -> Result<Vec<u8>, Error> {
@@ -804,6 +867,8 @@ fn mapping_type(data: &[u8]) -> Result<u64, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dovi::{av1c, static_hdr10_obus};
+    use crate::testing::av1::{SVT_STATIC_HDR10, hdr10plus_obu, rpu_obu};
     use crate::testing::{Element, track_entry};
 
     fn kept(order: &[u64]) -> TrackSet {
@@ -818,6 +883,7 @@ mod tests {
             uid: uid(number),
             rewritten: false,
             mappings: MappingEdits::default(),
+            codec_private: CodecPrivateEdit::Keep,
         }
     }
 
@@ -864,6 +930,50 @@ mod tests {
             fields.iter().map(|field| field.header.id).collect()
         };
         assert_eq!(field_ids(&replaced), field_ids(data));
+    }
+
+    #[test]
+    fn a_kept_av1_tracks_av1c_loses_its_rpu_and_hdr10plus_alone() {
+        use CodecPrivateEdit::{Keep, WithoutDynamicMetadata};
+        let statics = static_hdr10_obus(SVT_STATIC_HDR10);
+        let dynamic = [hdr10plus_obu(400), rpu_obu("pianist")];
+        // mkvmerge copies the first unit's metadata into the av1C
+        let muxed = av1c(0, &[&statics[..], &dynamic].concat());
+        let tracks_with = |codec_private: Vec<u8>| {
+            let entry = track_entry(
+                1,
+                uid(1),
+                vec![Element::Data(id::CODEC_PRIVATE, codec_private)],
+            );
+            Element::Master(id::TRACKS, vec![entry])
+        };
+        // the written Tracks, and the CodecPrivate of its one entry
+        let edited = |edit: CodecPrivateEdit, input: &[u8]| {
+            let track = KeptTrack {
+                codec_private: edit,
+                ..track(1)
+            };
+            let tracks = TrackSet::new(vec![OutputTrack::Kept(track)], &[]).unwrap();
+            let write = |o: &mut Vec<u8>, h, d: &[u8]| tracks.write_tracks(o, h, d, None);
+            let out = written(write, &tracks_with(input.to_vec()))?;
+            let entries = children(&out[Header::parse(&out)?.len()..])?;
+            let written = codec_private(entries[0].data)?.map(<[u8]>::to_vec);
+
+            Ok::<_, Error>((out, written))
+        };
+
+        let static_alone = av1c(0, &statics);
+        let (_, stripped) = edited(WithoutDynamicMetadata, &muxed).unwrap();
+        assert_eq!(stripped, Some(static_alone.clone()));
+        // without the edit, or with nothing to take out, Tracks stays byte
+        // for byte
+        let (kept, _) = edited(Keep, &muxed).unwrap();
+        assert_eq!(kept, tracks_with(muxed).bytes());
+        let (unchanged, _) = edited(WithoutDynamicMetadata, &static_alone).unwrap();
+        assert_eq!(unchanged, tracks_with(static_alone).bytes());
+        // bytes that are no av1C fail the edit
+        let failed = edited(WithoutDynamicMetadata, &[1, 2]);
+        assert!(matches!(failed, Err(Error::Format(_))), "got: {failed:?}");
     }
 
     #[test]

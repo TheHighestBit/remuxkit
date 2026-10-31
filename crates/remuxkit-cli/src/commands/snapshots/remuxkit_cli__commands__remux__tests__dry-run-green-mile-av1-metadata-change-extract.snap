@@ -1,0 +1,13 @@
+---
+source: crates/remuxkit-cli/src/commands/remux.rs
+expression: rendered
+---
+Changes:
+  video #0 active area: 0/0/0/0 → 0/0/276/276
+  extract video #0 · video.ivf · 26.5 GiB
+
+Steps:
+  1. convert (dolby_vision)
+  2. remux (mkvmerge)
+
+Estimate: 31.9 GiB → 31.9 GiB

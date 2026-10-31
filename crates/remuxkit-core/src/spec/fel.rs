@@ -78,8 +78,7 @@ pub(crate) fn default_fel_use(video: &VideoTrack, container: &ContainerInfo) -> 
 
 /// Whether `encode` of `video` bakes its layers into one. `container` is
 /// the file the track is in. The encode's own choice holds, else the
-/// track's default. An encode that carries no Dolby Vision bakes only
-/// when it is asked to
+/// track's default
 pub(crate) fn bakes_fel(
     encode: VideoEncode,
     video: &VideoTrack,
@@ -87,10 +86,7 @@ pub(crate) fn bakes_fel(
 ) -> bool {
     match encode.fel {
         Some(fel) => fel == FelUse::Composed,
-        None => {
-            encode.codec.carries_dynamic_metadata()
-                && default_fel_use(video, container) == Some(FelUse::Composed)
-        }
+        None => default_fel_use(video, container) == Some(FelUse::Composed),
     }
 }
 
@@ -115,7 +111,7 @@ pub fn bake_measures_hdr10plus(
 mod tests {
     use super::*;
     use crate::probe::{BitstreamInfo, Hdr10Info, Track};
-    use crate::spec::VideoCodec;
+    use crate::spec::{VideoCodec, VideoEncoder};
     use crate::testing::{brighter_fel, matroska_info, x265_encode};
 
     /// `testing::brighter_fel` in a Matroska file. `edit` changes the track
@@ -230,7 +226,14 @@ mod tests {
         };
         assert!(bakes_fel(x265, &fel, &matroska));
         assert!(!bakes_fel(x265, &precise, &matroska));
-        assert!(!bakes_fel(av1, &fel, &matroska), "AV1 carries no RPUs");
+        // an AV1 encode follows the same rule, on the CPU and on a GPU
+        assert!(bakes_fel(av1, &fel, &matroska));
+        assert!(!bakes_fel(av1, &precise, &matroska));
+        let qsv_av1 = VideoEncode {
+            encoder: VideoEncoder::Qsv,
+            ..av1
+        };
+        assert!(bakes_fel(qsv_av1, &fel, &matroska));
 
         // the encode's own choice holds, and validate refuses one that
         // cannot be baked
@@ -253,6 +256,11 @@ mod tests {
         let (fel, matroska) = fel_in_matroska(measurable_with_hdr10plus);
         let x265 = x265_encode();
         assert!(bake_measures_hdr10plus(x265, &fel, &matroska));
+        let av1 = VideoEncode {
+            codec: VideoCodec::Av1,
+            ..x265
+        };
+        assert!(bake_measures_hdr10plus(av1, &fel, &matroska));
 
         let base_layer = VideoEncode {
             fel: Some(FelUse::BaseLayer),

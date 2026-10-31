@@ -4,13 +4,12 @@ expression: rendered
 ---
 Changes:
   video #0 encode: hevc → av1 · Quick Sync · icq 18
+  video #0 Dolby Vision: P8.1 → P10.1
   audio #1 sync: +40 ms
-
-Warnings:
-  ! video #0 loses its Dolby Vision: AV1 does not carry it here
 
 Steps:
   1. encode (ffmpeg)
-  2. remux (mkvmerge)
+  2. convert (dolby_vision)
+  3. remux (mkvmerge)
 
 Estimate: 31.9 GiB → ?

@@ -45,6 +45,7 @@ use shot_cuts::{LumaBlocks, ShotCuts};
 
 use crate::dovi::{self, Failure, Hdr10PlusJsonWriter, MeasuredLevel1, StreamFormat};
 use crate::raw_frames::DecodedTrack;
+use crate::spec::VideoCodec;
 
 /// The largest 12-bit PQ code. It stands for 10 000 cd/m² in L1
 const LARGEST_PQ_CODE: f64 = 4_095.0;
@@ -54,8 +55,10 @@ const LARGEST_PQ_CODE: f64 = 4_095.0;
 pub(crate) struct Measurement {
     pub(crate) input: PathBuf,
     pub(crate) format: StreamFormat,
-    /// The Matroska track number. `None` is the first HEVC video track of
-    /// a Matroska file. A bare stream ignores it
+    /// It picks the track's decoder and the feed's reader of the track
+    pub(crate) codec: VideoCodec,
+    /// The Matroska track number. `None` is the first video track of
+    /// `codec` in a Matroska file. A bare stream and an IVF file ignore it
     pub(crate) track: Option<u64>,
     /// How a message names the track: `video #0`
     pub(crate) name: String,
@@ -75,6 +78,7 @@ impl Measurement {
         DecodedTrack {
             input: &self.input,
             format: self.format,
+            codec: self.codec,
             track: self.track,
             name: &self.name,
             uncropped: false,
@@ -698,6 +702,7 @@ mod tests {
         Measurement {
             input: input.to_owned(),
             format,
+            codec: VideoCodec::Hevc,
             track: None,
             name: NAME.to_owned(),
             filters: Vec::new(),
@@ -846,6 +851,7 @@ mod tests {
         let track = DecodedTrack {
             input: &input,
             format: StreamFormat::Raw,
+            codec: VideoCodec::Hevc,
             track: None,
             name: NAME,
             uncropped: false,

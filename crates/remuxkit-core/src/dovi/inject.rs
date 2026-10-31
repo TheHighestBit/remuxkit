@@ -94,7 +94,8 @@ fn read_hdr10plus(path: &Path) -> Result<FileNals, Failure> {
 /// access units that wait for them.
 ///
 /// A unit's metadata is known once its display number is. Units go out in
-/// decode order, so a unit also waits for every unit before it
+/// decode order, so a unit also waits for every unit before it. An AV1
+/// temporal unit is its own display frame, and waits for none
 pub(crate) struct Injection {
     rpus: Option<FileNals>,
     /// SEI prefix NALs
@@ -166,6 +167,26 @@ impl Injection {
         unit.nals.push(data.to_vec());
 
         Ok(())
+    }
+
+    /// The RPU file's RPU and the HDR10+ file's SEI prefix NAL for the AV1
+    /// temporal unit shown at `display`. A temporal unit is its own display
+    /// frame, so it waits for no other unit. It counts among the frames
+    /// that `finish` checks the files against. Fails when a file ends
+    /// before `display`
+    pub(crate) fn temporal_unit_metadata(
+        &mut self,
+        display: u64,
+    ) -> Result<(Option<NalBuf>, Option<NalBuf>), Failure> {
+        let nal_of = |file: &Option<FileNals>| {
+            (file.as_ref())
+                .map(|file| file.get(display).map(<[u8]>::to_vec))
+                .transpose()
+        };
+        let metadata = (nal_of(&self.rpus)?, nal_of(&self.hdr10plus)?);
+        self.frames += 1;
+
+        Ok(metadata)
     }
 
     pub(crate) fn placed(&mut self, placed: &[Placed]) -> Result<(), Failure> {
@@ -263,10 +284,11 @@ mod tests {
 
     use super::super::{CHUNK, Conversion, StreamFormat, convert, rpu_info};
     use super::*;
+    use crate::matroska::MappingEdits;
     use crate::spec::{DolbyVision, DvTarget};
     use crate::testing::{
-        Nal, Unit, annex_b, hdr10plus_frame, hdr10plus_json, hdr10plus_sei, matroska_hevc_timed,
-        nals, rpu_nal,
+        Nal, Unit, annex_b, hdr10plus_frame, hdr10plus_json, hdr10plus_json_averages,
+        hdr10plus_sei, matroska_hevc_timed, nals, rpu_nal,
     };
 
     const AUD: Nal = &[0x46, 0x01, 0x50];
@@ -281,7 +303,14 @@ mod tests {
             input,
             format: StreamFormat::Matroska,
             track: None,
+            name: "video #0".to_owned(),
             output: Some(output),
+            output_format: StreamFormat::Raw,
+            mappings: MappingEdits::default(),
+            frame_rate: None,
+            picture: None,
+            muxed_ivf: None,
+            extraction: None,
             dolby_vision: None,
             hdr10plus: None,
             rpu_in: None,
@@ -471,13 +500,7 @@ mod tests {
         let extracted = dir.path().join("out.json");
         conversion.hdr10plus_out = Some(extracted.clone());
         run(&conversion).unwrap();
-        let averages: Vec<u32> = MetadataJsonRoot::from_file(&extracted)
-            .unwrap()
-            .scene_info
-            .iter()
-            .map(|frame| frame.luminance_parameters.average_rgb)
-            .collect();
-        assert_eq!(averages, [100, 200, 300]);
+        assert_eq!(hdr10plus_json_averages(&extracted), [100, 200, 300]);
 
         // with an RPU file too, the RPU still goes last
         let p8 = rpu_nal("pianist");

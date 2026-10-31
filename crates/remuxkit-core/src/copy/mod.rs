@@ -12,7 +12,7 @@ use std::{fs, io, thread};
 use piped_encode::{Killer, PipedEncode};
 
 use crate::backends::ffmpeg::{
-    DecoderFallback, HardwareDecoding, StepEncoder, step_decoder, step_encoders,
+    DecodedStream, HardwareDecoding, StepEncoder, step_decoder, step_encoders, stream_decoder_args,
 };
 use crate::dovi::{self, Carry, Conversion, Conversions, Progress, SplicedCarry};
 use crate::gpu_stream::GpuStreamPatch;
@@ -20,7 +20,7 @@ use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::matroska::{self, Copier, CopyEdits};
 use crate::probe::TrackKind;
-use crate::spec::{CodecEncoder, TrackRef};
+use crate::spec::{CodecEncoder, TrackRef, VideoCodec};
 use crate::tools::{ToolProgram, Tools};
 
 /// How long the watcher waits between two reads of the cancel flag
@@ -50,6 +50,14 @@ impl Rewrite {
 
         conversions.chain(carries).all(|injects| injects)
     }
+
+    /// The codecs of the fed video tracks, which the copy decodes. Empty
+    /// for a copy that encodes no video
+    pub(crate) fn decoded_codecs(&self) -> Vec<VideoCodec> {
+        (self.encodes.iter())
+            .filter_map(|encoding| Some(encoding.decoded?.codec))
+            .collect()
+    }
 }
 
 /// One ffmpeg of the copy. It reads the feed of one source track on its
@@ -77,6 +85,9 @@ pub(crate) struct Encoding {
     pub(crate) gpu_stream_patch: Option<GpuStreamPatch>,
     /// What encodes the fed track's picture. `None` for an audio track
     pub(crate) encoder: Option<CodecEncoder>,
+    /// The fed track's stream, which a video encode decodes. `None` for an
+    /// audio track
+    pub(crate) decoded: Option<DecodedStream>,
 }
 
 impl Encoding {
@@ -119,9 +130,9 @@ impl From<io::Error> for Failure {
 
 /// The copy `job` asks for. Each converted track's frames are written by
 /// its pass. Each fed track is encoded by an ffmpeg of its own. A video
-/// encode's ffmpeg picks its decoder with `decoder_args`. A GPU encode runs
-/// on `encoder`, the GPU encoder resolved for the copy. Blocks until the
-/// output is written.
+/// encode's ffmpeg decodes on `hardware`, or on the CPU without it. A GPU
+/// encode runs on `encoder`, the GPU encoder resolved for the copy. Blocks
+/// until the output is written.
 ///
 /// The copy takes the input one cluster at a time. `cancel` is read
 /// before each cluster. The progress is reported after each cluster.
@@ -129,7 +140,6 @@ impl From<io::Error> for Failure {
 pub(crate) fn rewrite(
     job: &Rewrite,
     ffmpeg: &ToolProgram,
-    decoder_args: &[OsString],
     hardware: Option<HardwareDecoding<'_>>,
     encoder: Option<&StepEncoder>,
     progress: &mut dyn FnMut(f32),
@@ -152,22 +162,21 @@ pub(crate) fn rewrite(
     let mut progress = Progress::new(len, progress);
     let copier = Copier::open(&job.input, &job.output, job.edits.clone())?;
     let left_hardware = Arc::new(AtomicBool::new(false));
+    let decoder = hardware.map(|hardware| hardware.decoder);
     let encodes = (job.encodes.iter())
         .map(|encoding| {
             let carry = carries.remove(&encoding.fed);
-            let is_video = encoding.encoder.is_some();
-            let decoder_args = if is_video { decoder_args } else { &[] };
-            let fallback = hardware
-                .filter(|_| is_video)
-                .map(|hardware| DecoderFallback {
-                    name: hardware.decoder.fallback_name(),
-                    warnings: vec![hardware.decoder.fallback_warning(&encoding.name())],
-                });
+            let decoder_args = match encoding.decoded {
+                Some(stream) => stream_decoder_args(decoder, &[stream]),
+                None => Vec::new(),
+            };
+            let named_video = (encoding.decoded).map(|stream| (encoding.name(), stream));
+            let fallback = decoder.and_then(|decoder| decoder.fallback(named_video));
             let on_gpu = (encoding.encoder).is_some_and(CodecEncoder::on_gpu);
             let Some(encoder) = encoder.filter(|_| on_gpu) else {
                 return PipedEncode::spawn(
                     ffmpeg,
-                    decoder_args,
+                    &decoder_args,
                     encoding,
                     carry,
                     fallback,
@@ -179,7 +188,7 @@ pub(crate) fn rewrite(
                 args: encoder.with_vulkan_quality_level(&encoding.args),
                 ..encoding.clone()
             };
-            let coder_args = [decoder_args, &encoder.device_args].concat();
+            let coder_args = [decoder_args, encoder.device_args.clone()].concat();
 
             PipedEncode::spawn(
                 ffmpeg,
@@ -236,10 +245,11 @@ pub(crate) fn rewrite(
 
 /// `rewrite` as a job's work. A copy that encodes video resolves its
 /// decoder and its encoders first. The decoder is the one
-/// `Tools::decode_on` picks. A GPU encoder runs on the GPU
-/// `Tools::encode_gpus` names for it. The job is sent the decoder's name
-/// and every encoder's. Validate allows one GPU encoder per file. Every
-/// GPU encode of the copy runs on the encoder's GPU
+/// `Tools::decode_on` picks for the codecs of the fed video tracks. A GPU
+/// encoder runs on the GPU `Tools::encode_gpus` names for it. The job is
+/// sent the decoder's name and every encoder's. Validate allows one GPU
+/// encoder per file. Every GPU encode of the copy runs on the encoder's
+/// GPU
 pub(crate) fn run(job: &Rewrite, tools: &Tools, sink: &Sink) -> Result<JobOutcome, JobError> {
     let ffmpeg = &tools.ffmpeg;
     let encoders: Vec<CodecEncoder> = (job.encodes.iter())
@@ -247,7 +257,8 @@ pub(crate) fn run(job: &Rewrite, tools: &Tools, sink: &Sink) -> Result<JobOutcom
         .collect();
     let (decoder, resolved) = match CodecEncoder::of_step(encoders.iter().copied()) {
         Some(opened) => {
-            let decoder = step_decoder(ffmpeg, &tools.decode_on, sink.cancel())?;
+            let codecs = job.decoded_codecs();
+            let decoder = step_decoder(ffmpeg, &tools.decode_on, &codecs, sink.cancel())?;
             let gpus = &tools.encode_gpus;
             let resolved = step_encoders(ffmpeg, gpus, opened, &encoders, sink.cancel())?;
             sink.decoder(decoder.name.clone());
@@ -256,7 +267,6 @@ pub(crate) fn run(job: &Rewrite, tools: &Tools, sink: &Sink) -> Result<JobOutcom
         }
         None => (None, None),
     };
-    let decoder_args = (decoder.as_ref()).map_or(&[][..], |decoder| &decoder.args);
     let hardware = (decoder.as_ref()).and_then(|decoder| decoder.hardware.as_ref());
     // the copy tells of a fallback after each cluster. The job hears of it
     // once
@@ -275,15 +285,7 @@ pub(crate) fn run(job: &Rewrite, tools: &Tools, sink: &Sink) -> Result<JobOutcom
 
     let progress = &mut |p| sink.progress(p);
     let encoder = resolved.as_ref();
-    match rewrite(
-        job,
-        ffmpeg,
-        decoder_args,
-        hardware,
-        encoder,
-        progress,
-        sink.cancel(),
-    ) {
+    match rewrite(job, ffmpeg, hardware, encoder, progress, sink.cancel()) {
         Ok(warnings) => Ok(dovi::job_outcome(warnings, sink)),
         Err(Failure::Pass(failure)) if job.conversions.is_empty() => {
             Err(match dovi::job_error(failure, sink) {
@@ -386,7 +388,7 @@ mod tests {
         EncodeInput, EncodeOutput, EncodedTrack, encode_args, rewrap_args,
     };
     use crate::matroska::{
-        FrameBuf, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, check, id,
+        CodecPrivateEdit, FrameBuf, KeptTrack, MappingEdits, OutputTrack, SplicedTrack, check, id,
     };
     use crate::ops::encode;
     use crate::probe::{self, AudioTrack, Track};
@@ -405,7 +407,7 @@ mod tests {
         progress: &mut dyn FnMut(f32),
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, Failure> {
-        rewrite(job, ffmpeg, &[], None, None, progress, cancel)
+        rewrite(job, ffmpeg, None, None, progress, cancel)
     }
 
     /// Track `number` with UID `uid` kept as it is
@@ -415,6 +417,7 @@ mod tests {
             uid,
             rewritten: false,
             mappings: MappingEdits::default(),
+            codec_private: CodecPrivateEdit::Keep,
         })
     }
 
@@ -562,6 +565,7 @@ mod tests {
             rewrap: None,
             gpu_stream_patch: None,
             encoder: None,
+            decoded: None,
         }
     }
 
@@ -836,6 +840,7 @@ mod tests {
             stream: 0,
             encode,
             source: &source,
+            written_hdr10: None,
         };
         let stdout = EncodeOutput::Stdout {
             tracks: vec![refused],
@@ -849,6 +854,10 @@ mod tests {
             rewrap: None,
             gpu_stream_patch: None,
             encoder: Some(encode.codec_encoder()),
+            decoded: Some(DecodedStream {
+                index: 0,
+                codec: VideoCodec::Hevc,
+            }),
         };
         let job = job(
             &input,
@@ -929,6 +938,7 @@ mod tests {
             rewrap: None,
             gpu_stream_patch: None,
             encoder: None,
+            decoded: None,
         };
         let job = job(
             &input,
@@ -995,6 +1005,7 @@ mod tests {
             rewrap: None,
             gpu_stream_patch: None,
             encoder: None,
+            decoded: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("copy.mkv");

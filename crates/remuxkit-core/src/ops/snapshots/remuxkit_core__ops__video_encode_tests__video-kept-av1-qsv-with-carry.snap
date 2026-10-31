@@ -1,0 +1,7 @@
+---
+source: crates/remuxkit-core/src/ops/video_encode_tests.rs
+expression: render(&graph)
+---
+encode (ffmpeg): -drc_scale 0 -i file:in.mkv -map 0:0 -c:v:0 av1_qsv -global_quality:v:0 17 -g:v:0 248 -fps_mode:v:0 passthrough -enc_time_base:v:0 demux -filter:v:0 setparams=color_trc=smpte2084,format=p010le -bsf:v:0 av1_metadata=color_primaries=2:matrix_coefficients=2 -map 0:1 -c:a:0 flac -frame_size:a:0 1152 -map_metadata -1 -map_chapters -1 -f matroska file:out.mkv.remuxkit-tmp.0.mkv
+convert (dolby_vision): in.mkv track 1 + out.mkv.remuxkit-tmp.0.mkv track 1 -> out.mkv.remuxkit-tmp.1.mkv · times out.mkv.remuxkit-tmp.1.txt · None None
+remux (mkvmerge): --output out.mkv --no-video --no-audio --no-subtitles in.mkv --video-tracks 0 --no-audio --no-subtitles --no-chapters --no-attachments --no-global-tags --default-track-flag 0:0 --forced-display-flag 0:0 --hearing-impaired-flag 0:0 --visual-impaired-flag 0:0 --commentary-flag 0:0 --original-flag 0:0 --text-descriptions-flag 0:0 --colour-primaries 0:9 --colour-transfer-characteristics 0:16 --colour-matrix-coefficients 0:9 --no-track-tags --timestamps 0:out.mkv.remuxkit-tmp.1.txt out.mkv.remuxkit-tmp.1.mkv --no-video --audio-tracks 1 --no-subtitles --no-chapters --no-attachments --no-global-tags --default-track-flag 1:0 --forced-display-flag 1:0 --hearing-impaired-flag 1:0 --visual-impaired-flag 1:0 --commentary-flag 1:0 --original-flag 1:0 --text-descriptions-flag 1:0 --sync 1:40 --no-track-tags out.mkv.remuxkit-tmp.0.mkv --track-order 1:0,2:1

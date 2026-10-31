@@ -8,6 +8,18 @@ pub(crate) const CHROMATICITY_STEPS_PER_UNIT: f64 = 50_000.0;
 /// is 0.0001 cd/m². x265's options and an SEI message count in these steps
 pub(crate) const LUMINANCE_STEPS_PER_NIT: f64 = 10_000.0;
 
+/// How many steps make a chromaticity coordinate of 1 in an AV1 mastering
+/// display's metadata, 0.16 fixed point (AV1 6.7.4)
+pub(crate) const AV1_CHROMATICITY_STEPS_PER_UNIT: f64 = 65536.0;
+
+/// How many steps make a peak of 1 nit in an AV1 mastering display's
+/// metadata, 24.8 fixed point (AV1 6.7.4)
+pub(crate) const AV1_PEAK_STEPS_PER_NIT: f64 = 256.0;
+
+/// How many steps make a floor of 1 nit in an AV1 mastering display's
+/// metadata, 18.14 fixed point (AV1 6.7.4)
+pub(crate) const AV1_FLOOR_STEPS_PER_NIT: f64 = 16384.0;
+
 /// A mastering display, as SMPTE ST 2086 describes it. Each luminance is
 /// in cd/m²
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,6 +75,7 @@ pub(crate) fn in_steps(value: f64, steps_per_unit: f64) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::probe::Level6;
 
     /// P3's primaries and D65's white
     pub(crate) const P3_D65: MasteringPrimaries = MasteringPrimaries {
@@ -86,6 +99,15 @@ pub(crate) mod tests {
         min_luminance: Some(0.005),
         max_luminance: Some(1000.0),
         mastering_primaries: Some(P3_D65),
+    };
+
+    /// The L6 of a master of 1000 cd/m², with a floor of 0.0001 cd/m², a
+    /// MaxCLL of 800 cd/m² and a MaxFALL of 300 cd/m²
+    pub(crate) const LEVEL6_1000: Level6 = Level6 {
+        max_display_mastering_luminance: 1000,
+        min_display_mastering_luminance: 1,
+        max_content_light_level: 800,
+        max_frame_average_light_level: 300,
     };
 
     /// HDR10's static values of `P3_1000`, with a MaxCLL of 1000 cd/m² and a

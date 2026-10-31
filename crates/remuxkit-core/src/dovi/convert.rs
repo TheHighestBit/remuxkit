@@ -1,27 +1,19 @@
-use std::fs::File;
-use std::io::{self, BufReader, Read};
-use std::panic::AssertUnwindSafe;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
-
-use hevc_parser::HevcParser;
 use hevc_parser::hevc::{NAL_SEI_PREFIX, NAL_UNSPEC62, NAL_UNSPEC63, NALUnit};
-use hevc_parser::io::processor::{HevcProcessor, HevcProcessorOpts};
-use hevc_parser::io::{IoFormat, IoProcessor};
 
-use super::display_order::{Placed, presented};
+use super::display_order::Placed;
 use super::extract::{Extracts, Repeated};
 use super::inject::Injection;
+use super::obu::{self, DynamicMetadata, MetadataEdit, ParsedObu, SequenceHeader, UnitEdits};
 use super::rpu::{Edits, PictureChange};
 use super::sei::{self, Sei};
-use super::writer::NalWriter;
-use super::{CHUNK, Failure, Nal, Progress};
+use super::writer::UnitWriter;
+use super::{Failure, Nal, T35, T35Buf, TemporalUnit, t35};
 use crate::spec::{DolbyVision, DvTarget, Hdr10Plus};
 
-/// One pass over the NAL units of a stream, writing what the intents
-/// make of each
-pub(crate) struct Pass<W: NalWriter> {
+/// One pass over the units of a stream, writing what the intents make of
+/// each. An HEVC access unit comes NAL unit by NAL unit, and an AV1
+/// temporal unit whole
+pub(crate) struct Pass<W: UnitWriter> {
     out: W,
     /// The RPU edits. `None` copies the RPU as it is
     edits: Option<Edits>,
@@ -41,8 +33,14 @@ pub(crate) struct Pass<W: NalWriter> {
     extracts: Option<Extracts>,
     /// The metadata files written in place of the track's
     injection: Option<Injection>,
-    /// The decode number of the access unit the NAL units belong to
+    /// The decode number of the unit the pass reads: the access unit the
+    /// NAL units belong to, or the AV1 temporal unit
     decoded: u64,
+    /// The AV1 units the pass made longer in a stream that signals a
+    /// decoder model
+    grown_under_decoder_model: u64,
+    /// Whether the pass writes each AV1 unit as it is, unread
+    copies_units: bool,
 }
 
 /// What the pass counted
@@ -53,9 +51,12 @@ pub(crate) struct Summary {
     pub(crate) unread_seis: u64,
     /// The frames of the metadata files that repeat the frame before them
     pub(crate) repeated: Repeated,
+    /// The AV1 units the pass made longer in a stream that signals a
+    /// decoder model. The model counts the bytes they gained (AV1 E.2)
+    pub(crate) grown_under_decoder_model: u64,
 }
 
-impl<W: NalWriter> Pass<W> {
+impl<W: UnitWriter> Pass<W> {
     pub(crate) fn new(
         out: W,
         dolby_vision: Option<&DolbyVision>,
@@ -75,6 +76,8 @@ impl<W: NalWriter> Pass<W> {
             extracts: None,
             injection: None,
             decoded: 0,
+            grown_under_decoder_model: 0,
+            copies_units: false,
         }
     }
 
@@ -108,6 +111,14 @@ impl<W: NalWriter> Pass<W> {
     /// picture
     pub(crate) fn moving_active_area(mut self, picture: PictureChange) -> Pass<W> {
         self.edits = Edits::moving_active_area(self.edits, picture);
+        self
+    }
+
+    /// The pass writing each AV1 unit as it is, unread, when `copies`. A
+    /// unit it would refuse, such as one of a scalable stream, then goes
+    /// through. It counts no RPU
+    pub(crate) fn copying_units_if(mut self, copies: bool) -> Pass<W> {
+        self.copies_units = copies;
         self
     }
 
@@ -223,6 +234,206 @@ impl<W: NalWriter> Pass<W> {
         self.out.nal(data)
     }
 
+    /// One AV1 temporal unit, whole, as unit `decoded`. `sequence` is the
+    /// sequence header in force before it, and becomes the one in force
+    /// after it. A temporal unit is its own display frame. So the pass
+    /// places the unit itself, and writes it at once. The driver of an AV1
+    /// track calls this alone, never `placed`.
+    ///
+    /// The unit's first RPU is its own. Any other RPU in it is a duplicate,
+    /// counted and dropped. An RPU is read as an RPU NAL only when it is
+    /// edited or goes into the RPU file. HDR10+ is read as the payload of
+    /// an SEI message. A rewritten RPU, and the metadata files' RPU and
+    /// HDR10+, go right before the shown frame, HDR10+ first. Every other
+    /// OBU stays where it was. Fails on a unit without one shown frame, on
+    /// a unit of a scalable stream, and on metadata that cannot be read.
+    /// Fails on an RPU it writes that is longer than the writer's
+    /// `av1_rpu_size` allows. The failure names the frame. A pass that
+    /// copies its units writes each one as it is (`copying_units_if`)
+    pub(crate) fn temporal_unit(
+        &mut self,
+        decoded: u64,
+        unit: TemporalUnit,
+        sequence: &mut SequenceHeader,
+    ) -> Result<(), Failure> {
+        self.decoded = decoded;
+        if self.copies_units {
+            return self.out.temporal_unit(decoded, unit);
+        }
+
+        let in_frame = |reason: String| frame_failure(decoded, &reason);
+        let obus = obu::obus(unit).map_err(in_frame)?;
+        *sequence = sequence.in_force_after(&obus).map_err(in_frame)?;
+        let Some(shown) = obu::shown_frame_if_any(&obus, *sequence).map_err(in_frame)? else {
+            return Err(self.no_shown_frame_failure());
+        };
+        let metadata = (obus.iter())
+            .map(ParsedObu::dynamic_metadata)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(in_frame)?;
+        let (file_rpu, file_hdr10plus) = self.av1_metadata_from_files(decoded)?;
+
+        let mut found_rpus = (metadata.iter().enumerate()).filter_map(|(at, found)| match found {
+            Some(DynamicMetadata::Rpu(t35)) => Some((at, *t35)),
+            _ => None,
+        });
+        let own_rpu = found_rpus.next();
+        let duplicates = found_rpus.count() as u64;
+        self.rpus += u64::from(own_rpu.is_some()) + duplicates;
+        let rewritten_rpu = match own_rpu {
+            Some((_, t35)) if !self.drop_rpu => {
+                self.duplicates += duplicates;
+                self.rewritten_av1_rpu(t35)?
+            }
+            _ => None,
+        };
+        // libdav1d hands the shown frame every T.35 payload since the last
+        // shown frame, those before the frames it hides too. Written HDR10+
+        // comes first. So an RPU kept before the shown frame's own metadata
+        // is written again after it
+        let before_frame_metadata = |at| at < obu::shown_frame_metadata_start(&obus, shown);
+        let own_rpu_edit = match (own_rpu, &rewritten_rpu) {
+            (None, _) => MetadataEdit::Keep,
+            (Some(_), _) if self.drop_rpu => MetadataEdit::Drop,
+            (Some(_), Some(rewritten)) => MetadataEdit::Write(rewritten),
+            // the duplicates go, and the unit's own RPU goes alone
+            (Some((_, t35)), None) if duplicates > 0 => MetadataEdit::Write(t35),
+            (Some((at, t35)), None) if file_hdr10plus.is_some() && before_frame_metadata(at) => {
+                MetadataEdit::Write(t35)
+            }
+            (Some(_), None) => MetadataEdit::Keep,
+        };
+
+        let own_hdr10plus_edit = self.own_av1_hdr10plus_edit(decoded, &metadata)?;
+        let edits = UnitEdits {
+            rpu: (file_rpu.as_deref()).map_or(own_rpu_edit, MetadataEdit::Write),
+            hdr10plus: (file_hdr10plus.as_deref()).map_or(own_hdr10plus_edit, MetadataEdit::Write),
+        };
+        let unchanged = edits.rpu == MetadataEdit::Keep && edits.hdr10plus == MetadataEdit::Keep;
+        let edited = (!unchanged).then(|| obu::edited_obus(&obus, &metadata, shown, edits));
+        let written = edited.as_deref().unwrap_or(unit);
+        if sequence.decoder_model_info_present && written.len() > unit.len() {
+            self.grown_under_decoder_model += 1;
+        }
+
+        if let Some(extracts) = &mut self.extracts {
+            extracts.placed(vec![Placed {
+                decoded,
+                display: decoded,
+            }]);
+        }
+
+        self.out.temporal_unit(decoded, written)
+    }
+
+    /// The metadata files' RPU and HDR10+ for the AV1 unit `decoded`, as
+    /// T.35 payloads. The unit is its own display frame. The RPU takes the
+    /// pass's edits. Both go into the pass's own metadata files as they are
+    /// written. `None` for a kind no file writes
+    fn av1_metadata_from_files(
+        &mut self,
+        decoded: u64,
+    ) -> Result<(Option<T35Buf>, Option<T35Buf>), Failure> {
+        let Some(injection) = &mut self.injection else {
+            return Ok((None, None));
+        };
+        let (rpu, hdr10plus) = injection.temporal_unit_metadata(decoded)?;
+        let rpu = match (&self.edits, rpu) {
+            (Some(edits), Some(rpu)) => {
+                let in_file = |e| Failure::Stream(format!("RPU {decoded} of the RPU file: {e}"));
+                Some(edits.rewrite(&rpu).map_err(in_file)?)
+            }
+            (_, rpu) => rpu,
+        };
+        if let Some(extracts) = &mut self.extracts {
+            if let Some(sei) = &hdr10plus {
+                extracts.sei(decoded, sei)?;
+            }
+
+            if let Some(rpu) = &rpu {
+                extracts.rpu(decoded, rpu);
+            }
+        }
+
+        let rpu_size = self.out.av1_rpu_size();
+        t35::from_rpu_and_hdr10plus_sei(rpu.as_deref(), hdr10plus.as_deref(), rpu_size)
+            .map_err(|reason| frame_failure(decoded, &reason))
+    }
+
+    /// The AV1 unit's own RPU `t35` with the pass's edits made, as a T.35
+    /// payload. `None` when the RPU stays as it is. The RPU is read as an
+    /// RPU NAL only when it is edited or goes into the RPU file
+    fn rewritten_av1_rpu(&mut self, t35: T35) -> Result<Option<T35Buf>, Failure> {
+        let extracted = (self.extracts.as_ref()).is_some_and(Extracts::writes_rpu_file);
+        if self.edits.is_none() && !extracted {
+            return Ok(None);
+        }
+
+        let decoded = self.decoded;
+        let in_frame = |reason: String| frame_failure(decoded, &reason);
+        let nal =
+            t35::to_rpu_nal(t35).map_err(|e| in_frame(format!("its RPU cannot be read: {e}")))?;
+        let edited = (self.edits.as_ref())
+            .map(|edits| edits.rewrite(&nal))
+            .transpose()
+            .map_err(|e| in_frame(format!("its RPU cannot be edited: {e}")))?;
+        if let Some(extracts) = &mut self.extracts {
+            extracts.rpu(decoded, edited.as_deref().unwrap_or(&nal));
+        }
+
+        let rpu_size = self.out.av1_rpu_size();
+        (edited.as_deref())
+            .map(|edited| t35::from_rpu_nal(edited, rpu_size))
+            .transpose()
+            .map_err(in_frame)
+    }
+
+    /// The edit of the own HDR10+ of the AV1 unit `decoded`. `metadata`
+    /// holds the dynamic metadata of each of the unit's OBUs. A drop takes
+    /// the HDR10+ out, and else it stays. HDR10+ that stays goes into the
+    /// pass's own metadata files
+    fn own_av1_hdr10plus_edit(
+        &mut self,
+        decoded: u64,
+        metadata: &[Option<DynamicMetadata>],
+    ) -> Result<MetadataEdit<'static>, Failure> {
+        let mut found = (metadata.iter()).filter_map(|found| match found {
+            Some(DynamicMetadata::Hdr10Plus(t35)) => Some(*t35),
+            _ => None,
+        });
+        if self.drop_hdr10plus {
+            let edit = match found.next() {
+                Some(_) => MetadataEdit::Drop,
+                None => MetadataEdit::Keep,
+            };
+            return Ok(edit);
+        }
+
+        if let Some(extracts) = &mut self.extracts {
+            for t35 in found {
+                extracts.hdr10plus(decoded, t35.to_vec())?;
+            }
+        }
+
+        Ok(MetadataEdit::Keep)
+    }
+
+    /// The failure of the AV1 unit the pass reads, which shows no frame. A
+    /// pass that writes a metadata file names what it puts before the shown
+    /// frame. The HEVC pass names what it puts before the first slice
+    fn no_shown_frame_failure(&self) -> Failure {
+        let put = match &self.injection {
+            Some(injection) if injection.writes_hdr10plus() => " to put its HDR10+ metadata before",
+            Some(injection) if injection.writes_rpus() => " to put its RPU before",
+            _ => "",
+        };
+
+        Failure::Stream(format!(
+            "frame {} in stream order has no shown frame{put}",
+            self.decoded
+        ))
+    }
+
     /// Writes the access units whose metadata from the files is known. The
     /// HDR10+ SEI goes before the unit's first slice, as hdr10plus_tool
     /// places it. The RPU goes after its last NAL unit, as dovi_tool places
@@ -273,7 +484,7 @@ impl<W: NalWriter> Pass<W> {
     }
 
     /// Writes the access units still waiting, then the metadata files. Returns
-    /// the Writer so it isn't dropped before all data is written.
+    /// the Writer so it isn't dropped before all data is written
     pub(crate) fn finish(mut self) -> Result<(Summary, W), Failure> {
         if let Some(injection) = &mut self.injection {
             for (decoded, nals) in injection.finish()? {
@@ -295,204 +506,15 @@ impl<W: NalWriter> Pass<W> {
             duplicates: self.duplicates,
             unread_seis: self.unread_seis,
             repeated,
+            grown_under_decoder_model: self.grown_under_decoder_model,
         };
         Ok((summary, self.out))
     }
 }
 
-/// What the reader saw, shared with the driver that reports it
-#[derive(Default)]
-struct Reading {
-    bytes: AtomicU64,
-    error: Mutex<Option<io::Error>>,
-}
-
-/// A reader that fills the buffer it is given. hevc_parser takes a short
-/// read for the end of the stream
-pub(super) struct Counted<R> {
-    inner: R,
-    reading: Arc<Reading>,
-}
-
-impl<R> Counted<R> {
-    pub(super) fn new(inner: R) -> Counted<R> {
-        Counted {
-            inner,
-            reading: Arc::default(),
-        }
-    }
-}
-
-impl<R: Read> Read for Counted<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            match self.inner.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    *self.reading.error.lock().unwrap() =
-                        Some(io::Error::new(e.kind(), e.to_string()));
-                    return Err(e);
-                }
-            }
-        }
-        self.reading.bytes.fetch_add(filled as u64, Relaxed);
-        Ok(filled)
-    }
-}
-
-/// The pass as hevc_parser's callback over a bare stream
-struct Driver<'a, W: NalWriter> {
-    input: PathBuf,
-    pass: Pass<W>,
-    /// The access unit begun last
-    unit: Option<u64>,
-    reading: Arc<Reading>,
-    progress: Progress<'a>,
-    cancel: &'a AtomicBool,
-    /// The failure behind the error hevc_parser hands back
-    failure: Option<Failure>,
-    /// The frames the parser has numbered so far
-    seen: usize,
-}
-
-impl<W: NalWriter> IoProcessor for Driver<'_, W> {
-    fn input(&self) -> &PathBuf {
-        &self.input
-    }
-
-    fn update_progress(&mut self, _delta: u64) {}
-
-    fn process_nals(
-        &mut self,
-        parser: &HevcParser,
-        nals: &[NALUnit],
-        chunk: &[u8],
-    ) -> anyhow::Result<()> {
-        if self.cancel.load(Relaxed) {
-            self.failure = Some(Failure::Cancelled);
-            anyhow::bail!("cancelled");
-        }
-        for nal in nals {
-            let written = self.nal(nal.decoded_frame_index, &chunk[nal.start..nal.end]);
-            self.checked(written)?;
-        }
-        let placed = presented(parser, &mut self.seen).and_then(|placed| self.pass.placed(placed));
-        self.checked(placed)?;
-        self.progress.at(self.reading.bytes.load(Relaxed));
-
-        Ok(())
-    }
-
-    fn finalize(&mut self, parser: &HevcParser) -> anyhow::Result<()> {
-        let ended = match self.unit {
-            Some(_) => self.pass.end_unit(),
-            None => Ok(()),
-        };
-        self.checked(ended)?;
-        let placed = presented(parser, &mut self.seen).and_then(|placed| self.pass.placed(placed));
-
-        self.checked(placed)
-    }
-}
-
-impl<W: NalWriter> Driver<'_, W> {
-    /// Hands `data` to the pass, first beginning its access unit `decoded`
-    /// when that is a new one.
-    fn nal(&mut self, decoded: u64, data: Nal) -> Result<(), Failure> {
-        if self.unit != Some(decoded) {
-            if self.unit.is_some() {
-                self.pass.end_unit()?;
-            }
-
-            self.pass.begin_unit(decoded)?;
-            self.unit = Some(decoded);
-        }
-
-        self.pass.nal(data)
-    }
-
-    /// Keeps a failure of the pass for `stream`, and stops the parser on it
-    fn checked(&mut self, result: Result<(), Failure>) -> anyhow::Result<()> {
-        if let Err(failure) = result {
-            self.failure = Some(failure);
-            anyhow::bail!("failed");
-        }
-
-        Ok(())
-    }
-}
-
-/// hevc_parser's walk over a bare stream. With `parse_nals` off it only
-/// splits at the start codes. With it on it also numbers the frames in
-/// display order, and keeps a record of every NAL unit to do so.
-///
-/// A panic in the walk is a stream failure. It reads the first byte of a
-/// NAL unit that has none
-pub(super) fn split(
-    reader: &mut dyn Read,
-    processor: &mut dyn IoProcessor,
-    parse_nals: bool,
-) -> Result<(), Failure> {
-    let opts = HevcProcessorOpts {
-        buffer_frame: false,
-        parse_nals,
-        limit: None,
-        container_opts: None,
-    };
-    let mut hevc = HevcProcessor::new(IoFormat::Raw, opts, CHUNK);
-    match std::panic::catch_unwind(AssertUnwindSafe(|| hevc.process_io(reader, processor))) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(Failure::Stream(error.to_string())),
-        Err(_) => Err(Failure::Stream(
-            "the stream could not be split into NAL units".to_owned(),
-        )),
-    }
-}
-
-/// One pass over the bare stream `input`. The parser numbers the frames
-/// only when the pass needs their display order, since it keeps a record
-/// of every NAL unit to do so
-pub(crate) fn stream<W: NalWriter>(
-    input: &Path,
-    pass: Pass<W>,
-    progress: &mut dyn FnMut(f32),
-    cancel: &AtomicBool,
-) -> Result<(Summary, W), Failure> {
-    let file = File::open(input)?;
-    let len = file.metadata()?.len();
-    let mut reader = Counted::new(BufReader::with_capacity(CHUNK, file));
-    let reading = Arc::clone(&reader.reading);
-    let parse_nals = pass.needs_display_order();
-    let mut driver = Driver {
-        input: input.to_owned(),
-        pass,
-        unit: None,
-        reading: Arc::clone(&reading),
-        progress: Progress::new(len, progress),
-        cancel,
-        failure: None,
-        seen: 0,
-    };
-    let result = split(&mut reader, &mut driver, parse_nals);
-    if let Some(failure) = driver.failure {
-        return Err(failure);
-    }
-    result?;
-    if let Some(error) = reading.error.lock().unwrap().take() {
-        return Err(Failure::Io(error));
-    }
-    let read = reading.bytes.load(Relaxed);
-    if read != len {
-        return Err(Failure::Stream(format!(
-            "the stream ended after {read} of {len} bytes"
-        )));
-    }
-    driver.progress.at(len);
-
-    driver.pass.finish()
+/// The failure of the unit `decoded` for `reason`
+pub(super) fn frame_failure(decoded: u64, reason: &str) -> Failure {
+    Failure::Stream(format!("frame {decoded} in stream order: {reason}"))
 }
 
 #[cfg(test)]
@@ -554,6 +576,7 @@ mod tests {
                 duplicates: 0,
                 unread_seis: 0,
                 repeated: Repeated::default(),
+                grown_under_decoder_model: 0,
             }
         );
         let written = super::super::rpu_info(nals(&out)[4]).unwrap();
@@ -622,6 +645,7 @@ mod tests {
                 duplicates: 1,
                 unread_seis: 0,
                 repeated: Repeated::default(),
+                grown_under_decoder_model: 0,
             }
         );
     }
@@ -639,81 +663,5 @@ mod tests {
         assert_eq!(nals(&out), [SEI_PLAIN, IDR]);
         let (kept, _) = run(&input, None, None);
         assert_eq!(kept, input);
-    }
-
-    #[test]
-    fn an_empty_nal_unit_is_a_stream_failure_and_no_panic() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.hevc");
-        let run = |written: Stream| {
-            std::fs::write(&input, written).unwrap();
-            stream(
-                &input,
-                Pass::new(AnnexBWriter(Vec::new()), None, None),
-                &mut |_| {},
-                &AtomicBool::new(false),
-            )
-        };
-
-        // two start codes in a row
-        let doubled = run(&annex_b(&[IDR, &[], TRAIL]));
-        assert!(
-            matches!(doubled, Err(Failure::Stream(_))),
-            "got: {doubled:?}"
-        );
-        // a start code at the very end
-        let trailing = run(&annex_b(&[IDR, TRAIL, &[]]));
-        assert!(
-            matches!(trailing, Err(Failure::Stream(_))),
-            "got: {trailing:?}"
-        );
-        assert!(run(&annex_b(&[IDR, TRAIL])).is_ok());
-    }
-
-    #[test]
-    fn a_bare_stream_file_is_read_whole_with_its_progress() {
-        let rpu = rpu_nal("transformers");
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.hevc");
-        let mut bytes = Vec::new();
-        for _ in 0..2000 {
-            bytes.extend(annex_b(&[IDR, &rpu, EL, TRAIL, &rpu, EL]));
-        }
-        std::fs::write(&input, &bytes).unwrap();
-
-        let mut seen = Vec::new();
-        let mut out = Vec::new();
-        let writer = AnnexBWriter(&mut out);
-        let pass = Pass::new(writer, target(DvTarget::Profile81).as_ref(), None);
-        let (summary, _) =
-            stream(&input, pass, &mut |p| seen.push(p), &AtomicBool::new(false)).unwrap();
-        assert_eq!(
-            summary,
-            Summary {
-                rpus: 4000,
-                duplicates: 0,
-                unread_seis: 0,
-                repeated: Repeated::default(),
-            }
-        );
-        assert_eq!(kinds(&out).len(), 8000, "the layer is gone");
-        assert!(seen.len() > 2, "more than one chunk: {seen:?}");
-        assert!(seen.windows(2).all(|w| w[0] < w[1]), "climbing: {seen:?}");
-        assert_eq!(seen.last(), Some(&1.0));
-
-        // a cancel is read on the first chunk
-        let mut out = Vec::new();
-        let pass = Pass::new(AnnexBWriter(&mut out), None, None);
-        let cancelled = stream(&input, pass, &mut |_| {}, &AtomicBool::new(true));
-        assert!(matches!(cancelled, Err(Failure::Cancelled)));
-        assert!(out.is_empty());
-
-        let missing = stream(
-            &dir.path().join("none.hevc"),
-            Pass::new(AnnexBWriter(Vec::new()), None, None),
-            &mut |_| {},
-            &AtomicBool::new(false),
-        );
-        assert!(matches!(missing, Err(Failure::Io(_))));
     }
 }

@@ -196,6 +196,7 @@ mod tests {
 
     use super::*;
     use crate::dovi::StreamFormat;
+    use crate::spec::VideoCodec;
     use crate::testing::{Unit, matroska_hevc_timed, rpu_nal};
 
     const IDR: Nal = &[0x26, 0x01, 0xAF];
@@ -259,6 +260,7 @@ mod tests {
         let track = DecodedTrack {
             input: &path,
             format: StreamFormat::Matroska,
+            codec: VideoCodec::Hevc,
             track: None,
             name: "video #0",
             uncropped: true,
@@ -286,6 +288,7 @@ mod tests {
         let track = DecodedTrack {
             input: &path,
             format: StreamFormat::Matroska,
+            codec: VideoCodec::Hevc,
             track: None,
             name: "video #0",
             uncropped: true,

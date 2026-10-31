@@ -1,7 +1,8 @@
 use std::ops::RangeInclusive;
 
-use super::FelUse;
+use super::{FelUse, VideoIntents};
 use crate::backends::ffmpeg::Platform;
+use crate::probe::{ContainerInfo, TrackCommon, VideoTrack};
 
 /// The track encoded anew by ffmpeg
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -95,7 +96,7 @@ impl CodecEncoder {
     }
 }
 
-/// What a video track can be encoded to
+/// A video codec remuxkit encodes to, and reads dynamic metadata out of
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodec {
@@ -123,11 +124,45 @@ impl VideoCodec {
         }
     }
 
-    /// Whether the pass can write RPUs and HDR10+ metadata into the
-    /// codec's frames
-    pub fn carries_dynamic_metadata(self) -> bool {
-        self == VideoCodec::Hevc
+    /// The codec of `video`. ffprobe's codec name answers, and so does the
+    /// container's codec id. `None` for a codec that is neither HEVC nor
+    /// AV1
+    pub fn of(video: &VideoTrack) -> Option<VideoCodec> {
+        VideoCodec::of_common(&video.common)
     }
+
+    /// `VideoCodec::of` for a track's `common` fields
+    pub fn of_common(common: &TrackCommon) -> Option<VideoCodec> {
+        VideoCodec::ALL.into_iter().find(|codec| {
+            common.codec == codec.probe_name()
+                || common.codec_id.as_deref() == Some(codec.codec_id())
+        })
+    }
+
+    /// Whether a Dolby Vision track of the codec can have an enhancement
+    /// layer. Profile 10, AV1's, has none
+    pub fn takes_enhancement_layer(self) -> bool {
+        match self {
+            VideoCodec::Hevc => true,
+            VideoCodec::Av1 => false,
+        }
+    }
+}
+
+/// Whether a video track of `container` can be encoded. Only a Matroska or
+/// an MP4 file's can
+pub(crate) fn encodes_video_of(container: &ContainerInfo) -> bool {
+    container.is_matroska() || container.is_mp4()
+}
+
+/// Whether `set` asks for an encode of a video track of `container`, whose
+/// video takes none (`encodes_video_of`). Validation refuses the encode for
+/// that cause alone. Nothing the job would make of the encode is read
+pub(crate) fn container_refuses_encode(
+    set: Option<&VideoIntents>,
+    container: &ContainerInfo,
+) -> bool {
+    set.is_some_and(|set| set.encode.is_some()) && !encodes_video_of(container)
 }
 
 /// Whether a `pix_fmt` picture stores its chroma at half the width, and
@@ -730,8 +765,23 @@ mod tests {
         let names = VideoCodec::ALL.map(|c| (c.codec_id(), c.probe_name()));
         assert_eq!(names, [("V_MPEGH/ISO/HEVC", "hevc"), ("V_AV1", "av1")]);
         assert_eq!(VideoCodec::ALL.map(|c| c.to_string()), ["HEVC", "AV1"]);
-        let carries = VideoCodec::ALL.map(VideoCodec::carries_dynamic_metadata);
-        assert_eq!(carries, [true, false], "the pass writes into HEVC only");
+    }
+
+    #[test]
+    fn a_tracks_codec_is_named_by_ffprobe_or_by_its_codec_id() {
+        let crate::probe::Track::Video(mut video) = crate::testing::video(0) else {
+            unreachable!("a video track");
+        };
+        let mut coded = |codec: &str, codec_id: Option<&str>| {
+            video.common.codec = codec.to_owned();
+            video.common.codec_id = codec_id.map(str::to_owned);
+            VideoCodec::of(&video)
+        };
+
+        assert_eq!(coded("hevc", None), Some(VideoCodec::Hevc));
+        assert_eq!(coded("av1", None), Some(VideoCodec::Av1));
+        assert_eq!(coded("", Some("V_AV1")), Some(VideoCodec::Av1));
+        assert_eq!(coded("h264", Some("V_MPEG4/ISO/AVC")), None);
     }
 
     #[test]

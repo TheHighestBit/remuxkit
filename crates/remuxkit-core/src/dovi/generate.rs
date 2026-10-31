@@ -361,6 +361,7 @@ mod tests {
 
     use super::super::{Conversion, StreamFormat, convert, rpu_info};
     use super::*;
+    use crate::matroska::MappingEdits;
     use crate::testing::{
         Nal, Unit, hdr10plus_frame, hdr10plus_nal, hdr10plus_sei, matroska_hevc_timed, nals,
     };
@@ -382,7 +383,14 @@ mod tests {
             input,
             format: StreamFormat::Matroska,
             track: None,
+            name: "video #0".to_owned(),
             output: None,
+            output_format: StreamFormat::Raw,
+            mappings: MappingEdits::default(),
+            frame_rate: None,
+            picture: None,
+            muxed_ivf: None,
+            extraction: None,
             dolby_vision: None,
             hdr10plus: None,
             rpu_in: None,

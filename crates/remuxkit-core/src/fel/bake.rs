@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -14,16 +15,16 @@ use crate::backends::ffmpeg::{
     step_encoder,
 };
 use crate::backends::mkvmerge;
-use crate::dovi::{Failure, StreamFormat};
+use crate::dovi::{Failure, StreamFormat, retime_ivf_frames};
 use crate::hdr10plus_measure::{
     FrameMeasurement, GpuMeasuring, MeasuredFiles, MeasuredPicture, write_measured_scenes,
 };
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
 use crate::raw_frames::{
-    self, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep, FrameFormat, FramesFailure,
-    frame_reader, kill_at_cancel, kill_running, lock_child, receive_frames_off_stdout,
-    set_frame_stdout,
+    self, DECODED_CODEC, DecodeFailure, DecodedTrack, DecodedWork, DecodingStep, FrameFormat,
+    FramesFailure, ReceivedFrames, frame_reader, kill_at_cancel, kill_running, lock_child,
+    receive_frames_off_stdout, set_frame_stdout,
 };
 use crate::spec::{CodecEncoder, VideoEncoder};
 use crate::tools::{DecodeOn, ToolProgram};
@@ -50,11 +51,27 @@ pub(crate) struct Bake {
     /// The nanoseconds one frame of the track lasts. `None` when the track
     /// declares no frame rate
     pub(crate) frame_duration: Option<u64>,
+    /// The IVF file of an encode into AV1. `None` for an encode into HEVC
+    pub(crate) ivf: Option<BakedIvf>,
     /// How the bake measures the HDR10+ of the dithered picture, and where
     /// it writes it. `None` when it measures none
     pub(crate) hdr10plus_measurement: Option<BakeMeasurement>,
     /// What encodes the composed picture
     pub(crate) encoder: CodecEncoder,
+}
+
+/// The IVF file a bake into AV1 writes. ffmpeg counts its frames' times in
+/// frames of the rate the composed frames are given, or of 25 fps without
+/// one. The bake gives the frames their own times once the encode ends
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BakedIvf {
+    pub(crate) path: PathBuf,
+    /// The track's frame rate, as `dovi::frame_rate_fraction` gives it
+    pub(crate) declared_rate: Option<(u32, u32)>,
+    /// Whether the file is the track's own extraction, a file the job
+    /// leaves. Scratch for a carry or for the remux is not. An extraction
+    /// warns of the steps its frames leave empty
+    pub(crate) is_extraction: bool,
 }
 
 /// The HDR10+ a bake measures on the picture it encodes
@@ -117,7 +134,7 @@ pub(crate) fn run(
 /// `cancel` is set, the decodes and the encode are killed. A measured bake
 /// measures the dithered frames the encode writes on stdout. The
 /// measurement and the file of the frames' times are written once the
-/// encode has ended
+/// encode has ended. An IVF file's frames take their times then too
 fn bake_track(
     bake: &Bake,
     ffmpeg: &ToolProgram,
@@ -130,6 +147,7 @@ fn bake_track(
     let track = DecodedTrack {
         input: &bake.input,
         format: StreamFormat::Matroska,
+        codec: DECODED_CODEC,
         track: bake.track,
         name: &bake.name,
         uncropped: true,
@@ -167,7 +185,7 @@ fn bake_track(
     let mut times = Vec::new();
     let mut encode_stopped = false;
     let (encoding, encode_ended) = mpsc::channel::<()>();
-    let (composed, killed, log, measured) = thread::scope(|scope| {
+    let (composed, compose_killed, log, measured) = thread::scope(|scope| {
         let child = &child;
         scope.spawn(move || kill_at_cancel(child, cancel, &encode_ended));
         let gpu_encoder = bake.encoder.gpu_ffmpeg_encoder();
@@ -191,7 +209,7 @@ fn bake_track(
                     cancel,
                     &mut measure,
                 );
-                (measurement, files, received.frames, received.killed)
+                ((measurement, files), received)
             })
         });
         // dropped when the bake ends, also by a panic. That ends the watcher
@@ -216,12 +234,12 @@ fn bake_track(
         // the encode ends once its frames do
         drop(stdin);
         // an encode that stopped taking frames is exiting with its own error
-        let killed = composed.is_err() && !encode_stopped && kill_running(child);
+        let compose_killed = composed.is_err() && !encode_stopped && kill_running(child);
 
         let log = log.join().expect("the log reader does not panic");
         let measured =
             measuring.map(|thread| thread.join().expect("the measurement does not panic"));
-        (composed, killed, log, measured)
+        (composed, compose_killed, log, measured)
     });
 
     let code = lock_child(&child).wait()?.code();
@@ -229,25 +247,17 @@ fn bake_track(
         return Err(Failure::Cancelled.into());
     }
 
-    // a measurement that failed, or that killed the encode, says why the
-    // bake stopped
-    let measured = match measured {
-        Some((_, _, Err(FramesFailure::Receiver(failure)), _))
-        | Some((_, _, Err(FramesFailure::Stream(failure)), true)) => return Err(failure.into()),
-        measured => measured,
+    let (measurement, received) = measured.unzip();
+    let ended = BakeEnded {
+        composed,
+        compose_killed,
+        received,
+        code,
     };
-    let killed = killed || measured.as_ref().is_some_and(|(_, _, _, killed)| *killed);
-    // an encode that exited on its own says in its log why the bake stopped
-    if !killed && code != Some(0) {
-        let mut errors = vec![format!("the encode of {} failed", bake.name)];
-        errors.extend(log.errors);
-        return Err(DecodeFailure::Ffmpeg { code, errors });
-    }
-
-    let composed = composed?;
-    let gpu_fallback = match measured {
-        Some((measurement, files, frames, _)) => {
-            write_measurement(&bake.name, measurement, files, frames, &composed)?
+    let (composed, received) = ended.outcome(&bake.name, &log.errors)?;
+    let gpu_fallback = match measurement.zip(received) {
+        Some(((measurement, files), received)) => {
+            write_measurement(&bake.name, measurement, files, received.frames, &composed)?
         }
         None => None,
     };
@@ -259,18 +269,83 @@ fn bake_track(
     }
 
     mkvmerge::write_timestamps(&bake.timestamps, &times, bake.frame_duration)?;
+    let mut empty_steps_warning = None;
+    if let Some(ivf) = &bake.ivf {
+        let mut file = OpenOptions::new().read(true).write(true).open(&ivf.path)?;
+        let empty = retime_ivf_frames(&mut file, ivf.declared_rate, &times)?;
+        let extracted = empty.filter(|_| ivf.is_extraction);
+        empty_steps_warning = extracted.map(|empty| empty.warning(&ivf.path));
+    }
+
     let leading =
         (composed.leading > 0).then(|| leading_frames_warning(&bake.name, composed.leading));
     let warnings = (composed.concealed.into_iter())
         .chain(log.warnings())
         .chain(gpu_fallback)
         .chain(leading)
+        .chain(empty_steps_warning)
         .collect();
 
     Ok(DecodedWork {
         warnings,
         software_fallback: composed.software_fallback,
     })
+}
+
+/// How the parts of a bake ended, once its encode has exited
+struct BakeEnded {
+    /// How the compose ended
+    composed: Result<ComposedTrack, DecodeFailure>,
+    /// Whether the bake killed the running encode once the compose failed
+    compose_killed: bool,
+    /// How the frames the measurement read ended. `None` when the bake
+    /// measures nothing
+    received: Option<ReceivedFrames>,
+    /// The encode's exit code
+    code: Option<i32>,
+}
+
+impl BakeEnded {
+    /// The composed track, and how the frames the measurement read ended.
+    /// Fails as the first part that says why the bake stopped. A compose
+    /// that failed while the encode ran comes first. The bake killed the
+    /// encode then. The kill can cut short the frame the measurement read.
+    /// A measurement that failed, or that killed the encode, comes next. An
+    /// encode that exited on its own with an error comes next. Its failure
+    /// holds `log_errors`, the error lines of its log. The compose's own
+    /// failure comes last. `name` is how a message names the track
+    fn outcome(
+        self,
+        name: &str,
+        log_errors: &VecDeque<String>,
+    ) -> Result<(ComposedTrack, Option<ReceivedFrames>), DecodeFailure> {
+        let composed = match self.composed {
+            Err(failure) if self.compose_killed => return Err(failure),
+            composed => composed,
+        };
+        let received = match self.received {
+            Some(ReceivedFrames {
+                frames: Err(FramesFailure::Receiver(failure)),
+                ..
+            })
+            | Some(ReceivedFrames {
+                frames: Err(FramesFailure::Stream(failure)),
+                killed: true,
+            }) => return Err(failure.into()),
+            received => received,
+        };
+        let killed = received.as_ref().is_some_and(|received| received.killed);
+        if !killed && self.code != Some(0) {
+            let mut errors = vec![format!("the encode of {name} failed")];
+            errors.extend(log_errors.iter().cloned());
+            return Err(DecodeFailure::Ffmpeg {
+                code: self.code,
+                errors,
+            });
+        }
+
+        Ok((composed?, received))
+    }
 }
 
 /// Writes `measurement`, the HDR10+ of the track `name`, to `files`.
@@ -391,7 +466,7 @@ mod tests {
         };
         let output = dir.join("baked.hevc");
         let mut encode_args = bake_args(encode, &probed_source(), P3_1000_HDR10, measured, &output);
-        let params = encode_args.iter().position(|arg| arg == "-x265-params");
+        let params = encode_args.iter().position(|arg| arg == "-x265-params:v:0");
         encode_args[params.unwrap() + 1].push(":lossless=1");
 
         Bake {
@@ -402,11 +477,21 @@ mod tests {
             encode_args,
             timestamps: dir.join("baked.txt"),
             frame_duration: None,
+            ivf: None,
             hdr10plus_measurement: measured.then(|| BakeMeasurement {
                 picture: SOURCE_PICTURE,
                 files: measured_files(dir, "baked"),
             }),
             encoder: encode.codec_encoder(),
+        }
+    }
+
+    /// x265 on the CPU, as `step_encoder` resolves it
+    fn cpu_x265() -> StepEncoder {
+        StepEncoder {
+            device_args: Vec::new(),
+            name: "CPU (x265)".to_owned(),
+            vulkan_quality_level: None,
         }
     }
 
@@ -418,11 +503,7 @@ mod tests {
         let bake = lossless_bake(&source, dir.path(), true);
 
         let not_cancelled = AtomicBool::new(false);
-        let x265 = StepEncoder {
-            device_args: Vec::new(),
-            name: "CPU (x265)".to_owned(),
-            vulkan_quality_level: None,
-        };
+        let x265 = cpu_x265();
         let baked = bake_track(&bake, &ffmpeg, &x265, None, None, &|_| {}, &not_cancelled).unwrap();
         assert_eq!(baked.warnings, Vec::<String>::new());
 
@@ -511,6 +592,128 @@ mod tests {
         assert_eq!(timestamps.lines().collect::<Vec<_>>(), expected);
     }
 
+    #[test]
+    fn a_measured_bake_whose_compose_fails_fails_as_the_compose() {
+        let ffmpeg = testing::ffmpeg();
+        let dir = tempfile::tempdir().unwrap();
+        let source = DualLayerSource::write(&ffmpeg, dir.path());
+        let short_el = dir.path().join("short-el.mkv");
+        source.write_without_last_el(&short_el);
+        let not_cancelled = AtomicBool::new(false);
+        let failure_text = |failed| match failed {
+            Err(DecodeFailure::Pass(Failure::Stream(reason))) => reason,
+            Err(DecodeFailure::Pass(failure)) => panic!("not a stream's failure: {failure:?}"),
+            Err(DecodeFailure::Ffmpeg { errors, .. }) => panic!("ffmpeg failed: {errors:?}"),
+            Ok(()) => panic!("the bake did not fail"),
+        };
+
+        // the compose alone
+        let track = DecodedTrack {
+            input: &short_el,
+            ..source.track()
+        };
+        let mut taken = |_, _: &[u8]| Ok(());
+        let composed = compose_track(
+            &ffmpeg,
+            &track,
+            BL_SIZE,
+            None,
+            &not_cancelled,
+            &|_| {},
+            &mut taken,
+        );
+        let compose_failure = failure_text(composed.map(|_| ()));
+
+        // the bake kills its encode once the compose fails. The compose says
+        // why the bake stopped
+        let bake = Bake {
+            input: short_el.clone(),
+            ..lossless_bake(&source, dir.path(), true)
+        };
+        let x265 = cpu_x265();
+        let baked = bake_track(&bake, &ffmpeg, &x265, None, None, &|_| {}, &not_cancelled);
+        assert_eq!(failure_text(baked.map(|_| ())), compose_failure);
+    }
+
+    #[test]
+    fn a_bake_fails_as_the_first_of_its_parts_that_says_why_it_stopped() {
+        let log_errors = VecDeque::from(["Conversion failed!".to_owned()]);
+        let outcome = |ended: BakeEnded| match ended.outcome("video #0", &log_errors) {
+            Ok((composed, received)) => {
+                let measured = received.map(|received| received.frames.ok());
+                format!("{} frames composed, {measured:?} measured", composed.frames)
+            }
+            Err(DecodeFailure::Pass(Failure::Stream(reason))) => reason,
+            Err(DecodeFailure::Pass(failure)) => panic!("not a stream's failure: {failure:?}"),
+            Err(DecodeFailure::Ffmpeg { code, errors }) => {
+                format!("exit {code:?}: {}", errors.join(" / "))
+            }
+        };
+        let ended = |composed, compose_killed, received, code| BakeEnded {
+            composed,
+            compose_killed,
+            received,
+            code,
+        };
+        let stream = |reason: &str| Failure::Stream(reason.to_owned());
+        let composed = || {
+            Ok(ComposedTrack {
+                frames: 48,
+                leading: 0,
+                concealed: Vec::new(),
+                software_fallback: false,
+            })
+        };
+        let el_ended = || Err(DecodeFailure::Pass(stream("the EL ended")));
+        let cut_short = |killed| {
+            Some(ReceivedFrames {
+                frames: Err(FramesFailure::Stream(stream("the last frame is cut short"))),
+                killed,
+            })
+        };
+        let measured = Some(ReceivedFrames {
+            frames: Ok(48),
+            killed: false,
+        });
+        let encode_failed = "exit Some(1): the encode of video #0 failed / Conversion failed!";
+
+        // the bake killed the encode once the compose failed. The kill cut
+        // short the frame the measurement read, and the measurement found the
+        // encode still running and killed it too. The compose says why
+        let killed_by_the_compose = ended(el_ended(), true, cut_short(true), Some(1));
+        assert_eq!(outcome(killed_by_the_compose), "the EL ended");
+        // an encode that exited on its own before the compose failed says
+        // why in its log
+        let exited = ended(el_ended(), false, cut_short(false), Some(1));
+        assert_eq!(outcome(exited), encode_failed);
+        // a measurement that failed, or that killed the encode, says why
+        let killed_by_the_measurement = ended(composed(), false, cut_short(true), Some(1));
+        assert_eq!(
+            outcome(killed_by_the_measurement),
+            "the last frame is cut short"
+        );
+        let receiver = Some(ReceivedFrames {
+            frames: Err(FramesFailure::Receiver(stream("the GPU failed"))),
+            killed: false,
+        });
+        assert_eq!(
+            outcome(ended(composed(), false, receiver, Some(0))),
+            "the GPU failed"
+        );
+        // then an encode that failed on its own, then the compose
+        assert_eq!(
+            outcome(ended(composed(), false, None, Some(1))),
+            encode_failed
+        );
+        assert_eq!(
+            outcome(ended(el_ended(), false, None, Some(0))),
+            "the EL ended"
+        );
+
+        let done = ended(composed(), false, measured, Some(0));
+        assert_eq!(outcome(done), "48 frames composed, Some(Some(48)) measured");
+    }
+
     #[tokio::test]
     async fn a_failed_encode_fails_the_job_as_ffmpegs_and_an_unread_source_as_the_encodes() {
         let ffmpeg = testing::ffmpeg();
@@ -527,7 +730,7 @@ mod tests {
 
         let mut unknown_preset = lossless_bake(&source, dir.path(), false);
         let args = &mut unknown_preset.encode_args;
-        let preset = args.iter().position(|arg| arg == "-preset").unwrap() + 1;
+        let preset = args.iter().position(|arg| arg == "-preset:v:0").unwrap() + 1;
         args[preset] = "not-a-preset".into();
         let failed = outcome(unknown_preset.clone()).await;
         let Err(JobError::Failed { errors, .. }) = failed else {

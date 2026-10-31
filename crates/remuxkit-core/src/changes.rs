@@ -11,8 +11,9 @@ use crate::span::{Line, Part, Role, Span};
 use crate::spec::{
     self, AudioEncode, AudioIntents, Destination, Edit, ExtractRef, Extraction, Hdr10Plus,
     HdrMetadataFiles, Intents, Preset, RemuxSpec, RpuSource, TrackFlag, TrackRef, TrackSelection,
-    VideoEncode, VideoIntents, attachment_name, bakes_fel, derived_baseline, has_hdr10plus,
-    kbps_label, kept_values, quality_label, starting_rpu,
+    VideoEncode, VideoIntents, WrittenInto, attachment_name, bakes_fel, derived_baseline,
+    gains_record, has_hdr10plus, implied_dolby_vision, kbps_label, kept_values, output_codec,
+    quality_label, rpu_of_source, rpus_without_record, starting_rpu,
 };
 
 /// How the output differs from the source
@@ -335,122 +336,7 @@ impl Change {
                 ..
             } => {
                 let line = line.subject(*kind, *track).joiner(" ");
-                let none = || "none".to_owned();
-                match change {
-                    TransformChange::DolbyVision {
-                        from,
-                        from_layer,
-                        to,
-                        to_layer,
-                    } => {
-                        // the layers are named when they are what changes
-                        let layered = to == from;
-                        let was = from
-                            .map_or_else(none, |p| dolby_vision(p, from_layer.filter(|_| layered)));
-                        let becomes =
-                            to.map_or_else(none, |p| dolby_vision(p, to_layer.filter(|_| layered)));
-                        line.verb("Dolby Vision")
-                            .joiner(": ")
-                            .span(Role::DolbyVision, format!("{was} → {becomes}"))
-                    }
-                    TransformChange::RpuSource(source) => {
-                        let line = line.verb("RPU").joiner(": ");
-                        match source {
-                            RpuSource::Track => line.text("the track's own"),
-                            RpuSource::File(path) => line.text(format!("from {}", file_name(path))),
-                            RpuSource::Hdr10Plus { peak, file } => {
-                                let from = file
-                                    .as_deref()
-                                    .map_or_else(|| "HDR10+".to_owned(), file_name);
-                                line.text(format!("from {from}"))
-                                    .joiner(" · ")
-                                    .quiet(peak.to_string())
-                            }
-                            RpuSource::MeasuredHdr10Plus { peak } => line
-                                .text("from measured HDR10+")
-                                .joiner(" · ")
-                                .quiet(peak.to_string()),
-                        }
-                    }
-                    TransformChange::ActiveArea { from, to } => line
-                        .verb("active area")
-                        .joiner(": ")
-                        .text(format!("{} → {}", from.map_or_else(none, area), area(*to))),
-                    TransformChange::Level6 { from, to } => {
-                        line.verb("L6").joiner(": ").text(format!(
-                            "{} → {}",
-                            from.as_ref().map_or_else(none, level6),
-                            level6(to)
-                        ))
-                    }
-                    TransformChange::CmVersion { from, to } => line
-                        .verb("CM")
-                        .joiner(": ")
-                        .text(format!("{} → {}", cm(*from), cm(*to))),
-                    TransformChange::Hdr10Plus(Hdr10Plus::Drop) => {
-                        line.verb("HDR10+").joiner(": ").span(Role::Hdr, "dropped")
-                    }
-                    TransformChange::Hdr10Plus(Hdr10Plus::File(path)) => line
-                        .verb("HDR10+")
-                        .joiner(": ")
-                        .text(format!("from {}", file_name(path))),
-                    TransformChange::Hdr10Plus(Hdr10Plus::Measured) => {
-                        line.verb("HDR10+").joiner(": ").span(Role::Hdr, "measured")
-                    }
-                    TransformChange::TrackSync(sync) => {
-                        line.verb("sync").joiner(": ").text(sync.to_string())
-                    }
-                    // both codecs in ffprobe's names, as `probe` prints them
-                    TransformChange::AudioEncode { from, to } => line
-                        .verb("encode")
-                        .joiner(": ")
-                        .span(Role::Strong, from.as_str())
-                        .joiner(" ")
-                        .text("→")
-                        .joiner(" ")
-                        .span(Role::Strong, to.codec.probe_name())
-                        .maybe(to.bitrate_kbps, |line, kbps| {
-                            line.joiner(" · ").quiet(kbps_label(kbps))
-                        })
-                        .maybe(to.downmix, |line, downmix| {
-                            line.joiner(" · ").quiet(downmix.to_string())
-                        }),
-                    TransformChange::VideoEncode {
-                        from,
-                        to,
-                        cropped,
-                        scaled,
-                        baked,
-                    } => line
-                        .verb("encode")
-                        .joiner(": ")
-                        .span(Role::Strong, from.as_str())
-                        .joiner(" ")
-                        .text("→")
-                        .joiner(" ")
-                        .span(Role::Strong, to.codec.probe_name())
-                        .maybe(
-                            to.encoder.on_gpu().then_some(to.encoder.label()),
-                            |line, encoder| line.joiner(" · ").quiet(encoder),
-                        )
-                        .joiner(" · ")
-                        .quiet(quality_label(to))
-                        .maybe(to.preset, |line, preset| {
-                            line.joiner(" · ").quiet(preset_label(preset))
-                        })
-                        .maybe(to.parallelism, |line, level| {
-                            line.joiner(" · ").quiet(format!("parallelism {level}"))
-                        })
-                        .maybe(*cropped, |line, (width, height)| {
-                            line.joiner(" · ").quiet(format!("crop {width}×{height}"))
-                        })
-                        .maybe(*scaled, |line, (width, height)| {
-                            line.joiner(" · ").quiet(format!("{width}×{height}"))
-                        })
-                        .maybe(baked.then_some(()), |line, ()| {
-                            line.joiner(" · ").quiet("FEL baked")
-                        }),
-                }
+                change.spans().into_iter().fold(line, Line::push)
             }
             Change::Extract {
                 track,
@@ -518,6 +404,131 @@ impl Change {
     }
 }
 
+impl TransformChange {
+    /// The change's part of its track's line, after the track: the verb and
+    /// what changes
+    pub fn spans(&self) -> Vec<Span> {
+        let line = Line::new();
+        let none = || "none".to_owned();
+        match self {
+            TransformChange::DolbyVision {
+                from,
+                from_layer,
+                to,
+                to_layer,
+            } => {
+                // the layers are named when they are what changes
+                let layered = to == from;
+                let was = from.map_or_else(none, |p| {
+                    profile_and_layer(p, from_layer.filter(|_| layered))
+                });
+                let becomes =
+                    to.map_or_else(none, |p| profile_and_layer(p, to_layer.filter(|_| layered)));
+                line.verb("Dolby Vision")
+                    .joiner(": ")
+                    .span(Role::DolbyVision, format!("{was} → {becomes}"))
+            }
+            TransformChange::RpuSource(source) => {
+                let line = line.verb("RPU").joiner(": ");
+                match source {
+                    RpuSource::Track => line.text("the track's own"),
+                    RpuSource::File(path) => line.text(format!("from {}", file_name(path))),
+                    RpuSource::Hdr10Plus { peak, file } => {
+                        let from = file
+                            .as_deref()
+                            .map_or_else(|| "HDR10+".to_owned(), file_name);
+                        line.text(format!("from {from}"))
+                            .joiner(" · ")
+                            .quiet(peak.to_string())
+                    }
+                    RpuSource::MeasuredHdr10Plus { peak } => line
+                        .text("from measured HDR10+")
+                        .joiner(" · ")
+                        .quiet(peak.to_string()),
+                }
+            }
+            TransformChange::ActiveArea { from, to } => line
+                .verb("active area")
+                .joiner(": ")
+                .text(format!("{} → {}", from.map_or_else(none, area), area(*to))),
+            TransformChange::Level6 { from, to } => line.verb("L6").joiner(": ").text(format!(
+                "{} → {}",
+                from.as_ref().map_or_else(none, level6),
+                level6(to)
+            )),
+            TransformChange::CmVersion { from, to } => {
+                line.verb("CM")
+                    .joiner(": ")
+                    .text(format!("{} → {}", cm(*from), cm(*to)))
+            }
+            TransformChange::Hdr10Plus(Hdr10Plus::Drop) => {
+                line.verb("HDR10+").joiner(": ").span(Role::Hdr, "dropped")
+            }
+            TransformChange::Hdr10Plus(Hdr10Plus::File(path)) => line
+                .verb("HDR10+")
+                .joiner(": ")
+                .text(format!("from {}", file_name(path))),
+            TransformChange::Hdr10Plus(Hdr10Plus::Measured) => {
+                line.verb("HDR10+").joiner(": ").span(Role::Hdr, "measured")
+            }
+            TransformChange::TrackSync(sync) => {
+                line.verb("sync").joiner(": ").text(sync.to_string())
+            }
+            // both codecs in ffprobe's names, as `probe` prints them
+            TransformChange::AudioEncode { from, to } => line
+                .verb("encode")
+                .joiner(": ")
+                .span(Role::Strong, from.as_str())
+                .joiner(" ")
+                .text("→")
+                .joiner(" ")
+                .span(Role::Strong, to.codec.probe_name())
+                .maybe(to.bitrate_kbps, |line, kbps| {
+                    line.joiner(" · ").quiet(kbps_label(kbps))
+                })
+                .maybe(to.downmix, |line, downmix| {
+                    line.joiner(" · ").quiet(downmix.to_string())
+                }),
+            TransformChange::VideoEncode {
+                from,
+                to,
+                cropped,
+                scaled,
+                baked,
+            } => line
+                .verb("encode")
+                .joiner(": ")
+                .span(Role::Strong, from.as_str())
+                .joiner(" ")
+                .text("→")
+                .joiner(" ")
+                .span(Role::Strong, to.codec.probe_name())
+                .maybe(
+                    to.encoder.on_gpu().then_some(to.encoder.label()),
+                    |line, encoder| line.joiner(" · ").quiet(encoder),
+                )
+                .joiner(" · ")
+                .quiet(quality_label(to))
+                .maybe(to.preset, |line, preset| {
+                    line.joiner(" · ").quiet(preset_label(preset))
+                })
+                .maybe(to.parallelism, |line, level| {
+                    line.joiner(" · ").quiet(format!("parallelism {level}"))
+                })
+                .maybe(*cropped, |line, (width, height)| {
+                    line.joiner(" · ").quiet(format!("crop {width}×{height}"))
+                })
+                .maybe(*scaled, |line, (width, height)| {
+                    line.joiner(" · ").quiet(format!("{width}×{height}"))
+                })
+                .maybe(baked.then_some(()), |line, ()| {
+                    line.joiner(" · ").quiet("FEL baked")
+                }),
+        }
+        .finish()
+    }
+}
+
 /// The pieces a change line is made of
 impl Line {
     /// The class word of the subject
@@ -567,12 +578,13 @@ fn quoted(s: &Option<String>) -> String {
 pub fn profile(profile: DvProfile) -> String {
     match profile {
         DvProfile::P8 { compat_id } => format!("P8.{compat_id}"),
+        DvProfile::P10 { compat_id } => format!("P10.{compat_id}"),
         other => other.to_string(),
     }
 }
 
 /// `P7 FEL`, or the profile alone without a layer
-fn dolby_vision(p: DvProfile, layer: Option<Enhancement>) -> String {
+pub fn profile_and_layer(p: DvProfile, layer: Option<Enhancement>) -> String {
     match layer {
         Some(layer) => format!("{} {}", profile(p), enhancement(layer)),
         None => profile(p),
@@ -658,7 +670,14 @@ fn transform_changes(
     if let Some(set) = intents.video()
         && let Some(video) = probe.video(track.id)
     {
-        changes.extend(video_changes(set, video, &probe.container, files));
+        let written_into = spec.written_into(track);
+        changes.extend(video_changes(
+            set,
+            video,
+            &probe.container,
+            files,
+            written_into,
+        ));
     }
 
     changes
@@ -675,12 +694,18 @@ fn transform_changes(
 
 /// What the set intents do to `video`, the track as the probe saw it.
 /// `container` is the file the track is in. `files` holds what a picked
-/// RPU and/or HDR10+ file was read to hold
+/// RPU and/or HDR10+ file was read to hold. `written_into` is the file
+/// that holds the output's copy of the track. An encode without a Dolby
+/// Vision intent gets the line of the pass it implies
+/// (`implied_dolby_vision`), such as P8.1 → P10.1 into AV1. A bare stream's
+/// track whose RPUs have no record gets the line of the record a Matroska
+/// file gives it (`recorded_by_the_mux`), such as P10 → P10.1
 fn video_changes(
     set: &VideoIntents,
     video: &VideoTrack,
     container: &ContainerInfo,
     files: &HdrMetadataFiles,
+    written_into: WrittenInto,
 ) -> Vec<TransformChange> {
     let mut changes = Vec::new();
 
@@ -697,8 +722,19 @@ fn video_changes(
             baked: bakes_fel(to, video, container),
         });
     }
-    if let Some(dv) = &set.dolby_vision {
-        let from = video.hdr.dolby_vision_profile();
+    let into_webm = written_into == WrittenInto::Webm;
+    let implied = implied_dolby_vision(video, set, container, into_webm);
+    let gained = recorded_by_the_mux(video, set, container, written_into);
+    let dolby_vision = (set.dolby_vision.as_ref())
+        .or(implied.as_ref())
+        .or(gained.as_ref());
+    if let Some(dv) = dolby_vision {
+        // a track without a record names no compatibility id. An output
+        // that gives it none names it after its RPUs
+        let from = match rpus_without_record(video) && !gains_record(video, written_into) {
+            true => rpu_of_source(&RpuSource::Track, video, files).1,
+            false => video.hdr.dolby_vision_profile(),
+        };
 
         // there is nothing true to print of a file that was not read, and
         // `validate` reports why
@@ -706,7 +742,8 @@ fn video_changes(
 
         if let Some(profile) = profile {
             let from_layer = video.rpu.and_then(|r| r.enhancement);
-            let to = dv.target.profile(profile);
+            let codec = output_codec(video, set.encode);
+            let to = dv.target.output_profile(profile, codec, video);
             let to_layer = dv.target.enhancement(rpu.and_then(|r| r.enhancement));
             if (from, from_layer) != (to, to_layer) {
                 changes.push(TransformChange::DolbyVision {
@@ -750,6 +787,44 @@ fn video_changes(
     }
 
     changes
+}
+
+/// The Dolby Vision pass a bare stream's track takes in a Matroska file
+/// without a Dolby Vision intent of `set`, when its RPUs have no record.
+/// Its RPUs are kept, and the file gains their record: mkvmerge writes one
+/// over a bare HEVC stream, and the pass over an IVF file's track writes
+/// one. `container` is the file the track is in. `written_into` is the
+/// file that holds the output's copy of the track
+fn recorded_by_the_mux(
+    video: &VideoTrack,
+    set: &VideoIntents,
+    container: &ContainerInfo,
+    written_into: WrittenInto,
+) -> Option<spec::DolbyVision> {
+    let recorded = set.dolby_vision.is_none()
+        && set.encode.is_none()
+        && container.is_bare_stream()
+        && gains_record(video, written_into);
+
+    recorded.then(spec::DolbyVision::default)
+}
+
+/// The Dolby Vision line of what the set intents do to `video`, as CHANGES
+/// prints it. `None` when the profile and the layer stay. `None` too while
+/// the RPUs the pass starts from are unknown, such as a file not yet read.
+/// `container` is the file the track is in. `files` holds what a picked
+/// RPU and/or HDR10+ file was read to hold. `written_into` is the file
+/// that holds the output's copy of the track (`RemuxSpec::written_into`)
+pub fn dolby_vision_change(
+    set: &VideoIntents,
+    video: &VideoTrack,
+    container: &ContainerInfo,
+    files: &HdrMetadataFiles,
+    written_into: WrittenInto,
+) -> Option<TransformChange> {
+    video_changes(set, video, container, files, written_into)
+        .into_iter()
+        .find(|change| matches!(change, TransformChange::DolbyVision { .. }))
 }
 
 /// Calculates the differences between the sources and the resulting
@@ -943,7 +1018,10 @@ fn transform_and_extraction_changes(
     file_size: Option<u64>,
 ) -> Vec<Change> {
     let mut out = Vec::new();
-    if let Some(intents) = spec.transform(track) {
+    // a video track without a transform may still gain a record
+    let unset = Intents::Video(VideoIntents::default());
+    let video = (kind == TrackKind::Video).then_some(&unset);
+    if let Some(intents) = spec.transform(track).or(video) {
         let selected = spec.tracks.iter().any(|t| t.track_ref() == track);
         let kept = selected && matches!(spec.destination, Destination::NewFile { .. });
         let probe = &context.sources[track.source];
@@ -1069,7 +1147,10 @@ mod tests {
         ActiveArea, AttachmentSelection, CmVersion, DolbyVision, DvTarget, Hdr10Plus, PeakSource,
         RpuSource, SubtitleIntents, TrackSync, TrackTransform, VideoEncoder, VideoIntents,
     };
-    use crate::testing::{attachment, audio, hdr10, info, plan_context, subtitle, video};
+    use crate::testing::{
+        as_av1_track, attachment, audio, hdr10, info, matroska_info, plan_context, subtitle,
+        svt_av1_encode, video, wide_pq_dolby_vision, x265_encode,
+    };
     use std::path::PathBuf;
     use std::slice::from_ref;
 
@@ -2545,5 +2626,185 @@ mod tests {
             }
         ));
         assert!(!alone[0].needs_remux());
+    }
+
+    #[test]
+    fn the_dolby_vision_line_names_the_profile_of_the_outputs_codec() {
+        let encoded_to = |encode: VideoEncode, target: Option<DvTarget>| VideoIntents {
+            dolby_vision: target.map(|target| DolbyVision {
+                target,
+                ..DolbyVision::default()
+            }),
+            hdr10plus: None,
+            encode: Some(encode),
+        };
+        // the profiles of each Dolby Vision line of `s`
+        let profiles = |s: &RemuxSpec, probe: &MediaInfo| -> Vec<_> {
+            let lines = changes(s, &plan_context(probe)).into_iter();
+            lines
+                .filter_map(|change| match change {
+                    Change::Transform {
+                        change: TransformChange::DolbyVision { from, to, .. },
+                        ..
+                    } => Some((from, to)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let into = |output: &str, probe: &MediaInfo, video: VideoIntents| {
+            let mut s = RemuxSpec::keeping_all(probe, "in.mkv", output);
+            s.transforms.push(TrackTransform {
+                track: TrackRef::input(0),
+                intents: Intents::Video(video),
+            });
+            profiles(&s, probe)
+        };
+        let (hevc, av1) = (x265_encode(), svt_av1_encode());
+        let p81 = DvProfile::P8 { compat_id: 1 };
+        let p10 = |compat_id| Some(DvProfile::P10 { compat_id });
+        let wide = |profile, rpu_profile, layer| {
+            matroska_info(vec![wide_pq_dolby_vision(0, profile, rpu_profile, layer)])
+        };
+        let single_layer = wide(p81, 8, None);
+        let p5 = wide(DvProfile::P5, 5, None);
+        let fel = wide(DvProfile::P7, 7, Some(Enhancement::Fel));
+
+        // an AV1 encode with no Dolby Vision intent changes the profile the
+        // record names. An HEVC encode changes nothing
+        let plain = |probe, encode| into("out.mkv", probe, encoded_to(encode, None));
+        assert_eq!(plain(&single_layer, av1), [(Some(p81), p10(1))]);
+        assert_eq!(plain(&p5, av1), [(Some(DvProfile::P5), p10(0))]);
+        assert_eq!(plain(&single_layer, hevc), []);
+
+        // a conversion names the profile of the output's codec
+        let to_81 = |encode| {
+            into(
+                "out.mkv",
+                &fel,
+                encoded_to(encode, Some(DvTarget::Profile81)),
+            )
+        };
+        assert_eq!(to_81(av1), [(Some(DvProfile::P7), p10(1))]);
+        assert_eq!(to_81(hevc), [(Some(DvProfile::P7), Some(p81))]);
+
+        // profile 7 RPUs stay P7 in AV1, which holds no enhancement layer,
+        // so the lines are HEVC's. Validation refuses them
+        for target in [None, Some(DvTarget::Mel)] {
+            let lines = |encode| into("out.mkv", &fel, encoded_to(encode, target));
+            assert_eq!(lines(av1), lines(hevc), "{target:?}");
+        }
+
+        // an AV1 encode into WebM leaves the track's own RPUs out, as a
+        // removal does
+        let webm = into("out.webm", &single_layer, encoded_to(av1, None));
+        assert_eq!(webm, [(Some(p81), None)]);
+    }
+
+    #[test]
+    fn a_track_without_a_record_is_named_after_its_rpus_where_none_is_written() {
+        // P10.1 RPUs in an IVF file, and P8.1 RPUs in a bare HEVC stream.
+        // Neither holds a record
+        let mut ivf = info(vec![wide_pq_dolby_vision(0, DvProfile::Other(10), 8, None)]);
+        ivf.container.format = Some("ivf".to_owned());
+        let Track::Video(video) = &mut ivf.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        as_av1_track(video);
+        let mut hevc = info(vec![wide_pq_dolby_vision(0, DvProfile::Other(8), 8, None)]);
+        hevc.container.format = Some("hevc".to_owned());
+        let track = TrackRef::input(0);
+        let lines = |probe: &MediaInfo, destination: Destination, target| {
+            let extracted = destination == Destination::Untouched;
+            let mut s = RemuxSpec::keeping_all_to(probe, "in.video", destination);
+            let dolby_vision = DolbyVision {
+                target,
+                active_area: (target == DvTarget::Keep).then_some(ActiveArea::Crop),
+                ..DolbyVision::default()
+            };
+            s.transforms.push(TrackTransform {
+                track,
+                intents: Intents::Video(VideoIntents {
+                    dolby_vision: Some(dolby_vision),
+                    ..VideoIntents::default()
+                }),
+            });
+            if extracted {
+                s.extracts.push(Extraction::track(track, "out.video"));
+            }
+            let changes = changes(&s, &plan_context(probe)).into_iter();
+            let profiles = changes.filter_map(|change| match change {
+                Change::Transform {
+                    change: TransformChange::DolbyVision { from, to, .. },
+                    ..
+                } => Some((from, to)),
+                _ => None,
+            });
+
+            profiles.collect::<Vec<_>>()
+        };
+
+        for (probe, unrecorded, recorded) in [
+            (&ivf, DvProfile::Other(10), DvProfile::P10 { compat_id: 1 }),
+            (&hevc, DvProfile::Other(8), DvProfile::P8 { compat_id: 1 }),
+        ] {
+            // muxed into Matroska, the track gains the record of its RPUs
+            let muxed = Destination::new_file("out.mkv");
+            let gained = (Some(unrecorded), Some(recorded));
+            assert_eq!(lines(probe, muxed, DvTarget::Keep), [gained]);
+            // written into a file of its own, it gains none, and its profile
+            // stays
+            let alone = Destination::Untouched;
+            assert_eq!(lines(probe, alone.clone(), DvTarget::Keep), []);
+            let removed = (Some(recorded), None);
+            assert_eq!(lines(probe, alone, DvTarget::Removed), [removed]);
+        }
+    }
+
+    #[test]
+    fn a_bare_stream_without_a_record_kept_in_matroska_names_the_record_it_gains() {
+        let unrecorded = |format: &str, profile, av1| {
+            let mut probe = info(vec![wide_pq_dolby_vision(0, profile, 8, None)]);
+            probe.container.format = Some(format.to_owned());
+            let Track::Video(video) = &mut probe.tracks[0] else {
+                unreachable!("track 0 is the video");
+            };
+            if av1 {
+                as_av1_track(video);
+            }
+            probe
+        };
+        let lines = |probe: &MediaInfo, output: &str| {
+            let spec = RemuxSpec::keeping_all(probe, "in.video", output);
+            let changes = changes(&spec, &plan_context(probe)).into_iter();
+            let profiles = changes.filter_map(|change| match change {
+                Change::Transform {
+                    change: TransformChange::DolbyVision { from, to, .. },
+                    ..
+                } => Some((from, to)),
+                _ => None,
+            });
+
+            profiles.collect::<Vec<_>>()
+        };
+        let ivf = unrecorded("ivf", DvProfile::Other(10), true);
+        let hevc = unrecorded("hevc", DvProfile::Other(8), false);
+
+        // the pass over the IVF file's track writes the record of its RPUs,
+        // and mkvmerge writes one over the HEVC stream's
+        let p10_1 = (
+            Some(DvProfile::Other(10)),
+            Some(DvProfile::P10 { compat_id: 1 }),
+        );
+        assert_eq!(lines(&ivf, "out.mkv"), [p10_1]);
+        let p8_1 = (
+            Some(DvProfile::Other(8)),
+            Some(DvProfile::P8 { compat_id: 1 }),
+        );
+        assert_eq!(lines(&hevc, "out.mkv"), [p8_1]);
+        // a WebM file holds no record
+        assert_eq!(lines(&ivf, "out.webm"), []);
+        // a Matroska file's track kept as it is gets no pass, and no record
+        let matroska = unrecorded("matroska,webm", DvProfile::Other(8), false);
+        assert_eq!(lines(&matroska, "out.mkv"), []);
     }
 }

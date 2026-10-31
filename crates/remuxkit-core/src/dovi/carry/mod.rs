@@ -1,34 +1,42 @@
 #[cfg(test)]
+mod av1_patch_tests;
+#[cfg(test)]
 pub(super) mod carry_tests;
+mod scratch;
 mod spliced;
 #[cfg(test)]
 mod spliced_tests;
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use hevc_parser::hevc::{NAL_SEI_PREFIX, NAL_SPS, NAL_UNSPEC62, NALUnit};
 
-use super::convert::{Pass, Summary};
+use super::convert::{Pass, Summary, frame_failure};
 use super::display_order::{Placed, Timestamps, display_numbers, is_irap};
 use super::extract::{Extracts, Repeated};
 use super::inject::Injection;
-use super::matroska::{Source, with_parameter_sets};
+use super::ivf::{IvfUnitWriter, ivf_file, ivf_picture};
+use super::matroska::{Av1Source, Source, with_parameter_sets};
+use super::obu::{self, DynamicMetadata, MetadataEdit, SequenceHeader, UnitEdits};
 use super::rpu::PictureChange;
 use super::sei::Sei;
-use super::sps;
-use super::writer::{AnnexBWriter, NalWriter};
+use super::t35::Av1RpuSize;
+use super::writer::{AnnexBWriter, UnitTime, UnitWriter};
 use super::{
-    CHUNK, Failure, Nal, NalBuf, Progress, Unit, plural, require_rpus, sei, summary_warnings,
+    CHUNK, Failure, Nal, NalBuf, ObuBuf, Progress, StreamFormat, TemporalUnit, TemporalUnitBuf,
+    Unit, clock_text, plural, require_rpus, sei, sps, summary_warnings, t35,
 };
 use crate::backends::ffmpeg::leading_frames_warning;
 use crate::backends::mkvmerge::{nearest_millis, write_timestamps};
 use crate::gpu_stream::{GpuStreamPatch, SpsColour};
-use crate::spec::{DolbyVision, Hdr10Plus};
+use crate::matroska::BlockAdditionMapping;
+use crate::spec::{DolbyVision, DvTarget, Hdr10Plus, VideoCodec};
 
+pub(crate) use scratch::carry;
 pub(crate) use spliced::{SplicedCarry, SplicedGpuStreamPatch};
 
 /// What the pass carries across the encode of one track. ffmpeg encodes
@@ -40,26 +48,46 @@ pub(crate) struct Carry {
     pub(crate) source: PathBuf,
     /// The source track's number there
     pub(crate) track: u64,
+    /// The codec of the source frames
+    pub(crate) source_codec: VideoCodec,
     /// How a message names the track: `video #0`
     pub(crate) name: String,
     /// The nanoseconds one frame of the source track lasts. `None` when
     /// the track declares no frame rate
     pub(crate) frame_duration: Option<u64>,
+    /// The source track's frame rate, as a numerator and a denominator. An
+    /// IVF output counts its frames' times in it when the frames lie on its
+    /// steps. `None` when the track declares none
+    pub(crate) frame_rate: Option<(u32, u32)>,
     /// The scratch Matroska file that holds the encode, and the encoded
     /// track's number there. `None` in the copy, which hands the frames over
     pub(crate) encoded: Option<(PathBuf, u64)>,
     /// When the source file starts, in nanoseconds, for a carry that reads
     /// a scratch file. 0 in the copy, whose feed keeps the source's times
     pub(crate) file_start: u64,
-    /// The bare stream written. `None` in the copy
+    /// The stream written. `None` in the copy
     pub(crate) output: Option<PathBuf>,
+    /// How the carried frames are stored. In the copy they go into its
+    /// Matroska output. Outside it, a Matroska stream is a copy of the
+    /// encode's scratch file with the encoded track alone
+    pub(crate) output_format: StreamFormat,
     /// The file of the written frames' times, for mkvmerge. `None` in the
-    /// copy, and when mkvmerge does not read the bare stream
+    /// copy, and when mkvmerge does not read the stream written
     pub(crate) timestamps: Option<PathBuf>,
+    /// The encoded track's own extraction, written as IVF beside a Matroska
+    /// copy of the encode. It is the IVF the carry writes of the track
+    /// extracted alone. `None` without such a copy
+    pub(crate) extraction: Option<PathBuf>,
     /// How the RPUs are converted on the way. `None` writes them as they
     /// are
     pub(crate) dolby_vision: Option<DolbyVision>,
     pub(crate) hdr10plus: Option<Hdr10Plus>,
+    /// The codec of the encoded frames
+    pub(crate) codec: VideoCodec,
+    /// The block addition mappings of the encoded track: the Dolby Vision
+    /// record of the RPUs the carry writes. mkvmerge makes the record of a
+    /// bare HEVC stream itself
+    pub(crate) mappings: Vec<BlockAdditionMapping>,
     /// Whether the carry only adds metadata the source track lacks: RPUs
     /// to a track without them, or HDR10+ to one without it
     pub(crate) injects: bool,
@@ -88,14 +116,24 @@ pub(crate) struct GpuStreamPass {
     pub(crate) encoded: (PathBuf, u64),
     /// How a message names the track: `video #0`
     pub(crate) name: String,
-    /// The bare stream written
+    /// The bare stream written. HEVC is written in Annex B, and AV1 in IVF
     pub(crate) output: PathBuf,
+    /// Whether `output` is the track's own extraction, a file the job
+    /// leaves. Scratch for the remux is not. An IVF extraction warns of the
+    /// steps its frames leave empty
+    pub(crate) output_is_extraction: bool,
+    /// The codec of the encoded frames
+    pub(crate) codec: VideoCodec,
     /// The file of the written frames' times, for mkvmerge. `None` when
     /// mkvmerge does not read the bare stream
     pub(crate) timestamps: Option<PathBuf>,
     /// The nanoseconds one frame of the track lasts. `None` when the track
     /// declares no frame rate
     pub(crate) frame_duration: Option<u64>,
+    /// The track's frame rate, as a numerator and a denominator. An IVF
+    /// output counts its frames' times in it when the frames lie on its
+    /// steps. `None` when the track declares none
+    pub(crate) frame_rate: Option<(u32, u32)>,
     pub(crate) patch: GpuStreamPatch,
 }
 
@@ -119,7 +157,8 @@ impl UnitPatch {
     }
 }
 
-/// The RPU and the HDR10+ message of one access unit
+/// The RPU and the HDR10+ message of one access unit, or of one AV1
+/// temporal unit in the forms of an access unit
 #[derive(Debug, Default)]
 struct FrameMetadata {
     rpu: Option<NalBuf>,
@@ -132,11 +171,21 @@ struct FrameMetadata {
     repeats_hdr10plus: bool,
 }
 
+/// The metadata of a source frame, taken for the next encoded frame
+#[derive(Debug)]
+struct TakenMetadata {
+    /// The source frame's decode number
+    source_decoded: u64,
+    /// The encoded frame's place among the written frames
+    written: u64,
+    metadata: FrameMetadata,
+}
+
 /// What the pass over the source frames writes, kept for the encoded
-/// frames. Only the RPU and the HDR10+ message of each access unit are
-/// kept. A unit without an RPU gets the RPU of the unit before it in
-/// stream order. A unit without an HDR10+ message gets the message of the
-/// unit before it
+/// frames. Only the RPU and the HDR10+ message of each unit are kept: an
+/// HEVC access unit, or an AV1 temporal unit. A unit without an RPU gets
+/// the RPU of the unit before it in stream order. A unit without an HDR10+
+/// message gets the message of the unit before it
 #[derive(Debug, Default)]
 struct KeptMetadata {
     /// The unit begun and not ended yet, with its decode number
@@ -147,7 +196,7 @@ struct KeptMetadata {
     last_hdr10plus: Option<NalBuf>,
 }
 
-impl NalWriter for KeptMetadata {
+impl UnitWriter for KeptMetadata {
     fn begin_unit(&mut self, decoded: u64) -> Result<(), Failure> {
         self.open = Some((decoded, FrameMetadata::default()));
         Ok(())
@@ -171,15 +220,61 @@ impl NalWriter for KeptMetadata {
     }
 
     fn end_unit(&mut self) -> Result<(), Failure> {
-        let Some((decoded, mut unit)) = self.open.take() else {
+        let Some((decoded, metadata)) = self.open.take() else {
             return Ok(());
         };
-        unit.repeats_rpu = repeat_last(&mut unit.rpu, &mut self.last_rpu);
-        unit.repeats_hdr10plus = repeat_last(&mut unit.hdr10plus, &mut self.last_hdr10plus);
-        self.units.insert(decoded, unit);
+        self.keep(decoded, metadata);
 
         Ok(())
     }
+
+    fn temporal_unit(&mut self, decoded: u64, unit: TemporalUnit) -> Result<(), Failure> {
+        let metadata =
+            av1_frame_metadata(unit).map_err(|reason| frame_failure(decoded, &reason))?;
+        self.keep(decoded, metadata);
+
+        Ok(())
+    }
+
+    // the carry reads each unit back into the forms of an access unit. The
+    // writer of the encoded frames takes what a decoder reads
+    fn av1_rpu_size(&self) -> Av1RpuSize {
+        Av1RpuSize::Any
+    }
+}
+
+impl KeptMetadata {
+    /// Keeps `metadata`, the metadata of unit `decoded`. A unit without an
+    /// RPU or HDR10+ of its own takes the last one kept
+    fn keep(&mut self, decoded: u64, mut metadata: FrameMetadata) {
+        metadata.repeats_rpu = repeat_last(&mut metadata.rpu, &mut self.last_rpu);
+        metadata.repeats_hdr10plus = repeat_last(&mut metadata.hdr10plus, &mut self.last_hdr10plus);
+        self.units.insert(decoded, metadata);
+    }
+}
+
+/// The RPU and the HDR10+ metadata of the AV1 temporal unit `unit`, in the
+/// forms of an HEVC access unit. The RPU becomes its RPU NAL. The HDR10+
+/// payload goes into an SEI prefix NAL unchanged. Of a kind the unit holds
+/// twice, the last is taken, as of an access unit. Fails on metadata that
+/// cannot be read
+fn av1_frame_metadata(unit: TemporalUnit) -> Result<FrameMetadata, String> {
+    let mut metadata = FrameMetadata::default();
+    for obu in obu::obus(unit)? {
+        match obu.dynamic_metadata()? {
+            Some(DynamicMetadata::Rpu(t35)) => {
+                let rpu =
+                    t35::to_rpu_nal(t35).map_err(|e| format!("its RPU cannot be read: {e}"))?;
+                metadata.rpu = Some(rpu);
+            }
+            Some(DynamicMetadata::Hdr10Plus(t35)) => {
+                metadata.hdr10plus = Some(t35::to_hdr10plus_sei(t35));
+            }
+            None => {}
+        }
+    }
+
+    Ok(metadata)
 }
 
 /// Keeps a unit's own NAL as the last one seen, or gives a unit without
@@ -204,6 +299,16 @@ enum SourcePass {
     Ended(Summary),
 }
 
+impl SourcePass {
+    /// The pass, for the next source frame. Fails once the source has ended
+    fn reading(&mut self) -> Result<&mut Pass<KeptMetadata>, Failure> {
+        match self {
+            SourcePass::Reading(pass) => Ok(pass),
+            SourcePass::Ended(_) => Err(failed("a source frame came after the source ended")),
+        }
+    }
+}
+
 /// What a finished carry reports
 #[derive(Debug, PartialEq)]
 pub(crate) struct Carried {
@@ -219,7 +324,9 @@ pub(crate) struct Carried {
 pub(crate) struct Carrying {
     name: String,
     source: SourcePass,
-    display_order: Timestamps,
+    /// Where the frames of an HEVC source are shown. `None` for an AV1
+    /// source, whose units the pass places itself
+    display_order: Option<Timestamps>,
     /// The metadata of each source frame the pass has written, by decode
     /// number. An entry leaves the map when its encoded frame is written
     kept: HashMap<u64, FrameMetadata>,
@@ -244,13 +351,18 @@ pub(crate) struct Carrying {
     repeated_hdr10plus: Vec<usize>,
     /// The metadata files written from the encoded frames
     extracts: Option<Extracts>,
-    /// Whether the carry fails when the source frames hold no RPU
+    /// Whether the carry fails when the source frames hold no RPU. A
+    /// removal needs none, and a WebM output's carry removes them from a
+    /// track that may have none
     requires_rpus: bool,
     /// Whether the encoded frames are a bake's. The bake has already
     /// warned of the frames it left out before the first keyframe
     baked: bool,
-    /// What is written into the encoded frames of a GPU encode
+    /// What is written into the encoded frames of a GPU encode of HEVC
     unit_patch: Option<UnitPatch>,
+    /// The metadata OBUs of the static HDR10 values written into the
+    /// encoded units of a GPU encode of AV1. `None` keeps the encoder's own
+    av1_static_hdr10: Option<Vec<ObuBuf>>,
 }
 
 impl Carrying {
@@ -268,7 +380,7 @@ impl Carrying {
         Ok(Carrying {
             name: carry.name.clone(),
             source: SourcePass::Reading(Box::new(pass)),
-            display_order: Timestamps::default(),
+            display_order: (carry.source_codec == VideoCodec::Hevc).then(Timestamps::default),
             kept: HashMap::new(),
             source_times: Vec::new(),
             file_start: carry.file_start,
@@ -278,20 +390,29 @@ impl Carrying {
             repeated_rpus: Vec::new(),
             repeated_hdr10plus: Vec::new(),
             extracts: Extracts::new(carry.rpu_out.clone(), carry.hdr10plus_out.clone(), None),
-            requires_rpus: carry.dolby_vision.is_some() && carry.rpu_in.is_none(),
+            requires_rpus: (carry.dolby_vision.as_ref())
+                .is_some_and(|dv| dv.target != DvTarget::Removed)
+                && carry.rpu_in.is_none(),
             baked: carry.baked,
-            unit_patch: carry.gpu_stream_patch.map(UnitPatch::of),
+            unit_patch: (carry.gpu_stream_patch)
+                .filter(|_| carry.codec == VideoCodec::Hevc)
+                .map(UnitPatch::of),
+            av1_static_hdr10: (carry.gpu_stream_patch)
+                .filter(|_| carry.codec == VideoCodec::Av1)
+                .and_then(|patch| patch.static_hdr10)
+                .map(obu::static_hdr10_obus),
         })
     }
 
-    /// The next frame of the source track in stream order, at `time`
+    /// The next frame of the HEVC source track in stream order, at `time`
     /// nanoseconds
-    pub(crate) fn source_frame(&mut self, time: u64, nals: Unit) -> Result<(), Failure> {
-        let SourcePass::Reading(pass) = &mut self.source else {
-            return Err(failed("a source frame came after the source ended"));
+    pub(crate) fn source_hevc_frame(&mut self, time: u64, nals: Unit) -> Result<(), Failure> {
+        let pass = self.source.reading()?;
+        let Some(display_order) = &mut self.display_order else {
+            return Err(failed("an HEVC frame came from an AV1 source"));
         };
         let decoded = self.source_times.len() as u64;
-        pass.placed(self.display_order.push(time, is_irap(nals)))?;
+        pass.placed(display_order.push(time, is_irap(nals)))?;
         pass.begin_unit(decoded)?;
         for nal in nals {
             pass.nal(nal)?;
@@ -299,13 +420,37 @@ impl Carrying {
 
         pass.end_unit()?;
         self.kept.extend(pass.writer().units.drain());
+        self.note_source_frame(time, decoded);
 
+        Ok(())
+    }
+
+    /// The next temporal unit of the AV1 source track in stream order, at
+    /// `time` nanoseconds. `sequence` is the sequence header in force before
+    /// the unit, and becomes the one in force after it. A unit is its own
+    /// display frame, which the pass places itself
+    pub(crate) fn source_av1_unit(
+        &mut self,
+        time: u64,
+        unit: TemporalUnit,
+        sequence: &mut SequenceHeader,
+    ) -> Result<(), Failure> {
+        let pass = self.source.reading()?;
+        let decoded = self.source_times.len() as u64;
+        pass.temporal_unit(decoded, unit, sequence)?;
+        self.kept.extend(pass.writer().units.drain());
+        self.note_source_frame(time, decoded);
+
+        Ok(())
+    }
+
+    /// Notes the source frame `decoded`, at `time` nanoseconds, which the
+    /// pass has read. It waits for the encoded frame of its time
+    fn note_source_frame(&mut self, time: u64, decoded: u64) {
         self.source_times.push(time);
         let encoded_at = encoded_millis(time, self.file_start);
         let at_its_time = self.unreturned.entry(encoded_at).or_default();
         at_its_time.push_back(decoded);
-
-        Ok(())
     }
 
     /// The source track has no more frames. The pass writes the frames it
@@ -314,7 +459,10 @@ impl Carrying {
         let ended = SourcePass::Ended(Summary::default());
         self.source = match std::mem::replace(&mut self.source, ended) {
             SourcePass::Reading(mut pass) => {
-                pass.placed(self.display_order.finish())?;
+                if let Some(display_order) = &mut self.display_order {
+                    pass.placed(display_order.finish())?;
+                }
+
                 let (summary, written) = pass.finish()?;
                 self.kept.extend(written.units);
                 SourcePass::Ended(summary)
@@ -325,26 +473,58 @@ impl Carrying {
         Ok(())
     }
 
-    /// Whether `encoded_frame` can take the encoded frame at `time`
-    /// milliseconds. It can once the pass has written the metadata of the
-    /// source frame at that time. Also true when the source has no frame
-    /// at that time. `encoded_frame` then fails for it
+    /// Whether an encoded frame at `time` milliseconds can be taken. It can
+    /// once the pass has written the metadata of the source frame at that
+    /// time. Also true when the source has no frame at that time.
+    /// `take_source_metadata` then fails for it
     pub(crate) fn can_take_encoded_frame_at(&self, time: u64) -> bool {
         let source_decoded = self.unreturned.get(&time).and_then(VecDeque::front);
 
         source_decoded.is_none_or(|decoded| self.kept.contains_key(decoded))
     }
 
-    /// Writes an encoded frame into `out` with the metadata of its source
-    /// frame. `time` is the encoded frame's time in milliseconds. Returns
-    /// the source frame's time in nanoseconds. Fails when the source has
-    /// no frame at that time
-    pub(crate) fn encoded_frame<W: NalWriter>(
+    /// Writes an encoded HEVC frame into `out` with the metadata of its
+    /// source frame. `time` is the encoded frame's time in milliseconds.
+    /// Returns the source frame's time in nanoseconds. Fails when the
+    /// source has no frame at that time
+    pub(crate) fn encoded_hevc_frame<W: UnitWriter>(
         &mut self,
         time: u64,
         nals: Unit,
         out: &mut W,
     ) -> Result<u64, Failure> {
+        let taken = self.take_source_metadata(time)?;
+        let patch = self.unit_patch.as_ref();
+        write_unit(out, taken.written, nals, &taken.metadata, patch)?;
+
+        self.note_written(taken)
+    }
+
+    /// The encoded AV1 temporal unit `unit` with the metadata of its source
+    /// frame, and the source frame's time in nanoseconds. A GPU encode's
+    /// unit also takes the static HDR10 values of the carry's patch. `time`
+    /// is the unit's time in milliseconds. `sequence` is the sequence header
+    /// in force before the unit, and becomes the one in force after it.
+    /// Fails when the source has no frame at that time. Fails on metadata
+    /// that cannot go into AV1, and names the frame
+    pub(crate) fn encoded_av1_unit(
+        &mut self,
+        time: u64,
+        unit: TemporalUnit,
+        sequence: &mut SequenceHeader,
+    ) -> Result<(TemporalUnitBuf, u64), Failure> {
+        let taken = self.take_source_metadata(time)?;
+        let static_hdr10 = self.av1_static_hdr10.as_deref();
+        let written = with_av1_metadata(unit, sequence, &taken.metadata, static_hdr10)
+            .map_err(|reason| encoded_frame_failure(time, &reason))?;
+
+        Ok((written, self.note_written(taken)?))
+    }
+
+    /// The metadata of the source frame at `time` milliseconds, for the
+    /// next encoded frame written. Fails when the source has no frame at
+    /// that time
+    fn take_source_metadata(&mut self, time: u64) -> Result<TakenMetadata, Failure> {
         let at_its_time = self.unreturned.get_mut(&time);
         let Some(source_decoded) = at_its_time.and_then(VecDeque::pop_front) else {
             return Err(Failure::Stream(format!(
@@ -360,25 +540,39 @@ impl Carrying {
         };
 
         self.first_returned.get_or_insert(time);
-        let decoded = self.written_times.len();
-        let patch = self.unit_patch.as_ref();
-        write_unit(out, decoded as u64, nals, &metadata, patch)?;
+
+        Ok(TakenMetadata {
+            source_decoded,
+            written: self.written_times.len() as u64,
+            metadata,
+        })
+    }
+
+    /// Notes that the encoded frame of `taken` is written. Its metadata
+    /// goes into the metadata files. Returns its source frame's time in
+    /// nanoseconds
+    fn note_written(&mut self, taken: TakenMetadata) -> Result<u64, Failure> {
+        let TakenMetadata {
+            source_decoded,
+            written,
+            metadata,
+        } = taken;
         if let Some(extracts) = &mut self.extracts {
             if let Some(rpu) = &metadata.rpu {
-                extracts.rpu(decoded as u64, rpu);
+                extracts.rpu(written, rpu);
             }
 
             if let Some(message) = &metadata.hdr10plus {
-                extracts.sei(decoded as u64, message)?;
+                extracts.sei(written, message)?;
             }
         }
 
         if metadata.repeats_rpu {
-            self.repeated_rpus.push(decoded);
+            self.repeated_rpus.push(written as usize);
         }
 
         if metadata.repeats_hdr10plus {
-            self.repeated_hdr10plus.push(decoded);
+            self.repeated_hdr10plus.push(written as usize);
         }
 
         let source_time = self.source_times[source_decoded as usize];
@@ -472,7 +666,7 @@ impl Carrying {
 /// The first unit and each IRAP unit take the static values ahead of their
 /// first SEI. Discs and x265 put them there. With an SPS colour, each SPS
 /// takes it
-fn write_unit<W: NalWriter>(
+fn write_unit<W: UnitWriter>(
     out: &mut W,
     decoded: u64,
     nals: Unit,
@@ -533,8 +727,47 @@ fn write_unit<W: NalWriter>(
     out.end_unit()
 }
 
+/// `unit`, an encoded AV1 temporal unit, with `metadata` written before
+/// its shown frame. `sequence` is the sequence header in force before the
+/// unit, and becomes the one in force after it. The unit keeps no RPU or
+/// HDR10+ of its own. With `static_hdr10`, the unit keeps no metadata OBU
+/// of a light level or of a mastering display. The OBUs of `static_hdr10`
+/// then follow its last sequence header, when it has one. Fails on an RPU
+/// longer than a decoder reads, on an RPU that cannot go into AV1, on
+/// HDR10+ that cannot be read, and on a unit without one shown frame
+fn with_av1_metadata(
+    unit: TemporalUnit,
+    sequence: &mut SequenceHeader,
+    metadata: &FrameMetadata,
+    static_hdr10: Option<&[ObuBuf]>,
+) -> Result<TemporalUnitBuf, String> {
+    let (rpu, hdr10plus) = t35::from_rpu_and_hdr10plus_sei(
+        metadata.rpu.as_deref(),
+        metadata.hdr10plus.as_deref(),
+        Av1RpuSize::Decodable,
+    )?;
+    let edits = UnitEdits {
+        rpu: MetadataEdit::writing(rpu.as_deref()),
+        hdr10plus: MetadataEdit::writing(hdr10plus.as_deref()),
+    };
+    let written = obu::rewrite_metadata(unit, sequence, edits)?;
+
+    match static_hdr10 {
+        Some(obus) => obu::with_static_hdr10_obus(&written, obus),
+        None => Ok(written),
+    }
+}
+
+/// The failure of the encoded frame at `time` milliseconds, for `reason`
+fn encoded_frame_failure(time: u64, reason: &str) -> Failure {
+    Failure::Stream(format!(
+        "the encoded frame at {}: {reason}",
+        clock_text(time)
+    ))
+}
+
 /// Writes `nal` into `out`. An SPS takes `colour` on the way
-fn write_with_sps_colour<W: NalWriter>(
+fn write_with_sps_colour<W: UnitWriter>(
     out: &mut W,
     nal: Nal,
     colour: Option<SpsColour>,
@@ -579,78 +812,26 @@ fn encoded_millis(time: u64, file_start: u64) -> u64 {
     }
 }
 
-/// `0:12:03.456` for a time in milliseconds
-fn clock_text(time: u64) -> String {
-    let (hours, minutes) = (time / 3_600_000, time / 60_000 % 60);
-    let (seconds, thousandths) = (time / 1000 % 60, time % 1000);
-
-    format!("{hours}:{minutes:02}:{seconds:02}.{thousandths:03}")
-}
-
-/// The carry `carry` asks for, outside the copy. It reads the source
-/// track for its metadata, then the encoded track. It writes the encoded
-/// frames with their metadata as a bare stream, and the file of their
-/// times. Blocks until both are written. `cancel` is read once per frame
-pub(crate) fn carry(
-    carry: &Carry,
+/// Writes the encode of `pass` with its patch as a bare stream, and the
+/// file of its frames' times. HEVC is written in Annex B, and AV1 in IVF.
+/// Blocks until both are written. Returns the pass's warnings. `cancel` is
+/// read once per frame
+pub(crate) fn patch_gpu_stream(
+    pass: &GpuStreamPass,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, Failure> {
-    let (Some((encoded, encoded_track)), Some(output)) = (&carry.encoded, &carry.output) else {
-        return Err(failed(
-            "a carry outside the copy names no encoded file or no output",
-        ));
-    };
-    let cancelled = || match cancel.load(Relaxed) {
-        true => Err(Failure::Cancelled),
-        false => Ok(()),
-    };
-
-    let mut carrying = Carrying::begin(carry)?;
-    let mut source = Source::open(&carry.source, Some(carry.track))?;
-    let mut encoded = Source::open(encoded, Some(*encoded_track))?;
-    let source_len = source.len();
-    let mut progress = Progress::new(source_len + encoded.len(), progress);
-
-    let tick = source.timestamp_scale();
-    while let Some(block) = source.next()? {
-        cancelled()?;
-        carrying.source_frame(block.timestamp * tick, &block.nals)?;
-        progress.at(source.bytes_read());
+    match pass.codec {
+        VideoCodec::Hevc => {
+            patch_hevc_stream(pass, progress, cancel)?;
+            Ok(Vec::new())
+        }
+        VideoCodec::Av1 => patch_av1_stream(pass, progress, cancel),
     }
-
-    carrying.end_source()?;
-
-    let mut out = AnnexBWriter(BufWriter::with_capacity(CHUNK, File::create(output)?));
-    let tick = encoded.timestamp_scale();
-    let parameter_sets = encoded.parameter_sets().to_vec();
-    let mut decoded = 0;
-    while let Some(block) = encoded.next()? {
-        cancelled()?;
-        let nals = with_parameter_sets(block.nals, decoded == 0, &parameter_sets);
-        carrying.encoded_frame(nearest_millis(block.timestamp * tick), &nals, &mut out)?;
-
-        decoded += 1;
-        progress.at(source_len + encoded.bytes_read());
-    }
-
-    out.finish()?;
-    let carried = carrying.finish()?;
-    // only a stream for mkvmerge has a file of its times
-    require_mkvmerge_readable(decoded, carry.timestamps.is_some())?;
-    if let Some(path) = &carry.timestamps {
-        write_timestamps(path, &carried.times, carry.frame_duration)?;
-    }
-
-    progress.at(source_len + encoded.len());
-
-    Ok(carried.warnings)
 }
 
-/// Writes the encode of `pass` with its patch as a bare stream, and the
-/// file of its frames' times. Blocks until both are written. `cancel` is
-/// read once per frame
-pub(crate) fn patch_gpu_stream(
+/// `patch_gpu_stream` of an HEVC encode
+fn patch_hevc_stream(
     pass: &GpuStreamPass,
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
@@ -690,4 +871,54 @@ pub(crate) fn patch_gpu_stream(
     progress.at(encoded.len());
 
     Ok(())
+}
+
+/// `patch_gpu_stream` of an AV1 encode. Each unit takes the static HDR10
+/// values of the pass's patch. The IVF header takes the picture's size
+/// from the scratch file. Its rate is one whose steps the frames lie on. A
+/// frame's time counts those steps from 0, as in the bake's own IVF file.
+/// Returns the warning of an extraction whose frames leave steps empty
+fn patch_av1_stream(
+    pass: &GpuStreamPass,
+    progress: &mut dyn FnMut(f32),
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, Failure> {
+    let (encoded, encoded_track) = &pass.encoded;
+    let encoded_len = fs::metadata(encoded)?.len();
+    let mut source = Av1Source::open(encoded, Some(*encoded_track))?;
+    let mut progress = Progress::new(encoded_len, progress);
+    let written = (pass.patch.static_hdr10).map(obu::static_hdr10_obus);
+    let picture = ivf_picture(source.picture_size())?;
+    let mut ivf = IvfUnitWriter::fitting_rate(ivf_file(&pass.output)?, picture, pass.frame_rate)?;
+    let tick = source.timestamp_scale();
+    let mut times = Vec::new();
+    while let Some(block) = source.next()? {
+        if cancel.load(Relaxed) {
+            return Err(Failure::Cancelled);
+        }
+
+        let time = block.timestamp * tick;
+        let unit = match &written {
+            Some(obus) => obu::with_static_hdr10_obus(block.unit, obus)
+                .map_err(|reason| encoded_frame_failure(nearest_millis(time), &reason))?,
+            // the encoder's own values stay
+            None => block.unit.to_vec(),
+        };
+        ivf.time_next_unit(UnitTime::MatroskaNanos(time));
+        ivf.temporal_unit(times.len() as u64, &unit)?;
+        times.push(time);
+        progress.at(source.bytes_read());
+    }
+
+    let (_, empty) = ivf.finish()?;
+    if let Some(path) = &pass.timestamps {
+        times.sort_unstable();
+        write_timestamps(path, &times, pass.frame_duration)?;
+    }
+
+    progress.at(encoded_len);
+    let extracted = empty.filter(|_| pass.output_is_extraction);
+    let warning = extracted.map(|empty| empty.warning(&pass.output));
+
+    Ok(warning.into_iter().collect())
 }

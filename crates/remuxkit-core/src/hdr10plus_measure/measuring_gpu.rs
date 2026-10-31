@@ -3,6 +3,7 @@ use std::panic::{self, AssertUnwindSafe};
 use super::gpu_kernel::{GpuFailure, KernelGpu};
 use super::shared_gpu::SharedGpu;
 use crate::backends::ffmpeg::{GpuIdentity, HardwareDecoder, wanted_gpu_name};
+use crate::spec::VideoCodec;
 use crate::tools::DecodeOn;
 
 /// The backends the GPU kernel runs on. The GUI's binary also links DX12
@@ -19,11 +20,11 @@ pub(crate) struct MeasuringGpu {
 }
 
 impl MeasuringGpu {
-    /// Opens a device on the GPU for the decoder and the kernel to share.
-    /// The kernel runs on it from then on. Only a Vulkan decode on this GPU
-    /// can share it
-    pub(crate) fn share_with_decoder(&mut self) -> Result<(), GpuFailure> {
-        self.shared = Some(SharedGpu::open(&self.adapter)?);
+    /// Opens a device on the GPU for a decoder of `codec` and the kernel to
+    /// share. The kernel runs on it from then on. Only a Vulkan decode of
+    /// `codec` on this GPU can share it
+    pub(crate) fn share_with_decoder(&mut self, codec: VideoCodec) -> Result<(), GpuFailure> {
+        self.shared = Some(SharedGpu::open(&self.adapter, codec)?);
         Ok(())
     }
 

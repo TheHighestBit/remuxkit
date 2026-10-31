@@ -6,6 +6,9 @@ use super::encode_args::{av1_siting, encode_siting, h265_siting};
 use crate::gpu_stream::{UNSPECIFIED_COLOUR, UnspecifiedColour};
 use crate::probe::VideoTrack;
 use crate::spec::{CodecEncoder, VideoCodec, VideoEncode, VideoEncoder};
+use crate::static_hdr10::{
+    CHROMATICITY_STEPS_PER_UNIT, LUMINANCE_STEPS_PER_NIT, MasteringDisplay, StaticHdr10, in_steps,
+};
 
 /// The name a GPU encode's run gives the device it encodes on
 pub(super) const ENCODE_DEVICE: &str = "enc";
@@ -73,8 +76,9 @@ const HEVC_LEVELS: [(u8, u64, u64); 13] = [
 ];
 
 /// The arguments that pick the encoder of `encode` and set its quality, its
-/// preset, SVT-AV1's level of parallelism and an HEVC profile. The encode is
-/// the output's `n`th video encode.
+/// preset and an HEVC profile. The encode is the output's `n`th video
+/// encode. [`cpu_encoder_params`] gives the CPU's encoder its own
+/// parameters.
 /// `ten_bit` says whether it encodes 10-bit frames. `level` is the HEVC
 /// level of the encoded picture, from [`encode_level`]. Only AMF is given
 /// `level`
@@ -89,7 +93,6 @@ pub(super) fn encoder_args(
         encoder,
         quality,
         preset,
-        parallelism,
         ..
     } = encode;
     // the plan compiles a spec before validate refuses an encoder without
@@ -168,11 +171,6 @@ pub(super) fn encoder_args(
     if let Some(preset) = preset {
         args.push(stream_option("preset", &preset.to_string()));
     }
-    // ffmpeg's libsvtav1 has no option of its own for the level, so it
-    // goes in `-svtav1-params`
-    if let Some(level) = parallelism.filter(|_| encoder.takes_parallelism(codec)) {
-        args.push(stream_option("svtav1-params", &format!("lp={level}")));
-    }
 
     // AMF labels a 10-bit stream Main without `-profile`. The other GPU
     // encoders take the profile from the frames' format. Every GPU encoder
@@ -184,6 +182,105 @@ pub(super) fn encoder_args(
     }
 
     args.into_iter().flatten().collect()
+}
+
+/// The arguments that keep `encoder` from writing RPUs of its own into the
+/// output's `n`th video encode. x265 and SVT-AV1 take them, whatever their
+/// default is. A GPU encoder writes none and has no such option
+pub(super) fn encoder_rpus_off(encoder: VideoEncoder, n: usize) -> Vec<String> {
+    match encoder.on_gpu() {
+        true => Vec::new(),
+        false => vec![format!("-dolbyvision:v:{n}"), "0".to_owned()],
+    }
+}
+
+/// The option that hands the CPU's encoder of `encode` its own parameters,
+/// and its value. The encode is the output's `n`th video encode. The
+/// parameters are SVT-AV1's level of parallelism, and the static HDR10
+/// values `hdr10` that the encoder writes. x265 writes the values as SEI.
+/// SVT-AV1 writes them as metadata OBUs in each key unit. ffmpeg keeps a
+/// stream's last such option alone, so every parameter goes in one. A GPU's
+/// encoder takes no such option. `None` when there is no parameter to hand
+pub(super) fn cpu_encoder_params(
+    encode: VideoEncode,
+    hdr10: Option<StaticHdr10>,
+    n: usize,
+) -> Option<[String; 2]> {
+    let VideoEncode {
+        codec,
+        encoder,
+        parallelism,
+        ..
+    } = encode;
+    if encoder.on_gpu() {
+        return None;
+    }
+
+    let hdr10 = hdr10.unwrap_or_default();
+    let display = hdr10.mastering_display;
+    let (option, display_key, display, light_key) = match codec {
+        VideoCodec::Hevc => (
+            "-x265-params",
+            "master-display",
+            display.map(master_display),
+            "max-cll",
+        ),
+        VideoCodec::Av1 => (
+            "-svtav1-params",
+            "mastering-display",
+            display.map(svt_av1_mastering_display),
+            "content-light",
+        ),
+    };
+    // ffmpeg's libsvtav1 has no option of its own for the level
+    let level = (parallelism.filter(|_| encoder.takes_parallelism(codec)))
+        .map(|level| format!("lp={level}"));
+    let display = display.map(|display| format!("{display_key}={display}"));
+    let light_level = (hdr10.light_level)
+        .map(|light| format!("{light_key}={},{}", light.max_cll, light.max_fall));
+    let params: Vec<String> = (level.into_iter())
+        .chain(display)
+        .chain(light_level)
+        .collect();
+
+    (!params.is_empty()).then(|| [format!("{option}:v:{n}"), params.join(":")])
+}
+
+/// `display` in x265's form:
+/// `G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)`
+fn master_display(display: MasteringDisplay) -> String {
+    let chromaticity = |(x, y): (f64, f64)| {
+        let x = in_steps(x, CHROMATICITY_STEPS_PER_UNIT);
+        let y = in_steps(y, CHROMATICITY_STEPS_PER_UNIT);
+        format!("({x},{y})")
+    };
+    let primaries = display.primaries;
+    let (green, blue) = (chromaticity(primaries.green), chromaticity(primaries.blue));
+    let (red, white) = (
+        chromaticity(primaries.red),
+        chromaticity(primaries.white_point),
+    );
+    let max = in_steps(display.max_luminance, LUMINANCE_STEPS_PER_NIT);
+    let min = in_steps(display.min_luminance, LUMINANCE_STEPS_PER_NIT);
+
+    format!("G{green}B{blue}R{red}WP{white}L({max},{min})")
+}
+
+/// `display` in SVT-AV1's form:
+/// `G(0.265,0.69)B(0.15,0.06)R(0.68,0.32)WP(0.3127,0.329)L(1000,0.005)`.
+/// Each chromaticity is a decimal from 0 to 1. Each luminance is in cd/m².
+/// A character between the parts hangs SVT-AV1's parser
+fn svt_av1_mastering_display(display: MasteringDisplay) -> String {
+    let chromaticity = |(x, y): (f64, f64)| format!("({x},{y})");
+    let primaries = display.primaries;
+    let (green, blue) = (chromaticity(primaries.green), chromaticity(primaries.blue));
+    let (red, white) = (
+        chromaticity(primaries.red),
+        chromaticity(primaries.white_point),
+    );
+    let (max, min) = (display.max_luminance, display.min_luminance);
+
+    format!("G{green}B{blue}R{red}WP{white}L({max},{min})")
 }
 
 /// The filters that run last in a GPU encode by `encoder`, after the crop
@@ -348,8 +445,9 @@ pub(super) fn encodes_10_bits(source: &VideoTrack) -> bool {
 mod tests {
     use super::super::encode_args::tests::uhd_picture;
     use super::*;
-    use crate::probe::{BitstreamInfo, ColorInfo, Rational};
+    use crate::probe::{BitstreamInfo, ColorInfo, MasteringPrimaries, Rational};
     use crate::spec::{NvencPreset, Preset, ScaleToFit, X265Preset};
+    use crate::static_hdr10::tests::P3_1000_HDR10;
 
     fn hevc_encode(encoder: VideoEncoder, quality: u8, preset: Option<Preset>) -> VideoEncode {
         VideoEncode {
@@ -704,22 +802,37 @@ mod tests {
             parallelism,
             ..av1_encode(VideoEncoder::Cpu, 25, preset_4)
         };
-        #[rustfmt::skip]
+        let params = |encode, hdr10| cpu_encoder_params(encode, hdr10, 0);
+        let option = |value: &str| Some(["-svtav1-params:v:0".to_owned(), value.to_owned()]);
+        assert_eq!(params(svt_av1(Some(3)), None), option("lp=3"));
+        // the static values go in the same option, since ffmpeg keeps the
+        // last one alone
+        let light_alone = StaticHdr10 {
+            mastering_display: None,
+            ..P3_1000_HDR10
+        };
         assert_eq!(
-            encoder_args(svt_av1(Some(3)), true, None, 0),
-            [
-                "-c:v:0", "libsvtav1",
-                "-crf:v:0", "25",
-                "-preset:v:0", "4",
-                "-svtav1-params:v:0", "lp=3",
-            ]
+            params(svt_av1(Some(3)), Some(light_alone)),
+            option("lp=3:content-light=1000,400")
         );
-        // without a level, SVT-AV1 picks its own
-        let own = encoder_args(svt_av1(None), true, None, 0);
+        // without a level, SVT-AV1 picks its own. The option names the
+        // encode's stream
+        assert_eq!(params(svt_av1(None), None), None);
+        let light_level = ["-svtav1-params:v:1", "content-light=1000,400"];
+        assert_eq!(
+            cpu_encoder_params(svt_av1(None), Some(light_alone), 1),
+            Some(light_level.map(str::to_owned))
+        );
+        // `encoder_args` leaves SVT-AV1's parameters to `cpu_encoder_params`
+        let picking = encoder_args(svt_av1(Some(3)), true, None, 0);
         assert!(
-            !own.iter().any(|arg| arg.starts_with("-svtav1-params")),
-            "{own:?}"
+            !picking.iter().any(|arg| arg.starts_with("-svtav1-params")),
+            "{picking:?}"
         );
+
+        // a GPU's encoder takes no such option
+        let qsv = av1_encode(VideoEncoder::Qsv, 17, None);
+        assert_eq!(params(qsv, Some(P3_1000_HDR10)), None);
     }
 
     #[test]
@@ -818,5 +931,25 @@ mod tests {
         let nvenc = hevc_encode(VideoEncoder::Nvenc, 22, None);
         let args = encoder_args(nvenc, true, Some(150), 0);
         assert!(!args.iter().any(|arg| arg.starts_with("-level")));
+    }
+
+    #[test]
+    fn svt_av1_takes_decimal_chromaticities_and_luminances_in_nits() {
+        // a floor of 0.0001 nits is written as it is, and so is a peak of
+        // 4000
+        let bt2020_4000 = MasteringDisplay {
+            primaries: MasteringPrimaries {
+                red: (0.708, 0.292),
+                green: (0.17, 0.797),
+                blue: (0.131, 0.046),
+                white_point: (0.3127, 0.329),
+            },
+            max_luminance: 4000.0,
+            min_luminance: 0.0001,
+        };
+        assert_eq!(
+            svt_av1_mastering_display(bt2020_4000),
+            "G(0.17,0.797)B(0.131,0.046)R(0.708,0.292)WP(0.3127,0.329)L(4000,0.0001)"
+        );
     }
 }

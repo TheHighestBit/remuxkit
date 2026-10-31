@@ -1,0 +1,10 @@
+---
+source: crates/remuxkit-cli/src/commands/extract.rs
+expression: rendered
+---
+Changes:
+  extract video #0 RPU · in.rpu.bin
+  extract video #0 HDR10+ · in.hdr10plus.json
+
+Steps:
+  1. extract (dolby_vision)

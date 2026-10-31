@@ -20,7 +20,7 @@ use crate::files::{FileEntry, FileId, JobState, Probe, Run, Session, describe};
 use crate::focus::{Area, Focus};
 use crate::theme::{self, Element, Theme};
 use crate::widgets::{self, hairline, hinted, mono, strip};
-use crate::workbench::encode_on_label;
+use crate::workbench::{encode_on_label, has_edit_behind};
 
 mod queue;
 
@@ -192,7 +192,7 @@ fn preview<'a>(
 ) -> Element<'a, Message> {
     let mut pane = column![
         output_section(spec, true, can_in_place, focus),
-        changes_section(&plan.changes, true, focus).height(Fill),
+        changes_section(&plan.changes, spec, true, focus).height(Fill),
         footer(plan),
     ]
     .spacing(18);
@@ -227,7 +227,7 @@ fn queued<'a>(
 
     column![
         output_section(spec, false, false, focus),
-        changes_section(&plan.changes, false, focus).height(Fill),
+        changes_section(&plan.changes, spec, false, focus).height(Fill),
         column![footer(plan)].extend(runs_on).spacing(3),
         focus.control(Area::Right, DEQUEUE, dequeue),
     ]
@@ -775,8 +775,10 @@ fn output_section<'a>(
     section.into()
 }
 
+/// The plan's changes of `spec`, each with its `↺` while `editable`
 fn changes_section<'a>(
     changes: &'a [Change],
+    spec: &RemuxSpec,
     editable: bool,
     focus: &Focus,
 ) -> iced::widget::Column<'a, Message, Theme> {
@@ -810,8 +812,10 @@ fn changes_section<'a>(
                 let track = c.track();
                 let nested = track.is_some() && track == previous;
                 previous = track;
-                // the ↺ keeps its place in the list as lines come and go
-                let reset = editable.then(|| (focus, reset_id(index)));
+                // the ↺ keeps its place in the list as lines come and go. A
+                // line the output's container gives has no edit to take back
+                let undoable = editable && has_edit_behind(spec, c);
+                let reset = undoable.then(|| (focus, reset_id(index)));
                 [change_line(c, nested, reset), hairline(|t| t.border_subtle)]
             })
             .collect();

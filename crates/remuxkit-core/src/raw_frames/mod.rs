@@ -1,8 +1,8 @@
+mod feed;
 mod frame_stdout;
 mod picture_count;
 
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process::{Child, ChildStdin};
@@ -12,13 +12,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use frame_stdout::ReceivedFrames;
+use feed::feed_sent_stream;
+pub(crate) use feed::{FeedFailure, feed};
 #[cfg(test)]
 pub(crate) use frame_stdout::frame_len;
 pub(crate) use frame_stdout::{
-    FrameFormat, FramesFailure, frame_reader, receive_frames_off_stdout, set_frame_stdout,
+    FrameFormat, FramesFailure, ReceivedFrames, frame_reader, receive_frames_off_stdout,
+    set_frame_stdout,
 };
-use picture_count::NalScanner;
 pub(crate) use picture_count::{FirstLeading, PictureCount};
 
 use crate::backends::blocking_spawn_child;
@@ -26,13 +27,13 @@ use crate::backends::ffmpeg::{
     HardwareDecoding, Log, SOFTWARE_DECODER, decode_args, device_setup_failed, fed_command,
     hardware_decoder, read_decode_log_blocking,
 };
-use crate::dovi::{self, Failure, Progress, Source, StreamBuf, StreamFormat, is_irap};
+use crate::dovi::{self, Failure, StreamBuf, StreamFormat};
 use crate::hdr10plus_measure::{
     CPU_AFTER_GPU_FAILED, GpuMeasuring, measuring_device_name, measuring_gpu,
 };
 use crate::job::{JobError, JobOutcome};
 use crate::local::Sink;
-use crate::matroska::{self, read_track_entry, write_feed_frame, write_feed_start};
+use crate::spec::VideoCodec;
 use crate::tools::{DecodeOn, ToolProgram};
 
 /// How long the watcher waits between two reads of the cancel flag
@@ -49,8 +50,10 @@ pub(crate) type ReceiveFrame<'a> = dyn FnMut((usize, usize), &[u8]) -> Result<()
 pub(crate) struct DecodedTrack<'a> {
     pub(crate) input: &'a Path,
     pub(crate) format: StreamFormat,
-    /// The Matroska track number. `None` is the first HEVC video track of
-    /// a Matroska file. A bare stream ignores it
+    /// A bare stream is HEVC. An IVF file is AV1
+    pub(crate) codec: VideoCodec,
+    /// The Matroska track number. `None` is the first video track of
+    /// `codec` in a Matroska file. A bare stream and an IVF file ignore it
     pub(crate) track: Option<u64>,
     /// How a message names the track: `video #0`
     pub(crate) name: &'a str,
@@ -104,33 +107,6 @@ impl From<io::Error> for DecodeFailure {
     }
 }
 
-/// Why the feed stopped short
-pub(crate) enum FeedFailure {
-    /// The source could not be read, or it holds what the decode cannot
-    /// handle
-    Source(Failure),
-    /// The decoder stopped taking the feed
-    Write,
-}
-
-impl From<Failure> for FeedFailure {
-    fn from(failure: Failure) -> FeedFailure {
-        FeedFailure::Source(failure)
-    }
-}
-
-impl From<io::Error> for FeedFailure {
-    fn from(error: io::Error) -> FeedFailure {
-        FeedFailure::Source(error.into())
-    }
-}
-
-impl From<matroska::Error> for FeedFailure {
-    fn from(error: matroska::Error) -> FeedFailure {
-        FeedFailure::Source(error.into())
-    }
-}
-
 /// Decodes `track` with ffmpeg into raw frames. ffmpeg reads the track on
 /// its stdin and runs `filters` on the decoded picture. `hardware` decodes
 /// the track when it is set. `frame` receives each frame in display order
@@ -153,6 +129,7 @@ pub(crate) fn decode(
     let source = FedSource {
         name: track.name,
         format: track.format,
+        codec: track.codec,
         uncropped: track.uncropped,
         size: track.size,
     };
@@ -175,6 +152,7 @@ pub(crate) fn decode_sent_stream(
     let source = FedSource {
         name,
         format: StreamFormat::Raw,
+        codec: VideoCodec::Hevc,
         uncropped: false,
         size: None,
     };
@@ -187,6 +165,7 @@ struct FedSource<'a> {
     /// How a message names the stream
     name: &'a str,
     format: StreamFormat,
+    codec: VideoCodec,
     /// Whether ffmpeg leaves the container's crop on the picture
     uncropped: bool,
     /// The width and height of the picture ffmpeg decodes, when known
@@ -218,6 +197,7 @@ fn decode_fed(
     };
     let args = decode_args(
         source.format,
+        source.codec,
         source.uncropped,
         filters,
         hardware.map(|hardware| hardware.decoder),
@@ -345,8 +325,12 @@ pub(crate) struct DecodingStep {
     pub(crate) measures: bool,
 }
 
-/// `attempt` as a job's work, the work of `step` on the track `name`. The
-/// decodes run on the decoder that `hardware_decoder` picks by `decode_on`.
+/// The codec of the tracks `run_on_decoder` decodes. The bake's source is
+/// a profile 7 track
+pub(crate) const DECODED_CODEC: VideoCodec = VideoCodec::Hevc;
+
+/// `attempt` as a job's work, the work of `step` on the HEVC track `name`.
+/// The decodes run on the decoder `hardware_decoder` picks by `decode_on`.
 /// A step that measures does so on the GPU that `measuring_gpu` picks, or on
 /// the CPU when it picks none. The job names the decoder, and the device
 /// that measures. It names the decoder again as soon as ffmpeg falls back
@@ -371,7 +355,7 @@ pub(crate) fn run_on_decoder(
         Option<GpuMeasuring<'_>>,
     ) -> Result<DecodedWork, DecodeFailure>,
 ) -> Result<JobOutcome, JobError> {
-    let hardware = hardware_decoder(ffmpeg, decode_on, sink.cancel())
+    let hardware = hardware_decoder(ffmpeg, decode_on, &[DECODED_CODEC], sink.cancel())
         .map_err(|reason| (step.failed)(vec![format!("the decode of {name}: {reason}")]))?;
     let gpu = if step.measures {
         measuring_gpu(hardware.as_ref(), decode_on)
@@ -474,120 +458,6 @@ pub(crate) fn lock_child(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
     child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Feeds `track` to `stdin`, and counts its pictures. A Matroska track goes
-/// as a Matroska stream of its own, a bare stream as it is. `stdin` is
-/// dropped at the end, which closes a child's stdin
-pub(crate) fn feed(
-    track: &DecodedTrack,
-    stdin: impl Write,
-    progress: &(dyn Fn(f32) + Sync),
-) -> Result<PictureCount, FeedFailure> {
-    let mut report = |share| progress(share);
-    let mut count = PictureCount::default();
-    match track.format {
-        StreamFormat::Matroska => feed_matroska(track, stdin, &mut count, &mut report)?,
-        StreamFormat::Raw => feed_stream(track, stdin, &mut count, &mut report)?,
-    }
-
-    Ok(count)
-}
-
-/// Feeds the Matroska `track` one frame a cluster, after the track's own
-/// entry
-fn feed_matroska(
-    track: &DecodedTrack,
-    mut stdin: impl Write,
-    count: &mut PictureCount,
-    report: &mut dyn FnMut(f32),
-) -> Result<(), FeedFailure> {
-    let mut source = Source::open(track.input, track.track)?;
-    let entry = read_track_entry(track.input, source.track_number())?;
-    let mut bytes = Vec::new();
-    write_feed_start(&mut bytes, source.timestamp_scale(), &entry)?;
-    let mut progress = Progress::new(source.len(), report);
-
-    while let Some(block) = source.next()? {
-        for nal in &block.nals {
-            count.nal(nal, track.name)?;
-        }
-
-        let keyframe = is_irap(&block.nals);
-        write_feed_frame(&mut bytes, block.timestamp, block.frame, keyframe);
-        stdin.write_all(&bytes).map_err(|_| FeedFailure::Write)?;
-        bytes.clear();
-        progress.at(source.bytes_read());
-    }
-
-    Ok(())
-}
-
-/// Feeds the bare stream `track` as it is, a chunk at a time
-fn feed_stream(
-    track: &DecodedTrack,
-    mut stdin: impl Write,
-    count: &mut PictureCount,
-    report: &mut dyn FnMut(f32),
-) -> Result<(), FeedFailure> {
-    let mut input = File::open(track.input)?;
-    let len = input.metadata()?.len();
-    let mut progress = Progress::new(len, report);
-    let mut scanner = NalScanner::default();
-    let mut chunk = vec![0; CHUNK];
-    let mut read = 0;
-
-    loop {
-        let n = input.read(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
-
-        count_pictures(&mut scanner, count, &chunk[..n], track.name)?;
-        stdin
-            .write_all(&chunk[..n])
-            .map_err(|_| FeedFailure::Write)?;
-        read += n as u64;
-        progress.at(read);
-    }
-
-    Ok(())
-}
-
-/// Feeds the bare stream sent in `chunks` and counts its pictures. The
-/// stream ends when the sender of `chunks` is dropped. `name` is how a
-/// message names the stream
-fn feed_sent_stream(
-    name: &str,
-    chunks: Receiver<StreamBuf>,
-    mut stdin: ChildStdin,
-) -> Result<PictureCount, FeedFailure> {
-    let mut count = PictureCount::default();
-    let mut scanner = NalScanner::default();
-    for chunk in chunks {
-        count_pictures(&mut scanner, &mut count, &chunk, name)?;
-        stdin.write_all(&chunk).map_err(|_| FeedFailure::Write)?;
-    }
-
-    Ok(count)
-}
-
-/// Counts the pictures of `chunk`, the next bytes of a bare stream that
-/// `scanner` reads. `name` is how a message names the stream
-fn count_pictures(
-    scanner: &mut NalScanner,
-    count: &mut PictureCount,
-    chunk: &[u8],
-    name: &str,
-) -> Result<(), Failure> {
-    let mut counted = Ok(());
-    scanner.scan(chunk, |nal| {
-        if counted.is_ok() {
-            counted = count.nal(nal, name);
-        }
-    });
-
-    counted
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -659,6 +529,7 @@ mod tests {
             let track = DecodedTrack {
                 input: &input,
                 format,
+                codec: VideoCodec::Hevc,
                 track: None,
                 name: NAME,
                 uncropped: false,
@@ -720,11 +591,13 @@ mod tests {
         let ffmpeg = testing::ffmpeg();
         let not_cancelled = AtomicBool::new(false);
         let default = DecodeOn::Default;
-        let Some(hardware) = hardware_decoder(&ffmpeg, &default, &not_cancelled).unwrap() else {
+        let hevc = [VideoCodec::Hevc];
+        let Some(hardware) = hardware_decoder(&ffmpeg, &default, &hevc, &not_cancelled).unwrap()
+        else {
             return;
         };
         assert_eq!(
-            hardware_decoder(&ffmpeg, &DecodeOn::Cpu, &not_cancelled),
+            hardware_decoder(&ffmpeg, &DecodeOn::Cpu, &hevc, &not_cancelled),
             Ok(None),
             "a decode on the CPU leaves {} out",
             hardware.name
@@ -745,6 +618,7 @@ mod tests {
         let track = DecodedTrack {
             input: &input,
             format: StreamFormat::Raw,
+            codec: VideoCodec::Hevc,
             track: None,
             name: NAME,
             uncropped: false,
@@ -812,6 +686,7 @@ mod tests {
             let track = DecodedTrack {
                 input,
                 format,
+                codec: VideoCodec::Hevc,
                 track: None,
                 name: NAME,
                 uncropped: false,
@@ -845,6 +720,7 @@ mod tests {
         let track = DecodedTrack {
             input: &input,
             format: StreamFormat::Matroska,
+            codec: VideoCodec::Hevc,
             track: None,
             name: NAME,
             uncropped: false,
@@ -884,6 +760,7 @@ mod tests {
         let track = DecodedTrack {
             input: &input,
             format: StreamFormat::Raw,
+            codec: VideoCodec::Hevc,
             track: None,
             name: NAME,
             uncropped: false,
@@ -908,6 +785,7 @@ mod tests {
         let track = DecodedTrack {
             input: &input,
             format: StreamFormat::Matroska,
+            codec: VideoCodec::Hevc,
             track: None,
             name: NAME,
             uncropped: false,

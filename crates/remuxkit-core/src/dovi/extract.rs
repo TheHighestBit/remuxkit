@@ -11,8 +11,7 @@ use super::sei;
 use super::writer::START_CODE;
 use super::{CHUNK, Failure, Nal, Payload, PayloadBuf};
 
-/// The metadata a pass keeps for its files, and where each access unit is
-/// shown
+/// The metadata a pass keeps for its files, and where each unit is shown
 pub(crate) struct Extracts {
     rpu_file: Option<PathBuf>,
     /// Where the HDR10+ metadata goes
@@ -24,7 +23,7 @@ pub(crate) struct Extracts {
     placed: Vec<Placed>,
 }
 
-/// The payload of each access unit, by decode number
+/// The payload of each unit, by decode number
 #[derive(Default)]
 struct Kept(Vec<Option<PayloadBuf>>);
 
@@ -63,7 +62,7 @@ impl Extracts {
         })
     }
 
-    /// An RPU NAL as it goes out, in the access unit `decoded`
+    /// An RPU NAL as it goes out, in the unit `decoded`
     pub(crate) fn rpu(&mut self, decoded: u64, nal: Nal) {
         if self.rpu_file.is_some() {
             // the file carries each RPU without its NAL header
@@ -72,7 +71,12 @@ impl Extracts {
         }
     }
 
-    /// An SEI prefix NAL as it goes out, in the access unit `decoded`
+    /// Whether the RPUs go into a file
+    pub(crate) fn writes_rpu_file(&self) -> bool {
+        self.rpu_file.is_some()
+    }
+
+    /// An SEI prefix NAL as it goes out, in the unit `decoded`
     pub(crate) fn sei(&mut self, decoded: u64, nal: Nal) -> Result<(), Failure> {
         if self.json.is_none() && self.generate.is_none() {
             return Ok(());
@@ -80,11 +84,23 @@ impl Extracts {
         let Some(payload) = sei::hdr10plus_payload(nal) else {
             return Ok(());
         };
+
+        self.hdr10plus(decoded, payload)
+    }
+
+    /// The payload of an HDR10+ message as it goes out, in the unit
+    /// `decoded`. An AV1 metadata OBU carries it as its T.35 payload
+    pub(crate) fn hdr10plus(&mut self, decoded: u64, payload: PayloadBuf) -> Result<(), Failure> {
+        if self.json.is_none() && self.generate.is_none() {
+            return Ok(());
+        }
+
         if self.hdr10plus.payload(decoded as usize).is_some() {
             return Err(Failure::Stream(format!(
                 "frame {decoded} in stream order carries two HDR10+ messages"
             )));
         }
+
         self.hdr10plus.keep(decoded as usize, payload);
 
         Ok(())
@@ -237,13 +253,14 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::sync::atomic::AtomicBool;
 
-    use hdr10plus::metadata_json::MetadataJsonRoot;
-
     use super::super::{Conversion, StreamFormat, convert, rpu_info};
     use super::*;
     use crate::probe::{HdrMetadataFile, hdr10plus_file};
     use crate::spec::{DolbyVision, DvTarget};
-    use crate::testing::{Unit, annex_b, hdr10plus_sei, matroska_hevc_timed, nals, rpu_nal};
+    use crate::testing::{
+        Unit, annex_b, hdr10plus_json_averages, hdr10plus_sei, matroska_hevc_timed, nals,
+        reading_pass, rpu_nal,
+    };
 
     const AUD: Nal = &[0x46, 0x01, 0x50];
     const IDR: Nal = &[0x26, 0x01, 0xAF];
@@ -257,18 +274,9 @@ mod tests {
         hdr10plus_out: Option<PathBuf>,
     ) -> Conversion {
         Conversion {
-            input,
-            format: StreamFormat::Matroska,
-            track: None,
-            output: None,
-            dolby_vision: None,
-            hdr10plus: None,
-            rpu_in: None,
-            hdr10plus_in: None,
             rpu_out,
             hdr10plus_out,
-            generate: None,
-            injects: false,
+            ..reading_pass(input, StreamFormat::Matroska, None)
         }
     }
 
@@ -329,7 +337,7 @@ mod tests {
         std::fs::write(&input, matroska_hevc_timed(&[], blocks)).unwrap();
         let conversion = reading(input.clone(), Some(rpus.clone()), None);
 
-        let summary = convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+        let (summary, _) = convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
         assert_eq!(
             std::fs::read(&rpus).unwrap(),
             annex_b(&[&fel[2..], &p8[2..], &p8[2..]])
@@ -362,13 +370,7 @@ mod tests {
         std::fs::write(&input, matroska_hevc_timed(&[], blocks)).unwrap();
 
         run(&reading(input.clone(), None, Some(json.clone()))).unwrap();
-        let root = MetadataJsonRoot::from_file(&json).unwrap();
-        let averages: Vec<u32> = root
-            .scene_info
-            .iter()
-            .map(|frame| frame.luminance_parameters.average_rgb)
-            .collect();
-        assert_eq!(averages, [100, 300, 300]);
+        assert_eq!(hdr10plus_json_averages(&json), [100, 300, 300]);
         assert_eq!(
             hdr10plus_file(&json).unwrap(),
             HdrMetadataFile::Hdr10Plus {
@@ -425,7 +427,7 @@ mod tests {
             let mut conversion = reading(input.to_owned(), Some(path.clone()), None);
             conversion.format = format;
             conversion.dolby_vision = dolby_vision;
-            let summary = convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+            let (summary, _) = convert(&conversion, &mut |_| {}, &AtomicBool::new(false)).unwrap();
             let written = std::fs::read(path).unwrap();
 
             // dovi_tool leaves out the frames that repeat the one before

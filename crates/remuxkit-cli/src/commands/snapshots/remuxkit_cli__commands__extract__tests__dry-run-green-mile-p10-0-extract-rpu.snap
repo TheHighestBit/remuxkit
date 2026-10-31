@@ -1,0 +1,10 @@
+---
+source: crates/remuxkit-cli/src/commands/extract.rs
+expression: rendered
+---
+Changes:
+  video #0 Dolby Vision: P10.0 → P10.1
+  extract video #0 RPU · in.rpu.bin
+
+Steps:
+  1. extract (dolby_vision)

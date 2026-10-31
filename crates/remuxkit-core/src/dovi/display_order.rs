@@ -3,8 +3,8 @@ use hevc_parser::hevc::{NAL_BLA_W_LP, NAL_CRA_NUT};
 
 use super::{Failure, Unit};
 
-/// An access unit's number in decode order and in display order, both
-/// counted from 0
+/// A unit's number in decode order and in display order, both counted
+/// from 0
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Placed {
     pub(crate) decoded: u64,
@@ -122,7 +122,8 @@ mod tests {
     use hevc_parser::io::IoProcessor;
 
     use super::super::CHUNK;
-    use super::super::convert::{self, Pass};
+    use super::super::bare_hevc;
+    use super::super::convert::Pass;
     use super::super::matroska::{self, Source};
     use super::super::writer::AnnexBWriter;
     use super::*;
@@ -291,7 +292,7 @@ mod tests {
             placed: Vec::new(),
         };
         let mut reader = BufReader::with_capacity(CHUNK, File::open(&bare).unwrap());
-        convert::split(&mut reader, &mut parsed, true).unwrap();
+        bare_hevc::split(&mut reader, &mut parsed, true).unwrap();
 
         let from_parser = displays(parsed.placed);
         assert!(!from_parser.is_empty());

@@ -2,7 +2,8 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use super::{
-    FelUse, HdrMetadataFiles, TrackRef, VideoEncode, bakes_fel, default_fel_use, validate,
+    FelUse, HdrMetadataFiles, TrackRef, VideoCodec, VideoEncode, WrittenInto, bakes_fel,
+    default_fel_use, encodes_video_of, validate,
 };
 use crate::probe::{
     ColorInfo, ContainerInfo, DvProfile, Enhancement, HdrMetadataFile, MediaInfo, RpuInfo,
@@ -579,6 +580,12 @@ impl VideoIntents {
     pub fn hdr10plus_file(&self) -> Option<&Path> {
         self.hdr10plus.as_ref().and_then(Hdr10Plus::file)
     }
+
+    /// Whether the set asks a pass over the track's RPUs or its HDR10+
+    /// metadata
+    pub(crate) fn asks_metadata_pass(&self) -> bool {
+        self.dolby_vision.is_some() || self.hdr10plus.is_some()
+    }
 }
 
 /// One pass over the RPUs. The source says where they come from and the
@@ -598,8 +605,9 @@ pub struct DolbyVision {
 }
 
 impl DolbyVision {
-    /// Whether the pass would change nothing: the track's own RPUs kept
-    /// with no edit
+    /// Whether the pass would leave the RPUs as they are: the track's own
+    /// RPUs kept with no edit. A Matroska file still gains the record of a
+    /// track without one (`gains_record`)
     pub fn asks_nothing(&self) -> bool {
         self.source == RpuSource::Track
             && self.target == DvTarget::Keep
@@ -714,15 +722,17 @@ impl std::fmt::Display for PeakSource {
     }
 }
 
-/// The profile the track comes out as
+/// A conversion of the track's RPUs. The profile the track comes out as
+/// follows the output's codec (`output_profile`)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DvTarget {
     /// The RPU rewritten as it is. The edits alone change it
     #[default]
     Keep,
-    /// Profile 7 or 5 to 8.1: the base layer with a converted RPU, the
-    /// enhancement layer discarded. dovi_tool modes 2 and 3
+    /// Profile 7 to 8.1: the base layer with a converted RPU, the
+    /// enhancement layer discarded. dovi_tool mode 2. Profile 5 RPUs are
+    /// converted into an RPU file written alone. dovi_tool mode 3
     Profile81,
     /// Profile 7 or 8 to 8.1 with the mapping kept. dovi_tool mode 5
     Profile81Mapped,
@@ -746,14 +756,116 @@ impl DvTarget {
         DvTarget::Keep,
     ];
 
-    /// The profile a track of `from` comes out as. `None` for `Removed`
-    pub fn profile(self, from: DvProfile) -> Option<DvProfile> {
+    /// The profile the RPUs of a track of `from` come out as. Kept RPUs say
+    /// the profile they said, 8 or 5 in a track of profile 10. `None` for
+    /// `Removed`
+    pub fn rpu_profile(self, from: DvProfile) -> Option<DvProfile> {
         match self {
-            DvTarget::Keep => Some(from),
+            DvTarget::Keep => Some(from.said_by_rpus()),
             DvTarget::Profile81 | DvTarget::Profile81Mapped => Some(DvProfile::P8 { compat_id: 1 }),
             DvTarget::Mel => Some(DvProfile::P7),
             DvTarget::Profile84 => Some(DvProfile::P8 { compat_id: 4 }),
             DvTarget::Removed => None,
+        }
+    }
+
+    /// The profile a track of `from` comes out as in a track of `codec`.
+    /// `video` is the track, whose colour gives profile 10's compatibility
+    /// id. Over an IPT picture a conversion takes the target's name
+    /// (`named_profile`). Only an RPU file written alone holds such RPUs. A
+    /// track of no codec remuxkit writes is the profile its RPUs say. `None`
+    /// for `Removed`
+    pub fn output_profile(
+        self,
+        from: DvProfile,
+        codec: Option<VideoCodec>,
+        video: &VideoTrack,
+    ) -> Option<DvProfile> {
+        let rpus = self.rpu_profile(from)?;
+        // profile 7 RPUs stay P7 in a codec without an enhancement layer.
+        // Validation refuses them there
+        let layered = rpus == DvProfile::P7;
+        let codec = codec.filter(|codec| !layered || codec.takes_enhancement_layer());
+        // a conversion of RPUs over an IPT picture goes into an RPU file
+        // alone, which holds no record. It takes the target's name
+        let converted_over_ipt = ipt_picture(video).is_some() && rpus != DvProfile::P5;
+        let named = codec.and_then(|codec| self.named_profile(codec));
+
+        Some(match (codec, named) {
+            (Some(_), Some(named)) if converted_over_ipt => named,
+            (Some(codec), _) => crate::dovi::recorded_profile(rpus, codec, video),
+            (None, _) => rpus,
+        })
+    }
+
+    /// The profile the target names in a track of `codec`: P8.1 in HEVC and
+    /// P10.1 in AV1 for `Profile81`. `None` for `Keep` and `Removed`
+    fn named_profile(self, codec: VideoCodec) -> Option<DvProfile> {
+        let in_codec = |compat_id| match codec {
+            VideoCodec::Hevc => DvProfile::P8 { compat_id },
+            VideoCodec::Av1 => DvProfile::P10 { compat_id },
+        };
+
+        match self {
+            DvTarget::Keep | DvTarget::Removed => None,
+            DvTarget::Profile81 | DvTarget::Profile81Mapped => Some(in_codec(1)),
+            DvTarget::Mel => Some(DvProfile::P7),
+            DvTarget::Profile84 => Some(in_codec(4)),
+        }
+    }
+
+    /// Whether the RPUs the target names keep a mapping that changes the
+    /// picture. `Profile81Mapped` keeps it. `Profile81` writes the identity
+    /// mapping. `None` for a target whose name says neither
+    fn names_mapping(self) -> Option<bool> {
+        match self {
+            DvTarget::Profile81Mapped => Some(true),
+            DvTarget::Profile81 => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The target's name in a track of `codec`: `P8.1 mapped` in HEVC and
+    /// `P10.1 mapped` in AV1. A track of any other codec takes HEVC's
+    /// names. `Mel` is `P7 MEL` in every codec
+    pub fn name_in(self, codec: Option<VideoCodec>) -> &'static str {
+        let into_av1 = codec == Some(VideoCodec::Av1);
+
+        match self {
+            DvTarget::Keep => "keep",
+            DvTarget::Profile81 if into_av1 => "P10.1",
+            DvTarget::Profile81 => "P8.1",
+            DvTarget::Profile81Mapped if into_av1 => "P10.1 mapped",
+            DvTarget::Profile81Mapped => "P8.1 mapped",
+            DvTarget::Mel => "P7 MEL",
+            DvTarget::Profile84 if into_av1 => "P10.4",
+            DvTarget::Profile84 => "P8.4",
+            DvTarget::Removed => "none",
+        }
+    }
+
+    /// The target's name for RPUs of `from` in a track of `codec`: the
+    /// profile the output's record names (`output_profile`), such as `P10.1
+    /// mapped`. `video` is the track, whose colour gives the compatibility
+    /// id. A conversion to 8.1 over a picture that is not BT.2020 with PQ is
+    /// `P10.2` in AV1. Over an IPT picture a conversion takes the target's
+    /// name (`named_profile`). Only an RPU file written alone holds such
+    /// RPUs. While `from` is unknown, the target takes its name in
+    /// `codec` (`name_in`). `Keep`, `Mel` and `Removed` always take that name
+    pub fn output_name(
+        self,
+        from: Option<DvProfile>,
+        codec: Option<VideoCodec>,
+        video: &VideoTrack,
+    ) -> String {
+        let output = from.and_then(|from| self.output_profile(from, codec, video));
+
+        match (self, output) {
+            (DvTarget::Profile81 | DvTarget::Profile84, Some(output)) => {
+                crate::changes::profile(output)
+            }
+            (DvTarget::Profile81Mapped, Some(output)) => mapped_profile_name(output),
+            _ => self.name_in(codec).to_owned(),
         }
     }
 
@@ -770,16 +882,58 @@ impl DvTarget {
     }
 }
 
+/// The names in an HEVC track
 impl std::fmt::Display for DvTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            DvTarget::Keep => "keep",
-            DvTarget::Profile81 => "P8.1",
-            DvTarget::Profile81Mapped => "P8.1 mapped",
-            DvTarget::Mel => "P7 MEL",
-            DvTarget::Profile84 => "P8.4",
-            DvTarget::Removed => "none",
+        f.write_str(self.name_in(Some(VideoCodec::Hevc)))
+    }
+}
+
+/// The name of `profile` over RPUs that keep a mapping: `P10.1 mapped`
+fn mapped_profile_name(profile: DvProfile) -> String {
+    format!("{} mapped", crate::changes::profile(profile))
+}
+
+/// The RPUs a Dolby Vision pass keeps, as the output names them
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct KeptRpus {
+    /// The profile the track comes out as
+    pub profile: DvProfile,
+    /// Whether the RPUs keep the mapping that sets 8.1 mapped apart from
+    /// 8.1. Only profile 8 RPUs on a picture that is not HLG have that
+    /// unmapped twin. P5 RPUs and the RPUs of 8.4 always carry a mapping.
+    /// Their names never say it
+    pub mapped: bool,
+}
+
+impl KeptRpus {
+    /// The RPUs a pass on `video` starts from, kept in a track of `codec`.
+    /// `rpu` and `from` are the starting RPU and its profile, as
+    /// `starting_rpu` gives them. `None` while `from` is unknown
+    pub(crate) fn of(
+        rpu: Option<RpuInfo>,
+        from: Option<DvProfile>,
+        codec: Option<VideoCodec>,
+        video: &VideoTrack,
+    ) -> Option<KeptRpus> {
+        let mapped = rpu.is_some_and(|rpu| rpu.profile == 8 && rpu.mapped) && !is_hlg(video);
+
+        Some(KeptRpus {
+            profile: DvTarget::Keep.output_profile(from?, codec, video)?,
+            mapped,
         })
+    }
+}
+
+/// `P10.1`, or `P10.1 mapped` for RPUs that keep the mapping
+impl std::fmt::Display for KeptRpus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self.mapped {
+            true => mapped_profile_name(self.profile),
+            false => crate::changes::profile(self.profile),
+        };
+
+        f.write_str(&name)
     }
 }
 
@@ -849,19 +1003,16 @@ impl Hdr10Plus {
 pub enum Offer {
     /// The track can carry Dolby Vision
     DolbyVision {
-        /// What the track is now; `None` without Dolby Vision
-        from: Option<DvProfile>,
-        enhancement: Option<Enhancement>,
-        /// The targets for the track's own RPUs
+        /// The targets for the track's own RPUs. An IPT picture is offered
+        /// the targets that keep RPUs of profile 5 alone
         targets: Vec<DvTarget>,
-        /// If the RPUs can be generated from already exisiting HDR10+
-        /// metadata or the video is PQ and a JSON can be picked
+        /// Whether an RPU file can replace the track's RPUs: a PQ or HLG
+        /// picture that is not IPT
+        takes_rpu_file: bool,
+        /// If the RPUs can be generated from already existing HDR10+
+        /// metadata or the video is PQ and a JSON can be picked. Never on an
+        /// IPT picture
         generate: bool,
-        /// The L5 offsets of the first RPU
-        active_area: Option<[u16; 4]>,
-        level6: Option<Level6>,
-        /// Whether the RPU is CM v4.0, so `CmVersion::V29` has blocks to remove
-        cm_v40: bool,
         /// Whether RPUs can be generated from HDR10+ measured from the
         /// picture
         measurable: bool,
@@ -951,7 +1102,7 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    if container.is_matroska() || container.is_mp4() {
+    if encodes_video_of(container) {
         let (width, height) = video.shown_size();
         out.push(Offer::VideoEncode {
             codec: video.common.codec.clone(),
@@ -962,8 +1113,10 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
             fel_default: default_fel_use(video, container),
         });
     }
-    // the pass reads HEVC, and only out of these two containers
-    if (!container.is_matroska() && !container.is_hevc_stream()) || !is_hevc(video) {
+    // the pass reads HEVC and AV1, out of Matroska and a bare stream alone.
+    // It reads no unit of a scalable AV1 stream
+    let read = container.is_matroska() || container.is_bare_stream();
+    if !read || VideoCodec::of(video).is_none() || video.av1_scalable {
         return out;
     }
 
@@ -974,22 +1127,32 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
     let hdr10plus = has_hdr10plus(video);
     let (pq, hlg) = (is_pq(video), is_hlg(video));
     let measurable = pq && validate::measure_blocker(video).is_none();
+    // the offers cannot see whether the job writes the track's stream, so
+    // an IPT picture is offered what any stream of it takes
+    let ipt = ipt_picture(video).is_some();
 
     // a file replaces the RPUs of any PQ or HLG picture
     if own.is_some() || pq || hlg {
-        out.push(Offer::DolbyVision {
-            from: video.hdr.dolby_vision_profile(),
-            enhancement: own.and_then(|rpu| rpu.enhancement),
-            targets: own.map_or_else(Vec::new, |_| track_targets(video)),
-            // the frames' own metadata, or a JSON picked for it
-            generate: hdr10plus || pq,
-            active_area: own.and_then(|rpu| rpu.active_area),
-            level6: own.and_then(|rpu| rpu.level6),
-            cm_v40: own.is_some_and(|rpu| rpu.dm_version == 2),
-            measurable,
+        // the targets without an encode, which keeps the track's codec
+        let none = HdrMetadataFiles::new();
+        let codec = VideoCodec::of(video);
+        let targets = own.map_or_else(Vec::new, |_| {
+            written_stream_targets(video, &RpuSource::Track, &none, codec)
         });
+        let takes_rpu_file = (pq || hlg) && !ipt;
+        // the frames' own metadata, or a JSON picked for it
+        let generate = (hdr10plus || pq) && !ipt;
+        // an IPT picture whose RPUs are unread has nothing to choose
+        if !targets.is_empty() || takes_rpu_file || generate || measurable {
+            out.push(Offer::DolbyVision {
+                targets,
+                takes_rpu_file,
+                generate,
+                measurable,
+            });
+        }
     }
-    if pq || hdr10plus {
+    if hdr10plus || pq {
         out.push(Offer::Hdr10Plus {
             present: hdr10plus,
             measurable,
@@ -999,15 +1162,22 @@ pub fn offers(track: TrackRef, probe: &MediaInfo) -> Vec<Offer> {
     out
 }
 
-/// Whether the track is HEVC, the one codec the conversion reads.
-/// ffprobe's codec name answers, and so does the container's codec id
+/// Whether ffprobe or the container names the track's codec HEVC
 pub(super) fn is_hevc(video: &VideoTrack) -> bool {
-    video.common.codec == "hevc" || video.common.codec_id.as_deref() == Some("V_MPEGH/ISO/HEVC")
+    VideoCodec::of(video) == Some(VideoCodec::Hevc)
 }
 
 /// Whether the frames of `video` carry ST 2094-40 metadata
 pub(crate) fn has_hdr10plus(video: &VideoTrack) -> bool {
     video.bitstream.as_ref().is_some_and(|b| b.hdr10plus)
+}
+
+/// Whether `video` has Dolby Vision. Its record names it, or the probe
+/// read an RPU of it, or its first frame carries one
+pub(crate) fn has_dolby_vision(video: &VideoTrack) -> bool {
+    let first_frame_has_rpu = video.bitstream.as_ref().is_some_and(|b| b.dv_rpu);
+
+    video.hdr.dolby_vision_profile().is_some() || video.rpu.is_some() || first_frame_has_rpu
 }
 
 /// Whether the first frame of `video` is interlaced
@@ -1017,24 +1187,23 @@ pub(crate) fn is_interlaced(video: &VideoTrack) -> bool {
 
 /// Whether the pass can carry RPUs and HDR10+ metadata across the encode
 /// that `intents` asks of `video`. `container` is the file the track is
-/// in. The pass writes the metadata only into HEVC frames. It reads HEVC
-/// frames only out of a Matroska file. True when `intents` asks for no
-/// encode
+/// in. The carry reads HEVC and AV1 frames only out of a Matroska file.
+/// True when `intents` asks for no encode
 pub(crate) fn encode_carries_dynamic_metadata(
     video: &VideoTrack,
     intents: Option<&VideoIntents>,
     container: &ContainerInfo,
 ) -> bool {
     match intents.and_then(|set| set.encode) {
-        Some(encode) => {
-            encode.codec.carries_dynamic_metadata() && container.is_matroska() && is_hevc(video)
-        }
+        Some(_) => container.is_matroska() && VideoCodec::of(video).is_some(),
         None => true,
     }
 }
 
 /// Whether the encode that `intents` asks of `video` rules `target` out
 /// for RPUs from `source`. `container` is the file the track is in.
+/// `into_webm` says whether the output is a WebM file that keeps the
+/// track.
 ///
 /// Without a bake, profile 7 RPUs describe an enhancement layer that the
 /// encode drops. `Keep` and `Mel` would leave the track's own RPUs at
@@ -1042,21 +1211,24 @@ pub(crate) fn encode_carries_dynamic_metadata(
 /// layer, so nothing is ruled out for them.
 ///
 /// A bake rules out every target but the track's own RPUs at 8.1, and
-/// `Removed`. False when `intents` asks for no encode, and when the pass
-/// does not carry RPUs across the encode
+/// `Removed`. False when `intents` asks for no encode, and when the encode
+/// does not carry the track's own RPUs. A bake into WebM without a Dolby
+/// Vision intent removes the track's own RPUs, as `Removed` does
 pub fn encode_rules_out(
     source: &RpuSource,
     target: DvTarget,
     video: &VideoTrack,
     intents: Option<&VideoIntents>,
     container: &ContainerInfo,
+    into_webm: bool,
 ) -> bool {
-    let Some(encode) = intents.and_then(|set| set.encode) else {
+    let Some((set, encode)) = intents.and_then(|set| Some((set, set.encode?))) else {
         return false;
     };
     if bakes_fel(encode, video, container) {
         let own_rpus_at_8_1 = *source == RpuSource::Track && target == DvTarget::Profile81;
-        return !own_rpus_at_8_1 && target != DvTarget::Removed;
+        let removed = target == DvTarget::Removed || drops_own_rpus_for_webm(set, into_webm);
+        return !own_rpus_at_8_1 && !removed;
     }
 
     let layered = video.rpu.is_some_and(|rpu| rpu.profile == 7);
@@ -1064,17 +1236,56 @@ pub fn encode_rules_out(
     *source == RpuSource::Track
         && layered
         && matches!(target, DvTarget::Keep | DvTarget::Mel)
-        && encode_carries_dynamic_metadata(video, intents, container)
+        && encode_carries_own_rpus(video, intents, container, into_webm)
+}
+
+/// Whether a WebM output refuses `target` for `video`, whose intents are
+/// `intents`. `into_webm` says whether the output is a WebM file that keeps
+/// the track. mkvmerge writes no Dolby Vision record into one. So a WebM
+/// file takes no RPUs that a pass writes into an AV1 track, and a removal
+/// alone runs (`SpecError::DolbyVisionInWebm`)
+pub fn webm_rules_out(
+    target: DvTarget,
+    video: &VideoTrack,
+    intents: Option<&VideoIntents>,
+    into_webm: bool,
+) -> bool {
+    let codec = output_codec(video, intents.and_then(|set| set.encode));
+
+    into_webm && codec == Some(VideoCodec::Av1) && target != DvTarget::Removed
+}
+
+/// Whether a WebM output refuses the copy of `video`, whose intents are
+/// `intents`. `into_webm` says whether the output is a WebM file that keeps
+/// the track. A copy without a Dolby Vision intent keeps the track's RPUs
+/// in its frames. mkvmerge writes no Dolby Vision record into a WebM file.
+/// So a WebM file takes no copy of an AV1 track with Dolby Vision, and a
+/// removal runs (`SpecError::DolbyVisionInWebm`)
+pub(crate) fn webm_rules_out_copy(
+    video: &VideoTrack,
+    intents: Option<&VideoIntents>,
+    into_webm: bool,
+) -> bool {
+    let copied = intents.is_none_or(|set| set.encode.is_none() && set.dolby_vision.is_none());
+    let av1 = VideoCodec::of(video) == Some(VideoCodec::Av1);
+
+    into_webm && copied && av1 && has_dolby_vision(video)
 }
 
 /// Whether the output's copy of `video` carries RPUs. The track already
 /// has RPUs or they get added via Intents. `container` is the file the
-/// track is in. False when the track is encoded and the pass cannot carry
-/// RPUs across the encode
+/// track is in. `into_webm` says whether the output is a WebM file that
+/// keeps the track. False when the track is encoded and the pass cannot
+/// carry RPUs across the encode.
+///
+/// mkvmerge leaves the Dolby Vision record out of a WebM file. An encode
+/// then leaves the track's own RPUs out too. Validation refuses any other
+/// RPUs there
 pub fn carries_rpu(
     video: &VideoTrack,
     intents: Option<&VideoIntents>,
     container: &ContainerInfo,
+    into_webm: bool,
 ) -> bool {
     if !encode_carries_dynamic_metadata(video, intents, container) {
         return false;
@@ -1083,14 +1294,61 @@ pub fn carries_rpu(
     match intents.and_then(|v| v.dolby_vision.as_ref()) {
         Some(dv) if dv.target == DvTarget::Removed => false,
         Some(dv) if dv.source != RpuSource::Track => true,
-        _ => video.rpu.is_some(),
+        _ => video.rpu.is_some() && encode_carries_own_rpus(video, intents, container, into_webm),
     }
+}
+
+/// Whether the encode that `intents` asks of `video` carries the track's
+/// own RPUs. `container` is the file the track is in. `into_webm` says
+/// whether the output is a WebM file that keeps the track. mkvmerge leaves
+/// the Dolby Vision record out of a WebM file, so an encode leaves the
+/// track's own RPUs out of it too. True when `intents` asks for no encode
+pub(crate) fn encode_carries_own_rpus(
+    video: &VideoTrack,
+    intents: Option<&VideoIntents>,
+    container: &ContainerInfo,
+    into_webm: bool,
+) -> bool {
+    let encoded = intents.is_some_and(|set| set.encode.is_some());
+
+    encode_carries_dynamic_metadata(video, intents, container) && !(encoded && into_webm)
+}
+
+/// The Dolby Vision pass an encode implies when `set` has no Dolby Vision
+/// intent. It keeps the track's own RPUs where the encode carries them. It
+/// removes them elsewhere. `None` without an encode, and with an intent.
+/// `container` is the file `video` is in. `into_webm` says whether the
+/// output is a WebM file that keeps the track
+pub(crate) fn implied_dolby_vision(
+    video: &VideoTrack,
+    set: &VideoIntents,
+    container: &ContainerInfo,
+    into_webm: bool,
+) -> Option<DolbyVision> {
+    let implied = set.encode.is_some() && set.dolby_vision.is_none();
+
+    implied.then(|| DolbyVision {
+        target: match carries_rpu(video, Some(set), container, into_webm) {
+            true => DvTarget::Keep,
+            false => DvTarget::Removed,
+        },
+        ..DolbyVision::default()
+    })
+}
+
+/// Whether the encode that `set` asks for leaves the track's own RPUs out
+/// of a WebM output, with no Dolby Vision intent of the set's. `into_webm`
+/// says whether the output is a WebM file that keeps the track. The carry
+/// then removes them, and a warning names the loss
+pub(crate) fn drops_own_rpus_for_webm(set: &VideoIntents, into_webm: bool) -> bool {
+    into_webm && set.encode.is_some() && set.dolby_vision.is_none()
 }
 
 /// Whether the output's copy of `video` carries HDR10+ metadata. The track
 /// already has HDR10+ or it gets added via Intents. `container` is the
 /// file the track is in. False when the track is encoded and the pass
-/// cannot carry HDR10+ metadata across the encode
+/// cannot carry HDR10+ metadata across the encode. An encode carries the
+/// track's own only at application version 1
 pub fn carries_hdr10plus(
     video: &VideoTrack,
     intents: Option<&VideoIntents>,
@@ -1100,19 +1358,65 @@ pub fn carries_hdr10plus(
         return false;
     }
 
+    let encoded = intents.is_some_and(|set| set.encode.is_some());
     match intents.and_then(|v| v.hdr10plus.as_ref()) {
         Some(Hdr10Plus::Drop) => false,
         Some(Hdr10Plus::File(_) | Hdr10Plus::Measured) => true,
+        None if encoded => encode_carries_own_hdr10plus(video),
         None => has_hdr10plus(video),
     }
 }
 
+/// Whether the output's copy of `video` carries RPUs or HDR10+ metadata.
+/// `container` is the file the track is in. `into_webm` says whether the
+/// output is a WebM file that keeps the track
+pub(crate) fn carries_rpu_or_hdr10plus(
+    video: &VideoTrack,
+    intents: Option<&VideoIntents>,
+    container: &ContainerInfo,
+    into_webm: bool,
+) -> bool {
+    carries_rpu(video, intents, container, into_webm)
+        || carries_hdr10plus(video, intents, container)
+}
+
+/// Whether an encode carries the HDR10+ metadata of `video` itself. Its
+/// first frame must have HDR10+ at application version 1. The pass finds
+/// no other version, and would write none. A frame whose version the
+/// probe did not read counts as version 1
+pub(crate) fn encode_carries_own_hdr10plus(video: &VideoTrack) -> bool {
+    has_hdr10plus(video) && unread_hdr10plus_version(video).is_none()
+}
+
+/// The application version of the HDR10+ metadata of the first frame of
+/// `video`, when it is not 1. The passes read version 1 alone. `None`
+/// without HDR10+, and when the probe did not read the version
+pub(crate) fn unread_hdr10plus_version(video: &VideoTrack) -> Option<u8> {
+    let version = video.bitstream.as_ref().and_then(|b| b.hdr10plus_version);
+
+    version.filter(|&version| version != 1 && has_hdr10plus(video))
+}
+
+/// The codec of the output's copy of `video`: the encode's, else the
+/// track's own. `None` for a track of a codec remuxkit does not encode to,
+/// without an encode
+pub fn output_codec(video: &VideoTrack, encode: Option<VideoEncode>) -> Option<VideoCodec> {
+    encode
+        .map(|encode| encode.codec)
+        .or_else(|| VideoCodec::of(video))
+}
+
 /// The profiles `video` can be written as, `Keep` last, when its RPUs
 /// come from `source`. `files` holds what each picked file was probed to
-/// hold
-pub fn targets(video: &VideoTrack, source: &RpuSource, files: &HdrMetadataFiles) -> Vec<DvTarget> {
+/// hold. The output's copy of the track is of `codec`
+pub fn targets(
+    video: &VideoTrack,
+    source: &RpuSource,
+    files: &HdrMetadataFiles,
+    codec: Option<VideoCodec>,
+) -> Vec<DvTarget> {
     match source {
-        RpuSource::Track => track_targets(video),
+        RpuSource::Track => track_targets(video, codec),
         RpuSource::File(path) => match files.get(path) {
             Some(Ok(HdrMetadataFile::Rpu { first, .. })) => file_targets(video, *first),
             // a file that could not be read, or a JSON picked as an RPU file
@@ -1149,27 +1453,42 @@ pub(super) fn file_targets(video: &VideoTrack, first: RpuInfo) -> Vec<DvTarget> 
 /// the track, and a naked RPU has no field for it. mkvmerge sets the id from
 /// the base layer's transfer when it writes the record: 4 on HLG, 1 on PQ
 pub(crate) fn file_profile(first: RpuInfo, video: &VideoTrack) -> DvProfile {
-    match first.profile {
-        5 => DvProfile::P5,
-        7 => DvProfile::P7,
-        8 => DvProfile::P8 {
-            compat_id: if is_hlg(video) { 4 } else { 1 },
-        },
-        other => DvProfile::Other(other),
-    }
+    let compat_id = if is_hlg(video) { 4 } else { 1 };
+
+    DvProfile::of_record(first.profile, compat_id)
 }
 
-/// The RPU a Dolby Vision pass on `video` starts from, and its profile.
-/// It is the track's own, an RPU file's first, or a generated one. A
-/// generated RPU is 8.1, and there is none to read before the job runs. A
-/// file that was not read gives neither
+/// The RPU a Dolby Vision pass on `video` starts from, and its profile,
+/// for the source of `dolby_vision` (`rpu_of_source`)
 pub fn starting_rpu(
     dolby_vision: &DolbyVision,
     video: &VideoTrack,
     files: &HdrMetadataFiles,
 ) -> (Option<RpuInfo>, Option<DvProfile>) {
-    match &dolby_vision.source {
-        RpuSource::Track => (video.rpu, video.hdr.dolby_vision_profile()),
+    rpu_of_source(&dolby_vision.source, video, files)
+}
+
+/// The RPU a Dolby Vision pass on `video` with RPUs from `source` starts
+/// from, and its profile. It is the track's own, an RPU file's first, or a
+/// generated one. A generated RPU is 8.1, and there is none to read before
+/// the job runs. A file that was not read gives neither. A track without a
+/// record is the profile that the record a pass writes over its first RPU
+/// names. Over profile 8 RPUs on a PQ picture with BT.2020 colour, that is
+/// P10.1 in AV1 and P8.1 in HEVC
+pub(crate) fn rpu_of_source(
+    source: &RpuSource,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+) -> (Option<RpuInfo>, Option<DvProfile>) {
+    match source {
+        RpuSource::Track => match (video.hdr.dolby_vision_profile(), video.rpu) {
+            (profile, Some(rpu)) if rpus_without_record(video) => {
+                let recorded = VideoCodec::of(video)
+                    .map(|codec| crate::dovi::written_record_profile(rpu.profile, codec, video));
+                (Some(rpu), recorded.or(profile))
+            }
+            (profile, rpu) => (rpu, profile),
+        },
         RpuSource::File(path) => match files.get(path) {
             Some(Ok(HdrMetadataFile::Rpu { first, .. })) => {
                 (Some(*first), Some(file_profile(*first, video)))
@@ -1182,29 +1501,163 @@ pub fn starting_rpu(
     }
 }
 
+/// Whether the probe names the profile of `video` by its RPUs alone,
+/// without a compatibility id, as it names profile 8 RPUs without a record.
+/// A record over them names one. A P5 or P7 track is named in full without
+/// a record
+pub(crate) fn rpus_without_record(video: &VideoTrack) -> bool {
+    let unnamed = matches!(video.hdr.dolby_vision_profile(), Some(DvProfile::Other(_)));
+
+    unnamed && video.dovi.is_none() && video.rpu.is_some()
+}
+
+/// Whether the output's copy of `video` gains a record, where the probe
+/// names the track without a compatibility id (`rpus_without_record`). A
+/// Matroska file takes the record of the RPUs a pass writes into it.
+/// `written_into` is the file that holds the copy
+pub(crate) fn gains_record(video: &VideoTrack, written_into: WrittenInto) -> bool {
+    rpus_without_record(video) && written_into == WrittenInto::Matroska
+}
+
+/// The profile of `video` when its picture is IPT: P5, or P10.0 in AV1. Only
+/// RPUs of profile 5 describe such a picture. The track's record says so, or
+/// else its first RPU. `None` for any other picture
+pub(crate) fn ipt_picture(video: &VideoTrack) -> Option<DvProfile> {
+    let recorded = video.hdr.dolby_vision_profile();
+    if let Some(profile) = recorded.filter(|p| p.said_by_rpus() == DvProfile::P5) {
+        return Some(profile);
+    }
+
+    // a track without a record names no compatibility id
+    let rpus_say_5 = video.rpu.is_some_and(|rpu| rpu.profile == 5);
+    rpus_say_5.then(|| match VideoCodec::of(video) {
+        Some(VideoCodec::Av1) => DvProfile::P10 { compat_id: 0 },
+        Some(VideoCodec::Hevc) | None => DvProfile::P5,
+    })
+}
+
+/// The profile of the IPT picture of `video`, and the profile of the RPUs
+/// that `target` writes over it from `source`, when those RPUs are not of
+/// profile 5. They read the picture as YCbCr, and a player shows it in
+/// wrong colours. Kept RPUs say the profile of their first RPU. `files`
+/// holds what each picked file was read to hold. `None` for any other
+/// picture, for `Removed`, and while the RPUs are unknown
+pub(super) fn foreign_rpus_over_ipt_picture(
+    source: &RpuSource,
+    target: DvTarget,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+) -> Option<(DvProfile, u8)> {
+    let picture = ipt_picture(video)?;
+    let (rpu, from) = rpu_of_source(source, video, files);
+    let rpus = match (target, rpu) {
+        (DvTarget::Keep, Some(rpu)) => rpu.profile,
+        (target, _) => target.rpu_profile(from?)?.number(),
+    };
+
+    (rpus != 5).then_some((picture, rpus))
+}
+
+/// The targets of RPUs from `source` on `video` (`targets`) that a stream
+/// the job writes takes. An IPT picture takes RPUs of profile 5 alone
+/// (`foreign_rpus_over_ipt_picture`). Its RPUs converted still go into an
+/// RPU file written without the stream. `files` holds what each picked file
+/// was read to hold. The output's copy of the track is of `codec`
+pub fn written_stream_targets(
+    video: &VideoTrack,
+    source: &RpuSource,
+    files: &HdrMetadataFiles,
+    codec: Option<VideoCodec>,
+) -> Vec<DvTarget> {
+    let mut targets = targets(video, source, files, codec);
+    targets.retain(|&target| foreign_rpus_over_ipt_picture(source, target, video, files).is_none());
+
+    targets
+}
+
 /// The profiles the track's own RPUs allow, by their profile, their
-/// enhancement layer and the transfer of `video`. `Keep` last
-pub(crate) fn track_targets(video: &VideoTrack) -> Vec<DvTarget> {
+/// enhancement layer and the transfer of `video`. `Keep` last. The output's
+/// copy of the track is of `codec`. A codec without an enhancement layer
+/// takes no MEL. The record over the picture names its transfer, as for an
+/// RPU file (`file_targets`). So profile 7 and 8 RPUs on an HLG picture
+/// take 8.4 alone. Mapped profile 8 RPUs take 8.1 mapped on a PQ picture
+/// alone, since an SDR picture's record says 8.2
+pub(crate) fn track_targets(video: &VideoTrack, codec: Option<VideoCodec>) -> Vec<DvTarget> {
     let Some(rpu) = video.rpu else {
         return Vec::new();
     };
+    let keeps_layer = codec.is_none_or(VideoCodec::takes_enhancement_layer);
+    let (pq, hlg) = (is_pq(video), is_hlg(video));
     let mut targets = match (rpu.profile, rpu.enhancement) {
-        (7, Some(Enhancement::Fel)) => vec![
+        (7 | 8, _) if hlg => vec![DvTarget::Profile84],
+        (7, Some(Enhancement::Fel)) if keeps_layer => vec![
             DvTarget::Profile81,
             DvTarget::Mel,
             DvTarget::Profile81Mapped,
         ],
         (7, _) => vec![DvTarget::Profile81, DvTarget::Profile81Mapped],
         (5, _) => vec![DvTarget::Profile81],
-        (8, _) if rpu.mapped => vec![DvTarget::Profile81Mapped],
+        (8, _) if rpu.mapped && pq => vec![DvTarget::Profile81Mapped],
         _ => Vec::new(),
     };
-    if matches!(rpu.profile, 7 | 8) && is_hlg(video) {
-        targets.push(DvTarget::Profile84);
-    }
     targets.push(DvTarget::Removed);
     targets.push(DvTarget::Keep);
     targets
+}
+
+/// The target for the RPUs of `dolby_vision` that writes them as the
+/// profile its target names in a track of `codec`. A target the RPUs do not
+/// allow is `Keep` when kept RPUs come out as that profile with the mapping
+/// it names, and the RPUs are another profile now. So 10.1 of an unmapped
+/// P8.1 track encoded to AV1 is `Keep`. 10.1 mapped of that track stays,
+/// and validation refuses it, as it refuses 8.1 mapped in HEVC. A track
+/// without a record gains one where `written_into` is a Matroska file. Its
+/// RPUs kept there come out as the profile that record names, so 10.1 of
+/// such a P10 track is `Keep` too. Any other target stays as it is. `files`
+/// holds what each picked file was read to hold
+pub fn target_for_named_profile(
+    dolby_vision: &DolbyVision,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+    codec: VideoCodec,
+    written_into: WrittenInto,
+) -> DvTarget {
+    let target = dolby_vision.target;
+    let recorded_anew =
+        dolby_vision.source == RpuSource::Track && gains_record(video, written_into);
+    // the kept RPUs come out as another profile once the codec changes, or
+    // once a Matroska file gives them a record
+    let (rpu, from) = starting_rpu(dolby_vision, video, files);
+    let kept = KeptRpus::of(rpu, from, Some(codec), video)
+        .filter(|kept| Some(kept.profile) != from || recorded_anew);
+    let names_kept = kept.is_some_and(|kept| {
+        let same_mapping = (target.names_mapping()).is_none_or(|mapped| mapped == kept.mapped);
+        target.named_profile(codec) == Some(kept.profile) && same_mapping
+    });
+    let allowed = targets(video, &dolby_vision.source, files, Some(codec)).contains(&target);
+
+    if !allowed && names_kept {
+        DvTarget::Keep
+    } else {
+        target
+    }
+}
+
+/// The RPUs of `dolby_vision` kept, when the output's codec changes the
+/// profile they say. A P8.1 track encoded to AV1 keeps its RPUs as P10.1.
+/// Mapped profile 8 RPUs there read `P10.1 mapped`. `None` while the
+/// profile stays. `None` too while the RPUs the pass starts from are
+/// unknown. `files` holds what each picked file was read to hold. The
+/// output's copy of the track is of `codec`
+pub fn kept_rpus(
+    dolby_vision: &DolbyVision,
+    video: &VideoTrack,
+    files: &HdrMetadataFiles,
+    codec: Option<VideoCodec>,
+) -> Option<KeptRpus> {
+    let (rpu, from) = starting_rpu(dolby_vision, video, files);
+
+    KeptRpus::of(rpu, from, codec, video).filter(|kept| Some(kept.profile) != from)
 }
 
 /// Whether the base layer's transfer is HLG
@@ -1280,9 +1733,13 @@ fn colour_is(video: &VideoTrack, colour: Colour, code: u64, name: &str) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dovi::written_record_profile;
     use crate::probe::{HdrFormat, RpuInfo, Track};
     use crate::spec::{Preset, VideoCodec, VideoEncoder};
-    use crate::testing::{brighter_fel, dolby_vision_7, info, matroska_info, x265_encode};
+    use crate::testing::{
+        as_av1_track, brighter_fel, dolby_vision_7, info, matroska_info, wide_pq_dolby_vision,
+        x265_encode,
+    };
 
     #[test]
     fn every_audio_and_subtitle_track_is_offered_a_sync_whatever_its_container() {
@@ -1750,17 +2207,22 @@ mod tests {
     #[test]
     fn each_target_names_the_profile_it_makes() {
         let p7 = DvProfile::P7;
-        assert_eq!(DvTarget::Keep.profile(p7), Some(p7));
+        assert_eq!(DvTarget::Keep.rpu_profile(p7), Some(p7));
         assert_eq!(
-            DvTarget::Profile81.profile(p7),
+            DvTarget::Profile81.rpu_profile(p7),
             Some(DvProfile::P8 { compat_id: 1 })
         );
         assert_eq!(
-            DvTarget::Profile84.profile(p7),
+            DvTarget::Profile84.rpu_profile(p7),
             Some(DvProfile::P8 { compat_id: 4 })
         );
-        assert_eq!(DvTarget::Mel.profile(p7), Some(p7));
-        assert_eq!(DvTarget::Removed.profile(p7), None);
+        assert_eq!(DvTarget::Mel.rpu_profile(p7), Some(p7));
+        assert_eq!(DvTarget::Removed.rpu_profile(p7), None);
+        // kept RPUs of a profile 10 track say 5 or 8
+        let kept = |compat_id| DvTarget::Keep.rpu_profile(DvProfile::P10 { compat_id });
+        assert_eq!(kept(0), Some(DvProfile::P5));
+        assert_eq!(kept(1), Some(DvProfile::P8 { compat_id: 1 }));
+        assert_eq!(kept(4), Some(DvProfile::P8 { compat_id: 4 }));
         assert_eq!(
             DvTarget::Mel.enhancement(Some(Enhancement::Fel)),
             Some(Enhancement::Mel)
@@ -1810,18 +2272,6 @@ mod tests {
             offered(&fel),
             [Profile81, Mel, Profile81Mapped, Removed, Keep]
         );
-        let offer = metadata_offers(&fel).remove(0);
-        assert!(matches!(
-            offer,
-            Offer::DolbyVision {
-                from: Some(DvProfile::P7),
-                enhancement: Some(Enhancement::Fel),
-                active_area: Some([0, 0, 280, 280]),
-                level6: Some(_),
-                cm_v40: true,
-                ..
-            }
-        ));
 
         let mel = file(|r| r.enhancement = Some(Enhancement::Mel));
         assert_eq!(offered(&mel), [Profile81, Profile81Mapped, Removed, Keep]);
@@ -1829,28 +2279,46 @@ mod tests {
             r.profile = 5;
             r.enhancement = None;
         });
-        assert_eq!(offered(&p5), [Profile81, Removed, Keep]);
+        // its picture is IPT, which a conversion to profile 8 would misread
+        assert_eq!(offered(&p5), [Removed, Keep]);
         let p8 = file(|r| {
             r.profile = 8;
             r.enhancement = None;
             r.mapped = false;
         });
         assert_eq!(offered(&p8), [Removed, Keep]);
+        let with_transfer = |mut probe: MediaInfo, transfer: &str| {
+            let Track::Video(video) = &mut probe.tracks[0] else {
+                unreachable!()
+            };
+            video.color.transfer = Some(transfer.to_owned());
+            probe
+        };
         let p8_mapped = file(|r| {
             r.profile = 8;
             r.enhancement = None;
         });
-        assert_eq!(offered(&p8_mapped), [Profile81Mapped, Removed, Keep]);
+        let p8_1_mapped = with_transfer(p8_mapped.clone(), "smpte2084");
+        assert_eq!(offered(&p8_1_mapped), [Profile81Mapped, Removed, Keep]);
 
-        let mut hlg = file(|_| {});
-        let Track::Video(video) = &mut hlg.tracks[0] else {
-            unreachable!()
-        };
-        video.color.transfer = Some("arib-std-b67".to_owned());
-        assert_eq!(
-            offered(&hlg),
-            [Profile81, Mel, Profile81Mapped, Profile84, Removed, Keep]
-        );
+        // the record over an HLG picture says 8.4, and over an SDR one 8.2.
+        // So profile 7 and 8 RPUs on HLG take 8.4 alone, and mapped profile
+        // 8 RPUs on SDR keep their profile. Each holds kept or encoded
+        let hlg = with_transfer(file(|_| {}), "arib-std-b67");
+        let p8_4 = with_transfer(p8_mapped.clone(), "arib-std-b67");
+        let p8_2 = with_transfer(p8_mapped, "bt709");
+        let only_8_4 = [Profile84, Removed, Keep];
+        for (probe, targets) in [
+            (&hlg, &only_8_4[..]),
+            (&p8_4, &only_8_4),
+            (&p8_2, &[Removed, Keep]),
+        ] {
+            assert_eq!(offered(probe), targets);
+            let video = probe.video(0).unwrap();
+            for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+                assert_eq!(track_targets(video, Some(codec)), targets);
+            }
+        }
 
         // HDR10+ is its own offer, Dolby Vision or not
         let plus = hdr10plus_track(true);
@@ -1858,10 +2326,350 @@ mod tests {
             offers(TrackRef::input(0), &plus).pop(),
             Some(Offer::Hdr10Plus {
                 present: true,
-                measurable: false
+                measurable: false,
             })
         );
         assert!(offers(TrackRef::input(1), &plus).is_empty());
+    }
+
+    #[test]
+    fn an_av1_track_of_matroska_or_of_ivf_is_offered_its_conversions() {
+        use DvTarget::*;
+        // a P10.1 track whose RPUs keep their mapping
+        let mut av1 = file(|r| {
+            r.profile = 8;
+            r.enhancement = None;
+        });
+        let Track::Video(video) = &mut av1.tracks[0] else {
+            unreachable!()
+        };
+        as_av1_track(video);
+        video.hdr = HdrFormat::DolbyVision(DvProfile::P10 { compat_id: 1 });
+        video.color.transfer = Some("smpte2084".to_owned());
+        video.bitstream = Some(crate::probe::BitstreamInfo {
+            dv_rpu: true,
+            hdr10plus: true,
+            ..Default::default()
+        });
+        // the offers of an AV1 track of a Matroska file and of an IVF file
+        // alike: a PQ picture takes either kind written. The picture's pixel
+        // format is not known, so it is not measured
+        let offered_in = |probes: [&MediaInfo; 2], targets: &[DvTarget], present| {
+            let dolby_vision = Offer::DolbyVision {
+                targets: targets.to_vec(),
+                takes_rpu_file: true,
+                generate: true,
+                measurable: false,
+            };
+            let hdr10plus = Offer::Hdr10Plus {
+                present,
+                measurable: false,
+            };
+            for probe in probes {
+                let format = &probe.container.format;
+                let offered = [dolby_vision.clone(), hdr10plus.clone()];
+                assert_eq!(metadata_offers(probe), offered, "{format:?}");
+            }
+        };
+
+        // without an encode the track stays AV1. Its 10.1 is kept, and 10.1
+        // mapped converts it
+        let mut ivf = av1.clone();
+        ivf.container.format = Some("ivf".to_owned());
+        offered_in([&av1, &ivf], &[Profile81Mapped, Removed, Keep], true);
+
+        // HDR10+ alone, and neither
+        for probe in [&mut av1, &mut ivf] {
+            let Track::Video(video) = &mut probe.tracks[0] else {
+                unreachable!()
+            };
+            (video.rpu, video.dovi, video.hdr) = (None, None, HdrFormat::Hdr10Plus);
+        }
+
+        offered_in([&av1, &ivf], &[], true);
+        for probe in [&mut av1, &mut ivf] {
+            let Track::Video(video) = &mut probe.tracks[0] else {
+                unreachable!()
+            };
+            (video.bitstream.as_mut().unwrap()).hdr10plus = false;
+        }
+
+        offered_in([&av1, &ivf], &[], false);
+
+        // an MP4 file and an AV1 stream of OBUs hand no stream to the pass
+        let mut obu = ivf.clone();
+        obu.container.format = Some("obu".to_owned());
+        assert_eq!(metadata_offers(&obu), []);
+        let mut mp4 = ivf;
+        mp4.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        assert_eq!(metadata_offers(&mp4), []);
+    }
+
+    /// The video of `wide_pq_dolby_vision`
+    fn wide_pq(profile: DvProfile, rpu_profile: u8, layer: Option<Enhancement>) -> VideoTrack {
+        let Track::Video(video) = wide_pq_dolby_vision(0, profile, rpu_profile, layer) else {
+            unreachable!("a video track");
+        };
+
+        *video
+    }
+
+    #[test]
+    fn the_targets_and_the_profiles_they_make_follow_the_outputs_codec() {
+        use DvTarget::*;
+        let (hevc, av1) = (VideoCodec::Hevc, VideoCodec::Av1);
+        let fel = wide_pq(DvProfile::P7, 7, Some(Enhancement::Fel));
+        let mel = wide_pq(DvProfile::P7, 7, Some(Enhancement::Mel));
+        let p5 = wide_pq(DvProfile::P5, 5, None);
+        let p81 = wide_pq(DvProfile::P8 { compat_id: 1 }, 8, None);
+
+        // AV1 has no enhancement layer, so no MEL. The other targets are
+        // the same in both codecs
+        assert_eq!(
+            track_targets(&fel, Some(hevc)),
+            [Profile81, Mel, Profile81Mapped, Removed, Keep]
+        );
+        assert_eq!(
+            track_targets(&fel, Some(av1)),
+            [Profile81, Profile81Mapped, Removed, Keep]
+        );
+        for video in [&mel, &p5, &p81] {
+            assert_eq!(
+                track_targets(video, Some(av1)),
+                track_targets(video, Some(hevc))
+            );
+        }
+
+        // an AV1 track's record names profile 10 over the RPUs: P5 kept is
+        // 10.0, and any 8.1 is 10.1
+        let made = |target: DvTarget, video: &VideoTrack, codec| {
+            let from = video.hdr.dolby_vision_profile().unwrap();
+            target.output_profile(from, Some(codec), video)
+        };
+        let p10 = |compat_id| Some(DvProfile::P10 { compat_id });
+        assert_eq!(
+            made(Profile81, &fel, hevc),
+            Some(DvProfile::P8 { compat_id: 1 })
+        );
+        assert_eq!(made(Profile81, &fel, av1), p10(1));
+        assert_eq!(made(Keep, &p81, hevc), Some(DvProfile::P8 { compat_id: 1 }));
+        assert_eq!(made(Keep, &p81, av1), p10(1));
+        assert_eq!(made(Keep, &p5, hevc), Some(DvProfile::P5));
+        assert_eq!(made(Keep, &p5, av1), p10(0));
+        assert_eq!(made(Removed, &p81, av1), None);
+        // no AV1 track holds profile 7 RPUs, so they stay P7, as in HEVC.
+        // Validation refuses them there
+        for target in [Keep, Mel] {
+            assert_eq!(made(target, &fel, av1), made(target, &fel, hevc));
+        }
+
+        // a conversion is named after the profile it makes, whose
+        // compatibility id follows the picture. A picture that declares no
+        // BT.2020 colour has its 8.1 recorded as 10.2 in AV1
+        let name = |target: DvTarget, video: &VideoTrack, codec| {
+            let from = video.hdr.dolby_vision_profile();
+            target.output_name(from, Some(codec), video)
+        };
+        assert_eq!(name(Profile81Mapped, &fel, av1), "P10.1 mapped");
+        assert_eq!(name(Profile81Mapped, &fel, hevc), "P8.1 mapped");
+        let mut undeclared = fel.clone();
+        undeclared.color = ColorInfo::default();
+        assert_eq!(name(Profile81, &undeclared, av1), "P10.2");
+        assert_eq!(name(Mel, &fel, hevc), "P7 MEL");
+        // RPUs not yet read take the codec's names
+        assert_eq!(Profile81.output_name(None, Some(av1), &undeclared), "P10.1");
+    }
+
+    #[test]
+    fn every_conversion_offered_comes_out_as_the_profile_its_record_names() {
+        use DvTarget::*;
+        // the transfer, primaries and matrix of a PQ, an HLG and an SDR
+        // picture
+        let pq = ("smpte2084", "bt2020", "bt2020nc");
+        let hlg = ("arib-std-b67", "bt2020", "bt2020nc");
+        let sdr = ("bt709", "bt709", "bt709");
+        let p8 = DvProfile::P8 { compat_id: 1 };
+        // a profile 7 picture is HDR10 or HLG. Profile 8 RPUs lie on any
+        let tracks = [
+            (
+                DvProfile::P7,
+                7,
+                Some(Enhancement::Fel),
+                false,
+                &[pq, hlg][..],
+            ),
+            (DvProfile::P7, 7, Some(Enhancement::Mel), false, &[pq, hlg]),
+            (p8, 8, None, true, &[pq, hlg, sdr]),
+            (p8, 8, None, false, &[pq, hlg, sdr]),
+        ];
+
+        for (profile, rpus, layer, mapped, pictures) in tracks {
+            for &(transfer, primaries, matrix) in pictures {
+                let mut video = wide_pq(profile, rpus, layer);
+                video.color.transfer = Some(transfer.to_owned());
+                video.color.primaries = Some(primaries.to_owned());
+                video.color.matrix = Some(matrix.to_owned());
+                video.rpu.as_mut().unwrap().mapped = mapped;
+                for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+                    let offered = track_targets(&video, Some(codec));
+                    let converted = offered.into_iter().filter(|t| !matches!(t, Keep | Removed));
+                    for target in converted {
+                        let made = target.rpu_profile(profile).map(DvProfile::number);
+                        let recorded = made.map(|made| written_record_profile(made, codec, &video));
+                        assert_eq!(
+                            target.output_profile(profile, Some(codec), &video),
+                            recorded,
+                            "{target} of {profile} on {transfer} in {codec:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_that_kept_rpus_come_out_as_keeps_them() {
+        use DvTarget::*;
+        let (hevc, av1) = (VideoCodec::Hevc, VideoCodec::Av1);
+        let p81 = wide_pq(DvProfile::P8 { compat_id: 1 }, 8, None);
+        let mut wide_hdr10 = p81.clone();
+        (wide_hdr10.hdr, wide_hdr10.rpu) = (HdrFormat::Hdr10, None);
+        let path = PathBuf::from("in.rpu.bin");
+        let files = HdrMetadataFiles::from([(
+            path.clone(),
+            Ok(HdrMetadataFile::Rpu {
+                count: 10,
+                first: p81.rpu.unwrap(),
+            }),
+        )]);
+        let named = |target, source, video: &VideoTrack, codec| {
+            let dolby_vision = DolbyVision {
+                source,
+                target,
+                ..DolbyVision::default()
+            };
+            target_for_named_profile(&dolby_vision, video, &files, codec, WrittenInto::Matroska)
+        };
+        let own = |target, video, codec| named(target, RpuSource::Track, video, codec);
+
+        // 10.1 of a P8.1 track names the profile it comes out as in AV1.
+        // In HEVC it is P8.1 already, which validation refuses
+        assert_eq!(own(Profile81, &p81, av1), Keep);
+        assert_eq!(own(Profile81, &p81, hevc), Profile81);
+        // 10.4 names another profile, and validation refuses it
+        assert_eq!(own(Profile84, &p81, av1), Profile84);
+        assert_eq!(own(Removed, &p81, av1), Removed);
+        // 10.1 mapped names a mapping the RPUs lack, and validation refuses
+        // it, as it refuses 8.1 mapped in HEVC
+        assert_eq!(own(Profile81Mapped, &p81, av1), Profile81Mapped);
+        assert_eq!(own(Profile81Mapped, &p81, hevc), Profile81Mapped);
+        // mapped RPUs are kept as 10.1 mapped, so 10.1 stays a conversion,
+        // which validation refuses. 10.1 mapped converts them
+        let mut mapped81 = p81.clone();
+        mapped81.rpu.as_mut().unwrap().mapped = true;
+        assert_eq!(own(Profile81, &mapped81, av1), Profile81);
+        assert_eq!(own(Profile81Mapped, &mapped81, av1), Profile81Mapped);
+        let kept_name = |video: &VideoTrack, codec| {
+            let dolby_vision = DolbyVision::default();
+            let kept = kept_rpus(&dolby_vision, video, &files, Some(codec));
+            kept.map(|kept| kept.to_string())
+        };
+        assert_eq!(kept_name(&p81, av1).as_deref(), Some("P10.1"));
+        assert_eq!(kept_name(&mapped81, av1).as_deref(), Some("P10.1 mapped"));
+        assert_eq!(kept_name(&mapped81, hevc), None);
+
+        // a target the RPUs allow converts them, in either codec
+        let fel = wide_pq(DvProfile::P7, 7, Some(Enhancement::Fel));
+        let p5 = wide_pq(DvProfile::P5, 5, None);
+        for video in [&fel, &p5] {
+            assert_eq!(own(Profile81, video, av1), Profile81);
+        }
+        assert_eq!(own(Mel, &fel, av1), Mel);
+        let mut p84 = wide_pq(DvProfile::P8 { compat_id: 4 }, 8, None);
+        p84.color.transfer = Some("arib-std-b67".to_owned());
+        assert_eq!(own(Profile84, &p84, av1), Profile84);
+        // the HLG track comes out as 10.4, not 10.1
+        assert_eq!(own(Profile81, &p84, av1), Profile81);
+
+        // P5 and P8.4 RPUs are always mapped, and their kept names leave it
+        // out. So does a mapped profile 8 file on an HLG track, which comes
+        // out as 8.4
+        for (video, kept) in [(&p5, "P10.0"), (&p84, "P10.4")] {
+            assert!(video.rpu.unwrap().mapped, "{kept}");
+            assert_eq!(kept_name(video, av1).as_deref(), Some(kept));
+        }
+        let mapped_file = HdrMetadataFiles::from([(
+            path.clone(),
+            Ok(HdrMetadataFile::Rpu {
+                count: 10,
+                first: mapped81.rpu.unwrap(),
+            }),
+        )]);
+        let from_file = DolbyVision {
+            source: RpuSource::File(path.clone()),
+            ..DolbyVision::default()
+        };
+        let kept = kept_rpus(&from_file, &p84, &mapped_file, Some(av1));
+        assert_eq!(kept.map(|kept| kept.to_string()).as_deref(), Some("P10.4"));
+
+        // generated RPUs and a profile 8 file are 8.1, so 10.1 keeps them
+        // as well
+        let generated = RpuSource::Hdr10Plus {
+            peak: PeakSource::MaxScl,
+            file: None,
+        };
+        for source in [generated, RpuSource::File(path.clone())] {
+            let into_av1 = named(Profile81, source.clone(), &wide_hdr10, av1);
+            assert_eq!(into_av1, Keep, "{source:?}");
+            let into_hevc = named(Profile81, source.clone(), &wide_hdr10, hevc);
+            assert_eq!(into_hevc, Profile81, "{source:?}");
+            // neither keeps a mapping
+            let mapped = named(Profile81Mapped, source.clone(), &wide_hdr10, av1);
+            assert_eq!(mapped, Profile81Mapped, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_track_without_a_record_named_its_own_profile_keeps_its_rpus_in_matroska() {
+        use DvTarget::*;
+        let files = HdrMetadataFiles::new();
+        let mut av1 = wide_pq(DvProfile::Other(10), 8, None);
+        crate::testing::as_av1_track(&mut av1);
+        let hevc = wide_pq(DvProfile::Other(8), 8, None);
+        let named = |target, video: &VideoTrack, codec, written_into| {
+            let dolby_vision = DolbyVision {
+                target,
+                ..DolbyVision::default()
+            };
+            target_for_named_profile(&dolby_vision, video, &files, codec, written_into)
+        };
+        let from = |video| starting_rpu(&DolbyVision::default(), video, &files).1;
+
+        // the record a pass writes names the profile its RPUs start from
+        assert_eq!(from(&av1), Some(DvProfile::P10 { compat_id: 1 }));
+        assert_eq!(from(&hevc), Some(DvProfile::P8 { compat_id: 1 }));
+        for (video, codec) in [(&av1, VideoCodec::Av1), (&hevc, VideoCodec::Hevc)] {
+            // a Matroska file records the RPUs kept as 10.1 or 8.1
+            assert_eq!(named(Profile81, video, codec, WrittenInto::Matroska), Keep);
+            // the track's own file and WebM hold no record
+            for written_into in [WrittenInto::OwnFile, WrittenInto::Webm] {
+                assert_eq!(named(Profile81, video, codec, written_into), Profile81);
+            }
+            // the RPUs keep no mapping for 8.1 mapped to name
+            let mapped = named(Profile81Mapped, video, codec, WrittenInto::Matroska);
+            assert_eq!(mapped, Profile81Mapped);
+        }
+
+        // a track with a record of 8.1 is 8.1 already, which validation
+        // refuses
+        let recorded = wide_pq(DvProfile::P8 { compat_id: 1 }, 8, None);
+        let resolved = named(
+            Profile81,
+            &recorded,
+            VideoCodec::Hevc,
+            WrittenInto::Matroska,
+        );
+        assert_eq!(resolved, Profile81);
     }
 
     /// A Matroska HDR10 file, its frames carrying HDR10+ or not
@@ -1882,41 +2690,34 @@ mod tests {
     fn a_track_without_dolby_vision_is_offered_the_sources_that_bring_it() {
         let offered = |probe: &MediaInfo| match metadata_offers(probe).remove(0) {
             Offer::DolbyVision {
-                from,
-                targets,
-                generate,
-                ..
-            } => (from, targets, generate),
+                targets, generate, ..
+            } => (targets, generate),
             other => panic!("no Dolby Vision offer: {other:?}"),
         };
 
         // no RPUs to read, so no targets and no `Track` source: a file
         // brings them, or the frames' own HDR10+ generates them
-        assert_eq!(offered(&hdr10plus_track(true)), (None, Vec::new(), true));
+        assert_eq!(offered(&hdr10plus_track(true)), (Vec::new(), true));
         assert_eq!(
             metadata_offers(&hdr10plus_track(false)),
             [
                 Offer::DolbyVision {
-                    from: None,
-                    enhancement: None,
                     targets: Vec::new(),
+                    takes_rpu_file: true,
                     generate: true,
-                    active_area: None,
-                    level6: None,
-                    cm_v40: false,
                     measurable: false,
                 },
                 Offer::Hdr10Plus {
                     present: false,
-                    measurable: false
+                    measurable: false,
                 },
             ],
             "a PQ track takes a file, or a JSON to generate from"
         );
 
         // a Dolby Vision track takes a file in place of its own RPUs
-        let (from, targets, generate) = offered(&file(|_| {}));
-        assert_eq!((from, generate), (Some(DvProfile::P7), false));
+        let (targets, generate) = offered(&file(|_| {}));
+        assert!(!generate);
         assert_eq!(targets.first(), Some(&DvTarget::Profile81));
 
         // neither transfer, no RPU, no offer but the encode
@@ -1940,13 +2741,18 @@ mod tests {
 
     #[test]
     fn a_pq_picture_that_can_be_measured_is_offered_a_measurement() {
-        let measurable = |present: bool, pix_fmt: &str| {
+        // `av1_in` is the container of an AV1 track, which is HEVC otherwise
+        let measurable = |present: bool, pix_fmt: &str, av1_in: Option<&str>| {
             let mut probe = hdr10plus_track(present);
             let Track::Video(video) = &mut probe.tracks[0] else {
                 unreachable!()
             };
             video.pix_fmt = Some(pix_fmt.to_owned());
             video.color.matrix = Some("bt2020nc".to_owned());
+            if let Some(container) = av1_in {
+                as_av1_track(video);
+                probe.container.format = Some(container.to_owned());
+            }
             metadata_offers(&probe)
                 .into_iter()
                 .map(|offer| match offer {
@@ -1958,13 +2764,20 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(measurable(false, "yuv420p10le"), [true, true]);
+        assert_eq!(measurable(false, "yuv420p10le", None), [true, true]);
         assert_eq!(
-            measurable(true, "yuv420p10le"),
+            measurable(true, "yuv420p10le", None),
             [true, true],
             "its own HDR10+ too"
         );
-        assert_eq!(measurable(false, "yuv422p10le"), [false, false]);
+        assert_eq!(measurable(false, "yuv422p10le", None), [false, false]);
+
+        // an AV1 picture as an HEVC one, in Matroska and in IVF
+        for container in ["matroska,webm", "ivf"] {
+            let av1_in = Some(container);
+            assert_eq!(measurable(false, "yuv420p10le", av1_in), [true, true]);
+            assert_eq!(measurable(false, "yuv420p12le", av1_in), [false, false]);
+        }
     }
 
     #[test]
@@ -2011,7 +2824,7 @@ mod tests {
     }
 
     /// A Matroska file whose track 0 is `testing::brighter_fel`, which an
-    /// HEVC encode bakes by default
+    /// encode bakes by default
     fn baked_by_default() -> MediaInfo {
         matroska_info(vec![brighter_fel(0)])
     }
@@ -2034,7 +2847,14 @@ mod tests {
             ..VideoIntents::default()
         };
         let rules_out = |source: &RpuSource, target| {
-            encode_rules_out(source, target, video, Some(&encoded), &probe.container)
+            encode_rules_out(
+                source,
+                target,
+                video,
+                Some(&encoded),
+                &probe.container,
+                false,
+            )
         };
 
         let own = RpuSource::Track;
@@ -2138,8 +2958,22 @@ mod tests {
             );
             files
         };
-        let from_file =
-            |video, files: &HdrMetadataFiles| targets(video, &RpuSource::File(path.clone()), files);
+        let hevc = Some(VideoCodec::Hevc);
+        let from_file = |video, files: &HdrMetadataFiles| {
+            let into_av1 = targets(
+                video,
+                &RpuSource::File(path.clone()),
+                files,
+                Some(VideoCodec::Av1),
+            );
+            let into_hevc = targets(video, &RpuSource::File(path.clone()), files, hevc);
+            assert_eq!(
+                into_av1, into_hevc,
+                "a file brings no layer, so no target is the codec's"
+            );
+
+            into_hevc
+        };
 
         assert_eq!(
             from_file(pq, &holding(7, true)),
@@ -2169,12 +3003,15 @@ mod tests {
 
         // the track's own RPUs and a generated one answer without a file
         let none = HdrMetadataFiles::new();
-        assert_eq!(targets(pq, &RpuSource::Track, &none), track_targets(pq));
+        assert_eq!(
+            targets(pq, &RpuSource::Track, &none, hevc),
+            track_targets(pq, hevc)
+        );
         let generated = RpuSource::Hdr10Plus {
             peak: PeakSource::MaxScl,
             file: None,
         };
-        assert_eq!(targets(pq, &generated, &none), [Keep]);
+        assert_eq!(targets(pq, &generated, &none, hevc), [Keep]);
     }
 
     #[test]
@@ -2194,8 +3031,8 @@ mod tests {
         };
 
         let matroska = &probe.container;
-        assert!(carries_rpu(dv, None, matroska));
-        assert!(!carries_rpu(hdr10plus, None, matroska));
+        assert!(carries_rpu(dv, None, matroska, false));
+        assert!(!carries_rpu(hdr10plus, None, matroska, false));
         let removed = set(
             Some(DolbyVision {
                 target: DvTarget::Removed,
@@ -2203,7 +3040,7 @@ mod tests {
             }),
             None,
         );
-        assert!(!carries_rpu(dv, Some(&removed), matroska));
+        assert!(!carries_rpu(dv, Some(&removed), matroska, false));
         let from_file = set(
             Some(DolbyVision {
                 source: RpuSource::File("other.rpu.bin".into()),
@@ -2211,7 +3048,7 @@ mod tests {
             }),
             None,
         );
-        assert!(carries_rpu(hdr10plus, Some(&from_file), matroska));
+        assert!(carries_rpu(hdr10plus, Some(&from_file), matroska, false));
 
         assert!(carries_hdr10plus(hdr10plus, None, matroska));
         assert!(!carries_hdr10plus(dv, None, matroska));
@@ -2222,7 +3059,7 @@ mod tests {
     }
 
     #[test]
-    fn an_encode_carries_dynamic_metadata_only_into_hevc_and_from_hevc_in_matroska() {
+    fn an_encode_carries_dynamic_metadata_from_hevc_and_av1_in_matroska_into_either_codec() {
         let probe = file(|_| {});
         let Track::Video(dv) = &probe.tracks[0] else {
             unreachable!()
@@ -2247,20 +3084,29 @@ mod tests {
         let (hevc, av1) = (encoded_to(VideoCodec::Hevc), encoded_to(VideoCodec::Av1));
         let matroska = &probe.container;
 
-        assert!(carries_rpu(dv, Some(&hevc), matroska));
-        assert!(carries_hdr10plus(hdr10plus, Some(&hevc), matroska));
-        assert!(!carries_rpu(dv, Some(&av1), matroska));
-        assert!(!carries_hdr10plus(hdr10plus, Some(&av1), matroska));
-        // a file brings nothing into AV1 either
-        let av1_from_file = VideoIntents {
+        for encoded in [&hevc, &av1] {
+            assert!(carries_rpu(dv, Some(encoded), matroska, false));
+            assert!(carries_hdr10plus(hdr10plus, Some(encoded), matroska));
+        }
+
+        // a WebM file holds no record, so the track's own RPUs stay out of
+        // it. Its HDR10+ goes in
+        assert!(!carries_rpu(dv, Some(&av1), matroska, true));
+        assert!(carries_hdr10plus(hdr10plus, Some(&av1), matroska));
+        assert!(carries_rpu(dv, None, matroska, true), "nothing is encoded");
+
+        // the pass finds HDR10+ at version 1 alone, so an encode leaves the
+        // track's own at version 0 behind. Without an encode it stays
+        let mut version_0 = hdr10plus.clone();
+        let frame = version_0.bitstream.as_mut().unwrap();
+        frame.hdr10plus_version = Some(0);
+        assert!(!carries_hdr10plus(&version_0, Some(&av1), matroska));
+        assert!(carries_hdr10plus(&version_0, None, matroska));
+        let json = VideoIntents {
             hdr10plus: Some(Hdr10Plus::File("other.json".into())),
-            ..av1
+            ..av1.clone()
         };
-        assert!(!carries_hdr10plus(
-            hdr10plus,
-            Some(&av1_from_file),
-            matroska
-        ));
+        assert!(carries_hdr10plus(&version_0, Some(&json), matroska));
 
         // the pass reads no MP4 file. mkvmerge copies its frames as they are
         let mp4 = ContainerInfo {
@@ -2270,10 +3116,16 @@ mod tests {
         assert!(!carries_hdr10plus(hdr10plus, Some(&hevc), &mp4));
         assert!(carries_hdr10plus(hdr10plus, None, &mp4));
 
-        // the pass reads no track of another codec
+        // the pass reads AV1 too, and no track of another codec
         let mut av1_source = hdr10plus.clone();
         av1_source.common.codec = "av1".to_owned();
         av1_source.common.codec_id = Some("V_AV1".to_owned());
-        assert!(!carries_hdr10plus(&av1_source, Some(&hevc), matroska));
+        for encoded in [&hevc, &av1] {
+            assert!(carries_hdr10plus(&av1_source, Some(encoded), matroska));
+        }
+        let mut h264_source = hdr10plus.clone();
+        h264_source.common.codec = "h264".to_owned();
+        h264_source.common.codec_id = Some("V_MPEG4/ISO/AVC".to_owned());
+        assert!(!carries_hdr10plus(&h264_source, Some(&av1), matroska));
     }
 }

@@ -1,0 +1,7 @@
+---
+source: crates/remuxkit-core/src/ops/gpu_av1_bake_tests.rs
+expression: render(&graph)
+---
+bake (ffmpeg): in.mkv track Some(1) · times baked.ivf.remuxkit-tmp.0.txt · -f rawvideo -pix_fmt yuv420p12le -video_size 3840x2160 -framerate 24000/1001 -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv -i pipe:0 -c:v:0 av1_qsv -global_quality:v:0 17 -g:v:0 248 -filter:v zscale=dither=error_diffusion,format=yuv420p10le,format=p010le -f ivf file:baked.ivf.remuxkit-tmp.0.ivf
+remux (mkvmerge): --output baked.ivf.remuxkit-tmp.1.mkv --timestamps 0:baked.ivf.remuxkit-tmp.0.txt baked.ivf.remuxkit-tmp.0.ivf
+convert (dolby_vision): in.mkv track 1 + baked.ivf.remuxkit-tmp.1.mkv track 1 -> baked.ivf · times (none) · Some(Profile81) Some(Drop) · mastering display 0.005 to 4000 cd/m², MaxCLL 5183, MaxFALL 1180 · unmapped

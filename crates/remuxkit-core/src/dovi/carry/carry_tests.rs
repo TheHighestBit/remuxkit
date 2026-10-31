@@ -3,6 +3,7 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
+use super::super::obu_tests::{av1c, hidden, sequence_header, shown, unit};
 use super::super::rpu::{Edits, rpu_info};
 use super::super::{Conversion, StreamFormat, convert};
 use super::*;
@@ -10,12 +11,14 @@ use crate::backends::ffmpeg::{EncodeOutput, EncodedTrack};
 use crate::dovi::sps::tests::{AMF_SPS, vui_colour};
 use crate::gpu_stream::tests::{CENTER_UNSPECIFIED, P3_1000_PATCH, TOPLEFT_PATCH};
 use crate::gpu_stream::{GpuStreamPatch, UNSPECIFIED_COLOUR};
+use crate::matroska::MappingEdits;
 use crate::probe::Track;
 use crate::spec::{
     ActiveArea, DvTarget, Preset, VideoCodec, VideoEncode, VideoEncoder, X265Preset,
 };
 use crate::static_hdr10::tests::P3_1000_HDR10;
 use crate::static_hdr10::{ContentLightLevel, StaticHdr10};
+use crate::testing::av1::{hdr10plus_obu, matroska_av1_timed, obu_of_rpu_nal};
 use crate::testing::{
     self, annex_b, assert_decodes, dev_tool, dev_tools, hdr10plus_frame, hdr10plus_json,
     hdr10plus_sei, hevc_source, matroska_hevc_timed, matroska_hevc_with_timestamp_scale, nals,
@@ -35,9 +38,9 @@ const RASL: Nal = &[0x10, 0x01, 0xD0];
 /// An SEI prefix NAL of one user data message of two bytes
 const USER_DATA_SEI: Nal = &[0x4E, 0x01, 0x05, 0x02, 0xAB, 0xCD, 0x80];
 
-/// An encoder's own light level, MaxCLL 600 and MaxFALL 0, as AMF writes
-/// it in every frame
-const ENCODERS_LIGHT_LEVEL: StaticHdr10 = StaticHdr10 {
+/// An encoder's own light level, MaxCLL 600 and MaxFALL 0. AMF writes its
+/// own into every frame of HEVC
+pub(super) const ENCODERS_LIGHT_LEVEL: StaticHdr10 = StaticHdr10 {
     mastering_display: None,
     light_level: Some(ContentLightLevel {
         max_cll: 600,
@@ -77,14 +80,20 @@ pub(super) fn plain_carry(dir: &TempDir) -> Carry {
     Carry {
         source: at("source.mkv"),
         track: 1,
+        source_codec: VideoCodec::Hevc,
         name: "video #0".to_owned(),
         frame_duration: None,
+        frame_rate: None,
         encoded: Some((at("encoded.mkv"), 1)),
         file_start: 0,
         output: Some(at("carried.hevc")),
+        output_format: StreamFormat::Raw,
         timestamps: Some(at("times.txt")),
+        extraction: None,
         dolby_vision: None,
         hdr10plus: None,
+        codec: VideoCodec::Hevc,
+        mappings: Vec::new(),
         rpu_in: None,
         hdr10plus_in: None,
         rpu_out: None,
@@ -157,7 +166,7 @@ fn written_times(carry: &Carry) -> Vec<String> {
 }
 
 /// The lines of the timestamps file `file`, after its header
-fn times_in(file: &Path) -> Vec<String> {
+pub(in crate::dovi) fn times_in(file: &Path) -> Vec<String> {
     let text = fs::read_to_string(file).unwrap();
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("# timestamp format v2"));
@@ -200,6 +209,50 @@ fn an_encoded_frame_takes_the_metadata_of_the_source_frame_at_its_time() {
     ];
     assert_eq!(written_units(&carry), expected);
     assert_eq!(written_times(&carry), ["0", "40", "80", "120"]);
+}
+
+#[test]
+fn an_av1_source_is_read_unit_by_unit_outside_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let carry = Carry {
+        source_codec: VideoCodec::Av1,
+        ..plain_carry(&dir)
+    };
+    let rpus = [rpu(1, 0), rpu(2, 0)];
+    // the second unit hides a frame before its own metadata
+    let units = [
+        unit(&[
+            sequence_header(),
+            hdr10plus_obu(400),
+            obu_of_rpu_nal(&rpus[0]),
+            shown(),
+        ]),
+        unit(&[
+            hidden(),
+            hdr10plus_obu(401),
+            obu_of_rpu_nal(&rpus[1]),
+            shown(),
+        ]),
+    ];
+    let timed = [(0, &units[0][..]), (40, &units[1][..])];
+    let av1c = av1c(0, &[sequence_header()]);
+    fs::write(&carry.source, matroska_av1_timed(&av1c, &timed)).unwrap();
+    let (encoded, _) = carry.encoded.as_ref().unwrap();
+    let encoded_units: [(i16, Unit); 2] = [(0, &[AUD, IDR]), (40, &[AUD, TRAIL])];
+    fs::write(
+        encoded,
+        matroska_hevc_timed(&[VPS, SPS, PPS], &encoded_units),
+    )
+    .unwrap();
+
+    assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
+    let seis = [400, 401].map(hdr10plus_sei);
+    let expected: [Vec<Nal>; 2] = [
+        vec![AUD, VPS, SPS, PPS, &seis[0], IDR, &rpus[0]],
+        vec![AUD, &seis[1], TRAIL, &rpus[1]],
+    ];
+    assert_eq!(written_units(&carry), expected);
+    assert_eq!(written_times(&carry), ["0", "40"]);
 }
 
 #[test]
@@ -259,16 +312,19 @@ fn the_encoders_static_values_go_and_ours_lead_the_seis_of_the_first_and_each_ir
     assert_eq!(written_units(&carry), expected);
 }
 
-/// The pass of the static values over `encoded.mkv` in `dir`. It writes
-/// `written.hevc` and `times.txt`
-fn gpu_stream_pass(dir: &TempDir) -> GpuStreamPass {
+/// The pass of the static values over the HEVC of `encoded.mkv` in `dir`.
+/// It writes `written.hevc` and `times.txt`
+pub(super) fn gpu_stream_pass(dir: &TempDir) -> GpuStreamPass {
     let at = |name: &str| dir.path().join(name);
     GpuStreamPass {
         encoded: (at("encoded.mkv"), 1),
         name: "video #0".to_owned(),
         output: at("written.hevc"),
+        output_is_extraction: false,
+        codec: VideoCodec::Hevc,
         timestamps: Some(at("times.txt")),
         frame_duration: None,
+        frame_rate: None,
         patch: P3_1000_PATCH,
     }
 }
@@ -654,6 +710,14 @@ fn a_carry_that_was_asked_for_rpus_fails_on_a_source_without_them() {
 
     carry.dolby_vision = Some(DolbyVision::default());
     assert_eq!(failure(&carry), "the stream carries no RPU");
+
+    // a removal asks for none, as a WebM output's carry does
+    carry.dolby_vision = Some(DolbyVision {
+        target: DvTarget::Removed,
+        ..DolbyVision::default()
+    });
+    assert_eq!(run(&carry).unwrap(), Vec::<String>::new());
+    assert_eq!(written_units(&carry), expected);
 }
 
 #[test]
@@ -736,7 +800,14 @@ fn reading_pass(input: PathBuf) -> Conversion {
         input,
         format: StreamFormat::Matroska,
         track: None,
+        name: "video #0".to_owned(),
         output: None,
+        output_format: StreamFormat::Raw,
+        mappings: MappingEdits::default(),
+        frame_rate: None,
+        picture: None,
+        muxed_ivf: None,
+        extraction: None,
         dolby_vision: None,
         hdr10plus: None,
         rpu_in: None,
@@ -825,6 +896,7 @@ fn the_metadata_of_a_real_encode_is_the_sources_byte_for_byte() {
             stream: 0,
             encode: ultrafast_hevc(),
             source: &probed,
+            written_hdr10: None,
         }],
     }];
     run_encode(&ffmpeg, &source, &outputs).unwrap();
