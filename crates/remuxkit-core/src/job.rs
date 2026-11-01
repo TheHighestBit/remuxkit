@@ -437,6 +437,9 @@ async fn drive(
             }
         }
 
+        // a cancel during a last step that cannot stop is spent. One after
+        // this point stops the position check
+        cancel_requested(cancel).await;
         Ok(())
     }
     .await;

@@ -140,9 +140,7 @@ pub(super) fn changes<R: Read + Seek>(
     }
 
     if edits.drop_chapters {
-        changes
-            .replacements
-            .extend(chapters_dropped(input, layout)?);
+        changes.replacements.extend(chapters_dropped(layout));
     }
 
     changes
@@ -220,7 +218,7 @@ fn info_with_title<R: Read + Seek>(
     }
 
     // any two Info collide
-    let instances = (layout.all(id::INFO)).map(|info| (info, HashSet::from([0]), ()));
+    let instances = editable(layout, id::INFO).map(|info| (info, HashSet::from([0]), ()));
     let Instances { kept, leftovers } = without_leftovers(layout, "Info", instances.collect())?;
     let [(info, ())] = kept[..] else {
         return Err(refused("the file has no Info".to_owned()));
@@ -269,7 +267,7 @@ fn tracks_with<R: Read + Seek>(
     }
 
     let mut instances = Vec::new();
-    for element in layout.all(id::TRACKS) {
+    for element in editable(layout, id::TRACKS) {
         let data = read_whole(input, element, MOST_MASTER_BYTES)?;
         let keys = entry_keys(&data)?;
         instances.push((element, keys, data));
@@ -483,12 +481,20 @@ fn attachments_with<R: Read + Seek>(
 
     let mut deleted_uids = HashSet::new();
     for deleted in &changes.deleted {
-        let mut files = instances.iter().flat_map(|(.., (_, files))| files);
-        let found = files.find(|file| file.place == deleted.place);
-        let Some(found) = found else {
-            let place = deleted.place;
+        let mut found = instances.iter().flat_map(|(element, _, (_, files))| {
+            (files.iter()).map(move |file| (layout.is_searched(*element), file))
+        });
+        let place = deleted.place;
+        let Some((searched, found)) = found.find(|(_, file)| file.place == place) else {
             return Err(refused(format!("the file has no attachment {place}")));
         };
+        if searched {
+            return Err(refused(format!(
+                "attachment {place} lies in Attachments no SeekHead lists, which an edit in \
+                 place leaves as they are"
+            )));
+        }
+
         if deleted.uid.is_some() && found.uid != deleted.uid {
             let place = deleted.place;
             return Err(refused(format!("attachment {place} has another UID")));
@@ -497,6 +503,7 @@ fn attachments_with<R: Read + Seek>(
         deleted_uids.extend(found.uid);
     }
 
+    instances.retain(|(element, ..)| !layout.is_searched(*element));
     let Instances { kept, leftovers } = without_leftovers(layout, "Attachments", instances)?;
     let crc = kept.first().is_some_and(|(_, (crc, _))| *crc);
     let is_deleted = |file: &FoundFile| {
@@ -553,44 +560,23 @@ fn attachments_with<R: Read + Seek>(
     Ok((Some(replacement), deleted_uids))
 }
 
-/// Every Chapters of the file, to turn into Voids. One found by the search
-/// of the file's end goes only when its data reads as chapters, since the
-/// bytes of a frame may look like one
-fn chapters_dropped<R: Read + Seek>(
-    input: &mut BufReader<R>,
-    layout: &Layout,
-) -> Result<Option<Replacement>, Error> {
-    let mut old = Vec::new();
-    for chapters in layout.all(id::CHAPTERS) {
-        let walked = layout
-            .first_cluster
-            .is_none_or(|cluster| chapters.at < cluster);
-        if walked || layout.is_listed(chapters) || reads_as_chapters(input, chapters)? {
-            old.push(chapters);
-        }
-    }
+/// Every Chapters of the file that an edit may write, to turn into Voids
+fn chapters_dropped(layout: &Layout) -> Option<Replacement> {
+    let old: Vec<Placed> = editable(layout, id::CHAPTERS).collect();
 
-    Ok((!old.is_empty()).then_some(Replacement {
+    (!old.is_empty()).then_some(Replacement {
         id: id::CHAPTERS,
         old,
         new: None,
-    }))
+    })
 }
 
-/// Whether the data of `chapters` is whole and holds editions alone
-fn reads_as_chapters<R: Read + Seek>(
-    input: &mut BufReader<R>,
-    chapters: Placed,
-) -> Result<bool, Error> {
-    let Some(data) = read_placed(input, chapters, MOST_MASTER_BYTES)? else {
-        return Ok(false);
-    };
-    let Ok(editions) = children(&data) else {
-        return Ok(false);
-    };
-    let edition = |c: &Child| matches!(c.header.id, id::EDITION_ENTRY | id::CRC_32 | id::VOID);
-
-    Ok(!editions.is_empty() && editions.iter().all(edition))
+/// The elements `id` of the file that an edit may write. An element only
+/// the search of the file's end found is for reading alone
+fn editable(layout: &Layout, id: Id) -> impl Iterator<Item = Placed> {
+    layout
+        .all(id)
+        .filter(|element| !layout.is_searched(*element))
 }
 
 /// The Tags without some targets. With `drop_chapters` the targets of the
@@ -603,7 +589,7 @@ fn tags_without<R: Read + Seek>(
     drop_chapters: bool,
     deleted: &HashSet<u64>,
 ) -> Result<Option<Replacement>, Error> {
-    let old: Vec<Placed> = layout.all(id::TAGS).collect();
+    let old: Vec<Placed> = editable(layout, id::TAGS).collect();
     if (!drop_chapters && deleted.is_empty()) || old.is_empty() {
         return Ok(None);
     }

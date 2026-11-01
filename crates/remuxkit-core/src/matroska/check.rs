@@ -9,7 +9,7 @@ use super::attachments::stream;
 use super::copy::{MAX_BLOCK_HEAD, block_head, end_of_unknown_size, read_data, skip};
 use super::ebml::{Header, children, read_child_header, read_uint, uint_child};
 use super::id::{self, Id};
-use super::index::{seek_entries, walk_past_clusters_start};
+use super::index::{cued_clusters, seek_entries, walk_past_clusters_start};
 use super::layout::{MOST_SEEK_HEAD_BYTES, Placed};
 
 /// Small, since the check reads headers and skips what lies between them
@@ -257,7 +257,12 @@ pub(crate) fn check_edited_positions(
         Some(&(_, at)) => cues_data(&mut input, at)?,
         None => None,
     };
-    let from = walk_past_clusters_start(&mut input, cues.as_deref(), start, first_cluster, end)?;
+    let cued = cues
+        .as_deref()
+        .map(cued_clusters)
+        .transpose()?
+        .unwrap_or_default();
+    let from = walk_past_clusters_start(&mut input, &cued, start, first_cluster, end)?;
     let mut chained = HashSet::new();
     let reached = walk(&mut input, from, end, stop, |_, element| {
         chained.insert(element.at);

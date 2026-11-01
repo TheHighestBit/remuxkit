@@ -40,8 +40,8 @@ fn check_of<'a>(steps: impl Iterator<Item = &'a Step>) -> Option<PositionCheck> 
 }
 
 /// The divergence of the container at `path` when its positions do not
-/// check. `steps` are the job's. A cancel during the check stops it, and
-/// the divergence says so. One that came before the check does not
+/// check. `steps` are the job's. A cancel stops the check, and the
+/// divergence says so
 pub(crate) async fn verify<'a>(
     steps: impl Iterator<Item = &'a Step>,
     path: &Path,
@@ -50,14 +50,6 @@ pub(crate) async fn verify<'a>(
     let Some(check) = check_of(steps) else {
         return Vec::new();
     };
-
-    // a cancel during a step that cannot stop leaves a permit. It is not a
-    // cancel of the check
-    tokio::select! {
-        biased;
-        _ = cancel.notified() => {}
-        _ = std::future::ready(()) => {}
-    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let task = {
@@ -131,7 +123,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancel_before_the_check_does_not_stop_it() {
+    async fn a_cancel_stops_the_check() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("in.mkv");
         let info = Element::Master(
@@ -146,11 +138,12 @@ mod tests {
             edits: InPlaceEdits::default(),
         }));
         let cancel = Notify::new();
-        // as a cancel during the edit leaves it
+        // as a Ctrl+C during the probe of verify leaves it
         cancel.notify_one();
 
         let diverged = verify([&edit].into_iter(), &path, &cancel).await;
-        assert_eq!(diverged, Vec::new(), "the check ran and the file checks");
+        let actual: Vec<&str> = diverged.iter().map(|d| d.actual.as_str()).collect();
+        assert_eq!(actual, ["unchecked, the job was cancelled"]);
     }
 
     #[test]

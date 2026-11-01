@@ -6,7 +6,7 @@ use super::super::ebml::{
     Header, Rebuilt, all_ones, children, read_uint, rebuild_to_end, void_header, write_master,
 };
 use super::super::id::{self, Id};
-use super::super::index::{SEEK_LENGTH, walk_past_clusters_start, write_seek};
+use super::super::index::{SEEK_LENGTH, cued_clusters, walk_past_clusters_start, write_seek};
 use super::super::layout::{Layout, ListedBySeekHead, MOST_SEEK_HEAD_BYTES, Placed, read_placed};
 use super::elements::{Changes, NewElement, Replacement};
 use super::refused;
@@ -193,8 +193,8 @@ pub(super) fn plan<R: Read + Seek>(
     let len = input.seek(SeekFrom::End(0))?;
     let mut sorted = sorted(input, changes.replacements)?;
     sorted.values.extend(changes.in_place);
-    let past_clusters = past_clusters_start(input, layout, len)?;
-    let mut rooms = rooms(input, layout, len, past_clusters)?;
+    let past_clusters = past_clusters_of(input, layout, len)?;
+    let mut rooms = rooms(input, layout, len, past_clusters.as_ref())?;
     let mut seek_heads = seek_head_plans(input, layout, &rooms, len)?;
 
     let moved_ids: Vec<Id> = sorted.moved.iter().map(|(id, _)| *id).collect();
@@ -216,8 +216,8 @@ pub(super) fn plan<R: Read + Seek>(
     let appended = placing.end > append_at;
     let mut segment_sized = None;
     if appended {
-        let start = past_clusters.map(|(start, _)| start);
-        let (last_sized, sized) = appending_writes(input, layout, len, placing.end, start)?;
+        let past = past_clusters.as_ref();
+        let (last_sized, sized) = appending_writes(input, layout, len, placing.end, past)?;
         sorted.values.extend(last_sized);
         segment_sized = sized;
     }
@@ -356,41 +356,71 @@ fn value_change<R: Read + Seek>(
     })))
 }
 
-/// Where a walk over the elements past the clusters starts, and whether
-/// listed Cues were read for it. `None` for a file without a Cluster
-fn past_clusters_start<R: Read + Seek>(
+/// What the Cues tell of the elements past the clusters
+#[derive(Debug, Clone, Default)]
+struct PastClusters {
+    /// Where a walk over them starts
+    start: u64,
+    /// Where each cluster the listed Cues name starts in the file, in order
+    cued: Vec<u64>,
+}
+
+impl PastClusters {
+    /// Whether an element that ends at `at` meets the chain of top-level
+    /// elements. It meets it at a cued cluster, at an element of `chain`, or
+    /// at the Segment's `end`
+    fn meets(&self, at: u64, chain: &[u64], end: u64) -> bool {
+        at == end || self.cued.binary_search(&at).is_ok() || chain.contains(&at)
+    }
+}
+
+/// What the Cues tell of the elements past the clusters. `None` for a file
+/// without a Cluster
+fn past_clusters_of<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
     len: u64,
-) -> Result<Option<(u64, bool)>, Error> {
+) -> Result<Option<PastClusters>, Error> {
     let Some(first_cluster) = layout.first_cluster else {
         return Ok(None);
     };
 
+    let segment_data = layout.segment.data_at();
     let cues = layout.all(id::CUES).find(|cues| layout.is_listed(*cues));
     let data = match cues {
         Some(cues) => read_placed(input, cues, MOST_CUES_BYTES)?,
         None => None,
     };
-    let segment_data = layout.segment.data_at();
+    let positions = data
+        .as_deref()
+        .map(cued_clusters)
+        .transpose()?
+        .unwrap_or_default();
     let end = segment_end(layout, len);
-    let start = walk_past_clusters_start(input, data.as_deref(), segment_data, first_cluster, end)?;
+    let start = walk_past_clusters_start(input, &positions, segment_data, first_cluster, end)?;
+    let cued = positions
+        .iter()
+        .filter_map(|position| segment_data.checked_add(*position));
 
-    Ok(Some((start, data.is_some())))
+    Ok(Some(PastClusters {
+        start,
+        cued: cued.collect(),
+    }))
 }
 
 /// The Voids moved elements may take. Each lies on the chain of top-level
-/// elements. It lies ahead of the first Cluster, after a listed element, or
-/// after the last cued Cluster. Each is followed by an element or the end
-/// of the Segment. A Void that overlaps an element the layout found is left
-/// alone. So is anything only the search of the file's end found.
-/// `past_clusters` is where the walk past the clusters starts, and whether
-/// Cues were read for it
+/// elements. It lies ahead of the first Cluster, or after the last cued
+/// Cluster. Or it lies after a listed element whose end meets that chain,
+/// a cued cluster or the end of the Segment, so a wrong size cannot lead
+/// into a cluster. Each is followed by an element or the end of the
+/// Segment. A Void that overlaps an element the layout found, or lies in a
+/// cued cluster, is left alone. So is anything only the search of the
+/// file's end found
 fn rooms<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
     len: u64,
-    past_clusters: Option<(u64, bool)>,
+    past_clusters: Option<&PastClusters>,
 ) -> Result<Vec<Room>, Error> {
     let end = segment_end(layout, len);
     let first_cluster = layout.first_cluster.unwrap_or(end);
@@ -403,27 +433,38 @@ fn rooms<R: Read + Seek>(
         }
     }
 
+    let empty = PastClusters::default();
+    let past = past_clusters.unwrap_or(&empty);
+    let mut chain = Vec::new();
+    if !past.cued.is_empty() {
+        let (chained, starts) = chained_voids(input, past.start, end, true)?;
+        voids.extend(chained);
+        chain = starts;
+    }
+
     let listed = (layout.elements.iter()).filter(|e| e.at > first_cluster && layout.is_listed(**e));
     for element in listed {
-        voids.extend(chained_voids(input, element.at, end, false)?);
+        let meets = (element.end()).is_some_and(|at| past.meets(at, &chain, end));
+        if meets && !chain.contains(&element.at) {
+            voids.extend(chained_voids(input, element.at, end, false)?.0);
+        }
     }
 
-    if let Some((cluster, true)) = past_clusters {
-        voids.extend(chained_voids(input, cluster, end, true)?);
-    }
-
-    let overlaps = |void: &Placed| {
-        let void_end = void.at + span(void);
+    let mut kept = Vec::new();
+    for void in voids {
+        let void_end = void.at + span(&void);
         let mut found = layout.elements.iter().filter(|e| e.at != void.at);
         let into_clusters = void.at < first_cluster && void_end > first_cluster;
         let over = |e: &Placed| e.at < void_end && void.at < e.at + span(e);
-        into_clusters || void_end > end || found.any(over)
-    };
-    voids.retain(|void| void.header.size.is_some() && !overlaps(void));
-    voids.sort_by_key(|void| void.at);
-    voids.dedup_by_key(|void| void.at);
+        let overlaps = into_clusters || void_end > end || found.any(over);
+        if !overlaps && !in_cued_cluster(input, void, &past.cued)? {
+            kept.push(void);
+        }
+    }
 
-    let rooms = voids.into_iter().map(|void| Room {
+    kept.sort_by_key(|void| void.at);
+    kept.dedup_by_key(|void| void.at);
+    let rooms = kept.into_iter().map(|void| Room {
         void,
         floor: void.data_at(),
         seek_head: None,
@@ -434,18 +475,50 @@ fn rooms<R: Read + Seek>(
     Ok(rooms.collect())
 }
 
+/// Whether `void` lies inside the last of the `cued` clusters that starts
+/// before it
+fn in_cued_cluster<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    void: Placed,
+    cued: &[u64],
+) -> Result<bool, Error> {
+    let before = cued.partition_point(|at| *at < void.at);
+    let Some(&cluster) = before.checked_sub(1).and_then(|n| cued.get(n)) else {
+        return Ok(false);
+    };
+
+    input.seek(SeekFrom::Start(cluster))?;
+    let header = Header::read(input).ok().flatten();
+    let cluster = header
+        .filter(|header| header.id == id::CLUSTER)
+        .map(|header| Placed {
+            at: cluster,
+            header,
+        });
+    let end = cluster.map(|cluster| cluster.end());
+
+    Ok(match end {
+        Some(Some(end)) => void.at < end,
+        // the end of a cluster of unknown size goes unread, so the Void may lie in it
+        Some(None) => true,
+        None => false,
+    })
+}
+
 /// The Voids on the chain of top-level elements that starts at `from`, up
-/// to `end`. Each is followed by an element or `end`. The chain steps over
-/// Clusters with `over_clusters`, else stops at the first. It stops at an
-/// element of unknown size, at one it cannot read, and at one that cannot
-/// be a child of a Segment
+/// to `end`, and where each element of the chain starts. Each Void is
+/// followed by an element or `end`. The chain steps over Clusters with
+/// `over_clusters`, else stops at the first. It stops at an element of
+/// unknown size, at one it cannot read, and at one that cannot be a child
+/// of a Segment
 fn chained_voids<R: Read + Seek>(
     input: &mut BufReader<R>,
     from: u64,
     end: u64,
     over_clusters: bool,
-) -> Result<Vec<Placed>, Error> {
+) -> Result<(Vec<Placed>, Vec<u64>), Error> {
     let mut voids = Vec::new();
+    let mut starts = Vec::new();
     let mut at = from;
     while at < end {
         input.seek(SeekFrom::Start(at))?;
@@ -458,16 +531,11 @@ fn chained_voids<R: Read + Seek>(
         }
 
         let element = Placed { at, header };
-        let Some(next) = header
-            .size
-            .and_then(|size| element.data_at().checked_add(size))
-        else {
+        let Some(next) = element.end().filter(|next| *next <= end) else {
             break;
         };
-        if next > end {
-            break;
-        }
 
+        starts.push(at);
         if header.id == id::VOID && followed(input, next, end)? {
             voids.push(element);
         }
@@ -475,7 +543,7 @@ fn chained_voids<R: Read + Seek>(
         at = next;
     }
 
-    Ok(voids)
+    Ok((voids, starts))
 }
 
 /// Whether `at` is `end`, or the start of an element that may follow a
@@ -865,7 +933,7 @@ fn appending_writes<R: Read + Seek>(
     layout: &Layout,
     len: u64,
     end: u64,
-    past_clusters: Option<u64>,
+    past_clusters: Option<&PastClusters>,
 ) -> Result<(Option<Write>, Option<Write>), Error> {
     let segment = layout.segment;
     let Some(size) = segment.header.size else {
@@ -986,22 +1054,25 @@ fn seek_entry(data: &[u8]) -> Result<(Option<Id>, Option<u64>), Error> {
 /// The size field of the last top-level element before `end`, written with
 /// its real size when it has none. `None` when its size is known.
 ///
-/// The walk to it starts at `past_clusters`, or at the last listed element
-/// past the first Cluster when it lies further. Fails when an element runs
-/// past `end`, and when the field is too short for the size
+/// The walk to it starts where `past_clusters` says. A listed element past
+/// the first Cluster that ends at `end` or at a cued cluster may start it
+/// further on. Fails when an element runs past `end`, and when the field is
+/// too short for the size
 fn last_element_sized<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
     end: u64,
-    past_clusters: Option<u64>,
+    past_clusters: Option<&PastClusters>,
 ) -> Result<Option<Write>, Error> {
-    let (Some(first_cluster), Some(start)) = (layout.first_cluster, past_clusters) else {
+    let (Some(first_cluster), Some(past)) = (layout.first_cluster, past_clusters) else {
         return Ok(None);
     };
 
-    let listed = (layout.elements.iter())
-        .filter(|e| e.at > first_cluster && e.header.size.is_some() && layout.is_listed(**e));
-    let mut at = listed.map(|e| e.at).fold(start, u64::max);
+    let listed = (layout.elements.iter()).filter(|e| {
+        let meets = e.end().is_some_and(|at| past.meets(at, &[], end));
+        e.at > first_cluster && meets && layout.is_listed(**e)
+    });
+    let mut at = listed.map(|e| e.at).fold(past.start, u64::max);
     let mut last = None;
     while at < end {
         input.seek(SeekFrom::Start(at))?;

@@ -123,33 +123,20 @@ fn named(data: &[u8]) -> Result<Named, Error> {
     Ok((track, cluster, relative))
 }
 
-/// Where a walk over the elements past the clusters starts. That is the
-/// last cluster the Cues name, else `first_cluster`. `cues` is the data of
-/// the listed Cues. A cue position where no Cluster starts is passed over,
-/// and the one before it is tried, up to `MOST_CUES_TRIED`. The Segment's
-/// data runs from `segment_data` to `end`
-pub(super) fn walk_past_clusters_start<R: Read + Seek>(
-    input: &mut BufReader<R>,
-    cues: Option<&[u8]>,
-    segment_data: u64,
-    first_cluster: u64,
-    end: u64,
-) -> Result<u64, Error> {
-    let Some(cues) = cues else {
-        return Ok(first_cluster);
-    };
-
+/// The positions of the clusters the Cues `data` name, in the Segment's
+/// data, in order and each once
+pub(super) fn cued_clusters(data: &[u8]) -> Result<Vec<u64>, Error> {
     let mut positions = Vec::new();
-    for point in children(cues)? {
+    for point in children(data)? {
         if point.header.id != id::CUE_POINT {
             continue;
         }
 
         let fields = children(point.data)?;
-        let positions_of_point = fields
+        let track_positions = fields
             .iter()
             .filter(|f| f.header.id == id::CUE_TRACK_POSITIONS);
-        for track_positions in positions_of_point {
+        for track_positions in track_positions {
             let (_, cluster, _) = named(track_positions.data)?;
             positions.extend(cluster);
         }
@@ -157,11 +144,24 @@ pub(super) fn walk_past_clusters_start<R: Read + Seek>(
 
     positions.sort_unstable();
     positions.dedup();
-    for position in positions.iter().rev().take(MOST_CUES_TRIED) {
-        let at = segment_data
-            .checked_add(*position)
-            .filter(|at| *at >= first_cluster && *at < end);
-        let Some(at) = at else {
+    Ok(positions)
+}
+
+/// Where a walk over the elements past the clusters starts. That is the
+/// last of the `cued` clusters, else `first_cluster`. A cued position where
+/// no Cluster starts is passed over, and the one before it is tried, up to
+/// `MOST_CUES_TRIED`. Each position counts from `segment_data`, and the
+/// Segment's data ends at `end`
+pub(super) fn walk_past_clusters_start<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    cued: &[u64],
+    segment_data: u64,
+    first_cluster: u64,
+    end: u64,
+) -> Result<u64, Error> {
+    for position in cued.iter().rev().take(MOST_CUES_TRIED) {
+        let at = segment_data.checked_add(*position);
+        let Some(at) = at.filter(|at| *at >= first_cluster && *at < end) else {
             continue;
         };
 

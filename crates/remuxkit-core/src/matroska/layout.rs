@@ -31,19 +31,6 @@ const SEARCHED: [Id; 6] = [
     id::TAGS,
 ];
 
-/// The children of a Segment with an ID of four bytes. A chain of top-level
-/// elements to the end of a file may start at one
-const CHAIN_STARTS: [Id; 8] = [
-    id::SEEK_HEAD,
-    id::INFO,
-    id::TRACKS,
-    id::CHAPTERS,
-    id::CLUSTER,
-    id::CUES,
-    id::ATTACHMENTS,
-    id::TAGS,
-];
-
 /// An element's header and where it starts in the file
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Placed {
@@ -58,7 +45,7 @@ impl Placed {
     }
 
     /// Where the element ends in the file. `None` for an unknown size
-    fn end(&self) -> Option<u64> {
+    pub(crate) fn end(&self) -> Option<u64> {
         self.data_at().checked_add(self.header.size?)
     }
 }
@@ -88,7 +75,8 @@ pub(crate) struct Layout {
     /// one is left out
     pub(crate) seek_heads: Vec<ListedBySeekHead>,
     /// Where the elements that only the search of the file's end found
-    /// start. They are read, but no edit starts from them
+    /// start. They are for reading alone. No edit writes them, moves them or
+    /// starts from them
     searched: Vec<u64>,
     /// Where the first Cluster starts in the file
     pub(crate) first_cluster: Option<u64>,
@@ -258,12 +246,11 @@ impl Layout {
     }
 
     /// Steps from each listed element past the first Cluster to the next
-    /// Cluster or the end of the Segment. Notes each element it meets that a
-    /// SeekHead would list. Returns where each element it met starts and
-    /// ends, Voids included. The steps end at an element of unknown size,
-    /// and at one that cannot be a child of a Segment
+    /// Cluster or the end of the Segment. Returns where each element it met
+    /// starts and ends, Voids included. The steps end at an element of
+    /// unknown size, and at one that cannot be a child of a Segment
     fn step_past_clusters<R: Read + Seek>(
-        &mut self,
+        &self,
         input: &mut BufReader<R>,
     ) -> Result<Vec<(u64, u64)>, Error> {
         let Some(first_cluster) = self.first_cluster else {
@@ -271,10 +258,7 @@ impl Layout {
         };
 
         let end = self.segment_end().min(self.len);
-        let listed: Vec<Placed> = (self.found.iter())
-            .filter(|e| e.at > first_cluster && self.is_listed(**e))
-            .copied()
-            .collect();
+        let listed = (self.found.iter()).filter(|e| e.at > first_cluster && self.is_listed(**e));
         let mut spans = Vec::new();
         for element in listed {
             let mut at = element.at;
@@ -283,16 +267,12 @@ impl Layout {
                 let Ok(Some(header)) = Header::read(input) else {
                     break;
                 };
-                let met = Placed { at, header };
-                let next = met.end().filter(|next| *next <= end);
+                let next = (Placed { at, header }).end().filter(|next| *next <= end);
                 let cluster = header.id == id::CLUSTER && at != element.at;
                 let (Some(next), false, true) = (next, cluster, segment_child(header.id)) else {
                     break;
                 };
 
-                if SEARCHED.contains(&header.id) && !self.is_noted(at) {
-                    self.note(met);
-                }
                 spans.push((at, next));
                 at = next;
             }
@@ -302,14 +282,15 @@ impl Layout {
     }
 
     /// Notes the elements a SeekHead would list among the file's last
-    /// `TAIL_BYTES`.
+    /// `TAIL_BYTES`. An element counts only when its data reads whole as
+    /// children of its kind.
     ///
-    /// The search looks for the ID of each, and an element counts when its
-    /// data reads whole as children of its kind. When a chain of top-level
-    /// elements runs through the search to the end of the Segment, an
-    /// element counts only on that chain. Else one inside an element `stepped`
-    /// or the read noted is passed over, Voids included. So is one inside
-    /// another the search found
+    /// A chain of top-level elements may run from an element the read knows
+    /// to the end of the Segment. Then the elements on it count, as if a
+    /// read had stepped to them. Without one, the search looks for the ID of
+    /// each kind. A hit inside an element `stepped` or the read noted is
+    /// passed over, Voids included, and so is one inside another hit. A hit
+    /// is noted as found by the search alone
     fn search_tail<R: Read + Seek>(
         &mut self,
         input: &mut BufReader<R>,
@@ -329,30 +310,43 @@ impl Layout {
             let data = &tail[at + header.len()..at + length as usize];
             SEARCHED.contains(&header.id) && reads_as(header.id, data)
         };
-        let mut candidates = Vec::new();
-        match chain_to_end(&tail) {
-            Some(chain) => {
-                let on_chain = chain
-                    .into_iter()
-                    .filter(|(at, h, l)| reads_whole(*at, h, *l));
-                candidates.extend(on_chain);
-            }
-            None => {
-                for searched in SEARCHED {
-                    let pattern = searched.to_be_bytes();
-                    for at in memmem::find_iter(&tail, &pattern) {
-                        let whole = whole_element(&tail, at).filter(|(header, length)| {
-                            header.id == searched && reads_whole(at, header, *length)
-                        });
-                        candidates.extend(whole.map(|(header, length)| (at, header, length)));
-                    }
+        let known = (self.found.iter().map(|e| e.at)).chain(stepped.iter().map(|(at, _)| *at));
+        let mut anchors: Vec<usize> = known
+            .filter(|at| (start..end).contains(at))
+            .map(|at| (at - start) as usize)
+            .collect();
+        if start == self.segment.data_at() {
+            anchors.push(0);
+        }
+
+        if let Some(chain) = chain_to_end(&tail, anchors) {
+            for (at, header, length) in chain {
+                let element = Placed {
+                    at: start + at as u64,
+                    header,
+                };
+                if reads_whole(at, &header, length) && !self.is_noted(element.at) {
+                    self.note(element);
                 }
+            }
+
+            return Ok(());
+        }
+
+        let mut hits = Vec::new();
+        for searched in SEARCHED {
+            let pattern = searched.to_be_bytes();
+            for at in memmem::find_iter(&tail, &pattern) {
+                let whole = whole_element(&tail, at).filter(|(header, length)| {
+                    header.id == searched && reads_whole(at, header, *length)
+                });
+                hits.extend(whole.map(|(header, length)| (at, header, length)));
             }
         }
 
-        candidates.sort_by_key(|(at, ..)| *at);
+        hits.sort_by_key(|(at, ..)| *at);
         let mut passed = 0;
-        for (at, header, length) in candidates {
+        for (at, header, length) in hits {
             let element = Placed {
                 at: start + at as u64,
                 header,
@@ -442,13 +436,11 @@ fn whole_element(bytes: &[u8], at: usize) -> Option<(Header, u64)> {
 
 /// The chain of top-level elements that ends where `bytes` do, each with
 /// where it starts and the bytes it takes. Each is a child of a Segment of
-/// known size. The chain starts at the earliest element with a four-byte ID
-/// that leads to the end. `None` when no chain does
-fn chain_to_end(bytes: &[u8]) -> Option<Vec<(usize, Header, u64)>> {
-    let mut starts: Vec<usize> = (CHAIN_STARTS.iter())
-        .flat_map(|id| memmem::find_iter(bytes, &id.to_be_bytes()).collect::<Vec<_>>())
-        .collect();
+/// known size. The chain starts at the earliest of `starts` that leads to
+/// the end. `None` when none does
+fn chain_to_end(bytes: &[u8], mut starts: Vec<usize>) -> Option<Vec<(usize, Header, u64)>> {
     starts.sort_unstable();
+    starts.dedup();
 
     // where a chain that failed went, so another that meets it fails at once
     let mut failed = HashSet::new();

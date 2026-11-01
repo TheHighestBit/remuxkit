@@ -1386,3 +1386,115 @@ fn a_matroska_file_inside_a_void_lends_the_file_none_of_its_elements() {
         "no Tags merged in"
     );
 }
+
+#[test]
+fn a_listed_element_whose_size_runs_into_a_cluster_opens_no_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut frame = vec![0xEC, 0xC0];
+    frame.extend([0x5A; 64]);
+    frame.extend([0xEC, 0x80]);
+    frame.extend([0x11; 40]);
+    let elements = [
+        info("A"),
+        tracks(),
+        cluster(0, vec![simple_block(1, 0, b"one")]),
+        cluster(5, vec![simple_block(1, 0, b"two")]),
+        cluster(10, vec![simple_block(1, 0, &frame)]),
+    ];
+    let mut at = (seek_head(&[(0, 0); 4]).bytes().len() + 40) as u64;
+    let mut positions = Vec::new();
+    for element in &elements {
+        positions.push(at);
+        at += element.bytes().len() as u64;
+    }
+
+    let cues = Element::Master(
+        id::CUES,
+        vec![
+            cue_point(0, 1, positions[2], None),
+            cue_point(10, 1, positions[4], None),
+        ],
+    );
+    // the second cluster becomes Chapters the SeekHead lists
+    let listed = [
+        (id::INFO, positions[0]),
+        (id::TRACKS, positions[1]),
+        (id::CHAPTERS, positions[3]),
+        (id::CUES, at),
+    ];
+    let mut segment = vec![seek_head(&listed), void(40)];
+    segment.extend(elements);
+    segment.push(cues);
+    let mut bytes = matroska(segment);
+    // the Segment's header takes 12 bytes
+    let segment_data = ebml_header("matroska", 4, 8).bytes().len() + 12;
+    let chapters_at = segment_data + positions[3] as usize;
+    let frame_at = bytes.windows(2).position(|w| w == [0xEC, 0xC0]).unwrap();
+    bytes[chapters_at..chapters_at + 4].copy_from_slice(&id::CHAPTERS.to_be_bytes());
+    bytes[chapters_at + 4] = 0x80 | (frame_at - chapters_at - 5) as u8;
+    let path = written(dir.path(), &bytes);
+    // an Attachments of 53 bytes, which the frame's first Void would hold
+    let added = dir.path().join("a.bin");
+    std::fs::write(&added, [7]).unwrap();
+    let edits = InPlaceEdits {
+        attachments: Some(AttachmentChanges {
+            deleted: Vec::new(),
+            added: vec![AddedAttachment {
+                path: added,
+                name: "a".to_owned(),
+            }],
+        }),
+        ..InPlaceEdits::default()
+    };
+
+    edit_in_place(&path, &edits, &mut |_| {}).unwrap();
+    assert_eq!(identify(&path).unwrap().attachments.len(), 1);
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(
+        after[frame_at..frame_at + 108],
+        bytes[frame_at..frame_at + 108],
+        "the frame stays"
+    );
+}
+
+#[test]
+fn an_element_only_the_search_found_is_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = matroska(vec![info("Clip"), tracks(), clusters()]);
+    // an Attachments no SeekHead lists, past the end of the search of the
+    // file's end, its last bytes the clip's
+    let file = |name: &str, data: &[u8], uid| {
+        Element::Master(
+            id::ATTACHED_FILE,
+            vec![
+                text(id::FILE_NAME, name),
+                text(id::FILE_MEDIA_TYPE, "application/octet-stream"),
+                Element::uint(id::FILE_UID, uid),
+                Element::Data(id::FILE_DATA, data.to_vec()),
+            ],
+        )
+    };
+    let unlisted = Element::Master(
+        id::ATTACHMENTS,
+        vec![
+            file("a.bin", &[0; 6 << 20], 61),
+            file("clip.mkv", &clip, 62),
+        ],
+    );
+    let segment = segment_of(
+        &[id::INFO, id::TRACKS],
+        40,
+        vec![info("A"), tracks(), clusters()],
+    );
+    let mut bytes = ebml_header("matroska", 4, 8).bytes();
+    let elements = [segment, vec![unlisted]].concat();
+    bytes.extend(Element::Unsized(id::SEGMENT, elements).bytes());
+    let path = written(dir.path(), &bytes);
+    let clip_at = bytes.len() - clip.len();
+
+    let title = "a title longer than the Void after the SeekHead holds";
+    edit_in_place(&path, &titled(title), &mut |_| {}).unwrap();
+    assert_eq!(identify(&path).unwrap().title.as_deref(), Some(title));
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(after[clip_at..bytes.len()], clip[..], "the clip stays");
+}
