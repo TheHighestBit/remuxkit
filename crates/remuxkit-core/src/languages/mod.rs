@@ -49,6 +49,13 @@ pub fn canonical(tag: &str) -> String {
     LanguageTag::parse(tag).map_or_else(|_| tag.to_owned(), |t| t.to_string())
 }
 
+/// Whether `tag` is one BCP 47 registered whole, such as `i-klingon`. Case
+/// does not matter
+pub fn is_grandfathered(tag: &str) -> bool {
+    (subtag_registry::GRANDFATHERED.iter())
+        .any(|(registered, _)| registered.eq_ignore_ascii_case(tag))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

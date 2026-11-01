@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use super::text::{Clock, find, strip, write_lines};
 use super::{DecodedFrame, SourceTrack};
-use crate::languages;
+use crate::languages::{self, LanguageTag};
 
 /// The bytes of an MPEG-2 program stream pack
 const PACK_BYTES: usize = 2048;
@@ -73,7 +73,7 @@ struct Spu {
 pub(super) struct VobSubIndex {
     /// The decoded CodecPrivate. Empty without one
     header: Vec<u8>,
-    /// The language as the index names it: `en`, `pt`, `und`
+    /// The language as the index names it: `en`, `pt`, `und`, `--`
     language: String,
     path: PathBuf,
 }
@@ -134,17 +134,20 @@ impl VobSubIndex {
     }
 }
 
-/// The language an index file names. It is the primary subtag of the
-/// track's LanguageBCP47, else of its Language, else `en`
+/// The language an index file names. It is the first subtag of the
+/// track's LanguageBCP47, else of its Language, else `en`, in its
+/// canonical form. A tag that does not parse names `--`. So does a
+/// grandfathered tag, and a private-use one
 fn index_language(track: &SourceTrack) -> String {
     let tag = (track.language_bcp47.as_deref())
         .or(track.language.as_deref())
         .unwrap_or("eng");
-    let primary = tag.split('-').next().unwrap_or_default();
+    let valid = LanguageTag::parse(tag).is_ok() && !languages::is_grandfathered(tag);
+    let first = tag.split('-').next().unwrap_or_default();
 
-    match languages::tag_for(primary) {
-        "" => "--".to_owned(),
-        code => code.to_owned(),
+    match LanguageTag::parse(first) {
+        Ok(language) if valid => language.to_string(),
+        _ => "--".to_owned(),
     }
 }
 
@@ -356,4 +359,74 @@ fn stop_command_sequence(spu: &[u8]) -> Option<usize> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_index_names_the_language_as_mkvextract_does() {
+        let cases = [
+            ("ger", "de"),
+            ("pt-BR", "pt"),
+            ("EN-us", "en"),
+            ("und", "und"),
+            ("haw", "haw"),
+            ("qaa", "qaa"),
+            ("zh-Hant", "zh"),
+            ("zh-yue", "zh"),
+            ("zh-cmn-Hans", "zh"),
+            ("en-US-x-foo", "en"),
+            ("iw", "he"),
+            ("mol", "ro"),
+            ("scc", "sr"),
+            ("scr", "hr"),
+            ("nob", "nb"),
+            ("", "--"),
+            ("-en", "--"),
+            ("en-", "--"),
+            ("en_US", "--"),
+            ("english", "--"),
+            ("xxx", "--"),
+            ("zzz", "--"),
+            ("e", "--"),
+            ("abcd", "--"),
+            ("in", "--"),
+            ("jw", "--"),
+            ("mo", "--"),
+            ("ji", "--"),
+            ("x-foo", "--"),
+            ("i-klingon", "--"),
+            ("i-default", "--"),
+            ("zh-min-nan", "--"),
+            ("en-GB-oed", "--"),
+            ("art-lojban", "--"),
+        ];
+        for (tag, expected) in cases {
+            let as_language = SourceTrack {
+                language: Some(tag.to_owned()),
+                ..SourceTrack::default()
+            };
+            let as_bcp47 = SourceTrack {
+                language_bcp47: Some(tag.to_owned()),
+                ..SourceTrack::default()
+            };
+            assert_eq!(index_language(&as_language), expected, "{tag:?}");
+            assert_eq!(index_language(&as_bcp47), expected, "{tag:?}");
+        }
+    }
+
+    #[test]
+    fn a_language_bcp47_names_the_language_even_when_it_does_not_parse() {
+        let track = |language: &str, bcp47: &str| SourceTrack {
+            language: Some(language.to_owned()),
+            language_bcp47: Some(bcp47.to_owned()),
+            ..SourceTrack::default()
+        };
+        assert_eq!(index_language(&track("ger", "")), "--");
+        assert_eq!(index_language(&track("ger", "xxx")), "--");
+        assert_eq!(index_language(&track("xxx", "de")), "de");
+        assert_eq!(index_language(&SourceTrack::default()), "en");
+    }
 }
