@@ -12,3 +12,5 @@ COPYING text eol=lf
 *.hevc binary
 *.ivf binary
 *.mkv binary
+# the probe's fixtures are bytes the tests read as they are
+*.bin binary
