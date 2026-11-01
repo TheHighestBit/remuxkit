@@ -584,8 +584,8 @@ pub(super) mod tests {
         panic!("{} has no track {number}", file.display());
     }
 
-    /// Set `REMUXKIT_DV_CLIP` to a profile 7 Matroska file, with mkvmerge,
-    /// ffprobe and MediaInfo in `tools/`, to compare its copy converted to
+    /// Set `REMUXKIT_DV_CLIP` to a profile 7 Matroska file, with mkvmerge in
+    /// `tools/`, to compare its copy converted to
     /// 8.1 with what the chain writes: the Annex B pass's stream, muxed by
     /// mkvmerge with the track's header
     #[tokio::test]

@@ -21,7 +21,7 @@ const MOST_CLUSTER_BYTES: u64 = 1 << 29;
 const MOST_TRACKS_BYTES: u64 = 16 << 20;
 
 /// The largest Info a read takes
-const MOST_INFO_BYTES: u64 = 1 << 20;
+pub(super) const MOST_INFO_BYTES: u64 = 1 << 20;
 
 /// The largest frame a read gives
 const MOST_FRAME_BYTES: u64 = 1 << 26;

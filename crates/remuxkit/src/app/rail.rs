@@ -156,10 +156,7 @@ impl App {
                 .into(),
             Some(Ok(())) => {
                 let version = remuxkit_ffmpeg::FFMPEG_VERSION;
-                line(&format!(
-                    "ffmpeg {version} (built-in) · mkvmerge · mediainfo"
-                ))
-                .into()
+                line(&format!("ffmpeg {version} (built-in) · mkvmerge")).into()
             }
             Some(Err(e)) => widgets::strip(describe(e), |t| t.warning),
         };

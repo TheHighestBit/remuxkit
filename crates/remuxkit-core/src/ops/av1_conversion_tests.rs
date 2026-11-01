@@ -162,7 +162,7 @@ pub(super) fn video_of(probe: &MediaInfo) -> &VideoTrack {
     probe.video(0).expect("the file has its video")
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The Matroska copy changes
+/// Runs with MKVToolNix in tools/. The Matroska copy changes
 /// the metadata of the synthetic AV1 source's track, as it does an HEVC
 /// track's: its RPUs removed, its HDR10+ dropped, an L5 edit, an RPU file,
 /// an HDR10+ JSON and RPUs generated from its HDR10+. Each job verifies
@@ -285,7 +285,7 @@ async fn each_metadata_change_of_an_av1_track_in_the_copy_verifies_clean() {
     }
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. mkvmerge muxes the IVF
+/// Runs with MKVToolNix in tools/. mkvmerge muxes the IVF
 /// file of the synthetic AV1 source, and copies the first unit's RPU and
 /// HDR10+ into the av1C. A drop and an L5 edit in the copy each take both
 /// out of the av1C, which keeps its other config OBUs. Each job verifies

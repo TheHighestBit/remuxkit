@@ -1,0 +1,7 @@
+# VobSub index file, v7 (do not modify this line!)
+size: 720x480
+langidx: 3
+
+id: pt, index: 0
+timestamp: 00:00:01:000, filepos: 000000000
+timestamp: 00:00:02:000, filepos: 000001000

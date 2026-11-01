@@ -1809,6 +1809,16 @@ impl BlockHead {
     pub(super) fn laced(&self) -> bool {
         self.flags & LACED != 0
     }
+
+    /// The lacing bits of the block's flags
+    pub(super) fn lacing(&self) -> u8 {
+        self.flags & LACED
+    }
+
+    /// The keyframe flag of a SimpleBlock. A Block has none
+    pub(super) fn keyframe(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
 }
 
 pub(super) fn block_head(data: &[u8]) -> Result<BlockHead, Error> {
@@ -1879,9 +1889,8 @@ pub(super) fn block_data<'a>(element: &Child<'a>) -> Result<&'a [u8], Error> {
 /// SimpleBlock says so in its flags. A BlockGroup holds a keyframe when
 /// it has no ReferenceBlock
 fn is_keyframe(element: &Child) -> Result<bool, Error> {
-    const KEYFRAME: u8 = 0x80;
     if element.header.id == id::SIMPLE_BLOCK {
-        return Ok(block_head(element.data)?.flags & KEYFRAME != 0);
+        return Ok(block_head(element.data)?.keyframe());
     }
 
     let fields = children(element.data)?;

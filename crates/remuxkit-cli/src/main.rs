@@ -142,10 +142,6 @@ struct ToolArgs {
     #[arg(long)]
     mkvextract: Option<PathBuf>,
 
-    /// The mediainfo executable to use
-    #[arg(long)]
-    mediainfo: Option<PathBuf>,
-
     /// What decodes a track for a measurement, an encode or a bake. `cpu` is
     /// the CPU. Any part of a GPU's name picks that GPU. The `devices`
     /// command lists the GPUs. By default the first discrete GPU decodes. A
@@ -181,9 +177,6 @@ impl ToolArgs {
         }
         if let Some(p) = self.mkvextract {
             tools.mkvextract = p;
-        }
-        if let Some(p) = self.mediainfo {
-            tools.mediainfo = p;
         }
         if let Some(decode_on) = self.decode_on {
             tools.decode_on = decode_on;

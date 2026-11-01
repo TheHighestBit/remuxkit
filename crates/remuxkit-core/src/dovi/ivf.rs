@@ -102,24 +102,32 @@ impl IvfHeader {
         (self.rate > 0).then(|| steps as f64 * f64::from(self.scale) / f64::from(self.rate))
     }
 
-    /// The bytes of an IVF file header of the track. Its version is 0. Its
-    /// frame count is 0
+    /// The bytes of an IVF file header of the track. Its frame count is 0
     pub(crate) fn file_header(&self) -> Vec<u8> {
-        [
-            &SIGNATURE[..],
-            // the version
-            &0u16.to_le_bytes(),
-            &(FILE_HEADER_LEN as u16).to_le_bytes(),
-            AV1_FOURCC,
-            &self.width.to_le_bytes(),
-            &self.height.to_le_bytes(),
-            &self.rate.to_le_bytes(),
-            &self.scale.to_le_bytes(),
-            // the frame count, then 4 unused bytes
-            &[0; 8],
-        ]
-        .concat()
+        let size = (self.width, self.height);
+        ivf_file_header(AV1_FOURCC, size, (self.rate, self.scale), 0).to_vec()
     }
+}
+
+/// The bytes of an IVF file header of version 0. `size` is the picture's
+/// width and height. `rate` is the frame rate's numerator and denominator
+pub(crate) fn ivf_file_header(
+    fourcc: &[u8; 4],
+    size: (u16, u16),
+    rate: (u32, u32),
+    frames: u32,
+) -> [u8; FILE_HEADER_LEN] {
+    let mut header = [0; FILE_HEADER_LEN];
+    header[..4].copy_from_slice(SIGNATURE);
+    header[6..8].copy_from_slice(&(FILE_HEADER_LEN as u16).to_le_bytes());
+    header[8..12].copy_from_slice(fourcc);
+    header[12..14].copy_from_slice(&size.0.to_le_bytes());
+    header[14..16].copy_from_slice(&size.1.to_le_bytes());
+    header[16..20].copy_from_slice(&rate.0.to_le_bytes());
+    header[20..24].copy_from_slice(&rate.1.to_le_bytes());
+    header[24..28].copy_from_slice(&frames.to_le_bytes());
+
+    header
 }
 
 /// The time of a frame at `time` nanoseconds, in steps of `scale / rate`

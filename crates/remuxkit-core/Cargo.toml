@@ -26,6 +26,7 @@ bitstream-io = "4.10"
 hdr10plus = { version = "2.1.5", features = ["hevc", "json"] }
 matroska-demuxer = "0.8.1"
 crc32fast = "1.5.1"
+flate2 = "1.1.10"
 getrandom = { version = "0.4", features = ["std"] }
 humantime = "2"
 anyhow = "1"

@@ -13,7 +13,7 @@ pub(crate) use convert::pix_fmt_bit_depth;
 
 use std::path::{Path, PathBuf};
 
-use crate::backends::{ffmpeg, ffprobe, mediainfo, mkvmerge};
+use crate::backends::{ffmpeg, ffprobe, mkvmerge};
 use crate::dovi::{self, StreamFormat};
 use crate::error::{Error, ProbeError};
 use crate::matroska::{self, Identity};
@@ -39,8 +39,9 @@ const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 ///
 /// - Beside ffprobe: the first frame of the first video track, a Matroska
 ///   file's entries and attachments, and an MP4 file's covers.
-/// - Then: the first frame of each further video track, and the start of
-///   each video track (`attach_track_starts`).
+/// - Then, beside each other: the first frames of each AC-3, E-AC-3,
+///   TrueHD and DTS track, the first frame of each further video track,
+///   and the start of each video track (`read_track_starts`).
 /// - An IVF file's frame times give its length and its bit rate.
 ///
 /// Must be called from within a tokio runtime.
@@ -63,27 +64,37 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         _ => {}
     }
 
-    let (metadata, frame, container_read, mi) = tokio::join!(
+    let (metadata, frame, container_read) = tokio::join!(
         ffprobe::run(tools, METADATA_ARGS, input),
         frame_probe(tools, input, 0),
         tokio::time::timeout(SOFT_TIMEOUT, read_entries_or_covers(input.to_owned())),
-        tokio::time::timeout(SOFT_TIMEOUT, mediainfo::json(tools, input)),
     );
 
     let metadata = metadata.map_err(|e| e.at(input))?;
     let container_read = container_read.ok().flatten();
     let writing_app = writing_app(container_read.as_ref());
     let mut info = parse(&metadata, writing_app).map_err(|e| e.at(input))?;
-    let mut frames = vec![frame];
-    for nth in 1..video_tracks(&info.tracks) {
-        frames.push(frame_probe(tools, input, nth).await);
-    }
-    let frames: Vec<Option<&[u8]>> = frames.iter().map(Option::as_deref).collect();
+    attach_container_read(&mut info, container_read);
+    let audio_tracks = audio_fact_tracks(&info.tracks);
+    let video_count = video_tracks(&info.tracks);
+    let further_video_frames = async {
+        let mut frames = Vec::new();
+        for nth in 1..video_count {
+            frames.push(frame_probe(tools, input, nth).await);
+        }
+        frames
+    };
+    let (audio_frames, further_frames, track_starts) = tokio::join!(
+        ffmpeg::first_audio_frames(tools, input, &audio_tracks),
+        further_video_frames,
+        read_track_starts(input, &info)
+    );
 
-    let mediainfo = mi.ok().flatten();
-    let mediainfo = mediainfo.as_deref();
-    enrich(&mut info, &frames, container_read, mediainfo, &[]);
-    attach_track_starts(input, &mut info).await;
+    let frames: Vec<Option<&[u8]>> = (std::iter::once(&frame).chain(&further_frames))
+        .map(Option::as_deref)
+        .collect();
+    enrich(&mut info, &frames, &audio_frames, &[]);
+    attach_track_starts(&mut info.tracks, track_starts);
     if info.container.is_ivf() {
         set_ivf_length_from_frame_times(input, &mut info).await;
     }
@@ -149,17 +160,18 @@ pub async fn detect_crop(
     ffmpeg::detect_crop(tools, input, stream, shown_size, duration_secs).await
 }
 
-/// Gives each video track what the start of its stream says. The tracks
-/// are read in parallel on the blocking pool.
+/// What the start of each video track's stream says, by the track's place
+/// among the video tracks. The tracks are read in parallel on the blocking
+/// pool.
 ///
 /// - Every HEVC and AV1 track gets its first RPU.
 /// - An AV1 track gets what it carries in its own stream, and whether it
 ///   is scalable. One read of its first unit gives all three. In a
 ///   Matroska file, the read needs the track's number from its entry.
 /// - A bare HEVC stream gets its frame duration from its first SPS.
-async fn attach_track_starts(input: &Path, info: &mut MediaInfo) {
+async fn read_track_starts(input: &Path, info: &MediaInfo) -> Vec<(usize, TrackStart)> {
     let Some(format) = StreamFormat::of(&info.container) else {
-        return;
+        return Vec::new();
     };
     let videos = info.tracks.iter().filter_map(|t| match t {
         Track::Video(v) => Some(v),
@@ -196,21 +208,28 @@ async fn attach_track_starts(input: &Path, info: &mut MediaInfo) {
         });
     }
 
+    let mut starts = Vec::new();
     while let Some(joined) = probes.join_next().await {
-        let Ok((nth, start)) = joined else {
-            continue;
-        };
+        starts.extend(joined.ok());
+    }
+
+    starts
+}
+
+/// `starts` holds what `read_track_starts` read
+fn attach_track_starts(tracks: &mut [Track], starts: Vec<(usize, TrackStart)>) {
+    for (nth, start) in starts {
         if let Some(rpu) = start.rpu {
-            convert::attach_rpu(&mut info.tracks, nth, rpu);
+            convert::attach_rpu(tracks, nth, rpu);
         }
         if let Some(in_band) = start.in_band {
-            convert::attach_av1_in_band(&mut info.tracks, nth, in_band);
+            convert::attach_av1_in_band(tracks, nth, in_band);
         }
         if start.scalable {
-            convert::mark_av1_scalable(&mut info.tracks, nth);
+            convert::mark_av1_scalable(tracks, nth);
         }
         if let Some(nanoseconds) = start.frame_duration {
-            convert::attach_frame_duration(&mut info.tracks, nth, nanoseconds);
+            convert::attach_frame_duration(tracks, nth, nanoseconds);
         }
     }
 }
@@ -249,6 +268,26 @@ async fn read_entries_or_covers(input: PathBuf) -> Option<ContainerRead> {
     read.await.ok().flatten()
 }
 
+/// Each audio track's index and codec name, by its place among the audio
+/// tracks. A track is `None` when its codec has no facts to read. It is
+/// `None` too when ffprobe gives it no sample rate or no channels. ffmpeg's
+/// raw muxer refuses such a track before any packet, and the whole run
+/// fails with it
+fn audio_fact_tracks(tracks: &[Track]) -> Vec<Option<(u32, &'static str)>> {
+    let audios = tracks.iter().filter_map(|t| match t {
+        Track::Audio(a) => Some(a),
+        _ => None,
+    });
+
+    (audios.map(|audio| {
+        let codec = audio_facts::AudioFactsCodec::from_codec_name(&audio.common.codec)?;
+        let known = |value: Option<u32>| value.is_some_and(|value| value > 0);
+        let parameters = known(audio.sample_rate) && known(audio.channels);
+        parameters.then_some((audio.common.index, codec.codec_name()))
+    }))
+    .collect()
+}
+
 /// The first frame of the `nth` video track, for bitstream analysis
 async fn frame_probe(tools: &Tools, input: &Path, nth: usize) -> Option<Vec<u8>> {
     // uppercase: first video stream that is not an attached picture
@@ -282,34 +321,26 @@ fn video_tracks(tracks: &[Track]) -> usize {
 
 /// Builds a [`MediaInfo`] from raw tool outputs. `frames[n]` is the
 /// first-frame document of the `n`th video track, `rpus[n]` its first
-/// RPU NAL. `identity` is what a Matroska file says of itself, as JSON
+/// RPU NAL. `identity` is what a Matroska file says of itself, as JSON.
+/// `audio_frames[n]` holds the first frames of the `n`th audio track
 pub fn assemble(
     metadata: &[u8],
     frames: &[Option<&[u8]>],
     identity: Option<&[u8]>,
-    mediainfo: Option<&[u8]>,
+    audio_frames: &[Option<Vec<u8>>],
     rpus: &[Option<&[u8]>],
 ) -> Result<MediaInfo, ProbeError> {
     let container_read = identity
         .and_then(|json| serde_json::from_slice(json).ok())
         .map(ContainerRead::Matroska);
     let mut info = parse(metadata, writing_app(container_read.as_ref()))?;
-    enrich(&mut info, frames, container_read, mediainfo, rpus);
+    attach_container_read(&mut info, container_read);
+    enrich(&mut info, frames, audio_frames, rpus);
     Ok(info)
 }
 
-fn enrich(
-    info: &mut MediaInfo,
-    frames: &[Option<&[u8]>],
-    container_read: Option<ContainerRead>,
-    mediainfo: Option<&[u8]>,
-    rpus: &[Option<&[u8]>],
-) {
-    for (nth, doc) in frames.iter().enumerate() {
-        if let Some(frame) = doc.and_then(parse_first_frame) {
-            convert::attach_bitstream(&mut info.tracks, nth, frame);
-        }
-    }
+/// A Matroska file's entries and attachments, or an MP4 file's covers
+fn attach_container_read(info: &mut MediaInfo, container_read: Option<ContainerRead>) {
     match container_read {
         Some(ContainerRead::Matroska(identity)) if info.container.is_matroska() => {
             matroska_identity::attach_matroska_identity(info, &identity);
@@ -319,18 +350,29 @@ fn enrich(
         }
         _ => {}
     }
-    if let Some(raw) = mediainfo.and_then(parse_mediainfo) {
-        convert::attach_mediainfo(&mut info.tracks, raw);
+}
+
+fn enrich(
+    info: &mut MediaInfo,
+    frames: &[Option<&[u8]>],
+    audio_frames: &[Option<Vec<u8>>],
+    rpus: &[Option<&[u8]>],
+) {
+    for (nth, doc) in frames.iter().enumerate() {
+        if let Some(frame) = doc.and_then(parse_first_frame) {
+            convert::attach_bitstream(&mut info.tracks, nth, frame);
+        }
+    }
+    for (nth, frames) in audio_frames.iter().enumerate() {
+        if let Some(frames) = frames {
+            convert::attach_audio_facts(&mut info.tracks, nth, frames);
+        }
     }
     for (nth, nal) in rpus.iter().enumerate() {
         if let Some(rpu) = nal.and_then(dovi::rpu_info) {
             convert::attach_rpu(&mut info.tracks, nth, rpu);
         }
     }
-}
-
-fn parse_mediainfo(json: &[u8]) -> Option<RawMediaInfo> {
-    serde_json::from_slice(json).ok()
 }
 
 /// The Matroska file's writing application
@@ -504,7 +546,7 @@ mod tests {
             br#"{"frames": [{"side_data_list": [{"side_data_type": "Dolby Vision RPU Data"}]}]}"#;
         let plain = br#"{"frames": [{"interlaced_frame": 1}]}"#;
 
-        let info = assemble(metadata, &[Some(rpu), Some(plain)], None, None, &[]).unwrap();
+        let info = assemble(metadata, &[Some(rpu), Some(plain)], None, &[], &[]).unwrap();
         assert_eq!(info.tracks.len(), 3, "the cover is not a track");
         assert_eq!(video_tracks(&info.tracks), 2);
 
@@ -516,7 +558,7 @@ mod tests {
         assert!(bitstream(2).is_some_and(|b| b.interlaced && !b.dv_rpu));
 
         // a failed first probe does not shift the second
-        let info = assemble(metadata, &[None, Some(plain)], None, None, &[]).unwrap();
+        let info = assemble(metadata, &[None, Some(plain)], None, &[], &[]).unwrap();
         let Track::Video(v) = &info.tracks[2] else {
             panic!("expected video track")
         };
@@ -531,7 +573,7 @@ mod tests {
         ]}"#;
         let rpu = crate::testing::rpu_nal("transformers");
 
-        let info = assemble(metadata, &[], None, None, &[None, Some(&rpu)]).unwrap();
+        let info = assemble(metadata, &[], None, &[], &[None, Some(&rpu)]).unwrap();
         let video = |i: usize| match &info.tracks[i] {
             Track::Video(v) => (v.rpu, v.hdr),
             _ => panic!("expected video track"),
@@ -572,7 +614,7 @@ mod tests {
         let rpu = crate::testing::rpu_nal("pianist");
 
         let rpus = [Some(&rpu[..]); 2];
-        let info = assemble(metadata, &[], None, None, &rpus).unwrap();
+        let info = assemble(metadata, &[], None, &[], &rpus).unwrap();
         let video = |i: usize| match &info.tracks[i] {
             Track::Video(v) => (v.rpu.map(|rpu| rpu.profile), v.hdr),
             _ => panic!("expected video track"),
@@ -601,45 +643,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parses_mediainfo() {
-        let json = r#"{
-            "creatingLibrary": {"name": "MediaInfoLib", "version": "26.05"},
-            "media": {
-                "@ref": "x.mkv",
-                "track": [
-                    {"@type": "General", "Format": "Matroska"},
-                    {"@type": "Audio", "@typeorder": "1", "StreamOrder": "1",
-                     "Format": "MLP FBA",
-                     "Format_Commercial_IfAny": "Dolby TrueHD with Dolby Atmos",
-                     "Format_AdditionalFeatures": "16-ch",
-                     "extra": {"NumberOfDynamicObjects": "11", "BedChannelCount": "1",
-                               "BedChannelConfiguration": "LFE"}},
-                    {"@type": "Audio", "StreamOrder": "0-1",
-                     "Format_Commercial_IfAny": "DTS-HD Master Audio"}
-                ]
-            }
-        }"#;
+    /// The facts run reads an AC-3 track's dialnorm and Surround EX out of
+    /// Matroska, MP4 and MPEG-TS
+    #[tokio::test]
+    async fn reads_the_audio_facts_in_each_container() {
+        let tools = crate::testing::dev_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let tone = "sine=frequency=440:duration=2:sample_rate=48000";
+        let ac3 = ["-ch_layout", "5.1(side)", "-c:a", "ac3", "-dialnorm", "-20"];
+        let surround_ex = ["-dsurex_mode", "on"];
+        for name in ["tone.mkv", "tone.mp4", "tone.ts"] {
+            let path = dir.path().join(name);
+            let output = path.to_str().unwrap();
+            let args = [
+                &["-v", "error", "-f", "lavfi", "-i", tone],
+                &ac3[..],
+                &surround_ex,
+                &[output],
+            ];
+            crate::testing::run_tool(&tools.ffmpeg, &args.concat());
 
-        let mi = parse_mediainfo(json.as_bytes()).expect("parses");
-        assert_eq!(mi.media.tracks.len(), 3);
-
-        // composite TS-style StreamOrder degrades one field, not the document
-        let ts = &mi.media.tracks[2];
-        assert_eq!(ts.stream_order, None);
-        assert_eq!(ts.format_commercial.as_deref(), Some("DTS-HD Master Audio"));
-
-        let a = &mi.media.tracks[1];
-        assert_eq!(a.track_type.as_deref(), Some("Audio"));
-        assert_eq!(a.stream_order, Some(1));
-        assert_eq!(
-            a.format_commercial.as_deref(),
-            Some("Dolby TrueHD with Dolby Atmos")
-        );
-        assert_eq!(a.extra.dynamic_objects, Some(11));
-        assert_eq!(a.extra.bed_channels.as_deref(), Some("LFE"));
-
-        assert!(parse_mediainfo(b"garbage").is_none());
+            let info = probe_with(&tools, &path).await.unwrap();
+            let Track::Audio(audio) = &info.tracks[0] else {
+                panic!("{name}: expected an audio track")
+            };
+            let facts = (audio.dialnorm, audio.extended_surround);
+            assert_eq!(
+                facts,
+                (Some(-20), Some(ExtendedSurround::SurroundEx)),
+                "{name}"
+            );
+        }
     }
 
     #[test]

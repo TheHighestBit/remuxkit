@@ -89,10 +89,6 @@ fn green_mile_dv_and_atmos() {
     );
     assert_eq!(a.bit_depth, Some(24));
     assert_eq!(a.common.language_ietf.as_deref(), Some("en"));
-    assert_eq!(
-        a.commercial.as_deref(),
-        Some("Dolby TrueHD with Dolby Atmos")
-    );
 
     let Track::Audio(ac3) = &info.tracks[2] else {
         panic!("track 2 is not audio")
@@ -109,7 +105,8 @@ fn green_mile_dv_and_atmos() {
         panic!("track 3 is not audio")
     };
     assert_eq!(
-        commentary.extended_surround, None,
+        (commentary.extended_surround, commentary.dialnorm),
+        (None, Some(-31)),
         "a 2.0 Dolby Surround track"
     );
 }
@@ -237,7 +234,7 @@ fn lantern_attachments_sit_beside_the_tracks() {
 
 #[test]
 fn assembles_from_metadata_alone() {
-    let info = probe::assemble(&fixture_doc("green-mile", "metadata"), &[], None, None, &[])
+    let info = probe::assemble(&fixture_doc("green-mile", "metadata"), &[], None, &[], &[])
         .expect("metadata alone suffices");
 
     let v = video(&info);
@@ -252,5 +249,9 @@ fn assembles_from_metadata_alone() {
     let Track::Audio(a) = &info.tracks[1] else {
         panic!("track 1 is not audio")
     };
-    assert_eq!(a.spatial, SpatialAudio::None, "no mediainfo enrichment");
+    let atmos = SpatialAudio::Atmos {
+        objects: None,
+        bed: None,
+    };
+    assert_eq!(a.spatial, atmos, "the profile alone names Atmos");
 }

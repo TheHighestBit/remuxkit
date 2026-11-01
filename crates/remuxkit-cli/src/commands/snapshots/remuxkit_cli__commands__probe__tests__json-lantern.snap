@@ -125,7 +125,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": null,
         "profile": "LC",
-        "commercial": null,
         "spatial": "None",
         "extended_surround": null,
         "dialnorm": null

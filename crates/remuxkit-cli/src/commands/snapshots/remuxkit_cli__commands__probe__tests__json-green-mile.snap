@@ -222,7 +222,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": 24,
         "profile": "Dolby TrueHD + Dolby Atmos",
-        "commercial": "Dolby TrueHD with Dolby Atmos",
         "spatial": {
           "Atmos": {
             "objects": 11,
@@ -263,7 +262,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": null,
         "profile": null,
-        "commercial": "Dolby Digital",
         "spatial": "None",
         "extended_surround": "SurroundEx",
         "dialnorm": -31
@@ -299,7 +297,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": null,
         "profile": null,
-        "commercial": "Dolby Digital",
         "spatial": "None",
         "extended_surround": null,
         "dialnorm": -31

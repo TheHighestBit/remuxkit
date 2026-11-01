@@ -1,0 +1,25 @@
+﻿WEBVTT
+
+NOTE x
+
+NOTE c1
+
+NOTE c2
+
+label
+00:00:01.000 --> 00:00:02.500 align:start
+a
+<00:00:01.250>b
+
+00:00:03.000 --> 00:00:04.000
+no additions
+
+lbl
+00:00:05.000 --> 00:00:06.000
+only an identifier
+
+00:00:07.000 --> 00:00:07.000
+no duration
+
+01:00:00.001 --> 01:00:02.000
+an hour in

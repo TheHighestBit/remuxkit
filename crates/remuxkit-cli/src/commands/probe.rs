@@ -354,7 +354,6 @@ mod tests {
             sample_rate: Some(48_000),
             bit_depth: Some(24),
             profile: Some("Dolby TrueHD + Dolby Atmos".to_owned()),
-            commercial: Some("Dolby TrueHD with Dolby Atmos".to_owned()),
             spatial: SpatialAudio::Atmos {
                 objects: Some(11),
                 bed: Some("LFE".to_owned()),
@@ -377,7 +376,6 @@ mod tests {
             sample_rate: None,
             bit_depth: None,
             profile: None,
-            commercial: None,
             spatial: SpatialAudio::None,
             extended_surround: None,
             dialnorm: None,

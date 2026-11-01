@@ -1,4 +1,6 @@
+use super::audio_facts::{AudioFactsCodec, read_audio_facts};
 use super::types::*;
+use crate::backends::ffprobe;
 use crate::spec::VideoCodec;
 
 impl From<RawFormat> for ContainerInfo {
@@ -87,60 +89,23 @@ fn mastering_primaries(m: &RawMasteringDisplay) -> Option<MasteringPrimaries> {
     })
 }
 
-/// Merges audio format intelligence from MediaInfo into the tracks
-pub(crate) fn attach_mediainfo(tracks: &mut [Track], mi: RawMediaInfo) {
-    // MediaInfo gives a bare stream's track no StreamOrder. It is the
-    // file's only track
-    let only = (tracks.len() == 1).then_some(0);
-    for mt in mi.media.tracks {
-        if mt.track_type.as_deref() != Some("Audio") {
-            continue;
-        }
-        let Some(order) = mt.stream_order.or(only) else {
-            continue;
-        };
-        let Some(Track::Audio(a)) = tracks.get_mut(order as usize) else {
-            continue;
-        };
+/// Gives the `nth` audio track what its first frames say. Atmos or DTS:X
+/// read from them takes the place of what the profile named. Frames that
+/// name neither leave the profile's word
+pub(crate) fn attach_audio_facts(tracks: &mut [Track], nth: usize, frames: &[u8]) {
+    let Some(audio) = audio_mut(tracks, nth) else {
+        return;
+    };
+    let Some(codec) = AudioFactsCodec::from_codec_name(&audio.common.codec) else {
+        return;
+    };
 
-        a.spatial = spatial_audio(&mt);
-        a.extended_surround = extended_surround(&mt);
-        a.dialnorm = mt.extra.dialnorm;
-        a.commercial = mt.format_commercial;
+    let facts = read_audio_facts(codec, frames);
+    if facts.spatial != SpatialAudio::None {
+        audio.spatial = facts.spatial;
     }
-}
-
-/// DTS-ES is signalled by the "ES" token in the additional features
-/// ("ES XLL"). Surround EX is signalled by the settings mode "Dolby
-/// Surround EX". A 2.0 track's "Dolby Surround" mode is a different flag
-fn extended_surround(mt: &RawMediaInfoTrack) -> Option<ExtendedSurround> {
-    let features = mt.format_additional_features.as_deref().unwrap_or("");
-
-    if features.split_whitespace().any(|f| f == "ES") {
-        Some(ExtendedSurround::DtsEs)
-    } else if mt.format_settings_mode.as_deref() == Some("Dolby Surround EX") {
-        Some(ExtendedSurround::SurroundEx)
-    } else {
-        None
-    }
-}
-
-/// DTS:X is signalled by the "X" extension token in the additional
-/// features ("XLL X"); Atmos by the commercial format name
-fn spatial_audio(mt: &RawMediaInfoTrack) -> SpatialAudio {
-    let commercial = mt.format_commercial.as_deref().unwrap_or("");
-    let features = mt.format_additional_features.as_deref().unwrap_or("");
-
-    if commercial.contains("DTS:X") || features.split_whitespace().any(|f| f == "X") {
-        SpatialAudio::DtsX
-    } else if commercial.contains("Atmos") {
-        SpatialAudio::Atmos {
-            objects: mt.extra.dynamic_objects,
-            bed: mt.extra.bed_channels.clone(),
-        }
-    } else {
-        SpatialAudio::None
-    }
+    audio.extended_surround = facts.extended_surround;
+    audio.dialnorm = facts.dialnorm;
 }
 
 /// Adds first-frame analysis data to the `nth` video track
@@ -234,6 +199,16 @@ fn video_mut(tracks: &mut [Track], nth: usize) -> Option<&mut VideoTrack> {
         .nth(nth)
 }
 
+fn audio_mut(tracks: &mut [Track], nth: usize) -> Option<&mut AudioTrack> {
+    tracks
+        .iter_mut()
+        .filter_map(|t| match t {
+            Track::Audio(a) => Some(a),
+            _ => None,
+        })
+        .nth(nth)
+}
+
 impl VideoTrack {
     /// Disagreements between declared metadata and the decoded bitstream
     pub fn mismatches(&self, container: &ContainerInfo) -> Vec<Mismatch> {
@@ -318,10 +293,9 @@ impl From<RawStream> for Track {
                 sample_rate: raw.sample_rate.and_then(|r| u32::try_from(r).ok()),
                 bit_depth: raw.bits_per_raw_sample.and_then(|b| u8::try_from(b).ok()),
                 profile: raw.profile.clone(),
-                commercial: None, // from MediaInfo, attached later
-                spatial: SpatialAudio::default(),
-                extended_surround: None, // from MediaInfo, attached later
-                dialnorm: None,          // from MediaInfo, attached later
+                spatial: ffprobe::spatial_audio_of_profile(raw.profile.as_deref()),
+                extended_surround: None, // from the first frames, attached later
+                dialnorm: None,          // from the first frames, attached later
                 common: common(&raw),
             }),
             "subtitle" => Track::Subtitle(SubtitleTrack {
@@ -776,159 +750,48 @@ mod tests {
         r
     }
 
+    /// The first frames give the objects and the bed of the Atmos the
+    /// profile names, dialnorm and Surround EX. They leave the profile's
+    /// DTS:X. A codec without facts is left as it is
     #[test]
-    fn mediainfo_enriches_audio() {
-        let mut tracks = vec![Track::from(raw_video()), Track::from(raw("audio"))];
-
-        let mi = RawMediaInfo {
-            media: RawMediaInfoMedia {
-                tracks: vec![
-                    RawMediaInfoTrack {
-                        track_type: Some("General".into()),
-                        ..Default::default()
-                    },
-                    RawMediaInfoTrack {
-                        track_type: Some("Audio".into()),
-                        stream_order: Some(1),
-                        format_commercial: Some("Dolby TrueHD with Dolby Atmos".into()),
-                        format_additional_features: Some("16-ch".into()),
-                        extra: RawMediaInfoExtra {
-                            dynamic_objects: Some(11),
-                            bed_channels: Some("LFE".into()),
-                            dialnorm: None,
-                        },
-                        ..Default::default()
-                    },
-                    RawMediaInfoTrack {
-                        track_type: Some("Audio".into()),
-                        stream_order: Some(0), // points at a video track: skipped
-                        format_commercial: Some("bogus".into()),
-                        ..Default::default()
-                    },
-                ],
-            },
+    fn the_first_frames_fill_in_what_the_profile_names() {
+        let truehd: &[u8] = include_bytes!("../../tests/fixtures/green-mile/audio-0.bin");
+        let ac3: &[u8] = include_bytes!("../../tests/fixtures/green-mile/audio-1.bin");
+        let dts: &[u8] = include_bytes!("../../tests/fixtures/pianist/audio-0.bin");
+        let audio = |codec: &str, profile: Option<&str>| {
+            let mut stream = raw("audio");
+            stream.codec_name = Some(codec.to_owned());
+            stream.profile = profile.map(str::to_owned);
+            Track::from(stream)
         };
-
-        attach_mediainfo(&mut tracks, mi);
-
-        let Track::Audio(a) = &tracks[1] else {
-            panic!("expected audio track")
-        };
-        assert_eq!(
-            a.spatial,
-            SpatialAudio::Atmos {
-                objects: Some(11),
-                bed: Some("LFE".to_owned())
-            }
-        );
-        assert_eq!(
-            a.commercial.as_deref(),
-            Some("Dolby TrueHD with Dolby Atmos")
-        );
-
-        let Track::Video(v) = &tracks[0] else {
-            panic!("expected video track")
-        };
-        assert!(v.common.title.is_none(), "video untouched");
-    }
-
-    #[test]
-    fn mediainfo_enriches_a_bare_stream_without_a_stream_order() {
-        let mut tracks = vec![Track::from(raw("audio"))];
-        let mi = RawMediaInfo {
-            media: RawMediaInfoMedia {
-                tracks: vec![RawMediaInfoTrack {
-                    track_type: Some("Audio".into()),
-                    extra: RawMediaInfoExtra {
-                        dialnorm: Some(-22),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }],
-            },
-        };
-
-        attach_mediainfo(&mut tracks, mi);
-
-        let Track::Audio(a) = &tracks[0] else {
-            panic!("expected audio track")
-        };
-        assert_eq!(a.dialnorm, Some(-22));
-    }
-
-    #[test]
-    fn spatial_audio_classification() {
-        let track = |commercial: Option<&str>, features: Option<&str>| RawMediaInfoTrack {
-            format_commercial: commercial.map(Into::into),
-            format_additional_features: features.map(Into::into),
-            ..Default::default()
-        };
-
-        let cases: &[(Option<&str>, Option<&str>, SpatialAudio)] = &[
-            (None, None, SpatialAudio::None),
-            (Some("DTS-HD Master Audio"), Some("XLL"), SpatialAudio::None),
-            (
-                Some("DTS-HD Master Audio"),
-                Some("XLL X"),
-                SpatialAudio::DtsX,
-            ),
-            (Some("DTS:X"), None, SpatialAudio::DtsX),
-            (
-                Some("Dolby TrueHD with Dolby Atmos"),
-                Some("16-ch"), // the "ch" token must not read as an X extension
-                SpatialAudio::Atmos {
-                    objects: None,
-                    bed: None,
-                },
-            ),
-            (
-                Some("Dolby Digital Plus with Dolby Atmos"),
-                None,
-                SpatialAudio::Atmos {
-                    objects: None,
-                    bed: None,
-                },
-            ),
+        let mut tracks = vec![
+            Track::from(raw_video()),
+            audio("truehd", Some("Dolby TrueHD + Dolby Atmos")),
+            audio("ac3", None),
+            audio("dts", Some("DTS-HD MA + DTS:X")),
+            audio("flac", None),
         ];
 
-        for (commercial, features, expected) in cases {
-            assert_eq!(
-                spatial_audio(&track(*commercial, *features)),
-                *expected,
-                "commercial: {commercial:?}, features: {features:?}"
-            );
+        for (nth, frames) in [truehd, ac3, dts, ac3].into_iter().enumerate() {
+            attach_audio_facts(&mut tracks, nth, frames);
         }
-    }
 
-    #[test]
-    fn extended_surround_classification() {
-        let track = |features: Option<&str>, mode: Option<&str>| RawMediaInfoTrack {
-            format_additional_features: features.map(Into::into),
-            format_settings_mode: mode.map(Into::into),
-            ..Default::default()
+        let facts = |track: &Track| match track {
+            Track::Audio(a) => (a.spatial.clone(), a.extended_surround, a.dialnorm),
+            _ => panic!("expected audio track"),
         };
-
-        let cases: &[(Option<&str>, Option<&str>, Option<ExtendedSurround>)] = &[
-            (None, None, None),
-            (Some("XLL"), Some("16"), None),
-            (Some("XLL X"), None, None),
-            (Some("ES"), Some("16"), Some(ExtendedSurround::DtsEs)),
-            (Some("ES XLL"), None, Some(ExtendedSurround::DtsEs)),
-            (
-                None,
-                Some("Dolby Surround EX"),
-                Some(ExtendedSurround::SurroundEx),
-            ),
-            (None, Some("Dolby Surround"), None),
-        ];
-
-        for (features, mode, expected) in cases {
-            assert_eq!(
-                extended_surround(&track(*features, *mode)),
-                *expected,
-                "features: {features:?}, mode: {mode:?}"
-            );
-        }
+        let atmos = SpatialAudio::Atmos {
+            objects: Some(11),
+            bed: Some("LFE".to_owned()),
+        };
+        assert_eq!(facts(&tracks[1]), (atmos, None, None));
+        let surround_ex = Some(ExtendedSurround::SurroundEx);
+        assert_eq!(
+            facts(&tracks[2]),
+            (SpatialAudio::None, surround_ex, Some(-31))
+        );
+        assert_eq!(facts(&tracks[3]), (SpatialAudio::DtsX, None, None));
+        assert_eq!(facts(&tracks[4]), (SpatialAudio::None, None, None));
     }
 
     #[test]

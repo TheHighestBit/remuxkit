@@ -16,8 +16,6 @@ pub(crate) enum AudioFactsCodec {
     Dts,
 }
 
-// TODO: wire into the probe's facts run
-#[allow(dead_code)]
 impl AudioFactsCodec {
     /// `name` is ffprobe's codec name
     pub(crate) fn from_codec_name(name: &str) -> Option<AudioFactsCodec> {
@@ -30,8 +28,8 @@ impl AudioFactsCodec {
         }
     }
 
-    /// The ffmpeg muxer that writes the codec's frames bare
-    pub(crate) fn raw_muxer(self) -> &'static str {
+    /// ffprobe's name of the codec
+    pub(crate) fn codec_name(self) -> &'static str {
         match self {
             AudioFactsCodec::Ac3 => "ac3",
             AudioFactsCodec::Eac3 => "eac3",
@@ -53,8 +51,6 @@ pub(crate) struct AudioFacts {
 /// `frames` are the track's first frames, end to end, with no container.
 /// A frame that cannot be read ends the reading. The facts read before it
 /// stay
-// TODO: wire into the probe's facts run
-#[allow(dead_code)]
 pub(crate) fn read_audio_facts(codec: AudioFactsCodec, frames: &[u8]) -> AudioFacts {
     match codec {
         AudioFactsCodec::Ac3 | AudioFactsCodec::Eac3 => ac3::read_ac3_facts(frames),
@@ -192,7 +188,7 @@ mod tests {
     use super::*;
 
     pub(super) const AC3_SURROUND_EX: &[u8] =
-        include_bytes!("../../../tests/fixtures/audio-facts/ac3-surround-ex.bin");
+        include_bytes!("../../../tests/fixtures/green-mile/audio-1.bin");
     pub(super) const AC3_STEREO: &[u8] =
         include_bytes!("../../../tests/fixtures/audio-facts/ac3-stereo.bin");
     pub(super) const EAC3_5_1: &[u8] =
@@ -200,11 +196,11 @@ mod tests {
     pub(super) const EAC3_JOC: &[u8] =
         include_bytes!("../../../tests/fixtures/audio-facts/eac3-joc.bin");
     pub(super) const TRUEHD_ATMOS: &[u8] =
-        include_bytes!("../../../tests/fixtures/audio-facts/truehd-atmos.bin");
+        include_bytes!("../../../tests/fixtures/green-mile/audio-0.bin");
     pub(super) const DTS_ES: &[u8] =
         include_bytes!("../../../tests/fixtures/audio-facts/dts-es.bin");
     pub(super) const DTS_HD_MA: &[u8] =
-        include_bytes!("../../../tests/fixtures/audio-facts/dts-hd-ma.bin");
+        include_bytes!("../../../tests/fixtures/pianist/audio-0.bin");
 
     pub(super) fn atmos_with(objects: u32, bed: &str) -> SpatialAudio {
         SpatialAudio::Atmos {
@@ -213,10 +209,10 @@ mod tests {
         }
     }
 
-    /// The first frames of real tracks give what MediaInfo gives for the
-    /// whole track
+    /// The first frames of real tracks give their dialnorm, Surround EX,
+    /// DTS-ES, and Atmos objects and bed
     #[test]
-    fn reads_what_mediainfo_reads_from_real_tracks() {
+    fn reads_the_facts_of_real_tracks() {
         let cases = [
             (
                 "ac3-surround-ex",
@@ -308,10 +304,9 @@ mod tests {
         assert_eq!(bed.as_deref(), Some("L R C LFE Ls Rs"));
     }
 
-    /// Bed channels are named as MediaInfo names them, the wide pair
-    /// before the heights
+    /// The wide pair is named before the heights
     #[test]
-    fn names_bed_channels_in_mediainfo_order() {
+    fn names_the_wide_pair_before_the_heights() {
         // L R, C, LFE, Ls Rs, Lrs Rrs, the front heights and the wide pair
         let standard = 0b01_0011_1111;
         let names = bed_names(standard_bed_mask(standard));
