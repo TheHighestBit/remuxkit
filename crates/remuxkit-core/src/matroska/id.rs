@@ -24,6 +24,7 @@ pub(crate) const INFO: Id = 0x1549A966;
 pub(crate) const SEGMENT_UUID: Id = 0x73A4;
 pub(crate) const TIMESTAMP_SCALE: Id = 0x2AD7B1;
 pub(crate) const TITLE: Id = 0x7BA9;
+pub(crate) const DURATION: Id = 0x4489;
 pub(crate) const MUXING_APP: Id = 0x4D80;
 pub(crate) const WRITING_APP: Id = 0x5741;
 pub(crate) const DATE_UTC: Id = 0x4461;
@@ -110,6 +111,11 @@ pub(crate) const CUE_CODEC_STATE: Id = 0xEA;
 pub(crate) const CUE_REFERENCE: Id = 0xDB;
 
 pub(crate) const ATTACHMENTS: Id = 0x1941A469;
+pub(crate) const ATTACHED_FILE: Id = 0x61A7;
+pub(crate) const FILE_NAME: Id = 0x466E;
+pub(crate) const FILE_MEDIA_TYPE: Id = 0x4660;
+pub(crate) const FILE_DATA: Id = 0x465C;
+pub(crate) const FILE_UID: Id = 0x46AE;
 
 pub(crate) const TAGS: Id = 0x1254C367;
 pub(crate) const TAG: Id = 0x7373;

@@ -93,6 +93,9 @@ pub(super) struct TagEdits<'a> {
     pub(super) output_uids: &'a HashSet<u64>,
     /// Every TagEditionUID and TagChapterUID is dropped
     pub(super) drop_chapters: bool,
+    /// The UIDs of the attachments the output keeps. A TagAttachmentUID
+    /// naming another is dropped. `None` keeps every one
+    pub(super) attachment_uids: Option<&'a HashSet<u64>>,
     /// Of the rewritten and the spliced tracks, by UID
     pub(super) statistics: HashMap<u64, Statistics>,
     /// The UIDs of the spliced tracks. Each the source has no Tag for gets
@@ -108,6 +111,12 @@ impl TagEdits<'_> {
         match id {
             id::TAG_TRACK_UID => uid != 0 && !self.output_uids.contains(&uid),
             id::TAG_EDITION_UID | id::TAG_CHAPTER_UID => self.drop_chapters,
+            id::TAG_ATTACHMENT_UID => {
+                uid != 0
+                    && self
+                        .attachment_uids
+                        .is_some_and(|kept| !kept.contains(&uid))
+            }
             _ => false,
         }
     }
@@ -290,6 +299,7 @@ mod tests {
         TagEdits {
             output_uids: kept,
             drop_chapters,
+            attachment_uids: None,
             statistics: HashMap::new(),
             spliced: Vec::new(),
             date: UNIX_EPOCH + Duration::from_secs(2_000_000_000),
@@ -395,6 +405,25 @@ mod tests {
             input[1].clone(),
             input[2].clone(),
         ];
+        assert_eq!(written(&input, &edits), Some(bytes(&expected)));
+    }
+
+    #[test]
+    fn a_dropped_attachment_takes_its_tags_along() {
+        let attachment = |uid| Element::uint(id::TAG_ATTACHMENT_UID, uid);
+        let input = [
+            tag(vec![attachment(5)], &TITLE),
+            tag(vec![attachment(6)], &TITLE),
+            tag(vec![attachment(5), attachment(6)], &TITLE),
+        ];
+        let tracks = HashSet::new();
+        let kept = HashSet::from([6]);
+        let edits = TagEdits {
+            attachment_uids: Some(&kept),
+            ..edits(&tracks, false)
+        };
+
+        let expected = [input[1].clone(), tag(vec![attachment(6)], &TITLE)];
         assert_eq!(written(&input, &edits), Some(bytes(&expected)));
     }
 }

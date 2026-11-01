@@ -26,6 +26,11 @@ use crate::probe::{
     TrackCommon, TrackKind, VideoTrack, pix_fmt_bit_depth,
 };
 
+/// The largest file an attachment takes. ffmpeg reads a larger binary
+/// element as damaged, and then finds the output's tracks twice
+/// (`libavformat/matroskadec.c:1271`)
+const MAX_ATTACHED_FILE: u64 = 256 << 20;
+
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
 pub enum SpecError {
@@ -85,6 +90,14 @@ pub enum SpecError {
 
     #[error("`{}` cannot be attached: {reason}", path.display())]
     AttachUnreadable { path: PathBuf, reason: &'static str },
+
+    #[error(
+        "`{}` is {}, too large to attach: an attached file takes {} at most",
+        path.display(),
+        crate::probe::display::format_size(*size),
+        crate::probe::display::format_size(MAX_ATTACHED_FILE)
+    )]
+    AttachTooLarge { path: PathBuf, size: u64 },
 
     #[error("mkvmerge cannot read `{}`", path.display())]
     NotForMkvmerge { path: PathBuf },
@@ -789,15 +802,20 @@ impl RemuxSpec {
                     }
                 }
                 AttachmentSelection::Attach { path, .. } => {
-                    let unreadable = match std::fs::metadata(path) {
+                    let metadata = std::fs::metadata(path);
+                    let unreadable = match &metadata {
                         Err(_) => Some("it does not exist"),
                         Ok(m) if m.is_dir() => Some("it is a folder"),
                         Ok(m) if m.len() == 0 => Some("it is empty"),
                         Ok(_) => None,
                     };
+                    let size = metadata.map_or(0, |m| m.len());
                     if let Some(reason) = unreadable {
                         let path = path.clone();
                         errors.push(SpecError::AttachUnreadable { path, reason });
+                    } else if size > MAX_ATTACHED_FILE {
+                        let path = path.clone();
+                        errors.push(SpecError::AttachTooLarge { path, size });
                     } else if attached.iter().any(|p| same_path(p, path)) {
                         errors.push(SpecError::DuplicateAttach { path: path.clone() });
                     } else {

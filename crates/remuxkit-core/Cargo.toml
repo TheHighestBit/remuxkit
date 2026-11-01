@@ -35,6 +35,7 @@ wgpu = { version = "27.0.1", default-features = false, features = ["std", "parki
 pollster = "0.4"
 bytemuck = { version = "1.25", features = ["derive"] }
 libc = "0.2.189"
+mime_guess = { version = "2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes"] }

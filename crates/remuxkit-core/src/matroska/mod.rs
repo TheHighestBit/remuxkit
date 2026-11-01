@@ -1,3 +1,4 @@
+mod attachments;
 #[cfg(test)]
 mod check;
 mod copy;
@@ -16,6 +17,7 @@ mod tracks;
 
 use std::io;
 
+pub(crate) use attachments::{AddedAttachment, AttachmentEdits};
 #[cfg(test)]
 pub(crate) use check::check;
 pub(crate) use copy::{Block, Copier, CopyEdits};
@@ -23,8 +25,8 @@ pub(crate) use feed::{FeedPart, read_track_entry, write_feed_frame, write_feed_s
 pub(crate) use splice::{Encoded, EncodedBlock, EncodedStream};
 pub(crate) use track_start::read_track_start;
 pub(crate) use tracks::{
-    BlockAdditionMapping, CodecPrivateEdit, KeptTrack, MappingEdits, OutputTrack, SplicedTrack,
-    codec_id, codec_private, with_codec_private,
+    BlockAdditionMapping, CodecPrivateEdit, EntryEdits, KeptTrack, MappingEdits, OutputTrack,
+    SplicedTrack, codec_id, codec_private, with_codec_private,
 };
 
 /// The data of one block: one frame as a Matroska block stores it

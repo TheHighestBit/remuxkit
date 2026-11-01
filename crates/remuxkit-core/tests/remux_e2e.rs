@@ -1007,11 +1007,11 @@ async fn a_derived_track_is_kept_beside_its_source_track_on_both_routes() {
         return;
     };
 
-    // the copy leaves the name to mkvpropedit. With a synced track,
+    // the copy names the track as it writes it. With a synced track,
     // mkvmerge sets the name after ffmpeg has run
-    let routes = [
-        ("copy", false, ["ffmpeg", "mkvpropedit"]),
-        ("mkvmerge", true, ["ffmpeg", "mkvmerge"]),
+    let routes: [(&str, bool, &[&str]); 2] = [
+        ("copy", false, &["ffmpeg"]),
+        ("mkvmerge", true, &["ffmpeg", "mkvmerge"]),
     ];
     for (route, synced, expected_engines) in routes {
         let dir = test_dir(&format!("derived-{route}"));

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::Step;
@@ -8,17 +8,20 @@ use super::transform::Rewritten;
 use crate::backends::ffmpeg::{
     EncodeInput, EncodeOutput, EncodedTrack, encode_args, stdout_rewrap_args,
 };
-use crate::backends::{mkvmerge, mkvpropedit};
+use crate::backends::mkvmerge;
+use crate::changes::{Change, changes};
 use crate::copy::{Encoding, Rewrite};
 use crate::gpu_stream::GpuStreamPatch;
+use crate::languages::LanguageTag;
 use crate::matroska::{
-    CodecPrivateEdit, CopyEdits, KeptTrack, MappingEdits, OutputTrack, SplicedTrack,
+    AddedAttachment, AttachmentEdits, CodecPrivateEdit, CopyEdits, EntryEdits, KeptTrack,
+    MappingEdits, OutputTrack, SplicedTrack,
 };
 use crate::plan::PlanContext;
 use crate::probe::MediaInfo;
 use crate::spec::{
-    CodecEncoder, Destination, ExtractRef, RemuxSpec, TrackRef, TrackTransform, VideoCodec,
-    VideoIntents, bakes_fel,
+    CodecEncoder, Destination, Edit, ExtractRef, RemuxSpec, TrackFlag, TrackRef, TrackTransform,
+    VideoCodec, VideoIntents, attachment_name, bakes_fel,
 };
 
 /// Whether the Matroska copy writes the output of `spec`, in place of the
@@ -40,8 +43,8 @@ pub(crate) fn copies(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
         found.flatten().map(|(_, common)| common)
     };
 
-    // the copy checks each entry by its number and UID, and mkvpropedit
-    // selects tracks by UID, the first with it
+    // the copy checks each entry by its number and UID, and a tag names a
+    // track by UID
     let numbered = |track| of_input(track).is_some_and(|c| c.number.is_some() && c.uid.is_some());
     // a derived track has no entry in the input to check, and no UID yet
     let copied = || spec.tracks.iter().filter(|t| !t.track_ref().is_derived());
@@ -52,6 +55,12 @@ pub(crate) fn copies(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
 
     // mkvmerge moves a synced track's times, and the copy moves none
     if spec.transforms.iter().any(|t| t.intents.sync().is_some()) {
+        return false;
+    }
+
+    // the copy keeps an attachment by its UID
+    let without_uid = |id| (input.attachments.iter()).any(|a| a.id == id && a.uid.is_none());
+    if edits_attachments(spec, input) && spec.kept_attachments().any(without_uid) {
         return false;
     }
 
@@ -114,9 +123,7 @@ pub(crate) fn copies(spec: &RemuxSpec, probes: &[MediaInfo]) -> bool {
 /// Adds to `graph` the copy of the input of `spec` into `output`. The
 /// copy also runs the encodes of the input's tracks. `rewritten` holds a
 /// conversion, a carry or a GPU encode's patch for each kept track with a
-/// chain. An mkvpropedit
-/// step is also added if the spec asks for edits that the copy does not
-/// support
+/// chain
 pub(crate) fn add(
     graph: &mut Graph,
     spec: &RemuxSpec,
@@ -125,6 +132,7 @@ pub(crate) fn add(
     output: &Path,
 ) {
     let mut reads = vec![spec.input.clone()];
+    reads.extend(spec.attached_files().map(|(path, _)| path.to_owned()));
     let mut writes = vec![output.to_owned()];
     for (taken, made) in rewritten.iter().map(Rewritten::metadata_files) {
         reads.extend(taken.into_iter().flatten().cloned());
@@ -143,6 +151,8 @@ pub(crate) fn add(
 
     let input = &context.sources[0];
     let encodes = Encodes::of(spec, input, 0);
+    let changes = changes(spec, context);
+    let mut entries = entry_edits(&changes);
     let mut tracks = Vec::new();
     for selection in &spec.tracks {
         let track = selection.track_ref();
@@ -152,6 +162,7 @@ pub(crate) fn add(
         let Some(number) = common.number else {
             continue;
         };
+        let entry = entries.remove(&track).unwrap_or_default();
 
         // ffmpeg numbers the tracks of its stream from 1, in the order of
         // the kept encodes of the fed track
@@ -169,6 +180,7 @@ pub(crate) fn add(
                 uid: if derived { None } else { common.uid },
                 derived,
                 mappings: carry.map_or_else(Vec::new, |carry| carry.mappings.clone()),
+                entry,
             }));
             continue;
         }
@@ -194,6 +206,7 @@ pub(crate) fn add(
             rewritten: conversion.is_some(),
             mappings: conversion.map_or_else(MappingEdits::default, |c| c.mappings.clone()),
             codec_private,
+            entry,
         }));
     }
 
@@ -216,6 +229,8 @@ pub(crate) fn add(
                 .collect(),
             carried: carries.iter().map(|carry| carry.track).collect(),
             drop_chapters: !spec.keep_chapters,
+            title: title_edit(&changes),
+            attachments: attachment_edits(spec, input),
         },
         carries,
         encodes: ffmpegs,
@@ -226,19 +241,75 @@ pub(crate) fn add(
         writes,
         rewrites: None,
     });
+}
 
-    // the copy can make drops, reorder tracks, drop chapters but the rest
-    // of the edits are left to mkvpropedit if there are any
-    let args = mkvpropedit::args(spec, context, output);
-    if args.len() > 1 {
-        let attached = spec.attached_files().map(|(path, _)| path.to_owned());
-        graph.add(Node {
-            step: Step::EditInPlace { args },
-            reads: attached.collect(),
-            writes: Vec::new(),
-            rewrites: Some(output.to_owned()),
-        });
+/// The edits `changes` makes to each track's entry
+fn entry_edits(changes: &[Change]) -> HashMap<TrackRef, EntryEdits> {
+    let mut entries: HashMap<TrackRef, EntryEdits> = HashMap::new();
+    for change in changes {
+        match change {
+            Change::Flag {
+                track, flag, set, ..
+            } => {
+                entries.entry(*track).or_default().flags.insert(*flag, *set);
+            }
+            Change::Default { .. } => {
+                for (track, set) in change.default_flag_edits() {
+                    let flags = &mut entries.entry(track).or_default().flags;
+                    flags.insert(TrackFlag::Default, set);
+                }
+            }
+            Change::Language { track, to, .. } => {
+                let tag =
+                    LanguageTag::parse(to).expect("validate refuses a tag that does not parse");
+                entries.entry(*track).or_default().language = Some(tag);
+            }
+            Change::Name { track, to, .. } => {
+                let name = to.clone().map_or(Edit::Clear, Edit::Set);
+                entries.entry(*track).or_default().name = name;
+            }
+            _ => {}
+        }
     }
+
+    entries
+}
+
+/// The title `changes` sets or removes
+fn title_edit(changes: &[Change]) -> Edit<String> {
+    let edit = changes.iter().find_map(|change| match change {
+        Change::Title { to, .. } => Some(to.clone().map_or(Edit::Clear, Edit::Set)),
+        _ => None,
+    });
+
+    edit.unwrap_or(Edit::Keep)
+}
+
+/// Whether `spec` drops an attachment of `input` or adds one
+fn edits_attachments(spec: &RemuxSpec, input: &MediaInfo) -> bool {
+    let kept = |id| spec.kept_attachments().any(|kept| kept == id);
+    let dropped = input.attachments.iter().any(|a| !kept(a.id));
+
+    dropped || spec.attached_files().next().is_some()
+}
+
+/// The attachments the output of `spec` has, when they differ from
+/// `input`'s. `copies` makes sure each kept attachment has a UID
+fn attachment_edits(spec: &RemuxSpec, input: &MediaInfo) -> Option<AttachmentEdits> {
+    if !edits_attachments(spec, input) {
+        return None;
+    }
+
+    let uid = |id| input.attachments.iter().find(|a| a.id == id)?.uid;
+    let added = spec.attached_files().map(|(path, name)| AddedAttachment {
+        path: path.to_owned(),
+        name: attachment_name(path, name),
+    });
+
+    Some(AttachmentEdits {
+        kept: spec.kept_attachments().filter_map(uid).collect(),
+        added: added.collect(),
+    })
 }
 
 /// The ffmpegs that make `encodes` inside the copy of `input`. Each input

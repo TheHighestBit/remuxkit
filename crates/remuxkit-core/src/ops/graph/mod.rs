@@ -2,7 +2,7 @@
 mod debug;
 
 #[cfg(test)]
-pub(super) use debug::{gpu_stream_patch_lines, mapping_lines};
+pub(super) use debug::{copy_edit_lines, gpu_stream_patch_lines, mapping_lines};
 
 use std::collections::BTreeSet;
 use std::ops::Index;

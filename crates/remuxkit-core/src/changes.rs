@@ -222,6 +222,19 @@ impl Change {
         }
     }
 
+    /// The FlagDefault values a `Default` change writes: off on each track
+    /// that loses the flag, on on each that gains it. Empty for any other
+    /// change
+    pub fn default_flag_edits(&self) -> Vec<(TrackRef, bool)> {
+        let Change::Default { from, to, .. } = self else {
+            return Vec::new();
+        };
+        let lost = from.iter().filter(|t| !to.contains(t)).map(|t| (*t, false));
+        let gained = to.iter().filter(|t| !from.contains(t)).map(|t| (*t, true));
+
+        lost.chain(gained).collect()
+    }
+
     /// Whether the change is to the container at all: an extraction leaves
     /// it as it is, and so does a transform it does not carry
     pub fn touches_container(&self) -> bool {

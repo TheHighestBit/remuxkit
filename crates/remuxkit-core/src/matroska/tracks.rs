@@ -4,12 +4,14 @@ use std::time::Duration;
 
 use super::Error;
 use super::ebml::{
-    Child, Header, children, first_child, read_uint, rebuild, uint_child, write_element,
-    write_uint, write_uint_like,
+    Child, Header, Rebuilt, children, first_child, read_uint, rebuild, rebuild_to_end, uint_child,
+    write_element, write_uint, write_uint_like,
 };
 use super::flac::{self, FlacTotals};
 use super::id::{self, Id};
 use crate::dovi::av1c_without_dynamic_metadata;
+use crate::languages::LanguageTag;
+use crate::spec::{Edit, TrackFlag};
 
 /// The TrackType of a video track
 const VIDEO_TRACK_TYPE: u64 = 1;
@@ -43,7 +45,7 @@ impl OutputTrack {
 
 /// A track that an encode makes of an input track. The copy adds it to the
 /// output
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SplicedTrack {
     /// The input number of the track the encode reads. That track's entry
     /// gives the language and the flags
@@ -60,6 +62,7 @@ pub(crate) struct SplicedTrack {
     /// The block addition mappings of the track's entry. The entry gets
     /// none of the mappings of the track the encode reads
     pub(crate) mappings: Vec<BlockAdditionMapping>,
+    pub(crate) entry: EntryEdits,
 }
 
 /// What the copy holds of a spliced track
@@ -92,7 +95,7 @@ pub(super) struct SplicedOutput {
 }
 
 /// A track the copy keeps
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct KeptTrack {
     /// Its number in the source
     pub(crate) number: u64,
@@ -102,14 +105,66 @@ pub(crate) struct KeptTrack {
     pub(crate) rewritten: bool,
     pub(crate) mappings: MappingEdits,
     pub(crate) codec_private: CodecPrivateEdit,
+    pub(crate) entry: EntryEdits,
+}
+
+/// What the copy sets in a track's entry. Each field set is written,
+/// whatever its value, in place of the entry's own
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EntryEdits {
+    pub(crate) flags: BTreeMap<TrackFlag, bool>,
+    pub(crate) name: Edit<String>,
+    /// Written as LanguageBCP47 and as the legacy Language element
+    pub(crate) language: Option<LanguageTag>,
+}
+
+impl EntryEdits {
+    /// Whether an edit replaces or removes the entry's field `id`
+    fn replaces(&self, id: Id) -> bool {
+        let flag = self.flags.keys().any(|flag| flag_id(*flag) == id);
+        let name = id == id::NAME && self.name != Edit::Keep;
+        let language = matches!(id, id::LANGUAGE | id::LANGUAGE_BCP47) && self.language.is_some();
+
+        flag || name || language
+    }
+
+    /// Writes the fields the edits set
+    fn write(&self, out: &mut Vec<u8>) {
+        for (&flag, &set) in &self.flags {
+            write_uint(out, flag_id(flag), u64::from(set));
+        }
+
+        if let Edit::Set(name) = &self.name {
+            write_element(out, id::NAME, name.as_bytes());
+        }
+
+        if let Some(language) = &self.language {
+            write_element(out, id::LANGUAGE, language.legacy_code().as_bytes());
+            write_element(out, id::LANGUAGE_BCP47, language.to_string().as_bytes());
+        }
+    }
+}
+
+/// The element of `flag` in a TrackEntry
+fn flag_id(flag: TrackFlag) -> Id {
+    match flag {
+        TrackFlag::Default => id::FLAG_DEFAULT,
+        TrackFlag::Forced => id::FLAG_FORCED,
+        TrackFlag::HearingImpaired => id::FLAG_HEARING_IMPAIRED,
+        TrackFlag::VisualImpaired => id::FLAG_VISUAL_IMPAIRED,
+        TrackFlag::Commentary => id::FLAG_COMMENTARY,
+        TrackFlag::Original => id::FLAG_ORIGINAL,
+        TrackFlag::TextDescriptions => id::FLAG_TEXT_DESCRIPTIONS,
+    }
 }
 
 /// What the copy changes of a kept track's CodecPrivate. The copy writes
 /// Tracks before it reads a block, so an edit reads the old CodecPrivate
 /// alone
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum CodecPrivateEdit {
     /// The CodecPrivate stays byte for byte
+    #[default]
     Keep,
     /// The av1C loses the config OBUs that hold a Dolby Vision RPU or
     /// HDR10+ metadata. mkvmerge copies the first unit's RPU and HDR10+
@@ -190,7 +245,7 @@ pub(super) struct TrackSet {
     /// The BlockAddIDs of the removed mappings, once Tracks is
     /// read
     removed_additions: HashMap<u64, HashSet<u64>>,
-    /// The rewritten tracks' DefaultDurations, once Tracks is read
+    /// The kept tracks' DefaultDurations, once Tracks is read
     default_durations: HashMap<u64, Duration>,
     /// The rewritten tracks' CodecIDs and CodecPrivates, once Tracks is
     /// read
@@ -335,6 +390,20 @@ impl TrackSet {
         })
     }
 
+    /// The bytes the edits of the spliced tracks' entries add at most
+    pub(super) fn spliced_edits_len(&self) -> u64 {
+        let spliced = self.tracks.iter().filter_map(|track| match track {
+            OutputTrack::Spliced(track) => Some(&track.entry),
+            OutputTrack::Kept(_) => None,
+        });
+        let mut written = Vec::new();
+        for entry in spliced {
+            entry.write(&mut written);
+        }
+
+        written.len() as u64
+    }
+
     /// How many spliced tracks are made of a video track. 0 until Tracks
     /// is read
     pub(super) fn spliced_video_count(&self) -> usize {
@@ -385,7 +454,7 @@ impl TrackSet {
         self.removed_additions.get(&number)
     }
 
-    /// Rewritten track `number`'s DefaultDuration. Zero when it has none
+    /// Kept track `number`'s DefaultDuration. Zero when it has none
     pub(super) fn default_duration(&self, number: u64) -> Duration {
         self.default_durations
             .get(&number)
@@ -398,11 +467,12 @@ impl TrackSet {
         self.frame_codecs.get(&number)
     }
 
-    /// Checks Tracks' `data` against the plan. Notes the rewritten tracks'
-    /// DefaultDurations, CodecIDs and CodecPrivates, and the BlockAddIDs of
-    /// the mappings to remove. Keeps the entry of each track an encode
-    /// reads, for its feed and for the spliced tracks made of it. Notes for
-    /// each spliced track whether the track its encode reads is video
+    /// Checks Tracks' `data` against the plan. Notes the kept tracks'
+    /// DefaultDurations, the rewritten tracks' CodecIDs and CodecPrivates,
+    /// and the BlockAddIDs of the mappings to remove. Keeps the entry of
+    /// each track an encode reads, for its feed and for the spliced tracks
+    /// made of it. Notes for each spliced track whether the track its
+    /// encode reads is video
     pub(super) fn read_tracks(&mut self, data: &[u8]) -> Result<(), Error> {
         let entries = self.entries(data)?;
         for (number, fed_entry) in &mut self.fed {
@@ -424,9 +494,7 @@ impl TrackSet {
             };
             let fields = children(entries[&track.number].data)?;
             self.has_video |= uint_child(&fields, id::TRACK_TYPE)? == Some(VIDEO_TRACK_TYPE);
-            if track.rewritten
-                && let Some(nanoseconds) = uint_child(&fields, id::DEFAULT_DURATION)?
-            {
+            if let Some(nanoseconds) = uint_child(&fields, id::DEFAULT_DURATION)? {
                 let duration = Duration::from_nanos(nanoseconds);
                 self.default_durations.insert(track.number, duration);
             }
@@ -535,6 +603,7 @@ impl TrackSet {
         let fed_fields = children(fed)?;
         for field in &fed_fields {
             match field.header.id {
+                field_id if track.entry.replaces(field_id) => {}
                 id::FLAG_DEFAULT | id::NAME if track.derived => {}
                 id::FLAG_DEFAULT
                 | id::FLAG_FORCED
@@ -550,10 +619,12 @@ impl TrackSet {
             }
         }
 
-        if track.derived {
+        if track.derived && !track.entry.replaces(id::FLAG_DEFAULT) {
             // an entry without the flag has it on
             write_uint(&mut data, id::FLAG_DEFAULT, 0);
         }
+
+        track.entry.write(&mut data);
 
         let fed_video = fed_fields.iter().find(|f| f.header.id == id::VIDEO);
         let fed_video = fed_video.map(|video| video.data);
@@ -645,8 +716,8 @@ impl TrackSet {
     }
 
     /// `entry`, the entry of the kept `track`, with its output number and
-    /// the track's mapping and CodecPrivate edits made. A TrackOperation
-    /// that names a dropped track is left out
+    /// the track's mapping, CodecPrivate and entry edits made. A
+    /// TrackOperation that names a dropped track is left out
     fn write_entry(
         &self,
         out: &mut Vec<u8>,
@@ -658,8 +729,21 @@ impl TrackSet {
         let fields = children(entry.data)?;
         let has_max = (fields.iter()).any(|f| f.header.id == id::MAX_BLOCK_ADDITION_ID);
 
-        rebuild(out, entry.header, entry.data, |out, field| {
+        let mut body = Vec::new();
+        let header = rebuild_to_end(&mut body, entry.header, entry.data, |out, rebuilt| {
+            let Rebuilt::Child(field) = rebuilt else {
+                if let (false, Some(max)) = (has_max, mappings.max_block_addition_id) {
+                    write_uint(out, id::MAX_BLOCK_ADDITION_ID, max);
+                }
+                for mapping in &mappings.add {
+                    mapping.write(out);
+                }
+                track.entry.write(out);
+                return Ok(());
+            };
+
             match (field.header.id, mappings.max_block_addition_id) {
+                (field_id, _) if track.entry.replaces(field_id) => {}
                 (id::TRACK_NUMBER, _) => write_uint_like(out, &field, number),
                 (id::TRACK_OPERATION, _) if !self.names_kept(field.data)? => {}
                 (id::MAX_BLOCK_ADDITION_ID, Some(max)) => write_uint_like(out, &field, max),
@@ -679,17 +763,12 @@ impl TrackSet {
                 }
                 _ => out.extend_from_slice(field.bytes),
             }
-            // after the last field
-            if field.at + field.bytes.len() == entry.data.len() {
-                if let (false, Some(max)) = (has_max, mappings.max_block_addition_id) {
-                    write_uint(out, id::MAX_BLOCK_ADDITION_ID, max);
-                }
-                for mapping in &mappings.add {
-                    mapping.write(out);
-                }
-            }
             Ok(())
-        })
+        })?;
+        header.write(out);
+        out.extend(body);
+
+        Ok(())
     }
 
     /// Whether every track a TrackOperation's `data` names is kept
@@ -884,6 +963,7 @@ mod tests {
             rewritten: false,
             mappings: MappingEdits::default(),
             codec_private: CodecPrivateEdit::Keep,
+            ..Default::default()
         }
     }
 
@@ -1095,6 +1175,7 @@ mod tests {
             uid: Some(uid(2)),
             derived: false,
             mappings: Vec::new(),
+            ..Default::default()
         };
         let set = vec![OutputTrack::Kept(track(1)), OutputTrack::Spliced(replaced)];
         let mut tracks = TrackSet::new(set, &[]).unwrap();
@@ -1128,6 +1209,7 @@ mod tests {
             uid: None,
             derived: true,
             mappings: Vec::new(),
+            ..Default::default()
         };
         let set = vec![
             OutputTrack::Kept(track(1)),
@@ -1178,6 +1260,7 @@ mod tests {
             uid: Some(uid(1)),
             derived: false,
             mappings: Vec::new(),
+            ..Default::default()
         };
         let mut tracks = TrackSet::new(vec![OutputTrack::Spliced(replaced)], &[]).unwrap();
         tracks.read_tracks(&source().data()).unwrap();
@@ -1208,6 +1291,7 @@ mod tests {
                 uid: None,
                 derived: true,
                 mappings: Vec::new(),
+                ..Default::default()
             })
         };
         let refused = |result: Result<(), Error>, reason: &str| matches!(result, Err(Error::Format(r)) if r == reason);

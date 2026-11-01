@@ -14,6 +14,5 @@ Warnings:
 
 Steps:
   1. encode (ffmpeg)
-  2. edit (mkvpropedit)
 
 Estimate: 31.9 GiB → 32.7 GiB

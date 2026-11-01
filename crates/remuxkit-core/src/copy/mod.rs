@@ -418,6 +418,7 @@ mod tests {
             rewritten: false,
             mappings: MappingEdits::default(),
             codec_private: CodecPrivateEdit::Keep,
+            ..Default::default()
         })
     }
 
@@ -430,6 +431,7 @@ mod tests {
             uid: Some(uid),
             derived: false,
             mappings: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -452,6 +454,7 @@ mod tests {
                 names: Default::default(),
                 carried: Vec::new(),
                 drop_chapters: false,
+                ..Default::default()
             },
             encodes,
         }
@@ -663,6 +666,7 @@ mod tests {
             uid: None,
             derived: true,
             mappings: Vec::new(),
+            ..Default::default()
         });
         let outputs = [
             EncodeOutput::Stdout {
