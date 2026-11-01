@@ -1,4 +1,5 @@
 mod attachments;
+mod chain;
 mod check;
 mod copy;
 pub(crate) mod ebml;

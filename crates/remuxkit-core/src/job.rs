@@ -437,9 +437,7 @@ async fn drive(
             }
         }
 
-        // a cancel during a last step that cannot stop is spent. One after
-        // this point stops the position check
-        cancel_requested(cancel).await;
+        drain_cancel(cancel).await;
         Ok(())
     }
     .await;
@@ -567,6 +565,12 @@ async fn cancel_requested(cancel: &Notify) -> bool {
         _ = cancel.notified() => true,
         _ = std::future::ready(()) => false,
     }
+}
+
+/// Spends a cancel that came during a step that could not stop. Only a
+/// later cancel stops the position check
+async fn drain_cancel(cancel: &Notify) {
+    cancel_requested(cancel).await;
 }
 
 #[cfg(test)]

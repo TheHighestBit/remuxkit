@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use super::Error;
 use super::ebml::{
@@ -7,9 +6,6 @@ use super::ebml::{
     write_uint, write_void,
 };
 use super::id::{self, Id};
-
-/// The most cue positions tried, from the last, for the start of a Cluster
-const MOST_CUES_TRIED: usize = 64;
 
 /// The most entries the output's SeekHead holds
 const SEEK_ENTRIES: usize = 12;
@@ -145,34 +141,6 @@ pub(super) fn cued_clusters(data: &[u8]) -> Result<Vec<u64>, Error> {
     positions.sort_unstable();
     positions.dedup();
     Ok(positions)
-}
-
-/// Where a walk over the elements past the clusters starts. That is the
-/// last of the `cued` clusters, else `first_cluster`. A cued position where
-/// no Cluster starts is passed over, and the one before it is tried, up to
-/// `MOST_CUES_TRIED`. Each position counts from `segment_data`, and the
-/// Segment's data ends at `end`
-pub(super) fn walk_past_clusters_start<R: Read + Seek>(
-    input: &mut BufReader<R>,
-    cued: &[u64],
-    segment_data: u64,
-    first_cluster: u64,
-    end: u64,
-) -> Result<u64, Error> {
-    for position in cued.iter().rev().take(MOST_CUES_TRIED) {
-        let at = segment_data.checked_add(*position);
-        let Some(at) = at.filter(|at| *at >= first_cluster && *at < end) else {
-            continue;
-        };
-
-        input.seek(SeekFrom::Start(at))?;
-        let header = Header::read(input).ok().flatten();
-        if header.is_some_and(|header| header.id == id::CLUSTER) {
-            return Ok(at);
-        }
-    }
-
-    Ok(first_cluster)
 }
 
 /// Where the output has a cued block

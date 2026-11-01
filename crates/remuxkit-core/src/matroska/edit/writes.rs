@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use super::super::Error;
 use super::super::attachments::stream;
 
+/// A drive writes a block of this many bytes whole or not at all
+const ATOMIC_BLOCK: u64 = 512;
+
 /// Bytes a write puts into the file
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Piece {
@@ -28,6 +31,10 @@ impl Piece {
             Piece::Kept { length, .. } | Piece::Attached { length, .. } => *length,
         }
     }
+}
+
+pub(super) fn in_one_block(at: u64, length: u64) -> bool {
+    length == 0 || at / ATOMIC_BLOCK == (at + length - 1) / ATOMIC_BLOCK
 }
 
 /// Pieces written one after another from `at`

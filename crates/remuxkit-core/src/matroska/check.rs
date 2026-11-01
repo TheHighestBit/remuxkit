@@ -1,22 +1,21 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::Error;
 use super::attachments::stream;
-use super::copy::{MAX_BLOCK_HEAD, block_head, end_of_unknown_size, read_data, skip};
+use super::chain::{CuedClusters, element_end, segment_end, walk_chain};
+use super::copy::{MAX_BLOCK_HEAD, block_head, read_data, skip};
 use super::ebml::{Header, children, read_child_header, read_uint, uint_child};
 use super::id::{self, Id};
-use super::index::{cued_clusters, seek_entries, walk_past_clusters_start};
+use super::index::seek_entries;
 use super::layout::{MOST_SEEK_HEAD_BYTES, Placed};
 
 /// Small, since the check reads headers and skips what lies between them
 const READ_BUFFER: usize = 4 << 10;
-
-/// The largest Cues a check reads
-const MOST_CUES_BYTES: u64 = 256 << 20;
 
 /// How many positions a check confirmed
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +27,7 @@ pub(crate) struct Checked {
 }
 
 /// A Matroska file a check reads, past its Segment's header
-struct Opened {
+struct OpenedSegment {
     input: BufReader<File>,
     /// Where the Segment's data starts
     start: u64,
@@ -37,11 +36,30 @@ struct Opened {
     len: u64,
 }
 
-/// Whether a walk goes on past an element
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Walk {
-    On,
-    Stop,
+/// The top-level elements of a Segment, with the data of its SeekHeads and
+/// Cues
+#[derive(Default)]
+struct TopLevel {
+    /// Each element's ID, by where it starts in the Segment's data
+    elements: HashMap<u64, Id>,
+    seek_heads: Vec<Vec<u8>>,
+    cues: Vec<Vec<u8>>,
+}
+
+/// What lies ahead of the first Cluster
+struct AheadOfClusters {
+    /// Where the first Cluster starts. The Segment's end without one
+    first_cluster: u64,
+    /// Where each SeekHead starts
+    seek_heads: Vec<u64>,
+}
+
+/// What the SeekHeads of an edited file list
+struct Listed {
+    /// How many entries landed on an element of their ID
+    seeks: usize,
+    /// The listed elements but SeekHeads and Clusters
+    elements: Vec<Placed>,
 }
 
 /// Confirms the positions seeking depends on, and the CRC-32s.
@@ -55,7 +73,7 @@ enum Walk {
 /// starts. Each top-level master but a Cluster that starts with a CRC-32
 /// must match it. A set `stop` ends the check with an interrupted error
 pub(crate) fn check_positions(path: &Path, stop: &AtomicBool) -> Result<Checked, Error> {
-    let Opened {
+    let OpenedSegment {
         mut input,
         start,
         end,
@@ -67,23 +85,106 @@ pub(crate) fn check_positions(path: &Path, stop: &AtomicBool) -> Result<Checked,
         )));
     }
 
-    let mut elements: HashMap<u64, Id> = HashMap::new();
-    let (mut seek_heads, mut cues) = (Vec::new(), Vec::new());
-    let reached = walk(&mut input, start, end, stop, |input, element| {
-        elements.insert(element.at - start, element.header.id);
+    let top_level = read_top_level(&mut input, start, end, stop)?;
+    let seeks = confirm_seek_entries(&top_level)?;
+    let cues = confirm_cues(&mut input, &top_level, start, end, stop)?;
+
+    Ok(Checked { seeks, cues })
+}
+
+/// `check_positions` without a way to stop it
+#[cfg(test)]
+pub(crate) fn check(path: &Path) -> Result<Checked, Error> {
+    check_positions(path, &AtomicBool::new(false))
+}
+
+/// Confirms the positions an edit in place may change, and the CRC-32s of
+/// what it writes.
+///
+/// An edit never moves a cluster, so the cues stay unchecked. Bytes past a
+/// Segment of known size stay unread. The elements of the IDs in `written`
+/// must match their CRC-32s. A set `stop` ends the check with an
+/// interrupted error
+pub(crate) fn check_edited_positions(
+    path: &Path,
+    written: &[Id],
+    stop: &AtomicBool,
+) -> Result<Checked, Error> {
+    let OpenedSegment {
+        mut input,
+        start,
+        end,
+        ..
+    } = open(path)?;
+    let ahead = walk_to_first_cluster(&mut input, start, end, stop)?;
+    let listed = confirm_listed(&mut input, ahead.seek_heads, start, end, written)?;
+    let first_cluster = ahead.first_cluster;
+    confirm_chain_past_clusters(
+        &mut input,
+        &listed.elements,
+        first_cluster,
+        start,
+        end,
+        stop,
+    )?;
+
+    Ok(Checked {
+        seeks: listed.seeks,
+        cues: 0,
+    })
+}
+
+/// Opens the file at `path` and reads past its Segment's header
+fn open(path: &Path) -> Result<OpenedSegment, Error> {
+    let len = std::fs::metadata(path)?.len();
+    let mut input = BufReader::with_capacity(READ_BUFFER, File::open(path)?);
+    let ebml = expect(Header::read(&mut input)?, id::EBML)?;
+    read_data(&mut input, ebml)?;
+    let at = input.stream_position()?;
+    let header = expect(Header::read(&mut input)?, id::SEGMENT)?;
+    let segment = Placed { at, header };
+    let (start, end) = (segment.data_at(), segment_end(segment, len));
+    if end > len {
+        return Err(Error::Format(format!(
+            "the Segment ends at byte {end}, past the file's end at {len}"
+        )));
+    }
+
+    Ok(OpenedSegment {
+        input,
+        start,
+        end,
+        len,
+    })
+}
+
+/// Steps over the top-level elements from `start` to `end`. Each master
+/// but a Cluster must match its CRC-32. The last element must end at `end`
+fn read_top_level(
+    input: &mut BufReader<File>,
+    start: u64,
+    end: u64,
+    stop: &AtomicBool,
+) -> Result<TopLevel, Error> {
+    let mut top_level = TopLevel::default();
+    let reached = walk_chain(input, start, end, |input, element| {
+        fail_if_stopped(stop)?;
+        top_level
+            .elements
+            .insert(element.at - start, element.header.id);
         match element.header.id {
             id::SEEK_HEAD | id::CUES => {
                 let data = read_data(input, element.header)?;
                 crc_holds_in(&data, element)?;
                 match element.header.id {
-                    id::SEEK_HEAD => seek_heads.push(data),
-                    _ => cues.push(data),
+                    id::SEEK_HEAD => top_level.seek_heads.push(data),
+                    _ => top_level.cues.push(data),
                 }
             }
             id::CLUSTER | id::VOID => {}
             _ => crc_holds(input, element)?,
         }
-        Ok(Walk::On)
+        Ok(ControlFlow::Continue(()))
     })?;
     if reached != end {
         return Err(Error::Format(format!(
@@ -91,27 +192,43 @@ pub(crate) fn check_positions(path: &Path, stop: &AtomicBool) -> Result<Checked,
         )));
     }
 
-    let mut checked = Checked::default();
-    for data in &seek_heads {
+    Ok(top_level)
+}
+
+/// How many SeekHead entries land on an element with their SeekID. Fails
+/// at the first that does not
+fn confirm_seek_entries(top_level: &TopLevel) -> Result<usize, Error> {
+    let mut seeks = 0;
+    for data in &top_level.seek_heads {
         for (target, position) in seek_entries(data)? {
-            match elements.get(&position) {
-                Some(&found) if found == target => checked.seeks += 1,
+            match top_level.elements.get(&position) {
+                Some(&found) if found == target => seeks += 1,
                 found => return Err(misplaced(target, position, found.copied())),
             }
         }
     }
 
-    let mut cluster = Cluster::default();
-    for data in &cues {
+    Ok(seeks)
+}
+
+/// How many CueTrackPositions land on a block of their track at their
+/// time. Fails at the first that does not
+fn confirm_cues(
+    input: &mut BufReader<File>,
+    top_level: &TopLevel,
+    start: u64,
+    end: u64,
+    stop: &AtomicBool,
+) -> Result<usize, Error> {
+    let mut confirmed = 0;
+    let mut cluster = CuedCluster::default();
+    for data in &top_level.cues {
         for point in children(data)? {
             if point.header.id != id::CUE_POINT {
                 continue;
             }
 
-            if stop.load(Relaxed) {
-                return Err(interrupted());
-            }
-
+            fail_if_stopped(stop)?;
             let fields = children(point.data)?;
             let time = uint_child(&fields, id::CUE_TIME)?;
             let positions = fields
@@ -128,15 +245,15 @@ pub(crate) fn check_positions(path: &Path, stop: &AtomicBool) -> Result<Checked,
                         "a cue lacks one of CueTime, CueTrack and CueClusterPosition".to_owned(),
                     ));
                 };
-                if elements.get(&at) != Some(&id::CLUSTER) {
+                if top_level.elements.get(&at) != Some(&id::CLUSTER) {
                     return Err(Error::Format(format!(
                         "a cue puts a Cluster at {at}, where none is"
                     )));
                 }
 
                 if let Some(relative) = uint_child(&fields, id::CUE_RELATIVE_POSITION)? {
-                    cluster.read(&mut input, start + at, end)?;
-                    let block = cluster.block(&mut input, relative)?;
+                    cluster.read(input, start + at, end)?;
+                    let block = cluster.block(input, relative)?;
                     if block != (track, time) {
                         return Err(Error::Format(format!(
                             "a cue of track {track} at {time} names a block of track {} at {}",
@@ -145,52 +262,31 @@ pub(crate) fn check_positions(path: &Path, stop: &AtomicBool) -> Result<Checked,
                     }
                 }
 
-                checked.cues += 1;
+                confirmed += 1;
             }
         }
     }
 
-    Ok(checked)
+    Ok(confirmed)
 }
 
-/// `check_positions` without a way to stop it
-#[cfg(test)]
-pub(crate) fn check(path: &Path) -> Result<Checked, Error> {
-    check_positions(path, &AtomicBool::new(false))
-}
-
-/// Confirms the positions an edit in place may change, and the CRC-32s of
-/// what it writes.
-///
-/// An edit never moves a cluster, so the cues stay unchecked. Bytes past a
-/// Segment of known size stay unread. The elements ahead of the first
-/// Cluster must end where the next one starts. Every SeekPosition must land
-/// on an element with its SeekID, inside the Segment. From the last Cluster
-/// the cues name, every element must end where the next one starts, up to
-/// the end of the Segment. Each element the SeekHeads list past that
-/// Cluster must lie on that chain. The SeekHeads and the listed elements
-/// of the IDs in `written` must match their CRC-32s. A malformed SeekHead
-/// stays as the file had it. A set `stop` ends the check with an
-/// interrupted error
-pub(crate) fn check_edited_positions(
-    path: &Path,
-    written: &[Id],
+/// Steps over the top-level elements from `start` to the first Cluster.
+/// Fails when one runs past `end`
+fn walk_to_first_cluster(
+    input: &mut BufReader<File>,
+    start: u64,
+    end: u64,
     stop: &AtomicBool,
-) -> Result<Checked, Error> {
-    let Opened {
-        mut input,
-        start,
-        end,
-        ..
-    } = open(path)?;
+) -> Result<AheadOfClusters, Error> {
     let mut seek_heads = Vec::new();
-    let first_cluster = walk(&mut input, start, end, stop, |_, element| {
+    let first_cluster = walk_chain(input, start, end, |_, element| {
+        fail_if_stopped(stop)?;
         match element.header.id {
-            id::CLUSTER => return Ok(Walk::Stop),
+            id::CLUSTER => return Ok(ControlFlow::Break(())),
             id::SEEK_HEAD => seek_heads.push(element.at),
             _ => {}
         }
-        Ok(Walk::On)
+        Ok(ControlFlow::Continue(()))
     })?;
     if first_cluster > end {
         return Err(Error::Format(format!(
@@ -198,8 +294,27 @@ pub(crate) fn check_edited_positions(
         )));
     }
 
-    let mut checked = Checked::default();
-    let mut listed: Vec<(Id, u64)> = Vec::new();
+    Ok(AheadOfClusters {
+        first_cluster,
+        seek_heads,
+    })
+}
+
+/// Follows the SeekHeads from `seek_heads`. Every SeekPosition must land on
+/// an element with its SeekID, inside the Segment. A SeekHead and each
+/// element it lists of the IDs in `written` must match its CRC-32. A
+/// SeekHead too large or malformed stays as the file had it
+fn confirm_listed(
+    input: &mut BufReader<File>,
+    mut seek_heads: Vec<u64>,
+    start: u64,
+    end: u64,
+    written: &[Id],
+) -> Result<Listed, Error> {
+    let mut listed = Listed {
+        seeks: 0,
+        elements: Vec::new(),
+    };
     let mut read = Vec::new();
     while let Some(at) = seek_heads.pop() {
         if read.contains(&at) {
@@ -208,65 +323,70 @@ pub(crate) fn check_edited_positions(
 
         read.push(at);
         input.seek(SeekFrom::Start(at))?;
-        let header = Header::read(&mut input)?.filter(|h| h.id == id::SEEK_HEAD);
+        let header = Header::read(input)?.filter(|h| h.id == id::SEEK_HEAD);
         let header = header.ok_or_else(|| misplaced(id::SEEK_HEAD, at - start, None))?;
-        let seek_head = Placed { at, header };
         if header.size.is_none_or(|size| size > MOST_SEEK_HEAD_BYTES) {
             continue;
         }
 
-        let data = read_data(&mut input, header)?;
+        let data = read_data(input, header)?;
         let Ok(entries) = seek_entries(&data) else {
             continue;
         };
         if written.contains(&id::SEEK_HEAD) {
-            crc_holds_in(&data, seek_head)?;
+            crc_holds_in(&data, Placed { at, header })?;
         }
 
         for (target, position) in entries {
             let at = (start.checked_add(position)).filter(|at| *at < end);
             let at = at.ok_or_else(|| misplaced(target, position, None))?;
             input.seek(SeekFrom::Start(at))?;
-            let found = Header::read(&mut input).ok().flatten();
+            let found = Header::read(input).ok().flatten();
             let Some(header) = found.filter(|found| found.id == target) else {
                 return Err(misplaced(target, position, found.map(|h| h.id)));
             };
 
-            checked.seeks += 1;
+            listed.seeks += 1;
+            let element = Placed { at, header };
             match target {
                 id::SEEK_HEAD => seek_heads.push(at),
                 id::CLUSTER => {}
-                _ => listed.push((target, at)),
+                _ => listed.elements.push(element),
             }
 
             if written.contains(&target) {
-                crc_holds(&mut input, Placed { at, header })?;
+                crc_holds(input, element)?;
             }
         }
     }
 
-    // the chain from the last cued Cluster, else from the first
-    let past_clusters: Vec<&(Id, u64)> = (listed.iter())
-        .filter(|(_, at)| *at > first_cluster)
-        .collect();
-    if past_clusters.is_empty() || first_cluster >= end {
-        return Ok(checked);
+    Ok(listed)
+}
+
+/// Walks from the last Cluster the cues name, else from `first_cluster`,
+/// to the end of the Segment. Every element must end where the next one
+/// starts, and the last at `end`. Each element of `listed` past that
+/// Cluster must lie on the walk
+fn confirm_chain_past_clusters(
+    input: &mut BufReader<File>,
+    listed: &[Placed],
+    first_cluster: u64,
+    start: u64,
+    end: u64,
+    stop: &AtomicBool,
+) -> Result<(), Error> {
+    let past_clusters = || listed.iter().filter(|e| e.at > first_cluster);
+    if past_clusters().next().is_none() || first_cluster >= end {
+        return Ok(());
     }
 
-    let cues = match listed.iter().find(|(id, _)| *id == id::CUES) {
-        Some(&(_, at)) => cues_data(&mut input, at)?,
-        None => None,
-    };
-    let cued = cues
-        .as_deref()
-        .map(cued_clusters)
-        .transpose()?
-        .unwrap_or_default();
-    let from = walk_past_clusters_start(&mut input, &cued, start, first_cluster, end)?;
+    let cues = listed.iter().copied().find(|e| e.header.id == id::CUES);
+    let cued = CuedClusters::read(input, cues, start, first_cluster, end)?;
     let mut chained = HashSet::new();
-    let reached = walk(&mut input, from, end, stop, |_, element| {
+    let reached = walk_chain(input, cued.last, end, |_, element| {
+        fail_if_stopped(stop)?;
         chained.insert(element.at);
-        Ok(Walk::On)
+        Ok(ControlFlow::Continue(()))
     })?;
     if reached != end {
         return Err(Error::Format(format!(
@@ -274,90 +394,27 @@ pub(crate) fn check_edited_positions(
         )));
     }
 
-    let off_chain = past_clusters
-        .iter()
-        .find(|(_, at)| *at > from && !chained.contains(at));
-    if let Some((target, at)) = off_chain {
+    let off_chain = past_clusters().find(|e| e.at > cued.last && !chained.contains(&e.at));
+    if let Some(element) = off_chain {
         return Err(Error::Format(format!(
-            "the SeekHead puts element {target:#x} at {}, inside the element before it",
-            at - start
+            "the SeekHead puts element {:#x} at {}, inside the element before it",
+            element.header.id,
+            element.at - start
         )));
     }
 
-    Ok(checked)
+    Ok(())
 }
 
-/// Opens the file at `path` and reads past its Segment's header
-fn open(path: &Path) -> Result<Opened, Error> {
-    let len = std::fs::metadata(path)?.len();
-    let mut input = BufReader::with_capacity(READ_BUFFER, File::open(path)?);
-    let ebml = expect(Header::read(&mut input)?, id::EBML)?;
-    read_data(&mut input, ebml)?;
-    let segment = expect(Header::read(&mut input)?, id::SEGMENT)?;
-    let start = input.stream_position()?;
-    let end = segment.size.map_or(len, |size| start + size);
-    if end > len {
-        return Err(Error::Format(format!(
-            "the Segment ends at byte {end}, past the file's end at {len}"
-        )));
+/// Fails with an interrupted error once `stop` is set
+fn fail_if_stopped(stop: &AtomicBool) -> Result<(), Error> {
+    match stop.load(Relaxed) {
+        true => Err(Error::Io(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the check was stopped",
+        ))),
+        false => Ok(()),
     }
-
-    Ok(Opened {
-        input,
-        start,
-        end,
-        len,
-    })
-}
-
-/// Steps over the top-level elements from `at` to `end`, and gives each to
-/// `visit`. Returns where the walk ended. That is `end`, or past it when an
-/// element runs over, or the start of the element `visit` stopped at
-fn walk(
-    input: &mut BufReader<File>,
-    mut at: u64,
-    end: u64,
-    stop: &AtomicBool,
-    mut visit: impl FnMut(&mut BufReader<File>, Placed) -> Result<Walk, Error>,
-) -> Result<u64, Error> {
-    while at < end {
-        if stop.load(Relaxed) {
-            return Err(interrupted());
-        }
-
-        input.seek(SeekFrom::Start(at))?;
-        let header = Header::read(input)?
-            .ok_or_else(|| Error::Format("the file ends inside its Segment".to_owned()))?;
-        let element = Placed { at, header };
-        if visit(input, element)? == Walk::Stop {
-            return Ok(at);
-        }
-
-        at = element_end(input, element, end)?;
-    }
-
-    Ok(at)
-}
-
-/// Where `element` ends
-fn element_end(input: &mut BufReader<File>, element: Placed, end: u64) -> Result<u64, Error> {
-    let header = element.header;
-    match header.size {
-        Some(size) => (element.data_at().checked_add(size))
-            .ok_or_else(|| Error::Format(format!("element {:#x} is too large", header.id))),
-        None => end_of_unknown_size(input, element.data_at(), end),
-    }
-}
-
-/// The data of the Cues at `at`. `None` when they are too large to read
-fn cues_data(input: &mut BufReader<File>, at: u64) -> Result<Option<Vec<u8>>, Error> {
-    input.seek(SeekFrom::Start(at))?;
-    let header = expect(Header::read(input)?, id::CUES)?;
-    if header.size.is_none_or(|size| size > MOST_CUES_BYTES) {
-        return Ok(None);
-    }
-
-    read_data(input, header).map(Some)
 }
 
 /// Fails when `element` starts with a CRC-32 that the rest of its data
@@ -383,17 +440,19 @@ fn crc_holds(input: &mut BufReader<File>, element: Placed) -> Result<(), Error> 
 
 /// `crc_holds` of `element`. `data` is its data
 fn crc_holds_in(data: &[u8], element: Placed) -> Result<(), Error> {
-    let Some(first) = children(data)?.into_iter().next() else {
-        return Ok(());
-    };
-    let Ok(value) = <[u8; 4]>::try_from(first.data) else {
-        return Ok(());
-    };
-    if first.header.id != id::CRC_32 {
+    if data.is_empty() {
         return Ok(());
     }
 
-    crc_matches(crc32fast::hash(&data[first.bytes.len()..]), value, element)
+    let first = Header::parse(data)?;
+    let value_at = first.len();
+    let value =
+        (data.get(value_at..value_at + 4)).and_then(|value| <[u8; 4]>::try_from(value).ok());
+    let Some(value) = value.filter(|_| first.id == id::CRC_32 && first.size == Some(4)) else {
+        return Ok(());
+    };
+
+    crc_matches(crc32fast::hash(&data[value_at + 4..]), value, element)
 }
 
 /// Fails when `computed` is not the CRC-32 `value` holds, little-endian
@@ -421,18 +480,10 @@ fn misplaced(target: Id, position: u64, found: Option<Id>) -> Error {
     ))
 }
 
-/// The error of a check a set stop flag ended
-fn interrupted() -> Error {
-    Error::Io(io::Error::new(
-        io::ErrorKind::Interrupted,
-        "the check was stopped",
-    ))
-}
-
-/// The cluster read last, since cues follow each other through the file.
-/// Only its header and Timestamp are read
+/// The cluster a cue named last, since cues follow each other through the
+/// file. Only its header and Timestamp are read
 #[derive(Default)]
-struct Cluster {
+struct CuedCluster {
     at: Option<u64>,
     /// Where its data starts in the file
     data: u64,
@@ -440,7 +491,7 @@ struct Cluster {
     timestamp: u64,
 }
 
-impl Cluster {
+impl CuedCluster {
     fn read(&mut self, input: &mut BufReader<File>, at: u64, end: u64) -> Result<(), Error> {
         if self.at == Some(at) {
             return Ok(());
@@ -451,9 +502,9 @@ impl Cluster {
         let data = at + header.len() as u64;
         let size = element_end(input, Placed { at, header }, end)? - data;
         input.seek(SeekFrom::Start(data))?;
-        let timestamp = find(input, size, id::TIMESTAMP)?
+        let timestamp = find_child_header(input, size, id::TIMESTAMP)?
             .ok_or_else(|| Error::Format("a cluster has no Timestamp".to_owned()))?;
-        *self = Cluster {
+        *self = CuedCluster {
             at: Some(at),
             data,
             size,
@@ -468,6 +519,7 @@ impl Cluster {
         if relative >= self.size {
             return Err(none());
         }
+
         input.seek(SeekFrom::Start(self.data + relative))?;
         let header = Header::read(input)?.ok_or_else(none)?;
         let size = header.size.ok_or_else(none)?;
@@ -477,7 +529,7 @@ impl Cluster {
 
         let size = match header.id {
             id::SIMPLE_BLOCK => size,
-            id::BLOCK_GROUP => find(input, size, id::BLOCK)?
+            id::BLOCK_GROUP => find_child_header(input, size, id::BLOCK)?
                 .and_then(|block| block.size)
                 .ok_or_else(|| Error::Format("a BlockGroup has no Block".to_owned()))?,
             _ => return Err(none()),
@@ -497,13 +549,18 @@ impl Cluster {
 
 /// Reads the headers of a master's children, from its data's start, up to
 /// the first with `id`. The input is left at that child's data
-fn find(input: &mut BufReader<File>, size: u64, id: Id) -> Result<Option<Header>, Error> {
+fn find_child_header(
+    input: &mut BufReader<File>,
+    size: u64,
+    id: Id,
+) -> Result<Option<Header>, Error> {
     let mut left = size;
     while left > 0 {
         let header = read_child_header(input, &mut left)?;
         if header.id == id {
             return Ok(Some(header));
         }
+
         skip(input, header)?;
     }
 
@@ -592,19 +649,23 @@ mod tests {
         );
 
         let moved = checked(&file(info_at + 1, cluster_at, video));
-        assert!(caught(moved, "the SeekHead puts"));
+        assert!(caught(moved, "the SeekHead puts"), "an entry a byte off");
         let early = checked(&file(info_at, info_at, video));
-        assert!(caught(early, "puts a Cluster"));
+        assert!(caught(early, "puts a Cluster"), "a cue on Info");
         let other = checked(&file(info_at, cluster_at, audio));
-        assert!(caught(other, "block of track 2"));
-        assert!(matches!(
-            checked(&file(info_at, cluster_at, 1)),
-            Err(Error::Format(_))
-        ));
+        assert!(caught(other, "block of track 2"), "a cue on another track");
+        let inside = checked(&file(info_at, cluster_at, 1));
+        assert!(
+            matches!(inside, Err(Error::Format(_))),
+            "a cue inside the Timestamp"
+        );
 
         let mut cut = file(info_at, cluster_at, video);
         cut.pop();
-        assert!(caught(checked(&cut), "the Segment ends at byte"));
+        assert!(
+            caught(checked(&cut), "the Segment ends at byte"),
+            "a cut file"
+        );
     }
 
     #[test]
@@ -712,13 +773,18 @@ mod tests {
         assert!(caught(around, "inside the element before it"), "{reason}");
     }
 
-    /// Set `REMUXKIT_CHECK` to a Matroska file to time the check on it
     #[test]
-    #[ignore = "times the check on a file the environment names"]
-    fn a_file_named_by_the_environment_is_checked() {
-        let file = std::env::var("REMUXKIT_CHECK").unwrap();
-        let started = std::time::Instant::now();
-        let checked = check_positions(Path::new(&file), &AtomicBool::new(false)).unwrap();
-        println!("{checked:?} in {:.1} s", started.elapsed().as_secs_f64());
+    fn a_set_stop_flag_interrupts_either_check() {
+        let info_at = length(&seek_head(&[(id::INFO, 0), (id::TAGS, 0)]));
+        let (_dir, path) = written(&edited_file(info_at, false));
+        let stop = AtomicBool::new(true);
+
+        let interrupted = |checked: Result<Checked, Error>| matches!(checked, Err(Error::Io(e)) if e.kind() == io::ErrorKind::Interrupted);
+        assert!(
+            interrupted(check_positions(&path, &stop)),
+            "the whole check"
+        );
+        let edited = check_edited_positions(&path, &[], &stop);
+        assert!(interrupted(edited), "the check of an edit");
     }
 }

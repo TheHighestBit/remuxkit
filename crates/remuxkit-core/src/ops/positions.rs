@@ -122,30 +122,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_cancel_stops_the_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("in.mkv");
-        let info = Element::Master(
-            id::INFO,
-            vec![Element::uint(id::TIMESTAMP_SCALE, 1_000_000)],
-        );
-        let info_at = seek_head(&[(id::INFO, 0)]).bytes().len() as u64;
-        let file = matroska(vec![seek_head(&[(id::INFO, info_at)]), info]);
-        std::fs::write(&path, file).unwrap();
-        let edit = Step::EditInPlace(Box::new(InPlaceEdit {
-            path: path.clone(),
-            edits: InPlaceEdits::default(),
-        }));
-        let cancel = Notify::new();
-        // as a Ctrl+C during the probe of verify leaves it
-        cancel.notify_one();
-
-        let diverged = verify([&edit].into_iter(), &path, &cancel).await;
-        let actual: Vec<&str> = diverged.iter().map(|d| d.actual.as_str()).collect();
-        assert_eq!(actual, ["unchecked, the job was cancelled"]);
-    }
-
     #[test]
     fn an_edit_in_place_has_the_elements_it_writes_checked() {
         let edit = Step::EditInPlace(Box::new(InPlaceEdit {

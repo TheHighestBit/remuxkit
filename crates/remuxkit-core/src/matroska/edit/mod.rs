@@ -1,11 +1,17 @@
 mod elements;
 mod placement;
+mod rooms;
+mod seek_head_plan;
 mod writes;
 
 #[cfg(test)]
 mod edit_against_mkvpropedit_tests;
 #[cfg(test)]
 mod edit_tests;
+#[cfg(test)]
+mod rooms_tests;
+#[cfg(test)]
+mod seek_head_plan_tests;
 
 use std::fs::File;
 use std::io::BufReader;
