@@ -1,13 +1,13 @@
 use std::fmt;
 use std::time::Instant;
 
-use iced::advanced::layout::Layout;
+use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::Tree;
-use iced::advanced::{Clipboard, Shell, mouse, overlay};
+use iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::overlay::menu::{self, Menu};
-use iced::{Event, Length, Rectangle, Renderer, Vector};
+use iced::{Event, Length, Rectangle, Renderer, Size, Vector};
 
 use super::{State, Stop};
 use crate::theme::{self, Theme};
@@ -240,6 +240,77 @@ impl<Message> Stop<'_, Message> {
             bounds.height,
             Length::Shrink,
         )
+    }
+}
+
+/// A pick list's open list. It opens below the pick list wherever it fits
+/// there. iced's own list opens above whenever more of the window is above
+pub(super) struct OpensBelow<'b, Message> {
+    list: overlay::Element<'b, Message, Theme, Renderer>,
+    /// The top of the pick list in the window
+    top: f32,
+    /// The bottom of the pick list in the window
+    bottom: f32,
+}
+
+impl<'b, Message: 'b> OpensBelow<'b, Message> {
+    /// `list`, opened on the pick list laid out at `layout`
+    pub(super) fn wrap(
+        list: overlay::Element<'b, Message, Theme, Renderer>,
+        layout: Layout<'_>,
+        translation: Vector,
+    ) -> overlay::Element<'b, Message, Theme, Renderer> {
+        let top = layout.position().y + translation.y;
+        let bottom = top + layout.bounds().height;
+
+        overlay::Element::new(Box::new(OpensBelow { list, top, bottom }))
+    }
+}
+
+impl<Message> overlay::Overlay<Message, Theme, Renderer> for OpensBelow<'_, Message> {
+    fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
+        // iced puts the list below where more of the window is below than
+        // above. A window this tall has more below
+        let taller = bounds.height.max(self.top + self.bottom + 1.0);
+        let list = self.list.as_overlay_mut();
+        let below = list.layout(renderer, Size::new(bounds.width, taller));
+        if below.bounds().height <= bounds.height - self.bottom {
+            return below;
+        }
+
+        list.layout(renderer, bounds)
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        (self.list.as_overlay()).draw(renderer, theme, style, layout, cursor);
+    }
+
+    fn update(
+        &mut self,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        (self.list.as_overlay_mut()).update(event, layout, cursor, renderer, clipboard, shell);
+    }
+
+    fn mouse_interaction(
+        &self,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        (self.list.as_overlay()).mouse_interaction(layout, cursor, renderer)
     }
 }
 

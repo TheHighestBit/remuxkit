@@ -30,6 +30,8 @@ pub const COPY_PLUS: char = '\u{e3fd}';
 pub const FOLDER_PLUS: char = '\u{e0d9}';
 pub const FILM: char = '\u{e0d0}';
 pub const KEYBOARD: char = '\u{e284}';
+/// A device or codec that a refusal rules out
+pub const REFUSED: char = '\u{e051}';
 
 pub fn glyph<'a>(c: char) -> Text<'a, Theme> {
     text(c.to_string()).font(font::ICON)

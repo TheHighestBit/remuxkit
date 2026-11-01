@@ -79,8 +79,8 @@ impl std::fmt::Display for EncodeOnPick {
 
 /// The picker of what `track` encodes on. It shows the encoder of `encode`
 /// on its GPU. With the encode off, it shows the encoder an encode starts
-/// on. Each refusal that a driver or a runtime may lift shows dimmed below
-/// the picker, with the reason in its tooltip
+/// on. Each refusal that a driver or a runtime may lift shows in a warning
+/// strip below the picker, with the reason in its tooltip
 pub(super) fn encode_on_picker<'a>(
     focus: &Focus,
     track: TrackRef,
@@ -111,7 +111,9 @@ pub(super) fn encode_on_picker<'a>(
             super::refusal_line(label, refusal.reason.clone())
         });
 
-    super::labelled_above("Encode on", column![list].extend(refused).spacing(6))
+    let control = column![list].extend(super::refusals(refused)).spacing(6);
+
+    super::labelled_above("Encode on", control)
 }
 
 /// The entries of the `Encode on` picker. `CPU` comes first, then each GPU

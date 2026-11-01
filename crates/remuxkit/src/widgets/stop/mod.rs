@@ -17,7 +17,7 @@ use crate::theme::{self, Element, Theme};
 mod picker;
 
 pub use picker::Choices;
-use picker::{Choice, Picker, picker_key};
+use picker::{Choice, OpensBelow, Picker, picker_key};
 
 /// How long a press counts as the last one. A press that a menu took
 /// reaches no stop. An older press must not count in its place
@@ -475,7 +475,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
     }
 
     /// A pick list's own list while the keys opened it, else the content's
-    /// overlay
+    /// overlay. A pick list's list opens below it wherever it fits there
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut Tree,
@@ -488,23 +488,23 @@ impl<Message> Widget<Message, Theme, Renderer> for Stop<'_, Message> {
             state, children, ..
         } = tree;
         let state = state.downcast_mut::<State>();
-        let (Some(picker), true) = (&self.picker, state.open && self.flags.takes_keys) else {
-            return self.content.as_widget_mut().overlay(
-                &mut children[0],
-                layout,
-                renderer,
-                viewport,
-                translation,
-            );
+        let list = match &self.picker {
+            Some(picker) if state.open && self.flags.takes_keys => {
+                Self::keys_list(picker, state, layout, viewport, translation)
+            }
+            picker => {
+                let content = self.content.as_widget_mut();
+                let overlay =
+                    content.overlay(&mut children[0], layout, renderer, viewport, translation);
+                if picker.is_none() {
+                    return overlay;
+                }
+
+                overlay?
+            }
         };
 
-        Some(Self::keys_list(
-            picker,
-            state,
-            layout,
-            viewport,
-            translation,
-        ))
+        Some(OpensBelow::wrap(list, layout, translation))
     }
 }
 

@@ -946,11 +946,33 @@ fn labelled<'a>(
 /// Wide enough for the longest name, `Active area`
 const LABEL_WIDTH: f32 = 76.0;
 
-/// A refusal under a picker: `label` dimmed, with `reason` in its tooltip
+/// A refusal under a picker: the refused glyph and `label`, with `reason`
+/// in its tooltip
 fn refusal_line<'a>(label: String, reason: String) -> Element<'a, Message> {
-    let entry = mono(label).size(theme::text::SMALL).style(theme::text::dim);
+    let glyph = theme::icon::glyph(theme::icon::REFUSED)
+        .size(theme::text::SMALL)
+        .style(theme::text::warning);
+    let label = mono(label)
+        .size(theme::text::SMALL)
+        .style(theme::text::warning);
+    let entry = row![glyph, label].spacing(6).align_y(Center);
 
     widgets::hinted(entry, reason)
+}
+
+/// The refusal lines under a picker, in one warning strip. `None` without
+/// a line
+fn refusals<'a>(
+    lines: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Option<Element<'a, Message>> {
+    let lines: Vec<Element<'a, Message>> = lines.into_iter().collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let lines = column(lines).spacing(4);
+
+    Some(widgets::strip_with(lines.into(), |t| t.warning, [6, 10]))
 }
 
 /// A control with the name of what it sets above it. The control gets the

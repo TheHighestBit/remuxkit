@@ -36,7 +36,8 @@ impl std::fmt::Display for DecodeOnChoice {
 
 /// The picker of what decodes measured, encoded and baked tracks, and of
 /// what measures HDR10+. Each codec that the picked entry does not decode
-/// shows dimmed below the picker. So does each GPU whose decode is refused.
+/// shows in a warning strip below the picker. So does each GPU whose
+/// decode is refused.
 /// So does the platform's own decoder where the CPU decodes a codec in its
 /// place. The tooltip of each gives the reason
 pub(super) fn decode_on_picker<'a>(
@@ -64,7 +65,9 @@ pub(super) fn decode_on_picker<'a>(
         .map(|reason| super::refusal_line(platform_decoder_name().to_owned(), reason));
     let refused = elsewhere.chain(refused_gpus).chain(refused_platform);
 
-    super::labelled_above("Decode on", column![list].extend(refused).spacing(6))
+    let control = column![list].extend(super::refusals(refused)).spacing(6);
+
+    super::labelled_above("Decode on", control)
 }
 
 /// What the default entry decodes on: the GPU that decodes by default.

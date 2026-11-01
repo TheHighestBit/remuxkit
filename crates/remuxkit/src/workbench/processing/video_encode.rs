@@ -380,8 +380,8 @@ fn quality_field<'a>(
 /// quality, the preset, SVT-AV1's parallelism, the crop, the size and the
 /// Bake FEL switch. `device` is the GPU and the encoder a job encodes on. The quality field
 /// is on the device's scale. The codec picker lists the device's codecs,
-/// and each codec the device refuses shows dimmed below the picker. Without
-/// a `device`, the scale and the codecs come from the encoder. `detection` is the
+/// and each codec the device refuses shows in a warning strip below the
+/// picker. Without a `device`, the scale and the codecs come from the encoder. `detection` is the
 /// track's crop detection that is running, or that ended without a crop.
 /// `fel_default` is the FEL use of an encode whose `fel` is `None`. A
 /// track without both layers has no `fel_default`, and no Bake FEL switch
@@ -508,7 +508,7 @@ pub(super) fn view<'a>(
     });
 
     let body = column![header, super::labelled("Codec", codec)]
-        .extend(refused.map(|line| super::labelled("", line)))
+        .extend(super::refusals(refused).map(|strip| super::labelled("", strip)))
         .push(super::labelled(word, quality))
         .extend(preset)
         .extend(parallelism)
