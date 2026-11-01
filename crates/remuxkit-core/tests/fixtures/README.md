@@ -26,3 +26,20 @@ MediaInfoLib 26.05):
   and no start code: what `dovi_tool extract-rpu --limit 1` wrote with
   `7C 01` put back in front (dovi_tool 2.3.4); the Dolby Vision sources
   only, the others have no RPU to record
+
+## Audio facts
+
+`audio-facts/` holds the first frames of real audio tracks. Each file is
+the track's frames from its start, end to end, with no container around
+them. The expected values are what MediaInfo 26.05 gave for the whole
+track.
+
+| fixture               | frames                    | expected                                 |
+| --------------------- | ------------------------- | ---------------------------------------- |
+| `ac3-surround-ex.bin` | one AC-3 5.1 frame        | Dolby Surround EX, dialnorm -31          |
+| `ac3-stereo.bin`      | one AC-3 2.0 frame        | Dolby Surround, dialnorm -27             |
+| `eac3-5.1.bin`        | one E-AC-3 5.1 frame      | dialnorm -29                             |
+| `eac3-joc.bin`        | one E-AC-3 JOC frame      | Atmos, 15 objects, bed LFE, dialnorm -22 |
+| `truehd-atmos.bin`    | the first major sync unit | Atmos, 11 objects, bed LFE               |
+| `dts-es.bin`          | one DTS core frame        | DTS-ES (ES Matrix)                       |
+| `dts-hd-ma.bin`       | two DTS-HD MA frames      | no ES, no DTS:X                          |

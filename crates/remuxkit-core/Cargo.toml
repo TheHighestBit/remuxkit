@@ -21,6 +21,7 @@ regex-lite = "0.1.9"
 dolby_vision = "3.4.0"
 hevc_parser = { version = "0.6.12", features = ["hevc_io"] }
 bitvec_helpers = { version = "4.0.2", default-features = false, features = ["bitstream-io"] }
+bitstream-io = "4.10"
 hdr10plus = { version = "2.1.5", features = ["hevc", "json"] }
 matroska-demuxer = "0.8.1"
 crc32fast = "1.5.1"

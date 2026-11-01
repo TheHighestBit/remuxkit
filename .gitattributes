@@ -11,3 +11,5 @@ COPYING text eol=lf
 # the decode trials' clips are bytes include_bytes! embeds as they are
 *.hevc binary
 *.ivf binary
+# the probe's fixtures are bytes the tests read as they are
+*.bin binary

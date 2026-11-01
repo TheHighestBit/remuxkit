@@ -3007,6 +3007,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "ash",
+ "bitstream-io",
  "bitvec_helpers",
  "bytemuck",
  "crc32fast",
