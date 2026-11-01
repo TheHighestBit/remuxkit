@@ -22,7 +22,6 @@ pub struct Tools {
     pub ffprobe: ToolProgram,
     pub ffmpeg: ToolProgram,
     pub mkvmerge: PathBuf,
-    pub mkvpropedit: PathBuf,
     /// What decodes the picture of a measured, an encoded or a baked track
     pub decode_on: DecodeOn,
     /// The GPU each hardware encoder runs on, by any part of its name. An
@@ -112,7 +111,6 @@ impl Tools {
             ffprobe: linked(LinkedTool::Ffprobe),
             ffmpeg: linked(LinkedTool::Ffmpeg),
             mkvmerge: find("mkvmerge"),
-            mkvpropedit: find("mkvpropedit"),
             decode_on: DecodeOn::Default,
             encode_gpus: BTreeMap::new(),
         }
@@ -126,7 +124,6 @@ impl Tools {
             check_version(&self.ffprobe, "ffprobe").await?;
         }
         check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
-        check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         if let DecodeOn::Gpu(gpu) = &self.decode_on {
             check_decode_gpu(&self.ffmpeg, gpu).await?;
         }

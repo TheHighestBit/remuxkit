@@ -99,8 +99,8 @@ pub struct RemuxSpec {
 pub enum Destination {
     /// Remux into a new file
     NewFile { path: PathBuf },
-    /// Apply the edits to the source file itself with mkvpropedit; only
-    /// metadata edits qualify
+    /// Apply the edits to the source file itself; only metadata edits
+    /// qualify
     InPlace,
     /// The source is left alone and no copy is written: only the
     /// extractions happen

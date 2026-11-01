@@ -11,6 +11,7 @@ mod av1_source_tests;
 pub(crate) mod bake;
 #[cfg(test)]
 mod bake_tests;
+mod edit_in_place;
 pub(crate) mod encode;
 pub mod extract;
 #[cfg(test)]
@@ -36,7 +37,7 @@ use tokio::sync::{Notify, mpsc};
 
 #[cfg(test)]
 use crate::backends::mkvtoolnix;
-use crate::backends::{Job, ffmpeg, mkvmerge, mkvpropedit};
+use crate::backends::{Job, ffmpeg, mkvmerge};
 use crate::copy;
 use crate::dovi::{self, StreamFormat};
 use crate::error::Error;
@@ -125,8 +126,8 @@ pub(crate) enum Step {
     Rewrite(Box<copy::Rewrite>),
     /// Writes the new container
     Remux { args: Vec<OsString> },
-    /// mkvpropedit on the source, or on the output a rewrite wrote
-    EditInPlace { args: Vec<OsString> },
+    /// Edits the source in place
+    EditInPlace(Box<edit_in_place::InPlaceEdit>),
     /// A shell one-liner standing in for a tool
     #[cfg(test)]
     Script { script: String },
@@ -262,14 +263,7 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
             });
         }
         Destination::InPlace => {
-            graph.add(Node {
-                step: Step::EditInPlace {
-                    args: mkvpropedit::args(spec, context, &spec.input),
-                },
-                reads: attached.collect(),
-                writes: Vec::new(),
-                rewrites: Some(spec.input.clone()),
-            });
+            graph.add(edit_in_place::editing(spec, context));
         }
         Destination::Untouched => {}
     }
@@ -363,7 +357,12 @@ impl Step {
             Step::Bake(_) => ("bake", "baking", "ffmpeg", StepKind::Transform),
             Step::Encode { .. } => ("encode", "encoding", "ffmpeg", StepKind::Transform),
             Step::Remux { .. } => ("remux", "remuxing", "mkvmerge", StepKind::Remux),
-            Step::EditInPlace { .. } => ("edit", "editing", "mkvpropedit", StepKind::EditInPlace),
+            Step::EditInPlace(_) => (
+                "edit",
+                "editing",
+                edit_in_place::ENGINE,
+                StepKind::EditInPlace,
+            ),
             #[cfg(test)]
             Step::Script { .. } => ("script", "running", "script", StepKind::Remux),
         };
@@ -377,10 +376,10 @@ impl Step {
         }
     }
 
-    /// Whether cancel may kill the tool mid-run. mkvpropedit rewrites the
-    /// source file, so once started it must always run to completion
+    /// Whether cancel may stop the step mid-run. An edit in place rewrites
+    /// the source file, so once started it runs to completion
     pub(crate) fn interruptible(&self) -> bool {
-        !matches!(self, Step::EditInPlace { .. })
+        !matches!(self, Step::EditInPlace(_))
     }
 
     pub(crate) async fn run(&self, ctx: &StepContext<'_>) -> Result<JobOutcome, Error> {
@@ -599,7 +598,10 @@ impl Step {
                 }))
             }
             Step::Remux { args } => mkvmerge::spawn(tools, args),
-            Step::EditInPlace { args } => mkvpropedit::spawn(tools, args),
+            Step::EditInPlace(edit) => {
+                let edit = edit.clone();
+                Ok(local::spawn(move |sink| edit_in_place::run(&edit, sink)))
+            }
             #[cfg(test)]
             Step::Script { script } => mkvtoolnix::spawn_script(script),
         }
@@ -996,7 +998,7 @@ mod tests {
         let order = graph.order().unwrap();
         let edit = &graph[order[2]];
 
-        assert!(matches!(edit.step, Step::EditInPlace { .. }));
+        assert!(matches!(edit.step, Step::EditInPlace(_)));
         assert_eq!(edit.rewrites, Some(PathBuf::from("in.mkv")));
         assert_eq!(edit.reads, paths(&["font.ttf"]));
         assert!(edit.writes.is_empty());
@@ -1038,8 +1040,11 @@ mod tests {
                 Step::Extract(extraction) => extraction_line(extraction),
                 Step::ExtractThroughFfmpeg { args, .. }
                 | Step::Encode { args, .. }
-                | Step::Remux { args }
-                | Step::EditInPlace { args } => joined(args),
+                | Step::Remux { args } => joined(args),
+                Step::EditInPlace(edit) => {
+                    let edits = graph::in_place_edit_lines(&edit.edits);
+                    format!("{} · {}", edit.path.display(), edits.join(" · "))
+                }
                 Step::Convert(c) => conversion_line(c),
                 Step::Carry(carry) => carry_line(carry),
                 Step::PatchGpuStream(pass) => gpu_stream_pass_line(pass),

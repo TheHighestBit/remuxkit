@@ -923,7 +923,8 @@ fn an_encode_writes_no_mastering_display_its_source_lacks_a_half_of() {
         "min-luminance=0.005",
     ];
     let edit = [&[utf8(&source), "--edit", "track:v1"][..], &luminances].concat();
-    let mut mkvpropedit = std::process::Command::new(testing::dev_tools().mkvpropedit);
+    let mut mkvpropedit =
+        std::process::Command::new(testing::dev_tool("mkvpropedit").unwrap_or_default());
     let edited = mkvpropedit.args(&edit).output().unwrap();
     assert!(edited.status.success(), "{edit:?}: {edited:?}");
     let info = probed(&source);

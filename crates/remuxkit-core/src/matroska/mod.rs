@@ -3,6 +3,7 @@ mod attachments;
 mod check;
 mod copy;
 pub(crate) mod ebml;
+mod edit;
 pub(crate) mod extract;
 mod feed;
 mod flac;
@@ -27,6 +28,9 @@ pub(crate) use attachments::{AddedAttachment, AttachmentEdits};
 #[cfg(test)]
 pub(crate) use check::check;
 pub(crate) use copy::{Block, Copier, CopyEdits};
+pub(crate) use edit::{
+    AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place,
+};
 pub(crate) use feed::{FeedPart, read_track_entry, write_feed_frame, write_feed_start};
 pub(crate) use identify::identify;
 pub(crate) use identity::{AttachedFile, ContentEncoding, Identity, TrackEntry};

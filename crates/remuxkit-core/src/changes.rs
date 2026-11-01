@@ -195,15 +195,10 @@ impl TransformChange {
 
 impl Change {
     /// Whether realizing this change takes a full mkvmerge remux, or
-    /// whether mkvpropedit can apply it to the file in place.
-    ///
-    /// TODO: mkvpropedit can also drop chapters; that in-place form is
-    /// not wired up yet.
+    /// whether an edit in place can apply it to the file
     pub fn needs_remux(&self) -> bool {
         match self {
-            Change::Drop { .. } | Change::Add { .. } | Change::Reorder | Change::DropChapters => {
-                true
-            }
+            Change::Drop { .. } | Change::Add { .. } | Change::Reorder => true,
             // a transform nothing carries does not need to be realized
             Change::Transform {
                 kept, extracted, ..
@@ -213,6 +208,7 @@ impl Change {
             | Change::Flag { .. }
             | Change::Language { .. }
             | Change::Name { .. }
+            | Change::DropChapters
             | Change::Extract { .. }
             | Change::DropAttachment { .. }
             | Change::Attach { .. }
@@ -1382,7 +1378,6 @@ mod tests {
                 size: None,
             },
             Change::Reorder,
-            Change::DropChapters,
         ];
         let metadata: &[Change] = &[
             Change::Title {
@@ -1422,6 +1417,7 @@ mod tests {
                 name: "cover.png".to_owned(),
                 size: None,
             },
+            Change::DropChapters,
         ];
 
         for c in need {

@@ -35,7 +35,7 @@ use attachments::SourceAttachments;
 const BUFFER: usize = 1 << 20;
 
 /// Info and Tracks are each followed by a Void of at least this many bytes,
-/// so that mkvpropedit has room to change them in place.
+/// so that an edit in place has room to change them
 const ROOM: u64 = 1024;
 
 /// The Void after Tracks is this many bytes longer for each spliced audio
@@ -157,6 +157,8 @@ enum Held {
     Cluster(Cluster),
     /// A top-level element behind a cluster that waits, and its data
     Element(Header, Vec<u8>),
+    /// The output's Attachments, streamed from the files when written
+    Attachments,
 }
 
 impl Cluster {
@@ -177,7 +179,7 @@ impl Held {
     fn timestamp(&self) -> Option<u64> {
         match self {
             Held::Cluster(cluster) => Some(cluster.timestamp),
-            Held::Element(..) => None,
+            Held::Element(..) | Held::Attachments => None,
         }
     }
 
@@ -188,6 +190,7 @@ impl Held {
                 (cluster.data.len() + spliced) as u64
             }
             Held::Element(header, data) => (header.len() + data.len()) as u64,
+            Held::Attachments => 0,
         }
     }
 }
@@ -434,7 +437,7 @@ impl Copier {
     pub(crate) fn next_block(&mut self) -> Result<Option<Block<'_>>, Error> {
         let found = self.held.iter_mut().find_map(|held| match held {
             Held::Cluster(cluster) => Some((cluster.blocks.pop_front()?, cluster)),
-            Held::Element(..) => None,
+            Held::Element(..) | Held::Attachments => None,
         });
         let Some((at, cluster)) = found else {
             return Ok(None);
@@ -1220,6 +1223,7 @@ impl Copier {
             match held {
                 Held::Cluster(cluster) => self.write_cluster(cluster)?,
                 Held::Element(header, data) => self.write_element(header, &data)?,
+                Held::Attachments => self.write_attachments()?,
             }
         }
 
@@ -3251,7 +3255,7 @@ mod tests {
         );
 
         // Tracks and its Void take the bytes they took when Tracks went
-        // out without the entry: the room for mkvpropedit, and 1 KB for
+        // out without the entry: the room for an edit in place, and 1 KB for
         // the spliced track
         let elements = children(segment(&output)).unwrap();
         let at = elements.iter().position(|e| e.header.id == id::TRACKS);

@@ -385,8 +385,7 @@ fn attachments_after_the_clusters_are_found_before_the_copy_writes() {
 }
 
 #[test]
-fn attachments_no_reader_finds_are_left_out_with_a_warning() {
-    // the SeekHead lists nothing, so the end of the file is not searched
+fn attachments_no_seek_head_lists_are_found_at_the_end_of_the_file() {
     let mut elements = vec![seek_head(&[]), titled_info(), room(), three_tracks()];
     elements.extend(clusters());
     elements.push(attachments());
@@ -396,9 +395,38 @@ fn attachments_no_reader_finds_are_left_out_with_a_warning() {
     let output = copied(&matroska(elements), edits, |_| 0, |_| unreachable!()).unwrap();
     let files = attached(&element(&output.bytes, id::ATTACHMENTS));
     let names: Vec<&str> = files.iter().map(|(name, ..)| name.as_str()).collect();
-    assert_eq!(names, ["cover.png", "font.otf", "notes.txt"]);
-    assert_eq!(output.warnings.len(), 1);
-    assert!(output.warnings[0].contains("no SeekHead lists"));
+    assert_eq!(names, ["cover.png", "font.otf", "notes.txt", "b.png"]);
+    assert_eq!(output.warnings, Vec::<String>::new());
+}
+
+#[test]
+fn the_attachments_wait_behind_a_cluster_ahead_of_tracks() {
+    // the SeekHead lists Tracks after the first cluster
+    let mut clusters = clusters();
+    let first = clusters.remove(0);
+    let front = [titled_info(), room(), first];
+    let tracks_at = seek_head(&[(id::TRACKS, 0)]).bytes().len()
+        + front.iter().map(|e| e.bytes().len()).sum::<usize>();
+    let mut elements = vec![seek_head(&[(id::TRACKS, tracks_at as u64)])];
+    elements.extend(front);
+    elements.extend([three_tracks(), attachments()]);
+    elements.extend(clusters);
+    let dir = tempfile::tempdir().unwrap();
+    // the frames of track 1 come back late, so the first cluster waits
+    let edits = with_attachments(kept(&ALL, &[1]), dir.path());
+
+    let output = copied(
+        &matroska(elements),
+        edits,
+        |_| 5,
+        |block| block.frame.to_vec(),
+    )
+    .unwrap();
+    let files = attached(&element(&output.bytes, id::ATTACHMENTS));
+    assert_eq!(files.len(), 4);
+    let order = top_level(&output.bytes);
+    let tracks = order.iter().position(|id| *id == id::TRACKS).unwrap();
+    assert_eq!(order[tracks + 1..tracks + 3], [id::VOID, id::ATTACHMENTS]);
 }
 
 #[test]

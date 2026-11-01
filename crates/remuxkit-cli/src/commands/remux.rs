@@ -523,8 +523,8 @@ async fn execute(
 
                 cancelling = true;
                 running.cancel();
-                // the driver never kills mkvpropedit: while that step runs
-                // a cancel only takes effect once it is done
+                // the driver never stops an edit in place: while that step
+                // runs a cancel only takes effect once it is done
                 let killable = steps.running().is_none_or(|(_, s)| s.interruptible);
                 let line = if killable {
                     "cancelling…"
@@ -906,7 +906,7 @@ mod tests {
         let spec = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap();
         let p = plan(&spec, &plan_context(&info));
         assert_eq!(p.errors, Vec::new());
-        assert_eq!(p.steps[0].engine, "mkvpropedit");
+        assert_eq!(p.steps[0].engine, "remuxkit");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2368,7 +2368,7 @@ mod tests {
         let p = plan(&spec, &plan_context(&info));
         assert_eq!(p.errors, Vec::new());
         let engines: Vec<&str> = p.steps.iter().map(|s| s.engine).collect();
-        assert_eq!(engines, ["ffmpeg", "mkvpropedit"]);
+        assert_eq!(engines, ["ffmpeg", "remuxkit"]);
     }
 
     #[test]
@@ -2409,7 +2409,7 @@ mod tests {
             .iter()
             .map(|s| s.engine)
             .collect();
-        assert_eq!(engines, ["remuxkit", "mkvpropedit"]);
+        assert_eq!(engines, ["remuxkit", "remuxkit"]);
 
         opts.extract_attachments = vec![(ExtractRef::Attachment(9), None)];
         let err = lantern_spec(&opts).unwrap_err();
@@ -2473,7 +2473,7 @@ mod tests {
         let p = plan(&spec, &plan_context(&info));
         assert_eq!(p.errors, Vec::new());
         let engines: Vec<&str> = p.steps.iter().map(|s| s.engine).collect();
-        assert_eq!(engines, ["remuxkit", "mkvpropedit"]);
+        assert_eq!(engines, ["remuxkit", "remuxkit"]);
 
         opts.extract = vec![(ExtractRef::Track(TrackRef::input(99)), None)];
         let err = build_spec(from_ref(&info), "in.mkv".into(), None, &opts).unwrap_err();

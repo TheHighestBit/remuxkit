@@ -138,10 +138,6 @@ struct ToolArgs {
     #[arg(long)]
     mkvmerge: Option<PathBuf>,
 
-    /// The mkvpropedit executable to use
-    #[arg(long)]
-    mkvpropedit: Option<PathBuf>,
-
     /// What decodes a track for a measurement, an encode or a bake. `cpu` is
     /// the CPU. Any part of a GPU's name picks that GPU. The `devices`
     /// command lists the GPUs. By default the first discrete GPU decodes. A
@@ -174,9 +170,6 @@ impl ToolArgs {
         let mut tools = Tools::discover();
         if let Some(p) = self.mkvmerge {
             tools.mkvmerge = p;
-        }
-        if let Some(p) = self.mkvpropedit {
-            tools.mkvpropedit = p;
         }
         if let Some(decode_on) = self.decode_on {
             tools.decode_on = decode_on;
@@ -338,8 +331,8 @@ struct RemuxOpts {
     #[arg(long)]
     overwrite: bool,
 
-    /// Apply the edits to the source file itself with mkvpropedit instead
-    /// of writing a new file; metadata edits only (no drops or reorders)
+    /// Apply the edits to the source file itself instead of writing a new
+    /// file; metadata edits only (no drops or reorders)
     #[arg(long)]
     in_place: bool,
 
@@ -1897,7 +1890,7 @@ mod tests {
 
         assert!(
             parse(&["remux", "in.mkv", "--in-place", "--sync", "4:250"]).is_err(),
-            "mkvpropedit cannot move timestamps"
+            "an edit in place cannot move timestamps"
         );
     }
 

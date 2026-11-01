@@ -89,13 +89,9 @@ fn a_measuring_child_refuses_a_spec_of_another_protocol() {
 /// The CLI options that name the repository's own tools. `None` when one is
 /// missing
 fn dev_tool_options() -> Option<Vec<OsString>> {
-    let mut options = Vec::new();
-    for name in ["mkvmerge", "mkvpropedit"] {
-        options.push(format!("--{name}").into());
-        options.push(dev_tool(name)?.into_os_string());
-    }
+    let mkvmerge = dev_tool("mkvmerge")?;
 
-    Some(options)
+    Some(vec!["--mkvmerge".into(), mkvmerge.into_os_string()])
 }
 
 /// Runs the linked ffmpeg with `args`, with errors alone in its log.

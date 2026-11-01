@@ -76,6 +76,14 @@ pub enum JobError {
     #[error("the encode failed{}", error_list(errors))]
     Encode { errors: Vec<String> },
 
+    #[error("the edit in place failed{}", error_list(errors))]
+    EditInPlace { errors: Vec<String> },
+
+    /// An edit in place could not read or write the file or a file it
+    /// attaches
+    #[error("the edit in place could not read or write a file")]
+    EditInPlaceIo(#[source] std::io::Error),
+
     /// A copy that only encodes could not read or write one of its files
     #[error("the encode could not read or write a file")]
     EncodeIo(#[source] std::io::Error),
@@ -421,7 +429,7 @@ async fn drive(
             }
 
             // a cancel between steps still cancels while the step could
-            // have been killed; mkvpropedit has already changed the
+            // have been killed. An edit in place has already changed the
             // source, so reporting it cancelled would misrepresent what
             // happened
             if step.interruptible() && cancel_requested(cancel).await {

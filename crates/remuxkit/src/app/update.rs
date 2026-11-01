@@ -697,12 +697,17 @@ impl App {
                             let Some((run, took)) = end_run(file, Err(&e)) else {
                                 return Task::none();
                             };
-                            // a failed mkvpropedit may have half-written the
+                            // a failed edit in place may have half-written the
                             // source: re-probe rather than trust stale metadata.
                             // On a new file it edits the output
                             let ran = matches!(
                                 e.as_ref(),
-                                Error::Job(JobError::Failed { .. } | JobError::Io(_))
+                                Error::Job(
+                                    JobError::Failed { .. }
+                                        | JobError::Io(_)
+                                        | JobError::EditInPlace { .. }
+                                        | JobError::EditInPlaceIo(_)
+                                )
                             );
                             let reprobe = ran
                                 && run.spec.in_place()
@@ -1641,7 +1646,7 @@ mod tests {
                     step(
                         "edit",
                         "editing",
-                        "mkvpropedit",
+                        "remuxkit",
                         plan::StepKind::EditInPlace,
                         false,
                     ),
@@ -1663,7 +1668,7 @@ mod tests {
         let _ = app.handle(event(JobEvent::Progress(0.5)));
         assert_eq!(status(&app), "1/2 · extracting · 50%");
 
-        // the next step starts over, and mkvpropedit reports no progress
+        // the next step starts over, and the edit has reported no progress
         let _ = app.handle(event(JobEvent::Step(1)));
         assert_eq!(status(&app), "2/2 · editing…");
         let steps = |app: &App| match &app.files.get(id).unwrap().job {
@@ -1674,7 +1679,7 @@ mod tests {
         assert!(now.took(0).is_some(), "the extract step took its time");
         let (at, running) = now.running().unwrap();
         assert_eq!((at, now.progress()), (1, None));
-        assert!(!running.interruptible, "no cancel once mkvpropedit runs");
+        assert!(!running.interruptible, "no cancel once the edit runs");
 
         let _ = app.handle(event(JobEvent::Verifying));
         assert!(
@@ -1780,7 +1785,7 @@ mod tests {
                 step(
                     "edit",
                     "editing",
-                    "mkvpropedit",
+                    "remuxkit",
                     plan::StepKind::EditInPlace,
                     false,
                 ),
@@ -1809,13 +1814,13 @@ mod tests {
         assert!(matches!(file.probe, Probe::Ready(_)), "the session stays");
         assert!(matches!(file.job, Some(JobState::Failed { .. })));
 
-        // mkvpropedit failed: the source may be half-written
+        // the edit in place failed: the source may be half-written
         let mut app = App::new(Tools::default());
         let id = running(&mut app, Some(1));
         let _ = app.handle(failed(id));
         assert!(matches!(app.files.get(id).unwrap().probe, Probe::Waiting));
 
-        // mkvpropedit failed on the copy it edits: the source is untouched
+        // the edit failed on the copy it edits: the source is untouched
         let mut app = App::new(Tools::default());
         let id = running(&mut app, Some(1));
         if let Some(JobState::Running { run, .. }) = &mut app.files.get_mut(id).unwrap().job {

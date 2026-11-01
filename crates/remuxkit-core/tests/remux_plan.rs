@@ -152,7 +152,7 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
     let plan = remuxkit_core::plan::plan(&spec, &plan_context(&info));
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
-    assert_eq!(engines, ["remuxkit", "mkvpropedit"]);
+    assert_eq!(engines, ["remuxkit", "remuxkit"]);
 
     // untouched: the read alone, and no container to size
     let (info, mut spec) = identity("green-mile");

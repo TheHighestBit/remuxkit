@@ -1,7 +1,6 @@
 pub mod ffmpeg;
 pub mod ffprobe;
 pub mod mkvmerge;
-pub mod mkvpropedit;
 pub mod mkvtoolnix;
 
 use std::path::{Path, PathBuf};

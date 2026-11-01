@@ -28,7 +28,6 @@ async fn available() -> Option<Tools> {
         ffprobe: testing::ffprobe(),
         ffmpeg: testing::ffmpeg(),
         mkvmerge: tool_path("mkvmerge"),
-        mkvpropedit: tool_path("mkvpropedit"),
         decode_on: DecodeOn::Default,
         encode_gpus: BTreeMap::new(),
     };

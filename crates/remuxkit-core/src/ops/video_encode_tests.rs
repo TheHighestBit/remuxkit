@@ -1712,7 +1712,8 @@ async fn an_av1_encode_of_a_track_with_a_rounded_frame_duration_is_extracted_ali
     let dir = tempfile::tempdir().unwrap();
     let (source, _) = dynamic_hdr_source(&tools, dir.path()).await;
     let rounded = ["--edit", "track:v1", "--set", "default-duration=42000000"];
-    let edited = std::process::Command::new(&tools.mkvpropedit)
+    let mkvpropedit = crate::testing::dev_tool("mkvpropedit").unwrap_or_default();
+    let edited = std::process::Command::new(mkvpropedit)
         .arg(&source)
         .args(rounded)
         .output()

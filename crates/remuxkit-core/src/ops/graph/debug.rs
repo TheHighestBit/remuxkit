@@ -9,7 +9,8 @@ use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
 use crate::matroska::{
-    BlockAdditionMapping, CodecPrivateEdit, CopyEdits, MappingEdits, OutputTrack,
+    BlockAdditionMapping, CodecPrivateEdit, CopyEdits, EntryEdits, InPlaceEdits, MappingEdits,
+    OutputTrack,
 };
 use crate::ops::Step;
 use crate::probe::Level6;
@@ -33,9 +34,10 @@ impl fmt::Display for Node {
                     .map(|a| format!("{} -> {}", a.place, a.path.display()));
                 field(f, "attachments", attachments)
             }
-            Step::ExtractThroughFfmpeg { args, .. }
-            | Step::Remux { args }
-            | Step::EditInPlace { args } => field(f, "args", self.arg_lines(args)),
+            Step::ExtractThroughFfmpeg { args, .. } | Step::Remux { args } => {
+                field(f, "args", self.arg_lines(args))
+            }
+            Step::EditInPlace(edit) => field(f, "edits", in_place_edit_lines(&edit.edits)),
             Step::Encode { args, .. } => field(f, "args", self.encode_lines(args)),
             Step::Convert(c) => {
                 conversion_fields(f, c)?;
@@ -372,17 +374,7 @@ pub(in crate::ops) fn copy_edit_lines(edits: &CopyEdits) -> Vec<String> {
             OutputTrack::Kept(track) => &track.entry,
             OutputTrack::Spliced(track) => &track.entry,
         };
-        let mut set: Vec<String> = (entry.flags.iter())
-            .map(|(flag, on)| format!("{flag} {}", if *on { "on" } else { "off" }))
-            .collect();
-        match &entry.name {
-            Edit::Set(name) => set.push(format!("name {name:?}")),
-            Edit::Clear => set.push("name removed".to_owned()),
-            Edit::Keep => {}
-        }
-        if let Some(language) = &entry.language {
-            set.push(format!("language {language} ({})", language.legacy_code()));
-        }
+        let set = entry_lines(entry);
         if !set.is_empty() {
             lines.push(format!("track {}: {}", place + 1, set.join(", ")));
         }
@@ -401,6 +393,55 @@ pub(in crate::ops) fn copy_edit_lines(edits: &CopyEdits) -> Vec<String> {
     }
 
     lines
+}
+
+/// What an edit in place sets: the title, each track's entry by its
+/// TrackNumber, the attachments and the chapters
+pub(in crate::ops) fn in_place_edit_lines(edits: &InPlaceEdits) -> Vec<String> {
+    let mut lines = Vec::new();
+    match &edits.title {
+        Edit::Set(title) => lines.push(format!("title {title:?}")),
+        Edit::Clear => lines.push("title removed".to_owned()),
+        Edit::Keep => {}
+    }
+
+    for track in &edits.tracks {
+        let number = track
+            .number
+            .map_or_else(|| "?".to_owned(), |n| n.to_string());
+        let set = entry_lines(&track.entry).join(", ");
+        lines.push(format!("entry {number}: {set}"));
+    }
+
+    if let Some(attachments) = &edits.attachments {
+        let added = (attachments.added.iter()).map(|added| format!("add {:?}", added.name));
+        let deleted =
+            (attachments.deleted.iter()).map(|deleted| format!("delete {}", deleted.place));
+        let all: Vec<String> = deleted.chain(added).collect();
+        lines.push(format!("attachments: {}", all.join(", ")));
+    }
+    if edits.drop_chapters {
+        lines.push("no chapters".to_owned());
+    }
+
+    lines
+}
+
+/// What `entry` sets: each flag, the name and the language
+fn entry_lines(entry: &EntryEdits) -> Vec<String> {
+    let mut set: Vec<String> = (entry.flags.iter())
+        .map(|(flag, on)| format!("{flag} {}", if *on { "on" } else { "off" }))
+        .collect();
+    match &entry.name {
+        Edit::Set(name) => set.push(format!("name {name:?}")),
+        Edit::Clear => set.push("name removed".to_owned()),
+        Edit::Keep => {}
+    }
+    if let Some(language) = &entry.language {
+        set.push(format!("language {language} ({})", language.legacy_code()));
+    }
+
+    set
 }
 
 /// `add dvvC 01 00 10 35 10`

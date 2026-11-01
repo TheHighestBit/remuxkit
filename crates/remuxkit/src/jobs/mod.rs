@@ -481,7 +481,7 @@ fn progress_section(run: &Run, started: Instant) -> Element<'_, Message> {
     let elapsed = format_duration(now.duration_since(started).as_secs_f64());
     let status = match steps.progress() {
         _ if steps.verifying() => format!("{elapsed} elapsed"),
-        // mkvpropedit reports no progress since it is instant
+        // an edit in place that has reported no progress
         None => match running {
             Some(step) if step.kind == StepKind::EditInPlace => format!("{}…", step.verb),
             _ => "starting…".to_owned(),
