@@ -129,7 +129,10 @@ expression: json_report(&info)
           "color_transfer_characteristics": 16,
           "color_matrix_coefficients": 9,
           "color_range": 1,
-          "chroma_siting": "1,1",
+          "chroma_siting": [
+            1,
+            1
+          ],
           "max_content_light": null,
           "max_frame_light": null,
           "min_luminance": null,
@@ -171,7 +174,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": 16,
         "profile": "DTS-HD MA",
-        "commercial": "DTS-HD Master Audio",
         "spatial": "None",
         "extended_surround": null,
         "dialnorm": null

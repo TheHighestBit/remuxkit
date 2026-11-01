@@ -1,4 +1,6 @@
+use super::audio_facts::{AudioFactsCodec, read_audio_facts};
 use super::types::*;
+use crate::backends::ffprobe;
 use crate::spec::VideoCodec;
 
 impl From<RawFormat> for ContainerInfo {
@@ -10,7 +12,7 @@ impl From<RawFormat> for ContainerInfo {
             size_bytes: raw.size,
             bit_rate: raw.bit_rate,
             title: raw.tags.get("title").cloned(),
-            // from mkvmerge, attached later
+            // from the streams, set later
             mkvmerge_reads: None,
         }
     }
@@ -87,128 +89,23 @@ fn mastering_primaries(m: &RawMasteringDisplay) -> Option<MasteringPrimaries> {
     })
 }
 
-/// Merges container-native data from `mkvmerge -J`: track enrichment and
-/// the attachment collection. An entry without an id cannot be addressed
-/// and is dropped
-pub(crate) fn attach_mkv_ident(info: &mut MediaInfo, ident: RawMkvIdent) {
-    let container = &ident.container;
-    info.container.mkvmerge_reads = (container.recognized)
-        .zip(container.supported)
-        .map(|(recognized, supported)| recognized && supported);
+/// Gives the `nth` audio track what its first frames say. Atmos or DTS:X
+/// read from them takes the place of what the profile named. Frames that
+/// name neither leave the profile's word
+pub(crate) fn attach_audio_facts(tracks: &mut [Track], nth: usize, frames: &[u8]) {
+    let Some(audio) = audio_mut(tracks, nth) else {
+        return;
+    };
+    let Some(codec) = AudioFactsCodec::from_codec_name(&audio.common.codec) else {
+        return;
+    };
 
-    info.attachments = ident
-        .attachments
-        .into_iter()
-        .filter_map(|a| {
-            Some(Attachment {
-                id: a.id?,
-                filename: a.file_name,
-                mimetype: a.content_type,
-                size: a.size,
-                description: a.description.filter(|d| !d.is_empty()),
-                uid: a.properties.uid,
-            })
-        })
-        .collect();
-
-    for mt in ident.tracks {
-        let Some(id) = mt.id else { continue };
-        let Some(track) = info.tracks.get_mut(id as usize) else {
-            continue;
-        };
-
-        let type_ok = matches!(
-            (&*track, mt.track_type.as_deref()),
-            (Track::Video(_), Some("video"))
-                | (Track::Audio(_), Some("audio"))
-                | (Track::Subtitle(_), Some("subtitles"))
-        );
-        if !type_ok {
-            continue;
-        }
-
-        let Some(c) = track.common_mut() else {
-            continue;
-        };
-        let p = mt.properties;
-        c.codec_id = p.codec_id;
-        c.language_ietf = p.language_ietf;
-        c.uid = p.uid;
-        c.number = p.number;
-        c.content_encoding_algorithms = p.content_encoding_algorithms;
-        if let Track::Video(v) = track {
-            v.header = Some(TrackHeader {
-                default_duration: p.default_duration,
-                color_primaries: p.color_primaries,
-                color_transfer_characteristics: p.color_transfer_characteristics,
-                color_matrix_coefficients: p.color_matrix_coefficients,
-                color_range: p.color_range,
-                chroma_siting: p.chroma_siting,
-                max_content_light: p.max_content_light,
-                max_frame_light: p.max_frame_light,
-                min_luminance: p.min_luminance,
-                max_luminance: p.max_luminance,
-                chromaticity_coordinates: p.chromaticity_coordinates,
-                white_color_coordinates: p.white_color_coordinates,
-            });
-        }
+    let facts = read_audio_facts(codec, frames);
+    if facts.spatial != SpatialAudio::None {
+        audio.spatial = facts.spatial;
     }
-}
-
-/// Merges audio format intelligence from MediaInfo into the tracks
-pub(crate) fn attach_mediainfo(tracks: &mut [Track], mi: RawMediaInfo) {
-    // MediaInfo gives a bare stream's track no StreamOrder. It is the
-    // file's only track
-    let only = (tracks.len() == 1).then_some(0);
-    for mt in mi.media.tracks {
-        if mt.track_type.as_deref() != Some("Audio") {
-            continue;
-        }
-        let Some(order) = mt.stream_order.or(only) else {
-            continue;
-        };
-        let Some(Track::Audio(a)) = tracks.get_mut(order as usize) else {
-            continue;
-        };
-
-        a.spatial = spatial_audio(&mt);
-        a.extended_surround = extended_surround(&mt);
-        a.dialnorm = mt.extra.dialnorm;
-        a.commercial = mt.format_commercial;
-    }
-}
-
-/// DTS-ES is signalled by the "ES" token in the additional features
-/// ("ES XLL"). Surround EX is signalled by the settings mode "Dolby
-/// Surround EX". A 2.0 track's "Dolby Surround" mode is a different flag
-fn extended_surround(mt: &RawMediaInfoTrack) -> Option<ExtendedSurround> {
-    let features = mt.format_additional_features.as_deref().unwrap_or("");
-
-    if features.split_whitespace().any(|f| f == "ES") {
-        Some(ExtendedSurround::DtsEs)
-    } else if mt.format_settings_mode.as_deref() == Some("Dolby Surround EX") {
-        Some(ExtendedSurround::SurroundEx)
-    } else {
-        None
-    }
-}
-
-/// DTS:X is signalled by the "X" extension token in the additional
-/// features ("XLL X"); Atmos by the commercial format name
-fn spatial_audio(mt: &RawMediaInfoTrack) -> SpatialAudio {
-    let commercial = mt.format_commercial.as_deref().unwrap_or("");
-    let features = mt.format_additional_features.as_deref().unwrap_or("");
-
-    if commercial.contains("DTS:X") || features.split_whitespace().any(|f| f == "X") {
-        SpatialAudio::DtsX
-    } else if commercial.contains("Atmos") {
-        SpatialAudio::Atmos {
-            objects: mt.extra.dynamic_objects,
-            bed: mt.extra.bed_channels.clone(),
-        }
-    } else {
-        SpatialAudio::None
-    }
+    audio.extended_surround = facts.extended_surround;
+    audio.dialnorm = facts.dialnorm;
 }
 
 /// Adds first-frame analysis data to the `nth` video track
@@ -251,6 +148,17 @@ pub(crate) fn attach_rpu(tracks: &mut [Track], nth: usize, rpu: RpuInfo) {
     v.rpu = Some(rpu);
 }
 
+/// Gives the `nth` video track, the track of a bare stream, the frame
+/// duration its stream declares. A container declares nothing else of it
+pub(crate) fn attach_frame_duration(tracks: &mut [Track], nth: usize, nanoseconds: u64) {
+    if let Some(video) = video_mut(tracks, nth) {
+        video.header = Some(TrackHeader {
+            default_duration: Some(nanoseconds),
+            ..TrackHeader::default()
+        });
+    }
+}
+
 /// Attaches what the `nth` video track carries in its own AV1 stream
 pub(crate) fn attach_av1_in_band(tracks: &mut [Track], nth: usize, in_band: Av1InBand) {
     if let Some(video) = video_mut(tracks, nth) {
@@ -286,6 +194,16 @@ fn video_mut(tracks: &mut [Track], nth: usize) -> Option<&mut VideoTrack> {
         .iter_mut()
         .filter_map(|t| match t {
             Track::Video(v) => Some(v.as_mut()),
+            _ => None,
+        })
+        .nth(nth)
+}
+
+fn audio_mut(tracks: &mut [Track], nth: usize) -> Option<&mut AudioTrack> {
+    tracks
+        .iter_mut()
+        .filter_map(|t| match t {
+            Track::Audio(a) => Some(a),
             _ => None,
         })
         .nth(nth)
@@ -362,7 +280,7 @@ impl From<RawStream> for Track {
                     hdr10: hdr10_info(&raw),
                     bitstream: None,     // attached later via frame analysis
                     rpu: None,           // attached later from the first RPU
-                    header: None,        // attached later from mkvmerge
+                    header: None,        // from the Matroska entry, attached later
                     av1_in_band: None,   // attached later from the stream
                     av1_scalable: false, // read later from the stream
                     common: common(&raw),
@@ -375,10 +293,9 @@ impl From<RawStream> for Track {
                 sample_rate: raw.sample_rate.and_then(|r| u32::try_from(r).ok()),
                 bit_depth: raw.bits_per_raw_sample.and_then(|b| u8::try_from(b).ok()),
                 profile: raw.profile.clone(),
-                commercial: None, // from MediaInfo, attached later
-                spatial: SpatialAudio::default(),
-                extended_surround: None, // from MediaInfo, attached later
-                dialnorm: None,          // from MediaInfo, attached later
+                spatial: ffprobe::spatial_audio_of_profile(raw.profile.as_deref()),
+                extended_surround: None, // from the first frames, attached later
+                dialnorm: None,          // from the first frames, attached later
                 common: common(&raw),
             }),
             "subtitle" => Track::Subtitle(SubtitleTrack {
@@ -404,11 +321,11 @@ fn common(raw: &RawStream) -> TrackCommon {
     TrackCommon {
         index: raw.index,
         codec: raw.codec_name.clone().unwrap_or_else(|| "unknown".into()),
-        codec_id: None,                    // from mkvmerge, attached later
-        language_ietf: None,               // from mkvmerge, attached later
-        uid: None,                         // from mkvmerge, attached later
-        number: None,                      // from mkvmerge, attached later
-        content_encoding_algorithms: None, // from mkvmerge, attached later
+        codec_id: None,                    // from the Matroska entry, attached later
+        language_ietf: None,               // from the Matroska entry, attached later
+        uid: None,                         // from the Matroska entry, attached later
+        number: None,                      // from the Matroska entry, attached later
+        content_encoding_algorithms: None, // from the Matroska entry, attached later
         language: tag(raw, "language").map(|s| s.to_ascii_lowercase()),
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,
@@ -833,236 +750,48 @@ mod tests {
         r
     }
 
+    /// The first frames give the objects and the bed of the Atmos the
+    /// profile names, dialnorm and Surround EX. They leave the profile's
+    /// DTS:X. A codec without facts is left as it is
     #[test]
-    fn mkv_ident_enriches_tracks() {
-        let mut info = MediaInfo {
-            container: ContainerInfo::default(),
-            tracks: vec![Track::from(raw_video()), Track::from(raw("audio"))],
-            attachments: Vec::new(),
+    fn the_first_frames_fill_in_what_the_profile_names() {
+        let truehd: &[u8] = include_bytes!("../../tests/fixtures/green-mile/audio-0.bin");
+        let ac3: &[u8] = include_bytes!("../../tests/fixtures/green-mile/audio-1.bin");
+        let dts: &[u8] = include_bytes!("../../tests/fixtures/pianist/audio-0.bin");
+        let audio = |codec: &str, profile: Option<&str>| {
+            let mut stream = raw("audio");
+            stream.codec_name = Some(codec.to_owned());
+            stream.profile = profile.map(str::to_owned);
+            Track::from(stream)
         };
-
-        let ident = RawMkvIdent {
-            tracks: vec![
-                RawMkvTrack {
-                    id: Some(0),
-                    track_type: Some("video".into()),
-                    properties: RawMkvTrackProperties {
-                        codec_id: Some("V_MPEGH/ISO/HEVC".into()),
-                        language_ietf: Some("und".into()),
-                        uid: Some(15_640_654_146_314_211_685),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                RawMkvTrack {
-                    id: Some(1),
-                    track_type: Some("subtitles".into()), // type mismatch: skipped
-                    properties: RawMkvTrackProperties {
-                        language_ietf: Some("pt-BR".into()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                RawMkvTrack {
-                    id: Some(9), // out of range: skipped
-                    ..Default::default()
-                },
-            ],
-            attachments: vec![
-                RawMkvAttachment {
-                    id: Some(1),
-                    file_name: Some("cover.jpg".into()),
-                    content_type: Some("image/jpeg".into()),
-                    size: Some(86_513),
-                    description: Some(String::new()),
-                    properties: RawMkvAttachmentProperties { uid: Some(77) },
-                },
-                RawMkvAttachment {
-                    id: None, // unaddressable: dropped
-                    file_name: Some("stray.ttf".into()),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-
-        attach_mkv_ident(&mut info, ident);
-
-        let c = info.tracks[0].common().unwrap();
-        assert_eq!(c.codec_id.as_deref(), Some("V_MPEGH/ISO/HEVC"));
-        assert_eq!(c.language_ietf.as_deref(), Some("und"));
-        assert_eq!(c.uid, Some(15_640_654_146_314_211_685));
-
-        let c = info.tracks[1].common().unwrap();
-        assert_eq!(c.language_ietf, None, "type mismatch must not merge");
-
-        let [a] = &info.attachments[..] else {
-            panic!("expected one attachment, got {:?}", info.attachments)
-        };
-        assert_eq!(a.id, 1);
-        assert_eq!(a.filename.as_deref(), Some("cover.jpg"));
-        assert_eq!(a.mimetype.as_deref(), Some("image/jpeg"));
-        assert_eq!(a.size, Some(86_513));
-        assert_eq!(
-            a.description, None,
-            "an empty description is no description"
-        );
-        assert_eq!(a.uid, Some(77));
-    }
-
-    #[test]
-    fn mediainfo_enriches_audio() {
-        let mut tracks = vec![Track::from(raw_video()), Track::from(raw("audio"))];
-
-        let mi = RawMediaInfo {
-            media: RawMediaInfoMedia {
-                tracks: vec![
-                    RawMediaInfoTrack {
-                        track_type: Some("General".into()),
-                        ..Default::default()
-                    },
-                    RawMediaInfoTrack {
-                        track_type: Some("Audio".into()),
-                        stream_order: Some(1),
-                        format_commercial: Some("Dolby TrueHD with Dolby Atmos".into()),
-                        format_additional_features: Some("16-ch".into()),
-                        extra: RawMediaInfoExtra {
-                            dynamic_objects: Some(11),
-                            bed_channels: Some("LFE".into()),
-                            dialnorm: None,
-                        },
-                        ..Default::default()
-                    },
-                    RawMediaInfoTrack {
-                        track_type: Some("Audio".into()),
-                        stream_order: Some(0), // points at a video track: skipped
-                        format_commercial: Some("bogus".into()),
-                        ..Default::default()
-                    },
-                ],
-            },
-        };
-
-        attach_mediainfo(&mut tracks, mi);
-
-        let Track::Audio(a) = &tracks[1] else {
-            panic!("expected audio track")
-        };
-        assert_eq!(
-            a.spatial,
-            SpatialAudio::Atmos {
-                objects: Some(11),
-                bed: Some("LFE".to_owned())
-            }
-        );
-        assert_eq!(
-            a.commercial.as_deref(),
-            Some("Dolby TrueHD with Dolby Atmos")
-        );
-
-        let Track::Video(v) = &tracks[0] else {
-            panic!("expected video track")
-        };
-        assert!(v.common.title.is_none(), "video untouched");
-    }
-
-    #[test]
-    fn mediainfo_enriches_a_bare_stream_without_a_stream_order() {
-        let mut tracks = vec![Track::from(raw("audio"))];
-        let mi = RawMediaInfo {
-            media: RawMediaInfoMedia {
-                tracks: vec![RawMediaInfoTrack {
-                    track_type: Some("Audio".into()),
-                    extra: RawMediaInfoExtra {
-                        dialnorm: Some(-22),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }],
-            },
-        };
-
-        attach_mediainfo(&mut tracks, mi);
-
-        let Track::Audio(a) = &tracks[0] else {
-            panic!("expected audio track")
-        };
-        assert_eq!(a.dialnorm, Some(-22));
-    }
-
-    #[test]
-    fn spatial_audio_classification() {
-        let track = |commercial: Option<&str>, features: Option<&str>| RawMediaInfoTrack {
-            format_commercial: commercial.map(Into::into),
-            format_additional_features: features.map(Into::into),
-            ..Default::default()
-        };
-
-        let cases: &[(Option<&str>, Option<&str>, SpatialAudio)] = &[
-            (None, None, SpatialAudio::None),
-            (Some("DTS-HD Master Audio"), Some("XLL"), SpatialAudio::None),
-            (
-                Some("DTS-HD Master Audio"),
-                Some("XLL X"),
-                SpatialAudio::DtsX,
-            ),
-            (Some("DTS:X"), None, SpatialAudio::DtsX),
-            (
-                Some("Dolby TrueHD with Dolby Atmos"),
-                Some("16-ch"), // the "ch" token must not read as an X extension
-                SpatialAudio::Atmos {
-                    objects: None,
-                    bed: None,
-                },
-            ),
-            (
-                Some("Dolby Digital Plus with Dolby Atmos"),
-                None,
-                SpatialAudio::Atmos {
-                    objects: None,
-                    bed: None,
-                },
-            ),
+        let mut tracks = vec![
+            Track::from(raw_video()),
+            audio("truehd", Some("Dolby TrueHD + Dolby Atmos")),
+            audio("ac3", None),
+            audio("dts", Some("DTS-HD MA + DTS:X")),
+            audio("flac", None),
         ];
 
-        for (commercial, features, expected) in cases {
-            assert_eq!(
-                spatial_audio(&track(*commercial, *features)),
-                *expected,
-                "commercial: {commercial:?}, features: {features:?}"
-            );
+        for (nth, frames) in [truehd, ac3, dts, ac3].into_iter().enumerate() {
+            attach_audio_facts(&mut tracks, nth, frames);
         }
-    }
 
-    #[test]
-    fn extended_surround_classification() {
-        let track = |features: Option<&str>, mode: Option<&str>| RawMediaInfoTrack {
-            format_additional_features: features.map(Into::into),
-            format_settings_mode: mode.map(Into::into),
-            ..Default::default()
+        let facts = |track: &Track| match track {
+            Track::Audio(a) => (a.spatial.clone(), a.extended_surround, a.dialnorm),
+            _ => panic!("expected audio track"),
         };
-
-        let cases: &[(Option<&str>, Option<&str>, Option<ExtendedSurround>)] = &[
-            (None, None, None),
-            (Some("XLL"), Some("16"), None),
-            (Some("XLL X"), None, None),
-            (Some("ES"), Some("16"), Some(ExtendedSurround::DtsEs)),
-            (Some("ES XLL"), None, Some(ExtendedSurround::DtsEs)),
-            (
-                None,
-                Some("Dolby Surround EX"),
-                Some(ExtendedSurround::SurroundEx),
-            ),
-            (None, Some("Dolby Surround"), None),
-        ];
-
-        for (features, mode, expected) in cases {
-            assert_eq!(
-                extended_surround(&track(*features, *mode)),
-                *expected,
-                "features: {features:?}, mode: {mode:?}"
-            );
-        }
+        let atmos = SpatialAudio::Atmos {
+            objects: Some(11),
+            bed: Some("LFE".to_owned()),
+        };
+        assert_eq!(facts(&tracks[1]), (atmos, None, None));
+        let surround_ex = Some(ExtendedSurround::SurroundEx);
+        assert_eq!(
+            facts(&tracks[2]),
+            (SpatialAudio::None, surround_ex, Some(-31))
+        );
+        assert_eq!(facts(&tracks[3]), (SpatialAudio::DtsX, None, None));
+        assert_eq!(facts(&tracks[4]), (SpatialAudio::None, None, None));
     }
 
     #[test]

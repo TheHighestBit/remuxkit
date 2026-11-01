@@ -1,0 +1,87 @@
+{
+  "title": "The Expanse S02E01 Safe",
+  "writing_app": "Lavf62.12.100",
+  "tracks": [
+    {
+      "number": 1,
+      "uid": 4756928401566052417,
+      "track_type": 1,
+      "codec_id": "V_MPEGH/ISO/HEVC",
+      "language": "und",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false
+      },
+      "default_duration": 41708333,
+      "video": {
+        "pixel_width": 3840,
+        "pixel_height": 2160,
+        "display_width": 3840,
+        "display_height": 2160,
+        "display_unit": 0,
+        "colour": {
+          "matrix_coefficients": 9,
+          "range": 1,
+          "transfer_characteristics": 16,
+          "primaries": 9,
+          "chroma_siting_horz": 1,
+          "chroma_siting_vert": 1
+        }
+      }
+    },
+    {
+      "number": 2,
+      "uid": 14121636218149602421,
+      "track_type": 2,
+      "codec_id": "A_DTS",
+      "name": "DTS-HD MA 5.1",
+      "language": "eng",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false
+      }
+    },
+    {
+      "number": 3,
+      "uid": 3262827012667546164,
+      "track_type": 17,
+      "codec_id": "S_TEXT/UTF8",
+      "name": "English",
+      "language": "eng",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false
+      }
+    },
+    {
+      "number": 4,
+      "uid": 1840202568576881673,
+      "track_type": 17,
+      "codec_id": "S_TEXT/UTF8",
+      "name": "English (SDH)",
+      "language": "eng",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false
+      }
+    },
+    {
+      "number": 5,
+      "uid": 789833509232261751,
+      "track_type": 17,
+      "codec_id": "S_TEXT/UTF8",
+      "name": "French",
+      "language": "fre",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false
+      }
+    }
+  ],
+  "attachments": []
+}

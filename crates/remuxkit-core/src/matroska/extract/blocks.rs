@@ -535,7 +535,7 @@ fn size_of_lace(size: i128) -> Result<usize, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matroska::track_start::open_segment;
+    use crate::matroska::layout::Layout;
     use crate::testing::{Element, block_group, cluster, matroska, simple_block};
 
     /// The clusters of the Matroska file `bytes`, their blocks of track 1,
@@ -545,8 +545,9 @@ mod tests {
         let path = dir.path().join("in.mkv");
         std::fs::write(&path, bytes).unwrap();
         let mut input = BufReader::new(File::open(&path).unwrap());
-        let (segment, size) = open_segment(&mut input).unwrap();
-        let end = size.map(|size| segment + size);
+        let layout = Layout::read(&mut input).unwrap();
+        let segment = layout.segment.data_at();
+        let end = (layout.segment.header.size).map(|size| segment + size);
         let len = bytes.len() as u64;
         let mut reader = ClusterReader::new(input, len, segment, end).unwrap();
         let mut clusters = Vec::new();

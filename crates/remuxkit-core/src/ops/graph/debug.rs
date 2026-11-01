@@ -8,10 +8,12 @@ use crate::dovi::{Carry, Conversion, Generate, GpuStreamPass, ShotPeakSource, St
 use crate::fel::bake::Bake;
 use crate::gpu_stream::GpuStreamPatch;
 use crate::hdr10plus_measure::{MeasuredPicture, Measurement};
-use crate::matroska::{BlockAdditionMapping, CodecPrivateEdit, MappingEdits, OutputTrack};
+use crate::matroska::{
+    BlockAdditionMapping, CodecPrivateEdit, CopyEdits, MappingEdits, OutputTrack,
+};
 use crate::ops::Step;
 use crate::probe::Level6;
-use crate::spec::{DolbyVision, Hdr10Plus, RpuSource, VideoCodec};
+use crate::spec::{DolbyVision, Edit, Hdr10Plus, RpuSource, VideoCodec};
 
 /// Verbose Node representation for debugging purposes.
 impl fmt::Display for Node {
@@ -50,6 +52,7 @@ impl fmt::Display for Node {
                 if edits.drop_chapters {
                     field(f, "chapters", ["dropped"])?;
                 }
+                field(f, "edits", copy_edit_lines(edits))?;
 
                 for c in &rewrite.conversions {
                     conversion_fields(f, c)?;
@@ -340,6 +343,53 @@ pub(in crate::ops) fn mapping_lines(mappings: &MappingEdits) -> Vec<String> {
     lines.extend(mappings.add.iter().map(added_mapping_line));
     if let Some(max) = mappings.max_block_addition_id {
         lines.push(format!("max block addition id {max}"));
+    }
+
+    lines
+}
+
+/// What a Matroska copy sets in Info, in the output's entries and in the
+/// attachments, a line each: `title "Film"`, `track 3: forced on, language
+/// de-AT (ger)`, `attachments: add "cover.png", keep uid 9`
+pub(in crate::ops) fn copy_edit_lines(edits: &CopyEdits) -> Vec<String> {
+    let mut lines = Vec::new();
+    match &edits.title {
+        Edit::Set(title) => lines.push(format!("title {title:?}")),
+        Edit::Clear => lines.push("title removed".to_owned()),
+        Edit::Keep => {}
+    }
+
+    for (place, track) in edits.tracks.iter().enumerate() {
+        let entry = match track {
+            OutputTrack::Kept(track) => &track.entry,
+            OutputTrack::Spliced(track) => &track.entry,
+        };
+        let mut set: Vec<String> = (entry.flags.iter())
+            .map(|(flag, on)| format!("{flag} {}", if *on { "on" } else { "off" }))
+            .collect();
+        match &entry.name {
+            Edit::Set(name) => set.push(format!("name {name:?}")),
+            Edit::Clear => set.push("name removed".to_owned()),
+            Edit::Keep => {}
+        }
+        if let Some(language) = &entry.language {
+            set.push(format!("language {language} ({})", language.legacy_code()));
+        }
+        if !set.is_empty() {
+            lines.push(format!("track {}: {}", place + 1, set.join(", ")));
+        }
+    }
+
+    if let Some(attachments) = &edits.attachments {
+        let added = (attachments.added.iter()).map(|added| format!("add {:?}", added.name));
+        let kept = (attachments.kept.iter()).map(|uid| format!("keep uid {uid}"));
+        let all: Vec<String> = added.chain(kept).collect();
+        let listed = if all.is_empty() {
+            "none".to_owned()
+        } else {
+            all.join(", ")
+        };
+        lines.push(format!("attachments: {listed}"));
     }
 
     lines

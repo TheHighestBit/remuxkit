@@ -689,7 +689,7 @@ fn a_bake_into_av1_writes_an_l6_floor_of_0_as_a_floor_of_0_nits() {
     assert!(bare.iter().any(|line| line == in_the_stream), "{bare:?}");
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic profile 7
+/// Runs with MKVToolNix in tools/. The synthetic profile 7
 /// source is baked through a whole job, its RPUs written at 8.1. The
 /// output passes the job's verify, and its RPU maps by the identity
 #[tokio::test]
@@ -726,7 +726,7 @@ async fn a_bake_runs_through_a_whole_job() {
     assert_rpus_at_8_1(&baked, "an x265 bake");
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic profile 7
+/// Runs with MKVToolNix in tools/. The synthetic profile 7
 /// source, with static HDR10 values below its FEL's L6, is encoded to AV1.
 /// The encode bakes the FEL by default. Three jobs run, and each verifies
 /// clean. The first keeps and extracts the track, and its bake measures

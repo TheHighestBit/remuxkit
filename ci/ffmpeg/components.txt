@@ -115,6 +115,8 @@ muxer opus
 muxer adts
 muxer ac3
 muxer eac3
+muxer truehd
+muxer dts
 muxer hevc
 muxer ivf
 muxer yuv4mpegpipe

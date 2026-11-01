@@ -56,18 +56,13 @@ pub fn args(spec: &RemuxSpec, context: &PlanContext, file: &Path) -> Vec<OsStrin
                 "--set".into(),
                 format!("{}={}", flag_property(flag), u8::from(set)).into(),
             ]),
-            Change::Default { from, to, .. } => {
-                for track in from.iter().filter(|t| !to.contains(t)) {
+            Change::Default { .. } => {
+                for (track, set) in change.default_flag_edits() {
+                    let flag = format!("flag-default={}", u8::from(set));
                     tracks
-                        .entry(*track)
+                        .entry(track)
                         .or_default()
-                        .extend(["--set".into(), "flag-default=0".into()]);
-                }
-                for track in to.iter().filter(|t| !from.contains(t)) {
-                    tracks
-                        .entry(*track)
-                        .or_default()
-                        .extend(["--set".into(), "flag-default=1".into()]);
+                        .extend(["--set".into(), flag.into()]);
                 }
             }
             // mkvpropedit derives the legacy Language element and the
@@ -140,17 +135,8 @@ fn flag_property(flag: TrackFlag) -> &'static str {
 }
 
 /// `track:=UID` pins the exact track; positional `track:N` (1-based file
-/// order) when the source carries no UIDs. A derived track is always
-/// selected by its position among the output's tracks
+/// order) when the source carries no UIDs
 fn selector(spec: &RemuxSpec, probe: &MediaInfo, track: TrackRef) -> String {
-    // a derived track is in no probe, and the UID of its source track
-    // would select that track
-    if track.is_derived()
-        && let Some(position) = spec.tracks.iter().position(|t| t.track_ref() == track)
-    {
-        return format!("track:{}", position + 1);
-    }
-
     let uid = spec
         .tracks
         .iter()
@@ -186,8 +172,6 @@ fn attachment_selector(probe: &MediaInfo, id: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::slice::from_ref;
-
     use super::*;
     use crate::spec::{AttachmentSelection, Edit, TrackSelection};
     use crate::testing::{attachment, audio, info, plan_context, subtitle, video};
@@ -230,22 +214,6 @@ mod tests {
         assert_eq!(
             strs(&compile(&spec(&probe), &plan_context(&probe))),
             ["in.mkv"]
-        );
-    }
-
-    #[test]
-    fn a_derived_track_is_selected_by_its_place_in_the_output() {
-        let probe = sample();
-        let derived = TrackRef::input(1).nth_derived(1);
-        let mut s = spec(&probe);
-        s.keep_derived(derived, from_ref(&probe)).unwrap();
-        s.track_mut(derived).unwrap().name = Edit::Set("Compatibility".to_owned());
-
-        // the third track of the output. The UID 71 would select its
-        // source track
-        assert_eq!(
-            strs(&compile(&s, &plan_context(&probe))),
-            ["in.mkv", "--edit", "track:3", "--set", "name=Compatibility"]
         );
     }
 

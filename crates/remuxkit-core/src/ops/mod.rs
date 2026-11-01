@@ -654,7 +654,7 @@ mod tests {
 
     use std::slice::from_ref;
 
-    use super::graph::{gpu_stream_patch_lines, mapping_lines};
+    use super::graph::{copy_edit_lines, gpu_stream_patch_lines, mapping_lines};
     use super::*;
     use crate::dovi::{rpu_info, write_real_source};
     use crate::job::Verification;
@@ -701,8 +701,7 @@ mod tests {
     }
 
     /// The tools of a test that runs a whole job on a synthetic source,
-    /// which decodes on the CPU. `None` without MKVToolNix and MediaInfo in
-    /// tools/
+    /// which decodes on the CPU. `None` without MKVToolNix in tools/
     pub(super) fn whole_job_tools() -> Option<Tools> {
         let tools = Tools {
             // a synthetic source is smaller than a hardware decoder takes.
@@ -712,7 +711,7 @@ mod tests {
             ..dev_tools()
         };
 
-        (tools.mkvmerge.is_file() && tools.mediainfo.is_file()).then_some(tools)
+        tools.mkvmerge.is_file().then_some(tools)
     }
 
     /// Writes `source.mkv` into `dir` and returns its path. Its video is the
@@ -1052,6 +1051,9 @@ mod tests {
                     );
                     if rewrite.edits.drop_chapters {
                         line.push_str(" · no chapters");
+                    }
+                    for edit in copy_edit_lines(&rewrite.edits) {
+                        line.push_str(&format!(" · {edit}"));
                     }
                     for c in &rewrite.conversions {
                         line.push_str(&format!(" · {}", conversion_line(c)));
@@ -1474,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_writes_the_input_s_tracks_and_mkvpropedit_edits_its_output() {
+    fn the_copy_writes_the_input_s_tracks_with_their_edits() {
         let probe = film();
         let context = plan_context(&probe);
         let rendered = |spec: &RemuxSpec| render(&compile(spec, &context, graph::anchor(spec)));
@@ -1485,14 +1487,13 @@ mod tests {
         spec.tracks[2].forced = Some(true);
         let graph = compile(&spec, &context, graph::anchor(&spec));
         let order = graph.order().unwrap();
-        let &[copy, edit] = order.as_slice() else {
-            panic!("two steps, got {}", order.len());
+        let &[copy] = order.as_slice() else {
+            panic!("one step, got {}", order.len());
         };
         assert_eq!(graph[copy].writes, paths(&["out.mkv"]));
-        assert_eq!(graph[edit].rewrites, Some(PathBuf::from("out.mkv")));
         insta::assert_snapshot!("copy-edits", render(&graph));
 
-        // the copy drops and reorders, mkvpropedit has no form of either
+        // the copy drops and reorders
         spec.select_tracks(&[3, 0, 1].map(TrackRef::input)).unwrap();
         spec.keep_chapters = false;
         insta::assert_snapshot!("copy-drops-and-order", rendered(&spec));

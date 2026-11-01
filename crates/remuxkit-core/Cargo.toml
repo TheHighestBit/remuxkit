@@ -15,12 +15,14 @@ serde_path_to_error = "0.1.20"
 tempfile = "3"
 thiserror = "2.0.20"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+mp4ameta = "0.13.0"
 imagesize = { version = "0.15.0", default-features = false, features = ["jpeg", "png"] }
 petgraph = { version = "0.8", default-features = false, features = ["std"] }
 regex-lite = "0.1.9"
 dolby_vision = "3.4.0"
 hevc_parser = { version = "0.6.12", features = ["hevc_io"] }
 bitvec_helpers = { version = "4.0.2", default-features = false, features = ["bitstream-io"] }
+bitstream-io = "4.10"
 hdr10plus = { version = "2.1.5", features = ["hevc", "json"] }
 matroska-demuxer = "0.8.1"
 crc32fast = "1.5.1"
@@ -36,6 +38,7 @@ wgpu = { version = "27.0.1", default-features = false, features = ["std", "parki
 pollster = "0.4"
 bytemuck = { version = "1.25", features = ["derive"] }
 libc = "0.2.189"
+mime_guess = { version = "2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes"] }

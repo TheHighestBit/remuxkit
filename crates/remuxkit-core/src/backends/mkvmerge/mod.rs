@@ -1,16 +1,20 @@
+mod inputs;
+#[cfg(test)]
+mod inputs_tests;
 mod timestamps;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub(crate) use inputs::{font_media_type, listed_attachments, mp4_cover_name, reads};
 pub(crate) use timestamps::{nearest_millis, write_timestamps};
 
 use super::mkvtoolnix;
-use super::{Job, TOOL_TIMEOUT, absolute_input, command, output_within};
+use super::{Job, command};
 use crate::cover::cover_mime;
 use crate::error::Error;
 use crate::ops::STAGING_SUFFIX;
-use crate::probe::{MediaInfo, TrackHeader, TrackKind};
+use crate::probe::{ContainerInfo, HeaderElement, HeaderValue, MediaInfo, TrackHeader, TrackKind};
 use crate::spec::{Edit, Intents, RemuxSpec, TrackFlag, TrackSelection};
 use crate::tools::Tools;
 
@@ -18,17 +22,6 @@ use crate::tools::Tools;
 /// within a tokio runtime
 pub(crate) fn spawn(tools: &Tools, args: &[OsString]) -> Result<Job, Error> {
     mkvtoolnix::spawn(command(&tools.mkvmerge), "mkvmerge", args)
-}
-
-/// `mkvmerge -J` identification, best-effort per file: `None` when
-/// mkvmerge cannot read this particular input
-pub(crate) async fn identify(tools: &Tools, input: &Path) -> Option<Vec<u8>> {
-    let mut cmd = command(&tools.mkvmerge);
-    cmd.arg("-J").arg(absolute_input(input));
-    let output = output_within(TOOL_TIMEOUT, &mut cmd).await.ok()?.ok()?;
-
-    // 0 = clean, 1 = identified with warnings
-    matches!(output.status.code(), Some(0 | 1)).then_some(output.stdout)
 }
 
 /// Compile a [`RemuxSpec`] into the mkvmerge argument vector realizing
@@ -245,61 +238,55 @@ fn header_args(args: &mut Vec<OsString>, id: u64, h: &TrackHeader) {
 /// Each element the header has, as mkvmerge's option name and the value
 /// the option takes
 pub(crate) fn header_elements(h: &TrackHeader) -> Vec<(&'static str, String)> {
-    let numbers = [
-        ("colour-primaries", h.color_primaries),
-        (
-            "colour-transfer-characteristics",
-            h.color_transfer_characteristics,
-        ),
-        ("colour-matrix-coefficients", h.color_matrix_coefficients),
-        ("colour-range", h.color_range),
-        ("max-content-light", h.max_content_light),
-        ("max-frame-light", h.max_frame_light),
-    ];
-    let nits = [
-        ("min-luminance", h.min_luminance),
-        ("max-luminance", h.max_luminance),
-    ];
-    let pairs = [
-        ("chroma-siting", &h.chroma_siting),
-        ("chromaticity-coordinates", &h.chromaticity_coordinates),
-        ("white-colour-coordinates", &h.white_color_coordinates),
-    ];
+    let option = |element| match element {
+        HeaderElement::DefaultDuration => "default-duration",
+        HeaderElement::ColourPrimaries => "colour-primaries",
+        HeaderElement::ColourTransferCharacteristics => "colour-transfer-characteristics",
+        HeaderElement::ColourMatrixCoefficients => "colour-matrix-coefficients",
+        HeaderElement::ColourRange => "colour-range",
+        HeaderElement::MaxContentLight => "max-content-light",
+        HeaderElement::MaxFrameLight => "max-frame-light",
+        HeaderElement::MinLuminance => "min-luminance",
+        HeaderElement::MaxLuminance => "max-luminance",
+        HeaderElement::ChromaSiting => "chroma-siting",
+        HeaderElement::ChromaticityCoordinates => "chromaticity-coordinates",
+        HeaderElement::WhiteColourCoordinates => "white-colour-coordinates",
+    };
+    let value = |element, value: HeaderValue| match element {
+        HeaderElement::DefaultDuration => format!("{value}ns"),
+        _ => value.to_string(),
+    };
 
-    let mut out = Vec::new();
-    out.extend(
-        h.default_duration
-            .map(|ns| ("default-duration", format!("{ns}ns"))),
-    );
-    out.extend(
-        numbers
-            .into_iter()
-            .filter_map(|(o, v)| Some((o, v?.to_string()))),
-    );
-    out.extend(
-        nits.into_iter()
-            .filter_map(|(o, v)| Some((o, v?.to_string()))),
-    );
-    out.extend(pairs.into_iter().filter_map(|(o, v)| Some((o, v.clone()?))));
-    out
+    (h.elements().into_iter())
+        .map(|(element, v)| (option(element), value(element, v)))
+        .collect()
 }
 
-/// The input's attachment selection: the probe's whole set is mkvmerge's
-/// own default, none kept drops them all, a subset selects by id
+/// The input's attachment selection. None kept drops them all, whatever
+/// the probe saw. The probe's whole set is mkvmerge's own default. A
+/// subset selects by id
 fn attachment_args(args: &mut Vec<OsString>, spec: &RemuxSpec, input: &MediaInfo) {
     let kept: Vec<u64> = spec.kept_attachments().collect();
     let whole_set = kept.len() == input.attachments.len()
         && input.attachments.iter().all(|a| kept.contains(&a.id));
 
-    if whole_set {
-        return;
-    }
-
     if kept.is_empty() {
         args.push("--no-attachments".into());
-    } else {
-        let ids: Vec<String> = kept.iter().map(u64::to_string).collect();
+    } else if !whole_set {
+        let ids = kept
+            .iter()
+            .map(|&id| attachment_id(&input.container, id).to_string());
+        let ids: Vec<String> = ids.collect();
         args.extend(["--attachments".into(), ids.join(",").into()]);
+    }
+}
+
+/// mkvmerge's id of attachment `id` of a file of `container`. mkvmerge
+/// counts an MP4 file's covers from 0, where the probe counts from 1
+fn attachment_id(container: &ContainerInfo, id: u64) -> u64 {
+    match container.is_mp4() {
+        true => id.saturating_sub(1),
+        false => id,
     }
 }
 
@@ -564,6 +551,15 @@ mod tests {
         let args = strs(&args);
         assert!(!args.contains(&"--attachments"));
         assert!(!args.contains(&"--no-attachments"));
+
+        // mkvmerge counts an MP4 file's covers from 0
+        p.container.format = Some("mov,mp4,m4a,3gp,3g2,mj2".to_owned());
+        let mut s = spec(vec![sel(0, TrackKind::Video)]);
+        s.attachments = [1, 3].map(AttachmentSelection::Keep).to_vec();
+        let args = compile(&s, from_ref(&p));
+        let args = strs(&args);
+        let at = args.iter().position(|a| *a == "--attachments").unwrap();
+        assert_eq!(args[at + 1], "0,2");
     }
 
     #[test]

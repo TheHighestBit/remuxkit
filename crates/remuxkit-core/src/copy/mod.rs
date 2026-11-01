@@ -418,6 +418,7 @@ mod tests {
             rewritten: false,
             mappings: MappingEdits::default(),
             codec_private: CodecPrivateEdit::Keep,
+            ..Default::default()
         })
     }
 
@@ -430,6 +431,7 @@ mod tests {
             uid: Some(uid),
             derived: false,
             mappings: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -452,6 +454,7 @@ mod tests {
                 names: Default::default(),
                 carried: Vec::new(),
                 drop_chapters: false,
+                ..Default::default()
             },
             encodes,
         }
@@ -663,6 +666,7 @@ mod tests {
             uid: None,
             derived: true,
             mappings: Vec::new(),
+            ..Default::default()
         });
         let outputs = [
             EncodeOutput::Stdout {
@@ -968,13 +972,13 @@ mod tests {
     }
 
     /// Set `REMUXKIT_DV_CLIP` to a Matroska file with an audio track to
-    /// run this test. It needs MKVToolNix and MediaInfo in `tools/`. It
-    /// copies the file with its first audio track encoded to FLAC. It
-    /// checks the copy, and verifies the FLAC as a job's encode is verified
+    /// run this test. It needs MKVToolNix in `tools/`. It copies the file
+    /// with its first audio track encoded to FLAC. It checks the copy, and
+    /// verifies the FLAC as a job's encode is verified
     #[tokio::test]
     async fn the_first_audio_track_of_a_clip_is_replaced_by_its_flac() {
         let tools = testing::dev_tools();
-        let in_tools = tools.mkvmerge.is_file() && tools.mediainfo.is_file();
+        let in_tools = tools.mkvmerge.is_file();
         let (Ok(clip), true) = (std::env::var("REMUXKIT_DV_CLIP"), in_tools) else {
             return;
         };

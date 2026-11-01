@@ -113,7 +113,7 @@ fn assert_cropped_rpus(source: &DynamicHdrAv1Source, file: &Path) {
     }
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic AV1 source
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source
 /// beside a tone that is synced goes through mkvmerge. Its track's metadata
 /// changes as in the copy: the RPUs removed, an L5 edit, HDR10+ dropped.
 /// The pass writes a Matroska copy of the track, which mkvmerge takes. Each
@@ -169,7 +169,7 @@ async fn each_change_of_an_av1_track_on_mkvmerges_route_verifies_clean() {
     assert_eq!(written_metadata(&output), rpus_alone(&source));
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. mkvmerge's mux of the
+/// Runs with MKVToolNix in tools/. mkvmerge's mux of the
 /// synthetic source's IVF file holds the first unit's RPU and HDR10+ in its
 /// av1C. Its track is kept and extracted with an L5 edit, which takes the
 /// job through mkvmerge. The output's av1C keeps its other config OBUs
@@ -205,7 +205,7 @@ async fn a_kept_and_extracted_av1_track_loses_mkvmerges_copy_of_its_metadata() {
     assert_cropped_rpus(&source, &extracted);
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. WebM keeps no Dolby Vision
+/// Runs with MKVToolNix in tools/. WebM keeps no Dolby Vision
 /// record, so an AV1 track goes into it with its RPUs removed. It keeps its
 /// HDR10+, or takes it from a JSON
 #[tokio::test]
@@ -246,7 +246,7 @@ async fn an_av1_track_into_webm_loses_its_rpus_and_keeps_or_replaces_its_hdr10pl
     assert_eq!(dav1d_frame_metadata(&output), json_alone);
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The pass writes IVF of an
+/// Runs with MKVToolNix in tools/. The pass writes IVF of an
 /// AV1 track it converts and extracts alone. Its header names the track's
 /// picture and a rate its frames lie on. Each frame keeps its time: the
 /// synthetic source's IVF file holds the same frames at the same times
@@ -272,7 +272,7 @@ async fn an_av1_track_converted_and_extracted_alone_is_ivf_at_its_rate_and_times
     assert_cropped_rpus(&source, &extracted);
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. An IVF input is converted
+/// Runs with MKVToolNix in tools/. An IVF input is converted
 /// into IVF that keeps its file header and its frames' times, and libdav1d
 /// reads the JSON written into it. Muxed into Matroska, the track comes
 /// through mkvmerge's mux of the file: its av1C loses the first unit's
@@ -322,7 +322,7 @@ async fn an_ivf_input_is_converted_into_ivf_and_muxed_into_matroska() {
     assert_eq!(written_metadata(&output), rpus_alone(&source));
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. An IVF file whose header
+/// Runs with MKVToolNix in tools/. An IVF file whose header
 /// counts milliseconds holds the synthetic source's frames at 23.976 fps,
 /// with four frames left out before the last. mkvmerge would number its
 /// frames at the header's rate. Muxed into Matroska with HDR10+ dropped,
@@ -380,7 +380,7 @@ fn ivf_in_millis(source: &DynamicHdrAv1Source, dir: &Path) -> (PathBuf, IvfHeade
     (input, header, millis)
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. A plain remux of an IVF
+/// Runs with MKVToolNix in tools/. A plain remux of an IVF
 /// file goes through mkvmerge's mux of the file and a pass, as a conversion
 /// does. Into Matroska, the track's av1C keeps its sequence header and
 /// static values alone. Its frames keep their RPUs and HDR10+,

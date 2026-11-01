@@ -41,7 +41,8 @@ use self::wav::{WavFormat, WavWriter};
 use self::webvtt::WebVttWriter;
 use super::copy::{DEFAULT_TIMESTAMP_SCALE, timestamp_scale};
 use super::ebml::{children, first_child, read_float, read_uint};
-use super::track_start::{open_segment, read_head};
+use super::layout::{Layout, read_placed};
+use super::track_start::MOST_INFO_BYTES;
 use super::{Error, id};
 use crate::dovi::{Failure, Progress, Record, job_error, job_outcome};
 use crate::job::{JobError, JobOutcome};
@@ -460,9 +461,12 @@ pub(crate) fn extract(
     let file = File::open(source)?;
     let len = file.metadata()?.len();
     let mut input = BufReader::with_capacity(READ_BUFFER, file);
-    let (segment, segment_size) = open_segment(&mut input)?;
-    let head = read_head(&mut input, segment)?;
-    let scale = match &head.info {
+    let layout = Layout::read(&mut input)?;
+    let info = match layout.first(id::INFO) {
+        Some(info) => read_placed(&mut input, info, MOST_INFO_BYTES)?,
+        None => None,
+    };
+    let scale = match &info {
         Some(info) => timestamp_scale(info)?,
         None => DEFAULT_TIMESTAMP_SCALE,
     };
@@ -480,8 +484,9 @@ pub(crate) fn extract(
 
     let mut progress = Progress::new(len, progress);
     let mut warnings = Vec::new();
-    if let Some(first) = head.first_cluster {
-        let end = segment_size.map(|size| segment.saturating_add(size));
+    if let Some(first) = layout.first_cluster {
+        let segment = layout.segment.data_at();
+        let end = (layout.segment.header.size).map(|size| segment.saturating_add(size));
         let mut clusters = ClusterReader::new(input, len, first, end)?;
         let numbers: Vec<u64> = writing.iter().map(|w| w.number).collect();
         let wanted = |number| numbers.contains(&number);

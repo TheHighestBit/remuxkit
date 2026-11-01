@@ -519,6 +519,7 @@ fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
         uid: Some(uid),
         derived: false,
         mappings: Vec::new(),
+        ..Default::default()
     };
 
     Rewrite {
@@ -549,6 +550,7 @@ fn carried_copy(dir: &TempDir, args: Vec<OsString>) -> Rewrite {
             names: [(1, "video #0".to_owned())].into(),
             carried: vec![1],
             drop_chapters: false,
+            ..Default::default()
         },
     }
 }

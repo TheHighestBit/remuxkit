@@ -168,7 +168,6 @@ pub fn dev_tools() -> Tools {
         mkvmerge: tool("mkvmerge"),
         mkvpropedit: tool("mkvpropedit"),
         mkvextract: tool("mkvextract"),
-        mediainfo: tool("mediainfo"),
         decode_on: DecodeOn::Default,
         encode_gpus: BTreeMap::new(),
     }
@@ -712,7 +711,6 @@ pub fn audio(index: u32) -> Track {
         sample_rate: None,
         bit_depth: None,
         profile: None,
-        commercial: None,
         spatial: SpatialAudio::None,
         extended_surround: None,
         dialnorm: None,
@@ -796,11 +794,32 @@ pub fn fixture(name: &str) -> MediaInfo {
     probe::assemble(
         &fixture_doc(name, "metadata"),
         &[Some(&fixture_doc(name, "frames"))],
-        Some(&fixture_doc(name, "mkvmerge")),
-        Some(&fixture_doc(name, "mediainfo")),
+        Some(&fixture_doc(name, "identify")),
+        &fixture_audio_frames(name),
         &[rpu.as_deref()],
     )
     .expect("fixture assembles")
+}
+
+/// The first frames of a fixture's audio tracks. `audio-N.bin` holds those
+/// of its `N`th audio track
+fn fixture_audio_frames(name: &str) -> Vec<Option<Vec<u8>>> {
+    let dir = fixture_path(name, "");
+    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("reading {dir}: {e}"));
+    let recorded: Vec<usize> = (entries.flatten())
+        .filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
+            file.strip_prefix("audio-")?
+                .strip_suffix(".bin")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    let read = |nth: usize| std::fs::read(fixture_path(name, &format!("audio-{nth}.bin"))).ok();
+
+    (0..recorded.iter().max().map_or(0, |last| last + 1))
+        .map(read)
+        .collect()
 }
 
 /// The first RPU NAL of a fixture's video, header included, no start code

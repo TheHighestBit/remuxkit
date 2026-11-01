@@ -2,11 +2,10 @@ use std::path::{Path, PathBuf};
 
 use super::source_of_encode::source_of_encode;
 use super::{STAGING_SUFFIX, encode, transform, video_encode_check};
-use crate::backends::mkvmerge;
 use crate::job::Divergence;
 use crate::languages;
 use crate::plan::PlanContext;
-use crate::probe::{Attachment, ContainerInfo, MediaInfo, TrackKind};
+use crate::probe::{Attachment, ContainerInfo, HeaderElement, MediaInfo, TrackHeader, TrackKind};
 use crate::spec::{Destination, Edit, Intents, RemuxSpec, TrackFlag, attachment_name, kept_values};
 
 /// How much shorter than its source a copied track may run. An audio
@@ -263,21 +262,19 @@ pub(crate) fn verify(
             // DefaultDuration. `video_encode_check::check` checks its
             // frame rate instead
             let video_encode = intents.video_encode();
-            let found = video.header.as_ref().map(mkvmerge::header_elements);
-            let found = found.unwrap_or_default();
-            let passed = encoded_from.header.as_ref().map(mkvmerge::header_elements);
-            for (option, expected) in passed.unwrap_or_default() {
-                if video_encode.is_some() && option == "default-duration" {
+            let elements = |header: Option<&TrackHeader>| {
+                header.map(TrackHeader::elements).unwrap_or_default()
+            };
+            let found = elements(video.header.as_ref());
+            for (element, expected) in elements(encoded_from.header.as_ref()) {
+                if video_encode.is_some() && element == HeaderElement::DefaultDuration {
                     continue;
                 }
 
-                let actual = found
-                    .iter()
-                    .find(|(o, _)| *o == option)
-                    .map(|(_, v)| v.as_str());
-                if actual != Some(expected.as_str()) {
-                    let actual = actual.map_or_else(|| "(none)".to_owned(), str::to_owned);
-                    out.push(diverged(&option.replace('-', " "), expected, actual));
+                let actual = found.iter().find(|(e, _)| *e == element).map(|(_, v)| v);
+                if actual != Some(&expected) {
+                    let actual = actual.map_or_else(|| "(none)".to_owned(), ToString::to_string);
+                    out.push(diverged(element.name(), expected.to_string(), actual));
                 }
             }
 

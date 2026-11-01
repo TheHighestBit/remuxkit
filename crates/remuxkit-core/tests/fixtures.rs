@@ -59,7 +59,7 @@ fn green_mile_dv_and_atmos() {
     );
 
     // the header carries every colour element this file declares
-    let header = v.header.as_ref().expect("mkvmerge names the track");
+    let header = v.header.as_ref().expect("the entry describes the track");
     assert_eq!(header.default_duration, Some(41_708_333));
     assert_eq!(
         (
@@ -70,10 +70,11 @@ fn green_mile_dv_and_atmos() {
     );
     assert_eq!(header.max_content_light, Some(1114));
     assert_eq!(header.max_luminance, Some(4000.0));
-    assert_eq!(
-        header.white_color_coordinates.as_deref(),
-        Some("0.3127,0.329")
-    );
+    // the file stores 32-bit floats
+    let white = header
+        .white_color_coordinates
+        .map(|(x, y)| (x as f32, y as f32));
+    assert_eq!(white, Some((0.3127, 0.329)));
 
     let Track::Audio(a) = &info.tracks[1] else {
         panic!("track 1 is not audio")
@@ -88,10 +89,6 @@ fn green_mile_dv_and_atmos() {
     );
     assert_eq!(a.bit_depth, Some(24));
     assert_eq!(a.common.language_ietf.as_deref(), Some("en"));
-    assert_eq!(
-        a.commercial.as_deref(),
-        Some("Dolby TrueHD with Dolby Atmos")
-    );
 
     let Track::Audio(ac3) = &info.tracks[2] else {
         panic!("track 2 is not audio")
@@ -108,7 +105,8 @@ fn green_mile_dv_and_atmos() {
         panic!("track 3 is not audio")
     };
     assert_eq!(
-        commentary.extended_surround, None,
+        (commentary.extended_surround, commentary.dialnorm),
+        (None, Some(-31)),
         "a 2.0 Dolby Surround track"
     );
 }
@@ -184,7 +182,7 @@ fn fireflies_sdr_avc_remux() {
     assert!(v.mismatches(&info.container).is_empty());
 
     // an SDR remux declares its frame rate and no colour
-    let header = v.header.as_ref().expect("mkvmerge names the track");
+    let header = v.header.as_ref().expect("the entry describes the track");
     assert_eq!(header.default_duration, Some(41_708_333));
     assert_eq!(header.color_primaries, None);
 
@@ -236,7 +234,7 @@ fn lantern_attachments_sit_beside_the_tracks() {
 
 #[test]
 fn assembles_from_metadata_alone() {
-    let info = probe::assemble(&fixture_doc("green-mile", "metadata"), &[], None, None, &[])
+    let info = probe::assemble(&fixture_doc("green-mile", "metadata"), &[], None, &[], &[])
         .expect("metadata alone suffices");
 
     let v = video(&info);
@@ -246,10 +244,14 @@ fn assembles_from_metadata_alone() {
         "no frame data, no verdicts"
     );
     assert!(v.header.is_none(), "no identification, no header");
-    assert!(v.common.language_ietf.is_none(), "no mkvmerge enrichment");
+    assert!(v.common.language_ietf.is_none(), "no Matroska enrichment");
 
     let Track::Audio(a) = &info.tracks[1] else {
         panic!("track 1 is not audio")
     };
-    assert_eq!(a.spatial, SpatialAudio::None, "no mediainfo enrichment");
+    let atmos = SpatialAudio::Atmos {
+        objects: None,
+        bed: None,
+    };
+    assert_eq!(a.spatial, atmos, "the profile alone names Atmos");
 }

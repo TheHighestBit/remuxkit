@@ -250,6 +250,7 @@ pub(super) fn copy_converted_av1_track(
         rewritten: true,
         mappings: conversion.mappings.clone(),
         codec_private: conversion.av1c_edit(),
+        ..Default::default()
     };
     let edits = CopyEdits {
         tracks: vec![OutputTrack::Kept(kept)],
@@ -403,6 +404,7 @@ pub(super) mod tests {
                 rewritten,
                 mappings: MappingEdits::default(),
                 codec_private: CodecPrivateEdit::Keep,
+                ..Default::default()
             })
         };
 
@@ -418,6 +420,7 @@ pub(super) mod tests {
                 names: Default::default(),
                 carried: Vec::new(),
                 drop_chapters: false,
+                ..Default::default()
             },
         }
     }
@@ -581,8 +584,8 @@ pub(super) mod tests {
         panic!("{} has no track {number}", file.display());
     }
 
-    /// Set `REMUXKIT_DV_CLIP` to a profile 7 Matroska file, with mkvmerge,
-    /// ffprobe and MediaInfo in `tools/`, to compare its copy converted to
+    /// Set `REMUXKIT_DV_CLIP` to a profile 7 Matroska file, with mkvmerge in
+    /// `tools/`, to compare its copy converted to
     /// 8.1 with what the chain writes: the Annex B pass's stream, muxed by
     /// mkvmerge with the track's header
     #[tokio::test]
@@ -618,6 +621,7 @@ pub(super) mod tests {
                     false => MappingEdits::default(),
                 },
                 codec_private: CodecPrivateEdit::Keep,
+                ..Default::default()
             })
         });
         let job = Rewrite {
@@ -632,6 +636,7 @@ pub(super) mod tests {
                 names: Default::default(),
                 carried: Vec::new(),
                 drop_chapters: false,
+                ..Default::default()
             },
         };
         let warnings = rewrite(&job, &mut |_| {}, &AtomicBool::new(false)).unwrap();

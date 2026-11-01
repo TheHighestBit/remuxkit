@@ -26,7 +26,7 @@ pub(crate) fn source_of_encode<'a>(
     }
 
     match level6_static_values(intents, source, container, into_webm) {
-        // mkvmerge's header keeps the source's values. The copy keeps the
+        // the track header keeps the source's values. The copy keeps the
         // source's track entry, and mkvmerge's route passes the header on
         Some(hdr10) => {
             let mut encoded_from = source.clone();
@@ -83,7 +83,7 @@ pub(crate) fn level6_static_values(
 }
 
 /// Gives `video` the static HDR10 metadata of its bake, in the container's
-/// record, in the first frame's static metadata and in mkvmerge's header.
+/// record, in the first frame's static metadata and in its track header.
 /// The header gets only the values it already holds. The first frame also
 /// gets the chroma siting the source's container declares. The bake gives
 /// its raw frames that siting. `written_level6` is the L6 the spec writes

@@ -161,13 +161,32 @@ expression: json_report(&info)
           "color_transfer_characteristics": 16,
           "color_matrix_coefficients": 9,
           "color_range": 1,
-          "chroma_siting": "1,1",
+          "chroma_siting": [
+            1,
+            1
+          ],
           "max_content_light": 1114,
           "max_frame_light": 109,
           "min_luminance": 0.004999999888241291,
           "max_luminance": 4000.0,
-          "chromaticity_coordinates": "0.68,0.32,0.265,0.69,0.15,0.06",
-          "white_color_coordinates": "0.3127,0.329"
+          "chromaticity_coordinates": [
+            [
+              0.6800000071525574,
+              0.3199999928474426
+            ],
+            [
+              0.26499998569488525,
+              0.6899999976158142
+            ],
+            [
+              0.15000000596046448,
+              0.05999999865889549
+            ]
+          ],
+          "white_color_coordinates": [
+            0.3127000033855438,
+            0.32899999618530273
+          ]
         },
         "av1_in_band": null,
         "av1_scalable": false
@@ -203,7 +222,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": 24,
         "profile": "Dolby TrueHD + Dolby Atmos",
-        "commercial": "Dolby TrueHD with Dolby Atmos",
         "spatial": {
           "Atmos": {
             "objects": 11,
@@ -244,7 +262,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": null,
         "profile": null,
-        "commercial": "Dolby Digital",
         "spatial": "None",
         "extended_surround": "SurroundEx",
         "dialnorm": -31
@@ -280,7 +297,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": null,
         "profile": null,
-        "commercial": "Dolby Digital",
         "spatial": "None",
         "extended_surround": null,
         "dialnorm": -31

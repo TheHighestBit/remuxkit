@@ -21,7 +21,7 @@ fn tool_path(name: &str) -> PathBuf {
     if file.is_file() { file } else { name.into() }
 }
 
-/// `None` (skip the test) when MKVToolNix or MediaInfo cannot be launched.
+/// `None` (skip the test) when MKVToolNix cannot be launched.
 /// A linked tool that does not start fails the test
 async fn available() -> Option<Tools> {
     let tools = Tools {
@@ -30,7 +30,6 @@ async fn available() -> Option<Tools> {
         mkvmerge: tool_path("mkvmerge"),
         mkvpropedit: tool_path("mkvpropedit"),
         mkvextract: tool_path("mkvextract"),
-        mediainfo: tool_path("mediainfo"),
         decode_on: DecodeOn::Default,
         encode_gpus: BTreeMap::new(),
     };
@@ -1007,11 +1006,11 @@ async fn a_derived_track_is_kept_beside_its_source_track_on_both_routes() {
         return;
     };
 
-    // the copy leaves the name to mkvpropedit. With a synced track,
+    // the copy names the track as it writes it. With a synced track,
     // mkvmerge sets the name after ffmpeg has run
-    let routes = [
-        ("copy", false, ["ffmpeg", "mkvpropedit"]),
-        ("mkvmerge", true, ["ffmpeg", "mkvmerge"]),
+    let routes: [(&str, bool, &[&str]); 2] = [
+        ("copy", false, &["ffmpeg"]),
+        ("mkvmerge", true, &["ffmpeg", "mkvmerge"]),
     ];
     for (route, synced, expected_engines) in routes {
         let dir = test_dir(&format!("derived-{route}"));
