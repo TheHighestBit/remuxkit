@@ -1,0 +1,56 @@
+{
+  "title": "Lantern",
+  "writing_app": "mkvmerge v100.0.0 ('Lantern') 64-bit",
+  "tracks": [
+    {
+      "number": 1,
+      "uid": 3271145387,
+      "track_type": 1,
+      "codec_id": "V_MPEG4/ISO/AVC",
+      "language": "eng",
+      "language_bcp47": "en",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false
+      },
+      "default_duration": 41708333,
+      "video": {
+        "pixel_width": 1920,
+        "pixel_height": 1080,
+        "display_width": 1920,
+        "display_height": 1080,
+        "display_unit": 0
+      }
+    },
+    {
+      "number": 2,
+      "uid": 924506518,
+      "track_type": 2,
+      "codec_id": "A_AAC",
+      "language": "eng",
+      "language_bcp47": "en",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false
+      }
+    }
+  ],
+  "attachments": [
+    {
+      "place": 1,
+      "uid": 16220997372097956196,
+      "name": "cover.jpg",
+      "media_type": "image/jpeg",
+      "size": 86513
+    },
+    {
+      "place": 2,
+      "uid": 7204631266273900187,
+      "name": "lantern.ttf",
+      "media_type": "font/ttf",
+      "size": 61044
+    }
+  ]
+}

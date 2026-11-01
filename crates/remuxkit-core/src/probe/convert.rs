@@ -10,7 +10,7 @@ impl From<RawFormat> for ContainerInfo {
             size_bytes: raw.size,
             bit_rate: raw.bit_rate,
             title: raw.tags.get("title").cloned(),
-            // from mkvmerge, attached later
+            // from the streams, set later
             mkvmerge_reads: None,
         }
     }
@@ -85,74 +85,6 @@ fn mastering_primaries(m: &RawMasteringDisplay) -> Option<MasteringPrimaries> {
         blue: (coordinate(m.blue_x)?, coordinate(m.blue_y)?),
         white_point: (coordinate(m.white_point_x)?, coordinate(m.white_point_y)?),
     })
-}
-
-/// Merges container-native data from `mkvmerge -J`: track enrichment and
-/// the attachment collection. An entry without an id cannot be addressed
-/// and is dropped
-pub(crate) fn attach_mkv_ident(info: &mut MediaInfo, ident: RawMkvIdent) {
-    let container = &ident.container;
-    info.container.mkvmerge_reads = (container.recognized)
-        .zip(container.supported)
-        .map(|(recognized, supported)| recognized && supported);
-
-    info.attachments = ident
-        .attachments
-        .into_iter()
-        .filter_map(|a| {
-            Some(Attachment {
-                id: a.id?,
-                filename: a.file_name,
-                mimetype: a.content_type,
-                size: a.size,
-                description: a.description.filter(|d| !d.is_empty()),
-                uid: a.properties.uid,
-            })
-        })
-        .collect();
-
-    for mt in ident.tracks {
-        let Some(id) = mt.id else { continue };
-        let Some(track) = info.tracks.get_mut(id as usize) else {
-            continue;
-        };
-
-        let type_ok = matches!(
-            (&*track, mt.track_type.as_deref()),
-            (Track::Video(_), Some("video"))
-                | (Track::Audio(_), Some("audio"))
-                | (Track::Subtitle(_), Some("subtitles"))
-        );
-        if !type_ok {
-            continue;
-        }
-
-        let Some(c) = track.common_mut() else {
-            continue;
-        };
-        let p = mt.properties;
-        c.codec_id = p.codec_id;
-        c.language_ietf = p.language_ietf;
-        c.uid = p.uid;
-        c.number = p.number;
-        c.content_encoding_algorithms = p.content_encoding_algorithms;
-        if let Track::Video(v) = track {
-            v.header = Some(TrackHeader {
-                default_duration: p.default_duration,
-                color_primaries: p.color_primaries,
-                color_transfer_characteristics: p.color_transfer_characteristics,
-                color_matrix_coefficients: p.color_matrix_coefficients,
-                color_range: p.color_range,
-                chroma_siting: p.chroma_siting,
-                max_content_light: p.max_content_light,
-                max_frame_light: p.max_frame_light,
-                min_luminance: p.min_luminance,
-                max_luminance: p.max_luminance,
-                chromaticity_coordinates: p.chromaticity_coordinates,
-                white_color_coordinates: p.white_color_coordinates,
-            });
-        }
-    }
 }
 
 /// Merges audio format intelligence from MediaInfo into the tracks
@@ -249,6 +181,17 @@ pub(crate) fn attach_rpu(tracks: &mut [Track], nth: usize, rpu: RpuInfo) {
         v.hdr = HdrFormat::DolbyVision(profile_without_record(rpu, v));
     }
     v.rpu = Some(rpu);
+}
+
+/// Gives the `nth` video track, the track of a bare stream, the frame
+/// duration its stream declares. A container declares nothing else of it
+pub(crate) fn attach_frame_duration(tracks: &mut [Track], nth: usize, nanoseconds: u64) {
+    if let Some(video) = video_mut(tracks, nth) {
+        video.header = Some(TrackHeader {
+            default_duration: Some(nanoseconds),
+            ..TrackHeader::default()
+        });
+    }
 }
 
 /// Attaches what the `nth` video track carries in its own AV1 stream
@@ -362,7 +305,7 @@ impl From<RawStream> for Track {
                     hdr10: hdr10_info(&raw),
                     bitstream: None,     // attached later via frame analysis
                     rpu: None,           // attached later from the first RPU
-                    header: None,        // attached later from mkvmerge
+                    header: None,        // from the Matroska entry, attached later
                     av1_in_band: None,   // attached later from the stream
                     av1_scalable: false, // read later from the stream
                     common: common(&raw),
@@ -404,11 +347,11 @@ fn common(raw: &RawStream) -> TrackCommon {
     TrackCommon {
         index: raw.index,
         codec: raw.codec_name.clone().unwrap_or_else(|| "unknown".into()),
-        codec_id: None,                    // from mkvmerge, attached later
-        language_ietf: None,               // from mkvmerge, attached later
-        uid: None,                         // from mkvmerge, attached later
-        number: None,                      // from mkvmerge, attached later
-        content_encoding_algorithms: None, // from mkvmerge, attached later
+        codec_id: None,                    // from the Matroska entry, attached later
+        language_ietf: None,               // from the Matroska entry, attached later
+        uid: None,                         // from the Matroska entry, attached later
+        number: None,                      // from the Matroska entry, attached later
+        content_encoding_algorithms: None, // from the Matroska entry, attached later
         language: tag(raw, "language").map(|s| s.to_ascii_lowercase()),
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,
@@ -831,83 +774,6 @@ mod tests {
         r.width = Some(3840);
         r.height = Some(2160);
         r
-    }
-
-    #[test]
-    fn mkv_ident_enriches_tracks() {
-        let mut info = MediaInfo {
-            container: ContainerInfo::default(),
-            tracks: vec![Track::from(raw_video()), Track::from(raw("audio"))],
-            attachments: Vec::new(),
-        };
-
-        let ident = RawMkvIdent {
-            tracks: vec![
-                RawMkvTrack {
-                    id: Some(0),
-                    track_type: Some("video".into()),
-                    properties: RawMkvTrackProperties {
-                        codec_id: Some("V_MPEGH/ISO/HEVC".into()),
-                        language_ietf: Some("und".into()),
-                        uid: Some(15_640_654_146_314_211_685),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                RawMkvTrack {
-                    id: Some(1),
-                    track_type: Some("subtitles".into()), // type mismatch: skipped
-                    properties: RawMkvTrackProperties {
-                        language_ietf: Some("pt-BR".into()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-                RawMkvTrack {
-                    id: Some(9), // out of range: skipped
-                    ..Default::default()
-                },
-            ],
-            attachments: vec![
-                RawMkvAttachment {
-                    id: Some(1),
-                    file_name: Some("cover.jpg".into()),
-                    content_type: Some("image/jpeg".into()),
-                    size: Some(86_513),
-                    description: Some(String::new()),
-                    properties: RawMkvAttachmentProperties { uid: Some(77) },
-                },
-                RawMkvAttachment {
-                    id: None, // unaddressable: dropped
-                    file_name: Some("stray.ttf".into()),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-
-        attach_mkv_ident(&mut info, ident);
-
-        let c = info.tracks[0].common().unwrap();
-        assert_eq!(c.codec_id.as_deref(), Some("V_MPEGH/ISO/HEVC"));
-        assert_eq!(c.language_ietf.as_deref(), Some("und"));
-        assert_eq!(c.uid, Some(15_640_654_146_314_211_685));
-
-        let c = info.tracks[1].common().unwrap();
-        assert_eq!(c.language_ietf, None, "type mismatch must not merge");
-
-        let [a] = &info.attachments[..] else {
-            panic!("expected one attachment, got {:?}", info.attachments)
-        };
-        assert_eq!(a.id, 1);
-        assert_eq!(a.filename.as_deref(), Some("cover.jpg"));
-        assert_eq!(a.mimetype.as_deref(), Some("image/jpeg"));
-        assert_eq!(a.size, Some(86_513));
-        assert_eq!(
-            a.description, None,
-            "an empty description is no description"
-        );
-        assert_eq!(a.uid, Some(77));
     }
 
     #[test]

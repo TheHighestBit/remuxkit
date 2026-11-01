@@ -1916,13 +1916,13 @@ mod tests {
             color_transfer_characteristics: Some(16),
             color_matrix_coefficients: Some(9),
             color_range: Some(1),
-            chroma_siting: Some("1,1".to_owned()),
+            chroma_siting: Some((1, 1)),
             max_content_light: Some(1114),
             max_frame_light: Some(109),
             min_luminance: Some(0.005),
             max_luminance: Some(4000.0),
-            chromaticity_coordinates: Some("0.68,0.32,0.265,0.69,0.15,0.06".to_owned()),
-            white_color_coordinates: Some("0.3127,0.329".to_owned()),
+            chromaticity_coordinates: Some([(0.68, 0.32), (0.265, 0.69), (0.15, 0.06)]),
+            white_color_coordinates: Some((0.3127, 0.329)),
         });
         let spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         let converted = [Converted {

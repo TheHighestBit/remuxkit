@@ -7,8 +7,13 @@ mod flac;
 // some IDs only the tests' files have
 #[allow(dead_code)]
 pub(crate) mod id;
+mod identify;
+#[cfg(test)]
+mod identify_tests;
+mod identity;
 mod index;
 mod info;
+mod layout;
 mod splice;
 mod tags;
 mod track_start;
@@ -20,6 +25,10 @@ use std::io;
 pub(crate) use check::check;
 pub(crate) use copy::{Block, Copier, CopyEdits};
 pub(crate) use feed::{FeedPart, read_track_entry, write_feed_frame, write_feed_start};
+pub(crate) use identify::identify;
+pub(crate) use identity::{AttachedFile, ContentEncoding, Identity, TrackEntry};
+#[cfg(test)]
+pub(crate) use identity::{Colour, ContentCompression, MasteringMetadata, Video};
 pub(crate) use splice::{Encoded, EncodedBlock, EncodedStream};
 pub(crate) use track_start::read_track_start;
 pub(crate) use tracks::{

@@ -188,6 +188,16 @@ pub(crate) fn read_int(data: &[u8]) -> Result<i64, Error> {
         .fold(sign, |value, b| value << 8 | i64::from(*b)))
 }
 
+/// A float element's value. No bytes is 0
+pub(crate) fn read_float(data: &[u8]) -> Result<f64, Error> {
+    match *data {
+        [] => Ok(0.0),
+        [a, b, c, d] => Ok(f64::from(f32::from_be_bytes([a, b, c, d]))),
+        [a, b, c, d, e, f, g, h] => Ok(f64::from_be_bytes([a, b, c, d, e, f, g, h])),
+        _ => Err(Error::Format(format!("a float of {} bytes", data.len()))),
+    }
+}
+
 /// The first child `id` of the master whose data is `data`. The children
 /// are walked one at a time, and those after it are not read
 pub(crate) fn first_child(data: &[u8], id: Id) -> Result<Option<Child<'_>>, Error> {
@@ -203,12 +213,55 @@ pub(crate) fn first_child(data: &[u8], id: Id) -> Result<Option<Child<'_>>, Erro
     Ok(None)
 }
 
+/// The children of the master whose data is `data`, in order, up to the
+/// first that cannot be read
+pub(crate) fn readable_children(data: &[u8]) -> Vec<Child<'_>> {
+    let mut readable = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let Ok(found) = child(data, at) else {
+            break;
+        };
+        at += found.bytes.len();
+        readable.push(found);
+    }
+
+    readable
+}
+
+/// The first child `id` among `children`
+pub(crate) fn find_child<'a, 'b>(children: &'b [Child<'a>], id: Id) -> Option<&'b Child<'a>> {
+    children.iter().find(|child| child.header.id == id)
+}
+
 /// The value of the first unsigned integer `id` among `children`
 pub(crate) fn uint_child(children: &[Child], id: Id) -> Result<Option<u64>, Error> {
-    match children.iter().find(|c| c.header.id == id) {
-        Some(child) => read_uint(child.data).map(Some),
-        None => Ok(None),
-    }
+    find_child(children, id)
+        .map(|c| read_uint(c.data))
+        .transpose()
+}
+
+/// The value of the first float `id` among `children`
+pub(crate) fn float_child(children: &[Child], id: Id) -> Result<Option<f64>, Error> {
+    find_child(children, id)
+        .map(|c| read_float(c.data))
+        .transpose()
+}
+
+/// The header of the next child of a master, read from `input`. `left` is
+/// the bytes the master has left, and loses the child's. A child of unknown
+/// size, or one that runs past the master, fails
+pub(crate) fn read_child_header(input: &mut impl Read, left: &mut u64) -> Result<Header, Error> {
+    let header = Header::read(input)?
+        .ok_or_else(|| Error::Format("the file ends inside an element".to_owned()))?;
+    let size = header
+        .size
+        .ok_or_else(|| Error::Format(format!("element {:#x} has an unknown size", header.id)))?;
+    *left = (size.checked_add(header.len() as u64))
+        .and_then(|whole| left.checked_sub(whole))
+        .ok_or_else(|| Error::Format(format!("element {:#x} runs past its parent", header.id)))?;
+
+    Ok(header)
 }
 
 /// Element `id` holding `data`

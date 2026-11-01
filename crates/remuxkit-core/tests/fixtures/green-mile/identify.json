@@ -1,0 +1,553 @@
+{
+  "title": "The Green Mile (1999)",
+  "writing_app": "mkvmerge v92.0 ('Everglow') 64-bit",
+  "tracks": [
+    {
+      "number": 1,
+      "uid": 13316683971434629284,
+      "track_type": 1,
+      "codec_id": "V_MPEGH/ISO/HEVC",
+      "language": "und",
+      "language_bcp47": "und",
+      "flags": {},
+      "default_duration": 41708333,
+      "video": {
+        "pixel_width": 3840,
+        "pixel_height": 2076,
+        "display_width": 3840,
+        "display_height": 2076,
+        "colour": {
+          "matrix_coefficients": 9,
+          "chroma_siting_horz": 1,
+          "chroma_siting_vert": 1,
+          "range": 1,
+          "transfer_characteristics": 16,
+          "primaries": 9,
+          "max_cll": 1114,
+          "max_fall": 109,
+          "mastering": {
+            "primary_r_x": 0.6800000071525574,
+            "primary_r_y": 0.3199999928474426,
+            "primary_g_x": 0.26499998569488525,
+            "primary_g_y": 0.6899999976158142,
+            "primary_b_x": 0.15000000596046448,
+            "primary_b_y": 0.05999999865889549,
+            "white_point_x": 0.3127000033855438,
+            "white_point_y": 0.32899999618530273,
+            "luminance_max": 4000.0,
+            "luminance_min": 0.004999999888241291
+          }
+        }
+      },
+      "block_addition_mappings": [
+        {
+          "name": "Dolby Vision configuration",
+          "id_type": 1685485123,
+          "extra_data": [
+            1,
+            0,
+            16,
+            85,
+            16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "number": 2,
+      "uid": 11829293983116057298,
+      "track_type": 2,
+      "codec_id": "A_TRUEHD",
+      "name": "TrueHD Atmos 7.1",
+      "language_bcp47": "en",
+      "flags": {}
+    },
+    {
+      "number": 3,
+      "uid": 9149428972186307404,
+      "track_type": 2,
+      "codec_id": "A_AC3",
+      "name": "AC-3 5.1-EX",
+      "language_bcp47": "en",
+      "flags": {
+        "default": false
+      },
+      "default_duration": 32000000
+    },
+    {
+      "number": 4,
+      "uid": 14804482855037480936,
+      "track_type": 2,
+      "codec_id": "A_AC3",
+      "name": "Commentary by Director Frank Darabont",
+      "language_bcp47": "en",
+      "flags": {
+        "default": false,
+        "commentary": true
+      },
+      "default_duration": 32000000
+    },
+    {
+      "number": 5,
+      "uid": 11959228373500470059,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "English (SDH)",
+      "language_bcp47": "en",
+      "flags": {
+        "default": false,
+        "hearing_impaired": true
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 6,
+      "uid": 5012862976453914954,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Chinese (Mandarin Traditional)",
+      "language": "chi",
+      "language_bcp47": "zh",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 7,
+      "uid": 10706224211093368369,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Danish",
+      "language": "dan",
+      "language_bcp47": "da",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 8,
+      "uid": 13343148286177807818,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Dutch",
+      "language": "dut",
+      "language_bcp47": "nl",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 9,
+      "uid": 12089940370368003297,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Finnish",
+      "language": "fin",
+      "language_bcp47": "fi",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 10,
+      "uid": 12002155905244257176,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "French",
+      "language": "fre",
+      "language_bcp47": "fr",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 11,
+      "uid": 10929271805974512074,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "German (SDH)",
+      "language": "ger",
+      "language_bcp47": "de",
+      "flags": {
+        "default": false,
+        "hearing_impaired": true
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 12,
+      "uid": 2498846097124026733,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Greek",
+      "language": "gre",
+      "language_bcp47": "el",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 13,
+      "uid": 2672624683781528363,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Italian",
+      "language": "ita",
+      "language_bcp47": "it",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 14,
+      "uid": 6491093296751305788,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Italian (SDH)",
+      "language": "ita",
+      "language_bcp47": "it",
+      "flags": {
+        "default": false,
+        "hearing_impaired": true
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 15,
+      "uid": 17296789968379395963,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Japanese",
+      "language": "jpn",
+      "language_bcp47": "ja",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 16,
+      "uid": 13312048036062104562,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Korean",
+      "language": "kor",
+      "language_bcp47": "ko",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 17,
+      "uid": 2982368606476182142,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Norwegian",
+      "language": "nor",
+      "language_bcp47": "no",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 18,
+      "uid": 9123250733825541326,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Portuguese (Brazilian)",
+      "language": "por",
+      "language_bcp47": "pt",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 19,
+      "uid": 11812267693291330544,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Portuguese (Iberian)",
+      "language": "por",
+      "language_bcp47": "pt",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 20,
+      "uid": 3419874438179425982,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Spanish (Castilian)",
+      "language": "spa",
+      "language_bcp47": "es",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 21,
+      "uid": 15807479869053333109,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Spanish (Latin American)",
+      "language": "spa",
+      "language_bcp47": "es",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 22,
+      "uid": 7317189987678164572,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Swedish",
+      "language": "swe",
+      "language_bcp47": "sv",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 23,
+      "uid": 15035407763918977752,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Thai",
+      "language": "tha",
+      "language_bcp47": "th",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 24,
+      "uid": 8249848232019396770,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Turkish",
+      "language": "tur",
+      "language_bcp47": "tr",
+      "flags": {
+        "default": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    }
+  ],
+  "attachments": []
+}

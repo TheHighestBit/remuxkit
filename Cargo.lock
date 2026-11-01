@@ -2091,6 +2091,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "mp4ameta"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "453e991b2efe96c288cbc2d03a19e353504294559ecb6c03067fff5bd824616d"
+
+[[package]]
 name = "mundy"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3021,6 +3027,7 @@ dependencies = [
  "libc",
  "libloading",
  "matroska-demuxer",
+ "mp4ameta",
  "petgraph",
  "pollster",
  "rayon",

@@ -247,88 +247,6 @@ pub struct RawFrameSideData {
     pub mastering: RawMasteringDisplay,
 }
 
-/// Root of `mkvmerge -J` identification output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMkvIdent {
-    pub identification_format_version: Option<u32>, // 20
-    #[serde(default)]
-    pub container: RawMkvContainer,
-    #[serde(default)]
-    pub tracks: Vec<RawMkvTrack>,
-    #[serde(default)]
-    pub attachments: Vec<RawMkvAttachment>,
-}
-
-/// The container element of `mkvmerge -J` output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMkvContainer {
-    #[serde(default)]
-    pub recognized: Option<bool>,
-    #[serde(default)]
-    pub supported: Option<bool>,
-    #[serde(default)]
-    pub properties: RawMkvContainerProperties,
-}
-
-/// Container properties from `mkvmerge -J` output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMkvContainerProperties {
-    pub writing_application: Option<String>, // "mkvmerge v100.0 ('Do Hot Girls Like Chords') 64-bit"
-}
-
-/// One track element from `mkvmerge -J` output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMkvTrack {
-    pub id: Option<u64>, // 0-based, file order (matches the ffprobe stream index)
-    #[serde(rename = "type")]
-    pub track_type: Option<String>, // "video", "audio", "subtitles"
-    pub codec: Option<String>, // "HEVC/H.265/MPEG-H"
-    #[serde(default)]
-    pub properties: RawMkvTrackProperties,
-}
-
-/// Track properties from `mkvmerge -J` output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMkvTrackProperties {
-    pub codec_id: Option<String>,                    // "V_MPEGH/ISO/HEVC"
-    pub language: Option<String>,                    // "eng" (ISO 639-2)
-    pub language_ietf: Option<String>,               // "en" (BCP-47)
-    pub uid: Option<u64>,                            // 15640654146314211685
-    pub number: Option<u64>,                         // 1-based Matroska track number
-    pub content_encoding_algorithms: Option<String>, // "0", "3"
-    // the header elements, see `TrackHeader`
-    pub default_duration: Option<u64>, // nanoseconds per frame
-    pub color_primaries: Option<u64>,
-    pub color_transfer_characteristics: Option<u64>,
-    pub color_matrix_coefficients: Option<u64>,
-    pub color_range: Option<u64>,
-    pub chroma_siting: Option<String>,            // "h,v"
-    pub max_content_light: Option<u64>,           // nits
-    pub max_frame_light: Option<u64>,             // nits
-    pub min_luminance: Option<f64>,               // nits
-    pub max_luminance: Option<f64>,               // nits
-    pub chromaticity_coordinates: Option<String>, // "rx,ry,gx,gy,bx,by"
-    pub white_color_coordinates: Option<String>,  // "x,y"
-}
-
-/// One attachment element from `mkvmerge -J` output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMkvAttachment {
-    pub id: Option<u64>,              // what `--attachments` selects
-    pub file_name: Option<String>,    // "cover.jpg"
-    pub content_type: Option<String>, // "image/jpeg"
-    pub size: Option<u64>,            // 86513
-    pub description: Option<String>,  // "" when unset
-    #[serde(default)]
-    pub properties: RawMkvAttachmentProperties,
-}
-
-/// Attachment properties from `mkvmerge -J` output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMkvAttachmentProperties {
-    pub uid: Option<u64>,
-}
-
 /// Root of `mediainfo --Output=JSON` output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawMediaInfo {
@@ -416,8 +334,8 @@ pub struct ContainerInfo {
     pub size_bytes: Option<u64>,
     pub bit_rate: Option<u64>,
     pub title: Option<String>, // tags.title
-    /// Whether mkvmerge can read the file, by its identification. `None`
-    /// when it gave none
+    /// Whether mkvmerge reads the file, by its format and its streams.
+    /// `None` when ffprobe names no format
     #[serde(skip)]
     pub mkvmerge_reads: Option<bool>,
 }
@@ -531,9 +449,9 @@ impl Track {
 pub struct TrackCommon {
     pub index: u32,
     pub codec: String,
-    pub codec_id: Option<String>, // container codec ID ("V_MPEGH/ISO/HEVC"), from mkvmerge
+    pub codec_id: Option<String>, // Matroska CodecID ("V_MPEGH/ISO/HEVC")
     pub language: Option<String>,
-    pub language_ietf: Option<String>, // BCP-47 ("pt-BR"), from mkvmerge
+    pub language_ietf: Option<String>, // Matroska LanguageBCP47 ("pt-BR")
     pub title: Option<String>,
     pub default: bool,
     pub forced: bool,
@@ -547,9 +465,9 @@ pub struct TrackCommon {
     pub bit_rate: Option<u64>,
     pub size_bytes: Option<u64>, // "NUMBER_OF_BYTES" statistics tag
     pub frames: Option<u64>,     // "NUMBER_OF_FRAMES" statistics tag
-    pub uid: Option<u64>,        // Matroska track UID, from mkvmerge
-    pub number: Option<u64>,     // Matroska track number, 1-based, from mkvmerge
-    pub content_encoding_algorithms: Option<String>, // "0" zlib, "3" header removal, from mkvmerge
+    pub uid: Option<u64>,        // Matroska TrackUID
+    pub number: Option<u64>,     // Matroska TrackNumber, 1-based
+    pub content_encoding_algorithms: Option<String>, // "0" zlib, "3" header removal
 }
 
 impl MediaInfo {
@@ -631,8 +549,8 @@ pub struct VideoTrack {
     /// What the track's first RPU says. `None` when there is none, or
     /// the stream could not be read
     pub rpu: Option<RpuInfo>,
-    /// What mkvmerge declares about the track, see `TrackHeader`. `None`
-    /// when the identification did not name the track
+    /// What the track's entry declares, see `TrackHeader`. `None` when the
+    /// file has no entry for the track
     pub header: Option<TrackHeader>,
     /// What an AV1 track of a Matroska file carries in its own stream.
     /// `None` for another track, and when the stream could not be read
@@ -667,24 +585,143 @@ pub struct ContainerCrop {
     pub bottom: u32,
 }
 
-/// The track header as `mkvmerge -J` reports it. On a Matroska
-/// source they are the header's own; on a bare stream, what mkvmerge
-/// reads out of the bitstream. The names are mkvmerge's, and its command
-/// line takes the values back as they are
+/// What a video track's entry declares of its frames and its colour. On
+/// a bare HEVC stream, the frame duration its SPS gives
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
 pub struct TrackHeader {
-    pub default_duration: Option<u64>, // nanoseconds per frame
+    /// Nanoseconds a frame lasts
+    pub default_duration: Option<u64>,
     pub color_primaries: Option<u64>,
     pub color_transfer_characteristics: Option<u64>,
     pub color_matrix_coefficients: Option<u64>,
     pub color_range: Option<u64>,
-    pub chroma_siting: Option<String>,            // "h,v"
-    pub max_content_light: Option<u64>,           // nits
-    pub max_frame_light: Option<u64>,             // nits
-    pub min_luminance: Option<f64>,               // nits
-    pub max_luminance: Option<f64>,               // nits
-    pub chromaticity_coordinates: Option<String>, // "rx,ry,gx,gy,bx,by"
-    pub white_color_coordinates: Option<String>,  // "x,y"
+    /// The horizontal siting, then the vertical
+    pub chroma_siting: Option<(u64, u64)>,
+    /// Nits
+    pub max_content_light: Option<u64>,
+    /// Nits
+    pub max_frame_light: Option<u64>,
+    /// Nits
+    pub min_luminance: Option<f64>,
+    /// Nits
+    pub max_luminance: Option<f64>,
+    /// The x and the y of the red, the green and the blue primary
+    pub chromaticity_coordinates: Option<[(f64, f64); 3]>,
+    /// The x and the y of the white point
+    pub white_color_coordinates: Option<(f64, f64)>,
+}
+
+impl TrackHeader {
+    /// Each element the header holds, with its value as a file stores it
+    pub(crate) fn elements(&self) -> Vec<(HeaderElement, HeaderValue)> {
+        use HeaderElement::*;
+        let wholes = [
+            (DefaultDuration, self.default_duration),
+            (ColourPrimaries, self.color_primaries),
+            (
+                ColourTransferCharacteristics,
+                self.color_transfer_characteristics,
+            ),
+            (ColourMatrixCoefficients, self.color_matrix_coefficients),
+            (ColourRange, self.color_range),
+            (MaxContentLight, self.max_content_light),
+            (MaxFrameLight, self.max_frame_light),
+        ];
+        let siting = (self.chroma_siting).map(|(h, v)| HeaderValue::Pair(h, v));
+        let primaries = (self.chromaticity_coordinates)
+            .map(|[(rx, ry), (gx, gy), (bx, by)]| HeaderValue::floats(&[rx, ry, gx, gy, bx, by]));
+        let white = (self.white_color_coordinates).map(|(x, y)| HeaderValue::floats(&[x, y]));
+        let others = [
+            (
+                MinLuminance,
+                self.min_luminance.map(|v| HeaderValue::floats(&[v])),
+            ),
+            (
+                MaxLuminance,
+                self.max_luminance.map(|v| HeaderValue::floats(&[v])),
+            ),
+            (ChromaSiting, siting),
+            (ChromaticityCoordinates, primaries),
+            (WhiteColourCoordinates, white),
+        ];
+
+        let wholes = wholes
+            .into_iter()
+            .filter_map(|(element, value)| Some((element, HeaderValue::Whole(value?))));
+        let others = others
+            .into_iter()
+            .filter_map(|(element, value)| Some((element, value?)));
+        wholes.chain(others).collect()
+    }
+}
+
+/// One element of a track header
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderElement {
+    DefaultDuration,
+    ColourPrimaries,
+    ColourTransferCharacteristics,
+    ColourMatrixCoefficients,
+    ColourRange,
+    MaxContentLight,
+    MaxFrameLight,
+    MinLuminance,
+    MaxLuminance,
+    ChromaSiting,
+    ChromaticityCoordinates,
+    WhiteColourCoordinates,
+}
+
+impl HeaderElement {
+    /// The element's name in words
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            HeaderElement::DefaultDuration => "default duration",
+            HeaderElement::ColourPrimaries => "colour primaries",
+            HeaderElement::ColourTransferCharacteristics => "colour transfer characteristics",
+            HeaderElement::ColourMatrixCoefficients => "colour matrix coefficients",
+            HeaderElement::ColourRange => "colour range",
+            HeaderElement::MaxContentLight => "max content light",
+            HeaderElement::MaxFrameLight => "max frame light",
+            HeaderElement::MinLuminance => "min luminance",
+            HeaderElement::MaxLuminance => "max luminance",
+            HeaderElement::ChromaSiting => "chroma siting",
+            HeaderElement::ChromaticityCoordinates => "chromaticity coordinates",
+            HeaderElement::WhiteColourCoordinates => "white colour coordinates",
+        }
+    }
+}
+
+/// The value of a track header's element, as a file stores it
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HeaderValue {
+    Whole(u64),
+    /// Two whole numbers, such as a horizontal and a vertical siting
+    Pair(u64, u64),
+    /// Floats in the 32 bits a file stores them in
+    Floats(Vec<f32>),
+}
+
+impl HeaderValue {
+    /// `values` in the 32 bits a file stores them in
+    fn floats(values: &[f64]) -> HeaderValue {
+        HeaderValue::Floats(values.iter().map(|value| *value as f32).collect())
+    }
+}
+
+/// The values of a pair or of floats are joined by commas. A float is the
+/// shortest text that reads back as its 32 bits
+impl std::fmt::Display for HeaderValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HeaderValue::Whole(value) => write!(f, "{value}"),
+            HeaderValue::Pair(first, second) => write!(f, "{first},{second}"),
+            HeaderValue::Floats(values) => {
+                let texts: Vec<String> = values.iter().map(f32::to_string).collect();
+                f.write_str(&texts.join(","))
+            }
+        }
+    }
 }
 
 /// Ground truth decoded from the first video frame, as opposed to the
@@ -1165,9 +1202,10 @@ pub enum SubtitleKind {
     Unknown,
 }
 
-/// One Matroska attachment, keyed by the id `--attachments` selects
+/// A file attached to a Matroska file, or an MP4 file's cover
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Attachment {
+    /// The attachment's place in the file, from 1
     pub id: u64,
     pub filename: Option<String>,
     pub mimetype: Option<String>,

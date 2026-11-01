@@ -15,12 +15,15 @@ snapshot tests share.
 | `transformers`   | UHD BD remux, a 12 s cut                | DV P7 FEL with its RPU, the transform's source; TrueHD Atmos     |
 
 Each fixture holds the four documents `probe_with` gathers, produced with
-the same invocations (tool versions: ffprobe 8.1, mkvmerge v100.0,
-MediaInfoLib 26.05):
+the same invocations (tool versions: ffprobe 8.1, MediaInfoLib 26.05):
 
 - `metadata.json` — `ffprobe -v error -print_format json -show_streams -show_format -show_error`
 - `frames.json` — `ffprobe -v error -print_format json -select_streams v:0 -read_intervals %+#1 -show_frames -show_error`
-- `mkvmerge.json` — `mkvmerge -J`
+- `identify.json` — what `matroska::identify` reads of the file's Info,
+  Tracks and Attachments. `green-mile` and `pianist` are its output on
+  the films. The others were written from the `mkvmerge -J` documents the
+  fixtures held before (mkvmerge v100.0), so their floats are mkvmerge's
+  six decimals
 - `mediainfo.json` — `mediainfo --Output=JSON`
 - `rpu.bin` — the first RPU NAL of the first video track, header included
   and no start code: what `dovi_tool extract-rpu --limit 1` wrote with

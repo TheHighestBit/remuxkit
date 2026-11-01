@@ -451,6 +451,67 @@ fn write_vui(t: &mut Transcriber, siting: u8) -> io::Result<()> {
     Ok(())
 }
 
+/// The whole nanoseconds of one tick of the VUI timing of `sps`, an SPS
+/// NAL with prevention bytes. A frame lasts a tick. `None` when the SPS has
+/// no timing or cannot be read
+pub(crate) fn frame_duration_nanos(sps: Nal) -> Option<u64> {
+    let rbsp = clear_start_code_emulation_prevention_3_byte(sps);
+    let mut t = Transcriber::at_vui(&rbsp).ok()?;
+    let (units_in_tick, time_scale) = vui_timing(&mut t).ok()??;
+    if units_in_tick == 0 || time_scale == 0 {
+        return None;
+    }
+
+    Some(1_000_000_000 * units_in_tick / time_scale)
+}
+
+/// The `vui_num_units_in_tick` and the `vui_time_scale` of the VUI (H.265
+/// E.2.1) that `t` reads next. `t` is at the VUI's presence flag. `None`
+/// without a VUI, and without timing
+fn vui_timing(t: &mut Transcriber) -> io::Result<Option<(u64, u64)>> {
+    let r = &mut t.read;
+    if !r.read_bit()? {
+        return Ok(None);
+    }
+
+    // the aspect ratio, and the sample aspect ratio of `EXTENDED_SAR`
+    if r.read_bit()? && r.read_var::<u64>(8)? == 255 {
+        r.read_var::<u64>(32)?;
+    }
+    // the overscan
+    if r.read_bit()? {
+        r.read_bit()?;
+    }
+    // the video signal type, and its colour description
+    if r.read_bit()? {
+        r.read_var::<u64>(4)?;
+        if r.read_bit()? {
+            r.read_var::<u64>(24)?;
+        }
+    }
+    // the two fields' chroma sitings
+    if r.read_bit()? {
+        r.read_ue()?;
+        r.read_ue()?;
+    }
+    // neutral_chroma_indication_flag, field_seq_flag and
+    // frame_field_info_present_flag
+    r.read_var::<u64>(3)?;
+    // the default display window's four offsets
+    if r.read_bit()? {
+        for _ in 0..4 {
+            r.read_ue()?;
+        }
+    }
+
+    // vui_timing_info_present_flag
+    if !r.read_bit()? {
+        return Ok(None);
+    }
+
+    Ok(Some((r.read_var::<u64>(32)?, r.read_var::<u64>(32)?)))
+}
+
 /// The place of `rbsp`'s stop bit, the last bit set, in bits from its
 /// start. `None` when no bit is set
 fn stop_bit(rbsp: &[u8]) -> Option<u64> {
@@ -536,10 +597,9 @@ pub(crate) mod tests {
         assert_eq!(vui_colour(&written), (Some(colour), Some(0)));
     }
 
-    #[test]
-    fn an_sps_without_a_vui_gets_one_for_its_siting_alone() {
-        // AMF's SPS up to its VUI flag, then no VUI, no extension and the
-        // stop bit
+    /// AMF's SPS up to its VUI flag, then no VUI, no extension and the
+    /// stop bit
+    fn amfs_sps_without_a_vui() -> NalBuf {
         let rbsp = clear_start_code_emulation_prevention_3_byte(AMF_SPS);
         let mut t = Transcriber::at_vui(&rbsp).unwrap();
         for bit in [false, false, true] {
@@ -548,6 +608,13 @@ pub(crate) mod tests {
         t.written.byte_align().unwrap();
         let mut bare = t.written.into_inner();
         add_start_code_emulation_prevention_3_byte(&mut bare);
+
+        bare
+    }
+
+    #[test]
+    fn an_sps_without_a_vui_gets_one_for_its_siting_alone() {
+        let bare = amfs_sps_without_a_vui();
         assert_eq!(vui_colour(&bare), (None, None));
 
         let left = SpsColour {
@@ -562,6 +629,16 @@ pub(crate) mod tests {
             ..CENTER_UNSPECIFIED
         };
         assert_eq!(with_colour(&bare, colour_alone).unwrap(), bare);
+    }
+
+    #[test]
+    fn a_frame_lasts_a_tick_of_the_vui_timing() {
+        // 1001/24000 s, in whole nanoseconds
+        assert_eq!(frame_duration_nanos(AMF_SPS), Some(41_708_333));
+        assert_eq!(frame_duration_nanos(&amfs_sps_without_a_vui()), None);
+        // a VUI that the siting alone was written into has no timing
+        let sited = with_colour(&amfs_sps_without_a_vui(), CENTER_UNSPECIFIED).unwrap();
+        assert_eq!(frame_duration_nanos(&sited), None);
     }
 
     #[test]

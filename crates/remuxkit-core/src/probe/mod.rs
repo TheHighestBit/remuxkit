@@ -1,6 +1,8 @@
 mod av1;
 mod convert;
 pub mod display;
+mod matroska_identity;
+mod mp4_covers;
 mod types;
 
 pub use types::*;
@@ -8,11 +10,12 @@ pub use types::*;
 pub use crate::dovi::{hdr10plus_file, rpu_file};
 pub(crate) use convert::pix_fmt_bit_depth;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::backends::{ffmpeg, ffprobe, mediainfo, mkvmerge};
 use crate::dovi::{self, StreamFormat};
 use crate::error::{Error, ProbeError};
+use crate::matroska::{self, Identity};
 use crate::spec::{PictureCrop, VideoCodec};
 use crate::tools::Tools;
 
@@ -30,15 +33,14 @@ const SOFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Probe `input` with specific tool executables.
 ///
-/// The tools run in parallel. ffprobe reads the streams and the format,
-/// and the probe fails without it. ffprobe also decodes the first frame
-/// of the first video track for the bitstream facts. `mkvmerge -J` reads
-/// the container's own track data. Both of those are best-effort. Any
-/// further video tracks get their frame decoded in a second round. Every
-/// HEVC and AV1 video track gets its first RPU read, once the tracks'
-/// numbers are known. Every AV1 video track of a Matroska file gets its
-/// av1C and its first block read. An IVF file's frame times give its
-/// length and its bit rate.
+/// ffprobe reads the streams and the format, and the probe fails without
+/// it. The reads below are best-effort.
+///
+/// - Beside ffprobe: the first frame of the first video track, a Matroska
+///   file's entries and attachments, and an MP4 file's covers.
+/// - Then: the first frame of each further video track, and the start of
+///   each video track (`attach_track_starts`).
+/// - An IVF file's frame times give its length and its bit rate.
 ///
 /// Must be called from within a tokio runtime.
 pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error> {
@@ -60,24 +62,27 @@ pub async fn probe_with(tools: &Tools, input: &Path) -> Result<MediaInfo, Error>
         _ => {}
     }
 
-    let (metadata, frame, mkv, mi) = tokio::join!(
+    let (metadata, frame, container_read, mi) = tokio::join!(
         ffprobe::run(tools, METADATA_ARGS, input),
         frame_probe(tools, input, 0),
-        tokio::time::timeout(SOFT_TIMEOUT, mkvmerge::identify(tools, input)),
+        tokio::time::timeout(SOFT_TIMEOUT, read_entries_or_covers(input.to_owned())),
         tokio::time::timeout(SOFT_TIMEOUT, mediainfo::json(tools, input)),
     );
 
     let metadata = metadata.map_err(|e| e.at(input))?;
-    let ident = mkv.ok().flatten().as_deref().and_then(parse_mkv_ident);
-    let mut info = parse(&metadata, writing_app(ident.as_ref())).map_err(|e| e.at(input))?;
+    let container_read = container_read.ok().flatten();
+    let writing_app = writing_app(container_read.as_ref());
+    let mut info = parse(&metadata, writing_app).map_err(|e| e.at(input))?;
     let mut frames = vec![frame];
     for nth in 1..video_tracks(&info.tracks) {
         frames.push(frame_probe(tools, input, nth).await);
     }
     let frames: Vec<Option<&[u8]>> = frames.iter().map(Option::as_deref).collect();
 
-    enrich(&mut info, &frames, ident, mi.ok().flatten().as_deref(), &[]);
-    attach_rpus(input, &mut info).await;
+    let mediainfo = mi.ok().flatten();
+    let mediainfo = mediainfo.as_deref();
+    enrich(&mut info, &frames, container_read, mediainfo, &[]);
+    attach_track_starts(input, &mut info).await;
     if info.container.is_ivf() {
         set_ivf_length_from_frame_times(input, &mut info).await;
     }
@@ -143,12 +148,15 @@ pub async fn detect_crop(
     ffmpeg::detect_crop(tools, input, stream, shown_size, duration_secs).await
 }
 
-/// The first RPU of every HEVC and AV1 video track, what every AV1 track
-/// of a Matroska file carries in its own stream, and whether an AV1 track
-/// is scalable. The tracks are read in parallel on the blocking pool. One
-/// read of an AV1 track's first unit gives all three. An AV1 track of a
-/// Matroska file needs the track's number from mkvmerge
-async fn attach_rpus(input: &Path, info: &mut MediaInfo) {
+/// Gives each video track what the start of its stream says. The tracks
+/// are read in parallel on the blocking pool.
+///
+/// - Every HEVC and AV1 track gets its first RPU.
+/// - An AV1 track gets what it carries in its own stream, and whether it
+///   is scalable. One read of its first unit gives all three. In a
+///   Matroska file, the read needs the track's number from its entry.
+/// - A bare HEVC stream gets its frame duration from its first SPS.
+async fn attach_track_starts(input: &Path, info: &mut MediaInfo) {
     let Some(format) = StreamFormat::of(&info.container) else {
         return;
     };
@@ -170,6 +178,14 @@ async fn attach_rpus(input: &Path, info: &mut MediaInfo) {
                 }
                 (VideoCodec::Av1, StreamFormat::Matroska, None) => TrackStart::default(),
                 (VideoCodec::Av1, StreamFormat::Ivf, _) => av1::read_ivf_track_start(&input),
+                (VideoCodec::Hevc, StreamFormat::Raw, _) => {
+                    let start = dovi::bare_hevc_start(&input);
+                    TrackStart {
+                        rpu: start.rpu,
+                        frame_duration: start.frame_duration,
+                        ..TrackStart::default()
+                    }
+                }
                 _ => TrackStart {
                     rpu: dovi::first_rpu(&input, format, codec, number),
                     ..TrackStart::default()
@@ -192,6 +208,9 @@ async fn attach_rpus(input: &Path, info: &mut MediaInfo) {
         if start.scalable {
             convert::mark_av1_scalable(&mut info.tracks, nth);
         }
+        if let Some(nanoseconds) = start.frame_duration {
+            convert::attach_frame_duration(&mut info.tracks, nth, nanoseconds);
+        }
     }
 }
 
@@ -204,6 +223,29 @@ struct TrackStart {
     in_band: Option<Av1InBand>,
     /// Whether an AV1 track's first unit belongs to a scalable stream
     scalable: bool,
+    /// Nanoseconds a frame of a bare HEVC stream lasts, by its first SPS
+    frame_duration: Option<u64>,
+}
+
+/// What the probe reads of a container itself, beside ffprobe
+#[derive(Debug)]
+enum ContainerRead {
+    /// A Matroska file's entries and attachments
+    Matroska(Identity),
+    /// An MP4 file's covers, as attachments
+    Mp4Covers(Vec<Attachment>),
+}
+
+/// The Matroska entries and attachments of `input`, or its MP4 covers,
+/// read on the blocking pool. `None` for a file that is neither Matroska
+/// nor MP4, and for one that cannot be read
+async fn read_entries_or_covers(input: PathBuf) -> Option<ContainerRead> {
+    let read = tokio::task::spawn_blocking(move || match matroska::identify(&input) {
+        Ok(identity) => Some(ContainerRead::Matroska(identity)),
+        Err(_) => mp4_covers::covers(&input).map(ContainerRead::Mp4Covers),
+    });
+
+    read.await.ok().flatten()
 }
 
 /// The first frame of the `nth` video track, for bitstream analysis
@@ -239,24 +281,26 @@ fn video_tracks(tracks: &[Track]) -> usize {
 
 /// Builds a [`MediaInfo`] from raw tool outputs. `frames[n]` is the
 /// first-frame document of the `n`th video track, `rpus[n]` its first
-/// RPU NAL
+/// RPU NAL. `identity` is what a Matroska file says of itself, as JSON
 pub fn assemble(
     metadata: &[u8],
     frames: &[Option<&[u8]>],
-    mkvmerge: Option<&[u8]>,
+    identity: Option<&[u8]>,
     mediainfo: Option<&[u8]>,
     rpus: &[Option<&[u8]>],
 ) -> Result<MediaInfo, ProbeError> {
-    let ident = mkvmerge.and_then(parse_mkv_ident);
-    let mut info = parse(metadata, writing_app(ident.as_ref()))?;
-    enrich(&mut info, frames, ident, mediainfo, rpus);
+    let container_read = identity
+        .and_then(|json| serde_json::from_slice(json).ok())
+        .map(ContainerRead::Matroska);
+    let mut info = parse(metadata, writing_app(container_read.as_ref()))?;
+    enrich(&mut info, frames, container_read, mediainfo, rpus);
     Ok(info)
 }
 
 fn enrich(
     info: &mut MediaInfo,
     frames: &[Option<&[u8]>],
-    ident: Option<RawMkvIdent>,
+    container_read: Option<ContainerRead>,
     mediainfo: Option<&[u8]>,
     rpus: &[Option<&[u8]>],
 ) {
@@ -265,8 +309,14 @@ fn enrich(
             convert::attach_bitstream(&mut info.tracks, nth, frame);
         }
     }
-    if let Some(ident) = ident {
-        convert::attach_mkv_ident(info, ident);
+    match container_read {
+        Some(ContainerRead::Matroska(identity)) if info.container.is_matroska() => {
+            matroska_identity::attach_matroska_identity(info, &identity);
+        }
+        Some(ContainerRead::Mp4Covers(covers)) if info.container.is_mp4() => {
+            info.attachments = covers;
+        }
+        _ => {}
     }
     if let Some(raw) = mediainfo.and_then(parse_mediainfo) {
         convert::attach_mediainfo(&mut info.tracks, raw);
@@ -282,13 +332,12 @@ fn parse_mediainfo(json: &[u8]) -> Option<RawMediaInfo> {
     serde_json::from_slice(json).ok()
 }
 
-fn parse_mkv_ident(json: &[u8]) -> Option<RawMkvIdent> {
-    serde_json::from_slice(json).ok()
-}
-
-/// The Matroska file's writing application, as `mkvmerge -J` reports it
-fn writing_app(ident: Option<&RawMkvIdent>) -> Option<&str> {
-    ident?.container.properties.writing_application.as_deref()
+/// The Matroska file's writing application
+fn writing_app(container_read: Option<&ContainerRead>) -> Option<&str> {
+    match container_read? {
+        ContainerRead::Matroska(identity) => identity.writing_app.as_deref(),
+        ContainerRead::Mp4Covers(_) => None,
+    }
 }
 
 fn parse_first_frame(json: &[u8]) -> Option<RawFrame> {
@@ -317,11 +366,15 @@ fn parse(json: &[u8], writing_app: Option<&str>) -> Result<MediaInfo, ProbeError
         .iter_mut()
         .filter(|s| convert::statistics_stale(s, duration, writing_app))
         .for_each(convert::drop_statistics);
+    let mkvmerge_reads = mkvmerge::reads(raw.format.format_name.as_deref(), &raw.streams);
 
     Ok(MediaInfo {
-        container: raw.format.into(),
+        container: ContainerInfo {
+            mkvmerge_reads,
+            ..raw.format.into()
+        },
         // ffprobe presents attachments as streams, so we throw those away.
-        // `mkvmerge -J` will pick attachments up later.
+        // The container's own read picks attachments up later.
         tracks: raw
             .streams
             .into_iter()
@@ -543,43 +596,8 @@ mod tests {
         assert!(matches!(&info.tracks[0], Track::Video(_)));
         assert!(
             info.attachments.is_empty(),
-            "the collection comes from mkvmerge, not ffprobe"
+            "the collection comes from the container's own read, not ffprobe"
         );
-    }
-
-    #[test]
-    fn parses_mkv_ident() {
-        let json = r#"{
-            "identification_format_version": 20,
-            "container": {"type": "Matroska"},
-            "tracks": [
-                {"codec": "HEVC/H.265/MPEG-H", "id": 0, "type": "video",
-                 "properties": {"codec_id": "V_MPEGH/ISO/HEVC", "language": "und",
-                                "language_ietf": "und", "number": 1, "uid": 15640654146314211685}}
-            ],
-            "attachments": [
-                {"content_type": "image/jpeg", "description": "", "file_name": "cover.jpg",
-                 "id": 1, "properties": {"uid": 16220997372097956196}, "size": 86513}
-            ]
-        }"#;
-
-        let ident = parse_mkv_ident(json.as_bytes()).expect("parses");
-        assert_eq!(ident.identification_format_version, Some(20));
-        assert_eq!(ident.tracks.len(), 1);
-        assert_eq!(ident.tracks[0].id, Some(0));
-        assert_eq!(
-            ident.tracks[0].properties.uid,
-            Some(15_640_654_146_314_211_685)
-        );
-
-        let a = &ident.attachments[0];
-        assert_eq!(a.id, Some(1));
-        assert_eq!(a.file_name.as_deref(), Some("cover.jpg"));
-        assert_eq!(a.content_type.as_deref(), Some("image/jpeg"));
-        assert_eq!(a.size, Some(86_513));
-        assert_eq!(a.properties.uid, Some(16_220_997_372_097_956_196));
-
-        assert!(parse_mkv_ident(b"garbage").is_none());
     }
 
     #[test]
