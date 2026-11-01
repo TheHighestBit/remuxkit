@@ -164,7 +164,7 @@ fn fast_encoding(codec: VideoCodec, set: VideoIntents) -> VideoIntents {
     }
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic AV1 source,
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source,
 /// whose GOPs hide frames, is encoded to HEVC and to AV1, through the copy
 /// and through mkvmerge's route. Each job verifies clean. Each output's
 /// frames hold the source frames' RPUs and HDR10+, which extract to the
@@ -222,7 +222,7 @@ async fn an_av1_source_carries_its_metadata_into_either_codec_through_both_route
     }
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. An HEVC twin holds the
+/// Runs with MKVToolNix in tools/. An HEVC twin holds the
 /// RPUs and the HDR10+ of the synthetic AV1 source: x265's encode of the
 /// test pattern at the source's size and rate, given the source's RPU file
 /// and JSON. Each source is encoded to HEVC and to AV1 with an L5 edit. The
@@ -290,7 +290,7 @@ async fn an_hevc_twin_and_an_av1_source_carry_the_same_rpus_and_hdr10plus() {
     }
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic AV1 source is
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source is
 /// encoded to HEVC and to AV1 under each other intent the carry takes: its
 /// RPUs removed, its HDR10+ dropped, an L6 edit, the CM v4.0 blocks taken
 /// out, and RPUs generated from its HDR10+. Each job verifies clean, which
@@ -352,7 +352,7 @@ async fn each_intent_of_the_carry_works_from_an_av1_source() {
     }
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic AV1 source's
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source's
 /// HDR10+ starts on its third frame. The probe reads no HDR10+ off its first
 /// frame. Every shown frame of AV1 holds HDR10+ or none does, so an AV1
 /// encode writes none of it, through the copy and through mkvmerge's route.
@@ -424,7 +424,7 @@ fn with_hdr10plus_at_version_0(
     rewrite_metadata(unit, sequence, edits).unwrap()
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic AV1 source's
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source's
 /// HDR10+ is at application version 0, which the probe reads off its first
 /// frame. An extraction of it is refused. A plain encode into either codec
 /// loses it, with a warning that names the version. Each frame keeps its
@@ -480,7 +480,7 @@ async fn an_av1_source_whose_hdr10plus_is_at_version_0_loses_it_to_a_plain_encod
     }
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic AV1 source
+/// Runs with MKVToolNix in tools/. The synthetic AV1 source
 /// takes an RPU file of RPUs past the 512 bytes that ffmpeg's AV1 decoders
 /// read. The carry reads the source's units back alone, so into HEVC each
 /// job verifies clean, through the copy and through mkvmerge's route. The

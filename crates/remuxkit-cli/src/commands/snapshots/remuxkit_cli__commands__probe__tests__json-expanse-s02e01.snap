@@ -174,7 +174,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": 16,
         "profile": "DTS-HD MA",
-        "commercial": "DTS-HD Master Audio",
         "spatial": "None",
         "extended_surround": null,
         "dialnorm": null

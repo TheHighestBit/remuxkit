@@ -247,56 +247,6 @@ pub struct RawFrameSideData {
     pub mastering: RawMasteringDisplay,
 }
 
-/// Root of `mediainfo --Output=JSON` output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMediaInfo {
-    #[serde(default)]
-    pub media: RawMediaInfoMedia,
-}
-
-/// The media element of the MediaInfo output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMediaInfoMedia {
-    #[serde(default, rename = "track")]
-    pub tracks: Vec<RawMediaInfoTrack>,
-}
-
-/// One track element from the MediaInfo output
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMediaInfoTrack {
-    #[serde(rename = "@type")]
-    pub track_type: Option<String>, // "General", "Video", "Audio", "Text"
-    #[serde(
-        rename = "StreamOrder",
-        default,
-        deserialize_with = "de_from_str_lenient"
-    )]
-    pub stream_order: Option<u64>, // "1" (matches the ffprobe stream index; "0-1" for TS)
-    #[serde(rename = "Format_Commercial_IfAny")]
-    pub format_commercial: Option<String>, // "Dolby TrueHD with Dolby Atmos"
-    #[serde(rename = "Format_AdditionalFeatures")]
-    pub format_additional_features: Option<String>, // "16-ch", "XLL X"
-    #[serde(rename = "Format_Settings_Mode")]
-    pub format_settings_mode: Option<String>, // "Dolby Surround EX"
-    #[serde(default)]
-    pub extra: RawMediaInfoExtra,
-}
-
-/// Non-standard fields of a MediaInfo track element
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-pub struct RawMediaInfoExtra {
-    #[serde(
-        rename = "NumberOfDynamicObjects",
-        default,
-        deserialize_with = "de_from_str_lenient"
-    )]
-    pub dynamic_objects: Option<u32>, // "11"
-    #[serde(rename = "BedChannelConfiguration")]
-    pub bed_channels: Option<String>, // "LFE"
-    #[serde(default, deserialize_with = "de_from_str_lenient")]
-    pub dialnorm: Option<i8>, // "-31" (AC-3 and E-AC-3 only)
-}
-
 /// Represents the format element from the ffprobe output
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RawFormat {
@@ -1145,10 +1095,9 @@ pub struct AudioTrack {
     pub sample_rate: Option<u32>,
     pub bit_depth: Option<u8>, // from bits_per_raw_sample, which lossy codecs leave unset
     pub profile: Option<String>, // carries "Dolby TrueHD + Dolby Atmos" etc.
-    pub commercial: Option<String>, // "Dolby TrueHD with Dolby Atmos", from MediaInfo
-    pub spatial: SpatialAudio, // from MediaInfo
-    pub extended_surround: Option<ExtendedSurround>, // from MediaInfo
-    pub dialnorm: Option<i8>,  // dB, from MediaInfo, AC-3 and E-AC-3 only
+    pub spatial: SpatialAudio, // from the profile and the first frames
+    pub extended_surround: Option<ExtendedSurround>, // from the first frames
+    pub dialnorm: Option<i8>,  // dB, from the first frames, AC-3 and E-AC-3 only
 }
 
 impl AudioTrack {
@@ -1250,26 +1199,6 @@ where
         "N/A" | "" => Ok(None),
         v => v.parse().map(Some).map_err(serde::de::Error::custom),
     }
-}
-
-/// Like `de_from_str`, but an unparseable value degrades to `None` instead
-/// of failing the surrounding document. MediaInfo emits surprises like
-/// composite `"StreamOrder": "0-1"` for transport streams; one odd field
-/// must not silently discard the whole enrichment document
-fn de_from_str_lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: std::str::FromStr,
-{
-    let v: Option<MaybeStringly> = Option::deserialize(d)?;
-    let s = match v {
-        None => return Ok(None),
-        Some(MaybeStringly::Bool(b)) => b.to_string(),
-        Some(MaybeStringly::Num(n)) => n.to_string(),
-        Some(MaybeStringly::Str(s)) => s,
-    };
-
-    Ok(s.parse().ok())
 }
 
 /// Mainly for framerate, eg. "24000/1001"

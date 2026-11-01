@@ -114,7 +114,7 @@ fn planned_decodes(spec: &RemuxSpec, probe: &MediaInfo) -> Vec<DecodedStream> {
         .collect()
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. A synthetic AV1 source is
+/// Runs with MKVToolNix in tools/. A synthetic AV1 source is
 /// encoded to HEVC on the CPU, through the copy and through mkvmerge's
 /// route. The plan decodes its stream as AV1, which dav1d decodes. The job
 /// names the CPU, and verifies clean

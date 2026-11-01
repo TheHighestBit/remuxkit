@@ -49,7 +49,7 @@ fn probe_says_mkvmerge_reads(path: &str) -> Option<bool> {
     let shown = ["-show_streams", "-show_format", path];
     let args = [&["-v", "error", "-print_format", "json"][..], &shown].concat();
     let (metadata, _) = run_tool(&testing::ffprobe(), &args);
-    let info = probe::assemble(metadata.as_bytes(), &[], None, None, &[]).unwrap();
+    let info = probe::assemble(metadata.as_bytes(), &[], None, &[], &[]).unwrap();
 
     info.container.mkvmerge_reads
 }

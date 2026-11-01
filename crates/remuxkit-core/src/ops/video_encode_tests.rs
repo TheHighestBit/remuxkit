@@ -1567,7 +1567,7 @@ pub(super) fn assert_record_10_1(written: &MediaInfo, file: &Path, case: &str) {
     assert_eq!(held, Ok(false), "{case}: an RPU or HDR10+ in the av1C");
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic Dolby
+/// Runs with MKVToolNix in tools/. The synthetic Dolby
 /// Vision source is encoded to AV1 through a whole job, inside the copy.
 /// Each frame of the output holds its source frame's metadata. The record
 /// says 10.1, and the job verifies clean
@@ -1589,7 +1589,7 @@ async fn an_av1_encode_carries_dolby_vision_and_hdr10plus_through_a_whole_job() 
     assert_carried_synthetic_metadata(&output);
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic Dolby
+/// Runs with MKVToolNix in tools/. The synthetic Dolby
 /// Vision source is encoded to AV1. A sync on the tone sends the job
 /// through mkvmerge. mkvmerge takes the encode from a Matroska copy with
 /// the carried frames, which keeps ffmpeg's av1C and adds the record. The
@@ -1613,7 +1613,7 @@ async fn a_kept_av1_encode_through_mkvmerge_carries_dolby_vision_and_hdr10plus()
     assert_carried_synthetic_metadata(&output);
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic Dolby
+/// Runs with MKVToolNix in tools/. The synthetic Dolby
 /// Vision source is encoded to AV1 and extracted alone. The carry writes
 /// the IVF file, whose header names the track's frame rate and whose
 /// times count frames. The job verifies clean
@@ -1639,7 +1639,7 @@ async fn an_extracted_av1_encode_carries_dolby_vision_and_hdr10plus_into_ivf() {
     assert_eq!(times, frames);
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic Dolby
+/// Runs with MKVToolNix in tools/. The synthetic Dolby
 /// Vision source is encoded to AV1, kept and extracted. mkvmerge takes the
 /// track from the carry's Matroska copy, and the carry writes the IVF file
 /// beside it. Both hold the carried metadata, and the job verifies clean
@@ -1663,7 +1663,7 @@ async fn a_kept_and_extracted_av1_encode_carries_dolby_vision_and_hdr10plus_into
     assert_carried_synthetic_metadata(&ivf);
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic Dolby
+/// Runs with MKVToolNix in tools/. The synthetic Dolby
 /// Vision source's video starts two frames after 0, as a source whose
 /// leading frames no decoder shows does. Its AV1 encode is extracted alone,
 /// and kept and extracted, where the carry writes the IVF file beside its
@@ -1700,7 +1700,7 @@ async fn an_av1_encode_that_starts_after_0_is_extracted_alike_alone_and_kept() {
     );
 }
 
-/// Runs with MKVToolNix and MediaInfo in tools/. The synthetic Dolby
+/// Runs with MKVToolNix in tools/. The synthetic Dolby
 /// Vision source's DefaultDuration is rounded to 42 ms, which declares
 /// 500/21. Its AV1 encode, kept and extracted, gets the IVF file of the
 /// encode extracted alone: a rate its frames lie on at one frame per step,

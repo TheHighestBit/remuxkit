@@ -125,7 +125,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": 24,
         "profile": null,
-        "commercial": null,
         "spatial": "None",
         "extended_surround": null,
         "dialnorm": null
@@ -161,7 +160,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": 24,
         "profile": null,
-        "commercial": null,
         "spatial": "None",
         "extended_surround": null,
         "dialnorm": null
@@ -197,7 +195,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": 24,
         "profile": null,
-        "commercial": null,
         "spatial": "None",
         "extended_surround": null,
         "dialnorm": null
@@ -233,7 +230,6 @@ expression: json_report(&info)
         "sample_rate": 48000,
         "bit_depth": 16,
         "profile": null,
-        "commercial": null,
         "spatial": "None",
         "extended_surround": null,
         "dialnorm": null

@@ -2,6 +2,7 @@ use std::path::Path;
 
 use super::{TOOL_TIMEOUT, absolute_input, output_within};
 use crate::error::{AvError, ProbeError};
+use crate::probe::SpatialAudio;
 use crate::tools::Tools;
 
 /// Run ffprobe with `args` on `input`, returning its stdout. Non-zero
@@ -132,6 +133,20 @@ pub(crate) fn names_matroska_codec(codec_id: &str, codec_name: &str) -> bool {
     known.is_none_or(|(_, names)| names.iter().any(|name| codec_name.starts_with(name)))
 }
 
+/// What ffprobe's profile of an audio track says of its spatial audio. A
+/// profile that names Atmos gives no objects or bed. "DTS-HD MA + DTS:X"
+/// and "DTS-HD MA + DTS:X IMAX" name DTS:X
+pub(crate) fn spatial_audio_of_profile(profile: Option<&str>) -> SpatialAudio {
+    match profile {
+        Some(profile) if profile.contains("Atmos") => SpatialAudio::Atmos {
+            objects: None,
+            bed: None,
+        },
+        Some(profile) if profile.contains("DTS:X") => SpatialAudio::DtsX,
+        _ => SpatialAudio::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +160,25 @@ mod tests {
         let empty = parse_error(b"not json at all");
         assert_eq!(empty.code, None);
         assert_eq!(empty.string, None);
+    }
+
+    #[test]
+    fn the_profile_names_atmos_and_dts_x() {
+        let atmos = SpatialAudio::Atmos {
+            objects: None,
+            bed: None,
+        };
+        let cases = [
+            (None, SpatialAudio::None),
+            (Some("DTS-HD MA"), SpatialAudio::None),
+            (Some("DTS-HD MA + DTS:X"), SpatialAudio::DtsX),
+            (Some("DTS-HD MA + DTS:X IMAX"), SpatialAudio::DtsX),
+            (Some("Dolby TrueHD + Dolby Atmos"), atmos.clone()),
+            (Some("Dolby Digital Plus + Dolby Atmos"), atmos),
+        ];
+
+        for (profile, expected) in cases {
+            assert_eq!(spatial_audio_of_profile(profile), expected, "{profile:?}");
+        }
     }
 }

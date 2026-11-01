@@ -21,7 +21,7 @@ fn tool_path(name: &str) -> PathBuf {
     if file.is_file() { file } else { name.into() }
 }
 
-/// `None` (skip the test) when MKVToolNix or MediaInfo cannot be launched.
+/// `None` (skip the test) when MKVToolNix cannot be launched.
 /// A linked tool that does not start fails the test
 async fn available() -> Option<Tools> {
     let tools = Tools {
@@ -30,7 +30,6 @@ async fn available() -> Option<Tools> {
         mkvmerge: tool_path("mkvmerge"),
         mkvpropedit: tool_path("mkvpropedit"),
         mkvextract: tool_path("mkvextract"),
-        mediainfo: tool_path("mediainfo"),
         decode_on: DecodeOn::Default,
         encode_gpus: BTreeMap::new(),
     };

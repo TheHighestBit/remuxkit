@@ -701,8 +701,7 @@ mod tests {
     }
 
     /// The tools of a test that runs a whole job on a synthetic source,
-    /// which decodes on the CPU. `None` without MKVToolNix and MediaInfo in
-    /// tools/
+    /// which decodes on the CPU. `None` without MKVToolNix in tools/
     pub(super) fn whole_job_tools() -> Option<Tools> {
         let tools = Tools {
             // a synthetic source is smaller than a hardware decoder takes.
@@ -712,7 +711,7 @@ mod tests {
             ..dev_tools()
         };
 
-        (tools.mkvmerge.is_file() && tools.mediainfo.is_file()).then_some(tools)
+        tools.mkvmerge.is_file().then_some(tools)
     }
 
     /// Writes `source.mkv` into `dir` and returns its path. Its video is the
