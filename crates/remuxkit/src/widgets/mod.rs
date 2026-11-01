@@ -12,7 +12,7 @@ mod stop_tests;
 use std::time::Duration;
 
 use iced::widget::text::Wrapping;
-use iced::widget::{Button, button, container, row, space, text, tooltip};
+use iced::widget::{Button, button, container, row, space, stack, text, tooltip};
 use iced::{Center, Color, Fill, Padding, Shrink};
 
 pub use cover::cover;
@@ -102,16 +102,28 @@ pub fn hinted<'a, Message: 'a>(
     floating(body.into(), hint.into())
 }
 
-/// `tip` in its box under `body` while the pointer rests on it
+/// `tip` in its box under `body` while the pointer rests on it. The box is
+/// drawn over a list open under `body`
 fn floating<'a, Message: 'a>(
     body: Element<'a, Message>,
     tip: Element<'a, Message>,
 ) -> Element<'a, Message> {
+    let tip = container(tip).padding(8).style(theme::container::tooltip);
+    // a stack draws each child after its first in a layer of its own. In a
+    // shared layer, the list's text is drawn over the tooltip's box. The
+    // layer must clip to the stack, since the tooltip draws it in an endless
+    // viewport, and a layer that large loses its text. The stack leaves room
+    // for the box's shadow
+    let shadow = theme::float_shadow();
+    let room = shadow.blur_radius + shadow.offset.y;
+    let tip = stack![container(tip).padding(room)]
+        .push_under(space())
+        .clip(true);
+
     tooltip(body, tip, tooltip::Position::Bottom)
-        .gap(4)
-        .padding(8)
+        .gap(4.0 - room)
+        .padding(0)
         .delay(Duration::from_millis(200))
-        .style(theme::container::tooltip)
         .into()
 }
 
