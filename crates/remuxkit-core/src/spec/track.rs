@@ -149,7 +149,9 @@ impl std::fmt::Debug for TrackRef {
 }
 
 /// The per-track flags a selection can set, one mkvmerge option each
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum TrackFlag {
     Default,
     Forced,

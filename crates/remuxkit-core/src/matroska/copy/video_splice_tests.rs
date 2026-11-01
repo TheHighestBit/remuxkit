@@ -39,6 +39,7 @@ fn replacing_the_video_with(mappings: Vec<BlockAdditionMapping>) -> CopyEdits {
         uid: Some(uid(VIDEO)),
         derived: false,
         mappings,
+        ..Default::default()
     };
     let mut edits = kept(&[2, 3], &[]);
     edits.tracks.insert(0, OutputTrack::Spliced(spliced));
@@ -472,6 +473,7 @@ fn each_keyframe_of_a_spliced_video_track_gets_a_cue_point() {
         uid: Some(uid(2)),
         derived: false,
         mappings: Vec::new(),
+        ..Default::default()
     };
     let mut edits = replacing_the_video();
     edits.tracks[1] = OutputTrack::Spliced(spliced_audio);
@@ -533,6 +535,7 @@ fn an_hevc_stream_that_ffmpeg_made_is_spliced_into_a_file_that_mkvmerge_made() {
         uid: Some(video.uid),
         derived: false,
         mappings: Vec::new(),
+        ..Default::default()
     };
     edits.tracks[0] = OutputTrack::Spliced(replaced);
     let mut copier = Copier::open(Path::new(&input), Path::new(&output), edits).unwrap();

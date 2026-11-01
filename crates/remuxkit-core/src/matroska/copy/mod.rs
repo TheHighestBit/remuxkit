@@ -1,3 +1,6 @@
+mod attachments;
+#[cfg(test)]
+mod edits_tests;
 #[cfg(test)]
 mod video_splice_tests;
 
@@ -7,6 +10,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::attachments::AttachmentEdits;
 use super::ebml::{
     Child, Header, Rebuilt, child, children, first_child, read_uint, read_vint, rebuild,
     rebuild_to_end, uint_child, vint_length, write_element, write_uint, write_uint_like,
@@ -16,7 +20,7 @@ use super::feed::{FeedPart, write_feed_cluster, write_feed_start};
 use super::flac::FlacTotals;
 use super::id::{self, Id};
 use super::index::{CuedBlock, Cues, Found, SEEK_HEAD_SPAN, listed, seek_entries, write_seek_head};
-use super::info::InfoFields;
+use super::info::{self, BlockSpan, InfoFields, InfoWritten};
 use super::splice::{
     EncodedBlock, Placed, PlacementQueue, SplicedBlock, SplicedInto, cluster_at_or_before,
     cluster_in_reach, retimed, write_spliced,
@@ -24,6 +28,8 @@ use super::splice::{
 use super::tags::{Statistics, TagEdits, Tags};
 use super::tracks::{OutputTrack, TrackSet, codec_private};
 use super::{Error, Frame, FrameBuf};
+use crate::spec::Edit;
+use attachments::SourceAttachments;
 
 /// The input is read and the output written through buffers this big
 const BUFFER: usize = 1 << 20;
@@ -95,6 +101,9 @@ pub(crate) struct CopyEdits {
     /// out beside their feed. A carry reads the metadata of each frame
     pub(crate) carried: Vec<u64>,
     pub(crate) drop_chapters: bool,
+    pub(crate) title: Edit<String>,
+    /// `None` keeps the source's attachments as they are, where they are
+    pub(crate) attachments: Option<AttachmentEdits>,
 }
 
 /// A block of a rewritten track, handed out for its frame to be replaced
@@ -241,8 +250,12 @@ pub(crate) struct Copier {
     segment_end: Option<u64>,
     ended: bool,
     info: InfoFields,
+    info_written: Option<InfoWritten>,
     tracks: TrackSet,
     drop_chapters: bool,
+    /// `None` when the copy keeps the source's attachments as they are
+    attachments: Option<AttachmentEdits>,
+    source_attachments: SourceAttachments,
     /// How a message names each fed track, by its input number
     names: BTreeMap<u64, String>,
     /// The fed tracks whose frames go out with their feed parts
@@ -262,6 +275,8 @@ pub(crate) struct Copier {
     tags: Tags,
     /// Of the rewritten tracks, by source number
     statistics: HashMap<u64, Statistics>,
+    /// When the output's blocks start and end
+    span: BlockSpan,
     /// Of each spliced track, by its UID
     spliced: HashMap<u64, SplicedCounts>,
     /// The encodes, each by the source track it reads
@@ -321,6 +336,12 @@ impl Copier {
             .map(|from| (from, EncodeState::default()))
             .collect();
         let mut input = BufReader::with_capacity(BUFFER, File::open(input)?);
+        let mut source_attachments = SourceAttachments::default();
+        if edits.attachments.is_some() {
+            source_attachments = SourceAttachments::find(&mut input)?;
+            input.seek(SeekFrom::Start(0))?;
+        }
+
         let mut output = BufWriter::with_capacity(BUFFER, File::create(output_path)?);
 
         let header = Header::read(&mut input)?
@@ -352,9 +373,15 @@ impl Copier {
             segment_start,
             segment_end: segment.size.map(|size| segment_start + size),
             ended: false,
-            info: InfoFields::new()?,
+            info: InfoFields {
+                title: edits.title,
+                ..InfoFields::new()?
+            },
+            info_written: None,
             tracks,
             drop_chapters: edits.drop_chapters,
+            attachments: edits.attachments,
+            source_attachments,
             names: edits.names,
             carried: edits.carried,
             met: Vec::new(),
@@ -366,6 +393,7 @@ impl Copier {
             cues: Cues::default(),
             tags: Tags::default(),
             statistics,
+            span: BlockSpan::default(),
             spliced: HashMap::new(),
             encodes,
             feed_parts: Vec::new(),
@@ -682,6 +710,7 @@ impl Copier {
             duration = lasts;
         }
         counts.statistics.add(time, duration, frame.len() as u64);
+        self.span.add(time, duration);
 
         Ok(())
     }
@@ -746,9 +775,18 @@ impl Copier {
         let rewritten = (self.statistics.iter())
             .filter_map(|(number, statistics)| Some((self.tracks.uid(*number)?, *statistics)));
         let spliced = (self.spliced.iter()).map(|(uid, counts)| (*uid, counts.statistics));
+        if self.attachments.is_some() && !self.source_attachments.placed {
+            return Err(Error::Format(
+                "the source has no Tracks to put the attachments after".to_owned(),
+            ));
+        }
+
+        let attachment_uids: Option<HashSet<u64>> =
+            (self.attachments.as_ref()).map(|edits| edits.kept.iter().copied().collect());
         let edits = TagEdits {
             output_uids: self.tracks.uids(),
             drop_chapters: self.drop_chapters,
+            attachment_uids: attachment_uids.as_ref(),
             statistics: rewritten.chain(spliced).collect(),
             spliced: self.tracks.spliced_uids(),
             date: self.info.date,
@@ -760,6 +798,10 @@ impl Copier {
         }
 
         self.write_spliced_tracks()?;
+        if let Some(written) = &self.info_written {
+            let scale = self.timestamp_scale;
+            written.write_again(&mut self.output, &self.info, &self.span, scale)?;
+        }
 
         let mut seek_head = Vec::new();
         write_seek_head(&mut seek_head, &self.listed, self.seek_head_crc)?;
@@ -870,6 +912,9 @@ impl Copier {
                 }
                 id::SEEK_HEAD => self.skip(header)?,
                 id::CUES => self.cues_met(header, at)?,
+                id::ATTACHMENTS if self.attachments.is_some() => {
+                    self.attachments_met(header, at)?
+                }
                 id::TAGS => {
                     let data = read_data(&mut self.input, header)?;
                     self.tags.read(header, &data)?;
@@ -1028,13 +1073,15 @@ impl Copier {
             id::TRACKS => {
                 let video = self.tracks.spliced_video_count() as u64;
                 let audio = self.tracks.spliced_count() as u64 - video;
-                let spliced_room = SPLICED_AUDIO_ROOM * audio + SPLICED_VIDEO_ROOM * video;
+                let spliced_room = SPLICED_AUDIO_ROOM * audio
+                    + SPLICED_VIDEO_ROOM * video
+                    + self.tracks.spliced_edits_len();
                 let room = self.room(ROOM + spliced_room)?;
                 if let Some(written) = &mut self.tracks_written {
                     written.reserved += room;
                 }
 
-                Ok(())
+                self.place_attachments()
             }
             _ => Ok(()),
         }
@@ -1508,14 +1555,21 @@ impl Copier {
                         found.push((block, at));
                     }
                     let frame = cluster.frames.get(&child.at).map(Vec::as_slice);
-                    if let Some(statistics) = self.statistics.get_mut(&head.track) {
-                        let duration = match block_duration(&child)? {
-                            Some(ticks) => Duration::from_nanos(ticks * scale),
-                            None => self.tracks.default_duration(head.track),
-                        };
-                        let bytes = frame.unwrap_or(&data[head.length..]).len();
-                        let time = Duration::from_nanos(time * scale);
-                        statistics.add(time, duration, bytes as u64);
+                    // a time past the end of time leaves the block uncounted
+                    let starts = time.checked_mul(scale).map(Duration::from_nanos);
+                    let lasts = match block_duration(&child)? {
+                        Some(ticks) => ticks.checked_mul(scale).map(Duration::from_nanos),
+                        None => {
+                            let frames = laced_frames(data, &head);
+                            self.tracks.default_duration(head.track).checked_mul(frames)
+                        }
+                    };
+                    if let (Some(starts), Some(lasts)) = (starts, lasts) {
+                        self.span.add(starts, lasts);
+                        if let Some(statistics) = self.statistics.get_mut(&head.track) {
+                            let bytes = frame.unwrap_or(&data[head.length..]).len();
+                            statistics.add(starts, lasts, bytes as u64);
+                        }
                     }
 
                     let removed = self.tracks.removed_additions(head.track);
@@ -1560,7 +1614,18 @@ impl Copier {
         self.note(header.id);
         let mut bytes = Vec::new();
         match header.id {
-            id::INFO => self.info.write(&mut bytes, header, data)?,
+            id::INFO => {
+                // the Duration counted at the end goes into these bytes
+                let duration = info::duration(data)?;
+                self.info.write(&mut bytes, header, data, duration)?;
+                self.info_written = Some(InfoWritten {
+                    header,
+                    data: data.to_vec(),
+                    at: self.written,
+                    length: bytes.len(),
+                    duration,
+                });
+            }
             id::TRACKS => {
                 self.tracks.write_tracks(&mut bytes, header, data, None)?;
                 if let Some(written) = &mut self.tracks_written {
@@ -1769,6 +1834,15 @@ fn refuse_laced(head: &BlockHead) -> Result<(), Error> {
     Ok(())
 }
 
+/// How many frames a block holds. A laced block says so in the byte after
+/// its head
+fn laced_frames(data: &[u8], head: &BlockHead) -> u32 {
+    match head.laced() {
+        false => 1,
+        true => (data.get(head.length)).map_or(1, |count| u32::from(*count) + 1),
+    }
+}
+
 /// The time in ticks and the frame of each of `blocks`, the blocks of one
 /// track in a cluster at `timestamp`. A laced block fails
 fn carried_frames(timestamp: u64, blocks: &[Child]) -> Result<Vec<(u64, FrameBuf)>, Error> {
@@ -1905,21 +1979,29 @@ mod tests {
 
     /// The tracks the builder files have. Most of the files have no Tracks,
     /// so the UIDs go unchecked
-    const ALL: [u64; 3] = [1, 2, 3];
+    pub(super) const ALL: [u64; 3] = [1, 2, 3];
+
+    /// Gives `copier` the SegmentUUID and the date of `info_fields`
+    fn fix_info_fields(copier: &mut Copier) {
+        let fields = info_fields();
+        copier.info.segment_uuid = fields.segment_uuid;
+        copier.info.date = fields.date;
+    }
 
     /// What the copies in these tests write into Info
     fn info_fields() -> InfoFields {
         InfoFields {
             segment_uuid: [7; 16],
             date: std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000),
+            title: Edit::Keep,
         }
     }
 
     /// A copy made in a test, and what the checker confirmed of it
     pub(super) struct Copied {
         pub(super) bytes: Vec<u8>,
-        warnings: Vec<String>,
-        checked: Checked,
+        pub(super) warnings: Vec<String>,
+        pub(super) checked: Checked,
     }
 
     /// `input` copied, each block of `rewritten` replaced by what `rewrite`
@@ -1947,7 +2029,7 @@ mod tests {
 
     /// `input` copied with `edits`, each frame given back as `copy_late`
     /// does, with its warnings. Every copy passes the checker
-    fn copied(
+    pub(super) fn copied(
         input: &[u8],
         edits: CopyEdits,
         late: impl Fn(u64) -> usize,
@@ -1958,7 +2040,7 @@ mod tests {
         fs::write(&from, input).unwrap();
 
         let mut copier = Copier::open(&from, &to, edits)?;
-        copier.info = info_fields();
+        fix_info_fields(&mut copier);
         let mut waiting: HashMap<u64, VecDeque<(u64, FrameBuf)>> = HashMap::new();
         while let Some(block) = copier.next()? {
             let track = block.track;
@@ -2010,6 +2092,7 @@ mod tests {
                 rewritten: rewritten.contains(&number),
                 mappings: MappingEdits::default(),
                 codec_private: CodecPrivateEdit::Keep,
+                ..Default::default()
             })
         });
         CopyEdits {
@@ -2018,6 +2101,7 @@ mod tests {
             names: BTreeMap::new(),
             carried: Vec::new(),
             drop_chapters: false,
+            ..Default::default()
         }
     }
 
@@ -2056,7 +2140,7 @@ mod tests {
     }
 
     /// The IDs of `file`'s top-level elements
-    fn top_level(file: &[u8]) -> Vec<Id> {
+    pub(super) fn top_level(file: &[u8]) -> Vec<Id> {
         let elements = children(segment(file)).unwrap();
         elements.iter().map(|e| e.header.id).collect()
     }
@@ -2262,7 +2346,7 @@ mod tests {
     }
 
     /// Tracks 1 to 3, as `clusters` has them
-    fn three_tracks() -> Element {
+    pub(super) fn three_tracks() -> Element {
         let entries = ALL.iter().map(|&n| track_entry(n, uid(n), Vec::new()));
         Element::Master(id::TRACKS, entries.collect())
     }
@@ -2279,7 +2363,7 @@ mod tests {
 
     /// Video on track 1, a BlockGroup among it, audio on track 2, and two
     /// subtitles of track 3 at one time
-    fn clusters() -> Vec<Element> {
+    pub(super) fn clusters() -> Vec<Element> {
         vec![
             cluster(
                 0,
@@ -2977,7 +3061,7 @@ mod tests {
 
     /// An encoded stream of two blocks: 5 bytes at 0 ms, and 7 bytes at
     /// 32 ms that last 32 ms
-    fn two_blocks() -> Vec<u8> {
+    pub(super) fn two_blocks() -> Vec<u8> {
         let duration = vec![Element::uint(id::BLOCK_DURATION, 32)];
         encoded(vec![cluster(
             0,
@@ -2991,7 +3075,7 @@ mod tests {
     /// `input` copied with `edits`, with `stream` spliced in as the
     /// encoded stream of track 2. The copy reads every cluster of the input
     /// before the stream's first block comes
-    fn copied_with_an_encode(
+    pub(super) fn copied_with_an_encode(
         input: &[u8],
         edits: CopyEdits,
         stream: &[u8],
@@ -3013,7 +3097,7 @@ mod tests {
         fs::write(&source, input).unwrap();
 
         let mut copier = Copier::open(&source, &to, edits)?;
-        copier.info = info_fields();
+        fix_info_fields(&mut copier);
         assert_eq!(copier.next()?, None, "no track is rewritten");
         splice_stream(&mut copier, from, stream)?;
         let warnings = copier.finish()?;
@@ -3047,13 +3131,14 @@ mod tests {
 
     /// The edits that keep `order`, with track 1 of the encode of track 2
     /// at place `at`. It replaces track 2, or is derived from it
-    fn kept_with_spliced(order: &[u64], at: usize, derived: bool) -> CopyEdits {
+    pub(super) fn kept_with_spliced(order: &[u64], at: usize, derived: bool) -> CopyEdits {
         let spliced = SplicedTrack {
             from: 2,
             number: 1,
             uid: (!derived).then(|| uid(2)),
             derived,
             mappings: Vec::new(),
+            ..Default::default()
         };
         let mut edits = kept(order, &[]);
         edits.tracks.insert(at, OutputTrack::Spliced(spliced));
@@ -3947,6 +4032,7 @@ mod tests {
             uid: Some(audio.uid),
             derived: false,
             mappings: Vec::new(),
+            ..Default::default()
         };
         edits.tracks[1] = OutputTrack::Spliced(replaced);
         let mut copier = Copier::open(Path::new(&input), Path::new(&output), edits).unwrap();
@@ -4001,6 +4087,7 @@ mod tests {
                 rewritten: rewritten.contains(&number),
                 mappings: MappingEdits::default(),
                 codec_private: CodecPrivateEdit::Keep,
+                ..Default::default()
             })
         });
         CopyEdits {
@@ -4009,6 +4096,7 @@ mod tests {
             names: BTreeMap::new(),
             carried: Vec::new(),
             drop_chapters: false,
+            ..Default::default()
         }
     }
 

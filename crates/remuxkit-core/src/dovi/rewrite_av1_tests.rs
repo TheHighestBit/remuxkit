@@ -102,6 +102,7 @@ fn converting_copy(
                 true => codec_private,
                 false => CodecPrivateEdit::Keep,
             },
+            ..Default::default()
         })
     };
 

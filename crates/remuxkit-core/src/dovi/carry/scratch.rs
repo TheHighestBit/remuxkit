@@ -235,6 +235,7 @@ fn copy_av1_matroska(
             max_block_addition_id: (!mappings.is_empty()).then_some(1),
         },
         codec_private: CodecPrivateEdit::Keep,
+        ..Default::default()
     };
     let edits = CopyEdits {
         tracks: vec![OutputTrack::Kept(kept)],

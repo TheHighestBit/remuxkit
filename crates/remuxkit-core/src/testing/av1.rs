@@ -192,6 +192,7 @@ pub(crate) fn copy_rewriting_av1_frames(
         rewritten: true,
         mappings,
         codec_private: CodecPrivateEdit::Keep,
+        ..Default::default()
     };
     let edits = CopyEdits {
         tracks: vec![OutputTrack::Kept(kept)],

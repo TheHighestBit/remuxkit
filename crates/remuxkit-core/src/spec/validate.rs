@@ -18,13 +18,18 @@ use super::{
 use crate::backends::{mkvextract, mkvmerge};
 use crate::changes::{Change, changes};
 use crate::dovi;
-use crate::languages;
+use crate::languages::{LanguageTag, TagError};
 use crate::ops;
 use crate::plan::PlanContext;
 use crate::probe::{
     AudioTrack, ContainerInfo, DvProfile, HdrFormat, HdrMetadataFile, MediaInfo, RpuInfo,
     TrackCommon, TrackKind, VideoTrack, pix_fmt_bit_depth,
 };
+
+/// The largest file an attachment takes. ffmpeg reads a larger binary
+/// element as damaged, and then finds the output's tracks twice
+/// (`libavformat/matroskadec.c:1271`)
+const MAX_ATTACHED_FILE: u64 = 256 << 20;
 
 /// A problem with a [`RemuxSpec`]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
@@ -44,8 +49,12 @@ pub enum SpecError {
     #[error("track {track} is selected more than once")]
     DuplicateTrack { track: TrackRef },
 
-    #[error("track {track}: `{tag}` is not a language tag")]
-    InvalidLanguage { track: TrackRef, tag: String },
+    #[error("track {track}: `{tag}` is not a language tag: {reason}")]
+    InvalidLanguage {
+        track: TrackRef,
+        tag: String,
+        reason: TagError,
+    },
 
     #[error(
         "track {track} was selected as {spec}, but the source has {probed}; \
@@ -81,6 +90,14 @@ pub enum SpecError {
 
     #[error("`{}` cannot be attached: {reason}", path.display())]
     AttachUnreadable { path: PathBuf, reason: &'static str },
+
+    #[error(
+        "`{}` is {}, too large to attach: an attached file takes {} at most",
+        path.display(),
+        crate::probe::display::format_size(*size),
+        crate::probe::display::format_size(MAX_ATTACHED_FILE)
+    )]
+    AttachTooLarge { path: PathBuf, size: u64 },
 
     #[error("mkvmerge cannot read `{}`", path.display())]
     NotForMkvmerge { path: PathBuf },
@@ -714,11 +731,12 @@ impl RemuxSpec {
                 continue;
             }
             if let Some(tag) = &t.language
-                && !languages::is_valid_tag(tag)
+                && let Err(reason) = LanguageTag::parse(tag)
             {
                 errors.push(SpecError::InvalidLanguage {
                     track,
                     tag: tag.clone(),
+                    reason,
                 });
             }
             // `EncodeHevcInWebm` checks a video encode
@@ -784,15 +802,20 @@ impl RemuxSpec {
                     }
                 }
                 AttachmentSelection::Attach { path, .. } => {
-                    let unreadable = match std::fs::metadata(path) {
+                    let metadata = std::fs::metadata(path);
+                    let unreadable = match &metadata {
                         Err(_) => Some("it does not exist"),
                         Ok(m) if m.is_dir() => Some("it is a folder"),
                         Ok(m) if m.len() == 0 => Some("it is empty"),
                         Ok(_) => None,
                     };
+                    let size = metadata.map_or(0, |m| m.len());
                     if let Some(reason) = unreadable {
                         let path = path.clone();
                         errors.push(SpecError::AttachUnreadable { path, reason });
+                    } else if size > MAX_ATTACHED_FILE {
+                        let path = path.clone();
+                        errors.push(SpecError::AttachTooLarge { path, size });
                     } else if attached.iter().any(|p| same_path(p, path)) {
                         errors.push(SpecError::DuplicateAttach { path: path.clone() });
                     } else {
@@ -2025,6 +2048,22 @@ mod tests {
         assert_eq!(
             empty.validate(&plan_context(&info)),
             Err(vec![SpecError::NoTracksSelected])
+        );
+    }
+
+    #[test]
+    fn a_language_names_registered_subtags() {
+        let info = info(vec![audio(0, None), audio(1, None)]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+        spec.tracks[0].language = Some("gsw".to_owned());
+        spec.tracks[1].language = Some("en-UK".to_owned());
+        assert_eq!(
+            spec.validate(&plan_context(&info)),
+            Err(vec![SpecError::InvalidLanguage {
+                track: TrackRef::input(1),
+                tag: "en-UK".to_owned(),
+                reason: TagError::UnknownRegion("UK".to_owned()),
+            }])
         );
     }
 

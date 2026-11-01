@@ -24,6 +24,7 @@ pub(crate) const INFO: Id = 0x1549A966;
 pub(crate) const SEGMENT_UUID: Id = 0x73A4;
 pub(crate) const TIMESTAMP_SCALE: Id = 0x2AD7B1;
 pub(crate) const TITLE: Id = 0x7BA9;
+pub(crate) const DURATION: Id = 0x4489;
 pub(crate) const MUXING_APP: Id = 0x4D80;
 pub(crate) const WRITING_APP: Id = 0x5741;
 pub(crate) const DATE_UTC: Id = 0x4461;

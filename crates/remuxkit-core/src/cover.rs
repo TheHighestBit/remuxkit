@@ -8,11 +8,19 @@ use imagesize::{ImageError, ImageType};
 /// square image, `cover_land` for a landscape one
 const RESERVED_STEMS: [&str; 4] = ["cover", "cover_land", "small_cover", "small_cover_land"];
 
+/// The picture formats a cover takes, each with its extension and its MIME
+/// type
+const PICTURES: [(ImageType, &str, &str); 2] = [
+    (ImageType::Jpeg, "jpg", "image/jpeg"),
+    (ImageType::Png, "png", "image/png"),
+];
+
 /// The slot a reserved cover name fills: `cover` for `cover.jpg` and
 /// `cover.png` alike, `cover_land` for the landscape pair
 pub fn cover_slot(filename: &str) -> Option<&str> {
     let (stem, ext) = filename.rsplit_once('.')?;
-    (RESERVED_STEMS.contains(&stem) && matches!(ext, "jpg" | "png")).then_some(stem)
+    let picture = PICTURES.iter().any(|(_, picture, _)| *picture == ext);
+    (RESERVED_STEMS.contains(&stem) && picture).then_some(stem)
 }
 
 /// Whether an attachment named `filename` shows as cover art
@@ -23,11 +31,17 @@ pub fn is_cover_name(filename: &str) -> bool {
 /// The MIME type a reserved cover name stands for.
 pub fn cover_mime(filename: &str) -> Option<&'static str> {
     cover_slot(filename)?;
-    match filename.rsplit_once('.')?.1 {
-        "jpg" => Some("image/jpeg"),
-        "png" => Some("image/png"),
-        _ => None,
-    }
+    let ext = filename.rsplit_once('.')?.1;
+    let picture = PICTURES.iter().find(|(_, picture, _)| *picture == ext);
+    picture.map(|(.., mime)| *mime)
+}
+
+/// The MIME type of the JPEG or the PNG that `bytes` start. `None` for
+/// anything else
+pub fn picture_mime(bytes: &[u8]) -> Option<&'static str> {
+    let format = imagesize::image_type(bytes).ok()?;
+    let picture = PICTURES.iter().find(|(picture, ..)| *picture == format);
+    picture.map(|(.., mime)| *mime)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -70,14 +84,11 @@ pub fn cover_name(path: &Path) -> Result<String, CoverError> {
     let fail = |e| CoverError::from_imagesize(path, e);
 
     let format = imagesize::reader_type(&mut reader).map_err(fail)?;
-    let ext = match format {
-        ImageType::Jpeg => "jpg",
-        ImageType::Png => "png",
-        _ => {
-            return Err(CoverError::NotAnImage {
-                path: path.to_owned(),
-            });
-        }
+    let picture = PICTURES.iter().find(|(picture, ..)| *picture == format);
+    let Some((_, ext, _)) = picture else {
+        return Err(CoverError::NotAnImage {
+            path: path.to_owned(),
+        });
     };
 
     let size = format.reader_size(&mut reader).map_err(fail)?;
