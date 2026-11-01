@@ -11,3 +11,5 @@ COPYING text eol=lf
 # the decode trials' clips are bytes include_bytes! embeds as they are
 *.hevc binary
 *.ivf binary
+# the extraction goldens are compared byte for byte
+crates/remuxkit-core/src/matroska/extract/goldens/** binary

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use hevc_parser::hevc::{NAL_AUD, NAL_PPS, NAL_SPS, NAL_VPS};
+use hevc_parser::hevc::{NAL_AUD, NAL_PPS, NAL_SEI_PREFIX, NAL_SPS, NAL_VPS};
 use matroska_demuxer::{DemuxError, Frame, MatroskaFile, TrackEntry, TrackType};
 
 use super::convert::{Pass, Summary};
@@ -451,27 +451,32 @@ fn demux(error: DemuxError, file: &File, len: u64) -> Failure {
     }
 }
 
-/// What the pass needs from the HEVC decoder configuration record
+/// What the passes and the extraction need from the HEVC decoder
+/// configuration record
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Record {
+pub(crate) struct Record {
     /// Bytes in front of every NAL unit of a block
-    pub(super) length_size: usize,
+    pub(crate) length_size: usize,
     /// The VPS, SPS and PPS of the record's arrays
-    pub(super) parameter_sets: Vec<NalBuf>,
+    pub(crate) parameter_sets: Vec<NalBuf>,
+    pub(crate) prefix_seis: Vec<NalBuf>,
 }
 
 impl Record {
-    pub(super) fn parse(hvcc: &[u8]) -> Result<Record, Failure> {
+    pub(crate) fn parse(hvcc: &[u8]) -> Result<Record, Failure> {
         let length_size = usize::from(hvcc.get(21).ok_or_else(truncated)? & 3) + 1;
         let (arrays, _) = hvcc_arrays(hvcc)?;
-        let parameter_sets = (arrays.iter())
-            .filter(|array| matches!(array.kind(), NAL_VPS | NAL_SPS | NAL_PPS))
-            .flat_map(|array| array.nals.iter().map(|nal| nal.to_vec()))
-            .collect();
+        let of_kinds = |kinds: &[u8]| -> Vec<NalBuf> {
+            (arrays.iter())
+                .filter(|array| kinds.contains(&array.kind()))
+                .flat_map(|array| array.nals.iter().map(|nal| nal.to_vec()))
+                .collect()
+        };
 
         Ok(Record {
             length_size,
-            parameter_sets,
+            parameter_sets: of_kinds(&[NAL_VPS, NAL_SPS, NAL_PPS]),
+            prefix_seis: of_kinds(&[NAL_SEI_PREFIX]),
         })
     }
 }
@@ -546,23 +551,31 @@ pub(super) fn hvcc_with_sps_colour(hvcc: &[u8], colour: SpsColour) -> Result<Vec
 /// The length-prefixed NAL units of a block. An empty unit is skipped,
 /// a unit past the end of the block is left out
 pub(super) fn units(data: &[u8], length_size: usize) -> Vec<Nal<'_>> {
-    let mut out = Vec::new();
+    let (units, _) = length_prefixed_units(data, length_size);
+
+    units.into_iter().filter(|nal| !nal.is_empty()).collect()
+}
+
+/// The length-prefixed NAL units of a block, empty ones included, and
+/// whether the block ends inside a unit or its length. The units from
+/// there on are left out
+pub(crate) fn length_prefixed_units(data: &[u8], length_size: usize) -> (Vec<Nal<'_>>, bool) {
+    let mut units = Vec::new();
     let mut at = 0;
-    while let Some(prefix) = data.get(at..at + length_size) {
-        let size = prefix
-            .iter()
-            .fold(0usize, |n, b| (n << 8) | usize::from(*b));
+    while at < data.len() {
+        let Some(prefix) = data.get(at..at + length_size) else {
+            return (units, true);
+        };
+        let size = prefix.iter().fold(0usize, |n, b| n << 8 | usize::from(*b));
         at += length_size;
-        if size == 0 {
-            continue;
-        }
-        match data.get(at..at + size) {
-            Some(nal) => out.push(nal),
-            None => break,
-        }
+        let Some(nal) = data.get(at..at.saturating_add(size)) else {
+            return (units, true);
+        };
+        units.push(nal);
         at += size;
     }
-    out
+
+    (units, false)
 }
 
 fn is_parameter_set(nal: Nal) -> bool {

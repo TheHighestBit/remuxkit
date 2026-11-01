@@ -45,14 +45,16 @@ pub(crate) use generate::{Generate, ShotPeakSource};
 #[cfg(test)]
 pub(crate) use ivf::IvfWriter;
 pub(crate) use ivf::{
-    EmptySteps, IvfHeader, IvfReader, empty_steps, ivf_frame_times,
+    EmptySteps, IvfHeader, IvfReader, empty_steps, ivf_file_header, ivf_frame_times,
     most_empty_steps_at_a_frame_rate, retime_ivf_frames, whole_ivf_frame_times,
 };
 use ivf::{IvfUnitWriter, ivf_file, ivf_picture, write_ivf_timestamps};
-pub(crate) use matroska::{Av1Source, Av1TrackStart, Source, read_av1_track_start};
+pub(crate) use matroska::{
+    Av1Source, Av1TrackStart, Record, Source, length_prefixed_units, read_av1_track_start,
+};
 pub(crate) use obu::{
-    Av1c, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, TypedMetadata,
-    av1c_without_dynamic_metadata, is_scalable_unit, obus,
+    Av1c, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, TEMPORAL_DELIMITER, TypedMetadata,
+    av1c_without_dynamic_metadata, is_scalable_unit, obus, starts_with_temporal_delimiter,
 };
 #[cfg(test)]
 pub(crate) use obu::{

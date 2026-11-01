@@ -3012,6 +3012,7 @@ dependencies = [
  "crc32fast",
  "dolby_vision",
  "fearless_simd",
+ "flate2",
  "getrandom 0.4.3",
  "hdr10plus",
  "hevc_parser",

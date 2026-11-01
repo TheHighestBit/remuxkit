@@ -188,6 +188,16 @@ pub(crate) fn read_int(data: &[u8]) -> Result<i64, Error> {
         .fold(sign, |value, b| value << 8 | i64::from(*b)))
 }
 
+/// A float element's value, of 4 or 8 bytes. No bytes is 0
+pub(crate) fn read_float(data: &[u8]) -> Result<f64, Error> {
+    match data.len() {
+        0 => Ok(0.0),
+        4 => Ok(f32::from_be_bytes([data[0], data[1], data[2], data[3]]).into()),
+        8 => Ok(f64::from_be_bytes(data.try_into().expect("eight bytes"))),
+        length => Err(Error::Format(format!("a float of {length} bytes"))),
+    }
+}
+
 /// The first child `id` of the master whose data is `data`. The children
 /// are walked one at a time, and those after it are not read
 pub(crate) fn first_child(data: &[u8], id: Id) -> Result<Option<Child<'_>>, Error> {

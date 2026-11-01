@@ -58,7 +58,7 @@ pub(crate) fn read_track_start(
     most_lead_nanos: u64,
 ) -> Result<TrackStart, Error> {
     let mut input = BufReader::new(File::open(path)?);
-    let segment = open_segment(&mut input)?;
+    let (segment, _) = open_segment(&mut input)?;
     let head = read_head(&mut input, segment)?;
     let tracks = (head.tracks.as_deref())
         .ok_or_else(|| Error::Format("the file has no Tracks".to_owned()))?;
@@ -80,15 +80,16 @@ pub(crate) fn read_track_start(
 }
 
 /// Reads past the EBML header of the Matroska file on `input`, and its
-/// Segment's header. Returns where the Segment's data starts
-pub(super) fn open_segment(input: &mut BufReader<File>) -> Result<u64, Error> {
+/// Segment's header. Returns where the Segment's data starts, and its
+/// size when the header gives one
+pub(super) fn open_segment(input: &mut BufReader<File>) -> Result<(u64, Option<u64>), Error> {
     let not_matroska = || Error::Format("the input is not a Matroska file".to_owned());
     let ebml = Header::read(input)?.filter(|header| header.id == id::EBML);
     skip(input, ebml.ok_or_else(not_matroska)?)?;
     let segment = Header::read(input)?.filter(|header| header.id == id::SEGMENT);
-    segment.ok_or_else(not_matroska)?;
+    let segment = segment.ok_or_else(not_matroska)?;
 
-    Ok(input.stream_position()?)
+    Ok((input.stream_position()?, segment.size))
 }
 
 /// The data of the entry of track `number` among the children of
@@ -114,18 +115,18 @@ pub(super) fn track_entry(tracks: &[u8], number: u64) -> Result<Option<Vec<u8>>,
 /// What a Segment holds ahead of its first Cluster, or names in its
 /// SeekHeads
 #[derive(Debug, Default)]
-struct SegmentHead {
-    info: Option<Vec<u8>>,
+pub(super) struct SegmentHead {
+    pub(super) info: Option<Vec<u8>>,
     tracks: Option<Vec<u8>>,
     /// Where the first Cluster starts in the file
-    first_cluster: Option<u64>,
+    pub(super) first_cluster: Option<u64>,
 }
 
 /// The Info, the Tracks and the first Cluster's place of the Segment whose
 /// data starts at `segment`, read from where `input` is, at the Segment's
 /// first child. Info or Tracks that comes after a Cluster is read where a
 /// SeekHead says it is. One that is too large is passed over
-fn read_head(input: &mut BufReader<File>, segment: u64) -> Result<SegmentHead, Error> {
+pub(super) fn read_head(input: &mut BufReader<File>, segment: u64) -> Result<SegmentHead, Error> {
     let mut head = SegmentHead::default();
     let mut seek_heads = VecDeque::new();
     loop {
