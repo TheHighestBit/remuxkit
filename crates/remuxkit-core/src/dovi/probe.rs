@@ -11,7 +11,7 @@ use hevc_parser::io::IoProcessor;
 use super::bare_hevc::{self, Counted};
 use super::matroska::Source;
 use super::obu::{self, DynamicMetadata};
-use super::{CHUNK, Nal, StreamFormat, T35, TemporalUnit, rpu_info, t35};
+use super::{CHUNK, Nal, StreamFormat, T35, TemporalUnit, rpu_info, sps, t35};
 use crate::probe::RpuInfo;
 use crate::spec::VideoCodec;
 
@@ -31,7 +31,7 @@ pub(crate) fn first_rpu(
     track: Option<u64>,
 ) -> Option<RpuInfo> {
     match (codec, format) {
-        (VideoCodec::Hevc, StreamFormat::Raw) => raw(input),
+        (VideoCodec::Hevc, StreamFormat::Raw) => bare_hevc_start(input).rpu,
         (VideoCodec::Hevc, StreamFormat::Matroska) => matroska_hevc_rpu(input, track),
         // an IVF file holds AV1 alone
         (VideoCodec::Av1, _) | (VideoCodec::Hevc, StreamFormat::Ivf) => None,
@@ -83,8 +83,21 @@ fn is_el_unit(nal: Nal) -> bool {
     nal.first().is_some_and(|b| b >> 1 == NAL_UNSPEC63)
 }
 
-fn raw(input: &Path) -> Option<RpuInfo> {
-    let file = File::open(input).ok()?;
+/// What the probe reads of the first access unit of a bare HEVC stream
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct BareHevcStart {
+    /// The first RPU, as `first_rpu` gives it
+    pub(crate) rpu: Option<RpuInfo>,
+    /// Nanoseconds a frame lasts by the first SPS's timing
+    pub(crate) frame_duration: Option<u64>,
+}
+
+/// The first RPU and the frame duration of the bare HEVC stream `input`.
+/// Each is `None` when the stream does not give it, or cannot be read
+pub(crate) fn bare_hevc_start(input: &Path) -> BareHevcStart {
+    let Ok(file) = File::open(input) else {
+        return BareHevcStart::default();
+    };
     let mut reader = Counted::new(BufReader::with_capacity(CHUNK, file));
     let mut finder = Finder {
         input: input.to_owned(),
@@ -93,21 +106,27 @@ fn raw(input: &Path) -> Option<RpuInfo> {
         rpu: None,
         el_units: false,
         rpus: 0,
+        frame_duration: None,
+        sps_seen: false,
     };
     // the finder stops the read with an error at the end of the first
     // access unit
     let _ = bare_hevc::split(&mut reader, &mut finder, false);
     let (el_units, rpus) = (finder.el_units, finder.rpus);
 
-    finder.rpu.map(|rpu| RpuInfo {
-        el_units,
-        rpus_in_access_unit: rpus,
-        ..rpu
-    })
+    BareHevcStart {
+        rpu: finder.rpu.map(|rpu| RpuInfo {
+            el_units,
+            rpus_in_access_unit: rpus,
+            ..rpu
+        }),
+        frame_duration: finder.frame_duration,
+    }
 }
 
-/// Reads the first access unit of a bare stream for its RPU and its
-/// enhancement layer's NAL units. It stops at the end of that access unit
+/// Reads the first access unit of a bare stream for its RPU, its
+/// enhancement layer's NAL units and its first SPS's timing. It stops at
+/// the end of that access unit
 struct Finder {
     input: PathBuf,
     slices: u32,
@@ -118,6 +137,9 @@ struct Finder {
     el_units: bool,
     /// How many RPUs the access unit holds
     rpus: u8,
+    /// Nanoseconds a frame lasts by the first SPS
+    frame_duration: Option<u64>,
+    sps_seen: bool,
 }
 
 impl IoProcessor for Finder {
@@ -156,6 +178,10 @@ impl IoProcessor for Finder {
                     }
                 }
                 NAL_UNSPEC63 => self.el_units = true,
+                NAL_SPS if !self.sps_seen => {
+                    self.sps_seen = true;
+                    self.frame_duration = sps::frame_duration_nanos(data);
+                }
                 _ if NALUnit::is_type_slice(kind) => self.slices += 1,
                 _ => {}
             }
@@ -179,7 +205,7 @@ mod tests {
     use super::*;
     use crate::probe::{DvProfile, Enhancement, HdrFormat};
     use crate::testing::av1::{DynamicHdrAv1Source, hdr10plus_obu, rpu_obu};
-    use crate::testing::{self, annex_b, dev_tool, matroska_hevc, probed, rpu_nal};
+    use crate::testing::{self, annex_b, matroska_hevc, probed, rpu_nal};
 
     const HEVC: VideoCodec = VideoCodec::Hevc;
 
@@ -244,6 +270,29 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_streams_frame_duration_is_its_first_sps_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = dir.path().join("in.hevc");
+        testing::hevc_source(&testing::ffmpeg(), &[], &["-f", "hevc"], &stream);
+        // 1001/24000 s, in whole nanoseconds
+        let start = bare_hevc_start(&stream);
+        assert_eq!(
+            start,
+            BareHevcStart {
+                rpu: None,
+                frame_duration: Some(41_708_333)
+            }
+        );
+
+        let probe = probed(&stream);
+        let header = probe.video(0).and_then(|video| video.header.as_ref());
+        assert_eq!(
+            header.and_then(|header| header.default_duration),
+            Some(41_708_333)
+        );
+    }
+
+    #[test]
     fn the_first_rpu_of_a_matroska_track_is_read_out_of_its_first_block() {
         let dir = tempfile::tempdir().unwrap();
         let rpu = rpu_nal("transformers");
@@ -304,8 +353,7 @@ mod tests {
     /// The synthetic AV1 source probes as Dolby Vision 10.1 in Matroska, by
     /// its record. Its IVF has no record, and a bare stream needs none. Both
     /// files have the first frame's RPU attached. Their first frame has
-    /// HDR10+, an RPU and static HDR10 metadata. mkvmerge reads both, when
-    /// it is in tools/
+    /// HDR10+, an RPU and static HDR10 metadata. mkvmerge reads both
     #[test]
     fn the_synthetic_av1_source_probes_with_its_first_rpu_in_matroska_and_in_ivf() {
         let dir = tempfile::tempdir().unwrap();
@@ -328,9 +376,7 @@ mod tests {
             let max_cll = video.hdr10.as_ref().and_then(|hdr10| hdr10.max_cll);
             assert_eq!(max_cll, Some(1000), "{format:?}");
             assert_eq!(video.mismatches(&info.container), [], "{format:?}");
-            if dev_tool("mkvmerge").is_some() {
-                assert_eq!(info.container.mkvmerge_reads, Some(true), "{format:?}");
-            }
+            assert_eq!(info.container.mkvmerge_reads, Some(true), "{format:?}");
         }
     }
 }

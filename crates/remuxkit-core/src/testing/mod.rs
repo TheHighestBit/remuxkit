@@ -796,7 +796,7 @@ pub fn fixture(name: &str) -> MediaInfo {
     probe::assemble(
         &fixture_doc(name, "metadata"),
         &[Some(&fixture_doc(name, "frames"))],
-        Some(&fixture_doc(name, "mkvmerge")),
+        Some(&fixture_doc(name, "identify")),
         Some(&fixture_doc(name, "mediainfo")),
         &[rpu.as_deref()],
     )

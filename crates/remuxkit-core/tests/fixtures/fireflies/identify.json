@@ -1,0 +1,336 @@
+{
+  "writing_app": "mkvmerge v92.0 ('Everglow') 64-bit",
+  "tracks": [
+    {
+      "number": 1,
+      "uid": 1589839706741236611,
+      "track_type": 1,
+      "codec_id": "V_MPEG4/ISO/AVC",
+      "language": "und",
+      "language_bcp47": "und",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false
+      },
+      "default_duration": 41708333,
+      "video": {
+        "pixel_width": 1920,
+        "pixel_height": 1080,
+        "display_width": 1920,
+        "display_height": 1080,
+        "display_unit": 0
+      }
+    },
+    {
+      "number": 2,
+      "uid": 7902586842734564486,
+      "track_type": 2,
+      "codec_id": "A_FLAC",
+      "name": "FLAC 2.0",
+      "language": "eng",
+      "language_bcp47": "en",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false,
+        "original": false,
+        "commentary": false
+      },
+      "default_duration": 85333333
+    },
+    {
+      "number": 3,
+      "uid": 15411709405191081892,
+      "track_type": 2,
+      "codec_id": "A_FLAC",
+      "name": "FLAC 2.0",
+      "language": "eng",
+      "language_bcp47": "en",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "original": false,
+        "commentary": false
+      },
+      "default_duration": 85333333
+    },
+    {
+      "number": 4,
+      "uid": 5792379620248921085,
+      "track_type": 2,
+      "codec_id": "A_FLAC",
+      "language": "jpn",
+      "language_bcp47": "ja",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "original": true,
+        "commentary": false
+      },
+      "default_duration": 85333333
+    },
+    {
+      "number": 5,
+      "uid": 14908959070051498905,
+      "track_type": 2,
+      "codec_id": "A_FLAC",
+      "name": "Commentary by Director Isao Takahata & Staff",
+      "language": "jpn",
+      "language_bcp47": "ja",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "original": true,
+        "commentary": true
+      },
+      "default_duration": 85333333
+    },
+    {
+      "number": 6,
+      "uid": 4274426945115989780,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "language": "eng",
+      "language_bcp47": "en",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false,
+        "hearing_impaired": false,
+        "original": false,
+        "commentary": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 7,
+      "uid": 1893783093863497653,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "English (Foreign)",
+      "language": "eng",
+      "language_bcp47": "en",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": true,
+        "hearing_impaired": false,
+        "original": false,
+        "commentary": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 8,
+      "uid": 13034115261591882125,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Chinese (Simplified)",
+      "language": "chi",
+      "language_bcp47": "zh-Hans",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "hearing_impaired": false,
+        "original": false,
+        "commentary": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 9,
+      "uid": 17478198805679509740,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Chinese (Traditional)",
+      "language": "chi",
+      "language_bcp47": "zh-Hant",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "hearing_impaired": false,
+        "original": false,
+        "commentary": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 10,
+      "uid": 1994960763116559322,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "French (Parisian)",
+      "language": "fre",
+      "language_bcp47": "fr-FR",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "hearing_impaired": false,
+        "original": false,
+        "commentary": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 11,
+      "uid": 13363266545503828149,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "German",
+      "language": "ger",
+      "language_bcp47": "de",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "hearing_impaired": false,
+        "original": false,
+        "commentary": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 12,
+      "uid": 16803981912371335019,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Italian",
+      "language": "ita",
+      "language_bcp47": "it",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "hearing_impaired": false,
+        "original": false,
+        "commentary": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 13,
+      "uid": 17127341330138736835,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "Japanese",
+      "language": "jpn",
+      "language_bcp47": "ja",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "hearing_impaired": false,
+        "original": true,
+        "commentary": false
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    },
+    {
+      "number": 14,
+      "uid": 13637890758392988925,
+      "track_type": 17,
+      "codec_id": "S_HDMV/PGS",
+      "name": "English (Commentary)",
+      "language": "eng",
+      "language_bcp47": "en",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false,
+        "hearing_impaired": false,
+        "original": false,
+        "commentary": true
+      },
+      "content_encodings": [
+        {
+          "order": 0,
+          "scope": 1,
+          "kind": 0,
+          "compression": {
+            "algorithm": 0
+          }
+        }
+      ]
+    }
+  ],
+  "attachments": []
+}

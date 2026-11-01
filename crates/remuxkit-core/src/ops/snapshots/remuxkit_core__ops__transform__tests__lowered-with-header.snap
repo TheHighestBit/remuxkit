@@ -8,6 +8,7 @@ out.mkv
 --audio-tracks
 1
 --no-subtitles
+--no-attachments
 in.mkv
 --video-tracks
 0

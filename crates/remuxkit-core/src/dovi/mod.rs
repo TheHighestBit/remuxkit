@@ -63,7 +63,7 @@ pub(crate) use obu::{
 pub(crate) use obu_static_hdr10_tests::assert_static_hdr10_in_key_units;
 #[cfg(test)]
 pub(crate) use obu_tests::{av1c, delimiter, hidden, scalable_shown, show_existing, shown, unit};
-pub(crate) use probe::{av1_unit_rpu, first_rpu};
+pub(crate) use probe::{av1_unit_rpu, bare_hevc_start, first_rpu};
 pub(crate) use record::{
     carried_mappings, mapping_edits, recorded_profile, written_record_profile,
 };

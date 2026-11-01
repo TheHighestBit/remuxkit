@@ -1,0 +1,60 @@
+{
+  "title": "Transformers: Dark of the Moon (2011)",
+  "writing_app": "Lavf62.12.102",
+  "tracks": [
+    {
+      "number": 1,
+      "uid": 12055842466767937962,
+      "track_type": 1,
+      "codec_id": "V_MPEGH/ISO/HEVC",
+      "language": "eng",
+      "flags": {
+        "enabled": true,
+        "default": false,
+        "forced": false
+      },
+      "default_duration": 41708333,
+      "video": {
+        "pixel_width": 3840,
+        "pixel_height": 2160,
+        "display_width": 3840,
+        "display_height": 2160,
+        "display_unit": 0,
+        "colour": {
+          "matrix_coefficients": 9,
+          "range": 1,
+          "transfer_characteristics": 16,
+          "primaries": 9,
+          "chroma_siting_horz": 1,
+          "chroma_siting_vert": 1
+        }
+      }
+    },
+    {
+      "number": 2,
+      "uid": 17938292488331621684,
+      "track_type": 2,
+      "codec_id": "A_TRUEHD",
+      "name": "TrueHD 7.1 Atmos",
+      "language": "eng",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false
+      }
+    },
+    {
+      "number": 3,
+      "uid": 15686102494869256565,
+      "track_type": 17,
+      "codec_id": "S_TEXT/UTF8",
+      "language": "eng",
+      "flags": {
+        "enabled": true,
+        "default": true,
+        "forced": false
+      }
+    }
+  ],
+  "attachments": []
+}

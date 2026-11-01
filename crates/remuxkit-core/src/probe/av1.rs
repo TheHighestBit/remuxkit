@@ -38,6 +38,7 @@ pub(crate) fn read_matroska_track_start(input: &Path, number: u64) -> TrackStart
         rpu: av1_unit_rpu(&first_unit),
         in_band: codec_private.and_then(|av1c| in_band_of(&av1c, &first_unit)),
         scalable: is_scalable_unit(&first_unit),
+        frame_duration: None,
     }
 }
 
@@ -58,6 +59,7 @@ pub(crate) fn read_ivf_track_start(input: &Path) -> TrackStart {
         rpu: av1_unit_rpu(&frame.unit),
         in_band: None,
         scalable: is_scalable_unit(&frame.unit),
+        frame_duration: None,
     }
 }
 

@@ -4,8 +4,8 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::Error;
-use super::copy::{MAX_BLOCK_HEAD, block_head, read_data};
-use super::ebml::{Header, children, read_uint, uint_child};
+use super::copy::{MAX_BLOCK_HEAD, block_head, read_data, skip};
+use super::ebml::{Header, children, read_child_header, read_uint, uint_child};
 use super::id::{self, Id};
 use super::index::seek_entries;
 
@@ -195,24 +195,13 @@ impl Cluster {
 /// Reads the headers of a master's children, from its data's start, up to
 /// the first with `id`. The input is left at that child's data
 fn find(input: &mut BufReader<File>, size: u64, id: Id) -> Result<Option<Header>, Error> {
-    let mut at = 0;
-    while at < size {
-        let header = Header::read(input)?
-            .ok_or_else(|| Error::Format("the file ends inside an element".to_owned()))?;
-        let child_size = header.size.ok_or_else(|| {
-            Error::Format(format!("element {:#x} has an unknown size", header.id))
-        })?;
-        at += header.len() as u64 + child_size;
-        if at > size {
-            return Err(Error::Format(format!(
-                "element {:#x} runs past its parent",
-                header.id
-            )));
-        }
+    let mut left = size;
+    while left > 0 {
+        let header = read_child_header(input, &mut left)?;
         if header.id == id {
             return Ok(Some(header));
         }
-        input.seek_relative(child_size as i64)?;
+        skip(input, header)?;
     }
 
     Ok(None)

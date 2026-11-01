@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow::{self, Break, Continue};
@@ -10,7 +9,7 @@ use super::copy::{
 };
 use super::ebml::{Header, child, first_child, read_uint};
 use super::id::{self, Id};
-use super::index::seek_entries;
+use super::layout::{Layout, read_placed};
 use super::{Error, FrameBuf};
 
 /// The most bytes of clusters a read takes. A minute of a Blu-ray's
@@ -23,14 +22,6 @@ const MOST_TRACKS_BYTES: u64 = 16 << 20;
 
 /// The largest Info a read takes
 const MOST_INFO_BYTES: u64 = 1 << 20;
-
-/// The largest SeekHead a read takes. One that lists every cluster of a
-/// long film is a few hundred KiB
-const MOST_SEEK_HEAD_BYTES: u64 = 1 << 20;
-
-/// How many SeekHeads a read follows. mkvpropedit chains a second one to
-/// the first when an edit outgrows it
-const MOST_SEEK_HEADS: usize = 8;
 
 /// The largest frame a read gives
 const MOST_FRAME_BYTES: u64 = 1 << 26;
@@ -58,16 +49,20 @@ pub(crate) fn read_track_start(
     most_lead_nanos: u64,
 ) -> Result<TrackStart, Error> {
     let mut input = BufReader::new(File::open(path)?);
-    let segment = open_segment(&mut input)?;
-    let head = read_head(&mut input, segment)?;
-    let tracks = (head.tracks.as_deref())
-        .ok_or_else(|| Error::Format("the file has no Tracks".to_owned()))?;
-    let entry = track_entry(tracks, number)?
+    let layout = Layout::read(&mut input)?;
+    let read = |input: &mut BufReader<File>, id, most| match layout.first(id) {
+        Some(element) => read_placed(input, element, most),
+        None => Ok(None),
+    };
+    let info = read(&mut input, id::INFO, MOST_INFO_BYTES)?;
+    let tracks = read(&mut input, id::TRACKS, MOST_TRACKS_BYTES)?;
+    let tracks = tracks.ok_or_else(|| Error::Format("the file has no Tracks".to_owned()))?;
+    let entry = track_entry(&tracks, number)?
         .ok_or_else(|| Error::Format(format!("the file has no track {number}")))?;
     let scale =
-        (head.info.as_deref().map(timestamp_scale).transpose()?).unwrap_or(DEFAULT_TIMESTAMP_SCALE);
+        (info.as_deref().map(timestamp_scale).transpose()?).unwrap_or(DEFAULT_TIMESTAMP_SCALE);
 
-    let first_frame = match head.first_cluster {
+    let first_frame = match layout.first_cluster {
         Some(at) => {
             input.seek(SeekFrom::Start(at))?;
             let mut search = Search::new(number, most_lead_nanos / scale.max(1));
@@ -109,146 +104,6 @@ pub(super) fn track_entry(tracks: &[u8], number: u64) -> Result<Option<Vec<u8>>,
     }
 
     Ok(None)
-}
-
-/// What a Segment holds ahead of its first Cluster, or names in its
-/// SeekHeads
-#[derive(Debug, Default)]
-struct SegmentHead {
-    info: Option<Vec<u8>>,
-    tracks: Option<Vec<u8>>,
-    /// Where the first Cluster starts in the file
-    first_cluster: Option<u64>,
-}
-
-/// The Info, the Tracks and the first Cluster's place of the Segment whose
-/// data starts at `segment`, read from where `input` is, at the Segment's
-/// first child. Info or Tracks that comes after a Cluster is read where a
-/// SeekHead says it is. One that is too large is passed over
-fn read_head(input: &mut BufReader<File>, segment: u64) -> Result<SegmentHead, Error> {
-    let mut head = SegmentHead::default();
-    let mut seek_heads = VecDeque::new();
-    loop {
-        let at = input.stream_position()?;
-        let Some(header) = Header::read(input)? else {
-            break;
-        };
-        match header.id {
-            id::CLUSTER => {
-                head.first_cluster = Some(at);
-                break;
-            }
-            id::INFO if head.info.is_none() => {
-                head.info = read_capped(input, header, MOST_INFO_BYTES)?;
-            }
-            id::TRACKS if head.tracks.is_none() => {
-                head.tracks = read_capped(input, header, MOST_TRACKS_BYTES)?;
-            }
-            id::SEEK_HEAD => {
-                seek_heads.push_back(at);
-                skip(input, header)?;
-            }
-            _ => skip(input, header)?,
-        }
-    }
-
-    if head.info.is_none() || head.tracks.is_none() {
-        read_sought(input, segment, seek_heads, &mut head)?;
-    }
-
-    Ok(head)
-}
-
-/// Fills in the Info and the Tracks `head` lacks, from where the SeekHeads
-/// at `seek_heads` on `input` say they are. Their positions count from
-/// `segment`, where the Segment's data starts. A SeekHead may name another,
-/// and `MOST_SEEK_HEADS` are followed. A SeekHead, an Info or a Tracks
-/// that is malformed or too large is passed over
-fn read_sought(
-    input: &mut BufReader<File>,
-    segment: u64,
-    mut seek_heads: VecDeque<u64>,
-    head: &mut SegmentHead,
-) -> Result<(), Error> {
-    let mut followed = Vec::new();
-    while let Some(at) = seek_heads.pop_front() {
-        if followed.len() == MOST_SEEK_HEADS {
-            break;
-        }
-        if followed.contains(&at) {
-            continue;
-        }
-        followed.push(at);
-
-        let read = read_at(input, at, id::SEEK_HEAD, MOST_SEEK_HEAD_BYTES);
-        let Some(data) = passed_over(read)? else {
-            continue;
-        };
-        let Ok(entries) = seek_entries(&data) else {
-            continue;
-        };
-        for (target, position) in entries {
-            let Some(at) = segment.checked_add(position) else {
-                continue;
-            };
-            let (slot, most) = match target {
-                id::SEEK_HEAD => {
-                    seek_heads.push_back(at);
-                    continue;
-                }
-                id::INFO => (&mut head.info, MOST_INFO_BYTES),
-                id::TRACKS => (&mut head.tracks, MOST_TRACKS_BYTES),
-                _ => continue,
-            };
-            if slot.is_none() {
-                *slot = passed_over(read_at(input, at, target, most))?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// The data of the element at `at` on `input`, when it is a `target` of
-/// at most `most` bytes. `None` for another element
-fn read_at(
-    input: &mut BufReader<File>,
-    at: u64,
-    target: Id,
-    most: u64,
-) -> Result<Option<Vec<u8>>, Error> {
-    input.seek(SeekFrom::Start(at))?;
-    let header = Header::read(input)?.filter(|header| header.id == target);
-
-    match header {
-        Some(header) => read_capped(input, header, most),
-        None => Ok(None),
-    }
-}
-
-/// The data of `header`'s element. `None` once it is passed over for
-/// being larger than `most` bytes
-fn read_capped(
-    input: &mut BufReader<File>,
-    header: Header,
-    most: u64,
-) -> Result<Option<Vec<u8>>, Error> {
-    let size = header.size.ok_or_else(|| unknown_size(header.id))?;
-    if size > most {
-        skip(input, header)?;
-        return Ok(None);
-    }
-
-    read_data(input, header).map(Some)
-}
-
-/// `read`, with a malformed element passed over as `None`. An I/O error
-/// still fails
-fn passed_over<T>(read: Result<Option<T>, Error>) -> Result<Option<T>, Error> {
-    match read {
-        Err(Error::Format(_)) => Ok(None),
-        read => read,
-    }
 }
 
 /// The search for the first frame of one track, through a file's
@@ -330,10 +185,8 @@ impl Search {
             }
 
             let searched = match field.id {
-                id::TIMESTAMP => {
-                    if let Some(data) = read_capped(input, field, 8)? {
-                        timestamp = Some(read_uint(&data)?);
-                    }
+                id::TIMESTAMP if size <= 8 => {
+                    timestamp = Some(read_uint(&read_data(input, field)?)?);
                     Continue(())
                 }
                 id::SIMPLE_BLOCK => self.block(input, field.id, size, timestamp)?,

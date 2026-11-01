@@ -1,0 +1,522 @@
+use std::io::{BufReader, Read, Seek, SeekFrom};
+
+use super::Error;
+use super::copy::{read_data, skip, unknown_size};
+use super::ebml::Header;
+use super::id::{self, Id};
+use super::index::{listed, seek_entries};
+
+/// The largest SeekHead a read takes. One that lists every cluster of a
+/// long film is a few hundred KiB
+const MOST_SEEK_HEAD_BYTES: u64 = 1 << 20;
+
+/// How many SeekHeads a read follows. An edit in place can chain a second
+/// SeekHead to the first when the first has no room left
+const MOST_SEEK_HEADS: usize = 8;
+
+/// How far from the end of a file without a SeekHead its elements past the
+/// clusters are looked for
+const TAIL_BYTES: u64 = 5 << 20;
+
+/// An element's header and where it starts in the file
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Placed {
+    pub(crate) at: u64,
+    pub(crate) header: Header,
+}
+
+impl Placed {
+    /// Where the element's data starts in the file
+    pub(crate) fn data_at(&self) -> u64 {
+        self.at + self.header.len() as u64
+    }
+
+    /// Where the element ends in the file. `None` for an unknown size
+    fn end(&self) -> Option<u64> {
+        self.data_at().checked_add(self.header.size?)
+    }
+}
+
+/// A SeekHead and what it lists
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedBySeekHead {
+    pub(crate) seek_head: Placed,
+    /// Each listed element's ID and its position. A position counts from
+    /// the start of the Segment's data
+    pub(crate) entries: Vec<(Id, u64)>,
+}
+
+/// Where the top-level elements of a Matroska file lie
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Layout {
+    pub(crate) ebml: Placed,
+    /// The Segment's size is `None` when unknown
+    pub(crate) segment: Placed,
+    /// The Segment's children that the read found, in file order. No
+    /// Cluster is among them
+    pub(crate) elements: Vec<Placed>,
+    /// The same children in the order the read found them. A SeekHead's
+    /// elements follow it, ahead of the elements after it in the file
+    found: Vec<Placed>,
+    /// Every SeekHead read, in the order they were followed. A malformed
+    /// one is left out
+    pub(crate) seek_heads: Vec<ListedBySeekHead>,
+    /// Where the first Cluster starts in the file
+    pub(crate) first_cluster: Option<u64>,
+    /// The file's length in bytes
+    len: u64,
+}
+
+impl Layout {
+    /// Where the top-level elements of the Matroska file on `input` lie.
+    /// Fails when the file is not Matroska or cannot be read
+    pub(crate) fn read<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Layout, Error> {
+        let len = input.seek(SeekFrom::End(0))?;
+        input.seek(SeekFrom::Start(0))?;
+        let not_matroska = || Error::Format("the input is not a Matroska file".to_owned());
+        let ebml = Header::read(input)?.filter(|header| header.id == id::EBML);
+        let ebml = Placed {
+            at: 0,
+            header: ebml.ok_or_else(not_matroska)?,
+        };
+        skip(input, ebml.header)?;
+
+        let mut layout = Layout {
+            ebml,
+            segment: segment(input)?.ok_or_else(not_matroska)?,
+            elements: Vec::new(),
+            found: Vec::new(),
+            seek_heads: Vec::new(),
+            first_cluster: None,
+            len,
+        };
+        let met_seek_head = layout.walk_to_first_cluster(input)?;
+        if !met_seek_head {
+            layout.search_tail(input)?;
+        }
+
+        layout.elements = layout.found.clone();
+        layout.elements.sort_by_key(|element| element.at);
+
+        Ok(layout)
+    }
+
+    /// The first element `id`, in file order
+    pub(crate) fn first(&self, id: Id) -> Option<Placed> {
+        self.elements.iter().copied().find(|e| e.header.id == id)
+    }
+
+    /// Every element `id`, in file order
+    pub(crate) fn all(&self, id: Id) -> impl Iterator<Item = Placed> {
+        (self.elements.iter().copied()).filter(move |e| e.header.id == id)
+    }
+
+    /// Every element `id`, in the order the read found them
+    pub(crate) fn all_as_found(&self, id: Id) -> impl Iterator<Item = Placed> {
+        (self.found.iter().copied()).filter(move |e| e.header.id == id)
+    }
+
+    /// Where the Segment's data ends in the file. The file's end when its
+    /// size is unknown
+    fn segment_end(&self) -> u64 {
+        self.segment.end().unwrap_or(self.len)
+    }
+
+    /// Notes the Segment's children from the start of its data up to its
+    /// first Cluster, and follows each SeekHead among them. The walk stops
+    /// at an element of unknown size, at one that cannot be read, and at the
+    /// end of the Segment. Returns whether the walk met a SeekHead
+    fn walk_to_first_cluster<R: Read + Seek>(
+        &mut self,
+        input: &mut BufReader<R>,
+    ) -> Result<bool, Error> {
+        let mut followed = Vec::new();
+        let mut at = self.segment.data_at();
+        while at < self.segment_end() {
+            input.seek(SeekFrom::Start(at))?;
+            let header = match Header::read(input) {
+                Ok(Some(header)) => header,
+                Ok(None) | Err(Error::Format(_)) => break,
+                Err(e) => return Err(e),
+            };
+            if header.id == id::CLUSTER {
+                self.first_cluster = Some(at);
+                break;
+            }
+
+            let element = Placed { at, header };
+            self.note(element);
+            if header.id == id::SEEK_HEAD {
+                self.follow_seek_head(input, at, &mut followed)?;
+            }
+
+            match element.end() {
+                Some(end) if end <= self.len => at = end,
+                _ => break,
+            }
+        }
+
+        Ok(!followed.is_empty())
+    }
+
+    /// Reads the SeekHead at `at` and notes the elements it lists. Then
+    /// follows the SeekHeads it lists, up to `MOST_SEEK_HEADS` in all.
+    /// `followed` holds the SeekHeads read so far. None is read twice. A
+    /// listed Cluster is not read. A SeekHead that is malformed or too large
+    /// is passed over. So is an entry that names no element of its ID
+    fn follow_seek_head<R: Read + Seek>(
+        &mut self,
+        input: &mut BufReader<R>,
+        at: u64,
+        followed: &mut Vec<u64>,
+    ) -> Result<(), Error> {
+        if followed.len() == MOST_SEEK_HEADS || followed.contains(&at) {
+            return Ok(());
+        }
+
+        followed.push(at);
+
+        let read = self.read_at(input, at, id::SEEK_HEAD, MOST_SEEK_HEAD_BYTES);
+        let Some((seek_head, data)) = passed_over(read)? else {
+            return Ok(());
+        };
+        let Ok(entries) = seek_entries(&data) else {
+            return Ok(());
+        };
+        self.note(seek_head);
+
+        let segment_data = self.segment.data_at();
+        let placed = |position: u64| segment_data.checked_add(position);
+        for &(target, position) in &entries {
+            let Some(at) = placed(position) else {
+                continue;
+            };
+            if matches!(target, id::SEEK_HEAD | id::CLUSTER) || self.is_noted(at) {
+                continue;
+            }
+
+            if let Some(header) = passed_over(self.header_at(input, at, target))? {
+                self.note(Placed { at, header });
+            }
+        }
+
+        self.seek_heads.push(ListedBySeekHead {
+            seek_head,
+            entries: entries.clone(),
+        });
+        for (target, position) in entries {
+            if let (id::SEEK_HEAD, Some(at)) = (target, placed(position)) {
+                self.follow_seek_head(input, at, followed)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Notes the elements a SeekHead would list among the file's last
+    /// `TAIL_BYTES`. The search steps from element to element by their
+    /// sizes. Where no element starts, it moves on a byte at a time
+    fn search_tail<R: Read + Seek>(&mut self, input: &mut BufReader<R>) -> Result<(), Error> {
+        let start = (self.len.saturating_sub(TAIL_BYTES)).max(self.segment.data_at());
+        let end = self.segment_end().min(self.len);
+        if start >= end {
+            return Ok(());
+        }
+
+        input.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        input.take(end - start).read_to_end(&mut tail)?;
+
+        let mut at = 0;
+        while at < tail.len() {
+            let whole = Header::parse(&tail[at..]).ok().and_then(|header| {
+                let top_level = listed(header.id) || header.id == id::CLUSTER;
+                let length = (header.len() as u64).checked_add(header.size?)?;
+                let fits = (at as u64).checked_add(length)? <= tail.len() as u64;
+                (top_level && fits).then_some((header, length))
+            });
+            let Some((header, length)) = whole else {
+                at += 1;
+                continue;
+            };
+
+            let element = Placed {
+                at: start + at as u64,
+                header,
+            };
+            if listed(header.id) && !self.is_noted(element.at) {
+                self.note(element);
+            }
+
+            at += length as usize;
+        }
+
+        Ok(())
+    }
+
+    /// Adds `element` to the elements found, unless it is there
+    fn note(&mut self, element: Placed) {
+        if !self.found.contains(&element) {
+            self.found.push(element);
+        }
+    }
+
+    fn is_noted(&self, at: u64) -> bool {
+        self.found.iter().any(|element| element.at == at)
+    }
+
+    /// The header at `at` on `input`. `None` when the file ends there or
+    /// before. An element other than `target` is malformed
+    fn header_at<R: Read + Seek>(
+        &self,
+        input: &mut BufReader<R>,
+        at: u64,
+        target: Id,
+    ) -> Result<Option<Header>, Error> {
+        if at >= self.len {
+            return Ok(None);
+        }
+
+        input.seek(SeekFrom::Start(at))?;
+        match Header::read(input)? {
+            Some(header) if header.id == target => Ok(Some(header)),
+            Some(header) => Err(Error::Format(format!(
+                "element {:#x} lies where element {target:#x} is listed",
+                header.id
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    /// The element `target` at `at` on `input` and its data, when the data
+    /// takes at most `most` bytes
+    fn read_at<R: Read + Seek>(
+        &self,
+        input: &mut BufReader<R>,
+        at: u64,
+        target: Id,
+        most: u64,
+    ) -> Result<Option<(Placed, Vec<u8>)>, Error> {
+        let Some(header) = self.header_at(input, at, target)? else {
+            return Ok(None);
+        };
+        let element = Placed { at, header };
+        let data = read_placed(input, element, most)?;
+
+        Ok(data.map(|data| (element, data)))
+    }
+}
+
+/// The Segment that `input` reads next. Voids and CRC-32s ahead of it are
+/// stepped over. `None` when another element comes first, or none
+fn segment<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Option<Placed>, Error> {
+    loop {
+        let at = input.stream_position()?;
+        let Some(header) = Header::read(input)? else {
+            return Ok(None);
+        };
+        match header.id {
+            id::SEGMENT => return Ok(Some(Placed { at, header })),
+            id::VOID | id::CRC_32 if header.size.is_some() => skip(input, header)?,
+            _ => return Ok(None),
+        }
+    }
+}
+
+/// The data of `element`, when it is at most `most` bytes. `None` when it
+/// is larger
+pub(super) fn read_placed<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    element: Placed,
+    most: u64,
+) -> Result<Option<Vec<u8>>, Error> {
+    let size = (element.header.size).ok_or_else(|| unknown_size(element.header.id))?;
+    if size > most {
+        return Ok(None);
+    }
+
+    input.seek(SeekFrom::Start(element.data_at()))?;
+    read_data(input, element.header).map(Some)
+}
+
+/// `read`, with a malformed element passed over as `None`. An I/O error
+/// still fails
+pub(super) fn passed_over<T>(read: Result<Option<T>, Error>) -> Result<Option<T>, Error> {
+    match read {
+        Err(Error::Format(_)) => Ok(None),
+        read => read,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::testing::{
+        Element, cluster, ebml_header, matroska, seek_head, simple_block, track_entry,
+    };
+
+    /// The length of `elements`, written out
+    fn written_len(elements: &[&Element]) -> u64 {
+        (elements.iter())
+            .map(|element| element.bytes().len() as u64)
+            .sum()
+    }
+
+    fn layout_of(segment: Vec<Element>) -> Layout {
+        layout_of_file(matroska(segment))
+    }
+
+    fn layout_of_file(bytes: Vec<u8>) -> Layout {
+        Layout::read(&mut BufReader::new(Cursor::new(bytes))).unwrap()
+    }
+
+    fn ids(layout: &Layout) -> Vec<Id> {
+        layout.elements.iter().map(|e| e.header.id).collect()
+    }
+
+    fn info() -> Element {
+        Element::Master(
+            id::INFO,
+            vec![Element::uint(id::TIMESTAMP_SCALE, 1_000_000)],
+        )
+    }
+
+    fn tracks() -> Element {
+        Element::Master(id::TRACKS, vec![track_entry(1, 101, Vec::new())])
+    }
+
+    fn clusters() -> Element {
+        cluster(0, vec![simple_block(1, 0, &[1])])
+    }
+
+    /// Attachments holding a FileName of `name` alone
+    fn attachments(name: &str) -> Element {
+        let file = Element::Master(
+            id::ATTACHED_FILE,
+            vec![Element::Data(id::FILE_NAME, name.as_bytes().to_vec())],
+        );
+        Element::Master(id::ATTACHMENTS, vec![file])
+    }
+
+    #[test]
+    fn the_elements_ahead_of_the_first_cluster_are_noted_with_their_places() {
+        let void = Element::Data(id::VOID, vec![0; 20]);
+        let listed = seek_head(&[(id::INFO, 0)]);
+        let layout = layout_of(vec![
+            listed.clone(),
+            info(),
+            void.clone(),
+            tracks(),
+            clusters(),
+        ]);
+
+        assert_eq!(
+            ids(&layout),
+            [id::SEEK_HEAD, id::INFO, id::VOID, id::TRACKS]
+        );
+        let segment_data = layout.segment.data_at();
+        let tracks_at = segment_data + written_len(&[&listed, &info(), &void]);
+        assert_eq!(layout.first(id::TRACKS).unwrap().at, tracks_at);
+        let cluster_at = tracks_at + written_len(&[&tracks()]);
+        assert_eq!(layout.first_cluster, Some(cluster_at));
+        assert_eq!(layout.ebml.at, 0);
+    }
+
+    #[test]
+    fn a_pointer_seek_head_leads_to_the_elements_past_the_clusters() {
+        // the front SeekHead names only the second, which names Tracks and
+        // Info past the clusters
+        let first_len = written_len(&[&seek_head(&[(id::SEEK_HEAD, 0)])]);
+        let second_at = first_len + written_len(&[&clusters()]);
+        let listed = seek_head(&[(id::TRACKS, 0), (id::INFO, 0), (id::CLUSTER, 0)]);
+        let tracks_at = second_at + written_len(&[&listed]);
+        let info_at = tracks_at + written_len(&[&tracks()]);
+
+        let layout = layout_of(vec![
+            seek_head(&[(id::SEEK_HEAD, second_at)]),
+            clusters(),
+            seek_head(&[
+                (id::TRACKS, tracks_at),
+                (id::INFO, info_at),
+                (id::CLUSTER, first_len),
+            ]),
+            tracks(),
+            info(),
+        ]);
+        assert_eq!(
+            ids(&layout),
+            [id::SEEK_HEAD, id::SEEK_HEAD, id::TRACKS, id::INFO]
+        );
+        let segment_data = layout.segment.data_at();
+        assert_eq!(layout.first(id::INFO).unwrap().at, segment_data + info_at);
+        assert_eq!(layout.seek_heads.len(), 2);
+        assert_eq!(layout.seek_heads[0].entries, [(id::SEEK_HEAD, second_at)]);
+        assert_eq!(layout.seek_heads[1].seek_head.at, segment_data + second_at);
+    }
+
+    #[test]
+    fn the_elements_a_seek_head_lists_are_found_before_the_elements_after_it() {
+        let listed_len = written_len(&[&seek_head(&[(id::ATTACHMENTS, 0)])]);
+        let front = [info(), attachments("front"), clusters()];
+        let late_at = listed_len + front.iter().map(|e| e.bytes().len() as u64).sum::<u64>();
+        let mut segment = vec![seek_head(&[(id::ATTACHMENTS, late_at)])];
+        segment.extend(front);
+        segment.push(attachments("late"));
+
+        let layout = layout_of(segment);
+        let segment_data = layout.segment.data_at();
+        let as_found: Vec<u64> = layout.all_as_found(id::ATTACHMENTS).map(|a| a.at).collect();
+        let front_at = segment_data + listed_len + written_len(&[&info()]);
+        assert_eq!(as_found, [segment_data + late_at, front_at]);
+        let in_file: Vec<u64> = layout.all(id::ATTACHMENTS).map(|a| a.at).collect();
+        assert_eq!(in_file, [front_at, segment_data + late_at]);
+    }
+
+    #[test]
+    fn an_entry_that_names_another_element_or_lies_past_the_file_is_passed_over() {
+        let seeks_len = written_len(&[&seek_head(&[(id::TRACKS, 0), (id::TAGS, 0)])]);
+        // the first entry points at the cluster
+        let entries = [(id::TRACKS, seeks_len), (id::TAGS, u64::MAX - 1)];
+        let layout = layout_of(vec![seek_head(&entries), clusters()]);
+        assert_eq!(ids(&layout), [id::SEEK_HEAD]);
+        assert_eq!(layout.seek_heads[0].entries, entries);
+    }
+
+    #[test]
+    fn the_walk_stops_at_an_element_of_unknown_size() {
+        let unsized_tags = Element::Unsized(id::TAGS, Vec::new());
+        let layout = layout_of(vec![seek_head(&[]), info(), unsized_tags, tracks()]);
+        assert_eq!(ids(&layout), [id::SEEK_HEAD, id::INFO, id::TAGS]);
+        assert_eq!(layout.first_cluster, None);
+    }
+
+    #[test]
+    fn a_file_without_a_seek_head_has_its_tail_searched() {
+        let layout = layout_of(vec![info(), tracks(), clusters(), attachments("late")]);
+        assert_eq!(
+            ids(&layout),
+            [id::INFO, id::TRACKS, id::ATTACHMENTS],
+            "a listed element alone, past the cluster"
+        );
+        let attachments_at = layout.first(id::ATTACHMENTS).unwrap().at;
+        let before = written_len(&[&info(), &tracks(), &clusters()]);
+        assert_eq!(attachments_at, layout.segment.data_at() + before);
+    }
+
+    #[test]
+    fn voids_ahead_of_the_segment_are_stepped_over() {
+        let mut bytes = ebml_header("matroska", 4, 8).bytes();
+        bytes.extend(Element::Data(id::VOID, vec![0; 3]).bytes());
+        bytes.extend(Element::Data(id::CRC_32, vec![0; 4]).bytes());
+        bytes.extend(Element::Master(id::SEGMENT, vec![seek_head(&[]), info()]).bytes());
+        assert_eq!(ids(&layout_of_file(bytes)), [id::SEEK_HEAD, id::INFO]);
+    }
+
+    #[test]
+    fn a_file_that_is_not_matroska_fails() {
+        let read = Layout::read(&mut BufReader::new(Cursor::new(b"RIFF....WAVE".to_vec())));
+        assert!(matches!(read, Err(Error::Format(_))), "got: {read:?}");
+    }
+}
