@@ -1,12 +1,15 @@
 use std::collections::HashSet;
-use std::fs;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::Error;
-use super::ebml::{Header, children, uint_child, write_element, write_master, write_uint};
+use super::ebml::{Header, write_element, write_uint};
 use super::id;
 use crate::cover::picture_mime;
+
+/// The bytes of a file's start that tell a picture's format
+const PICTURE_HEAD: u64 = 64;
 
 /// What the copy makes of the attachments. The output holds them in one
 /// Attachments element, after the Void that follows Tracks. The added files
@@ -26,82 +29,66 @@ pub(crate) struct AddedAttachment {
     pub(crate) name: String,
 }
 
-/// The FileUID of an AttachedFile element. `None` when it has none
-fn file_uid(attached_file: &[u8]) -> Result<Option<u64>, Error> {
-    let header = Header::parse(attached_file)?;
-    let fields = children(&attached_file[header.len()..])?;
-
-    uint_child(&fields, id::FILE_UID)
+/// An added file, opened, with the bytes its AttachedFile holds ahead of
+/// the file's own: the AttachedFile's header, FileName, FileMediaType,
+/// FileUID and the header of FileData
+#[derive(Debug)]
+pub(super) struct AddedFile {
+    pub(super) file: File,
+    /// The file's length in bytes
+    pub(super) length: u64,
+    pub(super) head: Vec<u8>,
 }
 
-/// The AttachedFile elements of an Attachments element's `data`
-pub(super) fn attached_files(data: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
-    let files = children(data)?.into_iter();
-    let files = files.filter(|c| c.header.id == id::ATTACHED_FILE);
-
-    Ok(files.map(|file| file.bytes.to_vec()).collect())
-}
-
-/// The Attachments element of `edits`. `source` holds the source's
-/// AttachedFile elements. `None` when no attachment is left
-pub(super) fn attachments_element(
-    edits: &AttachmentEdits,
-    source: &[Vec<u8>],
-    with_crc: bool,
-) -> Result<Option<Vec<u8>>, Error> {
-    let mut kept = Vec::new();
-    for file in source {
-        if file_uid(file)?.is_some_and(|uid| edits.kept.contains(&uid)) {
-            kept.push(file);
-        }
-    }
-
-    let mut uids: HashSet<u64> = edits.kept.iter().copied().collect();
-    let mut data = Vec::new();
-    for added in &edits.added {
-        let bytes = fs::read(&added.path).map_err(|error| {
+impl AddedFile {
+    /// Opens `added`. Its FileUID is drawn anew while `taken` has it, and
+    /// `taken` gains it
+    pub(super) fn open(
+        added: &AddedAttachment,
+        taken: &mut HashSet<u64>,
+    ) -> Result<AddedFile, Error> {
+        let named = |error: io::Error| {
             let path = added.path.display();
             Error::Io(io::Error::new(error.kind(), format!("{path}: {error}")))
-        })?;
+        };
+        let mut file = File::open(&added.path).map_err(named)?;
+        let length = file.metadata().map_err(named)?.len();
+        let mut start = Vec::new();
+        (&mut file)
+            .take(PICTURE_HEAD)
+            .read_to_end(&mut start)
+            .map_err(named)?;
+        file.seek(SeekFrom::Start(0)).map_err(named)?;
 
-        let uid = new_file_uid(&uids)?;
-        uids.insert(uid);
+        let uid = new_file_uid(taken)?;
+        taken.insert(uid);
 
-        let mut file = Vec::new();
-        write_element(&mut file, id::FILE_NAME, added.name.as_bytes());
-        write_element(
-            &mut file,
-            id::FILE_MEDIA_TYPE,
-            media_type(&added.path, &bytes).as_bytes(),
-        );
-        write_uint(&mut file, id::FILE_UID, uid);
-        write_element(&mut file, id::FILE_DATA, &bytes);
-        write_element(&mut data, id::ATTACHED_FILE, &file);
+        let mut fields = Vec::new();
+        write_element(&mut fields, id::FILE_NAME, added.name.as_bytes());
+        let media_type = media_type(&added.path, &start);
+        write_element(&mut fields, id::FILE_MEDIA_TYPE, media_type.as_bytes());
+        write_uint(&mut fields, id::FILE_UID, uid);
+        Header::new(id::FILE_DATA, length).write(&mut fields);
+
+        let mut head = Vec::new();
+        Header::new(id::ATTACHED_FILE, fields.len() as u64 + length).write(&mut head);
+        head.extend(fields);
+
+        Ok(AddedFile { file, length, head })
     }
 
-    for file in kept {
-        data.extend_from_slice(file);
+    /// The bytes the AttachedFile takes, its header included
+    pub(super) fn element_length(&self) -> u64 {
+        self.head.len() as u64 + self.length
     }
-
-    if data.is_empty() {
-        return Ok(None);
-    }
-
-    let mut element = Vec::new();
-    write_master(
-        &mut element,
-        Header::new(id::ATTACHMENTS, 0),
-        with_crc,
-        &data,
-    );
-    Ok(Some(element))
 }
 
 /// The FileMediaType of a file attached from `path`. A JPEG or a PNG is told
-/// by its bytes. A font or an XML file is told by its extension, as mkvmerge
-/// names them. Any other file takes the first type its extension has
-fn media_type(path: &Path, bytes: &[u8]) -> &'static str {
-    if let Some(mime) = picture_mime(bytes) {
+/// by `start`, the start of its bytes. A font or an XML file is told by its
+/// extension, as mkvmerge names them. Any other file takes the first type
+/// its extension has
+fn media_type(path: &Path, start: &[u8]) -> &'static str {
+    if let Some(mime) = picture_mime(start) {
         return mime;
     }
 

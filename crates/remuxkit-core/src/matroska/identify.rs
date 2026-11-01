@@ -65,16 +65,16 @@ fn tracks_elements(layout: &Layout) -> Vec<Placed> {
 /// The fields of a master that a read takes whole, and the headers of those
 /// it steps over
 #[derive(Debug, Default)]
-struct Fields {
+pub(super) struct Fields {
     /// As the master's data holds them
-    kept: Vec<u8>,
+    pub(super) kept: Vec<u8>,
     stepped_over: Vec<Header>,
 }
 
 /// The fields of `master`. A field `step_over` names is stepped over. So is
 /// one larger than `MOST_FIELD_BYTES`. The read ends at the first field
 /// that cannot be read
-fn read_fields<R: Read + Seek>(
+pub(super) fn read_fields<R: Read + Seek>(
     input: &mut BufReader<R>,
     master: Placed,
     step_over: &[Id],
@@ -108,7 +108,7 @@ fn read_fields<R: Read + Seek>(
 
 /// The children of `master` and where each starts in the file, read up to
 /// the first that cannot be read. Their data is not read
-fn read_children<R: Read + Seek>(
+pub(super) fn read_children<R: Read + Seek>(
     input: &mut BufReader<R>,
     master: Placed,
 ) -> Result<Vec<Placed>, Error> {

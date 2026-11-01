@@ -89,9 +89,7 @@ fn with_attachments(mut edits: CopyEdits, dir: &Path) -> CopyEdits {
 /// The FileName, FileMediaType and FileUID of each AttachedFile in
 /// `attachments`, the data of an Attachments element
 fn attached(attachments: &[u8]) -> Vec<(String, String, u64)> {
-    let files = children(attachments).unwrap();
-    let file = |file: &Child| {
-        let fields = children(file.data).unwrap();
+    let file = |fields: Vec<Child>| {
         let text = |field_id| {
             let field = fields.iter().find(|f| f.header.id == field_id).unwrap();
             String::from_utf8(field.data.to_vec()).unwrap()
@@ -100,7 +98,25 @@ fn attached(attachments: &[u8]) -> Vec<(String, String, u64)> {
         (text(id::FILE_NAME), text(id::FILE_MEDIA_TYPE), uid)
     };
 
-    files.iter().map(file).collect()
+    attached_files(attachments).into_iter().map(file).collect()
+}
+
+/// The FileData of each AttachedFile in `attachments`
+fn attached_data(attachments: &[u8]) -> Vec<Vec<u8>> {
+    let data = |fields: Vec<Child>| {
+        let field = fields.iter().find(|f| f.header.id == id::FILE_DATA);
+        field.unwrap().data.to_vec()
+    };
+
+    attached_files(attachments).into_iter().map(data).collect()
+}
+
+/// The fields of each AttachedFile in `attachments`
+fn attached_files(attachments: &[u8]) -> Vec<Vec<Child<'_>>> {
+    let files = children(attachments).unwrap().into_iter();
+    let files = files.filter(|c| c.header.id == id::ATTACHED_FILE);
+
+    files.map(|file| children(file.data).unwrap()).collect()
 }
 
 /// The attachment UIDs the Tags of `file` name
@@ -329,37 +345,80 @@ fn added_attachments_go_before_the_kept_ones_after_tracks() {
 }
 
 #[test]
-fn attachments_after_the_clusters_need_a_seek_head() {
-    let layout = |listed: Option<u64>| {
+fn attachments_after_the_clusters_are_found_before_the_copy_writes() {
+    // with a SeekHead first, with one between Tracks and the first cluster,
+    // and with none, where the end of the file is searched
+    let layout = |listed: Option<u64>, second: bool| {
         let mut elements = Vec::new();
-        if let Some(position) = listed {
+        if let (Some(position), false) = (listed, second) {
             elements.push(seek_head(&[(id::ATTACHMENTS, position)]));
         }
         elements.extend([titled_info(), room(), three_tracks()]);
+        if let (Some(position), true) = (listed, second) {
+            elements.push(seek_head(&[(id::ATTACHMENTS, position)]));
+        }
         elements.extend(clusters());
         elements.extend([attachments(), attachment_tags()]);
         elements
     };
-    let first = layout(Some(0));
-    let before = first.iter().take_while(|e| e.id() != id::ATTACHMENTS);
-    let position: usize = before.map(|e| e.bytes().len()).sum();
+    let position = |second| {
+        let first = layout(Some(0), second);
+        let before = first.iter().take_while(|e| e.id() != id::ATTACHMENTS);
+        before.map(|e| e.bytes().len() as u64).sum::<u64>()
+    };
     let dir = tempfile::tempdir().unwrap();
-    let edits = || with_attachments(kept(&ALL, &[]), dir.path());
+    let inputs = [
+        layout(Some(position(false)), false),
+        layout(Some(position(true)), true),
+        layout(None, false),
+    ];
+    for input in inputs {
+        let edits = with_attachments(kept(&ALL, &[]), dir.path());
+        let output = copied(&matroska(input), edits, |_| 0, |_| unreachable!()).unwrap();
+        let attachments = element(&output.bytes, id::ATTACHMENTS);
+        let files = attached(&attachments);
+        assert_eq!(files.len(), 4);
+        assert_eq!(files[3], ("b.png".to_owned(), "image/png".to_owned(), 6));
+        assert_eq!(attached_data(&attachments)[3], b"data");
+        assert_eq!(tagged_attachments(&output.bytes), [6]);
+    }
+}
 
-    let listed = matroska(layout(Some(position as u64)));
-    let output = copied(&listed, edits(), |_| 0, |_| unreachable!()).unwrap();
+#[test]
+fn attachments_no_reader_finds_are_left_out_with_a_warning() {
+    // the SeekHead lists nothing, so the end of the file is not searched
+    let mut elements = vec![seek_head(&[]), titled_info(), room(), three_tracks()];
+    elements.extend(clusters());
+    elements.push(attachments());
+    let dir = tempfile::tempdir().unwrap();
+    let edits = with_attachments(kept(&ALL, &[]), dir.path());
+
+    let output = copied(&matroska(elements), edits, |_| 0, |_| unreachable!()).unwrap();
     let files = attached(&element(&output.bytes, id::ATTACHMENTS));
-    assert_eq!(files.len(), 4);
-    assert_eq!(files[3].2, 6);
-    assert_eq!(tagged_attachments(&output.bytes), [6]);
+    let names: Vec<&str> = files.iter().map(|(name, ..)| name.as_str()).collect();
+    assert_eq!(names, ["cover.png", "font.otf", "notes.txt"]);
+    assert_eq!(output.warnings.len(), 1);
+    assert!(output.warnings[0].contains("no SeekHead lists"));
+}
 
-    let unlisted = matroska(layout(None));
-    let refused = copied(&unlisted, edits(), |_| 0, |_| unreachable!());
-    assert!(
-        matches!(&refused, Err(Error::Format(reason)) if reason.contains("no SeekHead lists")),
-        "{:?}",
-        refused.err()
-    );
+#[test]
+fn the_attachments_keep_a_crc_32_over_the_files_they_stream() {
+    let Element::Master(_, files) = attachments() else {
+        unreachable!("the attachments are a master");
+    };
+    let mut elements = vec![titled_info(), room(), three_tracks()];
+    elements.push(Element::Checked(id::ATTACHMENTS, files));
+    elements.extend(clusters());
+    let dir = tempfile::tempdir().unwrap();
+    let edits = with_attachments(kept(&ALL, &[]), dir.path());
+
+    let output = copied(&matroska(elements), edits, |_| 0, |_| unreachable!()).unwrap();
+    let attachments = element(&output.bytes, id::ATTACHMENTS);
+    let fields = children(&attachments).unwrap();
+    assert_eq!(fields[0].header.id, id::CRC_32);
+    let rest = &attachments[fields[0].bytes.len()..];
+    assert_eq!(fields[0].data, crc32fast::hash(rest).to_le_bytes());
+    assert_eq!(attached_data(&attachments)[1], b"OTTO");
 }
 
 #[test]

@@ -29,6 +29,7 @@ use super::tags::{Statistics, TagEdits, Tags};
 use super::tracks::{OutputTrack, TrackSet, codec_private};
 use super::{Error, Frame, FrameBuf};
 use crate::spec::Edit;
+use attachments::SourceAttachments;
 
 /// The input is read and the output written through buffers this big
 const BUFFER: usize = 1 << 20;
@@ -254,7 +255,7 @@ pub(crate) struct Copier {
     drop_chapters: bool,
     /// `None` when the copy keeps the source's attachments as they are
     attachments: Option<AttachmentEdits>,
-    source_attachments: attachments::SourceAttachments,
+    source_attachments: SourceAttachments,
     /// How a message names each fed track, by its input number
     names: BTreeMap<u64, String>,
     /// The fed tracks whose frames go out with their feed parts
@@ -335,6 +336,12 @@ impl Copier {
             .map(|from| (from, EncodeState::default()))
             .collect();
         let mut input = BufReader::with_capacity(BUFFER, File::open(input)?);
+        let mut source_attachments = SourceAttachments::default();
+        if edits.attachments.is_some() {
+            source_attachments = SourceAttachments::find(&mut input)?;
+            input.seek(SeekFrom::Start(0))?;
+        }
+
         let mut output = BufWriter::with_capacity(BUFFER, File::create(output_path)?);
 
         let header = Header::read(&mut input)?
@@ -374,7 +381,7 @@ impl Copier {
             tracks,
             drop_chapters: edits.drop_chapters,
             attachments: edits.attachments,
-            source_attachments: attachments::SourceAttachments::default(),
+            source_attachments,
             names: edits.names,
             carried: edits.carried,
             met: Vec::new(),
@@ -931,9 +938,6 @@ impl Copier {
                 id::SEEK_HEAD => self.seek_heads_read.contains(&position),
                 id::CUES => self.cues_read.contains(&position),
                 id::INFO | id::TRACKS => self.met.contains(&target),
-                id::ATTACHMENTS if self.attachments.is_some() => {
-                    self.source_attachments.read.contains(&position)
-                }
                 _ => continue,
             };
             if read {
@@ -956,7 +960,6 @@ impl Copier {
                 id::SEEK_HEAD => self.read_seek_head(position, &data),
                 id::CUES => self.cues.read(header, &data),
                 id::INFO => timestamp_scale(&data).map(|scale| self.timestamp_scale = scale),
-                id::ATTACHMENTS => self.read_attachments(position, &data),
                 _ => self.tracks.read_tracks(&data),
             });
             match target {
