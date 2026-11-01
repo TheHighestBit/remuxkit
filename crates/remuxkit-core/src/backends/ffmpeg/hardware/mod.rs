@@ -6,7 +6,7 @@ mod step_encoder;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -161,6 +161,8 @@ struct VulkanProbe {
 struct ProbeRun {
     /// Whether ffmpeg exited with 0
     succeeded: bool,
+    /// Whether a crash ended ffmpeg (`ended_by_crash`)
+    crashed: bool,
     log: String,
 }
 
@@ -417,11 +419,53 @@ fn run_fed_probe(
         thread::sleep(PROBE_POLL);
     };
     let log = reader.join().ok()?.ok()?;
+    let status = status?;
 
     Some(ProbeRun {
-        succeeded: status?.success(),
+        succeeded: status.success(),
+        crashed: ended_by_crash(status),
         log: String::from_utf8_lossy(&log).into_owned(),
     })
+}
+
+/// Whether a crash ended the process whose exit status is `status`. On
+/// Windows its exit code is then the NTSTATUS of the exception, such as an
+/// access violation. ffmpeg's own failures exit with 1 or a negative
+/// AVERROR, which none of these equals. On Unix a crash ends it by a
+/// signal
+fn ended_by_crash(status: ExitStatus) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            STATUS_ACCESS_VIOLATION, STATUS_HEAP_CORRUPTION, STATUS_ILLEGAL_INSTRUCTION,
+            STATUS_INTEGER_DIVIDE_BY_ZERO, STATUS_STACK_BUFFER_OVERRUN, STATUS_STACK_OVERFLOW,
+        };
+
+        let crashes = [
+            STATUS_ACCESS_VIOLATION,
+            STATUS_HEAP_CORRUPTION,
+            STATUS_ILLEGAL_INSTRUCTION,
+            STATUS_INTEGER_DIVIDE_BY_ZERO,
+            STATUS_STACK_BUFFER_OVERRUN,
+            STATUS_STACK_OVERFLOW,
+        ];
+        status.code().is_some_and(|code| crashes.contains(&code))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+
+        let crashes = [
+            libc::SIGSEGV,
+            libc::SIGBUS,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGABRT,
+        ];
+        status
+            .signal()
+            .is_some_and(|signal| crashes.contains(&signal))
+    }
 }
 
 /// The messages of the lines of `log` in the context `context`, without
@@ -532,6 +576,31 @@ mod tests {
             name: name.to_owned(),
             discrete,
             device_id: Some(device_id),
+        }
+    }
+
+    #[test]
+    fn an_access_violation_or_a_segfault_ends_ffmpeg_by_a_crash() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+
+            // Intel's Vulkan decode of AV1 on driver 32.0.101.8826
+            assert!(ended_by_crash(ExitStatus::from_raw(0xC000_0005)));
+            // ffmpeg's own failures: 1, and AVERROR(EIO)
+            assert!(!ended_by_crash(ExitStatus::from_raw(1)));
+            assert!(!ended_by_crash(ExitStatus::from_raw(
+                (-5i32).cast_unsigned()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+
+            // a wait status holds the signal that ended the process, and an
+            // exit code a byte up
+            assert!(ended_by_crash(ExitStatus::from_raw(libc::SIGSEGV)));
+            assert!(!ended_by_crash(ExitStatus::from_raw(1 << 8)));
         }
     }
 

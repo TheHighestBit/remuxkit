@@ -6,7 +6,7 @@ use super::decode::{
     DecodedStream, HardwareApi, HardwareDecoder, falls_back_to_software, no_decode_reason,
     stream_decoder_args,
 };
-use super::run_fed_probe;
+use super::{ProbeRun, run_fed_probe};
 use crate::backends::ffmpeg::log::{FAILED_HARDWARE_SETUP, NO_HARDWARE_AV1_DECODE};
 use crate::spec::VideoCodec;
 use crate::tools::ToolProgram;
@@ -52,6 +52,10 @@ const AV1_TRIAL_CLIP: TrialClip = TrialClip {
 /// decode the trial's codec here. It follows the codec's name
 const WRONG_FRAMES: &str = "decodes 10-bit frames other than the CPU's";
 
+/// Why a decoder whose trial crashed ffmpeg does not decode the trial's
+/// codec here. It follows the codec's name
+const CRASHED: &str = "crashes ffmpeg";
+
 /// The verdicts of the decode trials this process ran. A trial that could
 /// not tell is left out, and runs again
 static KEPT_VERDICTS: Mutex<Vec<KeptVerdict>> = Mutex::new(Vec::new());
@@ -76,6 +80,8 @@ enum TrialVerdict {
     /// The decoder decoded nothing. ffmpeg's own AV1 decoder found no
     /// hardware decode of the clip, and has no software to go on in
     NoDecode,
+    /// ffmpeg crashed. A job's decode would crash it too
+    Crashed,
 }
 
 impl TrialVerdict {
@@ -86,6 +92,7 @@ impl TrialVerdict {
             TrialVerdict::Right => None,
             TrialVerdict::WrongFrames => Some(WRONG_FRAMES.to_owned()),
             TrialVerdict::NoDecode => Some(no_decode_reason(api)),
+            TrialVerdict::Crashed => Some(CRASHED.to_owned()),
         }
     }
 }
@@ -95,10 +102,12 @@ impl TrialVerdict {
 /// CPU's is refused. On Intel's Windows driver 32.0.101.8826, ffmpeg's
 /// Vulkan copied frames out of the GPU as zeros, and logged nothing.
 /// Frames a decoder drops count as wrong. A decoder whose trial of AV1
-/// decodes nothing is refused too. `None` when the trial cannot tell, and
-/// a job's decode then shows whether the decoder works. The verdict of a
-/// trial that could tell is kept for the rest of the process, by decoder
-/// and codec
+/// decodes nothing is refused too. So is a decoder whose trial crashes
+/// ffmpeg. Intel's Vulkan decode of AV1 crashed it on driver
+/// 32.0.101.8826, with an access violation. `None` when the trial cannot
+/// tell, and a job's decode then shows whether the decoder works. The
+/// verdict of a trial that could tell is kept for the rest of the process,
+/// by decoder and codec
 pub(super) fn trial_refusal(
     ffmpeg: &ToolProgram,
     decoder: &HardwareDecoder,
@@ -116,7 +125,7 @@ pub(super) fn trial_refusal(
             let clip = trial_clip(codec).bytes;
             let run = run_fed_probe(ffmpeg, &args, Some(clip), cancel);
             // a trial that cannot tell refuses nothing
-            let verdict = run.and_then(|run| verdict_in_log(&run.log, codec))?;
+            let verdict = run.and_then(|run| verdict_of_run(&run, codec))?;
             verdicts().push(KeptVerdict {
                 ffmpeg: ffmpeg.clone(),
                 decoder: decoder.clone(),
@@ -180,6 +189,16 @@ pub(super) fn frames_md5_args(
 /// the hash, also of no frames. `None` when the log holds none
 pub(super) fn frames_md5_in_log(log: &str) -> Option<&str> {
     (log.lines()).find_map(|line| line.trim().strip_prefix("MD5="))
+}
+
+/// The verdict of the trial of `codec` that ran as `run`. A crash refuses
+/// the decoder, also after the log's MD5. A job's ffmpeg would crash as
+/// it ended. `None` when the run cannot tell (`verdict_in_log`)
+fn verdict_of_run(run: &ProbeRun, codec: VideoCodec) -> Option<TrialVerdict> {
+    match run.crashed {
+        true => Some(TrialVerdict::Crashed),
+        false => verdict_in_log(&run.log, codec),
+    }
 }
 
 /// The verdict of the trial of `codec` whose log is `log`. ffmpeg's own
@@ -279,6 +298,28 @@ MD5=d41d8cd98f00b204e9800998ecf8427e
         assert!(refusal(TrialVerdict::NoDecode).is_some());
         assert!(refusal(TrialVerdict::WrongFrames).is_some());
         assert_eq!(refusal(TrialVerdict::Right), None);
+    }
+
+    #[test]
+    fn a_trial_that_crashes_ffmpeg_refuses_the_decoder() {
+        let av1 = |crashed: bool, log: &str| {
+            let run = ProbeRun {
+                succeeded: false,
+                crashed,
+                log: log.to_owned(),
+            };
+            verdict_of_run(&run, VideoCodec::Av1)
+        };
+        // Intel's Vulkan on driver 32.0.101.8826 crashed before any frame
+        assert_eq!(av1(true, ""), Some(TrialVerdict::Crashed));
+        // a crash after the frames crashes a job's ffmpeg as it ends
+        let right = format!("MD5={}\n", AV1_TRIAL_CLIP.frames_md5);
+        assert_eq!(av1(true, &right), Some(TrialVerdict::Crashed));
+        // a failure without a crash and without an MD5 cannot tell
+        assert_eq!(av1(false, ""), None);
+
+        let refusal = TrialVerdict::Crashed.refusal(HardwareApi::Vulkan);
+        assert!(refusal.is_some());
     }
 
     #[test]

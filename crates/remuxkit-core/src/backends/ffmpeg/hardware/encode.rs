@@ -897,6 +897,7 @@ pub(super) mod tests {
         let passed_on = |log: &str| {
             let passed = ProbeRun {
                 succeeded: true,
+                crashed: false,
                 log: log.to_owned(),
             };
             trial_with(qsv, VideoCodec::Av1, &[], |_| Some(passed.clone()))
@@ -911,6 +912,7 @@ pub(super) mod tests {
         // a log that names no reason
         let failed = ProbeRun {
             succeeded: false,
+            crashed: false,
             log: String::new(),
         };
         let runs_of = |encoder, codec| {
