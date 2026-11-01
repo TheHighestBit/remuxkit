@@ -22,7 +22,6 @@ pub struct Tools {
     pub ffprobe: ToolProgram,
     pub ffmpeg: ToolProgram,
     pub mkvmerge: PathBuf,
-    pub mkvpropedit: PathBuf,
     pub mkvextract: PathBuf,
     pub mediainfo: PathBuf,
     /// What decodes the picture of a measured, an encoded or a baked track
@@ -114,7 +113,6 @@ impl Tools {
             ffprobe: linked(LinkedTool::Ffprobe),
             ffmpeg: linked(LinkedTool::Ffmpeg),
             mkvmerge: find("mkvmerge"),
-            mkvpropedit: find("mkvpropedit"),
             mkvextract: find("mkvextract"),
             mediainfo: find("mediainfo"),
             decode_on: DecodeOn::Default,
@@ -130,7 +128,6 @@ impl Tools {
             check_version(&self.ffprobe, "ffprobe").await?;
         }
         check(&self.mkvmerge, "mkvmerge", &["--version"]).await?;
-        check(&self.mkvpropedit, "mkvpropedit", &["--version"]).await?;
         check(&self.mkvextract, "mkvextract", &["--version"]).await?;
         check(&self.mediainfo, "mediainfo", &["--Version"]).await?;
         if let DecodeOn::Gpu(gpu) = &self.decode_on {

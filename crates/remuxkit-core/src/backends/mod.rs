@@ -3,7 +3,6 @@ pub mod ffprobe;
 pub mod mediainfo;
 pub mod mkvextract;
 pub mod mkvmerge;
-pub mod mkvpropedit;
 pub mod mkvtoolnix;
 
 use std::path::{Path, PathBuf};

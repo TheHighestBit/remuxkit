@@ -120,7 +120,7 @@ pub(crate) struct EntryEdits {
 
 impl EntryEdits {
     /// Whether an edit replaces or removes the entry's field `id`
-    fn replaces(&self, id: Id) -> bool {
+    pub(super) fn replaces(&self, id: Id) -> bool {
         let flag = self.flags.keys().any(|flag| flag_id(*flag) == id);
         let name = id == id::NAME && self.name != Edit::Keep;
         let language = matches!(id, id::LANGUAGE | id::LANGUAGE_BCP47) && self.language.is_some();
@@ -129,19 +129,36 @@ impl EntryEdits {
     }
 
     /// Writes the fields the edits set
-    fn write(&self, out: &mut Vec<u8>) {
-        for (&flag, &set) in &self.flags {
-            write_uint(out, flag_id(flag), u64::from(set));
+    pub(super) fn write(&self, out: &mut Vec<u8>) {
+        for (_, field) in self.fields() {
+            out.extend(field);
         }
+    }
 
+    /// The fields the edits set, each with its ID
+    pub(super) fn fields(&self) -> Vec<(Id, Vec<u8>)> {
+        let text = |id, value: &str| {
+            let mut field = Vec::new();
+            write_element(&mut field, id, value.as_bytes());
+            (id, field)
+        };
+        let mut fields: Vec<(Id, Vec<u8>)> = (self.flags.iter())
+            .map(|(&flag, &set)| {
+                let mut field = Vec::new();
+                write_uint(&mut field, flag_id(flag), u64::from(set));
+                (flag_id(flag), field)
+            })
+            .collect();
         if let Edit::Set(name) = &self.name {
-            write_element(out, id::NAME, name.as_bytes());
+            fields.push(text(id::NAME, name));
         }
 
         if let Some(language) = &self.language {
-            write_element(out, id::LANGUAGE, language.legacy_code().as_bytes());
-            write_element(out, id::LANGUAGE_BCP47, language.to_string().as_bytes());
+            fields.push(text(id::LANGUAGE, language.legacy_code()));
+            fields.push(text(id::LANGUAGE_BCP47, &language.to_string()));
         }
+
+        fields
     }
 }
 

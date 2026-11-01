@@ -388,16 +388,21 @@ fn write_crc(out: &mut Vec<u8>, data: &[u8]) {
 /// one byte, so `length` is 2 at least
 pub(crate) fn write_void(out: &mut Vec<u8>, length: usize) {
     debug_assert!(length >= 2, "a Void of {length} bytes");
+    let header = void_header(length as u64);
+    header.write(out);
+    out.resize(out.len() + length - header.len(), 0);
+}
+
+/// The header of a Void of exactly `length` bytes, its header included
+pub(crate) fn void_header(length: u64) -> Header {
     // a one-byte size holds up to 126, so longer Voids take eight
     let size_length = if length <= 128 { 1 } else { 8 };
-    let size = length - 1 - size_length;
+
     Header {
         id: id::VOID,
-        size: Some(size as u64),
+        size: Some(length - 1 - size_length),
         size_length: size_length as u8,
     }
-    .write(out);
-    out.resize(out.len() + size, 0);
 }
 
 /// The vint at the start of `bytes`: its value without the marker bit, and
@@ -432,8 +437,9 @@ pub(crate) fn vint_length(value: u64) -> u8 {
     (1..8).find(|&length| value < all_ones(length)).unwrap_or(8)
 }
 
-/// The largest value of a vint of `length` bytes
-fn all_ones(length: u8) -> u64 {
+/// The largest value of a vint of `length` bytes. As a size it stands for
+/// an unknown size
+pub(crate) fn all_ones(length: u8) -> u64 {
     (1 << (7 * length)) - 1
 }
 

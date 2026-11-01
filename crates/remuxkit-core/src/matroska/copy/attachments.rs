@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Seek, SeekFrom, Write};
 
-use super::super::attachments::{AddedFile, AttachmentEdits};
+use super::super::attachments::{AddedFile, AttachmentEdits, stream};
 use super::super::ebml::{Header, readable_children, uint_child};
 use super::super::id;
 use super::super::identify::{read_children, read_fields};
 use super::super::layout::Layout;
-use super::{BUFFER, Copier, Error};
+use super::{Copier, Error, Held};
 
 /// A CRC-32 element whose value is written once its data is
 const CRC_PLACEHOLDER: [u8; 6] = [0xBF, 0x84, 0, 0, 0, 0];
@@ -84,14 +84,10 @@ impl Copier {
         self.skip(header)
     }
 
-    /// Writes the output's Attachments after the Void that follows Tracks,
-    /// when the copy edits them. Each file goes from its source to the
-    /// output in parts
+    /// Places the output's Attachments after the Void that follows Tracks,
+    /// when the copy edits them. It waits behind a held cluster
     pub(super) fn place_attachments(&mut self) -> Result<(), Error> {
-        let Some(edits) = self.attachments.clone() else {
-            return Ok(());
-        };
-        if self.source_attachments.placed {
+        if self.attachments.is_none() || self.source_attachments.placed {
             return Ok(());
         }
 
@@ -104,13 +100,18 @@ impl Copier {
             self.pass_element(header)?;
         }
 
-        if !self.held.is_empty() {
-            return Err(Error::Format(
-                "the source has Tracks after a cluster, where its attachments cannot follow"
-                    .to_owned(),
-            ));
+        match self.held.is_empty() {
+            true => self.write_attachments(),
+            false => self.hold(Held::Attachments),
         }
+    }
 
+    /// Writes the output's Attachments. Each file goes from its source to
+    /// the output in parts
+    pub(super) fn write_attachments(&mut self) -> Result<(), Error> {
+        let Some(edits) = self.attachments.clone() else {
+            return Ok(());
+        };
         let kept = kept_files(&edits, &self.source_attachments.files);
         let mut taken: HashSet<u64> = edits.kept.iter().copied().collect();
         let added = (edits.added.iter())
@@ -148,6 +149,7 @@ impl Copier {
             stream(&mut self.input, &mut self.output, file.length, &mut hasher)?;
             self.written += file.length;
         }
+
         self.input.seek(SeekFrom::Start(back))?;
 
         if crc {
@@ -159,34 +161,6 @@ impl Copier {
 
         Ok(())
     }
-}
-
-/// Copies `length` bytes of `from` to `to`, `hasher` taking each part. A
-/// source that ends first fails
-fn stream(
-    from: &mut impl Read,
-    to: &mut impl Write,
-    length: u64,
-    hasher: &mut crc32fast::Hasher,
-) -> Result<(), Error> {
-    let mut part = vec![0; BUFFER.min(length as usize)];
-    let mut left = length;
-    while left > 0 {
-        let wanted = part.len().min(left as usize);
-        let read = from.read(&mut part[..wanted])?;
-        if read == 0 {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "an attached file ends before its length",
-            )));
-        }
-
-        hasher.update(&part[..read]);
-        to.write_all(&part[..read])?;
-        left -= read as u64;
-    }
-
-    Ok(())
 }
 
 /// The files of `source` that `edits` keeps

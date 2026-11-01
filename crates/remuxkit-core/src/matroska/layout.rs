@@ -8,14 +8,14 @@ use super::index::{listed, seek_entries};
 
 /// The largest SeekHead a read takes. One that lists every cluster of a
 /// long film is a few hundred KiB
-const MOST_SEEK_HEAD_BYTES: u64 = 1 << 20;
+pub(super) const MOST_SEEK_HEAD_BYTES: u64 = 1 << 20;
 
 /// How many SeekHeads a read follows. An edit in place can chain a second
 /// SeekHead to the first when the first has no room left
 const MOST_SEEK_HEADS: usize = 8;
 
-/// How far from the end of a file without a SeekHead its elements past the
-/// clusters are looked for
+/// How far from the end of a file its elements past the clusters are
+/// looked for
 const TAIL_BYTES: u64 = 5 << 20;
 
 /// An element's header and where it starts in the file
@@ -90,10 +90,9 @@ impl Layout {
             first_cluster: None,
             len,
         };
-        let met_seek_head = layout.walk_to_first_cluster(input)?;
-        if !met_seek_head {
-            layout.search_tail(input)?;
-        }
+        layout.walk_to_first_cluster(input)?;
+        // a SeekHead may leave out an element past the clusters
+        layout.search_tail(input)?;
 
         layout.elements = layout.found.clone();
         layout.elements.sort_by_key(|element| element.at);
@@ -111,6 +110,15 @@ impl Layout {
         (self.elements.iter().copied()).filter(move |e| e.header.id == id)
     }
 
+    /// Whether a SeekHead lists `element`
+    pub(crate) fn is_listed(&self, element: Placed) -> bool {
+        let segment_data = self.segment.data_at();
+        let entries = self.seek_heads.iter().flat_map(|read| &read.entries);
+        entries.into_iter().any(|&(id, position)| {
+            id == element.header.id && segment_data.checked_add(position) == Some(element.at)
+        })
+    }
+
     /// Every element `id`, in the order the read found them
     pub(crate) fn all_as_found(&self, id: Id) -> impl Iterator<Item = Placed> {
         (self.found.iter().copied()).filter(move |e| e.header.id == id)
@@ -125,11 +133,11 @@ impl Layout {
     /// Notes the Segment's children from the start of its data up to its
     /// first Cluster, and follows each SeekHead among them. The walk stops
     /// at an element of unknown size, at one that cannot be read, and at the
-    /// end of the Segment. Returns whether the walk met a SeekHead
+    /// end of the Segment
     fn walk_to_first_cluster<R: Read + Seek>(
         &mut self,
         input: &mut BufReader<R>,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
         let mut followed = Vec::new();
         let mut at = self.segment.data_at();
         while at < self.segment_end() {
@@ -156,7 +164,7 @@ impl Layout {
             }
         }
 
-        Ok(!followed.is_empty())
+        Ok(())
     }
 
     /// Reads the SeekHead at `at` and notes the elements it lists. Then
@@ -214,8 +222,10 @@ impl Layout {
     }
 
     /// Notes the elements a SeekHead would list among the file's last
-    /// `TAIL_BYTES`. The search steps from element to element by their
-    /// sizes. Where no element starts, it moves on a byte at a time
+    /// `TAIL_BYTES`, and the Voids. The search steps from element to element
+    /// by their sizes. Where no element starts, it moves on a byte at a time
+    /// until an element with a four-byte ID starts again. An element is
+    /// noted only when another element or the end of the search follows it
     fn search_tail<R: Read + Seek>(&mut self, input: &mut BufReader<R>) -> Result<(), Error> {
         let start = (self.len.saturating_sub(TAIL_BYTES)).max(self.segment.data_at());
         let end = self.segment_end().min(self.len);
@@ -227,15 +237,16 @@ impl Layout {
         let mut tail = Vec::new();
         input.take(end - start).read_to_end(&mut tail)?;
 
+        // the Segment's data starts with an element
+        let mut in_step = start == self.segment.data_at();
         let mut at = 0;
         while at < tail.len() {
-            let whole = Header::parse(&tail[at..]).ok().and_then(|header| {
-                let top_level = listed(header.id) || header.id == id::CLUSTER;
-                let length = (header.len() as u64).checked_add(header.size?)?;
-                let fits = (at as u64).checked_add(length)? <= tail.len() as u64;
-                (top_level && fits).then_some((header, length))
+            let whole = whole_element(&tail, at).filter(|(header, length)| {
+                let resyncs = in_step || header.id > 0x00FF_FFFF;
+                resyncs && chains(&tail, at + *length as usize)
             });
             let Some((header, length)) = whole else {
+                in_step = false;
                 at += 1;
                 continue;
             };
@@ -244,10 +255,13 @@ impl Layout {
                 at: start + at as u64,
                 header,
             };
-            if listed(header.id) && !self.is_noted(element.at) {
+            // a Void counts only when the search reached it by stepping
+            let void = header.id == id::VOID && in_step;
+            if (listed(header.id) || void) && !self.is_noted(element.at) {
                 self.note(element);
             }
 
+            in_step = true;
             at += length as usize;
         }
 
@@ -305,6 +319,29 @@ impl Layout {
 
         Ok(data.map(|data| (element, data)))
     }
+}
+
+/// The header of the element at `at` in `bytes` and the bytes it takes,
+/// when its size is known and it ends within `bytes`
+fn whole_element(bytes: &[u8], at: usize) -> Option<(Header, u64)> {
+    let header = Header::parse(&bytes[at..]).ok()?;
+    let length = (header.len() as u64).checked_add(header.size?)?;
+    let fits = (at as u64).checked_add(length)? <= bytes.len() as u64;
+
+    fits.then_some((header, length))
+}
+
+/// Whether `at` in `bytes` is their end or the start of an element that
+/// may lie in a Segment's data
+fn chains(bytes: &[u8], at: usize) -> bool {
+    if at == bytes.len() {
+        return true;
+    }
+
+    let next = Header::parse(&bytes[at..]).ok();
+    next.is_some_and(|header| {
+        listed(header.id) || matches!(header.id, id::CLUSTER | id::VOID | id::SEEK_HEAD)
+    })
 }
 
 /// The Segment that `input` reads next. Voids and CRC-32s ahead of it are
@@ -488,8 +525,12 @@ mod tests {
     fn the_walk_stops_at_an_element_of_unknown_size() {
         let unsized_tags = Element::Unsized(id::TAGS, Vec::new());
         let layout = layout_of(vec![seek_head(&[]), info(), unsized_tags, tracks()]);
-        assert_eq!(ids(&layout), [id::SEEK_HEAD, id::INFO, id::TAGS]);
         assert_eq!(layout.first_cluster, None);
+        // the search of the file's end finds Tracks
+        assert_eq!(
+            ids(&layout),
+            [id::SEEK_HEAD, id::INFO, id::TAGS, id::TRACKS]
+        );
     }
 
     #[test]

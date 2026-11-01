@@ -244,7 +244,7 @@ pub(crate) fn add(
 }
 
 /// The edits `changes` makes to each track's entry
-fn entry_edits(changes: &[Change]) -> HashMap<TrackRef, EntryEdits> {
+pub(super) fn entry_edits(changes: &[Change]) -> HashMap<TrackRef, EntryEdits> {
     let mut entries: HashMap<TrackRef, EntryEdits> = HashMap::new();
     for change in changes {
         match change {
@@ -276,7 +276,7 @@ fn entry_edits(changes: &[Change]) -> HashMap<TrackRef, EntryEdits> {
 }
 
 /// The title `changes` sets or removes
-fn title_edit(changes: &[Change]) -> Edit<String> {
+pub(super) fn title_edit(changes: &[Change]) -> Edit<String> {
     let edit = changes.iter().find_map(|change| match change {
         Change::Title { to, .. } => Some(to.clone().map_or(Edit::Clear, Edit::Set)),
         _ => None,

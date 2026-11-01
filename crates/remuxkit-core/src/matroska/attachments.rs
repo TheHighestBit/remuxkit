@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::Error;
@@ -10,6 +10,9 @@ use crate::cover::picture_mime;
 
 /// The bytes of a file's start that tell a picture's format
 const PICTURE_HEAD: u64 = 64;
+
+/// The bytes a stream moves at a time
+const STREAM_PART: usize = 1 << 20;
 
 /// What the copy makes of the attachments. The output holds them in one
 /// Attachments element, after the Void that follows Tracks. The added files
@@ -104,6 +107,34 @@ fn media_type(path: &Path, start: &[u8]) -> &'static str {
             .first_raw()
             .unwrap_or("application/octet-stream"),
     }
+}
+
+/// Copies `length` bytes of `from` to `to`, `hasher` taking each part. A
+/// source that ends first fails
+pub(super) fn stream(
+    from: &mut impl Read,
+    to: &mut impl Write,
+    length: u64,
+    hasher: &mut crc32fast::Hasher,
+) -> Result<(), Error> {
+    let mut part = vec![0; STREAM_PART.min(length as usize)];
+    let mut left = length;
+    while left > 0 {
+        let wanted = part.len().min(left as usize);
+        let read = from.read(&mut part[..wanted])?;
+        if read == 0 {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "a file ends before the bytes read from it",
+            )));
+        }
+
+        hasher.update(&part[..read]);
+        to.write_all(&part[..read])?;
+        left -= read as u64;
+    }
+
+    Ok(())
 }
 
 /// A FileUID no attachment in `taken` has, drawn at random

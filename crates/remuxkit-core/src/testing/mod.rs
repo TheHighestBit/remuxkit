@@ -166,7 +166,6 @@ pub fn dev_tools() -> Tools {
         ffprobe: ffprobe(),
         ffmpeg: ffmpeg(),
         mkvmerge: tool("mkvmerge"),
-        mkvpropedit: tool("mkvpropedit"),
         mkvextract: tool("mkvextract"),
         mediainfo: tool("mediainfo"),
         decode_on: DecodeOn::Default,

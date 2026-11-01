@@ -192,7 +192,7 @@ pub(super) fn job_status(job: &JobState) -> (String, fn(&Theme) -> text::Style) 
             let line = match (steps.progress(), running) {
                 _ if steps.verifying() => "verifying…".to_owned(),
                 (Some(p), Some(step)) => format!("{} · {:.0}%", step.verb, p * 100.0),
-                // mkvpropedit reports no progress
+                // an edit in place that has reported no progress
                 (None, Some(step)) if step.kind == StepKind::EditInPlace => {
                     format!("{}…", step.verb)
                 }

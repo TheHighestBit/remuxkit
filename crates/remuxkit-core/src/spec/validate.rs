@@ -132,13 +132,6 @@ pub enum SpecError {
     #[error("no changes to apply in place")]
     InPlaceNothingToDo,
 
-    #[error(
-        "`{}` is {}, which an in-place edit attaches very slowly; a remux into a new file attaches it at once",
-        path.display(),
-        crate::probe::display::format_size(*size)
-    )]
-    InPlaceAttachTooLarge { path: PathBuf, size: u64 },
-
     #[error("the spec changes the container, but its destination is untouched")]
     UntouchedWithEdits,
 
@@ -1323,9 +1316,9 @@ impl RemuxSpec {
         }
     }
 
-    /// Whether mkvpropedit can realize this spec against this source in
-    /// place: a Matroska file, at least one change, and no change that needs
-    /// a full remux
+    /// Whether an edit in place can realize this spec against this source:
+    /// a Matroska file, at least one change, and no change that needs a
+    /// full remux
     pub fn in_place_possible(&self, context: &PlanContext) -> bool {
         in_place_blockers(self, context).is_empty()
     }
@@ -1362,10 +1355,6 @@ fn target_choices(
         Some((last, rest)) => format!("{}; it can {}, or {last}", what(target), rest.join(", ")),
     }
 }
-
-/// mkvpropedit adds a 64 MiB attachment in under a minute. The time grows
-/// with the square of the size
-const IN_PLACE_ATTACH_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A day. A longer shift moves a track away from any film
 const SYNC_SHIFT_MAX_MS: u64 = 24 * 60 * 60 * 1000;
@@ -1518,25 +1507,15 @@ pub fn exceeds_flac(audio: &AudioTrack) -> bool {
         || audio.bit_depth.is_some_and(|bits| bits > 24)
 }
 
-/// Why this spec cannot run in place; empty = mkvpropedit can realize it
-/// against this source
+/// Why this spec cannot run in place; empty = an edit in place can realize
+/// it against this source
 fn in_place_blockers(spec: &RemuxSpec, context: &PlanContext) -> Vec<SpecError> {
     let mut errors = Vec::new();
 
     if !context.sources[0].container.is_matroska() {
         errors.push(SpecError::InPlaceNotMatroska);
     }
-    // mkvpropedit takes minutes to add a large attachment, and longer the
-    // larger it is
-    for (path, _) in spec.attached_files() {
-        let size = std::fs::metadata(path).map_or(0, |m| m.len());
-        if size > IN_PLACE_ATTACH_MAX_BYTES {
-            let path = path.to_owned();
-            errors.push(SpecError::InPlaceAttachTooLarge { path, size });
-        }
-    }
-
-    // mkvpropedit writes into the file itself, on every system
+    // an edit in place writes into the file itself, on every system
     let read_only = std::fs::metadata(&spec.input).is_ok_and(|m| m.permissions().readonly());
     if read_only {
         errors.push(SpecError::ReadOnly {
@@ -2181,7 +2160,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_in_place_needs_changes_mkvpropedit_can_apply() {
+    fn validate_in_place_needs_changes_an_edit_in_place_can_apply() {
         let mut probe = info(vec![video(0), audio(1, Some(7))]);
         probe.container.format = Some("matroska,webm".to_owned());
 
@@ -3263,8 +3242,8 @@ mod tests {
             Err(vec![SpecError::SyncNotCarried { track: subtitle }])
         );
 
-        // in place: mkvpropedit rewrites headers, never timestamps, so the
-        // sync is named as the change that needs the remux
+        // an edit in place rewrites headers, never timestamps, so the sync
+        // is named as the change that needs the remux
         let mut in_place = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::InPlace);
         in_place.transforms.push(synced(subtitle, shift(250)));
         assert_eq!(

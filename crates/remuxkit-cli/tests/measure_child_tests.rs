@@ -90,7 +90,7 @@ fn a_measuring_child_refuses_a_spec_of_another_protocol() {
 /// missing
 fn dev_tool_options() -> Option<Vec<OsString>> {
     let mut options = Vec::new();
-    for name in ["mkvmerge", "mkvextract", "mkvpropedit", "mediainfo"] {
+    for name in ["mkvmerge", "mkvextract", "mediainfo"] {
         options.push(format!("--{name}").into());
         options.push(dev_tool(name)?.into_os_string());
     }

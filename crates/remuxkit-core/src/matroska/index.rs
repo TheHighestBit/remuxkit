@@ -12,7 +12,7 @@ const SEEK_ENTRIES: usize = 12;
 
 /// A Seek with an eight-byte position: its own header, the SeekID and the
 /// SeekPosition
-const SEEK_LENGTH: usize = 3 + 7 + 11;
+pub(super) const SEEK_LENGTH: usize = 3 + 7 + 11;
 
 /// The span kept at the Segment's start for the SeekHead: its header with a
 /// two-byte size, a CRC-32 and twelve Seeks. Every Seek takes the same
@@ -72,12 +72,10 @@ pub(super) fn write_seek_head(
     }
 
     let mut data = Vec::with_capacity(entries.len() * SEEK_LENGTH);
-    for (target, position) in entries {
-        let mut seek = Vec::with_capacity(SEEK_LENGTH);
-        write_element(&mut seek, id::SEEK_ID, &target.to_be_bytes());
-        write_element(&mut seek, id::SEEK_POSITION, &position.to_be_bytes());
-        write_master(&mut data, Header::new(id::SEEK, 0), false, &seek);
+    for &(target, position) in entries {
+        write_seek(&mut data, target, position);
     }
+
     let start = out.len();
     let header = Header {
         id: id::SEEK_HEAD,
@@ -91,6 +89,15 @@ pub(super) fn write_seek_head(
         write_void(out, rest);
     }
     Ok(())
+}
+
+/// A Seek of the element `target` at `position` in the Segment's data. It
+/// takes `SEEK_LENGTH` bytes
+pub(super) fn write_seek(out: &mut Vec<u8>, target: Id, position: u64) {
+    let mut seek = Vec::with_capacity(SEEK_LENGTH);
+    write_element(&mut seek, id::SEEK_ID, &target.to_be_bytes());
+    write_element(&mut seek, id::SEEK_POSITION, &position.to_be_bytes());
+    write_master(out, Header::new(id::SEEK, 0), false, &seek);
 }
 
 /// The track, cluster position and relative position a CueTrackPositions
