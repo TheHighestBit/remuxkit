@@ -701,8 +701,8 @@ fn chain(spec: &RemuxSpec, context: &PlanContext, track: TrackRef) -> Option<Cha
 
         // a pass without an intent writes a kept IVF file's track for the
         // remux, and the track's own extraction out of its copy. Otherwise
-        // it only reads the metadata, and mkvextract writes the track's own
-        // extraction
+        // it only reads the metadata, and the extraction step writes the
+        // track's own file
         passes.push(Pass::dovi(None, None, video, container, &context.files));
         track_out.filter(|_| kept_ivf)
     } else {

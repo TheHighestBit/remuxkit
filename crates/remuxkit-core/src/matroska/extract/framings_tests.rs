@@ -3,11 +3,12 @@ use std::sync::atomic::AtomicBool;
 
 use bitvec_helpers::bitstream_io_writer::BitstreamIoWriter;
 
+use super::extract;
 use super::test_streams::{
     Case, HEVC_IDR, HEVC_PPS, HEVC_SPS, HEVC_TRAIL, HEVC_VPS, assert_cases_match_goldens, audio,
-    compressed, delta_block, entry, extracted, frame, laced, record_goldens, video, zlib,
+    compressed, delta_block, entry, extracted, frame, laced, record_goldens, tracks_of, video,
+    zlib,
 };
-use super::{SourceTrack, TrackExtraction, extract};
 use crate::matroska::id;
 use crate::testing::{
     Element, block_group, cluster, ffprobe, hevc_frame, hvcc, run_tool, simple_block,
@@ -464,12 +465,8 @@ fn aac_with_a_program_config_element_extracts_as_ffmpeg_writes_adts() {
         ],
     );
 
-    let start = crate::matroska::read_track_start(&input, 1, 0).unwrap();
-    let extraction = TrackExtraction {
-        track: SourceTrack::from_entry(&start.entry).unwrap(),
-        path: ours.clone(),
-    };
-    extract(&input, &[extraction], &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    let extraction = tracks_of(&input, [(1, ours.clone())]);
+    extract(&extraction, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     assert!(std::fs::read(ours).unwrap() == std::fs::read(adts).unwrap());
 }
 

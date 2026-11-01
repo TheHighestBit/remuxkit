@@ -365,11 +365,8 @@ mod tests {
             let data = hevc_frame(nals);
             let frame = DecodedFrame {
                 data: &data,
-                timestamp: 0,
                 keyframe,
-                duration: 0,
-                codec_state: None,
-                additions: None,
+                ..DecodedFrame::default()
             };
             writer.frame(frame).unwrap();
         }

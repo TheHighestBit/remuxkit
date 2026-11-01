@@ -15,7 +15,7 @@ use super::{
     TrackSync, TrackTransform, VideoCodec, VideoEncoder, carries_hdr10plus, carries_rpu,
     container_refuses_encode, default_layout, same_path,
 };
-use crate::backends::{mkvextract, mkvmerge};
+use crate::backends::mkvmerge;
 use crate::changes::{Change, changes};
 use crate::dovi;
 use crate::languages::{LanguageTag, TagError};
@@ -151,8 +151,24 @@ pub enum SpecError {
     #[error("{subject} cannot be extracted: its source is not a Matroska file")]
     ExtractNotMatroska { subject: ExtractRef },
 
-    #[error("track {track} cannot be extracted: mkvextract has no output format for {codec_id}")]
+    #[error("track {track} cannot be extracted: remuxkit has no output format for {codec_id}")]
     ExtractUnsupported { track: TrackRef, codec_id: String },
+
+    #[error("track {track} cannot be extracted: remuxkit does not write {format}")]
+    ExtractRefused {
+        track: TrackRef,
+        format: &'static str,
+    },
+
+    /// A track whose frames the extraction cannot decode. `reason` says
+    /// what the track is: `is encrypted`
+    #[error("track {track} cannot be extracted: it {reason}")]
+    ExtractEncoded { track: TrackRef, reason: String },
+
+    /// A Matroska track whose entry has no TrackNumber, or one an earlier
+    /// entry has
+    #[error("track {track} cannot be extracted: its entry has no TrackNumber of its own")]
+    ExtractUnnumbered { track: TrackRef },
 
     #[error("an extraction to `{}` collides with another path of the job", path.display())]
     ExtractPathClash { path: PathBuf },
@@ -841,29 +857,9 @@ impl RemuxSpec {
             match subject {
                 ExtractRef::Track(track) => match known.get(&track.base()) {
                     None => errors.push(SpecError::UnknownTrack { track }),
-                    // a converted track of a bare stream is written by its
-                    // last pass, not by mkvextract, and an encoded one by
-                    // ffmpeg. The transform's checks refuse a change of the
-                    // metadata of an AV1 stream of OBUs
-                    Some(_)
-                        if probes[track.source].container.is_bare_or_obu_stream()
-                            && self.transform(track).is_some() => {}
-                    // ffmpeg writes an encoded track, and reads more than
-                    // Matroska
-                    Some(_)
-                        if !probes[track.source].container.is_matroska()
-                            && self.transform(track).and_then(Intents::encode).is_none() =>
-                    {
-                        errors.push(SpecError::ExtractNotMatroska { subject });
-                    }
                     Some((.., common)) => {
-                        let codec_id = ops::extract::output_codec_id(self, track, common);
-                        if codec_id.and_then(mkvextract::extension).is_none() {
-                            errors.push(SpecError::ExtractUnsupported {
-                                track,
-                                codec_id: codec_id.unwrap_or_default().to_owned(),
-                            });
-                        }
+                        let probe = &probes[track.source];
+                        errors.extend(ops::extract::extraction_refusal(self, probe, track, common));
                     }
                 },
                 ExtractRef::Attachment(id) => {
@@ -2356,8 +2352,11 @@ mod tests {
         assert_eq!(spec.validate(&context), Err(vec![SpecError::OutputIsInput]));
     }
 
+    /// `track` of a Matroska file, with `codec_id` and its entry's number
     fn coded(mut track: Track, codec_id: &str) -> Track {
-        track.common_mut().unwrap().codec_id = Some(codec_id.to_owned());
+        let common = track.common_mut().unwrap();
+        common.codec_id = Some(codec_id.to_owned());
+        common.number = Some(u64::from(common.index) + 1);
         track
     }
 
@@ -2402,12 +2401,43 @@ mod tests {
     fn extractions_name_probed_matroska_tracks_with_a_format() {
         let mut probe = matroska();
         probe.tracks.push(coded(subtitle(3), "S_DVBSUB"));
+        probe.tracks.push(coded(audio(4, None), "A_TTA1"));
+        let mut bzlib = coded(subtitle(5), "S_TEXT/UTF8");
+        bzlib.common_mut().unwrap().content_encodings = vec![
+            crate::probe::TrackEncoding {
+                kind: 0,
+                algorithm: 3,
+            },
+            crate::probe::TrackEncoding {
+                kind: 0,
+                algorithm: 1,
+            },
+        ];
+        probe.tracks.push(bzlib);
+        let mut encrypted = coded(subtitle(6), "S_TEXT/UTF8");
+        encrypted.common_mut().unwrap().content_encodings = vec![crate::probe::TrackEncoding {
+            kind: 1,
+            algorithm: 0,
+        }];
+        probe.tracks.push(encrypted);
+        let mut hybrid = coded(audio(7, None), "A_WAVPACK4");
+        hybrid.common_mut().unwrap().block_additions = true;
+        probe.tracks.push(hybrid);
+        // an entry that repeats an earlier TrackNumber gets none
+        let mut repeated = coded(video(8), "V_MPEGH/ISO/HEVC");
+        repeated.common_mut().unwrap().number = None;
+        probe.tracks.push(repeated);
         let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
         spec.extracts = vec![
             Extraction::track(TrackRef::input(1), "in.ac3"),
             Extraction::track(TrackRef::input(1), "again.ac3"),
             Extraction::track(TrackRef::input(9), "nine.bin"),
             Extraction::track(TrackRef::input(3), "in.dvb"),
+            Extraction::track(TrackRef::input(4), "in.tta"),
+            Extraction::track(TrackRef::input(5), "in.srt"),
+            Extraction::track(TrackRef::input(6), "in.6.srt"),
+            Extraction::track(TrackRef::input(7), "in.wv"),
+            Extraction::track(TrackRef::input(8), "in.hevc"),
         ];
         assert_eq!(
             spec.validate(&plan_context(&probe)),
@@ -2422,6 +2452,25 @@ mod tests {
                     track: TrackRef::input(3),
                     codec_id: "S_DVBSUB".to_owned(),
                 },
+                SpecError::ExtractRefused {
+                    track: TrackRef::input(4),
+                    format: "TTA",
+                },
+                SpecError::ExtractEncoded {
+                    track: TrackRef::input(5),
+                    reason: "is compressed with bzlib".to_owned(),
+                },
+                SpecError::ExtractEncoded {
+                    track: TrackRef::input(6),
+                    reason: "is encrypted".to_owned(),
+                },
+                SpecError::ExtractRefused {
+                    track: TrackRef::input(7),
+                    format: "hybrid WavPack",
+                },
+                SpecError::ExtractUnnumbered {
+                    track: TrackRef::input(8)
+                },
             ])
         );
 
@@ -2433,7 +2482,7 @@ mod tests {
             .push(Extraction::track(TrackRef::input(1), "in.ac3"));
         assert_eq!(excluded.validate(&plan_context(&probe)), Ok(()));
 
-        // mkvextract reads Matroska only
+        // the extraction reads Matroska only
         let mp4 = info(vec![video(0), audio(1, None)]);
         let mut spec = RemuxSpec::keeping_all_to(&mp4, "in.mp4", Destination::Untouched);
         spec.extracts
@@ -2605,7 +2654,7 @@ mod tests {
             .push(Extraction::track(TrackRef::new(1, 1), "extra.ac3"));
         spec.tracks.retain(|t| t.source != 1);
 
-        // mkvextract reads the extra: its path is no output
+        // the extraction reads the extra: its path is no output
         assert_eq!(spec.read_sources().count(), 3);
         let mut clobbering = spec.clone();
         clobbering.destination = Destination::new_file("extra.mkv");
@@ -3049,7 +3098,7 @@ mod tests {
         video.hdr = HdrFormat::DolbyVision(DvProfile::P7);
         video.rpu = Some(rpu(DvProfile::P7));
 
-        // mkvextract reads no bare stream, but the last pass writes the file
+        // the extraction reads no bare stream, but the last pass writes the file
         let mut spec = RemuxSpec::keeping_all(&probe, "in.hevc", "out.mkv");
         spec.extracts.push(Extraction::track(track, "conv.hevc"));
         assert_eq!(
@@ -3250,7 +3299,7 @@ mod tests {
         kept.extracts.push(Extraction::track(subtitle, "subs.srt"));
         assert_eq!(kept.validate(&plan_context(&probe)), Ok(()));
 
-        // extracted only: mkvextract copies the timestamps as they are,
+        // extracted only: the extraction copies the timestamps as they are,
         // so nothing would apply the shift
         let mut extracted = spec(&probe);
         extracted.select_tracks(&[TrackRef::input(0)]).unwrap();
@@ -3501,7 +3550,7 @@ mod tests {
             Err(vec![SpecError::ExtractNotMatroska {
                 subject: ExtractRef::Track(audio)
             }]),
-            "mkvextract reads Matroska alone"
+            "the extraction reads Matroska alone"
         );
 
         // ffmpeg writes the encoded track

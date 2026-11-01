@@ -1,27 +1,36 @@
 use std::path::{Path, PathBuf};
 
 use super::encode::{LENGTH_SLACK_SECS, length_bounds};
+use super::graph::Node;
 use super::source_of_encode::source_of_encode;
-use super::{STAGING_SUFFIX, encode, transform, video_encode_check};
+use super::{STAGING_SUFFIX, Step, encode, transform, video_encode_check};
 use crate::backends::ffmpeg::MOST_REORDERED_FRAMES;
-use crate::backends::mkvextract;
+use crate::backends::ffmpeg::{self, CopiedStream};
 use crate::dovi::{self, IvfHeader};
 use crate::job::{Divergence, Extracted};
 use crate::languages;
+use crate::matroska::extract::{
+    AttachmentExtraction, Route, SourceExtraction, TrackExtraction, route, unread_encoding,
+};
 use crate::plan::PlanContext;
 use crate::probe::{
-    self, Attachment, AudioTrack, ContainerInfo, HdrMetadataFile, MediaInfo, TrackCommon,
+    self, Attachment, AudioTrack, ContainerInfo, HdrMetadataFile, MediaInfo, Rational, TrackCommon,
     TrackKind, VideoTrack,
 };
 use crate::spec::{
     AudioEncode, Destination, ExtractRef, Extraction, HdrMetadataFiles, Intents, RemuxSpec,
-    TrackFlag, TrackRef, TrackSelection, VideoCodec, VideoIntents, same_path,
+    SpecError, TrackFlag, TrackRef, TrackSelection, VideoCodec, VideoIntents, same_path,
 };
 use crate::tools::Tools;
 
+pub use crate::matroska::extract::{extension, files_written, refused_format};
+
+/// How a job names what extracts in process
+pub(super) const ENGINE: &str = "remuxkit";
+
 /// `clip.eng.srt` is written as `clip.eng.remuxkit-tmp.srt` until the job
-/// completes: the marker before the extension, since mkvextract derives
-/// VobSub's `.sub` from the name it is given
+/// completes. The marker goes before the extension, since VobSub's `.sub`
+/// takes the name the extraction is given
 pub(crate) fn staging_path(path: &Path) -> PathBuf {
     let mut name = path.file_stem().unwrap_or_default().to_owned();
     name.push(STAGING_SUFFIX);
@@ -41,7 +50,7 @@ pub(crate) fn files(spec: &RemuxSpec, e: &Extraction, probes: &[MediaInfo]) -> V
         Extraction::Track { track, path } => {
             let probed = probes.get(track.source).and_then(|p| p.track(track.id));
             let codec_id = probed.and_then(|(_, common)| output_codec_id(spec, *track, common));
-            mkvextract::files_written(path, codec_id)
+            files_written(path, codec_id)
         }
         Extraction::Attachment { path, .. }
         | Extraction::Rpu { path, .. }
@@ -49,10 +58,172 @@ pub(crate) fn files(spec: &RemuxSpec, e: &Extraction, probes: &[MediaInfo]) -> V
     }
 }
 
-/// Whether the probe reads the format back; `usf` and `textst` have no
-/// demuxer in ffprobe
-fn probeable(ext: &str) -> bool {
-    !matches!(ext, "usf" | "textst")
+/// The steps that write the extractions of tracks and attachments from file
+/// `source`, each with the files it writes. The extraction in process reads
+/// the file once. ffmpeg copies the codecs it does not write. The tracks in
+/// `skipped` are left out. A conversion or an encode writes their files
+pub(crate) fn nodes(
+    spec: &RemuxSpec,
+    probes: &[MediaInfo],
+    source: usize,
+    skipped: &[TrackRef],
+) -> Vec<Node> {
+    let Some(input) = spec.source_path(source) else {
+        return Vec::new();
+    };
+
+    let mut in_process = SourceExtraction {
+        source: input.to_owned(),
+        ..SourceExtraction::default()
+    };
+    let mut in_process_writes = Vec::new();
+    let mut copied = Vec::new();
+    let mut copied_writes = Vec::new();
+    let mut copied_tracks = Vec::new();
+    for e in &spec.extracts {
+        match e {
+            Extraction::Track { track, path }
+                if track.source == source && !skipped.contains(track) =>
+            {
+                let Some(probe) = probes.get(source) else {
+                    continue;
+                };
+                let Some((_, common)) = probe.track(track.id) else {
+                    continue;
+                };
+                let codec_id = output_codec_id(spec, *track, common);
+                match codec_id.and_then(route) {
+                    Some(Route::Ffmpeg(muxer)) => {
+                        copied.push(CopiedStream {
+                            stream: track.id,
+                            muxer,
+                            path: path.clone(),
+                            rate: probe.video(track.id).and_then(frame_rate),
+                        });
+                        copied_writes.extend(e.files(spec, probes));
+                        copied_tracks.push(*track);
+                    }
+                    // validate refuses a track without a number of its own
+                    _ => {
+                        let Some(number) = common.number else {
+                            continue;
+                        };
+                        in_process.tracks.push(TrackExtraction {
+                            number,
+                            label: track.to_string(),
+                            path: path.clone(),
+                        });
+                        in_process_writes.extend(e.files(spec, probes));
+                    }
+                }
+            }
+            Extraction::Attachment { id, path } if source == 0 => {
+                in_process.attachments.push(AttachmentExtraction {
+                    place: *id,
+                    path: path.clone(),
+                });
+                in_process_writes.push(path.clone());
+            }
+            Extraction::Track { .. }
+            | Extraction::Attachment { .. }
+            | Extraction::Rpu { .. }
+            | Extraction::Hdr10Plus { .. } => {}
+        }
+    }
+
+    let reads = vec![input.to_owned()];
+    let mut nodes = Vec::new();
+    if !in_process.tracks.is_empty() || !in_process.attachments.is_empty() {
+        nodes.push(Node {
+            step: Step::Extract(Box::new(in_process)),
+            reads: reads.clone(),
+            writes: in_process_writes,
+            rewrites: None,
+        });
+    }
+
+    if !copied.is_empty() {
+        let duration = probes.get(source).and_then(|p| p.container.duration_secs);
+        nodes.push(Node {
+            step: Step::ExtractThroughFfmpeg {
+                args: ffmpeg::extraction_args(input, &copied),
+                duration,
+                tracks: copied_tracks,
+            },
+            reads,
+            writes: copied_writes,
+            rewrites: None,
+        });
+    }
+
+    nodes
+}
+
+/// Why track `track` of `probe` cannot be extracted, as the output of `spec`
+/// carries it. `None` when it can
+pub fn extraction_refusal(
+    spec: &RemuxSpec,
+    probe: &MediaInfo,
+    track: TrackRef,
+    common: &TrackCommon,
+) -> Option<SpecError> {
+    let intents = spec.transform(track);
+    let encoded = intents.and_then(Intents::encode).is_some();
+    // a converted track of a bare stream is written by its last pass. The
+    // transform's checks refuse a change of the metadata of an AV1 stream
+    // of OBUs
+    if probe.container.is_bare_or_obu_stream() && intents.is_some() {
+        return None;
+    }
+    // ffmpeg writes an encoded track, and reads more than Matroska
+    if !probe.container.is_matroska() && !encoded {
+        let subject = ExtractRef::Track(track);
+        return Some(SpecError::ExtractNotMatroska { subject });
+    }
+
+    let codec_id = output_codec_id(spec, track, common);
+    if let Some(format) = codec_id.and_then(refused_format) {
+        return Some(SpecError::ExtractRefused { track, format });
+    }
+    let Some(route) = codec_id.and_then(route) else {
+        let codec_id = codec_id.unwrap_or_default().to_owned();
+        return Some(SpecError::ExtractUnsupported { track, codec_id });
+    };
+    if encoded {
+        return None;
+    }
+
+    match route {
+        // ffmpeg's WavPack file has no room for the correction data a
+        // hybrid track keeps in its block additions
+        Route::Ffmpeg(_)
+            if common.block_additions && common.codec_id.as_deref() == Some("A_WAVPACK4") =>
+        {
+            Some(SpecError::ExtractRefused {
+                track,
+                format: "hybrid WavPack",
+            })
+        }
+        Route::Ffmpeg(_) => None,
+        Route::InProcess if common.number.is_none() => Some(SpecError::ExtractUnnumbered { track }),
+        Route::InProcess => (common.content_encodings.iter())
+            .find_map(|e| unread_encoding(e.kind, e.algorithm))
+            .map(|reason| SpecError::ExtractEncoded { track, reason }),
+    }
+}
+
+/// The frame rate of `video`: the probed one, else the one its entry's
+/// DefaultDuration gives
+fn frame_rate(video: &VideoTrack) -> Option<Rational> {
+    if let Some(rate) = video.frame_rate.filter(|rate| rate.num > 0 && rate.den > 0) {
+        return Some(rate);
+    }
+
+    let nanos = video.header.as_ref()?.default_duration.filter(|&d| d > 0)?;
+    Some(Rational {
+        num: 1_000_000_000,
+        den: i64::try_from(nanos).ok()?,
+    })
 }
 
 /// The Matroska codec id the output carries for `track`. A pass writes the
@@ -120,7 +291,7 @@ fn plain_name(
     selection: &TrackSelection,
 ) -> Option<(String, &'static str)> {
     let codec_id = output_codec_id(spec, selection.track_ref(), track)?;
-    let ext = mkvextract::extension(codec_id)?;
+    let ext = extension(codec_id)?;
 
     let mut base = stem.to_owned();
     if let Some(lang) = language(track, selection) {
@@ -391,12 +562,9 @@ pub(crate) async fn verify(
         let Some((kind, codec)) = extracted_codec(spec, probes, track) else {
             continue;
         };
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let found = match size {
             None => Found::Missing,
             Some(0) => Found::Empty,
-            // a format the probe does not read. Can only check for presence.
-            Some(_) if !probeable(ext) => continue,
             Some(_) => match probe::probe_with(tools, path).await {
                 Ok(file) => Found::Probed(file),
                 Err(_) => Found::Unreadable,
@@ -774,7 +942,7 @@ fn metadata_check(
 }
 
 /// ffprobe's name for the stream in Matroska against its name in the
-/// bare file mkvextract writes, where the two differ
+/// bare file the extraction writes, where the two differ
 fn same_codec(source: &str, extracted: &str) -> bool {
     // ffprobe names no codec for some tracks inside Matroska, WebVTT
     // among them, so only the extraction's presence counts
@@ -791,7 +959,7 @@ fn same_codec(source: &str, extracted: &str) -> bool {
         )
 }
 
-/// An extracted attachment against its source: mkvextract copies the
+/// An extracted attachment against its source. The extraction copies the
 /// bytes, so the size is exact whenever the probe knows it
 fn attachment_check(name: &str, expected: Option<u64>, size: Option<u64>) -> Option<Divergence> {
     let actual = match size {
@@ -826,6 +994,47 @@ mod tests {
         let mut track = common(4);
         track.codec_id = Some(codec_id.to_owned());
         (track, TrackSelection::keeping(&subtitle(4)).unwrap())
+    }
+
+    #[test]
+    fn the_steps_select_a_track_by_its_entry_s_number_and_copy_vfw_at_its_rate() {
+        let mut probe = info(vec![video(0), subtitle(1)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        let Track::Video(vfw) = &mut probe.tracks[0] else {
+            unreachable!("track 0 is the video");
+        };
+        vfw.common.codec_id = Some("V_MS/VFW/FOURCC".to_owned());
+        vfw.frame_rate = Some(Rational { num: 25, den: 1 });
+        let Track::Subtitle(srt) = &mut probe.tracks[1] else {
+            unreachable!("track 1 is the subtitle");
+        };
+        srt.common.codec_id = Some("S_TEXT/UTF8".to_owned());
+        srt.common.number = Some(5);
+        let mut spec = RemuxSpec::keeping_all_to(&probe, "in.mkv", Destination::Untouched);
+        spec.extracts = vec![
+            Extraction::track(TrackRef::input(0), "in.avi"),
+            Extraction::track(TrackRef::input(1), "in.srt"),
+        ];
+
+        let probes = [probe];
+        let nodes = nodes(&spec, &probes, 0, &[]);
+        let [in_process, copied] = &nodes[..] else {
+            panic!("two steps, got {}", nodes.len());
+        };
+        let Step::Extract(extraction) = &in_process.step else {
+            panic!("the extraction in process comes first");
+        };
+        let numbers: Vec<u64> = extraction.tracks.iter().map(|t| t.number).collect();
+        assert_eq!(numbers, [5], "the entry's number, not the id + 1");
+        let Step::ExtractThroughFfmpeg { args, .. } = &copied.step else {
+            panic!("ffmpeg copies the VFW track");
+        };
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+        let rate = args
+            .iter()
+            .position(|arg| arg == "-r")
+            .map(|at| &args[at + 1]);
+        assert_eq!(rate.map(|rate| rate.as_ref()), Some("25/1"));
     }
 
     #[test]
@@ -1144,7 +1353,7 @@ mod tests {
     fn an_encoded_track_is_named_and_counted_by_the_codec_it_becomes() {
         use crate::spec::{AudioCodec, AudioEncode, AudioIntents};
 
-        // a TrueHD track of a file mkvextract cannot read
+        // a TrueHD track of a file the extraction cannot read
         let mut track = common(1);
         track.codec = "truehd".to_owned();
         track.codec_id = Some("A_TRUEHD".to_owned());

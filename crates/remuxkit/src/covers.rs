@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::io::{BufRead, Cursor, Seek};
 use std::path::{Path, PathBuf};
 
 use iced::widget::image::Handle;
 use remuxkit_core::probe::{Attachment, MediaInfo};
-use tempfile::TempDir;
 
 /// The thumbnail's height at the end of a row, in logical pixels.
 /// width comes from the image itself
@@ -16,6 +16,9 @@ pub const PREVIEW: f32 = 320.0;
 /// The decoder's budget for the pixels; an image needing more is refused
 /// on its header, before anything is allocated
 const MAX_ALLOC: u64 = 128 << 20;
+
+/// The largest input attachment read as a cover
+const MOST_ATTACHMENT_BYTES: u64 = 64 << 20;
 
 /// Where a cover's bytes come from, and so what its rasters are cached by
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -40,8 +43,6 @@ pub struct Cover {
 pub struct Covers {
     /// Claimed keys, with their cover once it is decoded
     entries: HashMap<CoverKey, Option<Cover>>,
-    /// Where input covers are extracted to for the lifetime of the app
-    dir: Option<TempDir>,
 }
 
 impl Covers {
@@ -62,18 +63,6 @@ impl Covers {
 
     pub fn get(&self, key: &CoverKey) -> Option<&Cover> {
         self.entries.get(key)?.as_ref()
-    }
-
-    /// The extraction directory, made on first use
-    pub fn dir(&mut self) -> Option<&Path> {
-        if self.dir.is_none() {
-            self.dir = tempfile::Builder::new()
-                .prefix("remuxkit-covers-")
-                .tempdir()
-                .ok();
-        }
-
-        self.dir.as_ref().map(TempDir::path)
     }
 }
 
@@ -98,14 +87,26 @@ pub async fn load(path: PathBuf) -> Option<Cover> {
         .ok()?
 }
 
+/// Read the attachment `id` of the Matroska file `source` and decode it off
+/// the UI thread; `None` when it is not a picture the app can read
+pub async fn load_attached(source: PathBuf, id: u64) -> Option<Cover> {
+    let decoded = tokio::task::spawn_blocking(move || {
+        let bytes = remuxkit_core::cover::attached_file(&source, id, MOST_ATTACHMENT_BYTES);
+        picture(image::ImageReader::new(Cursor::new(bytes.ok()?)))
+    });
+
+    decoded.await.ok()?
+}
+
 fn decode(path: &Path) -> Option<Cover> {
+    picture(image::ImageReader::open(path).ok()?)
+}
+
+fn picture<R: BufRead + Seek>(reader: image::ImageReader<R>) -> Option<Cover> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_ALLOC);
 
-    let mut reader = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
+    let mut reader = reader.with_guessed_format().ok()?;
     reader.limits(limits);
     let full = reader.decode().ok()?;
 
@@ -176,7 +177,7 @@ mod tests {
         assert_eq!(
             key_for(&mp4, &attachment("image/png", 861, Some(7))),
             None,
-            "mkvextract cannot pull it"
+            "the extraction reads Matroska alone"
         );
 
         let path = Path::new("art.png");

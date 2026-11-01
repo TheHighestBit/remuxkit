@@ -397,16 +397,12 @@ fn an_av1_encode_into_webm_carries_the_hdr10plus_and_leaves_the_tracks_own_rpus_
 #[test]
 fn a_kept_and_extracted_encode_is_made_once() {
     let plain = plain_film();
-    // without a carry, mkvextract writes the extraction out of the
+    // without a carry, the extraction step writes the file out of the
     // scratch file
     let mut spec = encoding(&plain, svt_av1_encode());
     spec.extracts = vec![Extraction::track(VIDEO, "in.ivf")];
     let graph = compiled(&spec, &plain);
-    let expected = [
-        "encode (ffmpeg)",
-        "extract (mkvextract)",
-        "remux (mkvmerge)",
-    ];
+    let expected = ["encode (ffmpeg)", "extract (remuxkit)", "remux (mkvmerge)"];
     assert_eq!(steps(&graph), expected);
     let order = graph.order().unwrap();
     let scratch = "out.mkv.remuxkit-tmp.0.mkv";
@@ -1704,7 +1700,7 @@ async fn an_av1_encode_that_starts_after_0_is_extracted_alike_alone_and_kept() {
 /// Vision source's DefaultDuration is rounded to 42 ms, which declares
 /// 500/21. Its AV1 encode, kept and extracted, gets the IVF file of the
 /// encode extracted alone: a rate its frames lie on at one frame per step,
-/// at their own times. mkvextract wrote two frames on one step there. Both
+/// at their own times. Rounding each time puts two frames on one step there. Both
 /// jobs verify clean
 #[tokio::test]
 async fn an_av1_encode_of_a_track_with_a_rounded_frame_duration_is_extracted_alike_alone_and_kept()

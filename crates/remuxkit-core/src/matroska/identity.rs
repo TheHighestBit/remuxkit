@@ -43,6 +43,8 @@ pub(crate) struct TrackEntry {
     pub(crate) video: Option<Video>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) block_addition_mappings: Vec<AdditionMapping>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_block_addition_id: Option<u64>,
 }
 
 /// The flags an entry sets. `None` for one it leaves out

@@ -85,9 +85,24 @@ enum Undo {
     PutBack(Vec<u8>),
 }
 
+/// What a track is when its frames are encoded as the extraction cannot
+/// undo: `is encrypted`, `is compressed with bzlib`. `kind` is the
+/// ContentEncodingType, and `algorithm` the ContentCompAlgo. `None` for zlib
+/// and header stripping
+pub(crate) fn unread_encoding(kind: u64, algorithm: u64) -> Option<String> {
+    match (kind, algorithm) {
+        (0, 0 | 3) => None,
+        (0, 1) => Some("is compressed with bzlib".to_owned()),
+        (0, 2) => Some("is compressed with LZO".to_owned()),
+        (0, algorithm) => Some(format!("is compressed with algorithm {algorithm}")),
+        (1, _) => Some("is encrypted".to_owned()),
+        (kind, _) => Some(format!("has a content encoding of type {kind}")),
+    }
+}
+
 impl Decoder {
     /// The decoder of `encodings`. Fails naming an encoding it cannot
-    /// undo: an encryption, bzlib, LZO or an unknown algorithm
+    /// undo
     pub(crate) fn new(encodings: &[ContentEncoding]) -> Result<Decoder, String> {
         let mut ordered: Vec<&ContentEncoding> = encodings.iter().collect();
         // the highest order is undone first
@@ -95,17 +110,14 @@ impl Decoder {
 
         let mut steps = Vec::new();
         for encoding in ordered {
-            let undo = match (encoding.kind, encoding.algorithm) {
-                (1, _) => return Err("is encrypted".to_owned()),
-                (0, 0) => Undo::Inflate,
-                (0, 1) => return Err("is compressed with bzlib".to_owned()),
-                (0, 2) => return Err("is compressed with LZO".to_owned()),
-                (0, 3) if encoding.settings.is_empty() => continue,
-                (0, 3) => Undo::PutBack(encoding.settings.clone()),
-                (0, algorithm) => {
-                    return Err(format!("is compressed with algorithm {algorithm}"));
-                }
-                (kind, _) => return Err(format!("has a content encoding of type {kind}")),
+            if let Some(reason) = unread_encoding(encoding.kind, encoding.algorithm) {
+                return Err(reason);
+            }
+
+            let undo = match encoding.algorithm {
+                0 => Undo::Inflate,
+                _ if encoding.settings.is_empty() => continue,
+                _ => Undo::PutBack(encoding.settings.clone()),
             };
             steps.push(Step {
                 scope: encoding.scope,

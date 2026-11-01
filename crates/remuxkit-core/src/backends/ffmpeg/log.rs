@@ -136,6 +136,8 @@ pub(crate) struct Log {
     /// What the run says once its hardware decoder failed to start. `None`
     /// for a run without one
     decoder_fallback: Option<DecoderFallback>,
+    /// Whether the run copies its streams and decodes nothing
+    copies: bool,
     /// The first error line of ffmpeg's own AV1 decoder that says no
     /// hardware API decodes the stream, as the kept error lines hold it
     stopped_hardware_decode: Option<String>,
@@ -148,6 +150,16 @@ impl Log {
         Log {
             tracks,
             gpu_encoder,
+            ..Log::default()
+        }
+    }
+
+    /// The empty log of a run that copies each of `tracks` into an output
+    /// of its own
+    pub(crate) fn of_copy(tracks: &[TrackRef]) -> Log {
+        Log {
+            tracks: tracks.iter().map(|track| vec![*track]).collect(),
+            copies: true,
             ..Log::default()
         }
     }
@@ -352,7 +364,11 @@ impl Log {
     /// the GPU encoder's. Each such line is a decode error that ffmpeg
     /// concealed. `None` when there was none
     pub(crate) fn concealed_warning(&self) -> Option<String> {
-        concealed_errors_warning((self.error_count - self.gpu_encoder_error_count) as u64)
+        let count = (self.error_count - self.gpu_encoder_error_count) as u64;
+        match self.copies {
+            true => copy_errors_warning(count),
+            false => concealed_errors_warning(count),
+        }
     }
 
     /// The warning of a successful run whose GPU encoder printed error
@@ -419,6 +435,16 @@ pub(crate) fn error_message(line: &str) -> String {
 /// line is told apart, the AV1 parser's among them
 pub(crate) fn names_only_null_context(line: &str) -> bool {
     LogLine::parse(line).is_some_and(|parsed| parsed.contexts == ["NULL"])
+}
+
+/// The warning of `count` error lines a copy printed. `None` when it
+/// printed none
+fn copy_errors_warning(count: u64) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("ffmpeg printed an error while it copied".to_owned()),
+        count => Some(format!("ffmpeg printed {count} errors while it copied")),
+    }
 }
 
 /// The warning of `count` decode errors that ffmpeg concealed. `None` when
@@ -741,6 +767,11 @@ Svt[error]: Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ
         assert_eq!(damaged.warnings(), ["ffmpeg concealed 4 decode errors"]);
         let once = read(DAMAGED.lines().next().unwrap());
         assert_eq!(once.warnings(), ["ffmpeg concealed 1 decode error"]);
+
+        // a copy decodes nothing, so its error lines are no decode errors
+        let mut copy = Log::of_copy(&[TrackRef::input(0)]);
+        DAMAGED.lines().for_each(|line| copy.read(line));
+        assert_eq!(copy.warnings(), ["ffmpeg printed 4 errors while it copied"]);
 
         // the contexts stay, without their addresses
         assert_eq!(

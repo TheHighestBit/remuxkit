@@ -418,6 +418,22 @@ pub struct TrackCommon {
     pub uid: Option<u64>,        // Matroska TrackUID
     pub number: Option<u64>,     // Matroska TrackNumber, 1-based
     pub content_encoding_algorithms: Option<String>, // "0" zlib, "3" header removal
+    /// Each ContentEncoding of the Matroska entry, in its order
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub content_encodings: Vec<TrackEncoding>,
+    /// Whether the Matroska entry declares BlockAdditions: a
+    /// MaxBlockAdditionID other than 0
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub block_additions: bool,
+}
+
+/// A ContentEncoding of a Matroska entry
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TrackEncoding {
+    /// ContentEncodingType. 0 for a compression, 1 for an encryption
+    pub kind: u64,
+    /// ContentCompAlgo of a compression. 0 for zlib, 3 for header stripping
+    pub algorithm: u64,
 }
 
 impl MediaInfo {

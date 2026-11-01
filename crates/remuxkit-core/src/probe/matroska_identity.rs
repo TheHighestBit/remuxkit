@@ -39,6 +39,13 @@ pub(crate) fn attach_matroska_identity(info: &mut MediaInfo, identity: &Identity
         common.uid = entry.uid;
         common.number = entry.number;
         common.content_encoding_algorithms = compression_algorithms(entry);
+        common.content_encodings = (entry.content_encodings.iter())
+            .map(|encoding| TrackEncoding {
+                kind: encoding.kind,
+                algorithm: encoding.compression.as_ref().map_or(0, |c| c.algorithm),
+            })
+            .collect();
+        common.block_additions = entry.max_block_addition_id.is_some_and(|max| max != 0);
         if let Track::Video(video) = track {
             video.header = Some(track_header(entry));
         }

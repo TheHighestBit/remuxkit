@@ -2,12 +2,12 @@ use std::path::{Path, PathBuf};
 
 use iced::Task;
 use iced::widget::operation;
-use remuxkit_core::backends::mkvextract::extension;
 use remuxkit_core::changes::{Change, TransformChange};
 use remuxkit_core::cover::{cover_name, cover_slot};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::ops::extract::{
-    attachment_path, derived_path, metadata_path, output_codec_id, shared_folder,
+    attachment_path, derived_path, extension, extraction_refusal, metadata_path, output_codec_id,
+    shared_folder,
 };
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{MediaInfo, Track, TrackCommon, TrackKind};
@@ -1032,7 +1032,7 @@ fn extract_path(
 }
 
 /// Whether the track can be written to a file of its own, as the output
-/// of `spec` would carry it. mkvextract writes it out of a Matroska file.
+/// of `spec` would carry it. The extraction writes it out of a Matroska file.
 /// ffmpeg writes an encoded track out of any file. The last pass writes
 /// the converted track of a bare HEVC stream or an IVF file
 pub(super) fn extractable(
@@ -1041,15 +1041,9 @@ pub(super) fn extractable(
     selection: &TrackSelection,
 ) -> bool {
     let r = selection.track_ref();
-    let intents = spec.transform(r);
-    let encoded = intents.and_then(Intents::encode).is_some();
-    let converted_stream = |s: &MediaInfo| s.container.is_bare_stream() && intents.is_some();
-    sources
-        .get(r.source)
-        .is_some_and(|s| encoded || s.container.is_matroska() || converted_stream(s))
-        && source_track(sources, r)
-            .and_then(|t| extraction_extension(spec, r, t))
-            .is_some()
+    let found = sources.get(r.source).zip(source_track(sources, r));
+
+    found.is_some_and(|(probe, track)| extraction_refusal(spec, probe, r, track).is_none())
 }
 
 /// Put a parked track back among the kept ones, where the rows have it. If
@@ -1227,7 +1221,7 @@ mod tests {
         }
     }
 
-    /// `file()` as a Matroska file whose tracks mkvextract can write
+    /// `file()` as a Matroska file whose tracks the extraction can write
     fn extractable_file() -> Bench {
         let mut b = file();
         matroska(&mut b.context.sources[0]);
@@ -1237,9 +1231,16 @@ mod tests {
     fn matroska(info: &mut MediaInfo) {
         info.container.format = Some("matroska,webm".to_owned());
         for t in &mut info.tracks {
-            if let Track::Audio(a) = t {
-                a.common.codec_id = Some("A_AC3".to_owned());
-            }
+            let common = match t {
+                Track::Video(v) => &mut v.common,
+                Track::Audio(a) => {
+                    a.common.codec_id = Some("A_AC3".to_owned());
+                    &mut a.common
+                }
+                Track::Subtitle(s) => &mut s.common,
+                _ => continue,
+            };
+            common.number = Some(u64::from(common.index) + 1);
         }
     }
 

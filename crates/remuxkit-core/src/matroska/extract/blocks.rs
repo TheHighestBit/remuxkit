@@ -46,7 +46,8 @@ pub(super) struct GroupFields {
     pub(super) codec_state: Option<Vec<u8>>,
     /// The BlockAdditional of the first BlockMore, whatever its BlockAddID
     pub(super) addition: Option<Vec<u8>>,
-    // TODO: DiscardPadding, for Opus
+    /// Nanoseconds of padding at the block's end. Negative at its start
+    pub(super) discard_padding: Option<i64>,
 }
 
 impl ReadBlock {
@@ -415,6 +416,7 @@ impl ClusterReader {
                 id::BLOCK_DURATION => group.duration = Some(read_uint(field.data)?),
                 id::REFERENCE_BLOCK => references |= read_int(field.data)? != 0,
                 id::CODEC_STATE => group.codec_state = Some(field.data.to_vec()),
+                id::DISCARD_PADDING => group.discard_padding = Some(read_int(field.data)?),
                 id::BLOCK_ADDITIONS if !additions_read => {
                     group.addition = first_addition(field.data);
                     additions_read = true;
@@ -582,6 +584,7 @@ mod tests {
                 Element::uint(id::BLOCK_DURATION, 40),
                 Element::Data(id::REFERENCE_BLOCK, vec![0xFE]),
                 Element::Data(id::CODEC_STATE, vec![9, 9]),
+                Element::Data(id::DISCARD_PADDING, vec![0xFF, 0x38]),
             ],
         );
         let unsized_cluster = Element::Unsized(
@@ -615,6 +618,7 @@ mod tests {
         assert_eq!(group.duration, Some(40));
         assert!(!clusters[0].blocks[1].keyframe);
         assert_eq!(group.codec_state.as_deref(), Some(&[9, 9][..]));
+        assert_eq!(group.discard_padding, Some(-200));
         assert!(clusters[0].blocks[0].keyframe);
         assert!(warnings.is_empty());
     }

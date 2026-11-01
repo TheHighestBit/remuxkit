@@ -58,7 +58,7 @@ async fn a_named_gpu_is_checked_against_the_steps_codecs_before_the_first_step()
 
     let (mut ctx, _events) = TestCtx::new();
     ctx.tools.ffmpeg = ToolProgram::External("no-such-ffmpeg".into());
-    let extract = Step::Extract { args: Vec::new() };
+    let extract = Step::Extract(Box::default());
     let steps = [extract, x265_encode_of_av1(0)];
 
     // nothing is checked unless a GPU is named

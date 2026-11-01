@@ -7,7 +7,7 @@ Changes:
   extract subtitle #4 · in.en.sdh.sup · 34.3 MiB
 
 Steps:
-  1. extract (mkvextract)
+  1. extract (remuxkit)
   2. remux (mkvmerge)
 
 Estimate: 31.9 GiB → 31.8 GiB (saves 34.3 MiB)

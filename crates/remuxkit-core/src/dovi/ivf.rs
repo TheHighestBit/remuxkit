@@ -132,7 +132,7 @@ pub(crate) fn ivf_file_header(
 
 /// The time of a frame at `time` nanoseconds, in steps of `scale / rate`
 /// seconds from 0. The track's earliest frame lies at `earliest`
-/// nanoseconds. It takes its nearest step, as mkvextract rounds every
+/// nanoseconds. It takes its nearest step, as the extraction rounds every
 /// frame's time. A later frame counts whole steps from it. A track that
 /// starts between two steps then keeps one frame per step. `None` when
 /// `time` lies more than a millisecond from such a step
@@ -1187,16 +1187,16 @@ mod tests {
         assert_eq!(ninety.nanos(2, false), Some(22_222));
     }
 
-    /// The frame number mkvextract writes for a frame at `time` nanoseconds
+    /// The frame number the extraction writes for a frame at `time` nanoseconds
     /// into an IVF file of `header`'s rate
-    fn mkvextract_frame_time(header: IvfHeader, time: u64) -> u64 {
+    fn extracted_frame_time(header: IvfHeader, time: u64) -> u64 {
         let rate_steps = u128::from(time) * u128::from(header.rate) / u128::from(header.scale);
 
         ((rate_steps + 500_000_000) / 1_000_000_000) as u64
     }
 
     #[test]
-    fn a_track_that_starts_after_0_keeps_its_frames_times_as_mkvextract_counts_them() {
+    fn a_track_that_starts_after_0_keeps_its_frames_times_as_the_extraction_counts_them() {
         let millis = |times: &[u64]| times.iter().map(|ms| ms * 1_000_000).collect::<Vec<_>>();
         let counted = |times: &[u64]| -> Vec<Option<u64>> {
             let earliest = times[0];
@@ -1211,22 +1211,22 @@ mod tests {
             millis(&[83, 125, 167, 209]),
             millis(&[1000, 1042, 1083, 1125]),
         ] {
-            let by_mkvextract = (times.iter())
-                .map(|&time| Some(mkvextract_frame_time(UHD_23_976, time)))
+            let by_the_extraction = (times.iter())
+                .map(|&time| Some(extracted_frame_time(UHD_23_976, time)))
                 .collect::<Vec<_>>();
-            assert_eq!(counted(&times), by_mkvextract, "{times:?}");
+            assert_eq!(counted(&times), by_the_extraction, "{times:?}");
         }
         assert_eq!(counted(&millis(&[83, 125]))[0], Some(2));
 
         // a start near half a step is rounded once, and every later frame
-        // keeps a step of its own. mkvextract rounds each time, and gives the
+        // keeps a step of its own. The extraction rounds each time, and gives the
         // second and the third frame one time
         let times = millis(&[21, 63, 104]);
         assert_eq!(counted(&times), [1, 2, 3].map(Some));
-        let by_mkvextract: Vec<u64> = (times.iter())
-            .map(|&time| mkvextract_frame_time(UHD_23_976, time))
+        let by_the_extraction: Vec<u64> = (times.iter())
+            .map(|&time| extracted_frame_time(UHD_23_976, time))
             .collect();
-        assert_eq!(by_mkvextract, [1, 2, 2]);
+        assert_eq!(by_the_extraction, [1, 2, 2]);
     }
 
     #[test]

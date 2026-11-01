@@ -66,6 +66,13 @@ pub enum JobError {
     #[error("the conversion could not read or write a file")]
     ConversionIo(#[source] std::io::Error),
 
+    #[error("the extraction failed{}", error_list(errors))]
+    Extract { errors: Vec<String> },
+
+    /// The extraction in process could not read or write one of its files
+    #[error("the extraction could not read or write a file")]
+    ExtractIo(#[source] std::io::Error),
+
     #[error("the encode failed{}", error_list(errors))]
     Encode { errors: Vec<String> },
 
@@ -339,8 +346,8 @@ async fn drive(
     let steps = order.iter().map(|&ix| &graph[ix].step);
     ops::check_decode_gpu(tools, steps, cancel).await?;
 
-    // mkvextract creates the folders of its extractions. ffmpeg and the
-    // passes in process create none. A failed job takes away the folders
+    // the job makes the folders of the files it writes, since ffmpeg and
+    // the steps in process make none. A failed job takes away the folders
     // it made, each from the deepest up
     let mut made_folders: Vec<PathBuf> = Vec::new();
     for f in &staging {

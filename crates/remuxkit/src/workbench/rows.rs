@@ -136,7 +136,7 @@ pub(super) struct TrackRow<'a> {
     pub(super) source: Option<&'a Path>,
     /// The track a derived track is made of, behind its `#1.1`
     pub(super) derived_from: Option<TrackRef>,
-    /// mkvextract can write the track, so the row offers the pill
+    /// The extraction can write the track, so the row offers the pill
     pub(super) extractable: bool,
     /// The file the track goes to while the pill is set
     pub(super) extract: Option<&'a Path>,

@@ -2,5 +2,5 @@
 source: crates/remuxkit-core/src/ops/encode.rs
 expression: render(&graph)
 ---
-extract (mkvextract): in.mkv tracks 2:in.en.ac3
+extract (remuxkit): in.mkv tracks 3:in.en.ac3
 encode (ffmpeg): -drc_scale 0 -i file:in.mkv -map 0:1 -c:a:0 flac -frame_size:a:0 1152 -map_metadata -1 -map_chapters -1 -f flac file:in.en.flac

@@ -128,6 +128,9 @@ muxer image2
 muxer md5
 muxer framemd5
 muxer f32le
+muxer wv
+muxer ogg
+muxer avi
 
 demuxer matroska
 demuxer mov

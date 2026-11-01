@@ -326,6 +326,8 @@ fn common(raw: &RawStream) -> TrackCommon {
         uid: None,                         // from the Matroska entry, attached later
         number: None,                      // from the Matroska entry, attached later
         content_encoding_algorithms: None, // from the Matroska entry, attached later
+        content_encodings: Vec::new(),     // from the Matroska entry, attached later
+        block_additions: false,            // from the Matroska entry, attached later
         language: tag(raw, "language").map(|s| s.to_ascii_lowercase()),
         title: tag(raw, "title"),
         default: raw.disposition.default != 0,

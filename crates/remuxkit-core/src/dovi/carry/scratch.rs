@@ -287,8 +287,8 @@ fn copy_av1_matroska(
 /// Writes the AV1 track `encoded` with the metadata `carrying` holds as
 /// IVF to `output`, under `header`. `ivf_header` gave the header a rate
 /// whose steps every source frame lies on, counted from the earliest. A
-/// frame's time is its source frame's, in those steps from 0. mkvextract
-/// counts the time of a Matroska frame so too. `cancelled` is asked once
+/// frame's time is its source frame's, in those steps from 0. The
+/// extraction counts the time of a Matroska frame so too. `cancelled` is asked once
 /// per frame. `scratch_bytes_read` is told how many bytes of the scratch
 /// file are read. Returns the steps the frames leave empty
 fn write_av1_ivf(

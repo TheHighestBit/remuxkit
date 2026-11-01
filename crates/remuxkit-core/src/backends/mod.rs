@@ -1,6 +1,5 @@
 pub mod ffmpeg;
 pub mod ffprobe;
-pub mod mkvextract;
 pub mod mkvmerge;
 pub mod mkvpropedit;
 pub mod mkvtoolnix;

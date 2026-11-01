@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-use super::{ExtractError, SourceTrack, TrackExtraction, extract};
+use super::{ExtractError, SourceExtraction, TrackExtraction, extract};
 use crate::matroska::ebml::{vint_length, write_vint};
 use crate::matroska::id;
 use crate::testing::{Element, block, matroska};
@@ -53,7 +53,7 @@ pub(super) struct Case {
     pub(super) outputs: Vec<(u64, &'static str)>,
 }
 
-fn goldens() -> PathBuf {
+pub(super) fn goldens() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/matroska/extract/goldens")
 }
 
@@ -166,15 +166,30 @@ pub(super) fn delta_block(track: u64, timecode: i16, frame: &[u8]) -> Element {
 pub(super) fn extracted(case: &Case, dir: &Path) -> Result<PathBuf, ExtractError> {
     let input = dir.join(format!("{}.mkv", case.name));
     std::fs::write(&input, file(case)).unwrap();
-    let extractions: Vec<TrackExtraction> = (case.outputs.iter())
-        .map(|&(number, name)| TrackExtraction {
-            track: SourceTrack::from_entry(&case.entries[number as usize - 1].data()).unwrap(),
-            path: dir.join(name),
-        })
-        .collect();
-    extract(&input, &extractions, &mut |_| {}, &AtomicBool::new(false))?;
+    let tracks = (case.outputs.iter()).map(|&(number, name)| (number, dir.join(name)));
+    let extraction = tracks_of(&input, tracks);
+    extract(&extraction, &mut |_| {}, &AtomicBool::new(false))?;
 
     Ok(input)
+}
+
+/// The extraction from `input` of each track by its number, to its path.
+/// Messages name a track by its number
+pub(super) fn tracks_of(
+    input: &Path,
+    tracks: impl IntoIterator<Item = (u64, PathBuf)>,
+) -> SourceExtraction {
+    let tracks = tracks.into_iter().map(|(number, path)| TrackExtraction {
+        number,
+        label: number.to_string(),
+        path,
+    });
+
+    SourceExtraction {
+        source: input.to_owned(),
+        tracks: tracks.collect(),
+        attachments: Vec::new(),
+    }
 }
 
 /// The files of the golden `name`. A VobSub golden is a pair

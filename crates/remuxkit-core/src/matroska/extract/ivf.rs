@@ -1,6 +1,7 @@
 use std::io::{self, Seek, SeekFrom, Write};
 
-use super::{DecodedFrame, SourceTrack, gcd};
+use super::divisor::gcd;
+use super::{DecodedFrame, SourceTrack};
 use crate::dovi::{TEMPORAL_DELIMITER, ivf_file_header, starts_with_temporal_delimiter};
 
 /// The duration in nanoseconds of a frame at 25 fps, taken without a

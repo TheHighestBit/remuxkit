@@ -366,7 +366,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_index_names_the_language_as_mkvextract_does() {
+    fn an_index_names_a_valid_tag_by_its_first_subtag_and_any_other_by_dashes() {
         let cases = [
             ("ger", "de"),
             ("pt-BR", "pt"),

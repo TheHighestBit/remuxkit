@@ -1,6 +1,7 @@
 pub(crate) mod bake;
 mod crop_detect;
 mod encode_args;
+mod extract_args;
 #[cfg(test)]
 mod ffmpeg_tests;
 mod first_frames;
@@ -27,6 +28,7 @@ pub(crate) use encode_args::{
     encode_siting, frames_lose_static_side_data, h265_siting, is_known_siting, known_siting,
     measure_filters, stdout_rewrap_args, whole_mastering_display,
 };
+pub(crate) use extract_args::{CopiedStream, extraction_args};
 pub(crate) use first_frames::first_audio_frames;
 pub(crate) use hardware::{
     DecodedStream, GpuIdentity, HardwareDecoder, HardwareDecoding, Platform, SOFTWARE_DECODER,

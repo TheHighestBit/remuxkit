@@ -19,7 +19,7 @@ use super::dialogs::{
 };
 use super::rail::ADD_FILES;
 use super::{App, JobUpdate, Message};
-use crate::covers::{self, CoverKey};
+use crate::covers;
 use crate::files::{
     self, CropDetection, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run, Session,
 };
@@ -824,33 +824,17 @@ impl App {
         };
         let (sources, edits) = (&session.context().sources, session.edits());
 
-        let dir = self.covers.dir().map(Path::to_owned);
         let mut tasks = Vec::new();
         for a in &sources[0].attachments {
-            let (Some(key), Some(dir)) = (covers::key_for(&sources[0], a), &dir) else {
+            let Some(key) = covers::key_for(&sources[0], a) else {
                 continue;
             };
             if !self.covers.claim(key.clone()) {
                 continue;
             }
 
-            let tools = self.tools.clone();
-            let input = file.path.clone();
-            let id = a.id;
-            let dest = match &key {
-                CoverKey::Uid(uid) => dir.join(uid.to_string()),
-                CoverKey::File(path) => path.clone(),
-            };
-
             tasks.push(Task::perform(
-                async move {
-                    remuxkit_core::backends::mkvextract::extract_attachment(
-                        &tools, &input, id, &dest,
-                    )
-                    .await
-                    .ok()?;
-                    covers::load(dest).await
-                },
+                covers::load_attached(file.path.clone(), a.id),
                 move |cover| Message::CoverLoaded(key.clone(), cover),
             ));
         }
@@ -1172,6 +1156,7 @@ mod tests {
 
     use super::*;
     use crate::app::panes::Pane;
+    use crate::covers::CoverKey;
 
     #[test]
     fn an_encode_on_pick_sets_what_an_encode_starts_on_and_a_queued_job_keeps_its_picks() {
@@ -1386,6 +1371,7 @@ mod tests {
         for t in &mut probe.tracks {
             if let remuxkit_core::probe::Track::Audio(a) = t {
                 a.common.codec_id = Some("A_AC3".to_owned());
+                a.common.number = Some(u64::from(a.common.index) + 1);
             }
         }
         probe
@@ -1648,7 +1634,7 @@ mod tests {
                     step(
                         "extract",
                         "extracting",
-                        "mkvextract",
+                        "remuxkit",
                         plan::StepKind::Extract,
                         true,
                     ),
@@ -1787,7 +1773,7 @@ mod tests {
                 step(
                     "extract",
                     "extracting",
-                    "mkvextract",
+                    "remuxkit",
                     plan::StepKind::Extract,
                     true,
                 ),
@@ -1815,7 +1801,7 @@ mod tests {
             id
         };
 
-        // mkvextract failed: the source was never opened for writing
+        // the extraction failed: the source was never opened for writing
         let mut app = App::new(Tools::default());
         let id = running(&mut app, Some(0));
         let _ = app.handle(failed(id));

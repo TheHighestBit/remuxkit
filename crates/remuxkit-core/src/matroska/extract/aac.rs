@@ -259,12 +259,14 @@ fn copy_bits(r: &mut BsIoSliceReader, w: &mut BitstreamIoWriter, bits: u32) -> i
 pub(super) struct AdtsWriter<W> {
     pub(super) out: W,
     adts: Adts,
-    track: u64,
+    /// The track as messages name it
+    label: String,
 }
 
 impl<W: Write> AdtsWriter<W> {
-    pub(super) fn new(out: W, adts: Adts, track: u64) -> AdtsWriter<W> {
-        AdtsWriter { out, adts, track }
+    pub(super) fn new(out: W, adts: Adts, label: &str) -> AdtsWriter<W> {
+        let label = label.to_owned();
+        AdtsWriter { out, adts, label }
     }
 
     pub(super) fn frame(&mut self, frame: DecodedFrame) -> Result<(), ExtractError> {
@@ -281,7 +283,7 @@ impl<W: Write> AdtsWriter<W> {
         let length = data.len() + HEADER_BYTES;
         if length > MOST_FRAME_BYTES {
             return Err(ExtractError::Track {
-                number: self.track,
+                track: self.label.clone(),
                 reason: format!(
                     "has an AAC frame of {} bytes, more than ADTS holds",
                     data.len()
@@ -384,11 +386,8 @@ mod tests {
     fn frame(data: &[u8]) -> DecodedFrame<'_> {
         DecodedFrame {
             data,
-            timestamp: 0,
             keyframe: true,
-            duration: 0,
-            codec_state: None,
-            additions: None,
+            ..DecodedFrame::default()
         }
     }
 
@@ -400,7 +399,7 @@ mod tests {
         let element = adts.program_config.clone().unwrap();
         assert_eq!(element, [0xA0, 0x99, 0x00, 0xA0, 0x00, 0x21, 0x10, 0x00]);
 
-        let mut writer = AdtsWriter::new(Vec::new(), adts.clone(), 1);
+        let mut writer = AdtsWriter::new(Vec::new(), adts.clone(), "1");
         for data in [&[][..], &[0x21, 0x10], &[0x21, 0x11]] {
             writer.frame(frame(data)).unwrap();
         }
@@ -416,7 +415,7 @@ mod tests {
         assert_eq!(writer.out, expected.concat());
 
         // a frame that opens with an element of its own
-        let mut writer = AdtsWriter::new(Vec::new(), adts.clone(), 1);
+        let mut writer = AdtsWriter::new(Vec::new(), adts.clone(), "1");
         writer.frame(frame(&[0xA0, 0x01])).unwrap();
         assert_eq!(
             writer.out,

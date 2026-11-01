@@ -29,7 +29,6 @@ async fn available() -> Option<Tools> {
         ffmpeg: testing::ffmpeg(),
         mkvmerge: tool_path("mkvmerge"),
         mkvpropedit: tool_path("mkvpropedit"),
-        mkvextract: tool_path("mkvextract"),
         decode_on: DecodeOn::Default,
         encode_gpus: BTreeMap::new(),
     };
@@ -177,6 +176,65 @@ async fn extractions_land_beside_an_untouched_source() {
         before,
         "the source is untouched"
     );
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        3,
+        "the input and its two extractions; no staging name left behind"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ffmpeg_copies_the_codecs_the_extraction_does_not_write() {
+    let Some(tools) = available().await else {
+        return;
+    };
+    let dir = test_dir("extract-through-ffmpeg");
+    let clip = |name: &str| {
+        let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/matroska/extract/goldens");
+        goldens.join(name).to_str().unwrap().to_owned()
+    };
+    // WavPack, then Opus
+    let input = dir.join("input.mkv");
+    let args = [
+        "-v",
+        "error",
+        "-i",
+        &clip("wavpack.mkv"),
+        "-i",
+        &clip("opus.mkv"),
+    ];
+    let map = [
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-c",
+        "copy",
+        input.to_str().unwrap(),
+    ];
+    testing::run_tool(&tools.ffmpeg, &[&args[..], &map[..]].concat());
+
+    let info = probe::probe_with(&tools, &input).await.unwrap();
+    let mut spec = RemuxSpec::keeping_all_to(&info, input.clone(), Destination::Untouched);
+    let (wavpack, opus) = (dir.join("input.wv"), dir.join("input.opus"));
+    spec.extracts = vec![
+        Extraction::track(TrackRef::input(0), &wavpack),
+        Extraction::track(TrackRef::input(1), &opus),
+    ];
+    let steps = plan(&spec, &testing::plan_context(&info)).steps;
+    let engines: Vec<&str> = steps.iter().map(|step| step.engine).collect();
+    assert_eq!(engines, ["remuxkit", "ffmpeg"]);
+
+    let report = job::run(&tools, &spec).wait().await.unwrap();
+    match &report.verification {
+        Verification::Clean => {}
+        other => panic!("expected clean verification, got: {other:?}"),
+    }
+    for file in [&wavpack, &opus] {
+        testing::assert_decodes(&tools.ffmpeg, file);
+    }
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
         3,

@@ -25,9 +25,17 @@ impl fmt::Display for Node {
         field(f, "rewrites", self.rewrites.iter().map(|p| p.display()))?;
 
         match &self.step {
-            Step::Extract { args } | Step::Remux { args } | Step::EditInPlace { args } => {
-                field(f, "args", self.arg_lines(args))
+            Step::Extract(extraction) => {
+                let tracks = (extraction.tracks.iter())
+                    .map(|t| format!("{} -> {}", t.label, t.path.display()));
+                field(f, "tracks", tracks)?;
+                let attachments = (extraction.attachments.iter())
+                    .map(|a| format!("{} -> {}", a.place, a.path.display()));
+                field(f, "attachments", attachments)
             }
+            Step::ExtractThroughFfmpeg { args, .. }
+            | Step::Remux { args }
+            | Step::EditInPlace { args } => field(f, "args", self.arg_lines(args)),
             Step::Encode { args, .. } => field(f, "args", self.encode_lines(args)),
             Step::Convert(c) => {
                 conversion_fields(f, c)?;

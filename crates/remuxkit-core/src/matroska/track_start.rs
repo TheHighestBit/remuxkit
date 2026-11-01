@@ -18,7 +18,7 @@ const MOST_CLUSTER_BYTES: u64 = 1 << 29;
 
 /// The largest Tracks a read takes. A FLAC track's CodecPrivate may hold
 /// cover art
-const MOST_TRACKS_BYTES: u64 = 16 << 20;
+pub(super) const MOST_TRACKS_BYTES: u64 = 16 << 20;
 
 /// The largest Info a read takes
 pub(super) const MOST_INFO_BYTES: u64 = 1 << 20;

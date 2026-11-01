@@ -49,7 +49,7 @@ pub(super) fn attachment_counts(info: &MediaInfo, spec: &RemuxSpec) -> Attachmen
         input: info.attachments.len(),
         kept: info.attachments.iter().filter(|a| is_kept(a)).count(),
         added: spec.attached_files().count(),
-        // mkvextract reads only Matroska
+        // the extraction reads only Matroska
         extractable: info.container.is_matroska(),
         clear: info.attachments.iter().any(|a| !extracted(a)),
         set: info.attachments.iter().any(extracted),

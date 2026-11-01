@@ -138,7 +138,7 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
     let plan = remuxkit_core::plan::plan(&spec, &plan_context(&info));
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
-    assert_eq!(engines, ["mkvextract", "mkvmerge"]);
+    assert_eq!(engines, ["remuxkit", "mkvmerge"]);
     assert_eq!(plan.steps[0].title, "extract");
     assert!(plan.estimate.output_bytes < plan.estimate.input_bytes);
     insta::assert_snapshot!("green-mile-drop-and-keep-changes", lines(&plan.changes));
@@ -152,7 +152,7 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
     let plan = remuxkit_core::plan::plan(&spec, &plan_context(&info));
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
-    assert_eq!(engines, ["mkvextract", "mkvpropedit"]);
+    assert_eq!(engines, ["remuxkit", "mkvpropedit"]);
 
     // untouched: the read alone, and no container to size
     let (info, mut spec) = identity("green-mile");
@@ -162,7 +162,7 @@ fn extraction_steps_come_first_and_the_container_step_follows_the_destination() 
     let plan = remuxkit_core::plan::plan(&spec, &plan_context(&info));
     assert_eq!(plan.errors, Vec::new());
     let engines: Vec<&str> = plan.steps.iter().map(|s| s.engine).collect();
-    assert_eq!(engines, ["mkvextract"]);
+    assert_eq!(engines, ["remuxkit"]);
     assert_eq!(plan.estimate.output_bytes, None);
     assert!(
         matches!(plan.changes[..], [Change::Extract { .. }]),

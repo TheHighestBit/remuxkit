@@ -167,7 +167,6 @@ pub fn dev_tools() -> Tools {
         ffmpeg: ffmpeg(),
         mkvmerge: tool("mkvmerge"),
         mkvpropedit: tool("mkvpropedit"),
-        mkvextract: tool("mkvextract"),
         decode_on: DecodeOn::Default,
         encode_gpus: BTreeMap::new(),
     }
@@ -460,6 +459,8 @@ pub fn common(index: u32) -> TrackCommon {
         uid: None,
         number: None,
         content_encoding_algorithms: None,
+        content_encodings: Vec::new(),
+        block_additions: false,
     }
 }
 

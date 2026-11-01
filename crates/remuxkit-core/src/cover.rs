@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use imagesize::{ImageError, ImageType};
 
+use crate::matroska::extract::{self, ExtractError};
+
 /// The stems players look for, as JPEG or PNG: `cover` for a portrait or
 /// square image, `cover_land` for a landscape one
 const RESERVED_STEMS: [&str; 4] = ["cover", "cover_land", "small_cover", "small_cover_land"];
@@ -34,6 +36,15 @@ pub fn cover_mime(filename: &str) -> Option<&'static str> {
     let ext = filename.rsplit_once('.')?.1;
     let picture = PICTURES.iter().find(|(_, picture, _)| *picture == ext);
     picture.map(|(.., mime)| *mime)
+}
+
+/// The bytes of the attachment `id`, its place from 1, of the Matroska file
+/// `source`. Fails for one of more than `most` bytes
+pub fn attached_file(source: &Path, id: u64, most: u64) -> io::Result<Vec<u8>> {
+    extract::read_attachment(source, id, most).map_err(|error| match error {
+        ExtractError::Io(error) => error,
+        other => io::Error::other(other.to_string()),
+    })
 }
 
 /// The MIME type of the JPEG or the PNG that `bytes` start. `None` for

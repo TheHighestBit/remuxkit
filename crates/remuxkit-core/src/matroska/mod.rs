@@ -3,9 +3,7 @@ mod attachments;
 mod check;
 mod copy;
 pub(crate) mod ebml;
-// TODO: Step::Extract, the encodes' extraction and the GUI's covers run through it
-#[allow(dead_code)]
-mod extract;
+pub(crate) mod extract;
 mod feed;
 mod flac;
 // some IDs only the tests' files have

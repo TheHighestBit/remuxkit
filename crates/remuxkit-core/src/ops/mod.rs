@@ -36,7 +36,7 @@ use tokio::sync::{Notify, mpsc};
 
 #[cfg(test)]
 use crate::backends::mkvtoolnix;
-use crate::backends::{Job, ffmpeg, mkvextract, mkvmerge, mkvpropedit};
+use crate::backends::{Job, ffmpeg, mkvmerge, mkvpropedit};
 use crate::copy;
 use crate::dovi::{self, StreamFormat};
 use crate::error::Error;
@@ -44,10 +44,11 @@ use crate::fel;
 use crate::hdr10plus_measure;
 use crate::job::{JobError, JobEvent, JobOutcome};
 use crate::local;
+use crate::matroska;
 use crate::measure_child;
 use crate::plan::{PlanContext, StepInfo, StepKind};
 use crate::raw_frames;
-use crate::spec::{CodecEncoder, Destination, ExtractRef, RemuxSpec, TrackRef, VideoCodec};
+use crate::spec::{CodecEncoder, Destination, RemuxSpec, TrackRef, VideoCodec};
 use crate::tools::{DecodeOn, Tools};
 use graph::{Graph, Node};
 
@@ -70,7 +71,16 @@ fn pass_title(injects: bool) -> (&'static str, &'static str) {
 /// One tool run of a job; the frontends only ever see its [`StepInfo`]
 pub(crate) enum Step {
     /// Extracts tracks and attachments from one source file
-    Extract { args: Vec<OsString> },
+    Extract(Box<matroska::extract::SourceExtraction>),
+    /// Copies the tracks of one source file whose codecs the extraction
+    /// does not write, each into a file of its own
+    ExtractThroughFfmpeg {
+        args: Vec<OsString>,
+        /// The source's length, for the progress
+        duration: Option<f64>,
+        /// The track each output copies, for the warnings
+        tracks: Vec<TrackRef>,
+    },
     /// One pass of the in-process converter over a track's stream
     Convert(Box<dovi::Conversion>),
     /// An RPU file generated from an HDR10+ JSON
@@ -129,11 +139,11 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
     let chains = transform::chains(spec, context);
     let copying = rewrite::copies(spec, probes);
 
-    // mkvextract's extractions first: a cancel during the long read is a clean
+    // the extractions first: a cancel during the long read is a clean
     // cancel even when the container step cannot be interrupted. A chain
     // that changes the stream writes the track's extraction itself, and
     // ffmpeg writes an encoded track's. A derived track has the id of its
-    // source track, and mkvextract would write that track in its place
+    // source track, and the extraction would write that track in its place
     let chained = chains
         .iter()
         .filter(|c| c.extraction.is_some())
@@ -147,28 +157,9 @@ pub(crate) fn compile(spec: &RemuxSpec, context: &PlanContext, anchor: &Path) ->
         .chain(spec.derived_tracks())
         .collect();
     for source in 0..=spec.extras.len() {
-        let args = mkvextract::args(spec, source, &skipped);
-        if args.is_empty() {
-            continue;
+        for node in extract::nodes(spec, probes, source, &skipped) {
+            graph.add(node);
         }
-
-        let extracted = spec
-            .extracts
-            .iter()
-            .filter(|e| e.source() == source)
-            .filter(|e| !matches!(e.subject(), ExtractRef::Track(t) if skipped.contains(&t)))
-            .filter(|e| !e.is_hdr_metadata())
-            .flat_map(|e| e.files(spec, probes));
-        graph.add(Node {
-            step: Step::Extract { args },
-            reads: spec
-                .source_path(source)
-                .map(Path::to_owned)
-                .into_iter()
-                .collect(),
-            writes: extracted.collect(),
-            rewrites: None,
-        });
     }
 
     // each source file with an encoded track gets one ffmpeg step. The
@@ -319,7 +310,13 @@ impl StepCoders {
 impl Step {
     pub(crate) fn info(&self) -> StepInfo {
         let (title, verb, engine, kind) = match self {
-            Step::Extract { .. } => ("extract", "extracting", "mkvextract", StepKind::Extract),
+            Step::Extract(_) | Step::ExtractThroughFfmpeg { .. } => {
+                let engine = match self {
+                    Step::Extract(_) => extract::ENGINE,
+                    _ => "ffmpeg",
+                };
+                ("extract", "extracting", engine, StepKind::Extract)
+            }
             Step::Convert(c) if c.generate.is_some() => {
                 ("generate", "generating", dovi::ENGINE, StepKind::Transform)
             }
@@ -528,7 +525,20 @@ impl Step {
     /// for an encode step's run
     fn spawn(&self, tools: &Tools, coders: &StepCoders) -> Result<Job, Error> {
         match self {
-            Step::Extract { args } => mkvextract::spawn(tools, args),
+            Step::Extract(extraction) => {
+                let extraction = extraction.clone();
+                Ok(local::spawn(move |sink| {
+                    matroska::extract::run(&extraction, sink)
+                }))
+            }
+            Step::ExtractThroughFfmpeg {
+                args,
+                duration,
+                tracks,
+            } => {
+                let log = ffmpeg::Log::of_copy(tracks);
+                ffmpeg::spawn(tools, &[], args, *duration, None, log)
+            }
             Step::Convert(conversion) => {
                 let conversion = conversion.clone();
                 Ok(local::spawn(move |sink| dovi::run(&conversion, sink)))
@@ -938,11 +948,13 @@ mod tests {
 
     fn compiled(destination: Destination) -> Graph {
         let spec = spec(destination);
-        compile(
-            &spec,
-            &plan_context(&info(vec![video(0)])),
-            graph::anchor(&spec),
-        )
+        let mut probe = info(vec![video(0)]);
+        crate::testing::number_as_mkvmerge(&mut probe);
+        let context = PlanContext {
+            sources: vec![probe.clone(), probe],
+            ..PlanContext::default()
+        };
+        compile(&spec, &context, graph::anchor(&spec))
     }
 
     #[test]
@@ -1023,7 +1035,8 @@ mod tests {
             let node = &graph[ix];
             let info = node.step.info();
             let args = match &node.step {
-                Step::Extract { args }
+                Step::Extract(extraction) => extraction_line(extraction),
+                Step::ExtractThroughFfmpeg { args, .. }
                 | Step::Encode { args, .. }
                 | Step::Remux { args }
                 | Step::EditInPlace { args } => joined(args),
@@ -1118,6 +1131,26 @@ mod tests {
         let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
 
         args.join(" ")
+    }
+
+    /// The source, then `tracks` and each `<number>:<path>`, then
+    /// `attachments` and each `<place>:<path>`
+    fn extraction_line(extraction: &matroska::extract::SourceExtraction) -> String {
+        let mut line = extraction.source.display().to_string();
+        let tracks = (extraction.tracks.iter()).map(|t| (t.number, &t.path));
+        let attachments = (extraction.attachments.iter()).map(|a| (a.place, &a.path));
+        let kinds: [(&str, Vec<(u64, &PathBuf)>); 2] = [
+            ("tracks", tracks.collect()),
+            ("attachments", attachments.collect()),
+        ];
+        for (kind, items) in kinds.iter().filter(|(_, items)| !items.is_empty()) {
+            line.push_str(&format!(" {kind}"));
+            for (id, path) in items {
+                line.push_str(&format!(" {id}:{}", path.display()));
+            }
+        }
+
+        line
     }
 
     fn conversion_line(c: &dovi::Conversion) -> String {
@@ -1253,7 +1286,7 @@ mod tests {
 
     #[test]
     fn a_conversion_writes_the_track_s_own_extraction() {
-        // kept and extracted: no mkvextract step, the converter writes
+        // kept and extracted: no extraction step, the converter writes
         // the file and the remux reads it
         let probe = info(vec![video(0)]);
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
@@ -1303,7 +1336,7 @@ mod tests {
             panic!("two steps, got {}", order.len());
         };
 
-        // no mkvextract step: the conversion writes both files
+        // no extraction step: the conversion writes both files
         assert_eq!(
             graph[convert].reads,
             paths(&["in.mkv", "other.rpu.bin", "other.json"])
@@ -1368,8 +1401,9 @@ mod tests {
     #[test]
     fn a_pass_writes_no_stream_where_nothing_takes_it() {
         // the track's metadata extracted and its stream left as it is: a
-        // read, beside mkvextract's extraction of the track
-        let probe = info(vec![hdr10(0), audio(1)]);
+        // read, beside the extraction step's file of the track
+        let mut probe = info(vec![hdr10(0), audio(1)]);
+        crate::testing::number_as_mkvmerge(&mut probe);
         let track = TrackRef::input(0);
         let mut spec = RemuxSpec::keeping_all(&probe, "in.mkv", "out.mkv");
         spec.destination = Destination::Untouched;

@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
-use remuxkit_core::backends::mkvextract::extension;
-use remuxkit_core::ops::extract::{attachment_path, derived_path, metadata_path, output_codec_id};
+use remuxkit_core::ops::extract::{
+    attachment_path, derived_path, extraction_refusal, metadata_path,
+};
 use remuxkit_core::probe::{self, Attachment, MediaInfo, TrackCommon, TrackKind};
 use remuxkit_core::spec::{
     Destination, ExtractRef, Extraction, Intents, RemuxSpec, TrackRef, TrackSelection,
@@ -157,7 +158,7 @@ pub(super) fn add_extractions(
     Ok(())
 }
 
-/// The input's attachment `id`, when mkvextract can read it
+/// The input's attachment `id`, when the extraction can read it
 fn attachment<'p>(
     spec: &RemuxSpec,
     probes: &'p [MediaInfo],
@@ -182,8 +183,8 @@ fn attachment<'p>(
     Ok(a)
 }
 
-/// The track and the selection its file is named by, when mkvextract can
-/// write it: the spec's selection carries the language and flag edits, a
+/// The track and the selection its file is named by, when the extraction
+/// can write it: the spec's selection carries the language and flag edits, a
 /// dropped track keeps the probe's
 fn extractable<'p>(
     spec: &RemuxSpec,
@@ -239,12 +240,9 @@ fn extractable<'p>(
         .find(|t| t.track_ref() == track)
         .cloned()
         .unwrap_or(identity);
-    let codec_id = output_codec_id(spec, track, common);
-    anyhow::ensure!(
-        codec_id.and_then(extension).is_some(),
-        "track {track} ({}) is not a supported extraction format",
-        codec_id.unwrap_or(&common.codec)
-    );
+    if let Some(refusal) = extraction_refusal(spec, probe, track, common) {
+        anyhow::bail!("{refusal}");
+    }
 
     Ok((common, selection))
 }
@@ -418,6 +416,29 @@ mod tests {
     }
 
     #[test]
+    fn a_kind_passes_over_a_track_the_extraction_cannot_decode() {
+        let subtitle_of = |index, algorithm| {
+            let mut track = subtitle(index);
+            if let Track::Subtitle(s) = &mut track {
+                s.common.codec_id = Some("S_TEXT/UTF8".to_owned());
+                let encoding = remuxkit_core::probe::TrackEncoding { kind: 0, algorithm };
+                s.common.content_encodings = vec![encoding];
+            }
+            track
+        };
+        // zlib, then bzlib
+        let mut probe = info(vec![video(0), subtitle_of(1, 0), subtitle_of(2, 1)]);
+        probe.container.format = Some("matroska,webm".to_owned());
+        remuxkit_core::testing::number_as_mkvmerge(&mut probe);
+        let mut opts = extract_opts();
+        opts.kind = vec![Kind::Subtitle];
+
+        let spec = build_spec(from_ref(&probe), "in.mkv".into(), &opts).unwrap();
+        let tracks: Vec<ExtractRef> = spec.extracts.iter().map(Extraction::subject).collect();
+        assert_eq!(tracks, [track(1)]);
+    }
+
+    #[test]
     fn items_are_checked() {
         let green = fixture("green-mile");
         let mut opts = extract_opts();
@@ -436,7 +457,7 @@ mod tests {
         let err = build_spec(from_ref(&green), "in.mkv".into(), &opts).unwrap_err();
         assert!(err.to_string().contains("no added file A"), "got: {err}");
 
-        // a codec mkvextract has no output format for
+        // a codec the extraction has no output format for
         let mut dvb = subtitle(1);
         if let Track::Subtitle(s) = &mut dvb {
             s.common.codec_id = Some("S_DVBSUB".to_owned());
@@ -726,7 +747,7 @@ mod tests {
         let spec = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap();
         assert_eq!(paths(&spec), [Path::new("in.flac")]);
 
-        // a track without an encode still needs mkvextract
+        // a track without an encode is still read from Matroska
         opts.items = vec![(track(2), None)];
         let err = build_spec(from_ref(&mp4), "in.mp4".into(), &opts).unwrap_err();
         assert_eq!(err.to_string(), "track 2: `in.mp4` is not a Matroska file");
@@ -790,8 +811,8 @@ mod tests {
         let rendered = render_plan(&spec, &plan(&spec, &plan_context(&av1)), &Theme::plain());
         insta::assert_snapshot!("dry-run-green-mile-av1-extract-metadata", rendered);
 
-        // an IVF file hands its metadata to the pass, and no track to
-        // mkvextract
+        // an IVF file hands its metadata to the pass, and no track to the
+        // extraction
         let ivf = green_mile_in_ivf();
         let spec = build_spec(from_ref(&ivf), "movies/in.ivf".into(), &opts).unwrap();
         assert_eq!(spec.validate(&plan_context(&ivf)), Ok(()));

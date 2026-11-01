@@ -4,8 +4,8 @@ use super::Step;
 use super::graph::{Graph, Node};
 use super::source_of_encode::level6_static_values;
 use crate::backends::ffmpeg::{EncodeInput, EncodeOutput, EncodedTrack, encode_args};
-use crate::backends::mkvextract;
 use crate::job::Divergence;
+use crate::matroska::extract::{SourceExtraction, TrackExtraction};
 use crate::probe::{AudioTrack, MediaInfo, TrackCommon};
 use crate::spec::{
     AudioCodec, AudioEncode, Destination, Encode, Extraction, RemuxSpec, TrackRef, TrackSelection,
@@ -122,10 +122,10 @@ impl<'a> Encodes<'a> {
 /// encodes a pass reads: a carry, or the pass of a GPU encode's patch. Such
 /// a pass reads its track out of the scratch file, and writes the track's
 /// extraction. The carry of a kept AV1 track writes a Matroska copy that
-/// mkvextract writes the extraction out of. mkvextract writes the
-/// extraction of a kept video track that no pass reads, out of the scratch
-/// file. ffmpeg writes the extraction of any other video track. `carried`
-/// holds the tracks of `read_by_a_pass` whose carry counts their frames
+/// the extraction reads. The extraction writes a kept video track that no
+/// pass reads out of the scratch file. ffmpeg writes the extraction of any
+/// other video track. `carried` holds the tracks of `read_by_a_pass` whose
+/// carry counts their frames
 pub(crate) fn add(
     graph: &mut Graph,
     spec: &RemuxSpec,
@@ -157,8 +157,8 @@ pub(crate) fn add(
             (true, false) => taken_from_scratch.push((path, track)),
             (false, true) => in_scratch.push((track, made)),
             // the pass reads the kept encode, and writes the extraction.
-            // The carry of a kept AV1 track leaves the extraction to
-            // mkvextract
+            // The carry of a kept AV1 track leaves the extraction to the
+            // extraction step
             (true, true) => {}
         }
     }
@@ -228,18 +228,25 @@ pub(crate) fn add(
             .collect(),
     };
     if !taken_from_scratch.is_empty() {
-        // mkvextract counts a file's tracks from 0
-        let extractions: Vec<(u64, &Path)> = (taken_from_scratch.iter())
-            .filter_map(|(path, track)| Some((scratch.number_of(*track)? - 1, *path)))
+        let tracks: Vec<TrackExtraction> = (taken_from_scratch.iter())
+            .filter_map(|(path, track)| {
+                Some(TrackExtraction {
+                    number: scratch.number_of(*track)?,
+                    label: track.to_string(),
+                    path: path.to_path_buf(),
+                })
+            })
             .collect();
+        let writes = tracks.iter().map(|t| t.path.clone()).collect();
+        let extraction = SourceExtraction {
+            source: scratch.path.clone(),
+            tracks,
+            attachments: Vec::new(),
+        };
         graph.add(Node {
-            step: Step::Extract {
-                args: mkvextract::track_args(&scratch.path, &extractions),
-            },
+            step: Step::Extract(Box::new(extraction)),
             reads: vec![scratch.path.clone()],
-            writes: (extractions.iter())
-                .map(|(_, path)| path.to_path_buf())
-                .collect(),
+            writes,
             rewrites: None,
         });
     }
@@ -548,7 +555,7 @@ mod tests {
             panic!("three steps, got {}", order.len());
         };
 
-        // mkvextract writes the AC-3 as it is, and ffmpeg the FLAC
+        // the extraction writes the AC-3 as it is, and ffmpeg the FLAC
         assert_eq!(graph[extract].writes, [PathBuf::from("in.en.ac3")]);
         let written = ["out.mkv.remuxkit-tmp.1.mka", "in.en.flac"].map(PathBuf::from);
         assert_eq!(graph[encode].writes, written);
@@ -587,7 +594,7 @@ mod tests {
         assert_eq!(*tracks, [[derived]]);
         insta::assert_snapshot!("derived", render(&graph));
 
-        // both extracted: mkvextract writes the TrueHD, and ffmpeg the
+        // both extracted: the extraction writes the TrueHD, and ffmpeg the
         // AC-3 it makes of it
         spec.extracts = vec![
             Extraction::track(TrackRef::input(1), "in.en.thd"),

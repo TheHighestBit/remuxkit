@@ -218,6 +218,7 @@ fn track_entry(data: &[u8]) -> TrackEntry {
         content_encodings,
         video: find_child(&fields, id::VIDEO).map(|v| video(v.data)),
         block_addition_mappings: mappings.map(|m| addition_mapping(m.data)).collect(),
+        max_block_addition_id: uint(id::MAX_BLOCK_ADDITION_ID),
     }
 }
 

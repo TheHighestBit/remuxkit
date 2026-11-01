@@ -1,6 +1,7 @@
 use std::io::{self, Seek, SeekFrom, Write};
 
-use super::{DecodedFrame, ExtractError, SourceTrack, gcd};
+use super::divisor::gcd;
+use super::{DecodedFrame, ExtractError, SourceTrack};
 
 /// Where the samples start. The headers before them are rewritten at the
 /// end, as RIFF or as RF64
@@ -121,18 +122,19 @@ fn write_junk(out: &mut Vec<u8>, size: u32) {
 pub(super) struct WavWriter<W> {
     out: W,
     format: WavFormat,
-    track: u64,
+    /// The track as messages name it
+    label: String,
     samples: u64,
 }
 
 impl<W: Write + Seek> WavWriter<W> {
-    pub(super) fn new(mut out: W, format: WavFormat, track: u64) -> io::Result<WavWriter<W>> {
+    pub(super) fn new(mut out: W, format: WavFormat, label: &str) -> io::Result<WavWriter<W>> {
         out.write_all(&[0; HEADER_BYTES as usize])?;
 
         Ok(WavWriter {
             out,
             format,
-            track,
+            label: label.to_owned(),
             samples: 0,
         })
     }
@@ -147,7 +149,7 @@ impl<W: Write + Seek> WavWriter<W> {
         let width = usize::from(self.format.bits / 8);
         if !frame.data.len().is_multiple_of(width) {
             return Err(ExtractError::Track {
-                number: self.track,
+                track: self.label.clone(),
                 reason: format!(
                     "has a frame of {} bytes, which is no whole number of samples",
                     frame.data.len()
@@ -243,14 +245,11 @@ mod tests {
     #[test]
     fn big_endian_samples_are_swapped() {
         let format = WavFormat::of(&pcm("A_PCM/INT/BIG", 2, 48000.0, 24)).unwrap();
-        let mut writer = WavWriter::new(io::Cursor::new(Vec::new()), format, 1).unwrap();
+        let mut writer = WavWriter::new(io::Cursor::new(Vec::new()), format, "1").unwrap();
         let frame = |data| DecodedFrame {
             data,
-            timestamp: 0,
             keyframe: true,
-            duration: 0,
-            codec_state: None,
-            additions: None,
+            ..DecodedFrame::default()
         };
         writer.frame(frame(&[1, 2, 3, 4, 5, 6])).unwrap();
         assert!(writer.frame(frame(&[1, 2])).is_err(), "not whole samples");

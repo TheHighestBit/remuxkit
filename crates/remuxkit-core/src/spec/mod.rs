@@ -233,7 +233,7 @@ pub enum AttachmentSelection {
     },
 }
 
-/// A stream written to a file of its own by mkvextract
+/// A stream written to a file of its own by the extraction
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Extraction {
@@ -358,7 +358,7 @@ impl Extraction {
         crate::ops::extract::files(spec, self, probes)
     }
 
-    /// Point the path at the file mkvextract writes first: VobSub's
+    /// Point the path at the file the extraction writes first: VobSub's
     /// `.idx`, whatever extension the path was given
     pub fn normalise_path(&mut self, spec: &RemuxSpec, probes: &[MediaInfo]) {
         let mut files = self.files(spec, probes);
