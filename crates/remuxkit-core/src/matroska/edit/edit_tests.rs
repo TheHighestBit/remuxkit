@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::super::check::check;
 use super::super::ebml::{Header, children, read_uint};
 use super::super::id::{self, Id};
 use super::super::layout::Layout;
-use super::super::{AddedAttachment, EntryEdits, Error, check, identify};
+use super::super::{AddedAttachment, EntryEdits, Error, check_edited_positions, identify};
 use super::writes::{self, Piece, Plan, Step, Write};
 use super::{AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place, plan};
 use crate::languages::LanguageTag;
 use crate::matroska::Identity;
 use crate::spec::{Edit, TrackFlag};
 use crate::testing::{
-    Element, cluster, ebml_header, matroska, seek_head, simple_block, tag, track_entry,
+    Element, cluster, cue_point, ebml_header, matroska, seek_head, simple_block, tag, track_entry,
 };
 
 const CHAPTER_UID: Id = 0x73C4;
@@ -161,6 +162,8 @@ fn written(dir: &Path, bytes: &[u8]) -> PathBuf {
 fn edited(path: &Path, edits: &InPlaceEdits) -> Identity {
     edit_in_place(path, edits, &mut |_| {}).unwrap();
     check(path).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    check_edited_positions(path, &edits.written_ids(), &stop).unwrap();
 
     identify(path).unwrap()
 }
@@ -351,7 +354,8 @@ fn a_shorter_title_moves_like_a_longer_one() {
     // the old span's bytes past its new Void header stay
     let bytes = std::fs::read(&path).unwrap();
     let old_data = &bytes[old_info.data_at() as usize..][..old_info.header.size.unwrap() as usize];
-    assert!(old_data.windows(14).any(|w| w == b"A longer title"));
+    let old_title = old_data.windows(14).any(|w| w == b"A longer title");
+    assert!(old_title, "the old Info's data stays under its Void header");
 }
 
 #[test]
@@ -366,7 +370,10 @@ fn an_element_no_void_holds_goes_to_the_end_of_the_segment() {
     let title = "a title longer than the Void after the SeekHead holds";
     let identity = edited(&path, &titled(title));
     assert_eq!(identity.title.as_deref(), Some(title));
-    assert!(std::fs::metadata(&path).unwrap().len() > len);
+    assert!(
+        std::fs::metadata(&path).unwrap().len() > len,
+        "Info goes past the end"
+    );
     assert_eq!(
         top_level(&path),
         [
@@ -600,7 +607,7 @@ fn attachments_are_deleted_and_added_and_their_tags_follow() {
         ]
     );
     // the Tag of the deleted file goes with it
-    assert!(!top_level(&path).contains(&id::TAGS));
+    assert!(!top_level(&path).contains(&id::TAGS), "no Tags are left");
 }
 
 #[test]
@@ -645,7 +652,7 @@ fn deleting_every_attachment_voids_the_attachments_and_their_entries() {
     };
 
     let identity = edited(&path, &edits);
-    assert!(identity.attachments.is_empty());
+    assert!(identity.attachments.is_empty(), "every attachment is gone");
     let layout = layout_of(&path);
     let listed: Vec<Id> = (layout.seek_heads[0].entries.iter())
         .map(|(id, _)| *id)
@@ -679,7 +686,10 @@ fn dropped_chapters_take_the_tags_that_name_them() {
     };
 
     edited(&path, &edits);
-    assert!(!top_level(&path).contains(&id::CHAPTERS));
+    assert!(
+        !top_level(&path).contains(&id::CHAPTERS),
+        "no Chapters are left"
+    );
     let bytes = std::fs::read(&path).unwrap();
     let tags = layout_of(&path).first(id::TAGS).unwrap();
     let data = &bytes[tags.data_at() as usize..][..tags.header.size.unwrap() as usize];
@@ -687,9 +697,7 @@ fn dropped_chapters_take_the_tags_that_name_them() {
 }
 
 #[test]
-fn chapters_found_at_the_end_go_only_when_they_read_as_chapters() {
-    // the bytes of a frame in a last cluster of unknown size look like
-    // Chapters
+fn bytes_like_chapters_in_a_frame_are_neither_read_nor_voided() {
     let dir = tempfile::tempdir().unwrap();
     let frame = [
         b"frame".as_slice(),
@@ -704,7 +712,7 @@ fn chapters_found_at_the_end_go_only_when_they_read_as_chapters() {
         dir.path(),
         &matroska(vec![info("A"), tracks(), clusters(), last]),
     );
-    assert_eq!(layout_of(&path).all(id::CHAPTERS).count(), 1);
+    assert_eq!(layout_of(&path).all(id::CHAPTERS).count(), 0);
     let before = std::fs::read(&path).unwrap();
     let edits = InPlaceEdits {
         drop_chapters: true,
@@ -713,6 +721,42 @@ fn chapters_found_at_the_end_go_only_when_they_read_as_chapters() {
 
     edit_in_place(&path, &edits, &mut |_| {}).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn bytes_like_a_void_in_a_frame_are_never_written_into() {
+    let dir = tempfile::tempdir().unwrap();
+    // an unknown ID of 4 bytes, then a Void of 90 bytes up to the file's end
+    let mut frame = vec![0x1A, 0xBC, 0xDE, 0xF0, 0x82, 0x01, 0x02, 0xEC, 0xD8];
+    frame.extend([0x5A; 88]);
+    // a reader of the file's end steps into a cluster of unknown size
+    let last = Element::Unsized(
+        id::CLUSTER,
+        vec![Element::uint(id::TIMESTAMP, 10), simple_block(1, 0, &frame)],
+    );
+    let path = written(
+        dir.path(),
+        &listed_file(vec![info("A"), tracks(), clusters(), last]),
+    );
+    // an Attachments of 53 bytes, which the Void would hold
+    let added = dir.path().join("a.bin");
+    std::fs::write(&added, [7]).unwrap();
+    let edits = InPlaceEdits {
+        attachments: Some(AttachmentChanges {
+            deleted: Vec::new(),
+            added: vec![AddedAttachment {
+                path: added,
+                name: "a".to_owned(),
+            }],
+        }),
+        ..InPlaceEdits::default()
+    };
+
+    let identity = edited(&path, &edits);
+    assert_eq!(identity.attachments.len(), 1);
+    let bytes = std::fs::read(&path).unwrap();
+    let kept = bytes.windows(frame.len()).any(|w| w == frame);
+    assert!(kept, "the frame's bytes stay as they were");
 }
 
 #[test]
@@ -945,10 +989,12 @@ fn a_failure_while_appending_cuts_the_file_back() {
 fn voids_past_the_clusters_take_the_attachments_again() {
     let dir = tempfile::tempdir().unwrap();
     let files: [(&str, &[u8], u64); 1] = [("a.ttf", b"aaaa", 61)];
-    let path = written(
-        dir.path(),
-        &listed_file(vec![info("A"), tracks(), clusters(), attachments(&files)]),
-    );
+    let listed = [id::INFO, id::TRACKS, id::CUES, id::ATTACHMENTS];
+    let cluster_at = seek_head(&[(0, 0); 4]).bytes().len() + 40;
+    let cluster_at = cluster_at + info("A").bytes().len() + tracks().bytes().len();
+    let cues = Element::Master(id::CUES, vec![cue_point(0, 1, cluster_at as u64, None)]);
+    let elements = vec![info("A"), tracks(), clusters(), cues, attachments(&files)];
+    let path = written(dir.path(), &matroska(segment_of(&listed, 40, elements)));
     let big = dir.path().join("big.bin");
     std::fs::write(&big, [9; 3000]).unwrap();
     let add = InPlaceEdits {
@@ -1188,4 +1234,155 @@ fn a_value_that_spans_two_blocks_moves_rather_than_tear() {
     let source = listed_file(vec![info(&"A".repeat(1500)), tracks(), clusters()]);
 
     every_tear_reads_old_or_new(&source, &titled(&"B".repeat(1500)), 512);
+}
+
+#[test]
+fn a_seek_head_the_edit_writes_drops_its_stale_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut segment = segment_of(
+        &[id::INFO, id::TRACKS],
+        40,
+        vec![info("A"), tracks(), clusters()],
+    );
+    // the entry of Tracks becomes one that names Tags where none is
+    let Element::Master(_, seeks) = &mut segment[0] else {
+        unreachable!("the SeekHead is a master");
+    };
+    seeks.pop();
+    seeks.push(Element::Master(
+        id::SEEK,
+        vec![
+            Element::Data(id::SEEK_ID, id::TAGS.to_be_bytes().to_vec()),
+            Element::Data(id::SEEK_POSITION, 7u64.to_be_bytes().to_vec()),
+        ],
+    ));
+    let path = written(dir.path(), &matroska(segment));
+
+    let identity = edited(&path, &titled("A longer title"));
+    assert_eq!(identity.title.as_deref(), Some("A longer title"));
+    let listed: Vec<Id> = (layout_of(&path).seek_heads[0].entries.iter())
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(!listed.contains(&id::TAGS), "{listed:x?}");
+}
+
+#[test]
+fn an_edit_that_appends_to_a_file_cut_inside_its_last_cluster_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = segment_of(
+        &[id::INFO, id::TRACKS],
+        40,
+        vec![info("A"), tracks(), clusters()],
+    );
+    let mut bytes = ebml_header("matroska", 4, 8).bytes();
+    bytes.extend(Element::Unsized(id::SEGMENT, segment).bytes());
+    bytes.truncate(bytes.len() - 3);
+    let path = written(dir.path(), &bytes);
+
+    let title = "a title longer than the Void after the SeekHead holds";
+    let refused = edit_in_place(&path, &titled(title), &mut |_| {});
+    assert!(
+        matches!(&refused, Err(Error::Format(reason)) if reason.contains("past the end of the file")),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn a_sync_parts_the_segment_size_from_the_seek_heads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = written(
+        dir.path(),
+        &listed_file(vec![info("A"), tracks(), clusters()]),
+    );
+    let title = "a title longer than the Void after the SeekHead holds";
+    let plan = plan(&path, &titled(title)).unwrap();
+    let segment_at = layout_of(&path).segment.at;
+
+    let sized = (plan.steps.iter())
+        .position(|step| matches!(step, Step::Write(write) if write.at == segment_at))
+        .expect("the Segment's size is written");
+    assert_eq!(plan.steps[sized + 1], Step::Sync);
+}
+
+/// A file whose last cue names `stale` bytes into its last cluster, the
+/// cluster's own position when 0. The cluster's frame starts with bytes
+/// that read as two Voids
+fn stale_cue_file(stale: u64) -> Vec<u8> {
+    let mut frame = vec![0xEC, 0xC0];
+    frame.extend([0x5A; 64]);
+    frame.extend([0xEC, 0x80]);
+    frame.extend([0x11; 40]);
+    let first = cluster(0, vec![simple_block(1, 0, b"one")]);
+    let last = cluster(10, vec![simple_block(1, 0, &frame)]);
+    let listed = [id::INFO, id::TRACKS, id::CUES];
+    let first_at = seek_head(&[(0, 0); 3]).bytes().len() + 40;
+    let first_at = (first_at + info("A").bytes().len() + tracks().bytes().len()) as u64;
+    let last_at = first_at + first.bytes().len() as u64;
+    let cues = Element::Master(
+        id::CUES,
+        vec![
+            cue_point(0, 1, first_at, None),
+            cue_point(10, 1, last_at + stale, None),
+        ],
+    );
+    matroska(segment_of(
+        &listed,
+        40,
+        vec![info("A"), tracks(), first, last, cues],
+    ))
+}
+
+#[test]
+fn a_cue_that_names_no_cluster_never_leads_an_edit_into_a_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    // where the frame's Voids start, past the last cluster's start
+    let file = stale_cue_file(0);
+    let frame_at = file.windows(2).position(|w| w == [0xEC, 0xC0]).unwrap();
+    let last_at = file
+        .windows(4)
+        .rposition(|w| w == [0x1F, 0x43, 0xB6, 0x75])
+        .unwrap();
+    let source = stale_cue_file((frame_at - last_at) as u64);
+    let frame = source[frame_at..frame_at + 108].to_vec();
+    let path = written(dir.path(), &source);
+
+    // an Info of 45 bytes, which the first of the frame's Voids would hold
+    let title = "a title of thirty characters..";
+    edit_in_place(&path, &titled(title), &mut |_| {}).unwrap();
+    assert_eq!(identify(&path).unwrap().title.as_deref(), Some(title));
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        bytes[frame_at..frame_at + 108],
+        frame[..],
+        "the frame stays"
+    );
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let checked = check_edited_positions(&path, &titled(title).written_ids(), &stop);
+    assert!(checked.is_ok(), "{checked:?}");
+}
+
+#[test]
+fn a_matroska_file_inside_a_void_lends_the_file_none_of_its_elements() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner_tags = Element::Master(id::TAGS, vec![tag(Vec::new(), &[("FOREIGN", "yes")])]);
+    let inner = matroska(vec![info("Inner"), tracks(), clusters(), inner_tags]);
+    let void = Element::Data(id::VOID, inner);
+    let source = listed_file(vec![info("A"), tracks(), clusters(), chapter_tags(), void]);
+    let path = written(dir.path(), &source);
+    let layout = layout_of(&path);
+    assert_eq!(layout.all(id::INFO).count(), 1, "the file's own Info alone");
+    assert_eq!(layout.all(id::TAGS).count(), 1, "the file's own Tags alone");
+    let edits = InPlaceEdits {
+        drop_chapters: true,
+        ..InPlaceEdits::default()
+    };
+
+    edited(&path, &edits);
+    // the one Tag named a chapter
+    assert_eq!(
+        layout_of(&path).all(id::TAGS).count(),
+        0,
+        "no Tags merged in"
+    );
 }

@@ -418,7 +418,7 @@ fn doc_type_version<R: Read + Seek>(
     }))
 }
 
-/// The CRC-32 element at the start of a master whose data `pieces` hold
+/// The CRC-32 element at the start of a master. `pieces` hold its data
 fn crc_of<R: Read + Seek>(input: &mut BufReader<R>, pieces: &[Piece]) -> Result<Vec<u8>, Error> {
     let mut hasher = crc32fast::Hasher::new();
     let mut sink = std::io::sink();
@@ -483,8 +483,8 @@ fn attachments_with<R: Read + Seek>(
 
     let mut deleted_uids = HashSet::new();
     for deleted in &changes.deleted {
-        let files = instances.iter().flat_map(|(.., (_, files))| files);
-        let found = files.into_iter().find(|file| file.place == deleted.place);
+        let mut files = instances.iter().flat_map(|(.., (_, files))| files);
+        let found = files.find(|file| file.place == deleted.place);
         let Some(found) = found else {
             let place = deleted.place;
             return Err(refused(format!("the file has no attachment {place}")));
@@ -643,8 +643,8 @@ fn tags_without<R: Read + Seek>(
     }))
 }
 
-/// Adds to `uids` the value of every target `id` of the Tags whose data is
-/// `data`
+/// Adds to `uids` the value of every target `id` in `data`, the data of a
+/// Tags
 fn target_uids(data: &[u8], target: Id, uids: &mut HashSet<u64>) {
     let tags = readable_children(data);
     for tag in tags.iter().filter(|t| t.header.id == id::TAG) {

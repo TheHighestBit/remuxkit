@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+use super::id::{self, Id};
 use super::layout::Layout;
 use super::{AddedAttachment, EntryEdits, Error};
 use crate::spec::Edit;
@@ -24,6 +25,31 @@ pub(crate) struct InPlaceEdits {
     pub(crate) attachments: Option<AttachmentChanges>,
     /// Every Chapters goes. So do the Tags' targets that name a chapter
     pub(crate) drop_chapters: bool,
+}
+
+impl InPlaceEdits {
+    /// The IDs of the elements the edits may write. Every edit may write the
+    /// SeekHeads
+    pub(crate) fn written_ids(&self) -> Vec<Id> {
+        let mut ids = vec![id::SEEK_HEAD];
+        if self.title != Edit::Keep {
+            ids.push(id::INFO);
+        }
+
+        if !self.tracks.is_empty() {
+            ids.push(id::TRACKS);
+        }
+
+        if self.attachments.is_some() {
+            ids.push(id::ATTACHMENTS);
+        }
+
+        if self.attachments.is_some() || self.drop_chapters {
+            ids.push(id::TAGS);
+        }
+
+        ids
+    }
 }
 
 /// What an edit in place sets in the entry of one track

@@ -1,5 +1,4 @@
 mod attachments;
-#[cfg(test)]
 mod check;
 mod copy;
 pub(crate) mod ebml;
@@ -27,6 +26,7 @@ use std::io;
 pub(crate) use attachments::{AddedAttachment, AttachmentEdits};
 #[cfg(test)]
 pub(crate) use check::check;
+pub(crate) use check::{check_edited_positions, check_positions};
 pub(crate) use copy::{Block, Copier, CopyEdits};
 pub(crate) use edit::{
     AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place,

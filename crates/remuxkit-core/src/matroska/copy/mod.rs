@@ -1960,6 +1960,51 @@ pub(super) fn ends_cluster(id: Id) -> bool {
     )
 }
 
+/// Whether an element `id` may be a child of a Segment
+pub(super) fn segment_child(id: Id) -> bool {
+    matches!(
+        id,
+        id::SEEK_HEAD
+            | id::INFO
+            | id::TRACKS
+            | id::CHAPTERS
+            | id::CLUSTER
+            | id::CUES
+            | id::ATTACHMENTS
+            | id::TAGS
+            | id::VOID
+            | id::CRC_32
+    )
+}
+
+/// Where an element of unknown size ends. Its data starts at `at`. It ends
+/// at the first child that cannot be its own, or at `end`
+pub(super) fn end_of_unknown_size<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    mut at: u64,
+    end: u64,
+) -> Result<u64, Error> {
+    while at < end {
+        input.seek(SeekFrom::Start(at))?;
+        let Some(header) = Header::read(input)? else {
+            return Ok(end);
+        };
+        if ends_cluster(header.id) {
+            return Ok(at);
+        }
+
+        let size = header.size.ok_or_else(|| {
+            Error::Format(format!(
+                "element {:#x} of unknown size lies in another",
+                header.id
+            ))
+        })?;
+        at += header.len() as u64 + size;
+    }
+
+    Ok(end)
+}
+
 pub(super) fn unknown_size(id: Id) -> Error {
     Error::Format(format!("element {id:#x} has an unknown size"))
 }

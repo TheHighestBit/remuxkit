@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use super::Error;
 use super::ebml::{
@@ -6,6 +7,9 @@ use super::ebml::{
     write_uint, write_void,
 };
 use super::id::{self, Id};
+
+/// The most cue positions tried, from the last, for the start of a Cluster
+const MOST_CUES_TRIED: usize = 64;
 
 /// The most entries the output's SeekHead holds
 const SEEK_ENTRIES: usize = 12;
@@ -117,6 +121,58 @@ fn named(data: &[u8]) -> Result<Named, Error> {
     }
 
     Ok((track, cluster, relative))
+}
+
+/// Where a walk over the elements past the clusters starts. That is the
+/// last cluster the Cues name, else `first_cluster`. `cues` is the data of
+/// the listed Cues. A cue position where no Cluster starts is passed over,
+/// and the one before it is tried, up to `MOST_CUES_TRIED`. The Segment's
+/// data runs from `segment_data` to `end`
+pub(super) fn walk_past_clusters_start<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    cues: Option<&[u8]>,
+    segment_data: u64,
+    first_cluster: u64,
+    end: u64,
+) -> Result<u64, Error> {
+    let Some(cues) = cues else {
+        return Ok(first_cluster);
+    };
+
+    let mut positions = Vec::new();
+    for point in children(cues)? {
+        if point.header.id != id::CUE_POINT {
+            continue;
+        }
+
+        let fields = children(point.data)?;
+        let positions_of_point = fields
+            .iter()
+            .filter(|f| f.header.id == id::CUE_TRACK_POSITIONS);
+        for track_positions in positions_of_point {
+            let (_, cluster, _) = named(track_positions.data)?;
+            positions.extend(cluster);
+        }
+    }
+
+    positions.sort_unstable();
+    positions.dedup();
+    for position in positions.iter().rev().take(MOST_CUES_TRIED) {
+        let at = segment_data
+            .checked_add(*position)
+            .filter(|at| *at >= first_cluster && *at < end);
+        let Some(at) = at else {
+            continue;
+        };
+
+        input.seek(SeekFrom::Start(at))?;
+        let header = Header::read(input).ok().flatten();
+        if header.is_some_and(|header| header.id == id::CLUSTER) {
+            return Ok(at);
+        }
+    }
+
+    Ok(first_cluster)
 }
 
 /// Where the output has a cued block

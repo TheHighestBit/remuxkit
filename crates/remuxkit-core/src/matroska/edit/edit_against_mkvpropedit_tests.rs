@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::super::{AddedAttachment, EntryEdits, check, identify};
+use super::super::check::check;
+use super::super::{AddedAttachment, EntryEdits, identify};
 use super::edit_tests::{every_stop_reads_old_or_new, every_tear_reads_old_or_new};
 use super::{AttachmentChanges, DeletedAttachment, InPlaceEdits, TrackEdit, edit_in_place};
 use crate::languages::LanguageTag;

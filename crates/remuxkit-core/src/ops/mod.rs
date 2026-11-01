@@ -20,6 +20,7 @@ mod gpu_av1_bake_tests;
 mod gpu_encode_tests;
 pub(crate) mod graph;
 mod patch_gpu_stream;
+pub(crate) mod positions;
 pub(crate) mod remux;
 pub(crate) mod rewrite;
 pub(crate) mod source_of_encode;
