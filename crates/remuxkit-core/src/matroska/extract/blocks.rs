@@ -5,7 +5,7 @@ use std::ops::{ControlFlow, Range};
 use crate::matroska::copy::{
     MAX_BLOCK_HEAD, block_head, ends_cluster, read_data, too_large, unknown_size,
 };
-use crate::matroska::ebml::{Header, children, read_int, read_uint, read_vint};
+use crate::matroska::ebml::{Header, children, first_child, read_int, read_uint, read_vint};
 use crate::matroska::{Error, id};
 
 /// The largest block a read takes. A frame of 8K video in a high quality
@@ -44,7 +44,9 @@ pub(super) struct GroupFields {
     /// BlockDuration, in ticks
     pub(super) duration: Option<u64>,
     pub(super) codec_state: Option<Vec<u8>>,
-    // TODO: BlockAdditions for WebVTT, DiscardPadding for Opus
+    /// The BlockAdditional of the first BlockMore, whatever its BlockAddID
+    pub(super) addition: Option<Vec<u8>>,
+    // TODO: DiscardPadding, for Opus
 }
 
 impl ReadBlock {
@@ -407,11 +409,16 @@ impl ClusterReader {
 
         let mut group = GroupFields::default();
         let mut references = false;
+        let mut additions_read = false;
         for field in &fields {
             match field.header.id {
                 id::BLOCK_DURATION => group.duration = Some(read_uint(field.data)?),
                 id::REFERENCE_BLOCK => references |= read_int(field.data)? != 0,
                 id::CODEC_STATE => group.codec_state = Some(field.data.to_vec()),
+                id::BLOCK_ADDITIONS if !additions_read => {
+                    group.addition = first_addition(field.data);
+                    additions_read = true;
+                }
                 _ => {}
             }
         }
@@ -426,6 +433,15 @@ impl ClusterReader {
             group: Some(group),
         }))
     }
+}
+
+/// The BlockAdditional of the first BlockMore of the BlockAdditions whose
+/// data is `additions`. Additions that cannot be read hold none
+fn first_addition(additions: &[u8]) -> Option<Vec<u8>> {
+    let more = first_child(additions, id::BLOCK_MORE).ok()??;
+    let additional = first_child(more.data, id::BLOCK_ADDITIONAL).ok()??;
+
+    Some(additional.data.to_vec())
 }
 
 /// Whether `bytes` start with a Cluster's header and a Timestamp or a
@@ -599,6 +615,40 @@ mod tests {
         assert!(!clusters[0].blocks[1].keyframe);
         assert_eq!(group.codec_state.as_deref(), Some(&[9, 9][..]));
         assert!(clusters[0].blocks[0].keyframe);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn additions_that_cannot_be_read_hold_none() {
+        let more = Element::Master(
+            id::BLOCK_MORE,
+            vec![Element::Data(id::BLOCK_ADDITIONAL, vec![7])],
+        );
+        let additions = |additions| {
+            block_group(
+                1,
+                0,
+                &[1],
+                vec![
+                    additions,
+                    Element::Master(id::BLOCK_ADDITIONS, vec![more.clone()]),
+                ],
+            )
+        };
+        // a BlockMore said to run past its BlockAdditions
+        let cut = Element::Data(id::BLOCK_ADDITIONS, vec![0xA6, 0x85, 0x01]);
+        let read = Element::Master(id::BLOCK_ADDITIONS, vec![more.clone()]);
+        let segment = vec![cluster(
+            0,
+            vec![additions(cut), additions(read), simple_block(1, 1, &[2])],
+        )];
+        let (clusters, warnings) = clusters_of(&matroska(segment));
+
+        let blocks = &clusters[0].blocks;
+        assert_eq!(blocks.len(), 3);
+        let addition = |index: usize| blocks[index].group.as_ref().unwrap().addition.clone();
+        assert_eq!(addition(0), None);
+        assert_eq!(addition(1), Some(vec![7]));
         assert!(warnings.is_empty());
     }
 

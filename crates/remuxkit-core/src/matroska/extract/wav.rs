@@ -248,7 +248,9 @@ mod tests {
             data,
             timestamp: 0,
             keyframe: true,
+            duration: 0,
             codec_state: None,
+            additions: None,
         };
         writer.frame(frame(&[1, 2, 3, 4, 5, 6])).unwrap();
         assert!(writer.frame(frame(&[1, 2])).is_err(), "not whole samples");

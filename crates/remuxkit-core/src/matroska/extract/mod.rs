@@ -8,10 +8,18 @@ mod golomb;
 mod hevc;
 mod ivf;
 mod mpeg_video;
+mod pgs;
 mod raw;
+mod srt;
+mod ssa;
+#[cfg(test)]
+mod subtitle_framings_tests;
 #[cfg(test)]
 mod test_streams;
+mod text;
+mod vobsub;
 mod wav;
+mod webvtt;
 
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Seek, Write};
@@ -24,8 +32,13 @@ use self::blocks::{ClusterReader, ReadBlock};
 use self::hevc::{HevcWriter, hevc_record};
 use self::ivf::{IvfHeader, IvfWriter};
 use self::mpeg_video::MpegVideoWriter;
+use self::pgs::PgsWriter;
 use self::raw::RawWriter;
+use self::srt::SrtWriter;
+use self::ssa::{SsaHeader, SsaWriter};
+use self::vobsub::{VobSubIndex, VobSubWriter};
 use self::wav::{WavFormat, WavWriter};
+use self::webvtt::WebVttWriter;
 use super::copy::{DEFAULT_TIMESTAMP_SCALE, timestamp_scale};
 use super::ebml::{children, first_child, read_float, read_uint};
 use super::track_start::{open_segment, read_head};
@@ -102,6 +115,9 @@ pub(crate) struct SourceTrack {
     /// Pixels. 0 when the entry has no Video
     pub(crate) pixel_width: u64,
     pub(crate) pixel_height: u64,
+    /// The ISO 639-2 code of Language
+    pub(crate) language: Option<String>,
+    pub(crate) language_bcp47: Option<String>,
 }
 
 impl Default for SourceTrack {
@@ -117,6 +133,8 @@ impl Default for SourceTrack {
             bit_depth: None,
             pixel_width: 0,
             pixel_height: 0,
+            language: None,
+            language_bcp47: None,
         }
     }
 }
@@ -128,15 +146,14 @@ impl SourceTrack {
         for field in children(entry)? {
             match field.header.id {
                 id::TRACK_NUMBER => track.number = read_uint(field.data)?,
-                id::CODEC_ID => {
-                    let codec_id = String::from_utf8_lossy(field.data);
-                    track.codec_id = codec_id.trim_end_matches('\0').to_owned();
-                }
+                id::CODEC_ID => track.codec_id = string_value(field.data),
                 id::CODEC_PRIVATE => track.codec_private = Some(field.data.to_vec()),
                 id::CONTENT_ENCODINGS => {
                     track.encodings = ContentEncoding::read_all(field.data)?;
                 }
                 id::DEFAULT_DURATION => track.default_duration = Some(read_uint(field.data)?),
+                id::LANGUAGE => track.language = Some(string_value(field.data)),
+                id::LANGUAGE_BCP47 => track.language_bcp47 = Some(string_value(field.data)),
                 id::AUDIO => {
                     for audio in children(field.data)? {
                         match audio.header.id {
@@ -165,6 +182,13 @@ impl SourceTrack {
     }
 }
 
+/// A string element's value. A string may end in NULs
+fn string_value(data: &[u8]) -> String {
+    let text = String::from_utf8_lossy(data);
+
+    text.trim_end_matches('\0').to_owned()
+}
+
 /// A track to extract, and the file it goes to
 #[derive(Debug, Clone)]
 pub(crate) struct TrackExtraction {
@@ -181,10 +205,14 @@ struct DecodedFrame<'a> {
     /// Nanoseconds. The frames of a laced block share its duration evenly
     timestamp: i64,
     keyframe: bool,
+    /// Nanoseconds. A frame of a laced block has its share. 0 without a
+    /// BlockDuration or a DefaultDuration
+    duration: u64,
     /// The CodecState of the frame's BlockGroup, decoded. Only the group's
     /// first frame has it
     codec_state: Option<&'a [u8]>,
-    // TODO: the duration and the BlockAdditions, for the text writers
+    /// The first BlockAdditional of the frame's BlockGroup
+    additions: Option<&'a [u8]>,
 }
 
 enum Framing {
@@ -201,12 +229,20 @@ enum Framing {
     Ivf(IvfHeader),
     Avc(AvcConfig),
     Hevc(Record),
+    Srt,
+    Ssa(SsaHeader),
+    /// The CodecPrivate is the file's header
+    WebVtt {
+        header: Vec<u8>,
+    },
+    Pgs,
+    VobSub(VobSubIndex),
 }
 
 impl Framing {
-    /// The framing of `track`. Fails naming why the track cannot be
-    /// extracted
-    fn of(track: &SourceTrack, decoder: &Decoder) -> Result<Framing, String> {
+    /// The framing of `track`, extracted to `path`. Fails naming why the
+    /// track cannot be extracted
+    fn of(track: &SourceTrack, decoder: &Decoder, path: &Path) -> Result<Framing, String> {
         let codec_private = (track.codec_private.as_deref())
             .map(|data| decoder.codec_private(data))
             .transpose()?;
@@ -230,14 +266,37 @@ impl Framing {
             "V_VP8" | "V_VP9" | "V_AV1" => Framing::Ivf(IvfHeader::of(track)),
             "V_MPEG4/ISO/AVC" => Framing::Avc(AvcConfig::parse(required()?)?),
             "V_MPEGH/ISO/HEVC" => Framing::Hevc(hevc_record(required()?)?),
+            "S_TEXT/UTF8" | "S_TEXT/ASCII" => Framing::Srt,
+            "S_TEXT/SSA" | "S_TEXT/ASS" | "S_SSA" | "S_ASS" => {
+                Framing::Ssa(SsaHeader::parse(&track.codec_id, required()?))
+            }
+            "S_TEXT/WEBVTT" => Framing::WebVtt {
+                header: required()?.to_vec(),
+            },
+            "S_HDMV/PGS" => Framing::Pgs,
+            "S_VOBSUB" => Framing::VobSub(VobSubIndex::of(
+                track,
+                codec_private.as_deref(),
+                path.with_extension("idx"),
+            )),
             codec_id if codec_id.starts_with("A_AAC") => {
                 Framing::Adts(Adts::of(track, codec_private.as_deref())?)
             }
-            // TODO: the text and picture writers, Ogg, CAF and the ffmpeg route
+            // TODO: Ogg, CAF and the ffmpeg route
             codec_id => return Err(format!("is {codec_id}, which remuxkit does not extract")),
         };
 
         Ok(framing)
+    }
+
+    /// The files of a track extracted to `path`. The first is written as
+    /// the frames come. VobSub writes a sub file in place of `path`'s
+    /// extension, then its index file
+    fn files(&self, path: &Path) -> Vec<PathBuf> {
+        match self {
+            Framing::VobSub(index) => vec![path.with_extension("sub"), index.path().clone()],
+            _ => vec![path.to_owned()],
+        }
     }
 }
 
@@ -250,11 +309,16 @@ enum Writer<W> {
     Ivf(IvfWriter<W>),
     Avc(AvcWriter<W>),
     Hevc(HevcWriter<W>),
+    Srt(SrtWriter<W>),
+    Ssa(SsaWriter<W>),
+    WebVtt(WebVttWriter<W>),
+    Pgs(PgsWriter<W>),
+    VobSub(VobSubWriter<W>),
 }
 
 impl<W: Write + Seek> Writer<W> {
-    /// The writer of track `track` in `framing`. The file's head is written
-    /// into `out` first
+    /// The writer of track `track` in `framing`. Its first file goes into
+    /// `out`, and its head is written at once
     fn new(framing: Framing, track: u64, out: W) -> io::Result<Writer<W>> {
         Ok(match framing {
             Framing::Raw { head } => Writer::Raw(RawWriter::new(out, &head)?),
@@ -266,6 +330,11 @@ impl<W: Write + Seek> Writer<W> {
             Framing::Ivf(header) => Writer::Ivf(IvfWriter::new(out, header)?),
             Framing::Avc(config) => Writer::Avc(AvcWriter::new(out, config)?),
             Framing::Hevc(record) => Writer::Hevc(HevcWriter::new(out, record)),
+            Framing::Srt => Writer::Srt(SrtWriter::new(out)?),
+            Framing::Ssa(header) => Writer::Ssa(SsaWriter::new(out, header)?),
+            Framing::WebVtt { header } => Writer::WebVtt(WebVttWriter::new(out, &header)?),
+            Framing::Pgs => Writer::Pgs(PgsWriter { out }),
+            Framing::VobSub(index) => Writer::VobSub(VobSubWriter::new(out, index)),
         })
     }
 
@@ -278,6 +347,11 @@ impl<W: Write + Seek> Writer<W> {
             Writer::Ivf(writer) => writer.frame(frame)?,
             Writer::Avc(writer) => writer.frame(frame)?,
             Writer::Hevc(writer) => writer.frame(frame)?,
+            Writer::Srt(writer) => writer.frame(frame)?,
+            Writer::Ssa(writer) => writer.frame(frame)?,
+            Writer::WebVtt(writer) => writer.frame(frame)?,
+            Writer::Pgs(writer) => writer.frame(frame)?,
+            Writer::VobSub(writer) => writer.frame(frame)?,
         }
 
         Ok(())
@@ -303,11 +377,35 @@ impl<W: Write + Seek> Writer<W> {
                 writer.out
             }
             Writer::Hevc(writer) => writer.finish()?,
+            Writer::Srt(writer) => writer.finish()?,
+            Writer::Ssa(writer) => {
+                if writer.unordered > 0 {
+                    warnings.push(format!(
+                        "track {track}: {} lines whose ReadOrder is no number, left out",
+                        writer.unordered
+                    ));
+                }
+
+                writer.finish()?
+            }
+            Writer::WebVtt(writer) => writer.out,
+            Writer::Pgs(writer) => writer.out,
+            Writer::VobSub(writer) => writer.finish()?,
         };
         out.flush()?;
 
         Ok(warnings)
     }
+}
+
+/// A track checked for its extraction
+struct Checked {
+    number: u64,
+    default_duration: Option<u64>,
+    decoder: Decoder,
+    framing: Framing,
+    /// The files it writes
+    files: Vec<PathBuf>,
 }
 
 /// One track being written
@@ -328,8 +426,7 @@ pub(crate) fn extract(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, ExtractError> {
-    let mut checked: Vec<(&TrackExtraction, Decoder, Framing)> =
-        Vec::with_capacity(extractions.len());
+    let mut checked: Vec<Checked> = Vec::with_capacity(extractions.len());
     for extraction in extractions {
         let track = &extraction.track;
         let refused = |reason| ExtractError::Track {
@@ -337,19 +434,27 @@ pub(crate) fn extract(
             reason,
         };
         let decoder = Decoder::new(&track.encodings).map_err(refused)?;
-        let framing = Framing::of(track, &decoder).map_err(refused)?;
-        let same = |(other, ..): &&(&TrackExtraction, Decoder, Framing)| {
-            same_path(&other.path, &extraction.path)
-        };
-        if let Some((other, ..)) = checked.iter().find(same) {
-            return Err(ExtractError::SamePath {
-                first: other.track.number,
-                second: track.number,
-                path: extraction.path.clone(),
-            });
+        let framing = Framing::of(track, &decoder, &extraction.path).map_err(refused)?;
+        let files = framing.files(&extraction.path);
+        for other in &checked {
+            let shared =
+                (files.iter()).find(|file| other.files.iter().any(|taken| same_path(taken, file)));
+            if let Some(path) = shared {
+                return Err(ExtractError::SamePath {
+                    first: other.number,
+                    second: track.number,
+                    path: path.clone(),
+                });
+            }
         }
 
-        checked.push((extraction, decoder, framing));
+        checked.push(Checked {
+            number: track.number,
+            default_duration: track.default_duration,
+            decoder,
+            framing,
+            files,
+        });
     }
 
     let file = File::open(source)?;
@@ -363,13 +468,13 @@ pub(crate) fn extract(
     };
 
     let mut writing = Vec::with_capacity(checked.len());
-    for (extraction, decoder, framing) in checked {
-        let out = BufWriter::with_capacity(WRITE_BUFFER, File::create(&extraction.path)?);
+    for track in checked {
+        let out = BufWriter::with_capacity(WRITE_BUFFER, File::create(&track.files[0])?);
         writing.push(Writing {
-            number: extraction.track.number,
-            default_duration: extraction.track.default_duration,
-            decoder,
-            writer: Writer::new(framing, extraction.track.number, out)?,
+            number: track.number,
+            default_duration: track.default_duration,
+            decoder: track.decoder,
+            writer: Writer::new(track.framing, track.number, out)?,
         });
     }
 
@@ -387,7 +492,7 @@ pub(crate) fn extract(
 
             let time = |timecode: i16| {
                 let ticks = i128::from(cluster.timestamp) + i128::from(timecode);
-                clamped(ticks * i128::from(scale))
+                clamped(ticks.saturating_mul(scale.into()))
             };
             for block in &cluster.blocks {
                 for track in writing.iter_mut().filter(|w| w.number == block.track) {
@@ -443,7 +548,7 @@ impl Writing {
         let count = block.frames().len() as i128;
         let group_duration = block.group.as_ref().and_then(|group| group.duration);
         let duration = match group_duration {
-            Some(ticks) => i128::from(ticks) * i128::from(scale),
+            Some(ticks) => i128::from(ticks).saturating_mul(scale.into()),
             None => i128::from(self.default_duration.unwrap_or(0)) * count,
         };
         let codec_state = (block.group.as_ref())
@@ -451,15 +556,21 @@ impl Writing {
             .map(|state| self.decoder.codec_private(state))
             .transpose()
             .map_err(in_track)?;
+        let additions = block
+            .group
+            .as_ref()
+            .and_then(|group| group.addition.as_deref());
 
         for (index, data) in block.frames().enumerate() {
             let data = self.decoder.frame(data).map_err(in_track)?;
-            let offset = index as i128 * duration / count;
+            let offset = (index as i128).saturating_mul(duration) / count;
             self.writer.frame(DecodedFrame {
                 data: &data,
-                timestamp: clamped(i128::from(timestamp) + offset),
+                timestamp: clamped(i128::from(timestamp).saturating_add(offset)),
                 keyframe: block.keyframe,
+                duration: u64::try_from(duration / count).unwrap_or(u64::MAX),
                 codec_state: codec_state.as_deref().filter(|_| index == 0),
+                additions,
             })?;
         }
 
@@ -528,12 +639,12 @@ mod tests {
             "A_MLP",
             "A_TRUEHD",
         ] {
-            let framing = Framing::of(&track(1, codec_id), &Decoder::default());
+            let framing = Framing::of(&track(1, codec_id), &Decoder::default(), Path::new("out"));
             assert!(matches!(framing, Ok(Framing::Raw { .. })), "{codec_id}");
         }
 
         for codec_id in ["A_AC3/BSID9", "A_DTS/EXPRESS", "A_MPEG/L2.5", "V_THEORA"] {
-            let refused = Framing::of(&track(1, codec_id), &Decoder::default());
+            let refused = Framing::of(&track(1, codec_id), &Decoder::default(), Path::new("out"));
             assert!(refused.is_err(), "{codec_id}");
         }
     }

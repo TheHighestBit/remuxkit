@@ -367,7 +367,9 @@ mod tests {
                 data: &data,
                 timestamp: 0,
                 keyframe,
+                duration: 0,
                 codec_state: None,
+                additions: None,
             };
             writer.frame(frame).unwrap();
         }

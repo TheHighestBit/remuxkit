@@ -386,7 +386,9 @@ mod tests {
             data,
             timestamp: 0,
             keyframe: true,
+            duration: 0,
             codec_state: None,
+            additions: None,
         }
     }
 
