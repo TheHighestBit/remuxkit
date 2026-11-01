@@ -18,7 +18,7 @@ use super::{
 use crate::backends::{mkvextract, mkvmerge};
 use crate::changes::{Change, changes};
 use crate::dovi;
-use crate::languages;
+use crate::languages::{LanguageTag, TagError};
 use crate::ops;
 use crate::plan::PlanContext;
 use crate::probe::{
@@ -44,8 +44,12 @@ pub enum SpecError {
     #[error("track {track} is selected more than once")]
     DuplicateTrack { track: TrackRef },
 
-    #[error("track {track}: `{tag}` is not a language tag")]
-    InvalidLanguage { track: TrackRef, tag: String },
+    #[error("track {track}: `{tag}` is not a language tag: {reason}")]
+    InvalidLanguage {
+        track: TrackRef,
+        tag: String,
+        reason: TagError,
+    },
 
     #[error(
         "track {track} was selected as {spec}, but the source has {probed}; \
@@ -714,11 +718,12 @@ impl RemuxSpec {
                 continue;
             }
             if let Some(tag) = &t.language
-                && !languages::is_valid_tag(tag)
+                && let Err(reason) = LanguageTag::parse(tag)
             {
                 errors.push(SpecError::InvalidLanguage {
                     track,
                     tag: tag.clone(),
+                    reason,
                 });
             }
             // `EncodeHevcInWebm` checks a video encode
@@ -2025,6 +2030,22 @@ mod tests {
         assert_eq!(
             empty.validate(&plan_context(&info)),
             Err(vec![SpecError::NoTracksSelected])
+        );
+    }
+
+    #[test]
+    fn a_language_names_registered_subtags() {
+        let info = info(vec![audio(0, None), audio(1, None)]);
+        let mut spec = RemuxSpec::keeping_all(&info, "in.mkv", "out.mkv");
+        spec.tracks[0].language = Some("gsw".to_owned());
+        spec.tracks[1].language = Some("en-UK".to_owned());
+        assert_eq!(
+            spec.validate(&plan_context(&info)),
+            Err(vec![SpecError::InvalidLanguage {
+                track: TrackRef::input(1),
+                tag: "en-UK".to_owned(),
+                reason: TagError::UnknownRegion("UK".to_owned()),
+            }])
         );
     }
 

@@ -80,7 +80,8 @@ pub fn entries(file_tags: &[String]) -> Vec<Entry> {
 
 /// `entries`, with those that best fit what is typed first: the tag
 /// itself, then tags and names that start with it, then the rest in their
-/// order. The picker's search keeps that order, and Enter takes the first
+/// order. Among the matches, languages with a two-letter code come first.
+/// The picker's search keeps that order, and Enter takes the first
 pub fn ranked(file_tags: &[String], typed: &str) -> Vec<Entry> {
     let typed = typed.trim().to_lowercase();
     let rank = |entry: &Entry| {
@@ -89,14 +90,20 @@ pub fn ranked(file_tags: &[String], typed: &str) -> Vec<Entry> {
         let word_starts = name
             .split(|c: char| !c.is_alphanumeric())
             .any(|word| word.starts_with(&typed));
-        match () {
+        let rank = match () {
             _ if typed.is_empty() => 4,
             _ if tag == typed => 0,
             _ if tag.starts_with(&typed) => 1,
             _ if name.starts_with(&typed) => 2,
             _ if word_starts => 3,
             _ => 4,
-        }
+        };
+        // the codes ISO 639-1 gave two letters are the languages most files use
+        let three_letter = tag
+            .split('-')
+            .next()
+            .is_some_and(|primary| primary.len() == 3);
+        (rank != 0, rank == 4, rank != 4 && three_letter, rank)
     };
 
     let mut entries = entries(file_tags);
@@ -131,6 +138,9 @@ mod tests {
         };
         assert_eq!(tags("fr"), ["fr", "fr-CA", "fy"], "not af, Afrikaans");
         assert_eq!(tags("ger")[0], "de", "German by its name");
+        assert_eq!(tags("Ch"), ["ch", "ce", "zh"], "not chr, chy or chb");
+        assert_eq!(tags("Ma"), ["mk", "mg", "ms"], "not mad, mag or mai");
+        assert_eq!(tags("haw")[0], "haw", "an exact three-letter tag");
         assert_eq!(
             ranked(&[], "")[0].tag,
             "und",
