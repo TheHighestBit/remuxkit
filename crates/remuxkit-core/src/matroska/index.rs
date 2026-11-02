@@ -10,9 +10,42 @@ use super::id::{self, Id};
 /// The most entries the output's SeekHead holds
 const SEEK_ENTRIES: usize = 12;
 
-/// A Seek with an eight-byte position: its own header, the SeekID and the
-/// SeekPosition
-pub(super) const SEEK_LENGTH: usize = 3 + 7 + 11;
+/// The bytes a Seek takes beside its SeekPosition's value. The Seek's ID
+/// takes 2 and its size 1. The SeekID takes 7: its ID 2, its size 1 and the
+/// four-byte ID it names. The SeekPosition's ID takes 2 and its size 1
+const SEEK_BESIDE_POSITION: usize = 3 + 7 + 3;
+
+/// A Seek with the widest position
+pub(super) const SEEK_LENGTH: usize = SEEK_BESIDE_POSITION + PositionWidth::WIDEST.0 as usize;
+
+/// How many bytes a SeekPosition takes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PositionWidth(u8);
+
+impl PositionWidth {
+    /// Eight bytes, a whole `u64`
+    pub(super) const WIDEST: PositionWidth = PositionWidth(8);
+
+    /// Enough for any position up to `most`
+    pub(super) fn for_positions_up_to(most: u64) -> PositionWidth {
+        let bytes = (64 - most.leading_zeros()).div_ceil(8).max(1);
+        PositionWidth(bytes as u8)
+    }
+
+    /// Every width, the narrowest first
+    pub(super) fn narrowest_first() -> impl Iterator<Item = PositionWidth> {
+        (1..=PositionWidth::WIDEST.0).map(PositionWidth)
+    }
+
+    pub(super) fn holds(self, position: u64) -> bool {
+        PositionWidth::for_positions_up_to(position).0 <= self.0
+    }
+
+    /// The bytes a Seek of this width takes
+    pub(super) fn seek_length(self) -> u64 {
+        (SEEK_BESIDE_POSITION + usize::from(self.0)) as u64
+    }
+}
 
 /// The span kept at the Segment's start for the SeekHead: its header with a
 /// two-byte size, a CRC-32 and twelve Seeks. Every Seek takes the same
@@ -73,7 +106,7 @@ pub(super) fn write_seek_head(
 
     let mut data = Vec::with_capacity(entries.len() * SEEK_LENGTH);
     for &(target, position) in entries {
-        write_seek(&mut data, target, position);
+        write_seek(&mut data, target, position, PositionWidth::WIDEST);
     }
 
     let start = out.len();
@@ -91,12 +124,19 @@ pub(super) fn write_seek_head(
     Ok(())
 }
 
-/// A Seek of the element `target` at `position` in the Segment's data. It
-/// takes `SEEK_LENGTH` bytes
-pub(super) fn write_seek(out: &mut Vec<u8>, target: Id, position: u64) {
+/// A Seek of the element `target` at `position` in the Segment's data. The
+/// position takes `width` bytes, or as many as it needs when they do not
+/// hold it
+pub(super) fn write_seek(out: &mut Vec<u8>, target: Id, position: u64, width: PositionWidth) {
+    let needs = PositionWidth::for_positions_up_to(position).0.max(width.0);
+    let position = position.to_be_bytes();
     let mut seek = Vec::with_capacity(SEEK_LENGTH);
     write_element(&mut seek, id::SEEK_ID, &target.to_be_bytes());
-    write_element(&mut seek, id::SEEK_POSITION, &position.to_be_bytes());
+    write_element(
+        &mut seek,
+        id::SEEK_POSITION,
+        &position[position.len() - usize::from(needs)..],
+    );
     write_master(out, Header::new(id::SEEK, 0), false, &seek);
 }
 

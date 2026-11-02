@@ -12,8 +12,9 @@ use crate::matroska::Identity;
 use crate::spec::{Edit, TrackFlag};
 use crate::testing::{Element, cluster, matroska, seek_head, simple_block, tag, track_entry};
 
-/// A title longer than any room ahead of the clusters of the tests' files
-/// holds, so its Info goes past the end of the Segment
+/// A title longer than any room ahead of the clusters of `listed_file`
+/// holds. Its Info goes past the end of the Segment, as
+/// `an_element_no_void_holds_goes_to_the_end_of_the_segment` checks
 pub(super) const TITLE_NO_FRONT_ROOM_HOLDS: &str = concat!(
     "a title longer than the Void after the SeekHead holds, longer than the ",
     "Void and the old Info together, and longer than the Void, the old Info ",

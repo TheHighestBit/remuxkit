@@ -3,12 +3,13 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use super::super::Error;
 use super::super::id::{self, Id};
+use super::super::index::PositionWidth;
 use super::super::layout::{Layout, Placed};
 use super::elements::NewElement;
 use super::rooms::{Room, writes_of_room};
 use super::seek_head_plan::{
-    PositionWidth, SeekHeadPlan, assign_entries, claim_rooms_for_seek_heads, gather_into_first,
-    new_seek_head, new_seek_head_length, point_to_a_new_seek_head, seek_head_plans,
+    SeekHeadPlan, assign_entries, claim_rooms_for_seek_heads, gather_into_first, new_seek_head,
+    new_seek_head_length, point_to_a_new_seek_head, seek_head_plans,
 };
 use super::writes::{Piece, Write};
 

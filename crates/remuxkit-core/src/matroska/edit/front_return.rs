@@ -2,12 +2,13 @@ use std::io::{BufReader, Read, Seek};
 
 use super::super::Error;
 use super::super::id::Id;
+use super::super::index::PositionWidth;
 use super::super::layout::{Layout, Placed};
 use super::moved_elements::{Listed, Listing, Moved, Target, list_and_place};
 use super::pass_phases::{PassCut, PassWrites, pass_steps};
 use super::plan_overlay::PlanOverlay;
 use super::rooms::{Room, rooms_for_moved_elements};
-use super::seek_head_plan::{PositionWidth, seek_head_writes};
+use super::seek_head_plan::seek_head_writes;
 use super::writes::{Plan, Step};
 
 /// What one try at bringing elements back to the front comes to
@@ -88,9 +89,7 @@ fn steps_home<R: Read + Seek>(
         .collect();
     let ids: Vec<Id> = bound.iter().map(|element| element.header.id).collect();
     let segment_data = after.segment.data_at();
-    for width in
-        (1..=8).map(|bytes| PositionWidth::for_positions_up_to(u64::MAX >> (64 - 8 * bytes)))
-    {
+    for width in PositionWidth::narrowest_first() {
         let moved = (bound.iter()).map(|element| Moved::as_it_is(*element, Target::Front));
         let rooms = rooms.clone();
         let listed = list_and_place(input, after, rooms, moved.collect(), &ids, listing, width)?;

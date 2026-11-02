@@ -42,19 +42,22 @@ fn zeros_past_the_segment_are_kept() {
     keeps_what_follows_the_segment(&[0; 64]);
 }
 
-#[test]
-fn random_bytes_past_the_segment_are_kept() {
+/// `len` bytes of a fixed pseudo-random sequence
+fn random_bytes(len: usize) -> Vec<u8> {
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
-    let random: Vec<u8> = (0..100 << 10)
+    (0..len)
         .map(|_| {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             (state >> 24) as u8
         })
-        .collect();
+        .collect()
+}
 
-    keeps_what_follows_the_segment(&random);
+#[test]
+fn random_bytes_past_the_segment_are_kept() {
+    keeps_what_follows_the_segment(&random_bytes(100 << 10));
 }
 
 #[test]
@@ -122,6 +125,24 @@ fn a_header_a_stop_cut_short_past_the_segment_is_kept() {
 fn an_element_cut_short_after_bytes_that_are_not_an_edits_is_kept() {
     let mut after = vec![0; 16];
     after.extend(torn_leftovers());
+
+    keeps_what_follows_the_segment(&after);
+}
+
+#[test]
+fn a_void_that_claims_more_bytes_than_follow_is_kept() {
+    // a Void ID and a two-byte size of 16,000
+    let mut after = vec![0xEC, 0x7E, 0x80];
+    after.extend(random_bytes(5_000));
+
+    keeps_what_follows_the_segment(&after);
+}
+
+#[test]
+fn an_element_that_claims_more_bytes_than_the_segment_holds_is_kept() {
+    // an Attachments ID and an eight-byte size of 2^40
+    let mut after = vec![0x19, 0x41, 0xA4, 0x69, 0x01, 0, 0x01, 0, 0, 0, 0, 0];
+    after.extend(random_bytes(5_000));
 
     keeps_what_follows_the_segment(&after);
 }

@@ -3,6 +3,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use super::super::Error;
 use super::super::chain::CuedClusters;
 use super::super::id::{self, Id};
+use super::super::index::{PositionWidth, SEEK_LENGTH};
 use super::super::layout::{Layout, Placed, read_placed};
 use super::appending::{AppendingWrites, appending_writes, may_write_past_segment};
 use super::elements::{Changes, NewElement, Replacement};
@@ -13,8 +14,7 @@ use super::pass_phases::{PassCut, PassWrites, pass_steps};
 use super::refused;
 use super::rooms::rooms_for_moved_elements;
 use super::seek_head_plan::{
-    MOST_SEEK_BYTES, PositionWidth, SeekHeadFate, entries_for_a_new_seek_head, points_to_seek_head,
-    seek_head_writes,
+    SeekHeadFate, entries_for_a_new_seek_head, points_to_seek_head, seek_head_writes,
 };
 use super::writes::{CutBack, Piece, Plan, Write, in_one_block};
 
@@ -91,12 +91,20 @@ pub(super) fn pass_one<R: Read + Seek>(
     let past_segment = may_write_past_segment(input, layout, len);
     let cued = cued_clusters_of(input, layout)?;
     let width = position_width(layout, &replaced.moved, len);
-    let mut listed = settle_moved(input, layout, &mut replaced, &cued, &past_segment, width)?;
+    let may_append = past_segment.is_ok();
+    let mut listed = settle_moved(
+        input,
+        layout,
+        &mut replaced,
+        cued.as_ref(),
+        may_append,
+        width,
+    )?;
     let first_fate = listed.seek_heads.first().map(|plan| &plan.fate);
     let pointer_made = matches!(first_fate, Some(SeekHeadFate::Pointer));
     let first_points =
         (listed.seek_heads.first()).is_some_and(|p| points_to_seek_head(&p.read.entries));
-    let to_append = AppendingMoved {
+    let to_append = AppendingNeeds {
         delisted: &replaced.delisted,
         pointer_made,
         width,
@@ -113,9 +121,9 @@ pub(super) fn pass_one<R: Read + Seek>(
     })
 }
 
-/// The width of the positions the SeekHeads gain in a pass of `moved`. It
-/// holds any place the pass may write to, in a file of `len` bytes now,
-/// with a new SeekHead that lists every entry
+/// The width of the positions the SeekHeads gain in a pass of `moved` on a
+/// file of `len` bytes. It holds the end of the file once every moved
+/// element, every SeekHead and a new SeekHead with every entry go past it
 fn position_width(layout: &Layout, moved: &[Moved], len: u64) -> PositionWidth {
     let moved_bytes: u64 = moved.iter().map(|moved| moved.element.length()).sum();
     let seek_heads: u64 = layout
@@ -123,26 +131,26 @@ fn position_width(layout: &Layout, moved: &[Moved], len: u64) -> PositionWidth {
         .iter()
         .map(|read| read.seek_head.len())
         .sum();
-    let new_entries = (moved.len() as u64 + 1) * MOST_SEEK_BYTES;
+    // the extra entry is the one a pointer gives the new SeekHead itself
+    let new_entries = (moved.len() as u64 + 1) * SEEK_LENGTH as u64;
 
     PositionWidth::for_positions_up_to(len + moved_bytes + seek_heads + new_entries)
 }
 
-/// Lists the moved elements of `replaced` and puts them into rooms. When
-/// bytes follow the Segment that are not an edit's leftovers, as
-/// `past_segment` tells, nothing may go past its end, so an element bound
-/// for the front takes any room
+/// Lists the moved elements of `replaced` and puts them into rooms. Without
+/// `may_append`, nothing may go past the end of the Segment. An element
+/// bound for the front then takes any room
 fn settle_moved<'a, R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &'a Layout,
     replaced: &mut SortedReplacements,
-    cued: &Option<CuedClusters>,
-    past_segment: &Result<(), Error>,
+    cued: Option<&CuedClusters>,
+    may_append: bool,
     width: PositionWidth,
 ) -> Result<Listed<'a>, Error> {
-    let rooms = rooms_for_moved_elements(input, layout, cued.as_ref())?;
+    let rooms = rooms_for_moved_elements(input, layout, cued)?;
     let mut moved = std::mem::take(&mut replaced.moved);
-    if past_segment.is_err() {
+    if !may_append {
         let front = moved
             .iter_mut()
             .filter(|moved| moved.target == Target::Front);
@@ -157,7 +165,7 @@ fn settle_moved<'a, R: Read + Seek>(
 }
 
 /// What the appending of a first pass needs to know
-struct AppendingMoved<'a> {
+struct AppendingNeeds<'a> {
     /// The IDs whose entries leave the SeekHeads
     delisted: &'a [Id],
     /// Whether the first SeekHead points to a new one past the end
@@ -174,7 +182,7 @@ fn append_past_segment<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
     listed: &mut Listed,
-    to_append: &AppendingMoved,
+    to_append: &AppendingNeeds,
     cued: Option<CuedClusters>,
     past_segment: Result<(), Error>,
 ) -> Result<Option<AppendingWrites>, Error> {

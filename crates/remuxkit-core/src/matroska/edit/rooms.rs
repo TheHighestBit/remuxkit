@@ -16,18 +16,24 @@ pub(super) struct Room {
     pub(super) void: Placed,
     /// The lowest place the elements may start
     pub(super) floor: u64,
-    /// The SeekHead right before the Void, when the edit rewrites it. The
-    /// rewrite takes the Void's start and shows the elements
-    pub(super) seek_head: Option<usize>,
-    /// Where that SeekHead starts
-    pub(super) seek_head_at: u64,
-    /// Where the rewrite of that SeekHead ends
-    pub(super) seek_head_end: u64,
-    /// Whether the rewrite of that SeekHead lies in one block
-    pub(super) shown_whole: bool,
+    /// The rewrite of the SeekHead right before the Void, when the edit
+    /// rewrites it. The rewrite takes the Void's start and shows the elements
+    pub(super) seek_head_rewrite: Option<SeekHeadRewrite>,
     /// The elements it holds, in file order
     pub(super) taken: Vec<(Id, NewElement)>,
     pub(super) fill: Option<Fill>,
+}
+
+/// Where the rewrite of the SeekHead before a room lies
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SeekHeadRewrite {
+    /// Where the SeekHead starts
+    pub(super) at: u64,
+    /// Where its rewrite ends
+    pub(super) end: u64,
+    /// Whether its rewrite and the longest Void header after it lie in one
+    /// block
+    pub(super) shown_whole: bool,
 }
 
 /// Elements in a Void, one after another
@@ -46,10 +52,7 @@ impl Room {
         Room {
             void,
             floor: void.data_at(),
-            seek_head: None,
-            seek_head_at: 0,
-            seek_head_end: 0,
-            shown_whole: false,
+            seek_head_rewrite: None,
             taken: Vec::new(),
             fill: None,
         }
@@ -85,8 +88,8 @@ impl Room {
         let at_end = (self.end().checked_sub(length)).filter(|start| *start >= lowest);
         let shown = |length: u64| in_one_block(self.void.at, length);
         if let Some(start) = at_end {
-            let whole = match self.seek_head {
-                Some(_) => self.shown_whole,
+            let whole = match self.seek_head_rewrite {
+                Some(rewrite) => rewrite.shown_whole,
                 None => shown(self.void.header.len() as u64),
             };
             return whole.then(|| Fill {
@@ -98,29 +101,13 @@ impl Room {
 
         // a SeekHead rewrite that reaches into the Void leaves its start
         // to the SeekHead
-        let into_void = self.seek_head.is_some() && self.seek_head_end > self.void.at;
-        if into_void || length > self.void.len() {
+        let rewrite = self.seek_head_rewrite;
+        if rewrite.is_some_and(|rewrite| rewrite.end > self.void.at) || length > self.void.len() {
             return None;
         }
 
-        let mut elements = self.with(element);
-        while elements[0].header.len() < self.void.header.len() {
-            elements[0] = elements[0].widened()?;
-        }
-
-        let length: u64 = elements.iter().map(NewElement::length).sum();
-        let mut leftover = self.void.len().checked_sub(length)?;
-        if leftover == 1 {
-            let last = elements.len() - 1;
-            elements[last] = elements[last].widened()?;
-            leftover = 0;
-        }
-
-        shown(elements[0].header.len() as u64).then_some(Fill {
-            start: self.void.at,
-            elements,
-            leftover,
-        })
+        let fill = self.laid_out_from(self.void.at, element)?;
+        shown(fill.elements[0].header.len() as u64).then_some(fill)
     }
 
     /// `fill_with` right behind the SeekHead's rewrite, where it ends ahead
@@ -128,11 +115,17 @@ impl Room {
     /// the rest of the elements lies in the Void. The SeekHead's rewrite
     /// and that header go in one write, in one block
     fn fill_behind_seek_head(&self, element: &NewElement) -> Option<Fill> {
-        let start = self.seek_head_end;
-        if self.seek_head.is_none() || start >= self.void.at {
-            return None;
-        }
+        let rewrite = (self.seek_head_rewrite).filter(|rewrite| rewrite.end < self.void.at)?;
+        let fill = self.laid_out_from(rewrite.end, element)?;
+        let header_end = fill.start + fill.elements[0].header.len() as u64;
+        in_one_block(rewrite.at, header_end - rewrite.at).then_some(fill)
+    }
 
+    /// The room's elements and `element` after them, from `start` to the
+    /// Void's end. The first one's header is widened until it covers the
+    /// Void's header. A single byte left widens the last one's size field.
+    /// `None` when they do not fit
+    fn laid_out_from(&self, start: u64, element: &NewElement) -> Option<Fill> {
         let mut elements = self.with(element);
         while start + (elements[0].header.len() as u64) < self.void.data_at() {
             elements[0] = elements[0].widened()?;
@@ -146,9 +139,7 @@ impl Room {
             leftover = 0;
         }
 
-        let header_end = start + elements[0].header.len() as u64;
-        let whole = in_one_block(self.seek_head_at, header_end - self.seek_head_at);
-        whole.then_some(Fill {
+        Some(Fill {
             start,
             elements,
             leftover,
@@ -194,10 +185,7 @@ pub(super) fn writes_of_room(room: &Room, fill: &Fill) -> RoomWrites {
                 at: fill.start,
                 pieces,
             },
-            shown: room
-                .seek_head
-                .is_none()
-                .then(|| shrunk_void(room, fill.start)),
+            shown: (room.seek_head_rewrite.is_none()).then(|| shrunk_void(room, fill.start)),
         };
     }
 

@@ -7,7 +7,7 @@ use super::super::Error;
 use super::super::chain::{CuedClusters, walk_chain};
 use super::super::ebml::{Header, all_ones};
 use super::super::id::{self, Id};
-use super::super::layout::{Layout, passed_over};
+use super::super::layout::{Layout, Placed, passed_over};
 use super::refused;
 use super::rooms::meets_chain;
 use super::writes::{Piece, Write};
@@ -41,8 +41,8 @@ pub(super) struct AppendingWrites {
 ///
 /// Leftovers are elements of the kinds an edit appends, one after another
 /// up to the file's end. The last may run past the file's end, as a stop
-/// inside its write leaves it, but its header is whole. No file, Segment or
-/// cluster start lies among their bytes
+/// inside its write leaves it, when `may_be_cut_short` allows it. No file,
+/// Segment or cluster start lies among their bytes
 pub(super) fn may_write_past_segment<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
@@ -53,6 +53,7 @@ pub(super) fn may_write_past_segment<R: Read + Seek>(
         return Ok(());
     };
 
+    let segment_size = end - layout.segment.data_at();
     let mut leftovers = true;
     let mut cut_short = false;
     let walked = walk_chain(input, end, len, |_, element| {
@@ -62,7 +63,7 @@ pub(super) fn may_write_past_segment<R: Read + Seek>(
             return Ok(ControlFlow::Break(()));
         };
 
-        cut_short = appended && element_end > len;
+        cut_short = element_end > len && may_be_cut_short(element, segment_size);
         leftovers &= appended && element_end <= len;
         match leftovers {
             true => Ok(ControlFlow::Continue(())),
@@ -76,6 +77,18 @@ pub(super) fn may_write_past_segment<R: Read + Seek>(
     }
 
     Ok(())
+}
+
+/// Whether `element` may be the last of an edit's leftovers, cut short by a
+/// stop inside its write. It is of a kind an edit appends with a four-byte
+/// ID, so never a Void. Its size is no larger than `segment_size`, the
+/// Segment's. An appended element is mostly a rewrite of one in the Segment.
+/// A larger one cut short counts as foreign bytes, so a later edit refuses
+fn may_be_cut_short(element: Placed, segment_size: u64) -> bool {
+    let id = element.header.id;
+    let four_byte_id = id != id::VOID && APPENDED_KINDS.contains(&id);
+
+    four_byte_id && element.header.size.is_some_and(|size| size <= segment_size)
 }
 
 /// Whether the bytes from `from` to `to` hold the ID of an EBML header, a
