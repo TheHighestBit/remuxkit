@@ -1,16 +1,16 @@
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::ops::ControlFlow;
 
 use super::super::Error;
-use super::super::chain::walk_chain;
 use super::super::id::{self, Id};
 use super::super::index::seek_entries;
-use super::super::layout::{Layout, MOST_SEEK_HEAD_BYTES, Placed, passed_over, read_placed};
+use super::super::layout::{Layout, MOST_SEEK_HEAD_BYTES, Placed, read_placed};
 use super::elements::Changes;
 use super::front_return::return_to_front;
 use super::moved_elements::FRONT_KINDS;
 use super::placement::{PassOne, pass_one};
 use super::plan_overlay::PlanOverlay;
+use super::seek_head_plan::points_to_seek_head;
+use super::voids::front_chain;
 use super::writes::Plan;
 
 /// The kinds an edit may move past the clusters to make room in front
@@ -138,9 +138,9 @@ fn two_pass_plan<R: Read + Seek>(
     Ok(plan)
 }
 
-/// How `plan` leaves the file `layout` describes. A walk from the start of
-/// the Segment's data to the first Cluster finds what readers that walk the
-/// file from its start find
+/// How `plan` leaves the file `layout` describes. The elements from the
+/// start of the Segment's data to the first Cluster are what readers that
+/// walk the file from its start find
 fn score<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
@@ -149,48 +149,27 @@ fn score<R: Read + Seek>(
     let len = input.seek(SeekFrom::End(0))?;
     let mut overlay = PlanOverlay::reader(input, &plan.steps)?;
     let after_len = overlay.seek(SeekFrom::End(0))?;
-    let mut front = Vec::new();
     let front_end = layout.first_cluster.unwrap_or(after_len);
-    let walked = walk_chain(
-        &mut overlay,
-        layout.segment.data_at(),
-        front_end,
-        |_, element| {
-            if element.header.id == id::CLUSTER || element.header.size.is_none() {
-                return Ok(ControlFlow::Break(()));
-            }
-
-            front.push(element);
-            Ok(ControlFlow::Continue(()))
-        },
-    );
-    passed_over(walked.map(Some))?;
-
+    let front = front_chain(&mut overlay, layout.segment.data_at(), front_end)?;
     let first_seek_head = front.iter().find(|e| e.header.id == id::SEEK_HEAD);
-    let entries = match first_seek_head {
+    let data = match first_seek_head {
         Some(seek_head) => read_placed(&mut overlay, *seek_head, MOST_SEEK_HEAD_BYTES)?,
         None => None,
     };
-    let entries = entries
-        .and_then(|data| seek_entries(&data).ok())
-        .unwrap_or_default();
+    let entries = (data.and_then(|data| seek_entries(&data).ok())).unwrap_or_default();
     let held = |id: &&Id| layout.all(**id).next().is_some();
     let away = |id: &&Id| !front.iter().any(|e| e.header.id == **id);
 
     Ok(Score {
         front_kinds_away: FRONT_KINDS.iter().filter(held).filter(away).count(),
-        first_seek_head_points: entries.iter().any(|(id, _)| *id == id::SEEK_HEAD),
+        first_seek_head_points: points_to_seek_head(&entries),
         growth: after_len.saturating_sub(len),
     })
 }
 
 /// The elements an edit may move to make room in front, and Info and
-/// Tracks that lie past the clusters alone.
-///
-/// An element moved out of the way lies ahead of the first Cluster, right
-/// before or after a run of the spans the edit frees and Voids. It takes at
-/// most `MOST_MOVED_OUT_BYTES`. Info and Tracks come first, since they come
-/// back. The others follow, the smallest first
+/// Tracks that lie past the clusters alone. Info and Tracks come first,
+/// since they come back. The others follow, the smallest first
 fn candidates_for_room(layout: &Layout, changes: &Changes, room_makers: &[Placed]) -> Vec<Placed> {
     let Some(first_cluster) = layout.first_cluster else {
         return Vec::new();
@@ -200,22 +179,35 @@ fn candidates_for_room(layout: &Layout, changes: &Changes, room_makers: &[Placed
     let freed: Vec<u64> = (replaced.map(|old| old.at))
         .chain(room_makers.iter().map(|element| element.at))
         .collect();
+    let mut candidates = beside_free_stretches(layout, first_cluster, &freed);
+    for element in front_kinds_past_clusters(layout, first_cluster) {
+        if !freed.contains(&element.at) && !candidates.contains(&element) {
+            candidates.push(element);
+        }
+    }
+
+    candidates.sort_by_key(|e| (!FRONT_KINDS.contains(&e.header.id), e.len()));
+    candidates
+}
+
+/// The elements ahead of `first_cluster` right before or after a run of
+/// Voids and `freed` spans. Each takes at most `MOST_MOVED_OUT_BYTES`
+fn beside_free_stretches(layout: &Layout, first_cluster: u64, freed: &[u64]) -> Vec<Placed> {
     let front: Vec<Placed> = (layout.elements.iter())
         .filter(|e| e.at < first_cluster && !layout.is_searched(**e))
         .copied()
         .collect();
     let free = |e: &Placed| e.header.id == id::VOID || freed.contains(&e.at);
-    let one_of_its_kind = |e: &Placed| layout.all(e.header.id).count() == 1;
     let movable = |e: &Placed| {
         let id = e.header.id;
         let kind = FRONT_KINDS.contains(&id) || MOVABLE_KINDS.contains(&id);
         let small = e.header.size.is_some() && e.len() <= MOST_MOVED_OUT_BYTES;
-        kind && small && !free(e) && one_of_its_kind(e)
+        kind && small && !free(e) && layout.all(id).count() == 1
     };
 
-    let mut candidates = Vec::new();
+    let mut beside = Vec::new();
     for (n, element) in front.iter().enumerate() {
-        if !freed.contains(&element.at) {
+        if !free(element) {
             continue;
         }
 
@@ -224,27 +216,30 @@ fn candidates_for_room(layout: &Layout, changes: &Changes, room_makers: &[Placed
         let earlier = earlier.filter(|e| e.end() == Some(front[first].at));
         let later = front.get(last + 1).copied();
         let later = later.filter(|e| front[last].end() == Some(e.at));
-        for beside in earlier.into_iter().chain(later) {
-            if movable(&beside) && !candidates.contains(&beside) {
-                candidates.push(beside);
+        for element in earlier.into_iter().chain(later) {
+            if movable(&element) && !beside.contains(&element) {
+                beside.push(element);
             }
         }
     }
 
-    // Info and Tracks past the clusters come home where a Void holds them
-    for id in FRONT_KINDS {
-        let away = layout.all(id).all(|e| e.at > first_cluster);
-        let instance = layout.all(id).next().filter(|e| e.header.size.is_some());
-        if let Some(element) = instance.filter(|e| away && one_of_its_kind(e)) {
-            let unmoved = !freed.contains(&element.at) && !candidates.contains(&element);
-            if unmoved && !layout.is_searched(element) {
-                candidates.push(element);
-            }
-        }
-    }
+    beside
+}
 
-    candidates.sort_by_key(|e| (!FRONT_KINDS.contains(&e.header.id), e.len()));
-    candidates
+/// The one Info and the one Tracks that lie past `first_cluster`, where the
+/// file holds no other of its kind
+fn front_kinds_past_clusters(layout: &Layout, first_cluster: u64) -> Vec<Placed> {
+    let alone_past_clusters = |id: Id| {
+        let mut instances = layout.all(id);
+        let only = instances.next().filter(|_| instances.next().is_none())?;
+        let sized = only.header.size.is_some() && !layout.is_searched(only);
+        (only.at > first_cluster && sized).then_some(only)
+    };
+
+    FRONT_KINDS
+        .into_iter()
+        .filter_map(alone_past_clusters)
+        .collect()
 }
 
 /// The first and the last place of elements one after another in a list

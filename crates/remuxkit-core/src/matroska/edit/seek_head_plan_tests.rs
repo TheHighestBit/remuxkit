@@ -1,7 +1,8 @@
 use super::super::AddedAttachment;
 use super::super::id::{self, Id};
 use super::test_files::{
-    clusters, edited, info, layout_of, named, segment_of, titled, top_level, tracks, void, written,
+    clusters, edited, info, layout_of, named, segment_of, short_listed_file, titled, top_level,
+    tracks, void, written,
 };
 use super::{AttachmentChanges, InPlaceEdits};
 use crate::testing::{Element, matroska};
@@ -9,9 +10,10 @@ use crate::testing::{Element, matroska};
 #[test]
 fn a_one_byte_leftover_widens_the_size_field_of_the_seek_head() {
     let dir = tempfile::tempdir().unwrap();
-    // a new entry takes 21 bytes of the Void of 22 after the SeekHead
+    // a new entry, its position in two bytes, takes 15 bytes of the Void of
+    // 16 after the SeekHead
     let listed = [id::INFO, id::TRACKS];
-    let segment = segment_of(&listed, 22, vec![info("A"), tracks(), clusters()]);
+    let segment = segment_of(&listed, 16, vec![info("A"), tracks(), clusters()]);
     let path = written(dir.path(), &matroska(segment));
     let before = layout_of(&path).seek_heads[0].seek_head.header;
     let added = dir.path().join("added.bin");
@@ -67,10 +69,11 @@ fn the_seek_head_leaves_the_rest_of_its_void_to_moved_elements() {
 #[test]
 fn a_full_seek_head_moves_to_the_end_behind_one_that_points_to_it() {
     let dir = tempfile::tempdir().unwrap();
-    // no Void after the SeekHead, so the entry of new Attachments has no room
+    // no Void after the SeekHead, whose positions take a byte each, so the
+    // entry of new Attachments has no room
     let listed = [id::INFO, id::TRACKS];
-    let segment = segment_of(&listed, 0, vec![info("A"), tracks(), clusters()]);
-    let path = written(dir.path(), &matroska(segment));
+    let source = short_listed_file(&listed, 0, vec![info("A"), tracks(), clusters()]);
+    let path = written(dir.path(), &source);
     let added = dir.path().join("added.bin");
     std::fs::write(&added, [7; 30]).unwrap();
     let edits = InPlaceEdits {

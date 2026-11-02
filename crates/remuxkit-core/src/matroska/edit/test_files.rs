@@ -12,6 +12,14 @@ use crate::matroska::Identity;
 use crate::spec::{Edit, TrackFlag};
 use crate::testing::{Element, cluster, matroska, seek_head, simple_block, tag, track_entry};
 
+/// A title longer than any room ahead of the clusters of the tests' files
+/// holds, so its Info goes past the end of the Segment
+pub(super) const TITLE_NO_FRONT_ROOM_HOLDS: &str = concat!(
+    "a title longer than the Void after the SeekHead holds, longer than the ",
+    "Void and the old Info together, and longer than the Void, the old Info ",
+    "and the old Tracks together, so nothing ahead of the clusters holds it",
+);
+
 pub(super) const CHAPTER_UID: Id = 0x73C4;
 pub(super) const CHAPTER_TIME_START: Id = 0x91;
 pub(super) const EDITION_UID: Id = 0x45BC;
@@ -401,4 +409,45 @@ fn old_or_new<T: PartialEq + Clone>(old: &[T], new: &[T], read: &[T]) -> bool {
     let both_new_first = [new, old].concat();
 
     read == old || read == new || read == both || read == both_new_first
+}
+
+/// A SeekHead of `entries` whose positions take as few bytes as they need
+pub(super) fn short_seek_head(entries: &[(Id, u64)]) -> Element {
+    let seeks = entries.iter().map(|(target, position)| {
+        Element::Master(
+            id::SEEK,
+            vec![
+                Element::Data(id::SEEK_ID, target.to_be_bytes().to_vec()),
+                Element::uint(id::SEEK_POSITION, *position),
+            ],
+        )
+    });
+    Element::Master(id::SEEK_HEAD, seeks.collect())
+}
+
+/// A file of `elements` behind a SeekHead whose positions take as few
+/// bytes as they need. It lists each element of the IDs in `listed`. A
+/// Void of `room` bytes follows the SeekHead, none for 0
+pub(super) fn short_listed_file(listed: &[Id], room: usize, elements: Vec<Element>) -> Vec<u8> {
+    let mut entries: Vec<(Id, u64)> = Vec::new();
+    // the positions settle once the SeekHead's length does
+    for _ in 0..4 {
+        let mut at = short_seek_head(&entries).bytes().len() + room;
+        entries.clear();
+        for element in &elements {
+            if listed.contains(&element.id()) {
+                entries.push((element.id(), at as u64));
+            }
+
+            at += element.bytes().len();
+        }
+    }
+
+    let mut segment = vec![short_seek_head(&entries)];
+    if room > 0 {
+        segment.push(void(room));
+    }
+
+    segment.extend(elements);
+    matroska(segment)
 }

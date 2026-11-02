@@ -3,11 +3,11 @@ use std::io::{BufReader, Read, Seek};
 use super::super::Error;
 use super::super::id::Id;
 use super::super::layout::{Layout, Placed};
-use super::moved_elements::{Listing, Moved, Target, list_and_place};
+use super::moved_elements::{Listed, Listing, Moved, Target, list_and_place};
 use super::pass_phases::{PassCut, PassWrites, pass_steps};
 use super::plan_overlay::PlanOverlay;
 use super::rooms::{Room, rooms_for_moved_elements};
-use super::seek_head_plan::seek_head_writes;
+use super::seek_head_plan::{PositionWidth, seek_head_writes};
 use super::writes::{Plan, Step};
 
 /// What one try at bringing elements back to the front comes to
@@ -72,7 +72,9 @@ pub(super) fn return_to_front<R: Read + Seek>(
 }
 
 /// The steps that bring `bound` back ahead of `first_cluster` in the file
-/// `after` describes, its SeekHeads listed as `listing` allows
+/// `after` describes, its SeekHeads listed as `listing` allows. Their
+/// positions take the fewest bytes that hold them, so a SeekHead may give
+/// bytes back to the room after it
 fn steps_home<R: Read + Seek>(
     input: &mut BufReader<R>,
     after: &Layout,
@@ -84,40 +86,55 @@ fn steps_home<R: Read + Seek>(
     let rooms: Vec<Room> = (rooms.into_iter())
         .filter(|room| room.void.at < first_cluster)
         .collect();
-    let moved = (bound.iter()).map(|element| Moved::as_it_is(*element, Target::Front));
     let ids: Vec<Id> = bound.iter().map(|element| element.header.id).collect();
-    let Some(listed) = list_and_place(input, after, rooms, moved.collect(), &ids, listing)? else {
-        return Ok(FrontReturn::Unlisted);
-    };
-    if !listed.placing.appended.is_empty() {
-        let left_out = listed
-            .placing
-            .appended
-            .iter()
-            .map(|moved| moved.id)
-            .collect();
-        return Ok(FrontReturn::LeftOut(left_out));
+    let segment_data = after.segment.data_at();
+    for width in
+        (1..=8).map(|bytes| PositionWidth::for_positions_up_to(u64::MAX >> (64 - 8 * bytes)))
+    {
+        let moved = (bound.iter()).map(|element| Moved::as_it_is(*element, Target::Front));
+        let rooms = rooms.clone();
+        let listed = list_and_place(input, after, rooms, moved.collect(), &ids, listing, width)?;
+        let Some(listed) = listed else {
+            return Ok(FrontReturn::Unlisted);
+        };
+        if !listed.placing.appended.is_empty() {
+            let appended = listed.placing.appended.iter();
+            return Ok(FrontReturn::LeftOut(
+                appended.map(|moved| moved.id).collect(),
+            ));
+        }
+
+        let placed = listed.placing.placed.iter();
+        if !placed.clone().all(|(_, at)| width.holds(at - segment_data)) {
+            continue;
+        }
+
+        return steps_of(input, after, listed, bound, &ids).map(FrontReturn::Steps);
     }
 
+    Ok(FrontReturn::Unlisted)
+}
+
+/// The steps that write what `listed` places, the copies in `bound` freed
+fn steps_of<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    after: &Layout,
+    listed: Listed,
+    bound: &[Placed],
+    ids: &[Id],
+) -> Result<Vec<Step>, Error> {
     let segment_data = after.segment.data_at();
     let mut freed = bound.to_vec();
     let placing = &listed.placing;
     let seek_heads = &listed.seek_heads;
-    let index = seek_head_writes(
-        seek_heads,
-        &listed.rooms,
-        placing,
-        &ids,
-        &mut freed,
-        segment_data,
-    )?;
+    let rooms = &listed.rooms;
+    let index = seek_head_writes(seek_heads, rooms, placing, ids, &mut freed, segment_data)?;
     let writes = PassWrites {
         free_space: listed.placing.free_space,
         shown: listed.placing.shown,
         index,
         ..PassWrites::default()
     };
-    let plan = pass_steps(input, after, writes, freed, PassCut::DeadEnd)?;
 
-    Ok(FrontReturn::Steps(plan.steps))
+    Ok(pass_steps(input, after, writes, freed, PassCut::DeadEnd)?.steps)
 }

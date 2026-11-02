@@ -4,9 +4,10 @@ use super::super::ebml::{Header, children, read_uint};
 use super::super::id::{self, Id};
 use super::super::{AddedAttachment, EntryEdits, Error, identify};
 use super::test_files::{
-    attachments, chapter_tags, chapters, clusters, deleted, edited, every_stop_reads_old_or_new,
-    every_tear_reads_old_or_new, flags, info, layout_of, listed_file, named, segment_of, text,
-    titled, top_level, track_edit, tracks, tracks_with_private, void, written,
+    TITLE_NO_FRONT_ROOM_HOLDS, attachments, chapter_tags, chapters, clusters, deleted, edited,
+    every_stop_reads_old_or_new, every_tear_reads_old_or_new, flags, info, layout_of, listed_file,
+    named, segment_of, text, titled, top_level, track_edit, tracks, tracks_with_private, void,
+    written,
 };
 use super::writes::{self, Step, Write};
 use super::{AttachmentChanges, InPlaceEdits, edit_in_place, plan};
@@ -291,7 +292,7 @@ fn a_segment_of_unknown_size_keeps_it_and_a_last_cluster_gets_one() {
     bytes.extend(Element::Unsized(id::SEGMENT, [segment, vec![unsized_cluster]].concat()).bytes());
     let path = written(dir.path(), &bytes);
 
-    let title = "a title longer than the Void after the SeekHead holds";
+    let title = TITLE_NO_FRONT_ROOM_HOLDS;
     edit_in_place(&path, &titled(title), &mut |_| {}).unwrap();
     let identity = identify(&path).unwrap();
     assert_eq!(identity.title.as_deref(), Some(title));
@@ -563,7 +564,7 @@ fn an_edit_that_appends_to_a_file_cut_inside_its_last_cluster_is_refused() {
     bytes.truncate(bytes.len() - 3);
     let path = written(dir.path(), &bytes);
 
-    let title = "a title longer than the Void after the SeekHead holds";
+    let title = TITLE_NO_FRONT_ROOM_HOLDS;
     let refused = edit_in_place(&path, &titled(title), &mut |_| {});
     assert!(
         matches!(&refused, Err(Error::Format(reason)) if reason.contains("past the end of the file")),
@@ -579,7 +580,7 @@ fn a_sync_parts_the_segment_size_from_the_seek_heads() {
         dir.path(),
         &listed_file(vec![info("A"), tracks(), clusters()]),
     );
-    let title = "a title longer than the Void after the SeekHead holds";
+    let title = TITLE_NO_FRONT_ROOM_HOLDS;
     let plan = plan(&path, &titled(title)).unwrap();
     let segment_at = layout_of(&path).segment.at;
 

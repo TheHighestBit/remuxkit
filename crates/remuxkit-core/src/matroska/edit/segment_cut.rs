@@ -17,6 +17,7 @@ const MOST_CHECKED_BYTES: u64 = 64 << 20;
 pub(super) struct SegmentCut {
     /// The Segment's new size, when it has a size
     pub(super) segment_shrunk: Option<Write>,
+    /// The file's length after the cut
     pub(super) length: u64,
 }
 

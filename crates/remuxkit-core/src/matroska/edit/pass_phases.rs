@@ -34,8 +34,8 @@ impl PassWrites {
 pub(super) enum PassCut {
     /// The old spans that end the file go, where the Segment ends it
     DeadEnd,
-    /// The file ends at this length, past the elements the pass appended
-    /// over leftovers of a stopped edit
+    /// The file ends at this length, where the pass's appended elements
+    /// end. Leftovers past them go
     To(u64),
 }
 

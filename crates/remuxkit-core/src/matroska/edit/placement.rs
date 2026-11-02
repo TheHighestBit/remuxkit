@@ -4,14 +4,17 @@ use super::super::Error;
 use super::super::chain::CuedClusters;
 use super::super::id::{self, Id};
 use super::super::layout::{Layout, Placed, read_placed};
-use super::appending::{AppendingWrites, append_moved, appending_writes, may_write_past_segment};
+use super::appending::{AppendingWrites, appending_writes, may_write_past_segment};
 use super::elements::{Changes, NewElement, Replacement};
-use super::moved_elements::{FRONT_KINDS, Listed, Listing, Moved, Target, list_and_place};
+use super::moved_elements::{
+    FRONT_KINDS, Listed, Listing, Moved, Target, append_moved, list_and_place,
+};
 use super::pass_phases::{PassCut, PassWrites, pass_steps};
 use super::refused;
 use super::rooms::rooms_for_moved_elements;
 use super::seek_head_plan::{
-    SeekHeadFate, SeekHeadPlan, entries_for_a_new_seek_head, seek_head_writes,
+    MOST_SEEK_BYTES, PositionWidth, SeekHeadFate, entries_for_a_new_seek_head, points_to_seek_head,
+    seek_head_writes,
 };
 use super::writes::{CutBack, Piece, Plan, Write, in_one_block};
 
@@ -71,9 +74,7 @@ pub(super) struct PassOne {
 /// The first pass of the plan of `changes`, with `room_makers` moved out of
 /// the way. The elements go into rooms, else past the end of the Segment.
 /// A failure before the Segment's size lists them cuts the file back to its
-/// length before the edit. When bytes that are not an edit's leftovers
-/// follow the Segment, nothing goes past its end, and an element bound for
-/// the front takes any room
+/// length before the edit
 pub(super) fn pass_one<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
@@ -89,30 +90,126 @@ pub(super) fn pass_one<R: Read + Seek>(
 
     let past_segment = may_write_past_segment(input, layout, len);
     let cued = cued_clusters_of(input, layout)?;
+    let width = position_width(layout, &replaced.moved, len);
+    let mut listed = settle_moved(input, layout, &mut replaced, &cued, &past_segment, width)?;
+    let first_fate = listed.seek_heads.first().map(|plan| &plan.fate);
+    let pointer_made = matches!(first_fate, Some(SeekHeadFate::Pointer));
+    let first_points =
+        (listed.seek_heads.first()).is_some_and(|p| points_to_seek_head(&p.read.entries));
+    let to_append = AppendingMoved {
+        delisted: &replaced.delisted,
+        pointer_made,
+        width,
+    };
+    let appending =
+        append_past_segment(input, layout, &mut listed, &to_append, cued, past_segment)?;
+    let bound_for_front = std::mem::take(&mut listed.placing.bound_for_front);
+    let plan = finish_pass(input, layout, listed, replaced, appending, len)?;
+
+    Ok(PassOne {
+        plan,
+        bound_for_front,
+        first_seek_head_points: pointer_made || first_points,
+    })
+}
+
+/// The width of the positions the SeekHeads gain in a pass of `moved`. It
+/// holds any place the pass may write to, in a file of `len` bytes now,
+/// with a new SeekHead that lists every entry
+fn position_width(layout: &Layout, moved: &[Moved], len: u64) -> PositionWidth {
+    let moved_bytes: u64 = moved.iter().map(|moved| moved.element.length()).sum();
+    let seek_heads: u64 = layout
+        .seek_heads
+        .iter()
+        .map(|read| read.seek_head.len())
+        .sum();
+    let new_entries = (moved.len() as u64 + 1) * MOST_SEEK_BYTES;
+
+    PositionWidth::for_positions_up_to(len + moved_bytes + seek_heads + new_entries)
+}
+
+/// Lists the moved elements of `replaced` and puts them into rooms. When
+/// bytes follow the Segment that are not an edit's leftovers, as
+/// `past_segment` tells, nothing may go past its end, so an element bound
+/// for the front takes any room
+fn settle_moved<'a, R: Read + Seek>(
+    input: &mut BufReader<R>,
+    layout: &'a Layout,
+    replaced: &mut SortedReplacements,
+    cued: &Option<CuedClusters>,
+    past_segment: &Result<(), Error>,
+    width: PositionWidth,
+) -> Result<Listed<'a>, Error> {
     let rooms = rooms_for_moved_elements(input, layout, cued.as_ref())?;
     let mut moved = std::mem::take(&mut replaced.moved);
     if past_segment.is_err() {
-        for moved in moved
+        let front = moved
             .iter_mut()
-            .filter(|moved| moved.target == Target::Front)
-        {
-            moved.target = Target::AnyRoom;
-        }
+            .filter(|moved| moved.target == Target::Front);
+        front.for_each(|moved| moved.target = Target::AnyRoom);
     }
 
     let listing = Listing::PointerWhenFull;
-    let listed = list_and_place(input, layout, rooms, moved, &replaced.delisted, listing)?;
-    let Some(mut listed) = listed else {
-        return Err(refused(
-            "the SeekHeads cannot list the moved elements".to_owned(),
-        ));
-    };
-
-    let first_fate = listed.seek_heads.first().map(|plan| &plan.fate);
-    let pointer_made = matches!(first_fate, Some(SeekHeadFate::Pointer));
     let delisted = &replaced.delisted;
-    let appending = append_past_segment(input, layout, &mut listed, delisted, cued, past_segment)?;
+    let listed = list_and_place(input, layout, rooms, moved, delisted, listing, width)?;
 
+    listed.ok_or_else(|| refused("the SeekHeads cannot list the moved elements".to_owned()))
+}
+
+/// What the appending of a first pass needs to know
+struct AppendingMoved<'a> {
+    /// The IDs whose entries leave the SeekHeads
+    delisted: &'a [Id],
+    /// Whether the first SeekHead points to a new one past the end
+    pointer_made: bool,
+    width: PositionWidth,
+}
+
+/// Lays out past the end of the Segment the moved elements no room took,
+/// with a new SeekHead when the first points to one. Returns the writes
+/// that go with them. `None` when nothing goes there. Fails with the error
+/// of `past_segment` when bytes follow the Segment that are not an edit's
+/// leftovers
+fn append_past_segment<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    layout: &Layout,
+    listed: &mut Listed,
+    to_append: &AppendingMoved,
+    cued: Option<CuedClusters>,
+    past_segment: Result<(), Error>,
+) -> Result<Option<AppendingWrites>, Error> {
+    if listed.placing.appended.is_empty() && !to_append.pointer_made {
+        return Ok(None);
+    }
+
+    past_segment?;
+    let new_seek_head = (to_append.pointer_made)
+        .then(|| entries_for_a_new_seek_head(&listed.seek_heads, to_append.delisted));
+    let segment_data = layout.segment.data_at();
+    let append_at = layout.segment_end();
+    let placing = &mut listed.placing;
+    append_moved(
+        placing,
+        append_at,
+        segment_data,
+        new_seek_head,
+        to_append.width,
+    );
+    let len = input.seek(SeekFrom::End(0))?;
+
+    appending_writes(input, layout, len, placing.end, cued.as_ref()).map(Some)
+}
+
+/// The steps of a first pass from where its elements go. With `appending`,
+/// a failure before the Segment's size cuts the file back to `len`
+fn finish_pass<R: Read + Seek>(
+    input: &mut BufReader<R>,
+    layout: &Layout,
+    listed: Listed,
+    mut replaced: SortedReplacements,
+    appending: Option<AppendingWrites>,
+    len: u64,
+) -> Result<Plan, Error> {
     let Listed {
         rooms,
         seek_heads,
@@ -153,45 +250,7 @@ pub(super) fn pass_one<R: Read + Seek>(
         });
     }
 
-    let points = |plan: Option<&SeekHeadPlan>| {
-        plan.is_some_and(|plan| plan.read.entries.iter().any(|(id, _)| *id == id::SEEK_HEAD))
-    };
-    Ok(PassOne {
-        plan,
-        bound_for_front: placing.bound_for_front,
-        first_seek_head_points: pointer_made || points(seek_heads.first()),
-    })
-}
-
-/// Lays out past the end of the Segment the moved elements no room took,
-/// with a new SeekHead when the first points to one. Returns the writes
-/// that go with them. `None` when nothing goes there. Fails with the error
-/// of `past_segment` when bytes follow the Segment that are not an edit's
-/// leftovers
-fn append_past_segment<R: Read + Seek>(
-    input: &mut BufReader<R>,
-    layout: &Layout,
-    listed: &mut Listed,
-    delisted: &[Id],
-    cued: Option<CuedClusters>,
-    past_segment: Result<(), Error>,
-) -> Result<Option<AppendingWrites>, Error> {
-    let first_fate = listed.seek_heads.first().map(|plan| &plan.fate);
-    let pointer_made = matches!(first_fate, Some(SeekHeadFate::Pointer));
-    if listed.placing.appended.is_empty() && !pointer_made {
-        return Ok(None);
-    }
-
-    past_segment?;
-    let new_seek_head =
-        pointer_made.then(|| entries_for_a_new_seek_head(&listed.seek_heads, delisted));
-    let segment_data = layout.segment.data_at();
-    let append_at = layout.segment_end();
-    append_moved(&mut listed.placing, append_at, segment_data, new_seek_head);
-    let len = input.seek(SeekFrom::End(0))?;
-    let end = listed.placing.end;
-
-    appending_writes(input, layout, len, end, cued.as_ref()).map(Some)
+    Ok(plan)
 }
 
 /// Each replacement as a change of values in place, or as an element to

@@ -63,7 +63,7 @@ pub(super) fn void_writes<R: Read + Seek>(
 /// The top-level elements from `from` up to `end`, one after another. The
 /// walk stops at a Cluster, at an element of unknown size, and at one it
 /// cannot read
-fn front_chain<R: Read + Seek>(
+pub(super) fn front_chain<R: Read + Seek>(
     input: &mut BufReader<R>,
     from: u64,
     end: u64,

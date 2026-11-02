@@ -3,8 +3,8 @@ use std::path::Path;
 use super::super::id;
 use super::super::{AddedAttachment, check_edited_positions, identify};
 use super::test_files::{
-    attachments, chapters, clusters, deleted, edited, info, layout_of, listed_file, segment_of,
-    text, titled, top_level, tracks, void, written,
+    TITLE_NO_FRONT_ROOM_HOLDS, attachments, chapters, clusters, deleted, edited, info, layout_of,
+    listed_file, segment_of, text, titled, top_level, tracks, void, written,
 };
 use super::{AttachmentChanges, InPlaceEdits, edit_in_place};
 use crate::testing::{Element, cluster, cue_point, ebml_header, matroska, seek_head, simple_block};
@@ -45,7 +45,7 @@ fn an_element_no_void_holds_goes_to_the_end_of_the_segment() {
     );
     let len = std::fs::metadata(&path).unwrap().len();
 
-    let title = "a title longer than the Void after the SeekHead holds";
+    let title = TITLE_NO_FRONT_ROOM_HOLDS;
     let identity = edited(&path, &titled(title));
     assert_eq!(identity.title.as_deref(), Some(title));
     assert!(
@@ -418,7 +418,7 @@ fn an_element_only_the_search_found_is_never_written() {
     let path = written(dir.path(), &bytes);
     let clip_at = bytes.len() - clip.len();
 
-    let title = "a title longer than the Void after the SeekHead holds";
+    let title = TITLE_NO_FRONT_ROOM_HOLDS;
     edit_in_place(&path, &titled(title), &mut |_| {}).unwrap();
     assert_eq!(identify(&path).unwrap().title.as_deref(), Some(title));
     let after = std::fs::read(&path).unwrap();

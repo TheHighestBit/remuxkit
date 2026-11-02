@@ -13,6 +13,8 @@ mod voids;
 mod writes;
 
 #[cfg(test)]
+mod appending_tests;
+#[cfg(test)]
 mod edit_against_mkvpropedit_tests;
 #[cfg(test)]
 mod edit_tests;

@@ -2,9 +2,10 @@ use std::io::{BufReader, Read, Seek};
 
 use super::super::Error;
 use super::super::chain::cluster_at;
-use super::super::ebml::{Header, Rebuilt, children, read_uint, rebuild_to_end, void_header};
+use super::super::ebml::{
+    Header, Rebuilt, children, read_uint, rebuild_to_end, void_header, write_element, write_master,
+};
 use super::super::id::{self, Id};
-use super::super::index::{SEEK_LENGTH, write_seek};
 use super::super::layout::{Layout, ListedBySeekHead, MOST_SEEK_HEAD_BYTES, Placed, read_placed};
 use super::elements::NewElement;
 use super::moved_elements::Placing;
@@ -14,6 +15,34 @@ use super::writes::{Piece, Write, in_one_block};
 
 /// The longest header a Void takes
 const MOST_VOID_HEADER: u64 = 9;
+
+/// The bytes of a Seek beside its SeekPosition's value: the Seek's header,
+/// the whole SeekID and the SeekPosition's header
+const SEEK_BESIDE_POSITION: u64 = 3 + 7 + 3;
+
+/// The bytes the longest Seek an edit writes takes
+pub(super) const MOST_SEEK_BYTES: u64 = SEEK_BESIDE_POSITION + 8;
+
+/// How many bytes the SeekPositions an edit writes take
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PositionWidth(u8);
+
+impl PositionWidth {
+    /// Enough for any position up to `most`
+    pub(super) fn for_positions_up_to(most: u64) -> PositionWidth {
+        let bytes = (64 - most.leading_zeros()).div_ceil(8).max(1);
+        PositionWidth(bytes as u8)
+    }
+
+    pub(super) fn holds(self, position: u64) -> bool {
+        PositionWidth::for_positions_up_to(position).0 <= self.0
+    }
+
+    /// The bytes a Seek of this width takes
+    fn seek_length(self) -> u64 {
+        SEEK_BESIDE_POSITION + u64::from(self.0)
+    }
+}
 
 /// What an edit writes where a SeekHead was
 #[derive(Debug)]
@@ -47,6 +76,8 @@ pub(super) struct SeekHeadPlan<'a> {
     pub(super) fate: SeekHeadFate,
     /// The bytes its rewrite takes
     rewritten_length: u64,
+    /// How many bytes the positions of the entries it gains take
+    width: PositionWidth,
 }
 
 /// A SeekHead's rewrite without the entries that leave it, with how many
@@ -56,12 +87,14 @@ struct KeptEntries {
     count: usize,
 }
 
-/// Each SeekHead with its stale entries and the room right after it
+/// Each SeekHead with its stale entries and the room right after it. The
+/// positions of the entries they gain take `width`
 pub(super) fn seek_head_plans<'a, R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &'a Layout,
     rooms: &[Room],
     len: u64,
+    width: PositionWidth,
 ) -> Result<Vec<SeekHeadPlan<'a>>, Error> {
     let mut plans = Vec::new();
     for read in &layout.seek_heads {
@@ -78,6 +111,7 @@ pub(super) fn seek_head_plans<'a, R: Read + Seek>(
             capacity: read.seek_head.len() + after,
             fate: SeekHeadFate::Kept,
             rewritten_length: 0,
+            width,
         });
     }
 
@@ -133,7 +167,8 @@ pub(super) fn assign_entries(
     for &id in listed {
         let room = (0..seek_heads.len()).find(|&n| {
             let kept = &kept_entries[n].rewrite;
-            grown_length(kept, assigned[n].len() + 1) <= seek_heads[n].capacity
+            let width = seek_heads[n].width;
+            grown_length(kept, assigned[n].len() + 1, width) <= seek_heads[n].capacity
         });
         match room {
             Some(n) => assigned[n].push(id),
@@ -150,7 +185,7 @@ pub(super) fn assign_entries(
         let touched = removes || !plan.stale.is_empty();
         let kept = &kept_entries[n];
         let added = assigned[n].len();
-        plan.rewritten_length = grown_length(&kept.rewrite, added);
+        plan.rewritten_length = grown_length(&kept.rewrite, added, plan.width);
         plan.fate = match (kept.count + added, touched || added > 0) {
             (0, true) => SeekHeadFate::Voided,
             (_, true) => SeekHeadFate::Rewritten {
@@ -164,9 +199,10 @@ pub(super) fn assign_entries(
     Ok(everything_fits)
 }
 
-/// The bytes `kept` takes with `added` Seeks more
-fn grown_length(kept: &NewElement, added: usize) -> u64 {
-    let data = kept.data_length() + (SEEK_LENGTH * added) as u64;
+/// The bytes `kept` takes with `added` Seeks more, their positions of
+/// `width`
+fn grown_length(kept: &NewElement, added: usize, width: PositionWidth) -> u64 {
+    let data = kept.data_length() + width.seek_length() * added as u64;
     kept.header.resized(data).len() as u64 + data
 }
 
@@ -183,7 +219,7 @@ pub(super) fn gather_into_first(
     let Some((first, later)) = seek_heads.split_first_mut() else {
         return Ok(false);
     };
-    let points = (first.read.entries.iter()).any(|(id, _)| *id == id::SEEK_HEAD);
+    let points = points_to_seek_head(&first.read.entries);
     let past_clusters = (later.iter()).all(|plan| plan.read.seek_head.at > first_cluster);
     if !points || later.is_empty() || !past_clusters || first.read.seek_head.at > first_cluster {
         return Ok(false);
@@ -194,7 +230,7 @@ pub(super) fn gather_into_first(
     let mut left_out = delisted.to_vec();
     left_out.push(id::SEEK_HEAD);
     let rewrite = rewritten_seek_head(first, &left_out, &gathered)?;
-    let length = grown_length(&rewrite, listed.len());
+    let length = grown_length(&rewrite, listed.len(), first.width);
     if length > first.capacity {
         return Ok(false);
     }
@@ -209,6 +245,11 @@ pub(super) fn gather_into_first(
     }
 
     Ok(true)
+}
+
+/// Whether `entries` list a SeekHead
+pub(super) fn points_to_seek_head(entries: &[(Id, u64)]) -> bool {
+    entries.iter().any(|(id, _)| *id == id::SEEK_HEAD)
 }
 
 /// The entries of `seek_heads` a SeekHead that lists every element keeps.
@@ -243,7 +284,7 @@ pub(super) fn point_to_a_new_seek_head(seek_heads: &mut [SeekHeadPlan]) -> Resul
         ));
     };
 
-    first.rewritten_length = pointer_seek_head(0).length();
+    first.rewritten_length = pointer_seek_head(0, first.width).length();
     if first.rewritten_length > first.capacity {
         return Err(refused(
             "the first SeekHead has no room to point to another".to_owned(),
@@ -258,17 +299,18 @@ pub(super) fn point_to_a_new_seek_head(seek_heads: &mut [SeekHeadPlan]) -> Resul
     Ok(())
 }
 
-/// A SeekHead that lists the SeekHead at `position` alone
-fn pointer_seek_head(position: u64) -> NewElement {
-    new_seek_head(&[(id::SEEK_HEAD, position)])
+/// A SeekHead that lists the SeekHead at `position` alone, the position
+/// of `width`
+fn pointer_seek_head(position: u64, width: PositionWidth) -> NewElement {
+    new_seek_head(&[(id::SEEK_HEAD, position)], width)
 }
 
-/// A SeekHead of `entries`. Each position counts from the start of the
-/// Segment's data
-pub(super) fn new_seek_head(entries: &[(Id, u64)]) -> NewElement {
+/// A SeekHead of `entries`, their positions of `width`. Each position
+/// counts from the start of the Segment's data
+pub(super) fn new_seek_head(entries: &[(Id, u64)], width: PositionWidth) -> NewElement {
     let mut data = Vec::new();
     for &(id, position) in entries {
-        write_seek(&mut data, id, position);
+        write_seek(&mut data, id, position, width);
     }
 
     NewElement {
@@ -277,9 +319,25 @@ pub(super) fn new_seek_head(entries: &[(Id, u64)]) -> NewElement {
     }
 }
 
-/// The bytes a new SeekHead of `count` entries takes
-pub(super) fn new_seek_head_length(count: usize) -> u64 {
-    grown_length(&new_seek_head(&[]), count)
+/// The bytes a new SeekHead of `count` entries takes, their positions of
+/// `width`
+pub(super) fn new_seek_head_length(count: usize, width: PositionWidth) -> u64 {
+    grown_length(&new_seek_head(&[], width), count, width)
+}
+
+/// A Seek of the element `target` at `position`, the position in `width`
+/// bytes. A position too large for them takes as many as it needs
+fn write_seek(out: &mut Vec<u8>, target: Id, position: u64, width: PositionWidth) {
+    let needs = PositionWidth::for_positions_up_to(position).0.max(width.0);
+    let mut seek = Vec::new();
+    write_element(&mut seek, id::SEEK_ID, &target.to_be_bytes());
+    let position = position.to_be_bytes();
+    write_element(
+        &mut seek,
+        id::SEEK_POSITION,
+        &position[8 - needs as usize..],
+    );
+    write_master(out, Header::new(id::SEEK, 0), false, &seek);
 }
 
 /// Gives each rewritten SeekHead the start of the Void after it, as much as
@@ -297,6 +355,7 @@ pub(super) fn claim_rooms_for_seek_heads(seek_heads: &[SeekHeadPlan], rooms: &mu
         let at = plan.read.seek_head.at;
         let room = &mut rooms[room];
         room.seek_head = Some(n);
+        room.seek_head_at = at;
         room.seek_head_end = at + plan.rewritten_length;
         room.floor = room.floor.max(room.seek_head_end);
         room.shown_whole = in_one_block(at, plan.rewritten_length + MOST_VOID_HEADER);
@@ -321,7 +380,7 @@ pub(super) fn seek_head_writes(
                 old_spans.push(plan.read.seek_head);
                 continue;
             }
-            (SeekHeadFate::Pointer, Some(position)) => pointer_seek_head(position),
+            (SeekHeadFate::Pointer, Some(position)) => pointer_seek_head(position, plan.width),
             (SeekHeadFate::Rewritten { listed, gathered }, _) => {
                 let placed = (placing.placed.iter())
                     .filter(|(id, _)| listed.contains(id))
@@ -372,6 +431,12 @@ fn seek_head_write(
         pieces.push(Piece::Bytes(header));
     }
 
+    // elements right behind the rewrite get their first header with it
+    let fill = room.and_then(|room| room.fill.as_ref().filter(|f| f.start < room.void.at));
+    if let Some(fill) = fill {
+        pieces.push(Piece::Bytes(fill.elements[0].header_bytes()));
+    }
+
     Ok(Write { at, pieces })
 }
 
@@ -401,7 +466,7 @@ fn rewritten_seek_head(
                 Rebuilt::Child(other) => out.extend_from_slice(other.bytes),
                 Rebuilt::End => {
                     for &(id, position) in added {
-                        write_seek(out, id, position);
+                        write_seek(out, id, position, plan.width);
                     }
                 }
             }

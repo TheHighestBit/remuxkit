@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 
@@ -9,10 +8,8 @@ use super::super::chain::{CuedClusters, walk_chain};
 use super::super::ebml::{Header, all_ones};
 use super::super::id::{self, Id};
 use super::super::layout::{Layout, passed_over};
-use super::moved_elements::{Placing, Target};
 use super::refused;
 use super::rooms::meets_chain;
-use super::seek_head_plan::{new_seek_head, new_seek_head_length};
 use super::writes::{Piece, Write};
 
 /// The kinds of the elements an edit writes past the end of a Segment
@@ -39,59 +36,13 @@ pub(super) struct AppendingWrites {
     pub(super) segment_sized: Option<Write>,
 }
 
-/// Lays out the elements no room took past the end of the Segment at
-/// `append_at`. With `new_seek_head`, the entries a new SeekHead keeps, the
-/// new SeekHead follows the elements that stay there and lists every
-/// element. The elements bound for the front go last, Info and Tracks at
-/// the very end, so that a second pass can cut them off again
-pub(super) fn append_moved(
-    placing: &mut Placing,
-    append_at: u64,
-    segment_data: u64,
-    new_seek_head_entries: Option<Vec<(Id, u64)>>,
-) {
-    let mut appended = std::mem::take(&mut placing.appended);
-    // the smaller an element, the likelier it finds room, so it goes later
-    appended.sort_by_key(|moved| {
-        let front = moved.target == Target::Front;
-        (
-            moved.is_bound_for_front(),
-            front,
-            Reverse(moved.element.length()),
-        )
-    });
-    let staying = appended.iter().filter(|m| !m.is_bound_for_front()).count();
-    let bound_for_front = appended.split_off(staying);
-    placing.end = append_at;
-    for moved in appended {
-        placing.append(moved);
-    }
-
-    let seek_head_at = placing.end;
-    if let Some(entries) = &new_seek_head_entries {
-        let count = entries.len() + placing.placed.len() + bound_for_front.len();
-        placing.end += new_seek_head_length(count);
-    }
-
-    for moved in bound_for_front {
-        placing.append(moved);
-    }
-
-    let Some(mut entries) = new_seek_head_entries else {
-        return;
-    };
-    entries.extend((placing.placed.iter()).map(|(id, at)| (*id, at - segment_data)));
-    placing.new_seek_head = Some(seek_head_at - segment_data);
-    placing.free_space.push(Write {
-        at: seek_head_at,
-        pieces: new_seek_head(&entries).pieces(),
-    });
-}
-
 /// Fails when bytes that are not an edit's leftovers follow the Segment of
-/// known size, so an edit may not write past the Segment's end. Leftovers
-/// are whole elements of the kinds an edit appends, one after another up to
-/// the file's end, with no file, Segment or cluster start among their bytes
+/// known size, so an edit may not write past the Segment's end.
+///
+/// Leftovers are elements of the kinds an edit appends, one after another
+/// up to the file's end. The last may run past the file's end, as a stop
+/// inside its write leaves it, but its header is whole. No file, Segment or
+/// cluster start lies among their bytes
 pub(super) fn may_write_past_segment<R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &Layout,
@@ -103,17 +54,24 @@ pub(super) fn may_write_past_segment<R: Read + Seek>(
     };
 
     let mut leftovers = true;
+    let mut cut_short = false;
     let walked = walk_chain(input, end, len, |_, element| {
-        let id = element.header.id;
-        let whole = element.end().is_some_and(|element_end| element_end <= len);
-        leftovers &= whole && APPENDED_KINDS.contains(&id);
+        let appended = APPENDED_KINDS.contains(&element.header.id);
+        let Some(element_end) = element.end() else {
+            leftovers = false;
+            return Ok(ControlFlow::Break(()));
+        };
+
+        cut_short = appended && element_end > len;
+        leftovers &= appended && element_end <= len;
         match leftovers {
             true => Ok(ControlFlow::Continue(())),
             false => Ok(ControlFlow::Break(())),
         }
     });
     let reached = passed_over(walked.map(Some))?;
-    if !leftovers || reached != Some(len) || holds_a_start(input, end, len)? {
+    let to_the_end = (leftovers && reached == Some(len)) || cut_short;
+    if !to_the_end || holds_a_start(input, end, len)? {
         return Err(foreign());
     }
 

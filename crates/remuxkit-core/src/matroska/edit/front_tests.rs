@@ -3,8 +3,9 @@ use std::path::Path;
 use super::super::id::{self, Id};
 use super::test_files::{
     attachments, chapter_tags, chapters, clusters, edited, every_stop_reads_old_or_new,
-    every_tear_reads_old_or_new, file_after, flags, info, layout_of, named, segment_of, titled,
-    top_level, track_edit, tracks, tracks_with_private, void, writes_of, written,
+    every_tear_reads_old_or_new, file_after, flags, info, layout_of, named, segment_of,
+    short_listed_file, short_seek_head, titled, top_level, track_edit, tracks, tracks_with_private,
+    void, writes_of, written,
 };
 use super::{AddedAttachment, AttachmentChanges, InPlaceEdits, plan};
 use crate::languages::LanguageTag;
@@ -122,8 +123,8 @@ fn a_title_edit_without_padding_keeps_info_ahead_of_the_clusters() {
     let front = front(&path);
     assert!(holds_info_and_tracks(&front), "{front:?}");
     assert!(!first_seek_head_points(&path), "no pointer left");
-    let tags = chapter_tags().bytes().len() as u64;
-    assert_eq!(grown(&path, &source), tags, "the Tags make way");
+    let chapters = chapters().bytes().len() as u64;
+    assert_eq!(grown(&path, &source), chapters, "the Chapters make way");
 }
 
 #[test]
@@ -139,7 +140,7 @@ fn a_title_edit_without_padding_reads_old_or_new_at_every_stop() {
     // after the Void over the old Info and Tracks, and after their copies
     // go into it
     let without = states_without_front_elements(&source, &edits, 512);
-    assert_eq!(without, ["after 7 writes", "after 8 writes"]);
+    assert_eq!(without, ["after 6 writes", "after 7 writes"]);
 }
 
 /// The name the edit of `tracks_edit` gives track 2
@@ -186,20 +187,6 @@ fn chained_tracks_edits_keep_tracks_ahead_of_the_clusters() {
     }
 
     assert_eq!(grown(&path, &source), 0, "nothing grows");
-}
-
-/// A SeekHead of `entries` whose positions take as few bytes as they need
-fn short_seek_head(entries: &[(Id, u64)]) -> Element {
-    let seeks = entries.iter().map(|(target, position)| {
-        Element::Master(
-            id::SEEK,
-            vec![
-                Element::Data(id::SEEK_ID, target.to_be_bytes().to_vec()),
-                Element::uint(id::SEEK_POSITION, *position),
-            ],
-        )
-    });
-    Element::Master(id::SEEK_HEAD, seeks.collect())
 }
 
 /// A file whose SeekHead lists Info and Tracks, its positions a byte each,
@@ -402,4 +389,55 @@ fn an_attachment_over_a_mebibyte_never_moves_out_of_the_way() {
     assert!(front.contains(&id::ATTACHMENTS), "{front:?}");
     assert!(!front.contains(&id::INFO), "Info goes past the clusters");
     assert!(grown(&path, &source) < 1 << 10, "{}", grown(&path, &source));
+}
+
+/// A Lavf-like file of a SeekHead of five entries, a Void of 40 bytes,
+/// Info, Tracks and Attachments of 20 KB ahead of the clusters
+fn five_entries_file() -> Vec<u8> {
+    let fonts = [("a.ttf", &[3; 20_000][..], 61)];
+    let listed = [id::INFO, id::TRACKS, id::ATTACHMENTS, id::TAGS, id::CUES];
+    let cues = Element::Master(id::CUES, vec![]);
+    let elements = vec![
+        info("A"),
+        tracks(),
+        attachments(&fonts),
+        clusters(),
+        chapter_tags(),
+        cues,
+    ];
+    short_listed_file(&listed, 40, elements)
+}
+
+/// Asserts that a title of `title_length` keeps every element ahead of the
+/// clusters of `five_entries_file`, and the file at its length
+fn keeps_five_entries_file_in_front(title_length: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = five_entries_file();
+    let path = written(dir.path(), &source);
+    let title = "T".repeat(title_length);
+
+    let identity = edited(&path, &titled(&title));
+    assert_eq!(identity.title.as_deref(), Some(&title[..]));
+    let front = front(&path);
+    let all_in_front = holds_info_and_tracks(&front) && front.contains(&id::ATTACHMENTS);
+    assert!(all_in_front, "{front:?}");
+    assert_eq!(grown(&path, &source), 0);
+    every_stop_reads_old_or_new(&source, &titled(&title));
+    every_tear_reads_old_or_new(&source, &titled(&title), 512);
+}
+
+#[test]
+fn a_seek_head_of_five_entries_leaves_info_the_room_it_needs() {
+    // the Void and the old Info hold the new Info but for two bytes, which
+    // a far position in eight bytes takes from them
+    let merged = 40 + info("A").bytes().len();
+    keeps_five_entries_file_in_front(merged - info("").bytes().len() - 2);
+}
+
+#[test]
+fn info_takes_the_bytes_the_seek_head_gives_back() {
+    // the new Info fills the Void and the old Info. The SeekHead grows for
+    // the far copy, and shrinks back when it lists the new Info
+    let merged = 40 + info("A").bytes().len();
+    keeps_five_entries_file_in_front(merged - info("").bytes().len());
 }

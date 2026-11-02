@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use super::super::Error;
@@ -6,8 +7,8 @@ use super::super::layout::{Layout, Placed};
 use super::elements::NewElement;
 use super::rooms::{Room, writes_of_room};
 use super::seek_head_plan::{
-    SeekHeadPlan, assign_entries, claim_rooms_for_seek_heads, gather_into_first,
-    point_to_a_new_seek_head, seek_head_plans,
+    PositionWidth, SeekHeadPlan, assign_entries, claim_rooms_for_seek_heads, gather_into_first,
+    new_seek_head, new_seek_head_length, point_to_a_new_seek_head, seek_head_plans,
 };
 use super::writes::{Piece, Write};
 
@@ -94,7 +95,7 @@ pub(super) struct Placing {
 
 impl Placing {
     /// Adds the write of `moved` past the elements appended so far
-    pub(super) fn append(&mut self, moved: Moved) {
+    fn append(&mut self, moved: Moved) {
         self.free_space.push(Write {
             at: self.end,
             pieces: moved.element.pieces(),
@@ -130,8 +131,9 @@ pub(super) struct Listed<'a> {
 }
 
 /// Settles which SeekHeads list `moved`, then puts the elements into
-/// `rooms`. The entries of `delisted` leave the SeekHeads. `None` when the
-/// SeekHeads cannot list the elements as `listing` allows
+/// `rooms`. The entries of `delisted` leave the SeekHeads. The positions of
+/// the entries they gain take `width`. `None` when the SeekHeads cannot
+/// list the elements as `listing` allows
 pub(super) fn list_and_place<'a, R: Read + Seek>(
     input: &mut BufReader<R>,
     layout: &'a Layout,
@@ -139,9 +141,10 @@ pub(super) fn list_and_place<'a, R: Read + Seek>(
     moved: Vec<Moved>,
     delisted: &[Id],
     listing: Listing,
+    width: PositionWidth,
 ) -> Result<Option<Listed<'a>>, Error> {
     let len = input.seek(SeekFrom::End(0))?;
-    let mut seek_heads = seek_head_plans(input, layout, &rooms, len)?;
+    let mut seek_heads = seek_head_plans(input, layout, &rooms, len, width)?;
     let ids: Vec<Id> = moved.iter().map(|moved| moved.id).collect();
     let fits = assign_entries(&mut seek_heads, delisted, &ids)?;
     let listed = match (listing, layout.first_cluster) {
@@ -209,4 +212,54 @@ fn place_moved(rooms: &mut [Room], mut moved: Vec<Moved>, first_cluster: Option<
     }
 
     placing
+}
+
+/// Lays out the elements no room took past the end of the Segment at
+/// `append_at`. With `new_seek_head`, the entries a new SeekHead keeps, the
+/// new SeekHead follows the elements that stay there and lists every
+/// element. The elements bound for the front go last, Info and Tracks at
+/// the very end, so that a second pass can cut them off again
+pub(super) fn append_moved(
+    placing: &mut Placing,
+    append_at: u64,
+    segment_data: u64,
+    new_seek_head_entries: Option<Vec<(Id, u64)>>,
+    width: PositionWidth,
+) {
+    let mut appended = std::mem::take(&mut placing.appended);
+    // the smaller an element, the likelier it finds room, so it goes later
+    appended.sort_by_key(|moved| {
+        let front = moved.target == Target::Front;
+        (
+            moved.is_bound_for_front(),
+            front,
+            Reverse(moved.element.length()),
+        )
+    });
+    let staying = appended.iter().filter(|m| !m.is_bound_for_front()).count();
+    let bound_for_front = appended.split_off(staying);
+    placing.end = append_at;
+    for moved in appended {
+        placing.append(moved);
+    }
+
+    let seek_head_at = placing.end;
+    if let Some(entries) = &new_seek_head_entries {
+        let count = entries.len() + placing.placed.len() + bound_for_front.len();
+        placing.end += new_seek_head_length(count, width);
+    }
+
+    for moved in bound_for_front {
+        placing.append(moved);
+    }
+
+    let Some(mut entries) = new_seek_head_entries else {
+        return;
+    };
+    entries.extend((placing.placed.iter()).map(|(id, at)| (*id, at - segment_data)));
+    placing.new_seek_head = Some(seek_head_at - segment_data);
+    placing.free_space.push(Write {
+        at: seek_head_at,
+        pieces: new_seek_head(&entries, width).pieces(),
+    });
 }

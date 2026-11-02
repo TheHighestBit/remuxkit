@@ -19,6 +19,8 @@ pub(super) struct Room {
     /// The SeekHead right before the Void, when the edit rewrites it. The
     /// rewrite takes the Void's start and shows the elements
     pub(super) seek_head: Option<usize>,
+    /// Where that SeekHead starts
+    pub(super) seek_head_at: u64,
     /// Where the rewrite of that SeekHead ends
     pub(super) seek_head_end: u64,
     /// Whether the rewrite of that SeekHead lies in one block
@@ -45,6 +47,7 @@ impl Room {
             void,
             floor: void.data_at(),
             seek_head: None,
+            seek_head_at: 0,
             seek_head_end: 0,
             shown_whole: false,
             taken: Vec::new(),
@@ -66,9 +69,16 @@ impl Room {
     ///
     /// They go at the Void's end, and a shorter Void header shows them.
     /// Else they go at its start, and the first one's header covers the
-    /// Void's. The write that shows them must lie in one block. The Void's
-    /// header stays whole until then
+    /// Void's. Else they go right behind a SeekHead rewrite that ends ahead
+    /// of the Void, its write the one that shows them. The write that shows
+    /// them must lie in one block. The Void's header stays whole until then
     pub(super) fn fill_with(&self, element: &NewElement) -> Option<Fill> {
+        self.fill_at_end_or_start(element)
+            .or_else(|| self.fill_behind_seek_head(element))
+    }
+
+    /// `fill_with` at the Void's end or its start
+    fn fill_at_end_or_start(&self, element: &NewElement) -> Option<Fill> {
         let taken = self.taken.iter().map(|(_, taken)| taken);
         let length: u64 = taken.chain([element]).map(NewElement::length).sum();
         let lowest = self.floor.max(self.void.data_at());
@@ -113,6 +123,38 @@ impl Room {
         })
     }
 
+    /// `fill_with` right behind the SeekHead's rewrite, where it ends ahead
+    /// of the Void. The first element's header reaches past the Void's, so
+    /// the rest of the elements lies in the Void. The SeekHead's rewrite
+    /// and that header go in one write, in one block
+    fn fill_behind_seek_head(&self, element: &NewElement) -> Option<Fill> {
+        let start = self.seek_head_end;
+        if self.seek_head.is_none() || start >= self.void.at {
+            return None;
+        }
+
+        let mut elements = self.with(element);
+        while start + (elements[0].header.len() as u64) < self.void.data_at() {
+            elements[0] = elements[0].widened()?;
+        }
+
+        let length: u64 = elements.iter().map(NewElement::length).sum();
+        let mut leftover = self.end().checked_sub(start + length)?;
+        if leftover == 1 {
+            let last = elements.len() - 1;
+            elements[last] = elements[last].widened()?;
+            leftover = 0;
+        }
+
+        let header_end = start + elements[0].header.len() as u64;
+        let whole = in_one_block(self.seek_head_at, header_end - self.seek_head_at);
+        whole.then_some(Fill {
+            start,
+            elements,
+            leftover,
+        })
+    }
+
     /// The elements of the room with `element` after them
     fn with(&self, element: &NewElement) -> Vec<NewElement> {
         let taken = self.taken.iter().map(|(_, taken)| taken.clone());
@@ -134,7 +176,8 @@ pub(super) struct RoomWrites {
 /// The writes that put the elements of `room` into its Void as `fill` lays
 /// them out. When they lie at the Void's end, a shorter Void header shows
 /// them. When they start where the Void does, the first one's header goes
-/// last, over the Void's
+/// last, over the Void's. When they start ahead of the Void, the rewrite of
+/// the SeekHead writes the first one's header
 pub(super) fn writes_of_room(room: &Room, fill: &Fill) -> RoomWrites {
     let mut placed = Vec::new();
     let mut at = fill.start;
@@ -167,16 +210,17 @@ pub(super) fn writes_of_room(room: &Room, fill: &Fill) -> RoomWrites {
         pieces.push(Piece::Bytes(header));
     }
 
+    let shown = (fill.start == room.void.at).then(|| Write {
+        at: room.void.at,
+        pieces: vec![Piece::Bytes(first.header_bytes())],
+    });
     RoomWrites {
         placed,
         into_void: Write {
-            at: room.void.at + first.header.len() as u64,
+            at: fill.start + first.header.len() as u64,
             pieces,
         },
-        shown: Some(Write {
-            at: room.void.at,
-            pieces: vec![Piece::Bytes(first.header_bytes())],
-        }),
+        shown,
     }
 }
 
