@@ -7,7 +7,7 @@ use super::super::id::{self, Id};
 use super::super::index::{SEEK_LENGTH, write_seek};
 use super::super::layout::{Layout, ListedBySeekHead, MOST_SEEK_HEAD_BYTES, Placed, read_placed};
 use super::elements::NewElement;
-use super::placement::Placing;
+use super::moved_elements::Placing;
 use super::refused;
 use super::rooms::Room;
 use super::writes::{Piece, Write, in_one_block};
@@ -20,10 +20,12 @@ const MOST_VOID_HEADER: u64 = 9;
 pub(super) enum SeekHeadFate {
     Kept,
     /// Rewritten from its start without some entries. The entries of the
-    /// replaced elements go, and so do the stale ones. The moved elements'
-    /// entries come at its end
+    /// replaced elements go, and so do the stale ones. With `gathered`, the
+    /// entries of later SeekHeads, those come at its end in place of its
+    /// own entries of SeekHeads. The moved elements' entries come last
     Rewritten {
         listed: Vec<Id>,
+        gathered: Option<Vec<(Id, u64)>>,
     },
     /// Rewritten to list a new SeekHead at the end alone. That one lists
     /// every element
@@ -127,10 +129,6 @@ pub(super) fn assign_entries(
         });
     }
 
-    let grown_length = |kept: &NewElement, added: usize| {
-        let data = kept.data_length() + (SEEK_LENGTH * added) as u64;
-        kept.header.resized(data).len() as u64 + data
-    };
     let mut everything_fits = true;
     for &id in listed {
         let room = (0..seek_heads.len()).find(|&n| {
@@ -157,12 +155,82 @@ pub(super) fn assign_entries(
             (0, true) => SeekHeadFate::Voided,
             (_, true) => SeekHeadFate::Rewritten {
                 listed: std::mem::take(&mut assigned[n]),
+                gathered: None,
             },
             (_, false) => SeekHeadFate::Kept,
         };
     }
 
     Ok(everything_fits)
+}
+
+/// The bytes `kept` takes with `added` Seeks more
+fn grown_length(kept: &NewElement, added: usize) -> u64 {
+    let data = kept.data_length() + (SEEK_LENGTH * added) as u64;
+    kept.header.resized(data).len() as u64 + data
+}
+
+/// Makes a first SeekHead that points to later ones list what they do in
+/// place of its entries of them, and the moved elements of `listed`. The
+/// later SeekHeads must lie past `first_cluster`, and the first's room must
+/// hold the entries. The later ones become Voids. Returns whether it did
+pub(super) fn gather_into_first(
+    seek_heads: &mut [SeekHeadPlan],
+    delisted: &[Id],
+    listed: &[Id],
+    first_cluster: u64,
+) -> Result<bool, Error> {
+    let Some((first, later)) = seek_heads.split_first_mut() else {
+        return Ok(false);
+    };
+    let points = (first.read.entries.iter()).any(|(id, _)| *id == id::SEEK_HEAD);
+    let past_clusters = (later.iter()).all(|plan| plan.read.seek_head.at > first_cluster);
+    if !points || later.is_empty() || !past_clusters || first.read.seek_head.at > first_cluster {
+        return Ok(false);
+    }
+
+    let mut gathered = entries_for_a_new_seek_head(later, delisted);
+    gathered.retain(|entry| !first.read.entries.contains(entry));
+    let mut left_out = delisted.to_vec();
+    left_out.push(id::SEEK_HEAD);
+    let rewrite = rewritten_seek_head(first, &left_out, &gathered)?;
+    let length = grown_length(&rewrite, listed.len());
+    if length > first.capacity {
+        return Ok(false);
+    }
+
+    first.rewritten_length = length;
+    first.fate = SeekHeadFate::Rewritten {
+        listed: listed.to_vec(),
+        gathered: Some(gathered),
+    };
+    for plan in later {
+        plan.fate = SeekHeadFate::Voided;
+    }
+
+    Ok(true)
+}
+
+/// The entries of `seek_heads` a SeekHead that lists every element keeps.
+/// The entries of `delisted`, the stale ones and those that name a
+/// SeekHead stay out
+pub(super) fn entries_for_a_new_seek_head(
+    seek_heads: &[SeekHeadPlan],
+    delisted: &[Id],
+) -> Vec<(Id, u64)> {
+    let mut entries = Vec::new();
+    for plan in seek_heads {
+        for &(id, position) in &plan.read.entries {
+            let left_out = id == id::SEEK_HEAD
+                || delisted.contains(&id)
+                || plan.stale.contains(&(id, position));
+            if !left_out && !entries.contains(&(id, position)) {
+                entries.push((id, position));
+            }
+        }
+    }
+
+    entries
 }
 
 /// Makes the first SeekHead point to a new one at the end. The new one
@@ -192,13 +260,26 @@ pub(super) fn point_to_a_new_seek_head(seek_heads: &mut [SeekHeadPlan]) -> Resul
 
 /// A SeekHead that lists the SeekHead at `position` alone
 fn pointer_seek_head(position: u64) -> NewElement {
-    let mut pointer = Vec::new();
-    write_seek(&mut pointer, id::SEEK_HEAD, position);
+    new_seek_head(&[(id::SEEK_HEAD, position)])
+}
+
+/// A SeekHead of `entries`. Each position counts from the start of the
+/// Segment's data
+pub(super) fn new_seek_head(entries: &[(Id, u64)]) -> NewElement {
+    let mut data = Vec::new();
+    for &(id, position) in entries {
+        write_seek(&mut data, id, position);
+    }
 
     NewElement {
-        header: Header::new(id::SEEK_HEAD, pointer.len() as u64),
-        data: vec![Piece::Bytes(pointer)],
+        header: Header::new(id::SEEK_HEAD, data.len() as u64),
+        data: vec![Piece::Bytes(data)],
     }
+}
+
+/// The bytes a new SeekHead of `count` entries takes
+pub(super) fn new_seek_head_length(count: usize) -> u64 {
+    grown_length(&new_seek_head(&[]), count)
 }
 
 /// Gives each rewritten SeekHead the start of the Void after it, as much as
@@ -216,7 +297,8 @@ pub(super) fn claim_rooms_for_seek_heads(seek_heads: &[SeekHeadPlan], rooms: &mu
         let at = plan.read.seek_head.at;
         let room = &mut rooms[room];
         room.seek_head = Some(n);
-        room.floor = room.floor.max(at + plan.rewritten_length);
+        room.seek_head_end = at + plan.rewritten_length;
+        room.floor = room.floor.max(room.seek_head_end);
         room.shown_whole = in_one_block(at, plan.rewritten_length + MOST_VOID_HEADER);
     }
 }
@@ -240,12 +322,18 @@ pub(super) fn seek_head_writes(
                 continue;
             }
             (SeekHeadFate::Pointer, Some(position)) => pointer_seek_head(position),
-            (SeekHeadFate::Rewritten { listed }, _) => {
-                let entries: Vec<(Id, u64)> = (placing.placed.iter())
+            (SeekHeadFate::Rewritten { listed, gathered }, _) => {
+                let placed = (placing.placed.iter())
                     .filter(|(id, _)| listed.contains(id))
-                    .map(|(id, at)| (*id, at - segment_data))
-                    .collect();
-                rewritten_seek_head(plan, delisted, &entries)?
+                    .map(|(id, at)| (*id, at - segment_data));
+                let later = gathered.iter().flatten().copied();
+                let entries: Vec<(Id, u64)> = later.chain(placed).collect();
+                let mut left_out = delisted.to_vec();
+                if gathered.is_some() {
+                    left_out.push(id::SEEK_HEAD);
+                }
+
+                rewritten_seek_head(plan, &left_out, &entries)?
             }
         };
 

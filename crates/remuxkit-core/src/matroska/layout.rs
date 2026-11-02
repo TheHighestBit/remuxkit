@@ -112,6 +112,20 @@ impl Layout {
     /// Where the top-level elements of the Matroska file on `input` lie.
     /// Fails when the file is not Matroska or cannot be read
     pub(crate) fn read<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Layout, Error> {
+        Layout::read_from(input, true)
+    }
+
+    /// `read` without the search of the file's end. It finds the elements
+    /// ahead of the first Cluster and those the SeekHeads list
+    pub(crate) fn read_listed<R: Read + Seek>(input: &mut BufReader<R>) -> Result<Layout, Error> {
+        Layout::read_from(input, false)
+    }
+
+    /// `read`, with the search of the file's end when `search_tail`
+    fn read_from<R: Read + Seek>(
+        input: &mut BufReader<R>,
+        search_tail: bool,
+    ) -> Result<Layout, Error> {
         let len = input.seek(SeekFrom::End(0))?;
         input.seek(SeekFrom::Start(0))?;
         let not_matroska = || Error::Format("the input is not a Matroska file".to_owned());
@@ -133,9 +147,11 @@ impl Layout {
             len,
         };
         layout.walk_to_first_cluster(input)?;
-        let stepped = layout.step_past_clusters(input)?;
-        // a SeekHead may leave out an element past the clusters
-        layout.search_tail(input, &stepped)?;
+        if search_tail {
+            let stepped = layout.step_past_clusters(input)?;
+            // a SeekHead may leave out an element past the clusters
+            layout.search_tail(input, &stepped)?;
+        }
 
         layout.elements = layout.found.clone();
         layout.elements.sort_by_key(|element| element.at);

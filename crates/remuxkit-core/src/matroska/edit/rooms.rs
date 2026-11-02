@@ -4,11 +4,11 @@ use std::ops::ControlFlow;
 use super::super::Error;
 use super::super::chain::{CuedClusters, cluster_at, walk_chain};
 use super::super::copy::{ends_cluster, segment_child};
-use super::super::ebml::Header;
+use super::super::ebml::{Header, void_header};
 use super::super::id::{self, Id};
 use super::super::layout::{Layout, Placed, passed_over};
 use super::elements::NewElement;
-use super::writes::in_one_block;
+use super::writes::{Piece, Write, in_one_block};
 
 /// A Void that moved elements may take. A write at its start shows them
 #[derive(Debug, Clone)]
@@ -19,6 +19,8 @@ pub(super) struct Room {
     /// The SeekHead right before the Void, when the edit rewrites it. The
     /// rewrite takes the Void's start and shows the elements
     pub(super) seek_head: Option<usize>,
+    /// Where the rewrite of that SeekHead ends
+    pub(super) seek_head_end: u64,
     /// Whether the rewrite of that SeekHead lies in one block
     pub(super) shown_whole: bool,
     /// The elements it holds, in file order
@@ -43,6 +45,7 @@ impl Room {
             void,
             floor: void.data_at(),
             seek_head: None,
+            seek_head_end: 0,
             shown_whole: false,
             taken: Vec::new(),
             fill: None,
@@ -63,7 +66,8 @@ impl Room {
     ///
     /// They go at the Void's end, and a shorter Void header shows them.
     /// Else they go at its start, and the first one's header covers the
-    /// Void's. The write that shows them must lie in one block
+    /// Void's. The write that shows them must lie in one block. The Void's
+    /// header stays whole until then
     pub(super) fn fill_with(&self, element: &NewElement) -> Option<Fill> {
         let taken = self.taken.iter().map(|(_, taken)| taken);
         let length: u64 = taken.chain([element]).map(NewElement::length).sum();
@@ -82,7 +86,10 @@ impl Room {
             });
         }
 
-        if self.seek_head.is_some() || length > self.void.len() {
+        // a SeekHead rewrite that reaches into the Void leaves its start
+        // to the SeekHead
+        let into_void = self.seek_head.is_some() && self.seek_head_end > self.void.at;
+        if into_void || length > self.void.len() {
             return None;
         }
 
@@ -110,6 +117,82 @@ impl Room {
     fn with(&self, element: &NewElement) -> Vec<NewElement> {
         let taken = self.taken.iter().map(|(_, taken)| taken.clone());
         taken.chain([element.clone()]).collect()
+    }
+}
+
+/// The writes that put a room's elements into its Void and show them, with
+/// where each element starts
+pub(super) struct RoomWrites {
+    pub(super) placed: Vec<(Id, u64)>,
+    /// The elements' bytes, written where no reader sees them yet
+    pub(super) into_void: Write,
+    /// The Void header that shows them. `None` when the rewrite of the
+    /// SeekHead before the room shows them
+    pub(super) shown: Option<Write>,
+}
+
+/// The writes that put the elements of `room` into its Void as `fill` lays
+/// them out. When they lie at the Void's end, a shorter Void header shows
+/// them. When they start where the Void does, the first one's header goes
+/// last, over the Void's
+pub(super) fn writes_of_room(room: &Room, fill: &Fill) -> RoomWrites {
+    let mut placed = Vec::new();
+    let mut at = fill.start;
+    for ((id, _), element) in room.taken.iter().zip(&fill.elements) {
+        placed.push((*id, at));
+        at += element.length();
+    }
+
+    if fill.start > room.void.at {
+        let pieces = fill.elements.iter().flat_map(NewElement::pieces).collect();
+        return RoomWrites {
+            placed,
+            into_void: Write {
+                at: fill.start,
+                pieces,
+            },
+            shown: room
+                .seek_head
+                .is_none()
+                .then(|| shrunk_void(room, fill.start)),
+        };
+    }
+
+    let first = &fill.elements[0];
+    let mut pieces = first.data.clone();
+    pieces.extend(fill.elements[1..].iter().flat_map(NewElement::pieces));
+    if fill.leftover > 0 {
+        let mut header = Vec::new();
+        void_header(fill.leftover).write(&mut header);
+        pieces.push(Piece::Bytes(header));
+    }
+
+    RoomWrites {
+        placed,
+        into_void: Write {
+            at: room.void.at + first.header.len() as u64,
+            pieces,
+        },
+        shown: Some(Write {
+            at: room.void.at,
+            pieces: vec![Piece::Bytes(first.header_bytes())],
+        }),
+    }
+}
+
+/// The room's Void header, shrunk to end at `start`. Its size field keeps
+/// its length, so only the size changes
+fn shrunk_void(room: &Room, start: u64) -> Write {
+    let header = Header {
+        size: Some(start - room.void.data_at()),
+        ..room.void.header
+    };
+    let mut bytes = Vec::new();
+    header.write(&mut bytes);
+
+    Write {
+        at: room.void.at,
+        pieces: vec![Piece::Bytes(bytes)],
     }
 }
 

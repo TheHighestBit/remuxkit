@@ -1,12 +1,16 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write as _};
+use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use super::super::Error;
-use super::super::attachments::stream;
 
 /// A drive writes a block of this many bytes whole or not at all
 const ATOMIC_BLOCK: u64 = 512;
+
+/// The most bytes a write puts into the file at once
+const COPY_PART: u64 = 1 << 20;
 
 /// Bytes a write puts into the file
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,11 +28,63 @@ pub(super) enum Piece {
     },
 }
 
+/// Where the bytes of pieces come from
+pub(super) trait PieceSource {
+    /// Reads the edited file from `at` into `buf`
+    fn read_kept(&mut self, at: u64, buf: &mut [u8]) -> io::Result<usize>;
+
+    fn attached_files(&mut self) -> &mut AttachedFiles;
+}
+
+/// The files attached pieces read, each opened once
+#[derive(Debug, Default)]
+pub(super) struct AttachedFiles(HashMap<PathBuf, File>);
+
+impl AttachedFiles {
+    /// The file at `path`. An error names it
+    fn open(&mut self, path: &Path) -> io::Result<&mut File> {
+        match self.0.entry(path.to_owned()) {
+            Entry::Occupied(file) => Ok(file.into_mut()),
+            Entry::Vacant(vacant) => {
+                let file = File::open(path).map_err(|error| {
+                    let path = path.display();
+                    io::Error::new(error.kind(), format!("{path}: {error}"))
+                })?;
+                Ok(vacant.insert(file))
+            }
+        }
+    }
+}
+
 impl Piece {
     pub(super) fn length(&self) -> u64 {
         match self {
             Piece::Bytes(bytes) => bytes.len() as u64,
             Piece::Kept { length, .. } | Piece::Attached { length, .. } => *length,
+        }
+    }
+
+    /// Reads the piece's bytes from `offset` into `buf`, up to its end.
+    /// Returns how many it read
+    pub(super) fn read_at(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        source: &mut dyn PieceSource,
+    ) -> io::Result<usize> {
+        let buf_len = buf.len().min(self.length().saturating_sub(offset) as usize);
+        let buf = &mut buf[..buf_len];
+        match self {
+            Piece::Bytes(bytes) => {
+                buf.copy_from_slice(&bytes[offset as usize..][..buf_len]);
+                Ok(buf_len)
+            }
+            Piece::Kept { from, .. } => source.read_kept(from + offset, buf),
+            Piece::Attached { path, .. } => {
+                let file = source.attached_files().open(path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                file.read(buf)
+            }
         }
     }
 }
@@ -95,6 +151,23 @@ impl Plan {
     }
 }
 
+/// The edited file on disk as pieces read it
+struct OnDisk {
+    file: File,
+    attached: AttachedFiles,
+}
+
+impl PieceSource for OnDisk {
+    fn read_kept(&mut self, at: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.seek(SeekFrom::Start(at))?;
+        self.file.read(buf)
+    }
+
+    fn attached_files(&mut self) -> &mut AttachedFiles {
+        &mut self.attached
+    }
+}
+
 /// Carries out `plan` on the file at `path`. `progress` hears the share of
 /// the bytes written. A failure before anything lists the bytes appended
 /// past the file's end cuts them off again
@@ -120,7 +193,10 @@ fn apply_steps(
     progress: &mut dyn FnMut(f32),
     written: &mut usize,
 ) -> Result<(), Error> {
-    let mut source = File::open(path)?;
+    let mut on_disk = OnDisk {
+        file: File::open(path)?,
+        attached: AttachedFiles::default(),
+    };
     let total: u64 = plan.writes().map(Write::length).sum::<u64>().max(1);
     let mut bytes = 0;
     for step in &plan.steps {
@@ -138,7 +214,7 @@ fn apply_steps(
 
         file.seek(SeekFrom::Start(write.at))?;
         for piece in &write.pieces {
-            put(file, &mut source, piece)?;
+            put(file, &mut on_disk, piece)?;
             bytes += piece.length();
             progress(bytes as f32 / total as f32);
         }
@@ -149,23 +225,21 @@ fn apply_steps(
     Ok(())
 }
 
-/// Writes `piece` where `file` is. `source` reads the edited file
-fn put(file: &mut File, source: &mut File, piece: &Piece) -> Result<(), Error> {
-    let mut unused = crc32fast::Hasher::new();
-    match piece {
-        Piece::Bytes(bytes) => file.write_all(bytes)?,
-        Piece::Kept { from, length } => {
-            source.seek(SeekFrom::Start(*from))?;
-            stream(source, file, *length, &mut unused)?;
+/// Writes `piece` where `file` is
+fn put(file: &mut File, on_disk: &mut OnDisk, piece: &Piece) -> Result<(), Error> {
+    let mut part = vec![0; COPY_PART.min(piece.length()) as usize];
+    let mut offset = 0;
+    while offset < piece.length() {
+        let read = piece.read_at(offset, &mut part, on_disk)?;
+        if read == 0 {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "a file ends before the bytes read from it",
+            )));
         }
-        Piece::Attached { path, length } => {
-            let named = |error: io::Error| {
-                let path = path.display();
-                Error::Io(io::Error::new(error.kind(), format!("{path}: {error}")))
-            };
-            let mut attached = File::open(path).map_err(named)?;
-            stream(&mut attached, file, *length, &mut unused)?;
-        }
+
+        file.write_all(&part[..read])?;
+        offset += read as u64;
     }
 
     Ok(())

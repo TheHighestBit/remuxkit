@@ -1,7 +1,15 @@
+mod appending;
 mod elements;
+mod front_return;
+mod moved_elements;
+mod pass_phases;
 mod placement;
+mod plan_overlay;
+mod room_search;
 mod rooms;
 mod seek_head_plan;
+mod segment_cut;
+mod voids;
 mod writes;
 
 #[cfg(test)]
@@ -9,9 +17,17 @@ mod edit_against_mkvpropedit_tests;
 #[cfg(test)]
 mod edit_tests;
 #[cfg(test)]
+mod front_tests;
+#[cfg(test)]
+mod plan_overlay_tests;
+#[cfg(test)]
 mod rooms_tests;
 #[cfg(test)]
 mod seek_head_plan_tests;
+#[cfg(test)]
+mod segment_cut_tests;
+#[cfg(test)]
+mod test_files;
 
 use std::fs::File;
 use std::io::BufReader;
@@ -107,7 +123,7 @@ fn plan(path: &Path, edits: &InPlaceEdits) -> Result<writes::Plan, Error> {
     let layout = Layout::read(&mut input)?;
     let changes = elements::changes(&mut input, &layout, edits)?;
 
-    placement::plan(&mut input, &layout, changes)
+    room_search::plan(&mut input, &layout, changes)
 }
 
 /// The failure of an edit the file does not allow

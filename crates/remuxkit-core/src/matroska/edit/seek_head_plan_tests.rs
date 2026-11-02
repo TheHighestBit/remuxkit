@@ -1,6 +1,6 @@
 use super::super::AddedAttachment;
 use super::super::id::{self, Id};
-use super::edit_tests::{
+use super::test_files::{
     clusters, edited, info, layout_of, named, segment_of, titled, top_level, tracks, void, written,
 };
 use super::{AttachmentChanges, InPlaceEdits};
@@ -57,7 +57,7 @@ fn the_seek_head_leaves_the_rest_of_its_void_to_moved_elements() {
             id::VOID,
             id::TRACKS,
             id::INFO,
-            id::VOID,
+            // the old Tracks merged with the Void after it
             id::VOID,
             id::CLUSTER
         ]

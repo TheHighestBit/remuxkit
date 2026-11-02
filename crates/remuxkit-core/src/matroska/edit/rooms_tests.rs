@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::super::id;
 use super::super::{AddedAttachment, check_edited_positions, identify};
-use super::edit_tests::{
+use super::test_files::{
     attachments, chapters, clusters, deleted, edited, info, layout_of, listed_file, segment_of,
     text, titled, top_level, tracks, void, written,
 };
@@ -52,16 +52,10 @@ fn an_element_no_void_holds_goes_to_the_end_of_the_segment() {
         std::fs::metadata(&path).unwrap().len() > len,
         "Info goes past the end"
     );
+    // the Void after the SeekHead merges with the old Info
     assert_eq!(
         top_level(&path),
-        [
-            id::SEEK_HEAD,
-            id::VOID,
-            id::VOID,
-            id::TRACKS,
-            id::CLUSTER,
-            id::INFO
-        ]
+        [id::SEEK_HEAD, id::VOID, id::TRACKS, id::CLUSTER, id::INFO]
     );
 }
 
@@ -174,7 +168,8 @@ fn voids_past_the_clusters_take_the_attachments_again() {
     let cluster_at = cluster_at + info("A").bytes().len() + tracks().bytes().len();
     let cues = Element::Master(id::CUES, vec![cue_point(0, 1, cluster_at as u64, None)]);
     let elements = vec![info("A"), tracks(), clusters(), cues, attachments(&files)];
-    let path = written(dir.path(), &matroska(segment_of(&listed, 40, elements)));
+    let source = matroska(segment_of(&listed, 40, elements));
+    let path = written(dir.path(), &source);
     let big = dir.path().join("big.bin");
     std::fs::write(&big, [9; 3000]).unwrap();
     let add = InPlaceEdits {
@@ -188,10 +183,10 @@ fn voids_past_the_clusters_take_the_attachments_again() {
         ..InPlaceEdits::default()
     };
 
-    let mut lengths = Vec::new();
-    for _ in 0..3 {
+    // an added file takes a random UID, so the file grows by a byte more or
+    // less each time
+    for round in 0..3 {
         edited(&path, &add);
-        lengths.push(std::fs::metadata(&path).unwrap().len());
         let uid = identify(&path).unwrap().attachments[1].uid.unwrap();
         let delete = InPlaceEdits {
             attachments: Some(AttachmentChanges {
@@ -202,10 +197,13 @@ fn voids_past_the_clusters_take_the_attachments_again() {
         };
         let identity = edited(&path, &delete);
         assert_eq!(identity.attachments.len(), 1);
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            len,
+            source.len() as u64,
+            "round {round}: back to its length"
+        );
     }
-
-    assert_eq!(lengths[1], lengths[0]);
-    assert_eq!(lengths[2], lengths[0]);
 }
 
 /// A file whose last cue names `stale` bytes into its last cluster, the
