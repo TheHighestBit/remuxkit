@@ -673,20 +673,17 @@ pub(super) fn format_cell<'a>(
     ink: fn(&Theme) -> text::Style,
     width: f32,
 ) -> Element<'a, Message> {
-    let fits = (width / (theme::font::MONO_ADVANCE * theme::text::MONO)) as usize;
-    let mut shown: String = format.chars().take(fits).collect();
-    let cut = shown.len() < format.len();
-    if cut {
-        shown.pop();
-        shown.push('…');
-    }
+    let (shown, tip) = match widgets::cut_mono(&format, width, theme::text::MONO) {
+        Some(cut) => (cut, Some(format)),
+        None => (format, None),
+    };
 
     tipped(
         container(mono(shown).style(ink))
             .width(width)
             .clip(true)
             .into(),
-        cut.then_some(format),
+        tip,
     )
 }
 

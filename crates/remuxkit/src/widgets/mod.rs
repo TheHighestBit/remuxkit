@@ -146,6 +146,20 @@ pub fn mono_width(s: &str) -> f32 {
     s.chars().count() as f32 * theme::font::MONO_ADVANCE * theme::text::MONO
 }
 
+/// `s` cut with an ellipsis to fit `width` in mono at `size`. `None` when
+/// it fits whole
+pub fn cut_mono(s: &str, width: f32, size: f32) -> Option<String> {
+    let fits = (width / (theme::font::MONO_ADVANCE * size)).max(0.0) as usize;
+    if s.chars().count() <= fits {
+        return None;
+    }
+
+    let mut cut: String = s.chars().take(fits.saturating_sub(1)).collect();
+    cut.push('…');
+
+    Some(cut)
+}
+
 /// How wide `content` draws in `font` at `size`, on one line. It shapes
 /// the text as the text widget does
 pub fn text_width(content: &str, font: Font, size: f32) -> f32 {

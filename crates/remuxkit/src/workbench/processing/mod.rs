@@ -4,9 +4,10 @@ use std::rc::Rc;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Id, TextInput, button, column, container, pick_list, row, space, text, text_input, toggler,
+    Id, TextInput, button, column, container, pick_list, responsive, row, space, text, text_input,
+    toggler,
 };
-use iced::{Center, Fill, Right};
+use iced::{Center, Fill, Right, Shrink};
 use remuxkit_core::changes::dolby_vision_change;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{ContainerInfo, Level6, MediaInfo, TrackKind, VideoTrack};
@@ -945,19 +946,43 @@ fn labelled<'a>(
 
 /// Wide enough for the longest name, `Active area`
 const LABEL_WIDTH: f32 = 76.0;
+/// Between a refusal's glyph and its label
+const REFUSAL_SPACING: f32 = 6.0;
+/// The size of a picker's chevron
+const PICKER_HANDLE_SIZE: f32 = 9.0;
+/// What a picker's label leaves clear on its right. iced draws the chevron
+/// inside the label's room, so the room holds the chevron and a gap before
+/// it
+const PICKER_HANDLE_ROOM: f32 = PICKER_HANDLE_SIZE + 6.0;
 
 /// A refusal under a picker: the refused glyph and `label`, with `reason`
 /// in its tooltip
 fn refusal_line<'a>(label: String, reason: String) -> Element<'a, Message> {
-    let glyph = theme::icon::glyph(theme::icon::REFUSED)
-        .size(theme::text::SMALL)
-        .style(theme::text::warning);
-    let label = mono(label)
-        .size(theme::text::SMALL)
-        .style(theme::text::warning);
-    let entry = row![glyph, label].spacing(6).align_y(Center);
+    let glyph_width = widgets::text_width(
+        &theme::icon::REFUSED.to_string(),
+        theme::font::ICON,
+        theme::text::SMALL,
+    );
+    responsive(move |size| {
+        let room = size.width - glyph_width - REFUSAL_SPACING;
+        let cut = widgets::cut_mono(&label, room, theme::text::SMALL);
+        // a cut label shows whole in the tooltip, above the reason
+        let tip = match cut {
+            Some(_) => format!("{label}\n{reason}"),
+            None => reason.clone(),
+        };
+        let glyph = theme::icon::glyph(theme::icon::REFUSED)
+            .size(theme::text::SMALL)
+            .style(theme::text::warning);
+        let label = mono(cut.unwrap_or_else(|| label.clone()))
+            .size(theme::text::SMALL)
+            .style(theme::text::warning);
+        let entry = row![glyph, label].spacing(REFUSAL_SPACING).align_y(Center);
 
-    widgets::hinted(entry, reason)
+        widgets::hinted(entry, tip)
+    })
+    .height(Shrink)
+    .into()
 }
 
 /// The refusal lines under a picker, in one warning strip. `None` without
@@ -976,8 +1001,7 @@ fn refusals<'a>(
 }
 
 /// A control with the name of what it sets above it. The control gets the
-/// frame's whole width. iced's pick list wraps a label wider than itself
-/// onto a second line
+/// frame's whole width
 fn labelled_above<'a>(
     name: &'static str,
     control: impl Into<Element<'a, Message>>,
@@ -996,7 +1020,9 @@ fn control_name<'a>(name: &'static str) -> text::Text<'a, Theme> {
 }
 
 /// A picker as wide as its line. The keys reach it as stop `id`, and pick
-/// from `options` as its list does
+/// from `options` as its list does. A label wider than the picker is cut
+/// with an ellipsis, in the picker and in its lists. iced's pick list would
+/// wrap it onto a second line
 fn picker<'a, 'f, T>(
     focus: &'f Focus,
     id: Id,
@@ -1072,35 +1098,74 @@ where
             opens_dialog,
             steps,
         } = picker;
-        let choices = Choices {
-            labels: options.iter().map(ToString::to_string).collect(),
-            chosen: (chosen.as_ref()).and_then(|chosen| options.iter().position(|o| o == chosen)),
-            opens_dialog: options.iter().map(opens_dialog).collect(),
-            steps,
-            on_pick: {
-                let (options, on_pick) = (options.clone(), on_pick.clone());
-                Box::new(move |index| on_pick(options[index].clone()))
-            },
-        };
+        let focus = focus.clone();
 
-        let mut list = pick_list(options, chosen, move |option| on_pick(option))
-            .width(Fill)
-            .font(theme::font::MONO)
-            .text_size(theme::text::MONO)
-            .padding(theme::PICKER_PADDING)
-            .handle(pick_list::Handle::Static(pick_list::Icon {
-                font: theme::font::ICON,
-                code_point: theme::icon::CHEVRON,
-                size: Some(9.into()),
-                line_height: text::LineHeight::default(),
-                shaping: text::Shaping::Basic,
-            }))
-            .style(theme::pick_list::field);
-        if let Some(placeholder) = placeholder {
-            list = list.placeholder(placeholder);
-        }
+        // the labels are cut to the width the picker is laid out at
+        responsive(move |size| {
+            let room = size.width - theme::PICKER_PADDING.x() - PICKER_HANDLE_ROOM;
+            let fitted = |option: &T| {
+                let label = option.to_string();
+                Fitted {
+                    label: widgets::cut_mono(&label, room, theme::text::MONO).unwrap_or(label),
+                    option: option.clone(),
+                }
+            };
+            let fitted_options: Vec<Fitted<T>> = options.iter().map(fitted).collect();
+            let choices = Choices {
+                labels: (fitted_options.iter()).map(|f| f.label.clone()).collect(),
+                chosen: (chosen.as_ref())
+                    .and_then(|chosen| options.iter().position(|o| o == chosen)),
+                opens_dialog: options.iter().map(opens_dialog).collect(),
+                steps,
+                on_pick: {
+                    let (options, on_pick) = (options.clone(), on_pick.clone());
+                    Box::new(move |index| on_pick(options[index].clone()))
+                },
+            };
 
-        focus.picker(FocusArea::Right, id, list, choices)
+            let on_pick = on_pick.clone();
+            let shown = chosen.as_ref().map(fitted);
+            let mut list = pick_list(fitted_options, shown, move |f: Fitted<T>| on_pick(f.option))
+                .width(Fill)
+                .font(theme::font::MONO)
+                .text_size(theme::text::MONO)
+                .padding(theme::PICKER_PADDING)
+                .handle(pick_list::Handle::Static(pick_list::Icon {
+                    font: theme::font::ICON,
+                    code_point: theme::icon::CHEVRON,
+                    size: Some(PICKER_HANDLE_SIZE.into()),
+                    line_height: text::LineHeight::default(),
+                    shaping: text::Shaping::Basic,
+                }))
+                .style(theme::pick_list::field);
+            if let Some(placeholder) = placeholder {
+                let cut = widgets::cut_mono(placeholder, room, theme::text::MONO);
+                list = list.placeholder(cut.unwrap_or_else(|| placeholder.to_owned()));
+            }
+
+            focus.picker(FocusArea::Right, id.clone(), list, choices)
+        })
+        .height(Shrink)
+        .into()
+    }
+}
+
+/// An option of a picker under its label as the picker shows it
+#[derive(Debug, Clone)]
+struct Fitted<T> {
+    option: T,
+    label: String,
+}
+
+impl<T: PartialEq> PartialEq for Fitted<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.option == other.option
+    }
+}
+
+impl<T> std::fmt::Display for Fitted<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
     }
 }
 
