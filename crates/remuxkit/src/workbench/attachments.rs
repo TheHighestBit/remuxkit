@@ -187,8 +187,10 @@ fn attachment_row<'a>(
     let cells = cells(
         mono(format!("#{}", a.id)).style(theme::text::color(out)),
         name.into(),
-        (!columns.compact).then(|| (facts.join(" · "), size_cell(a.size, ink))),
-        derived,
+        (!columns.compact).then(|| {
+            let format = format_cell(facts.join(" · "), derived, columns.format);
+            (format, size_cell(a.size, ink))
+        }),
         pill,
     );
     let cells = if columns.close {
@@ -239,8 +241,10 @@ fn attached_row<'a>(
     let cells = cells(
         mono(String::new()),
         name.into(),
-        (!columns.compact).then(|| (String::new(), space().width(SIZE).into())),
-        theme::text::dim,
+        (!columns.compact).then(|| {
+            let format = space().width(columns.format).into();
+            (format, space().width(SIZE).into())
+        }),
         space().into(),
     )
     .push(remove);
@@ -257,19 +261,19 @@ fn attached_row<'a>(
 }
 
 /// The cells on the table's columns; LANG and FLAGS stay empty, and so
-/// does OP
+/// does OP. `facts` is the FORMAT and SIZE cells, unless the table is
+/// compact
 fn cells<'a>(
     out: iced::widget::Text<'a, Theme>,
     name: Element<'a, Message>,
-    facts: Option<(String, Element<'a, Message>)>,
-    derived: fn(&Theme) -> iced::widget::text::Style,
+    facts: Option<(Element<'a, Message>, Element<'a, Message>)>,
     pill: Element<'a, Message>,
 ) -> Row<'a, Message, Theme> {
     let mut line = row![space().width(HANDLE), out.width(OUT).center(), name]
         .spacing(GAP)
         .align_y(Center);
     if let Some((format, size)) = facts {
-        line = line.push(format_cell(format, derived)).push(size);
+        line = line.push(format).push(size);
     }
 
     line.push(space().width(LANG + GAP + FLAGS))

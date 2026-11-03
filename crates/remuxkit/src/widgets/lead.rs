@@ -14,6 +14,13 @@ pub fn lead<'a, Message: 'a>(first: impl Into<Element<'a, Message>>) -> Lead<'a,
     }
 }
 
+/// How wide a lead must be to show items of these widths whole
+pub fn lead_width(widths: impl IntoIterator<Item = f32>) -> f32 {
+    let (sum, count) = (widths.into_iter()).fold((0.0, 0), |(sum, count), w| (sum + w, count + 1));
+
+    sum + SPACING * (count as f32 - 1.0).max(0.0)
+}
+
 pub struct Lead<'a, Message> {
     children: Vec<Element<'a, Message>>,
 }

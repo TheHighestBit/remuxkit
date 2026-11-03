@@ -200,12 +200,10 @@ fn keycap<'a, Message: 'a>(press: Press) -> Element<'a, Message> {
         .into()
 }
 
-/// How wide `presses` are as keycaps in a row. Every mono glyph is as wide
-/// as the next
+/// How wide `presses` are as keycaps in a row
 fn keycaps_width(presses: &[Press]) -> f32 {
-    let glyph = theme::font::MONO_ADVANCE * theme::text::MONO;
     let caps: f32 = (presses.iter())
-        .map(|press| (press.chars().count() as f32 * glyph).ceil() + 2.0 * CAP_PADDING[1])
+        .map(|press| widgets::mono_width(press).ceil() + 2.0 * CAP_PADDING[1])
         .sum();
 
     caps + CAP_GAP * presses.len().saturating_sub(1) as f32

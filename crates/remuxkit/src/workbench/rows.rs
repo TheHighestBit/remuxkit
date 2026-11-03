@@ -4,7 +4,7 @@ use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{
     Id, button, column, combo_box, container, mouse_area, row, space, text, text_input,
 };
-use iced::{Center, Color, Fill, Padding, Right};
+use iced::{Center, Color, Fill, Font, Padding, Right};
 use remuxkit_core::languages::tag_for;
 use remuxkit_core::probe::display::{format_bitrate, format_fps, format_khz, format_size};
 use remuxkit_core::probe::{
@@ -30,7 +30,8 @@ use crate::widgets::{self, Chip, chip, hinted, lead, mono, tipped};
 pub(super) const HANDLE: f32 = 18.0;
 /// Wide enough for a derived track of an extra, `#A0.1`
 pub(super) const OUT: f32 = 46.0;
-pub(super) const FORMAT: f32 = 200.0;
+/// The least FORMAT gets while the table shows it
+pub(super) const FORMAT_LEAST: f32 = 200.0;
 pub(super) const SIZE: f32 = 112.0;
 /// What SIZE keeps clear on its right, so the right-aligned sizes stand
 /// apart from LANG
@@ -67,45 +68,60 @@ pub(super) const STRIP_PADDING: Padding = Padding {
     bottom: 6.0,
     left: NAME_X - widgets::STRIP_RULE,
 };
-/// The mono glyphs that fit FORMAT: its width over the 0.6 em advance at MONO
-const FORMAT_CHARS: usize = 27;
 /// The edit-coloured rule at a borrowed row's left edge
 const BORROWED_RULE: f32 = 2.0;
 /// The language box's padding above and below its tag
 const LANG_PAD_Y: f32 = 2.0;
 /// The least NAME gets before FORMAT and SIZE make way for it
 const NAME_MIN: f32 = 200.0;
+/// A full row's columns other than NAME, FORMAT and CLOSE, with the gaps
+/// between all of them and the row's padding
+const ROW_FIXED: f32 =
+    HANDLE + OUT + SIZE + LANG + FLAGS + EXTRACT + OP + 8.0 * GAP + ROW_PAD.left + ROW_PAD.right;
 /// Below this workbench width, FORMAT and SIZE are dropped whole. It is
 /// every other column of a full row, with its gaps, and NAME's least
-const COMPACT_BELOW: f32 = HANDLE
-    + OUT
-    + FORMAT
-    + SIZE
-    + LANG
-    + FLAGS
-    + EXTRACT
-    + OP
-    + CLOSE
-    + 9.0 * GAP
-    + ROW_PAD.left
-    + ROW_PAD.right
-    + NAME_MIN;
+const COMPACT_BELOW: f32 = ROW_FIXED + CLOSE + GAP + FORMAT_LEAST + NAME_MIN;
+/// Around the pencil and the ↺ in a row's NAME
+const NAME_GLYPH_PADDING: [u16; 2] = [1, 2];
+/// Around a chip in a row's NAME
+const NAME_CHIP_PADDING: [u16; 2] = [1, 6];
 
-/// The columns that come and go. Every row of the table shows the same
-/// ones, so the columns line up
+/// The columns that come and go, and FORMAT's width. Every row of the
+/// table shows the same ones, so the columns line up
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OptionalColumns {
     /// FORMAT and SIZE are dropped in a narrow pane
     pub(super) compact: bool,
     /// A row can be taken away, so every row keeps the slot of its ×
     pub(super) close: bool,
+    pub(super) format: f32,
+}
+
+/// How wide the widest cells of NAME and FORMAT are, whole
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Widest {
+    pub(super) name: f32,
+    pub(super) format: f32,
 }
 
 impl OptionalColumns {
-    pub(super) fn new(pane: f32, close: bool) -> OptionalColumns {
+    /// FORMAT takes what the widest NAME leaves of the room the two share,
+    /// up to the width of its own widest value. It never takes less than
+    /// [`FORMAT_LEAST`]. Without `widest`, it takes that least
+    pub(super) fn new(pane: f32, close: bool, widest: Option<Widest>) -> OptionalColumns {
+        let format = match widest {
+            Some(widest) => {
+                let close = if close { CLOSE + GAP } else { 0.0 };
+                let room = pane - ROW_FIXED - close;
+                (room - widest.name).min(widest.format).max(FORMAT_LEAST)
+            }
+            None => FORMAT_LEAST,
+        };
+
         OptionalColumns {
             compact: is_compact(pane),
             close,
+            format,
         }
     }
 }
@@ -154,6 +170,34 @@ pub(super) struct TrackRow<'a> {
     pub(super) warnings: Vec<String>,
     /// The table's keys act on this row
     pub(super) cursor: bool,
+}
+
+impl TrackRow<'_> {
+    /// How wide NAME must be to show this row's name whole, as
+    /// [`track_row`] draws it. The `· size` shows only in a compact table,
+    /// which has no FORMAT to make room for
+    pub(super) fn name_width(&self) -> f32 {
+        let editable = self.id.is_some() && self.kept;
+        let glyph = |c: char| {
+            let padding = f32::from(NAME_GLYPH_PADDING[1]);
+            widgets::text_width(&c.to_string(), theme::font::ICON, theme::text::SMALL)
+                + 2.0 * padding
+        };
+        let (label, font) = name_face(self.title.as_deref(), self.kept);
+        let widths = [widgets::text_width(label, font, theme::text::BODY)]
+            .into_iter()
+            .chain(editable.then(|| glyph(theme::icon::PENCIL)))
+            .chain((editable && self.reset.is_some()).then(|| glyph(theme::icon::RESET)))
+            .chain(self.chips.iter().map(|c| c.width(NAME_CHIP_PADDING)));
+
+        widgets::lead_width(widths)
+    }
+
+    /// How wide FORMAT must be to show this row's format whole. The pixel
+    /// over keeps the last glyph from the cell's clip
+    pub(super) fn format_width(&self) -> f32 {
+        widgets::mono_width(&self.format).ceil() + 1.0
+    }
 }
 
 /// The row of the video track `v`. With an `encode`, FORMAT shows what the
@@ -379,13 +423,13 @@ pub(super) fn track_row<'a>(
             let pencil = editable.map(|id| {
                 button(theme::icon::glyph(theme::icon::PENCIL).size(theme::text::SMALL))
                     .on_press(Message::EditName(id))
-                    .padding([1, 2])
+                    .padding(NAME_GLYPH_PADDING)
                     .style(theme::button::ghost)
             });
             let undo = editable.zip(reset).map(|(id, original)| {
                 button(theme::icon::glyph(theme::icon::RESET).size(theme::text::SMALL))
                     .on_press_with(move || Message::Name(id, original.clone()))
-                    .padding([1, 2])
+                    .padding(NAME_GLYPH_PADDING)
                     .style(theme::button::ghost)
             });
             let size = size
@@ -395,7 +439,7 @@ pub(super) fn track_row<'a>(
             lead(name_text(title.as_deref(), kept))
                 .extend(pencil.map(Into::into))
                 .extend(undo.map(Into::into))
-                .extend(chips.into_iter().map(|c| chip(c, [1, 6])))
+                .extend(chips.into_iter().map(|c| chip(c, NAME_CHIP_PADDING)))
                 .extend(size.map(Into::into))
                 .into()
         }
@@ -406,7 +450,7 @@ pub(super) fn track_row<'a>(
         .align_y(Center);
     if !compact {
         line = line
-            .push(format_cell(format, fact_ink))
+            .push(format_cell(format, fact_ink, columns.format))
             .push(size_cell(size, ink));
     }
 
@@ -599,31 +643,38 @@ pub(super) fn table_row<'a>(
 
 /// Styles the text according to whether the row is kept or not
 pub(super) fn name_text<'a>(title: Option<&str>, kept: bool) -> text::Text<'a, Theme> {
-    let (label, font) = match title {
-        Some(name) if kept => (name.to_owned(), theme::font::UI_MEDIUM),
-        Some(name) => (name.to_owned(), theme::font::UI),
-        None => ("unnamed".to_owned(), theme::font::UI_ITALIC),
-    };
+    let (label, font) = name_face(title, kept);
     let ink: fn(&Theme) -> Color = match (title, kept) {
         (Some(_), true) => |t| t.text,
         (None, true) => |t| t.text_dim,
         (_, false) => |t| t.text_faint,
     };
 
-    text(label)
+    text(label.to_owned())
         .size(theme::text::BODY)
         .font(font)
         .wrapping(Wrapping::None)
         .style(theme::text::color(ink))
 }
 
-/// The FORMAT cell: the mono line cut with an ellipsis where the column
-/// ends, the whole of it on hover
+/// What a name shows, and in which font
+fn name_face(title: Option<&str>, kept: bool) -> (&str, Font) {
+    match title {
+        Some(name) if kept => (name, theme::font::UI_MEDIUM),
+        Some(name) => (name, theme::font::UI),
+        None => ("unnamed", theme::font::UI_ITALIC),
+    }
+}
+
+/// The FORMAT cell, `width` wide: the mono line cut with an ellipsis where
+/// the column ends, the whole of it on hover
 pub(super) fn format_cell<'a>(
     format: String,
     ink: fn(&Theme) -> text::Style,
+    width: f32,
 ) -> Element<'a, Message> {
-    let mut shown: String = format.chars().take(FORMAT_CHARS).collect();
+    let fits = (width / (theme::font::MONO_ADVANCE * theme::text::MONO)) as usize;
+    let mut shown: String = format.chars().take(fits).collect();
     let cut = shown.len() < format.len();
     if cut {
         shown.pop();
@@ -632,7 +683,7 @@ pub(super) fn format_cell<'a>(
 
     tipped(
         container(mono(shown).style(ink))
-            .width(FORMAT)
+            .width(width)
             .clip(true)
             .into(),
         cut.then_some(format),

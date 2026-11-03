@@ -7,8 +7,8 @@ use remuxkit_core::probe::TrackKind;
 
 use super::Message;
 use super::rows::{
-    EXTRACT, FLAGS, FORMAT, GAP, GROUP_HEIGHT, HANDLE, LANG, NAME_X, OP, OUT, OptionalColumns,
-    ROW_PAD, SIZE, SIZE_INSET,
+    EXTRACT, FLAGS, FORMAT_LEAST, GAP, GROUP_HEIGHT, HANDLE, LANG, NAME_X, OP, OUT,
+    OptionalColumns, ROW_PAD, SIZE, SIZE_INSET,
 };
 use super::tracks::column_labels;
 use crate::theme::{self, Element, Theme};
@@ -46,7 +46,7 @@ const LEAN: f32 = 0.26;
 /// half strength
 pub(super) fn skeleton<'a>(busy: bool) -> Element<'a, Message> {
     responsive(move |size| {
-        let columns = OptionalColumns::new(size.width, false);
+        let columns = OptionalColumns::new(size.width, false, None);
         column![
             column_labels(columns),
             Canvas::new(Skeleton {
@@ -155,7 +155,7 @@ impl Columns {
         let lang = flags - GAP - LANG;
         let format = (!compact).then(|| {
             let size = lang - GAP - SIZE;
-            (size - GAP - FORMAT, size)
+            (size - GAP - FORMAT_LEAST, size)
         });
         let name_end = format.map_or(lang, |(format, _)| format) - GAP;
 
@@ -183,7 +183,7 @@ impl Columns {
                 TrackKind::Video | TrackKind::Audio => 0.9,
                 TrackKind::Subtitle => 0.48,
             };
-            let format_width = FORMAT * share * (0.8 + 0.2 * shape(3));
+            let format_width = FORMAT_LEAST * share * (0.8 + 0.2 * shape(3));
             paint.block(format, y, format_width, color);
             // sizes are right-aligned
             let size_width = 60.0 * (0.75 + 0.25 * shape(5));

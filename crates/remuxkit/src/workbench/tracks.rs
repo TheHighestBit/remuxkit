@@ -11,9 +11,9 @@ use remuxkit_core::warnings::Warning;
 use super::attachments::attachments_section;
 use super::processing::{Scope, class_wide};
 use super::rows::{
-    CLOSE, EXTRACT, FLAGS, FORMAT, GAP, GROUP_HEIGHT, HANDLE, LANG, NAME_X, OP, OUT,
-    OptionalColumns, ROW_PAD, SIZE, SIZE_INSET, STRIP_PADDING, TrackRow, audio_row, derived_row,
-    op_cell, subtitle_row, track_row, video_row,
+    CLOSE, EXTRACT, FLAGS, GAP, GROUP_HEIGHT, HANDLE, LANG, NAME_X, OP, OUT, OptionalColumns,
+    ROW_PAD, SIZE, SIZE_INSET, STRIP_PADDING, TrackRow, Widest, audio_row, derived_row, op_cell,
+    subtitle_row, track_row, video_row,
 };
 use super::update::{extractable, track};
 use super::{Message, State, TRACKS, keys};
@@ -36,7 +36,6 @@ pub(super) fn tracks<'a>(
     // a borrowed row, a derived row and an attached file leave by their ×
     let close = (edits.order.iter()).any(|r| r.source != 0 || r.is_derived())
         || edits.spec.attached_files().next().is_some();
-    let columns = OptionalColumns::new(pane, close);
     if sources.iter().all(|s| s.tracks.is_empty()) {
         return text("no streams found").style(theme::text::dim).into();
     }
@@ -132,6 +131,17 @@ pub(super) fn tracks<'a>(
         }
     }
 
+    // the track rows set how NAME and FORMAT share the room. The
+    // attachments' rows follow them
+    let widest = [&video, &audio, &subtitles, &other]
+        .into_iter()
+        .flat_map(Rows::iter)
+        .fold(Widest::default(), |widest, row| Widest {
+            name: widest.name.max(row.name_width()),
+            format: widest.format.max(row.format_width()),
+        });
+    let columns = OptionalColumns::new(pane, close, Some(widest));
+
     // always in this order, the selectable classes even when empty so their
     // `+` is there; a track never moves between sections
     let sections: [(&str, Rows<'a>, Option<TrackKind>); 4] = [
@@ -210,7 +220,7 @@ pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message
     .align_y(Center);
 
     if !columns.compact {
-        line = line.push(label("FORMAT").width(FORMAT)).push(
+        line = line.push(label("FORMAT").width(columns.format)).push(
             container(label("SIZE"))
                 .width(SIZE)
                 .padding(Padding::ZERO.right(SIZE_INSET))
@@ -244,9 +254,13 @@ struct Rows<'a> {
     rest: Vec<TrackRow<'a>>,
 }
 
-impl Rows<'_> {
+impl<'a> Rows<'a> {
     fn is_empty(&self) -> bool {
         self.keyed.is_empty() && self.rest.is_empty()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &TrackRow<'a>> {
+        (self.keyed.iter().map(|(_, row)| row)).chain(&self.rest)
     }
 }
 

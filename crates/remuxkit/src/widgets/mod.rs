@@ -11,13 +11,14 @@ mod stop_tests;
 
 use std::time::Duration;
 
-use iced::widget::text::Wrapping;
+use iced::advanced::text::{Paragraph as _, Renderer as TextRenderer, Text};
+use iced::widget::text::{LineHeight, Shaping, Wrapping};
 use iced::widget::{Button, button, container, row, space, stack, text, tooltip};
-use iced::{Center, Color, Fill, Padding, Shrink};
+use iced::{Center, Color, Fill, Font, Padding, Renderer, Shrink, Size, alignment};
 
 pub use cover::cover;
 pub use inert::inert;
-pub use lead::lead;
+pub use lead::{lead, lead_width};
 pub use press::press_when;
 pub use reveal::reveal;
 pub use spinner::{Clock, spinner};
@@ -52,6 +53,11 @@ impl Chip {
     pub fn tip(mut self, tip: Option<String>) -> Chip {
         self.tip = tip;
         self
+    }
+
+    /// How wide [`chip`] draws it with `padding`
+    pub fn width(&self, padding: [u16; 2]) -> f32 {
+        mono_width(&self.label) + 2.0 * f32::from(padding[1])
     }
 
     #[cfg(test)]
@@ -133,6 +139,29 @@ pub fn mono<'a>(s: String) -> text::Text<'a, Theme> {
         .size(theme::text::MONO)
         .font(theme::font::MONO)
         .wrapping(Wrapping::None)
+}
+
+/// How wide [`mono`] draws `s`. Every mono glyph is as wide as the next
+pub fn mono_width(s: &str) -> f32 {
+    s.chars().count() as f32 * theme::font::MONO_ADVANCE * theme::text::MONO
+}
+
+/// How wide `content` draws in `font` at `size`, on one line. It shapes
+/// the text as the text widget does
+pub fn text_width(content: &str, font: Font, size: f32) -> f32 {
+    let paragraph = <Renderer as TextRenderer>::Paragraph::with_text(Text {
+        content,
+        bounds: Size::INFINITE,
+        size: size.into(),
+        line_height: LineHeight::default(),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: alignment::Vertical::Top,
+        shaping: Shaping::default(),
+        wrapping: Wrapping::None,
+    });
+
+    paragraph.min_width()
 }
 
 /// A pane's full-width action, what a state ends in: Remux, Cancel, Retry
