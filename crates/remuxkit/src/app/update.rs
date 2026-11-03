@@ -18,7 +18,7 @@ use super::dialogs::{
     pick_output,
 };
 use super::rail::ADD_FILES;
-use super::{App, JobUpdate, Message};
+use super::{App, JobUpdate, Message, Page};
 use crate::covers;
 use crate::files::{
     self, CropDetection, FileEntry, FileId, Files, JobState, Pick, PickFailure, Probe, Run, Session,
@@ -38,13 +38,16 @@ impl App {
             Message::Pressed => self.on_press(),
             Message::Placed(found) => self.on_placed(found),
             Message::EnterProcessing(stops) => self.on_enter_processing(stops),
-            Message::OpenLicences => self.open_licences(),
-            Message::Licences(licences::Message::Close) => self.close_licences(),
-            Message::Licences(message) => match &mut self.licences {
-                Some(licences) => licences.update(message).map(Message::Licences),
-                None => Task::none(),
+            Message::OpenLicences => self.open_page(Page::Licences(licences::State::default())),
+            Message::OpenKeybinds => self.open_page(Page::Keybinds),
+            Message::Licences(licences::Message::Close) | Message::CloseKeybinds => {
+                self.close_page()
+            }
+            Message::Licences(message) => match &mut self.page {
+                Some(Page::Licences(licences)) => licences.update(message).map(Message::Licences),
+                _ => Task::none(),
             },
-            Message::EnterLicences(stops) => self.on_enter_licences(stops),
+            Message::EnterPage(stops) => self.on_enter_page(stops),
             Message::ToolsChecked(result) => {
                 self.tools_check = Some(result);
                 Task::none()
@@ -91,7 +94,7 @@ impl App {
             }
             Message::Select(id) => {
                 self.active = Some(id);
-                let closed = self.close_licences();
+                let closed = self.close_page();
                 Task::batch([closed, self.load_covers(id)])
             }
             Message::Remove(id) => {
@@ -116,7 +119,7 @@ impl App {
                 }
                 self.queue.retain(|q| *q != id);
                 self.files.remove(id);
-                // the gone list's place in the rail is `licences`, so the
+                // the gone list's place in the rail is `keybinds`, so the
                 // focus goes to the card that adds files instead
                 if self.files.iter().next().is_none() && self.focus.holds(&RAIL) {
                     self.focus = Focus {
@@ -954,10 +957,10 @@ impl App {
         let mut tasks = Vec::new();
         for path in files {
             let (id, needs_probe) = self.files.open(path.clone());
-            // the first file opens in the licences' place
+            // the first file opens in a page's place
             if self.active.is_none() {
                 self.active = Some(id);
-                tasks.push(self.close_licences());
+                tasks.push(self.close_page());
             }
 
             if needs_probe {

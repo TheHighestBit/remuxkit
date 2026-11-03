@@ -18,6 +18,7 @@ use crate::covers::{Cover, CoverKey, Covers};
 use crate::files::{FileEntry, FileId, Files, JobState, Probe};
 use crate::focus::{Focus, Seen};
 use crate::jobs;
+use crate::keybinds;
 use crate::licences;
 use crate::theme::{self, Element, Theme};
 use crate::widgets::stop::{DrawnStop, StopWalk};
@@ -87,9 +88,16 @@ pub struct App {
     closing: bool,
     workbench: workbench::State,
     /// Shown in the workbench's place while open
-    licences: Option<licences::State>,
+    page: Option<Page>,
     covers: Covers,
     focus: Focus,
+}
+
+/// A page the rail's footer opens in the workbench's place
+#[derive(Debug)]
+enum Page {
+    Licences(licences::State),
+    Keybinds,
 }
 
 #[derive(Debug, Clone)]
@@ -171,8 +179,12 @@ pub enum Message {
     /// The rail's `licences`
     OpenLicences,
     Licences(licences::Message),
-    /// The licences opened from the keys, with the window's stops as drawn
-    EnterLicences(StopWalk),
+    /// The rail's `keybinds`
+    OpenKeybinds,
+    /// The keybinds' ×
+    CloseKeybinds,
+    /// A page opened from the keys, with the window's stops as drawn
+    EnterPage(StopWalk),
 }
 
 #[derive(Debug, Clone)]
@@ -239,7 +251,7 @@ impl App {
             dialog_open: false,
             closing: false,
             workbench: workbench::State::default(),
-            licences: None,
+            page: None,
             covers: Covers::default(),
             focus: Focus::default(),
         }
@@ -345,10 +357,13 @@ impl App {
         container(panes).style(theme::container::frame).into()
     }
 
-    /// The open file, or the licences in its place
+    /// The open file, or a page in its place
     fn workbench(&self) -> Element<'_, Message> {
-        let content = match &self.licences {
-            Some(licences) => licences::view(licences, &self.focus).map(Message::Licences),
+        let content = match &self.page {
+            Some(Page::Licences(licences)) => {
+                licences::view(licences, &self.focus).map(Message::Licences)
+            }
+            Some(Page::Keybinds) => keybinds::view(&self.focus, Message::CloseKeybinds),
             None => workbench::view(
                 self.active_file(),
                 &self.workbench,

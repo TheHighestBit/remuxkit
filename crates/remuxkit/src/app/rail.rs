@@ -15,6 +15,8 @@ use crate::widgets::{self, mono};
 
 /// The stop of the card that adds files
 pub(super) const ADD_FILES: Id = Id::new("rail.add_files");
+/// The stop of the footer's `keybinds`
+const KEYBINDS: Id = Id::new("rail.keybinds");
 /// The stop of the footer's `licences`
 const LICENCES: Id = Id::new("rail.licences");
 
@@ -140,8 +142,8 @@ impl App {
     }
 
     /// Under a hairline at the rail's foot: the tools, a spinner while they
-    /// are checked, and why they cannot be used. `licences` at its end opens
-    /// the licences
+    /// are checked, and why they cannot be used. Under them, `keybinds` and
+    /// `licences` open their pages
     fn tools_footer(&self) -> Element<'_, Message> {
         let line = |s: &str| {
             mono(s.to_owned())
@@ -160,17 +162,20 @@ impl App {
             }
             Some(Err(e)) => widgets::strip(describe(e), |t| t.warning),
         };
-        let licences = button(mono("licences".to_owned()).size(theme::text::SMALL))
-            .on_press(Message::OpenLicences)
-            .padding(0)
-            .style(theme::button::ghost);
-        let footer = row![
-            container(status).width(Fill),
+        let page = |label, message| {
+            widgets::small_button(label)
+                .on_press(message)
+                .style(theme::button::secondary)
+        };
+        let keybinds = page("keybinds", Message::OpenKeybinds);
+        let licences = page("licences", Message::OpenLicences);
+        let pages = row![
+            self.focus.control(Area::Rail, KEYBINDS, keybinds),
             self.focus.control(Area::Rail, LICENCES, licences),
         ]
-        .spacing(8);
+        .spacing(6);
 
-        column![widgets::hairline(|t| t.border_subtle), footer]
+        column![widgets::hairline(|t| t.border_subtle), status, pages]
             .spacing(10)
             .into()
     }

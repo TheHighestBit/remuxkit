@@ -17,7 +17,7 @@ impl Catalog for Theme {
 }
 
 /// A glyph or a word that keeps out of the way until hovered: a row's ×,
-/// ✎, ↺, the rail's `licences`
+/// ✎, ↺
 pub fn ghost(theme: &Theme, status: Status) -> Style {
     Style {
         text_color: match status {

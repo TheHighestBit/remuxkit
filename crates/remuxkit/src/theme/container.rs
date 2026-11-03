@@ -63,6 +63,14 @@ pub fn tooltip(theme: &Theme) -> Style {
         .shadow(float_shadow())
 }
 
+/// A key on the keybinds page
+pub fn keycap(theme: &Theme) -> Style {
+    Style::default()
+        .color(theme.text)
+        .background(theme.surface_raised)
+        .border(border::rounded(CONTROL_RADIUS).width(1).color(theme.border))
+}
+
 /// The frame around a track's transforms on the right pane
 pub fn panel(theme: &Theme) -> Style {
     Style::default().border(border::rounded(SURFACE_RADIUS).width(1).color(theme.border))

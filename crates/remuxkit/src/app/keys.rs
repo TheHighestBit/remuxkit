@@ -1,3 +1,5 @@
+use std::mem;
+
 use iced::Task;
 use iced::advanced::widget::operate;
 use iced::advanced::widget::operation::focusable;
@@ -5,13 +7,14 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::operation;
 
-use super::{App, Message, rail_row_id};
+use super::{App, Message, Page, rail_row_id};
 use crate::files::{FileId, Probe};
 use crate::focus::{
-    Area, Focus, FocusMove, LICENCES_TEXT, QUEUE, RAIL, Seen, TABLE, focus_move, next_stop,
-    stand_in,
+    Area, Focus, FocusMove, KEYBINDS_TEXT, LICENCES_TEXT, QUEUE, RAIL, Seen, TABLE, focus_move,
+    next_stop, stand_in, text_key,
 };
 use crate::jobs;
+use crate::keybinds;
 use crate::licences;
 use crate::widgets::reveal;
 use crate::widgets::stop::{DrawnStop, StopKind, StopWalk, pressed, stops};
@@ -278,8 +281,9 @@ impl App {
             return self.on_file_list_key(list, key);
         }
 
-        if self.focus.holds(&LICENCES_TEXT) {
-            let Some(key) = licences::text_key(&key, modifiers) else {
+        let licences = self.focus.holds(&LICENCES_TEXT);
+        if licences || self.focus.holds(&KEYBINDS_TEXT) {
+            let Some(key) = text_key(&key, modifiers) else {
                 return Task::none();
             };
             if self.focus.seen == Seen::Hidden {
@@ -287,7 +291,10 @@ impl App {
             }
 
             self.focus.seen = Seen::Shown;
-            return self.handle(Message::Licences(licences::Message::TextKey(key)));
+            return match licences {
+                true => self.handle(Message::Licences(licences::Message::TextKey(key))),
+                false => keybinds::scroll(key),
+            };
         }
 
         if self.focus.on_table() {
@@ -375,15 +382,15 @@ impl App {
         Task::batch([focused, shown])
     }
 
-    /// Escape closes the licences or PROCESSING and gives the focus to the
-    /// table. Without either it gives the focus to the table too. On the
-    /// table it hides the focus
+    /// Escape closes a page or PROCESSING and gives the focus to the table.
+    /// Without either it gives the focus to the table too. On the table it
+    /// hides the focus
     fn escape(&mut self) -> Task<Message> {
         let seen_after = match self.focus.seen {
             Seen::Hidden => Seen::Hidden,
             Seen::Shown | Seen::Placed => Seen::Shown,
         };
-        if self.licences.take().is_some() {
+        if self.page.take().is_some() {
             return self.focus_table(seen_after);
         }
 
@@ -452,32 +459,38 @@ impl App {
         }
     }
 
-    /// Opens the licences, which close PROCESSING. Opened from the keys,
-    /// they take the focus to their text
-    pub(super) fn open_licences(&mut self) -> Task<Message> {
-        self.licences.get_or_insert_default();
+    /// Opens `page`, which closes PROCESSING. A page that is open already
+    /// stays as it was scrolled. Opened from the keys, the page takes the
+    /// focus to its text
+    pub(super) fn open_page(&mut self, page: Page) -> Task<Message> {
+        let kind = mem::discriminant(&page);
+        if self.page.as_ref().map(mem::discriminant) != Some(kind) {
+            self.page = Some(page);
+        }
+
         let closed = match self.workbench.pane() {
             Some(_) => self.handle(Message::Workbench(workbench::Message::Processing(None))),
             None => Task::none(),
         };
 
         match self.focus.seen {
-            Seen::Shown => Task::batch([closed, operate(stops()).map(Message::EnterLicences)]),
+            Seen::Shown => Task::batch([closed, operate(stops()).map(Message::EnterPage)]),
             Seen::Placed | Seen::Hidden => closed,
         }
     }
 
-    /// The licences opened from the keys. The focus goes to their text
-    pub(super) fn on_enter_licences(&mut self, walk: StopWalk) -> Task<Message> {
-        match walk.stops.iter().find(|s| s.id == LICENCES_TEXT) {
+    /// A page opened from the keys. The focus goes to its text
+    pub(super) fn on_enter_page(&mut self, walk: StopWalk) -> Task<Message> {
+        let text = (walk.stops.iter()).find(|s| s.id == LICENCES_TEXT || s.id == KEYBINDS_TEXT);
+        match text {
             Some(text) => self.move_to(text.clone()),
             None => Task::none(),
         }
     }
 
-    /// Closes the licences. A focus in them goes to the table
-    pub(super) fn close_licences(&mut self) -> Task<Message> {
-        if self.licences.take().is_none() || self.focus.area != Area::Workbench {
+    /// Closes the page. A focus in it goes to the table
+    pub(super) fn close_page(&mut self) -> Task<Message> {
+        if self.page.take().is_none() || self.focus.area != Area::Workbench {
             return Task::none();
         }
 
@@ -750,7 +763,7 @@ mod tests {
     fn escape_and_an_opened_file_close_the_licences() {
         let mut app = App::new(Tools::default());
         let _ = app.update(Message::OpenLicences);
-        assert!(app.licences.is_some());
+        assert!(app.page.is_some());
         app.focus = Focus {
             at: LICENCES_TEXT,
             area: Area::Workbench,
@@ -758,7 +771,7 @@ mod tests {
             seen: Seen::Shown,
         };
         press(&mut app, Named::Escape);
-        assert!(app.licences.is_none());
+        assert!(app.page.is_none());
         assert_eq!(
             at(&app),
             (TABLE, Seen::Shown),
@@ -768,7 +781,7 @@ mod tests {
         let _ = app.update(Message::OpenLicences);
         let (file, _) = app.files.open("m/in.mkv".into());
         let _ = app.update(Message::Select(file));
-        assert!(app.licences.is_none(), "the file shows in their place");
+        assert!(app.page.is_none(), "the file shows in their place");
     }
 
     #[test]

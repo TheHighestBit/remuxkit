@@ -201,16 +201,8 @@ pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message
             .wrapping(Wrapping::None)
             .style(theme::text::dim)
     };
-    // the keys' legend sits over the grips, where a row is taken hold of
-    let keys = theme::icon::glyph(theme::icon::KEYBOARD)
-        .size(theme::text::SMALL)
-        .style(theme::text::dim);
-    let keys = widgets::tipped(
-        container(keys).center_x(HANDLE).into(),
-        Some(keys::LEGEND.to_owned()),
-    );
     let mut line = row![
-        keys,
+        space().width(HANDLE),
         label("OUT").width(OUT).center(),
         label("NAME").width(Fill),
     ]

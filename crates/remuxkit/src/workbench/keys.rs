@@ -80,43 +80,6 @@ pub enum TableKey {
     Remove,
 }
 
-/// What the keys do, for the legend over the table. The table's keys come
-/// first, then the window's, then the keys of the rail's and the queue's
-/// lists
-pub const LEGEND: &str = "the table\n\
-                          ↑ ↓          move\n\
-                          home end     first, last row\n\
-                          page ↑ ↓     ten rows\n\
-                          alt ↑ ↓      move the track\n\
-                          space        keep or exclude, all on a group row\n\
-                          D F S        default, forced, hearing impaired\n\
-                          V C O T      visually impaired, commentary,\n\
-                          \u{20}            original, text descriptions\n\
-                          E            extract, all on a group row\n\
-                          L            language\n\
-                          A            add tracks or files\n\
-                          delete       remove an added track or file\n\
-                          enter        processing\n\
-                          F2           rename\n\
-                          \n\
-                          the window\n\
-                          tab          the next control, with shift the one before\n\
-                          ↑ ↓          the controls of processing and the job\n\
-                          ← →          a picker's next choice\n\
-                          enter space  press, or open a picker's list\n\
-                          esc          back, then hide the focus\n\
-                          ctrl enter   apply\n\
-                          ctrl O       add files\n\
-                          ctrl tab     the next file, with shift the one before;\n\
-                          \u{20}            ctrl page ↓ and page ↑ too\n\
-                          on macOS, cmd enter and cmd O\n\
-                          \n\
-                          the rail and the queue\n\
-                          ↑ ↓          another file\n\
-                          home end     the first, the last file\n\
-                          delete       close the rail's file\n\
-                          alt ↑ ↓      move the queue's file";
-
 /// The table's key for a press. A key held with Ctrl or the logo key is
 /// left to the system, and Alt moves a track
 pub fn table_key(key: &Key, modifiers: Modifiers) -> Option<TableKey> {

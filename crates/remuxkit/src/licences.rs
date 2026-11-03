@@ -1,15 +1,13 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use iced::keyboard::key::Named;
-use iced::keyboard::{Key, Modifiers};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::text::{LineHeight, Wrapping};
 use iced::widget::{Id, button, column, container, operation, row, scrollable, space, text};
 use iced::{Center, Fill, Task, padding};
 use remuxkit_ffmpeg::{LICENCE_LINES, NoticePart, notice_parts, quoted_file};
 
-use crate::focus::{Area, Focus, LICENCES_TEXT};
+use crate::focus::{Area, Focus, LICENCES_TEXT, TextKey};
 use crate::theme::{self, Element};
 use crate::widgets::{self, mono};
 use crate::workbench::{SIDE, TITLE_PADDING};
@@ -96,39 +94,6 @@ pub enum Message {
     TextKey(TextKey),
     /// The app closes the view
     Close,
-}
-
-/// A key of the text
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextKey {
-    Up,
-    Down,
-    Left,
-    Right,
-    PageUp,
-    PageDown,
-    /// Home
-    Top,
-    /// End
-    Bottom,
-}
-
-pub fn text_key(key: &Key, modifiers: Modifiers) -> Option<TextKey> {
-    if modifiers.control() || modifiers.alt() || modifiers.logo() {
-        return None;
-    }
-
-    match key.as_ref() {
-        Key::Named(Named::ArrowUp) => Some(TextKey::Up),
-        Key::Named(Named::ArrowDown) => Some(TextKey::Down),
-        Key::Named(Named::ArrowLeft) => Some(TextKey::Left),
-        Key::Named(Named::ArrowRight) => Some(TextKey::Right),
-        Key::Named(Named::PageUp) => Some(TextKey::PageUp),
-        Key::Named(Named::PageDown) => Some(TextKey::PageDown),
-        Key::Named(Named::Home) => Some(TextKey::Top),
-        Key::Named(Named::End) => Some(TextKey::Bottom),
-        _ => None,
-    }
 }
 
 impl State {

@@ -14,6 +14,8 @@ pub const RAIL: Id = Id::new("focus.rail");
 pub const QUEUE: Id = Id::new("focus.queue");
 /// The stop of the licences' text. Its keys scroll it
 pub const LICENCES_TEXT: Id = Id::new("focus.licences_text");
+/// The stop of the keybinds' page. Its keys scroll it
+pub const KEYBINDS_TEXT: Id = Id::new("focus.keybinds_text");
 
 /// The part of the window a stop is in
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +209,39 @@ pub fn focus_move(key: &Key, modifiers: Modifiers, here: Option<&DrawnStop>) -> 
         }),
         Key::Named(Named::ArrowUp) if arrows => Some(FocusMove::Area { forward: false }),
         Key::Named(Named::ArrowDown) if arrows => Some(FocusMove::Area { forward: true }),
+        _ => None,
+    }
+}
+
+/// A key that scrolls a text
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    /// Home
+    Top,
+    /// End
+    Bottom,
+}
+
+pub fn text_key(key: &Key, modifiers: Modifiers) -> Option<TextKey> {
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return None;
+    }
+
+    match key.as_ref() {
+        Key::Named(Named::ArrowUp) => Some(TextKey::Up),
+        Key::Named(Named::ArrowDown) => Some(TextKey::Down),
+        Key::Named(Named::ArrowLeft) => Some(TextKey::Left),
+        Key::Named(Named::ArrowRight) => Some(TextKey::Right),
+        Key::Named(Named::PageUp) => Some(TextKey::PageUp),
+        Key::Named(Named::PageDown) => Some(TextKey::PageDown),
+        Key::Named(Named::Home) => Some(TextKey::Top),
+        Key::Named(Named::End) => Some(TextKey::Bottom),
         _ => None,
     }
 }
